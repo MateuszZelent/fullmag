@@ -90,6 +90,22 @@ INSPECTOR_ACK_SOURCES = {
     "loopback_proxy": "apps/control-room/scripts/lib/browser-qa-loopback-proxy.mjs",
     "request_budget": "apps/control-room/scripts/lib/inspector-request-budget.mjs",
 }
+MAGNETIC_REVIEW_SCHEMA = "fullmag.docker-dev-magnetic-review-result.v1"
+MAGNETIC_REVIEW_CONFIG_TARGET = "/opt/fullmag/magnetic-review-config.json"
+MAGNETIC_REVIEW_SOURCES = {
+    "runner": "apps/control-room/scripts/prepare-magnetic-texture-review.mjs",
+    "proxy": "apps/control-room/scripts/lib/browser-qa-loopback-proxy.mjs",
+    "plugin": "apps/control-room/src/modules/analysis-magnetic-textures/MagneticTexturesPlugin.tsx",
+    "store": "apps/control-room/src/modules/analysis-magnetic-textures/magneticTexturesStore.ts",
+    "binding": "apps/control-room/src/modules/analysis-magnetic-textures/textureSceneBinding.ts",
+    "review": "apps/control-room/src/modules/analysis-magnetic-textures/textureReviewPersistence.ts",
+    "recipes": "apps/control-room/src/modules/analysis-magnetic-textures/textureAnalysisHistory.ts",
+    "settings": "apps/control-room/src/modules/analysis-magnetic-textures/textureWorkspaceSettings.ts",
+    "api": "apps/control-room/src/kernel/api/ControlRoomApi.ts",
+    "api_target": "apps/control-room/src/kernel/api/apiRuntimeTarget.ts",
+    "persistence": "apps/control-room/src/kernel/analysis/analysisPersistenceAdapter.ts",
+    "scene_persistence": "apps/control-room/src/modules/analysis-magnetic-textures/textureReviewPersistence.ts",
+}
 STUDY_STAGE_RERUN_RESULT_SCHEMA = "fullmag.docker-dev-study-stage-rerun-result.v1"
 STUDY_STAGE_RERUN_SRC_TARGET = "/state/development/workspace/apps/control-room/src"
 STUDY_STAGE_RERUN_FIXTURE_TARGET = "/opt/fullmag/p22-fixture.py"
@@ -467,6 +483,122 @@ def _script_bind_groups(selected: Path) -> list[str]:
         return []
     gid = (selected / "apps/control-room/scripts").stat().st_gid
     return [str(gid)] if gid not in (0, 65532) else []
+
+
+def _read_magnetic_review_config(path: Path) -> dict[str, object]:
+    """Read an explicit private, group-readable config without exposing its contents."""
+    import stat
+    from urllib.parse import parse_qsl, quote
+    try:
+        if os.name != "posix" or not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1
+                    or stat.S_IMODE(st.st_mode) not in (0o440, 0o640)
+                    or st.st_gid in (0, 65532)):
+                raise ValueError()
+            raw = stream.read(4097)
+        if not 0 < len(raw) <= 4096:
+            raise ValueError()
+        def unique_object(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError()
+            return obj
+        value = json.loads(raw, object_pairs_hook=unique_object)
+        fields = {"session_id", "scope", "run_id", "object_id", "baseline_session_id", "confirm_write_to_slot"}
+        if (not isinstance(value, dict) or set(value) != fields
+                or any(not isinstance(v, str) or not v for v in value.values())):
+            raise ValueError()
+        sid, baseline = value["session_id"], value["baseline_session_id"]
+        if (not re.fullmatch(r"[A-Za-z0-9_-]+", sid)
+                or not re.fullmatch(r"[A-Za-z0-9_-]+", baseline) or sid == baseline
+                or value["confirm_write_to_slot"] != sid
+                or any(not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", value[k])
+                       for k in ("run_id", "object_id"))):
+            raise ValueError()
+        pairs = parse_qsl(value["scope"], strict_parsing=True)
+        if ([k for k, _ in pairs] != ["session", "epoch", "request_scope_epoch"]
+                or pairs[0][1] != sid or any(not v for _, v in pairs)
+                or "&".join(quote(k, safe="~()*!.'-") + "=" + quote(v, safe="~()*!.'-") for k, v in pairs) != value["scope"]):
+            raise ValueError()
+    except (OSError, ValueError, UnicodeError, TypeError) as error:
+        raise BuildControlError("Magnetic review config must be a canonical private 0640/0440 regular file with valid scoped identities") from None
+    digest = lambda v: hashlib.sha256(v.encode("utf-8")).hexdigest()
+    return {"path": path, "gid": st.st_gid, "sha256": hashlib.sha256(raw).hexdigest(),
+            "identity_hashes": {"session_sha256": digest(sid), "baseline_sha256": digest(baseline),
+                                "run_sha256": digest(value["run_id"]), "object_sha256": digest(value["object_id"]),
+                                "scope_sha256": digest(value["scope"])}}
+
+
+def _magnetic_review_groups(selected: Path, config) -> list[str]:
+    groups = _script_bind_groups(selected)
+    if config is not None and str(config["gid"]) not in groups:
+        groups.append(str(config["gid"]))
+    return groups
+
+
+def _magnetic_review_pins(selected: Path) -> dict[str, str]:
+    return _mesh_browser_source_sha256(selected, MAGNETIC_REVIEW_SOURCES)
+
+
+def _review_mode_exclusive(*, prepare_viewport_fixture=False, canvas_only=None, expect_live_field=None,
+                           expect_airbox_vectors=None, expect_fem_airbox_vectors=None,
+                           expect_ambiguous_compute_fields=None, airbox_inspector=False,
+                           saved_playback_item_id=None, expect_terminal_telemetry=None,
+                           expect_run_performance=None, expect_planar_airbox=False,
+                           woodpile=False, quadratic_geometry=False, inspector_ack=False,
+                           study_stage_rerun=None, expect_fdm_cell_physics=False, magnetic_object_id=None,
+                           magnetic_zarr=None):
+    if (prepare_viewport_fixture or canvas_only is not None or expect_live_field is not None
+            or expect_airbox_vectors is not None or expect_fem_airbox_vectors is not None
+            or expect_ambiguous_compute_fields is not None or airbox_inspector
+            or saved_playback_item_id is not None or expect_terminal_telemetry is not None
+            or expect_run_performance is not None or expect_planar_airbox or woodpile or quadratic_geometry
+            or inspector_ack or study_stage_rerun is not None or expect_fdm_cell_physics
+            or magnetic_object_id is not None or magnetic_zarr is not None):
+        raise BuildControlError("Magnetic review preparation is a separate mutating scenario")
+
+
+def _parse_magnetic_review_result(raw, public_url, browser_url, config):
+    if not isinstance(raw, bytes) or len(raw) > 16384:
+        raise BuildControlError("Magnetic review result exceeds its evidence bound")
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise BuildControlError("Magnetic review result is missing or malformed") from None
+    schemas = {"analysis.magnetic-textures.analysis-recipe.v1",
+               "analysis.magnetic-textures.track-corrections.v1",
+               "analysis.magnetic-textures.workspace-settings.v1"}
+    keys = {"schema", "state", "scenario", "public_url", "probe_url", "config_sha256",
+            "session_sha256", "baseline_sha256", "run_sha256", "object_sha256", "scope_sha256",
+            "job_sha256", "result_sha256", "source_sha256", "definition_sha256",
+            "initial_scene_revision", "final_scene_revision", "track_count", "job_cache_hit",
+            "run_unchanged", "default_session_unchanged", "playwright_version", "browser_gpu_mode"}
+    if (not isinstance(payload, dict) or set(payload) != keys
+            or payload.get("schema") != MAGNETIC_REVIEW_SCHEMA or payload.get("state") != "passed"
+            or payload.get("scenario") != "magnetic-review-prepare"
+            or payload.get("public_url") != public_url or payload.get("probe_url") != browser_url
+            or payload.get("config_sha256") != config["sha256"]
+            or any(payload.get(k) != v for k, v in config["identity_hashes"].items())
+            or payload.get("playwright_version") != PLAYWRIGHT_VERSION
+            or payload.get("browser_gpu_mode") != "swiftshader-webgl-requested"
+            or type(payload.get("track_count")) is not int or payload["track_count"] != 1
+            or payload.get("job_cache_hit") is not False or payload.get("run_unchanged") is not True
+            or payload.get("default_session_unchanged") is not True
+            or any(type(payload.get(k)) is not int or payload[k] < 0
+                   for k in ("initial_scene_revision", "final_scene_revision"))
+            or payload["final_scene_revision"] != payload["initial_scene_revision"] + 3
+            or not isinstance(payload.get("definition_sha256"), dict)
+            or set(payload["definition_sha256"]) != schemas
+            or len(set(str(v) for v in payload["definition_sha256"].values())) != 3
+            or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v)
+                   for v in [payload.get(k) for k in ("job_sha256", "result_sha256", "source_sha256")]
+                   + list(payload["definition_sha256"].values()))):
+        raise BuildControlError("Magnetic review evidence differs from the admitted identities or result")
+    return payload
 
 
 def _woodpile_source_sha256(selected: Path) -> dict[str, str]:
@@ -1696,7 +1828,18 @@ def _compose_document(
     playwright_version: str = PLAYWRIGHT_VERSION,
     magnetic_object_id: str | None = None,
     magnetic_zarr: str | None = None,
+    magnetic_review_config=None,
 ) -> dict[str, object]:
+    if magnetic_review_config is not None:
+        _review_mode_exclusive(prepare_viewport_fixture=prepare_viewport_fixture, canvas_only=canvas_only,
+            expect_live_field=expect_live_field, expect_airbox_vectors=expect_airbox_vectors,
+            expect_fem_airbox_vectors=expect_fem_airbox_vectors,
+            expect_ambiguous_compute_fields=expect_ambiguous_compute_fields, airbox_inspector=airbox_inspector,
+            saved_playback_item_id=saved_playback_item_id, expect_terminal_telemetry=expect_terminal_telemetry,
+            expect_run_performance=expect_run_performance, expect_planar_airbox=expect_planar_airbox,
+            woodpile=woodpile, quadratic_geometry=quadratic_geometry, inspector_ack=inspector_ack,
+            study_stage_rerun=study_stage_rerun, expect_fdm_cell_physics=expect_fdm_cell_physics,
+            magnetic_object_id=magnetic_object_id, magnetic_zarr=magnetic_zarr)
     if type(woodpile) is not bool or type(quadratic_geometry) is not bool or (woodpile and quadratic_geometry):
         raise BuildControlError("Select exactly one mesh browser scenario")
     if quadratic_geometry:
@@ -1894,7 +2037,10 @@ def _compose_document(
     }
     if private_group_storage:
         environment["FULLMAG_PRIVATE_GROUP_STORAGE"] = "group-volume-v1"
-    if inspector_ack:
+    if magnetic_review_config is not None:
+        environment["CONTROL_ROOM_BROWSER_QA_SCENARIO"] = "magnetic-review-prepare"
+        environment["CONTROL_ROOM_MAGNETIC_REVIEW_CONFIG_SHA256"] = magnetic_review_config["sha256"]
+    elif inspector_ack:
         environment["CONTROL_ROOM_BROWSER_QA_SCENARIO"] = "inspector-ack"
         environment["CONTROL_ROOM_INSPECTOR_ACK_SOURCE_SHA256"] = canonical(dict(inspector_ack_source_sha256)).decode("utf-8")
     elif woodpile:
@@ -1962,6 +2108,9 @@ def _compose_document(
             "bind": {"create_host_path": False},
         },
     ]
+    if magnetic_review_config is not None:
+        browser_volumes.append({"type": "bind", "source": str(magnetic_review_config["path"]),
+            "target": MAGNETIC_REVIEW_CONFIG_TARGET, "read_only": True, "bind": {"create_host_path": False}})
     if study_stage_rerun is not None:
         browser_volumes.extend([
             {
@@ -1998,9 +2147,12 @@ def _compose_document(
                 "logging": {"driver": "none"},
                 "environment": environment,
                 "user": "65532:65532",
-                "group_add": _script_bind_groups(selected),
+                "group_add": _magnetic_review_groups(selected, magnetic_review_config),
                 "working_dir": "/state/development/workspace/apps/control-room",
                 "command": (
+                    ["node", "/state/development/workspace/apps/control-room/scripts/prepare-magnetic-texture-review.mjs"]
+                    if magnetic_review_config is not None
+                    else
                     [
                         "node",
                         "/state/development/workspace/apps/control-room/scripts/check-saved-playback-browser.mjs",
@@ -2083,6 +2235,7 @@ def _validate_browser_helper(
     expect_fdm_cell_physics: bool = False,
     magnetic_object_id: str | None = None,
     magnetic_zarr: str | None = None,
+    magnetic_review_config=None,
 ) -> None:
     if type(expect_fdm_cell_physics) is not bool:
         raise ControlOutcomeUnknown("FDM cell physics helper expectation must be boolean")
@@ -2109,7 +2262,7 @@ def _validate_browser_helper(
         raise ControlOutcomeUnknown("Browser helper image identity differs")
     if config.get("User") != "65532:65532":
         raise ControlOutcomeUnknown("Browser helper user does not match the owned frontend volume")
-    if (host.get("GroupAdd") or []) != _script_bind_groups(selected):
+    if (host.get("GroupAdd") or []) != _magnetic_review_groups(selected, magnetic_review_config):
         raise ControlOutcomeUnknown("Browser helper source read group differs")
     raw_environment = config.get("Env") or []
     if not isinstance(raw_environment, list) or any(not isinstance(entry, str) for entry in raw_environment):
@@ -2134,6 +2287,14 @@ def _validate_browser_helper(
                        if entry.startswith("CONTROL_ROOM_INSPECTOR_ACK_SOURCE_SHA256=")]
     ack_scenario = [entry for entry in raw_environment
                     if entry.startswith("CONTROL_ROOM_BROWSER_QA_SCENARIO=")]
+    review_env = [entry for entry in raw_environment if entry.startswith("CONTROL_ROOM_MAGNETIC_REVIEW_")]
+    if magnetic_review_config is not None:
+        if (ack_scenario != ["CONTROL_ROOM_BROWSER_QA_SCENARIO=magnetic-review-prepare"]
+                or review_env != ["CONTROL_ROOM_MAGNETIC_REVIEW_CONFIG_SHA256=" + magnetic_review_config["sha256"]]
+                or config.get("Cmd") != ["node", "/state/development/workspace/apps/control-room/scripts/prepare-magnetic-texture-review.mjs"]):
+            raise ControlOutcomeUnknown("Magnetic review command or configuration pin differs")
+    elif review_env or "CONTROL_ROOM_BROWSER_QA_SCENARIO=magnetic-review-prepare" in environment:
+        raise ControlOutcomeUnknown("Unrequested Magnetic review helper")
     magnetic = _magnetic_environment(magnetic_object_id, magnetic_zarr)
     magnetic_env = [entry for entry in raw_environment if entry.startswith("CONTROL_ROOM_BROWSER_QA_MAGNETIC_")]
     if magnetic:
@@ -2386,6 +2547,8 @@ def _validate_browser_helper(
     }
     if study_stage_rerun is not None:
         expected.update({STUDY_STAGE_RERUN_SRC_TARGET, STUDY_STAGE_RERUN_FIXTURE_TARGET})
+    if magnetic_review_config is not None:
+        expected.add(MAGNETIC_REVIEW_CONFIG_TARGET)
     if destinations != expected:
         raise ControlOutcomeUnknown("Browser helper has an unexpected mount boundary")
     if private_group_storage:
@@ -2403,7 +2566,7 @@ def _validate_browser_helper(
         except BuildControlError as error:
             raise ControlOutcomeUnknown(str(error)) from error
         host_mounts = host.get("Mounts")
-        expected_mount_count = 4 if study_stage_rerun is not None else 2
+        expected_mount_count = (4 if study_stage_rerun is not None else 2) + (1 if magnetic_review_config is not None else 0)
         if not isinstance(host_mounts, list) or len(host_mounts) != expected_mount_count:
             raise ControlOutcomeUnknown("Browser helper has a missing or unknown configured mount")
         host_binds = [mount for mount in host_mounts if isinstance(mount, Mapping)
@@ -2423,6 +2586,15 @@ def _validate_browser_helper(
                     resolved_binds[0].get("Source"), selected / "apps/control-room/scripts"
                 )):
             raise ControlOutcomeUnknown("Browser helper resolved script mount is not the selected readonly bind")
+    if magnetic_review_config is not None:
+        host_binds = [m for m in host.get("Mounts") or [] if isinstance(m, Mapping) and m.get("Target") == MAGNETIC_REVIEW_CONFIG_TARGET]
+        resolved = [m for m in mounts if isinstance(m, Mapping) and m.get("Destination") == MAGNETIC_REVIEW_CONFIG_TARGET]
+        if (len(host_binds) != 1 or len(resolved) != 1 or host_binds[0].get("Type") != "bind"
+                or host_binds[0].get("ReadOnly") is not True or resolved[0].get("Type") != "bind"
+                or resolved[0].get("RW") is not False
+                or not _source_mount_matches_selected(host_binds[0].get("Source"), magnetic_review_config["path"])
+                or not _source_mount_matches_selected(resolved[0].get("Source"), magnetic_review_config["path"])):
+            raise ControlOutcomeUnknown("Magnetic review config is not the exact readonly bind")
     for mount in mounts:
         if mount.get("RW") is not False:
             raise ControlOutcomeUnknown("Browser helper has a writable volume or bind")
@@ -6872,6 +7044,7 @@ def _run(
     study_stage_rerun: str | None = None,
     study_stage_rerun_source_sha256: Mapping[str, str] | None = None,
     study_stage_rerun_resume_evidence: Mapping[str, object] | None = None,
+    magnetic_review_config=None,
 ) -> None:
     receipt_inputs = (operation.get("receipt") or {}).get("inputs", {})
     if not isinstance(receipt_inputs, Mapping):
@@ -6889,6 +7062,10 @@ def _run(
             raise BuildControlError("FDM cell physics selected-source pin differs")
     elif "fdm_cell_physics_harness_sha256" in receipt_inputs:
         raise BuildControlError("Unrequested FDM cell physics selected-source pin is present")
+    if magnetic_review_config is not None and (
+            _read_magnetic_review_config(magnetic_review_config["path"]) != magnetic_review_config
+            or _magnetic_review_pins(selected) != receipt_inputs.get("magnetic_review_source_sha256")):
+        raise BuildControlError("Magnetic review inputs changed before browser launch")
     root = operation["root"]
     helper_name = "fullmag-browser-qa-" + operation["receipt"]["attempt"][:12]
     control.write(root + "/compose.json", document)
@@ -6954,7 +7131,7 @@ def _run(
         expect_ambiguous_compute_fields=(
             expect_ambiguous_compute_fields
             if not airbox_inspector and not inspector_ack and not woodpile and not quadratic_geometry
-            and saved_playback_item_id is None and study_stage_rerun is None
+            and saved_playback_item_id is None and study_stage_rerun is None and magnetic_review_config is None
             else None
         ),
         airbox_inspector=airbox_inspector,
@@ -6969,6 +7146,7 @@ def _run(
         study_stage_rerun_resume_evidence=study_stage_rerun_resume_evidence,
         saved_playback_item_id=saved_playback_item_id,
         magnetic_object_id=magnetic_object_id, magnetic_zarr=magnetic_zarr,
+        magnetic_review_config=magnetic_review_config,
         source_script_sha256=source_script_sha256,
         expect_planar_airbox=expect_planar_airbox,
         private_group_storage=private_group_storage)
@@ -6978,7 +7156,12 @@ def _run(
     control.write(root + "/receipt.json", operation["receipt"])
     operation["daemon_pending"] = True
     try:
-        if saved_playback_item_id is not None:
+        if magnetic_review_config is not None:
+            if (_read_magnetic_review_config(magnetic_review_config["path"]) != magnetic_review_config
+                    or _magnetic_review_pins(selected) != receipt_inputs["magnetic_review_source_sha256"]):
+                raise BuildControlError("Magnetic review inputs changed during execution")
+            payload = _parse_magnetic_review_result(raw, public_url, browser_url, magnetic_review_config)
+        elif saved_playback_item_id is not None:
             if not source_script_sha256:
                 raise BuildControlError("Saved Playback helper source hash is missing")
             payload = _parse_saved_playback_result(
@@ -7042,6 +7225,7 @@ def _run(
             **({"quadratic_geometry_build": "unknown", "requires_object_readback": True} if quadratic_geometry else {}),
             **({"woodpile_build": "unknown", "requires_object_readback": True} if woodpile else {}),
             **({"inspector_ack_restoration": "unknown", "requires_object_readback": True} if inspector_ack else {}),
+            **({"magnetic_review_outcome": "unknown", "requires_slot_readback": True} if magnetic_review_config else {}),
             **({"study_stage_rerun_native_outcome": "not-dispatched"}
                if study_no_dispatch_proven else {}),
             **({"study_stage_rerun_native_outcome": "unknown", "requires_current_run_readback": True}
@@ -7255,7 +7439,25 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
             raise BuildControlError("Magnetic Textures browser proof source differs")
     elif any(key in inputs for key in ("magnetic_object_id", "magnetic_zarr", "magnetic_harness_sha256")):
         raise BuildControlError("Unexpected Magnetic Textures browser pins")
-    if scenario not in {"standard", "magnetic-textures", "airbox-inspector", "saved-playback", "planar-airbox", "inspector-ack", "woodpile", "quadratic-geometry", "study-stage-rerun"}:
+    magnetic_review_config = None
+    if scenario == "magnetic-review-prepare":
+        if args.prepare_magnetic_texture_review is None:
+            raise BuildControlError("Magnetic review reconciliation requires the original private config")
+        magnetic_review_config = _read_magnetic_review_config(args.prepare_magnetic_texture_review)
+        if (inputs.get("magnetic_review_config_sha256") != magnetic_review_config["sha256"]
+                or inputs.get("magnetic_review_source_sha256") != _magnetic_review_pins(selected)
+                or inputs.get("prepare_viewport_fixture") is not False or inputs.get("canvas_only") is not False
+                or inputs.get("expect_live_field") is not None or inputs.get("expect_airbox_vectors") is not False
+                or inputs.get("expect_fem_airbox_vectors", False) is not False
+                or inputs.get("expect_terminal_telemetry") is not False
+                or inputs.get("expect_run_performance") is not False
+                or inputs.get("expect_ambiguous_compute_fields", False) is not False
+                or inputs.get("expect_planar_airbox", False) is not False):
+            raise BuildControlError("Magnetic review reconciliation inputs changed or include another scenario")
+    elif (getattr(args, "prepare_magnetic_texture_review", None) is not None or "magnetic_review_config_sha256" in inputs
+          or "magnetic_review_source_sha256" in inputs):
+        raise BuildControlError("Unexpected magnetic review reconciliation inputs")
+    if scenario not in {"magnetic-review-prepare", "standard", "magnetic-textures", "airbox-inspector", "saved-playback", "planar-airbox", "inspector-ack", "woodpile", "quadratic-geometry", "study-stage-rerun"}:
         raise BuildControlError("QA reconciliation scenario is unsupported")
     woodpile = scenario == "woodpile"
     quadratic_geometry = scenario == "quadratic-geometry"
@@ -7534,10 +7736,10 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     expected_document = _compose_document(selected, identity, browser_image,
         inputs["frontend_volume"], args.port, inputs["browser_runtime_timeout"],
         prepare_viewport_fixture=prepare_viewport_fixture,
-        canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack or mesh_scenario
-                     or study_stage_rerun else canvas_only_compose_pin),
-        expect_live_field=(None if scenario == "saved-playback" else expect_live_field_compose_pin),
-        expect_airbox_vectors=(None if scenario == "saved-playback" else expect_airbox_compose_pin),
+        canvas_only=(None if scenario in ("saved-playback", "magnetic-review-prepare") or airbox_inspector or inspector_ack or mesh_scenario
+                     or study_stage_rerun or magnetic_review_config is not None else canvas_only_compose_pin),
+        expect_live_field=(None if scenario in ("saved-playback", "magnetic-review-prepare") else expect_live_field_compose_pin),
+        expect_airbox_vectors=(None if scenario in ("saved-playback", "magnetic-review-prepare") else expect_airbox_compose_pin),
         expect_fem_airbox_vectors=(
             None if scenario != "standard" else expect_fem_airbox_compose_pin
         ),
@@ -7546,7 +7748,7 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         expect_fdm_cell_physics=expect_fdm_cell_physics_input,
         expect_planar_airbox=expect_planar_airbox_input,
         expect_ambiguous_compute_fields=(
-            None if scenario == "saved-playback" or airbox_inspector or inspector_ack or mesh_scenario or study_stage_rerun
+            None if scenario in ("saved-playback", "magnetic-review-prepare") or airbox_inspector or inspector_ack or mesh_scenario or study_stage_rerun or magnetic_review_config is not None
             else expect_ambiguous_command_compose_pin
         ),
         airbox_inspector=airbox_inspector,
@@ -7616,10 +7818,10 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         raise BuildControlError("QA reconciliation browser image pin differs")
     _validate_browser_helper(observed, control, identity, inputs["frontend_volume"],
         image_id, state["ExitCode"], selected,
-        canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack or mesh_scenario
-                     or study_stage_rerun else canvas_only_compose_pin),
-        expect_live_field=(None if scenario == "saved-playback" else expect_live_field_compose_pin),
-        expect_airbox_vectors=(None if scenario == "saved-playback" else expect_airbox_compose_pin),
+        canvas_only=(None if scenario in ("saved-playback", "magnetic-review-prepare") or airbox_inspector or inspector_ack or mesh_scenario
+                     or study_stage_rerun or magnetic_review_config is not None else canvas_only_compose_pin),
+        expect_live_field=(None if scenario in ("saved-playback", "magnetic-review-prepare") else expect_live_field_compose_pin),
+        expect_airbox_vectors=(None if scenario in ("saved-playback", "magnetic-review-prepare") else expect_airbox_compose_pin),
         expect_fem_airbox_vectors=(
             None if scenario != "standard" else expect_fem_airbox_compose_pin
         ),
@@ -7627,7 +7829,7 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         expect_run_performance=(True if expect_run_performance_input else None),
         expect_fdm_cell_physics=expect_fdm_cell_physics_input,
         expect_ambiguous_compute_fields=(
-            None if scenario == "saved-playback" or airbox_inspector or inspector_ack or mesh_scenario or study_stage_rerun
+            None if scenario in ("saved-playback", "magnetic-review-prepare") or airbox_inspector or inspector_ack or mesh_scenario or study_stage_rerun or magnetic_review_config is not None
             else expect_ambiguous_command_compose_pin
         ),
         airbox_inspector=airbox_inspector,
@@ -7644,6 +7846,7 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         magnetic_object_id=magnetic_object_id, magnetic_zarr=magnetic_zarr,
         source_script_sha256=source_script_sha256,
         expect_planar_airbox=expect_planar_airbox_input,
+        magnetic_review_config=magnetic_review_config,
         private_group_storage=private_group_storage)
     service = document["services"]["browser-qa"]
     if (observed["Config"].get("Cmd") != service["command"]
@@ -7659,7 +7862,8 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         "verification": "NOT VERIFIED",
         **({"quadratic_geometry_build": "unknown", "requires_object_readback": True} if quadratic_geometry else {}),
         **({"woodpile_build": "unknown", "requires_object_readback": True} if woodpile else {}),
-        **({"inspector_ack_restoration": "unknown", "requires_object_readback": True} if inspector_ack else {})}
+        **({"inspector_ack_restoration": "unknown", "requires_object_readback": True} if inspector_ack else {}),
+        **({"magnetic_review_outcome": "unknown", "requires_slot_readback": True} if magnetic_review_config else {})}
     if retained_evidence is not None:
         stable = {key: value for key, value in retained_evidence.items() if key != "reconciled_at"}
         if canonical(stable) != canonical(evidence) or type(retained_evidence.get("reconciled_at")) not in (int, float):
@@ -7810,6 +8014,8 @@ def main(argv: list[str] | None = None) -> int:
         "--browser-image",
         default=os.environ.get("FULLMAG_BROWSER_QA_IMAGE", DEFAULT_BROWSER_IMAGE),
     )
+    parser.add_argument("--prepare-magnetic-texture-review", type=Path, metavar="PRIVATE_CONFIG",
+        help="Prepare records in one explicitly confirmed isolated slot through the managed browser")
     parser.add_argument("--magnetic-object-id", help="Check live and replay overlays for this object in the current session")
     parser.add_argument("--magnetic-zarr", help="Read the replay from a solver Zarr under /opt/fullmag/script-output")
     args = parser.parse_args(argv)
@@ -7832,6 +8038,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.study_stage_rerun is not None:
             raise BuildControlError("--resume-fdm-grid-attempt cannot be combined with --study-stage-rerun")
         args.study_stage_rerun = "fdm-cell-study-resume"
+    if args.prepare_magnetic_texture_review is not None:
+        if (args.reconcile_prestart or args.resume_fdm_grid_attempt or args.prepare_viewport_fixture
+                or args.canvas_only or args.expect_live_field is not None or args.expect_airbox_vectors
+                or args.expect_fem_airbox_vectors or args.expect_ambiguous_compute_fields
+                or args.expect_terminal_telemetry or args.expect_run_performance or args.expect_planar_airbox
+                or args.airbox_inspector or args.inspector_ack or args.woodpile or args.quadratic_geometry
+                or args.saved_playback_item_id is not None or args.study_stage_rerun is not None
+                or args.expect_fdm_cell_physics or args.magnetic_object_id is not None or args.magnetic_zarr is not None):
+            raise BuildControlError("--prepare-magnetic-texture-review excludes other browser scenarios")
     mesh_scenario = args.woodpile or args.quadratic_geometry
     if mesh_scenario and (
         (args.woodpile and args.quadratic_geometry) or args.reconcile_attempt or args.reconcile_prestart
@@ -8036,6 +8251,9 @@ def main(argv: list[str] | None = None) -> int:
     fdm_cell_physics_harness_sha256 = (
         _run_performance_harness_sha256(selected) if args.expect_fdm_cell_physics else None
     )
+    magnetic_review_config = (_read_magnetic_review_config(args.prepare_magnetic_texture_review)
+                              if args.prepare_magnetic_texture_review is not None else None)
+    magnetic_review_sources = _magnetic_review_pins(selected) if magnetic_review_config is not None else None
     document = _compose_document(
         selected,
         identity,
@@ -8045,7 +8263,7 @@ def main(argv: list[str] | None = None) -> int:
         args.timeout,
         prepare_viewport_fixture=args.prepare_viewport_fixture,
         canvas_only=(None if args.airbox_inspector or args.inspector_ack or mesh_scenario or args.saved_playback_item_id is not None
-                     or args.study_stage_rerun is not None else args.canvas_only),
+                     or args.study_stage_rerun is not None or magnetic_review_config is not None else args.canvas_only),
         expect_live_field=args.expect_live_field,
         expect_airbox_vectors=(args.expect_airbox_vectors if args.expect_live_field is not None else None),
         expect_fem_airbox_vectors=(True if args.expect_fem_airbox_vectors else None),
@@ -8055,7 +8273,7 @@ def main(argv: list[str] | None = None) -> int:
         expect_planar_airbox=args.expect_planar_airbox,
         expect_ambiguous_compute_fields=(
             None if args.airbox_inspector or args.inspector_ack or mesh_scenario or args.saved_playback_item_id is not None
-            or args.study_stage_rerun is not None
+            or args.study_stage_rerun is not None or magnetic_review_config is not None
             else args.expect_ambiguous_compute_fields
         ),
         airbox_inspector=args.airbox_inspector,
@@ -8073,6 +8291,7 @@ def main(argv: list[str] | None = None) -> int:
         source_script_sha256=source_script_sha256,
         control=control,
         private_group_storage=private_group_storage,
+        magnetic_review_config=magnetic_review_config,
     )
     source_commit = (current.get("source_commit") or (current.get("inputs") or {}).get("source_commit"))
     inputs = {
@@ -8107,7 +8326,8 @@ def main(argv: list[str] | None = None) -> int:
         "expect_ambiguous_compute_fields": args.expect_ambiguous_compute_fields,
         "expect_planar_airbox": args.expect_planar_airbox,
         "scenario": (
-            "study-stage-rerun" if args.study_stage_rerun is not None
+            "magnetic-review-prepare" if magnetic_review_config is not None
+            else "study-stage-rerun" if args.study_stage_rerun is not None
             else "saved-playback" if args.saved_playback_item_id is not None
             else "woodpile" if args.woodpile
             else "quadratic-geometry" if args.quadratic_geometry
@@ -8119,6 +8339,9 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "airbox_inspector_script_sha256": airbox_inspector_script_sha256,
     }
+    if magnetic_review_config is not None:
+        inputs.update(magnetic_review_config_sha256=magnetic_review_config["sha256"],
+                      magnetic_review_source_sha256=magnetic_review_sources)
     if args.magnetic_object_id:
         inputs.update(magnetic_object_id=args.magnetic_object_id, magnetic_zarr=args.magnetic_zarr,
                       magnetic_harness_sha256=_run_performance_harness_sha256(selected))
@@ -8174,7 +8397,7 @@ def main(argv: list[str] | None = None) -> int:
             browser_url,
             args.timeout,
             (None if args.airbox_inspector or args.inspector_ack or mesh_scenario or args.saved_playback_item_id is not None
-             or args.study_stage_rerun is not None else args.canvas_only),
+             or args.study_stage_rerun is not None or magnetic_review_config is not None else args.canvas_only),
             args.expect_live_field,
             args.expect_airbox_vectors,
             args.expect_ambiguous_compute_fields,
@@ -8200,6 +8423,7 @@ def main(argv: list[str] | None = None) -> int:
             study_stage_rerun=args.study_stage_rerun,
             study_stage_rerun_source_sha256=study_stage_rerun_sources,
             study_stage_rerun_resume_evidence=study_stage_rerun_resume_evidence,
+            magnetic_review_config=magnetic_review_config,
         )
     return 0
 

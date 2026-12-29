@@ -3733,6 +3733,14 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
         with self.assertRaises(self.qa.BuildControlError):
             self.qa._parse_result(encoded(invalid_session), payload["public_url"], payload["probe_url"])
 
+    def test_magnetic_browser_result_keeps_measured_diagnostics(self):
+        source = (ROOT / "apps/control-room/scripts/docker-dev-browser-qa.mjs").read_text(encoding="utf-8")
+        flow = source.split("async function runMagneticTexturesBrowserQa", 1)[1].split("const activeFemRunIdentity", 1)[0]
+        result = flow.split("return {object_id:objectId,source_path:sourcePath", 1)[1].split("} finally {", 1)[0]
+        for field in ("settled_viewport:settledViewport", "settled_field:{...settledField,solver_status:settledStatus}",
+                      "live_timing:timing", "scene_detached_dom:detachedDom"):
+            self.assertIn(field, result)
+
     def test_browser_flow_proves_existing_session_home_and_webgl(self):
         text = (ROOT / "apps/control-room/scripts/docker-dev-browser-qa.mjs").read_text(encoding="utf-8")
         for required in (
@@ -5921,6 +5929,85 @@ class TerminalFooterSampleClockTests(unittest.TestCase):
         sample["title"] = "Sample step: 0 steps\nLatest step\nSession summary"
         with self.assertRaises(self.qa.BuildControlError):
             self.qa._validate_terminal_footer_sample_step(sample, "0")
+
+
+class MagneticReviewPreparationTests(unittest.TestCase):
+    def setUp(self):
+        self.qa = _load_qa_module()
+
+    def config(self, directory):
+        path = Path(directory) / "private.json"
+        value = {"session_id": "slot-1", "baseline_session_id": "original", "run_id": "run-1",
+                 "object_id": "nanotrack", "confirm_write_to_slot": "slot-1",
+                 "scope": "session=slot-1&epoch=slot-1%401&request_scope_epoch=api%3A1"}
+        path.write_text(json.dumps(value))
+        path.chmod(0o640)
+        return path, value
+
+    def test_private_config_and_no_identity_in_compose_environment(self):
+        qa = self.qa
+        with tempfile.TemporaryDirectory() as directory:
+            path, value = self.config(directory)
+            config = qa._read_magnetic_review_config(path)
+            self.assertEqual(config["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertNotIn(value["scope"], json.dumps(config["identity_hashes"]))
+            identity = {"project_name": "fullmag-worktree-test", "project_id": "fullmag",
+                        "worktree_id": "test", "checkout_kind": "worktree", "network_name": "test_default"}
+            with patch.object(qa, "_script_bind_groups", return_value=[]):
+                doc = qa._compose_document(Path(directory), identity, "image", "frontend-volume", 3197, 180,
+                                           canvas_only=None, magnetic_review_config=config)
+            service = doc["services"]["browser-qa"]
+            self.assertEqual(service["command"], ["node",
+                "/state/development/workspace/apps/control-room/scripts/prepare-magnetic-texture-review.mjs"])
+            self.assertIn("CONTROL_ROOM_MAGNETIC_REVIEW_CONFIG_SHA256", service["environment"])
+            self.assertNotIn(value["scope"], json.dumps(doc))
+            self.assertTrue(any(v.get("target") == qa.MAGNETIC_REVIEW_CONFIG_TARGET and v.get("read_only")
+                                for v in service["volumes"]))
+            self.assertEqual(service["logging"]["driver"], "none")
+            path.chmod(0o644)
+            with self.assertRaises(qa.BuildControlError):
+                qa._read_magnetic_review_config(path)
+
+    def test_bad_scope_slot_symlink_and_other_scenarios_fail_closed(self):
+        qa = self.qa
+        with tempfile.TemporaryDirectory() as directory:
+            path, value = self.config(directory)
+            link = Path(directory) / "link"
+            link.symlink_to(path)
+            with self.assertRaises(qa.BuildControlError):
+                qa._read_magnetic_review_config(link)
+            for change in ({"confirm_write_to_slot": "original"}, {"scope": "session=other&epoch=a&request_scope_epoch=b"},
+                           {"baseline_session_id": "slot-1"}, {"extra": "secret"}):
+                path.write_text(json.dumps({**value, **change}))
+                with self.assertRaises(qa.BuildControlError):
+                    qa._read_magnetic_review_config(path)
+        qa._review_mode_exclusive()
+        for change in ({"canvas_only": False}, {"magnetic_object_id": "x"}, {"study_stage_rerun": "study"},
+                       {"saved_playback_item_id": "1"}, {"woodpile": True}):
+            with self.assertRaises(qa.BuildControlError):
+                qa._review_mode_exclusive(**change)
+
+    def test_result_binds_new_job_and_unchanged_run(self):
+        qa = self.qa
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.config(directory)
+            config = qa._read_magnetic_review_config(path)
+            payload = {"schema": qa.MAGNETIC_REVIEW_SCHEMA, "state": "passed", "scenario": "magnetic-review-prepare",
+                       "public_url": "http://127.0.0.1:3197", "probe_url": "http://frontend:8080",
+                       "config_sha256": config["sha256"], **config["identity_hashes"],
+                       "job_sha256": "a"*64, "result_sha256": "b"*64, "source_sha256": "c"*64,
+                       "definition_sha256": {"analysis.magnetic-textures." + s + ".v1": digit*64 for s, digit in
+                                             zip(("analysis-recipe", "track-corrections", "workspace-settings"), "def")},
+                       "initial_scene_revision": 8, "final_scene_revision": 11, "track_count": 1,
+                       "job_cache_hit": False, "run_unchanged": True, "default_session_unchanged": True,
+                       "playwright_version": qa.PLAYWRIGHT_VERSION, "browser_gpu_mode": "swiftshader-webgl-requested"}
+            parse = lambda value: qa._parse_magnetic_review_result(json.dumps(value).encode(),
+                                payload["public_url"], payload["probe_url"], config)
+            self.assertEqual(parse(payload), payload)
+            for change in ({"run_sha256": "0"*64}, {"job_cache_hit": True}, {"run_unchanged": False},
+                           {"final_scene_revision": 8}, {"final_scene_revision": 12}, {"definition_sha256": {}}, {"secret": "value"}):
+                with self.assertRaises(qa.BuildControlError):
+                    parse({**payload, **change})
 
 
 if __name__ == "__main__":

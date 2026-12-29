@@ -898,8 +898,9 @@ async function runMagneticTexturesBrowserQa(page, session) {
     return {object_id:objectId,source_path:sourcePath,live_core_count:live.count,replay_core_count:replay.count,
       result_id:replay.resultId,run_id:solutionBefore.run_id,returned_live_core_count:resumed.count,session_unchanged:unchanged,
       live_canvas:liveCanvas,live_chart:liveChart,live_viewport:liveViewport,replay_chart:replayChart,
+      settled_viewport:settledViewport,settled_field:{...settledField,solver_status:settledStatus},
       live_timing:timing,live_planar:planarImage,overlay_pair:overlayPair,split_samples:splitSamples,
-      scene_samples:sceneSamples,scene_memory:sceneMemory,scene_transitions:sceneSamples.length*2,
+      scene_samples:sceneSamples,scene_memory:sceneMemory,scene_detached_dom:detachedDom,scene_transitions:sceneSamples.length*2,
       interactions,layouts,domain_switches:switches,memory_samples:memorySamples,additional_analysis_jobs:jobRequests - replayJobs,
       auto_device_login:"disabled_for_local_qa",
       webgl_after:canvasAfter,webgl_continuity:webgl};
