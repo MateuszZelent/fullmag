@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,7 @@ from .operator import MU0
 _PLAN_KEYS = set("""
 kind origin_m grid cell_size grid_certificate region_mask active_mask
 initial_magnetization material enable_exchange enable_demag fft external_field
-time_stage gyromagnetic_ratio precision precision_policy exchange_bc periodicity
+integrator time_stage gyromagnetic_ratio precision precision_policy exchange_bc periodicity
 resolved_periodic_images projection_policy fixed_timestep relaxation boundary_correction
 has_oersted_cylinder oersted_time_dep_kind oersted_time_dep_freq oersted_time_dep_phase
 oersted_time_dep_offset oersted_time_dep_t_on oersted_time_dep_t_off
@@ -31,16 +32,58 @@ def _read(base, relative, digest):
     return json.loads(raw)
 
 
-def read_equilibrium(path):
+def _project_equilibrium(root, store_runs):
+    """Match one UI relaxation to its original worker, including the final field."""
+    if store_runs is None or not store_runs.is_dir():
+        raise ValueError("Select a complete relaxation .zarr with artifacts/ or use the original local project")
+    store = store_runs.resolve(strict=True)
+    matches = []
+    for record in root.glob("run-live-*/script-execution-*/run.json"):
+        if not record.resolve(strict=True).is_relative_to(root):
+            raise ValueError("Unexpected project publication link")
+        publication = _read(root, str(record.relative_to(root)), sha256())
+        if publication.get("schema") != "fullmag.accepted_project_output.v1":
+            continue
+        path = Path(publication["attempt_receipt_directory"])
+        run_id = record.parent.parent.name
+        if not path.is_absolute() or not path.is_relative_to(store):
+            continue
+        parts = path.relative_to(store).parts
+        if (len(parts) != 5 or parts[:2] != (run_id, "worker-attempts")
+                or not re.fullmatch(r"task-[0-9a-f]{64}", parts[2])
+                or not re.fullmatch(r"attempt-[0-9a-f]{32}", parts[3])
+                or not re.fullmatch(r"epoch-[0-9]+", parts[4])
+                or not path.is_dir() or path.resolve(strict=True) != path):
+            continue
+        meta = _read(path, "metadata.json", sha256())
+        plan = meta.get("execution_plan", {}).get("backend_plan", {})
+        if (plan.get("kind") != "fdm" or plan.get("time_stage", {}).get("study_kind") != "relaxation"
+                or meta.get("status") != "completed" or not meta.get("completion", {}).get("converged")):
+            continue
+        published = record.parent / "solver/m_final.json"
+        if not published.resolve(strict=True).is_relative_to(root):
+            raise ValueError("Unexpected project field link")
+        matches.append((path, published))
+    if len(matches) != 1:
+        raise ValueError("Select a single converged FDM relaxation from this server or a complete .zarr with artifacts/")
+    return matches[0]
+
+
+def read_equilibrium(path, store_runs=None):
     """The final field is Cartesian point-major FP64. Never downsample it."""
     root = Path(path).resolve(strict=True)
     base = root / "artifacts"
-    if not base.is_dir() or base.is_symlink():
-        raise ValueError("Select a complete Fullmag relaxation .zarr containing artifacts/")
+    if base.is_symlink():
+        raise ValueError("Unexpected FDM artifacts link")
     digest = sha256()
     try:
+        published = None
+        if not base.is_dir():
+            base, published = _project_equilibrium(root, store_runs)
         meta = _read(base, "metadata.json", digest)
         final = _read(base, "m_final.json", digest)
+        if published is not None and _read(root, str(published.relative_to(root)), sha256()) != final:
+            raise ValueError("Published magnetization differs from the original FDM relaxation")
         pbc = _read(base, "mesh/fdm_pbc_provenance.v1.json", digest)["resolved"]
         plan = meta["execution_plan"]["backend_plan"]
         completion = meta["completion"]

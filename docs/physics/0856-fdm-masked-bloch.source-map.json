@@ -55,7 +55,8 @@
         "kernel",
         "ex",
         "io",
-        "op"
+        "op",
+        "linked"
       ]
     },
     {
@@ -348,6 +349,12 @@
       "path": "packages/fullmag-py/src/fullmag/analysis/fdm_bloch/__init__.py",
       "symbol": "solve",
       "responsibility": "Pętla po wektorach falowych i zapis wyników"
+    },
+    {
+      "id": "linked",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fdm_bloch/equilibrium.py",
+      "symbol": "_project_equilibrium",
+      "responsibility": "Wybór zgodnej próby relaksacji z projektu"
     }
   ],
   "public_api": {

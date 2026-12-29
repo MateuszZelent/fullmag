@@ -141,6 +141,11 @@ pole, stałą żyromagnetyczną i stan wykonania. Łańcuch Python → ProblemIR
 plan FDM kończy się opublikowaniem wyniku relaksacji. Odczytujemy
 `execution_plan.backend_plan`, maskę i wektory końcowe `m_final.json` oraz
 wykonaną okresowość. Parametry ścieżki należą do analizy po relaksacji.
+Dla projektu Control Room wybieramy dokładnie jedną zakończoną relaksację
+z opublikowanych etapów. Weryfikujemy przypisanie pliku końcowego do próby
+w lokalnym magazynie sesji i zgodność wektorów z oryginałem. Pomijamy
+końcową magnetyzację przebiegu czasowego. Kopia projektu bez dostępu do
+potwierdzenia relaksacji wymaga pełnego pakietu z katalogiem `artifacts`.
 Schemat ProblemIR i ograniczenia etapu `add_eigenmodes` pozostają bez zmian.
 
 (round-trip-and-failure-semantics)=
@@ -229,3 +234,4 @@ granicy wybranego przedziału widma. Kwalifikacja urządzeń pozostaje odrębna.
 | `packages/fullmag-py/src/fullmag/analysis/fdm_bloch/equilibrium.py` | `read_equilibrium` | Siatka, materiał i proweniencja z relaksacji |
 | `packages/fullmag-py/src/fullmag/analysis/fdm_bloch/__init__.py` | `track_branches` | Śledzenie modów |
 | `packages/fullmag-py/src/fullmag/analysis/fdm_bloch/__init__.py` | `solve` | Pętla po wektorach falowych i zapis wyników |
+| `packages/fullmag-py/src/fullmag/analysis/fdm_bloch/equilibrium.py` | `_project_equilibrium` | Wybór zgodnej próby relaksacji z projektu |

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -66,6 +67,12 @@ def solve(path: str | Path, destination: str | Path, *, route: str = "GXMYG",
     i and mode j is stored in mode-i-j.bin as little-endian complex128 with
     array shape (nz, ny, nx, 3). The time convention is exp(+i omega t).
     """
+    runs_root = os.environ.get("FULLMAG_RUNS_ROOT")
+    store = Path(runs_root) / "session-store" / "runs" if runs_root else None
+    return _solve(path, destination, route, intervals, count, store)
+
+
+def _solve(path, destination, route, intervals, count, store_runs):
     if route not in ("G", "GX", "GY", "GXMG", "GXMYG"):
         raise ValueError("Unknown Bloch path")
     if (type(intervals) is not int or not 1 <= intervals <= 16 or type(count) is not int
@@ -76,7 +83,7 @@ def solve(path: str | Path, destination: str | Path, *, route: str = "GXMYG",
     if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
         raise FileExistsError("Choose a new or empty Bloch output directory")
     _progress("Checking the FDM relaxation")
-    m0, mask, step, bias, ms, aex, gamma, images, provenance = read_equilibrium(path)
+    m0, mask, step, bias, ms, aex, gamma, images, provenance = read_equilibrium(path, store_runs)
     samples = list(_path(mask.shape, step, route, intervals))
     waves = list(dict.fromkeys(k for _, k in samples))
     tensor = BlochTensor(mask.shape, step, images, waves)

@@ -14,6 +14,7 @@ except ImportError as exc:
     raise unittest.SkipTest("Requires Fullmag analysis dependencies") from exc
 
 from fullmag.analysis.fdm_bloch import solve, track_branches
+from fullmag.analysis.fdm_bloch.equilibrium import read_equilibrium
 
 
 def write_run(root: Path):
@@ -87,6 +88,36 @@ class BlochAnalysisTests(unittest.TestCase):
                     np.testing.assert_allclose(field[:, 2], 0, atol=1e-14)
             with self.assertRaises((ValueError, FileExistsError)):
                 solve(root, dest, route="G")
+
+    def test_project_uses_matched_relaxation_instead_of_final_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "results.zarr"
+            store = Path(tmp) / "store" / "runs"
+            run = "run-live-" + "a" * 64
+            for i, stage in enumerate(("relaxation", "time_domain")):
+                published = root / run / f"script-execution-{i:064x}-attempt-1"
+                (published / "solver").mkdir(parents=True)
+                location = store / run / "worker-attempts" / ("task-" + "b"*64) / f"attempt-{i:032x}"
+                meta = write_run(location)
+                trial = location / "epoch-1"
+                (location / "artifacts").rename(trial)
+                plan = meta["execution_plan"]["backend_plan"]
+                plan["integrator"] = "rk23"
+                plan["time_stage"]["study_kind"] = stage
+                (trial / "metadata.json").write_text(json.dumps(meta))
+                (published / "run.json").write_text(json.dumps({
+                    "schema": "fullmag.accepted_project_output.v1",
+                    "attempt_receipt_directory": str(trial),
+                }))
+                (published / "solver/m_final.json").write_bytes((trial / "m_final.json").read_bytes())
+                if i == 0:
+                    relax = published
+            self.assertEqual(read_equilibrium(root, store)[1].sum(), 20)
+            with self.assertRaises(ValueError):
+                read_equilibrium(root, root)
+            (relax / "solver/m_final.json").write_text("{}")
+            with self.assertRaises(ValueError):
+                read_equilibrium(root, store)
 
     def test_reject_stale_or_unsupported_equilibrium(self):
         with tempfile.TemporaryDirectory() as tmp:
