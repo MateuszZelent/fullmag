@@ -87,6 +87,7 @@ def declared_monitors(source: bytes) -> list[dict]:
             raise ValueError("Each monitor needs a stage and texture family")
         monitors.append(dict(monitor_id=monitor_id, object_id=object_id, stage_id=declaration["stage_id"],
                              every_s=every, support=support, texture_family=family,
+                             config=dict(declaration["config"]), source_sha256=hashlib.sha256(source).hexdigest(),
                              storage_policy=declaration.get("storage", "tracks")))
         ids.add(monitor_id)
         objects.add(object_id)

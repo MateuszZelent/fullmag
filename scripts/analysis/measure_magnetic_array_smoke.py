@@ -8,6 +8,7 @@ claim is made from the short run.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -80,13 +81,16 @@ def _geometry(stream: Any, case: dict) -> tuple[np.ndarray, np.ndarray]:
 def _options(case: dict, object_id: str, stage: str) -> dict:
     options = {"stage_id": stage, "plane": "xy", "object_id": object_id}
     if case["periodic"]:
-        lx, ly = case["size_xy_m"]
-        options.update(periodic_axes=(True, True), period_vectors_uv_m=((lx, 0.0), (0.0, ly)))
+        # Let the native FDM reader derive periods from the certified grid.
+        # Authored extents can differ by an ulp from cell_count * cell_size.
+        options["periodic_axes"] = (True, True)
     return options
 
 
-def open_object(store: Path, case: dict, object_id: str, stage: str):
+def open_object(store: Path, case: dict, object_id: str, stage: str, *, layer: int | None = None):
     options = _options(case, object_id, stage)
+    if layer is not None:
+        options["layer"] = layer
     stream = open_texture_source(store, **options)
     x, y = _geometry(stream, case)
     disk = case["objects"][object_id]
@@ -275,6 +279,91 @@ def compare_live(result, live, tolerance_m: float) -> dict:
             "max_center_difference_m": max(errors) if errors else None}
 
 
+def evidence_layer(evidence: dict, object_id: str) -> int:
+    """Require a single explicit FDM layer across the retained frames."""
+    frames = evidence.get("frames")
+    if not isinstance(frames, list) or not frames:
+        raise ValueError("Live evidence must contain a nonempty frames list")
+    layers = set()
+    for frame in frames:
+        support = frame.get("support") or {}
+        layer = support.get("layer_index")
+        if (support.get("object_id") != object_id or support.get("discretization") != "fdm"
+                or support.get("plane") != "xy" or isinstance(layer, bool)
+                or not isinstance(layer, int) or layer < 0):
+            raise ValueError("Live evidence requires an explicit XY FDM layer for the target object")
+        layers.add(layer)
+    if len(layers) != 1:
+        raise ValueError("Live evidence changes FDM layer")
+    return layers.pop()
+
+
+def validate_evidence_support(evidence: dict, support: Any) -> None:
+    """Reject comparisons across different physical planes or grid geometries."""
+    for frame in evidence["frames"]:
+        live = frame["support"]
+        pairs = (("origin_m", support.origin_m), ("cell_size_m", support.cell_size_uv_m),
+                 ("slice_coordinate_m", support.slice_coordinate_m),
+                 ("u_axis", support.u_axis), ("v_axis", support.v_axis), ("normal", support.normal_axis))
+        for key, expected in pairs:
+            if key not in live or not np.allclose(live[key], expected, rtol=1e-10, atol=1e-18):
+                raise ValueError(f"Live and archived support differ in {key}")
+        axes = live.get("periodic_axes")
+        if not isinstance(axes, list) or len(axes) not in (2, 3) or tuple(axes[:2]) != support.periodic_axes:
+            raise ValueError("Live and archived periodic axes differ")
+        if live.get("roi_bounds_m") != (list(support.roi_bounds_uv_m) if support.roi_bounds_uv_m else None):
+            raise ValueError("Live and archived ROI differ")
+
+
+def monitor_analysis_config(evidence: dict, object_id: str, stage_id: str,
+                            monitor_source: Path | None) -> tuple[TextureConfigV1, str]:
+    """Resolve the same monitor configuration used by live analysis, without executing DSL."""
+    monitor = evidence.get("monitor") or {}
+    if monitor.get("object_id") != object_id or monitor.get("stage_id") != stage_id:
+        raise ValueError("Live monitor object or stage does not match the archive")
+    monitor_id = monitor.get("monitor_id")
+    if not isinstance(monitor_id, str) or not monitor_id:
+        raise ValueError("Live evidence lacks a monitor identity")
+    if monitor_source is None:
+        raw = monitor.get("config")
+        if not isinstance(raw, dict):
+            raise ValueError("Live evidence lacks monitor configuration; supply --monitor-source")
+        source = "retained_monitor_config"
+    else:
+        from export_magnetic_texture_project import monitor_declarations
+        source_bytes = monitor_source.read_bytes()
+        digest = monitor.get("source_sha256")
+        if digest is not None and digest != hashlib.sha256(source_bytes).hexdigest():
+            raise ValueError("Monitor source does not match the recorded script digest")
+        matches = [d for d in monitor_declarations(source_bytes)
+                   if d.get("monitor_id") == monitor_id]
+        if len(matches) != 1:
+            raise ValueError("Monitor source must declare exactly one matching monitor ID")
+        declaration = matches[0]
+        support = declaration.get("support") or {}
+        declared_object = declaration.get("object_id") or support.get("object_id")
+        if declared_object != object_id or declaration.get("stage_id") != stage_id:
+            raise ValueError("Declared monitor object or stage does not match live evidence")
+        declared_support = {k: v for k, v in support.items() if k != "object_id"}
+        live_support = monitor.get("support") or {}
+        if any(live_support.get(k) != v for k, v in declared_support.items()):
+            raise ValueError("Declared monitor support does not match live evidence")
+        raw = declaration.get("config")
+        if not isinstance(raw, dict):
+            raise ValueError("Monitor source must declare an explicit configuration")
+        if "config" in monitor and monitor["config"] != raw:
+            raise ValueError("Monitor source differs from the retained configuration")
+        source = str(monitor_source)
+    # Fill DSL defaults exactly as the monitor does before converting to the worker config.
+    from fullmag.model.texture_monitor import TextureMonitorConfig
+    config_data = TextureMonitorConfig.from_ir(raw).to_ir()
+    family = monitor.get("texture_family")
+    if not isinstance(family, str) or config_data.get("texture_family") != family:
+        raise ValueError("Declared texture family does not match live evidence")
+    config_data["texture_family"] = family
+    return TextureConfigV1.from_dict(config_data), source
+
+
 def compare_evidence(result, evidence: dict, object_id: str, tolerance_m: float) -> dict:
     """Compare native live evidence JSON with saved tracks at shared physical times."""
     frames = evidence.get("frames")
@@ -388,7 +477,8 @@ def _seam_evidence(result, case: dict) -> dict:
 
 
 def measure(store: Path, label: str, live_paths: dict[str, Path], threshold_rad: float,
-            evidence_paths: dict[str, Path] | None = None) -> dict:
+            evidence_paths: dict[str, Path] | None = None,
+            monitor_source: Path | None = None) -> dict:
     case = CASES[label]
     evidence_paths = evidence_paths or {}
     if set(live_paths) & set(evidence_paths):
@@ -397,29 +487,56 @@ def measure(store: Path, label: str, live_paths: dict[str, Path], threshold_rad:
         raise ValueError("Live inputs contain an unknown object_id")
     root = store
     store = resolve_store(root, case["stage_id"])
-    results, rows, settle, comparisons = {}, {}, {}, {}
+    results, rows, settle, comparisons, provenance = {}, {}, {}, {}, {}
     for object_id in case["objects"]:
-        stream = open_object(store, case, object_id, case["stage_id"])
-        result = track_textures(stream, config=TextureConfigV1(texture_family=case["family"]))
+        evidence = None
+        live = None
+        layer = None
+        config = TextureConfigV1(texture_family=case["family"])
+        if object_id in live_paths:
+            live = open_textures(live_paths[object_id])
+            if live.support.object_id != object_id or live.support.layer_index is None:
+                raise ValueError(f"Live result lacks the requested object or FDM layer for {object_id}")
+            if live.support.discretization != "fdm" or live.support.plane != "xy":
+                raise ValueError(f"Live result requires an XY FDM support for {object_id}")
+            layer, config = live.support.layer_index, live.config
+            config_source = str(live_paths[object_id])
+            if config.texture_family != case["family"]:
+                raise ValueError("Live result texture family does not match the smoke case")
+        if object_id in evidence_paths:
+            evidence = json.loads(evidence_paths[object_id].read_text(encoding="utf-8"))
+            layer = evidence_layer(evidence, object_id)
+            config, config_source = monitor_analysis_config(evidence, object_id, case["stage_id"], monitor_source)
+            if config.texture_family != case["family"]:
+                raise ValueError("Monitor texture family does not match the smoke case")
+        stream = open_object(store, case, object_id, case["stage_id"], layer=layer)
+        if evidence is not None:
+            validate_evidence_support(evidence, stream.support)
+        if live is not None:
+            support = live.support
+            if (support.orientation_sign != stream.support.orientation_sign
+                    or support.grid_shape_uv != stream.support.grid_shape_uv
+                    or support.periodic_axes != stream.support.periodic_axes
+                    or not np.allclose(support.origin_m, stream.support.origin_m, rtol=1e-10, atol=1e-18)
+                    or not np.allclose(support.cell_size_uv_m, stream.support.cell_size_uv_m, rtol=1e-10, atol=1e-18)
+                    or not np.isclose(support.slice_coordinate_m, stream.support.slice_coordinate_m, rtol=1e-10, atol=1e-18)):
+                raise ValueError(f"Live support geometry differs for {object_id}")
+        if evidence is not None or live is not None:
+            provenance[object_id] = {"layer_index": layer, "slice_coordinate_m": stream.support.slice_coordinate_m,
+                                     "configuration_source": config_source, "config": config.to_dict()}
+        result = track_textures(stream, config=config)
         results[object_id] = result
         rows[object_id] = _frame_rows(result)
         try:
-            settle[object_id] = settle_diagnostic(open_object(resolve_store(root, "settle_probe"), case, object_id, "settle_probe"), threshold_rad)
+            settle[object_id] = settle_diagnostic(
+                open_object(resolve_store(root, "settle_probe"), case, object_id, "settle_probe", layer=layer),
+                threshold_rad,
+            )
         except (ValueError, KeyError, FileNotFoundError) as exc:
             settle[object_id] = {"status": "unavailable", "reason": str(exc), "equilibrium_verified": False}
-        if object_id in live_paths:
-            live = open_textures(live_paths[object_id])
-            if live.support.object_id != object_id:
-                raise ValueError(f"Live result object {live.support.object_id!r} does not match {object_id!r}")
-            if (live.support.plane != stream.support.plane
-                    or live.support.orientation_sign != stream.support.orientation_sign
-                    or live.support.grid_shape_uv != stream.support.grid_shape_uv
-                    or not np.allclose(live.support.origin_m, stream.support.origin_m, rtol=1e-9, atol=1e-18)):
-                raise ValueError(f"Live support geometry differs for {object_id}")
-            cell = stream.support.cell_size_uv_m
-            comparisons[object_id] = compare_live(result, live, max(cell) * 2)
-        if object_id in evidence_paths:
-            evidence = json.loads(evidence_paths[object_id].read_text(encoding="utf-8"))
+        if live is not None:
+            comparisons[object_id] = compare_live(result, live, max(stream.support.cell_size_uv_m) * 2)
+        if evidence is not None:
             comparisons[object_id] = compare_evidence(result, evidence, object_id, max(stream.support.cell_size_uv_m) * 2)
     ordering = []
     times = sorted({f.time_s for r in results.values() for f in r.frame_summaries
@@ -448,7 +565,8 @@ def measure(store: Path, label: str, live_paths: dict[str, Path], threshold_rad:
     return {"schema": "fullmag.magnetic_array_measurement.v1", "case": label, "store": str(store),
             "stage_id": case["stage_id"], "expected_cores": case["expected_cores"],
             "frames_by_object": rows, "ordering_by_time": ordering, "tracks_by_object": tracks,
-            "settling": settle, "live_comparison": comparisons or None, "seam_crossing": seam,
+            "settling": settle, "live_comparison": comparisons or None,
+            "live_analysis_provenance": provenance or None, "seam_crossing": seam,
             "convergence_verified": False,
             "notes": ["Settling angles are finite-time diagnostics, not a torque or equilibrium certificate.",
                       "A seam crossing requires a change in tracked image shift; it is not assumed.",
@@ -462,6 +580,8 @@ def main() -> None:
     parser.add_argument("--live-result", action="append", default=[], metavar="OBJECT=PATH")
     parser.add_argument("--live-evidence", action="append", default=[], metavar="OBJECT=PATH",
                         help="JSON evidence written by verify_magnetic_texture_session.py")
+    parser.add_argument("--monitor-source", type=Path,
+                        help="Authored Python source declaring the matching texture monitor")
     parser.add_argument("--settle-threshold-rad", type=float, default=1e-3)
     parser.add_argument("--output", type=Path, help="New JSON report path")
     args = parser.parse_args()
@@ -478,7 +598,7 @@ def main() -> None:
             paths[obj] = Path(path)
         return paths
     report = measure(args.store, args.case, parse_paths(args.live_result), args.settle_threshold_rad,
-                     parse_paths(args.live_evidence))
+                     parse_paths(args.live_evidence), args.monitor_source)
     payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
     if args.output:
         with args.output.open("x", encoding="utf-8") as handle:
