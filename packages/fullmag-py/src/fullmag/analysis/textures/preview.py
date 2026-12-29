@@ -78,6 +78,12 @@ def detect_textures_preview(frame: TextureFrameV1, *, config: TextureConfigV1) -
     labels, count = ndimage.label(core, structure=np.array([[1, 1, 0], [1, 1, 1], [0, 1, 1]]))
     if count > 4096 or np.any(core & boundary) or np.any(ndimage.binary_fill_holes(core) & ~core):
         raise PreviewUnavailable("Preview cannot resolve clipped, ring or crowded textures")
+    if count:
+        peaks = ndimage.maximum(-bg * mn, labels, index=np.arange(1, count + 1))
+        if np.any(peaks < config.min_core_abs_mn):
+            raise PreviewUnavailable("Core threshold requires full segmentation")
+    if config.max_cores is not None and count > config.max_cores:
+        raise PreviewUnavailable("Core limit requires full segmentation")
     if count == 0:
         if abs(q_total) > 0.1:
             raise PreviewUnavailable("Charge without an identifiable core")
@@ -116,8 +122,8 @@ def detect_textures_preview(frame: TextureFrameV1, *, config: TextureConfigV1) -
     detections = []
     for label in range(1, count + 1):
         q = float(qs[label])
-        if not 0.6 <= abs(q) <= 1.4:
-            raise PreviewUnavailable("Preview cannot qualify a nonunit or overlapping charge")
+        if not 0.6 <= abs(q) <= 1.4 or abs(q) < config.min_local_charge:
+            raise PreviewUnavailable("Preview cannot qualify a nonunit or below-threshold charge")
         center = (float(qu[label] / q), float(qv[label] / q))
         detections.append(TextureDetectionV1(
             detection_id="pending", frame_id=frame.frame_id, object_id=support.object_id,

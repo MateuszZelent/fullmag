@@ -406,6 +406,7 @@ def fit_vortex_core_subpixel(
     vertex_uv_m: NDArray[np.float64],  # (N_local, 2) unwrapped around peak
     vertex_mn: NDArray[np.float64],  # (N_local,)
     characteristic_h_m: float,
+    weight_power: float | None = None,
 ) -> tuple[float, float]:
     """Fit 2D quadratic paraboloid to ``log(max(P * m_n, eps))`` around a vortex core peak.
 
@@ -426,7 +427,7 @@ def fit_vortex_core_subpixel(
         sel = (r <= 4.0 * characteristic_h_m) & (signed_mn > 0.15)
     if int(np.sum(sel)) < 6:
         # Weighted centroid fallback
-        w = np.maximum(signed_mn, 0.0) ** 4
+        w = np.maximum(signed_mn, 0.0) ** (4 if weight_power is None else weight_power)
         tw = float(np.sum(w))
         if tw <= 1.0e-30:
             return peak_uv_m
@@ -439,7 +440,7 @@ def fit_vortex_core_subpixel(
     u_n = du[sel] / scale
     v_n = dv[sel] / scale
     y_log = np.log(np.clip(signed_mn[sel], 1.0e-12, 1.0))
-    weights = signed_mn[sel] ** 2
+    weights = signed_mn[sel] ** (2 if weight_power is None else weight_power)
 
     A = np.column_stack((u_n * u_n, v_n * v_n, u_n * v_n, u_n, v_n, np.ones(len(u_n))))
     Aw = A * weights[:, None]
@@ -449,7 +450,7 @@ def fit_vortex_core_subpixel(
     # Concave peak requires a < 0, b < 0, and 4*a*b - e^2 > 0
     denom = 4.0 * a * b - e * e
     if rank < 6 or a >= -1.0e-10 or b >= -1.0e-10 or denom <= 1.0e-12:
-        w = np.maximum(signed_mn[sel], 0.0) ** 4
+        w = np.maximum(signed_mn[sel], 0.0) ** (4 if weight_power is None else weight_power)
         tw = float(np.sum(w))
         if tw <= 1.0e-30:
             return peak_uv_m

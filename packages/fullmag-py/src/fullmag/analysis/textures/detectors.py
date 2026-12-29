@@ -150,6 +150,23 @@ def _classify_skyrmion_helicity(helicity_rad: float | None) -> tuple[TextureClas
     return "skyrmion", (1 if helicity_rad > 0.0 else -1)
 
 
+def _qualify_core_candidates(candidates, config):
+    """Select finite-charge basins, with deterministic ties at the core limit."""
+    accepted, rejected = [], []
+    for basin, charge in candidates:
+        if charge is None or not math.isfinite(charge):
+            rejected.append((basin, charge))
+        elif basin.peak_abs_mn < config.min_core_abs_mn or abs(charge) < config.min_local_charge:
+            rejected.append((basin, charge))
+        else:
+            accepted.append((basin, charge))
+    if config.max_cores is not None and len(accepted) > config.max_cores:
+        accepted.sort(key=lambda item: (-abs(item[1]), item[0].peak_uv_m))
+        rejected.extend(accepted[config.max_cores:])
+        accepted = accepted[:config.max_cores]
+    return accepted, rejected
+
+
 def detect_textures(
     frame: TextureFrameV1,
     *,
@@ -277,12 +294,17 @@ def detect_textures(
     tris_all = triang.triangles
     v_mn = unit_uvn[:, 2]
 
-    # Measure every segmented basin
+    # Apply authored core limits before pairing and assigning track identities.
+    candidates, rejected = _qualify_core_candidates((
+        (basin, math.fsum(float(v) for v in charge_res.triangle_charges[basin.basin_triangle_indices]))
+        for basin in partition.basins
+    ), cfg)
+
+    # Measure every retained segmented basin.
     prelims: list[_PreliminaryCoreCandidate] = []
-    for basin in partition.basins:
+    for basin, q_loc in candidates:
         b_idx = basin.basin_triangle_indices
         b_dq = charge_res.triangle_charges[b_idx]
-        q_loc = math.fsum(float(v) for v in b_dq)
         b_under_res = bool(np.any(charge_res.triangle_under_resolved[b_idx]))
 
         # Signed charge moment center R_i = sum(dQ_k * r_k) / Q_i in seam-unwrapped frame
@@ -322,6 +344,7 @@ def detect_textures(
                 vertex_uv_m=unw_v_uv,
                 vertex_mn=unw_v_mn,
                 characteristic_h_m=h,
+                weight_power=cfg.vortex_weight_power,
             )
             probe_center = sub_center
             loop_r = max(2.2 * h, 1.5 * morph.equivalent_radius_m)
@@ -833,6 +856,12 @@ def detect_textures(
         *(d.reason_codes for d in final_detections if "ambiguous" in d.reason_codes or "under_resolved" in d.reason_codes),
     )
 
+    removed_q = math.fsum(q for _, q in rejected if q is not None and math.isfinite(q))
+    removed_area = math.fsum(
+        float(np.sum(triang.triangle_areas_m2[basin.basin_triangle_indices])) for basin, _ in rejected
+    )
+    q_assigned = None if partition.q_assigned is None else partition.q_assigned - removed_q
+    residual = None if partition.q_total is None or q_assigned is None else partition.q_total - q_assigned
     return TextureFrameResultV1(
         frame_id=frame.frame_id,
         sequence=frame.sequence,
@@ -841,11 +870,11 @@ def detect_textures(
         object_id=frame.support.object_id,
         scene_class=scene_cls,  # type: ignore[arg-type]
         q_total=partition.q_total,
-        q_assigned=partition.q_assigned,
-        q_unassigned_residual=partition.q_unassigned_residual,
+        q_assigned=q_assigned,
+        q_unassigned_residual=residual,
         total_area_m2=partition.total_area_m2,
-        assigned_area_m2=partition.assigned_area_m2,
-        unassigned_area_m2=partition.unassigned_area_m2,
+        assigned_area_m2=max(0.0, partition.assigned_area_m2 - removed_area),
+        unassigned_area_m2=partition.unassigned_area_m2 + removed_area,
         detections=final_detections,
         triangle_charges=charge_res.triangle_charges,
         energy_J=frame.energy_J,

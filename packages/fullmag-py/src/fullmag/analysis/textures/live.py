@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from typing import Any, Mapping
 
-from .models import TextureConfigV1, TextureFrameV1
+from .models import TextureConfigV1
 from .sources import open_texture_source
 from .tracking import TextureTracker, TextureTrackerState
 
@@ -19,28 +19,19 @@ def process_live_frame(
     sequence: int,
 ) -> dict[str, Any]:
     """Analyze one physical frame and return a JSON-serializable checkpoint."""
-    stream = open_texture_source(snapshot)
-    source_frame = next(iter(stream))
-    frame = TextureFrameV1.build(
-        sequence=sequence,
-        magnetization=source_frame.magnetization,
-        support=source_frame.support,
-        source_id=source_frame.source_id,
-        source_step=source_frame.source_step,
-        source_time_s=source_frame.source_time_s,
-        time_kind=source_frame.time_kind,
-        field_revision=source_frame.field_revision,
-        mesh_revision=source_frame.mesh_revision,
-    )
+    stream = open_texture_source({**snapshot, "sequence": sequence})
+    frame = next(iter(stream))
     if frame.time_kind != "physical_s":
         raise ValueError("Live texture tracking requires physical solver time")
-    tracker = TextureTracker(
-        analysis_id=analysis_id,
-        config=TextureConfigV1(texture_family=snapshot.get("texture_family", "auto")),
-    )
+    config_data = dict(snapshot.get("monitor_config") or {})
+    config_data["texture_family"] = snapshot.get("texture_family", config_data.get("texture_family", "auto"))
+    config = TextureConfigV1.from_dict(config_data)
+    tracker = TextureTracker(analysis_id=analysis_id, config=config)
     checkpoint = TextureTrackerState.from_dict(state) if state else tracker.initial_state()
     if checkpoint.analysis_id != analysis_id:
         raise ValueError("Live texture checkpoint belongs to a different analysis")
+    if checkpoint.config.config_hash() != config.config_hash():
+        raise ValueError("Live texture configuration changed within a tracking segment")
     analysis_method = "full"
     if snapshot.get("storage_policy") == "preview":
         # Import lazily so replayable and tracks always use the full detector.
@@ -103,14 +94,42 @@ def process_live_frame(
     }
 
 
-def main() -> None:
-    """Process a supervised request from a private file."""
-    request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+def _process_file(request_path: Path, output_path: Path) -> None:
+    request = json.loads(request_path.read_text(encoding="utf-8"))
     result = process_live_frame(
         request["snapshot"], request.get("state"),
         analysis_id=request["analysis_id"], sequence=int(request["sequence"]),
     )
-    Path(sys.argv[2]).write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
+    output_path.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
+
+
+def _serve(directory: Path, memory_limit: int) -> None:
+    """Serve sequential private requests until the supervisor closes stdin."""
+    import resource
+
+    _, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = memory_limit if hard == resource.RLIM_INFINITY else min(memory_limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    for command in sys.stdin:
+        if command.strip() != "process":
+            raise ValueError("Invalid live texture worker command")
+        try:
+            _process_file(directory / "request.json", directory / "output.json")
+        except Exception as exc:
+            (directory / "error.json").write_text(
+                json.dumps({"error": f"{type(exc).__name__}: {exc}"}), encoding="utf-8"
+            )
+            print("FULLMAG_TEXTURE_WORKER_ERROR", flush=True)
+        else:
+            print("FULLMAG_TEXTURE_WORKER_OK", flush=True)
+
+
+def main() -> None:
+    """Process a private request or serve a supervised sequence of requests."""
+    if sys.argv[1] == "--serve":
+        _serve(Path(sys.argv[2]), int(sys.argv[3]))
+    else:
+        _process_file(Path(sys.argv[1]), Path(sys.argv[2]))
 
 
 if __name__ == "__main__":

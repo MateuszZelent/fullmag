@@ -225,6 +225,10 @@ class TextureConfigV1:
     background_mode: Literal["auto", "plus_n", "minus_n", "in_plane"] = "auto"
     core_threshold_mn: float = 0.45
     vortex_min_abs_mn: float = 0.35
+    min_core_abs_mn: float = 0.0
+    min_local_charge: float = 0.0
+    max_cores: int | None = None
+    vortex_weight_power: float | None = None
     contour_level_mn: float = 0.0
     min_abs_charge_moment: float = 0.15
     bimeron_pair_max_distance_m: float | None = None
@@ -248,6 +252,16 @@ class TextureConfigV1:
             raise ValueError("core_threshold_mn must lie in (0, 1]")
         if not math.isfinite(self.vortex_min_abs_mn) or not (0.0 < self.vortex_min_abs_mn <= 1.0):
             raise ValueError("vortex_min_abs_mn must lie in (0, 1]")
+        if not math.isfinite(self.min_core_abs_mn) or not 0 <= self.min_core_abs_mn <= 1:
+            raise ValueError("min_core_abs_mn must lie in [0, 1]")
+        if not math.isfinite(self.min_local_charge) or not 0 <= self.min_local_charge <= 2:
+            raise ValueError("min_local_charge must lie in [0, 2]")
+        if self.max_cores is not None and (isinstance(self.max_cores, bool)
+                or not isinstance(self.max_cores, int) or self.max_cores < 1):
+            raise ValueError("max_cores must be a positive integer or None")
+        if self.vortex_weight_power is not None and (
+                not math.isfinite(self.vortex_weight_power) or self.vortex_weight_power <= 0):
+            raise ValueError("vortex_weight_power must be finite and positive")
         if not math.isfinite(self.max_speed_m_s) or self.max_speed_m_s <= 0.0:
             raise ValueError("max_speed_m_s must be finite and positive")
         if self.max_jump_m is not None and (not math.isfinite(self.max_jump_m) or self.max_jump_m <= 0.0):
@@ -268,6 +282,10 @@ class TextureConfigV1:
             "background_mode": self.background_mode,
             "core_threshold_mn": self.core_threshold_mn,
             "vortex_min_abs_mn": self.vortex_min_abs_mn,
+            "min_core_abs_mn": self.min_core_abs_mn,
+            "min_local_charge": self.min_local_charge,
+            "max_cores": self.max_cores,
+            "vortex_weight_power": self.vortex_weight_power,
             "contour_level_mn": self.contour_level_mn,
             "min_abs_charge_moment": self.min_abs_charge_moment,
             "bimeron_pair_max_distance_m": self.bimeron_pair_max_distance_m,
@@ -284,9 +302,20 @@ class TextureConfigV1:
     def from_dict(cls, data: Mapping[str, Any] | None) -> "TextureConfigV1":
         if data is None:
             return cls()
+        # Accept the public TextureMonitorConfig wire format in replay as well
+        # as the native analysis configuration.
+        values = dict(data)
+        if "min_abs_mz" in values:
+            threshold = values.pop("min_abs_mz")
+            values.setdefault("min_core_abs_mn", threshold)
+            values.setdefault("vortex_min_abs_mn", max(float(threshold), 1e-12))
+        if "charge_threshold" in values:
+            values.setdefault("min_local_charge", values.pop("charge_threshold"))
+        if "power" in values:
+            values.setdefault("vortex_weight_power", values.pop("power"))
         allowed = {
             k: v
-            for k, v in data.items()
+            for k, v in values.items()
             if k in cls.__dataclass_fields__ and k != "resolved_device"
         }
         return cls(**allowed)
