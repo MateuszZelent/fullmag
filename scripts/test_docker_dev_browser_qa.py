@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 import re
 import shutil
+import struct
+import zlib
 import subprocess
 import sys
 import tempfile
@@ -664,35 +666,118 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
         for obj, path in [(None, zarr), ("a/b", None), ("a", "/other.zarr"), ("a", zarr.replace("two_", "../"))]:
             with self.assertRaises(qa.BuildControlError):
                 qa._magnetic_environment(obj, path)
-        png = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (10).to_bytes(4, "big") * 2
+
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 10, 10, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress((b"\x00" + bytes(30)) * 10)) + chunk(b"IEND", b""))
         shot = dict(media_type="image/png", image_proof=True, width=10, height=10,
-                    byte_length=len(png), png_base64=base64.b64encode(png).decode())
+                    byte_length=len(png), png_base64=base64.b64encode(png).decode(),
+                    sha256=hashlib.sha256(png).hexdigest())
         canvas = dict(rect=dict(width=10, height=10), width=10, height=10,
-                      drawing_buffer_width=10, drawing_buffer_height=10, context_lost=False, context_type="webgl2")
-        shot["sha256"] = hashlib.sha256(png).hexdigest()
-        layouts = [dict(viewport_width=w, viewport_height=h, theme=theme, screenshot=shot)
+                      drawing_buffer_width=10, drawing_buffer_height=10, context_lost=False,
+                      context_type="WebGL2RenderingContext")
+        markers = [dict(id="a", u=1e-9, v=2e-9), dict(id="b", u=3e-9, v=4e-9)]
+        scene = [dict(id=m["id"], uv_m=[m["u"], m["v"]], world_m=[m["u"], m["v"], 0]) for m in markers]
+        frame = dict(id="live:monitor:frame-10", markers=2, segments=2, sample=scene, step=10, time_s=1e-10)
+        layouts = [dict(viewport_width=w, viewport_height=h, theme=theme, screenshot=shot,
+                        width=800, height=600, client_width=800, scroll_width=800, chart_width=500, chart_height=300)
                    for w, h in ((1440, 900), (1280, 800), (900, 800)) for theme in ("light", "dark")]
-        observation = dict(object_id="nanotrack", source_path=zarr, result_id="r",
-                           live_chart=shot, live_viewport=shot, replay_chart=shot, live_canvas=canvas,
-                           webgl_after=canvas, layouts=layouts, domain_switches=30, additional_analysis_jobs=0,
-                           interactions=dict(track_selection=dict(state="passed"), time_selection=dict(state="passed")),
-                           webgl_continuity=dict(old_context_lost=False, context_loss_events=0),
-                           returned_live_core_count=2,
-                           live_core_count=2, replay_core_count=2, session_unchanged=True)
-        proof = {"magnetic_textures_observation": observation}
-        qa._check_magnetic_observation(proof, "nanotrack", zarr)
-        for key, invalid in (("returned_live_core_count", 0), ("live_core_count", 0), ("replay_core_count", True),
-                             ("live_canvas", {}), ("live_viewport", {}), ("live_chart", None),
-                             ("replay_chart", {**shot, "sha256": "0" * 64}), ("layouts", layouts[:-1]),
-                             ("layouts", [layouts[0]] * 6), ("domain_switches", 29),
-                             ("interactions", {}), ("additional_analysis_jobs", 1),
-                             ("webgl_continuity", dict(old_context_lost=False, context_loss_events=1)),
-                             ("webgl_after", {**canvas, "context_lost": True}),
-                             ("object_id", "other"), ("source_path", None),
-                             ("session_unchanged", False), ("result_id", "")):
-            with self.assertRaises(qa.BuildControlError):
-                qa._check_magnetic_observation(
-                    {"magnetic_textures_observation": {**observation, key: invalid}}, "nanotrack", zarr)
+        status = dict(busy=False, state="completed", step=10)
+        timing = dict(firstStatus=status, chartStatus=status, viewportStatus=status,
+                      measured=dict(points=11, latest_time_s=1e-10), firstOverlay=deepcopy(frame), lastOverlay=deepcopy(frame))
+        observation = dict(object_id="nanotrack", source_path=zarr, result_id="r", run_id="run",
+                           live_chart=shot, live_viewport=shot, settled_viewport=shot, live_planar=shot, replay_chart=shot,
+                           settled_field=dict(field_state="data-ready", quantity_id="m", pending_badge=False,
+                                              model_count=3200, vector_segment_count=100,
+                                              overlay_id=frame["id"], marker_count=2, solver_status=status),
+                           scene_memory=[dict(switches=i*6, JSHeapUsedSize=1024, Nodes=10, Documents=1,
+                                              document_elements=8, canvases=1, dom_nodes=10, event_listeners=5)
+                                         for i in range(1, 6)],
+                           scene_detached_dom=[dict(switches=i, state="measured", roots=0, retained_node_ids=0,
+                                                    visited_nodes=0, truncated=False, top_names=[]) for i in (6, 30)],
+                           live_canvas=canvas, webgl_after=canvas, layouts=layouts,
+                           domain_switches=30, scene_transitions=30, additional_analysis_jobs=0,
+                           interactions=dict(track_selection=dict(state="passed", keyboard_track="a", pointer_track="b"),
+                                             time_selection=dict(state="passed", home_frame=0, selected_frame=1,
+                                                                 display_time_ns="0.10", slider_time_ns=0.1)),
+                           webgl_continuity=dict(old_context_lost=False, context_loss_events=0, same_canvas=True),
+                           split_samples=[canvas] * 6, scene_samples=[canvas] * 15,
+                           overlay_pair=dict(scene=frame["id"], map=frame["id"], markers=markers, sceneMarkers=scene),
+                           live_timing=timing,
+                           memory_samples=[dict(switches=i*6, JSHeapUsedSize=1024, Nodes=10, Documents=1)
+                                           for i in range(1, 6)],
+                           returned_live_core_count=2, live_core_count=2, replay_core_count=2, session_unchanged=True,
+                           auto_device_login="disabled_for_local_qa")
+        proof = lambda obs: {"magnetic_textures_observation": obs}
+        qa._check_magnetic_observation(proof(observation), "nanotrack", zarr)
+        # A run may complete after the first status but before the viewport is read.
+        simultaneous = deepcopy(observation)
+        live = simultaneous["live_timing"]
+        live["firstStatus"] = dict(busy=True, state="running", step=1)
+        live["chartStatus"] = dict(busy=True, state="running", step=2)
+        qa._check_magnetic_observation(proof(simultaneous), "nanotrack", zarr)
+        # When the viewport is still running, a later physical frame is required.
+        advancing = deepcopy(simultaneous)
+        live = advancing["live_timing"]
+        live["viewportStatus"] = dict(busy=True, state="running", step=3)
+        live["firstOverlay"] = {**deepcopy(live["lastOverlay"]), "id":"live:monitor:frame-3", "step":3, "time_s":3e-11}
+        qa._check_magnetic_observation(proof(advancing), "nanotrack", zarr)
+        held = deepcopy(observation)
+        for key in ("firstStatus", "chartStatus", "viewportStatus"):
+            held["live_timing"][key] = dict(busy=False, state="awaiting_command", step=None)
+        qa._check_magnetic_observation(proof(held), "nanotrack", zarr)
+        held["live_timing"]["measured"] = dict(points=1, latest_time_s=0.0)
+        with self.assertRaisesRegex(qa.BuildControlError, "without evidence"):
+            qa._check_magnetic_observation(proof(held), "nanotrack", zarr)
+        invalid = [
+            (("returned_live_core_count",), 0), (("live_core_count",), True), (("replay_core_count",), 1),
+            (("run_id",), ""), (("session_unchanged",), False), (("live_canvas", "context_lost"), True),
+            (("settled_viewport",), None), (("settled_field", "pending_badge"), True),
+            (("settled_field", "field_state"), "loading"), (("settled_field", "quantity_id"), ""),
+            (("settled_field", "solver_status", "busy"), True),
+            (("settled_field", "overlay_id"), "live:other:frame-10"),
+            (("scene_detached_dom",), []), (("scene_detached_dom", 0, "visited_nodes"), 20001),
+            (("scene_memory",), []),
+            (("webgl_after", "drawing_buffer_width"), 0), (("webgl_continuity", "same_canvas"), False),
+            (("webgl_continuity", "context_loss_events"), 1), (("split_samples",), []),
+            (("scene_samples", 14, "context_lost"), True), (("scene_transitions",), 0),
+            (("domain_switches",), 29), (("additional_analysis_jobs",), 1),
+            (("live_planar", "sha256"), "0" * 64), (("replay_chart",), None),
+            (("overlay_pair", "map"), "live:other:frame-10"), (("overlay_pair", "markers"), []),
+            (("overlay_pair", "sceneMarkers", 0, "uv_m", 0), 9e-9),
+            (("interactions", "track_selection", "state"), "unavailable"),
+            (("interactions", "track_selection", "pointer_track"), "a"),
+            (("interactions", "time_selection", "slider_time_ns"), 0.2),
+            (("interactions", "time_selection", "selected_frame"), 0),
+            (("live_timing", "measured", "latest_time_s"), float("nan")),
+            (("live_timing", "firstStatus", "state"), "failed"),
+            (("live_timing", "viewportStatus"), dict(busy=True, state="running", step=10)),
+            (("live_timing", "lastOverlay", "time_s"), 2e-10),
+            (("layouts", 0, "chart_width"), 0), (("layouts", 0, "scroll_width"), 900),
+            (("memory_samples",), []),
+        ]
+        for path, value in invalid:
+            with self.subTest(path=path):
+                bad = deepcopy(observation)
+                target = bad
+                for part in path[:-1]:
+                    target = target[part]
+                target[path[-1]] = value
+                with self.assertRaises(qa.BuildControlError):
+                    qa._check_magnetic_observation(proof(bad), "nanotrack", zarr)
+        corrupt = bytearray(png)
+        corrupt[-1] ^= 1
+        bad = deepcopy(observation)
+        bad["live_planar"].update(png_base64=base64.b64encode(corrupt).decode(),
+                                   sha256=hashlib.sha256(corrupt).hexdigest())
+        with self.assertRaises(qa.BuildControlError):
+            qa._check_magnetic_observation(proof(bad), "nanotrack", zarr)
+        bad = deepcopy(advancing)
+        bad["live_timing"]["lastOverlay"]["step"] = 2
+        with self.assertRaises(qa.BuildControlError):
+            qa._check_magnetic_observation(proof(bad), "nanotrack", zarr)
+
 
     def test_prestart_probe_refuses_exec_browser_presence_and_host_controller(self):
         qa=self.qa

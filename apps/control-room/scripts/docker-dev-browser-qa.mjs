@@ -7,6 +7,7 @@ import { runViewportAppearanceBrowserQa } from "./lib/viewport-appearance-browse
 import { startBrowserQaLoopbackProxy } from "./lib/browser-qa-loopback-proxy.mjs";
 import { runViewportExportBrowserQa } from "./lib/viewport-export-browser-qa.mjs";
 import { runViewportLifecycleBrowserQa } from "./lib/viewport-lifecycle-browser-qa.mjs";
+import { readDetachedDomProof } from "./lib/texture-detached-dom-proof.mjs";
 import { installViewportPerformanceProbe } from "./lib/viewport-performance-proof.mjs";
 import { runViewportLayoutBrowserQa } from "./lib/viewport-layout-browser-qa.mjs";
 import { runViewportQaFixtureBrowser } from "./lib/viewport-qa-fixture-browser.mjs";
@@ -21,6 +22,7 @@ const runnerSourcePath = fileURLToPath(import.meta.url);
 const appearanceQaSourcePath = fileURLToPath(new URL("./lib/viewport-appearance-browser-qa.mjs", import.meta.url));
 const proxySourcePath = fileURLToPath(new URL("./lib/browser-qa-loopback-proxy.mjs", import.meta.url));
 const exportSourcePath = fileURLToPath(new URL("./lib/viewport-export-browser-qa.mjs", import.meta.url));
+const textureDomSourcePath = fileURLToPath(new URL("./lib/texture-detached-dom-proof.mjs", import.meta.url));
 const lifecycleSourcePath = fileURLToPath(new URL("./lib/viewport-lifecycle-browser-qa.mjs", import.meta.url));
 const performanceSourcePath = fileURLToPath(new URL("./lib/viewport-performance-proof.mjs", import.meta.url));
 const layoutSourcePath = fileURLToPath(new URL("./lib/viewport-layout-browser-qa.mjs", import.meta.url));
@@ -165,6 +167,7 @@ const readHarnessSourceHashes = async () => {
     loopback_proxy: await sha256File(proxySourcePath),
     export_helper: await sha256File(exportSourcePath),
     lifecycle_helper: await sha256File(lifecycleSourcePath),
+    texture_dom_helper: await sha256File(textureDomSourcePath),
     performance_helper: await sha256File(performanceSourcePath),
     layout_helper: await sha256File(layoutSourcePath),
     fixture_helper: await sha256File(fixtureSourcePath),
@@ -439,7 +442,29 @@ async function runMagneticTexturesBrowserQa(page, session) {
   };
   const capture = async (locator, label) => {
     await locator.waitFor({state:"visible", timeout});
-    const png = await locator.screenshot({type:"png",timeout});
+    const isChart = await locator.evaluate(node => Boolean(node.closest('[data-testid="magtex-core-chart"]')));
+    if (isChart) {
+      await locator.evaluate(node => node.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"}));
+      await page.waitForFunction(() => {
+        const node = document.querySelector('[data-testid="magtex-core-chart"] canvas');
+        if (!node) return false;
+        const {left,top,width,height} = node.getBoundingClientRect();
+        const at = document.elementFromPoint(left + width / 2, top + height / 2);
+        return node.width > 0 && node.height > 0 && width > 0 && height > 0 &&
+          Boolean(at?.closest('[data-testid="magtex-core-chart"]'));
+      }, null, {timeout:14000});
+    }
+    // Clip the currently rendered frame. Waiting for two stable animation
+    // frames can time out while WebGL is rendering new solver steps.
+    const clip = await locator.evaluate(node => {
+      const r = node.getBoundingClientRect();
+      const x = Math.max(0, Math.ceil(r.left)), y = Math.max(0, Math.ceil(r.top));
+      const width = Math.floor(Math.min(innerWidth, r.right)) - x;
+      const height = Math.floor(Math.min(innerHeight, r.bottom)) - y;
+      if (width < 2 || height < 2) throw new Error("The requested capture is outside the viewport.");
+      return {x, y, width, height};
+    });
+    const png = await page.screenshot({type:"png",timeout,clip});
     if (png.length < 24 || !png.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])) ||
         png.length > maxCanvasScreenshotBytes || capturedBytes + png.length > 3 * maxCanvasScreenshotBytes) {
       throw new Error(label + ": invalid or oversized PNG.");
@@ -479,24 +504,134 @@ async function runMagneticTexturesBrowserQa(page, session) {
       await useLive.click({timeout});
       await start.waitFor({state:"visible",timeout});
       const picker = page.getByLabel("Authored monitor", {exact:true});
-      await page.waitForFunction(id => [...document.querySelectorAll("label select option")]
-        .some(o=>o.textContent?.endsWith("· " + id)), objectId, {timeout:Math.min(timeout, 8000)}).catch(()=>{});
-      const option = await picker.locator("option").evaluateAll((opts,id) =>
-        opts.find(o=>o.textContent?.endsWith("· " + id))?.value ?? null, objectId);
-      if (option) await picker.selectOption(option);
-      else await page.getByLabel("Object ID",{exact:true}).fill(objectId);
+      await picker.waitFor({state:"visible",timeout});
+      const choices = picker.locator("option");
+      await page.waitForFunction(({select,id}) => [...select.options].some(o =>
+        o.value && o.textContent?.split("·").at(-1)?.trim() === id),
+      {select:await picker.elementHandle(), id:objectId}, {timeout:20000}).catch(async cause => {
+        throw new Error("Missing authored monitor for " + objectId + " " + JSON.stringify({
+          options:await choices.allTextContents(), requests:textureRequests,
+        }), {cause});
+      });
+      const option = await choices.evaluateAll((opts,id) =>
+        opts.find(o=>o.value && o.textContent?.split("·").at(-1)?.trim() === id)?.value ?? null, objectId);
+      if (!option) throw new Error("Authored monitor disappeared before subscription.");
+      await picker.selectOption(option);
+      if (await page.getByLabel("Monitor ID",{exact:true}).inputValue() !== option ||
+          await page.getByLabel("Object ID",{exact:true}).inputValue() !== objectId) {
+        throw new Error("Authored monitor and subscription target differ.");
+      }
       await start.click({timeout});
       subscriptionStarted = true;
       return waitForTracks(false);
     };
     const live = await startMeasured();
     if (jobRequests !== 0) throw new Error("Live monitoring unexpectedly submitted an analysis job.");
+    const solver = async () => {
+      const response = await page.request.get(new URL("/v2/sessions/current/simulation/solver/status", page.url()).href, {timeout});
+      if (!response.ok()) throw new Error("Cannot verify the live texture solver status.");
+      const body = await response.json();
+      if (body.run_id !== solutionBefore.run_id) throw new Error("Texture solver identity changed.");
+      return { busy:body.is_busy, state:body.runtime_state, step:body.step_index ?? null };
+    };
+    const firstStatus = await solver();
     const chart = page.getByTestId("magtex-core-chart").locator("canvas").first();
+    if (firstStatus.busy || firstStatus.state === "awaiting_command") {
+      await page.waitForFunction(() => Number(document.querySelector('[data-testid="magtex-measurement-summary"]')
+        ?.dataset.timeCount ?? 0) >= 2, null, {timeout: 90000});
+    }
     const liveChart = await capture(chart, "live 2D texture chart");
+    const measured = await summary.evaluate(el => ({
+      points:Number(el.dataset.timeCount), latest_time_s:Number(el.dataset.latestTimeS),
+    }));
+    const chartStatus = await solver();
     await sceneTab.click({timeout});
     const liveCanvas = await assertCanvas(page, "magnetic live viewport");
+    const overlaySnapshot = async () => {
+      await page.waitForFunction(() => Number(document.querySelector(".fm-viewport-3d[data-texture-overlay]")
+        ?.dataset.textureMarkerCount ?? 0) > 0, null, {timeout});
+      const overlay = await page.locator(".fm-viewport-3d[data-texture-overlay]").first().evaluate(el => ({
+        id:el.dataset.textureOverlay, markers:Number(el.dataset.textureMarkerCount),
+        segments:Number(el.dataset.textureSegmentCount), sample:JSON.parse(el.dataset.textureMarkerSample),
+      }));
+      if (overlay.markers !== live.count || !overlay.sample.length) {
+        throw new Error("The number of 3D texture markers differs from the measured tracks.");
+      }
+      const [,monitor,frame] = overlay.id.split(":");
+      const endpoint = "/v2/sessions/current/analysis/textures/" + encodeURIComponent(monitor) +
+        "/frames/" + encodeURIComponent(frame);
+      const response = await page.request.get(new URL(endpoint, page.url()).href, {timeout});
+      if (!response.ok()) throw new Error("Cannot read the displayed texture frame " + overlay.id);
+      const data = await response.json();
+      if (data.monitor_id !== monitor || data.frame_id !== frame || data.support.object_id !== objectId ||
+          data.session_id !== solutionBefore.session_id) throw new Error("Wrong 3D overlay source.");
+      const positions = new Map(data.track_samples.map(s => [s.track_id, s.wrapped_m ?? s.unwrapped_m]));
+      for (const point of overlay.sample) {
+        const pos = positions.get(point.id);
+        if (!pos || point.uv_m.some((v, i) => !Number.isFinite(v) || Math.abs(v-pos[i]) > 1e-15)) {
+          throw new Error("3D markers disagree with the source frame.");
+        }
+        const {u_axis:u,v_axis:v,normal:n,slice_coordinate_m:s} = data.support;
+        if (!Number.isFinite(s) || point.world_m.length !== 3 ||
+            point.world_m.some((x,i) => !Number.isFinite(x) ||
+              Math.abs(x - (u[i]*pos[0] + v[i]*pos[1] + n[i]*s)) > 1e-15)) {
+          throw new Error("The projected world position disagrees with the oriented physical slice.");
+        }
+      }
+      return {...overlay, step:data.source_step, time_s:data.source_time_s};
+    };
+    const firstOverlay = await overlaySnapshot();
     const liveViewport = await capture(page.locator(".fm-viewport-3d canvas").first(), "live 3D viewport");
-    // Observe the actual canvas context across workspace navigation and domain changes.
+    const viewportStatus = await solver();
+    if (viewportStatus.busy) {
+      // The control script starts Compute independently. Wait for the same
+      // run to finish before reopening its on-disk trajectory.
+      const last = Date.now() + 260000;
+      while ((await solver()).busy) {
+        if (Date.now() > last) throw new Error("Solver did not finish during browser measurement.");
+        await new Promise(resolve => setTimeout(resolve, 750));
+      }
+      await page.waitForFunction(id => {
+        const next = document.querySelector(".fm-viewport-3d[data-texture-overlay]")?.dataset.textureOverlay;
+        return next && next !== id;
+      }, firstOverlay.id, {timeout});
+    }
+    const lastOverlay = await overlaySnapshot();
+    if (viewportStatus.busy && !(lastOverlay.time_s > firstOverlay.time_s)) {
+      throw new Error("The viewport did not advance while the same simulation was running.");
+    }
+    // A live capture can show the previous field during a solve. Capture
+    // a second image after the same run settles and actual field data is ready.
+    await page.waitForFunction(() => {
+      const scene = document.querySelector(".fm-viewport-3d");
+      return scene && !scene.querySelector("[data-freshness]") &&
+        scene.querySelector('[data-field-state="data-ready"][data-quantity-id]:not([data-quantity-id=""])') &&
+        Number(scene.dataset.fdmModelCount ?? 0) > 0;
+    }, null, {timeout:45000});
+    const settledStatus = await solver();
+    if (settledStatus.busy || !["completed","awaiting_command"].includes(settledStatus.state)) {
+      throw new Error("Cannot prove a settled field before the same solve has completed.");
+    }
+    const settledOverlay = await overlaySnapshot();
+    const readSettledField = () => page.locator(".fm-viewport-3d").first().evaluate(scene => {
+      const label = scene.querySelector('[data-field-state="data-ready"][data-quantity-id]');
+      return {field_state:label?.dataset.fieldState ?? null,quantity_id:label?.dataset.quantityId ?? null,
+        pending_badge:Boolean(scene.querySelector("[data-freshness]")),
+        model_count:Number(scene.dataset.fdmModelCount ?? 0),
+        vector_segment_count:Number(scene.dataset.fdmVectorSegmentCount ?? 0),
+        overlay_id:scene.dataset.textureOverlay ?? null,
+        marker_count:Number(scene.dataset.textureMarkerCount ?? 0)};
+    });
+    const settledField = await readSettledField();
+    if (settledField.pending_badge || settledField.field_state !== "data-ready" || !settledField.quantity_id ||
+        settledField.model_count <= 0 || settledField.overlay_id !== settledOverlay.id ||
+        settledField.marker_count !== live.count) throw new Error("Settled field identity is incomplete.");
+    const settledViewport = await capture(page.locator(".fm-viewport-3d canvas").first(), "settled 3D viewport");
+    if (JSON.stringify(await readSettledField()) !== JSON.stringify(settledField)) {
+      throw new Error("Settled field changed during capture.");
+    }
+    const timing = {firstStatus, chartStatus, measured, viewportStatus, firstOverlay, lastOverlay};
+    // Observe the active context across synchronized 2D and 3D surfaces.
     probe = await page.evaluateHandle(() => {
       const canvas = document.querySelector(".fm-viewport-3d canvas");
       const context = canvas?.getContext("webgl2") ?? canvas?.getContext("webgl");
@@ -506,6 +641,65 @@ async function runMagneticTexturesBrowserQa(page, session) {
       canvas.addEventListener("webglcontextlost", state.onLost);
       return state;
     });
+    // The host disposes its renderer when switching to Analyze. Check
+    // continuity while 3D stays mounted and inspect every re-entry separately.
+    await page.getByRole("button", {name:"Choose split companion",exact:true}).click({timeout});
+    await page.locator('[data-companion-option="field-map"]').click({timeout});
+    const planar = page.locator(".fm-planar-texture-overlay").first();
+    await planar.waitFor({state:"visible",timeout:45000}).catch(async cause => {
+      const field = await page.locator(".fm-field-map").first().innerText({timeout:3000}).catch(()=>"No field map");
+      throw new Error("Missing texture overlay in the planar field " + field.slice(-360), {cause});
+    });
+    const overlayPair = await page.evaluate(() => {
+      const scene = document.querySelector(".fm-viewport-3d[data-texture-overlay]");
+      const map = document.querySelector(".fm-planar-texture-overlay");
+      return {
+        scene:scene?.dataset.textureOverlay, map:map?.dataset.overlayId,
+        markers:[...map.querySelectorAll("[data-texture-marker]")].map(node => ({
+          id:node.dataset.textureMarker, u:Number(node.dataset.textureUM), v:Number(node.dataset.textureVM),
+        })),
+        sceneMarkers:JSON.parse(scene?.dataset.textureMarkerSample ?? "[]"),
+      };
+    });
+    if (!overlayPair.scene || overlayPair.scene !== overlayPair.map ||
+        overlayPair.markers.length !== live.count || !overlayPair.sceneMarkers.length) {
+      throw new Error("Planar and 3D overlays refer to different frames or track counts. " + JSON.stringify(overlayPair).slice(0,480));
+    }
+    for (const point of overlayPair.sceneMarkers) {
+      const marker = overlayPair.markers.find(m => m.id === point.id);
+      if (!marker || !Number.isFinite(marker.u) || !Number.isFinite(marker.v) ||
+          Math.hypot(marker.u-point.uv_m[0], marker.v-point.uv_m[1]) > 1e-15) {
+        throw new Error("Planar and 3D track coordinates disagree.");
+      }
+    }
+    const marker = planar.locator("[data-texture-marker]").last();
+    await marker.focus({timeout});
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.querySelector(".fm-planar-texture-overlay [data-texture-marker][aria-pressed=true]"),
+      null, {timeout:10000});
+    const planarImage = await capture(page.locator(".fm-field-map__stage").first(), "planar magnetic texture overlay");
+    const swap = page.getByRole("button",{name:"Swap split panes",exact:true});
+    const splitSamples = [];
+    for (let i=0; i<6; i++) {
+      await swap.click({timeout});
+      splitSamples.push(await assertCanvas(page,"live 3D after exchanging panes"));
+    }
+    await page.locator('[data-slot-module-id="field-map"] [data-pane-header] button[aria-label^="Close "]').click({timeout});
+    const webgl = await probe.evaluate(state => ({
+      context_loss_events:state.losses,old_context_lost:state.context.isContextLost(),
+      same_canvas:state.canvas === document.querySelector(".fm-viewport-3d canvas"),
+    }));
+    if (webgl.context_loss_events || webgl.old_context_lost || !webgl.same_canvas) {
+      throw new Error("The mounted WebGL context did not survive split navigation. " + JSON.stringify(webgl));
+    }
+    await probe.evaluate(state => state.canvas.removeEventListener("webglcontextlost",state.onLost));
+    await probe.dispose();
+    probe = null;
+    const observed = {object_id:objectId, live_core_count:live.count, live_chart:liveChart,
+      live_viewport:liveViewport, settled_viewport:settledViewport, settled_field:{...settledField,solver_status:settledStatus},
+      live_planar:planarImage, live_timing:timing, overlay_pair:overlayPair,
+      webgl_continuity:webgl, split_samples:splitSamples};
+    partialProof.magnetic_textures_observation = observed;
     await studioTab.click({timeout});
     await page.getByTestId("magnetic-textures-workspace").waitFor({state:"visible",timeout});
     await page.getByText("Open a trajectory",{exact:true}).click();
@@ -515,6 +709,8 @@ async function runMagneticTexturesBrowserQa(page, session) {
     await page.getByRole("button",{name:"Load tracks",exact:true}).click({timeout});
     const replay = await waitForTracks(true);
     const replayChart = await capture(page.getByTestId("magtex-core-chart").locator("canvas").first(), "replay 2D texture chart");
+    observed.replay_chart = replayChart;
+    observed.replay_core_count = replay.count;
     const replayJobs = jobRequests;
     if (replayJobs !== 1) throw new Error("Replay must submit exactly one track analysis job.");
     const interactions = {};
@@ -592,32 +788,61 @@ async function runMagneticTexturesBrowserQa(page, session) {
             await summary.getAttribute("data-result-id") !== replay.resultId) {
           throw new Error("The measured replay was not visible and unchanged at " + width + "x" + height + " " + theme);
         }
+        await workspace.evaluate(node => node.querySelector('[data-testid="magtex-core-chart"]')
+          ?.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"}));
         const screenshot = await capture(workspace, "measured replay at " + width + "x" + height + " " + theme);
         layouts.push({viewport_width:width,viewport_height:height,...geometry,screenshot});
       }
     }
+    // After the narrow layout capture restore the normal tab strip. At
+    // 900 px Analyze is reachable through the overflow menu only.
+    await page.setViewportSize(originalViewport ?? {width:1440,height:900});
+    await sceneTab.waitFor({state:"visible",timeout});
+    await studioTab.waitFor({state:"visible",timeout});
     const coreTab = page.getByTestId("magtex-domain-tab-core");
     const latticeTab = page.getByTestId("magtex-domain-tab-lattice");
     let switches = 0;
     const memorySamples = [];
+    const sceneSamples = [];
+    const sceneMemory = [];
+    const detachedDom = [];
+    Object.assign(observed, {memory_samples:memorySamples,scene_samples:sceneSamples,scene_memory:sceneMemory,
+      scene_detached_dom:detachedDom,layouts,interactions});
     const metrics = await page.context().newCDPSession(page);
     try {
       await metrics.send("Performance.enable");
+      const memoryReading = async () => {
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await metrics.send("HeapProfiler.collectGarbage");
+        const {metrics:values} = await metrics.send("Performance.getMetrics");
+        const sample = Object.fromEntries(values.filter(v => ["JSHeapUsedSize","Nodes","Documents"].includes(v.name))
+          .map(({name,value}) => [name,value]));
+        const counters = await metrics.send("Memory.getDOMCounters");
+        const connected = await page.evaluate(() => ({
+          document_elements:document.getElementsByTagName("*").length,
+          canvases:document.querySelectorAll("canvas").length,
+        }));
+        return {...sample, ...connected, dom_nodes:counters.nodes, event_listeners:counters.jsEventListeners};
+      };
       for (let i=0; i<30; i++) {
         const tab = i % 2 === 0 ? latticeTab : coreTab;
         if (i % 2 === 0) { await tab.focus(); await page.keyboard.press("Enter"); }
         else await tab.click({timeout});
         if (await tab.getAttribute("aria-selected") !== "true") throw new Error("Domain switch did not activate.");
         switches++;
-        if (switches % 6 === 0) {
-          // Sample the same domain after paint and garbage collection.
-          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-          await metrics.send("HeapProfiler.collectGarbage");
-          const {metrics:values} = await metrics.send("Performance.getMetrics");
-          const sample = Object.fromEntries(values.filter(v => ["JSHeapUsedSize","Nodes","Documents"].includes(v.name))
-            .map(({name,value}) => [name,value]));
-          memorySamples.push({switches,...sample});
-        }
+        if (switches % 6 === 0) memorySamples.push({switches,...await memoryReading()});
+      }
+      // Measure scene re-entry independently from domain changes.
+      for (let i=1; i<=15; i++) {
+        await sceneTab.click({timeout});
+        sceneSamples.push(await assertCanvas(page,"scene re-entry " + i));
+        await studioTab.click({timeout});
+        await page.getByTestId("magnetic-textures-workspace").waitFor({state:"visible",timeout});
+        await page.waitForFunction(id => document.querySelector('[data-testid="magtex-measurement-summary"]')
+          ?.dataset.resultId === id, replay.resultId, {timeout:14000});
+        if (i % 3 === 0) sceneMemory.push({switches:2*i,...await memoryReading()});
+        // Disable the CDP DOM domain immediately after each bounded summary.
+        if (i === 3 || i === 15) detachedDom.push({switches:2*i,...await readDetachedDomProof(metrics)});
       }
     } finally { await metrics.detach(); }
     if (jobRequests !== replayJobs || await summary.getAttribute("data-result-id") !== replay.resultId) {
@@ -625,11 +850,7 @@ async function runMagneticTexturesBrowserQa(page, session) {
     }
     await sceneTab.click({timeout});
     const canvasAfter = await assertCanvas(page,"magnetic viewport after domain switches");
-    const webgl = await probe.evaluate(state => ({
-      context_loss_events:state.losses,old_context_lost:state.context.isContextLost(),
-      same_canvas:state.canvas === document.querySelector(".fm-viewport-3d canvas"),
-    }));
-    if (webgl.context_loss_events || webgl.old_context_lost) throw new Error("WebGL context was lost during navigation.");
+    if (sceneSamples.length !== 15) throw new Error("Missing scene transitions.");
     await studioTab.click({timeout});
     await page.getByTestId("magnetic-textures-workspace").waitFor({state:"visible",timeout});
     const resumed = await startMeasured();
@@ -644,10 +865,11 @@ async function runMagneticTexturesBrowserQa(page, session) {
     return {object_id:objectId,source_path:sourcePath,live_core_count:live.count,replay_core_count:replay.count,
       result_id:replay.resultId,run_id:solutionBefore.run_id,returned_live_core_count:resumed.count,session_unchanged:unchanged,
       live_canvas:liveCanvas,live_chart:liveChart,live_viewport:liveViewport,replay_chart:replayChart,
+      live_timing:timing,live_planar:planarImage,overlay_pair:overlayPair,split_samples:splitSamples,
+      scene_samples:sceneSamples,scene_memory:sceneMemory,scene_transitions:sceneSamples.length*2,
       interactions,layouts,domain_switches:switches,memory_samples:memorySamples,additional_analysis_jobs:jobRequests - replayJobs,
       auto_device_login:"disabled_for_local_qa",
-      webgl_after:canvasAfter,webgl_continuity:webgl,
-      ...(webgl.same_canvas ? {} : {webgl_continuity_note:"Canvas was replaced; continuous identity could not be verified."})};
+      webgl_after:canvasAfter,webgl_continuity:webgl};
   } finally {
     page.off("request", observeJob);
     page.off("response", recordResponse);
@@ -2548,6 +2770,7 @@ const main = async () => {
         }
       });
     }
+    let magneticSessionId = null;
     if (scenarioSetting === "magnetic-textures") {
       await page.route("**/v2/**", async route => {
         const request = route.request();
@@ -2562,8 +2785,10 @@ const main = async () => {
         // The regular workspace saves its thumbnail, records local diagnostics
         // and statically parses the open script. None of these schedules a solve.
         const allowed = ["GET","HEAD","OPTIONS"].includes(method) ||
-          (method === "PUT" && url.pathname === "/v2/sessions/current/thumbnail") ||
-          (method === "POST" && url.pathname === "/v2/sessions/current/diagnostics/session-errors") ||
+          (method === "PUT" && (url.pathname === "/v2/sessions/current/thumbnail" ||
+            (magneticSessionId && url.pathname === "/v2/sessions/" + encodeURIComponent(magneticSessionId) + "/thumbnail"))) ||
+          (method === "POST" && (url.pathname === "/v2/sessions/current/diagnostics/session-errors" ||
+            (magneticSessionId && url.pathname === "/v2/sessions/" + encodeURIComponent(magneticSessionId) + "/diagnostics/session-errors"))) ||
           (method === "POST" && url.pathname === "/v2/sessions/current/model/script/analyze") ||
           (method === "PATCH" && url.pathname === "/v2/sessions/current/visualization/state") ||
           (method === "POST" && url.pathname === "/v2/sessions/current/visualization/client-acks") ||
@@ -2683,6 +2908,7 @@ const main = async () => {
     }
     await page.locator("#fm-main-content.fm-workspace-body").waitFor({ state: "visible", timeout });
     const sessionBefore = await sessionIdentity(page);
+    if (scenarioSetting === "magnetic-textures") magneticSessionId = sessionBefore.session_id;
     const femRunIdentityBefore = expectFemAirboxVectors ? await activeFemRunIdentity(page) : null;
     if (femRunIdentityBefore && (
       femRunIdentityBefore.session_id !== sessionBefore.session_id ||
@@ -3104,6 +3330,8 @@ const main = async () => {
         export_helper_after: sourceHashesAfter.export_helper,
         lifecycle_helper_before: sourceHashesBefore.lifecycle_helper,
         lifecycle_helper_after: sourceHashesAfter.lifecycle_helper,
+        texture_dom_helper_before: sourceHashesBefore.texture_dom_helper,
+        texture_dom_helper_after: sourceHashesAfter.texture_dom_helper,
         performance_helper_before: sourceHashesBefore.performance_helper,
         performance_helper_after: sourceHashesAfter.performance_helper,
         layout_helper_before: sourceHashesBefore.layout_helper,

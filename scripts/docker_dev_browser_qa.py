@@ -1369,48 +1369,259 @@ def _check_magnetic_observation(payload, object_id, source_path):
             raise BuildControlError("Unexpected Magnetic Textures observation")
         return
     obs = payload.get("magnetic_textures_observation")
+
+    def fail(reason):
+        raise BuildControlError(f"Magnetic Textures QA: {reason}")
+
+    def number(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    def integer(value, minimum=0):
+        return type(value) is int and value >= minimum
+
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    def vector(value, size):
+        return isinstance(value, list) and len(value) == size and all(number(v) for v in value)
+
     if (not isinstance(obs, dict) or obs.get("object_id") != object_id
             or obs.get("source_path") != source_path or obs.get("session_unchanged") is not True
-            or not isinstance(obs.get("result_id"), str) or not obs["result_id"].strip()
-            or any(type(obs.get(k)) is not int or obs[k] <= 0
-                   for k in ("live_core_count", "replay_core_count", "returned_live_core_count"))):
-        raise BuildControlError("Magnetic Textures QA did not identify live and replay samples for the selected source")
-    _validate_canvas_result(obs.get("live_canvas"), "magnetic texture viewport")
-    _validate_canvas_result(obs.get("webgl_after"), "magnetic texture viewport after navigation")
+            or not text(obs.get("result_id")) or not text(obs.get("run_id"))
+            or obs.get("auto_device_login") != "disabled_for_local_qa"
+            or any(not integer(obs.get(k), 2) for k in
+                   ("live_core_count", "replay_core_count", "returned_live_core_count"))):
+        fail("missing source, run identity or multi-core observations")
+
+    def canvas(value, label):
+        _validate_canvas_result(value, label)
+        if any(not number(value["rect"].get(k)) or not number(value.get(k))
+               or not number(value.get("drawing_buffer_" + k)) for k in ("width", "height")):
+            fail(f"{label} has nonfinite canvas dimensions")
+        # canvasState reports the browser context constructor name and its CSS rectangle.
+        if value.get("context_type") not in ("WebGLRenderingContext", "WebGL2RenderingContext"):
+            fail(f"{label} is not a visible WebGL canvas")
+
+    canvas(obs.get("live_canvas"), "magnetic texture viewport")
+    canvas(obs.get("webgl_after"), "magnetic texture viewport after navigation")
     continuity = obs.get("webgl_continuity")
     if (not isinstance(continuity, dict) or continuity.get("old_context_lost") is not False
-            or continuity.get("context_loss_events") != 0
-            or obs.get("domain_switches") != 30 or obs.get("additional_analysis_jobs") != 0):
-        raise BuildControlError("Texture navigation lost WebGL, repeated analysis or missed a switch")
+            or continuity.get("same_canvas") is not True
+            or type(continuity.get("context_loss_events")) is not int or continuity["context_loss_events"] != 0
+            or type(obs.get("domain_switches")) is not int or obs["domain_switches"] != 30
+            or type(obs.get("additional_analysis_jobs")) is not int or obs["additional_analysis_jobs"] != 0
+            or type(obs.get("scene_transitions")) is not int or obs["scene_transitions"] != 30):
+        fail("navigation lost WebGL, repeated analysis or missed a switch")
+
+    for key, count in (("split_samples", 6), ("scene_samples", 15)):
+        samples = obs.get(key)
+        if not isinstance(samples, list) or len(samples) != count:
+            fail(f"missing {key}")
+        for sample in samples:
+            canvas(sample, key)
+
+    image_bytes = 0
 
     def check_image(shot, slot):
+        nonlocal image_bytes
         if not isinstance(shot, dict):
-            raise BuildControlError(f"Missing magnetic texture image {slot}")
+            fail(f"missing image {slot}")
         _validate_canvas_screenshot({**shot, "state": "captured"})
-        if hashlib.sha256(base64.b64decode(shot["png_base64"], validate=True)).hexdigest() != shot.get("sha256"):
-            raise BuildControlError(f"Magnetic texture image checksum differs for {slot}")
+        data = base64.b64decode(shot["png_base64"], validate=True)
+        if hashlib.sha256(data).hexdigest() != shot.get("sha256"):
+            fail(f"image checksum differs for {slot}")
+        # A header alone does not establish that the screenshot contains an image.
+        offset, kinds = 8, []
+        while offset < len(data):
+            if offset + 12 > len(data):
+                fail(f"truncated PNG for {slot}")
+            size = int.from_bytes(data[offset:offset+4], "big")
+            end = offset + 12 + size
+            if end > len(data):
+                fail(f"truncated PNG chunk for {slot}")
+            kind = data[offset+4:offset+8]
+            if (binascii.crc32(data[offset+4:end-4]) & 0xffffffff) != int.from_bytes(data[end-4:end], "big"):
+                fail(f"invalid PNG checksum for {slot}")
+            if kind == b"IDAT" and not size:
+                fail(f"empty PNG image data for {slot}")
+            kinds.append(kind)
+            offset = end
+        if not kinds or kinds[0] != b"IHDR" or b"IDAT" not in kinds or kinds[-1] != b"IEND":
+            fail(f"PNG image data missing for {slot}")
+        image_bytes += len(data)
+        if image_bytes > 3 * MAX_CANVAS_SCREENSHOT_BYTES:
+            fail("combined screenshots exceed the receipt budget")
 
-    for slot in ("live_chart", "live_viewport", "replay_chart"):
+    for slot in ("live_chart", "live_viewport", "settled_viewport", "live_planar", "replay_chart"):
         check_image(obs.get(slot), slot)
+
+    settled = obs.get("settled_field")
+    if (not isinstance(settled, dict) or settled.get("field_state") != "data-ready"
+            or not text(settled.get("quantity_id")) or settled.get("pending_badge") is not False
+            or not integer(settled.get("model_count"), 1) or not integer(settled.get("vector_segment_count"))
+            or not text(settled.get("overlay_id")) or not settled["overlay_id"].startswith("live:")
+            or not integer(settled.get("marker_count"), 1) or settled["marker_count"] != obs["live_core_count"]):
+        fail("missing settled active field")
+    settled_status = settled.get("solver_status")
+    if (not isinstance(settled_status, dict) or settled_status.get("busy") is not False
+            or settled_status.get("state") not in ("completed", "awaiting_command")):
+        fail("settled field was captured before the solve completed")
+
     layouts = obs.get("layouts")
-    required = {(w, h, theme) for w, h in ((1440, 900), (1280, 800), (900, 800)) for theme in ("light", "dark")}
+    required = {(w, h, theme) for w, h in ((1440, 900), (1280, 800), (900, 800))
+                for theme in ("light", "dark")}
     if not isinstance(layouts, list) or len(layouts) != len(required):
-        raise BuildControlError("Missing magnetic texture viewport or theme")
+        fail("missing viewport or theme")
     for item in layouts:
-        if (not isinstance(item, dict) or type(item.get("viewport_width")) is not int
-                or type(item.get("viewport_height")) is not int or not isinstance(item.get("theme"), str)):
-            raise BuildControlError("Malformed magnetic texture layout")
+        if (not isinstance(item, dict) or not integer(item.get("viewport_width"), 1)
+                or not integer(item.get("viewport_height"), 1) or not isinstance(item.get("theme"), str)):
+            fail("malformed layout")
         key = (item["viewport_width"], item["viewport_height"], item["theme"])
         if key not in required:
-            raise BuildControlError("Duplicate or unknown magnetic texture layout")
+            fail("duplicate or unknown layout")
         required.remove(key)
+        if any(not number(item.get(k)) or item[k] <= 0 for k in
+               ("width", "height", "client_width", "scroll_width", "chart_width", "chart_height")):
+            fail("inactive layout or chart")
+        if item["scroll_width"] > item["client_width"] + 1:
+            fail("workspace overflows horizontally")
         check_image(item.get("screenshot"), key)
-    if obs["replay_core_count"] >= 2:
-        interactions = obs.get("interactions")
-        if not isinstance(interactions, dict) or any(
-                not isinstance(interactions.get(k), dict) or interactions[k].get("state") != "passed"
-                for k in ("track_selection", "time_selection")):
-            raise BuildControlError("Multi-core replay requires verified track and time selection")
+
+    interactions = obs.get("interactions")
+    if not isinstance(interactions, dict):
+        fail("missing interactions")
+    tracks, time = interactions.get("track_selection"), interactions.get("time_selection")
+    if (not isinstance(tracks, dict) or tracks.get("state") != "passed"
+            or not text(tracks.get("keyboard_track")) or not text(tracks.get("pointer_track"))
+            or tracks["keyboard_track"] == tracks["pointer_track"]):
+        fail("keyboard and pointer must select distinct measured tracks")
+    if (not isinstance(time, dict) or time.get("state") != "passed"
+            or type(time.get("home_frame")) is not int or time["home_frame"] != 0
+            or not integer(time.get("selected_frame"), 1)
+            or not isinstance(time.get("display_time_ns"), str) or not number(time.get("slider_time_ns"))):
+        fail("missing measured time selection")
+    try:
+        display_time = float(time["display_time_ns"])
+    except (ValueError, OverflowError):
+        fail("invalid displayed time")
+    if not math.isfinite(display_time) or abs(display_time - time["slider_time_ns"]) > 0.006:
+        fail("displayed and selected frame times differ")
+
+    pair = obs.get("overlay_pair")
+    if (not isinstance(pair, dict) or not text(pair.get("scene")) or not pair["scene"].startswith("live:")
+            or pair.get("map") != pair["scene"]):
+        fail("planar map and 3D scene do not share the live frame")
+    markers, scene = pair.get("markers"), pair.get("sceneMarkers")
+    if (not isinstance(markers, list) or len(markers) != obs["live_core_count"]
+            or not isinstance(scene, list) or len(scene) != min(2, len(markers))):
+        fail("inactive map or missing 3D markers")
+    if settled["overlay_id"].split(":")[:2] != pair["scene"].split(":")[:2]:
+        fail("settled field belongs to a different texture monitor")
+    positions = {}
+    for marker in markers:
+        if (not isinstance(marker, dict) or not text(marker.get("id")) or marker["id"] in positions
+                or not number(marker.get("u")) or not number(marker.get("v"))):
+            fail("invalid planar marker")
+        positions[marker["id"]] = (marker["u"], marker["v"])
+    seen = set()
+    for marker in scene:
+        if (not isinstance(marker, dict) or not text(marker.get("id")) or marker["id"] in seen
+                or marker["id"] not in positions or not vector(marker.get("uv_m"), 2)
+                or not vector(marker.get("world_m"), 3)
+                or math.dist(positions[marker["id"]], marker["uv_m"]) > 1e-15):
+            fail("planar and 3D marker coordinates differ")
+        seen.add(marker["id"])
+
+    timing = obs.get("live_timing")
+    if not isinstance(timing, dict):
+        fail("missing live timing")
+    for key in ("firstStatus", "chartStatus", "viewportStatus"):
+        status = timing.get(key)
+        if (not isinstance(status, dict) or type(status.get("busy")) is not bool
+                or not text(status.get("state"))
+                or not (integer(status.get("step")) or
+                        (status.get("step") is None and not status["busy"]))):
+            fail(f"invalid solver status {key}")
+        if (status["busy"] and status["state"] != "running") or (
+                not status["busy"] and status["state"] not in ("completed", "awaiting_command")):
+            fail(f"unexpected solver state for {key}")
+    measured = timing.get("measured")
+    if (not isinstance(measured, dict) or not integer(measured.get("points"), 1)
+            or not number(measured.get("latest_time_s")) or measured["latest_time_s"] < 0
+            or (timing["firstStatus"]["busy"] and measured["points"] < 2)):
+        fail("invalid measured time series")
+    for key in ("firstOverlay", "lastOverlay"):
+        frame = timing.get(key)
+        if (not isinstance(frame, dict) or not text(frame.get("id")) or not frame["id"].startswith("live:")
+                or not integer(frame.get("step")) or not number(frame.get("time_s")) or frame["time_s"] < 0
+                or not integer(frame.get("markers"), 1) or not integer(frame.get("segments"))
+                or not isinstance(frame.get("sample"), list) or not frame["sample"]):
+            fail(f"invalid {key}")
+        sample_ids = set()
+        for marker in frame["sample"]:
+            if (not isinstance(marker, dict) or not text(marker.get("id")) or marker["id"] in sample_ids
+                    or not vector(marker.get("uv_m"), 2) or not vector(marker.get("world_m"), 3)):
+                fail(f"invalid marker in {key}")
+            sample_ids.add(marker["id"])
+    first, last = timing["firstOverlay"], timing["lastOverlay"]
+    if (last["time_s"] < first["time_s"] or last["step"] < first["step"]
+            or (last["time_s"] == first["time_s"]) != (last["step"] == first["step"])
+            or last["id"] != pair["scene"] or last["markers"] != obs["live_core_count"]
+            or last["sample"] != scene
+            or (last["id"] == first["id"] and
+                (last["time_s"] != first["time_s"] or last["step"] != first["step"]))
+            or first["id"].split(":")[:2] != last["id"].split(":")[:2]):
+        fail("inconsistent live frame timeline")
+    # The solver can finish between the first status and the viewport read.
+    # Require advancement only when the viewport was still observing a running solver.
+    if timing["viewportStatus"]["busy"] and not (
+            last["time_s"] > first["time_s"] and last["step"] > first["step"] and last["id"] != first["id"]):
+        fail("running viewport did not advance")
+    statuses = [timing[k] for k in ("firstStatus", "chartStatus", "viewportStatus")]
+    # Managed interactive studies return to awaiting_command after a solve.
+    # Require a positive physical step and two time samples in this mode.
+    if (any(s["state"] == "awaiting_command" for s in statuses)
+            and (last["time_s"] <= 0 or last["step"] <= 0 or measured["points"] < 2)):
+        fail("idle study without evidence of physical evolution")
+    if any((statuses[i]["step"] is not None and statuses[i+1]["step"] is not None
+            and statuses[i]["step"] > statuses[i+1]["step"]) or
+           (not statuses[i]["busy"] and statuses[i+1]["busy"]) for i in range(2)):
+        fail("solver status regressed")
+
+    memory = obs.get("memory_samples")
+    if (not isinstance(memory, list) or len(memory) != 5
+            or any(not isinstance(item, dict) or item.get("switches") != index * 6
+                   or any(not number(item.get(k)) or item[k] <= 0
+                          for k in ("JSHeapUsedSize", "Nodes", "Documents"))
+                   for index, item in enumerate(memory, 1))):
+        fail("missing measured memory samples")
+
+    scene_memory = obs.get("scene_memory")
+    if (not isinstance(scene_memory, list) or len(scene_memory) != 5
+            or any(not isinstance(item, dict) or item.get("switches") != index * 6
+                   or any(not integer(item.get(k), 1) for k in
+                          ("JSHeapUsedSize", "Nodes", "Documents", "document_elements", "canvases",
+                           "dom_nodes", "event_listeners"))
+                   for index, item in enumerate(scene_memory, 1))):
+        fail("missing scene lifecycle counters")
+    detached = obs.get("scene_detached_dom")
+    if not isinstance(detached, list) or len(detached) != 2:
+        fail("missing detached DOM diagnostics")
+    for item, switches in zip(detached, (6, 30)):
+        if not isinstance(item, dict) or item.get("switches") != switches:
+            fail("invalid detached DOM sample")
+        if item.get("state") == "unavailable":
+            if not text(item.get("reason")):
+                fail("missing CDP diagnostic unavailability reason")
+            continue
+        if (item.get("state") != "measured" or type(item.get("truncated")) is not bool
+                or any(not integer(item.get(k)) for k in ("roots", "retained_node_ids", "visited_nodes"))
+                or item["visited_nodes"] > 20000 or not isinstance(item.get("top_names"), list)
+                or len(item["top_names"]) > 12
+                or any(not isinstance(n, dict) or not text(n.get("name")) or len(n["name"]) > 140
+                       or not integer(n.get("count"), 1) for n in item["top_names"])
+                or sum(n["count"] for n in item["top_names"]) > item["visited_nodes"]):
+            fail("invalid detached DOM diagnostic")
 
 
 
