@@ -26,6 +26,7 @@ import {
   useAnalyzeSessionTabs,
 } from "./analyzeSessionTabs";
 import { useSessionTabAddress } from "./useSessionTabAddress";
+import { pendingNavigationBlocked } from "./workspaceHistory";
 import { homeView, useHomeViewOpen } from "./homeView";
 import { workspaceViewGeneration } from "./localViewGeneration";
 import { instanceTabLabel, sessionTone } from "./instanceTabModel";
@@ -210,6 +211,8 @@ export function InstanceTabStrip() {
   }, [value]);
 
   const selectTab = (next: string) => {
+    if (next !== value && (next.startsWith(SESSION_TAB_PREFIX) || next.startsWith(REMOTE_TAB_PREFIX)) &&
+        pendingNavigationBlocked(kernel)) return;
     const remoteId = next.startsWith(REMOTE_TAB_PREFIX) ? next.slice(REMOTE_TAB_PREFIX.length) : null;
     if (
       remoteId !== null &&

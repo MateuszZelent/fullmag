@@ -18,7 +18,12 @@ import {
 const schema = "fullmag.docker-dev-study-stage-rerun-result.v1";
 const scenario = "study-stage-rerun";
 const sessionName = "P22 three Relax stages";
-const sessionRoutePath = "/session/p22-three-relax-stages";
+const sessionSlug = "p22-three-relax-stages";
+const repeatableKeys = new Set(["section", "closed", "selected", "hide"]);
+const workspaceKeys = new Set([
+  ...repeatableKeys, "context", "left", "right", "tab", "dock", "split", "placement", "focus",
+  "reversed", "tree", "rev", "run", "collapsed",
+]);
 const fixtureRuntimePath = "/opt/fullmag/source/examples/interactive_study/fdm_cpu_three_relax_continue.py";
 const stageIds = ["relax-a", "relax-b", "relax-c"];
 const statusPath = "/v2/sessions/current/status";
@@ -56,10 +61,10 @@ const sourceFiles = {
 };
 const materialSourceFiles = {
   object_nodes: new URL("../src/modules/explorer/builders/objectExplorerNodes.ts", import.meta.url),
-  material_panel: new URL("../src/modules/inspector/panels/ObjectMaterialPanel.tsx", import.meta.url),
+  material_panel: new URL("../src/modules/inspector/inspectors/objects/material/ObjectMaterialSpec.tsx", import.meta.url),
   material_panel_model: new URL("../src/modules/inspector/panels/ObjectMaterialPanelModel.ts", import.meta.url),
   material_edit_session: new URL("../src/modules/inspector/panels/ObjectMaterialPanelEditSession.ts", import.meta.url),
-  material_edit_session_bridge: new URL("../src/modules/inspector/panels/ObjectMaterialPanelEditSessionBridge.tsx", import.meta.url),
+  material_edit_session_bridge: new URL("../src/modules/inspector/InspectorEditSession.tsx", import.meta.url),
   authoring_history: new URL("../src/kernel/authoring/authoringHistoryMutation.ts", import.meta.url),
   api_client: new URL("../src/kernel/api/ControlRoomApi.ts", import.meta.url),
   api_paths: new URL("../src/kernel/api/apiPaths.ts", import.meta.url),
@@ -75,11 +80,11 @@ const fdmCellSourceFiles = {
 };
 const textureSourceFiles = {
   texture_helper: new URL("./lib/study-texture-browser-qa.mjs", import.meta.url),
-  stage_inspector_router: new URL("../src/modules/inspector/panels/StudyStageInspectorRouter.tsx", import.meta.url),
+  stage_inspector_router: new URL("../src/modules/inspector/inspectors/study/StudyStagesSpec.tsx", import.meta.url),
   texture_editor: new URL("../src/modules/inspector/panels/stages/StageTextureAssignmentsEditor.tsx", import.meta.url),
   stage_authoring_model: new URL("../src/modules/inspector/panels/StudyStageAuthoringModel.ts", import.meta.url),
   study_inspector_panel: new URL("../src/modules/inspector/panels/StudyInspectorPanel.tsx", import.meta.url),
-  initial_state_selector: new URL("../src/modules/inspector/panels/stages/StageInitialStateSelector.tsx", import.meta.url),
+  initial_state_selector: new URL("../src/modules/inspector/panels/stages/StageSharedControls.tsx", import.meta.url),
   initial_state_model: new URL("../src/kernel/runtime/studyStageInitialState.ts", import.meta.url),
   api_client: new URL("../src/kernel/api/ControlRoomApi.ts", import.meta.url),
 };
@@ -109,6 +114,35 @@ function sessionScope(session) {
   return "session=" + encodeURIComponent(session.session_id)
     + "&epoch=" + encodeURIComponent(session.session_epoch)
     + "&request_scope_epoch=" + encodeURIComponent(session.request_scope_epoch);
+}
+
+export function studyStageReloadTarget(url, origin, sessionId, runId) {
+  if (url.origin !== origin || url.username || url.password || url.hash) return false;
+  const prefix = "/session/" + encodeURIComponent(sessionId) + "~" + sessionSlug + "/";
+  if (!url.pathname.startsWith(prefix) || url.pathname.length + url.search.length > 2048) return false;
+  const [view, family, ...parts] = url.pathname.slice(prefix.length).split("/");
+  if (!["3dview", "2dview", "script", "live-charts", "analyze"].includes(view)) return false;
+  const identifier = (value) => value && value.length <= 1024 && value !== "." && value !== ".."
+    && !/[\\/?#]|\p{Cc}/u.test(value);
+  if (family !== undefined) {
+    if (!(family === "airbox" || (family === "objects" && parts.length) ||
+        (family === "nodes" && parts.length === 1))) return false;
+    try {
+      for (const part of parts) {
+        const decoded = decodeURIComponent(part);
+        if (!identifier(decoded) || (family !== "nodes" && decoded.includes(":"))) return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  const seen = new Set();
+  for (const [key, value] of url.searchParams) {
+    if (!workspaceKeys.has(key) || !identifier(value) || (key === "run" && value !== runId)
+        || (seen.has(key) && !repeatableKeys.has(key))) return false;
+    seen.add(key);
+  }
+  return true;
 }
 
 export function studyStageCommandForMode(mode, sceneRevision = null) {
@@ -2453,14 +2487,17 @@ export async function runStudyStageRerun() {
     after = summary(afterSnapshot);
     after.preserved_prior_result_identities = afterOldResults;
     phase = "reload-observation";
-    await page.waitForURL((url) => url.pathname === sessionRoutePath
-      && url.origin === proxy.origin && url.search === "",
-    { timeout: Math.min(15_000, timerBudget()) });
+    const isReloadTarget = (url) => studyStageReloadTarget(
+      url, proxy.origin, session.session_id, afterSnapshot.currentRun.run_id,
+    );
+    await page.waitForURL(isReloadTarget, { timeout: Math.min(15_000, timerBudget()) });
+    const target = new URL(page.url());
+    assert(isReloadTarget(target), "P22 session changed before reload");
     const reloadResponse = await page.reload({
       waitUntil: "domcontentloaded", timeout: Math.min(60_000, timerBudget()),
     });
     assert.equal(reloadResponse?.status(), 200, "P22 reload did not return HTTP 200");
-    assert.equal(new URL(page.url()).pathname, sessionRoutePath, "P22 reload changed the named session route");
+    assert.equal(reloadResponse.url(), target.href, "P22 reload changed the document URL");
     const home = page.locator('.fm-home-overlay[data-state="home-overlay"]');
     if (await home.isVisible().catch(() => false)) {
       await page.getByRole("button", { name: "Back to simulation", exact: true }).click();
@@ -2514,7 +2551,8 @@ export async function runStudyStageRerun() {
     assert.deepEqual(reloadedHistory, afterOldResults, "P22 reload changed prior immutable result identities");
     assert.equal(commandCount, 1, "P22 reload dispatched a second command");
     assert.equal(commandAttemptCount, 1, "P22 reload attempted a second command");
-    reloadProof = { status: 200, path: sessionRoutePath, run_id: reloaded.currentRun.run_id,
+    assert.equal(page.url(), target.href, "P22 reload changed the session route or selection");
+    reloadProof = { status: 200, path: target.pathname + target.search, run_id: reloaded.currentRun.run_id,
       command_count: commandCount, command_attempt_count: commandAttemptCount,
       stable_projection: true, history_identity_preserved: true, canvas };
     publicTerminalProven = true;

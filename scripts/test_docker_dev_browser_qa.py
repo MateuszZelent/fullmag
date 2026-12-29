@@ -3666,6 +3666,10 @@ class StudyStageRerunContractTests(unittest.TestCase):
         sources = {**material, **texture}
         for key, relative in expected.items():
             self.assertEqual(sources[key], relative)
+        runner = (ROOT / sources["runner"]).read_text(encoding="utf-8")
+        browser_sources = dict(re.findall(r'(\w+): new URL\("\.\./(src/[^"]+)"', runner))
+        for key, relative in expected.items():
+            self.assertEqual(browser_sources.get(key), relative.removeprefix("apps/control-room/"))
         for relative in set(material.values()) | set(texture.values()):
             self.assertTrue((ROOT / relative).is_file(), f"Missing Study rerun proof source: {relative}")
 
@@ -4311,7 +4315,9 @@ assert.equal(runner.studyStageExecutionBindingMatches({run_id:'new',requested_ta
                 "result_identities": new_results,
                 "preserved_prior_result_identities": deepcopy(before_results),
             },
-            "reload_proof": {"status": 200, "path": "/session/p22-three-relax-stages", "run_id": new_run,
+            "reload_proof": {"status": 200,
+                "path": "/session/session-p22~p22-three-relax-stages/3dview/nodes/model%3Astudy?context=study",
+                "run_id": new_run,
                 "command_count": 1, "command_attempt_count": 1,
                 "stable_projection": True, "history_identity_preserved": True,
                 "canvas": {"visible": True, "context_type": "WebGL2RenderingContext", "context_lost": False,
@@ -4702,6 +4708,11 @@ assert.throws(()=>scope(wrong,ids,['relax-b']));
                 json.dumps(payload).encode(), payload["public_url"], payload["probe_url"], sources, mode,
             )
             self.assertEqual(parsed, payload)
+            legacy = deepcopy(payload)
+            legacy["reload_proof"]["path"] = "/session/p22-three-relax-stages"
+            self.assertEqual(qa._parse_study_stage_rerun_result(
+                json.dumps(legacy).encode(), legacy["public_url"], legacy["probe_url"], sources, mode,
+            ), legacy)
             bad_cases = (
                 ("mode", lambda item: item.update(mode="study" if mode == "stage-b" else "stage-b")),
                 ("source drift", lambda item: item.update(source_sha256_after={**sources, "runner": "b" * 64})),
@@ -4712,6 +4723,14 @@ assert.throws(()=>scope(wrong,ids,['relax-b']));
                 ("missing reload", lambda item: item.pop("reload_proof")),
                 ("reload foreign run", lambda item: item["reload_proof"].update(run_id="foreign")),
                 ("reload foreign route", lambda item: item["reload_proof"].update(path="/session/foreign-session")),
+                ("same name in another session", lambda item: item["reload_proof"].update(
+                    path="/session/foreign~p22-three-relax-stages/3dview")),
+                ("wrong fixture name", lambda item: item["reload_proof"].update(
+                    path="/session/session-p22~other/3dview")),
+                ("reload URL points at prior run", lambda item: item["reload_proof"].update(
+                    path="/session/session-p22~p22-three-relax-stages/3dview/nodes/results?run=run-before")),
+                ("reload URL selects a different API", lambda item: item["reload_proof"].update(
+                    path="/session/session-p22~p22-three-relax-stages/3dview?port=8090")),
                 ("reload generic route", lambda item: item["reload_proof"].update(path="/workspace")),
                 ("reload duplicate submit", lambda item: item["reload_proof"].update(command_attempt_count=2)),
                 ("reload history lost", lambda item: item["reload_proof"].update(history_identity_preserved=False)),
@@ -5501,6 +5520,19 @@ for(const mutate of [x=>x.prior_report.command_attempt_count=1,
         javascript = r"""
 import assert from 'node:assert/strict';
 const runner = await import(process.argv[1]);
+const origin = "http://127.0.0.1:3242";
+const admitted = (path) => runner.studyStageReloadTarget(new URL(path, origin), origin, "id:a", "run:2");
+const base = "/session/id%3Aa~p22-three-relax-stages/3dview";
+assert(admitted(base + "/nodes/model%3Astudy?context=study&run=run%3A2"));
+assert(admitted(base + "/objects/film/material?tab=magnetic&section=a&section=b"));
+assert(!admitted(base + "/nodes/invalid/node"));
+assert(!admitted(base + "/objects/%FE"));
+assert(!admitted(base + "?tab=one&tab=two"));
+assert(!admitted(base + "?port=8090"));
+assert(!admitted(base + "?run=run%3A1"));
+assert(!admitted(base + "?run=run%3A2&run=run%3A2"));
+assert(!admitted(base.replace("id%3Aa", "id%3Ab")));
+assert(!admitted("http://127.0.0.1:3243" + base));
 assert.deepEqual(runner.studyStageCommandForMode('stage-b'), {
   kind: 'relax', target: {kind:'stage_id', stage_id:'relax-b'},
   initial_state: {kind:'default_for_target'},
@@ -5765,6 +5797,42 @@ class TerminalFooterSampleClockTests(unittest.TestCase):
         for label in ("Step", "Sample step"):
             with self.subTest(label=label):
                 self.qa._validate_terminal_footer_sample_step(self.sample(label), "0")
+
+    def test_reload_binds_the_complete_workspace_address_to_the_observed_session_and_run(self):
+        qa = self.qa
+        origin = "http://127.0.0.1:3242"
+        session = {"session_id": "s:α~1"}
+        api = {**session, "run_id": "r:2"}
+
+        def verify(path, final=None):
+            proof = {
+                "schema": qa.TERMINAL_TELEMETRY_RESULT_SCHEMA, "state": "passed",
+                "reload": {"method": "page.reload", "response_status": 200, "path": path, "count": 1},
+                "before_reload": {}, "after_reload": {}, "api_identity_preserved": True,
+                "prohibited_mutations": [], "non_mutating_client_ack_requests": 0,
+                "api_observation_methods": ["GET"] * 6, "energy_format": qa.TERMINAL_TELEMETRY_ENERGY_FORMAT,
+            }
+            # Isolate the document check from the independent API, canvas and footer proof.
+            with patch.object(qa, "_validate_terminal_telemetry_snapshot", return_value=api):
+                qa._validate_terminal_telemetry(proof, session, public_url=origin, document_url=final or origin + path)
+
+        base = "/session/s%3A%CE%B1~1~ring/"
+        selected = base + "3dview/objects/disk/material?context=materials&section=a&section=b&hide=left&hide=bottom"
+        for path in ("/", "/workspace", "/session/ring", "/session/s%3A%CE%B1~1", selected,
+                     base + "2dview/airbox/mesh?dock=logs",
+                     base + "script", base + "analyze", base + "live-charts/nodes/results%3Aenergy?run=r%3A2"):
+            with self.subTest(path=path):
+                verify(path)
+        for bad in ("/session/another~ring/3dview", "/session/other%3Aid", "/workspace?dock=logs", "/session/ring?tab=grid",
+                    base + "unknown", base + "3dview/nodes", base + "3dview/nodes/a/b",
+                    base + "3dview/objects/%2e%2e", base + "3dview/nodes/%FE", base + "3dview#fragment",
+                    base + "3dview?port=8090", base + "3dview?run=other",
+                    base + "3dview/nodes/results?run=r%3A2&run=other", base + "3dview?tab=a&tab=b"):
+            with self.subTest(path=bad), self.assertRaises(qa.BuildControlError):
+                verify(bad)
+        for changed in ("http://127.0.0.1:3243" + selected, origin + selected.split("?")[0]):
+            with self.subTest(final=changed), self.assertRaises(qa.BuildControlError):
+                verify(selected, changed)
 
     def test_rejects_solver_clock_in_place_of_authoritative_scalar_sample(self):
         for sample in (self.sample("Solver step"), self.sample("Sample step", "17,767")):

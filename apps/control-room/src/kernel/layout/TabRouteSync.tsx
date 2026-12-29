@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import type { DiscoveredInstance } from "../api/apiTypes";
 import { useKernel } from "../KernelContext";
@@ -10,6 +10,10 @@ import { useInstanceDiscovery } from "../resources/instanceDiscoveryResources";
 import { useActiveSessionId, useSessionCollection } from "../resources/useSessionCollection";
 import { analyzeSessionTabs, useAnalyzeSessionTabs } from "./analyzeSessionTabs";
 import { homeView, useHomeViewSnapshot } from "./homeView";
+import { getBottomDockExpanded, setBottomDockExpanded, useBottomDockExpanded } from "./bottomDockPreference";
+import { historyPosition, historyReturnDelta, pendingNavigationBlocked } from "./workspaceHistory";
+import { workspaceNavigation } from "./workspaceNavigation";
+import { readWorkspaceLocation, type WorkspaceLocation } from "./workspaceLocation";
 import { instanceTabLabel } from "./instanceTabModel";
 import { sessionPreviewSelection, useSessionPreviewSelection } from "./sessionPreviewSelection";
 import { instanceTabs, isEmbeddedInstanceTab, useInstanceTabs } from "./instanceTabs";
@@ -19,6 +23,7 @@ import {
   consumePendingTabSessionReplacement,
   formatHomeDocumentTitle,
   parseTabRoute,
+  sessionSlug,
   resolveTabRoute,
   tabRouteChangePushes,
   tabRouteHref,
@@ -52,7 +57,7 @@ function applyTabRouteAction(
       const targetSection = action.section ?? "home";
       const targetDocPage = targetSection === "docs" ? action.docPage ?? null : null;
       instanceTabs.activate(null);
-      homeView.setSection(targetSection);
+      homeView.setSection(targetSection, action.page ?? null);
       homeView.setDocPage(targetDocPage);
       // Without an open session or Analyze tab, Home is the whole page; when
       // session discovery is still pending/502 (`hasWorkspace` forced true by
@@ -87,7 +92,32 @@ function applyTabRouteAction(
  * here navigates: every tab address serves this same page.
  */
 export function TabRouteSync() {
-  const { api } = useKernel();
+  const kernel = useKernel();
+  const { api, layout, selection } = kernel;
+  const nav = workspaceNavigation(kernel);
+  const navigation = useSyncExternalStore(nav.subscribe, nav.getSnapshot, nav.getSnapshot);
+  const expanded = useBottomDockExpanded();
+  const layoutState = useSyncExternalStore(
+    useCallback((listener) => layout?.subscribe(listener) ?? (() => undefined), [layout]),
+    () => layout?.get(), () => undefined,
+  );
+  const selected = useSyncExternalStore(
+    useCallback((listener) => {
+      let node = selection?.get().nodeId;
+      return selection?.subscribe((next) => {
+        if (next.nodeId !== node) {
+          node = next.nodeId;
+          nav.selectionChanged();
+        }
+        listener();
+      }) ?? (() => undefined);
+    }, [nav, selection]),
+    () => selection?.get(), () => undefined,
+  );
+  const restoring = useRef<WorkspaceLocation | null>(null);
+  const position = useRef<number | null>(null);
+  const acceptedHref = useRef("");
+  const returning = useRef(false);
   const sessions = useSessionCollection();
   const activeSessionId = useActiveSessionId();
   const tabs = useInstanceTabs();
@@ -108,10 +138,30 @@ export function TabRouteSync() {
   } | null>(null);
 
   useEffect(() => {
-    const onPopState = () => setRequested(locationRoute());
+    const onPopState = () => {
+      const current = window.location.pathname + window.location.search;
+      const incoming = historyPosition(window.history.state);
+      if (returning.current && incoming === position.current) {
+        returning.current = false;
+        return;
+      }
+      if (current !== acceptedHref.current && pendingNavigationBlocked(kernel)) {
+        const delta = historyReturnDelta(position.current ?? 0, incoming);
+        if (delta && !returning.current) {
+          returning.current = true;
+          window.history.go(delta);
+        } else if (!returning.current && acceptedHref.current) {
+          window.history.replaceState({ fullmagPosition: position.current }, "", acceptedHref.current);
+        }
+        return;
+      }
+      returning.current = false;
+      position.current = incoming;
+      setRequested(locationRoute());
+    };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, []);
+  }, [kernel]);
 
   const collection = sessions.resource.data;
   const liveSessions = useMemo(
@@ -130,7 +180,7 @@ export function TabRouteSync() {
   const instances = discovery.data?.instances ?? (discovery.status === "error" ? NO_INSTANCES : null);
 
   useEffect(() => {
-    if (isEmbeddedInstanceTab()) return;
+    if (isEmbeddedInstanceTab() || returning.current) return;
     const hasPendingRequest = requested !== null && handled.current !== requested;
     if (remoteState.activeRemoteId !== null && !hasPendingRequest) {
       const activeRemote = remoteState.connections.find(
@@ -181,6 +231,9 @@ export function TabRouteSync() {
         previewIds,
       });
       if (action === "wait") return;
+      const pending = nav.getSnapshot().restore;
+      if (pending) nav.cancelRestore(pending.id);
+      restoring.current = null;
       handled.current = requested;
       const hasWorkspace =
         !collection ||
@@ -189,6 +242,16 @@ export function TabRouteSync() {
       applyTabRouteAction(action, hasWorkspace, (sessionId) => {
         api.setActiveSessionId(sessionId);
       });
+      if (action.kind === "session" && requested.kind === "session" && layout && selection &&
+          (action.sessionId || activeSession?.session_id)) {
+        const target = requested.workspace ?? readWorkspaceLocation("", "");
+        const sessionId = action.sessionId ?? activeSession!.session_id;
+        restoring.current = target;
+        nav.restore(sessionId, target);
+        layout.replace({ ...layout.get(), ...target.layout });
+        setBottomDockExpanded(!target.collapsed, { persist: false });
+        return;
+      }
       correction = true;
     }
 
@@ -217,9 +280,10 @@ export function TabRouteSync() {
     const effectiveSessionName = resolvedActiveSession
       ? resolvedActiveSession.name
       : currentSessionName;
-    const route = activeTabRoute({
+    const tab = activeTabRoute({
       homeOpen: homeView.isOpen(),
       homeSection: homeView.getSection(),
+      homePage: homeView.getSnapshot().page,
       homeDocPage: homeView.getDocPage(),
       activePort,
       activeAnalyzeTabId,
@@ -230,6 +294,30 @@ export function TabRouteSync() {
       instances: byPort,
       previewId: sessionPreviewSelection.getSnapshot(),
     });
+    const pending = nav.getSnapshot().restore;
+    if (pending) {
+      if (tab.kind === "session" && tab.port === null &&
+          (apiSessionId ?? tab.sessionId) === pending.sessionId) return;
+      nav.cancelRestore(pending.id);
+      restoring.current = null;
+    }
+    if (restoring.current) {
+      if (restoring.current.nodeId !== selection?.get().nodeId) nav.selectionChanged();
+      restoring.current = null;
+      correction = true;
+    }
+    let route = tab;
+    if (tab.kind === "session" && tab.port === null && tab.sessionId && layout && selection) {
+      const state = nav.getSnapshot();
+      const current = selection.get();
+      route = {
+        ...tab, slug: sessionSlug(effectiveSessionName ?? tab.slug),
+        workspace: {
+          layout: layout.get(), nodeId: current.nodeId, selected: current.selectedObjectIds ?? [],
+          explorer: state.explorer, inspector: state.inspector, collapsed: !getBottomDockExpanded(),
+        },
+      };
+    }
     document.title =
       route.kind === "home"
         ? formatHomeDocumentTitle(route.section, APP_TITLE)
@@ -269,7 +357,12 @@ export function TabRouteSync() {
       route.port === null &&
       Boolean(route.sessionId) &&
       consumePendingTabSessionReplacement(shown.sessionId ?? null, route.sessionId!);
-    if (href === currentHref) {
+    const history = window.history;
+    const indexed = typeof history.go === "function";
+    const stored = historyPosition(history.state);
+    position.current ??= stored ?? 0;
+    acceptedHref.current = href;
+    if (href === currentHref && (!indexed || stored !== null)) {
       lastShownLocalSessionRef.current = nextLocalSessionRecord;
       return;
     }
@@ -284,9 +377,10 @@ export function TabRouteSync() {
         replacedSession,
       )
     ) {
-      window.history.pushState(null, "", href);
+      position.current += 1;
+      window.history.pushState(indexed ? { fullmagPosition: position.current } : null, "", href + (window.location.hash ?? ""));
     } else {
-      window.history.replaceState(null, "", href);
+      window.history.replaceState(indexed ? { ...history.state, fullmagPosition: position.current } : null, "", href + (window.location.hash ?? ""));
     }
     lastShownLocalSessionRef.current = nextLocalSessionRecord;
     notifyTabRouteAddressChanged();
@@ -299,6 +393,15 @@ export function TabRouteSync() {
     collection,
     currentSessionName,
     homeSnapshot.docPage,
+    homeSnapshot.page,
+    kernel,
+    layout,
+    layoutState,
+    nav,
+    navigation,
+    expanded,
+    selected,
+    selection,
     homeSnapshot.open,
     homeSnapshot.section,
     instances,

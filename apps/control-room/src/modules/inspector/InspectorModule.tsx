@@ -30,6 +30,7 @@ import {
   useAnalyzeShellState,
 } from "@/kernel/layout/analyzeShellState";
 import { useLayoutSelector } from "@/kernel/layout/useLayout";
+import { workspaceNavigation } from "@/kernel/layout/workspaceNavigation";
 import { isAnalyzeViewportModule } from "@/kernel/layout/ViewportTabHost.model";
 import {
   useWorkspaceContentScope,
@@ -49,9 +50,7 @@ import {
   Viewport3DExportPanelOutlet,
   Viewport3DInspectorOutlet,
   setViewport3DInspectorContext,
-  useViewport3DExportVisited,
-  useViewport3DInspectorContext,
-  useViewport3DInspectorVisited,
+  useViewport3DInspectorDestination,
 } from "@/modules/viewport-3d/public";
 import { Button } from "@/shared/ui/Button";
 import { DropdownMenuItem } from "@/shared/ui/DropdownMenu";
@@ -82,6 +81,7 @@ import {
   type InspectorHostContextValue,
 } from "./template/InspectorHostContext";
 import { AnalyzeSpatialVisualizationInspector } from "./visualization/AnalyzeSpatialVisualizationInspector";
+import { useRightInspectorNavigation } from "./useRightInspectorNavigation";
 
 function PendingFormBridge() {
   const { pendingForms } = useKernel();
@@ -122,9 +122,14 @@ export default function InspectorModule() {
 
 function TopLevelGuardedInspector() {
   const kernel = useKernel();
-  const liveContext = useViewport3DInspectorContext();
-  const viewVisited = useViewport3DInspectorVisited();
-  const exportVisited = useViewport3DExportVisited();
+  const navigation = workspaceNavigation(kernel);
+  const readRestoreId = () => {
+    const state = navigation.getSnapshot();
+    return state.restore ? null : state.restoreId;
+  };
+  const restoreId = useSyncExternalStore(navigation.subscribe, readRestoreId, readRestoreId);
+  const destination = useViewport3DInspectorDestination();
+  const { context: liveContext, visited: viewVisited, exportVisited } = destination;
   const activeViewportId = useLayoutSelector(
     (layout) => layout.activeViewportMainModuleId,
   );
@@ -161,9 +166,13 @@ function TopLevelGuardedInspector() {
   // previously active analytical chart inspector when returning to Solo Charts.
   const prevSpatialModeRef = useRef<"2d" | "3d" | null>(null);
   const prevNonSpatialToolByModuleRef = useRef<Record<string, string | null>>({});
+  const lastSpatialRestore = useRef(0);
   useEffect(() => {
+    if (restoreId === null || navigation.getSnapshot().restore) return;
     const prev = prevSpatialModeRef.current;
     prevSpatialModeRef.current = spatialVisualMode;
+    const restoring = restoreId !== lastSpatialRestore.current;
+    lastSpatialRestore.current = restoreId;
     const currentToolId =
       kernel.analysisContext?.get().activeRightToolIdByModule[analyzeModuleId] ?? null;
 
@@ -175,7 +184,7 @@ function TopLevelGuardedInspector() {
         analyzeModuleId,
         ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
       );
-      analyzeShellState.setRightAnalyzeToolActive(true);
+      if (!restoring) analyzeShellState.setRightAnalyzeToolActive(true);
     } else if (
       prev !== null &&
       spatialVisualMode === null &&
@@ -192,7 +201,7 @@ function TopLevelGuardedInspector() {
         kernel.analysisContext?.setActiveRightToolId(analyzeModuleId, restored);
       }
     }
-  }, [analyzeModuleId, isAnalyze, kernel.analysisContext, spatialVisualMode]);
+  }, [analyzeModuleId, isAnalyze, kernel.analysisContext, navigation, restoreId, spatialVisualMode]);
   const dirtyFieldCount = useStagedDirtyFieldCount();
   useLayoutEffect(() => {
     publishInspectorStagedDirtyCount(dirtyFieldCount);
@@ -221,10 +230,10 @@ function TopLevelGuardedInspector() {
   const cadRequest = effectiveSelection.kind === "object.mesh" &&
     effectiveSelection.ref?.type === "scene-object" ? effectiveSelection.ref.cadRequest : undefined;
   useEffect(() => {
-    if (!cadRequest) return;
+    if (!cadRequest || navigation.getSnapshot().restore) return;
     kernel.visualization.clearSavedFieldPresentation();
     restoreSelectionTab();
-  }, [cadRequest, kernel.visualization, restoreSelectionTab]);
+  }, [cadRequest, kernel.visualization, navigation, restoreSelectionTab]);
 
   const effectiveContext: InspectorContextMode =
     isAnalyze && rightAnalyzeToolActive
@@ -250,6 +259,16 @@ function TopLevelGuardedInspector() {
   }, []);
 
   const hasViewport3D = Boolean(kernel.modules.get("viewport-3d"));
+  useRightInspectorNavigation({
+    navigation,
+    restoreId,
+    destination,
+    context: effectiveContext,
+    select: handleContextChange,
+    isAnalyze,
+    isLiveCharts,
+    canShowViewportTools: hasViewport3D && sessionMode === "live-session",
+  });
 
   return (
     <InspectorDirtySelectionGuard
@@ -664,6 +683,7 @@ function SelectionInspectorOutlet({
   const hostValue = useMemo<InspectorHostContextValue>(
     () => ({
       descriptor,
+      navigation: workspaceNavigation(kernel),
       focusDisabled: projectOnly || nonLiveMode,
       onFocus: handleFocus,
       onSelectBreadcrumb: handleSelectBreadcrumb,
@@ -674,6 +694,7 @@ function SelectionInspectorOutlet({
       handleFocus,
       handleSelectBreadcrumb,
       handleToggleVisibility,
+      kernel,
       nonLiveMode,
       projectOnly,
     ],

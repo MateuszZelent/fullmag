@@ -92,12 +92,19 @@ import type {
   InspectorTone,
 } from "./types";
 import {
+  publishModeTab,
+  publishSections,
+  sectionIsOpen,
+  useInspectorLocation,
+} from "./useInspectorNavigation";
+import {
   getRegisteredControllerApplyHooks,
   type InspectorConflictResolutionStrategy,
   type InspectorFieldConflict,
 } from "./useInspectorSpecController";
 
 const MAX_FACTS = 4;
+const DETAILS_SECTION = { id: "__details", defaultOpen: false };
 const FORBIDDEN_FACT_RE =
   /^(?:unknown|unavailable|n\/a|not\s+available|unresolved|identity\s+unknown)(?:\s+.*)?$/i;
 
@@ -381,6 +388,9 @@ export function InspectorTemplate<TDraft>({
   animationKey,
   className,
 }: InspectorTemplateProps<TDraft>): ReactNode {
+  const host = useInspectorHostContext();
+  const navigation = host?.navigation;
+  const { location, restoring } = useInspectorLocation(navigation);
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -452,21 +462,31 @@ export function InspectorTemplate<TDraft>({
   const currentModeTabId = useMemo(() => {
     const tabs = spec.modeTabs;
     if (!tabs || tabs.length === 0) return undefined;
+    if (location?.tab && tabs.some((tab) => tab.id === location.tab)) {
+      return location.tab;
+    }
     if (controlledModeTabId && tabs.some((tab) => tab.id === controlledModeTabId)) {
       return controlledModeTabId;
     }
-    if (uncontrolledTabId && tabs.some((tab) => tab.id === uncontrolledTabId)) {
+    if (!location && uncontrolledTabId && tabs.some((tab) => tab.id === uncontrolledTabId)) {
       return uncontrolledTabId;
     }
     return tabs[0]?.id;
-  }, [controlledModeTabId, spec.modeTabs, uncontrolledTabId]);
+  }, [controlledModeTabId, location, spec.modeTabs, uncontrolledTabId]);
+
+  useEffect(() => {
+    if (!navigation || restoring || spec.modeTabsPending || !location?.tab || location.tab === currentModeTabId) return;
+    const latest = navigation.getSnapshot();
+    if (!latest.restore && latest.inspector === location) navigation.publishInspector({ tab: null });
+  }, [currentModeTabId, location, navigation, restoring, spec.modeTabsPending]);
 
   const handleModeTabChange = useCallback(
     (nextTabId: string) => {
-      setUncontrolledTabId(nextTabId);
+      if (navigation) publishModeTab(navigation, nextTabId);
+      else setUncontrolledTabId(nextTabId);
       onActiveModeTabChange?.(nextTabId);
     },
-    [onActiveModeTabChange],
+    [navigation, onActiveModeTabChange],
   );
 
   const displayUnits = controlledDisplayUnits ?? uncontrolledUnits;
@@ -483,23 +503,33 @@ export function InspectorTemplate<TDraft>({
 
   const isSectionOpen = useCallback(
     (sectionId: string, defaultOpen = true): boolean => {
+      if (location) return sectionIsOpen(location, sectionId, defaultOpen);
       const scopedKey = `${spec.id}:${sectionId}`;
       const override = sectionOpenOverrides[scopedKey];
       return override !== undefined ? override : defaultOpen;
     },
-    [sectionOpenOverrides, spec.id],
+    [location, sectionOpenOverrides, spec.id],
   );
 
   const setSectionOpen = useCallback(
     (sectionId: string, nextOpen: boolean) => {
+      if (navigation) {
+        const section = spec.sections.find((item) => item.id === sectionId);
+        if (section) publishSections(navigation, [section], nextOpen);
+        return;
+      }
       const scopedKey = `${spec.id}:${sectionId}`;
       setSectionOpenOverrides((prev) => ({ ...prev, [scopedKey]: nextOpen }));
     },
-    [spec.id],
+    [navigation, spec.id, spec.sections],
   );
 
   const setAllSectionsOpen = useCallback(
     (nextOpen: boolean) => {
+      if (navigation) {
+        publishSections(navigation, spec.sections, nextOpen);
+        return;
+      }
       setSectionOpenOverrides((prev) => {
         const next = { ...prev };
         for (const section of spec.sections) {
@@ -508,7 +538,7 @@ export function InspectorTemplate<TDraft>({
         return next;
       });
     },
-    [spec.id, spec.sections],
+    [navigation, spec.id, spec.sections],
   );
 
   const focusField = useCallback(
@@ -830,7 +860,6 @@ export function InspectorTemplate<TDraft>({
   const PrimaryActionIcon = primaryAction?.icon;
 
   const chrome = usePanelChromeControls();
-  const host = useInspectorHostContext();
   const hostNodeId =
     host?.descriptor.metadata.find((item) => item.label === "Node")?.value ??
     selection.nodeId ??
@@ -1465,9 +1494,12 @@ export function InspectorTemplate<TDraft>({
             {!trimmedQuery ? (
               <InspectorDetailsSection
                 entries={detailsEntries}
-                open={detailsOpen}
+                open={location ? sectionIsOpen(location, DETAILS_SECTION.id, false) : detailsOpen}
                 onNotify={handleNotify}
-                onOpenChange={setDetailsOpen}
+                onOpenChange={(open) => {
+                  if (navigation) publishSections(navigation, [DETAILS_SECTION], open);
+                  else setDetailsOpen(open);
+                }}
               />
             ) : null}
             {noticesAfterContent.length > 0 ? (
