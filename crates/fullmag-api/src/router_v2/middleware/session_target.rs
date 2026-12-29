@@ -268,7 +268,11 @@ async fn dispatch_session_target(
 
     // Analysis URLs retain their public spelling while resolving the same
     // session context as the websocket and live resources.
-    if path == "/v2/analysis/textures" || path.starts_with("/v2/analysis/textures/") {
+    if path == "/v2/analysis/textures"
+        || path.starts_with("/v2/analysis/textures/")
+        || path == "/v2/analysis/reports/pptx"
+        || path.starts_with("/v2/analysis/reports/pptx/")
+    {
         let (id, ctx) = match inspect_session_scope_header(req.headers()) {
             ScopedHeaderLookup::Valid(scope) => {
                 match resolve_scoped_session_context(&dispatcher.root_state, &scope.session_id).await {
@@ -340,7 +344,10 @@ async fn dispatch_session_target(
         }
 
         if raw_segment == "current" {
-            if is_scoped_v2_current_internal_live_subpath(rest) {
+            if is_scoped_v2_current_internal_live_subpath(rest)
+                || rest == "/analysis/reports/pptx"
+                || rest.starts_with("/analysis/reports/pptx/")
+            {
                 let router = match inspect_session_scope_header(req.headers()) {
                     ScopedHeaderLookup::Valid(scope) => {
                         match resolve_scoped_session_context(

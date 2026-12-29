@@ -910,6 +910,33 @@ impl ActiveJobEntry {
     }
 }
 
+// Session re-import can advance the epoch without closing the context. A job
+// from that incarnation is no longer addressable and must stop consuming CPU.
+async fn wait_for_texture_job_scope_retirement(
+    scope: TextureJobScope,
+    epoch: Arc<AtomicU64>,
+    mut closed: tokio::sync::watch::Receiver<bool>,
+    mut finished: tokio::sync::oneshot::Receiver<()>,
+) -> bool {
+    loop {
+        if epoch.load(Ordering::Acquire) != scope.epoch
+            || (scope.session_id.is_some() && *closed.borrow())
+        {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut finished => return false,
+            changed = closed.changed(), if scope.session_id.is_some() => {
+                if changed.is_err() {
+                    return true;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
 fn start_texture_job_realtime(
     state: Arc<AppState>,
     scope: TextureJobScope,
@@ -1076,6 +1103,31 @@ impl TextureJobSupervisor {
                     format!("texture analysis job '{job_id}' not found"),
                 )
             })
+    }
+
+    // Each LiveSessionContext has its own supervisor. A re-import can reuse
+    // that context with a new epoch, leaving large results unreachable. Call
+    // only after checking the new scope under the session transition lock.
+    fn retain_current_scope(&self, current: &TextureJobScope) {
+        // Publication holds the jobs lock while installing the result.
+        // A retired worker can no longer publish after this point. It also
+        // checks its cancellation flag before spawning and while polling.
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, entry| {
+            if &entry.scope == current {
+                return true;
+            }
+            entry.cancel.request_cancel();
+            false
+        });
+        self.idempotency_jobs.lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|(scope, _), _| scope == current);
+        self.results_by_id.write().unwrap_or_else(|e| e.into_inner())
+            .retain(|_, entry| &entry.scope == current);
+        self.cache_key_to_result_id.write().unwrap_or_else(|e| e.into_inner())
+            .retain(|(scope, _), _| scope == current);
+        // Only retire in-memory handles. Never remove an exported file.
+        self.reports_by_id.write().unwrap_or_else(|e| e.into_inner())
+            .retain(|_, entry| &entry.scope == current);
     }
 
     pub(crate) fn cancel_job(
@@ -1265,6 +1317,7 @@ impl TextureJobSupervisor {
         // session replacement. Source resolution happens before this lock.
         let _transition = state.current_live_session_transition.lock().await;
         scope.ensure_current(state).await?;
+        self.retain_current_scope(&scope);
         if let Some(idem) = req
             .idempotency_key
             .as_deref()
@@ -1373,29 +1426,20 @@ impl TextureJobSupervisor {
         let repo_root = state.repo_root.clone();
         let policy = self.current_policy();
         let job_id_bg = job_id.clone();
-        // A retired session must not keep consuming a worker until timeout.
-        // The completion signal also retires this watcher after normal exit.
-        let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel::<()>();
-        if scope.session_id.is_some() {
-            let mut closed = state.closed_tx.subscribe();
+        // A same-ID re-import advances the epoch without closing the context.
+        // Observe both forms of retirement, including an initially empty scope.
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let closed = state.closed_tx.subscribe();
+            let epoch = state.current_live_session_epoch.clone();
             let cancel_supervisor = Arc::clone(self);
             let cancel_scope = scope.clone();
             let cancel_job_id = job_id.clone();
             tokio::spawn(async move {
-                loop {
-                    if *closed.borrow() {
-                        let _ = cancel_supervisor.cancel_job(&cancel_scope, &cancel_job_id);
-                        break;
-                    }
-                    tokio::select! {
-                        _ = &mut finished_rx => break,
-                        result = closed.changed() => {
-                            if result.is_err() {
-                                let _ = cancel_supervisor.cancel_job(&cancel_scope, &cancel_job_id);
-                                break;
-                            }
-                        }
-                    }
+                if wait_for_texture_job_scope_retirement(
+                    cancel_scope.clone(), epoch, closed, finished_rx,
+                ).await {
+                    let _ = cancel_supervisor.cancel_job(&cancel_scope, &cancel_job_id);
                 }
             });
         }
@@ -1456,6 +1500,8 @@ impl TextureJobSupervisor {
                     Some("Running supervised Python analysis worker".to_string());
                 entry.resource.updated_at_unix_ms = unix_ms_now();
                 entry.announce_change();
+            } else {
+                return;
             }
         }
 
@@ -3471,6 +3517,31 @@ mod texture_job_realtime_tests {
     use axum::{body::Body, http::{Request, StatusCode}};
     use tower::ServiceExt;
 
+    #[tokio::test]
+    async fn job_scope_watch_detects_same_context_reimport_and_finishes_cleanly() {
+        for session_id in [Some("session".to_string()), None] {
+            let epoch = Arc::new(AtomicU64::new(7));
+            let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+            let (_finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+            let scope = TextureJobScope { session_id, epoch: 7 };
+            let watcher = tokio::spawn(wait_for_texture_job_scope_retirement(
+                scope, epoch.clone(), closed_rx, finished_rx,
+            ));
+            // Re-import changes the incarnation without closing the context.
+            epoch.store(8, Ordering::Release);
+            assert!(tokio::time::timeout(Duration::from_secs(2), watcher)
+                .await.unwrap().unwrap());
+            assert!(!*closed_tx.borrow());
+        }
+
+        let epoch = Arc::new(AtomicU64::new(7));
+        let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        finished_tx.send(()).unwrap();
+        let scope = TextureJobScope { session_id: Some("session".to_string()), epoch: 7 };
+        assert!(!wait_for_texture_job_scope_retirement(scope, epoch, closed_rx, finished_rx).await);
+    }
+
     fn queued_job(id: &str) -> TextureAnalysisJobResourceV2 {
         TextureAnalysisJobResourceV2 {
             schema_version: TEXTURE_JOB_SCHEMA_V1.to_string(),
@@ -3610,13 +3681,20 @@ mod texture_job_realtime_tests {
             },
         );
         assert!(supervisor.get_report(&owner, "report-a").is_ok());
-        for foreign in [other, later, empty] {
+        supervisor.retain_current_scope(&owner);
+        assert!(supervisor.get_result(&owner, &result_id).is_ok());
+        assert!(supervisor.get_report(&owner, "report-a").is_ok());
+        for foreign in [other, later.clone(), empty] {
             assert!(supervisor.get_result(&foreign, &result_id).is_err());
             assert!(supervisor
                 .get_cached_result_id(&foreign, &cache_key)
                 .is_none());
             assert!(supervisor.get_report(&foreign, "report-a").is_err());
         }
+        supervisor.retain_current_scope(&later);
+        assert!(supervisor.results_by_id.read().unwrap().is_empty());
+        assert!(supervisor.reports_by_id.read().unwrap().is_empty());
+        assert!(supervisor.cache_key_to_result_id.read().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3694,5 +3772,79 @@ mod texture_job_realtime_tests {
         assert_eq!(response.status(), StatusCode::OK);
         root.closed_tx.send_replace(true);
         other.closed_tx.send_replace(true);
+    }
+}
+
+#[cfg(test)]
+mod texture_report_session_routing_tests {
+    use super::*;
+    use axum::{body::Body, http::{Request, StatusCode}};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn report_download_uses_current_and_explicit_secondary_session_context() {
+        let root = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let snapshot = root.current_live_state.read().await.clone().unwrap();
+        let other_ctx = root.new_live_session_context(32, 0);
+        let mut other_snapshot = snapshot.clone();
+        other_snapshot.session.session_id = "other-session".into();
+        *other_ctx.current_live_state.write().await = Some(other_snapshot.clone());
+        other_ctx.current_live_session_epoch.store(42, Ordering::Release);
+        root.insert_live_session("test-session".into(), root.bound_session.clone(), false);
+        root.insert_live_session("other-session".into(), other_ctx.clone(), true);
+        let other = root.with_live_session(other_ctx);
+        let scope = TextureJobScope::capture(&other).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.pptx");
+        let bytes = b"test report bytes";
+        fs::write(&path, bytes).unwrap();
+        let receipt = TopologicalPptxExportReceiptV2 {
+            schema_version: TOPOLOGICAL_REPORT_PPTX_SCHEMA_V1.into(),
+            report_id: "rpt-test".into(),
+            download_path: "/v2/analysis/reports/pptx/rpt-test".into(),
+            output_path: path.display().to_string(),
+            size_bytes: bytes.len() as u64,
+            sha256: sha256_hex_bytes(bytes),
+            slide_count: 1,
+            notes_count: 0,
+            embedded_image_count: 0,
+            verified_zip_integrity: true,
+            theme: Default::default(),
+            plot_provenance_summary: PlotProvenanceSummaryV2 {
+                data_render_count: 0, ui_capture_count: 0,
+            },
+            warnings: Vec::new(),
+        };
+        other.texture_jobs.reports_by_id.write().unwrap().insert(
+            "rpt-test".into(),
+            ScopedTextureResource {
+                scope,
+                value: StoredPptxReport {
+                    receipt, canonical_file_path: path, sanitized_filename: "report.pptx".into(),
+                },
+            },
+        );
+        let app = crate::router_v2::build_v2_app(root.clone());
+        let request = || Request::get("/v2/analysis/reports/pptx/rpt-test");
+        let response = app.clone().oneshot(request().body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // A pinned secondary session must remain reachable when another is current.
+        *root.current_session_id.write().unwrap() = Some("test-session".into());
+        let scientific_epoch = crate::router_v2::handlers::sessions::current_live_session_epoch(&other_snapshot)
+            .replace('%', "%25").replace('@', "%40");
+        let request_epoch = format!("{}:42", root.request_scope_instance_id)
+            .replace('%', "%25").replace(':', "%3A");
+        let header = format!("session=other-session&epoch={scientific_epoch}&request_scope_epoch={request_epoch}");
+        for uri in [
+            "/v2/analysis/reports/pptx/rpt-test",
+            "/v2/sessions/current/analysis/reports/pptx/rpt-test",
+        ] {
+            let response = app.clone().oneshot(Request::get(uri)
+                .header("x-fullmag-session-scope", &header)
+                .body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
     }
 }
