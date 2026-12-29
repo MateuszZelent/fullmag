@@ -416,6 +416,11 @@
     },
     {
       "path": "crates/fullmag-runner/src/table_autosave.rs",
+      "symbol": "fem_terminal_tick_uses_the_absolute_end_after_a_pause",
+      "scope": "Apply the terminal rounding bound on the absolute stage clock after a pause."
+    },
+    {
+      "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "fem_terminal_tick_uses_the_stage_end_once",
       "scope": "Keep one table row and field at 70 ps. Preserve a distinct tick three ULPs earlier."
     },

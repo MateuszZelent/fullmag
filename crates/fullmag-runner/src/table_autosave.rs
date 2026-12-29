@@ -1044,6 +1044,35 @@ mod tests {
     }
 
     #[test]
+    fn fem_terminal_tick_uses_the_absolute_end_after_a_pause() {
+        let origin = 10e-12_f64;
+        let period = 8e-12_f64;
+        let end = origin + 2096e-12;
+        let offset = origin + 2084e-12;
+        let clock = FieldScheduleClock::Fem { origin, offset, end };
+        let prior = origin + 261.0 * period;
+        let mut early = prior;
+        for _ in 0..8 {
+            early += 1e-12;
+        }
+        assert_eq!(origin + 262.0 * period, end.next_down());
+        assert_eq!(early, end.next_down().next_down().next_down());
+
+        let mut table = TableStore::new(config(period));
+        let mut field = prior - offset;
+        assert!(table.append_if_due_on_clock(&stats(4, prior - offset), clock).unwrap());
+        assert!(clock.advance_autosave_if_due(&mut field, period, prior - offset));
+        assert_eq!(field, end - offset);
+        assert!(!clock.advance_autosave_if_due(&mut field, period, early - offset));
+        assert!(!table.append_if_due_on_clock(&stats(12, early - offset), clock).unwrap());
+        assert!(clock.due_through(early.next_up() - offset, period) >= field);
+        assert!(clock.advance_autosave_if_due(&mut field, period, end - offset));
+        assert!(table.append_if_due_on_clock(&stats(13, end - offset), clock).unwrap());
+        assert!(!table.append_final_if_needed(&stats(13, end - offset)).unwrap());
+        assert_eq!(table.revision(), 2);
+    }
+
+    #[test]
     fn fem_table_keeps_a_real_last_interval_without_sampling_the_end_early() {
         let end = 2e-12 + 5e-19;
         let clock = FieldScheduleClock::Fem { origin: 0.0, offset: 0.0, end };
