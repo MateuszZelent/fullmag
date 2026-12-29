@@ -208,6 +208,19 @@ export const SESSION_CLIENT_PATH = openApiV2Path(
 /** Fullmag instances on this host, one per Control Room origin (ADR 0069). */
 export const PLATFORM_INSTANCES_PATH = openApiV2Path("/v2/platform/instances");
 
+export const ANALYSIS_FDM_BLOCH_JOBS_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/fdm-bloch/jobs",
+);
+export const ANALYSIS_FDM_BLOCH_JOB_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}",
+);
+export const ANALYSIS_FDM_BLOCH_CANCEL_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/cancel",
+);
+export const ANALYSIS_FDM_BLOCH_MODE_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/modes/{sample_index}/{mode_index}",
+);
+
 export const ANALYSIS_FREQUENCY_RESPONSE_MAGNETIC_SWEEP_V1_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-response/magnetic-sweep.v1",
 );

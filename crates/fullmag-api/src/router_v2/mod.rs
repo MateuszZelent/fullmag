@@ -387,6 +387,22 @@ fn build_analysis_postprocessing_routes() -> Router<Arc<AppState>> {
         )
         // Sessionless Analysis Data-Plane routes (Decision 1B)
         .route(
+            "/v2/analysis/postprocessing/fdm-bloch/jobs",
+            post(handlers::analysis::fdm_bloch::submit_fdm_bloch_job),
+        )
+        .route(
+            "/v2/analysis/postprocessing/fdm-bloch/jobs/:job_id",
+            get(handlers::analysis::fdm_bloch::get_fdm_bloch_job),
+        )
+        .route(
+            "/v2/analysis/postprocessing/fdm-bloch/jobs/:job_id/cancel",
+            post(handlers::analysis::fdm_bloch::cancel_fdm_bloch_job),
+        )
+        .route(
+            "/v2/analysis/postprocessing/fdm-bloch/jobs/:job_id/modes/:sample_index/:mode_index",
+            get(handlers::analysis::fdm_bloch::get_fdm_bloch_mode),
+        )
+        .route(
             "/v2/analysis/postprocessing/trajectories/list",
             get(handlers::analysis::list_postprocessing_trajectories),
         )

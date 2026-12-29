@@ -1,5 +1,9 @@
 import type { components, paths } from "./generated/openapi-v2-types";
 
+export type FdmBlochRequest = components["schemas"]["FdmBlochRequest"];
+export type FdmBlochJob = components["schemas"]["FdmBlochJob"];
+export type FdmBlochResult = components["schemas"]["FdmBlochResult"];
+
 export type AbsorbingBoundaryConfig = components["schemas"]["AbsorbingBoundaryIR"];
 export type SpatialAbsorbingLayer = components["schemas"]["SpatialAbsorbingLayerIR"];
 export type AbsorbingBoundaryGeometry = components["schemas"]["SpatialAbsorbingGeometryIR"];

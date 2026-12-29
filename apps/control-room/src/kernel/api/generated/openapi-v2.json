@@ -12522,6 +12522,209 @@
         ],
         "type": "string"
       },
+      "FdmBlochJob": {
+        "properties": {
+          "job_id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FdmBlochResult"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/FdmBlochState"
+          }
+        },
+        "required": [
+          "job_id",
+          "state",
+          "message"
+        ],
+        "type": "object"
+      },
+      "FdmBlochMode": {
+        "properties": {
+          "branch_id": {
+            "type": "string"
+          },
+          "frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "mode_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "overlap": {
+            "format": "double",
+            "type": "number"
+          },
+          "quantity_id": {
+            "type": "string"
+          },
+          "residual": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "mode_index",
+          "branch_id",
+          "frequency_hz",
+          "residual",
+          "overlap",
+          "quantity_id"
+        ],
+        "type": "object"
+      },
+      "FdmBlochRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "default": 4,
+            "description": "Lowest positive frequencies per point, up to 256 modes across the path.",
+            "format": "int32",
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "intervals": {
+            "default": 2,
+            "description": "Number of intervals on each path segment.",
+            "format": "int32",
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Absolute server path of a completed Fullmag FDM equilibrium Zarr bundle.",
+            "type": "string"
+          },
+          "route": {
+            "$ref": "#/components/schemas/FdmBlochRoute"
+          }
+        },
+        "required": [
+          "path",
+          "route",
+          "intervals",
+          "count"
+        ],
+        "type": "object"
+      },
+      "FdmBlochResult": {
+        "properties": {
+          "cell_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "grid": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "m0_dir": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "max_residual": {
+            "format": "double",
+            "type": "number"
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/FdmBlochSample"
+            },
+            "type": "array"
+          },
+          "source_hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "grid",
+          "cell_m",
+          "m0_dir",
+          "source_hash",
+          "max_residual",
+          "samples"
+        ],
+        "type": "object"
+      },
+      "FdmBlochRoute": {
+        "enum": [
+          "GXMYG",
+          "GX",
+          "GY",
+          "GXMG",
+          "G"
+        ],
+        "type": "string"
+      },
+      "FdmBlochSample": {
+        "properties": {
+          "k_vector_rad_per_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "label": {
+            "type": "string"
+          },
+          "modes": {
+            "items": {
+              "$ref": "#/components/schemas/FdmBlochMode"
+            },
+            "type": "array"
+          },
+          "sample_id": {
+            "type": "string"
+          },
+          "sample_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sample_index",
+          "sample_id",
+          "label",
+          "k_vector_rad_per_m",
+          "modes"
+        ],
+        "type": "object"
+      },
+      "FdmBlochState": {
+        "enum": [
+          "running",
+          "succeeded",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
       "FdmCommonTransformLayoutResource": {
         "properties": {
           "cell_size": {
@@ -70763,6 +70966,275 @@
           },
           "403": {
             "description": "Folder is read-only, outside data_root, or not writable"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/postprocessing/fdm-bloch/jobs": {
+      "post": {
+        "operationId": "analysis_post_analysis_postprocessing_fdm_bloch_jobs",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FdmBlochRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FdmBlochJob"
+                }
+              }
+            },
+            "description": "CPU FP64 Bloch eigensolve started"
+          },
+          "400": {
+            "description": "Invalid path, sample count or mode count"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Disallowed source or destination"
+          },
+          "422": {
+            "description": "Invalid request body"
+          },
+          "429": {
+            "description": "A Bloch worker is already running"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}": {
+      "get": {
+        "operationId": "analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FdmBlochJob"
+                }
+              }
+            },
+            "description": "Current job or completed manifest"
+          },
+          "400": {
+            "description": "Invalid job identifier"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown job"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/cancel": {
+      "post": {
+        "operationId": "analysis_post_analysis_postprocessing_fdm_bloch_jobs_job_id_cancel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FdmBlochJob"
+                }
+              }
+            },
+            "description": "Cancelled or already terminal job"
+          },
+          "400": {
+            "description": "Invalid job identifier"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown job"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/postprocessing/fdm-bloch/jobs/{job_id}/modes/{sample_index}/{mode_index}": {
+      "get": {
+        "operationId": "analysis_get_analysis_postprocessing_fdm_bloch_jobs_job_id_modes_sample_index_mode_index",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Zero-based path sample",
+            "in": "path",
+            "name": "sample_index",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Zero-based mode within the sample",
+            "in": "path",
+            "name": "mode_index",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "FMVP v2, f64, ReX ImX ReY ImY ReZ ImZ per cell",
+            "headers": {
+              "ETag": {
+                "description": "SHA-256 of FMVP body",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Unchanged mode"
+          },
+          "400": {
+            "description": "Invalid identifier or indices"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No published mode at this index"
+          },
+          "409": {
+            "description": "Invalid stored mode or manifest"
           }
         },
         "tags": [
