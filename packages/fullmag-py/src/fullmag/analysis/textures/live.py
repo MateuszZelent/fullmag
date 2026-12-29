@@ -14,12 +14,33 @@ from .sources import open_texture_source
 from .tracking import TextureTracker, TextureTrackerState
 
 
+class _LiveTrackerCache:
+    """Retain at most one tracker and its qualified geometry in a worker.
+
+    The tracker carries no trajectory state. Each request supplies its own
+    checkpoint, and its geometry cache verifies the complete support before
+    reuse. A change of analysis or configuration evicts the previous tracker.
+    """
+
+    def __init__(self) -> None:
+        self._tracker: TextureTracker | None = None
+
+    def get(self, analysis_id: str, config: TextureConfigV1) -> TextureTracker:
+        tracker = self._tracker
+        if (tracker is None or tracker.analysis_id != analysis_id
+                or tracker.config.config_hash() != config.config_hash()):
+            tracker = TextureTracker(analysis_id=analysis_id, config=config)
+            self._tracker = tracker
+        return tracker
+
+
 def process_live_frame(
     snapshot: Mapping[str, Any],
     state: Mapping[str, Any] | None = None,
     *,
     analysis_id: str,
     sequence: int,
+    _tracker_cache: _LiveTrackerCache | None = None,
 ) -> dict[str, Any]:
     """Analyze one physical frame and return a JSON-serializable checkpoint."""
     stream = open_texture_source({**snapshot, "sequence": sequence})
@@ -29,7 +50,8 @@ def process_live_frame(
     config_data = dict(snapshot.get("monitor_config") or {})
     config_data["texture_family"] = snapshot.get("texture_family", config_data.get("texture_family", "auto"))
     config = TextureConfigV1.from_dict(config_data)
-    tracker = TextureTracker(analysis_id=analysis_id, config=config)
+    tracker = (_tracker_cache.get(analysis_id, config) if _tracker_cache is not None
+               else TextureTracker(analysis_id=analysis_id, config=config))
     checkpoint = TextureTrackerState.from_dict(state) if state else tracker.initial_state()
     if checkpoint.analysis_id != analysis_id:
         raise ValueError("Live texture checkpoint belongs to a different analysis")
@@ -169,12 +191,15 @@ def _decode_live_magnetization(directory: Path, request: Mapping[str, Any]) -> d
     return snapshot
 
 
-def _process_file(request_path: Path, output_path: Path) -> None:
+def _process_file(
+    request_path: Path, output_path: Path, tracker_cache: _LiveTrackerCache | None = None,
+) -> None:
     request = json.loads(request_path.read_text(encoding="utf-8"))
     snapshot = _decode_live_magnetization(request_path.parent, request)
     result = process_live_frame(
         snapshot, request.get("state"),
         analysis_id=request["analysis_id"], sequence=int(request["sequence"]),
+        _tracker_cache=tracker_cache,
     )
     output_path.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
 
@@ -186,11 +211,12 @@ def _serve(directory: Path, memory_limit: int) -> None:
     _, hard = resource.getrlimit(resource.RLIMIT_AS)
     limit = memory_limit if hard == resource.RLIM_INFINITY else min(memory_limit, hard)
     resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    tracker_cache = _LiveTrackerCache()
     for command in sys.stdin:
         if command.strip() != "process":
             raise ValueError("Invalid live texture worker command")
         try:
-            _process_file(directory / "request.json", directory / "output.json")
+            _process_file(directory / "request.json", directory / "output.json", tracker_cache)
         except Exception as exc:
             (directory / "error.json").write_text(
                 json.dumps({"error": f"{type(exc).__name__}: {exc}"}), encoding="utf-8"
