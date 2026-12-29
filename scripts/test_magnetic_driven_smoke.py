@@ -96,6 +96,24 @@ print(json.dumps({"runtime": ir["problem_meta"]["runtime_metadata"]["runtime_sel
         times, values, _ = measure.field_series(field, "m", "dimensionless")
         self.assertEqual(values.shape, (8, 1024, 3))
         layout = field.attrs["provenance"]["layout"]
+        class Drive(Field):
+            samples = np.arange(8 * 1024 * 3, dtype=float).reshape(8, 1024, 3)
+            def __getitem__(self, key):
+                data = self.samples
+                if self.attrs["storage_layout"] == "soa_component_major":
+                    data = data.transpose(0, 2, 1)
+                return data.reshape(self.shape)[key]
+
+        drive = Drive()
+        drive.attrs.update(quantity="H_drive", unit="A/m")
+        for layout_id in ("aos_interleaved", "soa_component_major"):
+            drive.attrs["storage_layout"] = layout_id
+            measured_times, decoded, _ = measure.field_series(drive, "H_drive", "A/m", layout)
+            np.testing.assert_array_equal(measured_times, times)
+            np.testing.assert_array_equal(decoded, drive.samples)
+        drive.attrs["storage_layout"] = "unknown"
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            measure.field_series(drive, "H_drive", "A/m", layout)
         del layout["active_mask_lsb0"]
         with self.assertRaisesRegex(ValueError, "missing active-cell mask"):
             measure.field_series(field, "m", "dimensionless")

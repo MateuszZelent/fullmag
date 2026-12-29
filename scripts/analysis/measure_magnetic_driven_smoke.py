@@ -73,10 +73,10 @@ def resolve_store(local_root, server_root, models, activations, label, *, amplit
 
 
 def field_series(group, quantity, unit, expected_layout=None):
-    """Read only explicitly described, full-grid component-major FDM fields."""
+    """Decode full-grid FDM samples according to their explicit component layout."""
     attrs = dict(group.attrs)
     if (attrs.get("quantity") != quantity or attrs.get("unit") != unit
-            or attrs.get("storage_layout") != "soa_component_major"
+            or attrs.get("storage_layout") not in ("soa_component_major", "aos_interleaved")
             or attrs.get("component_count") != 3 or attrs.get("component_order") != "xyz"
             or attrs.get("dimension_order") != ["sample", "value"] or attrs.get("scope") != "full"):
         raise ValueError(f"{quantity}: unsupported field metadata")
@@ -101,7 +101,11 @@ def field_series(group, quantity, unit, expected_layout=None):
     t = np.asarray(attrs.get("time_s"), dtype=float)
     if t.shape != (group.shape[0],) or not np.all(np.isfinite(t)):
         raise ValueError(f"{quantity}: missing or non-finite physical clock")
-    values = np.asarray(group[:], dtype=float).reshape(len(t), 3, 1024).transpose(0, 2, 1)
+    rows = np.asarray(group[:], dtype=float)
+    if attrs["storage_layout"] == "aos_interleaved":
+        values = rows.reshape(len(t), 1024, 3)
+    else:
+        values = rows.reshape(len(t), 3, 1024).transpose(0, 2, 1)
     if not np.all(np.isfinite(values)):
         raise ValueError(f"{quantity}: missing or non-finite recorded samples")
     return t, values, layout
