@@ -1319,11 +1319,18 @@ mod tests {
         })).unwrap()
     }
 
-    #[test]
-    fn texture_monitor_authored_run_survives_relax_and_distinct_execution_ids() {
+    fn texture_pipeline_config() -> ScriptExecutionConfig {
+        // This is an authored pipeline before expansion. The physical fixture
+        // represents an already active second stage with its own drive.
         let mut config = physical_config();
         config.stages.clear();
-        config.ir.problem_meta.runtime_metadata.remove("active_stage_id");
+        config.ir = fullmag_ir::ProblemIR::bootstrap_example();
+        config
+    }
+
+    #[test]
+    fn texture_monitor_authored_run_survives_relax_and_distinct_execution_ids() {
+        let mut config = texture_pipeline_config();
         let magnet = config.ir.magnets[0].name.clone();
         config.ir.study.sampling_mut().outputs.push(texture_monitor_for_stage("propagate", &magnet));
         config.ir.study.sampling_mut().outputs.push(texture_monitor_for_stage("later", &magnet));
@@ -1368,8 +1375,7 @@ mod tests {
     #[test]
     fn texture_monitor_rejects_missing_or_relax_authored_pipeline_target() {
         for target in ["missing", "relax"] {
-            let mut config = physical_config();
-            config.stages.clear();
+            let mut config = texture_pipeline_config();
             let magnet = config.ir.magnets[0].name.clone();
             config.ir.study.sampling_mut().outputs.push(texture_monitor_for_stage(target, &magnet));
             config.study_pipeline = Some(serde_json::from_value(json!({
