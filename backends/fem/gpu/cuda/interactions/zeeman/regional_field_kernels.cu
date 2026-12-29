@@ -2,6 +2,7 @@
 #include "gpu/cuda/interactions/zeeman/time_dependence_device.cuh"
 
 #include "context.hpp"
+#include "cpu/mfem/interactions/zeeman_time_dependence.hpp"
 #include "gpu/cuda/state/device_memory.hpp"
 
 #include <cuda_runtime.h>
@@ -43,6 +44,7 @@ __global__ void materialize_regional_field_kernel(
     uint64_t node_count,
     double evaluation_time_s,
     double stage_start_time_s,
+    bool incoming,
     bool accumulate_into_h_eff,
     double *h_drive_x,
     double *h_drive_y,
@@ -61,7 +63,7 @@ __global__ void materialize_regional_field_kernel(
             ? precomputed_multipliers.value[drive]
             : evaluate_device_time_dependence(
                   descs[drive], point_times, point_values, host_multipliers,
-                  evaluation_time_s, stage_start_time_s);
+                  evaluation_time_s, stage_start_time_s, incoming);
         const uint64_t index = drive * node_count + node;
         hx += multiplier * basis_x[index];
         hy += multiplier * basis_y[index];
@@ -294,7 +296,8 @@ bool gpu_regional_field_drive_materialize_and_accumulate(
     int node_count,
     double evaluation_time_s,
     bool accumulate_into_h_eff,
-    std::string &error)
+    std::string &error,
+    bool incoming)
 {
     auto &gpu = ctx.gpu_state.device;
     auto &fields = gpu.fields;
@@ -329,7 +332,7 @@ bool gpu_regional_field_drive_materialize_and_accumulate(
         cache.descs_ptr == fields.regional_drive_descs &&
         cache.drive_count == fields.regional_drive_count &&
         cache.cached_nodes == u_node_count;
-    if (!accumulate_into_h_eff &&
+    if (!incoming && !accumulate_into_h_eff &&
         cache_matches_upload &&
         (cache.all_constant ||
          (cache.stage_start_time_s == ctx.zeeman.stage_start_time_s &&
@@ -360,7 +363,9 @@ bool gpu_regional_field_drive_materialize_and_accumulate(
                 (drive.waveform.kind == FULLMAG_FEM_TIME_PIECEWISE_LINEAR &&
                  drive.waveform.points.empty())
                     ? 0.0
-                    : evaluate_time_dependence(drive.waveform, time);
+                    : evaluate_time_dependence(drive.waveform, evaluation_time_s,
+                          drive.time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
+                              ? ctx.zeeman.stage_start_time_s : 0.0, incoming);
             if (drive.waveform.kind == FULLMAG_FEM_TIME_HOST_EXPRESSION) {
                 if (host_slot >= FULLMAG_FEM_MAX_HOST_EXPRESSION_DRIVES) {
                     error = "regional field drive host-expression slots exceed the uploaded count";
@@ -420,6 +425,7 @@ bool gpu_regional_field_drive_materialize_and_accumulate(
             u_node_count,
             evaluation_time_s,
             ctx.zeeman.stage_start_time_s,
+            incoming,
             accumulate_into_h_eff,
             fields.h_drive.x,
             fields.h_drive.y,
@@ -441,6 +447,7 @@ bool gpu_regional_field_drive_materialize_and_accumulate(
             u_node_count,
             evaluation_time_s,
             ctx.zeeman.stage_start_time_s,
+            incoming,
             accumulate_into_h_eff,
             fields.h_drive.x,
             fields.h_drive.y,
@@ -452,7 +459,8 @@ bool gpu_regional_field_drive_materialize_and_accumulate(
     if (!cuda_ok(cudaPeekAtLastError(), "launch regional field drive kernel", error)) {
         return false;
     }
-    cache.valid = true;
+    // An incoming sample must never be reused as a right-sided observation.
+    cache.valid = !incoming;
     cache.all_constant = all_constant;
     cache.descs_ptr = fields.regional_drive_descs;
     cache.drive_count = fields.regional_drive_count;

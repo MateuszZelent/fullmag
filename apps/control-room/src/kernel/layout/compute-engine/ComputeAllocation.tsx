@@ -4,9 +4,11 @@ import { Clock3, Cpu, Gpu, HardDrive, Repeat2, Zap } from "lucide-react";
 import { useId } from "react";
 
 import type { PcssEngineDefaults } from "@/kernel/api/apiTypes";
-import { describeRunnerPartition, type RunnerSummary } from "@/kernel/api/microLabRunners";
+import { describeRunnerPartition, runnerImageIdentity, type RunnerSummary } from "@/kernel/api/microLabRunners";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
 import { RunnerCapabilityGroups } from "@/shared/compute/RunnerCapabilityGroups";
+import { RunnerImageIdentity } from "@/shared/compute/RunnerImageIdentity";
+import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 import { Button } from "@/shared/ui/Button";
 
 import {
@@ -30,6 +32,7 @@ interface Props {
   runnerError?: string | null;
   refreshRunners?: () => void;
   openMicroLab?: () => void;
+  hasMatchingReservation?: boolean;
 }
 
 function runnerPartitionLabel(runner: RunnerSummary): string {
@@ -54,13 +57,17 @@ function runnerRemainingLabel(seconds: number | null | undefined): string | null
 export function ComputeAllocation({
   data, catalog, target, change, runners = [], selectedRunner,
   selectedRunnerId = "", selectRunner, runnerLoading = false,
-  runnerError, refreshRunners, openMicroLab, loadOlderRunners,
+  runnerError, refreshRunners, openMicroLab, loadOlderRunners, hasMatchingReservation = false,
 }: Props) {
   const id = useId();
   const reserved = target === "pcss_reserved";
   const shared = target === "pcss_runner";
+  const automatic = shared && !selectedRunnerId;
   const gpu = data.partition === "proxima";
   const options = RESERVED_DURATION_PRESETS;
+  const selectedImage = selectedRunner
+    ? runnerImageIdentity({ release: selectedRunner.release, sif_sha256: selectedRunner.sif_sha256 })
+    : null;
   return (
     <section className="fm-ce__allocation" aria-label="PCSS resources">
       {!shared && <div className="fm-ce__grid">
@@ -118,7 +125,7 @@ export function ComputeAllocation({
             <select name="shared-runner" value={selectedRunnerId}
               disabled={runnerLoading || runners.length === 0}
               onChange={event => selectRunner?.(event.currentTarget.value)}>
-              <option value="">{runnerLoading ? "Loading runners…" : "Choose a runner"}</option>
+              <option value="">{runnerLoading ? "Loading runners…" : "Automatic · idle runner matching resources"}</option>
               {runners.map(runner => (
                 <option key={runner.runner_id} value={runner.runner_id}>
                   {runner.name} · task {runner.task_id} · {runnerPartitionLabel(runner)} · {runner.state}
@@ -126,10 +133,34 @@ export function ComputeAllocation({
               ))}
             </select>
           </label>
+          {automatic && <div className="fm-ce__grid">
+            <label className="fm-ce__field">Runner project
+              <select value={data.project_id ?? ""} onChange={event => change({
+                project_id: event.target.value ? Number(event.target.value) : undefined,
+              })}>
+                <option value="">No project</option>
+                {[...new Set([data.project_id, ...runners.map(item => item.project_id)])]
+                  .filter((id): id is number => id != null)
+                  .map(id => <option key={id} value={id}>Project {id}</option>)}
+              </select>
+            </label>
+            <label className="fm-ce__field">Runner partition
+              <select value={data.partition} onChange={event => change({
+                partition: event.target.value as PcssEngineDefaults["partition"],
+                requested_device: "auto",
+              })}>
+                <option value="standard">CPU · standard</option>
+                <option value="proxima-cpu">CPU · proxima-cpu</option>
+                <option value="proxima">GPU · proxima (H100)</option>
+              </select>
+            </label>
+          </div>}
           {selectedRunner ? (
             <div className="fm-ce__runner-summary" role="status">
+              {!selectedRunnerId && <p>Automatic selection · Apply pins this study to the runner shown below.</p>}
               <strong>{selectedRunner.name} · task {selectedRunner.task_id}</strong>
-              <p>Project {selectedRunner.project_id} · {runnerPartitionLabel(selectedRunner)} · {selectedRunner.configuration.num_cpus} CPU · {selectedRunner.configuration.memory_gb} GB · {selectedRunner.configuration.time_limit}</p>
+              <p>{selectedRunner.project_id == null ? "No PCSS project · results sync locally" : `Project ${selectedRunner.project_id}`} · {runnerPartitionLabel(selectedRunner)} · {selectedRunner.configuration.num_cpus} CPU · {selectedRunner.configuration.memory_gb} GB · {selectedRunner.configuration.time_limit}</p>
+              <RunnerImageIdentity compact image={selectedImage} />
               <p>{runnerProgress(selectedRunner)} · {selectedRunner.ready_count} waiting · {selectedRunner.staging_count} preparing · {selectedRunner.pending_deliveries} {selectedRunner.pending_deliveries === 1 ? "result" : "results"} to collect{runnerRemainingLabel(selectedRunner.remaining_seconds) ? ` · ${runnerRemainingLabel(selectedRunner.remaining_seconds)}` : ""}</p>
               <RunnerCapabilityGroups
                 lanes={selectedRunner.lanes}
@@ -158,13 +189,13 @@ export function ComputeAllocation({
           )}
         </div>
       )}
-      {!shared && <div className="fm-ce__grid fm-ce__resources">
+      {(!shared || automatic) && <div className="fm-ce__grid fm-ce__resources">
         <label className="fm-ce__field">CPU cores
-          <input type="number" min={4} max={128} required value={data.num_cpus || ""}
+          <input type="number" min={hasMatchingReservation ? Math.min(data.num_cpus, PCSS_MINIMUM_NUM_CPUS) : PCSS_MINIMUM_NUM_CPUS} max={128} required value={data.num_cpus || ""}
             onChange={e => change({ num_cpus: e.currentTarget.valueAsNumber })} />
         </label>
         <label className="fm-ce__field">Memory (GB)
-          <input type="number" min={1} max={1024} required value={data.memory_gb || ""}
+          <input type="number" min={hasMatchingReservation ? Math.min(data.memory_gb, PCSS_MINIMUM_MEMORY_GB) : PCSS_MINIMUM_MEMORY_GB} max={1024} required value={data.memory_gb || ""}
             onChange={e => change({ memory_gb: e.currentTarget.valueAsNumber })} />
         </label>
         <label className="fm-ce__field">{reserved ? "Reservation" : "Time limit"}

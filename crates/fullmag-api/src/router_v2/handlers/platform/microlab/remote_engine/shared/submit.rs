@@ -106,6 +106,29 @@ fn input_body(pending: &Pending, binding: &Binding) -> Result<Value, String> {
     Ok(body)
 }
 
+// The final compute stage, not an earlier relaxation used to prepare a
+// spectrum, determines whether the solver owes a continuation artifact.
+fn requires_final(segment: &Segment, has_successor: bool) -> bool {
+    if has_successor {
+        return true;
+    }
+    let Some(last) = segment.stage_ids.last() else {
+        return false;
+    };
+    let study = &segment.scene["study"];
+    let (nodes, id, kind) = match study["study_pipeline"]["nodes"].as_array() {
+        Some(nodes) => (Some(nodes), "id", "stage_kind"),
+        None => (study["stages"].as_array(), "stage_id", "kind"),
+    };
+    nodes.is_some_and(|nodes| {
+        nodes.iter().any(|node| {
+            node[id].as_str() == Some(last.as_str())
+                && node.get("enabled") != Some(&Value::Bool(false))
+                && matches!(node[kind].as_str(), Some("relax" | "run"))
+        })
+    })
+}
+
 async fn predecessor(
     entry: &HybridRunEntry,
     stage: &ResolvedHybridStage,
@@ -160,16 +183,21 @@ pub(super) async fn prepare_pending(
         let resolved_device = segment
             .resolved_device(&run.binding)
             .map_err(|_| CONFLICT)?;
+        let final_required =
+            requires_final(segment, stage.stage_index + 1 < entry.resolved_stages.len());
+        let saved_requires_final = saved.input["require_final"].as_bool().ok_or(CONFLICT)?;
         if saved.index != stage.stage_index
             || saved.input["step_id"] != stage.stage_id
             || saved.input["session_id"] != run.binding.session_id
             || saved.input["document_id"] != run.binding.session_id
             || saved.input["scene"] != segment.scene
+            || saved.input.get("meshes").cloned()
+                != (!segment.meshes.is_empty()).then(|| json!(segment.meshes))
             || saved.input["execution"] != segment.execution
             || saved.input["stage_ids"] != json!(segment.stage_ids)
             || saved.input["revision"] != segment.scene["revision"]
             || saved.input["resolved_device"] != json!(resolved_device)
-            || saved.input["require_final"] != true
+            || saved_requires_final != final_required
             || saved.input["budget_bytes"] != (8_u64 << 30)
             || saved.input["minimum_seconds"] != 60
             || saved.input["schema"] != "fullmag.runner_input.v1"
@@ -185,6 +213,8 @@ pub(super) async fn prepare_pending(
     let resolved_device = segment
         .resolved_device(&run.binding)
         .map_err(|_| CONFLICT)?;
+    let final_required =
+        requires_final(segment, stage.stage_index + 1 < entry.resolved_stages.len());
     let parent = match predecessor(entry, stage, run).await? {
         Some(file) => previous_identity(&file).await?,
         None => Value::Null,
@@ -194,7 +224,7 @@ pub(super) async fn prepare_pending(
             "The predecessor and the requested segment use different discretizations.".into(),
         );
     }
-    let pending = Pending {
+    let mut pending = Pending {
         index: stage.stage_index,
         request_id: Uuid::new_v4(),
         ack_id: Uuid::new_v4(),
@@ -202,9 +232,12 @@ pub(super) async fn prepare_pending(
         input: json!({"schema":"fullmag.runner_input.v1","session_id":run.binding.session_id,"document_id":run.binding.session_id,
           "resolved_device":resolved_device,"run_id":run.run_id,"step_id":stage.stage_id,
           "revision":segment.scene["revision"],"scene":segment.scene,"stage_ids":segment.stage_ids,
-          "execution":segment.execution,"predecessor":parent,"require_final":true,
+          "execution":segment.execution,"predecessor":parent,"require_final":final_required,
           "budget_bytes":8_u64<<30,"minimum_seconds":60}),
     };
+    if !segment.meshes.is_empty() {
+        pending.input["meshes"] = json!(segment.meshes);
+    }
     if is_run_cancelled(entry) {
         return Err(CANCELLED.into());
     }
@@ -216,6 +249,59 @@ pub(super) async fn prepare_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_segment(scene: Value, stage_ids: &[&str]) -> Segment {
+        Segment {
+            scene,
+            stage_ids: stage_ids.iter().map(|id| (*id).to_owned()).collect(),
+            execution: json!({"method":"fdm","precision":"double","device":"auto"}),
+            meshes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn final_state_is_required_for_relax_run_or_a_following_segment() {
+        let spectral = test_segment(
+            json!({"study":{"stages":[{"stage_id":"fft","kind":"fft_response"}]}}),
+            &["fft"],
+        );
+        assert!(!requires_final(&spectral, false));
+        assert!(requires_final(&spectral, true));
+
+        let relax = test_segment(
+            json!({"study":{"study_pipeline":{"nodes":[
+                {"node_kind":"primitive","id":"relax","stage_kind":"relax","enabled":true}
+            ]}}}),
+            &["relax"],
+        );
+        assert!(requires_final(&relax, false));
+
+        let run_after_spectral = test_segment(
+            json!({"study":{"stages":[
+                {"stage_id":"fft","kind":"fft_response"},
+                {"stage_id":"run","kind":"run"}
+            ]}}),
+            &["fft", "run"],
+        );
+        assert!(requires_final(&run_after_spectral, false));
+
+        let prepared_spectrum = test_segment(
+            json!({"study":{"stages":[
+                {"stage_id":"prepare","kind":"relax"},
+                {"stage_id":"modes","kind":"eigenmodes"}
+            ]}}),
+            &["prepare", "modes"],
+        );
+        assert!(!requires_final(&prepared_spectrum, false));
+
+        let disabled_relax = test_segment(
+            json!({"study":{"study_pipeline":{"nodes":[
+                {"node_kind":"primitive","id":"relax","stage_kind":"relax","enabled":false}
+            ]}}}),
+            &["relax"],
+        );
+        assert!(!requires_final(&disabled_relax, false));
+    }
 
     #[test]
     fn server_resolved_device_stays_local_while_the_request_preserves_study_intent() {
@@ -290,6 +376,45 @@ async fn submit(
     check_execution(&receipt, pending, binding)?;
     pending.receipt = Some(receipt);
     save_pending(entry, Some(pending.clone()))
+}
+
+async fn upload_inputs(
+    client: &Client<'_>,
+    entry: &HybridRunEntry,
+    stage: &ResolvedHybridStage,
+    run: &Run,
+    pending: &Pending,
+    eid: Uuid,
+) -> Result<(), String> {
+    let mut number = 0;
+    if !pending.input["predecessor"].is_null() {
+        upload_previous(client, entry, stage, run, pending, eid).await?;
+        number = pending.input["predecessor"]["size"]
+            .as_u64()
+            .ok_or(CONFLICT)?
+            .div_ceil(4 << 20);
+    }
+    for mesh in &stage.scene.as_ref().ok_or(CONFLICT)?.meshes {
+        let directory = entry.output_directory.clone();
+        let mesh = mesh.clone();
+        let bytes = tokio::task::spawn_blocking(move || mesh.load(&directory))
+            .await
+            .map_err(|_| UNKNOWN)??;
+        for block in bytes.chunks(4 << 20) {
+            if is_run_cancelled(entry) {
+                return Err(CANCELLED.into());
+            }
+            let response = client
+                .upload(
+                    &format!("/{}/executions/{eid}/input/{number}", run.binding.runner_id),
+                    block.to_vec(),
+                )
+                .await?;
+            check_execution(&response, pending, &run.binding)?;
+            number += 1;
+        }
+    }
+    Ok(())
 }
 
 async fn upload_previous(
@@ -389,7 +514,7 @@ impl HybridEngineCoordinator {
             show_progress(entry, stage.stage_index, binding.task_id, state);
             match state {
                 "staging" if !uploaded => {
-                    upload_previous(&client, entry, stage, run, &pending, eid).await?;
+                    upload_inputs(&client, entry, stage, run, &pending, eid).await?;
                     uploaded = true;
                     continue;
                 }
@@ -421,7 +546,15 @@ impl HybridEngineCoordinator {
                         cache_hits: 0,
                         uploaded_bytes: pending.input["predecessor"]["size"]
                             .as_u64()
-                            .unwrap_or_default(),
+                            .unwrap_or_default()
+                            + stage
+                                .scene
+                                .as_ref()
+                                .ok_or(CONFLICT)?
+                                .meshes
+                                .iter()
+                                .map(|m| m.size)
+                                .sum::<u64>(),
                         downloaded_bytes: files.iter().map(|f| f.size).sum(),
                         resolved_execution: provenance,
                         output_files: files,

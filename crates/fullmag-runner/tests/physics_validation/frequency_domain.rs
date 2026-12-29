@@ -71,6 +71,8 @@ fn build_fr_plan(
     frequencies_hz: Vec<f64>,
 ) -> FemFrequencyResponsePlanIR {
     FemFrequencyResponsePlanIR {
+        dg0_material: None,
+        mapped_uniform_handoff_sha256: None,
         mesh_name: mesh.mesh_name.clone(),
         mesh_source: None,
         mesh,
@@ -169,6 +171,32 @@ fn frequency_domain_golden_artifacts_are_contract_shaped() {
             header.split(',').any(|column| column == required),
             "golden dispersion.csv header must contain {required}, got {header}"
         );
+    }
+}
+
+#[test]
+fn fd18_reference_rejects_p2_before_using_only_the_vertex_trace() {
+    let mesh = fd18_cube_mesh(20.0);
+    let vertices = mesh.nodes.len();
+    let coefficients = mesh.p2_tet4_dof_count().unwrap();
+    let mut plan = build_fr_plan(
+        mesh,
+        vec![[0.0, 0.0, 1.0]; vertices],
+        fem_permalloy(),
+        [0.0, 0.0, 80_000.0],
+        true,
+        FrequencyExcitationIR {
+            field_au_per_m: [10.0, 0.0, 0.0],
+            phase_rad: 0.0,
+            spatial_profile: None,
+        },
+        vec![1.0e9],
+    );
+    plan.fe_order = 2;
+    for count in [vertices, coefficients] {
+        plan.equilibrium_magnetization.resize(count, [0.0, 0.0, 1.0]);
+        let error = solve_fem_frequency_response_reference_operator(&plan).unwrap_err();
+        assert!(error.message.contains("P1"), "unexpected refusal: {error}");
     }
 }
 

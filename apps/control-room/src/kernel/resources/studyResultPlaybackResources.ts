@@ -31,10 +31,10 @@ export function useStudyResultPlaybackResources(result: StudyStageResult) {
   });
   const loadMagnetization = useCallback(({ signal }: { signal: AbortSignal }) => {
     if (!descriptor) throw new Error("The saved Study state is unavailable.");
-    return api.persistence.projects.studyResultMagnetization(descriptor, { signal });
+    return api.persistence.projects.studyResultDisplay(descriptor, { signal });
   }, [api, descriptor]);
   const magnetization = useResource({
-    resourceKey: `${domainKey}:magnetization`, enabled: descriptor !== null,
+    resourceKey: `${domainKey}:magnetization:display-v1`, enabled: descriptor !== null,
     load: loadMagnetization, abortStaleInflight: true, retryPolicy: null,
   });
   return { state, geometry, magnetization };

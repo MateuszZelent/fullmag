@@ -94,7 +94,8 @@ mod antenna_fields;
 pub mod artifact_pipeline;
 mod artifact_json;
 mod artifacts;
-pub use artifacts::fem_p1_magnetization_field_semantics;
+mod iec_samples;
+pub use artifacts::{fem_p1_magnetization_field_semantics, p2_magnetization_layout};
 #[cfg(feature = "stage-autosave-hdf5")]
 pub mod autosave_hdf5;
 pub mod autosave_storage;
@@ -204,6 +205,8 @@ pub use floquet_stability::run_planned_floquet_stability;
 mod nonlinear_orbit;
 mod dispersive_nep;
 pub use dispersive_nep::run_dispersive_nep as run_planned_dispersive_nep;
+#[cfg(feature = "fem-gpu")]
+pub use frequency_response::verify_mapped_dg0_equilibrium_handoff;
 pub use frequency_response::{frequency_response_input_descriptor, FrequencyResponseInputDescriptor};
 pub use frequency_response::{
     assemble_llg_tangent_rf_rhs,
@@ -233,6 +236,7 @@ mod mask_time;
 pub use live_demand::{live_quantity_demand, set_live_quantity_demand};
 mod live_field_cadence;
 mod native_fem;
+pub use native_fem::{p2_magnetization_space, P2MagnetizationSpace};
 mod native_fem_cuda_trace;
 pub use native_fem_cuda_trace::{fem_cuda_trace_available, FemCudaTrace, FemCudaTraceEnd, FemCudaTraceStats};
 #[cfg(feature = "fem-native")]
@@ -285,6 +289,8 @@ pub mod solver_trace;
 pub mod spin_wave_response;
 pub mod spin_wave_sampling;
 pub mod table_autosave;
+pub mod texture_monitor;
+pub use texture_monitor::support as texture_support;
 mod time_dependence;
 mod time_envelope;
 mod time_events;
@@ -497,6 +503,17 @@ fn resolve_timestep_execution_identity(
         }
     };
 
+    // A caller can constrain the compiled binding, but cannot create one.
+    // Unspecified values select the verified build binding for RK45 only.
+    let (artifact_binding, inputs_binding) = match (
+        qualification_artifact_sha256,
+        runtime_source_inputs_sha256,
+    ) {
+        (None, None) => timestep_qualification::compiled_binding()
+            .map(|(inputs, artifact)| (Some(artifact), Some(inputs)))
+            .unwrap_or((None, None)),
+        (artifact, inputs) => (artifact, inputs),
+    };
     let lookup = TimestepExecutionIdentityKey {
         capability_id: LlgTimestepCapabilityId::LlgTdPolicyV1,
         qualification_id,
@@ -509,11 +526,11 @@ fn resolve_timestep_execution_identity(
         } else {
             TimestepPolicyKind::Fixed
         },
-        qualification_artifact_sha256: qualification_artifact_sha256.map(str::to_string),
+        qualification_artifact_sha256: artifact_binding.map(str::to_string),
     };
     let resolution = timestep_qualification::qualification_resolution_for(
         &lookup,
-        runtime_source_inputs_sha256.unwrap_or_default(),
+        inputs_binding.unwrap_or_default(),
     );
     Ok(TimestepExecutionIdentity {
         capability_id: lookup.capability_id,
@@ -545,10 +562,9 @@ pub fn timestep_qualification_for_plan(
     timestep_qualification_for_plan_with_binding(plan, resolved_device, None, None)
 }
 
-/// Resolve the fail-closed LLG qualification identity with an exact managed
-/// qualification artifact and runtime source binding. The binding is kept out
-/// of the hot timestep loop; callers provide it once when constructing the
-/// execution provenance.
+/// Resolve the LLG qualification identity against the verified build binding.
+/// Optional caller-supplied hashes can constrain that binding. Missing or
+/// inconsistent build evidence always leaves the lane unvalidated.
 pub fn timestep_qualification_for_plan_with_binding(
     plan: &fullmag_ir::ExecutionPlanIR,
     resolved_device: &str,
@@ -1922,19 +1938,21 @@ mod initial_timestep_tests {
                 roundtrip.execution_identity.qualification_registry_version,
                 "fullmag.llg_timestep_qualification_registry.v1"
             );
-            assert_eq!(
-                roundtrip.execution_identity.validation_state,
-                TimestepValidationState::Unvalidated
-            );
-            assert!(roundtrip
-                .execution_identity
-                .qualification_artifact_sha256
-                .is_none());
+            let binding = super::timestep_qualification::compiled_binding();
+            let expected = super::resolve_timestep_execution_identity(
+                lane, fullmag_ir::IntegratorChoice::Rk45, false,
+                binding.map(|(_, artifact)| artifact), binding.map(|(inputs, _)| inputs),
+            ).expect("explicit binding must resolve");
+            assert_eq!(roundtrip.execution_identity, expected);
+            if binding.is_none() {
+                assert_eq!(expected.validation_state, TimestepValidationState::Unvalidated);
+                assert!(expected.qualification_artifact_sha256.is_none());
+            }
         }
     }
 
     #[test]
-    fn adaptive_fdm_cuda_identity_is_explicit_but_unvalidated_until_controller_artifact() {
+    fn adaptive_fdm_cuda_identity_requires_a_verified_build_binding() {
         for (precision, qualification) in [
             (fullmag_ir::ExecutionPrecision::Double,
              LlgTimestepQualificationId::ExplicitAdaptiveFdmCudaDouble),
@@ -1953,12 +1971,20 @@ mod initial_timestep_tests {
             let roundtrip: super::TimestepPolicyProvenance =
                 serde_json::from_value(serde_json::to_value(&policy).unwrap()).unwrap();
             assert_eq!(roundtrip, policy);
-            assert_eq!(identity.validation_state, TimestepValidationState::Unvalidated);
-            assert!(identity.qualification_artifact_sha256.is_none());
-            assert!(identity.runtime_source_inputs_sha256.is_none());
-            assert!(identity.validated_scope.is_none());
-            assert!(identity.qualification_validated_at.is_none());
-            assert!(identity.qualification_validator_schema.is_none());
+            let binding = super::timestep_qualification::compiled_binding();
+            let expected = super::resolve_timestep_execution_identity(
+                TimestepExecutionLane::fdm_cuda(precision), fullmag_ir::IntegratorChoice::Rk45, true,
+                binding.map(|(_, artifact)| artifact), binding.map(|(inputs, _)| inputs),
+            ).expect("explicit binding must resolve");
+            assert_eq!(*identity, expected);
+            if binding.is_none() {
+                assert_eq!(identity.validation_state, TimestepValidationState::Unvalidated);
+                assert!(identity.qualification_artifact_sha256.is_none());
+                assert!(identity.runtime_source_inputs_sha256.is_none());
+                assert!(identity.validated_scope.is_none());
+                assert!(identity.qualification_validated_at.is_none());
+                assert!(identity.qualification_validator_schema.is_none());
+            }
         }
     }
 
@@ -4543,19 +4569,31 @@ pub fn study_magnetization_layout_for_plan(
         return Err(field_only_plan_not_executable_as_llg());
     }
     if let BackendPlanIR::FemFrequencyResponse(response) = &plan.backend_plan {
-        if response.fe_order != 1 || plan.common.resolved_backend != fullmag_ir::BackendTarget::Fem {
+        if !matches!(response.fe_order, 1 | 2) || plan.common.resolved_backend != fullmag_ir::BackendTarget::Fem {
             return Err(RunError {
-                message: "study magnetization input is unsupported for FEM frequency-response layout outside native H1/P1".into(),
+                message: "study magnetization input requires native FEM H1/P1 or H1/P2".into(),
             });
         }
-        if !matches!(
-            &response.equilibrium,
-            fullmag_ir::EquilibriumSourceIR::Provided
-                | fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-        ) {
+        if response.dg0_material.is_some()
+            && (!matches!(response.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided)
+                || response.equilibrium_provenance.is_some())
+        {
             return Err(RunError {
-                message: "study magnetization input requires a provided or relaxed-initial-state FEM frequency-response equilibrium M0".into(),
+                message: "Mapped DG0 requires a provided PG-BB handoff without periodic provenance".into(),
             });
+        }
+        if !response.supports_accepted_equilibrium() {
+            return Err(RunError {
+                message: "FEM frequency-response P1 requires Provided or RelaxedInitialState. P2 requires Provided with vertex and edge coefficients.".into(),
+            });
+        }
+        if response.fe_order == 2 {
+            if response.mechanical_plan.is_some() {
+                return Err(RunError { message: "P2 magnetic RF handoff does not support mechanics".into() });
+            }
+            let mut layout = artifacts::p2_layout_for_basis(&response.mesh, &response.mesh_source, response.hmax, response.is_lagrange_consistent())?;
+            artifacts::bind_mapped_equilibrium_layout(&plan.backend_plan, &mut layout)?;
+            return Ok(layout);
         }
         let semantics = artifacts::fem_frequency_response_equilibrium_field_semantics(plan)
             .map_err(|message| RunError { message })?
@@ -4575,6 +4613,7 @@ pub fn study_magnetization_layout_for_plan(
         layout["field_semantics"] = serde_json::to_value(semantics).map_err(|error| RunError {
             message: format!("serialize canonical FEM frequency-response M0 semantics: {error}"),
         })?;
+        artifacts::bind_mapped_equilibrium_layout(&plan.backend_plan, &mut layout)?;
         return Ok(layout);
     }
     let mut layout = artifacts::field_layout(plan);
@@ -4584,7 +4623,7 @@ pub fn study_magnetization_layout_for_plan(
         .unwrap_or_default();
     if layout.get("layout_error").is_some()
         || !matches!(backend, "fdm" | "fdm_multilayer" | "fem")
-        || matches!(&plan.backend_plan, fullmag_ir::BackendPlanIR::Fem(fem) if fem.fe_order != 1)
+        || matches!(&plan.backend_plan, fullmag_ir::BackendPlanIR::Fem(fem) if fem.fe_order != 1 && !fem.is_p2_magnetization())
     {
         return Err(RunError {
             message: format!(
@@ -4701,7 +4740,25 @@ pub fn materialize_study_magnetization_input_with_overlay(
         });
     }
     let expected_layout = study_magnetization_layout_for_plan(plan)?;
-    if &expected_layout != source_layout {
+    // The static field is part of an RF equilibrium, but a new PG-BB step
+    // can start from another field on exactly the same coefficient space.
+    let warm_start = matches!(&plan.backend_plan, BackendPlanIR::Fem(fem)
+        if fem.mesh.quadratic_geometry.is_some() && fem.relaxation.is_some())
+        && expected_layout.get("mapped_uniform_equilibrium").is_some();
+    let matches = if warm_start {
+        expected_layout.as_object().zip(source_layout.as_object()).is_some_and(|(to, from)| {
+            to.len() == from.len() && from.contains_key("mapped_uniform_equilibrium")
+                && to.iter().all(|(key, value)| key == "mapped_uniform_equilibrium" || from.get(key) == Some(value))
+        })
+    } else {
+        &expected_layout == source_layout
+    };
+    if !matches {
+        if matches!(&plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_))
+            && expected_layout.get("mapped_uniform_equilibrium") != source_layout.get("mapped_uniform_equilibrium")
+        {
+            return Err(RunError { message: "Mapped RF requires a PG-BB predecessor with matching static field, Ms, exchange and demag settings. Relax again for this model. fallback=none".into() });
+        }
         return Err(RunError {
             message: "study magnetization input space does not exactly match the accepted execution plan; cross-space transfer is unsupported".into(),
         });
@@ -4723,8 +4780,15 @@ pub fn materialize_study_magnetization_input_with_overlay(
         });
     }
 
-    if matches!(plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_)) {
-        let active_mask = expected_layout["field_semantics"]["active_node_mask"]
+    let magnetic_p2 = expected_layout.get("p2_magnetization").is_some();
+    if magnetic_p2 && overlay.is_some() {
+        return Err(RunError { message: "P2 study magnetization overlays require coefficient-aware support".into() });
+    }
+    let mapped_p1 = matches!(&plan.backend_plan, BackendPlanIR::Fem(fem)
+        if fem.fe_order == 1 && fem.mesh.quadratic_geometry.is_some());
+    if magnetic_p2 || mapped_p1 || matches!(plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_)) {
+        let support = if magnetic_p2 { "p2_magnetization" } else { "field_semantics" };
+        let active_mask = expected_layout[support]["active_node_mask"]
             .as_array()
             .ok_or_else(|| RunError {
                 message: "FEM frequency-response M0 layout has no canonical magnetic support mask".into(),
@@ -4793,12 +4857,31 @@ pub fn materialize_study_magnetization_input_with_overlay(
                 offset += layer.initial_magnetization.len();
             }
         }
+        fullmag_ir::BackendPlanIR::Fem(fem) if magnetic_p2 => {
+            fem.initial_magnetization = values.to_vec();
+        }
+        fullmag_ir::BackendPlanIR::FemFrequencyResponse(response) if magnetic_p2 => {
+            response.equilibrium_magnetization = values.to_vec();
+        }
         fullmag_ir::BackendPlanIR::Fem(fem) => copy_predecessor(&mut fem.initial_magnetization, 0),
         fullmag_ir::BackendPlanIR::FemFrequencyResponse(response) => {
             copy_predecessor(&mut response.equilibrium_magnetization, 0);
             response.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
         }
         _ => unreachable!("accepted layout was validated above"),
+    }
+    if let BackendPlanIR::FemFrequencyResponse(response) = &mut materialized.backend_plan {
+        if response.dg0_material.is_some() {
+            // The immutable predecessor layout was checked above, including the
+            // producer, geometry, material, field and exact basis numbering.
+            let binding = frequency_response::mapped_dg0_handoff_sha256(response)?;
+            if let Some(data) = response.dg0_material.as_mut() {
+                data.handoff_sha256 = Some(binding);
+            }
+        } else if response.is_lagrange_consistent() || response.mesh.quadratic_geometry.is_some() {
+            response.mapped_uniform_handoff_sha256 =
+                Some(frequency_response::mapped_uniform_handoff_sha256(response)?);
+        }
     }
     Ok(materialized)
 }
@@ -4810,6 +4893,23 @@ fn study_plan_state_sample_count(
     let invalid_layout = || RunError {
         message: "study magnetization layout sample identity differs from the accepted execution plan".into(),
     };
+    if let Some(p2) = layout.get("p2_magnetization") {
+        let (mesh, current_count) = match &plan.backend_plan {
+            BackendPlanIR::Fem(fem) if fem.is_p2_magnetization() =>
+                (&fem.mesh, fem.initial_magnetization.len()),
+            BackendPlanIR::FemFrequencyResponse(response) if response.fe_order == 2 =>
+                (&response.mesh, response.equilibrium_magnetization.len()),
+            _ => return Err(invalid_layout()),
+        };
+        let n = mesh.p2_tet4_dof_count().map_err(|message| RunError { message })?;
+        if layout["n_nodes"].as_u64() != Some(n as u64)
+            || p2["vertex_count"].as_u64() != Some(mesh.nodes.len() as u64)
+            || (current_count != n && current_count != mesh.nodes.len())
+        {
+            return Err(invalid_layout());
+        }
+        return Ok(n);
+    }
     match (&plan.backend_plan, layout["backend"].as_str()) {
         (fullmag_ir::BackendPlanIR::Fdm(fdm), Some("fdm")) => {
             let sample_count = layout["total_cell_count"]
@@ -8392,13 +8492,17 @@ fn fem_frequency_response_session_runtime_defaults(
     engine: dispatch::FemEngine,
 ) -> (&'static str, &'static str, &'static str) {
     match engine {
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(feature = "fem-native")]
         dispatch::FemEngine::CpuNative => (
             "fem-frequency-response-production-cpu",
             "fem_frequency_response_production_cpu",
-            "bin/fullmag-fem-gpu-bin",
+            if cfg!(feature = "fem-gpu") {
+                "bin/fullmag-fem-gpu-bin"
+            } else {
+                "../../bin/fullmag-bin"
+            },
         ),
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(feature = "fem-native"))]
         dispatch::FemEngine::CpuNative => (
             "fem-frequency-response-validation",
             "fem_frequency_response_dense_validation",
@@ -8422,9 +8526,9 @@ fn fem_frequency_response_session_runtime_defaults(
 fn fem_frequency_response_runtime_engine_info(
     use_gpu: bool,
 ) -> (&'static str, &'static str, &'static str) {
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     {
-        if use_gpu {
+        if use_gpu && cfg!(feature = "fem-gpu") {
             (
                 "fem_frequency_response_production_gpu",
                 "FEM Frequency Response Production GPU",
@@ -8438,7 +8542,7 @@ fn fem_frequency_response_runtime_engine_info(
             )
         }
     }
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     {
         let _ = use_gpu;
         (
@@ -10235,6 +10339,8 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 2e-9,
@@ -10249,6 +10355,7 @@ mod tests {
                 geometry_name: "strip".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -10317,6 +10424,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "frequency-response-air-support".into(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -10333,11 +10441,12 @@ mod tests {
                         [4, 5, 6, 7],
                     ]),
                     element_markers: vec![1, 0],
+                    // Typed MFEM boundaries cover every one-owner face, including air.
                     facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![
-                        [0, 1, 2],
-                        [4, 5, 6],
+                        [1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1],
+                        [5, 6, 7], [4, 7, 6], [4, 5, 7], [4, 6, 5],
                     ]),
-                    boundary_markers: vec![1, 99],
+                    boundary_markers: vec![1, 1, 1, 1, 99, 99, 99, 99],
                     periodic_boundary_pairs: Vec::new(),
                     periodic_node_pairs: Vec::new(),
                     per_domain_quality: std::collections::HashMap::new(),
@@ -10353,7 +10462,7 @@ mod tests {
         problem
     }
 
-    fn fem_frequency_response_plan_and_input_layout(
+    pub(crate) fn fem_frequency_response_plan_and_input_layout(
     ) -> (fullmag_ir::ExecutionPlanIR, serde_json::Value) {
         let plan = fullmag_plan::plan(&fem_frequency_response_air_support_problem())
             .expect("provided FEM frequency-response fixture should plan");
@@ -10479,12 +10588,12 @@ mod tests {
         )
         .is_err());
 
-        let mut unsupported_p2 = plan.clone();
-        let BackendPlanIR::FemFrequencyResponse(response) = &mut unsupported_p2.backend_plan else {
+        let mut unsupported_p3 = plan.clone();
+        let BackendPlanIR::FemFrequencyResponse(response) = &mut unsupported_p3.backend_plan else {
             unreachable!("fixture must retain the FR plan variant");
         };
-        response.fe_order = 2;
-        assert!(study_magnetization_layout_for_plan(&unsupported_p2).is_err());
+        response.fe_order = 3;
+        assert!(study_magnetization_layout_for_plan(&unsupported_p3).is_err());
 
         let mut unmaterialized_artifact = plan.clone();
         let BackendPlanIR::FemFrequencyResponse(response) = &mut unmaterialized_artifact.backend_plan
@@ -10495,6 +10604,128 @@ mod tests {
             path: "equilibrium/unloaded.json".into(),
         };
         assert!(study_magnetization_layout_for_plan(&unmaterialized_artifact).is_err());
+    }
+
+    #[cfg(any(feature = "fem-native", feature = "fem-gpu"))]
+    #[test]
+    fn curved_rf_handoff_rejects_moved_support_with_the_same_dof_map() {
+        for order in [1, 2] {
+            let (mut plan, linear) = fem_frequency_response_plan_and_input_layout();
+            let BackendPlanIR::FemFrequencyResponse(response) = &mut plan.backend_plan else {
+                unreachable!();
+            };
+            response.fe_order = order;
+            response.enable_demag = true;
+            response.operator.include_demag = true;
+            response.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
+            response.external_field = Some([0.1, 0., 0.]);
+            let mesh = &mut response.mesh;
+            let mut edges = Vec::new();
+            for cell in mesh.require_tet4_elements().unwrap() {
+                for (i, j) in fullmag_ir::MeshIR::TET4_EDGE_VERTICES {
+                    edges.push([cell[i].min(cell[j]), cell[i].max(cell[j])]);
+                }
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            let mut points_m: Vec<_> = edges.iter().map(|&[a, b]| {
+                std::array::from_fn(|j| 0.5 * (mesh.nodes[a as usize][j] + mesh.nodes[b as usize][j]))
+            }).collect();
+            points_m[0][0] += 1e-11;
+            mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR { edges, points_m });
+            let mut values = unit_fem_frequency_response_m0(&linear);
+            if order == 2 {
+                let space = p2_magnetization_space(mesh).unwrap();
+                // Use a non-interpolated edge coefficient for an actual handoff.
+                values = space.expand_initial(&[[1., 0., 0.]; 8]).unwrap();
+                values[space.edge_dofs[0][0] as usize] = [0., 1., 0.];
+            }
+            response.equilibrium_magnetization.clone_from(&values);
+            let source = study_magnetization_layout_for_plan(&plan).unwrap();
+            let accepted = materialize_study_magnetization_input(&plan, &source, &values).unwrap();
+            let BackendPlanIR::FemFrequencyResponse(accepted) = accepted.backend_plan else {
+                unreachable!();
+            };
+            assert_eq!(accepted.equilibrium_magnetization, values);
+            let BackendPlanIR::FemFrequencyResponse(response) = &mut plan.backend_plan else {
+                unreachable!();
+            };
+            response.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][0] += 1e-11;
+            let moved = study_magnetization_layout_for_plan(&plan).unwrap();
+            assert_eq!(source["n_nodes"], moved["n_nodes"]);
+            assert_eq!(source["p2_magnetization"], moved["p2_magnetization"]);
+            assert_ne!(source["topology_fingerprint"], moved["topology_fingerprint"]);
+            assert!(materialize_study_magnetization_input(&plan, &source, &values).is_err());
+        }
+    }
+
+    #[cfg(any(feature = "fem-native", feature = "fem-gpu"))]
+    #[test]
+    fn p2_magnetization_handoff_preserves_edge_coefficients_and_rejects_incompatible_maps() {
+        let mut problem = fem_frequency_response_air_support_problem();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(), json!({"device":"cpu","precision":"double"}),
+        );
+        problem.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 2;
+        problem.magnets[0].initial_magnetization =
+            Some(fullmag_ir::InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+        let plan = fullmag_plan::plan(&problem).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(response) = &plan.backend_plan else {
+            unreachable!();
+        };
+        problem.study = fullmag_ir::StudyIR::Relaxation {
+            algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
+            dynamics: None,
+            stop: fullmag_ir::RelaxStopIR {
+                torque_tolerance_apm: Some(1e-4), energy_tolerance_j: None,
+                max_steps: Some(100), max_relaxation_time_s: None,
+            },
+            sampling: fullmag_ir::SamplingIR {
+                outputs: vec![], table_autosave: None, stage_autosave: None,
+            },
+            mechanics: None,
+        };
+        let static_plan = fullmag_plan::plan(&problem).unwrap();
+        let space = p2_magnetization_space(&response.mesh).unwrap();
+        let mut values = space.expand_initial(&vec![[1., 0., 0.]; 8]).unwrap();
+        let edge = space.edge_dofs[0][0] as usize;
+        values[edge] = [0., 1., 0.];
+        let layout = study_magnetization_layout_for_plan(&plan).unwrap();
+        assert_eq!(layout["n_nodes"], 20);
+        assert_eq!(layout["geometry_node_count"], 8);
+        assert!(layout.get("field_semantics").is_none());
+        assert_eq!(study_magnetization_layout_for_plan(&static_plan).unwrap(), layout);
+        let output = artifacts::field_layout(&plan);
+        assert_eq!(output["backend"], "fem_frequency_response");
+        assert_eq!(output["p2_magnetization"], layout["p2_magnetization"]);
+        assert_eq!(output["n_magnetic_nodes"], 10);
+        let restart = materialize_study_magnetization_input(&static_plan, &layout, &values).unwrap();
+        let BackendPlanIR::Fem(restart) = restart.backend_plan else { unreachable!() };
+        assert_eq!(restart.initial_magnetization, values);
+        let flattened = values.iter().flatten().copied().collect::<Vec<_>>();
+        let identity = PreparedStateIdentity {
+            run_id: "r".into(), task_id: "t".into(), step_id: "s".into(),
+            preparation_id: "prep".into(), plan_fingerprint: "plan".into(),
+            magnetization_values_sha256: crate::types::live_preview_values_sha256(&flattened),
+        };
+        let prepared = materialize_prepared_observables(&PreparedMaterializationRequest {
+            plan: &static_plan, problem: &problem, identity: &identity,
+            lane: AcceptedMaterializationLane::FemCpu, values: &values, layout: &layout,
+            requested_quantity_ids: &[fullmag_quantities::QuantityId::HEx],
+        }).unwrap();
+        assert_eq!(prepared.fields[0].values.len(), 3 * values.len());
+        assert_eq!(prepared.fields[0].layout, layout);
+        let materialized = materialize_study_magnetization_input(&plan, &layout, &values).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(response) = materialized.backend_plan else {
+            unreachable!();
+        };
+        assert_eq!(response.equilibrium_magnetization, values);
+        assert!(materialize_study_magnetization_input(&plan, &layout, &values[..8]).is_err());
+        let mut invalid = layout.clone();
+        invalid["p2_magnetization"]["map_sha256"] = json!("wrong");
+        assert!(materialize_study_magnetization_input(&plan, &invalid, &values).is_err());
+        values[space.edge_dofs[1][0] as usize] = [1., 0., 0.];
+        assert!(materialize_study_magnetization_input(&plan, &layout, &values).is_err());
     }
 
     #[test]
@@ -11263,6 +11494,7 @@ mod tests {
         let cell_count = cell_types.len();
         let facet_count = facet_types.len();
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: format!("pure-prism-runner-l{layer_count}"),
             nodes,
             cells: fullmag_ir::FemConnectivityIR {
@@ -11904,7 +12136,7 @@ mod tests {
             .expect("legacy tetrahedral plan without explicit facets must remain compatible");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     fn assert_frequency_response_rejects_without_dense_artifacts(
         problem: &fullmag_ir::ProblemIR,
         plan: &fullmag_ir::ExecutionPlanIR,
@@ -13485,11 +13717,31 @@ mod tests {
             !interactive_runtime.contains("FemEngine::NativeGpu => plan.clone()"),
             "interactive FEM GPU runtime must not create native backends from unresolved GPU plans"
         );
-        assert!(
-            interactive_runtime
-                .contains("normalize_fem_plan_signature(&fem_plan_for_native_gpu(plan))"),
-            "interactive FEM GPU runtime plan matching must use the same normalized GPU plan"
-        );
+        // Both native engines share the preview runtime, including a CPU
+        // plan with no explicit device. Reuse must respect the chosen engine.
+        let resolver = interactive_runtime
+            .split_once("fn effective_plan(&self, plan: &FemPlanIR)")
+            .expect("shared native FEM plan resolver")
+            .1
+            .split_once("\n    }")
+            .expect("end of native FEM plan resolver")
+            .0;
+        assert!(resolver.contains("match self.engine"));
+        for branch in [
+            "FemEngine::CpuNative => fem_plan_for_cpu_native(plan)",
+            "FemEngine::NativeGpu => fem_plan_for_native_gpu(plan)",
+        ] {
+            assert!(resolver.contains(branch), "missing native FEM resolver branch {branch}");
+        }
+        for signature in [
+            "normalize_fem_plan_signature(&runtime.effective_plan(plan))",
+            "normalize_fem_runtime_context_signature(&runtime.effective_plan(plan))",
+        ] {
+            assert!(
+                interactive_runtime.contains(signature),
+                "interactive FEM plan matching and continuation must use the resolved plan: {signature}"
+            );
+        }
     }
 
     #[test]
@@ -13708,6 +13960,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -14810,7 +15063,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_plan_runs_dense_validation_and_writes_response_bundle() {
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
@@ -14819,6 +15072,8 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 2e-9,
@@ -14833,6 +15088,7 @@ mod tests {
                 geometry_name: "strip".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -14877,6 +15133,7 @@ mod tests {
             solver_policy: Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
                 method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
                 preconditioner: None,
+                preconditioner_workspace_bytes: None,
                 rtol: None,
                 max_iterations: None,
                 restart_iterations: None,
@@ -14990,7 +15247,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_planned_callback_reports_dense_validation_progress() {
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
@@ -14999,6 +15256,7 @@ mod tests {
             *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
                 method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
                 preconditioner: None,
+                preconditioner_workspace_bytes: None,
                 rtol: None,
                 max_iterations: None,
                 restart_iterations: None,
@@ -15028,7 +15286,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_dmi_rejects_dense_validation_fallback() {
         let mut problem = fem_frequency_response_validation_problem(vec![1.0e9]);
@@ -15143,7 +15401,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain support"]
     fn fem_frequency_response_exchange_zeeman_runs_native_production_cpu() {
@@ -15218,7 +15476,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain DMI support"]
     fn fem_frequency_response_bulk_dmi_runs_native_production_cpu() {
@@ -15286,7 +15544,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain DMI support"]
     fn fem_frequency_response_interfacial_dmi_runs_native_production_cpu() {
@@ -15364,7 +15622,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_interrupt_before_first_point_writes_cancelled_manifest() {
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
@@ -15373,6 +15631,7 @@ mod tests {
             *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
                 method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
                 preconditioner: None,
+                preconditioner_workspace_bytes: None,
                 rtol: None,
                 max_iterations: None,
                 restart_iterations: None,
@@ -15551,6 +15810,7 @@ mod tests {
     #[test]
     fn mesh_preview_active_mask_marks_only_non_air_nodes_for_m() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "shared".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -15607,16 +15867,20 @@ mod tests {
                 "../../bin/fullmag-bin",
             )
         );
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(feature = "fem-native")]
         assert_eq!(
             fem_frequency_response_session_runtime_defaults(dispatch::FemEngine::CpuNative),
             (
                 "fem-frequency-response-production-cpu",
                 "fem_frequency_response_production_cpu",
-                "bin/fullmag-fem-gpu-bin",
+                if cfg!(feature = "fem-gpu") {
+                    "bin/fullmag-fem-gpu-bin"
+                } else {
+                    "../../bin/fullmag-bin"
+                },
             )
         );
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(feature = "fem-native"))]
         assert_eq!(
             fem_frequency_response_session_runtime_defaults(dispatch::FemEngine::CpuNative),
             (

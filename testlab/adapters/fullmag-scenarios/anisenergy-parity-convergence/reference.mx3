@@ -6,7 +6,7 @@ SetGridsize(32, 10, 2)
 SetCellsize(1e-9, 2e-9, 3e-9)
 
 Msat = 1e6
-Aex = 1e-11
+Aex = 1e-20
 Ku1 = 1e6
 anisU = vector(0, 0, 1)
 EnableDemag = false

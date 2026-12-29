@@ -507,6 +507,34 @@ function prepareFdmTargetGeometry(
   };
 }
 
+/** Show two segments per surface FEM edge and omit tessellation diagonals. */
+function quadraticSurfaceWire(
+  positions: Float32Array, triangles: Uint32Array, edgeVertices: Uint32Array,
+): Float32Array {
+  const count = edgeVertices.length / 2;
+  const corners = positions.length / 3 - count;
+  const used = new Uint8Array(count);
+  let edgeCount = 0;
+  for (const point of triangles) {
+    if (point < corners || used[point - corners]) continue;
+    used[point - corners] = 1;
+    edgeCount++;
+  }
+  const lines = new Float32Array(edgeCount * 12);
+  let dst = 0;
+  for (let e = 0; e < count; e++) {
+    if (!used[e]) continue;
+    const a = edgeVertices[2 * e], b = edgeVertices[2 * e + 1], mid = corners + e;
+    for (let k = 0; k < 3; k++) {
+      lines[dst + k] = positions[3 * a + k];
+      lines[dst + k + 3] = lines[dst + k + 6] = positions[3 * mid + k];
+      lines[dst + k + 9] = positions[3 * b + k];
+    }
+    dst += 12;
+  }
+  return lines;
+}
+
 function prepareMeshTargetGeometry(
   target: Export3DFemMeshTargetInput | Export3DSurfaceGeometryTargetInput,
   options: Export3DModelOptions,
@@ -516,6 +544,10 @@ function prepareMeshTargetGeometry(
   const rawIndicesInput =
     target.kind === "fem_mesh" ? target.surfaceIndices : target.indices;
   let surfaceIndices = rawIndicesInput ? toUint32Array(rawIndicesInput) : null;
+  const edgeVertices = target.kind === "fem_mesh" ? target.geometryEdgeVertices : null;
+  if (edgeVertices && (!surfaceIndices?.length || target.field?.location === "cell")) {
+    throw new Error("Quadratic glTF export requires a tessellated surface and vertex fields");
+  }
   if (!surfaceIndices && target.kind === "fem_mesh" && target.volumeCells) {
     surfaceIndices = extractVolumeBoundarySurfaceIndices(
       target.volumeCells,
@@ -604,7 +636,16 @@ function prepareMeshTargetGeometry(
     };
   }
 
-  if (target.field?.nodeIndices) {
+  if (edgeVertices) {
+    // Synthesized display values are not extra physical vector samples.
+    const corners = rawNodeCount - edgeVertices.length / 2;
+    const surface = vectorScope === "surface" && indices ? new Uint8Array(corners) : null;
+    if (surface && indices) for (const point of indices) if (point < corners) surface[point] = 1;
+    const candidates = new Uint32Array(corners);
+    let count = 0;
+    for (let v = 0; v < corners; v++) if (!surface || surface[v]) candidates[count++] = v;
+    candidatePool = candidates.subarray(0, count);
+  } else if (target.field?.nodeIndices) {
     const baseSet = toUint32Array(target.field.nodeIndices);
     if (vectorScope === "surface" && indices) {
       const surfaceSet = new Set<number>();
@@ -1542,10 +1583,9 @@ export async function buildExport3DGltf(
         const wireSourcePos = staticMorphAttr
           ? (staticMorphAttr.array as Float32Array)
           : basePositionsScene;
-        const edgePositions = buildSurfaceFeatureEdgePositions(
-          wireSourcePos,
-          prep.indices,
-        );
+        const edgePositions = target.kind === "fem_mesh" && target.geometryEdgeVertices && prep.indices
+          ? quadraticSurfaceWire(wireSourcePos, prep.indices, target.geometryEdgeVertices)
+          : buildSurfaceFeatureEdgePositions(wireSourcePos, prep.indices);
         if (edgePositions.length >= 6) {
           const wireGeometry = new BufferGeometry();
           wireGeometry.setAttribute("position", new BufferAttribute(edgePositions, 3));

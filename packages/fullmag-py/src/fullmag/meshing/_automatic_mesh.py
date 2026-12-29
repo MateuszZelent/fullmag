@@ -29,7 +29,7 @@ from ._mesh_features import (
 from ._mesh_targets import SharedDomainBuildReport, _resolve_requested_partition_hmaxs
 
 
-ALGORITHM = "fullmag.automatic-fem-mesh.v10"
+ALGORITHM = "fullmag.automatic-fem-mesh.v11"
 CAVITY_PILOT_CURVATURE = 0.60
 GROWTH_PROFILES = (1.50, 1.30, 1.15)
 LAYERED_GROWTH_PROFILES = (2.20, *GROWTH_PROFILES)
@@ -44,7 +44,7 @@ _BODY_SIZING_KEYS = {
     "surface_maximum_element_size", "surface_hmax", "interface_maximum_element_size",
     "interface_hmax", "interface_thickness", "transition_distance", "transition_growth",
     "edge_hmax", "edge_maximum_element_size", "edge_thickness", "edge_transition_distance",
-    "corner_hmax", "corner_maximum_element_size", "corner_extent", "corner_transition_distance", "size_fields",
+    "corner_hmax", "corner_maximum_element_size", "corner_extent", "corner_transition_distance",
 }
 
 MAX_PROFILE_ATTEMPTS = 3
@@ -239,7 +239,7 @@ def resolve_automatic_mesh_recipes(recipes, workflow, object_ids):
     if not recipes or not forced:
         return recipes
     overrides = {
-        parameter.name: [] if parameter.name == "size_fields" else None
+        parameter.name: None
         for parameter in fields(PerObjectMeshRecipe)
         if parameter.name in _BODY_SIZING_KEYS
     }
@@ -270,8 +270,7 @@ def _resolve_forced_sizing(geometries, universe, workflow, materials, object_ids
     options.pop("hmin", None)
     all_bodies_forced = len(forced) == len(geometries)
     if all_bodies_forced:
-        options = {key: value for key, value in options.items()
-                   if key not in _BODY_SIZING_KEYS or key == "size_fields"}
+        options = {key: value for key, value in options.items() if key not in _BODY_SIZING_KEYS}
 
     size_fields = options.get("size_fields")
     if isinstance(size_fields, list):

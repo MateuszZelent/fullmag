@@ -49,12 +49,13 @@ def _catalog_ledger_control_sha256(value):
                                      ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def _store_probe(backend_id, activation, *, catalog_failure=False, held_fem_study=False):
+def _store_probe(backend_id, activation, *, catalog_failure=False, held_fem_study=False, cancelled=False):
     # Only the exact current unreleased startup run is eligible. Historical
     # runs remain untouched; an archive-only exception permits one exact
     # pending preparation lease, without cancelling or releasing it.
-    from docker_volume_held_fem_study import inspect_held_study
+    from docker_volume_held_fem_study import inspect_held_study, verify_cancelled_permit
     script = ("ACTIVATION = " + repr(activation) + "\nCATALOG_FAILURE = " + repr(catalog_failure)
+              + "\nCANCELLED = " + repr(cancelled) + "\n" + inspect.getsource(verify_cancelled_permit)
               + "\nHELD_FEM_STUDY = " + repr(held_fem_study) + "\n" + inspect.getsource(inspect_held_study)
               + "\n" + inspect.getsource(_walk_error) + "\n" + inspect.getsource(_catalog_ledger_control_sha256)
               + r'''import fcntl,hashlib,json,os,pathlib,stat,time
@@ -135,7 +136,7 @@ fd=os.open(root/'WRITER.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
 try:
     if not stat.S_ISREG(os.fstat(fd).st_mode): raise RuntimeError('store writer lock is not regular')
     lock_for_probe(fd)
-    found=[]; pins={}; active_preparation=[]; matched_project_id=None; study_proof=None
+    found=[]; pins={}; active_preparation=[]; released_preparation=[]; matched_project_id=None; study_proof=None
     runs=list((root/'runs').iterdir())
     if len(runs)>256: raise RuntimeError('store exceeds bounded abort scope')
     for run in runs:
@@ -151,6 +152,8 @@ try:
                         p=pathlib.Path(parent)/name
                         lease_raw=raw(p); lease=json.loads(lease_raw,object_pairs_hook=unique)
                         if lease.get('state')=='released':
+                            if CANCELLED and lease_root.name=='preparation_resource_leases':
+                                released_preparation.append((run.name,str(p.relative_to(root)),lease,hashlib.sha256(lease_raw).hexdigest()))
                             pins[str(p.relative_to(root))]=hashlib.sha256(lease_raw).hexdigest()
                         elif lease_root.name=='preparation_resource_leases' and lease.get('state')=='active':
                             active_preparation.append((run.name,str(p.relative_to(root)),lease,hashlib.sha256(lease_raw).hexdigest()))
@@ -194,12 +197,16 @@ try:
     if len(found)!=1: raise RuntimeError('activation has no unique held RunIntent')
     run_id=found[0]; run=root/'runs'/run_id
     task=None if CATALOG_FAILURE or HELD_FEM_STUDY else obj(run/'run_catalog.json')['tasks'][0]
-    target_lease=[entry for entry in active_preparation if entry[0]==run_id]
+    if CANCELLED and (not HELD_FEM_STUDY or active_rows or active_preparation or len(released_preparation)!=1):
+        raise RuntimeError('cancelled startup requires one released lease and no active reservation')
+    candidates=released_preparation if CANCELLED else active_preparation
+    selected_rows=rows if CANCELLED else active_rows
+    target_lease=[entry for entry in candidates if entry[0]==run_id]
     if HELD_FEM_STUDY:
-        if len(runs)!=1 or len(target_lease)!=1 or len(active_rows)!=1 or len(rows)!=1:
+        if len(runs)!=1 or len(target_lease)!=1 or len(selected_rows)!=1 or len(rows)!=1:
             raise RuntimeError('held FEM study requires exactly its original run, lease and reservation')
         intent=obj(run/'run_intent.json'); catalog=obj(run/'run_catalog.json')
-        study_proof=inspect_held_study(root,intent,catalog,target_lease[0][2].get('task_id'))
+        study_proof=inspect_held_study(root,intent,catalog,target_lease[0][2].get('task_id'),cancelled=CANCELLED)
         workspace=intent['specification']['parameters']['live_workspace']
         expected_session='docker-startup-'+hashlib.sha256((ACTIVATION['request_id']+'\0'+ACTIVATION['source_sha256']).encode()).hexdigest()
         if (workspace.get('command_id')!=ACTIVATION['request_id'] or workspace.get('request_idempotency_key')!=ACTIVATION['request_id']
@@ -207,21 +214,21 @@ try:
                 or not valid_id(study_proof['project_id']) or not positive_int(workspace.get('session_epoch'))):
             raise RuntimeError('frozen run does not belong to the requested startup session and project')
         study_proof.update(api_instance_id=workspace.get('api_instance_id'),session_id=expected_session,session_epoch=workspace['session_epoch'])
-        task=next(row for row in catalog['tasks'] if row['task_id']==study_proof['eigenmodes_task'])
+        task=next(row for row in catalog['tasks'] if row['task_id']==study_proof['relax_task' if CANCELLED else 'eigenmodes_task'])
     if CATALOG_FAILURE:
         if active_rows or active_preparation or {p.name for p in run.iterdir()}!={'run_intent.json'}:
             raise RuntimeError('catalog-failure run acquired admission, release, task or lease state')
         mode='unmaterialized_catalog'
         run_inventory={'directories':[],'files':['run_intent.json']}
-    elif not active_rows and not active_preparation:
+    elif not CANCELLED and not active_rows and not active_preparation:
         mode='unadmitted'
         if {p.name for p in run.iterdir()}!={'run_intent.json','run_catalog.json'}:
             raise RuntimeError('unadmitted activation acquired durable task state')
         run_inventory={'directories':[],'files':['run_catalog.json','run_intent.json']}
     else:
-        if len(active_rows)!=1 or len(active_preparation)!=1 or len(target_lease)!=1:
+        if len(selected_rows)!=1 or len(candidates)!=1 or len(target_lease)!=1:
             raise RuntimeError('archive-only proof requires one exact active preparation reservation and lease')
-        mode='held_preparation'
+        mode='cancelled_before_spawn' if CANCELLED else 'held_preparation'
         _,lease_relative,lease,lease_sha=target_lease[0]
         if HELD_FEM_STUDY and (lease.get('heartbeat_sequence')!=0
                 or lease.get('resource_id')!='docker-all.preparation.cpu'):
@@ -229,11 +236,11 @@ try:
         allowed_lease_keys={'schema_version','resource_id','budget','run_id','task_id','preparation_attempt_id','lease_token','state','acquired_at','heartbeat_at','heartbeat_sequence','released_at','host_launch_binding'}
         required_lease_keys={'schema_version','resource_id','budget','run_id','task_id','preparation_attempt_id','lease_token','state','acquired_at','heartbeat_at','heartbeat_sequence','host_launch_binding'}
         if (not required_lease_keys.issubset(lease) or not set(lease).issubset(allowed_lease_keys)
-            or lease.get('schema_version')!='preparation_resource_lease.v1' or lease.get('state')!='active'
-            or lease.get('released_at') is not None or lease.get('run_id')!=run_id
+            or lease.get('schema_version')!='preparation_resource_lease.v1' or lease.get('state')!=('released' if CANCELLED else 'active')
+            or (not CANCELLED and lease.get('released_at') is not None) or lease.get('run_id')!=run_id
             or lease.get('task_id')!=task.get('task_id')):
             raise RuntimeError('active preparation lease is malformed or already released')
-        identity=active_rows[0].get('identity'); binding=lease.get('host_launch_binding')
+        identity=selected_rows[0].get('identity'); binding=lease.get('host_launch_binding')
         if not isinstance(identity,dict) or not isinstance(binding,dict):
             raise RuntimeError('preparation reservation identity or host binding is missing')
         attempt=lease.get('preparation_attempt_id'); resource=lease.get('resource_id'); token=lease.get('lease_token')
@@ -242,7 +249,7 @@ try:
             raise RuntimeError('preparation reservation store identity differs from the mounted state root')
         expected_identity={'store_id':store_id,'run_id':run_id,'task_id':task.get('task_id'),
             'resource_id':resource,'owner':{'kind':'preparation','preparation_attempt_id':attempt},'lease_token':token}
-        row=active_rows[0]
+        row=selected_rows[0]
         allowed_row_keys={'identity','request_sha256','host_id','policy_revision','host_owner_epoch',
             'runtime_generation_sha256','compute_node_owner_id','compute_node_owner_epoch','topology_sha256',
             'budget','exclusive_gpu_uuids','gpu_vram_bytes_by_uuid','cpu_ids','release_proof_sha256','state',
@@ -251,11 +258,11 @@ try:
         required_row_keys={'identity','request_sha256','host_id','policy_revision','host_owner_epoch',
             'topology_sha256','budget','state','preparation_launch_gate'}
         if (not required_row_keys.issubset(row) or not set(row).issubset(allowed_row_keys)
-            or identity!=expected_identity or row.get('state')!='committed'
+            or identity!=expected_identity or row.get('state')!=('released' if CANCELLED else 'committed')
             or not valid_sha(row.get('request_sha256')) or not valid_sha(row.get('topology_sha256'))
-            or row.get('budget')!=lease.get('budget') or row.get('release_proof_sha256') is not None
+            or row.get('budget')!=lease.get('budget') or (not CANCELLED and row.get('release_proof_sha256') is not None)
             or row.get('worker_launch_gate') is not None
-            or row.get('preparation_launch_gate')!={'state':'pending'}
+            or row.get('preparation_launch_gate')!={'state':'closed' if CANCELLED else 'pending'}
             or row.get('preparation_launch_owner') is not None):
             raise RuntimeError('preparation reservation is not the exact committed pending permit')
         policy=binding.get('policy'); generation=binding.get('runtime_generation_sha256')
@@ -286,6 +293,14 @@ try:
             raise RuntimeError('preparation lease is outside its canonical run path')
         directories=['preparation_resource_leases','preparation_resource_leases/'+resource]
         files=['run_catalog.json','run_intent.json','preparation_resource_leases/'+resource+'/'+token+'.json']
+        if CANCELLED:
+            digest=row.get('release_proof_sha256')
+            if not valid_sha(digest): raise RuntimeError('invalid release proof digest')
+            proof_raw=raw(ledger/'proofs'/(digest+'.json'))
+            if hashlib.sha256(proof_raw).hexdigest()!=digest: raise RuntimeError('release proof digest mismatch')
+            directories.append('task_cancellation_intents')
+            files.append('task_cancellation_intents/'+task['task_id']+'.json')
+            verify_cancelled_permit(row,lease,task,obj(run/files[-1]),json.loads(proof_raw,object_pairs_hook=unique))
         observed_dirs=[]; observed_files=[]
         for parent,dirs,leaf_files in os.walk(run,followlinks=False,onerror=_walk_error):
             parent_path=pathlib.Path(parent)
@@ -308,6 +323,7 @@ try:
         if pins.get(lease_relative)!=lease_sha:
             raise RuntimeError('active preparation lease pin changed during proof')
     proof={'run_id':run_id,'mode':mode,'run_inventory':run_inventory,'store_pins':pins,'ledger_sha256':hashlib.sha256(data).hexdigest(),'run_ids':sorted(p.name for p in runs)}
+    if CANCELLED: proof.update(release_proof_sha256=digest)
     if HELD_FEM_STUDY:
         proof.update(study=study_proof,lease_task=task['task_id'],preparation_attempt=attempt,
                      lease_token=token,resource_id=resource,store_id=store_id)
@@ -379,7 +395,8 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
     )
     attempt = args.pending_activation
     catalog_failure = bool(getattr(args, "catalog_failure", False))
-    held_study = bool(getattr(args, "held_fem_study", False))
+    cancelled = bool(getattr(args, "cancelled_before_spawn", False))
+    held_study = cancelled or bool(getattr(args, "held_fem_study", False))
     reviewed_sha = getattr(args, "expected_plan_sha256", None)
     if held_study:
         from docker_volume_held_fem_study import (
@@ -474,8 +491,8 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
         ledger_path = binding["control_leaf_path"] + "/HOST_RESOURCE_LEDGER.json"
     def held_evidence(before, store):
         study = store.get("study", {})
-        if (store.get("mode") != "held_preparation" or study.get("api_instance_id") != before["probe"]["api_instance_id"]
-                or store.get("lease_task") != study.get("eigenmodes_task")):
+        if (store.get("mode") != ("cancelled_before_spawn" if cancelled else "held_preparation") or study.get("api_instance_id") != before["probe"]["api_instance_id"]
+                or store.get("lease_task") != study.get("relax_task" if cancelled else "eigenmodes_task")):
             _fail("Failed API and held FEM study use different identities")
         owner = before["failed_owner"]
         from docker_volume_stop_diagnostic import UUID_RE
@@ -483,7 +500,12 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
         if not isinstance(token, str) or not UUID_RE.fullmatch(token):
             _fail("Failed preparation owner has no canonical token")
         path = "runtime-control/runtime-services/" + token + "/preparation.stderr.log"
-        store["failure"] = failure_log_pin(owner, _read_raw(control, path, maximum=1024 * 1024))
+        store["failure"] = failure_log_pin(owner, _read_raw(control, path, maximum=1024 * 1024), cancelled=cancelled)
+        if cancelled:
+            proof_sha = store["release_proof_sha256"]
+            proof_path = binding["control_leaf_path"] + "/proofs/" + proof_sha + ".json"
+            if hashlib.sha256(_read_raw(control, proof_path)).hexdigest() != proof_sha:
+                _fail("Cancelled launch release proof differs from the original ledger")
         ledger_raw = _read_raw(control, ledger_path)
         if hashlib.sha256(ledger_raw).hexdigest() != store.get("ledger_sha256"):
             _fail("Guest and private control-volume ledger observations differ")
@@ -507,7 +529,7 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
             _fail("Compose incarnation changed")
         before = (probe_catalog_failure(ids["backend"], inputs) if catalog_failure else
                   _probe_evidence(control, previous_root, _probe_backend(ids["backend"])))
-        store = _store_probe(ids["backend"], inputs, catalog_failure=catalog_failure, held_fem_study=held_study)
+        store = _store_probe(ids["backend"], inputs, catalog_failure=catalog_failure, held_fem_study=held_study, cancelled=cancelled)
         if held_study:
             held_evidence(before, store)
         if catalog_failure and any(before[k] != store[k] for k in ("run_id", "project_id")):
@@ -597,9 +619,9 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
         _fail("Run inventory changed during preparation abort")
     post_pins = {}
     store_mode = store.get("mode", "unadmitted")
-    if store_mode not in {"unadmitted", "held_preparation", "unmaterialized_catalog"}:
+    if store_mode not in {"unadmitted", "held_preparation", "unmaterialized_catalog", "cancelled_before_spawn"}:
         _fail("Preparation abort store proof has an unknown mode")
-    held_mode = store_mode == "held_preparation"
+    held_mode = store_mode in {"held_preparation", "cancelled_before_spawn"}
     for run in runs:
         if run.is_symlink() or not run.is_dir():
             _fail("Retained run directory changed")

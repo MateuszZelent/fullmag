@@ -1,7 +1,7 @@
 //! Sessionless Analysis Data-Plane, Call C Host Path Validation, and
 //! `.fullmag-analysis.json` Folder Sidecar Persistence.
 //!
-//! Serves run/folder-scoped datasets, `FMVP v5` vector fields, `FMMT v2` FEM
+//! Serves run/folder-scoped datasets, `FMVP v5` vector fields, `FMMT v2/v3` FEM
 //! meshes, and hysteresis results without requiring an active live session.
 
 use std::collections::HashMap;
@@ -495,7 +495,7 @@ pub async fn get_sessionless_run_dataset_manifest(
 }
 
 // ============================================================================
-// Sessionless Run-Scoped Binary Fields (FMVP v5) & Mesh (FMMT v2)
+// Sessionless Run-Scoped Binary Fields (FMVP v5) & Mesh (FMMT v2/v3)
 // ============================================================================
 
 async fn active_session_mesh_for_live_run_scope(
@@ -595,7 +595,7 @@ pub async fn get_sessionless_run_field_vector(
     path = "/v2/analysis/runs/{run_id}/fields/{quantity_id}/mesh",
     params(("run_id" = String, Path), ("quantity_id" = String, Path), RunScopedFolderQuery),
     responses(
-        (status = 200, description = "Sessionless run-scoped FMMT v2 binary FEM mesh", content_type = "application/octet-stream"),
+        (status = 200, description = "Sessionless run-scoped FEM mesh (FMMT v2 or FMMT v3)", content_type = "application/octet-stream"),
         (status = 400, description = "Invalid host folder path"),
         (status = 404, description = "Run or FEM mesh not found"),
         (status = 409, description = "Run FEM mesh does not match field metadata identity"),
@@ -2084,6 +2084,7 @@ mod tests {
 
     fn single_tet_fem_mesh(generation_id: &str, scale: f64) -> FemMeshPayload {
         FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: format!("test-tet-{generation_id}"),
             mesh_id: format!("mesh-{generation_id}"),
             nodes: vec![

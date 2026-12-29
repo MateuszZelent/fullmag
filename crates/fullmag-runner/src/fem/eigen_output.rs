@@ -6057,6 +6057,7 @@ mod fourier_projection_tests {
         let total_volume = n_nodes as f64 * 1.0e-24;
         let k0 = 2.0 * std::f64::consts::PI / (8.0 * dx);
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "fourier_bar".to_string(),
             nodes: nodes.clone(),
             cells: fullmag_ir::FemConnectivityIR::empty(),
@@ -6135,6 +6136,7 @@ mod fourier_projection_tests {
         let volumes = vec![2.0e-24; n_nodes];
         let k_star = 2.0 * std::f64::consts::PI / (8.0 * dx);
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "finite_fourier_audit".to_string(),
             nodes: nodes.clone(),
             cells: fullmag_ir::FemConnectivityIR::empty(),
@@ -6427,6 +6429,7 @@ mod fourier_projection_tests {
         }
         let volumes = vec![1.0e-25; nodes.len()];
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "thin_film_hann".to_string(),
             nodes: nodes.clone(),
             cells: fullmag_ir::FemConnectivityIR::empty(),

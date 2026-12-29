@@ -312,6 +312,7 @@ fn mtj_m12_three_layer_problem(
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -0.65e-3,
             j2: Some(-0.04e-3),
         },

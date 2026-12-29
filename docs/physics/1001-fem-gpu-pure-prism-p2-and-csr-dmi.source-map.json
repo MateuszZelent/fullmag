@@ -162,7 +162,13 @@
       "id": "fem-mesh-gate",
       "path": "backends/fem/core/fem_mesh.cpp",
       "symbol": "validate_supported_physics_topology",
-      "responsibility": "Admit pure_prism_p2 and mixed_p1 on FEM CPU and CUDA including CSR DMI while keeping Zhang-Li STT and FEM/BEM fail-closed."
+      "responsibility": "Admit pure_prism_p2 and mixed_p1 on FEM CPU and explicit CUDA (cuda or ceed-cuda:/gpu/cuda/shared), retaining CUDA scope restrictions and fail-closed extensions."
+    },
+    {
+      "id": "fem-mesh-contract",
+      "path": "backends/fem/tests/fem_mesh_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Check explicit Compose CUDA device admission and fail-closed device, thermal and mass restrictions."
     },
     {
       "id": "ir-pure-prism-certificate",

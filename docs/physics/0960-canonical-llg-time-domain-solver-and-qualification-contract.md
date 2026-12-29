@@ -297,6 +297,14 @@ endpoint or change a checkpoint time without solving the corresponding
 interval. This exception does not change ordinary attempt bounds or the
 resolved first-step policy.
 
+For a prescribed regional rectangular field and an interval clipped to a
+jump, a derivative at the right boundary uses the incoming value. The
+accepted observation and the next step use the outgoing value. The same
+rule applies if an interior Runge–Kutta time rounds onto a boundary of a
+very short interval. If the driver requested exactly the difference
+between a scheduled event and the current time, the event itself remains
+the timestamp even when re-addition rounds to an adjacent float.
+
 The host comparison of an accepted CUDA decision must use the same
 interval classification as the solver. The ordinary comparison rejects
 steps below the configured lower bound. Only a verified first attempt of
@@ -367,7 +375,13 @@ the live magnetization is exchanged only after the endpoint field refresh has
 succeeded.  The transaction snapshots published interaction fields and
 energies, demagnetization field/cache and potential warm-start state, FSAL
 state, adaptive-controller state, stage-completion state, transfer/timing
-counters, and accepted time/index.  The CUDA realization additionally keeps
+counters, and accepted time/index. Cache validity belongs to the field
+generation. A trial with fresh working buffers must rematerialize regional
+fields, time-scaled Oersted fields and the thermal draw for that interval.
+Static prescribed fields and a demagnetizing field held by the refresh policy
+remain available to each trial. Rollback restores the published buffers
+together with their validity, source revision and clock.
+The CUDA realization additionally keeps
 persistent device-to-device rollback storage for magnetization, dynamic field
 components, FSAL `k0`, and Poisson solution buffers, so rollback does not depend
 on an unbounded device-to-host round trip.  Device residency metadata is
@@ -731,6 +745,127 @@ does not publish those observables, that scope remains unqualified; it is not
 tested with the autonomous monotonic-energy rule. CPU/GPU parity requires the
 same energy-balance class and validator on both lanes.
 
+### 4.7 Kontrole na granicy kroku i przy kwalifikacji
+
+Dla jawnych par RK23 i RK45 o akceptacji decyduje maksimum lokalnych
+wartości $\eta_i$ na aktywnych, swobodnych stopniach swobody w obu
+politykach tolerancji. RMS pozostaje miarą diagnostyczną. Skalę względną
+i defekt normy liczymy przed projekcją kandydata wysokiego rzędu.
+Podetap na końcu przedziału dochodzącego do skoku pola używa granicy
+lewostronnej. Obserwacja po zatwierdzeniu i pierwszy podetap następnego
+przedziału używają wartości prawostronnej. Takiej pochodnej końcowej
+nie wolno ponownie użyć jako FSAL po zmianie pola. Zegar pozostaje w s.
+Koniec przedziału nie przesuwa się pod wpływem dolnego ograniczenia kroku.
+Wyjątek RK45 z §3.3 dotyczy wyłącznie końca fizycznego etapu.
+
+Granice impulsu są zdarzeniami fizycznymi. Tolerancja używana do łączenia
+terminów zapisu nie może usuwać tych granic. Gdy planista wyznaczył krok
+$h=t_b-t_n$ do granicy $t_b$, podetapy końcowe i odczyt stanu muszą
+rozpoznać tę samą granicę również wtedy, gdy suma zmiennoprzecinkowa
+$t_n+h$ różni się od $t_b$ o jedną jednostkę ostatniego miejsca.
+Przy ponowieniu z krótszym krokiem obowiązuje jego rzeczywisty koniec.
+Wartości funkcji pola dla chwil sąsiadujących ze skokiem pozostają
+rozróżnialne. W teście sprawdzamy pole po obu stronach skoku i zachowanie
+magnetyzacji w przedziale bez pola.
+
+Odczyt $\max_i |d\mathbf m_i/dt|$ w s⁻¹ w danym stanie i czasie obejmuje
+te same momenty i ograniczenia co pierwszy podetap. Aktualizacja wartości
+chwilowej podczas odczytu nie może przesuwać stanu transportu, historii
+integratora ani indeksu losowania.
+
+Pauza między przyjętymi krokami w tej samej sesji zachowuje pole, zegar,
+propozycję następnego kroku w s, ostatni błąd regulatora i stan generatora
+szumu. Ponowienie odrzuconej próby dotyczy tego samego losowania.
+Wznowienie korzysta z kolejnego przedziału. Czas raportowany lokalnie
+przez solver dodajemy do czasu sesji tylko raz. Przy utracie kontekstu
+sam zapis magnetyzacji nie wystarcza do wiernego wznowienia.
+Testy rozdzielają adaptacyjną LLG bez szumu i termiczną LLG według
+[0406](0406-thermal-noise.md). Zakaz adaptacyjnego kroku termicznego
+dla FDM i FEM GPU pozostaje w mocy. Rozpoczęcie następnego etapu oraz
+odtworzenie procesu po awarii mają osobne procedury.
+
+W kwalifikacji FEM FP64 dla stałego pola $H_z=8\cdot10^5$ A/m,
+$\gamma_0=2{,}211\cdot10^5$ m/(A·s), $m(0)=(0{,}6,0,0{,}8)$
+i $t=2$ ps sprawdzamy wektor, normę, fazę i tłumienie z końcowego $m$.
+Dla $\phi=\gamma_0 H_z t/(1+\alpha^2)$ współrzędna
+$m_z=\tanh(\operatorname{atanh}(0{,}8)+\alpha\phi)$,
+a $m_x+i m_y=\sqrt{1-m_z^2}\exp(i\phi)$.
+Miary błędu i rozproszona energia są nieujemne. Walidator odtwarza resztę
+z pracy i energii w J według §4.6. Sprawdza osobno budżet fizyczny
+i zgodność deklaracji w granicach zaokrąglenia arytmetyki FP64.
+
+Zakres dowodu obejmuje makrospinę, mod wymiany, szybki mod i przejście
+Relax → Run. W formacie v1 mod wymiany sprawdza stały krok i rząd
+zbieżności. Pozostałe trzy próby, w tym bilans energii po relaksacji,
+dotyczą kroku adaptacyjnego. Tego bilansu nie przenosimy na stały krok.
+Dla próby bez pracy źródeł zmiana energii i jej budżet w podsumowaniu
+muszą odpowiadać tym samym danym w Relax → Run. Wymagamy dodatniego
+kroku oraz jednostkowych wektorów w czterech węzłach przed i po kroku
+z tolerancją normy $10^{-10}$.
+Promocja wymaga związania zakresu, bramek i tożsamości
+wejść runtime z zawartością sprawdzonego artefaktu. Skrót snapshotu
+źródeł i skrót wejść runtime identyfikują odrębne zbiory danych.
+Sam nagłówek lub porównanie dwóch wyników nie stanowi kwalifikacji.
+Na GPU sprawdzamy też wykonanie wymaganych operacji dla planu przekazania
+stanu. Stanu kwalifikacji nie podnosimy bez pełnego dowodu.
+
+### 4.8 Zakres kwalifikacji algebraicznej RK45
+
+Dziesięć wpisów obejmuje stały i adaptacyjny krok dla FEM CPU i GPU FP64
+oraz FDM CPU FP64, CUDA FP64 i CUDA FP32. W tej próbie
+$\mathbf m(0)=(1,0,0)$, $\alpha=0{,}1$, $M_s=8\cdot10^5$ A/m,
+$H_z=8\cdot10^5$ A/m i $\gamma_0=2{,}211\cdot10^5$ m/(A·s).
+Wyłączamy pozostałe oddziaływania. Dla
+$\omega=\gamma_0 H_z/(1+\alpha^2)$ i $T=1{,}6/\omega$ rozwiązanie ma postać
+
+$$
+\mathbf m(t)=\left(
+\frac{\cos(\omega t)}{\cosh(\alpha\omega t)},
+\frac{\sin(\omega t)}{\cosh(\alpha\omega t)},
+\tanh(\alpha\omega t)
+\right).
+$$
+
+Energia Zeemana wynosi $E_Z=-\mu_0 M_s V H_z m_z$ w J. Objętość $V$
+to $(2\,\mathrm{nm})^3$ dla komórki FDM lub $(12\,\mathrm{nm})^3/6$
+dla czworościanu FEM. Wykonujemy ten sam przypadek na CPU i GPU.
+Dla stałego kroku sprawdzamy $T/N$ przy $N=4,8,16$ w FP64
+i $N=1,2,4$ w FP32. W FP32 drobniejszy podział zaciera rząd metody
+przez błąd zaokrąglenia. Powyżej progu zaokrągleń wymagamy
+$\log_2(e_N/e_{2N})\geq4$ dla błędu wektora $e_N$ na końcu przedziału.
+Osobno sprawdzamy dokładne warunki rzędu 5 i 4 obu formuł Dormanda–Prince'a.
+Krok adaptacyjny startuje od $T/2$ i musi wykazać odrzucenie próby.
+Progi dla normy, energii i błędu końcowego określa
+[walidator pomiaru](../../scripts/validate_llg_rk45_lane_evidence.py).
+
+Przed promocją wymagamy jednego kompletnego zestawu pomiarów, zgodności
+ze źródłami na początku i na końcu przebiegu, zgodności identyfikatora
+kompilacji w pomiarach oraz porównania CPU/GPU. Pomiary ze zmodyfikowanego
+drzewa służą wyłącznie diagnostyce. Wpis `algebra_validated` obejmuje
+współczynniki, zbieżność i tę próbę makrospinową. Osobnej weryfikacji
+wymagają niejednorodne konfiguracje oddziaływań, pełny zakres fizyki
+oraz wydanie produkcyjne. Archiwalny wynik pozostaje czytelny po zmianie
+kodu. Przypisanie go do wykonywanego programu wymaga zgodności źródeł,
+artefaktu i konfiguracji kompilacji. Skrót konfiguracji obejmuje obraz
+narzędzi, architekturę CUDA, profil i flagi kompilatorów przekazane
+zarządzanej recepcie. Recepta Make i jej powłoka wchodzą do skrótu
+źródeł. Test zgodnej kompilacji z zakwalifikowanym zestawem wymaga
+rozpoznania wszystkich dziesięciu wpisów. Zmiana flag lub architektury
+unieważnia ich zastosowanie do nowego programu.
+
+### 4.9 Krótka odpowiedź dynamiczna RKKY
+
+Dla dwóch warstw o grubości 2 nm i przekładki 1 nm używamy energii
+powierzchniowej z [noty 0104](0104-material-regions-parameter-fields-and-interface-couplings.md).
+W parze o $\mathbf m_1=(1,0,0)$ i $\mathbf m_2=(0{,}6,0{,}8,0)$
+współczynnik $J_1+2J_2(\mathbf m_1\cdot\mathbf m_2)$ jest ujemny dla
+$J_1=-0{,}5$ i $J_2=-0{,}1$ mJ/m². Znak precesji wymaga początkowego
+wzrostu średniej składowej $m_{1z}$ i spadku $m_{2z}$. Próbę RK4
+z 12 krokami po $2^{-47}$ s zestawiamy z przebiegiem o $J_1=J_2=0$.
+Porównujemy przyrost, wektory końcowe i energię na CPU i GPU osobno
+w obrębie każdej dyskretyzacji. Ten test nie określa dokładności map
+przestrzennych sprzężenia ani długookresowej dynamiki przełączania.
+
 (validation)=
 
 ## 5. Validation strategy
@@ -745,6 +880,12 @@ same energy-balance class and validator on both lanes.
 - zero/subnormal/NaN/Inf stage injection and full rollback;
 - demag nonconvergence rejection for CPU, periodic, GPU, and hybrid solves;
 - exact trace replay of controller decisions.
+
+The managed LLG test compares even the floating-point attempt fields and final
+state bit for bit within one lane. Its FEM qualification processes use one host
+thread for OpenMP and BLAS to fix reduction ordering. This does not change the
+production thread policy, prove multithreaded reproducibility or require
+bitwise equality between CPU and GPU.
 
 ### 5.2 Analytical checks
 
@@ -914,6 +1055,8 @@ increment, while each relaxation must independently hold a strict certificate.
 | `native/include/fullmag_adaptive_step_decision.hpp` | `decide` | Implement the shared order-aware scalar adaptive timestep decision. |
 | `crates/fullmag-ir/src/study.rs` | `AdaptiveTimeStepIR` | Preserve requested adaptive-timestep policy in ProblemIR. |
 | `crates/fullmag-ir/src/validation.rs` | `validate_adaptive_timestep` | Reject invalid adaptive settings and incompatible integrators. |
+| `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `PausedLlg` | Zachowanie etapu i planu wraz z tożsamością właściwego solvera podczas pauzy. |
+| `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `llg_pause_retains_thermal_stream_and_rejects_lost_runtime` | Odrzucenie wznowienia po utracie solvera i kontrola ziarna oraz przesunięcia. |
 | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | Expose the public study-level solver authoring API. |
 | `backends/fem/tests/llg_rhs_contract.cpp` | `llg_rhs_uses_llg_gilbert_form_and_nodewise_damping` | Check the FEM LLG RHS convention and nodewise damping behavior. |
 | `backends/fem/tests/adaptive_dt_contract.cpp` | `adaptive_error_norm_uses_nodewise_vector_l2_scale` | Check the adaptive vector-error norm against nodewise golden expectations. |

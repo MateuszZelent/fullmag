@@ -165,7 +165,7 @@ pub(crate) fn load_defaults_with_policy(
     }
 }
 
-fn default_settings_for_policy(
+pub(crate) fn default_settings_for_policy(
     policy: &DataRootPolicy,
 ) -> Result<OutputStorageDefaultsRequest, ApiError> {
     let output_parent = policy

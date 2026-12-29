@@ -75,7 +75,7 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
         self.ids = ["py-10-1", "py-10-2"]
         for i, alpha in enumerate((1., 0.)):
             mag = SimpleNamespace(name="film", geometry=SimpleNamespace(size=(32e-9, 20e-9, 6e-9)),
-                                  material=SimpleNamespace(alpha=alpha, Ms=1e6, A=1e-11, Ku1=1e6, anisU=(0, 0, 1)),
+                                  material=SimpleNamespace(alpha=alpha, Ms=1e6, A=1e-20, Ku1=1e6, anisU=(0, 0, 1)),
                                   m0=SimpleNamespace(value=direction))
             dynamics = LLG(integrator="rk4", fixed_timestep=20e-15, gamma=GAMMA)
             problem = SimpleNamespace(magnets=[mag], energy=[type("Exchange", (), {})()],
@@ -83,7 +83,7 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
             self.reset = (SimpleNamespace(object_id="film", region_id=None, initializer=mag.m0),)
             self.stages.append(SimpleNamespace(stage_id=f"run_{i}", problem=problem,
                                                default_until_seconds=1e-9, magnetization_assignments=self.reset if i else ()))
-            material = {"damping": alpha, "saturation_magnetisation": 1e6, "exchange_stiffness": 1e-11,
+            material = {"damping": alpha, "saturation_magnetisation": 1e6, "exchange_stiffness": 1e-20,
                         "uniaxial_anisotropy_ku1": 1e6, "anisotropy_axis": [0., 0., 1.]}
             self.plans.append({"backend_plan": {"kind": "fdm", "material": material,
                                                 "grid": {"cells": [32, 10, 2]}, "cell_size": [1e-9, 2e-9, 3e-9],

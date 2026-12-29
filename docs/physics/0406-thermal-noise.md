@@ -165,6 +165,69 @@ half-kick of the mechanical Langevin bath, that index is mixed first and its
 result replaces $s$. Combining both products in one exclusive-or would give
 equal keys to different index pairs.
 
+### 2.1 Statistical checks of realized fields
+
+The Brown field contract checks each solver/device lane using 256 magnetic
+cells or nodes over 256 successive accepted intervals (65,536 samples per
+Cartesian component). For a fixed seed, require absolute mean divided by
+sigma at most 0.03, variance divided by sigma squared in [0.95, 1.05], and
+absolute Pearson correlation at most 0.03 for xy, xz, yz and for lag one
+within each component. The checks use realized fields and report measured
+statistics. Rejected trials reuse the same interval and do not add samples.
+These finite sample gates test the generator and scaling; they do not establish
+full physical qualification or bitwise equality between devices.
+
+### 2.2 Stream identity and continuation
+
+FEM CPU stream version 2 derives the seed for its `mt19937_64` engine as
+$K_n=\mathcal S(s\oplus\mathcal S(n))$, where $s$ is the resolved
+64-bit seed and $n$ is the zero-based accepted interval index. Here
+$\mathcal S$ is the SplitMix64 mixing function including its increment.
+The ordered construction separates seed and interval roles. For a fixed seed,
+distinct interval indices yield distinct engine keys. Different seed/index
+pairs can still map to the same 64-bit key. Historical FEM CPU streams used
+$\mathcal S(\mathcal S(s)\oplus\mathcal S(n))$ and therefore repeated keys
+for swapped pairs and on the diagonal. Replaying a historical realization
+requires its original implementation and standard-library normal distribution.
+
+W wielowarstwowym FDM dla zachowanego układu warstw każdy strumień
+korzysta z własnego klucza warstwy oraz wspólnego numeru przedziału.
+Po przejściu między etapami Run na CPU i CUDA numer tego przedziału
+jest sumą przesunięcia z poprzedniego etapu i liczby kroków przyjętych
+lokalnie. Pierwsza próbka stanu ma numer kroku zero. Zmiana liczby
+zapisywanych wierszy nie może zmieniać przesunięcia. Test z dwiema
+warstwami MTJ porównuje pięć kroków z podziałem na dwa i trzy kroki
+dla ustalonego ziarna oraz ziarna już pobranego z entropii.
+
+For single-grid FDM and FEM time evolution, the next accepted thermal index
+must fit in an unsigned 64-bit counter. An exhausted stream fails before
+starting a trial, preserving the previous accepted state.
+A continuous sequence of Run stages carries the resolved seed and the next
+accepted thermal interval into the following stage when the requested seed
+policy is unchanged. A reused FEM session must start at the same interval
+as a freshly created session bound to that continuation, even though its
+local stage counter starts at zero.
+An explicit seed change, a reset or a separately started
+run begins a new stream. Rejected trials reuse the interval draw. Restoring a
+solver checkpoint retains its own saved counter and seed. For an in-process UI pause, continuation must retain the backend's accepted
+thermal counter and resolved seed together with its integrator caches and the
+next proposed timestep. A pause is a boundary between accepted steps; it does
+not consume a thermal interval. A new stage starts with its authored timestep
+policy even if the physical backend is reused. Replacing the backend or the
+magnetization is not an exact resume and must be rejected as such. Process
+recovery uses the separate solver checkpoint contract.
+
+The thermal counter
+is independent of the output sampling cadence and of the physical clock.
+The recorded generator identity is lane-specific and does not promise bitwise
+replay across devices, standard libraries or generator versions.
+
+For FEM CPU, the nodal moment weights are fixed by the imported mesh, magnetic
+mask and saturation magnetization. Their cached assembly is valid for that
+material realization's lifetime and must be invalidated when any of these
+inputs is reimported. Temperature and timestep change the sigma scaling and
+do not require reassembling the weights.
+
 There is no current deterministic thermal energy term:
 
 ```{math}
@@ -499,6 +562,19 @@ and verified code/test symbols.
 
 | Claim | Repository path | Stable symbol | Responsibility |
 |---|---|---|---|
+| Pauza FEM | `crates/fullmag-runner/src/interactive_runtime.rs` | `paused_fem_thermal_resume_preserves_stream` | sprawdza ciągłość szumu na CPU i GPU |
+| Statystyki FDM CUDA | `backends/fdm/tests/thermal_brown_contract_statistics.cpp` | `main` → `sample_gpu` | mierzy wariancję i korelacje dla FP32 oraz FP64 |
+| Statystyki FEM CUDA | `backends/fem/tests/thermal_brown_contract_statistics.cpp` | `main` → `sample_gpu` | mierzy statystyki generatora GPU |
+| Statystyki FDM CPU | `crates/fullmag-engine/tests/thermal_brown_statistics.rs` | `thermal_brown_fdt_and_correlations` | bada rzeczywiste pole termiczne |
+| Pauza w sesji | `crates/fullmag-runner/src/interactive/runtime.rs` | `resume_paused_stage` | wznawia pracę z zachowanym stanem solvera |
+| Adaptacja FDM CPU | `crates/fullmag-runner/src/interactive_runtime.rs` | `paused_fdm_adaptive_resume_preserves_next_dt_and_error` | porównuje krok i kontroler po wznowieniu |
+| Szum FDM CPU | `crates/fullmag-runner/src/interactive_runtime.rs` | `paused_fdm_thermal_resume_preserves_stream` | porównuje kolejne przedziały termiczne |
+| Złącze MTJ | `crates/fullmag-runner/tests/mtj_m3_3b_multilayer_fdm_thermal.rs` | `m3_3b_multilayer_thermal_preserves_stream_between_runs` | sprawdza zachowanie strumienia przy podziale na etapy |
+| Adaptacja FDM CUDA | `crates/fullmag-runner/src/interactive_runtime.rs` | `paused_fdm_cuda_adaptive_resume_preserves_next_dt_and_error` | kontroluje propozycję pierwszego kroku po pauzie |
+| Szum FDM CUDA | `crates/fullmag-runner/src/interactive_runtime.rs` | `paused_fdm_cuda_thermal_resume_preserves_stream` | sprawdza stan i ciągłość kursora termicznego |
+| Adaptacja FEM | `crates/fullmag-runner/src/interactive_runtime.rs` | `paused_fem_adaptive_resume_preserves_next_dt_and_error` | kontroluje regulator po wznowieniu na CPU i GPU |
+| Statystyki FEM CPU | `backends/fem/tests/thermal_brown_contract_statistics.cpp` | `main` → `sample_cpu` | mierzy faktyczne pole termiczne w węzłach |
+| Warstwy FDM CPU | `crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs` | `MultilayerThermalStepGuard` | uwzględnia globalny numer przedziału w każdym strumieniu |
 | Public term and IR serialization | `packages/fullmag-py/src/fullmag/model/energy.py` | `class ThermalNoise` | validates temperature/seed and emits `thermal_noise` |
 | Problem-level consistency | `packages/fullmag-py/src/fullmag/model/problem.py` | `class Problem` | validates top-level temperature, duplicates, and conflicts |
 | IR term | `crates/fullmag-ir/src/study.rs` | `EnergyTermIR` | serializes temperature and optional seed |

@@ -23,6 +23,11 @@ from scipy.linalg import eigvalsh
 from scipy.optimize import linear_sum_assignment
 
 if __package__:
+    from ._zarr_rows import zarr_row_bytes
+else:
+    from _zarr_rows import zarr_row_bytes
+
+if __package__:
     from ._fem_execution_attestation import (
         require_fem_execution,
         require_hill_device,
@@ -204,14 +209,12 @@ def read_frc_frames(
     width = 3 * expected_nodes
     require(array_meta.get("zarr_format") == 2, "unsupported FRC Zarr format")
     require(array_meta.get("shape") == [phase_count, width], "FRC phase-array shape changed")
-    require(array_meta.get("chunks") == [1, width], "FRC phase-array chunk layout changed")
     require(array_meta.get("dtype") == "<f8" and array_meta.get("order") == "C", "FRC phase-array encoding changed")
     require(array_meta.get("compressor") is None and array_meta.get("filters") is None, "FRC phase array is compressed unexpectedly")
     frames: list[list[list[float]]] = []
     digest = hashlib.sha256()
     for phase in range(phase_count):
-        chunk = (array_dir / f"{phase}.0").read_bytes()
-        require(len(chunk) == width * 8, f"phase {phase} has the wrong FRC chunk length")
+        chunk = zarr_row_bytes(array_dir, phase)
         digest.update(chunk)
         values = [value[0] for value in struct.iter_unpack("<d", chunk)]
         frame = [values[3 * node : 3 * node + 3] for node in range(expected_nodes)]

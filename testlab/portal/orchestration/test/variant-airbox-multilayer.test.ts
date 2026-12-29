@@ -151,7 +151,7 @@ test("applies coupled airbox scaling across Box, Cylinder, Sphere, and Ellipsoid
     {
       name: "ellipsoid",
       expr: "fm.Ellipsoid(20.0e-9, 15.0e-9, 10.0e-9)",
-      expectedSizeAtS4Robin: "size=(2.4e-7, 1.8e-7, 1.2e-7)",
+      expectedSizeAtS4Robin: "size=(2.4e-7, 1.8e-7, 1.8e-7)",
     },
   ];
 

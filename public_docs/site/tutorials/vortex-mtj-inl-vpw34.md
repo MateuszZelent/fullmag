@@ -29,7 +29,7 @@ exchange across the spacers.
 | Functional layer | Thickness ($\mathrm{nm}$) | Role in `VPW34-TJ8562` | Primary FullMag construct |
 | --- | --- | --- | --- |
 | `saf_pl` (`CoFe30`) | $2.0$ | Exchange-biased pinned SAF layer on `6 IrMn` | `fm.ExchangeBiasInterface` |
-| `Ru` spacer | $0.825$ | Antiferromagnetic RKKY SAF coupling | `study.couplings.rkky` ($J_1 < 0$) |
+| `Ru` spacer | $0.825$ | Antiferromagnetic RKKY SAF coupling | `study.couplings.interlayer_exchange` ($J_1 < 0$) |
 | `saf_rl` (`CoFe40B20`) | $2.6$ | SAF reference layer interfacing MgO barrier | `TunnelBarrierInterface.reference_side` |
 | `MgO` tunnel barrier | $1.0$ | BDR tunneling conductance, TMR, and voltage STT | `fm.TunnelBarrierInterface` |
 | `free_cofeb` (`CoFe40B20`) | $2.0$ | Interfacial PMA + VCMA active free sublayer | `fm.InterfacialAnisotropy` |
@@ -106,7 +106,7 @@ study.couplings.interlayer_exchange(
 study.couplings.rkky(
     free_cofeb.surface("top"),
     free_cfsb.surface("bottom"),
-    J1=1.20e-3,
+    J1=1.20e-3, execution="iec_v1",
     coupling_id="rkky_free_ta",
 )
 

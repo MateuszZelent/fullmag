@@ -40,6 +40,13 @@ pub const SESSION_SCOPE_HEADER: &str = "x-fullmag-session-scope";
 
 const MAX_POOLS_IN_REGISTRY: usize = 128;
 const MAX_POOL_WORKERS: usize = 32;
+pub(super) const MIN_PCSS_CPUS: u32 = 10;
+pub(super) const MIN_PCSS_MEMORY_GB: u32 = 24;
+
+pub(super) fn meets_pcss_resource_minimum(num_cpus: u32, memory_gb: u32) -> bool {
+    num_cpus >= MIN_PCSS_CPUS && memory_gb >= MIN_PCSS_MEMORY_GB
+}
+
 pub(super) const MAX_POOL_TASKS: usize = 1000;
 pub(super) const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_INPUT_FILE_BYTES: usize = 128 * 1024 * 1024;
@@ -1405,9 +1412,12 @@ impl PoolManager {
                 "max_workers must be between 1 and 32.",
             ));
         }
-        if !(1..=256).contains(&req.num_cpus) || !(1..=2048).contains(&req.memory_gb) {
+        if !meets_pcss_resource_minimum(req.num_cpus, req.memory_gb)
+            || req.num_cpus > 256
+            || req.memory_gb > 2048
+        {
             return Err(invalid_pool_request(
-                "num_cpus (1..=256) or memory_gb (1..=2048) is out of range.",
+                "New PCSS pools require 10..=256 CPUs and 24..=2048 GB of memory.",
             ));
         }
         if !is_valid_slurm_time_limit(&req.time_limit) {
@@ -2951,7 +2961,7 @@ where
         return Err(invalid_artifact("Artifact SHA-256 mismatch"));
     }
     file.flush().await.map_err(failure)?;
-    file.sync_all().await.map_err(failure)?;
+    file.sync_data().await.map_err(failure)?;
     drop(file);
     pending.persist(target).map_err(|e| failure(e.error))?;
     sync_output_directory(directory).map_err(failure)?;
@@ -3675,7 +3685,66 @@ pub(super) fn read_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec
     Ok(buf)
 }
 
-fn prepare_output_file(
+/// Keep an open handle to the private file until the verified stream commits.
+/// Both the shared runner and the project queue split the writer from the
+/// rename operation. Neither should have to remember a separate ACL step.
+pub(super) struct ResultTransfer(fs::File, PendingResult);
+
+impl ResultTransfer {
+    pub(super) fn into_parts(self) -> (fs::File, PendingResult) {
+        (self.0, self.1)
+    }
+}
+
+pub(super) struct PendingResult(tempfile::NamedTempFile);
+
+impl PendingResult {
+    pub(super) fn persist(self, target: PathBuf) -> Result<fs::File, tempfile::PersistError> {
+        self.persist_with(target, super::result_access::publish)
+    }
+
+    fn persist_with(
+        self,
+        target: PathBuf,
+        admit: impl FnOnce(&fs::File) -> std::io::Result<()>,
+    ) -> Result<fs::File, tempfile::PersistError> {
+        let pending = self.0;
+        // Never follow a replacement path or grant access to a different file.
+        // Leave an unrecognized entry alone, even when the error is dropped.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let same_file = pending.as_file().metadata().and_then(|fd| {
+                let entry = fs::symlink_metadata(pending.path())?;
+                if !entry.is_file() || (entry.dev(), entry.ino()) != (fd.dev(), fd.ino()) {
+                    return Err(std::io::Error::other("Result transfer file was replaced"));
+                }
+                Ok(())
+            });
+            if let Err(error) = same_file {
+                let mut pending = pending;
+                pending.disable_cleanup(true);
+                return Err(tempfile::PersistError { error, file: pending });
+            }
+        }
+        let file = pending.as_file();
+        if let Err(error) = admit(file).and_then(|()| file.sync_all()) {
+            return Err(tempfile::PersistError { error, file: pending });
+        }
+        pending.persist(target)
+    }
+}
+
+pub(super) fn prepare_output_file(
+    dest_dir: &Path,
+    file_name: &str,
+) -> std::io::Result<(ResultTransfer, PathBuf)> {
+    let (pending, target) = prepare_transfer_file(dest_dir, file_name)?;
+    let writer = pending.as_file().try_clone()?;
+    Ok((ResultTransfer(writer, PendingResult(pending)), target))
+}
+
+fn prepare_transfer_file(
     dest_dir: &Path,
     file_name: &str,
 ) -> std::io::Result<(tempfile::NamedTempFile, PathBuf)> {
@@ -3718,8 +3787,29 @@ pub(super) fn write_confined_output_atomic(
     file_name: &str,
     contents: &[u8],
 ) -> std::io::Result<()> {
-    let (mut file, target) = prepare_output_file(dest_dir, file_name)?;
+    persist_atomic(dest_dir, file_name, contents, false)
+}
+
+/// Only for user-facing results. Coordinator state stays private.
+pub(super) fn write_result_atomic(
+    dest_dir: &Path,
+    file_name: &str,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    persist_atomic(dest_dir, file_name, contents, true)
+}
+
+fn persist_atomic(
+    dest_dir: &Path,
+    file_name: &str,
+    contents: &[u8],
+    user_result: bool,
+) -> std::io::Result<()> {
+    let (mut file, target) = prepare_transfer_file(dest_dir, file_name)?;
     file.write_all(contents)?;
+    if user_result {
+        super::result_access::publish(file.as_file())?;
+    }
     file.as_file().sync_all()?;
     file.persist(target).map_err(|e| e.error)?;
     sync_output_directory(dest_dir)
@@ -3834,6 +3924,53 @@ mod tests {
 
     const TEST_CLI_TOKEN: &str = "A_valid_cli_token-123";
     const TEST_USER_ID: i64 = 17;
+
+    #[test]
+    fn pcss_resource_minimum_accepts_the_boundary_and_rejects_smaller_requests() {
+        assert!(meets_pcss_resource_minimum(10, 24));
+        assert!(meets_pcss_resource_minimum(256, 2048));
+        assert!(!meets_pcss_resource_minimum(9, 24));
+        assert!(!meets_pcss_resource_minimum(10, 23));
+        assert!(!meets_pcss_resource_minimum(0, 0));
+    }
+
+    #[test]
+    fn result_transfer_keeps_the_old_target_until_access_is_granted() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let target = dir.join("field");
+        fs::write(&target, b"old").unwrap();
+        let (output, path) = prepare_output_file(dir, "field").unwrap();
+        let (mut writer, pending) = output.into_parts();
+        writer.write_all(b"new").unwrap();
+        drop(writer);
+        let err = pending.persist_with(path, |file| {
+            assert_eq!(file.metadata()?.len(), 3);
+            assert_eq!(fs::read(&target)?, b"old");
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }).unwrap_err();
+        assert_eq!(err.error.kind(), std::io::ErrorKind::PermissionDenied);
+        drop(err);
+        assert_eq!(fs::read(target).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_transfer_does_not_publish_a_replaced_temporary_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (output, path) = prepare_output_file(dir, "field").unwrap();
+        let (mut writer, pending) = output.into_parts();
+        writer.write_all(b"real").unwrap();
+        drop(writer);
+        let staging = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        fs::remove_file(&staging).unwrap();
+        fs::write(&staging, b"replacement").unwrap();
+        assert!(pending.persist(path.clone()).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(staging).unwrap(), b"replacement");
+    }
 
     #[tokio::test]
     async fn artifact_stream_verifies_length_and_digest_before_atomic_publish() {
@@ -4472,7 +4609,7 @@ mod tests {
                             "project_id": 44,
                             "partition": "proxima-cpu",
                             "max_workers": 2,
-                            "num_cpus": 8,
+                            "num_cpus": 10,
                             "memory_gb": 32,
                             "time_limit": "01:00:00",
                             "requested_device": "gpu",
@@ -4506,8 +4643,8 @@ mod tests {
                             "project_id": 44,
                             "partition": "proxima",
                             "max_workers": 1,
-                            "num_cpus": 4,
-                            "memory_gb": 16,
+                            "num_cpus": 10,
+                            "memory_gb": 24,
                             "time_limit": "01:00:00",
                             "requested_device": "gpu",
                             "output_directory": "/tmp/unconfined-outside-root",
@@ -4573,7 +4710,7 @@ mod tests {
                             "project_id": 44,
                             "partition": "proxima",
                             "max_workers": 2,
-                            "num_cpus": 8,
+                            "num_cpus": 10,
                             "memory_gb": 64,
                             "time_limit": "02:00:00",
                             "requested_device": "gpu",
@@ -4739,8 +4876,8 @@ mod tests {
                             "project_id": 44,
                             "partition": "proxima-cpu",
                             "max_workers": 1,
-                            "num_cpus": 4,
-                            "memory_gb": 16,
+                            "num_cpus": 10,
+                            "memory_gb": 24,
                             "time_limit": "01:00:00",
                             "requested_device": "cpu",
                             "tasks": [

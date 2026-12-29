@@ -237,6 +237,205 @@ mod recovery_tests {
         }
     }
 
+    fn promote_preparation(fixture: &RecoveryFixture) -> FmsPreparationResourceLease {
+        let now = chrono::Utc::now();
+        let lease = FmsPreparationResourceLease {
+            schema_version: fullmag_session::FMS_PREPARATION_RESOURCE_LEASE_SCHEMA.into(),
+            run_id: "run-1".into(),
+            task_id: "task-1".into(),
+            resource_id: "prep.cpu".into(),
+            preparation_attempt_id: "prep-attempt-1".into(),
+            lease_token: "prep-lease-1".into(),
+            budget: fixture.budget.clone(),
+            state: FmsResourceLeaseState::Active,
+            acquired_at: now,
+            heartbeat_at: now,
+            heartbeat_sequence: 0,
+            released_at: None,
+            host_launch_binding: Some(fixture.ledger.worker_launch_binding().unwrap()),
+        };
+        fixture.store.commit_run_catalog(&FmsRunCatalog {
+            schema_version: FMS_RUN_CATALOG_SCHEMA.into(),
+            run_id: lease.run_id.clone(),
+            revision: 1,
+            updated_at: now,
+            tasks: vec![FmsTaskCatalogEntry {
+                task_id: lease.task_id.clone(),
+                input_fingerprint: "a".repeat(64),
+                lifecycle: FmsTaskLifecycle::Accepted,
+                readiness: FmsTaskReadiness::Blocked {
+                    reason: fullmag_session::FMS_TASK_AWAITING_PREPARATION_REASON.into(),
+                },
+                observation: None,
+                attempt_id: None,
+                ownership_epoch: None,
+                resolved_input_fingerprint: None,
+                artifact_ids: Vec::new(),
+                resource_id: None,
+                coordinator_watermark: None,
+                coordinator_genesis: None,
+            }],
+        }).unwrap();
+        let pool = FmsPreparationResourcePool {
+            schema_version: fullmag_session::FMS_PREPARATION_RESOURCE_POOL_SCHEMA.into(),
+            pool_id: "prep".into(),
+            generation: 1,
+            resources: fixture.config.preparation_resources.clone(),
+        };
+        fixture.store.commit_preparation_resource_pool(0, &pool).unwrap();
+        let request = crate::host_allocation::host_request_for_preparation_lease(
+            &fixture.store, &fixture.ledger, &lease, &BTreeSet::new(),
+        ).unwrap();
+        assert!(fixture.ledger.try_commit_preparation_resource_lease_from_pool(
+            &request, &fixture.store, &pool.pool_id, pool.generation, 0, &lease,
+        ).unwrap().is_some());
+        fixture.store.read_preparation_resource_lease(
+            &lease.run_id, &lease.resource_id, &lease.lease_token,
+        ).unwrap().unwrap()
+    }
+
+    #[test]
+    fn preparation_prelaunch_live_candidate_does_not_take_the_store_writer() {
+        let fixture = recovery_fixture();
+        let lease = promote_preparation(&fixture);
+        let other_handle = SessionStore::open_existing(fixture.store.root()).unwrap();
+        let _writer = other_handle.write_transaction().unwrap();
+        assert_eq!(fixture.context.reconcile_released_store_reservations(&fixture.store).unwrap(), 0);
+        assert!(fixture.store.list_active_preparation_resource_leases().unwrap().contains(&lease));
+    }
+
+    #[test]
+    fn preparation_prelaunch_stop_after_release_accepts_only_the_exact_no_spawn_proof() {
+        let fixture = recovery_fixture();
+        let lease = promote_preparation(&fixture);
+        let ledger = &fixture.ledger;
+        let store = &fixture.store;
+        let reconcile = |expected: &FmsPreparationResourceLease| {
+            fixture.context.reconcile_cancelled_preparation_before_spawn(store, expected)
+        };
+        assert!(!reconcile(&lease).unwrap());
+        store
+            .request_task_cancellation_intent(
+                &lease.run_id, &lease.task_id, "stop-preflight", 1, "stop before launch",
+            )
+            .unwrap();
+        assert!(ledger
+            .project_unclaimed_task_cancellation(store, &lease.run_id, &lease.task_id)
+            .unwrap());
+        assert_eq!(fixture.context.reconcile_released_store_reservations(store).unwrap(), 1);
+        // The scheduler still owns the original Active snapshot.
+        assert!(reconcile(&lease).unwrap());
+        assert!(reconcile(&lease).unwrap());
+        let mut stale = lease.clone();
+        stale.preparation_attempt_id.push('x');
+        assert!(reconcile(&stale).is_err());
+        assert!(store.list_preparation_process_launches(&lease.run_id).unwrap().is_empty());
+        assert!(store.list_preparation_process_exit_receipts(&lease.run_id).unwrap().is_empty());
+
+        let mut stale = lease.clone();
+        stale.budget.memory_bytes += 1;
+        assert!(reconcile(&stale).is_err());
+    }
+
+    fn preparation_launch(lease: &FmsPreparationResourceLease) -> fullmag_session::FmsPreparationProcessLaunch {
+        fullmag_session::FmsPreparationProcessLaunch {
+            schema_version: fullmag_session::FMS_PREPARATION_PROCESS_LAUNCH_SCHEMA.into(),
+            launch_id: "prep-launch-stop".into(),
+            run_id: lease.run_id.clone(),
+            task_id: lease.task_id.clone(),
+            preparation_attempt_id: lease.preparation_attempt_id.clone(),
+            resource_id: lease.resource_id.clone(),
+            lease_token: lease.lease_token.clone(),
+            lease_heartbeat_sequence: lease.heartbeat_sequence,
+            supervisor_process_id: 41,
+            supervisor_start_token: Some("fixture-publisher".into()),
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn preparation_prelaunch_retry_observes_only_an_unused_permit_for_the_exact_intent() {
+        let fixture = recovery_fixture();
+        let store = &fixture.store;
+        let lease = promote_preparation(&fixture);
+        let launch = preparation_launch(&lease);
+        let retry = |candidate: &FmsPreparationResourceLease| fixture.context.preparation_intent_can_wait(store, candidate).unwrap();
+        assert!(!retry(&lease));
+        store.commit_preparation_process_launch(&launch).unwrap();
+        assert!(retry(&lease));
+        let mut other = lease.clone();
+        other.preparation_attempt_id.push('x');
+        assert!(!retry(&other));
+        other = lease.clone();
+        other.budget.memory_bytes += 1;
+        assert!(!retry(&other));
+        fixture.ledger.authorize_preparation_launch(
+            store, &lease, &launch, Some("fixture-current".into()),
+        ).unwrap();
+        assert!(!retry(&lease));
+        assert!(fixture.ledger.authorize_preparation_launch(
+            store, &lease, &launch, Some("fixture-current".into()),
+        ).is_err());
+    }
+
+    #[test]
+    fn preparation_prelaunch_stop_between_intent_and_authorization_does_not_invent_an_exit() {
+        let fixture = recovery_fixture();
+        let lease = promote_preparation(&fixture);
+        let launch = preparation_launch(&lease);
+        let store = &fixture.store;
+        store.commit_preparation_process_launch(&launch).unwrap();
+        let revision = store.read_run_catalog(&lease.run_id).unwrap().unwrap().revision;
+        store
+            .request_task_cancellation_intent(
+                &lease.run_id, &lease.task_id, "stop-at-gate", revision, "stop before launch",
+            )
+            .unwrap();
+        assert!(!fixture.context.preparation_intent_can_wait(store, &lease).unwrap());
+        assert!(fixture.context
+            .reconcile_cancelled_preparation_before_spawn(store, &lease)
+            .unwrap());
+        assert!(fixture.ledger
+            .authorize_preparation_launch(store, &lease, &launch, Some("fixture-current".into()))
+            .is_err());
+        assert_eq!(store.list_preparation_process_launches(&lease.run_id).unwrap(), vec![launch]);
+        assert!(store.list_preparation_process_exit_receipts(&lease.run_id).unwrap().is_empty());
+        assert_eq!(store.read_run_catalog(&lease.run_id).unwrap().unwrap().tasks[0].lifecycle,
+            fullmag_session::FmsTaskLifecycle::Cancelled);
+    }
+
+    #[test]
+    fn preparation_prelaunch_unexplained_release_is_not_cancellation() {
+        let fixture = recovery_fixture();
+        let lease = promote_preparation(&fixture);
+        fixture.store.release_preparation_resource_lease(&lease).unwrap();
+        assert!(!fixture.context
+            .reconcile_cancelled_preparation_before_spawn(&fixture.store, &lease)
+            .unwrap());
+    }
+
+    #[test]
+    fn preparation_prelaunch_allocation_retries_the_contended_ledger_read() {
+        let fixture = recovery_fixture();
+        let lease = promote_preparation(&fixture);
+        let binding = lease.host_launch_binding.as_ref().unwrap();
+        let holder_store = SessionStore::open(&binding.ledger_root).unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_store.write_transaction().unwrap();
+            sender.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+        receiver.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let request = crate::host_allocation::host_request_for_preparation_lease(
+            &fixture.store, fixture.context.ledger(), &lease, &BTreeSet::new(),
+        );
+        holder.join().unwrap();
+        let request = request.unwrap();
+        assert_eq!(request.identity.lease_token, lease.lease_token);
+        assert_eq!(request.identity.task_id, lease.task_id);
+    }
+
     #[test]
     fn host_admission_retries_when_ledger_writer_is_temporarily_busy() {
         let fixture = recovery_fixture();
@@ -916,12 +1115,14 @@ mod recovery_tests {
             Some(&fixture.ledger.worker_launch_binding().unwrap())
         );
 
+        let read = fixture.store.read_transaction().unwrap();
         let application_claim = crate::load_current_task_claim(
             &fixture.store,
             &fullmag_application::RunId::parse(&fixture.request.identity.run_id).unwrap(),
             &fixture.request.identity.task_id,
         )
         .unwrap();
+        drop(read);
         let task = fullmag_application::TaskRecord {
             run_id: application_claim.run_id.clone(),
             task_id: application_claim.task_id.clone(),
@@ -1203,12 +1404,12 @@ impl HostRuntimeAdmission {
     fn current_compute_snapshot_or_failure(
         &self,
     ) -> Result<std::result::Result<ComputeNodeSnapshot, ComputeNodeAdmissionFailure>> {
-        if let Some(expected) = self.runtime_generation_sha256.as_deref() {
-            crate::retry_store_writer_busy(|| self.ledger.validate_runtime_generation(expected))?;
-        }
-        let Some(snapshot) =
-            crate::retry_store_writer_busy(|| self.ledger.read_compute_node_snapshot())?
-        else {
+        let (snapshot, active_owner) = crate::retry_store_writer_busy(|| {
+            self.ledger.read_compute_node_snapshot_with_owner(
+                self.runtime_generation_sha256.as_deref(),
+            )
+        })?;
+        let Some(snapshot) = snapshot else {
             return Ok(Err(ComputeNodeAdmissionFailure::Unavailable(
                 "compute-node snapshot is missing".into(),
             )));
@@ -1227,9 +1428,7 @@ impl HostRuntimeAdmission {
                 snapshot.schema_version, COMPUTE_NODE_SNAPSHOT_SCHEMA_V2
             ))));
         }
-        let Some(active_owner) =
-            crate::retry_store_writer_busy(|| self.ledger.active_inventory_owner())?
-        else {
+        let Some(active_owner) = active_owner else {
             return Ok(Err(ComputeNodeAdmissionFailure::Unavailable(
                 "shared host inventory owner is not active".into(),
             )));
@@ -1680,8 +1879,8 @@ impl HostRuntimeAdmission {
     /// Closed/Cancelled worker may finish its interrupted local release; other
     /// active leases and absent exit proofs never authorize capacity recovery.
     pub fn reconcile_released_store_reservations(&self, store: &SessionStore) -> Result<usize> {
-        use fullmag_session::host_resource_ledger::HostReservationOwner;
-        use fullmag_session::FmsResourceLeaseState;
+        use fullmag_session::host_resource_ledger::{HostReservationOwner, HostWorkerLaunchGate};
+        use fullmag_session::{FmsResourceLeaseState, FmsTaskLifecycle};
 
         let store_id = HostResourceLedger::store_id(store.root())?;
         // Discovery does not authorize a release. Each release rechecks the
@@ -1768,15 +1967,26 @@ impl HostRuntimeAdmission {
                 HostReservationOwner::Preparation {
                     preparation_attempt_id,
                 } => {
-                    if self
-                        .ledger
-                        .release_cancelled_preparation_without_spawn(store, identity)
-                        .with_context(|| {
-                            format!(
-                                "reconciling cancelled preparation: run_id={}, resource_id={}, lease_token={}",
-                                identity.run_id, identity.resource_id, identity.lease_token,
-                            )
-                        })?
+                    // Avoid taking both writers on every poll for healthy
+                    // preparations. A missed race is retried on the next pass.
+                    // The candidate read never authorizes a release.
+                    let cancelled = matches!(
+                        &reservation.preparation_launch_gate,
+                        Some(HostWorkerLaunchGate::Pending | HostWorkerLaunchGate::Closed)
+                    ) && store.read_run_catalog(&identity.run_id)?.is_some_and(|catalog| {
+                        catalog.tasks.iter().any(|task| {
+                            task.task_id == identity.task_id
+                                && task.lifecycle == FmsTaskLifecycle::Cancelled
+                        })
+                    });
+                    if cancelled
+                        && self.ledger.release_cancelled_preparation_without_spawn(store, identity)
+                            .with_context(|| {
+                                format!(
+                                    "reconciling cancelled preparation: run_id={}, resource_id={}",
+                                    identity.run_id, identity.resource_id,
+                                )
+                            })?
                     {
                         reconciled += 1;
                         continue;
@@ -1928,6 +2138,148 @@ impl HostRuntimeAdmission {
         self.ensure_committed_request(&request)
     }
 
+    /// Observation only. A supervisor waiting for fresh inventory must repeat
+    /// the complete admission protocol before consuming the one-shot permit.
+    pub fn preparation_intent_can_wait(
+        &self,
+        store: &SessionStore,
+        lease: &FmsPreparationResourceLease,
+    ) -> Result<bool> {
+        use fullmag_session::host_resource_ledger::{
+            HostReservationIdentity, HostReservationOwner, HostWorkerLaunchGate,
+        };
+        if lease.state != fullmag_session::FmsResourceLeaseState::Active
+            || lease.host_launch_binding.is_none()
+            || store.read_preparation_resource_lease(
+                &lease.run_id, &lease.resource_id, &lease.lease_token,
+            )?.as_ref() != Some(lease)
+            || store.read_task_cancellation_intent(&lease.run_id, &lease.task_id)?.is_some()
+        {
+            return Ok(false);
+        }
+        let mut launches = store.list_preparation_process_launches(&lease.run_id)?
+            .into_iter().filter(|launch| {
+                launch.task_id == lease.task_id && launch.preparation_attempt_id == lease.preparation_attempt_id
+            });
+        let Some(launch) = launches.next() else { return Ok(false) };
+        launch.validate_for_lease(lease)?;
+        if launches.next().is_some() {
+            return Ok(false);
+        }
+        let identity = HostReservationIdentity {
+            store_id: HostResourceLedger::store_id(store.root())?,
+            run_id: lease.run_id.clone(),
+            task_id: lease.task_id.clone(),
+            resource_id: lease.resource_id.clone(),
+            owner: HostReservationOwner::Preparation {
+                preparation_attempt_id: lease.preparation_attempt_id.clone(),
+            },
+            lease_token: lease.lease_token.clone(),
+        };
+        let observed = self.ledger.read_observation_snapshot()?;
+        let mut matches = observed.reservations.iter().filter(|row| row.identity == identity);
+        Ok(matches.next().is_some_and(|row| {
+            row.state == HostResourceReservationState::Committed
+                && row.preparation_launch_gate == Some(HostWorkerLaunchGate::Pending)
+                && row.preparation_launch_owner.is_none()
+        }) && matches.next().is_none())
+    }
+
+    /// Resolve a Stop that raced an unstarted supervisor. A launch intent
+    /// alone is not a consumed permit. Only the exact durable no-spawn proof
+    /// lets the scheduler drop its original lease without recording an exit.
+    pub fn reconcile_cancelled_preparation_before_spawn(
+        &self,
+        store: &SessionStore,
+        expected: &FmsPreparationResourceLease,
+    ) -> Result<bool> {
+        use fullmag_session::host_resource_ledger::{HostReservationIdentity, HostReservationOwner};
+        use fullmag_session::FmsResourceLeaseState;
+
+        expected.validate()?;
+        if expected.state != FmsResourceLeaseState::Active || expected.host_launch_binding.is_none() {
+            bail!("preparation cancellation requires the supervisor's active host-bound lease");
+        }
+        let current = store
+            .read_preparation_resource_lease(
+                &expected.run_id,
+                &expected.resource_id,
+                &expected.lease_token,
+            )?
+            .context("preparation cancellation has no durable local lease")?;
+        let mut pinned = expected.clone();
+        pinned.state = current.state;
+        pinned.released_at = current.released_at;
+        if pinned != current {
+            bail!("preparation cancellation does not match the retained supervisor lease");
+        }
+        let run_id = &expected.run_id;
+        let task_id = &expected.task_id;
+        let intent = store.read_task_cancellation_intent(run_id, task_id)?;
+        let mut launches = store
+            .list_preparation_process_launches(run_id)?
+            .into_iter()
+            .filter(|launch| {
+                launch.task_id == *task_id
+                    && launch.preparation_attempt_id == expected.preparation_attempt_id
+            });
+        if let Some(launch) = launches.next() {
+            launch.validate_for_lease(expected)?;
+            if launches.next().is_some() {
+                bail!("preparation cancellation has multiple launch intents for one attempt");
+            }
+        }
+        let catalog = store
+            .read_run_catalog(run_id)?
+            .context("preparation cancellation lost its run catalog")?;
+        let task = catalog
+            .tasks
+            .iter()
+            .find(|task| task.task_id == *task_id)
+            .context("preparation cancellation lost its task")?;
+        if let Some(intent) = intent {
+            intent.validate_task_scope(store, task, catalog.revision)?;
+            if task.lifecycle != fullmag_session::FmsTaskLifecycle::Cancelled {
+                // Repair a possible interrupted intent publication before
+                // fencing the gate. Never replay a terminal task's fsync.
+                crate::retry_store_writer_busy(|| {
+                    store.request_task_cancellation_intent(
+                        run_id,
+                        task_id,
+                        &intent.cancellation_id,
+                        intent.expected_catalog_revision,
+                        &intent.reason,
+                    )
+                })?;
+                crate::retry_store_writer_busy(|| {
+                    self.ledger.project_unclaimed_task_cancellation(store, run_id, task_id)
+                })?;
+            }
+        } else if task.lifecycle != fullmag_session::FmsTaskLifecycle::Cancelled {
+            return Ok(false);
+        }
+        let confirm = || self.ledger.confirm_cancelled_preparation_without_spawn(store, expected);
+        if current.state == FmsResourceLeaseState::Released && crate::retry_store_writer_busy(confirm)? {
+            return Ok(true);
+        }
+        let identity = HostReservationIdentity {
+            store_id: HostResourceLedger::store_id(store.root())?,
+            run_id: run_id.clone(),
+            task_id: task_id.clone(),
+            resource_id: expected.resource_id.clone(),
+            lease_token: expected.lease_token.clone(),
+            owner: HostReservationOwner::Preparation {
+                preparation_attempt_id: expected.preparation_attempt_id.clone(),
+            },
+        };
+        // A competing scheduler may have completed either publication.
+        // Confirm the proof even if this caller had nothing left to release.
+        crate::retry_store_writer_busy(|| {
+            self.ledger.release_cancelled_preparation_without_spawn(store, &identity)
+        })?;
+        crate::retry_store_writer_busy(confirm)
+    }
+
     pub fn ensure_preparation_lease_committed(
         &self,
         store: &SessionStore,
@@ -1976,7 +2328,7 @@ impl HostRuntimeAdmission {
                 _ => bail!("GPU process spawn requires a current GPU inventory"),
             }
         }
-        let snapshot = self.ledger.read()?;
+        let snapshot = crate::retry_store_writer_busy(|| self.ledger.read_admission_snapshot())?;
         let reservation = snapshot
             .reservations
             .iter()

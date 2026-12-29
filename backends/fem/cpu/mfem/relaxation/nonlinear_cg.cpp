@@ -110,6 +110,7 @@ bool retry_nonlinear_cg_line_search_with_restart(
     const std::vector<double> &previous_m,
     const std::vector<double> &previous_h_demag,
     const std::vector<double> &previous_h_eff,
+    const CpuArmijoChordModel &chord,
     const std::vector<double> &previous_gradient,
     const std::vector<double> &previous_preconditioned_gradient,
     const fullmag_fem_step_stats &current_stats,
@@ -128,7 +129,7 @@ bool retry_nonlinear_cg_line_search_with_restart(
     for (uint32_t recovery_cycle = 0;
          recovery_cycle < kNonlinearCgArmijoRecoveryCycles;
          ++recovery_cycle) {
-        ctx.relaxation.nonlinear_cg_direction.clear();
+        // A restart is provisional until the new step is accepted.
         direction.clear();
         if (!ensure_descent_direction(
                 ctx,
@@ -151,7 +152,9 @@ bool retry_nonlinear_cg_line_search_with_restart(
         while (true) {
             {
                 ScopedPhaseTimer timer(&profile_stats.relaxation_retraction_wall_time_ns);
-                trial_m = relaxation::retracted_step(ctx, previous_m, direction, trial_step);
+                trial_m = relaxation::retracted_step(
+                    ctx, previous_m, direction, trial_step,
+                    chord.unit_sphere());
             }
             if (track_representable_trial(
                     ctx,
@@ -201,7 +204,8 @@ bool retry_nonlinear_cg_line_search_with_restart(
                     armijo_state.last_difference,
                     armijo_state.accepted_difference,
                     armijo_state.last_increment_rhs_j,
-                    error);
+                    error,
+                    chord);
             }
             if (!error.empty() || ctx.interrupt.step_interrupted) {
                 const bool interrupted = ctx.interrupt.step_interrupted;
@@ -238,6 +242,7 @@ bool retry_nonlinear_cg_line_search_with_raw_gradient_restart(
     const std::vector<double> &previous_m,
     const std::vector<double> &previous_h_demag,
     const std::vector<double> &previous_h_eff,
+    const CpuArmijoChordModel &chord,
     const std::vector<double> &previous_gradient,
     const fullmag_fem_step_stats &current_stats,
     std::vector<double> &direction,
@@ -252,7 +257,6 @@ bool retry_nonlinear_cg_line_search_with_raw_gradient_restart(
     int &failure_status,
     std::string &error)
 {
-    ctx.relaxation.nonlinear_cg_direction.clear();
     {
         ScopedPhaseTimer timer(&profile_stats.relaxation_gradient_wall_time_ns);
         direction = relaxation::project_tangent(
@@ -279,7 +283,9 @@ bool retry_nonlinear_cg_line_search_with_raw_gradient_restart(
     while (true) {
         {
             ScopedPhaseTimer timer(&profile_stats.relaxation_retraction_wall_time_ns);
-            trial_m = relaxation::retracted_step(ctx, previous_m, direction, trial_step);
+            trial_m = relaxation::retracted_step(
+                ctx, previous_m, direction, trial_step,
+                chord.unit_sphere());
         }
         if (track_representable_trial(
                 ctx,
@@ -329,7 +335,8 @@ bool retry_nonlinear_cg_line_search_with_raw_gradient_restart(
                 armijo_state.last_difference,
                 armijo_state.accepted_difference,
                 armijo_state.last_increment_rhs_j,
-                error);
+                error,
+                chord);
         }
         if (!error.empty() || ctx.interrupt.step_interrupted) {
             const bool interrupted = ctx.interrupt.step_interrupted;
@@ -476,6 +483,7 @@ int run_nonlinear_cg_step(
         previous_h_demag = ctx.demag.h_xyz;
         previous_h_eff = ctx.effective_field.h_xyz;
     }
+    const auto chord = cpu_minimizer_chord(ctx, previous_m);
     std::vector<double> previous_gradient;
     double g_norm_sq = 0.0;
     bool current_gradient_valid = false;
@@ -556,7 +564,9 @@ int run_nonlinear_cg_step(
     while (true) {
         {
             ScopedPhaseTimer timer(&profile_stats.relaxation_retraction_wall_time_ns);
-            trial_m = relaxation::retracted_step(ctx, previous_m, direction, trial_step);
+            trial_m = relaxation::retracted_step(
+                ctx, previous_m, direction, trial_step,
+                chord.unit_sphere());
         }
         if (track_representable_trial(
                 ctx,
@@ -605,7 +615,8 @@ int run_nonlinear_cg_step(
                 armijo_state.last_difference,
                 armijo_state.accepted_difference,
                 armijo_state.last_increment_rhs_j,
-                error);
+                error,
+                chord);
         }
         if (!error.empty() || ctx.interrupt.step_interrupted) {
             const bool interrupted = ctx.interrupt.step_interrupted;
@@ -639,6 +650,7 @@ int run_nonlinear_cg_step(
                 previous_m,
                 previous_h_demag,
                 previous_h_eff,
+                chord,
                 previous_gradient,
                 previous_preconditioned_gradient,
                 current_stats,
@@ -662,6 +674,7 @@ int run_nonlinear_cg_step(
                 previous_m,
                 previous_h_demag,
                 previous_h_eff,
+                chord,
                 previous_gradient,
                 current_stats,
                 direction,
@@ -691,6 +704,13 @@ int run_nonlinear_cg_step(
             relaxation::publish_representability_stationary_completion(ctx);
             return FULLMAG_FEM_OK;
         }
+        const auto failure = cpu_armijo_failure_summary(
+            ctx, previous_m, trial_m, armijo_state.last_difference,
+            armijo_state.last_increment_rhs_j, current_stats.max_torque_Apm, trial_step);
+        if (!failure.evaluated) {
+            return relaxation::restore_after_failed_line_search(
+                ctx, previous_m, "nonlinear-CG", backtracks, failure.message, error);
+        }
         const double armijo_rhs =
             current_stats.total_energy_joules +
             armijo_state.last_increment_rhs_j;
@@ -699,12 +719,8 @@ int run_nonlinear_cg_step(
         const double energy_scale = std::max(
             std::abs(current_stats.total_energy_joules),
             std::abs(trial_stats.total_energy_joules));
-        const double torque_tolerance =
-            ctx.stage_completion.relax_stop.has_torque_tolerance_apm != 0
-            ? ctx.stage_completion.relax_stop.torque_tolerance_apm
-            : std::numeric_limits<double>::quiet_NaN();
         const std::string diagnostics =
-            "current_energy_j=" +
+            failure.message + " current_energy_j=" +
             format_nonlinear_cg_scalar(current_stats.total_energy_joules) +
             " last_trial_energy_j=" +
             format_nonlinear_cg_scalar(trial_stats.total_energy_joules) +
@@ -721,13 +737,8 @@ int run_nonlinear_cg_step(
             " direct_upper_j=" + format_nonlinear_cg_scalar(
                 armijo_state.last_difference.delta_joules +
                 armijo_state.last_difference.roundoff_bound_joules) +
-            " last_trial_step=" + format_nonlinear_cg_scalar(trial_step) +
             " p_dot_g=" + format_nonlinear_cg_scalar(p_dot_g) +
             " gradient_norm_sq=" + format_nonlinear_cg_scalar(g_norm_sq) +
-            " current_torque_apm=" +
-            format_nonlinear_cg_scalar(current_stats.max_torque_Apm) +
-            " torque_tolerance_apm=" +
-            format_nonlinear_cg_scalar(torque_tolerance) +
             " torque_confirmation_count=" + std::to_string(
                 ctx.stage_completion.relax_torque_confirmation_count);
         return relaxation::restore_after_failed_line_search(

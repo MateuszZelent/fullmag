@@ -1222,6 +1222,22 @@ fn compare_lowered(original: &Value, rendered: &Value) -> Vec<String> {
         &runtime_request_summary(rendered),
         &[],
     );
+    // A shell's region operations determine its realized topology even if
+    // both renderings have the same maximum size and mesh order.
+    let operations = "/ir/problem_meta/runtime_metadata/mesh_workflow/operations";
+    let has_shell = |value: &Value| {
+        pointer(value, operations)
+            .as_array()
+            .is_some_and(|ops| ops.iter().any(|op| op["kind"] == "woodpile_shell"))
+    };
+    if has_shell(original) || has_shell(rendered) {
+        check(
+            "ordered shell operations",
+            pointer(original, operations),
+            pointer(rendered, operations),
+            &[],
+        );
+    }
     // The FEM mesh source path is private to each evaluation; order, size and
     // demag solver policy are the authored mesh policy.
     check(
@@ -1301,6 +1317,28 @@ mod tests {
         .unwrap();
 
         assert!(script_import_limit_warnings(&policy, 128, &[stl]).is_empty());
+    }
+
+    #[test]
+    fn comparison_detects_lost_shell_refinement_and_changed_split_budget() {
+        let ops = json!([
+            {"kind": "woodpile_shell", "object_id": "ni", "params": {"cap_start": 1.9e-6}},
+            {"kind": "refine_region", "object_id": "ni", "params": {"splits": 14500}}
+        ]);
+        let original = json!({"ir": {"problem_meta": {"runtime_metadata": {
+            "mesh_workflow": {"operations": ops}
+        }}}});
+        assert!(compare_lowered(&original, &original).is_empty());
+        for replacement in [json!([]), json!([ops[0], ops[1], ops[1]])] {
+            let mut changed = original.clone();
+            changed["ir"]["problem_meta"]["runtime_metadata"]["mesh_workflow"]["operations"] =
+                replacement;
+            assert!(!compare_lowered(&original, &changed).is_empty());
+        }
+        let mut changed = original.clone();
+        let workflow = &mut changed["ir"]["problem_meta"]["runtime_metadata"]["mesh_workflow"];
+        workflow["operations"][1]["params"]["splits"] = json!(6500);
+        assert!(!compare_lowered(&original, &changed).is_empty());
     }
 
     #[test]

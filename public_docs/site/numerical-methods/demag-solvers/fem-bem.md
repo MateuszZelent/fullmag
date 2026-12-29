@@ -94,13 +94,12 @@ emit mutually exclusive GPU receipt bits (`DIRECT_SOLVE` vs `PRECONDITIONER`).
 - Production CPU execution uses [`HierarchicalDemagBemOperator::build`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/demag_fem_bem_operator.cpp#L1475)
   (exact near-field Lindholm + deterministic ACA far-field); [`DenseDemagBemOperator::build`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/demag_fem_bem_operator.cpp#L364)
   is reserved as a small memory-guarded reference oracle.
-- **Krylov `DIAG_ONE` scaling vs `cuDSS` immunity:** `EliminateRowCol` sets boundary diagonal
-  entries of $K_{\mathrm{dirichlet}}$ to `1.0` while interior stiffness entries scale with mesh
-  spacing $h$ ($\sim 10^{-8}\,\mathrm{m}$, a $\sim 1/h \approx 10^8$ jump). Under Krylov
-  (`cg_amg`), the global residual norm $\|r\|_2 / \|b\|_2$ is dominated by boundary rows, so
-  `rtol = 1e-8` leaves $O(10^{-5})$ interior error in $u_2$ and requires a tighter `rtol` (such as
-  `1e-12`) for high-precision Krylov parity. Factor-once `cuDSS` Cholesky (`gpu_strategy="auto"|"cudss"`)
-  is completely immune to `DIAG_ONE` scaling, reaching machine precision already at `rtol = 1e-8`.
+- **`DIAG_ONE` scaling and the $u_2$ residual:** `EliminateRowCol` sets boundary diagonal entries
+  of $K_{\mathrm{dirichlet}}$ to `1.0`, while interior stiffness entries scale with the element size
+  in metres ($\sim 10^{-8}$). Boundary potentials in the right-hand side would dominate
+  $\|b\|_2$ and hide the interior residual. Both the CPU and the GPU lane therefore solve for
+  $w = u_2 - g$, where $g$ holds the boundary values and is zero inside, and add $g$ afterwards.
+  `rtol` then bounds the residual relative to the interior load, for HYPRE Krylov and `cuDSS` alike.
 - The method is body-only FEM/BEM. An airbox is not implicitly added, and an explicit GPU request
   never falls back silently to CPU.
 
@@ -235,8 +234,9 @@ plus atomic `(u1, u2)` `cuDSS` pipeline are indexed in {ref}`numerical-methods-d
     and residual `1.10e-23`.
   - `gpu_strategy="cg_amg"` (`hypre_krylov`): `AMG` (`coarse_relax_type = 18`) runs `76.10 ms/step`
     (`11.25` iters/solve) and `JACOBI` runs `42.90 ms/step` (`52.19` iters/solve); tightening Krylov
-    `rtol` from `1e-8` to `1e-12` overcomes `DIAG_ONE` boundary scaling and reduces discrepancy vs CPU
-    from `2.32e-5` to **`3.36e-9`** ($m$) and **`3.01e-8`** ($H_{\mathrm{demag}}$).
+    `rtol` from `1e-8` to `1e-12` reduces discrepancy vs CPU from `2.32e-5` to **`3.36e-9`** ($m$)
+    and **`3.01e-8`** ($H_{\mathrm{demag}}$). These `cg_amg` runs predate the boundary lift in $u_2$,
+    so their `rtol = 1e-8` discrepancy reflects the old residual norm.
 - **Memory safety and contracts:** `fem_demag_fem_bem_contract`, `fem_demag_fem_bem_gpu_contract`,
   and `compute-sanitizer --tool memcheck` (0 memory errors) all pass.
 
@@ -247,8 +247,6 @@ See {ref}`numerical-methods-performance-fem-gpu-demag` for full comparative tabl
 
 Body-only FEM/BEM is restricted to `tet4` meshes with scalar P1 potential; large-scale thin-film
 physical qualification against independent external benchmarks remains a separate validation track.
-Krylov paths under `cg_amg` are sensitive to `DIAG_ONE` boundary-row scaling and require tighter
-`rtol` (e.g., `1e-12`) when high-precision interior accuracy is needed without `cuDSS`.
 
 (numerical-methods-demag-bem-scientific-bibliography)=
 ## Scientific bibliography

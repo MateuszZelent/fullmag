@@ -10,6 +10,11 @@ from typing import Any, Sequence
 
 import numpy as np
 
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
 
 def require_single_coupled_step(out_dir: Path, summary: dict[str, Any], dt_s: float) -> None:
     """Reject an initial observation masquerading as an ultrashort Heun step."""
@@ -60,26 +65,28 @@ def require_single_coupled_step(out_dir: Path, summary: dict[str, Any], dt_s: fl
         spec = json.loads((field / ".zarray").read_text(encoding="utf-8"))
         shape = spec.get("shape", [])
         if (len(shape) != 2 or shape[0] != 2 or shape[1] <= 0 or spec.get("dtype") != "<f8"
-                or spec.get("chunks") != [1, shape[1]] or spec.get("compressor") is not None):
+                or spec.get("compressor") is not None):
             raise ValueError(f"{field}: invalid terminal field layout")
-        chunk = field / "1.0"
-        if (not chunk.is_file() or chunk.stat().st_size != 8 * shape[1]
-                or not np.isfinite(np.fromfile(chunk, dtype="<f8")).all()):
+        try:
+            terminal = zarr_row(field, 1)
+        except ValueError as exc:
+            raise ValueError(f"{field}: missing or invalid terminal field values") from exc
+        if not np.isfinite(terminal).all():
             raise ValueError(f"{field}: missing or invalid terminal field values")
 
-        # The independent native store and the stage contain the same SoA
-        # payload for these FP64 cases. A valid stage does not imply that
-        # the ordinary field series is visible to a Zarr reader.
+        # By default the stage store is the only copy. When the per-sample
+        # series was requested too, both must hold the same SoA payload, and
+        # a valid stage must not hide a series that a Zarr reader cannot see.
         regular = out_dir / "fields" / f"{name}.zarr"
         if not regular.is_dir():
             host = out_dir / "fields" / name / "step_000001.json"
             if not host.is_file():
-                raise ValueError(f"{out_dir}: missing regular field {name!r}")
+                continue
             row = json.loads(host.read_text(encoding="utf-8"))
             require_one(row.get("step"), "JSON field step")
             require_dt(row.get("time"), "JSON field time")
             if row.get("observable") != name or not np.array_equal(
-                np.ravel(row.get("values")), np.fromfile(chunk, dtype="<f8")
+                np.ravel(row.get("values")), terminal
             ):
                 raise ValueError(f"{host}: JSON field differs from terminal stage values")
             continue
@@ -95,7 +102,7 @@ def require_single_coupled_step(out_dir: Path, summary: dict[str, Any], dt_s: fl
                 or samples[-1]["chunk_key"] != "1.0.0"):
             raise ValueError(f"{regular}: invalid native field index")
         require_dt(samples[-1]["time"], "native field time")
-        if (regular / "1.0.0").read_bytes() != chunk.read_bytes():
+        if (regular / "1.0.0").read_bytes() != terminal.tobytes():
             raise ValueError(f"{regular}: native field differs from terminal stage values")
 
 

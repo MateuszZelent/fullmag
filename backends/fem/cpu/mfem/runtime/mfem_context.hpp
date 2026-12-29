@@ -3,6 +3,7 @@
 #include "fullmag_fem.h"
 #include "core/fem_marker_map.hpp"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@ class Device;
 class FiniteElementCollection;
 class FiniteElementSpace;
 class GridFunction;
+class H1_FECollection;
 class Mesh;
 class Vector;
 }
@@ -70,7 +72,20 @@ struct MfemContextRuntimeState {
  * timestep integration, or step telemetry.
  */
 #if FULLMAG_HAS_MFEM_STACK
-bool context_initialize_mfem(Context &ctx, std::string &error);
+// P2 needs actual mesh edge indices before importing the initial state. Hold
+// unpublished objects in dependency order until normal runtime initialization.
+struct PreparedMfemMagnetization {
+    PreparedMfemMagnetization();
+    ~PreparedMfemMagnetization();
+    std::unique_ptr<mfem::Mesh> mesh;
+    FemMarkerMaps marker_maps;
+    std::unique_ptr<mfem::H1_FECollection> fec;
+    std::unique_ptr<mfem::FiniteElementSpace> fes;
+};
+bool prepare_quadratic_magnetization(
+    Context &ctx, PreparedMfemMagnetization &prepared, std::string &error);
+bool context_initialize_mfem(
+    Context &ctx, std::string &error, PreparedMfemMagnetization *prepared = nullptr);
 bool context_upload_mfem_exchange_to_gpu_state(Context &ctx, std::string &error);
 void context_destroy_mfem(Context &ctx);
 void release_owned_mfem_device() noexcept;

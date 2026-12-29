@@ -90,12 +90,16 @@ mod live_command_journal;
 mod live_compute_request;
 mod live_execution_binding;
 mod live_geometry_mesh_build;
+mod live_mesh_refinement;
 mod live_prepared_fields;
 mod accepted_field_materialization;
 mod accepted_field_materialization_worker;
 mod live_accepted_continuation;
 mod live_stage_initial_state;
 mod live_accepted_execution;
+mod scene_draft;
+mod live_output_storage;
+mod run_result_preview;
 mod live_retirement;
 mod live_accepted_projection;
 mod modal_cas_source;
@@ -6277,7 +6281,12 @@ async fn serve_api() {
         return;
     }
 
-    tracing_subscriber::fmt().with_env_filter("info").init();
+    tracing_subscriber::fmt()
+        .with_env_filter(log_filter(
+            std::env::var("RUST_LOG").ok().as_deref(),
+            feature_flags::env_flag("FULLMAG_VERBOSE_API_SYNC_LOGS"),
+        ))
+        .init();
 
     let bootstrap_started = std::time::Instant::now();
     let port: u16 = std::env::var("FULLMAG_API_PORT")
@@ -6405,6 +6414,7 @@ async fn serve_api() {
         request_scope_instance_id: router_v2::middleware::version::instance_id().to_string(),
         feature_flags,
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
+        texture_jobs: Arc::new(crate::analysis::texture_jobs::TextureJobSupervisor::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
@@ -6577,8 +6587,10 @@ async fn serve_api() {
         router_v2::handlers::model::script_authoring::disk::spawn_active_script_disk_watcher(
             state.clone(),
         );
+        scene_draft::spawn_watcher(state.clone());
     };
 
+    let draft_state = (!runtime_diagnostic_only).then(|| state.clone());
     let app = build_full_api_router(
         state,
         api_auth_token,
@@ -6594,6 +6606,9 @@ async fn serve_api() {
             }
         })
         .await;
+    if let Some(state) = draft_state {
+        scene_draft::flush_all(&state).await;
+    }
     if let Some(task) = owner_control_task {
         task.abort();
         let _ = task.await;
@@ -7901,7 +7916,7 @@ pub(crate) async fn release_or_persist_session_gpu_reservations_scoped_with_adop
     scope_epoch: Option<&str>,
     adopted_target: Option<&fullmag_runner::gpu_reservations::PendingReservationTarget>,
 ) -> SessionGpuReleaseOutcome {
-    let registry = state.gpu_reservations.clone();
+    let registry = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_id = session_id.to_string();
     let scope_epoch_owned = scope_epoch
         .map(str::trim)
@@ -7966,7 +7981,7 @@ pub(crate) async fn release_or_persist_session_gpu_reservations_scoped_with_adop
         }
     };
 
-    let registry_for_mark = state.gpu_reservations.clone();
+    let registry_for_mark = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_for_mark = session_id.to_string();
     let targets_for_mark = captured_targets.clone();
     let mark_result = tokio::task::spawn_blocking(move || {
@@ -8013,7 +8028,7 @@ pub(crate) async fn release_or_persist_session_gpu_targets(
     if targets.is_empty() {
         return SessionGpuReleaseOutcome::Released;
     }
-    let registry = state.gpu_reservations.clone();
+    let registry = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_id = session_id.to_string();
     let targets_vec = targets.to_vec();
     let release_result = tokio::task::spawn_blocking(move || {
@@ -8034,7 +8049,7 @@ pub(crate) async fn release_or_persist_session_gpu_targets(
         )),
     };
 
-    let registry_for_mark = state.gpu_reservations.clone();
+    let registry_for_mark = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_for_mark = session_id.to_string();
     let targets_for_mark = targets.to_vec();
     let mark_result = tokio::task::spawn_blocking(move || {
@@ -8071,6 +8086,8 @@ pub(crate) async fn release_or_persist_session_gpu_targets(
 }
 
 pub(crate) async fn clear_current_live_session_non_gpu_resources(state: &AppState) {
+    // Every close, replacement and import passes here with the old scene.
+    scene_draft::close(state).await;
     *state.pending_gpu_reservation_reconcile.write().await = None;
     *state.active_gpu_reservation_target.write().await = None;
     *state.current_display_selection.write().await = CurrentDisplaySelection::default();
@@ -8119,6 +8136,8 @@ pub(crate) async fn clear_current_live_session_non_gpu_resources(state: &AppStat
         .store(0, Ordering::Relaxed);
     *state.current_live_preparation_receipt.write().await = None;
     *state.last_synced_canonical_script.write().await = None;
+    *state.session_thumbnail.write().await = None;
+    *state.finished_run_preview.write().await = None;
 }
 
 #[allow(dead_code)]
@@ -8995,42 +9014,46 @@ where
     if previous_snapshot.is_none() {
         live_command_journal::fail_unacknowledged_after_restart(state, &next).await?;
     }
-    let (preview_source_step, preview_vector_len, preview_vector_avg) =
-        preview_debug_metrics(next.preview.as_ref());
-    let live_mag_len = next
-        .live_state
-        .as_ref()
-        .and_then(|state| state.latest_step.magnetization.as_ref())
-        .map(|values| values.len())
-        .unwrap_or(0);
-    let live_mag_avg = next
-        .live_state
-        .as_ref()
-        .and_then(|state| state.latest_step.magnetization.as_ref())
-        .and_then(|values| average_vector_components(values, 3));
-    eprintln!(
-        "[fullmag-api] sync -> live {} version={} session={} run={} step={} scalar_rows={} live_mag_len={} live_mag_avg={} preview={} preview_step={} preview_vec_len={} preview_vec_avg={} fields={} realtime_subscribers={}",
-        kind.label(),
-        current_state_version,
-        next.session.session_id,
-        next.run
+    // These averages read every vector, so build them only for a reader.
+    if tracing::enabled!(target: LIVE_SYNC_LOG_TARGET, tracing::Level::DEBUG) {
+        let (preview_source_step, preview_vector_len, preview_vector_avg) =
+            preview_debug_metrics(next.preview.as_ref());
+        let live_mag_len = next
+            .live_state
             .as_ref()
-            .map(|run| run.run_id.as_str())
-            .unwrap_or("-"),
-        next.live_state
+            .and_then(|state| state.latest_step.magnetization.as_ref())
+            .map(|values| values.len())
+            .unwrap_or(0);
+        let live_mag_avg = next
+            .live_state
             .as_ref()
-            .map(|state| state.latest_step.step)
-            .unwrap_or(0),
-        next.scalar_rows.len(),
-        live_mag_len,
-        format_debug_vector_average(live_mag_avg),
-        next.preview.is_some(),
-        preview_source_step,
-        preview_vector_len,
-        format_debug_vector_average(preview_vector_avg),
-        next.latest_fields.len(),
-        state.current_live_realtime_events.receiver_count(),
-    );
+            .and_then(|state| state.latest_step.magnetization.as_ref())
+            .and_then(|values| average_vector_components(values, 3));
+        tracing::debug!(
+            target: LIVE_SYNC_LOG_TARGET,
+            "sync -> live {} version={} session={} run={} step={} scalar_rows={} live_mag_len={} live_mag_avg={} preview={} preview_step={} preview_vec_len={} preview_vec_avg={} fields={} realtime_subscribers={}",
+            kind.label(),
+            current_state_version,
+            next.session.session_id,
+            next.run
+                .as_ref()
+                .map(|run| run.run_id.as_str())
+                .unwrap_or("-"),
+            next.live_state
+                .as_ref()
+                .map(|state| state.latest_step.step)
+                .unwrap_or(0),
+            next.scalar_rows.len(),
+            live_mag_len,
+            format_debug_vector_average(live_mag_avg),
+            next.preview.is_some(),
+            preview_source_step,
+            preview_vector_len,
+            format_debug_vector_average(preview_vector_avg),
+            next.latest_fields.len(),
+            state.current_live_realtime_events.receiver_count(),
+        );
+    }
     let realtime_state =
         current_live_realtime_state_from_snapshot(&state, &next, display_selection.revision).await;
     let frame_changes = current_live_frame_changes(
@@ -10468,13 +10491,6 @@ async fn commit_current_live_scene_document_with_context(
         .iter()
         .filter(|asset| asset.kind == "preset_texture")
         .count();
-    eprintln!(
-        "[fullmag-api] RX <- frontend scene rev={} objects={} magnetization_assets={} preset_texture_assets={}",
-        scene_document.revision,
-        scene_document.objects.len(),
-        scene_document.magnetization_assets.len(),
-        preset_texture_count
-    );
     info!(
         target: "fullmag_api::scene_sync",
         direction = "rx",
@@ -10482,6 +10498,7 @@ async fn commit_current_live_scene_document_with_context(
         version = %scene_document.version,
         objects = scene_document.objects.len(),
         magnetization_assets = scene_document.magnetization_assets.len(),
+        preset_texture_assets = preset_texture_count,
         summary = %scene_magnetization_summary(&scene_document),
         "frontend scene update received"
     );
@@ -10821,21 +10838,13 @@ async fn commit_current_live_scene_document_with_context(
                 .await;
         publish_current_live_realtime_batch_changed(state, &realtime_state, false, 0).await?;
     }
-    eprintln!(
-        "[fullmag-api] TX -> frontend scene rev={} preset_texture_assets={} status=committed",
-        scene_document.revision,
-        scene_document
-            .magnetization_assets
-            .iter()
-            .filter(|asset| asset.kind == "preset_texture")
-            .count()
-    );
     for line in &preset_texture_change_logs {
-        eprintln!("[fullmag-api][mag-texture] {}", line);
+        info!(target: "fullmag_api::mag_texture", "{line}");
     }
     if let Some(stats) = live_rebuild_stats {
-        eprintln!(
-            "[fullmag-api][mag-texture] LIVE_REBUILD mesh_nodes={} magnetic_nodes={} rewritten_nodes={} rewritten_objects={} skipped_objects={} warnings={}",
+        info!(
+            target: "fullmag_api::mag_texture",
+            "LIVE_REBUILD mesh_nodes={} magnetic_nodes={} rewritten_nodes={} rewritten_objects={} skipped_objects={} warnings={}",
             stats.mesh_nodes,
             stats.magnetic_nodes,
             stats.rewritten_nodes,
@@ -10844,7 +10853,7 @@ async fn commit_current_live_scene_document_with_context(
             stats.warnings.len()
         );
         for warning in stats.warnings {
-            eprintln!("[fullmag-api][mag-texture] LIVE_REBUILD_WARN {}", warning);
+            tracing::warn!(target: "fullmag_api::mag_texture", "LIVE_REBUILD_WARN {warning}");
         }
     }
     info!(
@@ -11835,6 +11844,20 @@ pub(crate) fn scene_mesh_signature(scene: &SceneDocument) -> Value {
     if let Some(reference) = scene.study.fem_domain_mesh.as_ref() {
         signature["fem_domain_mesh"] = json!(reference);
     }
+    if let Some(order) = scene.study.fem_geometry_order {
+        signature["fem_geometry_order"] = json!(order);
+    }
+    if live_geometry_mesh_build::has_cad_selection(scene) {
+        signature["geometry_material_ids"] = live_geometry_mesh_build::cad_material_ids(scene);
+        // Only a CAD selection can depend on a material contrast at an internal CAD face.
+        signature["cad_region_materials"] = Value::Array(
+            fullmag_authoring::scene_solve_objects(scene)
+                .flat_map(|object| object.regions.iter().filter(|region| {
+                    live_geometry_mesh_build::cad_region_material(region)
+                }).map(move |region| json!([object.id, region.region_id, region.material_overrides])))
+                .collect(),
+        );
+    }
     if let Some(automatic) = scene.study.automatic_mesh.as_ref() {
         // With field-guided sizing, the material and initial state also affect topology.
         signature["automatic_mesh"] = json!({
@@ -11872,6 +11895,46 @@ async fn list_physics_docs(
     }
     docs.sort();
     Ok(Json(docs))
+}
+
+/// Per-publication live sync trace; off unless a filter or the switch asks.
+const LIVE_SYNC_LOG_TARGET: &str = "fullmag_api::live_sync";
+
+/// `RUST_LOG` decides the level. A missing, blank or malformed value keeps
+/// `info` so a typo cannot silence errors.
+fn log_filter(rust_log: Option<&str>, verbose_live_sync: bool) -> tracing_subscriber::EnvFilter {
+    let base = rust_log
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| tracing_subscriber::EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"));
+    if verbose_live_sync {
+        base.add_directive(
+            format!("{LIVE_SYNC_LOG_TARGET}=debug").parse().expect("static log directive is valid"),
+        )
+    } else {
+        base
+    }
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::{log_filter, LIVE_SYNC_LOG_TARGET};
+
+    #[test]
+    fn rust_log_sets_the_level_and_unusable_values_keep_info() {
+        assert_eq!(log_filter(Some("warn"), false).to_string(), "warn");
+        for unusable in [None, Some(""), Some("  "), Some("fullmag_api=loudest")] {
+            assert_eq!(log_filter(unusable, false).to_string(), "info", "{unusable:?}");
+        }
+    }
+
+    #[test]
+    fn verbose_switch_enables_only_the_live_sync_target() {
+        let filter = log_filter(None, true).to_string();
+        assert!(filter.contains(&format!("{LIVE_SYNC_LOG_TARGET}=debug")), "{filter}");
+        assert!(filter.contains("info"), "{filter}");
+    }
 }
 
 fn average_vector_components(values: &[f64], n_comp: usize) -> Option<[f64; 3]> {

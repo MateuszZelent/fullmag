@@ -55,6 +55,80 @@ class PublicationTimeoutTests(unittest.TestCase):
         with self.assertRaises(BuildControlError):
             self.validate()
 
+    def test_recreated_controller_requires_the_launcher_image_and_matching_generation(self):
+        from unittest.mock import Mock
+        token = "b" * 32
+        image = {"attempt": self.attempt, "phase": "image-dev", "state": "succeeded",
+                 "compose_project": "project", "control_volume": "private", "image_id": "sha256:" + "3" * 64}
+        generation = {"generation": token}
+        for bad in ({"image_id": "latest"}, {"compose_project": "other"}, {"phase": "development"},
+                    {"state": "failed-confirmed"}, {"attempt": "invalid"}):
+            self.control.read = Mock(side_effect=[generation, {**image, **bad}, image])
+            with patch("docker_volume_fresh_runtime.pinned_group_archive"), self.assertRaises(BuildControlError):
+                timeout.select_recreated_helper(self.control, token)
+            self.assertFalse(hasattr(self.control, "image"))
+        self.control.read = Mock(return_value={"generation": self.attempt})
+        with self.assertRaises(BuildControlError):
+            timeout.select_recreated_helper(self.control, token)
+        self.control.read = Mock(side_effect=[generation, image, image])
+        with patch("docker_volume_fresh_runtime.pinned_group_archive") as archive:
+            timeout.select_recreated_helper(self.control, token)
+            archive.assert_called_once_with(self.control, generation)
+        self.assertEqual(self.control.image, image["image_id"])
+
+    def test_write_timeout_requires_the_recreated_path_and_two_started_services(self):
+        self.receipt.update(error="Docker observation exceeded its time/output budget during write_bytes "
+                                  "(timeout=90s); daemon resources retained",
+                            compose_preflight="PASS", ledger_profile="group-ledger-v1")
+        with self.assertRaises(BuildControlError):
+            self.validate()
+        def verify(**changes):
+            timeout.validate_receipt({**self.receipt, **changes}, self.document, self.control,
+                                     self.identity, self.attempt, recreated=True)
+        verify()
+        for change in (dict(backend_started_at=timeout.NEVER_STARTED), dict(compose_preflight=None),
+                       dict(error=timeout.ERROR), dict(config_sha256="b" * 64), dict(ledger_profile="global")):
+            with self.assertRaises(BuildControlError):
+                verify(**change)
+
+    def test_recreated_write_timeout_pins_archive_and_all_predecessors(self):
+        from test_docker_volume_recreated_network_history import fixture, raw
+        from docker_volume_fresh_runtime import _archive_mapping
+        data = fixture()
+        ctl, rec, old = data["control"], data["recreation"], data["old"]
+        token = rec["attempt"]
+        records = data["records"]
+        old["config_sha256"] = rec["inputs"]["config_sha256"]
+        prefix = "recreate-services/attempts/" + token + "/runtime-control-archive-"
+        intent = json.loads(records[prefix + "intent.json"])
+        intent["mapping"] = _archive_mapping(token, private_ledger=True)
+        records[prefix + "intent.json"] = raw(intent)
+        archive = rec["runtime_control_archive"]
+        archive.update(mapping=intent["mapping"], intent_sha256=digest(raw(intent)))
+        records[prefix + "terminal.json"] = raw(archive)
+        for row in (old, rec):
+            base = row["phase"] + "/"
+            for name in ("current", "verified"):
+                records[base + name + ".json"] = raw(row)
+            for name in ("receipt", "terminal"):
+                records[base + "attempts/" + row["attempt"] + "/" + name + ".json"] = raw(row)
+        failed = dict(data["original"], backend_container="3"*64, frontend_container="4"*64)
+        inventory = "".join(key + "\td\n" for key in (old["attempt"], failed["attempt"])).encode()
+
+        def verify(pin=digest(raw(rec)), entries=inventory, **changes):
+            return timeout.recreated_history(ctl, ctl.identity, {**failed, **changes},
+                                             records.__getitem__, entries, token, pin)
+        proof = verify()
+        self.assertIn(prefix + "terminal.json", proof["retained_records"])
+        for changes in (dict(pin="0"*64), dict(entries=inventory + b"bad\td\n"),
+                        dict(state_root=old["state_root"]), dict(started_at=1),
+                        dict(backend_container=old["backend_container"])):
+            with self.assertRaises(BuildControlError):
+                verify(**changes)
+        for key in ("development/verified.json", prefix + "terminal.json", prefix + "intent.json"):
+            with patch.dict(records, {key: raw({"changed": True})}), self.assertRaises(BuildControlError):
+                verify()
+
     def test_headless_requires_a_pinned_frontend_that_never_started(self):
         zero = '0001-01-01T00:00:00Z'
         self.validate(ui_mode='headless', frontend_started_at=zero)
@@ -159,6 +233,11 @@ class PublicationTimeoutTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == 'posix', 'Linux BuildControl helper')
     def test_linux_failure_only_transaction_requires_the_original_lease(self):
+        for recreated in (False, True):
+            with self.subTest(recreated=recreated):
+                self._verify_failure_transaction(recreated)
+
+    def _verify_failure_transaction(self, recreated):
         import fcntl
 
         with tempfile.TemporaryDirectory() as directory:
@@ -171,16 +250,22 @@ class PublicationTimeoutTests(unittest.TestCase):
             (root / 'receipt.json').write_bytes(b'original')
             (root / 'compose.json').write_bytes(b'compose')
             result = b'{"state":"failed-confirmed"}\n'
+            schema = journal.RECREATED_WRITE_SCHEMA if recreated else timeout.SCHEMA
+            retained = None
+            if recreated:
+                retained = {name: digest(b'prior') for name in ('development/current.json', 'development/verified.json')}
+                for name in retained:
+                    (base / name).write_bytes(b'prior')
             docs = {
                 str(root / 'unknown-receipt.json'): b'original',
-                str(root / 'reconciliation/publication-timeout-proof.json'): b'proof',
+                str(base / journal._publication_paths(self.attempt, schema=schema)['proof']): b'proof',
                 str(root / 'reconciliation/result.json'): result,
                 str(root / 'reconciliation/prepared.json'): b'prepared',
             }
             script = journal._cas_script(
                 control, self.attempt, digest(b'original'), digest(b'compose'),
                 digest(b'proof'), digest(result), digest(b'prepared'),
-                schema=timeout.SCHEMA, prepared_documents=docs,
+                schema=schema, prepared_documents=docs, retained_records=retained,
             )
 
             def publish():
@@ -191,13 +276,23 @@ class PublicationTimeoutTests(unittest.TestCase):
                 self.assertNotEqual(publish().returncode, 0)
                 self.assertFalse((root / 'unknown-receipt.json').exists())
                 fcntl.flock(owner, fcntl.LOCK_EX)
+                if recreated:
+                    pin = base / 'development/verified.json'
+                    pin.write_bytes(b'changed')
+                    self.assertNotEqual(publish().returncode, 0)
+                    self.assertFalse((root / 'unknown-receipt.json').exists())
+                    pin.write_bytes(b'prior')
                 locked = publish()
                 self.assertEqual(locked.returncode, 0, locked.stderr)
                 self.assertEqual((base / 'active').read_bytes(), marker)
                 self.assertEqual((root / 'unknown-receipt.json').read_bytes(), b'original')
                 self.assertEqual((root / 'terminal.json').read_bytes(), result)
-                self.assertEqual((base / 'development/current.json').read_bytes(), result)
-                self.assertFalse((base / 'development/verified.json').exists())
+                if recreated:
+                    for name in retained:
+                        self.assertEqual((base / name).read_bytes(), b'prior')
+                else:
+                    self.assertEqual((base / 'development/current.json').read_bytes(), result)
+                    self.assertFalse((base / 'development/verified.json').exists())
                 self.assertNotEqual(publish().returncode, 0)
 
     def test_refuse_noncanonical_checkout_or_missing_engine_before_docker_observation(self):

@@ -236,7 +236,7 @@ study = fm.study("bb-mesh-identity")
 study.engine("fem")
 study.device("gpu", precision="double")
 {policy_line}
-body = study.geometry(fm.Box({width}, 1e-9, 1e-9), name="film")
+body = study.geometry(fm.Box({width}, 1e-9, 1e-9), name="film", geometry_name="film")
 body.Ms = 800e3
 body.Aex = 13e-12
 body.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
@@ -281,6 +281,40 @@ body.mesh(maximum_element_size={hmax}, order=1)
                 with self.assertRaises(MeshConfigurationMismatch):
                     fm.load_problem_from_script(path, lightweight_assets=True)
                 self.assertEqual(frozen.read_bytes(), original)
+
+    def test_pinned_mesh_can_move_only_with_the_same_imported_geometry(self) -> None:
+        geometry = {
+            "kind": "imported_geometry",
+            "source": "assets/film.stl",
+            "source_sha256": sha256(b"surface").hexdigest(),
+            "format": "stl",
+            "scale": 1.0,
+        }
+        original = {"geometries": [geometry]}
+        relocated = {**geometry, "source": "mesh-1.stl"}
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mesh-0.fullmag-mesh"
+            save_mesh_artifact(
+                path, mesh=_tetra_mesh(), mesh_name="study_domain",
+                authoring_document=original,
+                region_markers=[{"geometry_name": "film", "marker": 1}],
+                boundary_map={"outer": 10, "film_air": 20},
+            )
+            pin = sha256(path.read_bytes()).hexdigest()
+            loaded = load_mesh_artifact(
+                path, expected_sha256=pin, expected_authoring_document={"geometries": [relocated]}
+            )
+            self.assertEqual(loaded.authoring_document, original)
+            self.assertEqual(loaded.authoring_fingerprint, mesh_authoring_fingerprint(original))
+            self.assertEqual(relocated["source"], "mesh-1.stl")
+            with self.assertRaises(MeshConfigurationMismatch):
+                load_mesh_artifact(path, expected_authoring_document={"geometries": [relocated]})
+            for change in ({"source_sha256": "0" * 64}, {"scale": 2.0}, {"source_sha256": None}):
+                with self.subTest(change=change), self.assertRaises(MeshConfigurationMismatch):
+                    load_mesh_artifact(
+                        path, expected_sha256=pin,
+                        expected_authoring_document={"geometries": [{**relocated, **change}]},
+                    )
 
     def test_native_load_reports_authoring_mismatch(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -688,6 +722,207 @@ body.mesh(maximum_element_size={hmax}, order=1)
         self.assertEqual(saved, path)
         self.assertEqual(loaded.action, "loaded")
         self.assertEqual(loaded.topology_fingerprint, mesh.topology_fingerprint_v3())
+
+    def test_bound_mesh_keeps_distinct_air_and_object_sizes_until_an_edit(self) -> None:
+        from fullmag.world import _current_mesh_authoring_document
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "domain.fullmag-mesh"
+            for method in ("load", "save_or_load"):
+                with self.subTest(method=method):
+                    fm.reset()
+                    study = fm.study("shared-domain")
+                    study.engine("fem")
+                    study.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="sample", geometry_name="film")
+                    study.objects.mesh.defaults(maximum_element_size=10e-9)
+                    study.universe(mode="manual", size=(400e-9,) * 3)
+                    study.universe.mesh(maximum_element_size=100e-9)
+                    inputs = _current_mesh_authoring_document()
+                    self.assertEqual(inputs["fem"]["hmax"], 100e-9)
+                    save_mesh_artifact(
+                        path, mesh=_shared_domain_mesh(), mesh_name="study_domain",
+                        authoring_document=inputs, region_markers=[{"geometry_name": "film", "marker": 1}],
+                        boundary_map={"outer": 10},
+                    )
+                    with patch("fullmag.world.build_geometry_assets_for_request") as builder:
+                        result = getattr(study.mesh, method)(path)
+                        self.assertEqual(result.action, "loaded")
+                        study.build_mesh()
+                        saved = load_mesh_artifact(study.mesh.save(Path(tmp) / "copy.fullmag-mesh"))
+                        self.assertEqual(saved.topology_fingerprint, result.topology_fingerprint)
+                        self.assertEqual(saved.authoring_document["fem"], inputs["fem"])
+                        study.objects.mesh.defaults(maximum_element_size=12e-9)
+                        with self.assertRaisesRegex(ValueError, "authoring changed"):
+                            study.build_mesh()
+                        builder.assert_not_called()
+
+    def test_study_mesh_reuses_legacy_pin_with_redundant_object_mesh_controls(self) -> None:
+        from fullmag.world import _current_mesh_authoring_document
+
+        neutral = dict(
+            size_factor=1.0, size_from_curvature=0, narrow_regions=0,
+            smoothing_steps=1, optimize_iterations=1,
+        )
+        study = fm.study("pinned-mesh")
+        study.engine("fem")
+        body = study.geometry(fm.Box(1e-9, 1e-9, 1e-9), name="film")
+        body.Ms = 800e3
+        body.Aex = 13e-12
+        body.mesh(maximum_element_size=1e-9, order=1)
+        legacy_authoring = _current_mesh_authoring_document()
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.fullmag-mesh"
+            save_mesh_artifact(
+                path, mesh=_tetra_mesh(), mesh_name="study_domain",
+                authoring_document=legacy_authoring,
+                region_markers=[{"geometry_name": "film", "marker": 1}],
+                boundary_map={"outer": 10, "interface": 20},
+            )
+            expected_sha = sha256(path.read_bytes()).hexdigest()
+            body.mesh(**neutral)
+            loaded = study.mesh.load(path, expected_sha256=expected_sha)
+            self.assertEqual(loaded.action, "loaded")
+            self.assertEqual(loaded.topology_fingerprint, _tetra_mesh().topology_fingerprint_v3())
+            body.mesh(smoothing_steps=True)
+            with self.assertRaisesRegex(MeshConfigurationMismatch, r"mesh\.smoothing_steps"):
+                study.mesh.load(path, expected_sha256=expected_sha)
+
+    def test_study_mesh_retains_object_control_when_it_may_override_the_default(self) -> None:
+        from fullmag.world import _current_mesh_authoring_document
+
+        study = fm.study("pinned-mesh")
+        study.engine("fem")
+        study.objects.mesh.defaults(maximum_element_size=2e-9, size_factor=0.5)
+        body = study.geometry(fm.Box(1e-9, 1e-9, 1e-9), name="film")
+        body.Ms = 800e3
+        body.Aex = 13e-12
+        body.mesh(maximum_element_size=1e-9, order=1)
+        previous = _current_mesh_authoring_document()
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.fullmag-mesh"
+            save_mesh_artifact(
+                path, mesh=_tetra_mesh(), mesh_name="study_domain",
+                authoring_document=previous,
+                region_markers=[{"geometry_name": "film", "marker": 1}],
+                boundary_map={"outer": 10, "interface": 20},
+            )
+            body.mesh(size_factor=1.0)
+            with self.assertRaisesRegex(MeshConfigurationMismatch, r"mesh\.size_factor"):
+                study.mesh.load(path, expected_sha256=sha256(path.read_bytes()).hexdigest())
+
+    def test_study_mesh_reloads_global_sizing_defaults_after_canonical_export(self) -> None:
+        from fullmag.runtime.scene_document import build_scene_document_from_builder
+        from fullmag.runtime.script_builder import export_builder_draft, render_scene_document_as_script
+        from fullmag.world import _current_mesh_authoring_document
+
+        author = """
+import fullmag as fm
+fm.reset()
+study = fm.study("pinned-mesh")
+study.engine("fem")
+study.objects.mesh.defaults(maximum_element_size=2e-9, size_factor=1, size_from_curvature=0,
+                            narrow_regions=0, smoothing_steps=1, optimize_iterations=1)
+body = study.geometry(fm.Box(1e-9, 1e-9, 1e-9), name="film", geometry_name="film")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.m = fm.texture.uniform(1, 0, 0)
+body.mesh(maximum_element_size=1e-9, order=1)
+study.exchange()
+"""
+        exec(author, {})
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "domain.fullmag-mesh"
+            save_mesh_artifact(
+                archive, mesh=_tetra_mesh(), mesh_name="study_domain",
+                authoring_document=_current_mesh_authoring_document(),
+                region_markers=[{"geometry_name": "film", "marker": 1}],
+                boundary_map={"outer": 10, "interface": 20},
+            )
+            expected_sha = sha256(archive.read_bytes()).hexdigest()
+            script = root / "original.py"
+            script.write_text(
+                author + f"study.mesh.load({str(archive)!r}, expected_sha256={expected_sha!r})\n"
+                + 'study.relax(algorithm="projected_gradient_bb", max_steps=1)\n',
+                encoding="utf-8",
+            )
+            loaded = fm.load_problem_from_script(script, lightweight_assets=True)
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            canonical = root / "canonical.py"
+            canonical.write_text(
+                render_scene_document_as_script(scene, _source_root=root), encoding="utf-8",
+            )
+            restored = fm.load_problem_from_script(canonical, lightweight_assets=True)
+            self.assertEqual(restored.stages[0].problem.runtime_metadata["mesh_persistence"]["sha256"],
+                             expected_sha)
+
+    def test_qualified_prismatic_policy_accepts_redundant_object_mesh_controls(self) -> None:
+        from fullmag.meshing.asset_pipeline import _qualified_mixed_per_geometry_body_hmax
+        from fullmag.world import _collect_flat_geometries, _collect_mesh_workflow_metadata
+
+        neutral = dict(
+            size_factor=1.0, size_from_curvature=0, narrow_regions=0,
+            smoothing_steps=1, optimize_iterations=1,
+        )
+        for transition in ("pyramid_to_tetrahedra", "pure_prism"):
+            with self.subTest(transition=transition):
+                fm.reset()
+                study = fm.study("qualified-prismatic-policy")
+                study.engine("fem")
+                film = study.geometry(fm.Box(24e-9, 12e-9, 1e-9), name="film")
+                film.mesh.thin_film(
+                    maximum_element_size=3e-9, minimum_element_size=1e-9,
+                    layers=1, topology="prismatic", exact_layers=True,
+                    transition=transition, order=1,
+                )
+                geometries = _collect_flat_geometries()
+                baseline = _collect_mesh_workflow_metadata()
+                self.assertEqual(_qualified_mixed_per_geometry_body_hmax(baseline, geometries), 3e-9)
+
+                film.mesh(
+                    size_factor=np.float64(1.0), size_from_curvature=np.int64(0),
+                    narrow_regions=0, smoothing_steps=1.0, optimize_iterations=np.int64(1),
+                )
+                workflow = _collect_mesh_workflow_metadata()
+                self.assertEqual(
+                    {key: type(workflow["per_geometry"][0][key]) for key in neutral},
+                    {key: type(value) for key, value in neutral.items()},
+                )
+                self.assertEqual(
+                    {key: workflow["per_geometry"][0][key] for key in neutral}, neutral,
+                )
+                self.assertEqual(_qualified_mixed_per_geometry_body_hmax(workflow, geometries), 3e-9)
+
+                for section in ("mesh_options", "default_mesh"):
+                    for key, value in (("smoothing_steps", True), ("optimize_iters", 2)):
+                        with self.assertRaisesRegex(ValueError, "smoothing_steps|optimize_iterations"):
+                            _qualified_mixed_per_geometry_body_hmax(
+                                {**workflow, section: {key: value}}, geometries,
+                            )
+
+                editor_defaults = dict(
+                    algorithm_2d=6, algorithm_3d=1,
+                    compute_quality=True, per_element_quality=True,
+                )
+                film.mesh(**editor_defaults)
+                scene_workflow = _collect_mesh_workflow_metadata()
+                self.assertEqual(_qualified_mixed_per_geometry_body_hmax(scene_workflow, geometries), 3e-9)
+                for key, invalid in (("algorithm_3d", 10), ("compute_quality", 1), ("per_element_quality", False)):
+                    recipe = {**scene_workflow["per_geometry"][0], key: invalid}
+                    with self.assertRaisesRegex(ValueError, key):
+                        _qualified_mixed_per_geometry_body_hmax(
+                            {**scene_workflow, "per_geometry": [recipe]}, geometries,
+                        )
+
+                study.objects.mesh.defaults(size_factor=0.5)
+                with self.assertRaisesRegex(ValueError, "size_factor"):
+                    _qualified_mixed_per_geometry_body_hmax(_collect_mesh_workflow_metadata(), geometries)
+                for key, invalid in (("size_factor", 0.5), ("size_from_curvature", False)):
+                    recipe = {**workflow["per_geometry"][0], key: invalid}
+                    with self.assertRaisesRegex(ValueError, key):
+                        _qualified_mixed_per_geometry_body_hmax(
+                            {**workflow, "per_geometry": [recipe]}, geometries,
+                        )
 
     def test_current_artifact_reuses_generated_mesh_without_rehydrating_ir(self) -> None:
         mesh = _tetra_mesh()

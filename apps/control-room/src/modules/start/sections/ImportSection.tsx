@@ -31,7 +31,7 @@ export type ImportOpenFileOutcome =
 
 export interface ImportSectionProps {
   /** Resolves to why the file did not open, a structured 422 session-import recovery, or null on success. */
-  readonly onOpenFile: (file: File) => Promise<ImportOpenFileOutcome>;
+  readonly onOpenFile: (file: File, sessionArchive?: boolean) => Promise<ImportOpenFileOutcome>;
   readonly onOpenServerProject?: (path: string) => Promise<ImportOpenFileOutcome>;
   readonly sessionImportKey: string | null;
   readonly sessionName: string | null;
@@ -199,7 +199,9 @@ export function ImportSection({
       }
       const outcome = typeof review.source === "string"
         ? await onOpenServerProject?.(review.source)
-        : await onOpenFile(review.source);
+        : review.summary?.manifest === "session"
+          ? await onOpenFile(review.source, true)
+          : await onOpenFile(review.source);
       if (outcome && typeof outcome === "object") {
         setRecovery({ ...outcome, targetKey: sessionImportKey });
         report(outcome.message, "info");

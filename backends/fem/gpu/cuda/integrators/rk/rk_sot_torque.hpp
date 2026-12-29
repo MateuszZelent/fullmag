@@ -19,7 +19,8 @@ bool gpu_rk_add_prescribed_sot_torque(
     cudaStream_t stream,
     int n,
     double evaluation_time_s,
-    std::string &reason);
+    std::string &reason,
+    bool incoming = false);
 
 } // namespace fullmag::fem
 #endif

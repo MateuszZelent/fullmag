@@ -25,6 +25,7 @@ import { applyGpuVisibility, parseNvidiaSmiGpuList } from "../../workers/common/
 import {
   DEFAULT_KEEP_BUILDKIT,
   DEFAULT_KEEP_DEV_IMAGES,
+  createInventoryScanState,
   defaultBuildExecCommand,
   findLocalDevBackendImage,
   resolveMaxBuiltBytes,
@@ -32,6 +33,7 @@ import {
   resolveSharedStorageContext,
   runPostBuildCleanup,
   scanBuiltPackages,
+  sweepNeverStartedHelpers,
 } from "./build-inventory.mjs";
 import { RefcountedNetworkRegistry } from "./network-attachments.mjs";
 import {
@@ -2598,6 +2600,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const withBuildCleanupLock = createSerialMutex();
   const withBuildSyncLock = createSerialMutex();
   const gitMetaCache = new Map();
+  const inventoryScanState = createInventoryScanState();
   let cachedStorageContext = null;
   let lastCleanupReport = null;
 
@@ -2659,6 +2662,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
             gitMetaCache,
             lastCleanup: lastCleanupReport,
             storageContext: storageCtx,
+            scanState: inventoryScanState,
           });
         }
         await portalRequest(
@@ -2672,6 +2676,16 @@ export async function runConcurrentProvisionerLoops(config = {}) {
         return null;
       }
     });
+
+  // Cheap enough to run beside a leased benchmark slot, when full inventory scans are paused.
+  const sweepHelperContainers = async () => {
+    if (config.enableBuildInventory === false) return;
+    const storageCtx = await ensureStorageContext();
+    await sweepNeverStartedHelpers({
+      packagesVolume: storageCtx.volumes.packages,
+      execCommand: buildExecCmd,
+    });
+  };
 
   const runBuildCacheCleanup = ({ trigger = "post_build", maxBuiltVersions } = {}) =>
     withBuildCleanupLock(async () => {
@@ -2695,6 +2709,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
         execCommand: buildExecCmd,
         gitMetaCache,
         storageContext: storageCtx,
+        scanState: inventoryScanState,
       });
       lastCleanupReport = report;
       await syncBuildsToHub(inventory);
@@ -2886,9 +2901,16 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   }, reapIdleIntervalMs);
   reapTimer.unref?.();
 
+  // A scan slower than the interval must not queue further ticks behind itself.
+  let inventoryTickPending = false;
   const buildInventoryTimer = setInterval(() => {
-    if (hasLeasedSlot()) return;
-    void syncBuildsToHub().catch(() => {});
+    if (inventoryTickPending) return;
+    inventoryTickPending = true;
+    void (hasLeasedSlot() ? sweepHelperContainers() : syncBuildsToHub())
+      .catch(() => {})
+      .finally(() => {
+        inventoryTickPending = false;
+      });
   }, buildInventoryIntervalMs);
   buildInventoryTimer.unref?.();
 

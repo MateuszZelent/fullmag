@@ -99,6 +99,14 @@ __global__ void fem_bem_build_dirichlet_rhs_kernel(
     if (row >= rows) {
         return;
     }
+    // Lifted form: the unknown is w = u2 - g with w = 0 on the boundary. The
+    // eliminated rows have a unit diagonal while the interior stiffness scales
+    // with the element size in metres, so boundary potentials in the RHS would
+    // dominate ||b||_2 and certify an unsolved interior.
+    if (boundary_tdof_to_row[row] >= 0) {
+        rhs[row] = 0.0;
+        return;
+    }
     double boundary_action = 0.0;
     const uint32_t begin = row_offsets[row];
     const uint32_t end = row_offsets[row + 1];
@@ -109,21 +117,24 @@ __global__ void fem_bem_build_dirichlet_rhs_kernel(
             boundary_action += values[cursor] * boundary_values[boundary_row];
         }
     }
-    const int32_t boundary_row = boundary_tdof_to_row[row];
-    rhs[row] = boundary_row >= 0
-        ? boundary_values[boundary_row]
-        : -boundary_action;
+    rhs[row] = -boundary_action;
 }
 
 __global__ void fem_bem_combine_potentials_kernel(
     const double *__restrict__ u1,
-    const double *__restrict__ u2,
+    const double *__restrict__ u2_lifted,
+    const int32_t *__restrict__ boundary_tdof_to_row,
+    const double *__restrict__ boundary_values,
     double *__restrict__ total,
     int rows)
 {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row < rows) {
-        total[row] = u1[row] + u2[row];
+        const int32_t boundary_row = boundary_tdof_to_row[row];
+        const double u2 = boundary_row >= 0
+            ? boundary_values[boundary_row]
+            : u2_lifted[row];
+        total[row] = u1[row] + u2;
     }
 }
 
@@ -194,7 +205,9 @@ void fullmag_cuda_fem_bem_build_dirichlet_rhs(
 
 void fullmag_cuda_fem_bem_combine_potentials(
     const double *u1,
-    const double *u2,
+    const double *u2_lifted,
+    const int32_t *boundary_tdof_to_row,
+    const double *boundary_values,
     double *total,
     int rows,
     cudaStream_t stream)
@@ -202,7 +215,9 @@ void fullmag_cuda_fem_bem_combine_potentials(
     const int blocks = (rows + kBlockSize - 1) / kBlockSize;
     fem_bem_combine_potentials_kernel<<<blocks, kBlockSize, 0, stream>>>(
         u1,
-        u2,
+        u2_lifted,
+        boundary_tdof_to_row,
+        boundary_values,
         total,
         rows);
 }

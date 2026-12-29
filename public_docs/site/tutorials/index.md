@@ -37,6 +37,8 @@ measure.
   dispersion in a Permalloy waveguide.
 - {doc}`control-room-magnonic-crystal-fmr` compares two time-domain spectra
   with FEM eigenfrequencies at $k=0$.
+- {doc}`skyrmion-fege` follows a single Bloch skyrmion during a current pulse
+  and after switch-off, then compares its displacement with microscopy.
 - {doc}`vortex-mtj-inl-vpw34` builds a multilayer magnetic tunnel junction
   with granular disorder, spin transport and an external circuit.
 
@@ -58,6 +60,7 @@ control-room-pyramid-hysteresis
 eigensolve
 control-room-spin-wave-dispersion
 control-room-magnonic-crystal-fmr
+skyrmion-fege
 control-room-perforated-film
 control-room-3d-transforms
 control-room-magnetic-textures

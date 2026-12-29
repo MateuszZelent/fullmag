@@ -37,6 +37,12 @@ import { Textarea } from "@/shared/ui/Textarea";
 import type { Catalog } from "./microLabActivity";
 import { partitions as listCatalogPartitions, validTime } from "./microLabPreferences";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
+import {
+  PCSS_DEFAULT_MEMORY_GB,
+  PCSS_DEFAULT_NUM_CPUS,
+  PCSS_MINIMUM_MEMORY_GB,
+  PCSS_MINIMUM_NUM_CPUS,
+} from "@/shared/compute/pcssResourceLimits";
 
 const DEFAULT_POOL_SCRIPT_TEMPLATE = `import fullmag as fm
 
@@ -121,8 +127,8 @@ export function MicroLabPoolLaunchForm({
     hasProximaGpu ? "proxima" : (availablePartitions[0] ?? null),
   );
   const [maxWorkers, setMaxWorkers] = useState(4);
-  const [numCpus, setNumCpus] = useState(8);
-  const [memoryGb, setMemoryGb] = useState(32);
+  const [numCpus, setNumCpus] = useState(PCSS_DEFAULT_NUM_CPUS);
+  const [memoryGb, setMemoryGb] = useState(PCSS_DEFAULT_MEMORY_GB);
   const [timeLimit, setTimeLimit] = useState("02:00:00");
   const [failurePolicy, setFailurePolicy] =
     useState<MicroLabPoolFailurePolicy>("continue_independent");
@@ -186,10 +192,10 @@ export function MicroLabPoolLaunchForm({
             ? "Forced GPU execution requires the Proxima GPU partition."
             : !Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 32
               ? "Parallel workers (N) must be between 1 and 32."
-              : !Number.isInteger(numCpus) || numCpus < 1 || numCpus > 128
-                ? "CPUs per worker must be between 1 and 128."
-                : !Number.isInteger(memoryGb) || memoryGb < 1 || memoryGb > 1024
-                  ? "RAM per worker must be between 1 and 1024 GB."
+              : !Number.isInteger(numCpus) || numCpus < PCSS_MINIMUM_NUM_CPUS || numCpus > 128
+                ? `CPUs per worker must be between ${PCSS_MINIMUM_NUM_CPUS} and 128.`
+                : !Number.isInteger(memoryGb) || memoryGb < PCSS_MINIMUM_MEMORY_GB || memoryGb > 1024
+                  ? `RAM per worker must be between ${PCSS_MINIMUM_MEMORY_GB} and 1024 GB.`
                   : !validTime(timeLimit)
                     ? "Use HH:MM:SS between 00:00:01 and 168:00:00."
                     : !Number.isFinite(parsedStart) || !Number.isFinite(parsedEnd)
@@ -268,7 +274,7 @@ export function MicroLabPoolLaunchForm({
 
       <details className="fm-ml-legacy-pool-details">
         <summary>Advanced manual script template (legacy)</summary>
-        <form aria-busy={pending} className="fm-queue-form fm-ml-pool-form" onSubmit={(e) => void handleSubmit(e)}>
+        <form aria-busy={pending} className="fm-queue-form fm-ml-pool-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
       <fieldset disabled={pending}>
         <div className="fm-ml-line">
           <MicroLabProjectPicker
@@ -382,8 +388,9 @@ export function MicroLabPoolLaunchForm({
           <label className="fm-ml-field">
             CPUs / worker
             <Input
+              aria-invalid={attempted && (!Number.isInteger(numCpus) || numCpus < PCSS_MINIMUM_NUM_CPUS || numCpus > 128) ? "true" : undefined}
               max={128}
-              min={1}
+              min={PCSS_MINIMUM_NUM_CPUS}
               name="num_cpus"
               onChange={(event) => setNumCpus(Number(event.target.value))}
               required
@@ -394,8 +401,9 @@ export function MicroLabPoolLaunchForm({
           <label className="fm-ml-field">
             RAM (GB)
             <Input
+              aria-invalid={attempted && (!Number.isInteger(memoryGb) || memoryGb < PCSS_MINIMUM_MEMORY_GB || memoryGb > 1024) ? "true" : undefined}
               max={1024}
-              min={1}
+              min={PCSS_MINIMUM_MEMORY_GB}
               name="memory_gb"
               onChange={(event) => setMemoryGb(Number(event.target.value))}
               required
@@ -537,7 +545,7 @@ export function MicroLabPoolLaunchForm({
           </div>
         </div>
 
-        {attempted && validationError && <p role="alert">{validationError}</p>}
+        {attempted && validationError && <p id={`${projectPickerId}-validation`} role="alert">{validationError}</p>}
         {poolError && <p role="alert">{poolError}</p>}
       </fieldset>
 

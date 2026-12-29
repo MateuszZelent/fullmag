@@ -66,7 +66,9 @@ bool refresh_initial_effective_field_from_plan(
     std::string &error);
 
 // Implicit solvers evaluate a fresh field for each trial magnetization.
-enum class DemagFieldEvaluation { FollowRefreshPolicy, Fresh };
+// RefreshUnchangedState follows the refresh policy and lets the Fredkin-Koehler
+// solver keep a stored solution that already meets its tolerance.
+enum class DemagFieldEvaluation { FollowRefreshPolicy, Fresh, RefreshUnchangedState };
 
 bool compute_effective_fields_for_magnetization(
     Context &ctx,
@@ -81,7 +83,8 @@ bool compute_effective_fields_for_magnetization(
     PhaseTimings *timings,
     std::string &error,
     uint64_t stage_identity = 0,
-    DemagFieldEvaluation demag_evaluation = DemagFieldEvaluation::FollowRefreshPolicy);
+    DemagFieldEvaluation demag_evaluation = DemagFieldEvaluation::FollowRefreshPolicy,
+    bool incoming = false);
 #endif
 
 } // namespace fullmag::fem

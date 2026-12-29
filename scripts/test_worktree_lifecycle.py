@@ -10,14 +10,18 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from bootstrap_docker_toolchain import control_volume_name
+from docker_build_control import BuildControlError
 import fullmag_storage as storage
 import worktree_lifecycle as lifecycle
+
+REAL_RUN = subprocess.run
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -244,6 +248,31 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(result["branch_deleted"], "codex/task-close")
         self.assertFalse(wt.exists())
 
+    def test_close_reports_an_existing_lease_before_touching_containers(self):
+        wt = self._add_worktree("stale-lease")
+        layout = storage.resolve_layout(wt)
+        storage.register(layout, "stale-lease", "codex", "active")
+        project = f"fullmag-worktree-{layout['worktree_id']}"
+        volumes = subprocess.CompletedProcess(["docker"], 0, control_volume_name(project) + "\n", "")
+        registry = Path(layout["storage_root"]) / "index" / f"{layout['worktree_id']}.json"
+        before = registry.read_bytes()
+        resume = "a" * 32 + "@" + "b" * 64
+        for keep in (False, True):
+            with self.subTest(keep_containers=keep), \
+                    patch.object(lifecycle, "_docker", return_value=volumes) as docker, \
+                    patch("docker_orphaned_lease.require_no_active_lease",
+                          side_effect=BuildControlError("attempt abc, phase toolchain")) as check, \
+                    patch.object(storage, "cleanup_worktree_ephemera") as ephemera, \
+                    patch("docker_worktree_finish.finish") as finish:
+                with self.assertRaisesRegex(lifecycle.LifecycleError, "changed nothing. attempt abc, phase toolchain"):
+                    lifecycle.close_worktree(wt, "stale-lease", "codex", "merged", remove_containers=not keep,
+                                             retirement_resume=resume)
+                docker.assert_called_once_with("volume", "ls", "--format", "{{.Name}}")
+                self.assertEqual(check.call_args.kwargs, {"helper_image": None, "retirement_resume": resume})
+                self.assertTrue(all(call.kwargs == {"dry_run": True} for call in ephemera.call_args_list))
+                finish.assert_not_called()
+        self.assertEqual(registry.read_bytes(), before)
+
     def test_close_checks_every_service_before_stopping_any_container(self):
         project = "fullmag-worktree-lease"
         for state in ("running", "paused", "restarting"):
@@ -316,7 +345,154 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 lifecycle.close_worktree(wt, "task-unmerged", "antigravity", "done", remove_worktree=True)
         self.assertTrue(wt.exists())
 
+    def _patch_lease_reader(self, **active_lease_error):
+        """Replace every Docker access of the marker reader; the reader has its own tests."""
+        for target, options in (
+            ("docker_worktree_finish.control_helper_image", {"return_value": "sha256:" + "a" * 64}),
+            ("docker_build_control.BuildControl", {"side_effect": lambda identity, image: identity}),
+            ("docker_orphaned_lease.active_lease_error", active_lease_error),
+        ):
+            patcher = patch(target, **options)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _gc(self, *, containers=(), volumes=(), images=(), apply=False):
+        """Run gc against fixed Docker listings and return its report and mutations."""
+        mutations: list[tuple[str, ...]] = []
+
+        def fake_docker(*args: str, allow_failure: bool = False, timeout: int = 120):
+            listing = {
+                ("ps", "-a"): [f"id-{name}\texited\t{name}\t{project}" for name, project in containers],
+                ("volume", "ls"): volumes,
+                ("image", "ls"): images,
+                ("ps", "-q"): (),
+            }.get(args[:2])
+            if listing is None:
+                mutations.append(args)
+                listing = ()
+            return subprocess.CompletedProcess(["docker", *args], 0, "".join(f"{row}\n" for row in listing), "")
+
+        with patch.object(lifecycle, "_docker", side_effect=fake_docker), \
+                patch.object(lifecycle, "_list_group_containers", return_value=[]), \
+                patch("docker_result_archive.stop_workspace_archive") as stop_archive:
+            report = lifecycle.gc_worktrees(self.main, apply=apply)
+        return report, mutations, [call.args[0] for call in stop_archive.call_args_list]
+
+    def _ephemera(self, worktree_id: str) -> Path:
+        path = Path(storage.resolve_layout(self.main)["storage_root"]) / "builds" / worktree_id
+        path.mkdir(parents=True)
+        (path / "old.o").write_bytes(b"x")
+        return path
+
+    def _branches(self) -> set[str]:
+        return set(lifecycle._git(self.main, "branch", "--format", "%(refname:short)").stdout.split())
+
+    def test_gc_keeps_a_group_whose_lease_is_active_or_unreadable_and_continues(self):
+        cases = {
+            "active-control-lease": {"return_value": BuildControlError("attempt abc, phase toolchain. Use: just x")},
+            "control-lease-unreadable": {"side_effect": KeyError("fem-gpu-toolchain")},
+        }
+        for reason, outcome in cases.items():
+            with self.subTest(reason=reason):
+                leased, free = self._add_worktree(f"leased-{reason}"), self._add_worktree(f"free-{reason}")
+                leased_id, free_id = (storage.identifier(path) for path in (leased, free))
+                leased_project, free_project = (f"fullmag-worktree-{key}" for key in (leased_id, free_id))
+                leased_ephemera, free_ephemera = self._ephemera(leased_id), self._ephemera(free_id)
+                reader = Mock(**outcome)
+                self._patch_lease_reader(side_effect=lambda identity, reader=reader, project=leased_project: (
+                    reader() if identity["project_name"] == project else None))
+                docker = {
+                    "containers": [(f"{leased_project}-backend-1", leased_project),
+                                   (f"{leased_project}-unlabelled", ""),
+                                   (f"{free_project}-backend-1", free_project)],
+                    "volumes": [control_volume_name(leased_project), f"fullmag-legacy-{leased_project}",
+                                control_volume_name(free_project)],
+                    "images": [f"fullmag/{leased_project}-base:x", f"fullmag/{free_project}-base:x"],
+                }
+                dry, mutations, _ = self._gc(**docker)
+                self.assertEqual(mutations, [])
+                applied, mutations, archives = self._gc(**docker, apply=True)
+
+                self.assertEqual(dry["retained"], applied["retained"])
+                (item,) = applied["retained"]
+                self.assertEqual((item["reason"], item["compose_project"]), (reason, leased_project))
+                self.assertEqual(item["volumes"], sorted(docker["volumes"][:2]))
+                self.assertEqual(len(item["containers"]), 2)
+                self.assertIn("phase toolchain" if reason.startswith("active") else "fem-gpu-toolchain", item["detail"])
+                self.assertTrue(item["next_step"])
+                self.assertFalse(any(leased_project in str(call) for call in mutations), mutations)
+                self.assertNotIn(leased_project, archives)
+                self.assertTrue(leased.exists() and leased_ephemera.exists())
+                self.assertIn(f"codex/leased-{reason}", self._branches())
+
+                self.assertEqual(applied["applied"]["removed_volumes"], [control_volume_name(free_project)])
+                self.assertFalse(free.exists() or free_ephemera.exists())
+                self.assertNotIn(f"codex/free-{reason}", self._branches())
+                _git(self.main, "worktree", "remove", str(leased))
+
+    def test_gc_keeps_control_volumes_without_a_checkout(self):
+        self._patch_lease_reader(side_effect=AssertionError("a missing checkout has no Compose identity"))
+        lost, prunable = self._add_worktree("lost"), self._add_worktree("prunable")
+        lost_project = f"fullmag-worktree-{storage.identifier(lost)}"
+        lost_ephemera = self._ephemera(storage.identifier(lost))
+        for path in (lost, prunable):
+            shutil.rmtree(path)
+        ids = {name: f"{name}-0123456789abcdef" for name in ("unknown", "known", "retired")}
+        orphans = {name: f"fullmag-worktree-{key}" for name, key in ids.items()}
+        index = Path(storage.resolve_layout(self.main)["storage_root"]) / "index"
+        index.mkdir(parents=True)
+        (index / f"{ids['known']}.json").write_text(json.dumps({"repo_root": "/old/known"}), encoding="utf-8")
+        (index / f"{ids['retired']}.json").write_text(json.dumps({
+            "repo_root": "/old/retired", "state": "completed",
+            "docker_cache_retirement": {"state": "succeeded", "compose_project": orphans["retired"]},
+        }), encoding="utf-8")
+        orphan_ephemera = self._ephemera(ids["unknown"])
+        projects = [lost_project, *orphans.values()]
+        docker = {
+            "containers": [(f"{project}-backend-1", project) for project in projects],
+            "volumes": [name for project in projects
+                        for name in (control_volume_name(project), f"fullmag-legacy-{project}")],
+            "images": [f"fullmag/{project}-base:x" for project in projects],
+        }
+        dry, mutations, _ = self._gc(**docker)
+        self.assertEqual(mutations, [])
+        applied, mutations, archives = self._gc(**docker, apply=True)
+
+        self.assertEqual((mutations, archives), ([], [f"fullmag-worktree-{storage.identifier(prunable)}"]))
+        self.assertEqual(dry["retained"], applied["retained"])
+        retained = {item["compose_project"]: item for item in applied["retained"]}
+        self.assertEqual(set(retained), set(projects))
+        self.assertEqual({item["reason"] for item in retained.values()}, {"control-volume-without-checkout"})
+        self.assertIn("/old/known", retained[orphans["known"]]["next_step"])
+        self.assertIn("no registry record", retained[orphans["unknown"]]["next_step"])
+        self.assertIn("None required", retained[orphans["retired"]]["next_step"])
+        self.assertTrue(lost_ephemera.exists() and orphan_ephemera.exists())
+        self.assertIn("codex/lost", self._branches())
+        registered = {Path(record["worktree"]).name for record in storage.worktree_records(self.main)}
+        self.assertEqual(registered, {"fullmag", "lost"})
+
+    def test_gc_uses_the_compose_project_of_a_dotted_worktree_name(self):
+        wt = self._add_worktree("release-1.2")
+        project = lifecycle.compose_source_identity(wt)["project_name"]
+        self.assertNotIn(".", project)
+        self._patch_lease_reader(return_value=BuildControlError("attempt abc, phase resume"))
+        applied, mutations, _ = self._gc(volumes=[control_volume_name(project)],
+                                         containers=[(f"{project}-backend-1", project)], apply=True)
+        self.assertEqual([item["reason"] for item in applied["retained"]], ["active-control-lease"])
+        self.assertEqual(mutations, [])
+        self.assertTrue(wt.exists())
+
+    def test_gc_stops_when_the_volume_list_is_unavailable(self):
+        wt = self._add_worktree("merged")
+        failed = subprocess.CompletedProcess(["docker"], 1, "", "daemon unavailable")
+        with patch.object(lifecycle.subprocess, "run", side_effect=lambda argv, **options: (
+                failed if argv[0] == "docker" else REAL_RUN(argv, **options))):
+            with self.assertRaisesRegex(lifecycle.LifecycleError, "daemon unavailable"):
+                lifecycle.gc_worktrees(self.main, apply=True)
+        self.assertTrue(wt.exists())
+
     def test_gc_protects_running_dirty_unmerged_and_user_data_while_reclaiming_merged_and_orphans(self):
+        self._patch_lease_reader(return_value=None)
         wt_merged = self._add_worktree("merged-clean")
         wt_dirty = self._add_worktree("dirty-wip")
         wt_unmerged = self._add_worktree("unmerged-wip")
@@ -369,9 +545,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
                     ["docker", *args], 0,
                     f"fullmag-shared-cargo-v1-proj\n"
                     f"fullmag-shared-packages-v1-proj\n"
-                    f"fullmag-build-control-{merged_proj}-1111\n"
-                    f"fullmag-build-control-{running_proj}-2222\n"
-                    f"fullmag-build-control-{orphan_proj}-3333\n",
+                    f"{control_volume_name(merged_proj)}\n"
+                    f"{control_volume_name(running_proj)}\n"
+                    f"fullmag-legacy-cache-{orphan_proj}\n",
                     "",
                 )
             if args[:2] == ("image", "ls"):
@@ -418,8 +594,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
         # Verify shared volumes and foreign containers were never touched.
         rm_vols = [op[2] for op in docker_ops if op[:2] == ("volume", "rm")]
         self.assertEqual(sorted(rm_vols), sorted([
-            f"fullmag-build-control-{merged_proj}-1111",
-            f"fullmag-build-control-{orphan_proj}-3333",
+            control_volume_name(merged_proj),
+            f"fullmag-legacy-cache-{orphan_proj}",
         ]))
         rm_containers = [op[1] for op in docker_ops if op[:1] == ("rm",)]
         self.assertEqual(sorted(rm_containers), ["c1", "c3"])

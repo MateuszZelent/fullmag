@@ -42,7 +42,8 @@ __device__ inline double evaluate_device_time_dependence(
     const double *point_values,
     const RegionalFieldDriveHostMultipliers &host_multipliers,
     double evaluation_time_s,
-    double stage_start_time_s)
+    double stage_start_time_s,
+    bool incoming)
 {
     constexpr double kTwoPi = 6.283185307179586476925286766559;
     const double time_s = waveform.time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
@@ -53,8 +54,14 @@ __device__ inline double evaluate_device_time_dependence(
         return 1.0;
     case FULLMAG_FEM_TIME_SINUSOIDAL:
         return waveform.p2 + sin(kTwoPi * waveform.p0 * time_s + waveform.p1);
-    case FULLMAG_FEM_TIME_PULSE:
-        return time_s >= waveform.p0 && time_s < waveform.p1 ? 1.0 : 0.0;
+    case FULLMAG_FEM_TIME_PULSE: {
+        const double origin = waveform.time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
+            ? stage_start_time_s : 0.0;
+        const double on = waveform.p0 + origin;
+        const double off = waveform.p1 + origin;
+        return (incoming ? evaluation_time_s > on && evaluation_time_s <= off
+                         : evaluation_time_s >= on && evaluation_time_s < off) ? 1.0 : 0.0;
+    }
     case FULLMAG_FEM_TIME_PIECEWISE_LINEAR: {
         if (waveform.point_count == 0) return 0.0;
         const uint64_t first = waveform.point_offset;

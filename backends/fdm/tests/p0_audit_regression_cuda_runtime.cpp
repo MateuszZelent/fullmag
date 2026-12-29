@@ -506,8 +506,8 @@ void test_h_oe_null_safe_and_zero_scale() {
     std::puts("PASS: (d) H_OE copy and async snapshot safe when absent or scale==0");
 }
 
-// (e) Slonczewski time expression fail-closed on FP32 + supported across all
-// single-grid FP64 integrators with revision bumps & FSAL invalidation.
+// (e) Slonczewski time expressions require a supported single-grid FP64 RK
+// integrator. Binding invalidates FSAL and bumps source/field revisions.
 void test_slonczewski_time_expression_validation_and_fsal() {
     const std::vector<double> m0 = {1.0, 0.0, 0.0};
     const std::vector<uint8_t> active = {1};
@@ -555,8 +555,24 @@ void test_slonczewski_time_expression_validation_and_fsal() {
         fullmag_fdm_backend_destroy(handle);
     }
 
-    // All single-grid FP64 integrators succeed, bump revisions, and invalidate FSAL.
+    // ABM3 requires a constant source and must reject a time expression.
+    {
+        auto *handle = create_checked(
+            make_slonczewski_plan(FULLMAG_FDM_PRECISION_DOUBLE, FULLMAG_FDM_INTEGRATOR_ABM3),
+            "unsupported ABM3 slonczewski time expr create");
+        check(fullmag_fdm_backend_set_slonczewski_time_expression_v1(
+                  handle, program, program_words, 0.0, &onset, 1) == FULLMAG_FDM_ERR_INVALID,
+              "Slonczewski time expression must fail closed on ABM3");
+        const char *err = fullmag_fdm_backend_last_error(handle);
+        check(err != nullptr &&
+                  std::string(err).find("slonczewski_time_expression_unsupported") != std::string::npos,
+              "ABM3 Slonczewski rejection missing stable reason code");
+        fullmag_fdm_backend_destroy(handle);
+    }
+
+    // Supported single-grid FP64 RK integrators bump revisions and invalidate FSAL.
     for (const auto integrator : all_integrators) {
+        if (integrator == FULLMAG_FDM_INTEGRATOR_ABM3) continue;
         auto *handle = create_checked(
             make_slonczewski_plan(FULLMAG_FDM_PRECISION_DOUBLE, integrator),
             "supported FP64 slonczewski time expr create");
@@ -574,7 +590,7 @@ void test_slonczewski_time_expression_validation_and_fsal() {
         fullmag_fdm_backend_destroy(handle);
     }
 
-    std::puts("PASS: (e) Slonczewski time expression FP32 fail-closed + FP64 all-integrator support & FSAL invalidation");
+    std::puts("PASS: (e) Slonczewski time expression rejection and supported FP64 RK FSAL invalidation");
 }
 
 // (f) Heterogeneous thermal alpha_field/ms_field FDT scaling + per-step RNG cache.
@@ -795,50 +811,49 @@ void test_zhang_li_inactive_mask_and_heun_frozen_invariance() {
         fullmag_fdm_backend_destroy(handle);
     }
 
-    // Part 3: ABM3 resets multistep startup history at Slonczewski event discontinuities.
-    {
-        const std::vector<double> m0 = {1.0, 0.0, 0.0};
-        const std::vector<uint8_t> active = {1};
-        constexpr double dt = 2.0e-14;
-        constexpr double onset = 4.0 * dt;
-        const double program[] = {
-            FULLMAG_TIME_OP_LOAD_T, FULLMAG_TIME_OP_PUSH, onset,
-            FULLMAG_TIME_OP_SUB, FULLMAG_TIME_OP_HEAVISIDE, FULLMAG_TIME_OP_RETURN,
-        };
-        auto plan = make_simple_plan(
-            1, FULLMAG_FDM_PRECISION_DOUBLE, FULLMAG_FDM_INTEGRATOR_ABM3, m0, active);
-        plan.has_external_field = 1;
-        plan.external_field_am[2] = 5.0e4;
-        plan.current_density_z = 1.0e11;
-        plan.stt_degree = 0.5;
-        plan.stt_p_y = 1.0;
-        plan.stt_lambda = 1.2;
-        plan.stt_free_layer_thickness = 2.0e-9;
-        plan.stt_current_sign = 1.0;
+    std::puts("PASS: (i) Zhang-Li inactive-mask early-out + Heun frozen invariance");
+}
+
+// ABM3 must restart after a shortened terminal step or a changed static source.
+void test_abm3_step_size_and_static_source_reset() {
+    const std::vector<double> m0 = {1.0, 0.0, 0.0};
+    const std::vector<uint8_t> active = {1};
+    const double initial_field[] = {0.0, 0.0, 5.0e4};
+    const double changed_field[] = {0.0, 1.0e4, 5.0e4};
+    constexpr double h = 2.0e-14;
+    for (const auto precision : {FULLMAG_FDM_PRECISION_SINGLE, FULLMAG_FDM_PRECISION_DOUBLE}) {
+        auto plan = make_simple_plan(1, precision, FULLMAG_FDM_INTEGRATOR_ABM3, m0, active);
+        plan.has_external_field = 0;
         plan.stats_mode = FULLMAG_FDM_STATS_NONE;
-        auto *handle = create_checked(plan, "abm3 slonczewski event restart create");
-        check(fullmag_fdm_backend_set_slonczewski_time_expression_v1(
-                  handle, program, sizeof(program) / sizeof(program[0]), 0.0, &onset, 1) ==
-                  FULLMAG_FDM_OK,
-              "abm3 slonczewski time expression bind failed");
+        auto *handle = create_checked(plan, "abm3 static source create");
         auto *ctx = reinterpret_cast<Context *>(handle);
+        // Allocate the source workspace before the first solver step.
+        check(fullmag_fdm_backend_set_static_external_field_f64(handle, initial_field, 3) ==
+                  FULLMAG_FDM_OK, "abm3 initial static source bind failed");
         fullmag_fdm_step_stats stats{};
-        // Steps 0..3 advance t = 0 -> 4*dt (3 startup Heun steps + 1 steady ABM3 step).
-        for (int s = 0; s < 4; ++s) {
-            check(fullmag_fdm_backend_step(handle, dt, &stats) == FULLMAG_FDM_OK,
-                  "abm3 pre-event step failed");
+        for (int i = 0; i < 3; ++i) {
+            check(fullmag_fdm_backend_step(handle, h, &stats) == FULLMAG_FDM_OK,
+                  "abm3 startup step failed");
+            check(ctx->abm_startup == i + 1, "abm3 startup history did not advance");
         }
-        check(ctx->abm_startup == 3,
-              "ABM3 should be in steady multistep mode before discontinuity");
-        // Step 4 starts at t = onset -> must reset abm_startup=0 (Heun restart -> abm_startup==1).
-        check(fullmag_fdm_backend_step(handle, dt, &stats) == FULLMAG_FDM_OK,
-              "abm3 post-event step failed");
-        check(ctx->abm_startup == 1,
-              "ABM3 did not reset multistep history at Slonczewski event discontinuity");
+        // A terminal remainder changes the step size after exactly three h steps.
+        check(fullmag_fdm_backend_step(handle, 0.95 * h, &stats) == FULLMAG_FDM_OK,
+              "abm3 shortened step failed");
+        check(ctx->abm_startup == 1, "abm3 shortened step did not restart history");
+        for (int i = 0; i < 2; ++i) {
+            check(fullmag_fdm_backend_step(handle, 0.95 * h, &stats) == FULLMAG_FDM_OK,
+                  "abm3 repeated shortened step failed");
+        }
+        check(ctx->abm_startup == 3, "abm3 did not rebuild history before source change");
+        check(fullmag_fdm_backend_set_static_external_field_f64(handle, changed_field, 3) ==
+                  FULLMAG_FDM_OK, "abm3 static source change failed");
+        check(ctx->abm_startup == 0, "abm3 static source change kept stale history");
+        check(fullmag_fdm_backend_step(handle, 0.95 * h, &stats) == FULLMAG_FDM_OK,
+              "abm3 step after static source change failed");
+        check(ctx->abm_startup == 1, "abm3 did not restart after static source change");
         fullmag_fdm_backend_destroy(handle);
     }
-
-    std::puts("PASS: (i) Zhang-Li inactive-mask early-out + Heun frozen invariance + ABM3 event restart");
+    std::puts("PASS: ABM3 shortened-step and static-source history resets");
 }
 
 void test_mechanical_subcycles_preserve_rk_endpoints() {
@@ -929,6 +944,7 @@ int main() {
     test_energy_density_reuses_endpoint_cache();
     test_thread_cuda_device_override();
     test_zhang_li_inactive_mask_and_heun_frozen_invariance();
+    test_abm3_step_size_and_static_source_reset();
     std::puts("PASS: all P0 FDM CUDA audit regressions verified");
     return 0;
 }

@@ -1051,6 +1051,14 @@ function stageExecutionIdentityRefreshRevision(
   ])}`;
 }
 
+class StageIdentityPending extends Error {
+  readonly code = "not_ready";
+}
+
+function notifyStageFailure(error: unknown): boolean {
+  return !(error instanceof StageIdentityPending);
+}
+
 export function useStageExecutionResource({
   enabled = true,
 }: RuntimeResourceOptions = {}): ResourceResult<StageExecutionResource | null> {
@@ -1078,10 +1086,7 @@ export function useStageExecutionResource({
             // A successful GET can race the server's run transition. Do not
             // settle this external revision with another run's snapshot;
             // the shared runtime applies its bounded materialization retry.
-            throw Object.assign(
-              new Error("Stage execution has not reached the current run identity"),
-              { code: "not_ready" },
-            );
+            throw new StageIdentityPending("Stage execution has not reached the current run identity");
           }
           return data;
         }),
@@ -1090,6 +1095,7 @@ export function useStageExecutionResource({
 
   const stageExecutionResource = useResource<StageExecutionResource | null>({
     enabled: enabled && resourceSessionIdentity !== null && sessionIdentity !== null,
+    notifyOnError: notifyStageFailure,
     load,
     resolveRevision: (data) => data?.revision ?? null,
     resourceKey,

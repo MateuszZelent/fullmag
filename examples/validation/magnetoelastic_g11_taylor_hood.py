@@ -62,6 +62,11 @@ for _p in (
 
 import fullmag as fm  # noqa: E402
 
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
 GATE_ID = "G11_taylor_hood"
 MU_EL = 10.0e9  # 10 GPa
 RHO_EL = 5170.0
@@ -356,7 +361,7 @@ def load_field(out_dir: Path, name: str, *, index: int = -1) -> np.ndarray:
             fidx = index if index >= 0 else n_frames + index
             default_cc = 6 if name in ("eps", "sigma") else (1 if (name == "pressure" or name.startswith("eden_")) else 3)
             cc = int(zattrs.get("component_count", default_cc))
-            arr = np.frombuffer((fdir / f"{fidx}.0").read_bytes(), dtype="<f8")
+            arr = zarr_row(fdir, fidx)
             mat = _decode_zarr_field_frame(arr, name, cc, zattrs)
             node_idx = _extract_submesh_node_indices(name, zattrs)
             return _remap_submesh(mat, node_idx)

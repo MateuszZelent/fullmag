@@ -48,9 +48,32 @@ struct PreparationCandidate {
     authorization_sequence: u32,
 }
 
+enum PreparationHandle {
+    Supervisor(JoinHandle<Result<CompletedPreparation>>),
+    // A busy writer delayed confirmation. Retain the original refusal and
+    // slot without rerunning preflight, publishing an intent or spawning.
+    ConfirmStop(anyhow::Error),
+}
+
+impl PreparationHandle {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Supervisor(handle) => handle.is_finished(),
+            Self::ConfirmStop(_) => true,
+        }
+    }
+
+    fn join(self) -> std::thread::Result<Result<CompletedPreparation>> {
+        match self {
+            Self::Supervisor(handle) => handle.join(),
+            Self::ConfirmStop(error) => Ok(Err(error)),
+        }
+    }
+}
+
 struct ActivePreparation {
     lease: FmsPreparationResourceLease,
-    handle: JoinHandle<Result<CompletedPreparation>>,
+    handle: PreparationHandle,
     checkpoint_run_ids: Option<Vec<String>>,
     next_run_id: Option<String>,
 }
@@ -76,6 +99,17 @@ enum CandidateAdmission {
 
 #[derive(Default)]
 struct ActivePreparations(BTreeMap<String, ActivePreparation>);
+
+impl ActivePreparations {
+    // A reinserted Stop confirmation must wait for the next pass so that
+    // other finished resources get their turn before the next retry.
+    fn finished_ids(&self) -> Vec<String> {
+        self.iter()
+            .filter(|(_, pending)| pending.handle.is_finished())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
 
 impl std::ops::Deref for ActivePreparations {
     type Target = BTreeMap<String, ActivePreparation>;
@@ -894,16 +928,43 @@ fn reap_finished(
             return Ok(());
         }
     }
-    while let Some(resource_id) = active
-        .iter()
-        .find_map(|(resource_id, active)| active.handle.is_finished().then(|| resource_id.clone()))
-    {
+    for resource_id in active.finished_ids() {
         let finished = active
             .remove(&resource_id)
             .context("finished preparation supervisor disappeared")?;
         let completed_preparation = match finished.handle.join() {
             Ok(Ok(completed)) => completed,
             Ok(Err(error)) => {
+                if accepted_fem_preparation_supervisor::may_have_lost_launch_to_stop(&error) {
+                    if finished.lease.resource_id != resource_id {
+                        bail!("preparation Stop does not match the retained resource");
+                    }
+                    if let Some(host) = host {
+                        match host.reconcile_cancelled_preparation_before_spawn(store, &finished.lease) {
+                            Ok(true) => {
+                                // No child ran. Do not invent a process exit or
+                                // advance the completed-preparation checkpoint.
+                                tracing::info!(
+                                    run_id = %finished.lease.run_id,
+                                    task_id = %finished.lease.task_id,
+                                    "confirmed preparation cancellation before spawn"
+                                );
+                                continue;
+                            }
+                            Ok(false) => return Err(error).context("supervise scheduled FEM preparation"),
+                            Err(check) if is_store_writer_busy(&check)
+                                && !check.is::<fullmag_session::PublicationUncertain>() =>
+                            {
+                                active.insert(resource_id, ActivePreparation {
+                                    handle: PreparationHandle::ConfirmStop(error),
+                                    ..finished
+                                });
+                                continue;
+                            }
+                            Err(check) => return Err(check).context("confirm preparation Stop before spawn"),
+                        }
+                    }
+                }
                 let error = match error.downcast::<
                     accepted_fem_preparation_supervisor::PrelaunchPreparationPending,
                 >() {
@@ -978,7 +1039,7 @@ fn reap_finished(
                 active.insert(
                     resource_id,
                     ActivePreparation {
-                        handle,
+                        handle: PreparationHandle::Supervisor(handle),
                         lease: finished.lease,
                         checkpoint_run_ids: finished.checkpoint_run_ids,
                         next_run_id: finished.next_run_id,
@@ -1060,8 +1121,8 @@ fn spawn_supervisor(
     checkpoint_run_ids: Option<Vec<String>>,
     next_run_id: Option<String>,
     host: Option<fullmag_runtime_control::host_runtime::HostRuntimeAdmission>,
-) -> JoinHandle<Result<CompletedPreparation>> {
-    std::thread::spawn(move || {
+) -> PreparationHandle {
+    PreparationHandle::Supervisor(std::thread::spawn(move || {
         let store = accepted_fem_preparation_supervisor::defer_prelaunch_writer_contention_for_lease(
             &lease,
             "open session store for preparation preflight",
@@ -1087,7 +1148,7 @@ fn spawn_supervisor(
             checkpoint_run_ids,
             next_run_id,
         })
-    })
+    }))
 }
 
 fn retry_store_writer_busy<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
@@ -1575,15 +1636,13 @@ mod tests {
         drop(acquired);
     }
 
-    #[test]
-    fn deferred_recovery_retains_and_joins_an_owned_supervisor() {
+    fn owned_preparation_lease() -> fullmag_session::FmsPreparationResourceLease {
         use fullmag_session::{
             FmsPreparationResourceLease, FmsResourceBudget, FmsResourceLeaseState,
             FMS_PREPARATION_RESOURCE_LEASE_SCHEMA,
         };
-        use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
         let now = chrono::Utc::now();
-        let lease = FmsPreparationResourceLease {
+        FmsPreparationResourceLease {
             schema_version: FMS_PREPARATION_RESOURCE_LEASE_SCHEMA.into(),
             resource_id: "owned-resource".into(),
             budget: FmsResourceBudget {
@@ -1593,7 +1652,38 @@ mod tests {
             preparation_attempt_id: "owned-attempt".into(), lease_token: "owned-token".into(),
             state: FmsResourceLeaseState::Active, acquired_at: now, heartbeat_at: now,
             heartbeat_sequence: 0, released_at: None, host_launch_binding: None,
-        };
+        }
+    }
+
+    #[test]
+    fn preparation_prelaunch_busy_stop_does_not_starve_other_finished_slots() {
+        let mut active = ActivePreparations::default();
+        for resource in ["first", "second"] {
+            let mut lease = owned_preparation_lease();
+            lease.resource_id = resource.into();
+            active.insert(resource.into(), ActivePreparation {
+                lease,
+                handle: super::PreparationHandle::ConfirmStop(anyhow::anyhow!("verify Stop")),
+                checkpoint_run_ids: None,
+                next_run_id: None,
+            });
+        }
+        let mut visited = Vec::new();
+        for id in active.finished_ids() {
+            let slot = active.remove(&id).unwrap();
+            if id == "first" {
+                active.insert(id.clone(), slot);
+            }
+            visited.push(id);
+        }
+        assert_eq!(visited, ["first", "second"]);
+        assert_eq!(active.finished_ids(), ["first"]);
+    }
+
+    #[test]
+    fn deferred_recovery_retains_and_joins_an_owned_supervisor() {
+        use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
+        let lease = owned_preparation_lease();
         let expected_lease = lease.clone();
         let (release, released) = mpsc::channel();
         let joined = Arc::new(AtomicBool::new(false));
@@ -1608,7 +1698,8 @@ mod tests {
         let checkpoint_run_ids = Some(vec![lease.run_id.clone()]);
         let next_run_id = Some("next-run".to_owned());
         active.insert(lease.resource_id.clone(), ActivePreparation {
-            lease, handle, checkpoint_run_ids: checkpoint_run_ids.clone(),
+            lease, handle: super::PreparationHandle::Supervisor(handle),
+            checkpoint_run_ids: checkpoint_run_ids.clone(),
             next_run_id: next_run_id.clone(),
         });
         assert!(classify_recovery_transaction::<u8>(
@@ -1616,7 +1707,10 @@ mod tests {
         ).unwrap().is_none());
         let retained = active.get("owned-resource").unwrap();
         assert_eq!(retained.lease, expected_lease);
-        assert_eq!(retained.handle.thread().id(), thread_id);
+        let super::PreparationHandle::Supervisor(handle) = &retained.handle else {
+            panic!("recovery replaced the owned supervisor");
+        };
+        assert_eq!(handle.thread().id(), thread_id);
         assert_eq!(retained.checkpoint_run_ids, checkpoint_run_ids);
         assert_eq!(retained.next_run_id, next_run_id);
         assert!(!joined.load(Ordering::Acquire));

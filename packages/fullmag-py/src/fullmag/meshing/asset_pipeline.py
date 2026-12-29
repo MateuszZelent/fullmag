@@ -4,6 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from dataclasses import replace as _dc_replace
+from enum import Enum
 import math
 import tempfile
 from pathlib import Path
@@ -30,7 +31,11 @@ from fullmag.model.geometry import (
 )
 
 from ._gmsh_stl_shells import StlTopologyError
+from ._quadratic_mesh import join_quadratic_geometry
+from ._gmsh_quadratic import GeometryOrder, geometry_order_options
+from ._stl_shells import stl_summary
 from .gmsh_bridge import (
+    ALGO_2D_FRONTAL_DELAUNAY,
     ALGO_3D_DELAUNAY,
     ALGO_3D_FRONTAL,
     ALGO_3D_HXT,
@@ -63,8 +68,15 @@ from ._gmsh_swept import (
     _supports_scoped_layer_partitioned_box,
 )
 from ._gmsh_extraction import recertify_tet4_quality_reports
-from ._gmsh_types import MeshQualityReport, _MIXED_CELL_LOCAL_FACETS
-from .surface_assets import _geometry_to_trimesh, _import_trimesh, build_surface_preview_payload
+from ._gmsh_types import (
+    MeshQualityReport,
+    _MIXED_CELL_LOCAL_FACETS,
+    _NEUTRAL_OBJECT_MESH_CONTROLS,
+    _is_default_mesh_control,
+)
+from .surface_assets import (
+    _geometry_to_trimesh, _import_trimesh, _imported_source, build_surface_preview_payload,
+)
 from .voxelization import VoxelMaskData, voxelize_geometry
 
 
@@ -184,6 +196,7 @@ def _quality_reports_for_final_mixed_markers(
 
 # PR 2: target resolution extracted into _mesh_targets
 from ._mesh_targets import (
+    MeshOperationStatus,
     ResolvedAirboxTarget,
     ResolvedObjectPreviewTarget,
     ResolvedSharedDomainTargets,
@@ -281,9 +294,7 @@ def _reject_anonymous_import_fallback(geometries: Sequence[Geometry], error: Exc
     if len(geometries) <= 1:
         return
     for geometry in geometries:
-        while isinstance(geometry, Translate):
-            geometry = geometry.geometry
-        if isinstance(geometry, ImportedGeometry):
+        if _imported_source(geometry) is not None:
             raise StlTopologyError(
                 'Cannot fall back to concatenated STL: exact imported '
                 'source-component ownership would be lost'
@@ -477,6 +488,11 @@ def _extract_frozen_magnetic_submesh(
 
     frozen_mesh = MeshData(
         nodes=np.asarray(shared_mesh.nodes[used_nodes], dtype=np.float64),
+        quadratic_geometry=(
+            shared_mesh.quadratic_geometry.subset(
+                cell_nodes.reshape(-1, 4), parent_vertices=used_nodes,
+            ) if shared_mesh.quadratic_geometry is not None else None
+        ),
         vertex_identity=(
             {
                 **shared_mesh.vertex_identity,
@@ -671,6 +687,13 @@ def _merge_frozen_magnetic_submesh_with_air_mesh(
 
     return MeshData(
         nodes=np.asarray(merged_nodes, dtype=np.float64),
+        quadratic_geometry=(
+            join_quadratic_geometry(
+                merged_nodes, merged_cell_nodes.reshape(-1, 4),
+                magnetic_mesh.quadratic_geometry, air_mesh.quadratic_geometry, air_node_map,
+            ) if (magnetic_mesh.quadratic_geometry is not None
+                  or air_mesh.quadratic_geometry is not None) else None
+        ),
         cell_types=merged_cell_types,
         cell_offsets=merged_cell_offsets,
         cell_nodes=merged_cell_nodes,
@@ -952,9 +975,8 @@ def _validate_declared_mesh_operations(
 ) -> None:
     """Reject authored operations that have no realized shared-mesh executor.
 
-    Operations are part of the public authoring contract, but the shared-domain
-    pipeline currently realizes sizing/algorithm options rather than a mutable
-    post-mesh operation sequence.  Accepting these records would silently turn
+    A validated shell recipe has its own executor. For ordinary builders,
+    accepting other operation records would silently turn
     ``refine``, ``smooth`` or ``optimize`` into no-ops, so fail closed before any
     mesh or artifact is created.
     """
@@ -1115,6 +1137,10 @@ def _generate_air_mesh_for_frozen_magnetic_submesh(
     return MeshData.from_legacy_tet4(
         nodes=np.asarray(generated.nodes, dtype=np.float64),
         elements=np.asarray(generated.elements[air_mask], dtype=np.int32),
+        quadratic_geometry=(
+            generated.quadratic_geometry.subset(generated.elements[air_mask])
+            if generated.quadratic_geometry is not None else None
+        ),
         element_markers=np.zeros(int(np.count_nonzero(air_mask)), dtype=np.int32),
         boundary_faces=boundary_faces,
         boundary_markers=boundary_markers,
@@ -1235,6 +1261,10 @@ def _drop_degenerate_tetrahedra(
         nodes=mesh.nodes,
         vertex_identity=mesh.vertex_identity,
         elements=kept_elements,
+        quadratic_geometry=(
+            mesh.quadratic_geometry.subset(kept_elements)
+            if mesh.quadratic_geometry is not None else None
+        ),
         element_markers=kept_markers,
         boundary_faces=boundary_faces,
         boundary_markers=boundary_markers,
@@ -1505,10 +1535,45 @@ def _surface_preview_to_mesh_data(preview: dict[str, object]) -> MeshData:
     )
 
 
+class _GeometryOrderDefault(Enum):
+    FROM_HINTS = "from_hints"
+
+
+_GeometryOrderInput = GeometryOrder | _GeometryOrderDefault
+
+
+def _asset_geometry_request(
+    hints: FEM, order: _GeometryOrderInput,
+) -> tuple[_GeometryOrderInput, dict[str, GeometryOrder]]:
+    """Reconcile FEM hints and the optional keyword before meshing.
+
+    An omitted order preserves legacy generator calls and any saved coordinate
+    map. Explicit linear uses the same generator defaults but rejects saved
+    quadratic maps. A supplied keyword must be a valid order, including when
+    the hints already specify one.
+    """
+    if isinstance(order, _GeometryOrderDefault):
+        if hints.geometry_order is None:
+            return order, {}
+        order = hints.geometry_order
+    options = geometry_order_options(order)
+    if hints.geometry_order is not None and order != hints.geometry_order:
+        raise ValueError(
+            f"geometry_order={order!r} conflicts with FEM.geometry_order={hints.geometry_order!r}"
+        )
+    return order, options
+
+
+def _check_linear_geometry(mesh: MeshData, order: _GeometryOrderInput) -> None:
+    if order == "linear" and mesh.quadratic_geometry is not None:
+        raise ValueError("Mesh geometry conflicts with fem_geometry_order='linear'")
+
+
 def realize_fem_mesh_asset(
     geometry: Geometry,
     hints: FEM,
     *,
+    geometry_order: _GeometryOrderInput = _GeometryOrderDefault.FROM_HINTS,
     study_universe: Mapping[str, object] | None = None,
     mesh_workflow: Mapping[str, object] | None = None,
     per_object_recipes: dict[str, PerObjectMeshRecipe] | None = None,
@@ -1521,6 +1586,9 @@ def realize_fem_mesh_asset(
     The effective ``hmax`` and ``order`` are determined by
     :func:`resolve_object_preview_target` which implements the standard
     precedence chain: recipe > per_geometry > default_mesh > FEM.
+
+    If supplied, ``geometry_order`` must agree with any ``FEM.geometry_order``.
+    With neither set, retain legacy generator defaults and saved coordinates.
     """
     if study_universe is not None:
         # This API is the standalone object/surface preview path.  Accepting a
@@ -1532,6 +1600,7 @@ def realize_fem_mesh_asset(
             "realize_fem_domain_mesh_asset_from_components for a solver mesh "
             "with an airbox/study universe"
         )
+    geometry_order, geometry_options = _asset_geometry_request(hints, geometry_order)
     _validate_per_object_recipe_operations(per_object_recipes)
 
     target = resolve_object_preview_target(
@@ -1549,6 +1618,8 @@ def realize_fem_mesh_asset(
     )
 
     if _coincident_closure is not None:
+        if geometry_options:
+            raise ValueError(f"geometry_order={geometry_order!r} is unavailable for coincident cuts")
         if hints.mesh is not None or target.order != 1 or mesh_options.periodic_pair_ids:
             raise ValueError("coincident source requires generated nonperiodic P1 geometry mesh")
         from ._antenna_coincident_cut import realize_antenna_coincident_loop_mesh
@@ -1592,7 +1663,9 @@ def realize_fem_mesh_asset(
 
     if hints.mesh is not None:
         emit_progress(f"Resolving FEM mesh from source '{hints.mesh}'")
-        mesh = generate_mesh_from_file(hints.mesh, hmax=target.hmax, order=target.order)
+        mesh = generate_mesh_from_file(
+            hints.mesh, hmax=target.hmax, order=target.order, **geometry_options,
+        )
     else:
         emit_progress(
             f"Generating FEM mesh from geometry '{geometry.geometry_name}' "
@@ -1604,8 +1677,10 @@ def realize_fem_mesh_asset(
             order=target.order,
             options=mesh_options,
             object_id=object_id,
+            **geometry_options,
         )
 
+    _check_linear_geometry(mesh, geometry_order)
     if mesh.n_elements == 0:
         raise ValueError(
             f"FEM mesh for '{geometry.geometry_name}' contains 0 tetrahedral elements. "
@@ -2185,12 +2260,17 @@ def _element_metric_summary_for_mask(
     edge_span = np.concatenate(edge_lengths)
     if edge_span.size == 0:
         return None
-    p0 = points[:, 0]
-    p1 = points[:, 1]
-    p2 = points[:, 2]
-    p3 = points[:, 3]
-    triple = np.einsum("ij,ij->i", p1 - p0, np.cross(p2 - p0, p3 - p0))
-    volumes = np.abs(triple) / 6.0
+    if mesh.quadratic_geometry is not None:
+        from ._gmsh_types import _tetra_signed_volumes
+
+        volumes = _tetra_signed_volumes(mesh)[element_mask]
+    else:
+        p0 = points[:, 0]
+        p1 = points[:, 1]
+        p2 = points[:, 2]
+        p3 = points[:, 3]
+        triple = np.einsum("ij,ij->i", p1 - p0, np.cross(p2 - p0, p3 - p0))
+        volumes = np.abs(triple) / 6.0
     positive_volumes = volumes[volumes > 0.0]
     if positive_volumes.size == 0:
         return {
@@ -2558,6 +2638,12 @@ def _magnetic_submesh_signatures(
         digest = hashlib.sha256()
         digest.update(sorted_rounded_nodes.tobytes())
         digest.update(canonical_elements.tobytes())
+        signature = digest.hexdigest()
+        if mesh.quadratic_geometry is not None:
+            selected = mesh.quadratic_geometry.subset(
+                canonical_elements, parent_vertices=canonical_node_ids,
+            )
+            signature = selected.fingerprint(signature)
         signatures.append(
             {
                 "geometry_name": geometry_name,
@@ -2566,7 +2652,7 @@ def _magnetic_submesh_signatures(
                 "tetra_count": int(magnetic_elements.shape[0]),
                 "edge_count": int(unique_edges.shape[0]),
                 "coordinate_quantization_m": 1.0e-12,
-                "digest": digest.hexdigest(),
+                "digest": signature,
             }
         )
     return signatures
@@ -2674,16 +2760,19 @@ def realize_fem_domain_mesh_asset(
     geometries: list[Geometry],
     hints: FEM,
     *,
+    geometry_order: _GeometryOrderInput = _GeometryOrderDefault.FROM_HINTS,
     study_universe: Mapping[str, object] | None = None,
     mesh_workflow: Mapping[str, object] | None = None,
     per_object_recipes: dict[str, PerObjectMeshRecipe] | None = None,
     assembly_policy: SharedMeshAssemblyPolicy | None = None,
     object_regions: list[dict[str, object]] | None = None,
 ) -> tuple[MeshData, list[dict[str, object]]]:
+    """Build a shared mesh using the geometry order contract of :func:`realize_fem_mesh_asset`."""
     mesh, region_markers, _report = _realize_fem_domain_mesh_asset_from_components_impl(
         geometries,
         hints,
         study_universe=study_universe,
+        geometry_order=geometry_order,
         mesh_workflow=mesh_workflow,
         per_object_recipes=per_object_recipes,
         assembly_policy=assembly_policy,
@@ -2759,6 +2848,28 @@ def _qualified_mixed_per_geometry_body_hmax(
         "transition_policy",
         "exact_layer_count",
     }
+    # Study authoring retains explicit defaults. They leave the qualified
+    # recipe intact only when neither global block supplies a different value.
+    global_controls = [
+        block for section in ("mesh_options", "default_mesh")
+        if isinstance(block := mesh_workflow.get(section), Mapping)
+    ]
+    neutral_controls = {
+        **_NEUTRAL_OBJECT_MESH_CONTROLS,
+        "algorithm_2d": ALGO_2D_FRONTAL_DELAUNAY,
+        "algorithm_3d": ALGO_3D_DELAUNAY,
+        "compute_quality": True,
+        "per_element_quality": True,
+    }
+    for key, default in neutral_controls.items():
+        aliases = (key, "optimize_iters") if key == "optimize_iterations" else (key,)
+        if _is_default_mesh_control(recipe.get(key), default) and all(
+            _is_default_mesh_control(block[alias], default)
+            for block in global_controls for alias in aliases
+            if block.get(alias) is not None
+        ):
+            allowed_keys.add(key)
+
     unsupported = sorted(str(key) for key in recipe if key not in allowed_keys)
     body_hmax = _coerce_positive_float(recipe.get("maximum_element_size"))
     alias_hmax = _coerce_positive_float(recipe.get("hmax"))
@@ -2861,7 +2972,7 @@ def _resolve_mixed_v2_body_hmaxes(
 
 def _unwrap_translated_coaxial_primitive(
     geometry: Geometry,
-) -> tuple[Cylinder | Cone, tuple[float, float, float]] | None:
+) -> tuple[Box | Cylinder | Cone, tuple[float, float, float]] | None:
     cur: Geometry = geometry
     dx = dy = dz = 0.0
     while isinstance(cur, Translate):
@@ -2869,9 +2980,51 @@ def _unwrap_translated_coaxial_primitive(
         dy += float(cur.offset[1])
         dz += float(cur.offset[2])
         cur = cur.geometry
-    if isinstance(cur, (Cylinder, Cone)):
+    if isinstance(cur, (Box, Cylinder, Cone)):
         return cur, (dx, dy, dz)
     return None
+
+
+def _box_spacer_stack_auto_sweep(
+    geometries: Sequence[Geometry],
+    *,
+    body_material_fields: Mapping[str, Mapping[str, object]] | None,
+    auxiliary_geometry_roles: Mapping[str, str] | None,
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None,
+    mesh_workflow: Mapping[str, object] | None,
+    per_object_recipes: Mapping[str, PerObjectMeshRecipe] | None,
+) -> bool:
+    """Recognize an authored physical spacer without overriding explicit mesh strategies."""
+    if len(geometries) != 3 or not body_material_fields or len(body_material_fields) != 2:
+        return False
+    if not spacer_kinds_by_pair or not auxiliary_geometry_roles:
+        return False
+    geometry_names = {geom.geometry_name for geom in geometries}
+    if not set(body_material_fields).issubset(geometry_names):
+        return False
+    spacer_names = geometry_names - set(body_material_fields)
+    if len(spacer_names) != 1 or not any(
+        name in spacer_names and str(role).strip().lower() in {"conductor", "electrode"}
+        for name, role in auxiliary_geometry_roles.items()
+    ):
+        return False
+    if not all(
+        (unwrapped := _unwrap_translated_coaxial_primitive(geom)) is not None
+        and isinstance(unwrapped[0], Box)
+        for geom in geometries
+    ):
+        return False
+    workflow = mesh_workflow or {}
+    options = workflow.get("mesh_options")
+    if isinstance(options, Mapping) and options.get("mesh_strategy") not in (None, "auto"):
+        return False
+    entries = workflow.get("per_geometry")
+    if isinstance(entries, list) and any(
+        isinstance(entry, Mapping) and entry.get("mesh_strategy") not in (None, "auto")
+        for entry in entries
+    ):
+        return False
+    return all(recipe.mesh_strategy in (None, "auto") for recipe in (per_object_recipes or {}).values())
 
 
 def _resolve_coaxial_per_geometry_map(
@@ -2974,27 +3127,47 @@ def _resolve_coaxial_swept_frustum_stack(
         return None
     records: list[tuple[Geometry, float, float, float, float, float, float]] = []
     common_xy: tuple[float, float] | None = None
+    box_size_xy: tuple[float, float] | None = None
+    is_box_stack: bool | None = None
     for geom in geometries:
         unwrapped = _unwrap_translated_coaxial_primitive(geom)
         if unwrapped is None:
             return None
         prim, (dx, dy, dz) = unwrapped
-        axis = tuple(float(v) for v in prim.axis)
-        if abs(axis[0]) > 1.0e-12 or abs(axis[1]) > 1.0e-12 or abs(axis[2] - 1.0) > 1.0e-12:
+        if is_box_stack is None:
+            is_box_stack = isinstance(prim, Box)
+        elif is_box_stack != isinstance(prim, Box):
             return None
-        if isinstance(prim, Cylinder):
-            rb = rt = float(prim.radius)
-            h = float(prim.height)
-        else:
-            rb = float(prim.radius_bottom)
-            rt = float(prim.radius_top)
-            h = float(prim.height)
-            if rb <= 0.0 or rt <= 0.0:
+        if isinstance(prim, Box):
+            # Preserve the dedicated single-film path and its local size fields.
+            if len(geometries) == 1:
                 return None
+            sx, sy, h = (float(v) for v in prim.size)
+            if box_size_xy is None:
+                box_size_xy = (sx, sy)
+            elif not all(math.isclose(a, b, rel_tol=1.0e-12, abs_tol=0.0)
+                         for a, b in zip(box_size_xy, (sx, sy), strict=True)):
+                return None
+            rb = rt = 0.0
+        else:
+            axis = tuple(float(v) for v in prim.axis)
+            if abs(axis[0]) > 1.0e-12 or abs(axis[1]) > 1.0e-12 or abs(axis[2] - 1.0) > 1.0e-12:
+                return None
+            if isinstance(prim, Cylinder):
+                rb = rt = float(prim.radius)
+                h = float(prim.height)
+            else:
+                rb = float(prim.radius_bottom)
+                rt = float(prim.radius_top)
+                h = float(prim.height)
+                if rb <= 0.0 or rt <= 0.0:
+                    return None
         if common_xy is None:
             common_xy = (dx, dy)
-        elif abs(dx - common_xy[0]) > 1.0e-12 or abs(dy - common_xy[1]) > 1.0e-12:
-            return None
+        else:
+            xy_tol = 1.0e-12 * min(box_size_xy) if box_size_xy is not None else 1.0e-12
+            if abs(dx - common_xy[0]) > xy_tol or abs(dy - common_xy[1]) > xy_tol:
+                return None
         records.append((geom, dz - 0.5 * h, dz + 0.5 * h, rb, rt, dx, dy))
 
     assert common_xy is not None
@@ -3094,6 +3267,12 @@ def _resolve_coaxial_swept_frustum_stack(
             prev_geom, _pzb, p_z_top, _prb, p_rt, _pdx, _pdy = records[idx - 1]
             prev_obj_id = _obj_id(prev_geom)
             gap = z_bot - p_z_top
+            if box_size_xy is not None:
+                # A rectangular stack must share complete faces. Do not invent
+                # a spacer for a gap or merge overlapping physical volumes.
+                z_tol = 1.0e-12 * min(z_top - z_bot, p_z_top - records[idx - 1][1])
+                if abs(gap) > z_tol:
+                    return None
             if is_explicit_spacer or is_spacer_flags[idx - 1]:
                 if abs(gap) > 1.0e-12:
                     return None
@@ -3110,6 +3289,7 @@ def _resolve_coaxial_swept_frustum_stack(
                     z_top_m=z_top,
                     radius_bottom_m=rb,
                     radius_top_m=rt,
+                    box_size_xy_m=box_size_xy,
                     n_layers=n_layers,
                     body_marker=0,
                     material_marker=0,
@@ -3155,6 +3335,7 @@ def _resolve_coaxial_swept_frustum_stack(
                             z_top_m=z_bot,
                             radius_bottom_m=p_rt,
                             radius_top_m=rb,
+                            box_size_xy_m=box_size_xy,
                             n_layers=1,
                             body_marker=0,
                             material_marker=0,
@@ -3181,6 +3362,7 @@ def _resolve_coaxial_swept_frustum_stack(
                 z_top_m=z_top,
                 radius_bottom_m=rb,
                 radius_top_m=rt,
+                box_size_xy_m=box_size_xy,
                 n_layers=n_layers,
                 body_marker=bm,
                 material_marker=bm,
@@ -3200,6 +3382,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     geometries: list[Geometry],
     hints: FEM,
     *,
+    geometry_order: _GeometryOrderInput = _GeometryOrderDefault.FROM_HINTS,
     study_universe: Mapping[str, object] | None = None,
     mesh_workflow: Mapping[str, object] | None = None,
     per_object_recipes: dict[str, PerObjectMeshRecipe] | None = None,
@@ -3217,27 +3400,87 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     each component is exported and imported individually so Gmsh maintains a
     per-component volume/surface mapping throughout the meshing pipeline.
 
-    Falls back to the legacy concatenated path if the component-aware import
-    encounters an error.
+    The legacy linear route may retry using STL. An explicit CAD geometry
+    request must never replace a failed OCC projection with a faceted mesh.
     """
+    geometry_order, geometry_options = _asset_geometry_request(hints, geometry_order)
     if not geometries:
         raise ValueError("shared FEM domain mesh requires at least one geometry")
     # Do this before study-universe resolution or any cache/Gmsh work.  A
     # non-default policy is not silently downgraded to the canonical builder.
     assembly_policy = _validate_shared_mesh_assembly_policy(assembly_policy)
-    _validate_declared_mesh_operations(mesh_workflow)
+    from ._curved_workflow import build_shell, has_curved_operations, shell_recipe
+
+    shell = None
+    if mesh_workflow and has_curved_operations(mesh_workflow):
+        if (per_object_recipes or object_regions or auxiliary_geometry_roles or hints.mesh
+                or spacer_kinds_by_pair or vcma_interface_hints):
+            raise ValueError("woodpile_shell requires one generated body without other mesh recipes or regions")
+        shell = shell_recipe(
+            mesh_workflow, geometries, geometry_order=geometry_order,
+            geometry_object_ids=geometry_object_ids, universe=study_universe,
+        )
+    else:
+        _validate_declared_mesh_operations(mesh_workflow)
     _validate_per_object_recipe_operations(per_object_recipes)
     frozen_payload = _validate_domain_mesh_workflow(mesh_workflow)
+    from ._gmsh_occ import _requires_rod_provenance
+    from ._cad_entities import requires_cad
+    from fullmag.model.geometry import contains_woodpile
+
+    needs_cad = requires_cad(mesh_workflow)
+    if needs_cad and frozen_payload is not None:
+        raise ValueError("CAD selection is unavailable on a frozen magnetic submesh")
+
+    needs_woodpile_occ = any(contains_woodpile(g) for g in geometries)
+    rod_provenance = {g.geometry_name for g in geometries if _requires_rod_provenance(g)}
+    if rod_provenance and len({g.geometry_name for g in geometries}) != len(geometries):
+        raise ValueError("woodpile rod ownership requires distinct geometry names")
+    if rod_provenance and frozen_payload is not None:
+        raise ValueError("woodpile rod ownership is unavailable in a frozen magnetic submesh")
 
     airbox = _study_universe_airbox_options(geometries, study_universe)
-    if airbox is None:
+    implicit_iec_body_only = bool(study_universe and study_universe.get("_implicit_iec_body_only"))
+    if implicit_iec_body_only and not _box_spacer_stack_auto_sweep(
+        geometries, body_material_fields=body_material_fields,
+        auxiliary_geometry_roles=auxiliary_geometry_roles, spacer_kinds_by_pair=spacer_kinds_by_pair,
+        mesh_workflow=mesh_workflow, per_object_recipes=per_object_recipes,
+    ):
+        raise ValueError("implicit IEC body-only domain requires an authored box spacer stack")
+    if airbox is None and not implicit_iec_body_only:
         raise ValueError(
             "shared FEM domain mesh generation requires a declared study universe "
             "(manual size/center or auto padding)"
         )
 
-    if frozen_payload is not None:
+    applied_operations: list[MeshOperationStatus] = []
+    if shell is not None:
+        if rod_provenance or needs_cad or airbox is None:
+            raise ValueError("woodpile_shell requires union rods, a box and no extra CAD selections")
+        try:
+            merged_mesh, applied_operations = build_shell(geometries[0], shell, airbox)
+            merged_mesh.validate_strict(require_positive_orientation=True)
+        except Exception as exc:
+            emit_progress_event({
+                "kind": "mesh_build_failed", "phase": "woodpile_shell",
+                "shared_domain_build_mode": "conformal_occ",
+                "error": _mesh_build_failure_text(exc),
+                "message": "Curved shell and air mesh build failed",
+            })
+            raise
+        region_markers = [{"geometry_name": geometries[0].geometry_name, "marker": 1}]
+        mesh_options = MeshOptions(hmin=shell.hmin)
+        build_mode = "conformal_occ"
+        signatures = _magnetic_submesh_signatures(merged_mesh, region_markers)
+        summary_message = "Curved shell and air mesh build finished"
+    elif frozen_payload is not None:
+        _check_linear_geometry(frozen_payload.mesh, geometry_order)
         air_mesh_source = _frozen_magnetic_submesh_air_mesh_source(mesh_workflow)
+        if geometry_options and air_mesh_source is None:
+            raise ValueError(
+                f"geometry_order={geometry_order!r} requires an explicit frozen air mesh; "
+                "regenerating air from STL would lose CAD geometry"
+            )
         if air_mesh_source is None:
             air_mesh = _generate_air_mesh_for_frozen_magnetic_submesh(
                 frozen=frozen_payload,
@@ -3250,6 +3493,11 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             )
         else:
             air_mesh = MeshData.load(Path(air_mesh_source).expanduser())
+        _check_linear_geometry(air_mesh, geometry_order)
+        if geometry_order == "quadratic" and (
+            frozen_payload.mesh.quadratic_geometry is None or air_mesh.quadratic_geometry is None
+        ):
+            raise ValueError("geometry_order='quadratic' requires geometry on both frozen meshes")
         merged_mesh = _merge_frozen_magnetic_submesh_with_air_mesh(
             frozen_payload,
             air_mesh,
@@ -3265,6 +3513,11 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             object_regions=object_regions,
         )
         region_markers = [dict(marker) for marker in frozen_payload.region_markers]
+        build_mode = "frozen_magnetic_submesh_merge"
+        signatures = frozen_payload.magnetic_submesh_signatures
+        summary_message = "Frozen magnetic submesh and air mesh merge finished"
+
+    if shell is not None or frozen_payload is not None:
         requested_airbox_hmax, requested_hmax_by_geometry = _resolve_requested_partition_hmaxs(
             geometries, hints, airbox=airbox, mesh_workflow=mesh_workflow,
             per_object_recipes=per_object_recipes,
@@ -3284,11 +3537,18 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             size_fields=list(mesh_options.size_fields),
             lower_bound_fields=list(mesh_options.lower_bound_fields),
             region_markers=region_markers,
-            build_mode="frozen_magnetic_submesh_merge",
+            build_mode=build_mode,
             fallbacks_triggered=[],
             mesh_options=mesh_options,
-            magnetic_submesh_signatures=frozen_payload.magnetic_submesh_signatures,
+            realized_mesh=merged_mesh,
+            geometry_object_ids=geometry_object_ids,
+            object_regions=object_regions,
+            magnetic_submesh_signatures=signatures,
         )
+        if applied_operations:
+            report = _dc_replace(
+                report, operation_statuses=[*report.operation_statuses, *applied_operations],
+            )
         emit_progress_event(
             {
                 "kind": "mesh_build_summary",
@@ -3298,7 +3558,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 "n_boundary_faces": merged_mesh.n_boundary_faces,
                 "mesh_statistics": merged_mesh.statistics_ir("shared_domain"),
                 **{k: v for k, v in report.to_dict().items() if k != "build_mode"},
-                "message": "Frozen magnetic submesh and air mesh merge finished",
+                "message": summary_message,
             }
         )
         return merged_mesh, region_markers, report
@@ -3454,6 +3714,15 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         body_material_fields=body_material_fields,
         geometry_object_ids=geometry_object_ids,
     )
+    auto_box_spacer_stack = _box_spacer_stack_auto_sweep(
+        geometries,
+        body_material_fields=body_material_fields,
+        auxiliary_geometry_roles=auxiliary_geometry_roles,
+        spacer_kinds_by_pair=spacer_kinds_by_pair,
+        mesh_workflow=mesh_workflow,
+        per_object_recipes=per_object_recipes,
+    )
+    coaxial_swept_requested = coaxial_swept_requested or auto_box_spacer_stack
     coaxial_stack = (
         _resolve_coaxial_swept_frustum_stack(
             geometries,
@@ -3476,6 +3745,11 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         else None
     )
     coaxial_swept_v3_direct = coaxial_stack is not None
+    if auto_box_spacer_stack and not coaxial_swept_v3_direct:
+        raise ValueError(
+            "certified box spacer stack requires aligned XY footprints and contiguous Z layers "
+            "with first-order conforming geometry"
+        )
     if surface_mesh_options.mesh_strategy == "swept_prism" and not mixed_v2_candidate and not coaxial_swept_v3_direct:
         qualified_mixed_body_hmax = _qualified_mixed_per_geometry_body_hmax(
             mesh_workflow,
@@ -3633,8 +3907,9 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         and bool(mesh_workflow.get("single_geometry_occ_direct")) is True
     ):
         single_geometry_occ_direct = (
-            len(geometries) == 1 and not isinstance(geometries[0], ImportedGeometry)
-            and not conformal_object_regions
+            len(geometries) == 1 and _imported_source(geometries[0]) is None
+            and not conformal_object_regions and not needs_woodpile_occ
+            and not needs_cad
         )
 
     bounds_by_name: dict[str, tuple] = {}
@@ -3644,14 +3919,33 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     if not single_geometry_occ_direct:
         from ._gmsh_occ import is_occ_compatible
 
-        conformal_occ_direct = is_occ_compatible(geometries)
+        conformal_occ_direct = (
+            is_occ_compatible(geometries, allow_cad_imports=True)
+            if geometry_options else is_occ_compatible(geometries)
+        )
+        if geometry_options and not conformal_occ_direct:
+            # Explicit STL sources carry a faceted shape. Never tessellate a
+            # CAD body just because another component has no CAD topology.
+            if geometry_order == "quadratic" or not all(
+                (source := _imported_source(g)) is not None
+                and Path(source.source).suffix.lower() == ".stl" for g in geometries
+            ):
+                raise ValueError(
+                    f"geometry_order={geometry_order!r} requires OCC-compatible CAD "
+                    "for every shared component"
+                )
+        if needs_woodpile_occ and not conformal_occ_direct:
+            raise ValueError("parametric woodpile requires conformal OCC for all geometries")
         if conformal_object_regions and not conformal_occ_direct:
             raise ValueError(
                 "automatic conformal object-region meshing requires OCC-compatible "
                 "owner geometries"
             )
+    if needs_cad and (not conformal_occ_direct or mixed_v2_direct):
+        raise ValueError("CAD selection requires a conformal OCC mesh for all geometries")
     with tempfile.TemporaryDirectory(prefix="fullmag-fem-domain-components-") as tmp_dir:
         component_descriptors: list[ComponentDescriptor] = []
+        stl_measurements: list[MeshOperationStatus] = []
         trimesh_module: object | None = None
 
         def _prepare_component_descriptors() -> object:
@@ -3674,7 +3968,30 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                         ),
                     ),
                 )
-                comp_mesh = _sanitize_surface_mesh_for_stl_export(comp_mesh)
+                source = _imported_source(geometry)
+                if source is None:
+                    comp_mesh = _sanitize_surface_mesh_for_stl_export(comp_mesh)
+                else:
+                    if source.volume == "surface":
+                        raise StlTopologyError(
+                            "ImportedGeometry(volume='surface') is a surface_preview_mesh "
+                            "with solver_eligible=False. Use volume='full' for FEM."
+                        )
+                    try:
+                        details = stl_summary(
+                            np.asarray(comp_mesh.triangles), source.scale,
+                            owner=geometry.geometry_name, limit=32,
+                        )
+                    except ValueError as exc:
+                        raise StlTopologyError(
+                            f"Invalid closed STL shell topology for '{geometry.geometry_name}': {exc}"
+                        ) from exc
+                    stl_measurements.append(MeshOperationStatus(
+                        kind="stl_shells",
+                        scope=(geometry_object_ids or {}).get(geometry.geometry_name, geometry.geometry_name),
+                        requested=True, status="applied", actual_method="closed_shell_containment",
+                        details=details,
+                    ))
                 verts = np.asarray(comp_mesh.vertices)
                 b_min = tuple(float(v) for v in verts.min(axis=0))
                 b_max = tuple(float(v) for v in verts.max(axis=0))
@@ -3695,7 +4012,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             try:
                 _prepare_component_descriptors()
             except Exception as exc:
-                if len(geometries) == 1 and not isinstance(geometries[0], ImportedGeometry):
+                if len(geometries) == 1 and _imported_source(geometries[0]) is None:
                     single_geometry_occ_direct = True
                     fallbacks_triggered.append("component_surface_prep_failed")
                     emit_progress(
@@ -3779,6 +4096,15 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             per_object_recipes=per_object_recipes,
         )
         used_size_field_kinds = _unique_size_field_kinds(list(mesh_options.size_fields))
+        if needs_cad and ("CadSelection" not in used_size_field_kinds or single_geometry_occ_direct):
+            raise ValueError("CAD selection did not resolve on the shared conformal OCC route")
+        if geometry_options and (
+            mixed_v2_direct or coaxial_swept_v3_direct or pure_prism_shared_geo_direct
+            or mixed_shared_geo_direct or ring_shared_geo_direct or box_layered_geo_direct
+        ):
+            raise ValueError(
+                f"geometry_order={geometry_order!r} requires free tetrahedral OCC meshing"
+            )
         if mixed_v2_direct:
             planned_build_mode = "multi_geometry_geo_mixed_v2"
         elif coaxial_swept_v3_direct:
@@ -4293,6 +4619,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                     order=hints.order,
                     airbox=airbox,
                     options=mesh_options,
+                    **geometry_options,
                 )
             else:
                 # Decide between native OCC-conformal pipeline or single-pass STL pipeline
@@ -4344,6 +4671,10 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                                 airbox=airbox,
                                 options=mesh_options,
                                 object_regions=object_regions,
+                                **geometry_options,
+                                **(dict(cad_object_ids=dict(geometry_object_ids or {}),
+                                        cad_materials=(mesh_workflow or {}).get("geometry_material_ids"),
+                                        cad_targets=effective_per_object_targets) if needs_cad else {}),
                             )
                             try:
                                 result.mesh.validate_strict(
@@ -4440,6 +4771,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                             order=hints.order,
                             airbox=airbox,
                             options=mesh_options,
+                            **geometry_options,
                         )
                         mesh = result.mesh
                         emit_progress(
@@ -4449,7 +4781,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 except Exception as primary_exc:
                     if isinstance(primary_exc, StlTopologyError):
                         raise
-                    if conformal_object_regions:
+                    if geometry_options or conformal_object_regions or needs_woodpile_occ or needs_cad:
                         raise
                     initial_primary_error = primary_exc
                     component_fallback_error: Exception | None = None
@@ -4585,6 +4917,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
 
     latest_mesh_phase = "postprocessing"
     try:
+        _check_linear_geometry(mesh, geometry_order)
         emit_progress_event(
             {
                 "kind": "mesh_build_phase",
@@ -4733,6 +5066,8 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         else:
             classified_mesh = MeshData(
                 nodes=mesh.nodes,
+                quadratic_geometry=mesh.quadratic_geometry,
+                occ_build=mesh.occ_build,
                 vertex_identity=mesh.vertex_identity,
                 cell_types=mesh.cell_types,
                 cell_offsets=mesh.cell_offsets,
@@ -4776,6 +5111,19 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             classified_mesh,
             region_markers,
         )
+        resolutions = result.selector_resolution if result is not None else []
+        if rod_provenance:
+            fragments = [row for row in resolutions if row.get("kind") == "woodpile_fragment"]
+            if {row["geometry_name"] for row in fragments} != rod_provenance:
+                raise ValueError("woodpile fragment provenance is missing from the OCC build")
+            for row in fragments:
+                name = str(row["geometry_name"])
+                row["owner_object_id"] = (geometry_object_ids or {}).get(name, name)
+                start, count = int(row["global_ordinal_start"]), int(row["cell_count"])
+                markers = assigned_markers[start:start + count]
+                if len(markers) != count or not count or not markers[0] or np.any(markers != markers[0]):
+                    raise ValueError(f"woodpile '{name}' lost its fragment marker during classification")
+                row["marker"] = int(markers[0])
         report = _build_shared_domain_build_report(
             geometries,
             hints,
@@ -4788,7 +5136,11 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             build_mode=build_mode,
             fallbacks_triggered=fallbacks_triggered,
             mesh_options=mesh_options,
-            selector_resolution=result.selector_resolution if result is not None else [],
+            realized_mesh=classified_mesh,
+            geometry_object_ids=geometry_object_ids,
+            object_regions=object_regions,
+            object_region_markers=object_region_markers,
+            selector_resolution=resolutions,
             boundary_layer_result=result.boundary_layer_result if result is not None else None,
             orphan_entities=result.orphan_entities if result is not None else [],
             algorithm_3d_requested=(
@@ -4802,6 +5154,10 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             ),
             magnetic_submesh_signatures=magnetic_submesh_signatures,
         )
+        if stl_measurements:
+            report = _dc_replace(
+                report, operation_statuses=[*report.operation_statuses, *stl_measurements],
+            )
         if classified_mesh.mixed_layer_topology_certificate is not None:
             certificate_payload = classified_mesh.mixed_layer_topology_certificate.to_dict()
             schema_version = certificate_payload.get("schema_version")
@@ -4827,19 +5183,6 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 ),
                 degraded=False,
             )
-        if object_regions is not None:
-            report = _dc_replace(
-                report,
-                object_region_markers=object_region_markers,
-                authored_regions_count=max(
-                    report.authored_regions_count,
-                    len(object_regions),
-                ),
-                realized_regions_count=max(
-                    report.realized_regions_count,
-                    len(object_region_markers),
-                ),
-            )
         emit_progress_event(
             {
                 "kind": "mesh_build_summary",
@@ -4862,6 +5205,7 @@ def realize_fem_domain_mesh_asset_from_components(
     geometries: list[Geometry],
     hints: FEM,
     *,
+    geometry_order: _GeometryOrderInput = _GeometryOrderDefault.FROM_HINTS,
     study_universe: Mapping[str, object] | None = None,
     mesh_workflow: Mapping[str, object] | None = None,
     per_object_recipes: dict[str, PerObjectMeshRecipe] | None = None,
@@ -4873,10 +5217,12 @@ def realize_fem_domain_mesh_asset_from_components(
     spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
     vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
 ) -> tuple[MeshData, list[dict[str, object]]]:
+    """Build a shared mesh using the geometry order contract of :func:`realize_fem_mesh_asset`."""
     mesh, region_markers, _report = _realize_fem_domain_mesh_asset_from_components_impl(
         geometries,
         hints,
         study_universe=study_universe,
+        geometry_order=geometry_order,
         mesh_workflow=mesh_workflow,
         per_object_recipes=per_object_recipes,
         assembly_policy=assembly_policy,
@@ -4894,6 +5240,7 @@ def realize_fem_domain_mesh_asset_from_components_with_report(
     geometries: list[Geometry],
     hints: FEM,
     *,
+    geometry_order: _GeometryOrderInput = _GeometryOrderDefault.FROM_HINTS,
     study_universe: Mapping[str, object] | None = None,
     mesh_workflow: Mapping[str, object] | None = None,
     per_object_recipes: dict[str, PerObjectMeshRecipe] | None = None,
@@ -4909,6 +5256,7 @@ def realize_fem_domain_mesh_asset_from_components_with_report(
         geometries,
         hints,
         study_universe=study_universe,
+        geometry_order=geometry_order,
         mesh_workflow=mesh_workflow,
         per_object_recipes=per_object_recipes,
         assembly_policy=assembly_policy,

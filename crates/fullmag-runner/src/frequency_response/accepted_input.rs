@@ -19,22 +19,18 @@ pub struct FrequencyResponseInputDescriptor {
 pub fn frequency_response_input_descriptor(
     plan: &FemFrequencyResponsePlanIR,
 ) -> Result<FrequencyResponseInputDescriptor, RunError> {
-    if plan.fe_order != 1 {
+    if !matches!(plan.fe_order, 1 | 2) {
         return Err(invalid(
-            "frequency-response input descriptor supports first-order FEM only",
+            "frequency-response input descriptor requires P1 or P2 magnetization",
         ));
     }
-    if !matches!(
-        &plan.equilibrium,
-        fullmag_ir::EquilibriumSourceIR::Provided
-            | fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-    ) {
+    if !plan.supports_accepted_equilibrium() {
         return Err(invalid(
-            "frequency-response input descriptor requires a provided or relaxed-initial-state equilibrium",
+            "FEM frequency-response P1 requires Provided or RelaxedInitialState. P2 requires Provided with vertex and edge coefficients.",
         ));
     }
 
-    let full_node_count = u64::try_from(plan.mesh.nodes.len())
+    let full_node_count = u64::try_from(plan.equilibrium_magnetization.len())
         .map_err(|_| invalid("frequency-response full node count exceeds u64"))?;
     let magnetic_node_indices = super::frequency_response_magnetic_node_indices(plan).ok_or_else(
         || {
@@ -48,7 +44,7 @@ pub fn frequency_response_input_descriptor(
 
     // Validate the exact index list selected by the native compaction helper
     // before converting it into the stable, serialized u64 representation.
-    super::compact_node_index_map(plan.mesh.nodes.len(), &magnetic_node_indices).ok_or_else(
+    super::compact_node_index_map(plan.equilibrium_magnetization.len(), &magnetic_node_indices).ok_or_else(
         || {
             invalid(
                 "frequency-response native magnetic node map has an out-of-range or duplicate index",
@@ -92,6 +88,61 @@ pub fn frequency_response_input_descriptor(
         magnetic_node_indices,
         magnetic_node_indices_sha256,
     })
+}
+
+/// Bind the accepted PG-BB control order as well as the actual field bytes.
+/// No RF parameters enter this identity: changing the RF phase, frequency
+/// or amplitude leaves the static equilibrium unchanged.
+pub(crate) fn mapped_dg0_handoff_sha256(plan: &FemFrequencyResponsePlanIR) -> Result<String, RunError> {
+    let dg0 = plan.dg0_material.as_ref().ok_or_else(|| invalid("Missing mapped DG0 material"))?;
+    dg0.cell_fields(&plan.mesh, plan.material.damping).map_err(invalid)?;
+    let descriptor = frequency_response_input_descriptor(plan)?;
+    let edge_map = if plan.fe_order == 2 {
+        Some(crate::p2_magnetization_space(&plan.mesh)?.map_sha256)
+    } else {
+        None
+    };
+    let static_inputs = serde_json::to_vec(&(
+        "fullmag.fem.cpu.pg_bb.mapped_dg0.v1",
+        descriptor.topology_fingerprint,
+        descriptor.equilibrium_sha256,
+        descriptor.magnetic_node_indices_sha256,
+        descriptor.full_node_count,
+        descriptor.native_node_count,
+        plan.fe_order,
+        edge_map,
+        plan.hmax,
+        &dg0.material_fingerprint,
+        plan.external_field,
+        &plan.demag_realization,
+        &plan.air_box_config,
+        &plan.exchange_bc,
+    )).map_err(|error| invalid(format!("Cannot bind mapped DG0 equilibrium: {error}")))?;
+    Ok(format!("sha256:{:x}", Sha256::digest(static_inputs)))
+}
+
+/// Bind the static inputs after the producer layout and the exact magnetic
+/// support have been verified. New RF drives may reuse the same equilibrium.
+pub(crate) fn mapped_uniform_handoff_sha256(plan: &FemFrequencyResponsePlanIR) -> Result<String, RunError> {
+    if plan.dg0_material.is_some() || (!plan.is_lagrange_consistent() && plan.mesh.quadratic_geometry.is_none()) {
+        return Err(invalid("Expected one uniform material on a mapped RF mesh"));
+    }
+    let descriptor = frequency_response_input_descriptor(plan)?;
+    let edge_map = if plan.fe_order == 2 {
+        Some(crate::p2_magnetization_space(&plan.mesh)?.map_sha256)
+    } else {
+        None
+    };
+    let static_inputs = serde_json::to_vec(&(
+        if plan.is_lagrange_consistent() { "fullmag.fem.cpu.lagrange.tangent_newton.v1" } else { "fullmag.fem.cpu.pg_bb.mapped_uniform.v1" },
+        descriptor.topology_fingerprint,
+        descriptor.equilibrium_sha256,
+        descriptor.magnetic_node_indices_sha256,
+        plan.fe_order, edge_map, plan.hmax,
+        plan.material.saturation_magnetisation, plan.material.exchange_stiffness,
+        plan.external_field, &plan.demag_realization, &plan.air_box_config, &plan.exchange_bc,
+    )).map_err(|error| invalid(format!("Cannot bind mapped equilibrium: {error}")))?;
+    Ok(format!("sha256:{:x}", Sha256::digest(static_inputs)))
 }
 
 fn invalid(message: impl Into<String>) -> RunError {
@@ -213,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_rejects_artifact_equilibrium_and_unsupported_p2() {
+    fn descriptor_rejects_artifact_equilibrium_and_incomplete_p2() {
         let mut artifact = shared_domain_plan(4, &[0, 2]);
         artifact.equilibrium = fullmag_ir::EquilibriumSourceIR::Artifact {
             path: "state.json".to_string(),

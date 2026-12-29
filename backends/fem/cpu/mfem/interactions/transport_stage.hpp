@@ -25,6 +25,8 @@ struct Context;
 struct TransportStageRuntimeState {
     bool has_stage_callback = false;
     fullmag_fem_stage_transport_callback_v1 stage_callback{};
+    // Borrowed only for a synchronous observation, never installed for RK.
+    fullmag_fem_stage_transport_callback_v1 snapshot_callback{};
     std::vector<double> torque_xyz_per_s;
     uint64_t stage_identity = 0;
     uint64_t stage_source_state_revision = 0;

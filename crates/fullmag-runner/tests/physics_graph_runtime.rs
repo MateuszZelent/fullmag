@@ -259,6 +259,8 @@ fn fem_runtime_artifact_contains_concrete_graph_realization() {
     problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2.0e-9,
@@ -273,6 +275,7 @@ fn fem_runtime_artifact_contains_concrete_graph_realization() {
             geometry_name: "strip".to_string(),
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],

@@ -446,8 +446,31 @@ pub enum AutosaveSampleKind {
     Field,
 }
 
+/// How the values of one saved field sample are arranged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldSampleLayout {
+    pub component_count: usize,
+    pub component_order: String,
+    /// All values of the first component come first, then the second one.
+    pub component_major: bool,
+    pub location: String,
+    pub scope: String,
+}
+
+impl FieldSampleLayout {
+    pub fn storage_layout(&self) -> &'static str {
+        if self.component_major {
+            "soa_component_major"
+        } else {
+            "aos_interleaved"
+        }
+    }
+}
+
 pub trait AutosaveTargetWriter {
     fn begin_stage(&mut self, manifest: &StageManifest) -> Result<(), String>;
+    /// Describe a field before its first sample. Later calls do not change it.
+    fn describe_field(&mut self, _quantity: &str, _layout: &FieldSampleLayout) {}
     fn append_table_row(
         &mut self,
         entry: &ContinuousIndexEntry,

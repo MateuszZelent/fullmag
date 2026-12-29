@@ -2,7 +2,7 @@
 
 - Status: physics-validated dla dokładnych workloadów NUM-002; szersze lane'y niepromowane
 - Owners: Fullmag core
-- Last updated: 2026-08-30
+- Last updated: 2026-12-23
 - Related ADRs: `docs/adr/0001-physics-first-python-api.md`, `docs/adr/0028-fdm-cuda-precision-policy.md`
 - Related specs: `docs/specs/problem-ir-v0.md`, `docs/specs/capability-matrix-v0.md`, `docs/specs/exchange-only-full-solver-architecture-v1.md`, `docs/plans/active/phase-2-gpu-fdm-calibrated-rollout.md`, `docs/plans/active/phase-2-gpu-fdm-implementation-playbook.md`
 
@@ -80,6 +80,12 @@ discrete operator.
 | `q_i` | lokalny składnik sumowanej wielkości skalarnej | zależna od obserwabli |
 | `S` | wynik redukcji skalarnej | taka jak `q_i` |
 | `N` | liczba składników redukcji | `1` |
+| `N_{ij}` | współczynnik tensora demagnetyzacji uśredniony po komórce | `1` |
+| `\phi` | funkcja bazowa Newella `f` albo `g` | `\mathrm{m^{3}}` |
+| `\delta_k^2` | druga różnica centralna wzdłuż osi `k` | `1` |
+| `h` | bok komórki sześciennej | `\mathrm{m}` |
+| `r` | odległość środków komórek źródła i celu | `\mathrm{m}` |
+| `\varepsilon` | względna dokładność arytmetyki budowy jądra | `1` |
 
 (fdm-gpu-precision-assumptions-and-validity)=
 ### 2.3 Assumptions and approximations
@@ -158,6 +164,48 @@ Calibration order is mandatory:
 2. GPU `double` vs GPU `single`.
 
 The project must not validate `single` directly against CPU and skip GPU `double`.
+
+(fdm-gpu-precision-newell-assembly)=
+#### Precyzja budowy tensora Newella
+
+Współczynniki tensora powstają z 27-punktowej różnicy funkcji bazowych
+`f` i `g` opisanych w [nocie 0420](0420-fdm-dipolar-demag-foundations.md):
+
+```{math}
+:label: eq-fdm-gpu-precision-newell-stencil
+N_{ij}(\mathbf{r}) = -\frac{1}{4\pi h^3}\,
+\delta_x^2\,\delta_y^2\,\delta_z^2\,\phi(\mathbf{r}).
+```
+
+Funkcje bazowe rosną jak `r^3`, a wynik różnicy maleje jak `h^6/r^3`.
+Zaokrąglenie wartości `\phi` zostawia więc błąd
+
+```{math}
+:label: eq-fdm-gpu-precision-newell-cancellation
+|\Delta N_{ij}| \sim \frac{\varepsilon}{4\pi}\left(\frac{r}{h}\right)^3,
+\qquad
+\frac{|\Delta N_{ij}|}{|N_{ij}|} \sim \varepsilon\left(\frac{r}{h}\right)^6.
+```
+
+Dla `\varepsilon \approx 1.2\times 10^{-7}` (FP32) i `r/h = 38` błąd jest kilkaset
+razy większy od samego współczynnika. Dla FP64 przy granicy asymptotyki
+`r/h = 40` pozostaje rzędu `10^{-6}` względnie. Zagęszczanie siatki zwiększa `r/h`
+w obrębie magnesu, dlatego błąd jądra FP32 rośnie wraz z zagęszczaniem.
+
+Obowiązująca reguła: **tensor Newella jest budowany w FP64 w obu politykach**.
+W `single_storage_fp64_reduction` do FP32 zamieniany jest dopiero gotowy
+współczynnik albo gotowe widmo. FFT, splot i pola pozostają FP32, więc
+`compute=single`, `fft=single` i realization ID nie zmieniają znaczenia. Są dwie drogi:
+
+- widma pola solvera buduje host w FP64, a `context_upload_demag_kernel_spectra`
+  zamienia je na FP32 podczas przesyłania;
+- pole wyjściowe `H_demag` na pełnej siatce, odtwarzane gdy magnes zajmuje tylko
+  część warstw Z, buduje własny tensor na GPU. Wspólny
+  `newell_stencil_and_place_kernel` liczy różnicę w FP64 i zapisuje FP32.
+
+Do grudnia 2026 druga droga liczyła `f`, `g` i różnicę w FP32. Błędne było
+eksportowane pole `H_demag` oraz wyjściowe `H_eff` poza magnesem. Dynamika i
+energia korzystały z pierwszej drogi i nie były dotknięte.
 
 #### Pamięć asynchronicznego podglądu FDM CUDA
 
@@ -475,6 +523,50 @@ Finalny receipt jest związany z czystym commitem
 Rejestr promuje wyłącznie wymienione workloady NUM-002 do
 `physics_validated`; nie zmienia statusu szerszych fixed/adaptive lane'ów.
 
+### 5.5 Pole sfery po budowie tensora w FP64, pomiar z 2026-12-23
+
+Oracle: jednorodnie namagnesowana sfera, `R = 50 nm`, `Ms = 800 kA/m`, uniwersum
+`300 nm`, więc magnes zajmuje tylko część warstw Z. Dokładne pole wewnątrz to
+`H = -M/3`. Błąd to względna norma L2 w rdzeniu `r <= 0.6 R`.
+
+Biblioteka przed zmianą i po niej, ten sam skrypt
+`scripts/benchmarks/fdm_gpu_visual_demag_precision.py`, ta sama karta RTX 2080 Ti:
+
+| Komórka | FP64 | FP32 przed | FP32 po | max różnica FP32-FP64 przed / po, w jednostkach `Ms` | szczyt VRAM eksportu FP32 przed / po |
+|---:|---:|---:|---:|---:|---:|
+| 5 nm | 0,4808% | 0,5097% | 0,4808% | `3.1e-2 / 1.5e-7` | 120 / 122 MiB |
+| 4,17 nm | 0,2898% | 0,3622% | 0,2898% | `4.0e-2 / 2.4e-7` | 182 / 184 MiB |
+| 3,33 nm | 0,1383% | 0,6303% | 0,1383% | `5.6e-2 / 3.8e-7` | 358 / 360 MiB |
+| 2,5 nm | 0,0766% | 1,8141% | 0,0766% | `4.5e-2 / 3.0e-7` | 810 / 812 MiB |
+
+Czas eksportu pola na siatce `120^3`: mediana z pięciu naprzemiennych par wynosi
+102 ms przed zmianą i 125 ms po niej. Host był w tym czasie obciążony innymi
+zadaniami, a rozrzut między parami (95-140 ms) jest porównywalny z różnicą, więc
+jest to oszacowanie, nie kwalifikacja wydajności.
+
+Scenariusz FullMagValid `demag-sphere-analytic` przez pełny runner, z tą samą
+biblioteką po zmianie:
+
+| Komórka | Błąd pola FP64 | Błąd pola FP32 | Energia FP64 [J] | Energia FP32 [J] | Błąd energii FP32 względem wzoru |
+|---:|---:|---:|---:|---:|---:|
+| 5 nm | 0,4808% | 0,4808% | `7.07737109e-17` | `7.07737163e-17` | 0,84% |
+| 4,17 nm | 0,2898% | 0,2898% | `6.98906628e-17` | `6.98906528e-17` | 0,42% |
+| 3,33 nm | 0,1383% | 0,1383% | `7.11311789e-17` | `7.11311732e-17` | 1,35% |
+| 2,5 nm | 0,0766% | 0,0766% | `7.02710954e-17` | `7.02710928e-17` | 0,12% |
+
+Dopasowany rząd zbieżności wynosi 2,69 w obu politykach (`R^2 = 0.990`, próg
+scenariusza 1,8). Energie FP32 i FP64 różnią się względnie o najwyżej `1.5e-7`.
+Niemonotoniczny błąd energii pochodzi z objętości sfery schodkowej i jest taki
+sam w obu precyzjach. Punkt FP32 5 nm wykonano na RTX 3080, pozostałe na RTX 2080 Ti.
+
+SHA-256 `libfullmag_fdm.so`: przed
+`4a52299801a3c39e3d3c854b3e23356ffef5166d848de1ae2a0cc09cb9b62bac`, po
+`0dcc9feae9a37f91f127d656f19661b02214837e1b6bc9eb606d2564c09ddcc4`.
+
+Zakres dowodu: komórki sześcienne, warunki otwarte, jeden stan jednorodny.
+`launch_newell_compute_spectra_fp32` używa tego samego szablonu, ale nie ma
+wywołań i nie był uruchamiany.
+
 ## 6. Completeness checklist
 
 - [x] Python API
@@ -531,6 +623,10 @@ Rejestr promuje wyłącznie wymienione workloady NUM-002 do
 | kształt i budżet dopełnienia FFT | `crates/fullmag-runner/src/fdm/gpu/cuda/native/demag_fft.rs` | `preferred_open_fft_shape` | FDM CUDA FP64 open | `native_fdm_padded_fp64_demag_matches_cpu_in_2d_and_3d_when_cuda_is_available` |
 | ponowienie po odmowie przydziału pamięci | `crates/fullmag-runner/src/fdm/gpu/cuda/native/demag_fft.rs` | `try_preferred_shape` | FDM CUDA FP64 open | `fdm_cuda_fft_padding_retries_only_memory_failure_and_preserves_baseline_error` |
 | rozmiar FFT w metadanych wykonania | `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `fft_execution_provenance` | FDM CUDA single grid | natywny odczyt tożsamości przestrzeni roboczej |
+| budowa tensora Newella w FP64 | `backends/fdm/gpu/cuda/demag/newell_tensor_fp64.cuh` | `newell_stencil_and_place_kernel` | FDM CUDA FP64/FP32 | sfera jednorodna, sekcja 5.5 |
+| pole wyjściowe `H_demag` na pełnej siatce | `backends/fdm/gpu/cuda/demag/newell_gpu_fp32.cu` | `launch_demag_visual_full_grid_fp32` | FDM CUDA FP32 | sfera jednorodna, sekcja 5.5 |
+| przesłanie widm solvera | `backends/fdm/gpu/cuda/runtime/context.cu` | `context_upload_demag_kernel_spectra` | FDM CUDA FP64/FP32 | energia sfery, sekcja 5.5 |
+| kontrola pola sfery FP32 względem FP64 | `scripts/benchmarks/fdm_gpu_visual_demag_precision.py` | `measure` | FDM CUDA FP64/FP32 | sekcja 5.5 |
 | natywna trajektoria i time-to-accuracy | `backends/fdm/tests/tier_b_compare.cu` | `run_interaction_fixture` | FDM CUDA | managed qualification 7/7 |
 | analityczny oracle makrospinu | `backends/fdm/tests/tier_b_compare.cu` | `qualify_macrospin_time_to_accuracy` | FDM CUDA | managed qualification 7/7 |
 | referencyjne pole efektywne | `crates/fullmag-engine/src/fdm/shared/problem.rs` | `effective_field` | FDM CPU | CPU↔GPU parity |

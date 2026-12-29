@@ -94,7 +94,7 @@ bool gpu_rk_compute_thermal_field_contribution(
         ctx.thermal_brown.temperature,
         ctx.adaptive_dt.current_dt,
         ctx.thermal_brown.seed,
-        ctx.state.step_count,
+        ctx.thermal_brown.interval_offset + ctx.state.step_count,
         use_alpha_field,
         n,
         stream,

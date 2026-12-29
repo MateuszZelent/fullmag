@@ -93,8 +93,6 @@ class LoadedStage:
             configure_problem_ir_autosave(
                 ir,
                 runtime_metadata.get("output_storage"),
-                until_seconds=horizon,
-                output_every_seconds=self.output_every_seconds,
             )
         if self.stage_id is not None or probe:
             if not isinstance(runtime_metadata, dict):

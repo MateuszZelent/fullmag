@@ -12,6 +12,7 @@
 #include "gpu/cuda/integrators/rk/rk_stage_schedule.hpp"
 
 #include "context.hpp"
+#include "core/fem_rk_stage_time.hpp"
 #include "gpu/cuda/constraints/frozen_spins.cuh"
 #include "gpu/cuda/integrators/rk/heun_stage_sequence.hpp"
 #include "gpu/cuda/integrators/rk/rk23_adaptive_k3.hpp"
@@ -139,7 +140,7 @@ bool gpu_rk_run_stage_attempt(
             gpu.rk.endpoint_valid = true;
             gpu.rk.endpoint_integrator = FULLMAG_FEM_INTEGRATOR_RK45_DP54;
             gpu.rk.endpoint_generation += 1;
-            gpu.rk.endpoint_time_seconds = ctx.state.current_time + active_dt;
+            gpu.rk.endpoint_time_seconds = rk_stage_time(ctx, active_dt);
             gpu.rk.endpoint_operator_signature = gpu_rk_fsal_operator_signature(ctx);
             gpu.rk.endpoint_consumed = false;
         }
@@ -195,7 +196,7 @@ bool gpu_rk_run_stage_attempt(
             gpu.rk.endpoint_valid = true;
             gpu.rk.endpoint_integrator = FULLMAG_FEM_INTEGRATOR_RK23_BS;
             gpu.rk.endpoint_generation += 1;
-            gpu.rk.endpoint_time_seconds = ctx.state.current_time + active_dt;
+            gpu.rk.endpoint_time_seconds = rk_stage_time(ctx, active_dt);
             gpu.rk.endpoint_operator_signature = gpu_rk_fsal_operator_signature(ctx);
             gpu.rk.endpoint_consumed = false;
         }

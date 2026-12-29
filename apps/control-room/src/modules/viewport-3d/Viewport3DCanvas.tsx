@@ -14,6 +14,8 @@ import {
 import {
   AmbientLight,
   BoxGeometry,
+  BufferAttribute,
+  BufferGeometry,
   ConeGeometry,
   CylinderGeometry,
   DirectionalLight,
@@ -49,6 +51,8 @@ type Viewport3DCanvasProps = Omit<CanvasProps, "resize" | "size">;
 extend({
   AmbientLight,
   BoxGeometry,
+  BufferAttribute,
+  BufferGeometry,
   ConeGeometry,
   CylinderGeometry,
   DirectionalLight,

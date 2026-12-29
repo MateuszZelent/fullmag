@@ -632,6 +632,39 @@ v2 resource, GPU execution, uncertainty calibration, or the `racetrack_m1_v1`
 production workload. All of those remain unqualified until their own managed
 evidence gates pass.
 
+### 4.2.3 Single-skyrmion FDM time series for a current pulse
+
+The offline `fullmag.analysis.track_skyrmion` contract applies the signed
+moment in §4.2.2 independently to each saved xy plane. Select one fixed
+zero-based layer of a fully magnetic rectangular grid, with positions at
+cell centres relative to the lower grid corner. Use increasing physical
+times in seconds. This is a finite window on the track. A texture crossing
+a periodic seam or multiple simultaneous cores violates the single-core
+assumption. Inspect the snapshots before interpreting the first moment.
+An open boundary permits nonintegral charge.
+
+Retain the charge diagnostic on resolved frames even after loss of the
+original sign or a drop below the absolute charge threshold of 0.5.
+Terminate position tracking at that loss. An exceptional triangle, a
+nonmagnetic sample or an under-resolved frame also interrupts valid motion.
+Use the backward difference of consecutive valid positions divided by the
+actual elapsed time for each velocity component in metres per second.
+Leave the first velocity and velocities spanning gaps undefined. Energy
+is the whole-system magnetic energy in joules sampled at the frame time.
+A missing energy stays missing. The energy includes neither Joule heat nor
+an energy assigned to the nonconservative torque.
+
+The `fullmag.skyrmion.v1` report records the source, layer, sample times,
+signed charges, positions, velocities, optional energies and quality states.
+The calculation runs on the CPU for saved FDM CPU or FDM GPU fields.
+FEM CPU and FEM GPU require mesh-aware supports outside this array interface.
+This postprocessing adds no ProblemIR fields, planner decisions or solver
+state. It supplies no calibrated Hall-angle covariance. Validate with a
+translated analytic texture, reversed spins, uniform and singular fields,
+irregular times and a zero-current control. Compare the settled displacement
+per pulse duration with Fig. 2 and the transient with Fig. 3 of
+[the FeGe experiment](https://doi.org/10.1038/s41467-024-49976-6).
+
 ### 4.3 Planner and capability impact
 
 No solver-selection capability changes. The observable belongs to the

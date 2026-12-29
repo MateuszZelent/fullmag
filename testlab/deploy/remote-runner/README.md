@@ -51,6 +51,8 @@ Nakładka `compose.mumax3-gpu.yaml` przekazuje GPU NVIDIA do `runner-solver`, mo
 
 Aby utrzymać lokalnego agenta `fullmag-provisioner` z automatycznym restartem po restarcie WSL/Linux, uruchom `testlab/deploy/remote-runner/start-provisioner.mjs` jako usługę `systemd --user` z `Restart=always`. Ustaw również `FMV_NODE_ID` w `testlab/deploy/remote-runner/.env` na nazwę hosta stacji roboczej (np. wynik `hostname`), aby kontenery `runner-solver` i `runner-ui` zgłaszały ten sam `node_id` co hostowy provisioner zamiast losowego ID kontenera Docker.
 
+Gdy żaden backend slotu nie działa, provisioner czyta listę zbudowanych pakietów w krótkim kontenerze pomocniczym `fullmagvalid-inventory-scan-<uuid>`, a przycinanie magazynu wykonuje w `fullmagvalid-store-collect-<uuid>`. Oba mają etykietę `com.fullmag.valid-provisioner.helper`. Po przekroczeniu czasu provisioner usuwa własny kontener, odkłada następny skan (od 2 do 30 minut) i co minutę sprząta swoje kontenery, które nigdy nie wystartowały. Innych kontenerów nie usuwa. Zmiany w kodzie provisionera działają dopiero po restarcie usługi.
+
 ## Bezpieczeństwo i odwoływanie dostępu
 
 - Cała komunikacja odbywa się wyłącznie wychodząco (HTTPS TLS 1.3 + `Authorization: Bearer fmv_...`) — stacja robocza nie musi otwierać żadnych portów przychodzących.

@@ -57,6 +57,9 @@ if _REPO_PY_SRC.is_dir() and str(_REPO_PY_SRC) not in sys.path:
 
 import fullmag as fm  # noqa: E402
 
+# These checks read the per-sample field files.
+os.environ.setdefault("FULLMAG_ARTIFACT_FIELD_STORAGE", "json")
+
 BIT_ELASTO_VERLET = 1 << 19
 BIT_ELASTO_IMEX_Z = 1 << 20
 BIT_MECH_DIRECT = 1 << 21

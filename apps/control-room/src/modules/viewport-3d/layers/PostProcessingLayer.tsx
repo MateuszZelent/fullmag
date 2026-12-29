@@ -154,7 +154,7 @@ export function PostProcessingLayer({ onFrameReady, quantitativeDataVisible = fa
   return (
     // Single-sample HDR avoids invalid MSAA resolves on software WebGL renderers.
     // FXAA smooths the composed image without changing the selected field data.
-    <EffectComposer ref={composer} enabled={false} multisampling={0} frameBufferType={HalfFloatType}>
+    <EffectComposer stencilBuffer ref={composer} enabled={false} multisampling={0} frameBufferType={HalfFloatType}>
       <>
         {ao ? <N8AO aoRadius={Math.max(1e-12, Math.abs(sceneSpan)) * appearance.aoRadius} intensity={appearance.aoIntensity} halfRes={quality.aoHalfRes} quality={qualityProfileId === "interactive" ? "low" : quality.aoHalfRes ? "medium" : "high"} depthAwareUpsampling /> : null}
         {bloom ? <Bloom luminanceThreshold={0.8} luminanceSmoothing={0.1} intensity={0.5} /> : null}

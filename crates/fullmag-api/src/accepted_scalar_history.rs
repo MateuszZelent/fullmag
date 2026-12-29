@@ -23,7 +23,8 @@ const SOURCE_FILE: &str = "scalars.csv";
 const INDEX_ARTIFACT_TYPE: &str = fullmag_session::FMS_ACCEPTED_SCALAR_HISTORY_INDEX_ARTIFACT_TYPE;
 const PAGE_ARTIFACT_TYPE: &str = fullmag_session::FMS_ACCEPTED_SCALAR_HISTORY_PAGE_ARTIFACT_TYPE;
 const MAX_LINE_BYTES: usize = 1024;
-const ROWS_PER_PAGE: u64 = 256;
+/// Older runs have pages of 256 rows; readers accept any shorter page.
+const ROWS_PER_PAGE: u64 = 4096;
 const MAX_PAGES: usize = fullmag_session::MAX_OUTPUT_HISTORY_PAGES;
 const MAX_INDEX_BYTES: u64 = fullmag_session::MAX_OUTPUT_HISTORY_METADATA_BYTES;
 

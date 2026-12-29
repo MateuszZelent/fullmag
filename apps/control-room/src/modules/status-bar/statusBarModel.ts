@@ -402,6 +402,14 @@ export function buildStatusBarEngineModel(
     };
   }
 
+  // Before the accepted worker publishes its engine the session carries
+  // preparation defaults. They do not establish that the solver fell back.
+  if (phase && !run.resolved_engine_id && !run.resolved_runtime_family &&
+      !run.resolved_fallback?.occurred && run.requested_device === "gpu" &&
+      run.resolved_device === "cpu") {
+    return buildStatusBarEngineModel(null, solverState, phase, gpuReservation);
+  }
+
   const engineId = normalizeToken(run.resolved_engine_id);
   const resolvedBackend = normalizeToken(run.resolved_backend);
   const resolvedDevice = normalizeToken(run.resolved_device);

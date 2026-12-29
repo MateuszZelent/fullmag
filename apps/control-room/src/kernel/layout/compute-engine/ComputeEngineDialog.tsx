@@ -1,10 +1,10 @@
 "use client";
 
 import { Check, ChevronRight, Monitor, Network, Server, X } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import type { HybridRunSummary, PcssEngineDefaults, RemoteEnginePolicy } from "@/kernel/api/apiTypes";
-import { canAttachRunner, type RunnerSummary } from "@/kernel/api/microLabRunners";
+import { canAttachRunner, runnerImageIdentity, type RunnerSummary } from "@/kernel/api/microLabRunners";
 import { useKernel } from "@/kernel/KernelContext";
 import { useMicroLabRunners } from "@/kernel/resources/useMicroLabRunners";
 import { useSceneResource } from "@/kernel/resources/geometryLifecycleResources";
@@ -17,6 +17,7 @@ import {
 
 import { ComputeActivity, Reservations } from "./ComputeActivity";
 import { allocationProblem, matchesAllocation } from "./allocationRules";
+import { matchIdleRunner } from "./matchIdleRunner";
 import { ComputeAllocation } from "./ComputeAllocation";
 import {
   canSplitStudy, describeHandoff, extractActiveSweepLoopFromScene, extractStudyDagStages,
@@ -142,12 +143,40 @@ function AdvancedSettings({ p, target, change, stages, targets, snippet }: {
   );
 }
 
+function withRunner(policy: RemoteEnginePolicy, runner: RunnerSummary): RemoteEnginePolicy {
+  return {
+    ...policy, runner_id: runner.runner_id, continue_run_id: undefined,
+    pcss_defaults: {
+      ...policy.pcss_defaults,
+      project_id: runner.project_id ?? undefined,
+      partition: runner.configuration.partition,
+      requested_device: "auto",
+      num_cpus: runner.configuration.num_cpus,
+      memory_gb: runner.configuration.memory_gb,
+      per_compute_time_limit: runner.configuration.time_limit,
+    },
+  };
+}
+
 function useRoutingDraft(
-  source: RemoteEnginePolicy, stages: readonly StudyDagStageItem[], sessionId?: string, username?: string,
+  source: RemoteEnginePolicy, stages: readonly StudyDagStageItem[],
+  runners: ReturnType<typeof useMicroLabRunners>, scene: unknown, sessionId?: string, username?: string,
 ) {
   const [draft, setDraft] = useState<Draft | null>(null);
-  const policy = draft?.policy ?? forSession(source, sessionId);
-  const p = policy.pcss_defaults;
+  const input = draft?.policy ?? forSession(source, sessionId);
+  const [clock, setClock] = useState(Date.now);
+  const matching = draft?.target === "pcss_runner" && draft.mode !== "local" &&
+    !input.runner_id && !input.continue_run_id && !runners.error;
+  useEffect(() => {
+    if (!matching) return;
+    const timer = window.setInterval(() => setClock(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, [matching]);
+  const automatic = matching
+    ? matchIdleRunner(runners.items, input.pcss_defaults, scene, runners.updatedAtMs, Math.max(runners.updatedAtMs ?? 0, clock))
+    : undefined;
+  const policy = automatic ? withRunner(input, automatic) : input;
+  const p = input.pcss_defaults;
   const mode = draft?.mode ?? studyMode(policy, stages);
   const targets = studyTargets(policy, stages);
   const local = new Set(stages.filter((_, i) => targets[i] === "local").map(s => s.stage_id));
@@ -163,14 +192,14 @@ function useRoutingDraft(
   }
 
   function route(nextMode: ComputeMode, nextTarget = target, selected?: ReadonlySet<string>) {
-    const next = setStudyRouting(policy, nextMode, nextTarget, stages, sessionId, selected);
+    const next = setStudyRouting(input, nextMode, nextTarget, stages, sessionId, selected);
     // Never submit unfinished, now hidden PCSS inputs when switching back to Local.
     edit(nextMode === "local" ? { ...next, pcss_defaults: source.pcss_defaults } : next, nextMode, nextTarget);
   }
 
   function change(patch: Partial<PcssEngineDefaults>, nextTarget = target) {
-    const routed = nextTarget === target ? policy
-      : setStudyRouting(policy, mode, nextTarget, stages, sessionId, local);
+    const routed = nextTarget === target ? input
+      : setStudyRouting(input, mode, nextTarget, stages, sessionId, local);
     const defaults = { ...p, ...patch };
     if (nextTarget !== target) {
       if (nextTarget === "pcss_reserved") {
@@ -190,21 +219,10 @@ function useRoutingDraft(
     }, mode, nextTarget);
   }
 
-  function chooseRunner(runner: RunnerSummary) {
-    const routed = setStudyRouting(policy, mode, "pcss_runner", stages, sessionId, local);
-    edit({
-      ...routed,
-      runner_id: runner.runner_id,
-      continue_run_id: undefined,
-      pcss_defaults: {
-        ...routed.pcss_defaults,
-        project_id: runner.project_id,
-        partition: runner.configuration.partition,
-        requested_device: "auto",
-        num_cpus: runner.configuration.num_cpus,
-        memory_gb: runner.configuration.memory_gb,
-        per_compute_time_limit: runner.configuration.time_limit,
-      },
+  function chooseRunner(runner?: RunnerSummary) {
+    const routed = setStudyRouting(input, mode, "pcss_runner", stages, sessionId, local);
+    edit(runner ? withRunner(routed, runner) : {
+      ...routed, runner_id: undefined, continue_run_id: undefined,
     }, mode, "pcss_runner");
   }
 
@@ -214,7 +232,7 @@ function useRoutingDraft(
 
   return {
     draft, policy, mode, target, targets, local, stale, route, change,
-    chooseRunner, continueFrom, discard: () => setDraft(null),
+    automatic, requirements: p, chooseRunner, continueFrom, discard: () => setDraft(null),
   };
 }
 
@@ -227,6 +245,7 @@ function routingProblem(
   selectedRunner: RunnerSummary | undefined,
   continuationRuns: readonly HybridRunSummary[],
   sessionId?: string,
+  hasMatchingReservation = false,
 ) {
   const { stale, mode, local, policy, target } = routing;
   if (stale) return "The study, account or settings changed. Close this draft and review the current settings.";
@@ -241,7 +260,7 @@ function routingProblem(
     if (runnerLoading) return "Loading active shared runners…";
     if (runnerError) return "Could not load shared runners. Refresh and try again.";
     if (!runnerChoices.length) return "No active shared runner is available. Reserve one in HOME → MicroLab → Shared runners.";
-    if (!policy.runner_id) return "Choose an active shared runner.";
+    if (!policy.runner_id) return "No idle runner matches this project, partition, CPU, memory, time and study. Choose one manually to queue work.";
     if (!selectedRunner) return "This runner is no longer accepting work. Choose another runner or return to HOME.";
     if (policy.continue_run_id && (routing.targets[0] ?? policy.default_target) !== "pcss_runner") {
       return "A previous result can be continued only when the first study stage uses the shared runner.";
@@ -249,9 +268,12 @@ function routingProblem(
     if (policy.continue_run_id && !continuationRuns.some(run => run.run_id === policy.continue_run_id)) {
       return "The selected previous result is no longer available for this runner and study.";
     }
+    if (!runnerImageIdentity({ release: selectedRunner.release, sif_sha256: selectedRunner.sif_sha256 })) {
+      return "MicroLab did not confirm this runner's active Shared Engine release and complete SIF SHA-256. Refresh the runner list before applying this route.";
+    }
     return null;
   }
-  return catalog ? allocationProblem(policy.pcss_defaults, target, catalog) : null;
+  return catalog ? allocationProblem(policy.pcss_defaults, target, catalog, hasMatchingReservation) : null;
 }
 
 function useComputeConfiguration(
@@ -268,7 +290,7 @@ function useComputeConfiguration(
     ? engine.state?.session_policies?.[sessionId] ?? engine.policy
     : engine.policy;
   const accountLocked = Boolean(sessionId && engine.state?.locked_sessions?.includes(sessionId));
-  const routing = useRoutingDraft(source, stages, sessionId, engine.state?.auth_preflight.username);
+  const routing = useRoutingDraft(source, stages, runnerResource, scene.data, sessionId, engine.state?.auth_preflight.username);
   const signedIn = engine.signedIn && Boolean(engine.state?.auth_preflight.signed_in);
   const connected = routing.mode !== "local" && signedIn;
   const needsProjectCatalog = (connected && routing.target !== "pcss_runner") || (activeSweep !== null && signedIn);
@@ -303,15 +325,17 @@ function computeFormState({ engine, routing, signedIn, stages, activeSweep, sess
     run.workspace_project_id === sessionId && run.runner_id === policy.runner_id);
   const runnerLoading = remote && signedIn && target === "pcss_runner" &&
     runnerResource.updatedAtMs == null && !runnerResource.error;
+  const matchingLease = target === "pcss_reserved"
+    ? engine.reservations.find(r => matchesAllocation(r, p, engine.receivedAt, sessionId))
+    : undefined;
   const issue = accountLocked
     ? "This session is attached to a shared runner under a different or signed-out MicroLab account. Reconnect that account in HOME → Settings before computing."
     : stale
     ? "The study, account or settings changed. Close this draft and review the current settings."
     : routingProblem(routing, split, stages.length, remote && signedIn ? catalog : null,
-      runnerLoading, runnerResource.error, runnerChoices, selectedRunner, continuationRuns, sessionId)
+      runnerLoading, runnerResource.error, runnerChoices, selectedRunner, continuationRuns, sessionId,
+      Boolean(matchingLease))
       ?? (remote && target === "pcss_runner" && selectedRunner ? runnerStudyProblem(scene, selectedRunner) : null);
-  const matchingLease = target === "pcss_runner" ? undefined
-    : engine.reservations.find(r => matchesAllocation(r, p, engine.receivedAt, sessionId));
   const reserve = remote && target === "pcss_reserved" && !matchingLease;
   const activity = engine.runs.find(r => r.workspace_project_id === sessionId);
   const checkingRunner = remote && target === "pcss_runner" && runnerResource.loading;
@@ -359,11 +383,12 @@ function RoutingForm({ config, engine, connect, openMicroLab }: {
         </div>
       )}
       {remote && signedIn && !accountLocked && <>
-        <ComputeAllocation data={p} target={target} catalog={catalog} change={change}
+        <ComputeAllocation data={routing.requirements} target={target} catalog={catalog} change={change}
+          hasMatchingReservation={Boolean(matchingLease)}
           runners={config.runnerChoices} selectedRunner={config.selectedRunner}
-          selectedRunnerId={policy.runner_id} selectRunner={runnerId => {
+          selectedRunnerId={routing.automatic ? "" : policy.runner_id} selectRunner={runnerId => {
             const runner = config.runnerChoices.find(item => item.runner_id === runnerId);
-            if (runner) routing.chooseRunner(runner);
+            if (!runnerId || runner) routing.chooseRunner(runner);
           }} runnerLoading={config.runnerLoading}
           runnerError={config.runnerResource.error}
           loadOlderRunners={config.runnerResource.hasOlderRunners ? config.runnerResource.loadOlderRunners : undefined}

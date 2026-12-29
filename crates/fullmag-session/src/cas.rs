@@ -191,6 +191,16 @@ impl CasStore {
     /// objects share one final directory barrier. On a slow store each `put`
     /// paid a lease handoff and two directory barriers per item.
     pub fn put_batch(&self, items: &[&[u8]]) -> Result<Vec<String>> {
+        self.put_batch_inner(items, true)
+    }
+
+    /// The caller holds a continuous store writer until publishing the
+    /// RunIntent's references. GC cannot observe the in-flight batch.
+    pub(crate) fn put_batch_for_run_intent(&self, items: &[&[u8]]) -> Result<Vec<String>> {
+        self.put_batch_inner(items, false)
+    }
+
+    fn put_batch_inner(&self, items: &[&[u8]], pin: bool) -> Result<Vec<String>> {
         let _lease = self.writer.acquire()?;
         let mut hashes = Vec::with_capacity(items.len());
         let mut new_objects: Vec<(String, &[u8])> = Vec::new();
@@ -205,31 +215,34 @@ impl CasStore {
             }
             hashes.push(hash);
         }
-        let mut pinned = std::collections::HashSet::new();
-        for hash in &hashes {
-            if pinned.insert(hash.as_str()) {
-                let path = create_parent(&self.root, &format!("pins/{hash}.json"))?;
-                crate::durability::atomic_write_deferring_directory_barrier(
-                    &path,
-                    &serde_json::to_vec(&serde_json::json!({
-                        "schema": "fullmag.cas-pin.v1", "object_ref": hash
-                    }))?,
-                )?;
+        if pin {
+            let mut pinned = std::collections::HashSet::new();
+            for hash in &hashes {
+                if pinned.insert(hash.as_str()) {
+                    let path = create_parent(&self.root, &format!("pins/{hash}.json"))?;
+                    crate::durability::atomic_write_deferring_directory_barrier(
+                        &path,
+                        &serde_json::to_vec(&serde_json::json!({
+                            "schema": "fullmag.cas-pin.v1", "object_ref": hash
+                        }))?,
+                    )?;
+                }
             }
+            crate::durability::sync_directory(&self.root.join("pins"))?;
         }
-        crate::durability::sync_directory(&self.root.join("pins"))?;
-        for (hash, data) in &new_objects {
-            crate::durability::atomic_write_deferring_directory_barrier(
-                &self.object_path(hash)?,
-                data,
-            )?;
-        }
-        if !new_objects.is_empty() {
+        let publication = new_objects.iter().try_for_each(|(hash, data)| {
+            crate::durability::atomic_write_deferring_directory_barrier(&self.object_path(hash)?, data)
+        });
+        // Even a later staging failure may leave an earlier prefix visible.
+        // Confirm that prefix before an unrelated writer can reuse its names.
+        // Warm retries also confirm the directory if a prior barrier failed.
+        if !hashes.is_empty() {
             let objects = self.root.join("sha256");
             crate::durability::sync_directory(&objects).map_err(|error| {
                 anyhow::Error::new(crate::durability::PublicationUncertain::new(objects, error))
             })?;
         }
+        publication?;
         Ok(hashes)
     }
 

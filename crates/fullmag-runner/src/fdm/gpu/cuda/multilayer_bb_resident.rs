@@ -454,7 +454,12 @@ pub(super) fn execute_resident_bb(
                 stagnation = true;
                 break;
             }
-            return Err(error(format!("multilayer PG-BB Armijo line search exhausted; accepted state restored; accepted_energy={:.17e} J; trial_energy={:.17e} J; lambda={:.17e} m/A; backtracks={backtracks}",current.objective_j,last_energy,trial_lambda)));
+            return Err(error(format!(
+                "multilayer PG-BB Armijo line search exhausted; accepted state restored; \
+                 accepted_energy={:.17e} J; trial_energy={:.17e} J; lambda={:.17e} m/A; \
+                 backtracks={backtracks}; max_torque={:.8e} A/m",
+                current.objective_j, last_energy, trial_lambda, s.max_torque_Apm,
+            )));
         };
         let next = projected_gradient_step_size_from_products(
             trial.products[2],

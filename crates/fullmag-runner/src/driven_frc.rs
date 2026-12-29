@@ -727,10 +727,8 @@ mod tests {
         let array: serde_json::Value =
             serde_json::from_slice(&std::fs::read(field.join(".zarray")).unwrap()).unwrap();
         assert_eq!(array["shape"], serde_json::json!([9, 6]));
-        assert!(field.join("8.0").is_file());
-        let bytes: Vec<u8> = (0..9)
-            .flat_map(|i| std::fs::read(field.join(format!("{i}.0"))).unwrap())
-            .collect();
+        assert!(!field.join("1.0").exists(), "one chunk holds every phase");
+        let bytes = std::fs::read(field.join("0.0")).unwrap();
         assert_eq!(
             point["phase_samples_sha256"],
             format!("{:x}", Sha256::digest(&bytes))

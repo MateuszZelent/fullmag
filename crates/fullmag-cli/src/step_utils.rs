@@ -1125,6 +1125,12 @@ pub(crate) fn validate_imported_magnetization(
             .iter()
             .map(|layer| layer.initial_magnetization.len())
             .sum(),
+        BackendPlanIR::Fem(fem) if fem.is_p2_magnetization() => {
+            bail!("P2 state import requires a mapped Bernstein coefficient layout; a bare vector array has no edge identity")
+        }
+        BackendPlanIR::FemFrequencyResponse(fem) if fem.fe_order == 2 && fem.mechanical_plan.is_none() => {
+            bail!("P2 equilibrium import requires a mapped Bernstein coefficient layout")
+        }
         BackendPlanIR::Fem(fem) => fem.mesh.nodes.len(),
         BackendPlanIR::FemEigen(fem) => fem.mesh.nodes.len(),
         BackendPlanIR::FemFrequencyResponse(fem) => fem.mesh.nodes.len(),
@@ -1145,6 +1151,12 @@ pub(crate) fn apply_continuation_initial_state(
     problem: &mut ProblemIR,
     final_magnetization: &[[f64; 3]],
 ) -> Result<()> {
+    if problem.requests_lagrange_consistent() {
+        bail!("P2 continuation requires a verified Lagrange coefficient layout with matching formulation");
+    }
+    if problem.requests_p2_magnetization() {
+        bail!("P2 continuation requires a mapped Bernstein coefficient layout; bare vectors cannot identify MFEM edges");
+    }
     if matches!(
         &problem.study,
         fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. } if orbit.waveguide.is_some()
@@ -1319,6 +1331,11 @@ pub(crate) enum ContinuationSource {
     /// Magnetization came from a FEM stage — node-based on a tet mesh.
     /// Carries the mesh IR needed for resampling to a different backend.
     Fem(fullmag_ir::MeshIR),
+    /// On a quadratic mesh even P1 nodal data needs the exact support mask
+    /// and curved topology of the producing plan.
+    FemMappedP1 { layout: std::sync::Arc<serde_json::Value> },
+    /// P2 coefficients require the identical basis, formulation and MFEM map.
+    FemP2 { layout: std::sync::Arc<serde_json::Value> },
     /// The producing backend has no qualified continuation contract.
     Unsupported(String),
 }
@@ -1359,6 +1376,37 @@ fn fdm_continuation_identity(plan: &fullmag_ir::FdmPlanIR) -> Result<FdmContinua
     })
 }
 
+impl ContinuationSource {
+    pub(crate) fn mapped_layout(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::FemMappedP1 { layout } | Self::FemP2 { layout } => Some(layout.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn continuation_source_from_execution_plan(
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> ContinuationSource {
+    if let BackendPlanIR::Fem(fem) = &plan.backend_plan {
+        if fem.mesh.quadratic_geometry.is_some() || fem.is_lagrange_consistent() {
+            // Derive this once, from the producer. This also binds DG0 material,
+            // field and boundary data for both orders when present.
+            return match fullmag_runner::study_magnetization_layout_for_plan(plan) {
+                Ok(layout) if fem.is_p2_magnetization() && layout.get("p2_magnetization").is_some() =>
+                    ContinuationSource::FemP2 { layout: std::sync::Arc::new(layout) },
+                Ok(layout) if fem.fe_order == 1 && layout.get("field_semantics").is_some() =>
+                    ContinuationSource::FemMappedP1 { layout: std::sync::Arc::new(layout) },
+                Ok(_) => ContinuationSource::Unsupported(
+                    "missing mapped FEM magnetic support or basis".into(),
+                ),
+                Err(error) => ContinuationSource::Unsupported(error.message),
+            };
+        }
+    }
+    continuation_source_from_backend_plan(&plan.backend_plan)
+}
+
 pub(crate) fn continuation_source_from_backend_plan(
     backend_plan: &BackendPlanIR,
 ) -> ContinuationSource {
@@ -1377,6 +1425,18 @@ pub(crate) fn continuation_source_from_backend_plan(
         BackendPlanIR::FdmMultilayer(_) => ContinuationSource::Unsupported(
             "FDM-multilayer continuation is not supported".to_string(),
         ),
+        BackendPlanIR::Fem(plan) if plan.mesh.quadratic_geometry.is_some() || plan.is_lagrange_consistent() =>
+            ContinuationSource::Unsupported("mapped FEM requires the complete producer plan".into()),
+        BackendPlanIR::Fem(plan) if plan.is_p2_magnetization() => {
+            match fullmag_runner::p2_magnetization_layout(&plan.mesh, &plan.mesh_source, plan.hmax) {
+                Ok(layout) => ContinuationSource::FemP2 { layout: std::sync::Arc::new(layout) },
+                Err(error) => ContinuationSource::Unsupported(error.message),
+            }
+        }
+        BackendPlanIR::FemFrequencyResponse(plan) if plan.mesh.quadratic_geometry.is_some() =>
+            ContinuationSource::Unsupported("a mapped complex response is not a real magnetization state".into()),
+        BackendPlanIR::FemFrequencyResponse(plan) if plan.fe_order == 2 && plan.mechanical_plan.is_none() =>
+            ContinuationSource::Unsupported("a P2 complex response is not a real magnetization state".into()),
         BackendPlanIR::Fem(plan) => ContinuationSource::Fem(plan.mesh.clone()),
         BackendPlanIR::FemEigen(plan) => ContinuationSource::Fem(plan.mesh.clone()),
         BackendPlanIR::FemFrequencyResponse(plan) => ContinuationSource::Fem(plan.mesh.clone()),
@@ -1456,7 +1516,14 @@ pub(crate) fn resample_continuation_if_cross_backend(
     let next_plan = fullmag_plan::plan(next_stage_ir)
         .map_err(|e| anyhow::anyhow!("pre-plan for cross-backend transfer failed: {}", e))?;
 
+    if next_stage_ir.requests_p2_magnetization() {
+        bail!("P2 continuation must be bound to the planned target using the producer's layout");
+    }
+
     match (source, &next_plan.backend_plan) {
+        (ContinuationSource::FemMappedP1 { .. }, _) =>
+            bail!("mapped FEM P1 state requires the identical curved mesh and support"),
+        (ContinuationSource::FemP2 { .. }, _) => bail!("P2 coefficients cannot be resampled or treated as untyped vectors"),
         (_, BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)) => bail!("retained-current H-only inspection cannot receive magnetic continuation state"),
         (_, BackendPlanIR::AntennaFieldOnly(_)) => bail!("field_only cannot receive magnetic continuation state"),
         (_, BackendPlanIR::FemWaveguideOrbit(_)) => {
@@ -2877,9 +2944,12 @@ mod tests {
 
     fn minimal_frequency_response_plan() -> fullmag_ir::FemFrequencyResponsePlanIR {
         fullmag_ir::FemFrequencyResponsePlanIR {
+            dg0_material: None,
+            mapped_uniform_handoff_sha256: None,
             mesh_name: "unit".to_string(),
             mesh_source: None,
             mesh: fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "unit".to_string(),
                 nodes: vec![[0.0, 0.0, 0.0]],
                 cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -3119,6 +3189,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "shared_domain".to_string(),
                     nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                     cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -3298,6 +3369,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "touching".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -3668,8 +3740,12 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_only_materialization_skips_implicit_project_autosave() {
+    fn checkpoint_only_materialization_skips_project_autosave() {
         let mut ir = sample_problem_ir();
+        ir.study.sampling_mut().outputs = vec![OutputIR::Field {
+            name: "m".to_string(),
+            every_seconds: 1e-13,
+        }];
         ir.problem_meta.runtime_metadata.insert(
             "output_storage".to_string(),
             serde_json::to_value(fullmag_ir::OutputStorageIR::default()).unwrap(),
@@ -6542,6 +6618,7 @@ mod tests {
         let boundary_markers = vec![1u32; 12];
 
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "test_cube".to_string(),
             nodes,
             cells: fullmag_ir::FemConnectivityIR::from_tet4(elements),
@@ -6637,6 +6714,8 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 25e-9,
@@ -6682,6 +6761,21 @@ mod tests {
         mesh.nodes[6] = [0.9 * s, 0.9 * s, 0.9 * s];
         mesh.mesh_name = "test_cube_shifted".to_string();
         mesh
+    }
+
+    #[test]
+    fn p2_continuation_rejects_vertex_only_target_even_on_identical_geometry() {
+        let mesh = small_fem_cube_mesh();
+        let source = ContinuationSource::FemP2 {
+            layout: std::sync::Arc::new(serde_json::json!({
+                "p2_magnetization":{"map_sha256":"different space"},
+                "topology_fingerprint":mesh.topology_fingerprint_v6(),
+            })),
+        };
+        let state = vec![[1., 0., 0.]; mesh.p2_tet4_dof_count().unwrap()];
+        let error = resample_continuation_if_cross_backend(&state, &source, &fem_target_problem_ir(mesh))
+            .expect_err("P2 coefficients cannot be interpreted as vertex values");
+        assert!(error.to_string().contains("P2"));
     }
 
     #[test]

@@ -10,6 +10,8 @@ use fullmag_ir::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod p2;
+
 use crate::antenna_zeeman::{has_prescribed_zeeman_mask_source, resolve_prescribed_zeeman_masks};
 use crate::current_transport::{
     has_mqs_antenna_field_source, resolve_current_transports, CurrentTransportExecutableLane,
@@ -637,6 +639,7 @@ mod fem_region_texture_tests {
     #[test]
     fn fem_region_textures_are_independent_and_strictly_clipped() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "region-texture-test".to_string(),
             nodes: vec![
                 [-1.0, 0.0, 0.0],
@@ -733,6 +736,7 @@ mod fem_region_texture_tests {
     #[test]
     fn fem_study_magnetization_scopes_use_exact_object_and_winning_region_masks() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "overlay-mask-test".to_string(),
             nodes: vec![
                 [-1.0, 0.0, 0.0],
@@ -1554,6 +1558,7 @@ mod fem_exchange_stiffness_tests {
 
     fn tet_mesh(edge: f64) -> MeshIR {
         MeshIR {
+            quadratic_geometry: None,
             mesh_name: "exchange-stiffness-test".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -2786,6 +2791,7 @@ mod fem_demag_accuracy_contract_tests {
 
     fn tet_mesh() -> fullmag_ir::MeshIR {
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "demag-accuracy-contract".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -3505,6 +3511,7 @@ mod spin_torque_target_tests {
 
     fn mesh_with_two_tets() -> fullmag_ir::MeshIR {
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "two-disjoint-tets".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -5363,6 +5370,7 @@ pub(crate) fn plan_fem(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    let magnetic_p2 = p2::validate_request(problem)?;
     if problem.energy_terms.iter().any(|term| matches!(term,
         EnergyTermIR::RotatedInterfacialDmi { object_ids: Some(_), .. })) {
         return Err(PlanError { reasons: vec![
@@ -5643,6 +5651,7 @@ pub(crate) fn plan_fem(
                     errors.push("ThermalNoise seed must be positive; use system entropy for an unspecified seed".to_string());
                 }
                 thermal_seed_config = Some(ThermalSeedConfig {
+                    runtime_stream: None,
                     policy: if seed.is_some() {
                         SeedPolicy::Fixed
                     } else {
@@ -5711,6 +5720,7 @@ pub(crate) fn plan_fem(
     }
     if thermal_temperature.is_some_and(|t| t > 0.0) && thermal_seed_config.is_none() {
         thermal_seed_config = Some(ThermalSeedConfig {
+            runtime_stream: None,
             policy: SeedPolicy::SystemEntropy,
             seed: None,
         });
@@ -6217,13 +6227,43 @@ pub(crate) fn plan_fem(
     let voronoi_realizations = region_build.voronoi_realizations;
     let voronoi_grain_ids_by_object = region_build.voronoi_grain_ids_by_object;
     let region_a_values = region_build.a_values;
-    let (ms_element_field, mut a_element_field) = build_conformal_region_element_fields(
-        problem,
-        &base_material,
-        &mesh,
-        &object_segments,
-        &magnet_materials,
-    )?;
+    if magnetic_p2 && problem.magnets.len() > 1 && mesh.quadratic_geometry.is_none() {
+        return Err(PlanError { reasons: vec![
+            "Multi-material P2 relaxation requires a verified quadratic mesh. fallback=none".into(),
+        ] });
+    }
+    let mapped_dg0 = mesh.quadratic_geometry.is_some() && problem.magnets.len() > 1;
+    let (ms_element_field, mut a_element_field, mapped_regions) = if mapped_dg0 {
+        p2::validate_mapped_request(problem, &mesh).map_err(|reason| PlanError {
+            reasons: vec![reason],
+        })?;
+        // Never discard an authored nodal field. The legacy conformal builder
+        // fills air from the template material and cannot be used for Q2.
+        if problem.allows_zero_ms()
+            || !problem.material_parameter_fields.is_empty()
+            || magnet_materials.values().any(|m| m.ms_field.is_some() || m.a_field.is_some())
+        {
+            return Err(PlanError { reasons: vec![
+                "Mapped DG0 requires uniquely defined positive Ms and A per body. fallback=none".into(),
+            ] });
+        }
+        let data = mapped_rf_material(problem, &mesh, &resolved_mesh_parts, material.damping)?;
+        let (ms, a) = data.cell_fields(&mesh, material.damping)
+            .map_err(|reason| PlanError { reasons: vec![reason] })?;
+        // Generated nodal samples at an interface cannot represent this jump.
+        material.ms_field = None;
+        material.a_field = None;
+        (Some(ms), Some(a), Some(data.regions))
+    } else {
+        let (ms, a) = build_conformal_region_element_fields(
+            problem,
+            &base_material,
+            &mesh,
+            &object_segments,
+            &magnet_materials,
+        )?;
+        (ms, a, None)
+    };
     if !voronoi_grain_ids_by_object.is_empty() {
         let has_gb_scaling = problem.voronoi_fields.iter().any(|spec| {
             voronoi_grain_ids_by_object.contains_key(&spec.object_id)
@@ -6504,16 +6544,12 @@ pub(crate) fn plan_fem(
         air_box_config.as_ref(),
     );
 
-    // Phase-0C: enforce P1-only constraint for magnetic-only lanes; v2
-    // magnetoelastic FEM additionally allows P2 (order=2, Tet10 + B-bar/SRI).
     let allow_order_2_mechanics =
         crate::mechanics::problem_has_v2_mechanics(problem) && fem_hints.order == 2;
-    if fem_hints.order != 1 && !allow_order_2_mechanics {
+    if fem_hints.order != 1 && !allow_order_2_mechanics && !magnetic_p2 {
         return Err(PlanError {
             reasons: vec![format!(
-                "FEM backend currently supports only first-order (P1) elements \
-                 (fe_order = 1). Requested fe_order = {}. Higher-order support is \
-                 planned but not yet implemented.",
+                "Unsupported FEM order {} for this study",
                 fem_hints.order,
             )],
         });
@@ -6715,12 +6751,26 @@ pub(crate) fn plan_fem(
             }
         }
     }
+    if mapped_dg0 {
+        if mtj_interfaces.as_ref().is_some_and(|fields| {
+            !fields.interlayer_couplings.is_empty() || !fields.exchange_bias_interfaces.is_empty()
+                || !fields.interfacial_anisotropies.is_empty() || fields.tunnel_transport.is_some()
+                || fields.use_consistent_mass == Some(true)
+                || fields.ms_element_field != ms_element_field
+                || fields.a_element_field != a_element_field
+        }) {
+            return Err(PlanError { reasons: vec![
+                "Mapped DG0 requires identical cell fields without MTJ couplings. fallback=none".into(),
+            ] });
+        }
+        mtj_interfaces = None;
+    }
     if let Some(mtj) = mtj_interfaces.as_mut() {
         mtj.use_consistent_mass = Some(false);
     }
 
     let mut material = material;
-    let mut region_materials = region_materials;
+    let mut region_materials = mapped_regions.unwrap_or(region_materials);
     let (magnetoelastic, mechanics) = if crate::mechanics::problem_has_v2_mechanics(problem) {
         let lowered = crate::mechanics::lower_fem_v2_mechanics(
             problem,
@@ -6758,6 +6808,20 @@ pub(crate) fn plan_fem(
         (legacy_magnetoelastic, legacy_mechanics)
     };
 
+    if magnetic_p2 || mesh.quadratic_geometry.is_some() {
+        if (!mapped_dg0 && (ms_element_field.is_some() || a_element_field.is_some()))
+            || requires_consistent_mass_exchange
+        {
+            return Err(PlanError {
+                reasons: vec![if problem.requests_lagrange_consistent() {
+                    "lagrange_consistent requires uniform scalar material coefficients".into()
+                } else {
+                    "P2 magnetization requires scalar material coefficients and lumped mass".into()
+                }],
+            });
+        }
+        p2::validate_space(&mesh, &material, resolved_demag_realization, problem.requests_lagrange_consistent())?;
+    }
     let mut fem_plan = FemPlanIR {
         gpu_bb_preconditioner: fem_hints.gpu_bb_preconditioner,
         mesh_name: mesh_name.clone(),
@@ -6853,6 +6917,12 @@ pub(crate) fn plan_fem(
         allow_zero_ms,
         llb,
     };
+
+    if magnetic_p2 || fem_plan.mesh.quadratic_geometry.is_some() {
+        fem_plan.gpu_device_index = None;
+        fem_plan.mfem_device_string = Some("cpu".into());
+        fem_plan.use_consistent_mass = Some(problem.requests_lagrange_consistent());
+    }
 
     // Hand-written mask terms at the mesh nodes (physics note 0922, section 8.3).
     fem_plan.mask_field_term_bases =
@@ -7820,6 +7890,7 @@ mod open_airbox_modal_execution_tests {
     #[test]
     fn open_airbox_k0_rejects_periodic_k_path_and_resolves_potential_order() {
         let mut mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "open-airbox-k0-test".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -7894,13 +7965,15 @@ pub(crate) fn plan_fem_eigen(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
-    plan_fem_eigen_with_mechanics_proxy(problem, resolved_backend, false)
+    plan_fem_eigen_with_mechanics_proxy(problem, resolved_backend, false, false, None)
 }
 
 fn plan_fem_eigen_with_mechanics_proxy(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
     allow_coupled_mechanics_proxy: bool,
+    magnetic_p2_response: bool,
+    response_source: Option<&ProblemIR>,
 ) -> Result<ExecutionPlanIR, PlanError> {
     let mut errors = Vec::new();
     crate::mtj::validate_mtj_problem_legality(problem, resolved_backend, false)?;
@@ -8069,9 +8142,10 @@ fn plan_fem_eigen_with_mechanics_proxy(
         .collect();
 
     let resolved_domain_mesh_asset =
-        resolve_fem_domain_mesh_asset(problem, true).map_err(|message| PlanError {
-            reasons: vec![message],
-        })?;
+        crate::mesh::resolve_fem_domain_mesh_asset_for_study(problem, true, response_source)
+            .map_err(|message| PlanError {
+                reasons: vec![message],
+            })?;
     let requested_demag_realization = requested_fem_demag_realization(problem);
     // Commit 4: fail early when study_universe requires a shared domain mesh
     // but no fem_domain_mesh_asset was provided (eigen path).
@@ -8675,7 +8749,9 @@ fn plan_fem_eigen_with_mechanics_proxy(
     let mesh_build_report = resolved_domain_mesh_asset
         .as_ref()
         .and_then(|asset| asset.build_report.clone());
-    reject_unsupported_mixed_topology(problem, &mesh, mesh_build_report.as_ref()).map_err(
+    let scope = response_source.filter(|rf| mesh.quadratic_geometry.is_some() || rf.requests_lagrange_consistent())
+        .unwrap_or(problem);
+    reject_unsupported_mixed_topology(scope, &mesh, mesh_build_report.as_ref()).map_err(
         |reason| PlanError {
             reasons: vec![reason],
         },
@@ -8896,16 +8972,14 @@ fn plan_fem_eigen_with_mechanics_proxy(
         return Err(PlanError { reasons: errors });
     }
 
-    // Phase-0C: enforce P1-only constraint (eigen path), allowing P2 for coupled mechanics.
+    // Only the validated driven-response proxy may carry P2 magnetic coefficients.
     let allow_order_2_mechanics = (*include_mechanics || allow_coupled_mechanics_proxy)
         && crate::mechanics::problem_has_v2_mechanics(problem)
         && fem_hints.order == 2;
-    if fem_hints.order != 1 && !allow_order_2_mechanics {
+    if fem_hints.order != 1 && !allow_order_2_mechanics && !magnetic_p2_response {
         return Err(PlanError {
             reasons: vec![format!(
-                "FEM backend currently supports only first-order (P1) elements \
-                 (fe_order = 1). Requested fe_order = {}. Higher-order support is \
-                 planned but not yet implemented.",
+                "Magnetic FEM eigenmodes require first-order (P1) magnetization, requested fe_order = {}.",
                 fem_hints.order,
             )],
         });
@@ -9045,6 +9119,29 @@ fn plan_fem_eigen_with_mechanics_proxy(
         None
     };
 
+    if response_source.is_some() && problem.magnets.len() > 1 {
+        if magnetic_p2_response && mesh.quadratic_geometry.is_none() {
+            return Err(PlanError { reasons: vec![
+                "Multi-material P2 response requires a mapped Tet4 mesh. fallback=none".into(),
+            ] });
+        }
+        if mesh.quadratic_geometry.is_some() {
+            // Discard only the proxy's derived nodal representation. The
+            // original, independently resolved materials below are required.
+            if !problem.material_parameter_fields.is_empty() || magnet_materials.values()
+                .any(|m| m.ms_field.is_some() || m.a_field.is_some())
+            {
+                return Err(PlanError { reasons: vec![
+                    "DG0 RF cannot combine cell coefficients with nodal overrides".into(),
+                ] });
+            }
+            material.ms_field = None;
+            material.a_field = None;
+        }
+    }
+    if magnetic_p2_response || mesh.quadratic_geometry.is_some() {
+        p2::validate_space(&mesh, &material, resolved_demag_realization, problem.requests_lagrange_consistent())?;
+    }
     let fem_plan = FemEigenPlanIR {
         mesh_name: mesh_name.clone(),
         mesh_source,
@@ -9217,10 +9314,102 @@ fn plan_fem_eigen_with_mechanics_proxy(
     })
 }
 
+/// Bind material identities to the actual packed element selectors. A
+/// shared node cannot supply either of the two one-sided coefficients.
+pub(crate) fn mapped_rf_material(
+    problem: &ProblemIR,
+    mesh: &fullmag_ir::MeshIR,
+    parts: &[fullmag_ir::FemMeshPartIR],
+    damping: f64,
+) -> Result<fullmag_ir::FemFrequencyResponseDg0IR, PlanError> {
+    use fullmag_ir::{FemMeshPartRole, FemMeshPartSelector as Selector, FemRegionMaterialIR};
+    let reject = |reason: &str| PlanError {
+        reasons: vec![format!("Mapped DG0 RF: {reason}. fallback=none")],
+    };
+    if mesh.element_markers.len() != mesh.cell_count() {
+        return Err(reject("expected one marker per packed cell"));
+    }
+    let mut regions = BTreeMap::<u32, FemRegionMaterialIR>::new();
+    let mut owners = std::collections::BTreeSet::new();
+    let mut assigned = vec![false; mesh.cell_count()];
+    for part in parts.iter().filter(|p| p.role == FemMeshPartRole::MagneticObject) {
+        let key = part.object_id.as_deref().ok_or_else(|| reject("missing object identity"))?;
+        // The eigen proxy remaps geometry IDs to the authored magnet name.
+        // Persist the immutable ID when available, rejecting alias collisions.
+        let mut matches = problem.magnets.iter().filter(|magnet| {
+            magnet.object_id.as_deref() == Some(key) || magnet.name == key
+        });
+        let owner = matches.next().ok_or_else(|| reject("missing magnetic owner"))?;
+        let id = owner.object_id.as_deref().unwrap_or(&owner.name);
+        if matches.next().is_some() || part.material_id.as_ref().is_some_and(|v| v != &owner.material) {
+            return Err(reject("ambiguous owner or inconsistent material identity"));
+        }
+        let mut materials = problem.materials.iter().filter(|mat| mat.name == owner.material);
+        let material = materials.next().ok_or_else(|| reject("missing material"))?;
+        if materials.next().is_some() {
+            return Err(reject("ambiguous material"));
+        }
+        owners.insert(id);
+        let mut visit = |cell: usize| -> Result<(), PlanError> {
+            let marker = mesh.element_markers.get(cell).copied()
+                .ok_or_else(|| reject("cell selector exceeds packed mesh"))?;
+            if marker == 0 || std::mem::replace(&mut assigned[cell], true) {
+                return Err(reject("overlapping cell assignment or magnetic selection in air"));
+            }
+            let region = regions.entry(marker).or_insert_with(|| FemRegionMaterialIR {
+                element_marker: marker, object_id: id.to_owned(), material: material.clone(),
+            });
+            if region.object_id != id {
+                return Err(reject("one marker refers to multiple materials"));
+            }
+            Ok(())
+        };
+        match &part.element_selector {
+            Selector::ElementMarkerSet { markers } if !markers.is_empty() => {
+                if markers.iter().any(|m| !mesh.element_markers.contains(m)) {
+                    return Err(reject("unknown magnetic marker"));
+                }
+                for (i, mark) in mesh.element_markers.iter().enumerate() {
+                    if markers.contains(mark) { visit(i)?; }
+                }
+            }
+            Selector::ElementRange { start, count } if *count > 0 => {
+                let end = (*start as usize).checked_add(*count as usize)
+                    .filter(|&end| end <= mesh.cell_count()).ok_or_else(|| reject("invalid cell range"))?;
+                for i in *start as usize..end { visit(i)?; }
+            }
+            _ => return Err(reject("expected complete cell ranges or marker sets")),
+        }
+    }
+    if owners.len() != problem.magnets.len() || assigned.iter().zip(&mesh.element_markers)
+        .any(|(&active, &marker)| active != (marker != 0))
+    {
+        return Err(reject("incomplete object or cell coverage"));
+    }
+    fullmag_ir::FemFrequencyResponseDg0IR::bind(mesh, regions.into_values().collect(), damping)
+        .map_err(|why| reject(&why))
+}
+
+pub(crate) fn validate_magnetic_response_material_transfer(
+    eigen: &FemEigenPlanIR,
+) -> Result<(), PlanError> {
+    // Called only when no explicit DG0 transfer was resolved.
+    if eigen.mtj_interfaces.as_ref().is_some_and(|fields| {
+        fields.ms_element_field.is_some()
+            || (eigen.enable_exchange && fields.a_element_field.is_some())
+    }) {
+        return Err(PlanError {
+            reasons: vec!["Magnetic FEM frequency response cannot preserve DG0 Ms or active DG0 exchange coefficients on a conformal interface.".into()],
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn plan_fem_frequency_response(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    let magnetic_p2 = p2::validate_request(problem)?;
     if problem
         .energy_terms
         .iter()
@@ -9330,6 +9519,27 @@ pub(crate) fn plan_fem_frequency_response(
         errors.push(
             "FEM frequency response does not implement boundary surface_anisotropy_ks yet; fallback=none"
                 .to_string(),
+        );
+    }
+    let bernstein_kind = match solver_policy.as_ref().and_then(|p| p.preconditioner) {
+        Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel) => Some("bernstein_two_level"),
+        Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoisson) => Some("bernstein_poisson"),
+        Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonRas) => {
+            Some("bernstein_poisson_ras")
+        }
+        Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonFp32) => {
+            Some("bernstein_poisson_fp32")
+        }
+        _ => None,
+    };
+    if bernstein_kind.is_some()
+        && (!magnetic_p2 || frequencies_hz.values_hz.len() != 1 || !operator.include_demag
+            || solver_policy.as_ref().and_then(|policy| policy.method)
+                .is_some_and(|method| method != fullmag_ir::FrequencyResponseSolverMethodIR::Auto))
+    {
+        errors.push(
+            format!("{} requires CPU double P2, auto, one frequency and open demagnetization. fallback=none",
+                bernstein_kind.unwrap_or_default()),
         );
     }
     if let Some(method) = solver_policy.as_ref().and_then(|policy| policy.method) {
@@ -9527,19 +9737,64 @@ pub(crate) fn plan_fem_frequency_response(
         &eigen_proxy,
         resolved_backend,
         *include_mechanics,
+        magnetic_p2,
+        Some(problem),
     )?;
     let BackendPlanIR::FemEigen(mut eigen) = eigen_plan.backend_plan else {
         unreachable!("FEM eigen proxy must produce BackendPlanIR::FemEigen");
     };
-    if eigen.mtj_interfaces.is_some() {
-        return Err(PlanError {
-            reasons: vec![
-                "FEM frequency response does not implement MTJ interface couplings (IEC/SAF); fallback=none"
-                    .to_string(),
-            ],
-        });
+    if let Some(kind) = bernstein_kind {
+        // All three coupled corrections share one uniform magnetic material.
+        if problem.magnets.len() != 1
+            && solver_policy.as_ref().and_then(|p| p.preconditioner)
+                .is_some_and(fullmag_ir::FrequencyResponsePreconditionerIR::is_bernstein_poisson)
+        {
+            return Err(PlanError {
+                reasons: vec![format!("{kind} requires one uniform magnetic material. fallback=none")],
+            });
+        }
+        if eigen.mesh.quadratic_geometry.is_none()
+            || !eigen.enable_exchange
+            || !eigen.enable_demag
+            || !eigen.demag_realization.is_some_and(|demag| demag.is_poisson())
+            || !eigen.mesh.element_markers.contains(&0)
+        {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{kind} requires mapped tetrahedra, exchange and a shared Poisson airbox. fallback=none"
+                )],
+            });
+        }
     }
+    let dg0_material = if eigen.mesh.quadratic_geometry.is_some() && problem.magnets.len() > 1 {
+        let data = mapped_rf_material(problem, &eigen.mesh, &eigen.mesh_parts, eigen.material.damping)?;
+        if let Some(fields) = eigen.mtj_interfaces.as_ref() {
+            let (ms, a) = data.cell_fields(&eigen.mesh, eigen.material.damping)
+                .map_err(|why| PlanError { reasons: vec![why] })?;
+            if !fields.interlayer_couplings.is_empty() || !fields.exchange_bias_interfaces.is_empty()
+                || !fields.interfacial_anisotropies.is_empty() || fields.tunnel_transport.is_some()
+                || fields.use_consistent_mass == Some(true)
+                || fields.ms_element_field.as_ref() != Some(&ms)
+                || fields.a_element_field.as_ref() != Some(&a)
+            {
+                return Err(PlanError { reasons: vec![
+                    "Mapped RF requires identical DG0 coefficients without MTJ couplings. fallback=none".into(),
+                ] });
+            }
+        }
+        Some(data)
+    } else {
+        if eigen.mtj_interfaces.is_some() {
+            return Err(PlanError { reasons: vec![
+                "FEM frequency response does not implement MTJ interface couplings (IEC/SAF); fallback=none".into(),
+            ] });
+        }
+        None
+    };
     if !*include_mechanics {
+        if dg0_material.is_none() {
+            validate_magnetic_response_material_transfer(&eigen)?;
+        }
         let mut post_proxy_errors = Vec::new();
         if eigen.material.dind_field.is_some() || eigen.material.dbulk_field.is_some() {
             post_proxy_errors.push(
@@ -9597,8 +9852,8 @@ pub(crate) fn plan_fem_frequency_response(
                 }
             }
         }
-        if (distinct_ms.len() > 1 && eigen.material.ms_field.is_none())
-            || (distinct_aex.len() > 1 && eigen.material.a_field.is_none())
+        if dg0_material.is_none() && ((distinct_ms.len() > 1 && eigen.material.ms_field.is_none())
+            || (distinct_aex.len() > 1 && eigen.material.a_field.is_none()))
         {
             post_proxy_errors.push(
                 "FEM frequency response does not implement conformal multi-region element-wise Ms/Aex jumps yet; fallback=none"
@@ -9631,6 +9886,8 @@ pub(crate) fn plan_fem_frequency_response(
     let response_spin_wave_bc =
         normalize_frequency_response_gamma_floquet_spin_wave_bc(spin_wave_bc, k_sampling.as_ref());
     let mut response_plan = FemFrequencyResponsePlanIR {
+        dg0_material,
+        mapped_uniform_handoff_sha256: None,
         mesh_name: eigen.mesh_name,
         mesh_source: eigen.mesh_source,
         mesh: eigen.mesh,
@@ -9712,6 +9969,12 @@ pub(crate) fn plan_fem_frequency_response(
         response_plan.normalization,
         response_plan.damping_policy
     ));
+    if let Some(data) = &response_plan.dg0_material {
+        provenance_notes.push(format!(
+            "Mapped FEM CPU RF DG0 assembly only. Material identity {}. Solve requires qualified equilibrium and driven-response validation. fallback=none",
+            data.material_fingerprint,
+        ));
+    }
     provenance_notes.push(
         "FEM frequency response plans to the native frequency-domain family; execution remains gated by native driven-solver availability"
             .to_string(),
@@ -9739,6 +10002,11 @@ pub(crate) fn plan_fem_frequency_response(
 fn fem_frequency_response_production_slice_rejection_reason(
     plan: &FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
+    if !plan.include_mechanics {
+        if let Err(reason) = plan.uniaxial_response_ms() {
+            return Some(reason);
+        }
+    }
     if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox {
         if plan.requested_device != fullmag_ir::ExecutionDevice::Gpu {
             return Some(
