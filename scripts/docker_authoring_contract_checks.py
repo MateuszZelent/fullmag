@@ -908,7 +908,10 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                            'test_frozen_boundary_stl_export.py')
         ),
         "microlab-runner-contracts": (
-            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+            # Artifact and checkpoint fixtures live under private TMPDIR. They
+            # do not inherit the ACL of the live service's /state bind.
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
              '-p', 'fullmag-api', '--bin', 'fullmag-api', 'microlab::',
              '--', '--test-threads=1'),

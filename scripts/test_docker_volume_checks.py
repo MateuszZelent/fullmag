@@ -85,7 +85,7 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
             with self.subTest(first=first, last=last):
                 results = [subprocess.CompletedProcess([], 0, stdout=b'', stderr=err)
                            for err in (first, last, ok, ok)]
-                self._check_quadratic_scope(scope, results, expected, native=False)
+                self._check_authoring_scope(scope, results, expected, native=False)
 
     def test_quadratic_rust_checks_match_the_package_and_require_every_exact_case(self):
         import docker_authoring_contract_checks as authoring
@@ -116,12 +116,29 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
             lines = ''.join(f'test {case} ... ok\n' for case in cases)
             summary = f'test result: ok. {len(cases)} passed; 0 failed; 0 ignored;\n'
             results.append(subprocess.CompletedProcess([], 0, stdout=(lines + summary).encode(), stderr=b''))
-        self._check_quadratic_scope(scope, results, 0, native=True)
+        self._check_authoring_scope(scope, results, 0, native=True)
         results[1].stdout = results[1].stdout.replace(
             b'runner_preparation_tracks_geometry_independently_of_field_order', b'other_test')
-        self._check_quadratic_scope(scope, results, 1, native=True)
+        self._check_authoring_scope(scope, results, 1, native=True)
 
-    def _check_quadratic_scope(self, scope, results, expected, *, native):
+    @unittest.skipUnless(sys.platform == "linux", "the DEV backend uses Linux env")
+    def test_microlab_private_fixtures_do_not_inherit_the_live_session_acl_profile(self):
+        result = subprocess.CompletedProcess([], 0, b"running 1 test\ntest result: ok. 1 passed\n", b"")
+        receipt = self._check_authoring_scope("microlab-runner-contracts", [result], 0, native=False)
+        command, = receipt["commands"]
+        self.assertIn("microlab::", command)
+        prefix = command[:command.index("/root/.cargo/bin/cargo")]
+        profile = "FULLMAG_SESSION_STORAGE_PROFILE"
+        # Probe only the command environment, without starting Cargo.
+        with mock.patch.dict(os.environ, {profile: "linux-native-v1"}):
+            observed = subprocess.check_output(
+                [*prefix, sys.executable, "-B", "-c", f"import os; print(os.getenv('{profile}', 'private'))"],
+                text=True, timeout=5,
+            )
+            self.assertEqual(observed.strip(), "private")
+            self.assertEqual(os.environ[profile], "linux-native-v1")
+
+    def _check_authoring_scope(self, scope, results, expected, *, native):
         import docker_authoring_contract_checks as authoring
 
         backend = {'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
@@ -138,6 +155,7 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         self.assertEqual(package.call_args_list, [mock.call('backend', Path('.'), include_fem=True)] * (2 if native else 0))
         self.assertEqual(receipt['exit_code'], expected)
         self.assertEqual(receipt['runtime_qualification'], 'NOT VERIFIED')
+        return receipt
 
     def test_static_probe_cold_compile_budget_only_applies_to_its_cargo_commands(self):
         import docker_authoring_contract_checks as authoring
