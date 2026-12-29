@@ -701,7 +701,7 @@ function tryAnalyticalDifferenceGeometry(
 
 /**
  * Recursively constructs a preview BufferGeometry for any primitive or composite
- * `SceneGeometry` (`Box`, `Cylinder`, `Sphere`, `Ellipsoid`, `Cone`, `Tube`, `Torus`,
+ * `SceneGeometry` (`Box`, `Cylinder`, `Sphere`, `Ellipse`, `Ellipsoid`, `Cone`, `Tube`, `Torus`,
  * `PolygonPrism`, `Translate`/`Transform`, `SlicePlane`, `Union`/`Difference`/`Intersection`/`Xor`).
  */
 export function createScenePreviewBufferGeometry(
@@ -802,14 +802,18 @@ export function createScenePreviewBufferGeometry(
   if (kind === "sphere") {
     return new SphereGeometry(Math.max(num(params.radius, 25e-9), 1e-12), 24, 16);
   }
-  if (kind === "ellipsoid") {
-    const radii = vec3FromUnknown(params.radii, [0, 0, 0]);
-    const size = vec3FromUnknown(params.size ?? params.dimensions, [50e-9, 50e-9, 20e-9]);
-    const rx = Math.max(radii[0] > 0 ? radii[0] : size[0] * 0.5, 1e-12);
-    const ry = Math.max(radii[1] > 0 ? radii[1] : size[1] * 0.5, 1e-12);
-    const rz = Math.max(radii[2] > 0 ? radii[2] : size[2] * 0.5, 1e-12);
-    const geom = new SphereGeometry(1, 24, 16);
-    geom.scale(rx, ry, rz);
+  if (kind === "ellipse" || kind === "ellipsoid") {
+    // Use the same local dimensions for the surface and its selection bounds.
+    // Python exports rx/ry[/rz], while the IR can supply a radii vector.
+    const bounds = computeSceneGeometryBoundsMeters(geometry);
+    if (!bounds || !bounds.size.every((v) => v > 0)) return new BufferGeometry();
+    const [sizeX, sizeY, sizeZ] = bounds.size;
+    // Ellipse is extruded along local Z. Transform wrappers rotate it afterwards.
+    const geom = kind === "ellipse"
+      ? new CylinderGeometry(1, 1, 1, 32).rotateX(Math.PI / 2)
+      : new SphereGeometry(1, 32, 16);
+    geom.scale(sizeX / 2, sizeY / 2, kind === "ellipse" ? sizeZ : sizeZ / 2);
+    geom.translate(...bounds.center);
     geom.computeBoundingBox();
     geom.computeBoundingSphere();
     return geom;
