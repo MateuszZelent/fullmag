@@ -200,6 +200,7 @@ def test_moving_scattering_sidebands_and_probe_collision_window_rejection() -> N
         window_duration_s=0.8e-9,
         window_step_s=0.4e-9,
         probe_exclusion_margin_m=12.0e-9,
+        wave_separation_valid=np.ones(nt, dtype=bool),
         carrier_frequency_hz=f_in,
     )
     # Early windows are accepted, late windows colliding with s = +150 nm probe MUST be rejected!
@@ -242,6 +243,7 @@ def test_non_stationary_transmission_withheld_and_backaction_config() -> None:
         core_s_m=np.zeros(nt, dtype=np.float64),
         core_radius_m=15.0e-9,
         probe_positions_s_m=(-200.0e-9, 200.0e-9),
+        wave_separation_valid=np.ones(nt, dtype=bool),
         window_duration_s=0.8e-9,
         window_step_s=0.4e-9,
         carrier_frequency_hz=f_in,

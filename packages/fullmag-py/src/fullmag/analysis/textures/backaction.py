@@ -406,6 +406,7 @@ class MovingScatteringBackactionResult:
     sideband_ratio: float | None
     dominant_sideband_offsets_hz: NDArray[np.float64]
     frequency_transfer_matrix: NDArray[np.float64] | None
+    wave_separation_evidence: str = "unavailable"
 
 
 def analyze_moving_texture_scattering(
@@ -434,8 +435,18 @@ def analyze_moving_texture_scattering(
     cs = np.asarray(core_s_m, dtype=np.float64)
 
     nt = len(t)
-    if any(arr.shape != (nt,) for arr in (inc, trans, refl, cs)) or nt < 8:
+    if t.ndim != 1 or any(arr.shape != (nt,) for arr in (inc, trans, refl, cs)) or nt < 8:
         raise ValueError("All signals and core_s_m must be 1D arrays of identical length >= 8")
+    if not all(np.all(np.isfinite(arr)) for arr in (t, inc, trans, refl, cs)):
+        raise ValueError("Times, signals and core positions must be finite")
+    if not math.isfinite(window_duration_s) or window_duration_s <= 0:
+        raise ValueError("window_duration_s must be finite and positive")
+    if window_step_s is not None and (not math.isfinite(window_step_s) or window_step_s <= 0):
+        raise ValueError("window_step_s must be finite and positive")
+    if not math.isfinite(probe_exclusion_margin_m) or probe_exclusion_margin_m < 0:
+        raise ValueError("probe_exclusion_margin_m must be finite and nonnegative")
+    if not math.isfinite(stationarity_cv_max) or stationarity_cv_max < 0:
+        raise ValueError("stationarity_cv_max must be finite and nonnegative")
     diffs = np.diff(t)
     if np.any(diffs <= 0.0):
         raise ValueError("times_s must be strictly increasing")
@@ -448,14 +459,19 @@ def analyze_moving_texture_scattering(
         if np.ndim(core_radius_m) == 0
         else np.asarray(core_radius_m, dtype=np.float64)
     )
-    sep_ok = (
-        np.ones(nt, dtype=np.bool_)
-        if wave_separation_valid is None
-        else np.asarray(wave_separation_valid, dtype=np.bool_)
-    )
+    if cr.shape != (nt,) or not np.all(np.isfinite(cr)) or np.any(cr < 0):
+        raise ValueError("Core radii must be finite, nonnegative and match the time axis")
+    if wave_separation_valid is None:
+        sep_ok = np.zeros(nt, dtype=np.bool_)
+        separation_evidence = "unavailable"
+    else:
+        sep_ok = np.asarray(wave_separation_valid)
+        if sep_ok.shape != (nt,) or sep_ok.dtype.kind != "b":
+            raise ValueError("wave_separation_valid must be a boolean mask matching the time axis")
+        separation_evidence = "operator_declared_mask"
     probes_s = np.asarray(list(probe_positions_s_m), dtype=np.float64)
-    if probes_s.size == 0:
-        raise ValueError("probe_positions_s_m must contain at least one probe station")
+    if probes_s.ndim != 1 or probes_s.size == 0 or not np.all(np.isfinite(probes_s)):
+        raise ValueError("probe_positions_s_m must contain finite probe stations")
 
     n_win = max(4, int(round(window_duration_s / dt)))
     if n_win > nt:
@@ -644,4 +660,5 @@ def analyze_moving_texture_scattering(
         sideband_ratio=sb_ratio,
         dominant_sideband_offsets_hz=sb_offsets,
         frequency_transfer_matrix=transfer_mat,
+        wave_separation_evidence=separation_evidence,
     )

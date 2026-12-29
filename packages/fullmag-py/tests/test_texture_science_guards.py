@@ -401,3 +401,23 @@ def test_bloch_sampling_rejects_supercell_aliases() -> None:
     assert not _primitive_translation_coverage([[1, 0], [0, 2]])
     assert _primitive_translation_coverage([[1, 1], [1, 0]])
     assert not _primitive_translation_coverage([[1, 0], [2, 0]])
+
+
+def test_missing_separation_and_nonfinite_geometry_never_qualify_scattering() -> None:
+    t = np.arange(256) * 1e-12
+    signal = np.cos(2 * np.pi * 10e9 * t)
+    args = dict(times_s=t, incident_signal=signal, transmitted_signal=0.5*signal,
+                reflected_signal=0.2*signal, core_s_m=np.full(len(t), 100e-9),
+                core_radius_m=5e-9, probe_positions_s_m=[0., 200e-9],
+                window_duration_s=64e-12, carrier_frequency_hz=10e9)
+    absent = analyze_moving_texture_scattering(**args)
+    assert absent.wave_separation_evidence == "unavailable"
+    assert not any(w.accepted for w in absent.windows)
+    assert absent.stationary_transmission is None and absent.sideband_power is None
+    valid = analyze_moving_texture_scattering(**args, wave_separation_valid=np.ones(len(t), dtype=bool))
+    assert valid.wave_separation_evidence == "operator_declared_mask"
+    assert valid.is_stationary and any(w.accepted for w in valid.windows)
+    for changes in ({"core_s_m": np.full(len(t), np.nan)}, {"core_radius_m": -1e-9},
+                    {"probe_positions_s_m": [np.nan]}, {"wave_separation_valid": np.ones(len(t))}):
+        with pytest.raises(ValueError):
+            analyze_moving_texture_scattering(**(args | changes))
