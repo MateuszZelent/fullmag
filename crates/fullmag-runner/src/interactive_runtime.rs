@@ -100,12 +100,9 @@ fn native_interactive_fem_dt(
 }
 
 #[cfg(feature = "fem-gpu")]
-fn interactive_fem_event_bounds(plan: &FemPlanIR, events: &[f64]) -> Option<(f64, f64)> {
+fn interactive_fem_event_bounds(plan: &FemPlanIR) -> Option<(f64, f64)> {
     let policy = plan.adaptive_timestep.as_ref()?;
-    // RK45 can take the exact final remainder when no event splits the stage.
-    if !matches!(FieldScheduleClock::for_fem(plan), FieldScheduleClock::Fem { .. })
-        || (plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45) && events.len() <= 2)
-    {
+    if !matches!(FieldScheduleClock::for_fem(plan), FieldScheduleClock::Fem { .. }) {
         return None;
     }
     Some((policy.dt_min, policy.dt_max?))
@@ -6873,8 +6870,13 @@ impl GpuInteractiveFemPreviewRuntime {
             stage_end_s,
         );
         let time_events = physical_events.as_slice();
+        let stage_end_s = if matches!(FieldScheduleClock::for_fem(plan), FieldScheduleClock::Fem { .. }) {
+            crate::time_events::native_fem_event_end(base_time, stage_end_s, &physical_events)
+        } else {
+            stage_end_s
+        };
         let resume_bounds = crate::time_events::native_fem_output_resume_bounds(plan);
-        let event_bounds = interactive_fem_event_bounds(plan, time_events);
+        let event_bounds = interactive_fem_event_bounds(plan);
         let terminal_rk45_s = (plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45))
             .then_some(stage_end_s);
         reject_non_llg_interactive_relaxation(
@@ -6906,7 +6908,7 @@ impl GpuInteractiveFemPreviewRuntime {
         current_local_stats.time -= base_time;
 
         while self.total_time < stage_end_s
-            && !((plan.fixed_timestep.is_some() || event_bounds.is_some())
+            && !((plan.fixed_timestep.is_some() || (event_bounds.is_some() && terminal_rk45_s.is_none()))
                 && crate::time_events::at_fem_stage_end(base_time, self.total_time, stage_end_s))
         {
             let display_state = (checkpoint.display_selection)();
@@ -7236,8 +7238,13 @@ impl GpuInteractiveFemPreviewRuntime {
                 output_origin,
             )
         };
+        let stage_end_s = if absolute_outputs {
+            crate::time_events::native_fem_event_end(base_time, stage_end_s, &physical_events)
+        } else {
+            stage_end_s
+        };
         let resume_bounds = crate::time_events::native_fem_output_resume_bounds(plan);
-        let event_bounds = interactive_fem_event_bounds(plan, &time_events);
+        let event_bounds = interactive_fem_event_bounds(plan);
         let terminal_rk45_s = (plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45))
             .then_some(stage_end_s);
         reject_non_llg_interactive_relaxation(
@@ -7268,7 +7275,7 @@ impl GpuInteractiveFemPreviewRuntime {
         current_local_stats.time -= base_time;
 
         while self.total_time < stage_end_s
-            && !((plan.fixed_timestep.is_some() || event_bounds.is_some())
+            && !((plan.fixed_timestep.is_some() || (event_bounds.is_some() && terminal_rk45_s.is_none()))
                 && crate::time_events::at_fem_stage_end(base_time, self.total_time, stage_end_s))
         {
             let display_state = (checkpoint.display_selection)();

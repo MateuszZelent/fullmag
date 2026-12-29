@@ -288,6 +288,12 @@
       "responsibility": "Keep drive edges exact. Use the latest tick when two output clocks coincide."
     },
     {
+      "id": "fem-physical-end",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_event_end",
+      "responsibility": "Use the last physical edge within two ULPs before the end. Exclude output ticks."
+    },
+    {
       "id": "fem-adaptive-events",
       "path": "crates/fullmag-runner/src/time_events.rs",
       "symbol": "native_fem_physical_event_dt_with_terminal",
@@ -401,6 +407,16 @@
       "path": "crates/fullmag-runner/src/time_events.rs",
       "symbol": "fixed_fem_clock_hits_output_ticks_without_roundoff_steps",
       "scope": "Fixed FEM steps at zero and nonzero stage origins."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_preserves_a_drive_just_before_the_stage_end",
+      "scope": "Use the in-stage drive time at a rounded stage end and keep a positive first step."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "adaptive_fem_respects_the_final_boundary_at_the_upper_step_limit",
+      "scope": "Both solvers split a rounded final interval if possible. RK45 can take the remaining short step."
     },
     {
       "path": "crates/fullmag-runner/src/time_events.rs",

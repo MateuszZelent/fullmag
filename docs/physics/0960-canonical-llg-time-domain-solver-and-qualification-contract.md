@@ -309,7 +309,19 @@ When a sample and an interior drive edge differ by at most two ULPs,
 use the drive time for both. The field changes at the prescribed time.
 If the adaptive upper bound would stop the solver just before this edge,
 take two legal steps to reach it. A nearby output time must not move the
-field transition. Preserve the start and end of the stage.
+field transition.
+
+If an in-stage edge is up to two ULPs before the requested end, finish
+at the edge. Never extend a stage to reach a later edge. At the final
+boundary RK23 must leave room for a legal step. If the upper step limit
+would end one or two ULPs early, both adaptive solvers use two legal
+steps when possible. This keeps the final sample at the measured end.
+RK45 must still integrate any positive remainder, even when it is only
+one ULP. Keep the measured time for the next stage.
+
+An absolute pulse that starts one or two ULPs after a later stage starts
+can still use the old field for its first derivative. For a pulse that
+starts with a stage, use the stage-local clock and an onset of zero.
 
 For two output ticks within two ULPs, target the later tick. A step that
 ends two ULPs before this target is due for both outputs. Group earlier
@@ -1095,6 +1107,7 @@ increment, while each relaxation must independently hold a strict certificate.
 |---|---|---|
 | `crates/fullmag-runner/src/time_events.rs` | `native_fem_fixed_event_dt` | Recover the fixed FEM grid and clip each interval to the next event. |
 | `crates/fullmag-runner/src/time_events.rs` | `coalesce_native_fem_events` | Prefer the drive edge when an output tick rounds to a nearby time. |
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_event_end` | Stop at the in-stage edge when only rounding separates it from the end. |
 | `crates/fullmag-runner/src/time_events.rs` | `native_fem_physical_event_dt_with_terminal` | Keep adaptive intervals within bounds at a sample, drive edge or stage end. |
 | `crates/fullmag-runner/src/interactive_runtime.rs` | `native_interactive_fem_dt` | Use the same event grid and step limits during interactive FEM runs. |
 | `crates/fullmag-runner/src/time_events.rs` | `native_fem_next_dt` | Select the next proposal after an adaptive FEM output step. |

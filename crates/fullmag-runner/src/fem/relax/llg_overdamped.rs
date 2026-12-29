@@ -554,17 +554,36 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
     let separate_field_schedules = artifacts.separates_fem_llg_field_schedules(plan);
     let mut current_time = plan.time_stage.start_time_s;
     let recovery = artifacts.solver_recovery();
-    // RK23 cannot take a subminimum final step, even without interior outputs.
+    let physical_clock = matches!(output_clock, FieldScheduleClock::Fem { .. });
+    let mut physical_boundaries =
+        crate::time_events::resolved_stage_drive_discontinuities_with_origin(
+            &plan.field_drives,
+            &plan.solved_antenna_drive_bases,
+            plan.time_stage.start_time_s,
+            plan.time_stage.waveform_origin_time_s(),
+            until_seconds,
+            0.0,
+        );
+    let drive_count = physical_boundaries.len();
+    let until_seconds = if physical_clock {
+        crate::time_events::native_fem_event_end(current_time, until_seconds, &physical_boundaries)
+    } else {
+        until_seconds
+    };
+    if physical_clock && until_seconds.is_finite() && physical_boundaries.last() != Some(&until_seconds) {
+        physical_boundaries.push(until_seconds);
+    }
+    let exact_rk45_end = physical_clock && !dt_is_fixed
+        && plan.integrator == Some(IntegratorChoice::Rk45);
+    // The step limits also apply when the only event is the end of the stage.
     let fixed_grid = dt_is_fixed && until_seconds.is_finite();
     let has_physical_events = fixed_grid
-        || (plan.integrator == Some(IntegratorChoice::Rk23)
-            && matches!(output_clock, FieldScheduleClock::Fem { .. })
-            && until_seconds.is_finite())
+        || (physical_clock && until_seconds.is_finite())
         || time_event_schedule_s
             .iter()
             .any(|&time| time > plan.time_stage.start_time_s && time < until_seconds);
     let at_physical_end = |time| {
-        has_physical_events
+        has_physical_events && !exact_rk45_end
             && crate::time_events::at_fem_stage_end(plan.time_stage.start_time_s, time, until_seconds)
     };
     let at_step_limit = |step| {
@@ -695,16 +714,6 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
     } else {
         None
     };
-    let drive_discontinuities =
-        crate::time_events::resolved_stage_drive_discontinuities_with_origin(
-            &plan.field_drives,
-            &plan.solved_antenna_drive_bases,
-            plan.time_stage.start_time_s,
-            plan.time_stage.waveform_origin_time_s(),
-            until_seconds,
-            0.0,
-        );
-
     if let Some(action) = publish_initial_scalar_without_field_snapshot(
         live.as_deref_mut(),
         &current_stats,
@@ -922,7 +931,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         if paused {
             break;
         }
-        if drive_discontinuities
+        if physical_boundaries[..drive_count]
             .iter()
             .any(|event| (*event - current_time).abs() <= crate::schedules::OUTPUT_TIME_TOLERANCE)
         {
@@ -938,7 +947,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
                 current_time,
                 proposed_dt,
                 time_event_schedule_s,
-                &drive_discontinuities,
+                &physical_boundaries,
                 adaptive_bounds,
                 (plan.integrator == Some(IntegratorChoice::Rk45)).then_some(until_seconds),
             )
@@ -1011,7 +1020,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         if !dt_is_fixed {
             if let Some(next) = crate::time_events::native_fem_next_dt(
                 current_time, proposed_dt, dt_step, &stats,
-                time_event_schedule_s, &drive_discontinuities, resume_bounds,
+                time_event_schedule_s, &physical_boundaries, resume_bounds,
             ) {
                 dt = next;
             } else if stats.dt > 0.0 {
