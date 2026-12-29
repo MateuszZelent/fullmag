@@ -8,6 +8,7 @@ import { startBrowserQaLoopbackProxy } from "./lib/browser-qa-loopback-proxy.mjs
 import { runViewportExportBrowserQa } from "./lib/viewport-export-browser-qa.mjs";
 import { runViewportLifecycleBrowserQa } from "./lib/viewport-lifecycle-browser-qa.mjs";
 import { readDetachedDomProof } from "./lib/texture-detached-dom-proof.mjs";
+import { enrichTexturePresentations, installTextureOverlayPresentationProbe } from "./lib/texture-overlay-presentation.mjs";
 import { installViewportPerformanceProbe } from "./lib/viewport-performance-proof.mjs";
 import { runViewportLayoutBrowserQa } from "./lib/viewport-layout-browser-qa.mjs";
 import { runViewportQaFixtureBrowser } from "./lib/viewport-qa-fixture-browser.mjs";
@@ -23,6 +24,7 @@ const appearanceQaSourcePath = fileURLToPath(new URL("./lib/viewport-appearance-
 const proxySourcePath = fileURLToPath(new URL("./lib/browser-qa-loopback-proxy.mjs", import.meta.url));
 const exportSourcePath = fileURLToPath(new URL("./lib/viewport-export-browser-qa.mjs", import.meta.url));
 const textureDomSourcePath = fileURLToPath(new URL("./lib/texture-detached-dom-proof.mjs", import.meta.url));
+const texturePresentationSourcePath = fileURLToPath(new URL("./lib/texture-overlay-presentation.mjs", import.meta.url));
 const lifecycleSourcePath = fileURLToPath(new URL("./lib/viewport-lifecycle-browser-qa.mjs", import.meta.url));
 const performanceSourcePath = fileURLToPath(new URL("./lib/viewport-performance-proof.mjs", import.meta.url));
 const layoutSourcePath = fileURLToPath(new URL("./lib/viewport-layout-browser-qa.mjs", import.meta.url));
@@ -168,6 +170,7 @@ const readHarnessSourceHashes = async () => {
     export_helper: await sha256File(exportSourcePath),
     lifecycle_helper: await sha256File(lifecycleSourcePath),
     texture_dom_helper: await sha256File(textureDomSourcePath),
+    texture_presentation_helper: await sha256File(texturePresentationSourcePath),
     performance_helper: await sha256File(performanceSourcePath),
     layout_helper: await sha256File(layoutSourcePath),
     fixture_helper: await sha256File(fixtureSourcePath),
@@ -478,6 +481,12 @@ async function runMagneticTexturesBrowserQa(page, session) {
   const textureJobPath = "/v2/analysis/textures/jobs";
   let jobRequests = 0;
   let probe = null;
+  let presentationProbe = null;
+  let liveDomainGenerationId = null;
+  // The status epoch is a scientific string. Frame endpoints enforce the
+  // current session owner and return the separate numeric live epoch.
+  let liveFrameSessionEpoch = null;
+  let liveFrameSegmentId = null;
   const observeJob = request => {
     if (request.method() === "POST" && new URL(request.url()).pathname === textureJobPath) jobRequests++;
   };
@@ -525,6 +534,7 @@ async function runMagneticTexturesBrowserQa(page, session) {
       subscriptionStarted = true;
       return waitForTracks(false);
     };
+    presentationProbe = await page.evaluateHandle(installTextureOverlayPresentationProbe, {limit:48});
     const live = await startMeasured();
     if (jobRequests !== 0) throw new Error("Live monitoring unexpectedly submitted an analysis job.");
     const solver = async () => {
@@ -578,7 +588,15 @@ async function runMagneticTexturesBrowserQa(page, session) {
           throw new Error("The projected world position disagrees with the oriented physical slice.");
         }
       }
-      return {...overlay, step:data.source_step, time_s:data.source_time_s};
+      liveDomainGenerationId ??= data.domain_generation_id ?? null;
+      if (liveFrameSessionEpoch === null && Number.isSafeInteger(data.session_epoch)) {
+        liveFrameSessionEpoch = data.session_epoch;
+      }
+      if (liveFrameSegmentId === null && Number.isSafeInteger(data.segment_id)) {
+        liveFrameSegmentId = data.segment_id;
+      }
+      return {...overlay, step:data.source_step, time_s:data.source_time_s,
+        handoff_unix_ms:data.handoff_unix_ms ?? null, published_at_unix_ms:data.published_at_unix_ms ?? null};
     };
     const firstOverlay = await overlaySnapshot();
     const liveViewport = await capture(page.locator(".fm-viewport-3d canvas").first(), "live 3D viewport");
@@ -597,6 +615,10 @@ async function runMagneticTexturesBrowserQa(page, session) {
       }, firstOverlay.id, {timeout});
     }
     const lastOverlay = await overlaySnapshot();
+    // Stop the passive observer before any retrospective frame requests.
+    const presentationObservation = await presentationProbe.evaluate(state => state.stop());
+    await presentationProbe.dispose();
+    presentationProbe = null;
     if (viewportStatus.busy && !(lastOverlay.time_s > firstOverlay.time_s)) {
       throw new Error("The viewport did not advance while the same simulation was running.");
     }
@@ -630,7 +652,18 @@ async function runMagneticTexturesBrowserQa(page, session) {
     if (JSON.stringify(await readSettledField()) !== JSON.stringify(settledField)) {
       throw new Error("Settled field changed during capture.");
     }
-    const timing = {firstStatus, chartStatus, measured, viewportStatus, firstOverlay, lastOverlay};
+    const monitorId = firstOverlay.id.split(":")[1];
+    const presentations = await enrichTexturePresentations(presentationObservation.presentations, {
+      monitorId,sessionId:solutionBefore.session_id,sessionEpoch:liveFrameSessionEpoch,
+      generationId:liveDomainGenerationId,segmentId:liveFrameSegmentId,objectId,
+    }, async (monitor, frame) => {
+      const endpoint = "/v2/sessions/current/analysis/textures/" + encodeURIComponent(monitor) +
+        "/frames/" + encodeURIComponent(frame);
+      const response = await page.request.get(new URL(endpoint, page.url()).href, {timeout:Math.min(timeout, 2000)});
+      return {status:response.status(),data:response.ok() ? await response.json() : null};
+    });
+    const timing = {firstStatus, chartStatus, measured, viewportStatus, firstOverlay, lastOverlay,
+      presentation_basis:presentationObservation.basis,presentations,presentations_dropped:presentationObservation.dropped};
     // Observe the active context across synchronized 2D and 3D surfaces.
     probe = await page.evaluateHandle(() => {
       const canvas = document.querySelector(".fm-viewport-3d canvas");
@@ -873,6 +906,10 @@ async function runMagneticTexturesBrowserQa(page, session) {
   } finally {
     page.off("request", observeJob);
     page.off("response", recordResponse);
+    if (presentationProbe) {
+      await presentationProbe.evaluate(state => state.stop()).catch(()=>undefined);
+      await presentationProbe.dispose().catch(()=>undefined);
+    }
     if (probe) {
       await probe.evaluate(state => state.canvas.removeEventListener("webglcontextlost",state.onLost)).catch(()=>{});
       await probe.dispose().catch(()=>{});
@@ -3332,6 +3369,8 @@ const main = async () => {
         lifecycle_helper_after: sourceHashesAfter.lifecycle_helper,
         texture_dom_helper_before: sourceHashesBefore.texture_dom_helper,
         texture_dom_helper_after: sourceHashesAfter.texture_dom_helper,
+        texture_presentation_helper_before: sourceHashesBefore.texture_presentation_helper,
+        texture_presentation_helper_after: sourceHashesAfter.texture_presentation_helper,
         performance_helper_before: sourceHashesBefore.performance_helper,
         performance_helper_after: sourceHashesAfter.performance_helper,
         layout_helper_before: sourceHashesBefore.layout_helper,

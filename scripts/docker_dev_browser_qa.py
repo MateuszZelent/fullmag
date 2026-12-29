@@ -1564,6 +1564,43 @@ def _check_magnetic_observation(payload, object_id, source_path):
                 fail(f"invalid marker in {key}")
             sample_ids.add(marker["id"])
     first, last = timing["firstOverlay"], timing["lastOverlay"]
+    presentations = timing.get("presentations")
+    if (timing.get("presentation_basis") != "two_request_animation_frames"
+            or not integer(timing.get("presentations_dropped"))
+            or not isinstance(presentations, list) or not 1 <= len(presentations) <= 48):
+        fail("missing bounded DOM presentation observations")
+    seen_presentations = set()
+    previous_presented = 0
+    monitor = first["id"].split(":")[:2]
+    for item in presentations:
+        if not isinstance(item, dict):
+            fail("invalid DOM presentation")
+        overlay_id = item.get("overlay_id")
+        parts = overlay_id.split(":") if isinstance(overlay_id, str) else []
+        if (len(parts) != 3 or parts[:2] != monitor or not parts[2] or overlay_id in seen_presentations
+                or not integer(item.get("marker_count"), 1) or item.get("visible") is not True
+                or type(item.get("dom_visible")) is not bool
+                or any(not number(item.get(k)) or item[k] <= 0 for k in (
+                    "dom_received_unix_ms", "dom_received_perf_unix_ms",
+                    "presented_unix_ms", "presented_perf_unix_ms"))
+                or item["presented_perf_unix_ms"] < item["dom_received_perf_unix_ms"]
+                or item["presented_perf_unix_ms"] < previous_presented):
+            fail("invalid or mismatched DOM presentation")
+        seen_presentations.add(overlay_id)
+        previous_presented = item["presented_perf_unix_ms"]
+        read_status = item.get("frame_read_status")
+        if read_status not in ("available", "not_retained", "unavailable", "identity_unverified"):
+            fail("invalid presentation frame read status")
+        if read_status == "available":
+            if (not integer(item.get("step")) or not number(item.get("time_s")) or item["time_s"] < 0
+                    or any(item.get(k) is not None and (not number(item[k]) or item[k] <= 0)
+                           for k in ("handoff_unix_ms", "published_at_unix_ms"))):
+                fail("invalid presentation frame metadata")
+            for frame in (first, last):
+                if overlay_id == frame["id"] and (item["step"] != frame["step"] or item["time_s"] != frame["time_s"]):
+                    fail("presentation metadata disagrees with the verified frame")
+        elif any(item.get(k) is not None for k in ("step", "time_s", "handoff_unix_ms", "published_at_unix_ms")):
+            fail("unverified presentation has frame metadata")
     if (last["time_s"] < first["time_s"] or last["step"] < first["step"]
             or (last["time_s"] == first["time_s"]) != (last["step"] == first["step"])
             or last["id"] != pair["scene"] or last["markers"] != obs["live_core_count"]

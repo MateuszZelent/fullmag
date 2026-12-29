@@ -684,8 +684,14 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
                         width=800, height=600, client_width=800, scroll_width=800, chart_width=500, chart_height=300)
                    for w, h in ((1440, 900), (1280, 800), (900, 800)) for theme in ("light", "dark")]
         status = dict(busy=False, state="completed", step=10)
+        presentation = dict(overlay_id=frame["id"], marker_count=2, dom_received_unix_ms=1000,
+                            dom_received_perf_unix_ms=1000.1, presented_unix_ms=1033,
+                            presented_perf_unix_ms=1033.2, dom_visible=True, visible=True,
+                            frame_read_status="available", step=10, time_s=1e-10,
+                            handoff_unix_ms=990, published_at_unix_ms=995)
         timing = dict(firstStatus=status, chartStatus=status, viewportStatus=status,
-                      measured=dict(points=11, latest_time_s=1e-10), firstOverlay=deepcopy(frame), lastOverlay=deepcopy(frame))
+                      measured=dict(points=11, latest_time_s=1e-10), firstOverlay=deepcopy(frame), lastOverlay=deepcopy(frame),
+                      presentation_basis="two_request_animation_frames", presentations=[presentation], presentations_dropped=0)
         observation = dict(object_id="nanotrack", source_path=zarr, result_id="r", run_id="run",
                            live_chart=shot, live_viewport=shot, settled_viewport=shot, live_planar=shot, replay_chart=shot,
                            settled_field=dict(field_state="data-ready", quantity_id="m", pending_badge=False,
@@ -754,6 +760,12 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             (("live_timing", "firstStatus", "state"), "failed"),
             (("live_timing", "viewportStatus"), dict(busy=True, state="running", step=10)),
             (("live_timing", "lastOverlay", "time_s"), 2e-10),
+            (("live_timing", "presentations", 0, "overlay_id"), "live:other:frame-10"),
+            (("live_timing", "presentations", 0, "presented_perf_unix_ms"), 999),
+            (("live_timing", "presentations", 0, "visible"), False),
+            (("live_timing", "presentations", 0, "step"), 9),
+            (("live_timing", "presentations", 0, "frame_read_status"), "not_retained"),
+            (("live_timing", "presentations"), []),
             (("layouts", 0, "chart_width"), 0), (("layouts", 0, "scroll_width"), 900),
             (("memory_samples",), []),
         ]

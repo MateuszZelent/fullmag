@@ -155,6 +155,14 @@ Wszystkie komponenty UI korzystają wyłącznie z typowanej fasady `ControlRoomA
 | `POST /v2/analysis/reports/pptx` | `TopologicalPptxExportRequestV2` | `TopologicalPptxExportReceiptV2` | Walidacja manifestu, atomowa generacja ECMA-376 OOXML `.pptx` oraz weryfikacja ZIP/XML/PNG/SHA-256 i notatek prezentera. |
 | `GET /v2/analysis/reports/pptx/{report_id}` | `report_id` | Strumień `application/vnd.openxmlformats-officedocument.presentationml.presentation` | Bezpieczne pobranie zweryfikowanego pliku `.pptx` (`Content-Disposition: attachment`). |
 
+Zasób `LiveTextureFrameResourceV2` może zawierać dwa odczyty zegara hosta.
+`handoff_unix_ms` odpowiada przyjęciu pola przez monitor przed zapisem
+bufora, a `published_at_unix_ms` wstawieniu pomiaru do zasobu subskrypcji.
+Nieobecność pola oznacza brak pomiaru. Do obliczeń dynamiki i identyfikacji
+próbki służą wyłącznie czas fizyczny, krok, próba i identyfikator klatki.
+Porównanie z widokiem wymaga zgodnych zegarów oraz tego samego identyfikatora
+nakładki. Luki i ujemne odstępy wykluczają próbkę z pomiaru opóźnienia.
+
 ### 4.1. Polityka bezpieczeństwa, urządzeń i błędów
 
 - Ścieżki plików wejściowych i wyjściowych są kanonizowane przez `std::fs::canonicalize`; odrzucane są `..`, symlinki uciekające poza dozwolony korzeń oraz niejawne nadpisanie istniejącego `.pptx` bez `overwrite: true`.

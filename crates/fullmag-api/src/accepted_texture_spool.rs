@@ -21,6 +21,8 @@ pub(crate) struct TextureSampleRef {
     pub sequence: u64,
     pub source_step: u64,
     pub time_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_unix_ms: Option<u64>,
     pub file_name: String,
     pub sha256: String,
     pub sample_count: u64,
@@ -469,6 +471,12 @@ impl TextureSpoolWriter {
         if !self.due(time) {
             return Ok(());
         }
+        // Record the start of the accepted field handoff, before spool I/O.
+        // Never use wall time for cadence, lineage or the physical time axis.
+        let handoff_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| d.as_millis().try_into().ok());
         for period in self.periods() {
             let eps = (period * 1.0e-6).min(1.0e-18);
             let due = self
@@ -491,7 +499,7 @@ impl TextureSpoolWriter {
         }
         self.last_time = Some(time);
         self.publish_capture_deadline();
-        let result = self.record_inner(reference);
+        let result = self.record_inner(reference, handoff_unix_ms);
         if let Err(error) = &result {
             // A failed read/write must not be reported as a complete stream.
             let _ = self.fail("texture_spool_write_failed");
@@ -503,6 +511,7 @@ impl TextureSpoolWriter {
     fn record_inner(
         &mut self,
         reference: &crate::accepted_study_worker::AcceptedLiveMagnetizationRef,
+        handoff_unix_ms: Option<u64>,
     ) -> Result<()> {
         let seq = self.index.next_sequence;
         let next = seq.checked_add(1).context("texture sequence overflow")?;
@@ -530,6 +539,7 @@ impl TextureSpoolWriter {
         }
         let frame = TextureSampleRef {
             sequence: seq,
+            handoff_unix_ms,
             source_step: reference.source_step,
             time_s: reference.source_time_s,
             file_name: format!("texture_field_{seq:012}.f64"),
@@ -1098,7 +1108,9 @@ mod tests {
             assert!(!writer.due(frame.source_time_s));
         }
         let (first, _) = read_next_sample(dir.path(), &identity(), "live", None, None).unwrap();
-        assert_eq!(first.unwrap().0.sequence, 1);
+        let frame = first.unwrap().0;
+        assert_eq!(frame.sequence, 1);
+        assert!(frame.handoff_unix_ms.is_some_and(|t| t > 0));
         fs::write(dir.path().join("texture_field_000000000001.f64"), [0u8; 24]).unwrap();
         assert!(read_next_sample(dir.path(), &identity(), "live", None, None).is_err());
     }
@@ -1285,6 +1297,7 @@ mod tests {
             sequence: 0,
             source_step: 0,
             time_s: 0.0,
+            handoff_unix_ms: None,
             file_name: "texture_field_000000000000.f64".into(),
             sha256: source.content_sha256,
             sample_count: 1,
@@ -1310,7 +1323,9 @@ mod tests {
         };
         fs::write(dir.path().join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
         let (sample, _) = read_next_sample(dir.path(), &identity(), "live", None, None).unwrap();
-        assert_eq!(sample.unwrap().1, vec![0.0, 0.0, 1.0]);
+        let (reference, values) = sample.unwrap();
+        assert_eq!(reference.handoff_unix_ms, None);
+        assert_eq!(values, vec![0.0, 0.0, 1.0]);
     }
 
     #[test]

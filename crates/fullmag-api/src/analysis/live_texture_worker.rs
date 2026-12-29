@@ -74,6 +74,7 @@ fn make_frame(
     sequence: u64,
     segment: u64,
     segment_break: bool,
+    handoff_unix_ms: Option<u64>,
 ) -> Result<LiveTextureFrameResourceV2, String> {
     let step = &snapshot
         .live_state
@@ -133,6 +134,8 @@ fn make_frame(
         source_step: step.step,
         source_time_s: step.time,
         time_kind: "physical_time".into(),
+        handoff_unix_ms,
+        published_at_unix_ms: None,
         session_id: sub.session_id.clone(),
         session_epoch: sub.session_epoch,
         field_revision: Some(field),
@@ -323,6 +326,7 @@ pub(crate) fn start_subscription(
 
             let mut authored_config = None;
             let mut accepted_cursor: Option<(String, u64)> = None;
+            let mut handoff_unix_ms = None;
             // Managed runs use the accepted-worker spool, never the coalesced
             // viewport field. A local imported snapshot has no worker stream.
             if state.submit_store_root.is_some() {
@@ -507,6 +511,7 @@ pub(crate) fn start_subscription(
                 });
                 let new_attempt = cursor.committed.as_ref().is_some_and(|(id, _)| id != &attempt);
                 accepted_cursor = Some((attempt.clone(), reference.sequence));
+                handoff_unix_ms = reference.handoff_unix_ms;
                 if gap.is_some() || new_attempt {
                     checkpoint = None;
                     segment += 1;
@@ -671,6 +676,7 @@ pub(crate) fn start_subscription(
                     sequence,
                     segment,
                     changed || segment > 1 && checkpoint.is_none(),
+                    handoff_unix_ms,
                 )
                 .map(|frame| (out, frame))
             }) {

@@ -423,7 +423,7 @@ impl LiveSessionTexturesStore {
         self.bump_revision();
     }
 
-    pub fn publish_frame(&self, owner: &str, frame: LiveTextureFrameResourceV2) -> u64 {
+    pub fn publish_frame(&self, owner: &str, mut frame: LiveTextureFrameResourceV2) -> u64 {
         let mut guard = self
             .inner
             .write()
@@ -453,6 +453,7 @@ impl LiveSessionTexturesStore {
         counters.status = Some(LiveTextureMonitorStatusV2::Active);
         let monitor = frame.monitor_id.clone();
         let sequence = frame.sequence;
+        frame.published_at_unix_ms = Some(unix_ms_now()).filter(|t| *t > 0 && *t < u64::MAX);
         guard
             .frames
             .insert((subscription_id.clone(), frame.frame_id.clone()), frame);

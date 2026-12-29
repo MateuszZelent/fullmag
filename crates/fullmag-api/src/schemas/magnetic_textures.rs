@@ -426,6 +426,12 @@ pub struct LiveTextureFrameResourceV2 {
     pub source_step: u64,
     pub source_time_s: f64,
     pub time_kind: String,
+    /// Host wall clock at the accepted field handoff. Absent for legacy and unspooled samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_unix_ms: Option<u64>,
+    /// Host wall clock when inserting the measured frame into the subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at_unix_ms: Option<u64>,
     pub session_id: String,
     pub session_epoch: u64,
     #[serde(default)]
