@@ -162,6 +162,7 @@ describe("SpatialModeViewerPane phase playback", () => {
     mode: "2d" | "3d" | "compare-ab",
     phaseClock?: AnalysisFieldOverlayPhaseClock,
     fieldRef: ActiveResultFieldRef = FIELD_REF,
+    primaryData: SpatialRegularGridFieldData = PRIMARY,
   ) {
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -172,7 +173,7 @@ describe("SpatialModeViewerPane phase playback", () => {
       <SpatialModeViewerPane
         mode={mode}
         phaseClock={phaseClock}
-        primaryData={PRIMARY}
+        primaryData={primaryData}
         primaryFieldRef={fieldRef}
         secondaryData={mode === "compare-ab" ? SECONDARY : null}
         secondaryFieldRef={mode === "compare-ab" ? SECONDARY_REF : null}
@@ -227,6 +228,67 @@ describe("SpatialModeViewerPane phase playback", () => {
     const phase = Number(slider(container).value);
     expect(phase).toBeGreaterThan(1);
     expect(probes.planar.at(-1)!.scalar[0]).toBeCloseTo(Math.cos(phase), 5);
+  });
+
+  it("updates the zero crossing count with the phase without rendering the pane again", () => {
+    const clock = new AnalysisFieldOverlayPhaseClock();
+    const field = uniformMode();
+    const imX = Float64Array.from({ length: NX * NX }, (_, i) => i % 2 ? -1 : 1);
+    const container = mount("2d", clock, FIELD_REF, { ...field, vector: { ...field.vector, imX } });
+    const readCount = () => container.querySelector(".fm-spatial-viewer__chord-header strong")?.textContent;
+    const before = { pane: probes.paneRenders, draws: probes.chordDraws };
+    expect(readCount()).toBe("0");
+    act(() => clock.setLivePhaseRad(Math.PI / 2));
+    expect(readCount()).toBe("3");
+    act(() => clock.clearLivePhase(0));
+    expect(readCount()).toBe("0");
+    expect(probes.paneRenders).toBe(before.pane);
+    expect(probes.chordDraws - before.draws).toBe(2);
+  });
+
+  it("reuses the chord observer across FFT peaks and resizes only the drawing buffer", () => {
+    const notifications: Array<() => void> = [];
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly callback: () => void) {}
+      observe(element: Element) {
+        if (element.classList.contains("fm-spatial-viewer__chord-host")) {
+          notifications.push(this.callback);
+        }
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const store = createAnalysisContextStore();
+    const renderPeak = (index: number) => act(() => {
+      root.render(
+        <SpatialModeViewerPane
+          mode="2d"
+          primaryData={uniformMode()}
+          primaryFieldRef={{ ...FIELD_REF, sourceKind: "trajectory-mode-slice", id: `peak-${index}` }}
+          store={store}
+        />,
+      );
+    });
+    try {
+      renderPeak(1);
+      renderPeak(2);
+      expect(notifications).toHaveLength(1);
+      const host = container.querySelector<HTMLElement>(".fm-spatial-viewer__chord-host")!;
+      const canvas = host.querySelector("canvas")!;
+      const draws = probes.chordDraws;
+      const renders = probes.paneRenders;
+      vi.spyOn(host, "getBoundingClientRect").mockReturnValue({ width: 477, height: 76 } as DOMRect);
+      for (let i = 0; i < 60; i++) act(() => notifications[0]!());
+      expect(canvas.width).toBe(Math.round(477 * window.devicePixelRatio));
+      expect(probes.chordDraws - draws).toBe(1);
+      expect(probes.paneRenders).toBe(renders);
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
   });
 
   it("animates the 3D field without rendering the pane", () => {
