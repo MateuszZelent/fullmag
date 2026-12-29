@@ -625,12 +625,29 @@ class FrontendImportCheckTests(unittest.TestCase):
             self.assertNotIn('install', command)
         self.assertEqual([entry['name'] for entry in receipt['commands']], ['prepare','typecheck','vitest','eslint'])
         self.assertEqual(self.execute.call_args_list[2].args[1][-2:], ('--pool=threads','--maxWorkers=1'))
-        self.assertIn(checks.IMPORT_FILES[1], self.execute.call_args_list[2].args[1])
-        self.assertIn(checks.IMPORT_FILES[3], self.execute.call_args_list[2].args[1])
-        for path in ('src/modules/start/model/pythonImport.test.ts', 'src/modules/start/model/importFormats.test.ts',
-                     'src/modules/start/sections/ImportSection.test.tsx', 'src/modules/start/ui/CreateProjectAction.test.tsx','src/kernel/layout/shellCommands.test.ts',
-                     'next.config.test.ts'):
-            self.assertIn(path, self.execute.call_args_list[2].args[1])
+        vitest = self.execute.call_args_list[2].args[1]
+        eslint = self.execute.call_args_list[3].args[1]
+        for path in (
+            'src/kernel/persistence/ScriptProjectActivation.test.ts',
+            'src/kernel/persistence/ProjectDocumentController.test.ts',
+            'src/modules/start/model/pythonImport.test.ts',
+            'src/modules/start/model/importFormats.test.ts',
+            'src/modules/start/sections/ImportSection.test.tsx',
+            'src/modules/start/ui/CreateProjectAction.test.tsx',
+            'src/kernel/layout/shellCommands.test.ts',
+            'src/modules/explorer/session-files/SessionFilesPanel.test.tsx',
+            'src/modules/script-editor/ScriptAuthoringSessionBridge.test.tsx',
+            'src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx',
+            'src/shared/domain/mesh/meshBuildHistory.test.ts',
+            'next.config.test.ts',
+        ):
+            self.assertIn(path, vitest)
+        for path in checks.IMPORT_FILES:
+            self.assertIn(path, eslint)
+            if path.endswith(('.test.ts', '.test.tsx')):
+                self.assertIn(path, vitest)
+            else:
+                self.assertNotIn(path, vitest)
 
     def test_known_typecheck_failure_preserves_failure_and_runs_other_independent_gates(self):
         self.execute.side_effect = [(b'',b''),codegen.CodegenError('type mismatch', stdout=b'compiler diagnostic', stderr=b'wrapper failure', exit_code=7),(b'vitest pass',b''),(b'lint pass',b'')]
