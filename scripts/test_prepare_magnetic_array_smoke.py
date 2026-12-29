@@ -78,6 +78,16 @@ class MagneticArraySmokeTests(unittest.TestCase):
                         'Path(__file__).resolve().with_suffix(".zarr")', f'"{label}.zarr"'))
                     self.assertFalse(script.with_suffix(".zarr").exists())
 
+    def test_live_lattice_timestep_preserves_monitor_and_non_lattice_sources(self):
+        for label in ("skyrmion_lattice_smoke", "skyrmion_lattice_defect_smoke"):
+            slow = prepare.render(label, lattice_step_fs=2)
+            self.assertIn("fix_dt=2.0e-15", slow)
+            self.assertEqual(slow.replace("fix_dt=2.0e-15", "fix_dt=1.0e-13"), prepare.render(label))
+        for label in ("vortex_array_smoke", "pbc_crossing_long"):
+            self.assertEqual(prepare.render(label, lattice_step_fs=2), prepare.render(label))
+        with self.assertRaisesRegex(ValueError, "time step"):
+            prepare.render("skyrmion_lattice_smoke", lattice_step_fs=0)
+
     def test_reference_vacancy_and_hexatic_order(self):
         case = prepare.CASES["skyrmion_lattice_defect_smoke"]
         refs = case["reference_sites_m"]

@@ -91,7 +91,9 @@ def replace_between(text: str, start: str, end: str, replacement: str) -> str:
     return text[:a] + replacement + text[b:]
 
 
-def render(label: str, results_dir: Path | None = None) -> str:
+def render(label: str, results_dir: Path | None = None, *, lattice_step_fs: int = 100) -> str:
+    if lattice_step_fs not in (2, 100):
+        raise ValueError("Lattice time step must be 2 or 100 fs")
     spec = CASES[label]
     text = (TEMPLATES / spec["template"]).read_text(encoding="utf-8")
     text = replace_once(text, "import os\n", "import os\nfrom pathlib import Path\n")
@@ -274,6 +276,8 @@ study.field_drives.add(
             + chr(34) * 3 + text[doc_end:])
     text = text.replace("import os\n", "")
     text += "\n# Hold the solve until live subscriptions are ready.\nstudy.interactive(True)\nstudy.wait_for_solve(True)\n"
+    if spec["family"] == "lattice" and lattice_step_fs == 2:
+        text = replace_once(text, "fix_dt=1.0e-13", "fix_dt=2.0e-15")
     ast.parse(text, filename=f"{label}.py")
     return text
 
@@ -285,6 +289,8 @@ def main() -> None:
                         help="Absolute result root visible to the solver and API")
     parser.add_argument("--include-multimagnet-control", action="store_true",
                         help="Also generate the multi-magnet control, which single-grid FDM cannot execute")
+    parser.add_argument("--lattice-step-fs", type=int, choices=(2, 100), default=100,
+                        help="Lattice RK4 step in fs. Use 2 for the recorded live/replay comparison.")
     parser.add_argument("--include-lattice-defect", action="store_true",
                         help="Also generate the single-vacancy hexagonal lattice")
     parser.add_argument("--include-pbc-long", action="store_true",
@@ -309,10 +315,12 @@ def main() -> None:
     }
     if args.only:
         selected = {label: CASES[label] for label in dict.fromkeys(args.only)}
-    outputs = {directory / f"{label}.py": render(label, results_dir) for label in selected}
+    outputs = {directory / f"{label}.py": render(label, results_dir, lattice_step_fs=args.lattice_step_fs)
+               for label in selected}
     manifest_name = "magnetic_array_smoke_selected.json" if args.only else "magnetic_array_smoke.json"
     outputs[directory / manifest_name] = json.dumps({
         "schema": "fullmag.magnetic_array_smoke.v1", "cases": selected,
+        "lattice_step_fs": args.lattice_step_fs,
         "live_period_s": LIVE_PERIOD_S, "field_period_s": FIELD_PERIOD_S,
         "run_duration_s": RUN_DURATION_S,
         "results_dir": str(results_dir) if results_dir is not None else None,
