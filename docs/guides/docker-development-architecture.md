@@ -912,6 +912,18 @@ pustego wykazu uruchomień i kontroli magazynu przez silnik w protokole v1.
 Dla zachowanych zadań zakończonych nadal obowiązują pełne dowody v3.
 Sam błąd połączenia nie upoważnia do wznowienia obliczeń ani usunięcia blokad.
 
+Dla zakończonych przebiegów V3 launcher weryfikuje sumy dużych stanów i pól
+strumieniowo. Obowiązują osobne limity dla wejść i wyników opisane w
+[ADR 0061](../adr/0061-docker-development-build-and-runtime-container.md).
+Nie zmieniaj katalogów ani skrótów, aby zmieścić się w limicie.
+
+Jeśli obcy kontener zniknie podczas kontroli montowań, launcher wymaga
+potwierdzenia nieobecności jego pełnego identyfikatora przez Docker.
+Następnie pobiera aktualny spis i ponownie weryfikuje nowe lub zmienione
+kontenery. Błąd uprawnień, ponowne pojawienie się znikającego kontenera
+podczas sprawdzania aliasu lub niestabilna lista przerywają procedurę.
+Niepełna odpowiedź zbiorcza z `docker inspect` nie stanowi dowodu izolacji.
+
 Wąski wariant recovery z historycznym ownerem dopuszcza osobny dowód
 `fullmag.docker-bootstrap-historical-namespace-absence.v1`. Dotyczy sytuacji,
 gdy zachowany `OWNER.host` wskazuje wcześniejszy, usunięty kontener tej samej

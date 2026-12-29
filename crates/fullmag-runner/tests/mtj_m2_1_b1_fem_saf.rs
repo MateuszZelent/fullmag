@@ -1753,3 +1753,13 @@ fn rkky_ab_cpu_canted_minima() {
 fn rkky_ab_cuda_canted_minima() {
     rkky_canted_minima("gpu");
 }
+
+#[cfg(feature = "fem-gpu")]
+#[path = "rkky_ab/dynamics_parity.rs"]
+mod rkky_dynamics_parity;
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn rkky_ab_fem_cpu_cuda_llg_parity() {
+    rkky_dynamics_parity::qualify(rkky_fixture, true);
+}

@@ -23,6 +23,16 @@ pub enum BackendGeometry {
 /// This is consistent with the actor/serial-executor model where
 /// the backend is touched from exactly one thread at a time.
 pub(crate) trait InteractiveBackend {
+    /// Resolved seed and next accepted interval in the live backend.
+    fn thermal_stream_state(&self) -> Result<Option<fullmag_ir::ThermalStreamState>, RunError> {
+        Ok(None)
+    }
+
+    /// Arm continuation of the retained solver after a pause.
+    fn resume_paused_stage(&mut self) -> Result<(), RunError> {
+        Err(RunError { message: "interactive backend cannot resume a paused stage".into() })
+    }
+
     /// Upload new magnetization state into the backend.
     fn upload_magnetization(&mut self, magnetization: &[[f64; 3]]) -> Result<(), RunError>;
 

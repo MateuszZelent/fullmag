@@ -1076,19 +1076,32 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
     pbc_ir = scene_pbc_to_ir(study.get("pbc")) if "pbc" in study else None
     name = str(scene_meta.get("name") or study.get("name") or "study")
 
+    # SceneDocument stores shared size settings separately from the source.
+    # AuthoringDoc uses shared_domain_mesh for the typed source alone.
+    shared = study.get("shared_domain_mesh")
+    source = study.get("shared_domain_mesh_source")
+    if isinstance(shared, Mapping) and "kind" in shared:
+        # Older drafts may already carry the source under the AuthoringDoc key.
+        if source is not None and source != shared:
+            raise ValueError("conflicting shared domain mesh sources")
+        source, shared = shared, None
+    defaults = study.get("mesh_defaults")
+    settings = shared or defaults
+    global_mesh = copy.deepcopy(dict(settings)) if isinstance(settings, Mapping) else {}
+    if not global_mesh.get("periodic_pair_ids") and isinstance(defaults, Mapping) and defaults.get("periodic_pair_ids"):
+        global_mesh["periodic_pair_ids"] = copy.deepcopy(defaults["periodic_pair_ids"])
     mesh: dict[str, object] = {
-        "global_mesh": copy.deepcopy(dict(study["mesh_defaults"]))
-        if isinstance(study.get("mesh_defaults"), Mapping)
-        else {},
+        "global_mesh": global_mesh,
         "per_object": _extract_per_object_mesh(objects),
     }
+    if source is not None:
+        mesh["shared_domain_mesh"] = copy.deepcopy(source)
     if scene_map.get("universe") is not None:
         mesh["universe"] = copy.deepcopy(scene_map["universe"])
     if study.get("automatic_mesh") is not None:
         mesh["automatic"] = copy.deepcopy(study["automatic_mesh"])
     for key in (
         "universe_mesh",
-        "shared_domain_mesh",
         "fem_domain_mesh",
         "mesh_interfaces",
         "fdm",

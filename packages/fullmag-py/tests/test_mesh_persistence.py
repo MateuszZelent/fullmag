@@ -723,6 +723,39 @@ body.mesh(maximum_element_size={hmax}, order=1)
         self.assertEqual(loaded.action, "loaded")
         self.assertEqual(loaded.topology_fingerprint, mesh.topology_fingerprint_v3())
 
+    def test_bound_mesh_keeps_distinct_air_and_object_sizes_until_an_edit(self) -> None:
+        from fullmag.world import _current_mesh_authoring_document
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "domain.fullmag-mesh"
+            for method in ("load", "save_or_load"):
+                with self.subTest(method=method):
+                    fm.reset()
+                    study = fm.study("shared-domain")
+                    study.engine("fem")
+                    study.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="sample", geometry_name="film")
+                    study.objects.mesh.defaults(maximum_element_size=10e-9)
+                    study.universe(mode="manual", size=(400e-9,) * 3)
+                    study.universe.mesh(maximum_element_size=100e-9)
+                    inputs = _current_mesh_authoring_document()
+                    self.assertEqual(inputs["fem"]["hmax"], 100e-9)
+                    save_mesh_artifact(
+                        path, mesh=_shared_domain_mesh(), mesh_name="study_domain",
+                        authoring_document=inputs, region_markers=[{"geometry_name": "film", "marker": 1}],
+                        boundary_map={"outer": 10},
+                    )
+                    with patch("fullmag.world.build_geometry_assets_for_request") as builder:
+                        result = getattr(study.mesh, method)(path)
+                        self.assertEqual(result.action, "loaded")
+                        study.build_mesh()
+                        saved = load_mesh_artifact(study.mesh.save(Path(tmp) / "copy.fullmag-mesh"))
+                        self.assertEqual(saved.topology_fingerprint, result.topology_fingerprint)
+                        self.assertEqual(saved.authoring_document["fem"], inputs["fem"])
+                        study.objects.mesh.defaults(maximum_element_size=12e-9)
+                        with self.assertRaisesRegex(ValueError, "authoring changed"):
+                            study.build_mesh()
+                        builder.assert_not_called()
+
     def test_study_mesh_reuses_legacy_pin_with_redundant_object_mesh_controls(self) -> None:
         from fullmag.world import _current_mesh_authoring_document
 

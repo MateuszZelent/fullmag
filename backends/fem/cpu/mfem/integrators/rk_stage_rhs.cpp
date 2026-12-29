@@ -29,7 +29,7 @@ namespace fullmag::fem {
 void compose_rk_rhs_from_fields(
     Context &ctx, const std::vector<double> &m_state,
     const std::vector<double> &h_eff, double evaluation_time_s,
-    SttWorkspace &stt_workspace, std::vector<double> &out_k, double &max_rhs)
+    SttWorkspace &stt_workspace, std::vector<double> &out_k, double &max_rhs, bool incoming)
 {
     if (ctx.llb.enabled) {
         llb_rhs_aos(
@@ -49,7 +49,7 @@ void compose_rk_rhs_from_fields(
     }
     add_stt_rhs_aos(ctx, m_state, out_k, max_rhs, stt_workspace);
     add_sot_rhs_aos(
-        ctx, m_state, out_k, max_rhs, evaluation_time_s, ctx.zeeman.stage_start_time_s);
+        ctx, m_state, out_k, max_rhs, evaluation_time_s, ctx.zeeman.stage_start_time_s, incoming);
     add_transport_stage_rhs(ctx, m_state, out_k, max_rhs);
     add_cpu_barnett_direct_torque_aos(ctx, m_state, out_k, max_rhs);
     add_interface_stt_rhs_aos(ctx, ctx.tunnel_transport.stt, m_state, out_k, max_rhs);
@@ -133,7 +133,7 @@ bool evaluate_rk_stage_rhs(
     {
         ScopedPhaseTimer timer(timings != nullptr ? &timings->rhs_wall_time_ns : nullptr);
         compose_rk_rhs_from_fields(ctx, m_state, ws.h_eff_tmp, evaluation_time_s,
-                                   ws.stt, out_k, max_rhs);
+                                   ws.stt, out_k, max_rhs, incoming);
     }
     if (out_max_rhs != nullptr) {
         *out_max_rhs = max_rhs;

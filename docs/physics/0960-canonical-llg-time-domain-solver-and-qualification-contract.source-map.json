@@ -7,13 +7,13 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "source_mapped_not_production_qualified",
-      "reason": "Explicit LLG and adaptive sources/tests are mapped; the qualification registry remains unvalidated, and the stiff tangent-plane lane is planned."
+      "reason": "Mapped explicit LLG and adaptive tests. Registry evidence is tied to exact inputs and a bounded scope. The stiff tangent-plane lane is planned."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "source_mapped_not_production_qualified",
-      "reason": "Explicit LLG and adaptive sources/tests are mapped; the qualification registry remains unvalidated, and the stiff tangent-plane lane is planned."
+      "reason": "Mapped explicit LLG and adaptive tests. Registry evidence is tied to exact inputs and a bounded scope. The stiff tangent-plane lane is planned."
     },
     {
       "solver": "FDM",
@@ -318,6 +318,12 @@
   },
   "sources": [
     {
+      "id": "paused-llg-session",
+      "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
+      "symbol": "PausedLlg",
+      "responsibility": "Keep the original dynamic stage, solver plan and stochastic seed bound to the paused in-process runtime."
+    },
+    {
       "id": "fem-cpu-rhs",
       "path": "backends/fem/cpu/mfem/integrators/rk_stage_rhs.cpp",
       "symbol": "evaluate_rk_stage_rhs",
@@ -399,6 +405,36 @@
     }
   ],
   "tests": [
+    {
+      "path": "crates/fullmag-runner/tests/rkky_ab/dynamics_parity.rs",
+      "symbol": "fn qualify",
+      "scope": "Fixed-step dynamics of a coupled pair versus a zero-coupling control on both devices."
+    },
+    {
+      "path": "scripts/test_validate_llg_rk45_algebra_bundle.py",
+      "symbol": "test_rehashed_measurement_cannot_acquire_a_new_build_identity",
+      "scope": "A rehashed RK45 measurement from a dirty or different build cannot be promoted."
+    },
+    {
+      "path": "scripts/test_validate_llg_rk45_algebra_bundle.py",
+      "symbol": "test_real_source_tableaus_and_order_conditions",
+      "scope": "Check the actual Dormand-Prince coefficients and exact order conditions."
+    },
+    {
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fem_resume_after_rejected_proposal",
+      "scope": "Compare FEM CPU and GPU resumption with an uninterrupted RK45 trajectory after a rejection."
+    },
+    {
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fdm_resume_after_rejected_proposal",
+      "scope": "Compare FDM CPU and CUDA resumption with an uninterrupted RK45 trajectory after a rejection."
+    },
+    {
+      "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
+      "symbol": "llg_pause_retains_thermal_stream_and_rejects_lost_runtime",
+      "scope": "A thermal stage retains the resolved entropy seed and interval offset, and a missing runtime cannot be silently replaced."
+    },
     {
       "path": "backends/fem/tests/llg_rhs_contract.cpp",
       "symbol": "llg_rhs_uses_llg_gilbert_form_and_nodewise_damping",

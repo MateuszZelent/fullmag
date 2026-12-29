@@ -1848,7 +1848,7 @@ def recertify_tet4_quality_reports(
 
     sicn_hist, _ = np.histogram(sicn, bins=20, range=(-1.0, 1.0))
     gamma_hist, _ = np.histogram(gamma, bins=20, range=(0.0, 1.0))
-    families = np.full(conn.shape[0], "tet4", dtype=np.str_)
+    families = np.full(conn.shape[0], "tet4")
     quality_by_family = {
         "tet4": _gmsh_quality_family_summary("tet4", sicn, gamma),
     }

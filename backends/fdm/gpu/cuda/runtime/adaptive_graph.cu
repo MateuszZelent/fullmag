@@ -77,14 +77,10 @@ __device__ __forceinline__ bool prepare_adaptive_step_device(
         batch->active_step = 0;
         return false;
     }
-    const double endpoint_scale = fmax(
-        fabs(control->dt_candidate), fabs(remaining));
-    const bool same_endpoint_within_roundoff =
-        fabs(remaining - control->dt_candidate) <=
-            endpoint_scale * ADAPTIVE_DT_MIN_ULP_FACTOR;
-    if (!same_endpoint_within_roundoff) {
-        control->dt_candidate = fmin(control->dt_candidate, remaining);
-    }
+    // A tolerance here can turn a near-endpoint proposal into an overshoot.
+    // Keep shorter proposals unchanged and enforce the physical upper bound even
+    // when the difference is only one ULP. The controller enforces dt_min.
+    control->dt_candidate = fmin(control->dt_candidate, remaining);
     control->error = 0.0;
     control->ratio = 1.0;
     control->dt_attempt = 0.0;

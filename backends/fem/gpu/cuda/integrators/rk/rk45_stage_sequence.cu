@@ -92,7 +92,7 @@ bool gpu_rk_run_rk45_stage_sequence(
             stream);
     }
     if (!gpu_rk_compute_rhs_for_magnetization(
-            ctx, gpu.rk.m_stage, gpu.rk.k[2], stream, n, ctx.state.current_time + 0.3 * active_dt,
+            ctx, gpu.rk.m_stage, gpu.rk.k[2], stream, n, rk_stage_time(ctx, active_dt, 0.3),
             "launch GPU RK45 stage-2 h_eff accumulation", reason, false,
             rk_incoming_stage(ctx, active_dt, 0.3))) {
         gpu.rk.fsal_valid = false;
@@ -138,7 +138,7 @@ bool gpu_rk_run_rk45_stage_sequence(
             stream);
     }
     if (!gpu_rk_compute_rhs_for_magnetization(
-            ctx, gpu.rk.m_stage, gpu.rk.k[3], stream, n, ctx.state.current_time + 0.8 * active_dt,
+            ctx, gpu.rk.m_stage, gpu.rk.k[3], stream, n, rk_stage_time(ctx, active_dt, 0.8),
             "launch GPU RK45 stage-3 h_eff accumulation", reason, false,
             rk_incoming_stage(ctx, active_dt, 0.8))) {
         gpu.rk.fsal_valid = false;
@@ -185,7 +185,7 @@ bool gpu_rk_run_rk45_stage_sequence(
             stream);
     }
     if (!gpu_rk_compute_rhs_for_magnetization(
-            ctx, gpu.rk.m_stage, gpu.rk.k[4], stream, n, ctx.state.current_time + (8.0 / 9.0) * active_dt,
+            ctx, gpu.rk.m_stage, gpu.rk.k[4], stream, n, rk_stage_time(ctx, active_dt, 8.0 / 9.0),
             "launch GPU RK45 stage-4 h_eff accumulation", reason, false,
             rk_incoming_stage(ctx, active_dt, 8.0 / 9.0))) {
         gpu.rk.fsal_valid = false;

@@ -1,0 +1,75 @@
+{
+  "dt_max_ps": [
+    0.16,
+    0.08
+  ],
+  "relax_dt_ps": 0.08,
+  "initial_sha256": "da8e40552b70fc1922c8a2b6b1867fb28b3f154c078510c182e2fbea4940111b",
+  "max_clock_skew_ps": 0.048708295452115635,
+  "max_dx_nm": 0.0003658578822722802,
+  "max_dy_nm": 6.168191733024742e-05,
+  "max_distance_nm": 0.0003675795858181846,
+  "max_core_charge_change": 2.0295622404908897e-08,
+  "max_total_charge_change": 1.6647515266310364e-07,
+  "max_energy_change_zJ": 0.00048780658675973143,
+  "end_dx_difference_nm": 9.71738245425513e-11,
+  "end_dy_difference_nm": -1.7408297026122455e-12,
+  "below_0_05_nm": true,
+  "csv_sha256": "7b735c97882f6feb7967b96f9c0e434c04e0409dd524666b4507f17e948b133e",
+  "run": {
+    "name": "open_fdm_200x100x150_h2_halfdt",
+    "run_id": "run-live-1fc62d3eda10c7f82935a11769d7c665dbabf18a214c1a97a26f3dc1a0f9a943-1",
+    "commit": "9370aa7518568bd8c4ff569f0a504f112efabbcc",
+    "source_snapshot_sha256": "4b677856e4a32df1da4ea9743533bc71a9dcc6a7f4d0e529ebb0d68e045a2652",
+    "version": "0.1.0-dev.20261227.g9370aa751856.dirty.s4b677856e4a3+9857",
+    "requested": {
+      "backend": "fdm",
+      "device": "gpu",
+      "minimum_resources": {
+        "cpu_millis": 1000,
+        "gpu_memory_bytes": 1,
+        "memory_bytes": 1,
+        "storage_bytes": 1
+      },
+      "mode": "strict",
+      "precision": "double"
+    },
+    "resolved": {
+      "backend": "fdm",
+      "device": "gpu",
+      "mode": "strict",
+      "precision": "double"
+    },
+    "script_sha256": "7a00e86cc43ca8ac583360a602f84c48a032e0db08fd7786e3ade01e337f7f1c",
+    "report_sha256": "427eb14f372de059dd7c1bc1041918fed2b1a7da47308f01fd0f52d879c297a1",
+    "observations": 7,
+    "initial_max_torque_T": 9.990154279881616e-06,
+    "stages": [
+      {
+        "status": "completed",
+        "started_at": "2026-12-27T03:20:20.652Z",
+        "finished_at": "2026-12-27T03:20:48.623Z",
+        "run_spec_sha256": "759d6dc39f07d4365f8eebb7f462ed126afa2b0e3e88b898fcaa7abb27595db0",
+        "manifest_sha256": "966acc04c8742da1a0cb94cf960424ab9ede07f87f84558decb28d992dd4c718",
+        "stage": "relax"
+      },
+      {
+        "status": "completed",
+        "started_at": "2026-12-27T03:21:08.332Z",
+        "finished_at": "2026-12-27T03:23:36.090Z",
+        "run_spec_sha256": "759d6dc39f07d4365f8eebb7f462ed126afa2b0e3e88b898fcaa7abb27595db0",
+        "manifest_sha256": "8fb5ec93285bae1c1dbe1656beb03e5e6ec84eae8d8cb7f90915dc1660970d43",
+        "stage": "pulse"
+      },
+      {
+        "status": "completed",
+        "started_at": "2026-12-27T03:24:00.610Z",
+        "finished_at": "2026-12-27T03:27:54.747Z",
+        "run_spec_sha256": "759d6dc39f07d4365f8eebb7f462ed126afa2b0e3e88b898fcaa7abb27595db0",
+        "manifest_sha256": "098617b788c56ef0579f05f9f92873a2fe245021e9fd9c828474b57c91b0a19a",
+        "stage": "free"
+      }
+    ],
+    "planes_sha256": "f89c6dd6e3641e683ac2595dc328219d57b11ac7b51d9be815d2ce2384b77acb"
+  }
+}

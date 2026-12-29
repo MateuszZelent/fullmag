@@ -138,6 +138,7 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
             adaptive_error_tolerance: String::new(),
             order: None,
             periodic_pair_ids: Vec::new(),
+            build_requested: None,
             domain_mesh_mode: None,
             domain_mesh_source: None,
             domain_region_markers: None,
