@@ -14,6 +14,7 @@ CASES = (
     ("pbc_crossing.py", "cross_seam", {"periodic_track"}, 1),
     ("skyrmion_lattice.py", "drift_and_phonons", {"b20_plate"}, 1),
     ("two_cores.py", "drive_opposing", {"nanotrack"}, 1),
+    ("two_cores_cpu_live.py", "drive_opposing", {"nanotrack"}, 1),
     ("two_cores_cpu_smoke.py", "drive_opposing", {"nanotrack"}, 1),
     ("vortex_array.py", "ringdown", {"disk_0_0", "disk_0_1", "disk_1_0", "disk_1_1"}, 4),
     ("waveguide_controls.py", "propagate", {"waveguide"}, 1),
@@ -33,7 +34,12 @@ def test_texture_example_ir(filename, stage_id, object_ids, count, monkeypatch):
     assert {o["stage_id"] for o in outputs} == {stage_id}
     assert {o["object_id"] for o in outputs} == object_ids
     assert all(o["every_s"] > 0 and o["analysis_device"] == "cpu" for o in outputs)
-    if filename in {"two_cores.py", "two_cores_cpu_smoke.py"}:
+    if filename == "two_cores_cpu_live.py":
+        assert ir["problem_meta"]["runtime_metadata"]["interactive_session_requested"] is True
+        assert ir["problem_meta"]["runtime_metadata"]["wait_for_solve"] is True
+        assert stage.autosave.fields[0].every == outputs[0]["every_s"]
+        assert outputs[0]["every_s"] == pytest.approx(20e-12, abs=1e-22)
+    if filename in {"two_cores.py", "two_cores_cpu_smoke.py", "two_cores_cpu_live.py"}:
         assert outputs[0]["config"]["max_cores"] == 2
         drives = ir["field_drives"]
         assert len(drives) == 2

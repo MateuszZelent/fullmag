@@ -1,9 +1,12 @@
 """Contract checks for the live versus independent replay qualification."""
 
 import copy
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
-from scripts.analysis.verify_magnetic_texture_session import compare_samples
+from scripts.analysis.verify_magnetic_texture_session import compare_samples, completed_stage
 
 
 def sample(track_id, x, time_s):
@@ -50,3 +53,22 @@ class SessionQualificationTests(unittest.TestCase):
                 else:
                     self.file[0]["unwrapped_m"][1] = 4e-7
                 self.compare()
+
+    def test_selects_only_unique_completed_stage_of_solver_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            def write(run, attempt, stage, complete):
+                store = root / run / attempt / "main.zarr"
+                manifest = store / "stages" / "stage" / "manifest.json"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text(json.dumps({"stage_id": stage, "complete": complete}))
+                return store.relative_to(root)
+            write("run-a", "other", "settle", True)
+            write("run-a", "failed", "drive", False)
+            write("run-b", "good", "drive", True)
+            expected = write("run-a", "good", "drive", True)
+            self.assertEqual(completed_stage(root, "run-a", "drive"), expected)
+            write("run-a", "retry", "drive", True)
+            for run in ("run-a", "../run-b", None, "missing"):
+                with self.assertRaises(ValueError):
+                    completed_stage(root, run, "drive")

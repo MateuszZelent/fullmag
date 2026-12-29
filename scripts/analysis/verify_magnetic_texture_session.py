@@ -51,7 +51,9 @@ def compare_samples(frames, samples, count, position_atol_m, charge_atol):
                 if b["track_id"] in mapping.values() or len(mapping) == count:
                     raise ValueError("Track identity changed or correspondence is ambiguous")
                 mapping[tid] = b["track_id"]
-            b = next(s for s in file if s["track_id"] == mapping[tid])
+            b = next((s for s in file if s["track_id"] == mapping[tid]), None)
+            if b is None:
+                raise ValueError("Replay lost the track assigned at the initial frame")
             distances = [math.dist(a[key], b[key]) for key in ("wrapped_m", "unwrapped_m")]
             if a["q_local"] is None or b["q_local"] is None:
                 raise ValueError("Local topological charge is missing")
@@ -64,6 +66,25 @@ def compare_samples(frames, samples, count, position_atol_m, charge_atol):
         raise ValueError(f"Live versus file mismatch: position={max_dr} m, Q={max_dq}")
     return dict(paired_track_ids=mapping, max_position_error_m=max_dr, max_charge_error=max_dq,
                 frames=len(times), first_time_s=times[0], last_time_s=times[-1])
+
+
+def completed_stage(root: Path, run_id: str | None, stage_id: str) -> Path:
+    """Return one completed, session-owned store relative to the script output."""
+    if not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
+        raise ValueError("Missing or invalid accepted run ID")
+    run = root / run_id
+    if run.is_symlink() or root.is_symlink():
+        raise ValueError("Linked run directories cannot establish ownership")
+    candidates = []
+    for store in run.glob("*/main.zarr"):
+        for manifest in store.glob("stages/*/manifest.json"):
+            manifest.resolve().relative_to(run.resolve())
+            data = json.loads(manifest.read_bytes())
+            if data.get("stage_id") == stage_id and data.get("complete") is True:
+                candidates.append(store)
+    if len(candidates) != 1:
+        raise ValueError(f"No unique completed stage under {run}")
+    return candidates[0].resolve().relative_to(root.resolve())
 
 
 def main():
@@ -80,8 +101,8 @@ def main():
     parser.add_argument("--backend", choices=("fdm", "fem"), required=True)
     parser.add_argument("--device", choices=("cpu", "gpu"), required=True)
     parser.add_argument("--evidence", type=Path, help="New JSON file on the host")
-    parser.add_argument("--position-atol-m", type=float, default=1e-12)
-    parser.add_argument("--charge-atol", type=float, default=1e-5)
+    parser.add_argument("--position-atol-m", type=float, default=2e-15)
+    parser.add_argument("--charge-atol", type=float, default=1e-10)
     args = parser.parse_args()
     if args.evidence and args.evidence.exists():
         parser.error("Use a new evidence path for every attempt")
@@ -124,33 +145,36 @@ def main():
             raise ValueError("Session changed")
         return next((m for m in value["monitors"] if m["monitor_id"] == args.monitor), None)
 
-    if args.start_held_run:
-        from export_magnetic_texture_project import monitor_declarations
+    from export_magnetic_texture_project import monitor_declarations
 
-        expected = args.start_held_run.read_bytes()
-        stored = request("/sessions/current/model/script")
-        if (stored.get("source_sha256") != hashlib.sha256(expected).hexdigest()
-                or stored["source"].encode("utf-8") != expected
-                or b".wait_for_solve(True)" not in expected):
-            raise ValueError("Selected script is not the active held model")
-        candidates = [m for m in monitor_declarations(expected) if m["monitor_id"] == args.monitor]
-        if len(candidates) != 1:
-            raise ValueError("A unique monitor in the active script is required")
-        d = candidates[0]
-        support = dict(d["support"])
-        m = dict(monitor_id=d["monitor_id"], stage_id=d["stage_id"], every_s=d["every_s"],
-                 storage_policy=d["storage"], object_id=support.pop("object_id"), support=support,
-                 texture_family=d["config"]["texture_family"])
-        if request("/sessions/current/simulation/solver/status")["is_busy"]:
-            raise ValueError("Refusing to start a second solve")
-    else:
-        m = wait(monitor, bool, "Authored monitor was not published")
+    stored = request("/sessions/current/model/script")
+    expected = args.start_held_run.read_bytes() if args.start_held_run else stored["source"].encode("utf-8")
+    if (stored.get("source_sha256") != hashlib.sha256(expected).hexdigest()
+            or stored["source"].encode("utf-8") != expected
+            or (args.start_held_run and b".wait_for_solve(True)" not in expected)):
+        raise ValueError("Selected script is not the active model or is not waiting for Solve")
+    candidates = [m for m in monitor_declarations(expected) if m["monitor_id"] == args.monitor]
+    if len(candidates) != 1:
+        raise ValueError("A unique monitor in the active script is required")
+    d = candidates[0]
+    detector = {"min_abs_mz": 0.5, "charge_threshold": 0.25, "power": 4.0, **d["config"]}
+    # The monitor index can contain only active subscriptions. Use the
+    # verified source declaration even when the solver has already completed.
+    support = dict(d["support"])
+    m = dict(monitor_id=d["monitor_id"], stage_id=d["stage_id"], every_s=d["every_s"],
+             storage_policy=d["storage"], object_id=support.pop("object_id"), support=support,
+             texture_family=d["config"]["texture_family"])
+    if args.start_held_run:
+        status = request("/sessions/current/simulation/solver/status")
+        if (status["is_busy"] or not status.get("can_accept_commands")
+                or args.start_held_run.with_suffix(".zarr").exists()):
+            raise ValueError("The study must be ready for its first Solve with a new output directory")
     if m["object_id"] != args.object_id:
         raise ValueError("The monitor belongs to another object")
     if any(s["monitor_id"] == args.monitor for s in request(LIVE)["subscriptions"]):
         raise ValueError("Monitor is already subscribed by another consumer")
     sub = request(LIVE + "/subscriptions", "POST", {
-        **{k: m[k] for k in ("monitor_id", "object_id", "stage_id", "support", "texture_family")},
+        **{k: m[k] for k in ("monitor_id", "object_id", "stage_id", "support", "texture_family", "storage_policy")},
         "analysis_device": "cpu", "config": {"every_s": m["every_s"]}, "idempotency_key": uuid4().hex,
     })
     frames = []
@@ -184,7 +208,7 @@ def main():
                     raise ValueError(f"Solver execution differs: {lane}")
                 observation = request("/sessions/current/simulation/solver/status")
                 observed.append({k: observation.get(k) for k in (
-                    "run_id", "is_busy", "runtime_state", "runtime_status_code", "step", "time_s")})
+                    "run_id", "is_busy", "runtime_state", "runtime_status_code", "step_index", "sim_time_seconds")})
                 frames.append(frame)
                 print("live", frame["source_step"], frame["source_time_s"], len(frame["track_samples"]), flush=True)
             return len(frames) >= args.frames
@@ -199,9 +223,16 @@ def main():
     finally:
         if identity() == session:
             request(LIVE + "/subscriptions/" + quote(sub["subscription_id"], safe=""), "DELETE")
-    source = {"kind": "artifact_path", "path": args.source}
+    if len(frames) != args.frames:
+        raise ValueError(f"Expected {args.frames} frames, received {len(frames)}")
+    replay_path = Path(args.source)
+    if args.start_held_run:
+        status = request("/sessions/current/simulation/solver/status")
+        base_dir = args.start_held_run.resolve().with_suffix(".zarr")
+        replay_path /= completed_stage(base_dir, status.get("run_id"), m["stage_id"])
+    source = {"kind": "artifact_path", "path": str(replay_path), "stage_id": m["stage_id"]}
     spec = dict(operation="track", object_id=args.object_id, source=source,
-                analysis_device="cpu", support=m["support"], parameters={"config": {"texture_family": m["texture_family"]}})
+                analysis_device="cpu", support=m["support"], parameters={"config": detector})
     submitted = request(JOBS, "POST", spec)
     job = wait(lambda: request(JOBS + "/" + submitted["job_id"]),
                lambda j: j["status"] in ("failed", "cancelled", "completed"), "Replay job timeout")
