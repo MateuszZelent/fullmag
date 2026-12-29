@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -68,6 +69,22 @@ class DrivenLinearityTests(unittest.TestCase):
             (models / "drive_x.py").write_text(prepare.render("drive_x", server, amplitude_b_mt=0.5))
             with self.assertRaisesRegex(ValueError, "authored model"):
                 measure.resolve_store(models, server, models, models, "drive_x", amplitude_b_mt=1.0)
+
+    def test_single_series_cli_binds_the_selected_amplitude(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["measure", "--models-dir", tmp, "--activation-dir", tmp, "--local-results-dir", tmp,
+                    "--server-results-dir", "/data", "--amplitude-b-mt", "0.5",
+                    "--output", str(Path(tmp) / "probe.json")]
+            with (patch.object(sys, "argv", args),
+                  patch.object(measure, "resolve_store", return_value=(None, None, {"Dind_J_per_m2": .00365})) as resolve,
+                  patch.object(measure, "load_case", return_value={}),
+                  patch.object(measure, "topology_check", return_value={"qualified_at_sampled_times": True}),
+                  patch.object(measure, "measure_series", return_value={"status": "measured"}) as spectra):
+                self.assertEqual(measure.main(), 0)
+                self.assertEqual(len(resolve.call_args_list), 3)
+                for call in resolve.call_args_list:
+                    self.assertEqual(call.kwargs["amplitude_b_mt"], .5)
+                self.assertEqual(spectra.call_args.kwargs["amplitude_b_t"], .5e-3)
 
     def test_linear_and_nonlinear_complex_responses(self):
         high = cases()

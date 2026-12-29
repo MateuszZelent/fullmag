@@ -287,16 +287,19 @@ def main():
     parser.add_argument("--activation-dir", type=Path, required=True)
     parser.add_argument("--local-results-dir", type=Path, required=True)
     parser.add_argument("--server-results-dir", type=Path, required=True)
+    parser.add_argument("--amplitude-b-mt", type=float, choices=AMPLITUDES_MT, default=1.0)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.server_results_dir.is_absolute() or ".." in args.server_results_dir.parts:
         parser.error("Use a new output file and an absolute server results root")
     report = {"schema": "fullmag.magnetic_driven_smoke_measurement.v1", "sources": {}, "measurement": None}
+    report["drive_amplitude_B_T"] = args.amplitude_b_mt * 1e-3
     try:
         cases = {}
         for label in CASES:
             main_store, stage, identity = resolve_store(args.local_results_dir, args.server_results_dir,
-                                                       args.models_dir, args.activation_dir, label)
+                                                       args.models_dir, args.activation_dir, label,
+                                                       amplitude_b_mt=args.amplitude_b_mt)
             report["sources"][label] = identity
             cases[label] = load_case(main_store, stage, label)
         if len({s["Dind_J_per_m2"] for s in report["sources"].values()}) != 1:
@@ -306,7 +309,7 @@ def main():
             report["status"] = "no_qualified_frequencies"
             report["reason"] = "A single skyrmion was not qualified at the sampled times."
         else:
-            report["measurement"] = measure_series(cases)
+            report["measurement"] = measure_series(cases, amplitude_b_t=args.amplitude_b_mt * 1e-3)
             report["status"] = report["measurement"]["status"]
     except (ValueError, KeyError, OSError, ImportError) as exc:
         report["status"], report["error"] = "not_verified", str(exc)
