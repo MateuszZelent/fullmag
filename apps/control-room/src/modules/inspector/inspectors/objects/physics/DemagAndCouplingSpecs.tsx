@@ -38,6 +38,7 @@ import type {
   InspectorRowSpec,
   InspectorSpec,
 } from "../../../template";
+import { buildCouplingHamiltonian, couplingDraftError } from "./couplingAuthoring";
 import {
   buildCouplingDiagnosticsSection,
   COUPLING_PARAMETERS_SECTION,
@@ -53,7 +54,6 @@ import {
   type CouplingSpecDraft,
   type PhysicsModuleDraft,
   type SceneCoupling,
-  type SceneCouplingParameters,
   type SceneCouplingPatch,
 } from "./physicsShared";
 
@@ -164,11 +164,7 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
   const endpointOptions = useMemo(() => {
     const opts: { value: string; label: string }[] = [];
     for (const obj of scene.data?.objects ?? []) {
-      if (
-        obj.role === "airbox" ||
-        obj.role === "air" ||
-        obj.role === "antenna"
-      ) {
+      if (obj.role !== "magnet") {
         continue;
       }
       const objLabel = obj.name ?? obj.id;
@@ -381,17 +377,20 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
             d.kind === "rkky"
               ? "RKKY"
               : d.kind === "interlayer_exchange"
-                ? "Interlayer J1 + J2"
+                ? d.table?.binding.spacer?.thickness_map
+                  ? "Ru thickness map"
+                  : d.table ? "Ru thickness table" : "Interlayer J1 + J2"
                 : "Direct exchange",
         },
         {
           id: "regime",
-          label: "Character",
-          value:
-            d.kind === "rkky"
-              ? d.jRkky < 0
+          label: d.table ? "Series" : "Character",
+          value: d.table
+            ? d.table.law.series_id
+            : d.kind === "rkky"
+              ? d.j1 < 0
                 ? "Antiferromagnetic (AF)"
-                : d.jRkky > 0
+                : d.j1 > 0
                   ? "Ferromagnetic (FM)"
                   : "Uncoupled"
               : d.kind === "interlayer_exchange"
@@ -417,6 +416,22 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
       ],
       notices: (d): readonly InspectorNotice<CouplingSpecDraft>[] => {
         const list: InspectorNotice<CouplingSpecDraft>[] = [];
+        const couplingError = couplingDraftError(d);
+        if (couplingError) {
+          list.push({ id: "coupling-draft-invalid", tone: "err", text: couplingError });
+        }
+        if (d.table) {
+          const law = d.table.law;
+          const map = d.table.binding.spacer?.thickness_map;
+          list.push({
+            id: "iec-table",
+            tone: "info",
+            title: law.stack,
+            text: map
+              ? `${map.values_m.length} × ${map.values_m[0]?.length ?? 0} (Y × X), ${map.interpolation}. Local Ru thickness sets J₁ and J₂ from ${law.points.length} calibration points. Edit the map in Python.`
+              : `${law.points.length} thicknesses. J₁ and J₂ follow the physical Ru gap. Edit the calibration in the Python script.`,
+          });
+        }
         if (
           endpointSignature(d.endpointAKey, d.endpointASurfaceSelector) ===
           endpointSignature(d.endpointBKey, d.endpointBSurfaceSelector)
@@ -495,6 +510,7 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
               key: "kind",
               type: "segmented",
               label: "Coupling Hamiltonian",
+              showWhen: (d) => !d.table,
               structural: true,
               options: [
                 { value: "rkky", label: "RKKY" },
@@ -532,7 +548,7 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
               type: "text",
               mono: true,
               label: "Source surface selector",
-              placeholder: "+z",
+              placeholder: "auto_facing",
               showWhen: (d) => d.endpointAKey.startsWith("surface::"),
               validate: (v, d) =>
                 d.endpointAKey.startsWith("surface::") && !v.trim()
@@ -556,7 +572,7 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
               type: "text",
               mono: true,
               label: "Target surface selector",
-              placeholder: "-z",
+              placeholder: "auto_facing",
               showWhen: (d) => d.endpointBKey.startsWith("surface::"),
               validate: (v, d) =>
                 d.endpointBKey.startsWith("surface::") && !v.trim()
@@ -583,22 +599,12 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
             draft.endpointBKey,
             draft.endpointBSurfaceSelector,
           );
-          const parameters: SceneCouplingParameters =
-            draft.kind === "rkky"
-              ? { kind: "rkky", j1: draft.jRkky }
-              : draft.kind === "interlayer_exchange"
-                ? { kind: "interlayer_exchange", j1: draft.j1, j2: draft.j2 }
-                : {
-                    kind: "exchange",
-                    mode: draft.exchangeMode,
-                    ...(draft.exchangeMode === "explicit"
-                      ? { inter_exchange: draft.explicitAex }
-                      : {}),
-                    ...(draft.exchangeMode !== "disabled" &&
-                    draft.hasExchangeScale
-                      ? { scale: draft.exchangeScale }
-                      : {}),
-                  };
+          const couplingError = couplingDraftError(draft);
+          if (couplingError) {
+            setMutationError(couplingError);
+            return false;
+          }
+          const { kind, parameters } = buildCouplingHamiltonian(draft);
 
           const rawRev =
             couplingsResource.data?.scene_revision ??
@@ -614,7 +620,7 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
             if (draft.exists) {
               const patchPayload: SceneCouplingPatch = {
                 enabled: draft.enabled,
-                kind: draft.kind,
+                kind,
                 source,
                 target,
                 parameters,
@@ -665,7 +671,7 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
               const createPayload: SceneCoupling = {
                 coupling_id: nextId,
                 enabled: draft.enabled,
-                kind: draft.kind,
+                kind,
                 source,
                 target,
                 parameters,

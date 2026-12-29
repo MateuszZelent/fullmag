@@ -8,6 +8,12 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
+from fullmag.model.discretization import (
+    validate_fem_geometry_order,
+    validate_fem_magnetization_order,
+    validate_fem_p2_formulation,
+)
+
 from fullmag.runtime.script_builder.authoring_doc import AuthoringDoc, scene_pbc_from_ir
 from fullmag.runtime.script_builder.render import register_domain_emitter
 from fullmag.runtime.script_builder.statement_ir import (
@@ -669,6 +675,31 @@ def _render_runtime(
     if demag_policy is not None:
         lines.append(_render_fem_demag_solver_call(demag_policy, surface=surface))
 
+    fem = problem.discretization.fem if problem.discretization is not None else None
+    geometry_order = runtime_override.get(
+        "fem_geometry_order",
+        overrides.get("fem_geometry_order", fem.geometry_order if fem is not None else None),
+    )
+    if geometry_order is not None:
+        coordinate_map = validate_fem_geometry_order(geometry_order)
+        lines.append(f"{_surface_call(surface, 'fem_geometry_order')}({coordinate_map!r})")
+
+    magnetic_order = runtime_override.get(
+        "fem_magnetization_order",
+        overrides.get("fem_magnetization_order", fem.magnetization_order if fem is not None else None),
+    )
+    if magnetic_order is not None:
+        order = validate_fem_magnetization_order(magnetic_order)
+        lines.append(f"{_surface_call(surface, 'fem_magnetization_order')}({order})")
+
+    p2_formulation = runtime_override.get(
+        "fem_p2_formulation",
+        overrides.get("fem_p2_formulation", fem.p2_formulation if fem is not None else None),
+    )
+    if p2_formulation is not None:
+        formulation = validate_fem_p2_formulation(p2_formulation)
+        lines.append(f"{_surface_call(surface, 'fem_p2_formulation')}({formulation!r})")
+
     bb_policy = _validate_fem_bb_preconditioner(
         runtime_override.get("fem_bb_preconditioner", overrides.get("fem_bb_preconditioner", _export_fem_bb_preconditioner(problem))))
     if bb_policy is not None:
@@ -950,7 +981,9 @@ def _render_fem_demag_solver_call(policy: FemLinearSolverPolicy, *, surface: str
         f"atol={_py_literal(policy.atol)}, "
         f"max_iterations={policy.max_iterations}, "
         f"print_level={policy.print_level}, "
-        f"gpu_strategy={_py_repr(policy.gpu_strategy)})"
+        f"gpu_strategy={_py_repr(policy.gpu_strategy)}"
+        + (f", newton_workspace_bytes={policy.newton_workspace_bytes}" if policy.newton_workspace_bytes is not None else "")
+        + ")"
     )
 
 
@@ -1530,6 +1563,7 @@ def emit_runtime_solver(
     defer_external_field: bool = False,
 ) -> list[StatementNode]:
     """Emit typed StatementIR nodes for study header, engine, PBC, FDM, energy terms, and solver."""
+    include_study_header = True
     if isinstance(doc_or_payload, AuthoringDoc):
         name = doc_or_payload.name
         intent = _normalize_mapping(doc_or_payload.execution_intent)
@@ -1538,6 +1572,8 @@ def emit_runtime_solver(
         fdm_cfg = doc_or_payload.mesh.get("fdm") if isinstance(doc_or_payload.mesh, Mapping) else None
     else:
         payload = _normalize_mapping(doc_or_payload)
+        # A surgical insertion must preserve the existing builder and study name.
+        include_study_header = payload.get("include_study_header") is not False
         name = str(payload.get("name") or payload.get("study_name") or "study")
         intent = _normalize_mapping(payload.get("execution_intent") or payload)
         runtime = _normalize_mapping(payload.get("runtime") or payload)
@@ -1547,7 +1583,7 @@ def emit_runtime_solver(
     root = "study" if surface == "study" else "fm"
     statements: list[StatementNode] = []
 
-    if surface == "study":
+    if include_study_header and surface == "study":
         statements.append(
             AssignStmt(
                 target="study",
@@ -1559,7 +1595,7 @@ def emit_runtime_solver(
                 meta=StatementMeta(domain="runtime_solver", field_path="study.name", surface=surface),
             )
         )
-    elif surface == "flat" and name and name != "fullmag_sim":
+    elif include_study_header and surface == "flat" and name and name != "fullmag_sim":
         statements.append(
             CallStmt(
                 callee="fm.name",
@@ -1656,7 +1692,7 @@ def emit_runtime_solver(
     fem_demag_policy = runtime.get("fem_demag_solver_policy")
     if isinstance(fem_demag_policy, Mapping) and fem_demag_policy:
         demag_policy_kwargs: list[tuple[str, object]] = []
-        for key in ("solver", "preconditioner", "rtol", "atol", "max_iterations", "print_level", "gpu_strategy"):
+        for key in ("solver", "preconditioner", "rtol", "atol", "max_iterations", "print_level", "gpu_strategy", "newton_workspace_bytes"):
             val = fem_demag_policy.get(key)
             if val is not None:
                 demag_policy_kwargs.append((key, val))
@@ -1668,6 +1704,36 @@ def emit_runtime_solver(
                     meta=StatementMeta(domain="runtime_solver", field_path="study.fem_demag_solver_policy", surface=surface),
                 )
             )
+
+    geometry_order = runtime.get("fem_geometry_order")
+    if geometry_order is not None:
+        statements.append(
+            CallStmt(
+                callee=f"{root}.fem_geometry_order",
+                args=(validate_fem_geometry_order(geometry_order),),
+                meta=StatementMeta(domain="runtime_solver", field_path="study.fem_geometry_order", surface=surface),
+            )
+        )
+
+    magnetic_order = runtime.get("fem_magnetization_order")
+    if magnetic_order is not None:
+        statements.append(
+            CallStmt(
+                callee=f"{root}.fem_magnetization_order",
+                args=(validate_fem_magnetization_order(magnetic_order),),
+                meta=StatementMeta(domain="runtime_solver", field_path="study.fem_magnetization_order", surface=surface),
+            )
+        )
+
+    p2_formulation = runtime.get("fem_p2_formulation")
+    if p2_formulation is not None:
+        statements.append(
+            CallStmt(
+                callee=f"{root}.fem_p2_formulation",
+                args=(validate_fem_p2_formulation(p2_formulation),),
+                meta=StatementMeta(domain="runtime_solver", field_path="study.fem_p2_formulation", surface=surface),
+            )
+        )
 
     bb_policy = runtime.get("fem_bb_preconditioner")
     if isinstance(bb_policy, str) and bb_policy.strip():

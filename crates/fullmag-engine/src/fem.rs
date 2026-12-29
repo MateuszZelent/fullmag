@@ -4539,6 +4539,7 @@ mod tests {
     #[test]
     fn mesh_topology_rejects_inverted_tetra_before_native_assembly() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "inverted".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -4566,6 +4567,7 @@ mod tests {
 
     fn unit_tet_problem_with_static_periodic(periodic: bool, demag: bool) -> FemLlgProblem {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "unit_tet".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -4634,6 +4636,7 @@ mod tests {
 
     fn coarse_box_problem(demag: bool) -> FemLlgProblem {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "box_40x20x10_coarse".to_string(),
             nodes: vec![
                 [-20e-9, -10e-9, -5e-9],
@@ -5470,6 +5473,7 @@ mod tests {
     #[test]
     fn cubic_anisotropy_field_changes_effective_field() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "tet_cubic".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -5522,6 +5526,7 @@ mod tests {
     #[test]
     fn interfacial_dmi_field_uses_configured_interface_normal() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "tet_idmi".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -5586,6 +5591,7 @@ mod tests {
     #[test]
     fn bulk_dmi_field_changes_effective_field() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "tet_bulk_dmi".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -5648,6 +5654,7 @@ mod tests {
     #[test]
     fn dmi_add_into_matches_allocating_field_path() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "tet_dmi_parity".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -6121,6 +6128,7 @@ mod tests {
     /// Build the unit-tet periodic problem with DMI enabled.
     fn unit_tet_dmi_periodic_problem(interfacial: bool, bulk: bool) -> FemLlgProblem {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "unit_tet_dmi_pbc".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

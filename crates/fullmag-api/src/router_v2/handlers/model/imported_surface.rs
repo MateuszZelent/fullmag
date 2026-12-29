@@ -257,6 +257,7 @@ pub async fn get_imported_source_surface_topology(
 fn source_surface_payload(loaded: LoadedSurface) -> fullmag_runner::FemMeshPayload {
     let count = loaded.surface.triangle_indices.len();
     fullmag_runner::FemMeshPayload {
+        quadratic_geometry: None,
         mesh_name: "authoring_source_surface".into(),
         mesh_id: loaded.descriptor.surface_id,
         nodes: loaded.surface.positions,

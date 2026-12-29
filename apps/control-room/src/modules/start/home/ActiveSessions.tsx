@@ -272,7 +272,7 @@ export function ActiveSessions({ sessions, onOpen, onClose }: ActiveSessionsProp
               <DialogTitle>Close {target?.name || "Untitled simulation"}?</DialogTitle>
               <DialogDescription>
                 This closes the session on the server for everyone using it. A running calculation may
-                stop and unsaved changes may be lost.
+                stop. Unsaved model changes stay in Home as a draft.
               </DialogDescription>
             </DialogHeader>
             {target && <code>{target.sessionId}</code>}

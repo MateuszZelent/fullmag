@@ -177,9 +177,14 @@ absent only the $0.05\,h_\mathrm{air}$ floor applies.
   single body (for example the inside of a U) is one wall, so its own
   re-entrant gap is not detected; the object-level control covers the body
   interior.
-- The pairwise construction costs $N(N-1)/2$ distance sums per evaluation
-  point. More than $32$ walls is rejected with a clear error instead of
-  silently degrading.
+- Number the $N$ walls from zero. For each of the $\lceil\log_2 N\rceil$
+  bit positions, divide the walls by that bit and add the two distances
+  to the corresponding unions of surfaces. Every distinct pair differs
+  in at least one bit and no pair on the same wall crosses a split.
+  The minimum of the sums therefore equals the pairwise minimum for the
+  same sampled surfaces. The field graph uses two distance queries per bit.
+  This removes the 32-wall limit. Complete coverage of wall pairs does
+  not prove exact surface distances or through-gap element counts.
 - The magnetic-air interface is shared by both sides, so `Restrict`
   includes it: the interface triangulation, and with it the outermost body
   elements, follows the finer air target. Body interior targets are not
@@ -372,7 +377,7 @@ Rust side `UniverseStateWire` validates the authored state and
 | Eq. eq-air-gap-count | `packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py` | `_resolve_narrow_region_count` | FEM | same | contract test |
 | Curvature sampling | `packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py` | `_sample_surface_curvature_radius` | FEM CPU | same | interpreted Gmsh regression |
 | Unsupported routes | `packages/fullmag-py/src/fullmag/meshing/_airbox_feature_fields.py` | `require_no_airbox_feature_refinement` | FEM | same | contract test |
-| Script export | `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_universe_feature_refinement_kwargs` | FEM | same | contract test |
+| Script export | `packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_geometry.py` | `_universe_feature_refinement_kwargs` | FEM | same | contract test |
 | Realized refinement | `packages/fullmag-py/tests/test_airbox_feature_refinement.py` | `class GmshRealizationTests` | FEM CPU | itself | interpreted Gmsh regression |
 | Authored state | `crates/fullmag-authoring/src/universe_state.rs` | `UniverseStateWire` | FEM | unit tests in the same file | written; production code checked by `cargo check` |
 | Canonical policy | `crates/fullmag-ir/src/mesh_policy.rs` | `FemAirboxMeshPolicyIR` | FEM | `crates/fullmag-ir/tests/physics_object_ir.rs` | written; production code checked by `cargo check` |

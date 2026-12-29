@@ -25,7 +25,6 @@ pub struct SavedOwnedSampleFieldGeometry {
     pub coordinate_unit: String,
     pub representation_evidence: SavedFieldRepresentationEvidence,
     pub role: OwnedSampleGeometryRole,
-    #[serde(serialize_with = "serialize_saved_mesh")]
     pub mesh: MeshIR,
     pub sample_identities: Vec<OwnedSampleIdentity>,
     pub descriptor: DatasetFieldDescriptor,

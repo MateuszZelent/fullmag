@@ -215,6 +215,10 @@ public:
     CpuMklPardisoSolver(const CpuMklPardisoSolver &) = delete;
     CpuMklPardisoSolver &operator=(const CpuMklPardisoSolver &) = delete;
 
+    // A fixed linear preconditioner must never spill to disk, perturb
+    // pivots or apply a right-hand-side-dependent refinement.
+    enum class FactorPolicy { Standard, FixedInCore };
+
     /// Factorize a general CSR matrix (phase = 11 analysis + phase = 22 numerical factorization).
     /// Automatically enforces exact iparm[64] contracts per mtype & ooc_mode and verifies
     /// RAM budget escalation to OOC if configured.
@@ -226,7 +230,8 @@ public:
         const std::vector<int64_t> &ja,
         const std::vector<double> &values,
         std::string &error,
-        uint64_t ram_budget_mb = 0u);
+        uint64_t ram_budget_mb = 0u,
+        FactorPolicy policy = FactorPolicy::Standard);
 
     /// Factorize a real SPD or symmetric indefinite mfem::SparseMatrix (extracts upper triangle
     /// with explicit diagonal and runs phase = 11 + phase = 22).

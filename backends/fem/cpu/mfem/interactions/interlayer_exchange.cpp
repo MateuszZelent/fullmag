@@ -5,10 +5,26 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <unordered_set>
 
 namespace fullmag::fem {
+
+namespace {
+
+uint64_t mix_iec_coefficient(uint64_t seed, double value) noexcept
+{
+    // Normalize signed zero so equivalent coefficients have the same fingerprint.
+    if (value == 0.0) {
+        value = 0.0;
+    }
+    uint64_t bits = 0u;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return seed ^ (bits + 0x9e3779b97f4a7c15ULL + (seed << 6u) + (seed >> 2u));
+}
+
+} // namespace
 
 double mtj_triangle_area_from_nodes(
     const std::vector<double> &nodes_xyz,
@@ -68,8 +84,36 @@ bool configure_interlayer_exchange(
     const fullmag_fem_mtj_interlayer_coupling_desc_v1 *terms,
     uint64_t term_count,
     const std::vector<double> &ms_weighted_node_volumes,
-    std::string &error)
+    std::string &error,
+    uint64_t quadrature_count,
+    const double *quadrature_j1,
+    const double *quadrature_j2)
 {
+    const bool mapped = quadrature_j1 != nullptr || quadrature_j2 != nullptr || quadrature_count != 0u;
+    if (mapped && (quadrature_j1 == nullptr || quadrature_j2 == nullptr ||
+                   quadrature_count == 0u || term_count == 0u)) {
+        error = "interlayer_exchange quadrature coefficients require both arrays and at least one pair";
+        return false;
+    }
+    if (term_count != 0u && terms == nullptr) {
+        error = "interlayer_exchange term_count > 0 requires non-null terms pointer";
+        return false;
+    }
+    if (mapped) {
+        uint64_t expected = 0u;
+        for (uint64_t t = 0; t < term_count; ++t) {
+            if (terms[t].pair_count > (std::numeric_limits<uint64_t>::max() - expected) / 6u) {
+                error = "interlayer_exchange quadrature count overflow";
+                return false;
+            }
+            expected += 6u * terms[t].pair_count;
+        }
+        if (expected != quadrature_count || expected > std::numeric_limits<size_t>::max() / sizeof(double)) {
+            error = "interlayer_exchange quadrature count mismatch";
+            return false;
+        }
+    }
+
     ctx.interlayer_exchange.enabled = false;
     ctx.interlayer_exchange.facet_pairs.clear();
     ctx.interlayer_exchange.h_xyz.clear();
@@ -77,6 +121,7 @@ bool configure_interlayer_exchange(
     ctx.interlayer_exchange.max_field_apm = 0.0;
     ctx.interlayer_exchange.ms_weighted_node_volumes = ms_weighted_node_volumes;
     ctx.interlayer_exchange.gpu.reset();
+    ctx.interlayer_exchange.coefficient_fingerprint = 0u;
     ++ctx.interlayer_exchange.config_revision;
 
     if (term_count == 0u) {
@@ -88,6 +133,8 @@ bool configure_interlayer_exchange(
     }
 
     std::vector<InterlayerExchangeFacetPair> flattened;
+    size_t quadrature_index = 0u;
+    uint64_t coefficient_fingerprint = 0x71d67fffad92c3e1ULL;
     for (uint64_t t = 0; t < term_count; ++t) {
         const auto &desc = terms[t];
         if (!validate_mtj_abi_prefix_v1(
@@ -98,11 +145,13 @@ bool configure_interlayer_exchange(
                 error)) {
             return false;
         }
-        if (!std::isfinite(desc.j1_j_per_m2) || !std::isfinite(desc.j2_j_per_m2)) {
+        if (!mapped && (!std::isfinite(desc.j1_j_per_m2) || !std::isfinite(desc.j2_j_per_m2))) {
             error = "interlayer_exchange J1/J2 must be finite";
             return false;
         }
         if (desc.pair_count == 0u ||
+            desc.pair_count > std::numeric_limits<uint64_t>::max() / 3u ||
+            desc.pair_count > std::numeric_limits<size_t>::max() - flattened.size() ||
             desc.minus_nodes == nullptr || desc.plus_nodes == nullptr ||
             desc.minus_nodes_len != desc.pair_count * 3u ||
             desc.plus_nodes_len != desc.pair_count * 3u) {
@@ -157,13 +206,24 @@ bool configure_interlayer_exchange(
                     return false;
                 }
             }
-            flattened.push_back(InterlayerExchangeFacetPair{
-                minus_tri,
-                plus_tri,
-                desc.j1_j_per_m2,
-                desc.j2_j_per_m2,
-                area_sym,
-            });
+            InterlayerExchangeFacetPair pair{};
+            pair.minus_nodes = minus_tri;
+            pair.plus_nodes = plus_tri;
+            pair.area_m2 = area_sym;
+            for (size_t q = 0; q < 6u; ++q) {
+                const double j1 = mapped ? quadrature_j1[quadrature_index] : desc.j1_j_per_m2;
+                const double j2 = mapped ? quadrature_j2[quadrature_index] : desc.j2_j_per_m2;
+                if (!std::isfinite(j1) || !std::isfinite(j2)) {
+                    error = "interlayer_exchange quadrature J1/J2 must be finite";
+                    return false;
+                }
+                pair.j1_j_per_m2[q] = j1;
+                pair.j2_j_per_m2[q] = j2;
+                coefficient_fingerprint = mix_iec_coefficient(coefficient_fingerprint, j1);
+                coefficient_fingerprint = mix_iec_coefficient(coefficient_fingerprint, j2);
+                ++quadrature_index;
+            }
+            flattened.push_back(pair);
         }
         // Reject RKKY coupling across shared-node touching_conformal interfaces.
         for (uint32_t node : minus_vertex_set) {
@@ -175,6 +235,7 @@ bool configure_interlayer_exchange(
     }
 
     ctx.interlayer_exchange.facet_pairs = std::move(flattened);
+    ctx.interlayer_exchange.coefficient_fingerprint = coefficient_fingerprint;
     ctx.interlayer_exchange.enabled = true;
     ctx.interlayer_exchange.h_xyz.assign(static_cast<size_t>(ctx.mesh.n_nodes) * 3u, 0.0);
     return true;
@@ -206,10 +267,10 @@ bool compute_interlayer_exchange_field(
     double energy = 0.0;
 
     for (const auto &pair : ctx.interlayer_exchange.facet_pairs) {
-        const double j1 = pair.j1_j_per_m2;
-        const double j2 = pair.j2_j_per_m2;
         const double area = pair.area_m2;
         for (size_t q = 0; q < 6u; ++q) {
+            const double j1 = pair.j1_j_per_m2[q];
+            const double j2 = pair.j2_j_per_m2[q];
             const auto &lam = kMtjTri3Dunavant6Bary[q];
             const double wq = area * kMtjTri3Dunavant6Weights[q];
 
@@ -282,10 +343,10 @@ MtjDirectEnergyDifference interlayer_exchange_energy_difference(
     }
 
     for (const auto &pair : ctx.interlayer_exchange.facet_pairs) {
-        const double j1 = pair.j1_j_per_m2;
-        const double j2 = pair.j2_j_per_m2;
         const double area = pair.area_m2;
         for (size_t q = 0; q < 6u; ++q) {
+            const double j1 = pair.j1_j_per_m2[q];
+            const double j2 = pair.j2_j_per_m2[q];
             const auto &lam = kMtjTri3Dunavant6Bary[q];
             const double wq = area * kMtjTri3Dunavant6Weights[q];
 

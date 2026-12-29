@@ -603,6 +603,7 @@ pub(crate) fn attach_hysteresis_supervisor_plan(
 ) {
     if let Some(iso) = &resolved.plan.isothermal {
         let fixed_seed = ThermalSeedConfig {
+            runtime_stream: None,
             policy: SeedPolicy::Fixed,
             seed: Some(iso.seed),
         };
@@ -1706,6 +1707,7 @@ mod tests {
         assert_eq!(
             fdm.thermal_seed_config,
             Some(ThermalSeedConfig {
+                runtime_stream: None,
                 policy: SeedPolicy::Fixed,
                 seed: Some(42),
             })

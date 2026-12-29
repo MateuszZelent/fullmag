@@ -1201,18 +1201,6 @@ walidator odmówi odtworzenia dużego zestawu.
 
 ### Odzyskanie po diagnostycznym stopie przed potwierdzeniem ownera
 
-Po zimnym restarcie ten sam skompilowany pakiet może odczytać historyczny
-rekord Ready, choć jego port TCP zwraca `ECONNREFUSED`. Tylko wariant
-`fullmag.docker-bootstrap-api-stop.v3` wiąże odmowę Linux 111 z jawnymi
-skrótami nieudanej próby wznowienia, procesu i właściciela. Warunkiem jest
-zgodność pakietu z historycznym buildem, zachowany dowód użycia pakietu
-z cache, ten sam host, brak procesów właściciela i obu schedulerów, zamknięta
-lista procesów, odseparowane API diagnostyczne i stan `observation_unknown`
-z przyczyną `live_probe_failed`. Podgląd nie wysyła sygnału. Zatrzymanie
-pozostawia wynik natywnego zamknięcia nieznany. Dopiero walidacja dowodów
-z obu etapów, kompletna lista terminalnych przebiegów i natywna transakcja
-mogą zmienić właściciela. Stare warianty zachowują poprzednie wymagania.
-
 Po odmowie `native service target/build mismatch; attach refused` nowy backend
 może uruchomić wyłącznie diagnostyczne API. Zarządzany `stop-bootstrap-volume`
 zatrzymuje ten backend, zachowując historyczny `OWNER=ready` oraz receipt

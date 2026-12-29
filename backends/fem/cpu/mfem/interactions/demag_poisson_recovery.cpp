@@ -6,6 +6,7 @@
  */
 
 #include "cpu/mfem/interactions/demag_poisson_recovery.hpp"
+#include "cpu/mfem/interactions/curved_poisson.hpp"
 
 #include "cpu/mfem/interactions/demag_poisson_field.hpp"
 #include "context.hpp"
@@ -85,8 +86,7 @@ struct DemagRecoveryWorkspace {
             const auto *state_fe = state_fes.GetFE(element);
             potential_fes_by_element[element] = potential_fe;
             state_fes_by_element[element] = state_fe;
-            rules_by_element[element] = &mfem::IntRules.Get(
-                potential_fe->GetGeomType(), 2 * potential_fe->GetOrder());
+            rules_by_element[element] = &poisson_transfer_rule(*fes->GetMesh(), *potential_fe);
             maximum_potential_dofs = std::max(maximum_potential_dofs, potential_fe->GetDof());
             maximum_state_dofs = std::max(maximum_state_dofs, state_fe->GetDof());
         }
@@ -168,11 +168,10 @@ static void build_recovery_transfer(Context &ctx, DemagRecoveryWorkspace &worksp
                 auto *transformation = mesh->GetElementTransformation(element);
                 shape.SetSize(state_dofs.Size());
                 dshape.SetSize(potential_dofs.Size(), 3);
-                const bool center_tetra = potential_fe->GetOrder() == 1 &&
+                const bool center_tetra = mesh->GetNodes() == nullptr && potential_fe->GetOrder() == 1 &&
                     potential_fe->GetGeomType() == mfem::Geometry::TETRAHEDRON &&
                     !nodal_ms;
-                const auto &rule = mfem::IntRules.Get(potential_fe->GetGeomType(),
-                                                     2 * potential_fe->GetOrder());
+                const auto &rule = poisson_transfer_rule(*mesh, *potential_fe);
                 const int point_count = center_tetra ? 1 : rule.GetNPoints();
                 for (int q = 0; q < point_count; ++q) {
                     const auto &point = center_tetra
@@ -311,12 +310,12 @@ static bool recover_demag_poisson_field_impl(
     mfem::FiniteElementSpace *fes = demag_recovery_workspace->fes;
     auto *state_fes = static_cast<mfem::FiniteElementSpace *>(ctx.mfem_context.fes);
     if (state_fes == nullptr ||
-        state_fes->GetNDofs() != static_cast<int>(ctx.mesh.n_nodes)) {
-        error = "Poisson demag recovery requires the base P1 magnetization FE space";
+        state_fes->GetNDofs() != static_cast<int>(ctx.mesh.magnetization_dof_count())) {
+        error = "Poisson demag recovery requires the active magnetization FE space";
         return false;
     }
 
-    const size_t node_count = static_cast<size_t>(ctx.mesh.n_nodes);
+    const size_t node_count = static_cast<size_t>(ctx.mesh.magnetization_dof_count());
     const size_t field_len = node_count * 3u;
     h_demag_xyz.assign(field_len, 0.0);
     ctx.demag.h_visual_xyz.assign(field_len, 0.0);
@@ -401,7 +400,7 @@ static bool recover_demag_poisson_field_impl(
         // P1 fast path: grad(u) is constant per element for linear tetrahedra.
         // One CalcPhysDShape call suffices; distribute equally to all 4 nodes
         // weighted by element volume / 4.
-        if (potential_fe->GetOrder() == 1 &&
+        if (mesh->GetNodes() == nullptr && potential_fe->GetOrder() == 1 &&
             potential_fe->GetGeomType() == mfem::Geometry::TETRAHEDRON &&
             !nodal_ms) {
             const mfem::IntegrationPoint &ip0 =
@@ -431,7 +430,7 @@ static bool recover_demag_poisson_field_impl(
             for (int i = 0; i < state_ndof; ++i) {
                 const int gdof = state_dofs[i] >= 0
                     ? state_dofs[i] : -1 - state_dofs[i];
-                if (gdof < 0 || static_cast<uint32_t>(gdof) >= ctx.mesh.n_nodes) {
+                if (gdof < 0 || static_cast<uint32_t>(gdof) >= ctx.mesh.magnetization_dof_count()) {
                     continue;
                 }
                 const size_t node = static_cast<size_t>(gdof);
@@ -508,7 +507,7 @@ static bool recover_demag_poisson_field_impl(
             for (int i = 0; i < state_ndof; ++i) {
                 const int gdof = state_dofs[i] >= 0
                     ? state_dofs[i] : -1 - state_dofs[i];
-                if (gdof < 0 || static_cast<uint32_t>(gdof) >= ctx.mesh.n_nodes) {
+                if (gdof < 0 || static_cast<uint32_t>(gdof) >= ctx.mesh.magnetization_dof_count()) {
                     continue;
                 }
                 const double phi_w = state_shape(i) * w;

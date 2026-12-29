@@ -550,6 +550,7 @@ mod tests {
 
     fn mesh_json(element: [u32; 4], fourth_node: [f64; 3]) -> String {
         serde_json::to_string(&MeshIR {
+            quadratic_geometry: None,
             mesh_name: "fixture".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

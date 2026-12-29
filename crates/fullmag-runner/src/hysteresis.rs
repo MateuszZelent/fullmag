@@ -9336,6 +9336,7 @@ fn execute_settle_step_at_field_with_options(
                 if temp_k > 0.0 {
                     mutated_fdm.temperature = Some(temp_k);
                     mutated_fdm.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                        runtime_stream: None,
                         policy: fullmag_ir::SeedPolicy::Fixed,
                         seed: Some(seed),
                     });
@@ -9485,6 +9486,7 @@ fn execute_settle_step_at_field_with_options(
                 if temp_k > 0.0 {
                     mutated_fem.temperature = Some(temp_k);
                     mutated_fem.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                        runtime_stream: None,
                         policy: fullmag_ir::SeedPolicy::Fixed,
                         seed: Some(seed),
                     });
@@ -9687,6 +9689,7 @@ fn execute_settle_step_at_field_with_options(
                 if temp_k > 0.0 {
                     mutated_ml.temperature = Some(temp_k);
                     mutated_ml.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                        runtime_stream: None,
                         policy: fullmag_ir::SeedPolicy::Fixed,
                         seed: Some(seed),
                     });
@@ -14719,6 +14722,7 @@ mod tests {
             mesh_name: "two_tets".to_string(),
             mesh_source: None,
             mesh: fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "two_tets".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -18529,6 +18533,8 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 5.0e-9,
@@ -18807,6 +18813,8 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 5.0e-9,
@@ -18863,6 +18871,7 @@ mod tests {
             [0.0, 1.0, 1.0],
         ];
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "ms-precedence-probe".to_string(),
             nodes,
             cells: FemConnectivityIR {

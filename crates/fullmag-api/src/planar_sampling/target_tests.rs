@@ -54,6 +54,7 @@ fn request(
 
 fn fem_mesh() -> FemMeshPayload {
     FemMeshPayload {
+        quadratic_geometry: None,
         mesh_name: "two-targets".to_string(),
         mesh_id: "two-targets:1".to_string(),
         nodes: vec![

@@ -346,7 +346,9 @@ bool gpu_state_upload_exchange_legacy_sparse(
     uint64_t periodic_reduced_node_len = 0,
     const uint32_t *periodic_representative_nodes = nullptr,
     uint64_t periodic_representative_nodes_len = 0,
-    uint64_t periodic_reduced_node_count = 0);
+    uint64_t periodic_reduced_node_count = 0,
+    const double *lumped_moment = nullptr,
+    uint64_t lumped_moment_len = 0);
 
 void gpu_state_destroy(FemGpuState &state);
 

@@ -271,6 +271,63 @@ def _winding(point, triangles):
     raise ValueError(f'Ambiguous STL shell winding number: {value}')
 
 
+def classify_stl_triangles(triangles: np.ndarray, *, owner: str = "stl") -> ShellTopology:
+    """Split an unsanitized surface by exact shared edges, then check every shell."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    triangles = np.asarray(triangles, dtype=float)
+    if (triangles.ndim != 3 or triangles.shape[1:] != (3, 3) or not len(triangles)
+            or not np.isfinite(triangles).all()):
+        raise ValueError("STL requires a nonempty array of finite triangles")
+    _, indices = np.unique(triangles.reshape(-1, 3), axis=0, return_inverse=True)
+    corners = indices.reshape(-1, 3)
+    canonical = np.sort(corners, axis=1)
+    if np.any(np.diff(canonical, axis=1) == 0):
+        raise ValueError("STL shell has degenerate triangles")
+    if len(np.unique(canonical, axis=0)) != len(corners):
+        raise ValueError("STL shell contains duplicate triangles")
+    edges = np.sort(corners[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
+    order = np.lexsort((edges[:, 1], edges[:, 0]))
+    paired = edges[order]
+    if (len(order) % 2 or not np.array_equal(paired[::2], paired[1::2])
+            or np.any(np.all(paired[1:-1:2] == paired[2::2], axis=1))):
+        raise ValueError("STL shell is open or nonmanifold: every edge must have two faces")
+    rows, cols = (order // 3).reshape(-1, 2).T
+    graph = coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)),
+                       shape=(len(triangles), len(triangles)))
+    count, labels = connected_components(graph, directed=False)
+    groups = np.split(np.argsort(labels, kind="stable"), np.cumsum(np.bincount(labels))[:count - 1])
+    return classify_closed_shells([ShellInput(owner, (), triangles[group]) for group in groups])
+
+
+def stl_summary(triangles: np.ndarray, scale: object, *, owner: str, limit: int | None = None) -> dict:
+    """Report source length multipliers and the actual inspected coordinates in metres."""
+    topology = classify_stl_triangles(triangles, owner=owner)
+    depths = topology.depths
+    low, high = triangles.min(axis=(0, 1)), triangles.max(axis=(0, 1))
+    return {
+        "cad_history": False,
+        "scale_m": np.broadcast_to(scale, (3,)).tolist(),
+        "bounds_min_m": low.tolist(),
+        "bounds_max_m": high.tolist(),
+        "extent_m": (high - low).tolist(),
+        "triangle_count": len(triangles),
+        "shell_count": len(depths),
+        "cavity_count": sum(d % 2 for d in depths),
+        "enclosed_material_volume_m3": fsum(
+            (-1) ** depth * abs(volume) for depth, volume in zip(depths, topology.signed_volumes)
+        ),
+        "shells_truncated": limit is not None and len(depths) > limit,
+        "shells": [
+            {"depth": depth, "parent": topology.parent_indices[i],
+             "triangle_count": len(topology.shells[i].triangles),
+             "signed_volume_m3": topology.signed_volumes[i]}
+            for i, depth in enumerate(depths[:limit])
+        ],
+    }
+
+
 def classify_closed_shells(shells: Sequence[ShellInput]) -> ShellTopology:
     """Validate disjoint closed boundaries and return strict containment depth.
 

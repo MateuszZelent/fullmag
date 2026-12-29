@@ -5,6 +5,7 @@ import type { InspectorNotice } from "../../../template";
 import {
   createDefaultStudyStageDraft,
   isFloquetSpinWaveBc,
+  usesCoupledPoissonWorkspace,
   validateStudyStageDraft,
   type StudyStageDraft,
 } from "../../../panels/StudyStageAuthoringModel";
@@ -374,6 +375,8 @@ export interface FrequencyResponseStageSpecDraft {
   kGridMaxRadPerM: number;
   kSamplingJson: string;
   solverMethod: FrequencyResponseSolverMethod;
+  solverPreconditioner?: string;
+  solverPreconditionerWorkspaceBytes?: string;
   normalization: "unit_l2" | "unit_max_amplitude";
   observable:
     | "susceptibility_tensor"
@@ -394,6 +397,7 @@ export function toFrequencyResponseStudyStageDraft(
   base?: StudyStageDraft,
 ): StudyStageDraft {
   const seed = base ?? createDefaultStudyStageDraft("frequency_response", 0);
+  const preserveDirect = seed.solverMethod === "lagrange_direct_fp32";
   const isFloquetBc =
     draft.lateralBc === "floquet" ||
     (draft.lateralBc === "custom" && isFloquetSpinWaveBc(draft.customBcText));
@@ -435,7 +439,14 @@ export function toFrequencyResponseStudyStageDraft(
     excitationField: draft.excitationFieldApm.join(", "),
     excitationPhaseRad: String(draft.excitationPhaseRad),
     frequenciesHz,
-    solverMethod: draft.solverMethod,
+    // Direct P2 has no editable preconditioner. Preserve the script's policy on save.
+    solverMethod: preserveDirect ? seed.solverMethod : draft.solverMethod,
+    solverPreconditioner: preserveDirect
+      ? seed.solverPreconditioner
+      : draft.solverPreconditioner ?? seed.solverPreconditioner,
+    solverPreconditionerWorkspaceBytes: preserveDirect
+      ? seed.solverPreconditionerWorkspaceBytes
+      : draft.solverPreconditionerWorkspaceBytes ?? seed.solverPreconditionerWorkspaceBytes,
     normalization: draft.normalization,
     observable:
       draft.observable === "custom"
@@ -547,6 +558,8 @@ export function buildHydratedFrequencyResponseBaseline({
       kGridMaxRadPerM: kGridMeta.maxRadPerM,
       kSamplingJson: d.kSampling ?? "",
       solverMethod,
+      solverPreconditioner: d.solverPreconditioner ?? "",
+      solverPreconditionerWorkspaceBytes: d.solverPreconditionerWorkspaceBytes ?? "",
       normalization:
         d.normalization === "unit_l2" ? "unit_l2" : "unit_max_amplitude",
       observable: knownObs
@@ -588,6 +601,8 @@ export function createFallbackFrequencyResponseBaseline(
       kGridMaxRadPerM: 25e6,
       kSamplingJson: "",
       solverMethod: "auto",
+      solverPreconditioner: "",
+      solverPreconditionerWorkspaceBytes: "",
       normalization: "unit_max_amplitude",
       observable: "susceptibility_tensor",
       customObservableKey: "",
@@ -605,6 +620,9 @@ export function deriveFrequencyResponseFieldPatch<
   value: FrequencyResponseStageSpecDraft[K],
   nextDraft: FrequencyResponseStageSpecDraft,
 ): Partial<FrequencyResponseStageSpecDraft> | null {
+        if (key === "solverPreconditioner" && !usesCoupledPoissonWorkspace(String(value ?? ""))) {
+          return { solverPreconditionerWorkspaceBytes: "" };
+        }
         if (key === "kGridCountX" || key === "kGridMaxRadPerM") {
           return {
             kSamplingJson: buildKGridSamplingJson(

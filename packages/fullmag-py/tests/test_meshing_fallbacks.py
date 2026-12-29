@@ -84,6 +84,8 @@ class _FakeSurface:
         dtype=np.float64,
     )
 
+    triangles = vertices[[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]]
+
     def copy(self):
         return self
 
@@ -232,6 +234,12 @@ class BuildReportTests(unittest.TestCase):
         self.assertEqual(len(region_markers), 2)
 
     def test_single_imported_stl_uses_component_aware_meshing_and_component_sizing(self):
+        self._check_explicit_stl_component()
+
+    def test_auto_preserves_explicit_stl_component_ownership(self):
+        self._check_explicit_stl_component(geometry_order="auto")
+
+    def _check_explicit_stl_component(self, **geometry_options):
         imported = fm.ImportedGeometry(source="shape.stl", name="shape")
         mesh = _make_mesh_3elem()
         fake_result = SharedDomainMeshResult(
@@ -266,6 +274,7 @@ class BuildReportTests(unittest.TestCase):
                 realize_fem_domain_mesh_asset_from_components_with_report(
                     [imported], fm.FEM(order=1, hmax=100e-9),
                     study_universe=_STUDY_UNIVERSE,
+                    **geometry_options,
                     mesh_workflow={
                         "per_geometry": [
                             {"geometry": "shape", "mode": "custom", "hmax": "20e-9"},

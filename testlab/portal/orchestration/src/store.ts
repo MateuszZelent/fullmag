@@ -5031,6 +5031,13 @@ export class TestLabStore {
               ? `Oczekuje na dostępnego wykonawcę z obsługą GPU (${requestedProfile})`
               : "Oczekuje na dostępnego wykonawcę";
 
+      if (requestedNodeId?.startsWith("microlab-") &&
+          (isMumaxOracle || version.mode !== "solver_headless" || targetDirty ||
+           rawProvisionMode === "rebuild" ||
+           !["env-fullmag-solver", "env-fullmag-solver-gpu"].includes(resolvedEnv.environment_id))) {
+        throw new ValidationError("MicroLab obsługuje tylko solver Fullmaga z gotowego obrazu PCSS.");
+      }
+
       // Independent MuMax3 Oracle cache lookup (independent of Fullmag commit SHA)
       if (
         isMumaxOracle &&
@@ -5076,7 +5083,8 @@ export class TestLabStore {
         ? canonicalSolverSpecHash(requestedSolverSpec)
         : null;
 
-      const validationKey = isMumaxOracle
+      // A local result cannot satisfy an explicit PCSS dispatch or vice versa.
+      const validationKey = isMumaxOracle || requestedNodeId?.startsWith("microlab-")
         ? null
         : computeValidationKey({
             commitSha: rawTargetCommit,
@@ -6079,6 +6087,10 @@ export class TestLabStore {
           typeof candidate.requested_node_id === "string" && candidate.requested_node_id.trim()
             ? candidate.requested_node_id.trim()
             : null;
+        // PCSS consumes a project allocation. Unpinned work must stay local.
+        if (Boolean(candidateNodeId?.startsWith("microlab-")) !== effectiveCapabilities.includes("microlab")) {
+          continue;
+        }
         if (candidateNodeId && effectiveNodeId !== candidateNodeId) {
           continue;
         }

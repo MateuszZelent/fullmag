@@ -4274,14 +4274,38 @@ pub(crate) fn scene_document_to_preparation_problem_ir_with_asset_root(
     let problem = scene_document_to_authored_problem_ir_with_asset_root(
         repo_root, workspace_root, asset_root, scene_document, requested_execution,
     )?;
-    if !fullmag_ir::bb_pipeline::is_gpu_bb_pipeline_carrier(&problem) {
+    let lagrange_carrier = problem.requests_lagrange_consistent()
+        && matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. });
+    if !lagrange_carrier && !fullmag_ir::bb_pipeline::is_gpu_bb_pipeline_carrier(&problem) {
         return Ok(problem);
     }
     let config = scene_document_to_authored_script_config_with_asset_root(
         repo_root, workspace_root, asset_root, scene_document, requested_execution,
     )?;
     let stages = materialize_scene_document_stages(config)?;
+    if lagrange_carrier {
+        return lagrange_preparation_study(problem, &stages);
+    }
     gpu_bb_preparation_study(problem, &stages)
+}
+
+fn lagrange_preparation_study(
+    mut problem: fullmag_ir::ProblemIR,
+    stages: &[fullmag_application::script_stage_contract::ResolvedScriptStage],
+) -> Result<fullmag_ir::ProblemIR, ApiError> {
+    // A flat workspace uses an inert time study before materialization.
+    // Preparation must keep the original geometry, materials and initial m.
+    let first = stages.first().filter(|stage| {
+        stage.action.is_none() && stage.ir.requests_lagrange_consistent()
+            && matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation {
+                algorithm: fullmag_ir::RelaxationAlgorithmIR::TangentNewton, ..
+            })
+    }).ok_or_else(|| ApiError::unprocessable(
+        "Lagrange P2 preparation requires a leading tangent_newton relaxation",
+    ))?;
+    problem.study = first.ir.study.clone();
+    problem.validate().map_err(|errors| ApiError::unprocessable(errors.join("; ")))?;
+    Ok(problem)
 }
 
 fn gpu_bb_preparation_study(
@@ -5353,6 +5377,9 @@ enum PythonHelperOutputPolicy<'a> {
     Bounded {
         workspace_root: &'a Path,
     },
+    BoundedCadCatalog {
+        workspace_root: &'a Path,
+    },
     BoundedAirboxEstimate {
         workspace_root: &'a Path,
     },
@@ -5389,6 +5416,37 @@ pub(crate) fn run_python_helper_bounded(
         repo_root,
         args,
         PythonHelperOutputPolicy::Bounded { workspace_root },
+    )
+}
+
+/// Inspect the same OCC geometry as Build without executing editor source or meshing FEM.
+pub(crate) fn inspect_cad_entities(
+    repo_root: &Path,
+    payload: &serde_json::Value,
+    validate_only: bool,
+) -> Result<Output, ApiError> {
+    let directory = tempfile::Builder::new()
+        .prefix("fullmag-cad-")
+        .tempdir()
+        .map_err(|error| ApiError::internal(format!("prepare CAD inspection: {error}")))?;
+    let path = directory.path().join("payload.json");
+    let bytes = serde_json::to_vec(payload)
+        .map_err(|error| ApiError::internal(format!("encode CAD payload: {error}")))?;
+    fs::write(&path, bytes)
+        .map_err(|error| ApiError::internal(format!("stage CAD payload: {error}")))?;
+    let mut args = vec![
+        "-m".to_string(),
+        "fullmag.meshing._cad_entities".to_string(),
+        "--payload-json".to_string(),
+        path.display().to_string(),
+    ];
+    if validate_only {
+        args.push("--validate-only".to_string());
+    }
+    run_python_helper_with_policy(
+        repo_root,
+        &args,
+        PythonHelperOutputPolicy::BoundedCadCatalog { workspace_root: directory.path() },
     )
 }
 
@@ -5636,6 +5694,7 @@ fn run_python_helper_with_context(
                 ))
             }),
             PythonHelperOutputPolicy::Bounded { workspace_root }
+            | PythonHelperOutputPolicy::BoundedCadCatalog { workspace_root }
             | PythonHelperOutputPolicy::BoundedAirboxEstimate { workspace_root }
             | PythonHelperOutputPolicy::BoundedAppliedRunConfig { workspace_root } => {
                 let (maximum, deadline) = bounded_output_budget(policy);
@@ -6000,6 +6059,12 @@ struct BoundedHelperLogGuard {
 }
 
 fn bounded_output_budget(policy: PythonHelperOutputPolicy<'_>) -> (u64, Duration) {
+    // CAD visualization includes triangulated surfaces, kept off the JSON control plane.
+    if matches!(policy, PythonHelperOutputPolicy::BoundedCadCatalog { .. }) {
+        // Two million xyz points at up to 25 bytes per number plus 40k entity records.
+        // Full 28-rod assemblies need time for both Boolean operations and tessellation.
+        return (192 * 1024 * 1024, Duration::from_secs(360));
+    }
     // The pilot builds a source mesh and solves two harmonic corrections per box.
     if matches!(policy, PythonHelperOutputPolicy::BoundedAirboxEstimate { .. }) {
         return (BOUNDED_PYTHON_HELPER_LOG_LIMIT, Duration::from_secs(180));
@@ -6232,6 +6297,32 @@ mod tests {
     use super::*;
     use crate::artifacts::{parse_eigen_dispersion_csv, sanitize_artifact_relative_path};
     use axum::http::StatusCode;
+
+    #[test]
+    fn lagrange_preparation_preserves_the_base_model_and_requires_newton() {
+        use fullmag_ir::*;
+        let mut base = ProblemIR::bootstrap_example();
+        base.backend_policy.requested_backend = BackendTarget::Fem;
+        let fem = base.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap();
+        fem.order = 2;
+        fem.p2_formulation = Some(FemP2FormulationIR::LagrangeConsistent);
+        base.problem_meta.runtime_metadata.insert("runtime_selection".into(), serde_json::json!({"device":"cpu"}));
+        let mut stage = base.clone();
+        stage.study = StudyIR::Relaxation {
+            algorithm: RelaxationAlgorithmIR::TangentNewton, dynamics: None,
+            stop: RelaxStopIR { torque_tolerance_apm: Some(0.001), energy_tolerance_j: None, max_steps: Some(10), max_relaxation_time_s: None },
+            sampling: base.study.sampling().clone(), mechanics: None,
+        };
+        stage.materials[0].saturation_magnetisation *= 2.0;
+        let mut stages = [fullmag_application::script_stage_contract::ResolvedScriptStage::solver(stage, 0.0, "flat_relax")];
+        let prepared = lagrange_preparation_study(base.clone(), &stages).unwrap();
+        assert_eq!(prepared.materials, base.materials);
+        assert!(prepared.requests_lagrange_consistent());
+        assert_eq!(prepared.study, stages[0].ir.study);
+        let StudyIR::Relaxation { algorithm, .. } = &mut stages[0].ir.study else { unreachable!() };
+        *algorithm = RelaxationAlgorithmIR::ProjectedGradientBb;
+        assert!(lagrange_preparation_study(base, &stages).is_err());
+    }
 
     #[test]
     fn gpu_bb_preparation_borrows_only_study_and_preserves_physical_payload() {
@@ -7539,6 +7630,17 @@ mod python_command_env_tests {
     };
     use crate::compute_operator_env::{LOCAL_COMPUTE_OPERATOR_TOKEN_ENV, SCRIPT_AUTHORING_PIN_ENV};
     use std::ffi::OsStr;
+
+    #[test]
+    fn cad_entities_cold_assembly_only_extends_catalog_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace_root = temp.path();
+        let (bytes, limit) = bounded_output_budget(PythonHelperOutputPolicy::BoundedCadCatalog { workspace_root });
+        assert_eq!(bytes, 192 * 1024 * 1024);
+        assert_eq!(limit.as_secs(), 360);
+        let (_, other_limit) = bounded_output_budget(PythonHelperOutputPolicy::BoundedAirboxEstimate { workspace_root });
+        assert_eq!(other_limit.as_secs(), 180);
+    }
 
     #[test]
     fn applied_run_config_budget_admits_mesh_payload_without_loosening_authoring() {

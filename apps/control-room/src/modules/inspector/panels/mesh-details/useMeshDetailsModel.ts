@@ -56,7 +56,8 @@ import {
   resolveMeshEditorCapabilities,
   type MeshEditorCapabilityModel,
 } from "@/shared/domain/mesh/meshEditorCapabilityModel";
-import { resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
+import { currentQualityGeneration, resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
+import { MESHING_SHARED_DOMAIN_MANIFEST_PATH } from "@/kernel/api/apiPaths";
 import {
   type MeshQualityMetric,
   normalizeMeshQualityStatistics,
@@ -94,10 +95,10 @@ export function shouldLoadMeshDetailsFemResources(
 type MeshDetailsRuntimeStatus = {
   capabilities: Pick<LiveStatusResource["capabilities"], "explicit_topology"> &
     SessionDiscretizationCapabilitiesProjection;
-  domain: Pick<LiveStatusResource["domain"], "discretization">;
+  domain: Pick<LiveStatusResource["domain"], "discretization" | "generation_id">;
   resources: Pick<
     LiveStatusResource["resources"],
-    "mesh_build_revision" | "mesh_revision"
+    "domain_generation_id" | "mesh_build_revision" | "mesh_revision"
   >;
 };
 
@@ -187,8 +188,10 @@ function selectMeshDetailsRuntimeStatus(status: {
     },
     domain: {
       discretization: status.data.domain.discretization,
+      generation_id: status.data.domain.generation_id,
     },
     resources: {
+      domain_generation_id: status.data.resources.domain_generation_id,
       mesh_build_revision: status.data.resources.mesh_build_revision,
       mesh_revision: status.data.resources.mesh_revision,
     },
@@ -221,6 +224,8 @@ function meshDetailsRuntimeStatusEquals(
     previous.capabilities.explicit_topology ===
       next.capabilities.explicit_topology &&
     previous.domain.discretization === next.domain.discretization &&
+    previous.domain.generation_id === next.domain.generation_id &&
+    previous.resources.domain_generation_id === next.resources.domain_generation_id &&
     previous.resources.mesh_build_revision ===
       next.resources.mesh_build_revision &&
     previous.resources.mesh_revision === next.resources.mesh_revision
@@ -305,13 +310,14 @@ export function resolveRetainedMeshArtifact({
     ),
     state: "identity-unavailable",
   };
+  const expectedGeneration = nonEmptyString(success.mesh_generation_id) ?? nonEmptyString(success.generation_id);
+  const successfulScene = numericRevision(success.source_scene_revision);
+  const publishedRevision = numericRevision(published?.revision);
   const hasPublishedIdentity =
-    presentation.meshRevision !== null &&
-    Boolean(
-      presentation.meshId ??
-        presentation.generationId ??
-        presentation.meshName,
-    );
+    presentation.meshRevision !== null && presentation.generationId !== null &&
+    (expectedGeneration === null || expectedGeneration === presentation.generationId) &&
+    (publishedRevision === null || publishedRevision === presentation.meshRevision) &&
+    (successfulScene === null || successfulScene === presentation.sourceSceneRevision);
   return {
     ...presentation,
     state: hasPublishedIdentity ? "retained" : "identity-unavailable",
@@ -409,14 +415,18 @@ export function resolveCurrentMixedCertificateQualityPresentation({
   });
 }
 
+export function useMeshDetailsRuntimeStatus() {
+  return useSessionStatusSelector(
+    selectMeshDetailsRuntimeStatus,
+    { isEqual: meshDetailsRuntimeStatusEquals },
+  );
+}
+
 export function useMeshDetailsModel(
   selection: InspectorPanelProps["selection"],
 ): MeshDetailsModel {
   const kernel = useKernel();
-  const runtimeStatus = useSessionStatusSelector(
-    selectMeshDetailsRuntimeStatus,
-    { isEqual: meshDetailsRuntimeStatusEquals },
-  );
+  const runtimeStatus = useMeshDetailsRuntimeStatus();
   const lane = resolveMeshDetailsLane(resolveSessionDiscretization(runtimeStatus));
   const femLane = lane === "fem";
   const loadMeshSummary = shouldLoadMeshDetailsFemResources(
@@ -475,9 +485,11 @@ export function useMeshDetailsModel(
     nestedRecord(semantics.data?.mesh_build_diagnostics, "mesh_statistics") ??
     nestedRecord(sharedReport.data?.report, "mesh_statistics");
   const qualityStatistics = normalizeMeshQualityStatistics(meshStatistics);
+  const currentManifest = manifest.status === "ready" && !manifest.refreshError ? manifest.data : null;
+  const currentGeneration = currentQualityGeneration(runtimeStatus, currentManifest);
   const qualityRefinementState = useMemo(
-    () => resolveMeshQualityRefinementState(qualityStatistics),
-    [qualityStatistics],
+    () => resolveMeshQualityRefinementState(qualityStatistics, currentGeneration),
+    [qualityStatistics, currentGeneration],
   );
   const lastBuildSummary = firstRecord(
     activeBuild.data?.last_build_summary,
@@ -530,18 +542,19 @@ export function useMeshDetailsModel(
         resourceData: {
           [SESSION_STATUS_RESOURCE_KEY]: runtimeStatus,
           [MESH_CAPABILITIES_RESOURCE_KEY]: capabilities.data,
+          [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: currentManifest,
         },
         sourceDetail: "mesh-details",
       }),
-    [capabilities.data, kernel, runtimeStatus],
+    [capabilities.data, currentManifest, kernel, runtimeStatus],
   );
   const lastBuildError =
     activeBuild.data?.last_build_error ?? latestBuild.data?.last_build_error;
   const retainedArtifact = resolveRetainedMeshArtifact({
     lastBuildError,
     latestSuccess: latestBuild.data?.last_success,
-    manifest: manifest.data,
-    meshRevision: summary.data?.revision,
+    manifest: currentGeneration ? currentManifest : null,
+    meshRevision: runtimeStatus?.resources.mesh_revision ?? summary.data?.revision,
   });
   const sharedDomainBuildDisabledReason = useMemo(() => {
     const commandId = "mesh.build-shared-domain";
@@ -564,7 +577,7 @@ export function useMeshDetailsModel(
             artifactId: manifest.data?.mesh_id ?? null,
             centroid: element.centroid,
             elementIndex: element.elementIndex,
-            generationId: manifest.data?.generation_id ?? null,
+            generationId: qualityStatistics?.generationId ?? null,
             kind: "mesh.quality.element",
             meshRevision: numericRevision(summary.data?.revision),
             metric: "gamma",
@@ -577,7 +590,7 @@ export function useMeshDetailsModel(
       );
       kernel.layout.setActiveTab("mesh");
     },
-    [kernel, manifest.data?.generation_id, manifest.data?.mesh_id, summary.data?.revision],
+    [kernel, qualityStatistics?.generationId, manifest.data?.mesh_id, summary.data?.revision],
   );
   const selectQualityMetric = useCallback(
     (metric: MeshQualityMetric["id"]) => {

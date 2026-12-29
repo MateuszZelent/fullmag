@@ -347,8 +347,7 @@ def validate(evidence, pins, runtime_records, backend, *, control=None):
         if control is not None:
             _need(stop._read_raw(control, item["path"]) == raw, "runtime record changed: " + key)
 
-    refused = terminal.get("schema") == "fullmag.docker-bootstrap-api-stop.v3"
-    _need((refused or terminal.get("schema") == "fullmag.docker-bootstrap-api-stop.v1")
+    _need(terminal.get("schema") == "fullmag.docker-bootstrap-api-stop.v1"
           and terminal.get("state") == "stopped-confirmed"
           and terminal.get("execution_state") == "unknown"
           and terminal.get("backend_running") is False and terminal.get("frontend_running") is True
@@ -374,20 +373,12 @@ def validate(evidence, pins, runtime_records, backend, *, control=None):
     for key, value in bindings.items():
         if key != "compose_project":
             _need(inputs.get(key) == value, "operation input differs: " + key)
-    version = "v3" if refused else "v1"
-    _need(preflight.get("schema") == "fullmag.docker-bootstrap-api-stop-preflight." + version
+    _need(preflight.get("schema") == "fullmag.docker-bootstrap-api-stop-preflight.v1"
           and preflight.get("state") == "preflight-confirmed", "missing qualified preflight")
     shared = ("attempt", "resume_attempt", "config_sha256", "backend_container_id", "frontend_container_id",
               "backend_started_at", "image_id", "development_terminal_sha256", "resume_terminal_sha256",
               "compose_sha256", "failure_fence_sha256", "api_pid", "api_instance_id",
               "current_build_commit", "current_build_snapshot", "resume_process_failure_sha256")
-    if refused:
-        shared += ("unreachable_owner_sha256",)
-        _need(terminal.get("unreachable_owner_sha256") == pins["owner_sha256"]
-              and evidence.get("schema") == SCHEMA, "cold resume requires the exact local owner")
-    else:
-        _need(all("unreachable_owner_sha256" not in record for record in (inputs, preflight, terminal)),
-              "unexpected cold resume pin")
     for key in shared:
         _need(terminal.get(key) is not None and preflight.get(key) == terminal[key], "preflight binding differs: " + key)
         if key != "api_pid":
@@ -414,18 +405,21 @@ def validate(evidence, pins, runtime_records, backend, *, control=None):
           and backend.get("State", {}).get("StartedAt") == terminal["backend_started_at"], "backend incarnation differs")
 
     process, owner, fence = runtime["process_receipt"], runtime["owner"], decoded["fence"]
+    refused = stop._matches_refused_owner(before.get("error"), terminal["current_build_commit"],
+                                           terminal["current_build_snapshot"])
     if refused:
-        _need(development.get("state") == "succeeded" and resume.get("backend_package_cache_hit") is True
-              and stop._matches_refused(before.get("error"), terminal["current_build_commit"], terminal["current_build_snapshot"])
-              and resume.get("error") == stop.ADMISSION_ERROR + before["error"]
-              and before.get("api_instance_id") == terminal["api_instance_id"],
-              "cold resume cache, error or API evidence differs")
+        stop._require_refused_resume(development, resume, before["error"])
+        _need(evidence.get("schema") == SCHEMA and runtime["launch"].get("state") == "ready"
+              and all(development.get(role + "_container") == pins[role + "_container_id"]
+                      for role in ("backend", "frontend")),
+              "same-build refusal must pin the original pair and launch")
     _need(process.get("schema") == before.get("schema") == "fullmag.docker-process-tree.v1"
           and before.get("state") == "failed_outcome_retained" and process.get("state") == "shutdown_unknown"
           and process.get("api_diagnostic_only") is True and before.get("api_diagnostic_only") is True
           and not {"service_owner", "runtime_pid", "terminal_service_owner", "startup_activation"}.intersection(process)
           and not {"service_owner", "runtime_pid", "terminal_service_owner", "startup_activation"}.intersection(before)
-          and (refused or stop._matches_target_build_failure(before.get("error"))), "process is not the exact diagnostic stop")
+          and (refused or stop._matches_target_build_failure(before.get("error"))),
+          "process is not the exact diagnostic stop")
     _need(process.get("shutdown_error") == terminal.get("shutdown_error") == stop.EXPECTED_SHUTDOWN_ERROR
           and type(process.get("api_exit_code")) is int and process["api_exit_code"] == terminal.get("api_exit_code"), "unknown shutdown result differs")
     ignored = {"state", "api_exit_code", "shutdown_error"}
@@ -443,8 +437,7 @@ def validate(evidence, pins, runtime_records, backend, *, control=None):
           "LAUNCH is not the exact historical owner")
     same_build = (owner.get("build_commit"), owner.get("build_snapshot")) == (
         terminal["current_build_commit"], terminal["current_build_snapshot"])
-    _need(owner.get("target_id") == "docker-all" and same_build == refused
-          and (not refused or launch.get("state") == "ready"), "owner is not the historical build")
+    _need(owner.get("target_id") == "docker-all" and same_build == refused, "owner is not the historical build")
     _need(preflight.get("owner_pids_absent") == sorted([owner["pid"], *(child["pid"] for child in owner["children"])]), "absence proof differs from the retained owner")
     _need(fence.get("schema") == "fullmag.api-runtime-failure-fence.v1" and fence.get("stage") == "runtime_startup"
           and fence.get("reason") == before.get("error") and type(before.get("api_pid")) is int
@@ -456,4 +449,5 @@ def validate(evidence, pins, runtime_records, backend, *, control=None):
           and runtime["config"].get("target_id") == "docker-all"
           and runtime["config"].get("store_root") == "/state/runs/docker-all/session-store", "runtime store binding differs")
     validate_owner_namespace(evidence, pins, runtime_records, backend, control=control)
-    return {"frontend_started_at": resume.get("frontend_started_at"), "stop_attempt": attempt}
+    return {"frontend_started_at": resume.get("frontend_started_at"), "stop_attempt": attempt,
+            **({"same_build_refused": True} if refused else {})}

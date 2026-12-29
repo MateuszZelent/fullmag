@@ -37,7 +37,8 @@ void llg_rhs_aos(
     bool precession_enabled,
     std::vector<double> &rhs_xyz,
     double &max_rhs,
-    const std::vector<uint8_t> *magnetic_node_mask)
+    const std::vector<uint8_t> *magnetic_node_mask,
+    bool compute_max)
 {
     const size_t n = m_xyz.size() / 3u;
     rhs_xyz.resize(m_xyz.size());
@@ -82,9 +83,10 @@ void llg_rhs_aos(
         rhs_xyz[base + 1] = -gamma_bar * (precession_scale * py + alpha_i * dy);
         rhs_xyz[base + 2] = -gamma_bar * (precession_scale * pz + alpha_i * dz);
 
-        max_rhs = std::max(
-            max_rhs,
-            vector_norm3(rhs_xyz[base + 0], rhs_xyz[base + 1], rhs_xyz[base + 2]));
+        if (compute_max) {
+            max_rhs = std::max(max_rhs,
+                vector_norm3(rhs_xyz[base + 0], rhs_xyz[base + 1], rhs_xyz[base + 2]));
+        }
     }
 }
 

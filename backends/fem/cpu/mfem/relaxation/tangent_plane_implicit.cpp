@@ -384,7 +384,7 @@ bool has_active_dmi_tangent_operator(const Context &ctx)
 
 bool has_active_demag_tangent_operator(const Context &ctx)
 {
-    const size_t expected_len = static_cast<size_t>(ctx.mesh.n_nodes) * 3u;
+    const size_t expected_len = static_cast<size_t>(ctx.mesh.magnetization_dof_count()) * 3u;
     return ctx.demag.enabled &&
         (ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET ||
          ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_ROBIN ||

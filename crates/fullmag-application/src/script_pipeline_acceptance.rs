@@ -344,6 +344,105 @@ pub fn bind_scene_study_physical_state_flow(
         }
         assignments
     };
+    // A requested RF equilibrium needs the predecessor in either order.
+    // Preserve the established P2 Provided flow and standalone P1 Provided
+    // input. Explicit graph edges always take precedence.
+    let enabled: Vec<_> = study.steps.iter().enumerate()
+        .filter(|(_, s)| s.enabled && !matches!(&s.kind, StudyStepKind::Group { .. }))
+        .map(|(i, _)| i).collect();
+    if inputs.iter().any(|input| input.problem.requests_lagrange_consistent()) {
+        // V+E has the same size for both bases. Check even explicitly wired
+        // graphs before planning so a legacy state cannot enter Newton RF.
+        let by_id: BTreeMap<_, _> = inputs.iter().map(|i| (i.step_id.as_str(), &i.problem)).collect();
+        if by_id.len() != inputs.len() {
+            bail!("duplicate materialized input for Lagrange P2");
+        }
+        for (position, &index) in enabled.iter().enumerate() {
+            let step = &study.steps[index];
+            if !matches!(&step.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::FrequencyResponse }) {
+                continue;
+            }
+            let target = by_id.get(step.step_id.as_str()).copied().context("missing driven response")?;
+            if !target.requests_lagrange_consistent() {
+                continue;
+            }
+            let previous = position.checked_sub(1).map(|p| &study.steps[enabled[p]])
+                .context("lagrange_consistent RF requires an immediately preceding tangent_newton relaxation")?;
+            let source = by_id.get(previous.step_id.as_str()).copied().context("missing tangent_newton predecessor")?;
+            if !matches!(&previous.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax })
+                || !source.requests_lagrange_consistent()
+                || !source.requests_p2_magnetization()
+                || !matches!(&source.study, fullmag_ir::StudyIR::Relaxation {
+                    algorithm: fullmag_ir::RelaxationAlgorithmIR::TangentNewton, mechanics: None, ..
+                })
+                || !matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::RelaxedInitialState, include_mechanics: false, ..
+                })
+                || step.initial_state_overlay.is_some()
+                || step.inputs.iter().any(|input| !matches!(&input.source,
+                    StudyInputSource::StepOutput { step_id, port, .. }
+                        if step_id == &previous.step_id && port == "final_state"))
+            {
+                bail!("lagrange_consistent RF requires the unmodified final_state of the preceding tangent_newton relaxation");
+            }
+            validate_physical_state_predecessor(Some(source), target)?;
+        }
+    }
+    if let &[first, last] = enabled.as_slice() {
+        let start = &study.steps[first];
+        let end = &study.steps[last];
+        if assignments.is_empty()
+            && matches!(&start.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax })
+            && matches!(&end.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::FrequencyResponse })
+            && end.inputs.is_empty() && end.initial_state_overlay.is_none()
+        {
+            let by_id: BTreeMap<_, _> = inputs.iter()
+                .map(|i| (i.step_id.as_str(), &i.problem)).collect();
+            if by_id.len() != inputs.len() {
+                bail!("duplicate materialized input for relaxation and driven response");
+            }
+            let source = by_id.get(start.step_id.as_str()).copied()
+                .context("relaxation has no materialized input")?;
+            let target = by_id.get(end.step_id.as_str()).copied()
+                .context("driven response has no materialized input")?;
+            let provided_p2 = source.requests_p2_magnetization()
+                && target.requests_p2_magnetization()
+                && matches!(&source.study, fullmag_ir::StudyIR::Relaxation { .. })
+                && matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::Provided, ..
+                });
+            let relaxed = source.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && source.requests_p2_magnetization() == target.requests_p2_magnetization()
+                && matches!(&source.study, fullmag_ir::StudyIR::Relaxation {
+                    algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+                        | fullmag_ir::RelaxationAlgorithmIR::TangentNewton, mechanics: None, ..
+                })
+                && matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::RelaxedInitialState, include_mechanics: false, ..
+                });
+            if target.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && (provided_p2 || relaxed)
+            {
+                validate_physical_state_predecessor(Some(source), target)?;
+                let prior = start.step_id.clone();
+                let (ports, overlay) = physical_state_input(target, Some(&prior), &[])?;
+                if !start.outputs.iter().any(|p| p.port_id == "final_state") {
+                    study.steps[first].outputs.push(StudyOutputPort {
+                        port_id: "final_state".into(), data_kind: StudyPortDataKind::State,
+                    });
+                }
+                let response = &mut study.steps[last];
+                response.inputs = ports;
+                response.initial_state_overlay = overlay;
+                if !response.completion_dependencies.contains(&prior) {
+                    response.completion_dependencies.push(prior);
+                }
+                study.schema_version = fullmag_authoring::STUDY_PLAN_SCHEMA_VERSION.into();
+                study.validate()?;
+                return Ok(());
+            }
+        }
+    }
     if !study.steps.iter().filter(|step| step.enabled).all(|step| {
         is_physical(step) || matches!(&step.kind, StudyStepKind::Group { .. })
     }) {

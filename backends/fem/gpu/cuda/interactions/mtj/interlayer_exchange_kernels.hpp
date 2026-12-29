@@ -26,7 +26,12 @@ namespace fullmag::fem {
 
 struct Context;
 
+// Keep IEC separate from aggregate MTJ energy for exchange statistics.
+static constexpr size_t kGpuMtjIecEnergySlot = FEM_GPU_SCALAR_RESULT_SLOTS - 2u;
 static constexpr size_t kGpuMtjVariationalEnergySlot = FEM_GPU_SCALAR_RESULT_SLOTS - 1u;
+static_assert(
+    kGpuMtjIecEnergySlot == 30u && kGpuMtjIecEnergySlot + 1u == kGpuMtjVariationalEnergySlot,
+    "MTJ IEC energy slot must occupy dedicated unused scalar slot 30");
 static_assert(
     kGpuMtjVariationalEnergySlot == 31u,
     "MTJ variational energy slot must occupy dedicated unused scalar slot 31");
@@ -62,6 +67,7 @@ struct MtjSharedGpuResources {
     uint32_t *d_iec_p0 = nullptr;
     uint32_t *d_iec_p1 = nullptr;
     uint32_t *d_iec_p2 = nullptr;
+    // Six coefficients per pair, in Dunavant quadrature order.
     double *d_iec_j1 = nullptr;
     double *d_iec_j2 = nullptr;
     double *d_iec_area = nullptr;

@@ -385,6 +385,11 @@ pub fn publish_accepted_antenna_equilibrium(
         let mut temporary = tempfile::NamedTempFile::new_in(pin_parent).map_err(|cause| error(cause.to_string()))?;
         use std::io::Write;
         temporary.write_all(&pin.bytes).map_err(|cause| error(cause.to_string()))?;
+        // A stage pin is a published result. NamedTempFile masks the inherited
+        // operator ACL until we restore it on the completed file descriptor.
+        fullmag_session::result_access::publish(temporary.as_file())
+            .and_then(|()| temporary.as_file().sync_all())
+            .map_err(|cause| error(cause.to_string()))?;
         temporary.persist_noclobber(&pin_path).map_err(|cause| error(cause.to_string()))?;
     }
     if read(root, &pin.relative_path)? != pin.bytes { return Err(error("immutable equilibrium stage pin collision")); }

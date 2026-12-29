@@ -20,6 +20,7 @@
 #include "gpu/cuda/relaxation/bb_exchange_mass.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/runtime/nvtx_ranges.hpp"
 
@@ -37,6 +38,7 @@
 #include "gpu/cuda/relaxation/pgbb_kernels.hpp"
 #include "gpu/cuda/reductions/reduction_kernels.hpp"
 #include "gpu/cuda/reductions/reduction_workspace_state.hpp"
+#include "src/armijo_failure.hpp"
 #include "src/relaxation_numerics.hpp"
 
 #include <algorithm>
@@ -117,6 +119,7 @@ static_assert(
     "GPU nonlinear-CG accepted endpoint token must store every energy term");
 
 struct GpuNcgArmijoState {
+    bool last_unchanged = false;
     relaxation::EnergyDifference last_difference{};
     relaxation::EnergyDifference accepted_difference{};
     double last_increment_rhs_j = 0.0;
@@ -167,6 +170,7 @@ uint64_t ncg_solver_signature(const Context &ctx) noexcept
 uint64_t ncg_configuration_signature(const Context &ctx) noexcept
 {
     uint64_t signature = 0x94d049bb133111ebULL;
+    signature = mix_signature(signature, gpu_mtj_interfaces_signature(ctx));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.demag.enabled));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.demag.realization));
     signature = mix_signature(
@@ -730,10 +734,12 @@ bool gpu_relax_compute_effective_field_energy_gradient_and_direction(
                 stream,
                 "cudaMemcpyAsync GPU nonlinear-CG packed current metrics device->host",
                 packed_scalars.data(),
-                kGpuFinalScalarSlots + kNcgCurrentScalarTailCount,
+                gpu_mtj_any_variational_active(ctx)
+                    ? FEM_GPU_SCALAR_RESULT_SLOTS
+                    : kGpuFinalScalarSlots + kNcgCurrentScalarTailCount,
                 reason) ||
             !gpu_unpack_direct_energy_snapshot(
-                ctx, packed_scalars.data(), energy_snapshot, reason)) {
+                ctx, packed_scalars, energy_snapshot, reason)) {
             return false;
         }
         std::copy_n(
@@ -1269,6 +1275,7 @@ bool gpu_relax_retry_ncg_line_search_with_restart(
             armijo_state.last_increment_rhs_j = armijo_result.armijo_rhs_j;
             const bool trial_unchanged =
                 armijo_result.trial_active_state_unchanged;
+            armijo_state.last_unchanged = trial_unchanged;
             every_permitted_trial_unchanged =
                 every_permitted_trial_unchanged && trial_unchanged;
             if (armijo_result.refinement_attempted &&
@@ -1609,6 +1616,9 @@ int gpu_relax_nonlinear_cg_step(
     if (!gpu_relax_ncg_preflight(ctx, reason)) {
         error = reason;
         return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
+    if (!gpu_check_variational_relaxation(ctx, "GPU nonlinear-CG", error)) {
+        return FULLMAG_FEM_ERR_INVALID;
     }
 
     auto &gpu = ctx.gpu_state.device;
@@ -2037,6 +2047,7 @@ int gpu_relax_nonlinear_cg_step(
             armijo_state.last_increment_rhs_j = armijo_result.armijo_rhs_j;
             const bool trial_unchanged =
                 armijo_result.trial_active_state_unchanged;
+            armijo_state.last_unchanged = trial_unchanged;
             every_permitted_trial_unchanged =
                 every_permitted_trial_unchanged && trial_unchanged;
             if (armijo_result.refinement_attempted &&
@@ -2206,7 +2217,11 @@ int gpu_relax_nonlinear_cg_step(
         const std::string original_error =
             "GPU nonlinear-CG failed Armijo line search after " +
             std::to_string(backtracks) +
-            " backtracks; current_energy_j=" +
+            " backtracks; " +
+            relaxation::armijo_failure_summary(
+                "gpu", ctx.state.step_count, armijo_state.last_unchanged,
+                armijo_state.last_difference, armijo_state.last_increment_rhs_j) +
+            " current_energy_j=" +
             format_gpu_relax_ncg_scalar(current_energy) +
             " last_trial_energy_j=" +
             format_gpu_relax_ncg_scalar(last_trial_energy_j) +

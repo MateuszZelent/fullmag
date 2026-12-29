@@ -553,6 +553,8 @@ H_{\mathrm{ex},i}^{q}
 
 The GPU evaluates differences between neighbouring nodal values using the assembled stiffness matrix. The lumped volume and local $M_s$ set the field scale.
 
+For element-wise $M_s$, the product $M_{s,i}V_i^{\mathrm{lump}}$ is the lumped magnetic moment of the node, integrated over its adjacent elements. With periodic boundary conditions, both FEM lanes sum this moment and the exchange residual over each class of periodic nodes before dividing. This keeps the field consistent with the energy at an interface between two materials.
+
 The device energy is equivalent to the assembled quadratic form
 
 ```{math}

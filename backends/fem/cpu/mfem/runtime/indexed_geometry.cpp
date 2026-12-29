@@ -88,8 +88,8 @@ bool validate_live_geometry_context(
         error = "live MFEM geometry requires positive bounded node and cell extents";
         return false;
     }
-    if (ctx.base_plan.fe_order != 1u) {
-        error = "live MFEM geometry requires scalar H1 P1 magnetization space";
+    if (ctx.base_plan.fe_order != 1u && ctx.base_plan.fe_order != 2u) {
+        error = "live MFEM geometry requires scalar H1 P1 or P2 magnetization";
         return false;
     }
     if (!ctx.mfem_context.ready || ctx.mfem_context.mesh == nullptr ||
@@ -104,8 +104,8 @@ bool validate_live_geometry_context(
         fes->GetVDim() != 1 ||
         static_cast<std::uint64_t>(mesh->GetNV()) != expected_total_nodes ||
         static_cast<std::uint64_t>(mesh->GetNE()) != expected_total_cells ||
-        static_cast<std::uint64_t>(fes->GetNDofs()) != expected_total_nodes) {
-        error = "live MFEM geometry is not the bounded scalar P1 context mesh";
+        static_cast<std::uint64_t>(fes->GetNDofs()) != ctx.mesh.magnetization_dof_count()) {
+        error = "live MFEM geometry does not match the scalar magnetization space";
         return false;
     }
     if (ctx.mesh.n_nodes != expected_total_nodes ||

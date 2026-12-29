@@ -1698,6 +1698,7 @@ fn explicit_sampling_does_not_require_a_stage_or_drive() {
 #[test]
 fn fem_top_surface_selector_resolves_bbox_faces() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "box".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -1749,6 +1750,7 @@ fn fem_top_surface_selector_resolves_bbox_faces() {
 #[test]
 fn fem_surface_selector_rejects_unknown_bbox_face() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "box".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -1775,6 +1777,7 @@ fn fem_surface_selector_rejects_unknown_bbox_face() {
 #[test]
 fn shared_domain_segmentation_remaps_periodic_node_pairs() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "periodic_shared_domain".to_string(),
         nodes: vec![
             [10.0, 0.0, 0.0],
@@ -1832,6 +1835,7 @@ fn shared_domain_segmentation_remaps_periodic_node_pairs() {
 #[test]
 fn fem_domain_full_sampled_field_copies_by_global_node_indices() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "shared".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -1915,6 +1919,7 @@ fn fem_domain_full_sampled_field_copies_by_global_node_indices() {
 #[test]
 fn fem_domain_preset_texture_samples_final_mesh_node_order() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "shared".to_string(),
         nodes: vec![
             [0.0, 1.0, 0.0],
@@ -2006,6 +2011,7 @@ fn fem_domain_preset_texture_samples_final_mesh_node_order() {
 #[test]
 fn mesh_parts_from_shared_domain_produces_air_and_magnetic() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "shared".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2064,6 +2070,7 @@ fn mesh_parts_from_shared_domain_produces_air_and_magnetic() {
 #[test]
 fn mesh_part_node_indices_cover_air_elements_with_shared_interface_nodes() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "shared_air_interface".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2121,6 +2128,7 @@ fn mesh_part_node_indices_cover_air_elements_with_shared_interface_nodes() {
 #[test]
 fn mesh_parts_from_merged_magnetic_has_no_air() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "merged".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2163,6 +2171,7 @@ fn mesh_parts_from_merged_magnetic_has_no_air() {
 #[test]
 fn mesh_parts_bounds_are_correct() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "bounds".to_string(),
         nodes: vec![
             [-1.0, 2.0, 3.0],
@@ -2202,6 +2211,7 @@ fn mesh_parts_bounds_are_correct() {
 #[test]
 fn analyze_detects_interface_between_touching_markers() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "touching".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2258,6 +2268,7 @@ fn analyze_detects_interface_between_touching_markers() {
 #[test]
 fn reorder_shared_domain_mesh_materializes_interface_and_outer_boundary_parts() {
     let mut mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "shared_with_air".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2319,6 +2330,7 @@ fn reorder_shared_domain_mesh_materializes_interface_and_outer_boundary_parts() 
 #[test]
 fn analyze_classifies_air_nodes() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "air".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2354,6 +2366,7 @@ fn analyze_classifies_air_nodes() {
 #[test]
 fn pack_mixed_topology_keeps_each_type_connectivity_role_and_marker_together() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "mixed_pack".to_string(),
         nodes: vec![
             [3.0, 0.0, 0.0],
@@ -2469,6 +2482,7 @@ fn pack_mixed_topology_keeps_each_type_connectivity_role_and_marker_together() {
 
 fn adjacent_hex_interface_mesh(right_marker: u32) -> MeshIR {
     MeshIR {
+        quadratic_geometry: None,
         mesh_name: format!("hex_interface_{right_marker}"),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2565,6 +2579,7 @@ fn packing_preserves_air_magnetic_quad_interface_once() {
 #[test]
 fn mixed_mesh_part_slice_retains_global_ordinals_and_variable_arity() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "mixed_slice".to_string(),
         nodes: vec![[0.0, 0.0, 0.0]; 15],
         cells: fullmag_ir::FemConnectivityIR {
@@ -2637,6 +2652,7 @@ fn mixed_mesh_part_slice_retains_global_ordinals_and_variable_arity() {
 #[test]
 fn merge_mixed_meshes_preserves_input_order_and_typed_offsets() {
     let prism = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "prism".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2667,6 +2683,7 @@ fn merge_mixed_meshes_preserves_input_order_and_typed_offsets() {
         per_domain_quality: std::collections::HashMap::new(),
     };
     let pyramid = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "pyramid".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2744,6 +2761,7 @@ fn merge_mixed_meshes_preserves_input_order_and_typed_offsets() {
 #[test]
 fn validate_rejects_shared_nodes_for_now() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "touching".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2783,6 +2801,7 @@ fn validate_rejects_shared_nodes_for_now() {
 #[test]
 fn validate_accepts_shared_nodes_when_solver_supports_conformal() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "touching".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2821,6 +2840,7 @@ fn validate_accepts_shared_nodes_when_solver_supports_conformal() {
 #[test]
 fn pack_duplicates_shared_interface_nodes_per_region() {
     let mut mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "touching".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -2879,6 +2899,7 @@ fn pack_duplicates_shared_interface_nodes_per_region() {
 #[test]
 fn pack_preserves_shared_interface_nodes_within_one_object() {
     let mut mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "object_with_region".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -3018,6 +3039,7 @@ fn pack_preserves_shared_interface_nodes_within_one_object() {
 #[test]
 fn pack_merges_coincident_interface_nodes_within_one_object() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "object_region_with_duplicated_interface_nodes".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -3105,6 +3127,7 @@ fn fem_plan_maps_geometry_and_object_region_to_one_continuous_object() {
         .and_then(|assets| assets.fem_domain_mesh_asset.as_mut())
         .expect("FEM domain asset should exist");
     domain_asset.mesh = Some(MeshIR {
+        quadratic_geometry: None,
         mesh_name: "strip_with_refinement".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -3236,6 +3259,7 @@ fn fem_inherited_mesh_policy_region_does_not_change_physics_contract() {
 #[test]
 fn pack_produces_same_result_as_before() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "shared_ok".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -3330,6 +3354,44 @@ fn fdm_fft_policy_problem(fft_backend: &str) -> ProblemIR {
         common_cell_size: None,
     });
     ir
+}
+
+#[test]
+fn local_rule_cannot_be_silently_discarded_by_fdm_or_auto() {
+    let mut problem = ProblemIR::bootstrap_example();
+    problem.problem_meta.runtime_metadata.insert("mesh_workflow".into(), serde_json::json!({
+        "per_geometry": [{
+            "geometry": problem.geometry.entries[0].name(),
+            "size_fields": [{"kind": "LocalRule", "params": {
+                "id":"refinement", "name":"Refine", "enabled":true, "frame":"object",
+                "hmax":1e-9, "transition":0.0, "target":{"kind":"object"}
+            }}]
+        }]
+    }));
+    problem.backend_policy.requested_backend = BackendTarget::Auto;
+    assert_eq!(crate::validate::resolve_auto_backend(&problem), BackendTarget::Fem);
+    problem.backend_policy.requested_backend = BackendTarget::Fdm;
+    let err = plan(&problem).expect_err("FDM cannot realize local size fields");
+    assert!(err.reasons.iter().any(|reason| reason.contains("LocalRule")));
+}
+
+#[test]
+fn woodpile_auto_requires_fem_and_explicit_fdm_rejects_transformed_stack() {
+    let mut problem = ProblemIR::bootstrap_example();
+    let name = problem.geometry.entries[0].name().to_owned();
+    problem.geometry.entries[0] = fullmag_ir::GeometryEntryIR::Translate {
+        name,
+        by: [1e-8, 0.0, 0.0],
+        base: Box::new(fullmag_ir::GeometryEntryIR::Woodpile {
+            name: "stack".into(),
+            spec: fullmag_ir::WoodpileSpecIR::default(),
+        }),
+    };
+    problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Auto;
+    assert_eq!(crate::validate::resolve_auto_backend(&problem), fullmag_ir::BackendTarget::Fem);
+    problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fdm;
+    let error = plan(&problem).expect_err("woodpile has no FDM realization");
+    assert!(error.reasons.iter().any(|reason| reason.contains("Woodpile")));
 }
 
 #[test]
@@ -4445,6 +4507,7 @@ fn interlayer_exchange_unsupported_blocks_runtime_plan_with_public_kind() {
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -0.3e-3,
             j2: Some(0.0),
         },
@@ -4551,6 +4614,8 @@ fn fem_shared_domain_ir_for_magnetoelastic() -> ProblemIR {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -4565,6 +4630,7 @@ fn fem_shared_domain_ir_for_magnetoelastic() -> ProblemIR {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -4948,6 +5014,8 @@ fn fem_backend_with_mesh_asset_plans_successfully() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -4962,6 +5030,7 @@ fn fem_backend_with_mesh_asset_plans_successfully() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -5040,6 +5109,8 @@ fn fem_static_time_domain_plans_exchange_only_periodic_mesh_pairs() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -5054,6 +5125,7 @@ fn fem_static_time_domain_plans_exchange_only_periodic_mesh_pairs() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "periodic_strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -5427,6 +5499,8 @@ fn fem_backend_interfacial_dmi_defaults_interface_normal_to_z_in_strict_mode() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -5441,6 +5515,7 @@ fn fem_backend_interfacial_dmi_defaults_interface_normal_to_z_in_strict_mode() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -5503,6 +5578,8 @@ fn fem_plan_serializes_mesh_parts() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -5517,6 +5594,7 @@ fn fem_plan_serializes_mesh_parts() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -5558,6 +5636,7 @@ fn fem_plan_serializes_mesh_parts() {
 
 fn certified_airbox_test_mesh(outer_marker: u32) -> fullmag_ir::MeshIR {
     fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "strip".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -5676,6 +5755,8 @@ fn fem_backend_with_air_elements_lowers_study_universe_to_air_box_config() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -5690,6 +5771,7 @@ fn fem_backend_with_air_elements_lowers_study_universe_to_air_box_config() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -5791,6 +5873,8 @@ fn fem_backend_with_air_elements_accepts_marker_99_in_strict_mode() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -5805,6 +5889,7 @@ fn fem_backend_with_air_elements_accepts_marker_99_in_strict_mode() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -5902,6 +5987,8 @@ fn fem_backend_with_air_elements_rejects_unknown_boundary_marker_in_strict_mode(
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -5964,6 +6051,8 @@ fn fem_backend_without_air_elements_rejects_missing_shared_airbox_mesh() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -5978,6 +6067,7 @@ fn fem_backend_without_air_elements_rejects_missing_shared_airbox_mesh() {
             geometry_name: "strip".to_string(),
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -6036,6 +6126,8 @@ fn fem_backend_fredkin_koehler_demag_plans_on_body_only_mesh_without_airbox() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -6050,6 +6142,7 @@ fn fem_backend_fredkin_koehler_demag_plans_on_body_only_mesh_without_airbox() {
             geometry_name: "strip".to_string(),
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip_body_only".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -6130,6 +6223,8 @@ fn fem_backend_rejects_requested_shared_domain_without_air_elements() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -6144,6 +6239,7 @@ fn fem_backend_rejects_requested_shared_domain_without_air_elements() {
             geometry_name: "strip".to_string(),
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -6206,6 +6302,8 @@ fn fem_backend_populates_domain_frame_and_domain_mesh_mode() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -6220,6 +6318,7 @@ fn fem_backend_populates_domain_frame_and_domain_mesh_mode() {
             geometry_name: "strip".to_string(),
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -6304,6 +6403,8 @@ fn fem_backend_prefers_domain_frame_declared_universe_over_legacy_study_universe
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -6318,6 +6419,7 @@ fn fem_backend_prefers_domain_frame_declared_universe_over_legacy_study_universe
             geometry_name: "strip".to_string(),
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -6390,6 +6492,8 @@ fn fem_backend_with_mesh_source_json_plans_successfully() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -6437,6 +6541,8 @@ fn fem_backend_multibody_merges_disjoint_mesh_assets() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -6495,6 +6601,7 @@ fn fem_backend_multibody_merges_disjoint_mesh_assets() {
                 geometry_name: "free_geom".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "free".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -6515,6 +6622,7 @@ fn fem_backend_multibody_merges_disjoint_mesh_assets() {
                 geometry_name: "ref_geom".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "ref".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 2.0],
@@ -6630,6 +6738,7 @@ fn fem_backend_multibody_rejects_incompatible_cubic_anisotropy_axes() {
                 geometry_name: "strip".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -6650,6 +6759,7 @@ fn fem_backend_multibody_rejects_incompatible_cubic_anisotropy_axes() {
                 geometry_name: "second".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "second".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 2.0],
@@ -6693,6 +6803,7 @@ fn fem_plan_rejects_invalid_cubic_anisotropy_axes() {
             geometry_name: "strip".to_string(),
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -6790,6 +6901,7 @@ fn fem_plan_heterogeneous_materials_populates_region_materials_for_cuda() {
                 geometry_name: "strip".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -6810,6 +6922,7 @@ fn fem_plan_heterogeneous_materials_populates_region_materials_for_cuda() {
                 geometry_name: "second".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "second".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 2.0],
@@ -6916,6 +7029,7 @@ fn fem_plan_promotes_active_anisotropy_axis_material_for_heterogeneous_regions()
                 geometry_name: "strip".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -6936,6 +7050,7 @@ fn fem_plan_promotes_active_anisotropy_axis_material_for_heterogeneous_regions()
                 geometry_name: "cofeb_top_ring".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "cofeb_top_ring".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 2.0],
@@ -7029,6 +7144,7 @@ fn fem_plan_conformal_shared_domain_rejects_unsupported_split_contact_for_cuda()
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "touching".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -7136,6 +7252,7 @@ fn fem_plan_four_body_shared_domain_populates_region_materials_on_cuda() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "study_domain".to_string(),
                 nodes,
                 cells: fullmag_ir::FemConnectivityIR::from_tet4(elements),
@@ -7233,6 +7350,7 @@ fn attach_unit_fem_domain_mesh(ir: &mut ProblemIR) {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -8970,6 +9088,8 @@ fn single_precision_is_rejected_for_phase_one_cpu_execution() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -8984,6 +9104,7 @@ fn single_precision_is_rejected_for_phase_one_cpu_execution() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -9043,6 +9164,8 @@ fn single_precision_is_rejected_with_gpu_specific_reason_when_cuda_device_reques
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -9057,6 +9180,7 @@ fn single_precision_is_rejected_with_gpu_specific_reason_when_cuda_device_reques
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -10609,6 +10733,7 @@ fn fem_gpu_thermal_noise_plans_fixed_heun_and_rejects_adaptive_rk45() {
     assert_eq!(
         fem.thermal_seed_config,
         Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::SystemEntropy,
             seed: None,
         })
@@ -10831,6 +10956,7 @@ fn multilayer_planner_rejects_thermal_noise_until_rhs_coverage_exists() {
     assert_eq!(
         ml.thermal_seed_config,
         Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::SystemEntropy,
             seed: None,
         })
@@ -10851,6 +10977,7 @@ fn multilayer_planner_rejects_thermal_noise_until_rhs_coverage_exists() {
     assert_eq!(
         ml_term.thermal_seed_config,
         Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(77),
         })
@@ -11807,6 +11934,8 @@ fn fem_eigen_backend_with_mesh_asset_plans_successfully() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -11821,6 +11950,7 @@ fn fem_eigen_backend_with_mesh_asset_plans_successfully() {
             geometry_name: "strip".to_string(),
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -12006,6 +12136,7 @@ fn fem_eigen_carries_k0_kittel_validation_from_runtime_metadata() {
             geometry_name: "strip".to_string(),
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "uniform_layer".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -12146,6 +12277,7 @@ fn fem_eigen_allows_k0_kittel_synthetic_demag_factor_floquet_path() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "uniform_layer".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -12328,6 +12460,7 @@ fn k0_periodic_airbox_fem_eigen_ir() -> ProblemIR {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "uniform_layer_airbox".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -12894,7 +13027,7 @@ fn bdmm_resolves_complete_iec_surfaces_and_decouples_unlinked_objects() {
         source: CouplingEndpointIR::Surface { object: "free".into(), selector: "top".into() },
         target: CouplingEndpointIR::Surface { object: "ref".into(), selector: "bottom".into() },
         enabled: true,
-        parameters: CouplingParametersIR::InterlayerExchange { j1: -0.65e-3, j2: Some(-0.05e-3) },
+        parameters: CouplingParametersIR::InterlayerExchange { j1: -0.65e-3, j2: Some(-0.05e-3), binding: None },
         capability_policy: CouplingCapabilityPolicyIR::RequireRuntime,
     });
     let BackendPlanIR::FdmEigen(eigen) = plan(&problem).expect("touching IEC layers should plan").backend_plan else {
@@ -13598,6 +13731,7 @@ fn fem_eigen_shared_domain_region_samples_equilibrium_once_per_object() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip_with_region".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -13712,6 +13846,8 @@ fn fem_eigen_backend_interfacial_dmi_defaults_interface_normal_to_z_in_strict_mo
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -13726,6 +13862,7 @@ fn fem_eigen_backend_interfacial_dmi_defaults_interface_normal_to_z_in_strict_mo
             geometry_name: "strip".to_string(),
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -13811,6 +13948,8 @@ fn fem_eigen_auto_demag_resolves_to_poisson_robin_on_shared_domain_mesh_with_air
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -13825,6 +13964,7 @@ fn fem_eigen_auto_demag_resolves_to_poisson_robin_on_shared_domain_mesh_with_air
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip_air".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -13938,6 +14078,8 @@ fn fem_eigen_periodic_bc_requires_periodic_node_pairs() {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -13952,6 +14094,7 @@ fn fem_eigen_periodic_bc_requires_periodic_node_pairs() {
             geometry_name: "strip".to_string(),
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -14019,6 +14162,8 @@ fn fem_eigen_periodic_bc_with_pairs_plans_successfully() {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -14033,6 +14178,7 @@ fn fem_eigen_periodic_bc_with_pairs_plans_successfully() {
             geometry_name: "strip".to_string(),
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -14126,6 +14272,8 @@ fn fem_floquet_magnetic_fixture() -> ProblemIR {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -14140,6 +14288,7 @@ fn fem_floquet_magnetic_fixture() -> ProblemIR {
             geometry_name: "strip".to_string(),
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -14313,6 +14462,8 @@ fn fem_floquet_airbox_fixture() -> ProblemIR {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -14327,6 +14478,7 @@ fn fem_floquet_airbox_fixture() -> ProblemIR {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip_air_periodic".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -14911,6 +15063,8 @@ fn fem_eigen_floquet_dynamic_demag_explicit_gpu_single_k_nearest_contract() {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -14925,6 +15079,7 @@ fn fem_eigen_floquet_dynamic_demag_explicit_gpu_single_k_nearest_contract() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip_air_periodic_gpu".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -15154,6 +15309,8 @@ fn fem_eigen_surface_anisotropy_requires_positive_ks_and_axis() {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -15168,6 +15325,7 @@ fn fem_eigen_surface_anisotropy_requires_positive_ks_and_axis() {
             geometry_name: "strip".to_string(),
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -15413,6 +15571,7 @@ fn auto_oscillator_problem(torque: fullmag_ir::SpinTorqueModuleIR) -> ProblemIR 
             geometry_name: geometry_name.to_string(),
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: mesh_name.to_string(),
                 nodes: vec![
                     [x_offset, 0.0, 0.0],
@@ -15771,6 +15930,7 @@ fn mixed_marker_auto_oscillator_fem_plan(
 ) -> fullmag_ir::FemPlanIR {
     let mut fem = fullmag_ir::FemPlanIR::default();
     fem.mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "magnetic-plus-air".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -15942,6 +16102,90 @@ fn auto_oscillator_cpp_and_sot_masks_exclude_marker_zero_air() {
 }
 
 #[test]
+fn p2_magnetization_rejects_unmapped_samples_even_with_matching_counts_or_metadata() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 2;
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+    );
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    let BackendPlanIR::FemFrequencyResponse(response) = plan(&ir).unwrap().backend_plan else {
+        panic!("expected FEM frequency response");
+    };
+    assert_eq!(response.fe_order, 2);
+    // Planning creates only a template. A mapped predecessor must supply M0.
+    assert_eq!(response.equilibrium_magnetization.len(), 4);
+    let mut values = vec![[1., 0., 0.]; 10];
+    values[9] = [0., 1., 0.];
+    let mut p1 = ir.clone();
+    p1.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 1;
+    p1.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::SampledField { values: values[..4].to_vec() });
+    let BackendPlanIR::FemFrequencyResponse(response) = plan(&p1).unwrap().backend_plan else {
+        panic!("expected P1 FEM frequency response");
+    };
+    assert_eq!(response.equilibrium_magnetization, values[..4]);
+    ir.problem_meta.runtime_metadata.insert(
+        "p2_magnetization".into(),
+        serde_json::json!({"order":2, "vertex_count":4, "edge_count":6, "map_sha256":"sha256:fake"}),
+    );
+    for study in [
+        ir.study.clone(),
+        fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::ProjectedGradientBb).study,
+    ] {
+        ir.study = study;
+        for count in [4, 10] {
+            ir.magnets[0].initial_magnetization =
+                Some(InitialMagnetizationIR::SampledField { values: values[..count].to_vec() });
+            let validation = ir.validate().unwrap_err().join(" ");
+            assert!(validation.contains("P2") && validation.contains("sampled_field"), "{validation}");
+            let error = plan(&ir).unwrap_err().to_string();
+            assert!(error.contains("P2") && error.contains("sampled_field"), "{error}");
+        }
+    }
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"gpu"}),
+    );
+    assert!(plan(&ir).unwrap_err().to_string().contains("P2"));
+}
+
+#[test]
+fn p2_magnetization_accepts_one_uniform_tet4_cpu_relaxation_only_in_scope() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 2;
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+    );
+    ir.study = fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::ProjectedGradientBb).study;
+    let BackendPlanIR::Fem(fem) = plan(&ir).unwrap().backend_plan else { panic!("expected FEM") };
+    assert_eq!(fem.fe_order, 2);
+    assert_eq!(fem.mesh.nodes.len(), 4);
+    assert_eq!(fem.mesh.p2_tet4_dof_count().unwrap(), 10);
+    assert_eq!(fem.use_consistent_mass, Some(false));
+    ir.magnets[0].initial_magnetization = Some(InitialMagnetizationIR::PresetTexture {
+        preset_kind: "uniform".into(),
+        preset_version: 1,
+        preset_params: BTreeMap::from([("direction".into(), serde_json::json!([0., 1., 0.]))]),
+        mapping: Default::default(),
+        texture_transform: Default::default(),
+    });
+    let BackendPlanIR::Fem(exported) = plan(&ir).unwrap().backend_plan else { panic!("expected FEM") };
+    assert_eq!(exported.initial_magnetization, vec![[0., 1., 0.]; 4]);
+    ir.problem_meta.runtime_metadata.insert(
+        "mesh_workflow".into(), serde_json::json!({"fem":{"order":2}}),
+    );
+    assert!(plan(&ir).unwrap_err().to_string().contains("mesh_workflow.fem.order"));
+    ir.problem_meta.runtime_metadata.remove("mesh_workflow");
+    ir.energy_terms.push(EnergyTermIR::BulkDmi { d: 1e-3 });
+    assert!(plan(&ir).unwrap_err().to_string().contains("P2"));
+}
+
+#[test]
 fn fem_frequency_response_with_mesh_asset_plans_successfully() {
     let ir = fem_frequency_response_mesh_asset_problem();
 
@@ -16008,12 +16252,47 @@ fn fem_frequency_response_carries_m5_equilibrium_provenance_from_runtime_metadat
 }
 
 #[test]
+fn two_level_response_refuses_a_linear_fem_plan() {
+    use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
+    for (choice, key) in [
+        (Pc::BernsteinTwoLevel, "bernstein_two_level"),
+        (Pc::BernsteinPoisson, "bernstein_poisson"),
+        (Pc::BernsteinPoissonRas, "bernstein_poisson_ras"),
+        (Pc::BernsteinPoissonFp32, "bernstein_poisson_fp32"),
+    ] {
+        check_two_level_rejection(choice, key);
+    }
+}
+
+fn check_two_level_rejection(choice: fullmag_ir::FrequencyResponsePreconditionerIR, key: &str) {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    set_response_preconditioner(&mut ir, choice);
+    let err = plan(&ir).expect_err("the Bernstein correction requires curved P2");
+    assert!(err.reasons.iter().any(|r| r.contains(key)), "{err:?}");
+}
+
+fn set_response_preconditioner(ir: &mut ProblemIR, choice: fullmag_ir::FrequencyResponsePreconditionerIR) {
+    let StudyIR::FrequencyResponse { solver_policy, .. } = &mut ir.study else {
+        unreachable!()
+    };
+    *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+        method: None,
+        preconditioner: Some(choice),
+        preconditioner_workspace_bytes: None,
+        rtol: None,
+        max_iterations: None,
+        restart_iterations: None,
+    });
+}
+
+#[test]
 fn fem_frequency_response_carries_solver_policy_into_backend_plan() {
     let mut ir = fem_frequency_response_mesh_asset_problem();
     if let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut ir.study {
         *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced),
             preconditioner: Some(fullmag_ir::FrequencyResponsePreconditionerIR::BlockJacobi),
+            preconditioner_workspace_bytes: None,
             rtol: Some(1.0e-2),
             max_iterations: Some(128),
             restart_iterations: Some(32),
@@ -16039,6 +16318,23 @@ fn fem_frequency_response_carries_solver_policy_into_backend_plan() {
             assert_eq!(policy.restart_iterations, Some(32));
         }
         other => panic!("expected FemFrequencyResponse plan, got {other:?}"),
+    }
+}
+
+#[test]
+fn fem_frequency_response_rejects_nonuniform_ms_only_with_active_ku1() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.materials[0].ms_field = Some(vec![4e5, 5e5, 6e5, 8e5]);
+    let planned = plan(&ir).expect("exchange supports nodal Ms");
+    let BackendPlanIR::FemFrequencyResponse(response) = planned.backend_plan else {
+        panic!("expected FEM frequency response");
+    };
+    assert_eq!(response.material.ms_field, ir.materials[0].ms_field);
+    ir.materials[0].anisotropy_axis = Some([0., 0., 1.]);
+    for ku in [2.5e4, -2.5e4] {
+        ir.materials[0].uniaxial_anisotropy = Some(ku);
+        let err = plan(&ir).expect_err("the RF descriptor carries only one anisotropy field");
+        assert!(err.reasons.iter().any(|r| r.contains("uniform magnetic Ms")), "{err:?}");
     }
 }
 
@@ -16768,6 +17064,8 @@ fn fem_frequency_response_mesh_asset_problem() -> ProblemIR {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -16782,6 +17080,7 @@ fn fem_frequency_response_mesh_asset_problem() -> ProblemIR {
             geometry_name: "strip".to_string(),
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -16848,6 +17147,7 @@ fn fem_frequency_response_periodic_airbox_domain_problem() -> ProblemIR {
     geometry_assets.fem_domain_mesh_asset = Some(fullmag_ir::FemDomainMeshAssetIR {
         mesh_source: None,
         mesh: Some(fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "periodic_airbox_strip".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -17144,6 +17444,8 @@ fn fem_plan_fails_when_shared_domain_requested_but_no_domain_mesh_asset() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -17159,6 +17461,7 @@ fn fem_plan_fails_when_shared_domain_requested_but_no_domain_mesh_asset() {
             geometry_name: "strip".to_string(),
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -17232,6 +17535,8 @@ fn fem_plan_succeeds_when_shared_domain_has_domain_mesh_asset() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -17246,6 +17551,7 @@ fn fem_plan_succeeds_when_shared_domain_has_domain_mesh_asset() {
             geometry_name: "strip".to_string(),
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -17265,6 +17571,7 @@ fn fem_plan_succeeds_when_shared_domain_has_domain_mesh_asset() {
         // Provide the shared domain mesh asset
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "shared_domain".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -17361,6 +17668,7 @@ fn fem_plan_homogeneous_multi_body_populates_region_materials() {
                 geometry_name: "strip".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -17381,6 +17689,7 @@ fn fem_plan_homogeneous_multi_body_populates_region_materials() {
                 geometry_name: "second_geom".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "second".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 2.0],
@@ -17441,6 +17750,7 @@ fn reorder_shared_domain_mesh_preserves_per_domain_quality() {
     );
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "quality_test".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -17507,6 +17817,7 @@ fn merge_multibody_mesh_preserves_per_domain_quality() {
     );
 
     let mesh_a = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "a".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -17523,6 +17834,7 @@ fn merge_multibody_mesh_preserves_per_domain_quality() {
         per_domain_quality: q1,
     };
     let mesh_b = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "b".to_string(),
         nodes: vec![
             [0.0, 0.0, 2.0],
@@ -17557,6 +17869,7 @@ fn fem_domain_mesh_asset_accepts_optional_build_report() {
     let asset = fullmag_ir::FemDomainMeshAssetIR {
         mesh_source: None,
         mesh: Some(fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "report_test".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -17611,6 +17924,7 @@ fn fem_domain_mesh_asset_accepts_optional_build_report() {
     let asset_no_report = fullmag_ir::FemDomainMeshAssetIR {
         mesh_source: None,
         mesh: Some(fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "no_report".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -17637,6 +17951,43 @@ fn fem_domain_mesh_asset_accepts_optional_build_report() {
 // ═══════════════════════════════════════════════════════════════════════════
 // Boundary parameter passthrough regression tests
 // ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn fdm_t0_plans_volume_and_links_without_sparse_demag() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.geometry.entries = vec![GeometryEntryIR::Sphere {
+        name: "sphere".to_string(),
+        radius: 8e-9,
+    }];
+    ir.regions[0].geometry = "sphere".to_string();
+    ir.backend_policy.discretization_hints = Some(DiscretizationHintsIR {
+        fdm: Some(fullmag_ir::FdmHintsIR {
+            cell: [2e-9; 3],
+            default_cell: None,
+            per_magnet: None,
+            demag: None,
+            boundary_correction: Some("volume".to_string()),
+            boundary_phi_floor: None,
+            boundary_delta_min: None,
+            projection_policy: None,
+        }),
+        fem: None,
+        hybrid: None,
+    });
+    let planned = plan(&ir).expect("T0 sphere should plan successfully");
+    let BackendPlanIR::Fdm(fdm) = &planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    assert_eq!(fdm.boundary_correction.as_deref(), Some("volume"));
+    let bg = fdm.boundary_geometry.as_ref().unwrap();
+    let partial = |&v: &f64| v > 0.0 && v < 1.0;
+    assert!(bg.volume_fraction.iter().any(partial));
+    assert!(bg.face_link_xp.iter().any(partial));
+    assert!(bg.demag_corr_target_idx.is_empty());
+    assert!(bg.demag_corr_source_idx.is_empty());
+    assert!(bg.demag_corr_tensor.is_empty());
+    assert_eq!(bg.demag_corr_stencil_size, 0);
+}
 
 #[test]
 fn fdm_boundary_params_passthrough_phi_floor_and_delta_min() {
@@ -17935,14 +18286,46 @@ fn cylinder_axis_controls_oriented_bounds_and_containment() {
         .expect("diagonal cylinder should compile");
     let (diagonal_min, diagonal_max) =
         shape_local_bounds(&diagonal_shape).expect("diagonal bounds should be analytic");
-    let extent = (1.0_f64 * (1.0_f64 - 1.0_f64 / 3.0_f64)
-        + 4.0_f64 * 4.0_f64 / 4.0_f64 * (1.0_f64 / 3.0_f64))
-        .sqrt();
+    let extent = (2.0 + 2.0_f64.sqrt()) / 3.0_f64.sqrt();
     for component in diagonal_min.iter().chain(diagonal_max.iter()) {
         assert!((component.abs() - extent).abs() < 1e-12);
     }
     assert!(diagonal_predicate.contains([1.0, 1.0, 1.0]).unwrap());
     assert!(!diagonal_predicate.contains([2.0, -2.0, 0.0]).unwrap());
+}
+
+#[test]
+fn tilted_cylinder_bounds_and_voxels_include_the_cap_rims() {
+    let nm = 1e-9;
+    let extent = 20.0 * 2.0_f64.sqrt() * nm;
+    for axis in [[1.0, 0.0, 1.0], [-1.0, 0.0, -1.0], [1.0, 0.0, -1.0]] {
+        let shape = ir_to_shape(&GeometryEntryIR::Cylinder {
+            name: "tilted".to_string(),
+            radius: 20.0 * nm,
+            height: 40.0 * nm,
+            axis,
+        })
+        .unwrap();
+        let (min, max) = shape_local_bounds(&shape).unwrap();
+        let mut errors = Vec::new();
+        let (size, mask, cells, origin) = voxelize_shape(&shape, [nm; 3], &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        for (i, b) in [extent, 20.0 * nm, extent].into_iter().enumerate() {
+            assert!((max[i] - b).abs() < 1e-12 * b);
+            assert!((min[i] + b).abs() < 1e-12 * b);
+            assert!((origin[i] + b).abs() < 1e-12 * b);
+            assert!((size[i] - 2.0 * b).abs() < 1e-12 * b);
+        }
+        assert_eq!(cells, [57, 40, 57]);
+        let mask = mask.expect("cylinder must have a mask");
+        let index = |x: usize, z: usize| x + 57 * (20 + 40 * z);
+        // Points near the four cap rims lie outside the former 40 nm box.
+        for (x, z) in [(2, 28), (54, 28), (28, 2), (28, 54)] {
+            assert!(mask[index(x, z)], "missed rim ({x},{z}) for {axis:?}");
+        }
+        assert!(!mask[index(2, 2)]);
+        assert!(!mask[index(54, 54)]);
+    }
 }
 
 #[test]
@@ -18919,6 +19302,8 @@ fn fem_minimal_test_ir() -> ProblemIR {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -18933,6 +19318,7 @@ fn fem_minimal_test_ir() -> ProblemIR {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -19060,6 +19446,7 @@ fn valid_mixed_certificate_asset_for_version(
         cell_offsets.push(cell_nodes.len() as u32);
     }
     let mut mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "mixed-certified-reorder".to_string(),
         nodes: vec![
             [-1.0, -1.0, -1.0],
@@ -19854,6 +20241,7 @@ fn valid_pure_prism_certificate_asset_for_layers(
     let cell_count = cell_types.len();
     let facet_count = facet_types.len();
     let mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: format!("pure-prism-plan-l{layer_count}"),
         nodes,
         cells: fullmag_ir::FemConnectivityIR {
@@ -20350,6 +20738,10 @@ fn fem_planner_rejects_every_mixed_p1_execution_tuple_outside_bounded_strict_sp4
                     .and_then(|hints| hints.fem.as_mut())
                     .expect("mixed fixture has FEM hints")
                     .order = 2;
+                // Satisfy the independent P2 initialization contract so the
+                // mixed-topology gate must reject this order on its own.
+                ir.magnets[0].initial_magnetization =
+                    Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
             }
             "non_box" => {
                 ir.geometry.entries = vec![fullmag_ir::GeometryEntryIR::Cylinder {
@@ -20382,6 +20774,9 @@ fn fem_planner_rejects_every_mixed_p1_execution_tuple_outside_bounded_strict_sp4
             "case={case}: {reason}"
         );
         assert!(reason.contains("fallback=none"), "case={case}: {reason}");
+        if case == "high_order" {
+            assert!(reason.contains("fem_order_not_p1"), "{reason}");
+        }
     }
 }
 
@@ -20585,6 +20980,457 @@ fn auto_backend_rejects_mixed_fem_topology_for_all_modes_and_devices() {
             assert!(reason.contains("fallback=none"), "{reason}");
         }
     }
+}
+
+#[test]
+fn mapped_rf_planner_preserves_two_objects_in_a_common_airbox() {
+    let mut ir = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    ir.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Double;
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+    );
+    ir.study = fem_frequency_response_mesh_asset_problem().study;
+    let StudyIR::FrequencyResponse { operator, .. } = &mut ir.study else { unreachable!() };
+    operator.include_demag = true;
+    ir.energy_terms = vec![
+        EnergyTermIR::Exchange,
+        EnergyTermIR::Zeeman { b: [0.7, 0., 0.] },
+        EnergyTermIR::Demag { realization: fullmag_ir::RequestedFemDemagIR::PoissonRobin },
+    ];
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    ir.materials[0].saturation_magnetisation = 4e5;
+    ir.materials[0].exchange_stiffness = 7e-12;
+    let mut second = ir.materials[0].clone();
+    second.name = "second_material".into();
+    second.saturation_magnetisation = 8e5;
+    second.exchange_stiffness = 22e-12;
+    let mut magnet = ir.magnets[0].clone();
+    magnet.name = "second".into();
+    magnet.object_id = Some("stable_second".into());
+    magnet.region = "second".into();
+    magnet.material = second.name.clone();
+    ir.materials.push(second);
+    ir.magnets.push(magnet);
+    ir.geometry.entries.push(GeometryEntryIR::Box {
+        name: "second_geom".into(), size: [1., 1., 1.],
+    });
+    ir.regions.push(fullmag_ir::RegionIR {
+        name: "second".into(), geometry: "second_geom".into(),
+    });
+    let asset = ir.geometry_assets.as_mut().unwrap().fem_domain_mesh_asset.as_mut().unwrap();
+    asset.region_markers.push(fullmag_ir::FemDomainRegionMarkerIR {
+        geometry_name: "second_geom".into(), marker: 2,
+    });
+    // Two disjoint interior tetrahedra obtained by refining two children
+    // of the same simplex. No unqualified contact between authored bodies.
+    let mesh = asset.mesh.as_mut().unwrap();
+    mesh.nodes.truncate(4);
+    mesh.nodes.push([0.25; 3]);
+    let mut cells = vec![[0,1,4,3], [0,1,2,4]];
+    let mut markers = vec![0,0];
+    for (marker, mut inner) in [(1, [4,1,2,3]), (2, [0,4,2,3])] {
+        for k in 0..4 {
+            let v = mesh.nodes.len() as u32;
+            let centre = std::array::from_fn(|axis| {
+                inner.iter().map(|&i| 0.25 * mesh.nodes[i as usize][axis]).sum::<f64>()
+            });
+            mesh.nodes.push(centre);
+            for i in 0..4 {
+                if i != k {
+                    let mut cell = inner;
+                    cell[i] = v;
+                    cells.push(cell);
+                    markers.push(0);
+                }
+            }
+            inner[k] = v;
+        }
+        cells.push(inner);
+        markers.push(marker);
+    }
+    let mut edges = std::collections::BTreeSet::new();
+    for cell in &cells {
+        for &a in cell {
+            for &b in cell {
+                if a < b { edges.insert([a,b]); }
+            }
+        }
+    }
+    mesh.set_tet4_cells(cells);
+    mesh.element_markers = markers;
+    mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![]);
+    mesh.boundary_markers.clear();
+    complete_test_airbox_boundaries(mesh);
+    // Keep positive corner volumes for all 28 cells as well as a positive
+    // Jacobian of the quadratic map. A 20% warp inverts one air chord.
+    let map = |[x, y, z]: [f64; 3]| [12e-9 * x * (1. + 0.02 * y), 12e-9 * y, 12e-9 * z];
+    let points_m = edges.iter().map(|&[a,b]| {
+        map(std::array::from_fn(|i| (mesh.nodes[a as usize][i] + mesh.nodes[b as usize][i])*0.5))
+    }).collect();
+    mesh.nodes = mesh.nodes.iter().copied().map(map).collect();
+    mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: edges.into_iter().collect(), points_m,
+    });
+    for order in [1, 2] {
+        ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = order;
+        let BackendPlanIR::FemFrequencyResponse(rf) = plan(&ir).unwrap().backend_plan else {
+            panic!("expected FEM RF")
+        };
+        assert_eq!(rf.fe_order, order);
+        if order == 2 {
+            use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
+            let mut coupled = ir.clone();
+            let StudyIR::FrequencyResponse { frequencies_hz, .. } = &mut coupled.study else {
+                unreachable!()
+            };
+            frequencies_hz.values_hz.truncate(1);
+            for choice in [Pc::BernsteinPoisson, Pc::BernsteinPoissonRas, Pc::BernsteinPoissonFp32] {
+                set_response_preconditioner(&mut coupled, choice);
+                let error = plan(&coupled).expect_err("mixed Poisson corrections require a single magnet");
+                assert!(error.reasons.iter().any(|r| r.contains("one uniform magnetic material")), "{error:?}");
+            }
+        }
+        let dg = rf.dg0_material.as_ref().unwrap();
+        assert_eq!(dg.regions[1].object_id, "stable_second");
+        assert!(rf.material.ms_field.is_none() && rf.material.a_field.is_none());
+        let (ms, a) = dg.cell_fields(&rf.mesh, rf.material.damping).unwrap();
+        assert_eq!(ms.len(), 28);
+        for (i, &marker) in rf.mesh.element_markers.iter().enumerate() {
+            assert_eq!(ms[i], [0.,4e5,8e5][marker as usize]);
+            assert_eq!(a[i], [0.,7e-12,22e-12][marker as usize]);
+        }
+        let mut producer = ir.clone();
+        producer.study = fem_demag_relaxation_policy_ir(
+            fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
+        ).study;
+        let BackendPlanIR::Fem(relax) = plan(&producer).expect("mapped DG0 PG-BB").backend_plan else {
+            panic!("expected FEM relaxation")
+        };
+        assert_eq!(relax.mesh, rf.mesh);
+        assert_eq!(relax.fe_order, order);
+        assert_eq!(relax.external_field, rf.external_field);
+        assert_eq!(relax.demag_realization, rf.demag_realization);
+        assert_eq!(relax.air_box_config, rf.air_box_config);
+        assert_eq!(relax.exchange_bc, rf.exchange_bc);
+        assert_eq!(relax.region_materials, dg.regions);
+        assert_eq!(relax.ms_element_field.as_ref(), Some(&ms));
+        assert_eq!(relax.a_element_field.as_ref(), Some(&a));
+        let binding = fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(&relax).unwrap();
+        assert_eq!(binding.material_fingerprint, dg.material_fingerprint);
+        let mut stale = relax.clone();
+        stale.a_element_field.as_mut().unwrap()[0] += 1.0e-12;
+        assert!(fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(&stale).is_err());
+        let mut stale = relax.clone();
+        stale.material.ms_field = Some(vec![4e5; stale.mesh.nodes.len()]);
+        assert!(fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(&stale).is_err());
+        let mut bad = producer.clone();
+        bad.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(), serde_json::json!({"device":"gpu"}),
+        );
+        assert!(plan(&bad).is_err());
+        let mut bad = producer;
+        bad.study = fem_demag_relaxation_policy_ir(
+            fullmag_ir::RelaxationAlgorithmIR::NonlinearCg,
+        ).study;
+        assert!(plan(&bad).is_err());
+        let mut bad = ir.clone();
+        bad.materials[1].damping += 0.01;
+        assert!(plan(&bad).is_err());
+    }
+}
+
+#[test]
+fn mapped_rf_material_packs_cells_not_shared_vertices() {
+    use fullmag_ir::{FemMeshPartIR, FemMeshPartRole, FemMeshPartSelector as Selector};
+    let mut ir = fem_minimal_test_ir();
+    let mut mesh = ir.geometry_assets.as_ref().unwrap()
+        .fem_domain_mesh_asset.as_ref().unwrap().mesh.clone().unwrap();
+    mesh.nodes = vec![[0.,0.,0.], [1.,0.,0.], [0.,1.,0.], [0.,0.,1.], [0.,0.,-1.]];
+    mesh.set_tet4_cells(vec![[0,1,2,3], [0,2,1,4]]);
+    mesh.element_markers = vec![5, 3];
+    mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![]);
+    mesh.boundary_markers.clear();
+    mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: vec![[0,1],[0,2],[0,3],[0,4],[1,2],[1,3],[1,4],[2,3],[2,4]],
+        points_m: vec![
+            [0.5,0.,0.],[0.,0.5,0.],[0.,0.,0.5],[0.,0.,-0.5],
+            [0.7,0.5,0.],[0.5,0.,0.5],[0.5,0.,-0.5],[0.,0.5,0.5],[0.,0.5,-0.5],
+        ],
+    });
+    let template = ir.magnets[0].clone();
+    ir.magnets.clear();
+    ir.materials.clear();
+    let mut parts = Vec::new();
+    for (i, marker) in [5, 3].into_iter().enumerate() {
+        let id = format!("magnetic-{i}");
+        let mut magnet = template.clone();
+        magnet.object_id = Some(id.clone());
+        magnet.material = format!("mat-{i}");
+        magnet.name = format!("label-{i}");
+        let material = fullmag_ir::MaterialIR {
+            name: magnet.material.clone(),
+            saturation_magnetisation: [4e5, 8e5][i],
+            exchange_stiffness: [7e-12, 22e-12][i],
+            damping: 0.01,
+            ..Default::default()
+        };
+        ir.materials.push(material);
+        ir.magnets.push(magnet);
+        parts.push(FemMeshPartIR {
+            id: id.clone(), label: id.clone(), object_id: Some(id),
+            role: FemMeshPartRole::MagneticObject, geometry_id: None, material_id: None,
+            element_selector: Selector::ElementMarkerSet { markers: vec![marker] },
+            boundary_face_selector: Selector::BoundaryFaceRange { start: 0, count: 0 },
+            node_selector: Selector::NodeRange { start: 0, count: 0 },
+            boundary_face_indices: vec![], node_indices: vec![], facet_global_ordinals: vec![],
+            bounds_min: None, bounds_max: None, parent_id: None,
+        });
+    }
+    let mut malformed = mesh.clone();
+    malformed.element_markers.push(3);
+    assert!(crate::fem::mapped_rf_material(&ir, &malformed, &parts, 0.01).is_err());
+    let data = crate::fem::mapped_rf_material(&ir, &mesh, &parts, 0.01).unwrap();
+    assert_eq!(data.cell_fields(&mesh, 0.01).unwrap(), (vec![4e5, 8e5], vec![7e-12, 22e-12]));
+    assert!(data.cell_fields(&mesh, 0.05).is_err());
+    assert!(crate::fem::mapped_rf_material(&ir, &mesh, &parts[..1], 0.01).is_err());
+    parts[1].element_selector = Selector::ElementRange { start: 0, count: 2 };
+    assert!(crate::fem::mapped_rf_material(&ir, &mesh, &parts, 0.01).is_err());
+    mesh.element_markers.swap(0, 1);
+    assert!(data.cell_fields(&mesh, 0.01).is_err());
+}
+
+fn mapped_cpu_airbox_problem() -> ProblemIR {
+    let mut ir = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+    );
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    let field = 0.7734693876390623 / 2.0_f64.sqrt();
+    ir.energy_terms = vec![
+        EnergyTermIR::Exchange,
+        EnergyTermIR::Zeeman { b: [field, field, 0.] },
+        EnergyTermIR::Demag { realization: fullmag_ir::RequestedFemDemagIR::PoissonRobin },
+    ];
+    let mesh = ir.geometry_assets.as_mut().unwrap().fem_domain_mesh_asset.as_mut()
+        .unwrap().mesh.as_mut().unwrap();
+    // Four successive splits replace all four vertices of the interior cell.
+    // The surrounding twelve air tetrahedra share the same polynomial map.
+    mesh.nodes.truncate(4);
+    let mut inner = [0u32, 1, 2, 3];
+    let mut cells = Vec::new();
+    for k in 0..4 {
+        let v = mesh.nodes.len() as u32;
+        let centre = std::array::from_fn(|axis| {
+            inner.iter().map(|&i| 0.25 * mesh.nodes[i as usize][axis]).sum::<f64>()
+        });
+        mesh.nodes.push(centre);
+        for i in 0..4 {
+            if i != k {
+                let mut cell = inner;
+                cell[i] = v;
+                cells.push(cell);
+            }
+        }
+        inner[k] = v;
+    }
+    cells.push(inner);
+    let mut edges = std::collections::BTreeSet::new();
+    for cell in &cells {
+        for &a in cell {
+            for &b in cell {
+                if a < b {
+                    edges.insert([a, b]);
+                }
+            }
+        }
+    }
+    mesh.set_tet4_cells(cells);
+    mesh.element_markers = vec![0; 13];
+    mesh.element_markers[12] = 1;
+    mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![]);
+    mesh.boundary_markers.clear();
+    complete_test_airbox_boundaries(mesh);
+    let h = 12.0e-9;
+    let map = |[x, y, z]: [f64; 3]| [h*x*(1. + 0.2*y), h*y, h*z];
+    let points_m = edges.iter().map(|&[a,b]| {
+        map(std::array::from_fn(|i| (mesh.nodes[a as usize][i] + mesh.nodes[b as usize][i])*0.5))
+    }).collect();
+    mesh.nodes = mesh.nodes.iter().copied().map(map).collect();
+    mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: edges.into_iter().collect(), points_m,
+    });
+    ir
+}
+
+#[test]
+fn lagrange_cpu_p2_is_explicit_for_both_mapped_and_affine_airboxes() {
+    use fullmag_ir::{FemP2FormulationIR, RequestedFemDemagIR};
+    for (mapped, boundary) in [
+        (true, RequestedFemDemagIR::PoissonDirichlet),
+        (false, RequestedFemDemagIR::PoissonRobin),
+    ] {
+        let mut ir = mapped_cpu_airbox_problem();
+        if !mapped {
+            ir.geometry_assets.as_mut().unwrap().fem_domain_mesh_asset.as_mut().unwrap()
+                .mesh.as_mut().unwrap().quadratic_geometry = None;
+        }
+        ir.energy_terms[2] = EnergyTermIR::Demag { realization: boundary };
+        let hints = ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap();
+        hints.order = 2;
+        hints.p2_formulation = Some(FemP2FormulationIR::LagrangeConsistent);
+        ir.study = fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::TangentNewton).study;
+        let planned = plan(&ir).expect("consistent P2 equilibrium");
+        assert!(planned.provenance.notes.iter().any(|note| note.contains("lagrange_consistent")));
+        let BackendPlanIR::Fem(relax) = planned.backend_plan else { panic!("FEM") };
+        assert!(relax.is_lagrange_consistent());
+        assert_eq!(relax.use_consistent_mass, Some(true));
+
+        let mut conflicting = ir.clone();
+        conflicting.study = fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::ProjectedGradientBb).study;
+        assert!(plan(&conflicting).is_err());
+        let mut bad = ir.clone();
+        bad.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 1;
+        assert!(plan(&bad).is_err());
+        let mut bad = ir.clone();
+        bad.energy_terms.pop();
+        assert!(plan(&bad).is_err());
+
+        ir.study = fem_frequency_response_mesh_asset_problem().study;
+        let StudyIR::FrequencyResponse {
+            operator, frequencies_hz, equilibrium, solver_policy, excitation, ..
+        } = &mut ir.study else { unreachable!() };
+        operator.include_demag = true;
+        frequencies_hz.values_hz = vec![14.263e9];
+        excitation.phase_rad = 0.0;
+        *equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
+        *solver_policy = Some(serde_json::from_value(serde_json::json!({
+            "method": "lagrange_direct_fp32", "rtol": 1e-9, "max_iterations": 10
+        })).unwrap());
+        let BackendPlanIR::FemFrequencyResponse(rf) = plan(&ir).unwrap().backend_plan else {
+            panic!("expected driven P2")
+        };
+        assert!(rf.is_lagrange_consistent() && rf.supports_accepted_equilibrium());
+        assert_eq!(rf.mesh, relax.mesh);
+
+        let mut bad = ir.clone();
+        bad.problem_meta.runtime_metadata.insert(
+            "runtime_device_override".into(), serde_json::json!({"device":"gpu"}),
+        );
+        assert!(plan(&bad).is_err());
+        let mut bad = ir.clone();
+        bad.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().p2_formulation = None;
+        assert!(plan(&bad).is_err());
+        for case in 0..4 {
+            let mut bad = ir.clone();
+            let StudyIR::FrequencyResponse {
+                equilibrium, excitation, frequencies_hz, solver_policy, ..
+            } = &mut bad.study else { unreachable!() };
+            match case {
+                0 => *equilibrium = fullmag_ir::EquilibriumSourceIR::Provided,
+                1 => excitation.phase_rad = 0.3,
+                2 => frequencies_hz.values_hz.push(15e9),
+                _ => *solver_policy = None,
+            }
+            assert!(plan(&bad).is_err(), "unexpected acceptance for case {case}");
+        }
+    }
+}
+
+#[test]
+fn mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve() {
+    let mut ir = mapped_cpu_airbox_problem();
+    let eigen = ir.study.clone();
+    let mesh = ir.geometry_assets.as_ref().unwrap().fem_domain_mesh_asset.as_ref()
+        .unwrap().mesh.as_ref().unwrap();
+    let positions = mesh.quadratic_geometry.as_ref().unwrap().points_m.clone();
+    for order in [1, 2] {
+        ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = order;
+        ir.study = fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::ProjectedGradientBb).study;
+        let BackendPlanIR::Fem(relax) = plan(&ir).unwrap().backend_plan else { panic!("FEM") };
+        // The magnetic region can be packed before air during planning.
+        let packed = relax.mesh.quadratic_geometry.as_ref().unwrap();
+        assert_eq!(packed.points_m.len(), 22);
+        assert!(positions.iter().all(|p| packed.points_m.contains(p)));
+        assert_eq!(relax.fe_order, order);
+        assert_eq!(relax.use_consistent_mass, Some(false));
+        assert_eq!(relax.mfem_device_string.as_deref(), Some("cpu"));
+        assert!(relax.gpu_device_index.is_none());
+
+        ir.study = fem_frequency_response_mesh_asset_problem().study;
+        let StudyIR::FrequencyResponse { operator, frequencies_hz, .. } = &mut ir.study else {
+            unreachable!()
+        };
+        operator.include_demag = true;
+        frequencies_hz.values_hz = vec![14.263e9];
+        let BackendPlanIR::FemFrequencyResponse(rf) = plan(&ir).unwrap().backend_plan else {
+            panic!("expected driven FEM")
+        };
+        assert_eq!(rf.mesh.quadratic_geometry, relax.mesh.quadratic_geometry);
+        assert_eq!(rf.fe_order, order);
+        assert!(rf.enable_exchange && rf.enable_demag);
+        assert!(rf.solver_policy.is_none());
+        if order == 2 {
+            use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
+            let mut explicit = ir.clone();
+            for choice in [Pc::Auto, Pc::BernsteinPoisson, Pc::BernsteinPoissonRas, Pc::BernsteinPoissonFp32] {
+                set_response_preconditioner(&mut explicit, choice);
+                for budget in [None, Some(8_u64 << 30)] {
+                    let StudyIR::FrequencyResponse { solver_policy: Some(policy), .. } = &mut explicit.study else {
+                        unreachable!()
+                    };
+                    policy.preconditioner_workspace_bytes = budget;
+                    if choice == Pc::Auto && budget.is_some() {
+                        let error = plan(&explicit).expect_err("auto cannot consume a coupled workspace limit");
+                        assert!(error.reasons.iter().any(|r| r.contains("preconditioner_workspace_bytes")));
+                        continue;
+                    }
+                    let BackendPlanIR::FemFrequencyResponse(selected) = plan(&explicit).unwrap().backend_plan else {
+                        panic!("expected driven P2")
+                    };
+                    let policy = selected.solver_policy.unwrap();
+                    assert_eq!(policy.preconditioner, Some(choice));
+                    assert_eq!(policy.preconditioner_workspace_bytes, budget);
+                    assert_eq!(selected.mesh, rf.mesh);
+                }
+            }
+        }
+        let mut bad = ir.clone();
+        bad.problem_meta.runtime_metadata.insert(
+            "runtime_device_override".into(), serde_json::json!({"device":"gpu"}),
+        );
+        assert!(plan(&bad).is_err());
+        bad = ir.clone();
+        bad.energy_terms.pop();
+        assert!(plan(&bad).is_err());
+        bad = ir.clone();
+        bad.study = fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::NonlinearCg).study;
+        assert!(plan(&bad).is_err());
+        ir.study = eigen.clone();
+        assert!(plan(&ir).is_err());
+    }
+}
+
+#[test]
+fn fem_planner_rejects_unqualified_quadratic_operators_before_flattening() {
+    let ir = fem_minimal_test_ir();
+    let mut mesh = ir.geometry_assets.as_ref().unwrap()
+        .fem_domain_mesh_asset.as_ref().unwrap().mesh.clone().unwrap();
+    mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+        points_m: vec![
+            [0.625, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.5, 0.5, 0.0],
+            [0.5, 0.0, 0.5],
+            [0.0, 0.5, 0.5],
+        ],
+    });
+    let reason = crate::mesh::reject_unsupported_mixed_topology(&ir, &mesh, None).unwrap_err();
+    assert!(reason.contains("fem_quadratic_geometry_operator_unsupported"), "{reason}");
+    assert!(reason.contains("fallback=none"), "{reason}");
 }
 
 #[test]
@@ -23508,6 +24354,7 @@ mod mtj_m21_audit_plan_tests {
             global_ordinals: (0..n_facets as u64).collect(),
         };
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "m21-audit-v3".to_string(),
             nodes,
             cells,
@@ -24217,6 +25064,14 @@ mod mtj_m21_audit_plan_tests {
     }
 
     #[test]
+    fn fem_frequency_response_preserves_the_dg0_boundary() {
+        let mut ir = build_two_body_v3_problem(StackMode::TouchingConformalDg0, None);
+        ir.study = fem_frequency_response_mesh_asset_problem().study;
+        let error = plan(&ir).expect_err("mixed P1 v3 does not support magnetic frequency response");
+        assert!(error.reasons.iter().any(|r| r.contains("v3_unsupported_study")), "{error:?}");
+    }
+
+    #[test]
     fn fem_plan_eigen_conformal_v3_remaps_mesh_parts_and_preserves_dg0_jump() {
         let mut ir = build_two_body_v3_problem(StackMode::TouchingConformalDg0, None);
         ir.study = fullmag_ir::StudyIR::Eigenmodes {
@@ -24262,6 +25117,20 @@ mod mtj_m21_audit_plan_tests {
             eigen.material.ms_field.is_none() && eigen.material.a_field.is_none(),
             "conformal DG0 shared nodes must clear aliased nodal Ms/A_ex fields"
         );
+
+        // Exercise the conversion independently of the earlier public v3 scope check.
+        let mut proxy = eigen;
+        proxy.enable_exchange = false;
+        let error = crate::fem::validate_magnetic_response_material_transfer(&proxy)
+            .expect_err("elementwise Ms must survive even without exchange");
+        assert!(error.reasons.iter().any(|r| r.contains("DG0")), "{error:?}");
+        proxy.mtj_interfaces.as_mut().unwrap().ms_element_field = None;
+        crate::fem::validate_magnetic_response_material_transfer(&proxy)
+            .expect("inactive exchange does not require element coefficients");
+        proxy.enable_exchange = true;
+        let error = crate::fem::validate_magnetic_response_material_transfer(&proxy)
+            .expect_err("active elementwise exchange must survive conversion");
+        assert!(error.reasons.iter().any(|r| r.contains("DG0")), "{error:?}");
     }
 
     #[test]
@@ -24571,6 +25440,8 @@ fn fem_eigen_shared_domain_open_airbox_test_problem(periodic: bool) -> ProblemIR
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -24580,6 +25451,7 @@ fn fem_eigen_shared_domain_open_airbox_test_problem(periodic: bool) -> ProblemIR
         hybrid: None,
     });
     let mut mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: if periodic { "strip_air_pbc" } else { "strip_air_open" }.to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -25026,6 +25898,8 @@ fn fem_eigen_heterogeneous_magnets_match_relax_material_fields() {
     relax_ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -25095,6 +25969,7 @@ fn fem_eigen_heterogeneous_magnets_match_relax_material_fields() {
                 geometry_name: "strip".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -25115,6 +25990,7 @@ fn fem_eigen_heterogeneous_magnets_match_relax_material_fields() {
                 geometry_name: "second".to_string(),
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "second".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 2.0],

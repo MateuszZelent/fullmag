@@ -19,6 +19,7 @@ FIELD_NAMES = (
     "facet_global_ordinals", "facet_global_ordinals_len", "facet_markers",
     "facet_markers_len", "periodic_node_pairs", "periodic_node_pairs_len",
     "periodic_boundary_pair_markers", "periodic_boundary_pair_markers_len",
+    "geometry_edges", "geometry_edges_len", "geometry_points_m", "geometry_points_m_len",
 )
 MAGIC = b"FULLMAG_FEM_MESH_ABI_RECORD_V1"
 MAGIC_CAPACITY = 40
@@ -27,13 +28,13 @@ RECORD = struct.Struct(f"<40s10I{len(FIELD_NAMES)}Q96s")
 ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 ELF_SECTION = struct.Struct("<IIQQQQIIQQ")
 SECTION_NAME = b".fullmag_fem_abi"
-REQUIRED_MESH_VERSION = 2
-REQUIRED_MESH_SIZE = 232
+REQUIRED_MESH_VERSION = 3
+REQUIRED_MESH_SIZE = 264
 REQUIRED_FIELD_OFFSETS = dict(
-    zip(FIELD_NAMES, (0, 4, *range(8, 232, 8)), strict=True)
+    zip(FIELD_NAMES, (0, 4, *range(8, REQUIRED_MESH_SIZE, 8)), strict=True)
 )
 REQUIRED_FINGERPRINT = (
-    "fullmag:fem-mesh-desc:abi:v2:lp64:size232:typed-csr-global-ordinals"
+    "fullmag:fem-mesh-desc:abi:v3:lp64:size264:typed-csr-quadratic-geometry"
 )
 
 
@@ -128,7 +129,7 @@ def query_mesh_abi(library: Path) -> dict[str, object]:
         raise SystemExit("mesh ABI record endian tag mismatch")
     if record_reserved != 0 or layout_reserved != 0:
         raise SystemExit("mesh ABI record reserved fields must be zero")
-    if layout_version != 1 or layout_size != 360 or field_count != len(FIELD_NAMES):
+    if layout_version != 2 or layout_size != 392 or field_count != len(FIELD_NAMES):
         raise SystemExit("unsupported mesh ABI query layout version, size, or field count")
     fingerprint = zero_terminated_text(fingerprint_raw, "mesh ABI fingerprint")
     actual = {

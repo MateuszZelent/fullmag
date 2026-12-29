@@ -2073,7 +2073,10 @@ def _assert_request_matches_abrupt_retained_pins(
     request: Mapping[str, object], proof: Mapping[str, object]
 ) -> None:
     bootstrap_proof = proof.get("schema") == ABRUPT_PROOF_BOOTSTRAP_SCHEMA and "bootstrap_stop" in proof
-    if bootstrap_proof and request.get("schema_version") != TERMINAL_REQUEST_SCHEMA:
+    if bootstrap_proof and proof.get("retained_terminal_runs") is None:
+        if request.get("schema_version") != REQUEST_SCHEMA or "retained_terminal_runs" in request:
+            _fail("empty bootstrap stop requires native empty recovery v1")
+    elif bootstrap_proof and request.get("schema_version") != TERMINAL_REQUEST_SCHEMA:
         _fail("bootstrap stop proof requires native terminal recovery v3")
     if request.get("retained_terminal_runs") != proof.get("retained_terminal_runs"):
         _fail("prepared request terminal pins differ from abrupt proof")
@@ -2222,51 +2225,6 @@ def _posix_paths_overlap(left, right):
     return left == right or left in right.parents or right in left.parents
 
 
-def _wsl_host_mountpoints():
-    """Bound the local mount inventory without traversing any foreign directory."""
-    from docker_bind_overlap_probe import MAX_MOUNTINFO_BYTES, MAX_MOUNTINFO_RECORDS, _decode_mountinfo_path
-
-    with Path("/proc/self/mountinfo").open("rb") as stream:
-        raw = stream.read(MAX_MOUNTINFO_BYTES + 1)
-    if not raw.endswith(b"\n") or len(raw) > MAX_MOUNTINFO_BYTES or len(raw.splitlines()) > MAX_MOUNTINFO_RECORDS:
-        raise ValueError("WSL mount inventory is incomplete or over budget")
-    points = []
-    for line in raw.splitlines():
-        fields = line.split()
-        if len(fields) < 10 or b"-" not in fields[6:]:
-            raise ValueError("WSL mount record is incomplete")
-        path = Path(_decode_mountinfo_path(fields[4]))
-        if not path.is_absolute() or ".." in path.parts:
-            raise ValueError("WSL mountpoint is unsafe")
-        points.append(path)
-    if points.count(Path("/")) != 1:
-        raise ValueError("WSL root mount is ambiguous")
-    return [point for point in points if point != Path("/")]
-
-
-def _worktree_wsl_unc_source(control, backend, compose, source):
-    """Reuse host readmission's same-distro check and exclude nested bind aliases."""
-    from subprocess import TimeoutExpired
-    from docker_linux_host_readmission import _local_wsl_unc
-
-    if not getattr(control, "project", "").startswith("fullmag-worktree-"):
-        _fail("WSL UNC recovery requires a retained worktree")
-    state = _retained_compose_state_root(backend, compose, project=control.project)
-    try:
-        # A local path comparison is valid only on the same, unmounted
-        # root tree. An ancestor bind or a nested bind can hide an alias.
-        path = Path(_local_wsl_unc(source))
-        before = path.stat()
-        if (before.st_dev != state.stat().st_dev
-                or any(_posix_paths_overlap(point, root)
-                       for point in _wsl_host_mountpoints() for root in (state, path))
-                or not os.path.samestat(before, path.stat()) or path.resolve(strict=True) != path):
-            raise ValueError("WSL bind has an ambiguous root or nested mount")
-        return str(path)
-    except (ValueError, OSError, RuntimeError, TimeoutExpired) as error:
-        _fail("foreign WSL UNC bind has unresolved storage identity: " + str(error))
-
-
 def _read_foreign_docker_consumers(excluded):
     from docker_bind_overlap_probe import missing_inspect_ids
 
@@ -2347,6 +2305,19 @@ def _prove_foreign_windows_bind(control, backend, item, source, compose, *, prep
                   + "; absent-stopped proof: " + str(absent_error))
 
 
+def _qualify_independent_consumers(records, qualify):
+    """Bound concurrent Docker reads. Join every probe before returning or failing."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(qualify, item) for item in records]
+        try:
+            for future in futures:
+                future.result()
+        finally:
+            for future in futures:
+                future.cancel()
+
+
 def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=None, *,
                                          prove_foreign_disjoint=None, prepared_reference=None,
                                          failure_reconciliation_helpers=None, missing_owner_reconciliation=None):
@@ -2386,8 +2357,10 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
         from docker_volume_missing_owner_failure import authenticated_control_helpers
         own.update(authenticated_control_helpers(control, missing_owner_reconciliation))
     from docker_bind_overlap_probe import ForeignConsumerDisappeared
+    from threading import Lock
     records = _read_foreign_docker_consumers(own)
     missing = set()
+    missing_lock = Lock()
 
     def qualify(item):
         alias_mapping = None
@@ -2402,7 +2375,16 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
             if kind == "bind":
                 source = mount.get("Source")
                 if isinstance(source, str) and source.startswith("\\\\"):
-                    source = _worktree_wsl_unc_source(control, backend, compose, source)
+                    # Neither the UNC spelling nor a Desktop alias is a host
+                    # identity. Resolve both sides before comparing the paths.
+                    from docker_linux_host_readmission import _local_wsl_unc
+                    try:
+                        source = _local_wsl_unc(source)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        _fail("foreign WSL share is unresolved for " + str(item.get("Id")) + ": " + str(error))
+                    state = _retained_compose_state_root(backend, compose, project=control.project)
+                    if _posix_paths_overlap(PurePosixPath(source), state):
+                        _fail("a foreign Docker container references the recovery store/control/ledger")
                 if isinstance(source, str) and re.fullmatch(r"[A-Za-z]:[\\/].+", source):
                     windows_source = PureWindowsPath(source)
                     if any(kind == "bind" and isinstance(path, str)
@@ -2488,10 +2470,12 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
                         _fail("missing foreign consumer does not match the inspected ID")
                     from docker_volume_cancelled_recovery import _absence_observation
                     _absence_observation(_require_container(error.identifier, "missing foreign consumer ID"))
-                    missing.add(error.identifier)
+                    with missing_lock:
+                        missing.add(error.identifier)
                     return
                 except Exception as error:
-                    _fail("foreign Docker Desktop bind alias has unresolved storage identity: " + str(error))
+                    _fail("foreign Docker Desktop bind alias has unresolved storage identity: "
+                          + str(item.get("Id")) + " " + str(mount.get("Destination")) + ": " + str(error))
                 continue
             overlap = key in protected
             if key[0] == "bind" and isinstance(key[1], str):
@@ -2502,8 +2486,13 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
             if overlap:
                 _fail("a foreign Docker container references the recovery store/control/ledger")
 
-    for item in records:
-        qualify(item)
+    if (len(records) > 1 and prove_foreign_disjoint is None
+            and failure_reconciliation_helpers is None and missing_owner_reconciliation is None
+            and getattr(control, "identity", {}).get("checkout_kind") == "worktree"):
+        _qualify_independent_consumers(records, qualify)
+    else:
+        for item in records:
+            qualify(item)
     worktree = getattr(control, "identity", {}).get("checkout_kind") == "worktree"
     if prepared_reference is not None or missing or worktree:
         from docker_windows_bind_isolation import _container_pin as consumer_pin
@@ -2551,8 +2540,9 @@ def prepare_abrupt_stop_proof(
     if bootstrap_stop_reference is not None:
         if retained_held_manual_runs is not None or retained_attempt_histories is not None:
             _fail("bootstrap stop proof supports only terminal recovery v3")
-        expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA,
-                                   "retained_terminal_runs": retained_terminal_runs})
+        if retained_terminal_runs is not None:
+            expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA,
+                                       "retained_terminal_runs": retained_terminal_runs})
         from docker_volume_bootstrap_recovery import collect
         bootstrap = collect(control, bootstrap_stop_reference,
                             historical_namespace_reference=historical_namespace_reference)
@@ -2605,6 +2595,8 @@ def prepare_abrupt_stop_proof(
     if bootstrap is not None:
         from docker_volume_bootstrap_recovery import validate
         validated = validate(bootstrap, pins, raw_records, backend, control=control)
+        if retained_terminal_runs is None and not validated.get("same_build_refused"):
+            _fail("empty bootstrap requires an authenticated same-build refusal")
         if frontend.get("State", {}).get("StartedAt") != validated["frontend_started_at"]:
             _fail("bootstrap recovery frontend incarnation differs from failed resume")
     _assert_no_foreign_storage_consumers(control, backend, frontend, compose,
@@ -2671,9 +2663,13 @@ def validate_abrupt_stop_proof(proof, authorization, *, control=None, compose=No
     held_pins = proof.get("retained_held_manual_runs")
     history_pins = proof.get("retained_attempt_histories")
     if bootstrap_proof:
-        expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA, "retained_terminal_runs": terminal_pins})
         storage = _require_mapping(proof.get("storage_proof"), "bootstrap storage proof")
-        if storage.get("run_records") != sorted(terminal_pins, key=lambda item: item["run_id"]):
+        if terminal_pins is None:
+            if storage.get("run_records") != [] or storage.get("run_directories") != []:
+                _fail("empty bootstrap requires an empty verified store")
+        else:
+            expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA, "retained_terminal_runs": terminal_pins})
+        if storage.get("run_records") != sorted(terminal_pins or [], key=lambda item: item["run_id"]):
             _fail("bootstrap storage proof does not cover its terminal pin inventory")
     pending_pins = proof.get("retained_pending_inboxes")
     absent_pins = proof.get("retained_absent_inboxes")
@@ -2982,6 +2978,7 @@ def _load_recovery_transition(
     authorization: Mapping[str, object],
     project: str,
     compose: Mapping[str, object] | None = None,
+    *, network_failure=None,
 ) -> dict[str, object] | None:
     """Load an interrupted transition and prove its current boundary.
 
@@ -2997,6 +2994,8 @@ def _load_recovery_transition(
     root = f"{RECOVERY_RELATIVE_ROOT}/{authorization['request_id']}"
     prepared, prepared_raw = _control_json(control, root + "/prepared.json", optional=True)
     absence, absence_raw = _control_json(control, root + "/absence.json", optional=True)
+    if network_failure is not None and (prepared is None or absence is None):
+        _fail("Network retry requires the original completed pair removal")
     if prepared is None and absence is None:
         return None
     if prepared is None or prepared_raw is None:
@@ -3140,7 +3139,11 @@ def _load_recovery_transition(
         for identifier in old_ids:
             _assert_container_absent(identifier)
         network_state = _verify_network_after_removal(network_name, old_ids, project, abrupt=_is_abrupt(authorization))
-        if absence.get("network_state") != network_state:
+        if network_failure is not None:
+            from docker_container_recovery_network import verify
+            verify(control, authorization, compose, network_name, absence, absence_raw,
+                   network_state, network_failure)
+        elif absence.get("network_state") != network_state:
             _fail("recovery transition network absence proof changed")
     else:
         network_state = None
@@ -3162,6 +3165,7 @@ def _load_recovery_transition(
         "network_name": network_name,
         "present": present,
         "network_state": network_state,
+        **({"network_failure": network_failure} if network_failure is not None else {}),
     }
 
 
@@ -3279,6 +3283,8 @@ def _validate_proof_process_owner(process, owner, proof, authorization, *, contr
     records = _require_mapping(proof.get("raw_records"), "bootstrap runtime records")
     result = validate(proof.get("bootstrap_stop"), _abrupt_authorization_pins(authorization),
                       records, containers.get("backend"), control=control)
+    if proof.get("retained_terminal_runs") is None and not result.get("same_build_refused"):
+        _fail("empty bootstrap requires an authenticated same-build refusal")
     if (process != _parse_json(records["process_receipt"]["raw_utf8"].encode("utf-8"), "bootstrap process")
             or owner != _parse_json(records["owner"]["raw_utf8"].encode("utf-8"), "bootstrap owner")):
         _fail("bootstrap process/owner differ from frozen native records")
@@ -3349,7 +3355,9 @@ def _revalidate_recovery_boundary(
         _validate_pre_admission_stop_journal(journal, authorization, attempt)
 
     current_transition = _load_recovery_transition(
-        control, authorization, project, current_compose
+        control, authorization, project, current_compose,
+        **({"network_failure": transition["network_failure"]}
+           if transition is not None and "network_failure" in transition else {}),
     )
     if (transition is None) != (current_transition is None):
         _fail("recovery transition state changed before the destructive boundary")
@@ -3563,12 +3571,8 @@ def _prepared_context(toolchain: Mapping[str, object], images: Mapping[str, obje
     }
 
 
-def _recover_args(args: argparse.Namespace, selected: Path, *, native_contracts=(), include_untracked=(), compose=None) -> argparse.Namespace:
-    from docker_dev_network import retained_requested_subnet
-
+def _recover_args(args: argparse.Namespace, selected: Path, *, native_contracts=(), include_untracked=()) -> argparse.Namespace:
     result = copy.copy(args)
-    if compose is not None:
-        result.network_subnet = retained_requested_subnet(compose, getattr(args, "network_subnet", None))
     result.source_root = selected
     result.script = None
     result.profile = "dev"
@@ -3676,18 +3680,23 @@ def recover(args: argparse.Namespace) -> None:
     retained_operation = terminal.get("inputs")
     if not isinstance(retained_operation, Mapping):
         _fail("retained development attempt has no operation inputs")
+    # A same-store recovery renders a new Compose document. Preserve the
+    # authenticated private bridge so Compose cannot drop it for default IPAM.
+    # start() checks availability again at the actual creation boundary.
+    from docker_dev_network import check_requested_subnet_available, retained_requested_subnet
+    subnet = retained_requested_subnet(compose, getattr(args, "network_subnet", None))
+    if subnet is not None:
+        check_requested_subnet_available(subnet, identity["network_name"])
+        args = copy.copy(args)
+        args.network_subnet = subnet
     retained_native_contracts, retained_include_untracked = _retained_start_selections(
         args, terminal, compose
     )
-    start_args = _recover_args(
-        args, selected, compose=compose, native_contracts=retained_native_contracts,
-        include_untracked=retained_include_untracked,
-    )
-    if start_args.network_subnet is not None:
-        from docker_dev_network import check_requested_subnet_available
-        check_requested_subnet_available(start_args.network_subnet, identity["network_name"])
+    from docker_container_recovery_network import pins as network_failure_pins
+    network_failure = network_failure_pins(args)
     transition = _load_recovery_transition(
-        control, authorization, control.project, compose
+        control, authorization, control.project, compose,
+        **({"network_failure": network_failure} if network_failure is not None else {}),
     )
     if transition is None:
         backend, frontend = _inspect_pair(authorization, control.project, compose)
@@ -3774,6 +3783,7 @@ def recover(args: argparse.Namespace) -> None:
         "gpu_preflight": "PASS" if device_access == "gpu" else "NOT_REQUIRED",
         **({"native_contracts": list(retained_native_contracts)} if retained_native_contracts else {}),
         **operator_probe,
+        **({"network_failure": network_failure} if network_failure is not None else {}),
         "container_recovery": {
             "authorization_sha256": _sha256(authorization_raw),
             "stop_journal_sha256": authorization["stop_journal_sha256"],
@@ -4025,6 +4035,10 @@ def recover(args: argparse.Namespace) -> None:
             "receipt": {"image_id": authorization["old_image_id"]},
             "operator_probe_environment_record": operator_probe,
         }
+        start_args = _recover_args(
+            args, selected, native_contracts=retained_native_contracts,
+            include_untracked=retained_include_untracked,
+        )
         start_args.gpu_access = policy
         prepared = _prepared_context(toolchain, images)
         start(

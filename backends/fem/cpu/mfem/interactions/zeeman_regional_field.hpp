@@ -54,7 +54,7 @@ bool copy_regional_field_drive_plan(
 
 bool project_regional_field_drive_bases(Context &ctx, std::string &error);
 
-void materialize_regional_field_drive(Context &ctx, double evaluation_time_s);
+void materialize_regional_field_drive(Context &ctx, double evaluation_time_s, bool incoming = false);
 
 double regional_field_drive_energy(
     const Context &ctx,

@@ -5,12 +5,10 @@ import {
 import {
   INTRO_BUILD_MS,
   INTRO_CANVAS_END_MS,
-  INTRO_CREDITS_DELAY_MS,
   INTRO_DURATION_MS,
   INTRO_FADE_MS,
   INTRO_GEOMETRY_END,
   INTRO_PREMIERE_MS,
-  INTRO_STAGES,
   introGeometryTime,
   introProgress,
   introStageIndex,
@@ -21,7 +19,7 @@ import {
 const WORKER_HANDSHAKE_TIMEOUT_MS = 1400;
 const root = document.documentElement;
 const initialOverlay = document.getElementById("fm-intro");
-const replayButton = document.getElementById("fm-intro-replay");
+const replayButtons = [...document.querySelectorAll("#fm-intro-replay, [data-intro-replay]")];
 
 /** @type {HTMLElement | null} */
 const overlayTemplate = initialOverlay ? initialOverlay.cloneNode(true) : null;
@@ -252,7 +250,7 @@ function createIntroSurface(canvas, onFrame, onUnavailable) {
   };
 }
 
-function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
+function startIntroSession(overlay, { forced = false, reduced = false, opener = null } = {}) {
   overlay.toggleAttribute("data-reduced", reduced);
   root.dataset.intro = "active";
   overlay.dataset.act = "build";
@@ -260,19 +258,14 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
   document.dispatchEvent(new Event("fullmag-intro-start"));
 
   const canvas = overlay.querySelector("#fm-intro-canvas");
-  const phaseEl = overlay.querySelector("#fm-intro-phase");
-  const copyEl = overlay.querySelector(".fm-intro__copy");
-  const titleEl = overlay.querySelector("#fm-intro-title");
-  const detailEl = overlay.querySelector("#fm-intro-detail");
   const meterEl = overlay.querySelector("#fm-intro-meter");
   const progressEl = overlay.querySelector("#fm-intro-progress");
   const premiereEl = overlay.querySelector("#fm-intro-premiere");
   const premiereLogoEl = overlay.querySelector(".fm-intro__premiere-logo");
   const skipButton = overlay.querySelector("#fm-intro-skip");
   const playFullButton = overlay.querySelector("#fm-intro-play-full");
-  if (playFullButton) playFullButton.hidden = !reduced;
+  if (playFullButton) playFullButton.hidden = !reduced || window.matchMedia("(forced-colors: active)").matches;
   const controlsEl = overlay.querySelector(".fm-intro__controls");
-  const stepItems = [...overlay.querySelectorAll(".fm-intro__steps li")];
   const pauseButton = overlay.querySelector('[data-intro-action="pause"]');
 
   const events = new AbortController();
@@ -287,10 +280,8 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
   let clockArmed = false;
   let armingPending = false;
   let act = "build";
-  let creditsVisible = false;
   let closing = false;
   let closed = false;
-  let activeStage = -1;
   let lastPercent = 0;
   let lastPhase = "Reference frame";
   let lastRenderedFrames = 0;
@@ -300,42 +291,9 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
   let pointerX = 0;
   let failsafeTimer = null;
   let fallbackTickTimer = null;
-  let creditsTimer = null;
   let premiereCloseTimer = null;
 
   const startedAt = performance.now();
-
-  function applyStage(index, animateSwap) {
-    if (index === activeStage || index < 0 || index >= INTRO_STAGES.length) return;
-    activeStage = index;
-    const stage = INTRO_STAGES[index];
-    if (titleEl) titleEl.textContent = stage.title;
-    if (detailEl) detailEl.textContent = stage.detail;
-    if (copyEl) {
-      copyEl.toggleAttribute("data-unified", Boolean(stage.highlight));
-      if (animateSwap) {
-        copyEl.removeAttribute("data-swap");
-        void copyEl.offsetWidth;
-        copyEl.setAttribute("data-swap", "");
-      }
-    }
-    stepItems.forEach((item, idx) => {
-      const badge = item.querySelector("span");
-      if (idx < index) {
-        item.dataset.introStep = "done";
-        item.removeAttribute("aria-current");
-        if (badge) badge.textContent = "✓";
-      } else if (idx === index) {
-        item.dataset.introStep = "active";
-        item.setAttribute("aria-current", "step");
-        if (badge) badge.textContent = String(idx + 1);
-      } else {
-        item.dataset.introStep = "pending";
-        item.removeAttribute("aria-current");
-        if (badge) badge.textContent = String(idx + 1);
-      }
-    });
-  }
 
   function paintMeter(percent) {
     const clamped = Math.max(0, Math.min(100, Math.round(percent)));
@@ -401,7 +359,6 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
         armingPending = false;
         if (closed || document.hidden || clockArmed) return;
         clockArmed = true;
-        window.FullMagPrivacy.recordIntroPresentation();
         pushSurfaceState();
       });
     });
@@ -417,44 +374,36 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
     pointerId = null;
     dragging = false;
     paintMeter(100);
-    applyStage(INTRO_STAGES.length - 1, false);
+    if (controlsEl?.contains(document.activeElement)) skipButton?.focus({ preventScroll: true });
+    if (controlsEl) controlsEl.inert = true;
     overlay.dataset.act = "morph";
     logoTarget = measurePremiereLogoTarget() ?? logoTarget;
     syncAttributes();
     pushSurfaceState();
   }
 
-  /**
-   * Act 2: Cross-dissolve the crisp vector FullMag logo right over the completed
-   * morphed canvas infinity mark, then reveal "We are pleased to introduce FullMag",
-   * authors, and affiliations before dissolving into the website.
-   */
+  // Cross-dissolve the completed geometry into the FullMag mark.
   function enterPremiereAct() {
     if (closed || closing || (act !== "build" && act !== "morph")) return;
     act = "premiere";
     clearInterval(fallbackTickTimer);
     paintMeter(100);
-    applyStage(INTRO_STAGES.length - 1, false);
     overlay.setAttribute("data-complete", "");
     overlay.dataset.act = "premiere";
     if (premiereEl) premiereEl.setAttribute("aria-hidden", "false");
     // Freeze the completed morph=1.0 infinity frame on canvas while CSS dissolves to SVG.
     pushSurfaceState();
 
-    const revealCredits = () => {
-      if (closed || closing) return;
-      creditsVisible = true;
-      overlay.setAttribute("data-credits-visible", "");
-    };
-    if (reduced) revealCredits();
-    else creditsTimer = setTimeout(revealCredits, INTRO_CREDITS_DELAY_MS);
+    overlay.removeAttribute("aria-label");
     overlay.setAttribute("aria-labelledby", "fm-intro-premiere-brand");
     armClockAfterPresentation();
 
-    premiereCloseTimer = setTimeout(() => {
-      if (closed || closing) return;
-      void closeIntro({ immediate: reduced });
-    }, INTRO_PREMIERE_MS);
+    if (!reduced) {
+      premiereCloseTimer = setTimeout(() => {
+        if (closed || closing) return;
+        void closeIntro();
+      }, INTRO_PREMIERE_MS);
+    }
   }
 
   async function closeIntro({ immediate = false } = {}) {
@@ -463,7 +412,6 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
     act = "closing";
     clearTimeout(failsafeTimer);
     clearInterval(fallbackTickTimer);
-    clearTimeout(creditsTimer);
     clearTimeout(premiereCloseTimer);
 
     if (!immediate) {
@@ -486,6 +434,7 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
     overlay.remove();
     delete root.dataset.intro;
     setBackgroundInert(false);
+    if (opener?.isConnected) opener.focus({ preventScroll: true });
     activeSession = null;
     document.dispatchEvent(new Event("fullmag-intro-done"));
   }
@@ -507,15 +456,12 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
       lastTick = now;
       lastElapsedMs = fakeElapsed;
       paintMeter(introProgress(fakeElapsed));
-      applyStage(introStageIndex(fakeElapsed), true);
       if (fakeElapsed >= INTRO_BUILD_MS && !paused) {
         clearInterval(fallbackTickTimer);
         enterPremiereAct();
       }
     }, 60);
   }
-
-  applyStage(0, false);
   paintMeter(0);
 
   const surface = canvas && !reduced
@@ -533,13 +479,9 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
           if (!clockArmed) armClockAfterPresentation();
           if (frame.phase && frame.phase !== lastPhase) {
             lastPhase = frame.phase;
-            if (phaseEl) phaseEl.textContent = frame.phase;
           }
           if (act === "build") {
             if (typeof frame.percent === "number") paintMeter(frame.percent);
-            if (typeof frame.stageIndex === "number") {
-              applyStage(frame.stageIndex, true);
-            }
             if (frame.morphStarted && !closing && !paused && !dragging) {
               enterMorphAct();
             }
@@ -636,12 +578,11 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
   );
 
   function skipIntro() {
-    window.FullMagPrivacy.recordIntroPresentation();
     return closeIntro({ immediate: true });
   }
 
   skipButton?.addEventListener("click", skipIntro, { signal });
-  playFullButton?.addEventListener("click", replayIntro, { signal });
+  playFullButton?.addEventListener("click", () => replayIntro({ fullMotion: true, opener }), { signal });
 
   window.addEventListener(
     "keydown",
@@ -693,13 +634,13 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
   else scheduleFailsafe();
 
   syncAttributes();
+  skipButton?.focus({ preventScroll: true });
 
   return {
     skip: skipIntro,
     getState: () => ({
       active: !closed,
       act,
-      creditsVisible,
       closing,
       forced,
       reduced,
@@ -708,8 +649,6 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
       paused,
       dragging,
       percent: lastPercent,
-      stageIndex: activeStage,
-      stageTitle: INTRO_STAGES[activeStage]?.title ?? "",
       phase: lastPhase,
       elapsedMs: lastElapsedMs,
       t: lastT,
@@ -720,24 +659,25 @@ function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
   };
 }
 
-function replayIntro() {
+function replayIntro({ fullMotion = false, opener = null } = {}) {
   if (!overlayTemplate) return null;
-  if (activeSession) {
-    void activeSession.skip();
-  }
-  const existing = document.getElementById("fm-intro");
-  if (existing) existing.remove();
+  if (activeSession) void activeSession.skip();
+  document.getElementById("fm-intro")?.remove();
   const clone = overlayTemplate.cloneNode(true);
   document.body.prepend(clone);
-  activeSession = startIntroSession(clone, { forced: true });
+  const forcedColors = window.matchMedia("(forced-colors: active)").matches;
+  const reduced = forcedColors || (
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
+    !fullMotion && window.FullMagPrivacy.choice() !== "daily-full"
+  );
+  activeSession = startIntroSession(clone, { forced: true, reduced, opener });
   return activeSession;
 }
 
-if (replayButton && overlayTemplate) {
-  replayButton.hidden = false;
-  replayButton.addEventListener("click", () => {
-    replayIntro();
-  });
+for (const button of replayButtons) {
+  if (!overlayTemplate) break;
+  button.hidden = false;
+  button.addEventListener("click", () => replayIntro({ opener: button }));
 }
 
 window.__FULLMAG_SITE_INTRO__ = {
@@ -748,16 +688,13 @@ window.__FULLMAG_SITE_INTRO__ = {
       ? activeSession.getState()
       : {
           active: false,
-          seen: window.FullMagPrivacy.hasDailyIntro(),
           durationMs: INTRO_DURATION_MS,
         },
 };
 
 const decision = shouldShowIntro({
-  seen: window.FullMagPrivacy.hasDailyIntro(),
-  choice: window.FullMagPrivacy.choice(),
+  fullMotion: window.FullMagPrivacy.choice() === "daily-full",
   search: window.location.search,
-  hash: window.location.hash,
   reducedMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
   forcedColors: window.matchMedia("(forced-colors: active)").matches,
 });
@@ -766,6 +703,7 @@ if (decision.show && initialOverlay) {
   activeSession = startIntroSession(initialOverlay, {
     forced: decision.forced,
     reduced: decision.reason === "reduced-motion",
+    opener: replayButtons[0],
   });
 } else {
   if (initialOverlay) initialOverlay.remove();

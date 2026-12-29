@@ -2,6 +2,7 @@ use super::*;
 
 fn mixed_topology_fixture() -> fullmag_runner::FemMeshPayload {
     fullmag_runner::FemMeshPayload {
+        quadratic_geometry: None,
         mesh_name: "saved-geometry-mixed-test".to_string(),
         mesh_id: "saved-geometry-mixed-test".to_string(),
         nodes: vec![
@@ -111,6 +112,39 @@ fn fmmt_preflight_matches_shared_serializer_for_mixed_topology() {
         u32::from_le_bytes(body[16..20].try_into().expect("facet count bytes")),
         mesh.facets.types.len() as u32
     );
+}
+
+#[test]
+fn fmmt_preflight_counts_geometry_after_unaligned_final_marker() {
+    let mut mesh = mixed_topology_fixture();
+    mesh.cells.types.truncate(1);
+    mesh.cells.offsets.truncate(2);
+    mesh.cells.nodes.truncate(4);
+    mesh.cells.global_ordinals.clear();
+    mesh.element_markers.truncate(1);
+    mesh.facets.types.truncate(1);
+    mesh.facets.offsets.truncate(2);
+    mesh.facets.nodes.truncate(3);
+    mesh.facets.roles.truncate(1);
+    mesh.facets.global_ordinals.clear();
+    mesh.boundary_markers.truncate(1);
+    let linear = estimated_fmmt_v2_len(&mesh).unwrap();
+    assert_eq!(linear % 8, 4);
+    mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: vec![[0, 1], [0, 2], [0, 4], [1, 2], [1, 4], [2, 4]],
+        points_m: vec![
+            [0.5, 0.0, -0.125],
+            [0.5, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+            [1.0, 0.5, 0.0],
+            [0.5, 0.0, 0.5],
+            [0.5, 0.5, 0.5],
+        ],
+    });
+    let serialized = crate::field_store::serialize_fem_mesh_topology_binary_v2(&mesh).unwrap();
+    assert_eq!(serialized[4], 3);
+    assert_eq!(serialized.len(), linear + 4 + 6 * 32);
+    assert_eq!(estimated_fmmt_v2_len(&mesh).unwrap(), serialized.len());
 }
 
 #[test]

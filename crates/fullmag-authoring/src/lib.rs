@@ -8,6 +8,7 @@ mod domain_mesh_source;
 mod geometry;
 mod geometry_features;
 mod imported_surface;
+mod local_mesh_rules;
 mod material_requirements;
 mod material_source;
 mod mtj;
@@ -41,6 +42,7 @@ pub use execution_input::{
 pub use geometry::*;
 pub use geometry_features::*;
 pub use imported_surface::{parse_stl_surface, ImportedTriangleSurface, MAX_STL_FILE_BYTES, MAX_STL_TRIANGLES};
+pub use local_mesh_rules::validate_local_mesh_rules;
 pub use material_requirements::*;
 pub use material_source::*;
 pub use mtj::*;

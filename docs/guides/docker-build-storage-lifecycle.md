@@ -237,6 +237,33 @@ cache Compose, wszystkich katalogów `runs` ani dysku Docker Desktop.
 `apply=1` wymaga sprawdzenia dokładnego planu i autoryzacji; nie jest krokiem
 zwykłego restartu DEV.
 
+### Wspólny magazyn pakietów podczas startu innej grupy
+
+Start i odzyskanie pakietu używają współdzielonej blokady `.gc.lock` oraz
+wyłącznej blokady danego klucza. Gdy w logu backendu utrzymuje się
+`phase=shared-package state=waiting`, sprawdź, czy trwa konserwacja wspólnego
+magazynu albo praca nad tym samym pakietem. Sam komunikat nie rozróżnia obu
+przyczyn. Blokada magazynu pakietów jest niezależna od dziennika zasobów DEV
+i blokad sesji symulacji.
+
+W [kontroli pakietów](../../docker/all-in-one/backend_shared_store.py)
+`Store.collect` najpierw sprawdza bez czekania, czy magazyn jest wolny.
+Czyta manifesty i liczy SHA-256 pod blokadą współdzieloną. Podczas tej
+długiej fazy inna grupa może rozpocząć pracę. Następnie kontroler ponownie
+uzyskuje wyłączność i porównuje cały wykaz, tożsamość oraz metadane plików.
+Jeśli zmienił się choć jeden wpis, zajęta jest blokada albo ponowna kontrola
+przekroczyła dwie sekundy, wycofuje plan przed pierwszym przeniesieniem.
+W raporcie `fullmag.package-maintenance.v1` sprawdź też
+`shared_cache.state`. Przy `deferred-busy` raport całej operacji może mieć
+`state=succeeded`, choć sprzątanie wspólnej części odłożono.
+
+Przeniesienie do katalogu roboczego, synchronizacja katalogów i usunięcie
+dowiązań odbywają się pod blokadą wyłączną. Chroni to ponowną publikację
+prywatnego pakietu wskazującego na te same pliki. Dwie sekundy ograniczają
+czas kwalifikacji do usunięcia. Pojedyncze wywołanie systemowe, synchronizacja
+i usunięcie mogą trwać dłużej. Starszy obraz może nadal trzymać wyłączność
+przez cały odczyt. Nie kasuj pliku blokady ani nie przerywaj cudzej operacji.
+
 ## 5. Miejsce na dysku i bezpieczne utrzymanie
 
 Sprawdzamy osobno fizyczny wolny dysk hosta, wolne miejsce na dysku danych
@@ -272,6 +299,102 @@ Nie używamy globalnego `docker system prune`, usuwania volumes ani kasowania
 `target` jako rutynowego odzyskiwania miejsca. Skill
 `fullmag-build-stage-cleanup` nie był dostępny podczas tego audytu; zastosowano
 reguły retencji z build-storage governance, bez usuwania danych użytkownika.
+
+### Osierocony marker `active` przy zamykaniu worktree
+
+Każda operacja na wolumenie `fullmag-build-control-*` zapisuje plik
+`/control/active` z identyfikatorem próby. Usuwa go helper
+`fullmag-control-<próba>` po zapisaniu wyniku. Restart Dockera albo usunięcie
+helpera w trakcie pracy pozostawia marker bez właściciela. Taki marker blokuje
+każdą następną operację grupy, także wycofanie cache.
+
+`just worktree-close` odczytuje marker przed usunięciem pierwszego kontenera.
+Jeżeli marker istnieje, polecenie kończy się błędem i niczego nie zmienia.
+Komunikat podaje próbę, fazę, stan receiptu i następny krok. Ponawianie
+`worktree-close` nie pomoże. Ten sam opis zwraca helper blokady, gdy marker
+zatrzyma inną operację, na przykład `worktree-finish`.
+
+| Stan grupy | Następny krok |
+| --- | --- |
+| Helper próby istnieje | Operacja może nadal trwać. Poczekaj na wynik; bez klienta użyj naprawy dla tej fazy. Nie zatrzymuj helpera przez Dockera |
+| Brak helpera, kontenery `backend`/`frontend` istnieją, faza `iteration` lub `activation` | Zachowaj kontenery i użyj `docker-dev-reconcile-offline` |
+| Jak wyżej, faza `development`, `resume` lub `verification` | Zachowaj kontenery i użyj odpowiednio `docker-dev-reconcile-development`, `docker-dev-reconcile-resume` lub `docker-dev-reconcile-interrupted-verification` |
+| Jak wyżej, faza `toolchain` lub `image-*` | Żadna naprawa nie korzysta z tych kontenerów. Przy zamykaniu worktree zatrzymaj i usuń dokładnie wymienione kontenery bez `--force`, potem użyj naprawy poniżej |
+| Brak helpera i wszystkich kontenerów grupy | `docker-dev-reconcile-orphaned-lease` |
+
+Naprawę uruchom z checkoutu, który zawiera tę receptę. Pierwszy argument
+wskazuje zamykany worktree. Pierwsze polecenie jest podglądem tylko do odczytu:
+
+```bash
+just docker-dev-reconcile-orphaned-lease <worktree> <próba>
+```
+
+```bash
+just docker-dev-reconcile-orphaned-lease <worktree> <próba> true <plan_sha256-z-podglądu>
+```
+
+Podgląd i wykonanie wymagają, aby:
+
+- żaden kontener, także zatrzymany, nie używał wolumenu ani nie należał do grupy;
+- kontener `fullmag-control-<próba>` nie istniał;
+- próba miała dokładnie jedną fazę z listy `toolchain`, `image-dev`,
+  `image-backend`, `development`, `resume`, `iteration`, `verification`;
+- receipt, jeśli istnieje, należał do tej próby, grupy i wolumenu;
+- dla `toolchain` i `image-*` nie trwał żaden build BuildKit, również innej
+  grupy. BuildKit działa w demonie, więc brak kontenera nie dowodzi końca buildu.
+
+Plan przypina SHA-256 markera, `receipt.json`, `terminal.json` i `build.log`.
+Wykonanie zajmuje istniejący `operation.lock`, ponownie sprawdza kontenery
+i piny, a następnie usuwa wyłącznie ten marker. Każda zmiana od podglądu
+oznacza odmowę i wymaga nowego podglądu. Log i receipty próby pozostają bez
+zmian, a jej wynik nadal jest nieznany. Plan i potwierdzenie trafiają do
+`orphaned-lease/<próba>/<plan_sha256>/` w tym samym wolumenie. Po przerwaniu
+powtórz to samo polecenie z tym samym planem.
+
+Naprawa nie uruchamia usług, nie ponawia próby i nie potwierdza stanu sesji
+ani solvera. Fazy `activation` i `cache-retirement` są wyłączone: pierwsza może
+mieć przyjęty run, druga częściowo usunięte cache. Dla worktree bez plików
+Compose podaj jako piąty argument lokalny obraz `sha256:<id>`.
+
+To osobna recepta, a nie tryb `docker-dev-reconcile-offline`. Tamta naprawa
+potwierdza zatrzymaną parę usług i dopuszcza jej odtworzenie, więc nie może
+działać bez tych kontenerów. Kontrakt sprawdza
+[`test_docker_orphaned_lease.py`](../../scripts/test_docker_orphaned_lease.py)
+na katalogu tymczasowym i atrapie Dockera. Działanie na rzeczywistym wolumenie:
+**NOT VERIFIED**.
+
+### Marker `active` w `just worktree-gc`
+
+`just worktree-gc` odczytuje `/control/active` przed usunięciem czegokolwiek
+z grupy, która ma wolumen `fullmag-build-control-*`. Odczyt działa tak samo
+w podglądzie i przy `apply=true`. Korzysta z krótkiego kontenera pomocniczego
+z montowaniem tylko do odczytu. Grupy działające, zablokowane, z niezapisanymi
+zmianami lub niezmergowane są chronione wcześniej, więc ich marker nie jest czytany.
+
+Jeżeli grupa musi pozostać, `worktree-gc` nie zmienia jej kontenerów, wolumenów,
+obrazów, katalogów efemerycznych, worktree ani brancha. Pozostałe grupy są
+sprzątane dalej. Pole `retained` raportu podaje zasoby grupy, przyczynę
+(`reason`), opis (`detail`) i następny krok (`next_step`):
+
+| `reason` | Znaczenie | Następny krok |
+| --- | --- | --- |
+| `active-control-lease` | Marker istnieje. `detail` podaje próbę, fazę, stan receiptu i naprawę | Wykonaj wskazaną naprawę, potem powtórz podgląd |
+| `control-lease-unreadable` | Markera nie dało się odczytać, na przykład checkout nie ma plików Compose | Usuń przyczynę z `detail` albo zamknij ten worktree z jawnym obrazem helpera |
+| `control-volume-without-checkout` | Katalog worktree nie istnieje. Tożsamości Compose nie można ustalić, więc marker nie jest czytany, a próba i faza są nieznane | Odtwórz worktree pod pierwotną ścieżką i uruchom tam `just worktree-close` |
+
+Nazwa grupy zależy od ścieżki worktree, dlatego odtworzenie wymaga tej samej
+ścieżki. `next_step` podaje ją, jeżeli zachował się wpis w rejestrze `index`.
+Gdy rejestr potwierdza zakończone wycofanie cache, żaden krok nie jest potrzebny.
+
+`worktree-gc` nie usuwa więc już żadnego wolumenu control bez checkoutu, także po
+poprawnym `worktree-close`. Taki wolumen może zawierać jedyne rekordy control
+i ledger. Jego usunięcie wymaga osobnej decyzji. Osierocone grupy bez wolumenu
+control są sprzątane jak dotychczas. Gdy Docker nie zwróci listy wolumenów,
+polecenie kończy się błędem i niczego nie zmienia.
+
+Kontrakt sprawdza
+[`test_worktree_lifecycle.py`](../../scripts/test_worktree_lifecycle.py)
+na atrapie Dockera. Działanie na rzeczywistych wolumenach: **NOT VERIFIED**.
 
 ## 6. Wynik weryfikacji 18.10.2026
 

@@ -23,6 +23,10 @@ import {
   type StudyPipelineTreeNode,
 } from "@/shared/domain/study/studyStageSource";
 import {
+  PCSS_DEFAULT_MEMORY_GB,
+  PCSS_DEFAULT_NUM_CPUS,
+} from "@/shared/compute/pcssResourceLimits";
+import {
   computeEffectiveSweepParallelism,
   computeSweepAxisCaseCount,
   inferSweepInvalidationScope,
@@ -133,8 +137,8 @@ export function createDefaultRemoteEnginePolicy(
     pcss_defaults: {
       partition: "proxima",
       requested_device: "gpu",
-      num_cpus: 8,
-      memory_gb: 32,
+      num_cpus: PCSS_DEFAULT_NUM_CPUS,
+      memory_gb: PCSS_DEFAULT_MEMORY_GB,
       reserved_duration_minutes: 240,
       idle_auto_release_minutes: 60,
       pool_max_workers: 4,
@@ -226,11 +230,13 @@ export interface StudyDagStageItem {
   readonly stage_kind: string;
   readonly enabled: boolean;
   readonly grouped: boolean;
+  readonly macro: boolean;
 }
 
 const PIPELINE_CONFIG_KIND_SET = new Set(
   FALLBACK_STAGE_CATALOG.pipeline_input_nodes.map((n) => n.stage_kind),
 );
+const RUNNER_UNSUPPORTED_CONTROL_KINDS = new Set(["change_device", "save_state", "load_state", "export"]);
 
 function normalizeStageKindForUi(raw: string): string {
   const lower = raw.trim().toLowerCase();
@@ -264,6 +270,23 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
 }
 
+function unsupportedRunnerNodeReason(node: unknown): "macro" | "control" | null {
+  const stage = record(node);
+  if (stage.enabled === false) return null;
+  if (stage.node_kind === "macro" || typeof stage.macro_kind === "string") return "macro";
+  const rawKind = typeof stage.kind === "string" ? stage.kind : stage.stage_kind;
+  if (typeof rawKind === "string" && RUNNER_UNSUPPORTED_CONTROL_KINDS.has(normalizeStageKindForUi(rawKind))) {
+    return "control";
+  }
+  if (Array.isArray(stage.children)) {
+    for (const child of stage.children) {
+      const reason = unsupportedRunnerNodeReason(child);
+      if (reason) return reason;
+    }
+  }
+  return null;
+}
+
 /** Match the committed SceneDocument, including legacy flat studies. */
 export function extractStudyDagStages(scene: unknown): readonly StudyDagStageItem[] {
   const root = record(scene);
@@ -291,6 +314,7 @@ export function extractStudyDagStages(scene: unknown): readonly StudyDagStageIte
         stage_kind: kind,
         enabled: true,
         grouped,
+        macro: (!flat && stage.node_kind === "macro") || typeof stage.macro_kind === "string",
       });
     });
   };
@@ -342,8 +366,18 @@ export function runnerStudyProblem(
   if (study.requested_mode != null && study.requested_mode !== "strict") {
     return "Shared runners require strict execution mode.";
   }
-  if (extractStudyDagStages(scene).some(stage => stage.grouped || !["relax", "run"].includes(stage.stage_kind))) {
-    return "Shared runners support a sequence of Relax and Run stages without groups.";
+  const pipeline = record(study.study_pipeline);
+  const nodes = Array.isArray(pipeline.nodes)
+    ? pipeline.nodes
+    : Array.isArray(study.stages) ? study.stages : [];
+  for (const node of nodes) {
+    const reason = unsupportedRunnerNodeReason(node);
+    if (reason === "macro") {
+      return "Shared runners do not support study macro stages yet. Expand the macro into supported primitive stages first.";
+    }
+    if (reason === "control") {
+      return "Shared runners do not support runtime device changes, state I/O or artifact export directives yet.";
+    }
   }
   return null;
 }
@@ -392,7 +426,7 @@ export function studyMode(policy: RemoteEnginePolicy, stages: readonly StudyDagS
 }
 
 export function canSplitStudy(stages: readonly StudyDagStageItem[]): boolean {
-  return stages.length >= 2 && stages.every((s) => !s.grouped && ["relax", "run"].includes(s.stage_kind));
+  return stages.length >= 2 && stages.every((s) => !s.grouped && !s.macro && ["relax", "run"].includes(s.stage_kind));
 }
 
 export function setStudyRouting(

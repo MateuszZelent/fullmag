@@ -11,16 +11,6 @@ from docker_build_control import BuildControlError
 
 
 class DirectFailureTests(unittest.TestCase):
-    def test_refused_cold_resume_needs_all_operator_pins(self):
-        args = SimpleNamespace(resume_attempt='a'*32, unreachable_owner_sha256='1'*64,
-                               resume_terminal_sha256='2'*64, process_receipt_sha256='3'*64)
-        self.assertEqual(stop._validate_failure_origin(args), 'resume')
-        for field in ('resume_attempt', 'unreachable_owner_sha256', 'resume_terminal_sha256',
-                      'process_receipt_sha256'):
-            for value in (None, '', 'not-a-pin'):
-                with self.subTest(field=field, value=value), self.assertRaises(BuildControlError):
-                    stop._validate_failure_origin(SimpleNamespace(**{**vars(args), field: value}))
-
     def setUp(self):
         self.control = SimpleNamespace(project='project', volume='volume', namespace='')
         self.process = {'error': stop.TARGET_BUILD_ERROR_PREFIX + ' build\n' + stop.TARGET_BUILD_ERROR_SUFFIX}
@@ -59,6 +49,24 @@ class DirectFailureTests(unittest.TestCase):
         with patch.object(stop, '_read_raw', side_effect=read):
             return stop._validate_development_failure(self.args, self.control, Path('/source'),
                 previous, previous['inputs'], raw, self.process_raw)
+
+    def test_api_worker_tid_is_not_a_previous_process_leader(self):
+        import os
+        import threading
+        import sys
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux thread groups require procfs")
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(threading.get_native_id).result()
+            api = os.getpid()
+            self.assertTrue(stop._historical_process_absent(worker, api))
+            self.assertFalse(stop._historical_process_absent(api, api))
+            self.assertFalse(stop._historical_process_absent(worker, os.getppid()))
+            self.assertFalse(stop._historical_process_absent(os.getppid(), api))
+            self.assertFalse(stop._historical_process_absent(0, api))
+            self.assertFalse(stop._historical_process_absent(True, api))
+        compile(stop._probe_script(), "<bootstrap guest>", "exec")
 
     def test_actual_admission_envelope_accepts_real_sidecars(self):
         result = self.validate()

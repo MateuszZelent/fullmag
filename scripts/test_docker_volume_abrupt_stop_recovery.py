@@ -87,6 +87,187 @@ class AbruptStopTests(unittest.TestCase):
             'abrupt_stop_proof': 'verification/abrupt-proof.json', 'abrupt_stop_proof_sha256': r._sha256(r._canonical(proof))})
         return proof, auth, compose
 
+    def test_bulk_inspect_only_retries_confirmed_inventory_loss(self):
+        survivor = "a" * 64
+        def stdout(data):
+            return SimpleNamespace(stdout=data.encode())
+        def listed(missing):
+            return stdout(survivor + "\n" + missing)
+        def lost(identifier):
+            return r.BuildControlError("error: no such object: " + identifier)
+        responses = []
+        for digit in "123":
+            identifier = digit * 64
+            responses.extend([listed(identifier), lost(identifier), stdout(survivor)])
+        responses.extend([stdout(survivor), stdout(json.dumps([{"Id": survivor}]))])
+        with patch.object(r, "docker_capture", side_effect=responses):
+            self.assertEqual(r._read_foreign_docker_consumers(set()), [{"Id": survivor}])
+        for failure, after in ((r.BuildControlError("permission denied"), stdout(survivor)),
+                               (lost("1"*64), listed("1"*64)), (lost("2"*64), stdout(survivor))):
+            with patch.object(r, "docker_capture", side_effect=[listed("1"*64), failure, after]), \
+                 self.assertRaises(r.BuildControlError):
+                r._read_foreign_docker_consumers(set())
+
+    def test_disappeared_alias_requires_exact_absence_and_a_fresh_inventory(self):
+        from docker_bind_overlap_probe import ForeignConsumerDisappeared
+
+        proof, _, compose = self.fixture()
+        backend, frontend = proof['containers'].values()
+        control = SimpleNamespace(project="fullmag-worktree-selected")
+        def consumer(digit):
+            item = copy.deepcopy(backend)
+            item.update(Id=digit*64, Mounts=[{'Type': 'bind', 'Destination': '/data',
+                 'Source': '/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/' + digit*64}])
+            item["State"].update(OOMKilled=False, Dead=False, Error='')
+            return item
+        live, gone, new = map(consumer, 'def')
+        observed = []
+        def check(item, alias):
+            observed.append(item['Id'])
+            if item is gone:
+                raise ForeignConsumerDisappeared(item['Id'])
+            return _typed_foreign_alias_proof(alias, item['Id'])
+        def run():
+            r._assert_no_foreign_storage_consumers(
+                control, backend, frontend, compose, prove_foreign_disjoint=check)
+        changed = dict(live, RestartCount=1)
+        with patch('docker_foreign_bind_identity.canonical_bind_sources', return_value=None), \
+             patch('docker_volume_cancelled_recovery._absence_observation') as absent, \
+             patch.object(r, "_read_foreign_docker_consumers") as read:
+            read.side_effect = [[live, gone], [changed, new], [changed, new]]
+            run()
+            self.assertEqual(observed, [live['Id'], gone['Id'], live['Id'], new['Id']])
+            absent.assert_called_once_with(gone['Id'])
+            read.side_effect = [[gone], [gone]]
+            with self.assertRaisesRegex(r.ContainerRecoveryError, 'reappeared'):
+                run()
+            overlap = copy.deepcopy(new)
+            overlap['Mounts'][0]['Source'] = backend['Mounts'][0]['Source']
+            read.side_effect = [[gone], [overlap]]
+            with self.assertRaisesRegex(r.ContainerRecoveryError, "control/ledger"):
+                run()
+            read.side_effect = [[gone]]
+            absent.side_effect = r.BuildControlError("absence not confirmed")
+            with self.assertRaisesRegex(r.BuildControlError, 'absence not confirmed'):
+                run()
+
+    def test_terminal_batch_bounds_unique_outputs_by_verified_inventory(self):
+        # Exercise the helper's actual accounting loop with synthetic object
+        # lengths. The neighbouring tests read and hash real sparse files.
+        import textwrap
+
+        function = ast.parse(inspect.getsource(r._ledger_and_store_snapshot))
+        script = next(node.value.value for node in ast.walk(function)
+                      if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                      and isinstance(node.value.value, str)
+                      and any(isinstance(t, ast.Name) and t.id == "script" for t in node.targets))
+        start = script.index("    remaining_outputs=")
+        end = script.index("# This binds the discovery pins", start)
+        code = compile(textwrap.dedent(script[start:end]), "<terminal-output-accounting>", "exec")
+
+        def consume(run_count, sizes):
+            def charge(path, ref, remaining, object_limit=128 * 2**20):
+                if sizes[ref] > min(object_limit, remaining):
+                    raise ValueError("Exceeded simulated budget")
+                return sizes[ref]
+
+            env = dict(store=Path("cas"), run_records=list(range(run_count)),
+                       final_states=set(sizes), field_payloads={"field", "shared"},
+                       referenced={"shared"}, hash_cas_object=charge)
+            exec(code, env)
+            return env["remaining_outputs"]
+
+        for runs, count in ((1, 8), (2, 16), (4, 32), (9, 32), (128, 32)):
+            with self.subTest(runs=runs):
+                sizes = {str(i): 256 * 2**20 for i in range(count - 1)}
+                sizes.update(field=128 * 2**20, last=128 * 2**20)
+                self.assertEqual(consume(runs, sizes), 0)
+                with self.assertRaisesRegex(ValueError, "budget"):
+                    consume(runs, dict(sizes, extra=1))
+
+    def test_terminal_state_has_a_separate_bounded_streaming_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state, ledger = root / 'state', root / 'ledger'
+            ledger.mkdir()
+            (ledger / 'WRITER.lock').touch()
+            (ledger / 'HOST_RESOURCE_LEDGER.json').write_text('{"policy":{},"reservations":[]}')
+            store = state / 'runs/docker-all/session-store'
+            run = store / 'runs/run-1'
+            (store / 'objects/pins').mkdir(parents=True)
+            cas = store / 'objects/sha256'
+            cas.mkdir()
+            leases = run / 'resource_leases/cpu'
+            leases.mkdir(parents=True)
+            claim = dict(task_id='task-1', attempt_id='attempt-1', ownership_epoch=1)
+            lease = dict(claim, schema_version='resource_lease.v1', resource_id='cpu',
+                         run_id='run-1', state='released', heartbeat_sequence=1)
+            (leases / 'lease.json').write_text(json.dumps(lease))
+            task = dict(claim, resource_id='cpu', lifecycle='succeeded', artifact_ids=['result'])
+            backend = {'Image': 'sha256:' + 'd'*64, 'Mounts': [
+                {'Type':'bind', 'Source':str(state), 'Destination':'/state', 'RW':True},
+                {'Type':'bind', 'Source':str(root), 'Destination':'/host-ledger', 'RW':True}]}
+
+            def execute(argv, **kwargs):
+                script = argv[-2].replace("pathlib.Path('/state/runs/docker-all/session-store')", repr_path(store))
+                script = script.replace("pathlib.Path('/host-ledger/ledger')", repr_path(ledger))
+                return subprocess.run([sys.executable, '-B', '-c', script, argv[-1]], capture_output=True)
+
+            def repr_path(path):
+                return 'pathlib.Path(' + repr(str(path)) + ')'
+
+            def snapshot(*, port='final_state', kind='state', shared=False, corrupt=False, size=129, source=None):
+                chunk = bytes(1024 * 1024)
+                digest = hashlib.sha256()
+                for _ in range(size):
+                    digest.update(chunk)
+                ref = digest.hexdigest()
+                with (cas / ref).open('wb') as stream:
+                    stream.truncate(size * len(chunk))
+                    if corrupt:
+                        stream.write(b'x')
+                output = dict(step_id='step-1', case_id='default', port_id=port)
+                entry = dict(claim, artifact_id='result', artifact_type=kind, status='published',
+                             logical_path='outputs/state.bin', required=True, study_output=output,
+                             object_ref=ref, content_sha256=ref)
+                artifact = dict(schema_version='artifact_catalog.v1', run_id='run-1', revision=1,
+                                updated_at='2026-10-27T00:00:00Z', entries=[entry])
+                intent = dict(run_id='run-1')
+                if shared:
+                    intent['definition_object_ref'] = ref
+                tasks = [task]
+                if source is not None:
+                    next_task = dict(task, task_id='task-2', attempt_id='attempt-2', artifact_ids=[])
+                    tasks.append(next_task)
+                    next_lease = dict(lease, task_id='task-2', attempt_id='attempt-2')
+                    (leases / 'second.json').write_text(json.dumps(next_lease))
+                    snapshot_dir = run / 'task_admissions/task-2'
+                    snapshot_dir.mkdir(parents=True, exist_ok=True)
+                    inputs = {'initial_state': dict(source=source, content_sha256=ref,
+                              study_artifact=dict(artifact_id=source, object_ref=ref, data_kind='state'))}
+                    resolved = dict(schema_version='resolved_inputs_snapshot.v1', inputs=inputs)
+                    admission = dict(task=next_task, lease=next_lease, resolved_inputs_snapshot=resolved)
+                    (snapshot_dir / 'attempt-2.json').write_text(json.dumps(admission))
+                pin = dict(run_id='run-1')
+                for name, value in [('run_intent', intent), ('run_catalog', dict(tasks=tasks)),
+                                    ('artifact_catalog', artifact)]:
+                    raw = json.dumps(value).encode()
+                    (run / (name + '.json')).write_bytes(raw)
+                    pin[name + '_sha256'] = r._sha256(raw)
+                with patch.object(r, 'bounded_capture', side_effect=execute):
+                    return r._ledger_and_store_snapshot(SimpleNamespace(project='fullmag-master'),
+                                                        backend, retained_terminal_runs=[pin])
+
+            self.assertEqual(len(snapshot()['run_records']), 1)
+            for options in (dict(port='other'), dict(kind='mesh'), dict(shared=True), dict(size=257)):
+                with self.subTest(**options), self.assertRaisesRegex(r.ContainerRecoveryError, 'size/aggregate'):
+                    snapshot(**options)
+            with self.assertRaisesRegex(r.ContainerRecoveryError, 'CAS object bytes differ'):
+                snapshot(corrupt=True)
+            self.assertEqual(len(snapshot(source='result')['run_records']), 1)
+            with self.assertRaisesRegex(r.ContainerRecoveryError, 'size/aggregate'):
+                snapshot(source='unrelated-artifact')
+
     def test_v2_frozen_fields_and_original_ready_bytes(self):
         proof, auth, _ = self.fixture()
         r.validate_abrupt_stop_proof(proof, auth)
@@ -185,6 +366,41 @@ class AbruptStopTests(unittest.TestCase):
         foreign={'Id':'a'*64,'Mounts':b['Mounts']}
         with patch.object(r,'docker_capture',side_effect=[SimpleNamespace(stdout=('a'*64).encode()), SimpleNamespace(stdout=json.dumps([foreign]).encode())]):
             with self.assertRaisesRegex(r.ContainerRecoveryError,'foreign'): r._assert_no_foreign_storage_consumers(SimpleNamespace(),b,f)
+
+    def test_wsl_unc_requires_local_proof_and_a_pinned_state_path(self):
+        proof, _, compose = self.fixture()
+        backend, frontend = proof['containers'].values()
+        control = SimpleNamespace(project=compose['name'])
+        mount = {'Type': 'bind', 'Source': r'\\wsl.localhost\Ubuntu2\home\other'}
+        records = [{'Id': 'a'*64, 'Mounts': [mount]}]
+        with patch.object(r, '_read_foreign_docker_consumers', return_value=records), \
+                patch.object(r, '_retained_compose_state_root', return_value=Path('/state/source')) as root, \
+                patch('docker_linux_host_readmission._local_wsl_unc', return_value='/home/other') as local:
+            r._assert_no_foreign_storage_consumers(control, backend, frontend, compose)
+            local.assert_called_once_with(mount['Source'])
+            root.assert_called_once_with(backend, compose, project=compose['name'])
+            for local.return_value in ('/state/source', '/state', '/state/source/child'):
+                with self.assertRaisesRegex(r.ContainerRecoveryError, 'references'):
+                    r._assert_no_foreign_storage_consumers(control, backend, frontend, compose)
+            for problem in (ValueError('another distro'), OSError('missing')):
+                local.side_effect = problem
+                with self.assertRaisesRegex(r.ContainerRecoveryError, 'foreign WSL'):
+                    r._assert_no_foreign_storage_consumers(control, backend, frontend, compose)
+
+    def test_concurrent_consumer_checks_join_and_propagate_refusals(self):
+        import threading
+        first = threading.Barrier(2, timeout=5)
+        finished = threading.Event()
+
+        def qualify(item):
+            first.wait()
+            if item == 1:
+                raise r.ContainerRecoveryError('unsafe mount')
+            finished.set()
+
+        with self.assertRaisesRegex(r.ContainerRecoveryError, 'unsafe mount'):
+            r._qualify_independent_consumers([1, 2], qualify)
+        self.assertTrue(finished.is_set())
 
     def test_only_exact_authenticated_operation_helper_is_exempt(self):
         proof,_,_=self.fixture(); b,f=proof['containers'].values()
@@ -444,55 +660,6 @@ class AbruptStopTests(unittest.TestCase):
                     r._prove_foreign_alias_for_abrupt(control, backend, foreign, '/daemon/foreign-alias', compose)
                 self.assertEqual(probe.call_count, 1)
 
-    def test_wsl_inventory_requires_a_single_root_and_decodes_nested_paths(self):
-        from io import BytesIO
-
-        root = b"10 1 8:16 / / rw - ext4 /dev/sdb rw\n"
-        nested = b"11 10 8:16 /state /tmp/a\\040b rw - ext4 /dev/sdb rw\n"
-        with patch.object(Path, 'open', return_value=BytesIO(root + nested)):
-            self.assertEqual(r._wsl_host_mountpoints(), [Path("/tmp/a b")])
-        for raw in (b"", root + root, nested, root + nested[:-1], root + b"bad\n"):
-            with patch.object(Path, 'open', return_value=BytesIO(raw)), self.assertRaises(ValueError):
-                r._wsl_host_mountpoints()
-
-    def test_unc_binds_need_canonical_same_distro_disjoint_local_roots(self):
-        proof, _, compose = self.fixture()
-        backend, frontend = proof['containers'].values()
-        control = SimpleNamespace(project="fullmag-worktree-selected")
-        foreign = {'Id': 'a'*64, 'Mounts': [{'Type': 'bind', 'Destination': '/data', 'RW': True}]}
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(r.os.environ, {"WSL_DISTRO_NAME": "LabWSL"}):
-            state = Path(tmp).resolve() / 'state'
-            state.mkdir()
-            (state / 'child').mkdir()
-            (state.parent / 'other').mkdir()
-            (state.parent / 'file').write_bytes(b"example")
-            (state.parent / 'link').symlink_to(state)
-            prefix = r"\\wsl.localhost\LabWSL" + str(state.parent).replace("/", "\\")
-            compose['services'] = {'backend': {'volumes': [
-                {'type': 'bind', 'source': str(state), 'target': '/state'}]}}
-            def observe(source):
-                foreign['Mounts'][0]['Source'] = source
-                r._assert_no_foreign_storage_consumers(control, backend, frontend, compose)
-            with patch.object(r, '_retained_compose_state_root', return_value=state), \
-                 patch.object(r, '_read_foreign_docker_consumers', return_value=[foreign]), \
-                 patch.object(r, '_wsl_host_mountpoints', return_value=[]), \
-                 patch("docker_linux_host_readmission.subprocess.run",
-                       return_value=SimpleNamespace(returncode=0, stdout=b"/ /\n")):
-                for suffix in (r"\other", r"\file"):
-                    observe(prefix + suffix)
-                for source in (prefix, prefix + r"\state", prefix + r"\state\child",
-                               prefix + r"\link", prefix + r"\missing", prefix + r"\other\..\state",
-                               prefix.replace("LabWSL", "Foreign") + r"\other"):
-                    with self.subTest(source=source), self.assertRaises(r.ContainerRecoveryError):
-                        observe(source)
-                with patch.object(r, '_wsl_host_mountpoints', return_value=[state.parent / 'other' / 'nested']):
-                    with self.assertRaises(r.ContainerRecoveryError):
-                        observe(prefix + r"\other")
-                foreign['Mounts'].append({'Type': 'volume', 'Name': 'protected', 'Destination': '/v'})
-                backend['Mounts'].append({'Type': 'volume', 'Name': 'protected', 'Destination': '/host-ledger'})
-                with self.assertRaisesRegex(r.ContainerRecoveryError, 'control/ledger'):
-                    observe(prefix + r"\other")
-
     def test_windows_raw_protected_overlap_precedes_qualified_proof(self):
         proof, _, compose = self.fixture()
         backend, frontend = proof['containers'].values()
@@ -624,6 +791,25 @@ class AbruptStopTests(unittest.TestCase):
         }
         return proof, auth, compose, control, transition
 
+    def test_removed_bridge_requires_same_failure_pin_in_every_observation(self):
+        from docker_build_control import BuildControlError
+        from docker_prepared_backend_reference import PreparedBackendReference
+
+        proof, auth, compose, control, transition = self.prepared_reference_fixture()
+        pin = {'attempt': 'd' * 32, 'terminal_sha256': 'e' * 64}
+        transition.update(network_state='absent', network_failure=pin)
+        with patch.object(r, '_control_json', return_value=(compose, b'{}')), \
+             patch.object(r, '_docker_engine_sha', return_value='f'*64), \
+             patch.object(r, '_load_recovery_transition', return_value=transition) as load, \
+             patch('docker_volume_cancelled_recovery._absence_observation'):
+            reference = PreparedBackendReference(
+                control, auth, compose, transition, proof['containers'], 'f'*64)
+            self.assertEqual(load.call_args.kwargs['network_failure'], pin)
+            self.assertEqual(reference.evidence()['network_failure'], pin)
+            del transition['network_failure']
+            with self.assertRaisesRegex(BuildControlError, 'transition'):
+                reference.revalidate()
+
     def test_removed_backend_reference_rechecks_exact_pair_absence_and_transition(self):
         from docker_bind_overlap_probe import _archive_recovery_foreign_proof, _recovery_backend_inspector
         from docker_build_control import BuildControlError
@@ -670,70 +856,6 @@ class AbruptStopTests(unittest.TestCase):
             load.return_value = {**transition, 'absence': None}
             with self.assertRaisesRegex(BuildControlError, 'absent, original stopped pair'):
                 reference.revalidate()
-
-    def test_bulk_inspect_only_retries_confirmed_inventory_loss(self):
-        survivor = "a" * 64
-        def stdout(data):
-            return SimpleNamespace(stdout=data.encode())
-        def listed(missing):
-            return stdout(survivor + "\n" + missing)
-        def lost(identifier):
-            return r.BuildControlError("error: no such object: " + identifier)
-        responses = []
-        for digit in "123":
-            identifier = digit * 64
-            responses.extend([listed(identifier), lost(identifier), stdout(survivor)])
-        responses.extend([stdout(survivor), stdout(json.dumps([{"Id": survivor}]))])
-        with patch.object(r, "docker_capture", side_effect=responses):
-            self.assertEqual(r._read_foreign_docker_consumers(set()), [{"Id": survivor}])
-        for failure, after in ((r.BuildControlError("permission denied"), stdout(survivor)),
-                               (lost("1"*64), listed("1"*64)), (lost("2"*64), stdout(survivor))):
-            with patch.object(r, "docker_capture", side_effect=[listed("1"*64), failure, after]), \
-                 self.assertRaises(r.BuildControlError):
-                r._read_foreign_docker_consumers(set())
-
-    def test_disappeared_alias_requires_exact_absence_and_a_fresh_inventory(self):
-        from docker_bind_overlap_probe import ForeignConsumerDisappeared
-
-        proof, _, compose = self.fixture()
-        backend, frontend = proof['containers'].values()
-        control = SimpleNamespace(project="fullmag-worktree-selected")
-        def consumer(digit):
-            item = copy.deepcopy(backend)
-            item.update(Id=digit*64, Mounts=[{'Type': 'bind', 'Destination': '/data',
-                 'Source': '/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/' + digit*64}])
-            item["State"].update(OOMKilled=False, Dead=False, Error='')
-            return item
-        live, gone, new = map(consumer, 'def')
-        observed = []
-        def check(item, alias):
-            observed.append(item['Id'])
-            if item is gone:
-                raise ForeignConsumerDisappeared(item['Id'])
-            return _typed_foreign_alias_proof(alias, item['Id'])
-        def run():
-            r._assert_no_foreign_storage_consumers(
-                control, backend, frontend, compose, prove_foreign_disjoint=check)
-        changed = dict(live, RestartCount=1)
-        with patch('docker_foreign_bind_identity.canonical_bind_sources', return_value=None), \
-             patch('docker_volume_cancelled_recovery._absence_observation') as absent, \
-             patch.object(r, "_read_foreign_docker_consumers") as read:
-            read.side_effect = [[live, gone], [changed, new], [changed, new]]
-            run()
-            self.assertEqual(observed, [live['Id'], gone['Id'], live['Id'], new['Id']])
-            absent.assert_called_once_with(gone['Id'])
-            read.side_effect = [[gone], [gone]]
-            with self.assertRaisesRegex(r.ContainerRecoveryError, 'reappeared'):
-                run()
-            overlap = copy.deepcopy(new)
-            overlap['Mounts'][0]['Source'] = backend['Mounts'][0]['Source']
-            read.side_effect = [[gone], [overlap]]
-            with self.assertRaisesRegex(r.ContainerRecoveryError, "control/ledger"):
-                run()
-            read.side_effect = [[gone]]
-            absent.side_effect = r.BuildControlError("absence not confirmed")
-            with self.assertRaisesRegex(r.BuildControlError, 'absence not confirmed'):
-                run()
 
     def test_removed_worktree_retry_refreshes_both_proofs_and_requalifies_changed_consumers(self):
         from docker_build_control import BuildControlError
@@ -949,123 +1071,6 @@ class AbruptStopTests(unittest.TestCase):
                 with self.assertRaisesRegex(r.ContainerRecoveryError,'outputs'): r._ledger_and_store_snapshot(SimpleNamespace(project='fullmag-master'),backend,retained_terminal_runs=[null_pin])
                 (ledger/'HOST_RESOURCE_LEDGER.json').write_text(json.dumps({'policy':{},'reservations':[{'state':'active'}]}))
                 with self.assertRaisesRegex(r.ContainerRecoveryError,'reservations'): r._ledger_and_store_snapshot(SimpleNamespace(project='fullmag-master'),backend,retained_terminal_runs=[pin])
-
-    def test_terminal_batch_bounds_unique_outputs_by_verified_inventory(self):
-        # Exercise the helper's actual accounting loop with synthetic object
-        # lengths. The neighbouring tests read and hash real sparse files.
-        import textwrap
-
-        function = ast.parse(inspect.getsource(r._ledger_and_store_snapshot))
-        script = next(node.value.value for node in ast.walk(function)
-                      if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
-                      and isinstance(node.value.value, str)
-                      and any(isinstance(t, ast.Name) and t.id == "script" for t in node.targets))
-        start = script.index("    remaining_outputs=")
-        end = script.index("# This binds the discovery pins", start)
-        code = compile(textwrap.dedent(script[start:end]), "<terminal-output-accounting>", "exec")
-
-        def consume(run_count, sizes):
-            def charge(path, ref, remaining, object_limit=128 * 2**20):
-                if sizes[ref] > min(object_limit, remaining):
-                    raise ValueError("Exceeded simulated budget")
-                return sizes[ref]
-
-            env = dict(store=Path("cas"), run_records=list(range(run_count)),
-                       final_states=set(sizes), field_payloads={"field", "shared"},
-                       referenced={"shared"}, hash_cas_object=charge)
-            exec(code, env)
-            return env["remaining_outputs"]
-
-        for runs, count in ((1, 8), (2, 16), (4, 32), (9, 32), (128, 32)):
-            with self.subTest(runs=runs):
-                sizes = {str(i): 256 * 2**20 for i in range(count - 1)}
-                sizes.update(field=128 * 2**20, last=128 * 2**20)
-                self.assertEqual(consume(runs, sizes), 0)
-                with self.assertRaisesRegex(ValueError, "budget"):
-                    consume(runs, dict(sizes, extra=1))
-
-    def test_terminal_state_has_a_separate_bounded_streaming_budget(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            state, ledger = root / 'state', root / 'ledger'
-            ledger.mkdir()
-            (ledger / 'WRITER.lock').touch()
-            (ledger / 'HOST_RESOURCE_LEDGER.json').write_text('{"policy":{},"reservations":[]}')
-            store = state / 'runs/docker-all/session-store'
-            run = store / 'runs/run-1'
-            (store / 'objects/pins').mkdir(parents=True)
-            cas = store / 'objects/sha256'
-            cas.mkdir()
-            leases = run / 'resource_leases/cpu'
-            leases.mkdir(parents=True)
-            claim = dict(task_id='task-1', attempt_id='attempt-1', ownership_epoch=1)
-            lease = dict(claim, schema_version='resource_lease.v1', resource_id='cpu',
-                         run_id='run-1', state='released', heartbeat_sequence=1)
-            (leases / 'lease.json').write_text(json.dumps(lease))
-            task = dict(claim, resource_id='cpu', lifecycle='succeeded', artifact_ids=['result'])
-            backend = {'Image': 'sha256:' + 'd'*64, 'Mounts': [
-                {'Type':'bind', 'Source':str(state), 'Destination':'/state', 'RW':True},
-                {'Type':'bind', 'Source':str(root), 'Destination':'/host-ledger', 'RW':True}]}
-
-            def execute(argv, **kwargs):
-                script = argv[-2].replace("pathlib.Path('/state/runs/docker-all/session-store')", repr_path(store))
-                script = script.replace("pathlib.Path('/host-ledger/ledger')", repr_path(ledger))
-                return subprocess.run([sys.executable, '-B', '-c', script, argv[-1]], capture_output=True)
-
-            def repr_path(path):
-                return 'pathlib.Path(' + repr(str(path)) + ')'
-
-            def snapshot(*, port='final_state', kind='state', shared=False, corrupt=False, size=129, source=None):
-                chunk = bytes(1024 * 1024)
-                digest = hashlib.sha256()
-                for _ in range(size):
-                    digest.update(chunk)
-                ref = digest.hexdigest()
-                with (cas / ref).open('wb') as stream:
-                    stream.truncate(size * len(chunk))
-                    if corrupt:
-                        stream.write(b'x')
-                output = dict(step_id='step-1', case_id='default', port_id=port)
-                entry = dict(claim, artifact_id='result', artifact_type=kind, status='published',
-                             logical_path='outputs/state.bin', required=True, study_output=output,
-                             object_ref=ref, content_sha256=ref)
-                artifact = dict(schema_version='artifact_catalog.v1', run_id='run-1', revision=1,
-                                updated_at='2026-10-27T00:00:00Z', entries=[entry])
-                intent = dict(run_id='run-1')
-                if shared:
-                    intent['definition_object_ref'] = ref
-                tasks = [task]
-                if source is not None:
-                    next_task = dict(task, task_id='task-2', attempt_id='attempt-2', artifact_ids=[])
-                    tasks.append(next_task)
-                    next_lease = dict(lease, task_id='task-2', attempt_id='attempt-2')
-                    (leases / 'second.json').write_text(json.dumps(next_lease))
-                    snapshot_dir = run / 'task_admissions/task-2'
-                    snapshot_dir.mkdir(parents=True, exist_ok=True)
-                    inputs = {'initial_state': dict(source=source, content_sha256=ref,
-                              study_artifact=dict(artifact_id=source, object_ref=ref, data_kind='state'))}
-                    resolved = dict(schema_version='resolved_inputs_snapshot.v1', inputs=inputs)
-                    admission = dict(task=next_task, lease=next_lease, resolved_inputs_snapshot=resolved)
-                    (snapshot_dir / 'attempt-2.json').write_text(json.dumps(admission))
-                pin = dict(run_id='run-1')
-                for name, value in [('run_intent', intent), ('run_catalog', dict(tasks=tasks)),
-                                    ('artifact_catalog', artifact)]:
-                    raw = json.dumps(value).encode()
-                    (run / (name + '.json')).write_bytes(raw)
-                    pin[name + '_sha256'] = r._sha256(raw)
-                with patch.object(r, 'bounded_capture', side_effect=execute):
-                    return r._ledger_and_store_snapshot(SimpleNamespace(project='fullmag-master'),
-                                                        backend, retained_terminal_runs=[pin])
-
-            self.assertEqual(len(snapshot()['run_records']), 1)
-            for options in (dict(port='other'), dict(kind='mesh'), dict(shared=True), dict(size=257)):
-                with self.subTest(**options), self.assertRaisesRegex(r.ContainerRecoveryError, 'size/aggregate'):
-                    snapshot(**options)
-            with self.assertRaisesRegex(r.ContainerRecoveryError, 'CAS object bytes differ'):
-                snapshot(corrupt=True)
-            self.assertEqual(len(snapshot(source='result')['run_records']), 1)
-            with self.assertRaisesRegex(r.ContainerRecoveryError, 'size/aggregate'):
-                snapshot(source='unrelated-artifact')
 
     def test_terminal_snapshot_streams_large_cas_with_metadata_and_size_fences(self):
         if not sys.platform.startswith('linux'):

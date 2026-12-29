@@ -29,54 +29,1503 @@
   "equations": [
     {
       "id": "eq-0700-modal-pencil",
-      "symbols": ["L", "q", "lambda", "B_alpha", "omega"],
-      "sources": ["source-native-pencil", "source-runner-response"]
+      "symbols": [
+        "L",
+        "q",
+        "lambda",
+        "B_alpha",
+        "omega"
+      ],
+      "sources": [
+        "source-native-pencil",
+        "source-runner-response"
+      ]
     },
     {
       "id": "eq-0700-forced-pencil",
-      "symbols": ["omega", "B_alpha", "L", "q", "b"],
-      "sources": ["source-native-pencil", "source-runner-response"]
+      "symbols": [
+        "omega",
+        "B_alpha",
+        "L",
+        "q",
+        "b"
+      ],
+      "sources": [
+        "source-native-pencil",
+        "source-runner-response",
+        "source-cpu-forced-pencil",
+        "source-open-p1-rows",
+        "source-rf-uniaxial-ms",
+        "test-rf-uniaxial-ms",
+        "source-open-p1-static",
+        "source-strong-p1",
+        "test-p1-macrospin",
+        "test-p1-torque"
+      ]
     },
     {
       "id": "eq-0700-floquet-phase",
-      "symbols": ["k", "delta_r"],
-      "sources": ["source-python-stage", "source-runner-response"]
+      "symbols": [
+        "k",
+        "delta_r"
+      ],
+      "sources": [
+        "source-python-stage",
+        "source-runner-response"
+      ]
     },
     {
       "id": "eq-0700-modal-width-provenance",
-      "symbols": ["delta_f_nu_fwhm", "f_nu", "alpha_eff_nu", "alpha", "E_nu", "re_f_nu", "im_f_nu"],
-      "sources": ["source-eigensolve-parse", "source-mode-diagnostics", "test-eigensolve-fmr", "test-mode-diagnostics-linewidth"]
+      "symbols": [
+        "delta_f_nu_fwhm",
+        "f_nu",
+        "alpha_eff_nu",
+        "alpha",
+        "E_nu",
+        "re_f_nu",
+        "im_f_nu"
+      ],
+      "sources": [
+        "source-eigensolve-parse",
+        "source-mode-diagnostics",
+        "test-eigensolve-fmr",
+        "test-mode-diagnostics-linewidth"
+      ]
     },
     {
       "id": "eq-0700-qualitative-modal-envelope",
-      "symbols": ["E_rel", "eta_nu", "Gamma_nu", "f", "f_nu", "f_prime", "delta_f_nu_fwhm", "M_plus", "F"],
-      "sources": ["source-eigensolve-ui", "test-eigensolve-fmr"]
+      "symbols": [
+        "E_rel",
+        "eta_nu",
+        "Gamma_nu",
+        "f",
+        "f_nu",
+        "f_prime",
+        "delta_f_nu_fwhm",
+        "M_plus",
+        "F"
+      ],
+      "sources": [
+        "source-eigensolve-ui",
+        "test-eigensolve-fmr"
+      ]
+    },
+    {
+      "id": "eq-0700-bernstein-magnetic-energy",
+      "symbols": [
+        "magnetic_volume",
+        "basis_support",
+        "bernstein_vectors",
+        "exchange_stiffness",
+        "potential_pair",
+        "fields_SI"
+      ],
+      "sources": [
+        "source-magnetic-order",
+        "source-order-request",
+        "source-coefficient-space",
+        "source-bernstein-exchange"
+      ]
+    },
+    {
+      "id": "eq-0700-bernstein-forced-torque",
+      "symbols": [
+        "alpha",
+        "omega",
+        "bernstein_vectors",
+        "fields_SI",
+        "field_derivative",
+        "precession_constant"
+      ],
+      "sources": [
+        "source-coefficient-space",
+        "source-bernstein-exchange",
+        "test-p2-driven-uniform",
+        "source-cpu-forced-pencil"
+      ]
+    },
+    {
+      "id": "eq-0700-applied-field-projection",
+      "symbols": [
+        "omega",
+        "magnetic_volume",
+        "bernstein_vectors",
+        "fields_SI",
+        "precession_constant",
+        "reduced_observables"
+      ],
+      "sources": [
+        "source-runner-response",
+        "source-cpu-forced-pencil",
+        "test-p2-driven-uniform"
+      ]
+    },
+    {
+      "id": "mapped-dg0-rf-linear",
+      "symbols": [
+        "q2dg0rf_1",
+        "q2dg0rf_2",
+        "q2dg0rf_3",
+        "q2dg0rf_4",
+        "q2dg0rf_5",
+        "q2dg0rf_6",
+        "q2dg0rf_7",
+        "q2dg0rf_8",
+        "q2dg0rf_9",
+        "q2dg0rf_12"
+      ],
+      "sources": [
+        "q2dg-boundary",
+        "q2dg-snapshot",
+        "q2dg-flow",
+        "q2dg-check"
+      ]
+    },
+    {
+      "id": "mapped-dg0-rf-observables",
+      "symbols": [
+        "q2dg0rf_2",
+        "q2dg0rf_3",
+        "q2dg0rf_4",
+        "q2dg0rf_6",
+        "q2dg0rf_10",
+        "q2dg0rf_11",
+        "q2dg0rf_12",
+        "q2dg0rf_13",
+        "q2dg0rf_14"
+      ],
+      "sources": [
+        "q2dg-proj",
+        "q2dg-check"
+      ]
+    },
+    {
+      "id": "mapped-dg0-rf-transfer-bound",
+      "symbols": [
+        "q2dg0rf_3",
+        "q2dg0rf_6",
+        "q2dg0rf_7",
+        "q2dg0rf_12",
+        "q2dg0rf_15"
+      ],
+      "sources": [
+        "q2dg-split",
+        "q2dg-snapshot",
+        "q2dg-flow"
+      ]
+    },
+    {
+      "id": "mapped-dg0-rf-cartesian-residual",
+      "symbols": [
+        "q2dg0rf_1",
+        "q2dg0rf_2",
+        "q2dg0rf_3",
+        "q2dg0rf_4",
+        "q2dg0rf_5",
+        "q2dg0rf_6",
+        "q2dg0rf_10",
+        "q2dg0rf_12",
+        "q2dg0rf_13",
+        "q2dg0rf_14",
+        "q2dg0rf_16"
+      ],
+      "sources": [
+        "q2dg-check",
+        "q2dg-proj"
+      ]
+    },
+    {
+      "id": "eq-rf-bernstein-elevation",
+      "symbols": [
+        "q2tangent_1"
+      ],
+      "sources": [
+        "q2t-mfem",
+        "q2t-project",
+        "q2t-transfer-test"
+      ]
+    },
+    {
+      "id": "eq-rf-bernstein-tangent-prolongation",
+      "symbols": [
+        "q2tangent_1",
+        "q2tangent_2"
+      ],
+      "sources": [
+        "q2t-project",
+        "q2t-transfer-test"
+      ]
+    },
+    {
+      "id": "eq-rf-bernstein-coarse-moments",
+      "symbols": [
+        "q2tangent_1",
+        "q2tangent_3",
+        "q2tangent_4",
+        "q2tangent_5"
+      ],
+      "sources": [
+        "q2t-mfem",
+        "q2t-project",
+        "q2t-transfer-test"
+      ]
+    },
+    {
+      "id": "eq-rf-native-strong-to-weak",
+      "symbols": [
+        "q2tangent_2",
+        "q2tangent_4",
+        "q2tangent_5",
+        "q2tangent_6",
+        "q2tangent_7",
+        "q2tangent_8",
+        "q2tangent_9",
+        "q2tangent_10"
+      ],
+      "sources": [
+        "q2t-pencil",
+        "q2t-project",
+        "q2t-transfer-test"
+      ]
+    },
+    {
+      "id": "eq-rf-native-dual-restriction",
+      "symbols": [
+        "q2tangent_1",
+        "q2tangent_2",
+        "q2tangent_4",
+        "q2tangent_8",
+        "q2tangent_9",
+        "q2tangent_10"
+      ],
+      "sources": [
+        "q2t-project",
+        "q2t-transfer-test"
+      ]
+    },
+    {
+      "id": "eq-rf-two-level-model",
+      "symbols": [
+        "q2tangent_2",
+        "q2tangent_4",
+        "q2tangent_5",
+        "q2tangent_6",
+        "q2tangent_7",
+        "q2tangent_8",
+        "q2tangent_10",
+        "q2tangent_11"
+      ],
+      "sources": [
+        "q2t-coarse",
+        "q2t-test"
+      ]
+    },
+    {
+      "id": "eq-rf-two-level-correction",
+      "symbols": [
+        "q2tangent_2",
+        "q2tangent_8",
+        "q2tangent_10",
+        "q2tangent_12",
+        "q2tangent_13"
+      ],
+      "sources": [
+        "q2t-coarse",
+        "q2t-test"
+      ]
+    },
+    {
+      "id": "eq-rf-v4-control-measures",
+      "symbols": [
+        "q2adapter_1",
+        "q2adapter_2",
+        "q2adapter_3",
+        "q2adapter_4",
+        "q2adapter_5"
+      ],
+      "sources": [
+        "q2a-stack",
+        "q2a-mask",
+        "q2a-abi",
+        "q2a-check"
+      ]
+    },
+    {
+      "id": "eq-rf-v4-control-response",
+      "symbols": [
+        "q2adapter_6",
+        "q2adapter_7",
+        "q2adapter_8",
+        "q2adapter_9",
+        "q2adapter_10"
+      ],
+      "sources": [
+        "q2a-model",
+        "q2a-check"
+      ]
+    },
+    {
+      "id": "curved-fixture-acceptance",
+      "symbols": [
+        "curvedref_1",
+        "curvedref_2",
+        "curvedref_3",
+        "curvedref_4",
+        "curvedref_5",
+        "curvedref_6",
+        "curvedref_7",
+        "curvedref_8",
+        "curvedref_9",
+        "curvedref_10",
+        "curvedref_11",
+        "curvedref_12",
+        "curvedref_13",
+        "curvedref_14",
+        "curvedref_15",
+        "curvedref_16"
+      ],
+      "sources": [
+        "curved-ref-direct",
+        "curved-ref-matrices",
+        "curved-ref-input"
+      ]
+    },
+    {
+      "id": "eq-rf-moment-residual",
+      "symbols": [
+        "rf_norm_1",
+        "rf_norm_2",
+        "rf_norm_3",
+        "rf_norm_4",
+        "rf_norm_5"
+      ],
+      "sources": [
+        "rf-gmres-norm",
+        "rf-weighted",
+        "rf-w-counter",
+        "q2a-model",
+        "q2a-stack"
+      ]
+    },
+    {
+      "id": "eq-rf-cartesian-check",
+      "symbols": [
+        "rf_cart_1",
+        "rf_cart_2",
+        "rf_cart_3",
+        "rf_cart_4",
+        "rf_cart_5",
+        "rf_cart_6",
+        "rf_cart_7",
+        "rf_cart_8",
+        "rf_cart_9",
+        "rf_cart_10",
+        "rf_cart_11",
+        "rf_cart_12",
+        "rf_cart_13"
+      ],
+      "sources": [
+        "curved-ref-direct",
+        "curved-ref-matrices",
+        "curved-ref-native",
+        "curved-ref-native-z"
+      ]
+    },
+    {
+      "id": "eq-rf-poisson-mixed",
+      "symbols": [
+        "rf_mixed_1",
+        "rf_mixed_2",
+        "rf_mixed_3",
+        "rf_mixed_4",
+        "rf_mixed_5",
+        "rf_mixed_6",
+        "rf_mixed_7",
+        "rf_mixed_8",
+        "rf_mixed_9",
+        "rf_mixed_10",
+        "rf_mixed_11",
+        "rf_mixed_12",
+        "rf_mixed_13",
+        "rf_mixed_14",
+        "rf_mixed_15",
+        "rf_mixed_16",
+        "rf_mixed_17",
+        "rf_mixed_18",
+        "rf_mixed_19",
+        "rf_mixed_20",
+        "rf_mixed_21"
+      ],
+      "sources": [
+        "rf-mixed-assembly",
+        "rf-mixed-operator",
+        "rf-ras",
+        "rf-ras-test",
+        "q2t-pencil",
+        "q2a-model"
+      ]
+    },
+    {
+      "id": "eq-rf-mixed-defect",
+      "symbols": [
+        "rf_mixed_1",
+        "rf_mixed_2",
+        "rf_mixed_3",
+        "rf_mixed_4",
+        "rf_mixed_5",
+        "rf_mixed_6",
+        "rf_mixed_7",
+        "rf_mixed_8",
+        "rf_mixed_9",
+        "rf_mixed_10",
+        "rf_mixed_11",
+        "rf_mixed_12",
+        "rf_mixed_13",
+        "rf_mixed_14",
+        "rf_mixed_15",
+        "rf_mixed_16",
+        "rf_mixed_17",
+        "rf_mixed_18",
+        "rf_mixed_19",
+        "rf_mixed_20",
+        "rf_mixed_21"
+      ],
+      "sources": [
+        "rf-mixed-sweep",
+        "rf-mixed-test",
+        "rf-mixed-assembly",
+        "q2t-project"
+      ]
+    },
+    {
+      "id": "eq-rf-lagrange-equilibrium",
+      "symbols": [
+        "q2lc0",
+        "q2lc1",
+        "q2lc2",
+        "q2lc3",
+        "q2lc4",
+        "q2lc5",
+        "q2lc6",
+        "q2lc7",
+        "q2lc8",
+        "q2lc9",
+        "q2lc10",
+        "q2lc11",
+        "q2lc12",
+        "q2lc13",
+        "q2lc14"
+      ],
+      "sources": [
+        "rf-lagrange-native",
+        "rf-fp32"
+      ]
+    },
+    {
+      "id": "eq-rf-lagrange-multiplier",
+      "symbols": [
+        "q2lc0",
+        "q2lc1",
+        "q2lc2",
+        "q2lc3",
+        "q2lc4",
+        "q2lc5",
+        "q2lc6",
+        "q2lc7",
+        "q2lc8",
+        "q2lc9",
+        "q2lc10",
+        "q2lc11",
+        "q2lc12",
+        "q2lc13",
+        "q2lc14",
+        "q2lc15",
+        "q2lc16",
+        "q2lc17",
+        "q2lc18",
+        "q2lc19"
+      ],
+      "sources": [
+        "rf-lagrange-native",
+        "rf-fp32"
+      ]
+    },
+    {
+      "id": "eq-rf-lagrange-driven",
+      "symbols": [
+        "q2lc0",
+        "q2lc1",
+        "q2lc2",
+        "q2lc3",
+        "q2lc4",
+        "q2lc5",
+        "q2lc6",
+        "q2lc7",
+        "q2lc8",
+        "q2lc9",
+        "q2lc10",
+        "q2lc11",
+        "q2lc12",
+        "q2lc13",
+        "q2lc14",
+        "q2lc15",
+        "q2lc16",
+        "q2lc17",
+        "q2lc18",
+        "q2lc19",
+        "q2lc20",
+        "q2lc21",
+        "q2lc22",
+        "q2lc23",
+        "q2lc24",
+        "q2lc25",
+        "q2lc26",
+        "q2lc27",
+        "q2lc28"
+      ],
+      "sources": [
+        "rf-lagrange-native",
+        "rf-fp32"
+      ]
     }
   ],
   "symbols": [
-    {"id": "q", "latex": "$q$", "meaning": "tangent-plane unknown", "si_unit": "$1$"},
-    {"id": "omega", "latex": "$\\omega$", "meaning": "angular frequency", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
-    {"id": "B_alpha", "latex": "$B_\\alpha$", "meaning": "gyrotropic/mass operator", "si_unit": "$\\mathrm{m^3}$"},
-    {"id": "L", "latex": "$L$", "meaning": "linearized restoring operator", "si_unit": "$\\mathrm{m^3\\,s^{-1}}$"},
-    {"id": "b", "latex": "$b$", "meaning": "projected RF drive", "si_unit": "$\\mathrm{m^3\\,s^{-1}}$"},
-    {"id": "k", "latex": "$k$", "meaning": "Bloch wave vector", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
-    {"id": "delta_r", "latex": "$\\Delta\\mathbf r$", "meaning": "pair translation", "si_unit": "$\\mathrm{m}$"},
-    {"id": "lambda", "latex": "$\\lambda$", "meaning": "modal eigenvalue", "si_unit": "$\\mathrm{s^{-1}}$"},
-    {"id": "eta_nu", "latex": "$\\eta_\\nu$", "meaning": "source-reported dimensionless modal weight", "si_unit": "$1$"},
-    {"id": "f", "latex": "$f$", "meaning": "frequency on the qualitative display grid", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "f_nu", "latex": "$f_\\nu$", "meaning": "resonance frequency of mode $\\nu$", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "f_prime", "latex": "$f'$", "meaning": "frequency used when normalizing the displayed curve", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "delta_f_nu_fwhm", "latex": "$\\Delta f_{\\nu,\\mathrm{FWHM}}$", "meaning": "modal full width at half maximum with recorded provenance", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "Gamma_nu", "latex": "$\\Gamma_\\nu$", "meaning": "half-width used by the illustrative modal shape", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "M_plus", "latex": "$\\mathcal{M}_+$", "meaning": "set of modes with positive reported $\\eta_\\nu$", "si_unit": "$1$"},
-    {"id": "F", "latex": "$\\mathcal{F}$", "meaning": "finite set of sampled frequencies in the displayed curve", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "E_rel", "latex": "$\\mathcal{E}_{\\mathrm{rel}}$", "meaning": "maximum-normalized illustrative modal envelope", "si_unit": "$1$"},
-    {"id": "nu", "latex": "$\\nu$", "meaning": "mode index", "si_unit": "$1$"},
-    {"id": "alpha", "latex": "$\\alpha$", "meaning": "material Gilbert damping parameter", "si_unit": "$1$"},
-    {"id": "E_nu", "latex": "$E_\\nu$", "meaning": "Verba-Korber modal ellipticity factor used by the Gilbert estimate", "si_unit": "$1$"},
-    {"id": "alpha_eff_nu", "latex": "$\\alpha_{\\mathrm{eff},\\nu}$", "meaning": "effective modal damping", "si_unit": "$1$"},
-    {"id": "re_f_nu", "latex": "$\\operatorname{Re}f_\\nu$", "meaning": "real part of the complex modal frequency", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "im_f_nu", "latex": "$\\operatorname{Im}f_\\nu$", "meaning": "imaginary part of the complex modal frequency", "si_unit": "$\\mathrm{Hz}$"}
+    {
+      "id": "q",
+      "latex": "$q$",
+      "meaning": "tangent-plane unknown",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "omega",
+      "latex": "$\\omega$",
+      "meaning": "angular frequency",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "B_alpha",
+      "latex": "$B_\\alpha$",
+      "meaning": "gyrotropic/mass operator",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "L",
+      "latex": "$L$",
+      "meaning": "linearized restoring operator",
+      "si_unit": "$\\mathrm{m^3\\,s^{-1}}$"
+    },
+    {
+      "id": "b",
+      "latex": "$b$",
+      "meaning": "projected RF drive",
+      "si_unit": "$\\mathrm{m^3\\,s^{-1}}$"
+    },
+    {
+      "id": "k",
+      "latex": "$k$",
+      "meaning": "Bloch wave vector",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "delta_r",
+      "latex": "$\\Delta\\mathbf r$",
+      "meaning": "pair translation",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "lambda",
+      "latex": "$\\lambda$",
+      "meaning": "modal eigenvalue",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "eta_nu",
+      "latex": "$\\eta_\\nu$",
+      "meaning": "source-reported dimensionless modal weight",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "f",
+      "latex": "$f$",
+      "meaning": "frequency on the qualitative display grid",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "f_nu",
+      "latex": "$f_\\nu$",
+      "meaning": "resonance frequency of mode $\\nu$",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "f_prime",
+      "latex": "$f'$",
+      "meaning": "frequency used when normalizing the displayed curve",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "delta_f_nu_fwhm",
+      "latex": "$\\Delta f_{\\nu,\\mathrm{FWHM}}$",
+      "meaning": "modal full width at half maximum with recorded provenance",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "Gamma_nu",
+      "latex": "$\\Gamma_\\nu$",
+      "meaning": "half-width used by the illustrative modal shape",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "M_plus",
+      "latex": "$\\mathcal{M}_+$",
+      "meaning": "set of modes with positive reported $\\eta_\\nu$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "F",
+      "latex": "$\\mathcal{F}$",
+      "meaning": "finite set of sampled frequencies in the displayed curve",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "E_rel",
+      "latex": "$\\mathcal{E}_{\\mathrm{rel}}$",
+      "meaning": "maximum-normalized illustrative modal envelope",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "nu",
+      "latex": "$\\nu$",
+      "meaning": "mode index",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "alpha",
+      "latex": "$\\alpha$",
+      "meaning": "material Gilbert damping parameter",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "E_nu",
+      "latex": "$E_\\nu$",
+      "meaning": "Verba-Korber modal ellipticity factor used by the Gilbert estimate",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "alpha_eff_nu",
+      "latex": "$\\alpha_{\\mathrm{eff},\\nu}$",
+      "meaning": "effective modal damping",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "re_f_nu",
+      "latex": "$\\operatorname{Re}f_\\nu$",
+      "meaning": "real part of the complex modal frequency",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "im_f_nu",
+      "latex": "$\\operatorname{Im}f_\\nu$",
+      "meaning": "imaginary part of the complex modal frequency",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "magnetic_volume",
+      "latex": "$\\Omega_m$, $V$, $w_i$",
+      "meaning": "Domena magnetyczna, objętość elementu i waga magnetyczna współczynnika",
+      "si_unit": "$\\mathrm{m^3}$ dla objętości i wagi"
+    },
+    {
+      "id": "basis_support",
+      "latex": "$i,j$, $\\lambda_i$, $B_i$, $B_{ij}$",
+      "meaning": "Indeksy lokalne, współrzędna barycentryczna i skalarne funkcje kształtu",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "bernstein_vectors",
+      "latex": "$\\mathbf c_i$, $\\mathbf m_h$, $\\mathbf q_i$",
+      "meaning": "Współczynnik równowagi, interpolant i zespolone zaburzenie",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "exchange_stiffness",
+      "latex": "$E$, $A$, $K_{ij}$",
+      "meaning": "Energia, stała wymiany i macierz sztywności bez stałej wymiany",
+      "si_unit": "$\\mathrm{J}$, $\\mathrm{J\\,m^{-1}}$, $\\mathrm{m}$"
+    },
+    {
+      "id": "potential_pair",
+      "latex": "$u,v$, $a(u,v)$",
+      "meaning": "Potencjał, funkcja testowa i forma biliniowa z warunkiem zewnętrznym",
+      "si_unit": "$\\mathrm{A}$, $\\mathrm{A^2\\,m}$ dla formy"
+    },
+    {
+      "id": "fields_SI",
+      "latex": "$M_s$, $M_{s,i}$, $\\mathbf H_0$, $\\mathbf H_i$, $\\mathbf H_{\\rm ex,i}$, $\\mathbf h_i$",
+      "meaning": "Magnetyzacja nasycenia oraz pola przyłożone, efektywne, wymiany i RF",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "field_derivative",
+      "latex": "$D\\mathbf H[\\mathbf q]_i$",
+      "meaning": "Zmiana pola w kierunku zaburzenia",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "precession_constant",
+      "latex": "$\\mu_0$, $\\gamma_0$, $b_{i1},b_{i2}$",
+      "meaning": "Przenikalność próżni, dodatni współczynnik precesji dla pola H i wymuszenie styczne po podzieleniu przez masę",
+      "si_unit": "$\\mathrm{H\\,m^{-1}}$, $\\mathrm{m\\,A^{-1}\\,s^{-1}}$, $\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "reduced_observables",
+      "latex": "$S,D$, $\\chi_{\\parallel h}$, $\\overline p_{\\rm abs}$",
+      "meaning": "Całki odpowiedzi i wzbudzenia, podatność oraz średnia moc pochłonięta na jednostkę objętości",
+      "si_unit": "$\\mathrm{A^2\\,m}$ dla obu całek, $1$, $\\mathrm{W\\,m^{-3}}$"
+    },
+    {
+      "id": "probe_phase",
+      "latex": "$z_j$, $\\arg(z_j\\overline{z_1})$",
+      "meaning": "Zespolona składowa sygnału sondy i jej faza względem pierwszej sondy",
+      "si_unit": "$1$, $\\mathrm{rad}$"
+    },
+    {
+      "id": "q2dg0rf_1",
+      "latex": "L,D,\\lambda_i",
+      "meaning": "Operator pola, krzywizna energii na stycznej i składowa podłużna",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "q2dg0rf_2",
+      "latex": "\\mathbf H_0,\\mathbf h,\\mathbf H_\\mathrm{ext}",
+      "meaning": "Pole równowagi, wymuszenie i pole przyłożone",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "q2dg0rf_3",
+      "latex": "\\mathbf m_0,\\delta\\mathbf m,\\mathbf u,U,J,\\alpha",
+      "meaning": "Stan, odpowiedź, współrzędne styczne, ramki, obrót i tłumienie",
+      "si_unit": "1"
+    },
+    {
+      "id": "q2dg0rf_4",
+      "latex": "\\omega",
+      "meaning": "Częstość kołowa",
+      "si_unit": "\\mathrm{rad/s}"
+    },
+    {
+      "id": "q2dg0rf_5",
+      "latex": "\\gamma_0",
+      "meaning": "Współczynnik precesji dla pola H",
+      "si_unit": "\\mathrm{m/(A\\,s)}"
+    },
+    {
+      "id": "q2dg0rf_6",
+      "latex": "W,W_i",
+      "meaning": "Diagonalne momenty sterowań",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "q2dg0rf_7",
+      "latex": "S",
+      "meaning": "Macierz wymiany ważona stałą wymiany",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "q2dg0rf_8",
+      "latex": "Q",
+      "meaning": "Sprzężenie potencjału z magnetyzacją",
+      "si_unit": "\\mathrm{A\\,m}"
+    },
+    {
+      "id": "q2dg0rf_9",
+      "latex": "G",
+      "meaning": "Operator Poissona na obszarze z powietrzem",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "q2dg0rf_10",
+      "latex": "V_i",
+      "meaning": "Objętość przypisana współczynnikowi",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "q2dg0rf_11",
+      "latex": "N,R",
+      "meaning": "Norma wymuszenia do kwadratu i projekcja sygnału",
+      "si_unit": "\\mathrm{A^2\\,m}"
+    },
+    {
+      "id": "q2dg0rf_12",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "q2dg0rf_13",
+      "latex": "\\chi_\\mathrm{proj},\\epsilon_r",
+      "meaning": "Podatność rzutowana i względna norma reszty",
+      "si_unit": "1"
+    },
+    {
+      "id": "q2dg0rf_14",
+      "latex": "p_\\mathrm{abs},p_\\mathrm G",
+      "meaning": "Gęstości mocy absorpcji i strat Gilberta",
+      "si_unit": "\\mathrm{W/m^3}"
+    },
+    {
+      "id": "q2dg0rf_15",
+      "latex": "T_\\mathrm{upper},\\eta_\\mathrm{ex},\\mathbf H_\\mathrm{ex}",
+      "meaning": "Granica momentu, błąd przekazania i pole wymiany",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "q2dg0rf_16",
+      "latex": "r",
+      "meaning": "Kartezjańska reszta równania harmonicznego",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "q2tangent_1",
+      "latex": "B_i,\\lambda_i,S,q",
+      "meaning": "Wielomiany bazowe, współrzędne, podniesienie stopnia, przyrost",
+      "si_unit": "1"
+    },
+    {
+      "id": "q2tangent_2",
+      "latex": "E_i,P,J_\\ell,\\mathbf m_{0i}",
+      "meaning": "Ramki, prolongacja, obrót i stan",
+      "si_unit": "1"
+    },
+    {
+      "id": "q2tangent_3",
+      "latex": "V_{\\ell i}",
+      "meaning": "Objętość współczynnika na poziomie",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "q2tangent_4",
+      "latex": "W_{\\ell i},D_\\ell",
+      "meaning": "Wagi momentu i ich macierz diagonalna",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "q2tangent_5",
+      "latex": "M_s,H,H_{ii}",
+      "meaning": "Magnetyzacja nasycenia, zaburzenie pola i blok własny",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "q2tangent_6",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "q2tangent_7",
+      "latex": "\\gamma_0",
+      "meaning": "Współczynnik precesji dla pola H",
+      "si_unit": "\\mathrm{m/(A\\,s)}"
+    },
+    {
+      "id": "q2tangent_8",
+      "latex": "K,A,\\widetilde A,C,\\omega,r,t",
+      "meaning": "Operatory i ich przybliżenia, częstość kołowa oraz reszty",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "q2tangent_9",
+      "latex": "T_\\ell",
+      "meaning": "Przejście od reszty silnej do słabej",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "q2tangent_10",
+      "latex": "\\alpha_i,R_\\mathrm{weak},R_H,R_\\mathrm{RF},z",
+      "meaning": "Tłumienie, restrykcje i wstępna korekta",
+      "si_unit": "1"
+    },
+    {
+      "id": "q2tangent_11",
+      "latex": "K^\\mathrm{ex}_{ij},s_{ij}",
+      "meaning": "Sztywność wymiany i waga pary",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "q2tangent_12",
+      "latex": "D_f,L,D,U",
+      "meaning": "Bloki przekątne oraz dolna, diagonalna i górna część operatora zgrubnego",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "q2tangent_13",
+      "latex": "B",
+      "meaning": "Odwzorowanie reszty na poprawkę",
+      "si_unit": "\\mathrm{s}"
+    },
+    {
+      "id": "q2adapter_1",
+      "latex": "V_i",
+      "meaning": "Objętość przypisana do współczynnika",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "q2adapter_2",
+      "latex": "W_i",
+      "meaning": "Moment przypisany do współczynnika",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "q2adapter_3",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "q2adapter_4",
+      "latex": "s_i",
+      "meaning": "Skalowanie wiersza wymiany",
+      "si_unit": "\\mathrm{A/(J\\,m)}"
+    },
+    {
+      "id": "q2adapter_5",
+      "latex": "M_{s,i}^{\\mathrm{obs}}",
+      "meaning": "Lokalna magnetyzacja nasycenia do obserwacji",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "q2adapter_6",
+      "latex": "\\gamma_0",
+      "meaning": "Współczynnik żyromagnetyczny dla pola H",
+      "si_unit": "\\mathrm{m/(A\\,s)}"
+    },
+    {
+      "id": "q2adapter_7",
+      "latex": "h",
+      "meaning": "Amplituda wymuszenia poprzecznego",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "q2adapter_8",
+      "latex": "z",
+      "meaning": "Częstość zespolona ze składnikiem tłumienia",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "q2adapter_9",
+      "latex": "\\omega",
+      "meaning": "Częstość kołowa",
+      "si_unit": "\\mathrm{rad/s}"
+    },
+    {
+      "id": "q2adapter_10",
+      "latex": "x,y",
+      "meaning": "Zespolone składowe poprzeczne",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_1",
+      "latex": "E_{\\mathrm d}^{\\mathrm{ref}}",
+      "meaning": "Energia demagnetyzacji z niezależnego rozwiązania",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "curvedref_2",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{H/m}"
+    },
+    {
+      "id": "curvedref_3",
+      "latex": "\\phi",
+      "meaning": "Potencjał skalarny w swobodnych stopniach Poissona",
+      "si_unit": "\\mathrm{A}"
+    },
+    {
+      "id": "curvedref_4",
+      "latex": "K_\\phi",
+      "meaning": "Macierz sztywności Poissona dla potencjału",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "curvedref_5",
+      "latex": "\\varepsilon_V",
+      "meaning": "Błąd względny objętości",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_6",
+      "latex": "V_{\\mathrm{Ni}}",
+      "meaning": "Objętość dyskretnych komórek niklu",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "curvedref_7",
+      "latex": "V_{\\partial}",
+      "meaning": "Objętość z całki na powierzchni",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "curvedref_8",
+      "latex": "\\varepsilon_E",
+      "meaning": "Błąd względny energii",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_9",
+      "latex": "E_{\\mathrm d}",
+      "meaning": "Energia demagnetyzacji w przyjętym stanie",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "curvedref_10",
+      "latex": "\\varepsilon_z",
+      "meaning": "Błąd względny odpowiedzi wektorowej",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_11",
+      "latex": "z",
+      "meaning": "Zespolona odpowiedź magnetyzacji znormalizowanej",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_12",
+      "latex": "z_{\\mathrm{ref}}",
+      "meaning": "Odpowiedź bezpośrednia dla tego samego stanu",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_13",
+      "latex": "\\rho",
+      "meaning": "Prawdziwa względna reszta rozwiązania natywnego",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_14",
+      "latex": "b",
+      "meaning": "Prawa strona po obrocie LLG",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "curvedref_15",
+      "latex": "L",
+      "meaning": "Operator silny układu stycznego",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "curvedref_16",
+      "latex": "u",
+      "meaning": "Współczynniki styczne odpowiedzi zespolonej",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_norm_1",
+      "latex": "r_i",
+      "meaning": "Para zespolonych składowych natywnej reszty w węźle",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rf_norm_2",
+      "latex": "b_i",
+      "meaning": "Para składowych prawej strony po obrocie LLG",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rf_norm_3",
+      "latex": "W_i",
+      "meaning": "Moment magnetyczny przypisany współczynnikowi",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "rf_norm_4",
+      "latex": "\\rho_W",
+      "meaning": "Reszta względna ważona momentami",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_norm_5",
+      "latex": "\\lVert r\\rVert_W",
+      "meaning": "Norma bezwzględna reszty z wagami momentu",
+      "si_unit": "\\mathrm{A^{1/2}\\,m\\,s^{-1}}"
+    },
+    {
+      "id": "rf_cart_1",
+      "latex": "m",
+      "meaning": "Stan końcowy relaksacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_cart_2",
+      "latex": "z",
+      "meaning": "Natywna amplituda zespolona w osiach kartezjańskich",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_cart_3",
+      "latex": "P_m",
+      "meaning": "Rzut na przestrzeń styczną w stanie równowagi",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_cart_4",
+      "latex": "D",
+      "meaning": "Operator wymiany i demagnetyzacji ze znakiem energii",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "rf_cart_5",
+      "latex": "B_0",
+      "meaning": "Indukcja zewnętrzna",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "rf_cart_6",
+      "latex": "B_e",
+      "meaning": "Statyczna indukcja efektywna",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "rf_cart_7",
+      "latex": "B_f",
+      "meaning": "Amplituda wymuszenia",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "rf_cart_8",
+      "latex": "\\delta B",
+      "meaning": "Zmiana indukcji wewnętrznej",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "rf_cart_9",
+      "latex": "\\gamma",
+      "meaning": "Dodatnia wartość bezwzględna stosunku żyromagnetycznego dla indukcji",
+      "si_unit": "\\mathrm{s^{-1}T^{-1}}"
+    },
+    {
+      "id": "rf_cart_10",
+      "latex": "\\alpha",
+      "meaning": "Tłumienie Gilberta",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_cart_11",
+      "latex": "\\omega",
+      "meaning": "Częstość kołowa wymuszenia",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rf_cart_12",
+      "latex": "b_c",
+      "meaning": "Wymuszenie w osiach kartezjańskich",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rf_cart_13",
+      "latex": "r_c",
+      "meaning": "Reszta wyznaczona z odpowiedzi zapisanej przez program",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rf_mixed_1",
+      "latex": "S",
+      "meaning": "Macierz źródła potencjału z amplitud stycznych",
+      "si_unit": "\\mathrm{A\\,m}"
+    },
+    {
+      "id": "rf_mixed_2",
+      "latex": "N_i",
+      "meaning": "Magnetyczna funkcja bazowa Bernsteina",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_3",
+      "latex": "\\psi_k",
+      "meaning": "Funkcja bazowa swobodnego potencjału Lagrange’a",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_4",
+      "latex": "e_{ia}",
+      "meaning": "Wektor lokalnej ramki stycznej",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_5",
+      "latex": "K",
+      "meaning": "Macierz Poissona po warunkach brzegowych",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "rf_mixed_6",
+      "latex": "\\phi",
+      "meaning": "Zaburzenie potencjału magnetycznego",
+      "si_unit": "\\mathrm{A}"
+    },
+    {
+      "id": "rf_mixed_7",
+      "latex": "I_*",
+      "meaning": "Stała skala potencjału ustalona przed iteracjami",
+      "si_unit": "\\mathrm{A}"
+    },
+    {
+      "id": "rf_mixed_8",
+      "latex": "W",
+      "meaning": "Diagonalna macierz momentów powtórzonych dla obu składowych",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "rf_mixed_9",
+      "latex": "J",
+      "meaning": "Obrót pary stycznej o dodatnie ćwierć obrotu",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_10",
+      "latex": "\\gamma_0",
+      "meaning": "Współczynnik żyromagnetyczny dla pola H",
+      "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}"
+    },
+    {
+      "id": "rf_mixed_11",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{H/m}"
+    },
+    {
+      "id": "rf_mixed_12",
+      "latex": "T",
+      "meaning": "Przeliczenie silnej reszty LLG na formę słabą",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "rf_mixed_13",
+      "latex": "A_0",
+      "meaning": "Operator RF bez dynamicznego pola demagnetyzacji",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rf_mixed_14",
+      "latex": "\\mathcal M",
+      "meaning": "Sprzężona macierz w postaci słabej",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "rf_mixed_15",
+      "latex": "P",
+      "meaning": "Przedłużenie styczne P1 do P2",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_16",
+      "latex": "Q",
+      "meaning": "Przedłużenie potencjału na swobodnych stopniach",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_17",
+      "latex": "L",
+      "meaning": "Przedłużenie obu części układu",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_18",
+      "latex": "y",
+      "meaning": "Wspólny wektor korekty amplitudy i skalowanego potencjału",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_19",
+      "latex": "g",
+      "meaning": "Słaba prawa strona korekty",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "rf_mixed_20",
+      "latex": "u",
+      "meaning": "Wektor współczynników stycznych magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_21",
+      "latex": "r",
+      "meaning": "Silna reszta operatora na płaszczyznach stycznych",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "q2lc0",
+      "latex": "$m_h$",
+      "meaning": "Interpolant magnetyzacji zredukowanej",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc1",
+      "latex": "$N_i$",
+      "meaning": "Funkcja Lagrange'a na magnesie",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc2",
+      "latex": "$m_i$",
+      "meaning": "Wartość w węźle",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc3",
+      "latex": "$h$",
+      "meaning": "Pole zredukowane",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc4",
+      "latex": "$B_0$",
+      "meaning": "Indukcja zewnętrzna w próżni",
+      "si_unit": "$\\mathrm{T}$"
+    },
+    {
+      "id": "q2lc5",
+      "latex": "$\\mu_0$",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "$\\mathrm{H/m}$"
+    },
+    {
+      "id": "q2lc6",
+      "latex": "$M_s$",
+      "meaning": "Magnetyzacja nasycenia",
+      "si_unit": "$\\mathrm{A/m}$"
+    },
+    {
+      "id": "q2lc7",
+      "latex": "$d$",
+      "meaning": "Długość wymiany",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "q2lc8",
+      "latex": "$A$",
+      "meaning": "Sztywność wymiany",
+      "si_unit": "$\\mathrm{J/m}$"
+    },
+    {
+      "id": "q2lc9",
+      "latex": "$K$",
+      "meaning": "Sztywność potencjału",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "q2lc10",
+      "latex": "$\\psi_k$",
+      "meaning": "Funkcja kształtu potencjału",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc11",
+      "latex": "$G$",
+      "meaning": "Sprzężenie potencjału i magnetyzacji",
+      "si_unit": "$\\mathrm{m^2}$"
+    },
+    {
+      "id": "q2lc12",
+      "latex": "$\\Omega_m$",
+      "meaning": "Obszar magnetyczny",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc13",
+      "latex": "$\\Omega$",
+      "meaning": "Cała domena",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc14",
+      "latex": "$p$",
+      "meaning": "Potencjał statyczny przez nasycenie",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "q2lc15",
+      "latex": "$\\lambda_q$",
+      "meaning": "Mnożnik w punkcie kwadratury",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc16",
+      "latex": "$S$",
+      "meaning": "Sztywność i całka z mnożnikiem",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc17",
+      "latex": "$b_i$",
+      "meaning": "Wymuszenie dla pola zredukowanego",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc18",
+      "latex": "$U$",
+      "meaning": "Osadzenie ramy stycznej",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc19",
+      "latex": "$r$",
+      "meaning": "Słaba reszta równowagi",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc20",
+      "latex": "$D$",
+      "meaning": "Macierz żyroskopii i tłumienia",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc21",
+      "latex": "$\\alpha$",
+      "meaning": "Tłumienie Gilberta",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc22",
+      "latex": "$I$",
+      "meaning": "Macierz jednostkowa",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc23",
+      "latex": "$\\omega$",
+      "meaning": "Częstość kołowa",
+      "si_unit": "$\\mathrm{rad/s}$"
+    },
+    {
+      "id": "q2lc24",
+      "latex": "$\\gamma_B$",
+      "meaning": "Współczynnik żyromagnetyczny dla indukcji",
+      "si_unit": "$\\mathrm{rad/(T\\,s)}$"
+    },
+    {
+      "id": "q2lc25",
+      "latex": "$u$",
+      "meaning": "Współrzędne styczne amplitudy",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc26",
+      "latex": "$\\delta p$",
+      "meaning": "Zredukowany potencjał RF",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "q2lc27",
+      "latex": "$B_{\\rm rf}$",
+      "meaning": "Wymuszenie RF",
+      "si_unit": "$\\mathrm T$"
+    },
+    {
+      "id": "q2lc28",
+      "latex": "$\\delta m$",
+      "meaning": "Zespolona odpowiedź magnetyzacji",
+      "si_unit": "$1$"
+    }
   ],
   "sources": [
     {
@@ -102,6 +1551,69 @@
       "path": "crates/fullmag-runner/src/frequency_response.rs",
       "symbol": "try_execute_fem_frequency_response_native_production_cpu",
       "responsibility": "Dispatch the native FEM CPU response lane."
+    },
+    {
+      "id": "source-cpu-forced-pencil",
+      "path": "backends/fem/src/frequency_domain/driven_response_solver.cpp",
+      "symbol": "apply_mfem_production_cpu_canonical_pencil",
+      "responsibility": "Pass the phase-sensitive field and mass rows to the forced CPU magnetic pencil."
+    },
+    {
+      "id": "source-rf-v3-scope",
+      "path": "crates/fullmag-plan/src/mesh.rs",
+      "symbol": "mixed_p1_v3_scope_failed_predicates",
+      "responsibility": "Check the mixed P1 v3 study scope before frequency-response lowering."
+    },
+    {
+      "id": "source-rf-material-transfer",
+      "path": "crates/fullmag-plan/src/fem.rs",
+      "symbol": "validate_magnetic_response_material_transfer",
+      "responsibility": "Prevent loss of elementwise magnetic coefficients at modal conversion."
+    },
+    {
+      "id": "source-rf-uniaxial-ms",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "uniaxial_response_ms",
+      "responsibility": "Resolve the common Ms for the magnetic RF anisotropy coefficient."
+    },
+    {
+      "id": "test-rf-uniaxial-ms",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "production_rf_uniaxial_field_uses_only_uniform_magnetic_ms",
+      "responsibility": "Check the static and transverse anisotropy coefficient using the magnetic node subset.",
+      "evidence_status": "source_test"
+    },
+    {
+      "id": "source-open-p1-rows",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p1.rs",
+      "symbol": "assemble",
+      "responsibility": "Assemble signed P1 stiffness and lumped row scales on magnetic tetrahedra."
+    },
+    {
+      "id": "source-open-p1-static",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p1.rs",
+      "symbol": "internal_longitudinal_field",
+      "responsibility": "Project static internal fields in magnetic-node order."
+    },
+    {
+      "id": "source-strong-p1",
+      "path": "backends/fem/cpu/frequency_domain/mfem_linearized_operator.cpp",
+      "symbol": "apply_mfem_linearized_cpu_operator",
+      "responsibility": "Apply row scaling and the longitudinal shift before precession."
+    },
+    {
+      "id": "test-p1-macrospin",
+      "path": "backends/fem/tests/frequency_domain/driven_response_contract_test.cpp",
+      "symbol": "void test_production_cpu_macrospin_absolute_phase",
+      "responsibility": "Compare exported complex XYZ with the analytic Gilbert susceptibility.",
+      "evidence_status": "source_test"
+    },
+    {
+      "id": "test-p1-torque",
+      "path": "backends/fem/tests/frequency_domain/frequency_domain_contract.cpp",
+      "symbol": "void mfem_open_p1_rows_match_cartesian_torque_derivative",
+      "responsibility": "Difference the Cartesian torque on nonparallel spins with unequal masses.",
+      "evidence_status": "source_test"
     },
     {
       "id": "source-eigensolve-ui",
@@ -140,6 +1652,354 @@
       "symbol": "preservesZeroGilbertDampingWithoutManufacturingPositiveLinewidth",
       "responsibility": "Verify zero material damping remains zero in effective damping, FWHM, quality factor, and lifetime.",
       "evidence_status": "source_test"
+    },
+    {
+      "id": "source-magnetic-order",
+      "path": "packages/fullmag-py/src/fullmag/model/discretization.py",
+      "symbol": "validate_fem_magnetization_order",
+      "responsibility": "Select the order of the magnetic field independently of the geometry."
+    },
+    {
+      "id": "source-order-request",
+      "path": "crates/fullmag-plan/src/fem/p2.rs",
+      "symbol": "validate_request",
+      "responsibility": "Reject unsupported quadratic magnetic workloads."
+    },
+    {
+      "id": "source-coefficient-space",
+      "path": "crates/fullmag-runner/src/native_fem/p2_magnetization.rs",
+      "symbol": "p2_magnetization_space",
+      "responsibility": "Bind edge coefficients and distinguish the active support from air."
+    },
+    {
+      "id": "source-bernstein-exchange",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp",
+      "symbol": "extern \"C\" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v1",
+      "responsibility": "Assemble signed stiffness and positive magnetic volumes on Tet4."
+    },
+    {
+      "id": "test-p2-driven-uniform",
+      "path": "crates/fullmag-runner/src/frequency_response/p2_tests.rs",
+      "symbol": "p2_rf_exchange_native_p1_and_p2_follow_the_complex_uniform_mode",
+      "responsibility": "Compare native complex response, residual, power and susceptibility with the uniform analytical solution.",
+      "evidence_status": "source_test"
+    },
+    {
+      "id": "q2dg-boundary",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "validate_dg0_response_input",
+      "responsibility": "Warunki wejścia na etapie odpowiedzi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2dg-snapshot",
+      "path": "crates/fullmag-runner/src/frequency_response/accepted_input.rs",
+      "symbol": "mapped_dg0_handoff_sha256",
+      "responsibility": "Wiązanie stanu z mapą i parametrami",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2dg-split",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p1.rs",
+      "symbol": "mapped_exchange_discrepancy",
+      "responsibility": "Kontrola zgodności pól przed liniaryzacją",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2dg-proj",
+      "path": "backends/fem/src/frequency_domain/driven_response_solver.cpp",
+      "symbol": "ResponsePointObservableJson build_response_point_observable_json",
+      "responsibility": "Moc i projekcja z momentami w liczniku",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2dg-check",
+      "path": "crates/fullmag-runner/src/frequency_response/p2_tests.rs",
+      "symbol": "mapped_dg0_response_matches_dense_gilbert_fields_and_absorption",
+      "responsibility": "Odniesienie dla pola zespolonego i mocy",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2dg-flow",
+      "path": "crates/fullmag-runner/src/frequency_response/p2_tests.rs",
+      "symbol": "mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response",
+      "responsibility": "Przekazanie relaksacji do RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2t-mfem",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp",
+      "symbol": "assemble_bernstein_transfer_rf_rows",
+      "responsibility": "Numeracja par i momenty z jednego złożenia MFEM",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2t-project",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_tangent_transfer.cpp",
+      "symbol": "restrict_residual",
+      "responsibility": "Sprzężenie i obrót w lokalnych ramach",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2t-pencil",
+      "path": "backends/fem/src/frequency_domain/linearized_dynamic_pencil.cpp",
+      "symbol": "apply_Aomega_real_split",
+      "responsibility": "Znak częstości i układ zespolony",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2t-coarse",
+      "path": "backends/fem/cpu/frequency_domain/bernstein_two_level.cpp",
+      "symbol": "solve_bernstein_two_level_cpu",
+      "responsibility": "Przygotowanie przybliżonej korekty zgrubnej",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2t-transfer-test",
+      "path": "backends/fem/tests/frequency_domain/bernstein_tangent_transfer_contract.cpp",
+      "symbol": "void tangent_contract",
+      "responsibility": "Weryfikacja dualności i obrotu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2t-test",
+      "path": "backends/fem/tests/frequency_domain/bernstein_two_level_contract.cpp",
+      "symbol": "void two_level_contract",
+      "responsibility": "Sprawdzenie korekty i reszty",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2a-stack",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "build_native_production_payload_for_rows",
+      "responsibility": "Wybór wariantu, miary i diagnostyka",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2a-mask",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p2.rs",
+      "symbol": "compact_bernstein_edges",
+      "responsibility": "Maska i kolejność aktywnych par",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2a-abi",
+      "path": "crates/fullmag-runner/src/native_fem/frequency_domain.rs",
+      "symbol": "solve_native_driven_frequency_response",
+      "responsibility": "Sprawdzenie buforów i wybór ABI",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2a-check",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "solve_open_cpu_response",
+      "responsibility": "Kontrola skali, ramek i transferu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2a-model",
+      "path": "backends/fem/src/frequency_domain/driven_response_solver.cpp",
+      "symbol": "solve_mfem_production_cpu_problem",
+      "responsibility": "Rzeczywisty operator i prawostronny GMRES",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-2l-python",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
+      "responsibility": "Wybór jawny w DSL"
+    },
+    {
+      "id": "rf-2l-ir",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "FrequencyResponsePreconditionerIR",
+      "responsibility": "Zapis w opcji etapu RF"
+    },
+    {
+      "id": "rf-2l-plan",
+      "path": "crates/fullmag-plan/src/fem.rs",
+      "symbol": "plan_fem_frequency_response",
+      "responsibility": "Odmowa niezgodnego urządzenia, rzędu lub geometrii"
+    },
+    {
+      "id": "rf-2l-ui",
+      "path": "apps/control-room/src/modules/inspector/panels/StudyStageAuthoringModel.ts",
+      "symbol": "studyStageDraftToSceneStage",
+      "responsibility": "Zapis ustawień etapu z Inspectora"
+    },
+    {
+      "id": "rf-2l-python-test",
+      "path": "packages/fullmag-py/tests/test_fem_geometry_order.py",
+      "symbol": "test_two_level_preconditioner_survives_scene_and_script",
+      "responsibility": "Przekazanie do skryptu i ponowne obniżenie do ProblemIR"
+    },
+    {
+      "id": "curved-ref-direct",
+      "path": "scripts/ci/quadratic_reference.py",
+      "symbol": "RF",
+      "responsibility": "Bezpośrednie rozwiązanie odpowiedzi przy ustalonym stanie relaksacji",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-ref-matrices",
+      "path": "scripts/ci/quadratic_reference.py",
+      "symbol": "integrate",
+      "responsibility": "Niezależna całka objętości i macierze próbki oraz powietrza",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-ref-input",
+      "path": "scripts/ci/quadratic_fixture.py",
+      "symbol": "prepare",
+      "responsibility": "Skrypt i sprawdzenie objętości w obu etapach ProblemIR",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-ref-cli",
+      "path": "scripts/ci/run_quadratic_response.py",
+      "symbol": "run_case",
+      "responsibility": "Wykonanie przypiętego skryptu i powiązanie dowodu CLI z danymi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-ref-native-z",
+      "path": "scripts/ci/validate_quadratic_response.py",
+      "symbol": "reference_residuals_at_native_z",
+      "responsibility": "Niezależna kontrola LLG w układzie xyz dla zapisanego pola w obu normach",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-ref-native",
+      "path": "scripts/ci/validate_quadratic_response.py",
+      "symbol": "validate_native",
+      "responsibility": "Porównanie geometrii, równowagi, energii, zespolonych współczynników i reszty",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2uniform-bind",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "bind_mapped_equilibrium_layout",
+      "responsibility": "Wspólny opis materiału i pola etapów PG-BB i RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2uniform-state",
+      "path": "crates/fullmag-runner/src/frequency_response/accepted_input.rs",
+      "symbol": "mapped_uniform_handoff_sha256",
+      "responsibility": "Wiązanie stanu jednorodnego materiału i parametrów statycznych",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2uniform-fresh",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "verify_mapped_equilibrium",
+      "responsibility": "Pomiar momentu z błędem Poissona i kontrola wymiany w modelu RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2uniform-measures",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "write_mapped_magnetic_volumes",
+      "responsibility": "Miary na nośniku magnetycznym P1 lub P2",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2uniform-modal",
+      "path": "crates/fullmag-cli/src/orchestrator.rs",
+      "symbol": "needs_modal_relaxation_certificate",
+      "responsibility": "Oddzielenie wymagań modalnych od kontroli przed RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-mixed-assembly",
+      "path": "backends/fem/cpu/frequency_domain/bernstein_poisson.cpp",
+      "symbol": "solve_bernstein_poisson_cpu",
+      "responsibility": "Złożenie macierzy sprzężonej i jawne wywołanie korekcji po prawej stronie",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-ras",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_poisson_ras.cpp",
+      "symbol": "BernsteinPoissonRas::prepare",
+      "responsibility": "Podział siatki, układy lokalne i ograniczenie rozwiązania do rdzeni",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-ras-test",
+      "path": "backends/fem/tests/frequency_domain/bernstein_poisson_ras_contract.cpp",
+      "symbol": "void verify_restricted_correction",
+      "responsibility": "Kontrola lokalnej korekcji, podziału i limitu zasobów",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-mixed-sweep",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_mixed_cycle.cpp",
+      "symbol": "BernsteinMixedCycle::prepare",
+      "responsibility": "Budowa macierzy Galerkina i rozkładów blokowych",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-mixed-operator",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_rf_blocks.cpp",
+      "symbol": "extract_demag_poisson_rf_blocks",
+      "responsibility": "Odczyt macierzy z warunkami brzegowymi i całkowanie sprzężenia",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-mixed-test",
+      "path": "backends/fem/tests/frequency_domain/bernstein_mixed_cycle_contract.cpp",
+      "symbol": "void reference_cycle",
+      "responsibility": "Porównanie pełnego cyklu z obliczeniem gęstym",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-weighted",
+      "path": "backends/fem/cpu/frequency_domain/production_cpu_driven_response.cpp",
+      "symbol": "void record_moment_residual",
+      "responsibility": "Kontrola reszty w normie ważonej momentem",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-w-counter",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "qualify_poisson_apply_count",
+      "responsibility": "Powiązanie liczby zastosowań pola z realizacją Poissona",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-gmres-norm",
+      "path": "backends/fem/cpu/frequency_domain/production_cpu_driven_response.cpp",
+      "symbol": "solve_frequency_gmres",
+      "responsibility": "Ponowne zastosowanie operatora i pomiar rzeczywistej reszty",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-fp32",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_poisson_fp32.cpp",
+      "symbol": "BernsteinPoissonFp32::prepare",
+      "responsibility": "Skalowanie macierzy, jeden rozkład FP32 i sprawdzenie pamięci",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-fp32-contract",
+      "path": "backends/fem/tests/frequency_domain/bernstein_poisson_fp32_contract.cpp",
+      "symbol": "void verify_mixed_inverse",
+      "responsibility": "Rozwiązanie ze znanym wynikiem i odrzucanie niepoprawnego rozkładu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-poisson-budget",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "validate_preconditioner_workspace",
+      "responsibility": "Zgodność limitu pamięci z wyborem korekcji",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-lagrange-native",
+      "path": "backends/fem/cpu/lagrange_p2/lagrange_p2.cpp",
+      "symbol": "solve",
+      "responsibility": "Nodalna równowaga i sprzężona odpowiedź harmoniczna",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {
@@ -153,6 +2013,76 @@
         "meaning": "driven-frequency samples",
         "backend_support": "FEM CPU/GPU authoring; runtime gated",
         "problem_ir": "studies[].frequency_response.frequencies_hz"
+      },
+      {
+        "python": "study.fem_magnetization_order",
+        "type": "Literal[1, 2]",
+        "default": "1",
+        "si_unit": "$1$",
+        "validation": "P2 requires explicit FEM CPU double on Tet4 connectivity with a linear or supported quadratic geometry map",
+        "meaning": "polynomial order of magnetization",
+        "backend_support": "P1 as before, P2 for PG-BB and forced LLG",
+        "problem_ir": "backend_policy.discretization_hints.fem.order"
+      },
+      {
+        "python": "study.stages.add_frequency_response.solver_preconditioner",
+        "type": "`str | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras` and `bernstein_poisson_fp32`. All Bernstein options require one open, uniform drive at Γ with solver method auto.",
+        "meaning": "Explicit preconditioner choice for the driven linear system.",
+        "backend_support": "Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra.",
+        "problem_ir": "`study.solver_policy.preconditioner`"
+      },
+      {
+        "python": "study.fem_demag_solver.newton_workspace_bytes",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "B",
+        "validation": "Integer from 1 to 68719476736 for `lagrange_consistent` only.",
+        "meaning": "Workspace limit for the coupled Newton and Poisson solve. The default is 5 GiB. The RF stage has a separate limit.",
+        "backend_support": "FEM CPU double, tangent Newton.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.newton_workspace_bytes`"
+      },
+      {
+        "python": "study.stages.add_frequency_response.solver_preconditioner_workspace_bytes",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "B",
+        "validation": "Integer from 1 to 68719476736 for a coupled Bernstein Poisson preconditioner or `lagrange_direct_fp32`.",
+        "meaning": "Maximum additional memory for the coupled correction. The default is 5 GiB.",
+        "backend_support": "FEM CPU double with P2 on supported tetrahedra.",
+        "problem_ir": "`study.solver_policy.preconditioner_workspace_bytes`"
+      },
+      {
+        "python": "study.fem_p2_formulation",
+        "type": "str",
+        "default": "\"bernstein_lumped\"",
+        "si_unit": "$1$",
+        "validation": "bernstein_lumped or lagrange_consistent with order 2",
+        "meaning": "Normalization and mass formulation",
+        "backend_support": "FEM CPU double",
+        "problem_ir": "backend_policy.discretization_hints.fem.p2_formulation"
+      },
+      {
+        "python": "study.stages.add_relax.algorithm",
+        "type": "str",
+        "default": "llg_overdamped",
+        "si_unit": "$1$",
+        "validation": "tangent_newton for lagrange_consistent",
+        "meaning": "Static equilibrium iteration",
+        "backend_support": "FEM CPU double for tangent_newton",
+        "problem_ir": "study.algorithm"
+      },
+      {
+        "python": "study.stages.add_frequency_response.solver_method",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "lagrange_direct_fp32 for lagrange_consistent",
+        "meaning": "Driven solution method",
+        "backend_support": "FEM CPU double for lagrange_direct_fp32",
+        "problem_ir": "study.solver_policy.method"
       }
     ]
   }

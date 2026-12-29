@@ -63,11 +63,13 @@ fn rejected(status: StatusCode, body: &[u8]) -> ApiError {
         (StatusCode::UNAUTHORIZED, _) => "Sign in to MicroLab again to reconnect to this runner.",
         (StatusCode::FORBIDDEN, _) => "This account cannot access this project or runner.",
         (StatusCode::NOT_FOUND, _) => "This runner or step is no longer available.",
+        (_, Some("RUNNER_RELEASE_CHANGED")) => "The active image changed. Check availability again before reserving.",
+        (_, Some("RUNNER_REPLAY_NOT_FOUND")) => "MicroLab has no receipt for the previous request. Refresh the runner list before starting a new reservation.",
         (_, Some("RUNNER_PROFILE_IN_USE")) => "There is already a runner for this project and profile. Refresh the list.",
         (_, Some("RUNNER_INCOMPATIBLE_LANE")) => "This runner does not support the requested method, precision or device.",
         (_, Some("RUNNER_NOT_ACCEPTING")) => "This runner is no longer accepting new work.",
         (_, Some("RUNNER_STORAGE_UNAVAILABLE")) => "Project storage is unavailable. Check MicroLab before retrying.",
-        (StatusCode::UNPROCESSABLE_ENTITY, _) => "MicroLab rejected the request. Check resource limits or use a self-contained, linear Run or Relax study.",
+        (StatusCode::UNPROCESSABLE_ENTITY, _) => "MicroLab rejected the request. Check resource limits and the study input.",
         (StatusCode::CONFLICT, _) => "The runner changed. Refresh its queue and check the current status.",
         _ => "MicroLab could not confirm the operation. Check the existing runner before retrying.",
     };
@@ -208,6 +210,10 @@ mod tests {
             StatusCode::UNPROCESSABLE_ENTITY,
             br#"{"detail":[{"input":"private-model"}]}"#,
         );
+        assert!(err
+            .message
+            .contains("Check resource limits and the study input."));
+        assert!(!err.message.contains("Run or Relax"));
         assert!(!err.message.contains("private-model"));
         assert!(!rejected(
             StatusCode::CONFLICT,

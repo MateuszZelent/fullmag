@@ -16,6 +16,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import unicodedata
 import uuid
 from collections.abc import Mapping
@@ -174,7 +175,7 @@ def _path_roots_overlap(left, right):
 
 
 def _classify_mount_rows(reference_mount, candidate_mounts, reference_device, wsl_devices=None):
-    """Compare same-device roots and any independently pinned WSL driver mounts."""
+    """Require same-filesystem roots, except for separately pinned WSL driver mounts."""
     if (type(reference_device) is not int or reference_device < 0
             or reference_device > 2**64 - 1):
         raise ValueError("reference stat device is not a strict nonnegative integer")
@@ -190,19 +191,17 @@ def _classify_mount_rows(reference_mount, candidate_mounts, reference_device, ws
     if len(set(mountpoints)) != len(mountpoints):
         raise ValueError("candidate has duplicate kernel mountpoints")
     if wsl_devices is not None:
-        root = next(row for row in candidate_mounts if row["mountpoint"] == "/candidate")
-        if (not isinstance(wsl_devices, dict) or set(wsl_devices) != {"drivers", "lib"}
-                or any(not isinstance(value, str) or not re.fullmatch(r"0:[0-9]+", value)
-                       or value == expected_device for value in wsl_devices.values())
-                or len(set(wsl_devices.values())) != 2 or root["root"] != "/usr/lib/wsl"
-                or set(mountpoints) != {"/candidate", "/candidate/drivers", "/candidate/lib"}):
-            raise ValueError("candidate is not the pinned WSL GPU library tree")
+        top = next(row for row in candidate_mounts if row["mountpoint"] == "/candidate")
+        if (top["root"] != "/usr/lib/wsl" or set(wsl_devices) != {"/candidate/drivers", "/candidate/lib"}
+                or set(mountpoints) != {"/candidate", *wsl_devices}
+                or len(set(wsl_devices.values())) != 2 or expected_device in wsl_devices.values()):
+            raise ValueError("unexpected WSL library mount inventory")
     for row in candidate_mounts:
         point = row["mountpoint"]
-        if wsl_devices is not None and point != "/candidate":
-            if (row["parent_id"] != root["mount_id"] or row["root"] != "/"
-                    or row["device"] != wsl_devices[point.rsplit("/", 1)[1]]):
-                raise ValueError("nested WSL GPU device differs")
+        if wsl_devices is not None and point in wsl_devices:
+            if (row["root"] != "/" or row["parent_id"] != top["mount_id"]
+                    or row["device"] != wsl_devices[point]):
+                raise ValueError("WSL library mount does not match the host device")
             continue
         if point != "/candidate" and not point.startswith("/candidate/"):
             raise ValueError("candidate mount record escapes the candidate tree")
@@ -280,6 +279,47 @@ def _candidate_identity(mount):
         os.close(fd)
 
 
+def _wsl_library_identity(root):
+    """Bind the driver share and GPU overlay to the same kernel objects on both sides."""
+    result = {}
+    for suffix in ("", "/drivers", "/lib"):
+        info = os.stat(root + suffix, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("WSL library path is not a directory")
+        result["/candidate" + suffix] = [f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}", info.st_ino]
+    return result
+
+
+def _wsl_library_devices(identity):
+    return {path: identity[path][0] for path in ("/candidate/drivers", "/candidate/lib")}
+
+
+def _host_wsl_libraries():
+    identity = _wsl_library_identity("/usr/lib/wsl")
+    expected = {b"/usr/lib/wsl/drivers": (b"9p", b"drivers"), b"/usr/lib/wsl/lib": (b"overlay", b"none")}
+    observed = set()
+    for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+        fields = line.split()
+        if fields[4] in expected:
+            kind = fields.index(b"-") + 1
+            options = fields[kind + 2].split(b",")
+            if fields[4] == b"/usr/lib/wsl/lib":
+                backing = [option for option in options if option.startswith((b"lowerdir=", b"upperdir=", b"workdir="))]
+                if backing != [b"lowerdir=/gpu_lib_packaged:/gpu_lib_inbox", b"upperdir=/gpu_lib/rw/upper",
+                               b"workdir=/gpu_lib/rw/work"]:
+                    raise BuildControlError("unexpected WSL GPU overlay backing paths")
+            elif b"ro" not in fields[5].split(b",") or b"ro" not in options:
+                raise BuildControlError("WSL driver share is writable")
+            if (fields[3] != b"/"
+                    or tuple(fields[kind:kind + 2]) != expected[fields[4]]
+                    or identity["/candidate/" + fields[4].decode().split("/")[-1]][0] != fields[2].decode()):
+                raise BuildControlError("unexpected WSL driver share or GPU overlay")
+            observed.add(fields[4])
+    if observed != set(expected):
+        raise BuildControlError("WSL library mount identity is incomplete")
+    return identity
+
+
 def _probe_source():
     pieces = [
         "import hashlib, json, os, re, signal, stat, sys, unicodedata\n",
@@ -294,6 +334,7 @@ def _probe_source():
     pieces.extend(inspect.getsource(function) + "\n" for function in (
         _decode_mountinfo_path, _safe_mount_path, _parse_mountinfo,
         _path_roots_overlap, _classify_mount_rows, _classify_mountinfo,
+        _wsl_library_identity, _wsl_library_devices,
         _candidate_stat_identity, _candidate_identity,
     ))
     pieces.append(r'''
@@ -374,7 +415,8 @@ def same_reference(left, right):
         'reference_device', 'reference_inode', 'root_stat_tuple', 'marker_stat_tuple'))
 def main():
     request = json.load(sys.stdin.buffer)
-    if (not isinstance(request, dict) or set(request) not in ({'reference_marker_sha256'}, {'reference_marker_sha256', 'wsl_devices'})
+    if (not isinstance(request, dict) or set(request) not in (
+            {'reference_marker_sha256'}, {'reference_marker_sha256', 'wsl_libraries'})
             or not isinstance(request['reference_marker_sha256'], str)
             or re.fullmatch(r'[0-9a-f]{64}', request['reference_marker_sha256']) is None):
         raise ValueError('probe request is malformed')
@@ -383,12 +425,11 @@ def main():
     if reference_before['marker_sha256'] != expected:
         raise ValueError('reference owner marker SHA-256 differs')
     mountinfo_before = read_mountinfo()
-    proof = _classify_mountinfo(mountinfo_before, reference_before['reference_device'], request.get('wsl_devices'))
-    if request.get('wsl_devices') is not None:
-        for line in mountinfo_before.splitlines():
-            fields = line.split()
-            if fields[4] in (b'/candidate', b'/candidate/drivers', b'/candidate/lib') and b'ro' not in fields[5].split(b','):
-                raise ValueError('BuildKit driver probe has a writable mount')
+    libraries = request.get('wsl_libraries')
+    if libraries is not None and _wsl_library_identity('/candidate') != libraries:
+        raise ValueError('WSL library mount identity differs from host')
+    proof = _classify_mountinfo(mountinfo_before, reference_before['reference_device'],
+                                _wsl_library_devices(libraries) if libraries is not None else None)
     exact_candidates = [row for row in proof['candidate_mounts']
                         if row['mountpoint'] == '/candidate']
     if len(exact_candidates) != 1:
@@ -402,7 +443,8 @@ def main():
     reference_after = read_reference()
     if (not same_reference(reference_before, reference_after)
             or mountinfo_before != mountinfo_after
-            or candidate_stat_before != candidate_stat_after):
+            or candidate_stat_before != candidate_stat_after
+            or libraries is not None and _wsl_library_identity('/candidate') != libraries):
         raise ValueError('reference, candidate stat or mountinfo drifted during proof')
     result = {
         'schema': PROBE_SCHEMA,
@@ -751,56 +793,8 @@ def prove_disjoint_bind(control, backend, *, alias, reference_root,
         control, image, selected_alias, reference_root, expected_marker)
 
 
-def _wsl_builder_topology(alias):
-    """Pin the distro's two system submounts for the read-only Docker view."""
-    host_root = docker_dev_host._current_wsl_alias_root()
-    if host_root is None or alias != WSL_ALIAS + host_root.name + "/" + hashlib.sha256(b"/usr/lib/wsl").hexdigest():
-        raise BuildControlError("BuildKit alias does not belong to this WSL distribution")
-    alias_root = host_root / alias.rsplit("/", 1)[1]
-    library = Path("/usr/lib/wsl")
-    with Path("/proc/self/mountinfo").open("rb") as stream:
-        raw = stream.read(MAX_MOUNTINFO_BYTES + 1)
-    if not raw or len(raw) > MAX_MOUNTINFO_BYTES or len(raw.splitlines()) > MAX_MOUNTINFO_RECORDS:
-        raise BuildControlError("WSL system mount inventory is unbounded")
-    prefix = os.fsencode(alias_root) + b"/"
-    rows = {}
-    for line in raw.splitlines():
-        fields = line.split()
-        if len(fields) < 10:
-            raise BuildControlError("WSL system mount record is incomplete")
-        if not fields[4].startswith(prefix):
-            continue
-        leaf = fields[4][len(prefix):].decode("ascii", "strict")
-        # The WSL overlay is writable on the host. Docker's read-only view
-        # is checked independently in the consumer pin and kernel probe.
-        if (leaf not in ("drivers", "lib") or leaf in rows or fields[3] != b"/"
-                or (leaf == "drivers" and b"ro" not in fields[5].split(b","))):
-            raise BuildControlError("Unexpected nested mount in the BuildKit WSL library")
-        fs = fields[fields.index(b"-", 6) + 1:]
-        if (len(fs) < 3 or (leaf == "drivers" and (fs[:2] != [b"9p", b"drivers"] or b"aname=drivers" not in fs[2]))
-                or (leaf == "lib" and (fs[:2] != [b"overlay", b"none"]
-                    or not {b"lowerdir=/gpu_lib_packaged:/gpu_lib_inbox", b"upperdir=/gpu_lib/rw/upper",
-                            b"workdir=/gpu_lib/rw/work"}.issubset(fs[2].split(b","))))):
-            raise BuildControlError("BuildKit nested mount is not the WSL GPU driver or library filesystem")
-        rows[leaf] = fields[2].decode("ascii")
-    if set(rows) != {"drivers", "lib"}:
-        raise BuildControlError("Missing WSL GPU system mount")
-    identities = {}
-    for leaf in ("", "drivers", "lib"):
-        local, cached = library / leaf, alias_root / leaf
-        if local.resolve(strict=True) != local or cached.resolve(strict=True) != cached:
-            raise BuildControlError("Nested WSL mount traverses a link")
-        actual, observed = local.lstat(), cached.lstat()
-        if not stat.S_ISDIR(actual.st_mode) or not os.path.samestat(actual, observed):
-            raise BuildControlError("BuildKit WSL alias differs from the live library")
-        if leaf and rows[leaf] != f"{os.major(actual.st_dev)}:{os.minor(actual.st_dev)}":
-            raise BuildControlError("WSL GPU device changed during admission")
-        identities[leaf] = (actual.st_dev, actual.st_ino)
-    return rows, identities
-
-
 def _prove_disjoint_bind_with_image(control, image, selected_alias, reference_root,
-                                    expected_marker, *, wsl_builder=False):
+                                    expected_marker, *, desktop_buildkit=False):
     """Run the shared kernel probe after the caller qualifies its backend image."""
     root = _canonical_reference_root(reference_root)
     host_before = _host_reference_identity(root)
@@ -810,11 +804,10 @@ def _prove_disjoint_bind_with_image(control, image, selected_alias, reference_ro
         command = _probe_command(control, image, selected_alias, root)
     except (OSError, ValueError) as error:
         raise BuildControlError("read-only bind overlap probe command is invalid") from error
-    body = {"reference_marker_sha256": expected_marker}
-    if wsl_builder:
-        topology = _wsl_builder_topology(selected_alias)
-        body["wsl_devices"] = topology[0]
-    request = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    libraries = _host_wsl_libraries() if desktop_buildkit else None
+    request = json.dumps({"reference_marker_sha256": expected_marker,
+                          **({"wsl_libraries": libraries} if desktop_buildkit else {})},
+                         sort_keys=True, separators=(",", ":")).encode("utf-8")
     try:
         result = bounded_capture(command, data=request, timeout=50,
                                  maximum=MAX_PROBE_OUTPUT_BYTES)
@@ -832,12 +825,10 @@ def _prove_disjoint_bind_with_image(control, image, selected_alias, reference_ro
     if not isinstance(getattr(result, "stdout", None), bytes):
         raise BuildControlError("read-only bind overlap probe stdout is not raw bytes")
     try:
+        if desktop_buildkit and _host_wsl_libraries() != libraries:
+            raise BuildControlError("WSL library identity changed during the overlap probe")
         parsed = _validate_probe_result(result.stdout, expected_marker, host_before["marker_size"],
-                                        body.get("wsl_devices"))
-        if wsl_builder and (_wsl_builder_topology(selected_alias) != topology
-                            or (parsed["candidate_stat"]["device"], parsed["candidate_stat"]["inode"])
-                            != topology[1][""]):
-            raise BuildControlError("BuildKit WSL system mounts changed during the kernel proof")
+                                        _wsl_library_devices(libraries) if desktop_buildkit else None)
     except (ValueError, TypeError, KeyError) as error:
         raise BuildControlError("read-only bind overlap probe returned invalid evidence") from error
     return {
@@ -950,42 +941,39 @@ def _foreign_container_pin(container, alias):
     return _foreign_container_pin_snapshot(container, alias)
 
 
-def _standalone_wsl_builder(container, alias, labels):
-    """Identify Docker Desktop's standalone builder before the mandatory kernel probe."""
-    config = container["Config"]
+def _desktop_buildkit_identity(container, alias, labels):
+    """Recognize the standalone Desktop builder, still subject to the kernel proof."""
     distro = labels.get("desktop.docker.io/wsl-distro")
-    name = container.get("Name")
-    if (set(labels) != {"desktop.docker.io/wsl-distro"}
-            or not isinstance(distro, str) or not re.fullmatch(r"[a-zA-Z0-9._-]+", distro)
-            or distro in {".", ".."} or not isinstance(name, str)
-            or not re.fullmatch(r"/buildx_buildkit_[a-zA-Z0-9][a-zA-Z0-9_.-]*", name)
-            or config.get("Image") != "moby/buildkit:buildx-stable-1"
-            or config.get("Entrypoint") != ["/usr/bin/buildkitd-entrypoint"]):
-        raise BuildControlError("worktree foreign consumer has an incomplete Compose identity")
-    library = "/usr/lib/wsl"
-    volume = name[1:] + "_state"
-    if alias != WSL_ALIAS + distro + "/" + hashlib.sha256(library.encode()).hexdigest():
-        raise BuildControlError("standalone BuildKit WSL library alias differs")
+    config = container["Config"]
     host = container.get("HostConfig")
-    if (not isinstance(host, Mapping) or host.get("Binds") is not None
-            or host.get("Mounts") != [
-                {"Type": "volume", "Source": volume, "Target": "/var/lib/buildkit"},
-                {"Type": "bind", "Source": alias, "Target": library, "ReadOnly": True}]):
-        raise BuildControlError("standalone BuildKit requested mounts differ")
+    if (not isinstance(distro, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}", distro)
+            or set(labels) != {"desktop.docker.io/wsl-distro"}
+            or alias != WSL_ALIAS + distro + "/" + hashlib.sha256(b"/usr/lib/wsl").hexdigest()
+            or container.get("Name") != "/buildx_buildkit_default"
+            or container.get("Path") != "/usr/bin/buildkitd-entrypoint"
+            or config.get("Image") != "moby/buildkit:buildx-stable-1"
+            or not isinstance(host, Mapping) or host.get("Binds") is not None):
+        return None
+    expected = [
+        {"Type": "volume", "Source": "buildx_buildkit_default_state", "Target": "/var/lib/buildkit"},
+        {"Type": "bind", "Source": alias, "Target": "/usr/lib/wsl", "ReadOnly": True},
+    ]
+    if host.get("Mounts") not in (expected, expected[::-1]):
+        return None
     mounts = container.get("Mounts")
-    if (not isinstance(mounts, list) or len(mounts) != 2
-            or any(not isinstance(row, Mapping) for row in mounts)
-            or not any(row.get("Type") == "bind" and row.get("Source") == alias
-                       and row.get("Destination") == library and row.get("RW") is False for row in mounts)
-            or not any(row.get("Type") == "volume" and row.get("Name") == volume
-                       and row.get("Destination") == "/var/lib/buildkit" and row.get("RW") is True
-                       for row in mounts)):
-        raise BuildControlError("standalone BuildKit observed mounts differ")
-    return {"name": name, "distro": distro, "image": config["Image"], "entrypoint": config["Entrypoint"]}
+    if not isinstance(mounts, list) or len(mounts) != 2 or not all(isinstance(m, Mapping) for m in mounts):
+        return None
+    if not any(m.get("Type") == "bind" and m.get("Source") == alias and m.get("RW") is False
+               and m.get("Destination") == "/usr/lib/wsl" for m in mounts):
+        return None
+    if not any(m.get("Type") == "volume" and m.get("Name") == "buildx_buildkit_default_state"
+               and m.get("Destination") == "/var/lib/buildkit" and m.get("Driver") == "local" for m in mounts):
+        return None
+    return {"name": container["Name"], "entrypoint": container["Path"], "image": config["Image"], "distro": distro}
 
 
 def _worktree_foreign_container_pin(container, alias, selected_project):
-    """Pin a Compose consumer or the standalone Docker Desktop WSL builder."""
+    """Pin the exact external consumer before and after the kernel probe."""
     if not isinstance(container, Mapping):
         raise BuildControlError("foreign bind consumer inspect record is missing")
     config = container.get("Config")
@@ -996,7 +984,9 @@ def _worktree_foreign_container_pin(container, alias, selected_project):
     service = labels.get("com.docker.compose.service")
     builder = None
     if not isinstance(project, str) or not project or not isinstance(service, str) or not service:
-        builder = _standalone_wsl_builder(container, alias, labels)
+        builder = _desktop_buildkit_identity(container, alias, labels)
+        if builder is None:
+            raise BuildControlError("worktree foreign consumer has an incomplete Compose identity")
     org_project = labels.get("org.fullmag.compose.project")
     if project == selected_project or org_project == selected_project:
         raise BuildControlError("selected worktree project container cannot use foreign-alias fallback")
@@ -1007,7 +997,7 @@ def _worktree_foreign_container_pin(container, alias, selected_project):
         raise BuildControlError("worktree foreign bind alias is missing or ambiguous")
     snapshot = {key: value for key, value in pin.items() if key != "sha256"}
     if builder is not None:
-        snapshot["standalone_wsl_builder"] = builder
+        snapshot["desktop_buildkit"] = builder
     snapshot.update(compose_project=project, compose_service=service,
                     org_fullmag_project=org_project,
                     source_project_id=labels.get("org.fullmag.source.project-id"),
@@ -1039,7 +1029,17 @@ def _archive_recovery_foreign_proof(control, proof, prepared_reference):
     _archive_foreign_proof(control, proof)
 
 
+_ARCHIVE_LOCK = threading.Lock()
+
+
 def _archive_foreign_proof(control, proof):
+    # Independent probes share an operation receipt. Its read, append and
+    # durable write must remain one critical section, including readback.
+    with _ARCHIVE_LOCK:
+        _archive_foreign_proof_serial(control, proof)
+
+
+def _archive_foreign_proof_serial(control, proof):
     operation = getattr(control, "_active_operation", None)
     if operation is None:
         return
@@ -1642,7 +1642,7 @@ def prove_worktree_foreign_alias_disjoint(control, backend, container, alias,
         try:
             kernel = _prove_disjoint_bind_with_image(
                 control, context["backend_image_id"], selected_alias, reference_root,
-                context["owner_marker_sha256"], wsl_builder="standalone_wsl_builder" in before,
+                context["owner_marker_sha256"], desktop_buildkit="desktop_buildkit" in before,
             )
         except BuildControlError:
             raise

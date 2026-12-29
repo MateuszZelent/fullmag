@@ -71,6 +71,26 @@ void snapshot_stats_are_owned_by_runtime_module() {
         "snapshot header must document scalar snapshot ownership");
 }
 
+void only_state_snapshots_accept_a_converged_demag_guess() {
+    // The check costs a matvec per solve, so minimizer trial snapshots and RK
+    // stages must not request it.
+    const std::filesystem::path root = fem_source_root();
+    const std::string request = "/*accept_converged_demag_guess=*/true";
+    check(
+        read_text_file(root / "src" / "api.cpp").find(request) != std::string::npos,
+        "the public state snapshot must keep a converged Fredkin-Koehler solution");
+    for (const char *directory : {"relaxation", "integrators"}) {
+        for (const auto &entry :
+             std::filesystem::directory_iterator(root / "cpu" / "mfem" / directory)) {
+            const std::string source = read_text_file(entry.path());
+            check(
+                source.find(request) == std::string::npos &&
+                    source.find("RefreshUnchangedState") == std::string::npos,
+                "CPU RK stages and minimizers must not request the converged-guess check");
+        }
+    }
+}
+
 void demag_phi_snapshot_contract_is_declared() {
     const std::filesystem::path root = fem_source_root();
     const std::string header =
@@ -416,6 +436,9 @@ void gpu_snapshot_fallback_reads_full_domain_demag_instead_of_masked_device_fiel
     ctx.gpu_state.device.lifecycle.allocated = true;
     ctx.gpu_state.device.lifecycle.node_count = 2;
     ctx.demag.enabled = true;
+    // The hybrid lane keeps the full-domain visual field on the host. The
+    // device LLG field is material-masked and cannot serve this observable.
+    ctx.poisson_demag.gpu_demag_mode = FULLMAG_FEM_GPU_DEMAG_HYBRID_CPU_POISSON;
     ctx.demag.h_xyz.assign(6, 0.0);
     ctx.demag.h_visual_xyz = {11.0, 12.0, 13.0, 14.0, 15.0, 16.0};
 
@@ -427,6 +450,16 @@ void gpu_snapshot_fallback_reads_full_domain_demag_instead_of_masked_device_fiel
     check(cudaMemset(masked.y, 0, 2 * sizeof(double)) == cudaSuccess, "zero masked H_demag y");
     check(cudaMemset(masked.z, 0, 2 * sizeof(double)) == cudaSuccess, "zero masked H_demag z");
 
+    // A provisional endpoint must never expose even a populated visual cache.
+    check(
+        fullmag_fem_backend_begin_preview_snapshot(
+            &backend, FULLMAG_FEM_OBSERVABLE_H_DEMAG) == nullptr,
+        "invalid accepted endpoint must reject full-domain H_demag snapshot");
+    check(
+        backend.last_error.find("accepted-endpoint observable cache is invalid") != std::string::npos,
+        "invalid endpoint must identify the snapshot cache guard");
+
+    ctx.gpu_state.device.fields.accepted_observables_valid = true;
     fullmag_fem_preview_snapshot *snapshot = fullmag_fem_backend_begin_preview_snapshot(
         &backend,
         FULLMAG_FEM_OBSERVABLE_H_DEMAG);
@@ -506,6 +539,7 @@ void gpu_snapshot_composes_full_domain_effective_field_in_staging() {
 
 int main() {
     snapshot_stats_are_owned_by_runtime_module();
+    only_state_snapshots_accept_a_converged_demag_guess();
     demag_phi_snapshot_contract_is_declared();
     gpu_snapshot_preserves_full_domain_observable_fields();
     gpu_snapshot_preserves_fresh_demag_solver_intent();

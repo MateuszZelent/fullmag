@@ -3603,12 +3603,19 @@ impl<'a> ArchiveWalker<'a> {
             return self.walk_archive_stl_inputs(&BTreeMap::new());
         };
         self.report.file_refs.insert(NAME.to_string());
+        let arrays = crate::fem_snapshot::verify(&data, |hash, limit| {
+            self.bounded_archive_object(hash, limit)
+        })?;
         let inspection = crate::typed_documents::inspect_live_snapshot(&data);
         self.walk_archive_stl_inputs(&inspection.portable_stl_refs.map_err(anyhow::Error::msg)?)?;
         match inspection.object_refs {
             Ok(object_refs) => {
                 for object_ref in object_refs {
-                    self.add_archive_payload(&object_ref, NAME, None)?;
+                    if arrays.contains(&object_ref) {
+                        self.report.object_refs.insert(object_ref);
+                    } else {
+                        self.add_archive_payload(&object_ref, NAME, None)?;
+                    }
                 }
                 let references = crate::typed_documents::equilibrium_artifact_inventory_refs(&data).map_err(anyhow::Error::msg)?;
                 for reference in references {

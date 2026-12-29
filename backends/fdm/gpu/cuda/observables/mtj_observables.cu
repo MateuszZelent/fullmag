@@ -495,7 +495,7 @@ __global__ void vortex_pass2_reduce_kernel(
 
         if (r_sq <= r_ap_sq) {
             const double ms_i =
-                (sizeof(Scalar) == sizeof(double) && l.ms_field != nullptr)
+                (l.ms_field != nullptr)
                     ? l.ms_field[i]
                     : l.ms;
             const double w_mag = kMu0 * ms_i * vol;
@@ -1110,7 +1110,7 @@ bool context_snapshot_multilayer_mtj_observables_v1(
         layer_params.Kc2 = (layer != nullptr) ? layer->Kc2 : ctx.Kc2;
         layer_params.Kc3 = (layer != nullptr) ? layer->Kc3 : ctx.Kc3;
         layer_params.has_rotated_interfacial_dmi = has_rot_dmi ? 1 : 0;
-        layer_params.ms_field = is_fp64 ? ms_fld : nullptr;
+        layer_params.ms_field = ms_fld;
         layer_params.ku1_field = is_fp64 ? ku1_fld : nullptr;
         layer_params.ku2_field = is_fp64 ? ku2_fld : nullptr;
         layer_params.anis_ux = is_fp64 ? ax_x : nullptr;

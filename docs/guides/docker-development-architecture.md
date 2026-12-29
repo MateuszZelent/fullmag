@@ -311,6 +311,18 @@ Jeżeli działająca grupa pochodzi z pomyślnego `resume-volume`, podaj
 wybraną fazę razem z dokładnym receiptem; nie można podstawić receiptu innej
 kontynuacji lub instancji kontenera.
 
+Dla nieudanego zewnętrznego przygotowania bezpośrednio po pierwszym
+udanym starcie DEV użyj `--runtime-phase initial-development` oraz
+`--preparation-kind failed-external`. Podaj ten sam pełny identyfikator
+operacji development w `--attempt` i `--iteration-attempt`. Kontroler
+ponownie odczyta terminal development i sprawdzi pierwotne identyfikatory
+obu usług, czas startu backendu, cgroup, obraz, źródła i konfigurację.
+Ta ścieżka wymaga zachowania pierwotnej instancji backendu. Najpierw
+sprawdź plan bez `--apply`. Wykonanie wymaga zgodnego SHA-256 planu.
+Po potwierdzonym zatrzymaniu użyj `recreate-volume --fresh-state`
+z tym samym identyfikatorem development, skrótem konfiguracji, katalogiem
+źródeł i portem. Zachowaj archiwum oraz dane anulowanej sesji.
+
 Gdy grupa ma już wcześniejszy rekord recovery, domyślnie podgląd odmawia
 kolejnego drain. `--previous-recovery-sha256 <sha-surowego-rekordu>` pozwala
 zakwalifikować rotację wyłącznie po weryfikacji jego niezmiennego terminalu
@@ -868,52 +880,6 @@ startu `development`. Pozostałe wymagane argumenty to `--repo-root`, `--source-
 umieszczanym przed nazwą polecenia. Parametry muszą pochodzić z konkretnej
 zachowanej próby, nie z bieżących ustawień innej grupy.
 
-Przed zatrzymaniem można dodać `--preview` do `stop-bootstrap-volume`.
-Launcher wtedy sprawdza dowody i procesy bez wysyłania sygnałów. Kontrole
-zostaną powtórzone pod blokadą przy wykonaniu polecenia bez `--preview`.
-
-Jeśli po zimnym restarcie nieudane wznowienie użyło zachowanego pakietu,
-właściciel Ready pochodzi z tego samego hosta i buildu, a odpowiedzią
-było dokładnie `Connection refused (os error 111)`, do `--resume-attempt`
-dodaj wszystkie trzy argumenty z sumami SHA-256 surowych plików.
-
-| Argument | Dowód w wolumenie grupy |
-| --- | --- |
-| `--unreachable-owner-sha256` | `runtime-control/runtime-services/OWNER.json` |
-| `--resume-terminal-sha256` | `resume/attempts/<resume>/terminal.json` |
-| `--process-receipt-sha256` | `resume/attempts/<resume>/process-failure.json`, identyczny z bieżącym `process-tree.json` |
-
-Wariant v3 wymaga potwierdzonego trybu diagnostycznego bez aktywnej sesji,
-tożsamości API z pliku awarii i nieobecności procesów starego właściciela.
-Timeout, inny błąd lub zmieniona suma przerywają procedurę. Po zatrzymaniu
-API użyj osobnego podglądu `stop-bootstrap-frontend-volume` i przypnij
-jego plan przy `--apply`. Zachowaj pierwotne pliki. Do dalszego odzyskiwania
-służy `docker_prepare_container_recovery.py` z `--bootstrap-stop-reference`
-i kompletnym `--retained-terminal-runs`. Najpierw wykonaj odczyt, potem
-`--publish`. Po `just docker-dev-recover-container` porównaj skróty katalogów,
-sprawdź gotowość usługi i brak powtórzonego startu. Limity wyników i zasady
-weryfikacji określa [ADR 0061](../adr/0061-docker-development-build-and-runtime-container.md).
-
-W Linux/WSL domyślny BuildKit Docker Desktop może działać bez etykiet
-Compose. Dla tej usługi launcher weryfikuje tożsamość obrazu i kontenera,
-dystrybucję, dokładny zestaw dwóch montowań i dostęp tylko do odczytu do
-`/usr/lib/wsl`. Sam skrót ścieżki nie świadczy o izolacji. Obowiązuje ten
-sam test fizycznej rozłączności z magazynem i ponowna inspekcja kontenera
-co dla konsumentów Compose. Zmiana montowań lub brak dowodu blokują operację.
-
-Ścieżki `\\wsl.localhost\<dystrybucja>\…` w obcych kontenerach można
-porównać z katalogiem sesji worktree tylko po potwierdzeniu bieżącej
-dystrybucji i bezpośredniego położenia obu ścieżek na głównym systemie
-plików WSL. Dowiązania, brakujący cel, zagnieżdżone montowanie lub wspólny
-zakres z chronionym magazynem zatrzymują odzyskiwanie.
-
-Jeśli obcy kontener zniknie podczas kontroli, launcher wymaga odmowy
-inspekcji dla jego pełnego identyfikatora oraz pustego wyniku `docker ps -a`
-dla tego identyfikatora. Następnie sprawdza aktualny spis i ponownie
-weryfikuje nowe lub zmienione kontenery. Błąd uprawnień, ponowne pojawienie
-się tego samego identyfikatora lub niestabilna lista przerywają procedurę.
-Niepełna odpowiedź zbiorcza z `docker inspect` nie stanowi dowodu izolacji.
-
 Bezpośredni wariant wymaga stanu `failed-confirmed`, oryginalnych plików
 `process-failure.json` i `readiness-failure.json`, zgodności pierwszego z żywym
 receiptem procesu oraz koperty błędu rzeczywistego producenta. Zachowuje pełne
@@ -925,10 +891,38 @@ Nie usuwa kontenerów ani danych. Brak potwierdzenia zatrzymania pozostawia
 wynik nieznany; operator nie powinien ponawiać sygnału na podstawie timeoutu.
 
 Wariant bezpośredni zapisuje receipt `fullmag.docker-bootstrap-api-stop.v2`
-z jawnym `failure_origin`. Niezgodność buildu przy wznowieniu zachowuje v1, a odmowa połączenia dla tego samego buildu ma v3. Historyczny owner Ready,
+z jawnym `failure_origin`; wariant resume zachowuje v1. Historyczny owner Ready,
 sesje i lease pozostają zachowane, a native execution pozostaje `unknown`.
 Zatrzymanie diagnostycznego API nie stanowi dowodu native drain i nie uprawnia
 do archiwizacji namespace wymagającej rzeczywistego stanu Drained.
+
+Po przerwaniu WSL stary proces może nadal mieć w pliku `OWNER.json` stan
+`ready`. Jeśli wznowienie tej samej wersji zakończyło się odmową połączenia
+Linuksa (errno 111), `stop-bootstrap-volume` sprawdza poprzedni udany start,
+oba identyfikatory kontenerów, wersję programu i skrót źródeł. Rozpoznaje
+wyłącznie błąd zapisany przez tę samą próbę wznowienia. Wymaga braku otwartej
+sesji i potwierdzenia, że jedyną usługą aplikacji w kontenerze jest zablokowane
+API. Numer dawnego procesu może należeć do wątku API. Kontrola sprawdza wtedy
+jego grupę wątków w `/proc`, w tym przynależność do dokładnie tego API.
+
+Po potwierdzonym zatrzymaniu obu usług można przekazać
+`--bootstrap-stop-reference` do `docker_prepare_container_recovery.py`.
+Dla pustego magazynu w tym wariancie pomija się listy zadań. Próba wymaga
+pustego wykazu uruchomień i kontroli magazynu przez silnik w protokole v1.
+Dla zachowanych zadań zakończonych nadal obowiązują pełne dowody v3.
+Sam błąd połączenia nie upoważnia do wznowienia obliczeń ani usunięcia blokad.
+
+Dla zakończonych przebiegów V3 launcher weryfikuje sumy dużych stanów i pól
+strumieniowo. Obowiązują osobne limity dla wejść i wyników opisane w
+[ADR 0061](../adr/0061-docker-development-build-and-runtime-container.md).
+Nie zmieniaj katalogów ani skrótów, aby zmieścić się w limicie.
+
+Jeśli obcy kontener zniknie podczas kontroli montowań, launcher wymaga
+potwierdzenia nieobecności jego pełnego identyfikatora przez Docker.
+Następnie pobiera aktualny spis i ponownie weryfikuje nowe lub zmienione
+kontenery. Błąd uprawnień, ponowne pojawienie się znikającego kontenera
+podczas sprawdzania aliasu lub niestabilna lista przerywają procedurę.
+Niepełna odpowiedź zbiorcza z `docker inspect` nie stanowi dowodu izolacji.
 
 Wąski wariant recovery z historycznym ownerem dopuszcza osobny dowód
 `fullmag.docker-bootstrap-historical-namespace-absence.v1`. Dotyczy sytuacji,
@@ -953,6 +947,34 @@ Inwentarz historii aktywacji traktuje `bootstrap-namespace-proof` i
 `bootstrap-container-proof` jako znane, konserwatywne źródła pinów. Ich
 odwołania do aktywacji nadal blokują archiwizację; nie należą do wykluczonych
 danych technicznych. Nieznany root control nadal powoduje odmowę kwalifikacji.
+
+### Przywrócenie tej samej sesji po błędzie puli adresów
+
+Przy odtwarzaniu kontenerów `recreate-volume --recovery-authorization`
+przenosi podsieć z potwierdzonego dokumentu Compose. Kontroler sprawdza,
+czy inna sieć Dockera nie zajęła tego zakresu. Pierwszą kontrolę wykonuje
+przed usunięciem kontenerów. Druga następuje przy starcie usług.
+Starszy dokument bez jawnej podsieci zachowuje dotychczasowe ustawienia.
+
+Jeśli poprzednia wersja Compose usunęła pustą sieć grupy i wyczerpała pulę
+przy próbie utworzenia nowej, najpierw sprawdź zapis nieudanego startu.
+Do `docker_volume_network_failure_reconcile.py` podaj identyfikator żądania
+`--container-recovery-id` wraz z pełnymi wartościami `--source-root`,
+`--attempt`, `--receipt-sha256`, `--compose-sha256` i `--engine-id`.
+Te dwa skróty dotyczą oryginalnych bajtów plików nieudanej próby.
+Bez `--apply` polecenie sprawdza dowody. Opcja `--apply` potwierdza
+wyłącznie niepowodzenie. Kontroler zachowuje ostatnie udane uruchomienie,
+dokumenty właściciela, metadane procesów, sesje i wyniki.
+
+Aby wznowić tę samą operację, użyj pierwotnego `recreate-volume` z
+tym samym wskazaniem `--recovery-authorization` i dodaj
+`--recovery-network-failure-attempt` z identyfikatorem nieudanej próby
+oraz `--recovery-network-failure-sha256` z SHA-256 jej potwierdzonego
+`terminal.json`. Wymagane są dowody usunięcia pustej sieci przez Compose,
+braku obu starych kontenerów i bieżącej nieobecności sieci.
+Zmiana silnika, katalogu danych, żądania lub dowodu przerywa operację.
+Wznowienie korzysta z istniejącego zapisu usunięcia kontenerów i nie
+ponawia tej czynności.
 
 ### Przygotowana, nieopublikowana awaria tworzenia sieci
 
@@ -1009,6 +1031,14 @@ namespace. Nie przywraca go jako retained runtime i zachowuje stare dane.
 
 ### Przekroczenie limitu startu schedulera przed pierwszym Ready
 
+Nowa konfiguracja prywatnej grupy DEV na Linux/WSL
+(`group-ledger-v1`, `linux-native-v1`) daje schedulerowi 180 s na start.
+Klient sterujący czeka do 210 s na zakończenie `service-ensure`. Przy powolnym
+zapisie pierwsza próbka zasobów może się zdezaktualizować w trakcie publikacji.
+Dłuższy start pozwala ponowić pomiar. Nadal obowiązuje 30 s ważności próbki.
+Istniejąca konfiguracja 60 s zachowuje swój limit przy ponownym uruchomieniu.
+Pozostałe profile zachowują domyślne ustawienia.
+
 W świeżej grupie DEV scheduler może zakończyć pierwszy start błędem
 `global scheduler startup deadline exceeded before ready`. Gdy zostaje działające
 diagnostyczne API, operator może zachować stan tej generacji i uruchomić nową.
@@ -1021,6 +1051,11 @@ ten sam checkout i pierwotną próbę development na każdym etapie.
    ownera i obu zakończonych procesów schedulera oraz ogrodzenie API. Sprawdza
    zapis opublikowanego pakietu, techniczne metadane pustego store, prywatny
    ledger grupy i odczyt tych samych danych z montowań tylko do odczytu.
+   Jeśli klient wcześniej utracił możliwość obserwacji startu i w zapisie
+   launchera pozostało `spawned`, kontroler dodatkowo wymaga zgodności PID
+   usługi zgłoszonego w błędzie z PID usługi w zapisach launchera i ownera.
+   Log musi potwierdzić końcowy błąd przed Ready oraz świeżość każdej
+   próbki początkowej. Samo przekroczenie czasu obserwacji nie wystarcza.
 2. Przekaż zwrócony SHA do `stop-scheduler-timeout-volume --apply
    --expected-plan-sha256 <sha>`. Po ponownej weryfikacji pod blokadą grupy
    tylko zidentyfikowane kontenery backend i frontend otrzymują żądanie

@@ -589,18 +589,6 @@ class ContainerRecoveryTests(unittest.TestCase):
                 with self.assertRaises(recovery.ContainerRecoveryError):
                     recovery._container_observation(container, pin, after=True)
 
-    def test_recovery_retains_explicit_subnet_without_replacing_the_request(self):
-        args = SimpleNamespace(network_subnet=None)
-        compose = {'networks': {'fullmag': {
-            'driver': 'bridge', 'ipam': {'driver': 'default', 'config': [{'subnet': '10.91.0.0/28'}]}}}}
-        result = recovery._recover_args(args, Path("/selected"), compose=compose)
-        self.assertEqual(result.network_subnet, '10.91.0.0/28')
-        self.assertIsNone(args.network_subnet)
-        self.assertIsNone(recovery._recover_args(args, Path("/selected"), compose={}).network_subnet)
-        args.network_subnet = '10.92.0.0/28'
-        with self.assertRaises(recovery.BuildControlError):
-            recovery._recover_args(args, Path("/selected"), compose=compose)
-
     def test_recovery_args_preserve_retained_native_contract_and_all_44_source_files(self):
         import docker_volume_dev as volume_dev
 
@@ -684,7 +672,7 @@ class ContainerRecoveryStorageLayoutTests(unittest.TestCase):
     def run_recovery(self, *, previous_layout="group-volume-v1",
                      group_owner=True, absent=False, changed_authorization=False,
                      fresh_generation=False, invalid_archive=False,
-                     helper_image=None):
+                     helper_image=None, subnet=None, requested_subnet=None):
         import docker_build_control as build
         import docker_dev as dev
         import docker_volume_dev as volume
@@ -693,6 +681,9 @@ class ContainerRecoveryStorageLayoutTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[1]
         project = "fullmag-test"
         compose = {"name": project, "services": {"backend": {"environment": {}}}}
+        if subnet:
+            compose["networks"] = {"fullmag": {"name": "fullmag-private", "driver": "bridge",
+                                               "ipam": {"driver": "default", "config": [{"subnet": subnet}]}}}
         journal = {"state": "stopped"}
         operator = ContainerRecoveryTests.operator(
             source_root=str(source), compose_project=project,
@@ -809,7 +800,7 @@ class ContainerRecoveryStorageLayoutTests(unittest.TestCase):
             "engine_sha": "d" * 64, "pins": pins, "storage_proof": proof,
             "transition": transition,
         }
-        identity = {"project_name": project, "project_id": "project",
+        identity = {"project_name": project, "project_id": "project", "network_name": "fullmag-private",
                     "worktree_id": "worktree", "checkout_kind": "worktree"}
         configured = {"services": {"fem-gpu-toolchain": {"build": {
             "args": {"FULLMAG_CUDA_BASE_IMAGE": "image@sha256:" + "5" * 64}}}}}
@@ -832,6 +823,7 @@ class ContainerRecoveryStorageLayoutTests(unittest.TestCase):
             volume._uses_private_group_storage(control, operation)
             control.start_receipt = copy.deepcopy(operation["receipt"])
             control.start_script = args.script
+            control.start_subnet = getattr(args, "network_subnet", None)
 
         with ExitStack() as stack:
             values = [
@@ -879,9 +871,28 @@ class ContainerRecoveryStorageLayoutTests(unittest.TestCase):
             stack.enter_context(patch("fullmag_docker_runtime.assert_loopback_port_available"))
             recovery.recover(SimpleNamespace(
                 recovery_authorization=reference, source_root=source, repo_root=source,
-                port=3197, script="must-not-replay.py",
+                port=3197, script="must-not-replay.py", network_subnet=requested_subnet,
             ))
         return control
+
+    def test_recovery_inherits_private_subnet_before_and_after_removal(self):
+        for absent in (False, True):
+            with self.subTest(absent=absent), patch("docker_dev_network.check_requested_subnet_available") as check:
+                result = self.run_recovery(subnet="10.246.39.144/28", absent=absent)
+                self.assertEqual(result.start_subnet, "10.246.39.144/28")
+                check.assert_any_call("10.246.39.144/28", "fullmag-private")
+                self.assertEqual(result.removed, [] if absent else ["2" * 64, "3" * 64])
+        self.assertIsNone(self.run_recovery().start_subnet)
+
+    def test_subnet_overlap_and_override_stop_before_teardown(self):
+        with patch("docker_dev_network.check_requested_subnet_available",
+                   side_effect=recovery.BuildControlError("overlap")):
+            with self.assertRaisesRegex(recovery.BuildControlError, "overlap"):
+                self.run_recovery(subnet="10.246.39.144/28")
+        self.assertEqual(self.recovery_control.removed, [])
+        with self.assertRaisesRegex(recovery.BuildControlError, "does not match"):
+            self.run_recovery(subnet="10.246.39.144/28", requested_subnet="10.246.39.160/28")
+        self.assertEqual(self.recovery_control.removed, [])
 
     def test_recovery_inherits_group_storage_before_teardown(self):
         control = self.run_recovery()

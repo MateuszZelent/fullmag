@@ -1,0 +1,263 @@
+{
+  "schema": "fullmag.rkky.c04.3d.v1",
+  "dataset": "py30",
+  "training_sha256": "22e41438cde257b4d917c4472daa6c95134e6caf8059df7afebdcd9f33341c68",
+  "stack_nm": [
+    30.0,
+    1.48,
+    30.0
+  ],
+  "side_nm": 20,
+  "footprint_nm": 10,
+  "step_nm": 1,
+  "field_T": [
+    0.045,
+    0.008,
+    0.017
+  ],
+  "damping": 0.05,
+  "initial": [
+    [
+      0.6,
+      0.8,
+      0.0
+    ],
+    [
+      0.6,
+      -0.8,
+      0.0
+    ]
+  ],
+  "duration_s": 9.094947017729282e-13,
+  "coarse_steps": 128,
+  "n": [
+    4,
+    12
+  ],
+  "cases": [
+    {
+      "n": 12,
+      "rough": false,
+      "mode": "parallel",
+      "wide": true
+    },
+    {
+      "n": 12,
+      "rough": false,
+      "mode": "antiparallel",
+      "wide": true
+    },
+    {
+      "n": 12,
+      "rough": true,
+      "mode": "parallel",
+      "wide": true
+    },
+    {
+      "n": 12,
+      "rough": true,
+      "mode": "antiparallel",
+      "wide": true
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "no_demag"
+    },
+    {
+      "n": 4,
+      "rough": false,
+      "mode": "parallel",
+      "wide": true
+    },
+    {
+      "n": 4,
+      "rough": false,
+      "mode": "antiparallel",
+      "wide": true
+    },
+    {
+      "n": 4,
+      "rough": false,
+      "mode": "canted",
+      "wide": true
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "parallel",
+      "wide": true
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "antiparallel",
+      "wide": true
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "canted",
+      "wide": true
+    },
+    {
+      "n": 4,
+      "rough": false,
+      "mode": "parallel"
+    },
+    {
+      "n": 4,
+      "rough": false,
+      "mode": "antiparallel"
+    },
+    {
+      "n": 4,
+      "rough": false,
+      "mode": "normal"
+    },
+    {
+      "n": 4,
+      "rough": false,
+      "mode": "canted"
+    },
+    {
+      "n": 12,
+      "rough": false,
+      "mode": "parallel"
+    },
+    {
+      "n": 12,
+      "rough": false,
+      "mode": "antiparallel"
+    },
+    {
+      "n": 12,
+      "rough": false,
+      "mode": "normal"
+    },
+    {
+      "n": 12,
+      "rough": false,
+      "mode": "canted"
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "parallel"
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "antiparallel"
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "normal"
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "canted"
+    },
+    {
+      "n": 12,
+      "rough": true,
+      "mode": "parallel"
+    },
+    {
+      "n": 12,
+      "rough": true,
+      "mode": "antiparallel"
+    },
+    {
+      "n": 12,
+      "rough": true,
+      "mode": "normal"
+    },
+    {
+      "n": 12,
+      "rough": true,
+      "mode": "canted"
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "half_dt"
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "no_iec"
+    },
+    {
+      "n": 4,
+      "rough": false,
+      "mode": "acute"
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "acute"
+    },
+    {
+      "n": 12,
+      "rough": true,
+      "mode": "half_dt"
+    },
+    {
+      "n": 12,
+      "rough": false,
+      "mode": "acute"
+    },
+    {
+      "n": 12,
+      "rough": true,
+      "mode": "acute"
+    },
+    {
+      "n": 4,
+      "rough": true,
+      "mode": "acute_half_dt"
+    },
+    {
+      "n": 12,
+      "rough": true,
+      "mode": "acute_half_dt"
+    }
+  ],
+  "criteria": {
+    "cpu_gpu_m_abs": 1e-06,
+    "cpu_gpu_E_J": 1e-25,
+    "unit_abs": 1e-09,
+    "max_energy_increase_J": 1e-28,
+    "fdm_static_relative": 1e-07,
+    "fem_static_relative": 0.05,
+    "fem_airbox_relative": 0.02,
+    "step_signal_relative": 0.1,
+    "temporal_m_abs": 1e-06,
+    "mesh_m_abs": 0.002,
+    "fdm_fem_m_abs": 0.002,
+    "slope_relative": 0.05,
+    "min_effect_m": 1e-06,
+    "min_nonuniform_rms": 0.001
+  },
+  "acute": [
+    [
+      0.8,
+      0.6,
+      0.0
+    ],
+    [
+      0.8,
+      -0.6,
+      0.0
+    ]
+  ],
+  "fine_steps": 256,
+  "reference": {
+    "integration": "surface_gauss_log",
+    "per_log": 8,
+    "depth": 28
+  }
+}

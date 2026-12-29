@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/numerical-methods/performance/fdm-gpu-and-cpu-acceleration.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
+    "reviewed_revision": "927dbe3cedf36cfb0294dd133ad9f4cf59aefb41",
     "source_of_truth": "Current repository CUDA and CPU FDM backend declarations and verified A/B audit evidence."
   },
   "backend_matrix": [
@@ -79,7 +79,7 @@
     {"id": "fdm-demag-pack-fp64", "path": "backends/fdm/gpu/cuda/interactions/demag_fp64.cu", "symbol": "pack_magnetization_fft_fp64_kernel", "responsibility": "Contiguous Hermitian half-spectrum real packing for FP64 D2Z/Z2D."},
     {"id": "fdm-demag-conv-fp64", "path": "backends/fdm/gpu/cuda/interactions/demag_fp64.cu", "symbol": "tensor_convolution_fp64_kernel", "responsibility": "Symmetric 6-component Newell tensor contraction on half-spectrum."},
     {"id": "fdm-demag-pack-fp32", "path": "backends/fdm/gpu/cuda/interactions/demag_fp32.cu", "symbol": "pack_magnetization_fft_fp32_kernel", "responsibility": "Contiguous Hermitian half-spectrum real packing for FP32 R2C/C2R."},
-    {"id": "fdm-newell-gpu-fp64", "path": "backends/fdm/gpu/cuda/demag/newell_gpu_fp64.cu", "symbol": "newell_fill_fg_kernel", "responsibility": "Device-side FP64 Newell tensor kernel construction."},
+    {"id": "fdm-newell-gpu-fp64", "path": "backends/fdm/gpu/cuda/demag/newell_tensor_fp64.cuh", "symbol": "newell_fill_fg_kernel", "responsibility": "Device-side FP64 Newell tensor construction shared by the FP64 and FP32 lanes."},
     {"id": "fdm-pgbb-driver", "path": "backends/fdm/gpu/cuda/runtime/single_layer_bb.cu", "symbol": "context_single_layer_bb", "responsibility": "Device-resident single-layer projected-gradient BB driver."},
     {"id": "fdm-pgbb-retract", "path": "backends/fdm/gpu/cuda/runtime/single_layer_bb.cu", "symbol": "trial_retract_kernel", "responsibility": "GPU unit-sphere retraction for PG-BB trial states."},
     {"id": "fdm-pgbb-capi", "path": "backends/fdm/api/c_api.cpp", "symbol": "fullmag_fdm_backend_single_layer_bb_v1", "responsibility": "C ABI entry point for native_cuda_pgbb."},

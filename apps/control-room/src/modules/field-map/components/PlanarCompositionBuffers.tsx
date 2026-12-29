@@ -30,6 +30,7 @@ export interface PlanarCompositionBuffersProps {
   layerRangeModes?: Readonly<Record<string, PlanarColorRangeMode>>;
   onLayerRangeChange?: (layerId: string, next: PlanarColorRangeUpdate) => void;
   onLayerColormapChange?: (layerId: string, colormap: string) => void;
+  extraFieldOverlayContent?: ReactNode;
 }
 
 /** Two persistent renderer stacks: only a completely acknowledged stack is visible. */
@@ -44,6 +45,7 @@ export function PlanarCompositionBuffers({
   layerRangeModes,
   onLayerRangeChange,
   onLayerColormapChange,
+  extraFieldOverlayContent,
 }: PlanarCompositionBuffersProps) {
   const store = useMemo(() => createPlanarCompositionBufferStore(), []);
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getServerSnapshot);
@@ -92,6 +94,7 @@ export function PlanarCompositionBuffers({
         aria-hidden={visibleId !== id} inert={visibleId !== id ? true : undefined}
         style={{ visibility: visibleId === id ? "visible" : "hidden", pointerEvents: visibleId === id ? undefined : "none" }}>
         {slot ? <BufferedSlot id={id} slot={slot} store={store} surfaceProps={surfaceProps}
+          extraFieldOverlayContent={extraFieldOverlayContent}
           interactive={visibleId === id} payloadPending={pending} /> : null}
       </div>;
     })}
@@ -113,10 +116,10 @@ export function PlanarCompositionBuffers({
   </>;
 }
 
-function BufferedSlot({ id, slot, store, surfaceProps, interactive, payloadPending }: {
+function BufferedSlot({ id, slot, store, surfaceProps, interactive, payloadPending, extraFieldOverlayContent }: {
   id: PlanarCompositionSlotId; slot: PlanarCompositionBufferSlot;
   store: ReturnType<typeof createPlanarCompositionBufferStore>; surfaceProps: SurfaceProps;
-  interactive: boolean; payloadPending: boolean;
+  interactive: boolean; payloadPending: boolean; extraFieldOverlayContent?: ReactNode;
 }) {
   const reportBase = useCallback((evidence: PlanarRenderEvidence) => {
     store.acknowledge(id, slot.generation, PLANAR_COMPOSITION_BASE_LAYER, evidence);
@@ -128,9 +131,12 @@ function BufferedSlot({ id, slot, store, surfaceProps, interactive, payloadPendi
     profileSegment={interactive && !payloadPending ? surfaceProps.profileSegment : null}
     probeOverlay={interactive && !payloadPending ? surfaceProps.probeOverlay : null}
     onRenderEvidence={reportBase}
-    fieldOverlayContent={slot.frame.overlays.map((layer) => <BufferedOverlay
-      key={layer.id} layerId={layer.id} quantityId={layer.meta.quantity_id} model={layer.model}
-      slotId={id} generation={slot.generation} store={store} />)} />;
+    fieldOverlayContent={<>
+      {slot.frame.overlays.map((layer) => <BufferedOverlay
+        key={layer.id} layerId={layer.id} quantityId={layer.meta.quantity_id} model={layer.model}
+        slotId={id} generation={slot.generation} store={store} />)}
+      {extraFieldOverlayContent}
+    </>} />;
 }
 
 /**

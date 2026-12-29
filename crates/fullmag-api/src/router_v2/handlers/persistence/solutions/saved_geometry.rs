@@ -162,7 +162,7 @@ pub async fn get_saved_field_geometry(
     get,
     path = "/v2/persistence/projects/{project_id}/runs/{run_id}/solution-sets/{solution_set_id}/revisions/{revision}/members/{member_id}/artifacts/{artifact_id}/saved-field-geometry/topology",
     params(("project_id" = String, Path), ("run_id" = String, Path), ("solution_set_id" = String, Path), ("revision" = String, Path, description = "Canonical positive decimal u64"), ("member_id" = String, Path), ("artifact_id" = String, Path, description = "Selected materialized dataset artifact ID"), SavedFieldGeometryBinaryQuery),
-    responses((status = 200, description = "Pinned saved FEM topology in the existing FMMT v2 binary format", content_type = "application/octet-stream"), (status = 206, description = "Partial FMMT v2 body for a single byte Range", content_type = "application/octet-stream"), (status = 304, description = "Pinned topology is unchanged"), (status = 400, description = "Invalid identity, hash, or byte budget"), (status = 404, description = "Pinned geometry or dataset manifest is missing"), (status = 409, description = "Expected pinned identity differs from the immutable artifact"), (status = 416, description = "Requested byte Range is not satisfiable"), (status = 422, description = "FMMT v2 body exceeds the bounded geometry transport budget")),
+    responses((status = 200, description = "Pinned saved FEM topology (FMMT v2 or FMMT v3)", content_type = "application/octet-stream"), (status = 206, description = "Partial FMMT v2 or FMMT v3 body for a single byte Range", content_type = "application/octet-stream"), (status = 304, description = "Pinned topology is unchanged"), (status = 400, description = "Invalid identity, hash, or byte budget"), (status = 404, description = "Pinned geometry or dataset manifest is missing"), (status = 409, description = "Expected pinned identity differs from the immutable artifact"), (status = 416, description = "Requested byte Range is not satisfiable"), (status = 422, description = "FMMT body exceeds the bounded geometry transport budget")),
     tag = "persistence"
 )]
 pub async fn get_saved_field_geometry_topology(
@@ -195,7 +195,7 @@ pub async fn get_saved_field_geometry_topology(
             let estimated = estimated_fmmt_v2_len(&payload)?;
             if estimated > MAX_BINARY_RESPONSE_BYTES || estimated > max_response_bytes {
                 return Err(ApiError::unprocessable(format!(
-                    "SAVED_GEOMETRY_TOPOLOGY_BYTE_LIMIT: FMMT v2 body requires {estimated} bytes, limit is {max_response_bytes}"
+                    "SAVED_GEOMETRY_TOPOLOGY_BYTE_LIMIT: FMMT body requires {estimated} bytes, limit is {max_response_bytes}"
                 )));
             }
             let body = crate::field_store::serialize_fem_mesh_topology_binary_v2(&payload)
@@ -206,9 +206,14 @@ pub async fn get_saved_field_geometry_topology(
                 ));
             }
             let body_hash = sha256_hex(&body);
+            let format = if payload.quadratic_geometry.is_some() {
+                "topology-fmmt-v3"
+            } else {
+                "topology-fmmt-v2"
+            };
             Ok(BinaryPayload {
                 body,
-                etag: saved_geometry_binary_etag(&etag_scope, "topology-fmmt-v2", &body_hash),
+                etag: saved_geometry_binary_etag(&etag_scope, format, &body_hash),
                 topology_hash: Some(topology_hash),
                 support_hash: None,
             })
@@ -477,7 +482,11 @@ pub(super) fn saved_geometry_resource(
             .count()
             .to_string(),
         geometry_decode_budget_bytes: MAX_SAVED_FIELD_GEOMETRY_DECODE_BYTES.to_string(),
-        topology_binary_schema: "fullmag.binary.fem_mesh_topology.v2".to_string(),
+        topology_binary_schema: if resolved.geometry.mesh.quadratic_geometry.is_some() {
+            "fullmag.binary.fem_mesh_topology.v3".to_string()
+        } else {
+            "fullmag.binary.fem_mesh_topology.v2".to_string()
+        },
         support_binary_schema: SAVED_FIELD_SUPPORT_BINARY_SCHEMA.to_string(),
         topology_binary_byte_length: topology_binary
             .as_ref()
@@ -633,6 +642,7 @@ fn saved_mesh_payload(
 ) -> Result<fullmag_runner::FemMeshPayload, ApiError> {
     let mesh = geometry.mesh;
     Ok(fullmag_runner::FemMeshPayload {
+        quadratic_geometry: mesh.quadratic_geometry,
         mesh_name: mesh.mesh_name,
         mesh_id: topology_fingerprint,
         nodes: mesh.nodes,
@@ -657,6 +667,7 @@ fn fem_mesh_payload_borrowed(
     topology_fingerprint: String,
 ) -> fullmag_runner::FemMeshPayload {
     fullmag_runner::FemMeshPayload {
+        quadratic_geometry: mesh.quadratic_geometry.clone(),
         mesh_name: mesh.mesh_name.clone(),
         mesh_id: topology_fingerprint,
         nodes: mesh.nodes.clone(),
@@ -718,6 +729,7 @@ pub(super) fn estimated_fmmt_v2_len(mesh: &fullmag_runner::FemMeshPayload) -> Re
         &sections,
         mesh.cells.global_ordinals.len(),
         mesh.facets.global_ordinals.len(),
+        mesh.quadratic_geometry.as_ref(),
     )
 }
 
@@ -740,6 +752,7 @@ fn estimated_fmmt_v2_len_for_geometry(
         &sections,
         mesh.cells.global_ordinals.len(),
         mesh.facets.global_ordinals.len(),
+        mesh.quadratic_geometry.as_ref(),
     )
 }
 
@@ -747,6 +760,7 @@ fn estimated_fmmt_v2_len_from_sections(
     sections: &[(usize, usize)],
     cell_global_ordinal_count: usize,
     facet_global_ordinal_count: usize,
+    geometry: Option<&fullmag_ir::QuadraticGeometryIR>,
 ) -> Result<usize, ApiError> {
     let mut total = FMMT_V2_HEADER_LEN;
     for &(count, width) in sections {
@@ -761,6 +775,8 @@ fn estimated_fmmt_v2_len_from_sections(
     for (count, width) in [
         (cell_global_ordinal_count, 8_usize),
         (facet_global_ordinal_count, 8_usize),
+        (geometry.map_or(0, |g| g.edges.len()), 8_usize),
+        (geometry.map_or(0, |g| g.points_m.len()), 24_usize),
     ] {
         if count != 0 {
             total = align_eight(total)

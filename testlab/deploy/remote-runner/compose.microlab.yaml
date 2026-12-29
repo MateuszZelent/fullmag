@@ -1,0 +1,16 @@
+# Dedicated solver worker. Use with compose.yaml and the solver profile only.
+services:
+  runner-solver:
+    environment:
+      FULLMAGVALID_NODE_ID: microlab-${FMV_MICROLAB_NODE:?Set a unique PCSS node suffix}
+      FULLMAGVALID_ENVIRONMENT_IDS: ${FMV_MICROLAB_ENVS:-env-fullmag-solver,env-fullmag-solver-gpu}
+      FULLMAGVALID_MICROLAB_PROJECT_ID: ${FMV_MICROLAB_PROJECT_ID:?Select a MicroLab project}
+      FULLMAGVALID_MICROLAB_CLI_TOKEN: ${FMV_MICROLAB_CLI_TOKEN:?Supply a private CLI token}
+      FULLMAGVALID_MICROLAB_SCRATCH: /mnt/fullmag_scratch
+      TESTLAB_DISABLE_GPU_PROBE: "1"
+    volumes:
+      - type: bind
+        source: ${FMV_MICROLAB_SCRATCH:?Mount the project fullmag_scratch directory}
+        target: /mnt/fullmag_scratch
+        bind:
+          create_host_path: false

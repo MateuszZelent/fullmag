@@ -1825,6 +1825,7 @@ mod magnetic_field_replay_tests {
         reset_materialized_equilibrium_cache_for_tests();
 
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "unit_tet_multi_k".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

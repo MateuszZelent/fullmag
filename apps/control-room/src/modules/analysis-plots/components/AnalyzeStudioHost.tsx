@@ -164,6 +164,9 @@ export function AnalyzeStudioHost({
   const splitMode = useAnalysisContextSelector((s) => s.splitMode, {
     store: activeStore,
   });
+  const spatialOverlay = useAnalysisContextSelector((s) => s.spatialOverlay ?? null, {
+    store: activeStore,
+  });
 
   const hasLiveKernel = Boolean(
     kernel &&
@@ -224,6 +227,31 @@ export function AnalyzeStudioHost({
     loadState.status === "ready" && loadState.moduleId === activeModuleId
       ? loadState.plugin.SyncController ?? null
       : null;
+
+  const activePluginCommands =
+    loadState.status === "ready" && loadState.moduleId === activeModuleId
+      ? loadState.plugin.commands
+      : null;
+
+  // Register lazy Analyze plugin commands into the kernel CommandRegistry while active.
+  useEffect(() => {
+    const commandRegistry = kernel?.commands;
+    if (!commandRegistry || !activePluginCommands || activePluginCommands.length === 0) {
+      return;
+    }
+    const ownedIds: string[] = [];
+    for (const cmd of activePluginCommands) {
+      if (!commandRegistry.get(cmd.id)) {
+        commandRegistry.register(cmd);
+        ownedIds.push(cmd.id);
+      }
+    }
+    return () => {
+      for (const id of ownedIds) {
+        commandRegistry.unregister(id);
+      }
+    };
+  }, [activePluginCommands, kernel?.commands]);
 
   const spatialCapabilities =
     (loadState.status === "ready" ? loadState.plugin.spatialCapabilities : null) ??
@@ -316,6 +344,7 @@ export function AnalyzeStudioHost({
         datasetRegistry={datasetRegistry}
         mode={spatialMode}
         onRoiBoxSelect={handleRoiBoxSelect}
+        overlaySpec={spatialOverlay}
         phaseClock={resolvedPhaseClock}
         roiBrushingEnabled={spatialCapabilities?.supportsRoiBrushing !== false}
         store={activeStore}

@@ -1194,6 +1194,7 @@ describe("Wave 5 Slice 3 — Airbox & Boundary Faces 100% Feature-Parity Suite",
     };
     mockState.quality = {
       quality: {
+        generation_id: "gen-fem-1",
         airbox_quality_gates: {
           checks: [
             {
@@ -1327,7 +1328,12 @@ describe("Wave 5 Slice 3 — Airbox & Boundary Faces 100% Feature-Parity Suite",
     expect(kernelSpies.executeCommand).toHaveBeenCalledWith(
       "mesh.refine-worst-quality-element",
       expect.anything(),
-      expect.objectContaining({ elementIndex: 77 }),
+      expect.objectContaining({
+        elementIndex: 77,
+        meshOptions: expect.objectContaining({
+          quality_refinement: expect.objectContaining({ generation_id: "gen-fem-1" }),
+        }),
+      }),
     );
 
     // Render Statistics panel

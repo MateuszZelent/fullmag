@@ -37,6 +37,10 @@ mod mtj_interfaces;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) mod mtj_transport;
 mod plan;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) mod lagrange_p2;
+mod p2_magnetization;
+pub use p2_magnetization::{p2_magnetization_space, P2MagnetizationSpace};
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
 mod object_average;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -98,7 +102,8 @@ pub(crate) use frequency_domain::measured_modal_gpu_attestation_fixture;
 pub(crate) use frequency_domain::solve_native_modal_eigen_with_mtj_extension;
 #[allow(unused_imports)]
 pub(crate) use frequency_domain::{
-    solve_native_driven_frequency_response, solve_native_driven_response_contract,
+    bernstein_gmres_floor, bernstein_reservation, solve_native_driven_frequency_response,
+    solve_native_driven_response_contract,
     solve_native_modal_eigen, validate_planned_modal_execution_attestation,
     NativeDrivenFrequencyResponseDmiElement, NativeDrivenFrequencyResponseDmiKind,
     NativeDrivenFrequencyResponseExchangeEdge, NativeDrivenFrequencyResponseFloquetPeriodicPair,
@@ -792,7 +797,12 @@ impl PackedNativeMesh {
         }
     }
 
+    /// The caller must keep both the packed buffers and the source mesh alive.
     pub(crate) fn descriptor(&self, mesh: &fullmag_ir::MeshIR) -> ffi::fullmag_fem_mesh_desc {
+        let (edges, points) = mesh.quadratic_geometry.as_ref().map_or_else(
+            || (&[][..], &[][..]),
+            |geo| (geo.edges.as_flattened(), geo.points_m.as_flattened()),
+        );
         ffi::fullmag_fem_mesh_desc {
             abi_version: ffi::FULLMAG_FEM_MESH_DESC_ABI_VERSION,
             struct_size: std::mem::size_of::<ffi::fullmag_fem_mesh_desc>() as u32,
@@ -826,6 +836,10 @@ impl PackedNativeMesh {
                 &self.periodic_boundary_pair_markers,
             ),
             periodic_boundary_pair_markers_len: self.periodic_boundary_pair_markers.len() as u64,
+            geometry_edges: optional_slice_ptr(edges),
+            geometry_edges_len: edges.len() as u64,
+            geometry_points_m: optional_slice_ptr(points),
+            geometry_points_m_len: points.len() as u64,
         }
     }
 
@@ -1852,6 +1866,8 @@ fn normalized_native_runtime_element_markers(
     let nm_solid_markers: BTreeSet<u32> = nm_solid_markers_vec.into_iter().collect();
 
     let preserve_body_markers = preserve_mixed_body_markers_for_runtime(plan)
+        || (plan.mesh.quadratic_geometry.is_some()
+            && plan.ms_element_field.is_some() && plan.a_element_field.is_some())
         || tier2_spin_transport::plan_has_tier2_spin_transport(plan)
         || plan.mechanics.as_ref().is_some_and(|m| {
             m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain
@@ -2061,6 +2077,7 @@ pub(crate) struct NativeFemBackend {
     frozen_mask: Option<Arc<[bool]>>,
     saturation_magnetisation_by_node: Arc<[f64]>,
     dg0_energy_projection: Option<Arc<Dg0EnergyProjection>>,
+    iec_density_projection: Option<Arc<crate::fem::iec_density::IecDensityProjection>>,
     energy_density_terms: NativeFemEnergyDensityTerms,
     cubic_energy_density: Option<Arc<NativeFemCubicEnergyDensity>>,
     object_weights: Vec<(String, f64)>,
@@ -2085,6 +2102,9 @@ pub(crate) struct NativeFemBackend {
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
 #[derive(Debug)]
 struct Dg0EnergyProjection {
+    // Row-major upper triangles (00,01,02,03,11,12,13,22,23,33).
+    // Only stored for consistent P1 projections on curved elements.
+    curved_mass: Option<Vec<[f64; 10]>>,
     nodes: Arc<[[f64; 3]]>,
     elements: Arc<[[u32; 4]]>,
     magnetic_elements: Arc<[bool]>,
@@ -3787,6 +3807,7 @@ fn copy_energy_density_values_from_source<Source: NativeFemPreviewFieldSource>(
     magnetic_node_mask: &[bool],
     dg0_energy_projection: Option<&Dg0EnergyProjection>,
     cubic_energy_density: Option<&NativeFemCubicEnergyDensity>,
+    iec_projection: Option<&crate::fem::iec_density::IecDensityProjection>,
 ) -> Result<Option<Vec<f64>>, RunError> {
     let quantity = crate::quantities::normalized_quantity_name(quantity)?;
     let Some(energy_terms) = terms.observables_for(quantity) else {
@@ -3826,6 +3847,11 @@ fn copy_energy_density_values_from_source<Source: NativeFemPreviewFieldSource>(
             magnetic_node_mask,
         )?;
     }
+    if matches!(quantity, "eden_ex" | "eden_total") {
+        if let Some(projection) = iec_projection {
+            projection.accumulate(&mut values, magnetization.as_slice())?;
+        }
+    }
     Ok(Some(values))
 }
 
@@ -3839,6 +3865,7 @@ fn copy_capture_quantity_value<Source: NativeFemPreviewFieldSource>(
     magnetic_node_mask: &[bool],
     dg0_energy_projection: Option<&Dg0EnergyProjection>,
     cubic_energy_density: Option<&NativeFemCubicEnergyDensity>,
+    iec_projection: Option<&crate::fem::iec_density::IecDensityProjection>,
 ) -> Result<Option<NativeFemCaptureQuantityValue>, RunError> {
     if let Some(values) = copy_energy_density_values_from_source(
         quantity,
@@ -3849,6 +3876,7 @@ fn copy_capture_quantity_value<Source: NativeFemPreviewFieldSource>(
         magnetic_node_mask,
         dg0_energy_projection,
         cubic_energy_density,
+        iec_projection,
     )? {
         let quantity = crate::quantities::normalized_quantity_name(quantity)?;
         let conservative_dg0 = dg0_energy_projection.is_some()
@@ -3881,6 +3909,18 @@ pub(crate) fn can_materialize_preview_quantity(
             .is_some()
 }
 
+#[cfg(all(test, feature = "fem-gpu"))]
+pub(crate) fn make_llg_test_plan() -> fullmag_ir::FemPlanIR {
+    // Match the closed, outward-oriented tetrahedron of the native LLG fixture.
+    let mut plan = make_test_plan();
+    plan.mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![
+        [0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3],
+    ]);
+    plan.mesh.boundary_markers = vec![1; 4];
+    plan.mesh_source = None;
+    plan
+}
+
 #[cfg(test)]
 pub(crate) fn make_test_plan() -> fullmag_ir::FemPlanIR {
     use fullmag_ir::{
@@ -3907,6 +3947,7 @@ pub(crate) fn make_test_plan() -> fullmag_ir::FemPlanIR {
             boundary_markers: vec![1],
             periodic_boundary_pairs: Vec::new(),
             periodic_node_pairs: Vec::new(),
+            quadratic_geometry: None,
             per_domain_quality: std::collections::HashMap::new(),
         },
         object_segments: Vec::new(),
@@ -4149,6 +4190,7 @@ mod live_observation_copy_cache_tests {
                 mask,
                 projection,
                 None,
+                None,
             )?
             .ok_or_else(|| RunError {
                 message: format!("unsupported capture quantity {quantity}"),
@@ -4249,6 +4291,7 @@ mod live_observation_copy_cache_tests {
         }
 
         let projection = Dg0EnergyProjection {
+            curved_mass: None,
             nodes: vec![
                 [0.0, 0.0, 0.0],
                 [1.0, 0.0, 0.0],
@@ -4445,11 +4488,56 @@ fn native_fem_plan_has_cubic_anisotropy(plan: &fullmag_ir::FemPlanIR) -> bool {
             .is_some_and(|values| !values.is_empty())
 }
 
+/// Per-cell P1 moments in canonical vertex order, including air. Request
+/// four row sums for DG0 averaging, or ten independent entries for a weak product.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn curved_p1_cell_weights<const N: usize>(
+    mesh: &fullmag_ir::MeshIR,
+) -> Result<Option<Vec<[f64; N]>>, RunError> {
+    if mesh.quadratic_geometry.is_none() {
+        return Ok(None);
+    }
+    mesh.validate_quadratic_geometry().map_err(|message| RunError { message })?;
+    if !matches!(N, 4 | 10) || mesh.element_markers.len() != mesh.cell_count() {
+        return Err(RunError {
+            message: "Invalid curved P1 moment request or cell markers".into(),
+        });
+    }
+    let mut packed = PackedNativeMesh::new(mesh);
+    packed.normalize_v3_one_owner_material_interfaces(mesh);
+    let desc = packed.descriptor(mesh);
+    let mut weights = vec![[0.0; N]; mesh.cell_count()];
+    let flat = weights.as_flattened_mut();
+    let mut error = [0 as std::ffi::c_char; 512];
+    // SAFETY: packed and mesh own all inputs through the synchronous call.
+    // The unique output slice and error buffer both carry their scalar lengths.
+    let rc = unsafe {
+        ffi::fullmag_fem_curved_p1_cell_weights_v1(
+            &desc, N as u32, flat.as_mut_ptr(), flat.len() as u64,
+            error.as_mut_ptr(), error.len(),
+        )
+    };
+    if rc != 0 {
+        // SAFETY: the initialized error buffer is written with bounded snprintf.
+        let reason = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
+        return Err(RunError {
+            message: format!("Curved P1 integration failed: {}", reason.to_string_lossy()),
+        });
+    }
+    if flat.iter().any(|w| !w.is_finite() || *w <= 0.) {
+        return Err(RunError {
+            message: "Curved P1 integration returned a nonpositive or nonfinite moment".into(),
+        });
+    }
+    Ok(Some(weights))
+}
+
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn project_element_scalars_to_nodes(
     mesh: &fullmag_ir::MeshIR,
     element_values: &[f64],
 ) -> Result<Vec<f64>, RunError> {
+    let curved = curved_p1_cell_weights::<4>(mesh)?;
     if mesh
         .cells
         .types
@@ -4477,7 +4565,7 @@ fn project_element_scalars_to_nodes(
     let mut weighted_values = vec![0.0; mesh.nodes.len()];
     let mut lumped_volumes = vec![0.0; mesh.nodes.len()];
     for (element_index, (element, value)) in elements.iter().zip(element_values).enumerate() {
-        if mixed_air_domain
+        if (mixed_air_domain || curved.is_some())
             && mesh
                 .element_markers
                 .get(element_index)
@@ -4491,6 +4579,13 @@ fn project_element_scalars_to_nodes(
                     "native FEM DG0 projection coefficient at element {element_index} must be finite and non-negative"
                 ),
             });
+        }
+        if let Some(weights) = &curved {
+            for (&node, &weight) in element.iter().zip(&weights[element_index]) {
+                weighted_values[node as usize] += weight * *value;
+                lumped_volumes[node as usize] += weight;
+            }
+            continue;
         }
         let [a, b, c, d] = element.map(|index| {
             mesh.nodes
@@ -4648,6 +4743,7 @@ pub(crate) struct NativeFemEnergyDensitySnapshot {
     cubic_energy_density: Option<Arc<NativeFemCubicEnergyDensity>>,
     saturation_magnetisation_by_node: Arc<[f64]>,
     dg0_energy_projection: Option<Arc<Dg0EnergyProjection>>,
+    iec_density_projection: Option<Arc<crate::fem::iec_density::IecDensityProjection>>,
     active_mask: Arc<[bool]>,
     node_count: usize,
 }
@@ -5110,7 +5206,7 @@ where
     if temperature.unwrap_or(0.0) <= 0.0 {
         return None;
     }
-    if let Some(seed) = seed_config.and_then(|c| c.seed).filter(|&s| s != 0) {
+    if let Some(seed) = seed_config.and_then(|c| c.resolved_seed()).filter(|&s| s != 0) {
         return Some(seed);
     }
     let mut x = entropy().wrapping_add(0x9e37_79b9_7f4a_7c15_u64);
@@ -5351,7 +5447,7 @@ impl NativeFemBackend {
     ) -> Result<Self, RunError> {
         #[cfg(feature = "fem-gpu")]
         {
-            Self::create_backend_with_options(plan, false, false, false)
+            Self::create_backend_with_options(plan, false, false, false, None)
         }
         #[cfg(not(feature = "fem-gpu"))]
         {
@@ -5363,7 +5459,7 @@ impl NativeFemBackend {
             }
             let mut cpu_plan = plan.clone();
             cpu_plan.mfem_device_string = Some("cpu".to_string());
-            Self::create_backend_with_options(&cpu_plan, false, false, false)
+            Self::create_backend_with_options(&cpu_plan, false, false, false, None)
         }
     }
 
@@ -5387,7 +5483,7 @@ impl NativeFemBackend {
     ) -> Result<Self, RunError> {
         #[cfg(feature = "fem-gpu")]
         {
-            Self::create_backend_with_options(plan, eager_initial_effective_field, true, true)
+            Self::create_backend_with_options(plan, eager_initial_effective_field, true, true, None)
         }
         #[cfg(not(feature = "fem-gpu"))]
         {
@@ -5415,7 +5511,16 @@ impl NativeFemBackend {
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
     ) -> Result<Self, RunError> {
-        Self::create_backend_with_options(plan, eager_initial_effective_field, true, false)
+        Self::create_backend_with_options(plan, eager_initial_effective_field, true, false, None)
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn create_for_dg0_response(
+        plan: &fullmag_ir::FemPlanIR,
+        active: &[usize],
+        observable_ms: &[f64],
+    ) -> Result<Self, RunError> {
+        Self::create_backend_with_options(plan, false, true, false, Some((active, observable_ms)))
     }
 
     fn create_backend_with_options(
@@ -5423,7 +5528,48 @@ impl NativeFemBackend {
         eager_initial_effective_field: bool,
         configure_time_domain_mechanics: bool,
         allow_dormant_gpu_bb_preconditioner: bool,
+        dg0_rf_observables: Option<(&[usize], &[f64])>,
     ) -> Result<Self, RunError> {
+        let mapped_dg0 = plan.mesh.quadratic_geometry.is_some()
+            && (plan.ms_element_field.is_some() || plan.a_element_field.is_some());
+        if (mapped_dg0 && plan.relaxation.is_none()) != dg0_rf_observables.is_some() {
+            return Err(RunError {
+                message: "Mapped DG0 requires either PG-BB relaxation or direct RF observation weights. fallback=none".into(),
+            });
+        }
+        if mapped_dg0 {
+            fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(plan)
+                .map_err(|message| RunError { message })?;
+        }
+        // The RF tangent provider has no time-domain relaxation controls.
+        // Validate common constraints before deriving markers or a native device.
+        if plan.mesh.quadratic_geometry.is_some()
+            && (!configure_time_domain_mechanics || allow_dormant_gpu_bb_preconditioner
+                || plan.mfem_device_string.as_deref() != Some("cpu")
+                || plan.gpu_device_index.is_some() || plan.gpu_bb_preconditioner.is_some()
+                || plan.use_consistent_mass == Some(true)
+                || plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
+                || !plan.enable_exchange || !plan.enable_demag || plan.external_field.is_none()
+                || !plan.demag_realization.is_some_and(|d| d.is_poisson())
+                || plan.exchange_bc != fullmag_ir::ExchangeBoundaryCondition::Neumann
+                || plan.mechanics.is_some() || plan.magnetoelastic.is_some()
+                || plan.mtj_interfaces.is_some() || !plan.current_modules.is_empty()
+                || !plan.spin_transport_plans.is_empty() || !plan.charge_transport_plans.is_empty()
+                || !plan.mask_field_term_bases.is_empty() || !plan.solved_antenna_drive_bases.is_empty()
+                || !plan.field_drives.is_empty() || !plan.antenna_zeeman_masks.is_empty()
+                || !plan.mesh.element_markers.contains(&0)
+                || plan.relaxation.as_ref().is_some_and(|control|
+                    control.algorithm != fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb))
+        {
+            return Err(RunError {
+                message: "Mapped magnetic FEM requires CPU PG-BB or driven response with uniform field, exchange and shared-domain Poisson. fallback=none".into(),
+            });
+        }
+        if plan.temperature.is_some_and(|t| t > 0.0)
+            && plan.thermal_seed_config.as_ref().is_some_and(|config| config.has_invalid_fixed_seed())
+        {
+            return Err(RunError { message: "fixed thermal seed must be positive".into() });
+        }
         let allow_native_mechanics = (native_fem_plan_requests_gpu_mfem_device(plan)
             || plan.mfem_device_string.as_deref() == Some("cpu"))
             && plan.precision == fullmag_ir::ExecutionPrecision::Double;
@@ -5499,7 +5645,58 @@ impl NativeFemBackend {
                 message: single_precision_rejection(plan).to_string(),
             });
         }
-        let saturation_magnetisation_by_node = resolved_saturation_magnetisation_by_node(plan)?;
+        let p2_space = if plan.is_p2_magnetization() {
+            if is_gpu_device || plan.gpu_device_index.is_some_and(|index| index >= 0)
+                || plan.use_consistent_mass == Some(true) || plan.material.ms_field.is_some()
+                || plan.material.a_field.is_some() || plan.material.alpha_field.is_some()
+                || (!mapped_dg0 && (plan.ms_element_field.is_some() || plan.a_element_field.is_some()))
+                || plan.frozen_spins.is_some() || plan.mtj_interfaces.is_some()
+                || !non_magnetic_solid_markers_and_objects(plan).0.is_empty()
+            {
+                return Err(RunError {
+                    message: "P2 magnetization requires CPU, scalar or mapped DG0 coefficients, lumped mass and no constraints".into(),
+                });
+            }
+            Some(p2_magnetization_space(&plan.mesh)?)
+        } else {
+            None
+        };
+        let saturation_magnetisation_by_node = if let Some((indices, effective_ms)) = dg0_rf_observables {
+            // RF preview reductions may use W/V. The native source and
+            // recovery take Ms_K directly via the existing descriptor below.
+            let mut active = vec![false; plan.mesh.nodes.len()];
+            let support = if let Some(space) = &p2_space {
+                &space.active
+            } else {
+                for (tet, marker) in plan.mesh.require_tet4_elements()
+                    .map_err(|message| RunError { message })?.iter().zip(&plan.mesh.element_markers)
+                {
+                    if *marker != 0 {
+                        for &v in tet { active[v as usize] = true; }
+                    }
+                }
+                &active
+            };
+            if indices.len() != effective_ms.len()
+                || !support.iter().enumerate().filter_map(|(i, &enabled)| enabled.then_some(i))
+                    .eq(indices.iter().copied())
+                || effective_ms.iter().any(|&v| !v.is_finite() || v <= 0.)
+            {
+                return Err(RunError { message: "DG0 RF observation support mismatch".into() });
+            }
+            let mut values = vec![0.; support.len()];
+            for (&i, &value) in indices.iter().zip(effective_ms) { values[i] = value; }
+            values
+        } else if mapped_dg0 {
+            // Fill W/V only from the actual mapped magnetic controls after creation.
+            Vec::new()
+        } else {
+            let mut values = resolved_saturation_magnetisation_by_node(plan)?;
+            if let Some(space) = &p2_space {
+                values.resize(space.active.len(), plan.material.saturation_magnetisation);
+            }
+            values
+        };
         let dg0_energy_projection = if plan.enable_exchange
             && plan.use_consistent_mass == Some(true)
             && plan
@@ -5520,6 +5717,7 @@ impl NativeFemBackend {
                                 ),
                             })?;
                     Ok(Arc::new(Dg0EnergyProjection {
+                        curved_mass: curved_p1_cell_weights::<10>(&plan.mesh)?,
                         nodes: plan.mesh.nodes.clone().into(),
                         elements: elements.into(),
                         magnetic_elements: plan
@@ -5537,6 +5735,9 @@ impl NativeFemBackend {
             None
         };
         let cubic_energy_density = resolved_cubic_energy_density(plan)?;
+        let iec_density_projection = crate::fem::iec_density::IecDensityProjection::from_plan(
+            plan, &non_magnetic_solid_markers_and_objects(plan).0,
+        )?.map(Arc::new);
         let mut packed_mesh = PackedNativeMesh::new(&plan.mesh);
         if plan
             .mesh_build_report
@@ -5546,8 +5747,19 @@ impl NativeFemBackend {
         {
             packed_mesh.normalize_v3_one_owner_material_interfaces(&plan.mesh);
         }
-        let m_flat: Vec<f64> = plan
-            .initial_magnetization
+        let expanded;
+        let initial = if let Some(space) = &p2_space {
+            if plan.initial_magnetization.len() == space.vertex_count && plan.relaxation.is_some() {
+                expanded = space.expand_initial(&plan.initial_magnetization)?;
+                &expanded
+            } else {
+                space.validate_state(&plan.initial_magnetization)?;
+                &plan.initial_magnetization
+            }
+        } else {
+            &plan.initial_magnetization
+        };
+        let m_flat: Vec<f64> = initial
             .iter()
             .flat_map(|v| v.iter().copied())
             .collect();
@@ -6354,11 +6566,21 @@ impl NativeFemBackend {
             return Err(RunError { message: msg });
         }
 
+        if let Some(offset) = plan.thermal_seed_config.as_ref().map(|config| config.interval_offset()).filter(|offset| *offset != 0) {
+            let rc = unsafe { ffi::fullmag_fem_backend_set_thermal_interval_offset_v1(handle, offset) };
+            if rc != ffi::FULLMAG_FEM_OK {
+                unsafe { ffi::fullmag_fem_backend_destroy(handle) };
+                return Err(RunError { message: "FEM thermal interval binding failed".into() });
+            }
+        }
+
         let demag_policy = plan
             .enable_demag
             .then(|| resolved_native_fem_demag_solver_policy(plan));
 
-        let magnetic_node_mask_vec = if !nm_solid_markers.is_empty() {
+        let magnetic_node_mask_vec = if let Some(space) = p2_space {
+            space.active
+        } else if !nm_solid_markers.is_empty() {
             let nm_set: BTreeSet<u32> = nm_solid_markers.iter().copied().collect();
             let mut mask = vec![false; plan.mesh.nodes.len()];
             for (elem_idx, &marker) in plan.mesh.element_markers.iter().enumerate() {
@@ -6379,6 +6601,19 @@ impl NativeFemBackend {
                 .unwrap_or_else(|| vec![true; plan.mesh.nodes.len()])
         };
 
+        let mut object_node_indices = native_fem_object_node_indices(plan)
+            .into_iter()
+            .filter(|(oid, _)| !nm_solid_objects.contains(oid))
+            .collect::<Vec<_>>();
+        if plan.is_p2_magnetization() && !mapped_dg0 {
+            // Single-body P2. Include every active edge
+            // coefficient in the same weighted reduction as the global mean.
+            for (_, indices) in &mut object_node_indices {
+                *indices = magnetic_node_mask_vec.iter().enumerate()
+                    .filter_map(|(i, &active)| active.then_some(i as u32))
+                    .collect();
+            }
+        }
         let mut backend = Self {
             handle,
             stage_oersted_provider: None,
@@ -6390,6 +6625,7 @@ impl NativeFemBackend {
                 .map(|frozen_spins| Arc::<[bool]>::from(frozen_spins.frozen_mask.clone())),
             saturation_magnetisation_by_node: saturation_magnetisation_by_node.into(),
             dg0_energy_projection,
+            iec_density_projection,
             energy_density_terms: NativeFemEnergyDensityTerms::from_plan(plan),
             cubic_energy_density,
             object_weights: if plan.object_segments.is_empty() {
@@ -6410,10 +6646,7 @@ impl NativeFemBackend {
                     collected
                 }
             },
-            object_node_indices: native_fem_object_node_indices(plan)
-                .into_iter()
-                .filter(|(oid, _)| !nm_solid_objects.contains(oid))
-                .collect(),
+            object_node_indices,
             object_element_indices,
             demag_solver: demag_policy.as_ref().map(|policy| policy.solver.clone()),
             demag_preconditioner: demag_policy.map(|policy| policy.preconditioner),
@@ -6511,6 +6744,20 @@ impl NativeFemBackend {
             // subsequent observations reuse the uploaded ownership records.
             backend.attach_native_object_average_m(&mut StepStats::default())?;
         }
+        if mapped_dg0 {
+            let (volumes, moments) = backend.mapped_dg0_measures()?;
+            let effective_ms: Vec<_> = volumes.iter().zip(&moments)
+                .map(|(&v, &w)| if v > 0. { w/v } else { 0. }).collect();
+            if dg0_rf_observables.is_some() && !effective_ms.iter()
+                .zip(backend.saturation_magnetisation_by_node.iter())
+                .all(|(&ms, &expected)| (ms-expected).abs() <= 1e-10*ms)
+            {
+                return Err(RunError {
+                    message: "DG0 RF and Poisson have different W/V on a magnetic control".into(),
+                });
+            }
+            backend.saturation_magnetisation_by_node = effective_ms.into();
+        }
         backend.backend_create_wall_time_ns = Some(
             backend_create_started
                 .elapsed()
@@ -6518,6 +6765,85 @@ impl NativeFemBackend {
                 .min(u128::from(u64::MAX)) as u64,
         );
         Ok(backend)
+    }
+
+    fn mapped_dg0_measures(&self) -> Result<(Vec<f64>, Vec<f64>), RunError> {
+        let n = self.magnetic_node_mask.len();
+        let mut volumes = vec![0.; n];
+        let mut moments = vec![0.; n];
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_copy_mapped_dg0_measures_v1(
+                self.handle, volumes.as_mut_ptr(), moments.as_mut_ptr(), n as u64,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("Mapped V/W export failed"));
+        }
+        for (i, &active) in self.magnetic_node_mask.iter().enumerate() {
+            let (v, w) = (volumes[i], moments[i]);
+            if !v.is_finite() || !w.is_finite()
+                || (active && (v <= 0. || w <= 0. || !(w/v).is_finite()))
+                || (!active && (v != 0. || w != 0.))
+            {
+                return Err(RunError {
+                    message: format!("Mapped support mismatch at control {i}: V={v} m³, W={w} A m²"),
+                });
+            }
+        }
+        Ok((volumes, moments))
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn verify_mapped_stationarity(
+        &mut self,
+        active: &[usize],
+        expected_v: &[f64],
+        expected_w: &[f64],
+    ) -> Result<(f64, f64), RunError> {
+        let (volumes, moments) = self.mapped_dg0_measures()?;
+        if active.is_empty() || active.len() != expected_v.len() || active.len() != expected_w.len()
+            || !self.magnetic_node_mask.iter().enumerate()
+                .filter_map(|(i, &enabled)| enabled.then_some(i)).eq(active.iter().copied())
+        {
+            return Err(RunError { message: "Mapped RF control order differs from Poisson".into() });
+        }
+        for (k, &i) in active.iter().enumerate() {
+            for (quantity, native, expected) in [
+                ("V", volumes[i], expected_v[k]), ("W", moments[i], expected_w[k]),
+            ] {
+                if !expected.is_finite() || expected <= 0. || (native-expected).abs() > 1e-12*native {
+                    return Err(RunError { message: format!(
+                        "Mapped {quantity} mismatch at control {i}: Poisson={native}, RF={expected}"
+                    ) });
+                }
+            }
+        }
+        let (mut measured, mut upper) = (f64::NAN, f64::NAN);
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_mapped_dg0_stationarity_v1(
+                self.handle, &mut measured, &mut upper,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("Mapped fresh stationarity measurement failed"));
+        }
+        Self::require_mapped_stationarity(measured, upper)?;
+        Ok((measured, upper))
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn require_mapped_stationarity(measured: f64, upper: f64) -> Result<(), RunError> {
+        // Independent of the PG-BB stopping tolerance, iteration budget or
+        // convergence reason. Never consume a field with unknown residual.
+        const HANDOFF_MAX_TORQUE_APM: f64 = 0.003;
+        if !measured.is_finite() || !upper.is_finite() || measured < 0.
+            || upper < measured || upper > HANDOFF_MAX_TORQUE_APM
+        {
+            return Err(RunError { message: format!(
+                "Mapped equilibrium has max |m x H|={measured:.8e} A/m, upper bound={upper:.8e} A/m, required <= {HANDOFF_MAX_TORQUE_APM} A/m. fallback=none"
+            ) });
+        }
+        Ok(())
     }
 
     fn attach_backend_create_timing(&mut self, stats: &mut StepStats) {
@@ -9182,6 +9508,15 @@ impl NativeFemBackend {
         dt: f64,
         interrupt_signal: Option<&AtomicBool>,
     ) -> Result<Option<StepStats>, RunError> {
+        self.step_interruptible_with_terminal_bound(dt, interrupt_signal, false)
+    }
+
+    pub(crate) fn step_interruptible_with_terminal_bound(
+        &mut self,
+        dt: f64,
+        interrupt_signal: Option<&AtomicBool>,
+        bounded_rk45_stage_end: bool,
+    ) -> Result<Option<StepStats>, RunError> {
         self.set_interrupt_signal(interrupt_signal)?;
         let mut stats = ffi::fullmag_fem_step_stats {
             step: 0,
@@ -9269,7 +9604,13 @@ impl NativeFemBackend {
         };
 
         let ffi_wall_start = std::time::Instant::now();
-        let rc = unsafe { ffi::fullmag_fem_backend_step(self.handle, dt, &mut stats) };
+        let rc = unsafe {
+            if bounded_rk45_stage_end {
+                ffi::fullmag_fem_backend_step_bounded_rk45_stage_end(self.handle, dt, &mut stats)
+            } else {
+                ffi::fullmag_fem_backend_step(self.handle, dt, &mut stats)
+            }
+        };
         let ffi_wall_time_ns = ffi_wall_start
             .elapsed()
             .as_nanos()
@@ -9637,6 +9978,9 @@ impl NativeFemBackend {
             fullmag_ir::RelaxationAlgorithmIR::NonlinearCg => {
                 ffi::fullmag_fem_relax_algorithm::FULLMAG_FEM_RELAX_NONLINEAR_CG
             }
+            fullmag_ir::RelaxationAlgorithmIR::TangentNewton => {
+                return Err(RunError { message: "Tangent Newton requires the dedicated Lagrange P2 ABI".into() });
+            }
             fullmag_ir::RelaxationAlgorithmIR::TangentPlaneImplicit => {
                 ffi::fullmag_fem_relax_algorithm::FULLMAG_FEM_RELAX_TANGENT_PLANE_IMPLICIT
             }
@@ -9949,6 +10293,10 @@ impl NativeFemBackend {
         Ok(values)
     }
 
+    pub(crate) fn magnetic_dof_count(&self) -> usize {
+        self.magnetic_node_mask.len()
+    }
+
     pub fn copy_m(&self, node_count: usize) -> Result<Vec<[f64; 3]>, RunError> {
         self.copy_field(
             ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_M,
@@ -10144,17 +10492,38 @@ impl NativeFemBackend {
         Ok(())
     }
 
+    fn set_thermal_interval_offset(&mut self, offset: u64) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_set_thermal_interval_offset_v1(self.handle, offset)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM thermal interval binding failed"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_thermal(
         &mut self,
         temperature_k: f64,
         thermal_seed: u64,
     ) -> Result<(), RunError> {
+        // Resolve entropy here so the native field and recorded provenance use
+        // the same seed. A zero seed asks the native setter to draw independently.
+        let resolved_seed = if temperature_k > 0.0 {
+            (thermal_seed != 0).then_some(thermal_seed)
+                .or_else(|| resolve_fem_thermal_seed(Some(temperature_k), None))
+        } else {
+            None
+        };
         let rc = unsafe {
-            ffi::fullmag_fem_backend_set_thermal_v1(self.handle, temperature_k, thermal_seed)
+            ffi::fullmag_fem_backend_set_thermal_v1(
+                self.handle, temperature_k, resolved_seed.unwrap_or(0),
+            )
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("FEM set_thermal failed"));
         }
+        self.resolved_thermal_seed = resolved_seed;
         Ok(())
     }
 
@@ -10345,12 +10714,28 @@ impl NativeFemBackend {
             demag_recovered_field_energy_joules: 0.0,
         };
 
-        let rc = unsafe {
-            if static_probe {
-                ffi::fullmag_fem_backend_static_field_probe_v1(self.handle, &mut stats)
-            } else {
-                ffi::fullmag_fem_backend_snapshot_stats(self.handle, &mut stats)
+        let rc = if static_probe {
+            unsafe { ffi::fullmag_fem_backend_static_field_probe_v1(self.handle, &mut stats) }
+        } else if self.stage_transport_provider.is_some() || self.stage_oersted_provider.is_some() {
+            // The synchronous ABI borrows independent evaluators. A snapshot must
+            // leave RK observations, warm starts and the common M2 cache untouched.
+            let mut transport = self.stage_transport_provider.as_deref()
+                .map(StageTransportProvider::for_observation);
+            let mut oersted = self.stage_oersted_provider.as_deref().map(|source| {
+                source.for_observation(transport.as_ref().and_then(StageTransportProvider::shared_source))
+            });
+            let torque_callback = transport.as_mut().map(StageTransportProvider::callback);
+            let field_callback = oersted.as_mut().map(StageOerstedProvider::callback);
+            unsafe {
+                ffi::fullmag_fem_backend_snapshot_stats_with_sources_v1(
+                    self.handle,
+                    &mut stats,
+                    torque_callback.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                    field_callback.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                )
             }
+        } else {
+            unsafe { ffi::fullmag_fem_backend_snapshot_stats(self.handle, &mut stats) }
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("FEM GPU snapshot_step_stats failed"));
@@ -10735,8 +11120,12 @@ impl NativeFemBackend {
                 let mut ku2_w_sum = vec![0.0_f64; node_count];
                 let mut vol_sum = vec![0.0_f64; node_count];
                 let mut axis_w_sum = vec![[0.0_f64; 3]; node_count];
+                let curved = curved_p1_cell_weights::<4>(&plan.mesh)?;
                 for elem_idx in 0..plan.mesh.cells.types.len() {
                     let marker = plan.mesh.element_markers.get(elem_idx).copied().unwrap_or(0);
+                    if marker == 0 && curved.is_some() {
+                        continue;
+                    }
                     let Some(mat) = marker_map.get(&marker).copied() else {
                         continue;
                     };
@@ -10751,20 +11140,25 @@ impl NativeFemBackend {
                         mat.anisotropy_axis.unwrap_or(default_axis),
                         default_axis,
                     );
-                    let pts: Vec<[f64; 3]> = nodes
-                        .iter()
-                        .filter_map(|&nid| plan.mesh.nodes.get(nid as usize).copied())
-                        .collect();
-                    let vol = if pts.len() == nodes.len() {
-                        fullmag_ir::cell_volume(plan.mesh.cells.types[elem_idx], &pts)
-                            .ok()
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                            .unwrap_or(1.0)
+                    let equal_share = if curved.is_none() {
+                        let pts: Vec<[f64; 3]> = nodes
+                            .iter()
+                            .filter_map(|&nid| plan.mesh.nodes.get(nid as usize).copied())
+                            .collect();
+                        let vol = if pts.len() == nodes.len() {
+                            fullmag_ir::cell_volume(plan.mesh.cells.types[elem_idx], &pts)
+                                .ok()
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(1.0)
+                        } else {
+                            1.0
+                        };
+                        vol / nodes.len() as f64
                     } else {
-                        1.0
+                        0.
                     };
-                    let w = vol / (nodes.len() as f64);
-                    for &nid in nodes {
+                    for (local, &nid) in nodes.iter().enumerate() {
+                        let w = curved.as_ref().map_or(equal_share, |m| m[elem_idx][local]);
                         let idx = nid as usize;
                         if idx < node_count {
                             ku2_w_sum[idx] += w * elem_ku2;
@@ -10897,6 +11291,8 @@ impl NativeFemBackend {
                 .flatten(),
             saturation_magnetisation_by_node: self.saturation_magnetisation_by_node.clone(),
             dg0_energy_projection: self.dg0_energy_projection.clone(),
+            iec_density_projection: matches!(quantity, "eden_ex" | "eden_total")
+                .then(|| self.iec_density_projection.clone()).flatten(),
             active_mask: self.magnetic_node_mask.clone(),
             node_count,
         }))
@@ -11043,6 +11439,7 @@ impl NativeFemBackend {
             &self.magnetic_node_mask,
             self.dg0_energy_projection.as_deref(),
             self.cubic_energy_density.as_deref(),
+            self.iec_density_projection.as_deref(),
         )? {
             return Ok(match value {
                 NativeFemCaptureQuantityValue::Vector(values) => {
@@ -11349,10 +11746,12 @@ fn conservative_dg0_p1_dot_projection(
     elements: &[[u32; 4]],
     magnetic_elements: &[bool],
     saturation_magnetisation_by_element: &[f64],
+    curved_mass: Option<&[[f64; 10]]>,
     left: &[[f64; 3]],
     right: &[[f64; 3]],
 ) -> Result<Vec<f64>, RunError> {
-    if elements.len() != magnetic_elements.len()
+    if curved_mass.is_some_and(|mass| mass.len() != elements.len())
+        || elements.len() != magnetic_elements.len()
         || elements.len() != saturation_magnetisation_by_element.len()
         || left.len() != nodes.len()
         || right.len() != nodes.len()
@@ -11376,6 +11775,44 @@ fn conservative_dg0_p1_dot_projection(
             });
         }
         if ms == 0.0 {
+            continue;
+        }
+        if let Some(mass) = curved_mass {
+            let ids = element.map(|id| id as usize);
+            if ids.iter().any(|&i| i >= nodes.len()) {
+                return Err(RunError {
+                    message: format!("Curved DG0 cell {element_index} references an absent node"),
+                });
+            }
+            // Integrate the scalar product with all ten moments, then assign
+            // the cell mean with the actual P1 row sums. This preserves the
+            // weak integral after re-integration of the nodal projection.
+            let mut energy = 0.;
+            let mut weights = [0.; 4];
+            let mut next = 0;
+            for i in 0..4 {
+                for j in i..4 {
+                    let entry = mass[element_index][next];
+                    next += 1;
+                    energy += entry * dot(left[ids[i]], right[ids[j]]);
+                    weights[i] += entry;
+                    if i != j {
+                        energy += entry * dot(left[ids[j]], right[ids[i]]);
+                        weights[j] += entry;
+                    }
+                }
+            }
+            let volume = weights.iter().sum::<f64>();
+            let mean = ms * energy / volume;
+            if !volume.is_finite() || volume <= 0. || !mean.is_finite() {
+                return Err(RunError {
+                    message: format!("Invalid curved DG0 energy or volume at cell {element_index}"),
+                });
+            }
+            for (node, weight) in ids.into_iter().zip(weights) {
+                nodal_energy[node] += mean * weight;
+                nodal_lumped_volume[node] += weight;
+            }
             continue;
         }
         let volume = tetrahedron_volume(nodes, element)?;
@@ -11428,6 +11865,7 @@ fn accumulate_dg0_field_dot_energy_density(
         &projection.elements,
         &projection.magnetic_elements,
         &projection.saturation_magnetisation_by_element,
+        projection.curved_mass.as_deref(),
         magnetization,
         field,
     )?;
@@ -11509,6 +11947,16 @@ fn accumulate_cubic_energy_density(
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 impl NativeFemEnergyDensitySnapshot {
     pub fn into_live_preview_field(self) -> Result<LivePreviewField, RunError> {
+        let request = self.request.clone();
+        let mask = self.active_mask.clone();
+        let conservative = self.terms.iter().any(|(dg0, _, _)| *dg0);
+        let values = self.into_density_values()?;
+        Ok(build_native_fem_energy_density_preview_field(
+            &request, &values, mask.as_ref().to_vec(), conservative,
+        ))
+    }
+
+    pub(crate) fn into_density_values(self) -> Result<Vec<f64>, RunError> {
         let magnetization = self.magnetization.into_vector_field()?;
         if magnetization.len() != self.node_count
             || self.saturation_magnetisation_by_node.len() != self.node_count
@@ -11519,7 +11967,6 @@ impl NativeFemEnergyDensitySnapshot {
             });
         }
         let mut values = vec![0.0; self.node_count];
-        let conservative_dg0_energy = self.terms.iter().any(|(conservative, _, _)| *conservative);
         for (conservative, prefactor, snapshot) in self.terms {
             let field = snapshot.into_vector_field()?;
             if conservative {
@@ -11550,12 +11997,10 @@ impl NativeFemEnergyDensitySnapshot {
         if let Some(cubic) = self.cubic_energy_density.as_deref() {
             accumulate_cubic_energy_density(&mut values, &magnetization, cubic, &self.active_mask)?;
         }
-        Ok(build_native_fem_energy_density_preview_field(
-            &self.request,
-            &values,
-            self.active_mask.as_ref().to_vec(),
-            conservative_dg0_energy,
-        ))
+        if let Some(projection) = self.iec_density_projection.as_deref() {
+            projection.accumulate(&mut values, &magnetization)?;
+        }
+        Ok(values)
     }
 }
 
@@ -11621,6 +12066,50 @@ mod task5_energy_density_tests {
     }
 
     #[test]
+    fn curved_dg0_projection_uses_cell_moments() {
+        let elements = [[0, 1, 2, 3], [0, 2, 1, 4]];
+        let mut mesh = fullmag_ir::MeshIR::from_legacy_tet4(
+            "curved-dg0".into(),
+            vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0., 0., -1.]],
+            elements.to_vec(), vec![1, 2], vec![], vec![], vec![], vec![], Default::default(),
+        );
+        let edges = vec![
+            [0, 1], [0, 2], [0, 3], [0, 4], [1, 2], [1, 3], [1, 4], [2, 3], [2, 4],
+        ];
+        let mut points_m: Vec<_> = edges.iter().map(|&[a, b]| {
+            std::array::from_fn(|j| 0.5 * (mesh.nodes[a as usize][j] + mesh.nodes[b as usize][j]))
+        }).collect();
+        // det J_0 = 1 + .8(lambda_0 - lambda_3), det J_1 = 1.
+        // Cell volumes agree, but the local masses do not.
+        points_m[2][2] = 0.7;
+        mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR { edges, points_m });
+        let ms = [2., 8.];
+        let projected = project_element_scalars_to_nodes(&mesh, &ms).unwrap();
+        let expected = [(1.16 * 2. + 8.) / 2.16, 5., 5., 2., 8.];
+        for (actual, target) in projected.iter().zip(expected) {
+            assert!((actual - target).abs() < 1e-12);
+        }
+        let mut field = [[0.; 3]; 5];
+        field[0] = [1., 0., 0.];
+        let local = curved_p1_cell_weights::<10>(&mesh).unwrap().unwrap();
+        let density = conservative_dg0_p1_dot_projection(
+            &mesh.nodes, &elements, &[true, true], &ms, Some(&local), &field, &field,
+        ).unwrap();
+        // Integrate the projected scalar with independently derived row sums.
+        let weights = [2.16, 2., 2., 0.84, 1.];
+        let integral = density.iter().zip(weights).map(|(d, w)| d * w / 24.).sum::<f64>();
+        let exact = (2. * (1. + 0.8 / 3.) + 8.) / 60.;
+        assert!((integral - exact).abs() < 1e-13);
+        assert!(conservative_dg0_p1_dot_projection(
+            &mesh.nodes, &elements, &[true, true], &ms, Some(&local[..1]), &field, &field,
+        ).is_err());
+        mesh.element_markers[1] = 0;
+        assert_eq!(project_element_scalars_to_nodes(&mesh, &ms).unwrap(), vec![2., 2., 2., 2., 0.]);
+        mesh.quadratic_geometry.as_mut().unwrap().points_m[2][2] = 0.751;
+        assert!(project_element_scalars_to_nodes(&mesh, &ms).is_err());
+    }
+
+    #[test]
     fn task5_dg0_ms_projection_is_volume_lumped_at_shared_nodes() {
         let mesh = fullmag_ir::MeshIR {
             mesh_name: "two-tetrahedra".to_string(),
@@ -11637,6 +12126,7 @@ mod task5_energy_density_tests {
             boundary_markers: Vec::new(),
             periodic_boundary_pairs: Vec::new(),
             periodic_node_pairs: Vec::new(),
+            quadratic_geometry: None,
             per_domain_quality: Default::default(),
         };
 
@@ -11692,6 +12182,7 @@ mod task5_energy_density_tests {
             &elements,
             &[true, true],
             &ms_element,
+            None,
             &magnetization,
             &field,
         )
@@ -11707,6 +12198,7 @@ mod task5_energy_density_tests {
             .collect::<Vec<_>>();
         let external_field = vec![[0.4, -0.2, 0.1]; nodes.len()];
         let projection = Dg0EnergyProjection {
+            curved_mass: None,
             nodes: nodes.clone().into(),
             elements: elements.clone().into(),
             magnetic_elements: vec![true, true].into(),
@@ -12170,6 +12662,7 @@ pub(crate) struct PersistentNativeFemSession {
     current_integrator: fullmag_ir::IntegratorChoice,
     current_thermal_k: f64,
     current_thermal_seed: u64,
+    current_thermal_interval_offset: u64,
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -12196,7 +12689,12 @@ fn persistent_fem_plan_for_engine(
             runtime_plan.mesh.element_markers = element_markers;
         }
     }
-    if runtime_plan.gpu_device_index.is_none() {
+    if runtime_plan.mesh.quadratic_geometry.is_some() && engine != crate::dispatch::FemEngine::CpuNative {
+        return Err(RunError {
+            message: "Mapped magnetic FEM requires CPU execution. fallback=none".into(),
+        });
+    }
+    if runtime_plan.gpu_device_index.is_none() && runtime_plan.mesh.quadratic_geometry.is_none() {
         runtime_plan.gpu_device_index =
             crate::solver_runtime::selection::fallback_runtime_gpu_index("fem")
                 .and_then(|index| i32::try_from(index).ok());
@@ -12363,6 +12861,7 @@ impl PersistentNativeFemSession {
             current_integrator: fullmag_ir::IntegratorChoice::Heun,
             current_thermal_k: 0.0,
             current_thermal_seed: 0,
+            current_thermal_interval_offset: 0,
         }
     }
 
@@ -12422,7 +12921,7 @@ impl PersistentNativeFemSession {
         })?;
         backend.set_thermal(temperature_k, seed)?;
         self.current_thermal_k = temperature_k;
-        self.current_thermal_seed = seed;
+        self.current_thermal_seed = backend.resolved_thermal_seed().unwrap_or(0);
         Ok(())
     }
 
@@ -12441,6 +12940,7 @@ impl PersistentNativeFemSession {
         self.supervisor_thermal_prepared = false;
         self.current_thermal_k = 0.0;
         self.current_thermal_seed = 0;
+        self.current_thermal_interval_offset = 0;
     }
 
     #[cfg(test)]
@@ -12640,11 +13140,15 @@ impl PersistentNativeFemSession {
             .integrator
             .unwrap_or(fullmag_ir::IntegratorChoice::Heun);
         let desired_temp_k = runtime_plan.temperature.unwrap_or(0.0);
-        let desired_thermal_seed = runtime_plan
+        if desired_temp_k > 0.0
+            && runtime_plan.thermal_seed_config.as_ref().is_some_and(|cfg| cfg.has_invalid_fixed_seed())
+        {
+            return Err(RunError { message: "fixed thermal seed must be positive".into() });
+        }
+        let desired_thermal_interval_offset = runtime_plan
             .thermal_seed_config
             .as_ref()
-            .and_then(|cfg| cfg.seed)
-            .unwrap_or(0);
+            .map_or(0, |cfg| cfg.interval_offset());
         let key = NativeFemSessionKey::from_plan(
             engine,
             execution_mode,
@@ -12657,6 +13161,15 @@ impl PersistentNativeFemSession {
             self.clear();
             None
         };
+        // An unbound entropy policy starts a new stream on every independent
+        // stage, including when the native backend is reused. Creation resolves
+        // its own seed; reuse must resolve it before comparing with the live one.
+        let desired_thermal_seed = if existing_backend.is_some() {
+            resolve_fem_thermal_seed(runtime_plan.temperature, runtime_plan.thermal_seed_config.as_ref())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let mut reused_backend = false;
         let mut reused_without_upload = false;
         let mut backend = if let Some(mut backend) = existing_backend {
@@ -12667,6 +13180,13 @@ impl PersistentNativeFemSession {
                 self.current_integrator = desired_integrator;
             }
             backend.reconfigure_hysteresis_stage(&runtime_plan)?;
+            // Reconfiguration resets the local accepted-step count. Bind its
+            // absolute origin only when it changes, preserving thermal caches
+            // and the resident supervisor allocation otherwise.
+            if desired_thermal_interval_offset != self.current_thermal_interval_offset {
+                backend.set_thermal_interval_offset(desired_thermal_interval_offset)?;
+                self.current_thermal_interval_offset = desired_thermal_interval_offset;
+            }
             if runtime_plan.material.alpha_field.is_none() {
                 backend.set_uniform_damping(runtime_plan.material.damping)?;
             }
@@ -12719,12 +13239,18 @@ impl PersistentNativeFemSession {
                 backend.supervisor_prepare_thermal()?;
                 self.supervisor_thermal_prepared = true;
                 if desired_temp_k > 0.0 {
-                    backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                    // Creation already resolved entropy for the native plan.
+                    backend.set_thermal(
+                        desired_temp_k,
+                        backend.resolved_thermal_seed().unwrap_or(desired_thermal_seed),
+                    )?;
                 }
             }
             self.current_integrator = desired_integrator;
             self.current_thermal_k = desired_temp_k;
-            self.current_thermal_seed = desired_thermal_seed;
+            self.current_thermal_seed = backend.resolved_thermal_seed().unwrap_or(0);
+            // Backend creation binds the plan's offset before the first step.
+            self.current_thermal_interval_offset = desired_thermal_interval_offset;
             self.stats.create_count += 1;
             self.stats.magnetization_upload_count += 1;
             backend
@@ -13192,6 +13718,151 @@ mod cpu_fixed_coupling_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mapped_dg0_handoff_requires_independent_finite_upper_bound() {
+        let verify = NativeFemBackend::require_mapped_stationarity;
+        assert!(verify(0.002, 0.003).is_ok());
+        for (torque, upper) in [
+            (0., 0.0030001), (0.004, 0.004), (0.002, 0.001), (-1., 0.),
+            (f64::NAN, 0.), (0., f64::NAN), (0., f64::INFINITY),
+        ] {
+            assert!(verify(torque, upper).is_err());
+        }
+    }
+
+    #[test]
+    fn llg_persistent_fem_rebinds_thermal_cursor_without_rebuilding() {
+        use crate::fem::engine::FemEngineKind;
+        use fullmag_ir::{SeedPolicy, ThermalSeedConfig, ThermalStreamState};
+
+        for (engine, device, available) in [
+            (FemEngineKind::CpuNative, "cpu", is_cpu_available()),
+            (FemEngineKind::NativeGpu, "cuda", is_gpu_available()),
+        ] {
+            if !available {
+                assert!(device != "cuda" || std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref() != Ok("1"),
+                    "CUDA FEM is required for LLG qualification");
+                continue;
+            }
+            let mut plan = make_llg_test_plan();
+            for node in &mut plan.mesh.nodes {
+                for coordinate in node {
+                    *coordinate *= 1.0e-8;
+                }
+            }
+            plan.hmax *= 1.0e-8;
+            plan.mfem_device_string = Some(device.into());
+            plan.temperature = Some(300.0);
+            plan.external_field = Some([0.0, 0.0, 1.0e5]);
+            plan.fixed_timestep = Some(1.0e-15);
+            plan.integrator = Some(fullmag_ir::IntegratorChoice::Heun);
+            plan.adaptive_timestep = None;
+            plan.thermal_seed_config = Some(ThermalSeedConfig {
+                policy: SeedPolicy::Fixed,
+                seed: Some(42),
+                runtime_stream: None,
+            });
+            let execute_run = |session: &mut PersistentNativeFemSession, plan: &FemPlanIR| {
+                let context = crate::types::FemStageExecutionContext::from_fem_plan(plan);
+                session.execute_relax_with_context(
+                    engine, plan, &context, 1.0e-15, None, fullmag_ir::ExecutionMode::Strict,
+                ).expect("thermal FEM stage")
+            };
+            let execute = |session: &mut PersistentNativeFemSession, plan: &FemPlanIR| {
+                execute_run(session, plan).result.final_magnetization
+            };
+            let mut session = PersistentNativeFemSession::new();
+            session.configure_supervisor(0, true);
+            let initial = execute(&mut session, &plan);
+            plan.thermal_seed_config.as_mut().unwrap().runtime_stream =
+                Some(ThermalStreamState { resolved_seed: 42, next_interval: 100 });
+            let continued_run = execute_run(&mut session, &plan);
+            let mut fresh = PersistentNativeFemSession::new();
+            fresh.configure_supervisor(0, true);
+            let expected_run = execute_run(&mut fresh, &plan);
+            let distance = |a: &[[f64; 3]], b: &[[f64; 3]]| {
+                if a.len() != b.len() || a.iter().flatten().chain(b.iter().flatten()).any(|x| !x.is_finite()) {
+                    return f64::INFINITY;
+                }
+                a.iter().flatten().zip(b.iter().flatten())
+                    .map(|(x, y)| (x - y).abs()).fold(0.0_f64, f64::max)
+            };
+            let continued = continued_run.result.final_magnetization;
+            let expected = expected_run.result.final_magnetization;
+            let final_distance = distance(&continued, &expected);
+            if final_distance >= 1.0e-10 {
+                let nodes = plan.mesh.nodes.len();
+                let reused_field = session.backend.as_ref().unwrap().copy_h_therm(nodes)
+                    .expect("copy reused thermal field");
+                let fresh_field = fresh.backend.as_ref().unwrap().copy_h_therm(nodes)
+                    .expect("copy fresh thermal field");
+                panic!(concat!("{}: continued stream differs from fresh: final_m={:e}, ",
+                    "initial_m={:e}, thermal_field={:e}, terminal_times={:?}/{:?}, seeds={:?}/{:?}"),
+                    device, final_distance,
+                    distance(&continued_run.initial_magnetization, &expected_run.initial_magnetization),
+                    distance(&reused_field, &fresh_field),
+                    continued_run.result.steps.last().map(|step| step.time),
+                    expected_run.result.steps.last().map(|step| step.time),
+                    session.backend.as_ref().unwrap().resolved_thermal_seed(),
+                    fresh.backend.as_ref().unwrap().resolved_thermal_seed());
+            }
+            assert!(distance(&initial, &continued) > 1.0e-9, "{device}: cursor did not change noise");
+            plan.thermal_seed_config.as_mut().unwrap().runtime_stream = None;
+            let reset = execute(&mut session, &plan);
+            assert!(distance(&initial, &reset) < 1.0e-10, "{device}: reset did not restore initial stream");
+            // A changed seed must reach both the native draw and provenance.
+            plan.thermal_seed_config.as_mut().unwrap().seed = Some(43);
+            let changed = execute(&mut session, &plan);
+            assert_eq!(session.backend.as_ref().unwrap().resolved_thermal_seed(), Some(43));
+            let mut fresh_changed = PersistentNativeFemSession::new();
+            fresh_changed.configure_supervisor(0, true);
+            let expected_changed = execute(&mut fresh_changed, &plan);
+            assert!(distance(&changed, &expected_changed) < 1.0e-10, "{device}: changed seed differs from fresh");
+
+            // Entropy on creation must be the same seed recorded in provenance.
+            plan.thermal_seed_config.as_mut().unwrap().policy = SeedPolicy::SystemEntropy;
+            plan.thermal_seed_config.as_mut().unwrap().seed = None;
+            let mut entropy = PersistentNativeFemSession::new();
+            entropy.configure_supervisor(0, true);
+            let entropy_result = execute(&mut entropy, &plan);
+            let seed = entropy.backend.as_ref().unwrap().resolved_thermal_seed().unwrap();
+            // Switching an existing session to entropy also records its actual draw.
+            let entropy_reused = execute(&mut session, &plan);
+            let reused_seed = session.backend.as_ref().unwrap().resolved_thermal_seed().unwrap();
+            let _next_entropy = execute(&mut session, &plan);
+            let next_seed = session.backend.as_ref().unwrap().resolved_thermal_seed().unwrap();
+            assert_ne!(reused_seed, next_seed, "{device}: independent entropy runs reused a seed");
+            assert_eq!(session.current_thermal_seed, next_seed);
+            plan.thermal_seed_config.as_mut().unwrap().policy = SeedPolicy::Fixed;
+            plan.thermal_seed_config.as_mut().unwrap().seed = Some(reused_seed);
+            let mut fresh_reused = PersistentNativeFemSession::new();
+            fresh_reused.configure_supervisor(0, true);
+            let replay_reused = execute(&mut fresh_reused, &plan);
+            assert!(distance(&entropy_reused, &replay_reused) < 1.0e-10, "{device}: reused entropy seed cannot replay");
+            plan.thermal_seed_config.as_mut().unwrap().seed = Some(seed);
+            let mut fresh_replay = PersistentNativeFemSession::new();
+            fresh_replay.configure_supervisor(0, true);
+            let replay = execute(&mut fresh_replay, &plan);
+            assert!(distance(&entropy_result, &replay) < 1.0e-10, "{device}: entropy seed cannot replay");
+            assert_eq!(session.stats().create_count, 1);
+            assert_eq!(session.stats().reuse_count, 5);
+
+            // A disabled thermal field must not resolve or validate a dormant seed.
+            plan.thermal_seed_config.as_mut().unwrap().seed = Some(0);
+            plan.temperature = None;
+            let _nonthermal = execute(&mut session, &plan);
+            assert_eq!(session.current_thermal_seed, 0);
+            assert_eq!(session.backend.as_ref().unwrap().resolved_thermal_seed(), None);
+            // Enabling thermal noise with a fixed zero seed is invalid on reuse too.
+            plan.temperature = Some(300.0);
+            let context = crate::types::FemStageExecutionContext::from_fem_plan(&plan);
+            let error = session.execute_relax_with_context(
+                engine, &plan, &context, 1.0e-15, None, fullmag_ir::ExecutionMode::Strict,
+            ).err().expect("fixed zero thermal seed must be rejected");
+            assert!(error.message.contains("fixed thermal seed must be positive"));
+        }
+    }
+
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     #[test]
     fn persistent_mechanical_context_changes_with_strain_and_equal_size_mesh() {
@@ -13426,6 +14097,30 @@ mod tests {
     }
 
     #[test]
+    fn runner_mesh_pack_borrows_complete_lagrange_geometry_in_si() {
+        let mut plan = make_test_plan();
+        plan.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+            points_m: vec![
+                [0.625, 0.0, 0.0],
+                [0.0, 0.5, 0.0],
+                [0.0, 0.0, 0.5],
+                [0.5, 0.5, 0.0],
+                [0.5, 0.0, 0.5],
+                [0.0, 0.5, 0.5],
+            ],
+        });
+        let packed = PackedNativeMesh::new(&plan.mesh);
+        let desc = packed.descriptor(&plan.mesh);
+        let geo = plan.mesh.quadratic_geometry.as_ref().unwrap();
+        assert_eq!(desc.nodes_xyz_len, 12);
+        assert_eq!(desc.geometry_edges_len, 12);
+        assert_eq!(desc.geometry_points_m_len, 18);
+        assert_eq!(desc.geometry_edges, geo.edges.as_flattened().as_ptr());
+        assert_eq!(desc.geometry_points_m, geo.points_m.as_flattened().as_ptr());
+    }
+
+    #[test]
     fn runner_mesh_pack_preserves_all_typed_csr_buffers_and_lifetimes() {
         let mut plan = make_test_plan();
         plan.mesh.nodes.extend([
@@ -13489,6 +14184,10 @@ mod tests {
             std::mem::size_of::<ffi::fullmag_fem_mesh_desc>() as u32
         );
         assert_eq!(descriptor.nodes_xyz_len, 30);
+        assert!(descriptor.geometry_edges.is_null());
+        assert_eq!(descriptor.geometry_edges_len, 0);
+        assert!(descriptor.geometry_points_m.is_null());
+        assert_eq!(descriptor.geometry_points_m_len, 0);
         assert_eq!(descriptor.cell_types_len, 2);
         assert_eq!(descriptor.cell_offsets_len, 3);
         assert_eq!(descriptor.cell_nodes_len, 10);
@@ -15039,6 +15738,7 @@ mod tests {
                 boundary_markers: vec![1; 6],
                 periodic_boundary_pairs: Vec::new(),
                 periodic_node_pairs: Vec::new(),
+                quadratic_geometry: None,
                 per_domain_quality: std::collections::HashMap::new(),
             },
             object_segments: Vec::new(),
@@ -18742,6 +19442,35 @@ mod tests {
     }
 
     #[test]
+    fn llg_fem_snapshot_keeps_reciprocal_m2_observations_and_history_unchanged() {
+        let plan = steady_transport::test_reciprocal_m2_oersted_stage_plan();
+        let coupled = StageM2CoupledProvider::from_plan(&plan).unwrap().unwrap();
+        let oersted = StageOerstedProvider::from_plan_with_coupled(&plan, Some(coupled.clone()))
+            .unwrap().unwrap();
+        let transport = StageTransportProvider::from_plan_with_coupled(&plan, Some(coupled))
+            .unwrap().unwrap();
+        let mut backend = NativeFemBackend::create(&plan).unwrap();
+        backend.install_stage_oersted_provider(Box::new(oersted)).unwrap();
+        backend.install_stage_transport_provider(Box::new(transport)).unwrap();
+        backend.begin_stage(0.0).unwrap();
+        for step in 0..=1 {
+            let torque = backend.stage_transport_telemetry().unwrap();
+            let field = backend.stage_oersted_telemetry().unwrap();
+            let first = backend.snapshot_step_stats(plan.mesh.nodes.len()).unwrap();
+            let second = backend.snapshot_step_stats(plan.mesh.nodes.len()).unwrap();
+            assert_eq!(first.step, step);
+            assert!(first.max_dm_dt.is_finite());
+            assert!((second.max_dm_dt - first.max_dm_dt).abs() <= 1e-12 * first.max_dm_dt.max(1.0));
+            assert_eq!(second.time, first.time);
+            assert_eq!(backend.stage_transport_telemetry().unwrap(), torque);
+            assert_eq!(backend.stage_oersted_telemetry().unwrap(), field);
+            if step == 0 {
+                backend.step(plan.fixed_timestep.unwrap()).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn native_fem_reciprocal_m2_shares_one_stage_solve_for_torque_and_oersted() {
         let plan = steady_transport::test_reciprocal_m2_oersted_stage_plan();
         let coupled = StageM2CoupledProvider::from_plan(&plan)
@@ -19111,6 +19840,7 @@ mod tests {
         assert_eq!(resolve_fem_thermal_seed_with(None, None, || 123), None);
         assert_eq!(resolve_fem_thermal_seed_with(Some(0.0), None, || 123), None);
         let fixed = fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(42),
         };
@@ -19119,6 +19849,7 @@ mod tests {
             Some(42)
         );
         let entropy_cfg = fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::SystemEntropy,
             seed: None,
         };
