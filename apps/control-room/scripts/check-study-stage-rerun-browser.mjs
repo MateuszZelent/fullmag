@@ -22,7 +22,7 @@ const sessionSlug = "p22-three-relax-stages";
 const repeatableKeys = new Set(["section", "closed", "selected", "hide"]);
 const workspaceKeys = new Set([
   ...repeatableKeys, "context", "left", "right", "tab", "dock", "split", "placement", "focus",
-  "reversed", "tree", "rev", "run", "collapsed",
+  "reversed", "tree", "rev", "run", "collapsed", "drawer", "plugin", "tool",
 ]);
 const fixtureRuntimePath = "/opt/fullmag/source/examples/interactive_study/fdm_cpu_three_relax_continue.py";
 const stageIds = ["relax-a", "relax-b", "relax-c"];

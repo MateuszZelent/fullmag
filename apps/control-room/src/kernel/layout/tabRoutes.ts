@@ -101,7 +101,7 @@ export function parseTabRoute(pathname: string, search: string): TabRoute {
           if (rawSection !== "settings" && rawSection !== "about") {
             return { kind: "home", section: "home", nonCanonical: true };
           }
-          const page = normalizeHomePage(rawSection, segments[2]);
+          const page = segments.length === 3 ? normalizeHomePage(rawSection, segments[2]) : null;
           return { kind: "home", section: rawSection, ...(page ? { page } : { nonCanonical: true }) };
         }
         if (rawSection === "docs") {

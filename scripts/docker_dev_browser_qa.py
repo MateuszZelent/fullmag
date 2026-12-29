@@ -2469,7 +2469,7 @@ _WORKSPACE_VIEWS = {"3dview", "2dview", "script", "live-charts", "analyze"}
 _WORKSPACE_REPEATABLE = {"section", "closed", "selected", "hide"}
 _WORKSPACE_QUERY = _WORKSPACE_REPEATABLE | {
     "context", "left", "right", "tab", "dock", "split", "placement", "focus", "reversed",
-    "tree", "rev", "run", "collapsed",
+    "tree", "rev", "run", "collapsed", "drawer", "plugin", "tool",
 }
 
 

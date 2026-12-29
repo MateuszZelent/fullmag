@@ -314,7 +314,8 @@ export function TabRouteSync() {
         ...tab, slug: sessionSlug(effectiveSessionName ?? tab.slug),
         workspace: {
           layout: layout.get(), nodeId: current.nodeId, selected: current.selectedObjectIds ?? [],
-          explorer: state.explorer, inspector: state.inspector, collapsed: !getBottomDockExpanded(),
+          explorer: state.explorer, inspector: state.inspector, panels: state.panels,
+          collapsed: !getBottomDockExpanded(),
         },
       };
     }

@@ -37,6 +37,8 @@ import {
   installSimulationPreparationTestDom,
 } from "./simulationPreparationTestDom.test-support";
 import { WorkspaceSideRail } from "./WorkspaceSideRail";
+import { workspaceNavigation } from "./workspaceNavigation";
+import { readWorkspaceLocation } from "./workspaceLocation";
 import { MESHING_BUILDS_CURRENT_PATH, SESSIONS_PATH } from "../api/apiPaths";
 import { resourceRuntimeKeyForClientScope } from "../resources/resourceClientScope";
 import { sharedResourceRuntimeStore } from "../resources/ResourceRuntimeStore";
@@ -463,6 +465,17 @@ describe("WorkspaceSideRail (right, Live Charts context)", () => {
       expect(liveChartsUiStore.getSnapshot().rightTool).toBe("export");
       expect(liveChartsUiStore.getSnapshot().rightToolActive).toBe(true);
       expect(exportButton.getAttribute("data-active")).toBe("true");
+      const nav = workspaceNavigation(kernel);
+      expect(nav.getSnapshot().panels.tool).toBe("export");
+      const target = readWorkspaceLocation("/session/A~disk/live-charts",
+        "?drawer=windows&right=live-chart-tool&tool=measure");
+      await act(async () => nav.restore("A", target));
+      expect(liveChartsUiStore.getSnapshot().rightTool).toBe("export");
+      await act(async () => nav.finishExplorer(nav.getSnapshot().restore!.id, target.explorer));
+      expect(liveChartsUiStore.getSnapshot()).toMatchObject({
+        leftDrawerMode: "live-charts", leftTab: "windows", rightTool: "measure", rightToolActive: true,
+      });
+      expect(measureButton.getAttribute("data-active")).toBe("true");
     } finally {
       await act(async () => root.unmount());
       dom.restore();

@@ -25,6 +25,18 @@ describe("Control Room addresses", () => {
     expect(readWorkspaceLocation(url.pathname, url.search)).toEqual(location);
   });
 
+  it("distinguishes individual Live Charts tools from the Explorer and keeps them local to their surface", () => {
+    const path = "/session/Run_A~disk/live-charts";
+    const view = readWorkspaceLocation(path, "?drawer=windows&right=live-chart-tool&tool=measure");
+    const href = workspaceHref("/session/Run_A~disk", view);
+    expect(href).toContain("drawer=windows");
+    expect(href).toContain("tool=measure");
+    const next = { ...view, panels: { ...view.panels, tool: "export" } };
+    expect(tabRouteChangePushes(parseTabRoute(path, href.split("?")[1]),
+      parseTabRoute(path, workspaceHref("/session/Run_A~disk", next).split("?")[1]), [])).toBe(true);
+    expect(workspaceHref("/session/Run_A~disk", { ...view, layout: DEFAULT_LAYOUT })).not.toMatch(/drawer=|tool=/);
+  });
+
   it("never resolves an expired canonical session to its namesake", () => {
     const route = parseTabRoute("/session/A~disk/2dview", "");
     const context = { currentSessionName: "Disk", instances: [], localSessions: [{ name: "Disk", session_id: "B" }] };
@@ -43,11 +55,20 @@ describe("Control Room addresses", () => {
   });
 
   it("discards malformed targets and chooses valid defaults", () => {
+    expect(parseTabRoute("/home/settings/resources/extra", "")).toMatchObject({ kind: "home", section: "settings", nonCanonical: true });
     const bad = readWorkspaceLocation("/session/A~disk/3dview/nodes/%FE", "?dock=bad&context=bad&split=3dview");
     expect(bad.nodeId).toBeNull();
     expect(bad.layout).toMatchObject({ activeBottomPanelTab: DEFAULT_LAYOUT.activeBottomPanelTab,
       activeModuleTab: DEFAULT_LAYOUT.activeModuleTab, viewportCompanion: null });
     expect(readWorkspaceLocation("/session/A~disk/absent/objects/disk", "").nodeId).toBeNull();
+  });
+
+  it("uses the export list instead of putting a result artifact path in the address", () => {
+    const view = readWorkspaceLocation("/session/A~disk/3dview", "");
+    const artifact = "results:run:r1:exports:artifact%3A%2Fhome%2Fuser%2Fmodel.zarr";
+    const href = workspaceHref("/session/A~disk", { ...view, nodeId: artifact });
+    expect(href).not.toContain("model.zarr");
+    expect(readWorkspaceLocation(href, "").nodeId).toBe("results:run:r1:exports");
   });
 
   it("does not apply an obsolete Explorer response after navigation", () => {

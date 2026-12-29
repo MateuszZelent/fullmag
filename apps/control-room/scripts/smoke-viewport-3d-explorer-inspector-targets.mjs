@@ -409,6 +409,37 @@ async function verifyFemObjectTargetAndFallback(browser, url) {
   }
 }
 
+async function verifyWorkspaceAddress(page, session) {
+  const base = "/session/" + encodeURIComponent(session.session_id) + "~browser-target-fixture/3dview";
+  const airboxPath = base + "/airbox/visualization";
+  const objectPath = base + "/objects/fem-owned/visualization";
+  const waitForTarget = async (path, nodeId, target) => {
+    await page.waitForURL((address) => address.pathname === path, { timeout: timeoutMs });
+    await page.locator(`[data-node-id="${nodeId}"][aria-selected="true"]`).waitFor({ state: "visible" });
+    await assertTarget(page, target);
+  };
+  await waitForTarget(airboxPath, "model:airbox:visualization", "airbox");
+  const address = page.url();
+  const response = await page.reload({ waitUntil: "domcontentloaded", timeout: timeoutMs });
+  if (!response?.ok() || response.url() !== address) throw new Error("The linked session document failed to reload.");
+  await waitForTarget(airboxPath, "model:airbox:visualization", "airbox");
+  await assertHealthyCanvas(page, "Airbox deep link after reload");
+  const canvas = await page.locator(CANVAS_SELECTOR).elementHandle();
+  await selectVisualizationNode(page, "fem-owned");
+  await waitForTarget(objectPath, "model:object:fem-owned:visualization", "object:fem-owned");
+  await selectAirboxVisualization(page);
+  await waitForTarget(airboxPath, "model:airbox:visualization", "airbox");
+  await page.goBack();
+  await waitForTarget(objectPath, "model:object:fem-owned:visualization", "object:fem-owned");
+  await page.goForward();
+  await waitForTarget(airboxPath, "model:airbox:visualization", "airbox");
+  if (page.url() !== address || !await canvas.evaluate((element) => element.isConnected)) {
+    throw new Error("History traversal changed the destination or replaced the viewport.");
+  }
+  await assertHealthyCanvas(page, "Airbox after same-document Back and Forward");
+  await canvas.dispose();
+}
+
 async function verifyAirboxIndependentVisualization(browser, url) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
   page.setDefaultTimeout(timeoutMs);
@@ -431,6 +462,7 @@ async function verifyAirboxIndependentVisualization(browser, url) {
     await assertHealthyCanvas(page, "FEM Airbox independent visualization initial");
     await selectAirboxVisualization(page);
     await assertTarget(page, "airbox");
+    await verifyWorkspaceAddress(page, fixture.status.session);
     const panel = page.locator(".fm-inspector-panel").last();
     const vectors = await assertAirboxControls(page);
     if ((await vectors.getAttribute("aria-pressed")) !== "false") {
@@ -639,6 +671,7 @@ async function verifyAirboxIndependentVisualization(browser, url) {
     const evidence = {
       fieldRequests: fixture.fieldRequests,
       hEffChangedPixels: hEffDelta.changedPixels,
+      workspaceNavigation: { reload: true, back: true, forward: true, retainedCanvas: true },
       inspectorStable: true,
       magneticTargets: ["fem-owned", "fem-second"],
       paletteTransitions,

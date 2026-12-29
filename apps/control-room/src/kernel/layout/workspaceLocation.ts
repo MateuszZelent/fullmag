@@ -4,7 +4,9 @@ import {
   type BottomPanelTabId,
   type RibbonTabId,
 } from "./layoutTypes";
-import { DEFAULT_EXPLORER, DEFAULT_INSPECTOR, type ExplorerLocation, type InspectorLocation } from "./workspaceNavigation";
+import {
+  DEFAULT_EXPLORER, DEFAULT_INSPECTOR, type ExplorerLocation, type InspectorLocation, type WorkspacePanels,
+} from "./workspaceNavigation";
 
 const SURFACES = {
   "3dview": "viewport-3d",
@@ -22,10 +24,11 @@ const DOCK: readonly BottomPanelTabId[] = [
 const PANELS = ["left", "right", "bottom"] as const;
 const OWNED = [
   "context", "left", "right", "tree", "rev", "run", "selected", "tab", "section", "closed", "dock",
-  "split", "placement", "focus", "reversed", "hide", "collapsed",
+  "split", "placement", "focus", "reversed", "hide", "collapsed", "drawer", "plugin", "tool",
 ];
 
 export interface WorkspaceLocation {
+  readonly panels: WorkspacePanels;
   readonly layout: LayoutState;
   readonly nodeId: string | null;
   readonly selected: readonly string[];
@@ -104,6 +107,9 @@ export function readWorkspaceLocation(pathname: string, search: string): Workspa
     nodeId,
     selected: nodeId ? ids("selected") : [],
     collapsed: params.get("collapsed") === "1",
+    panels: primary === "analysis-plots" || primary === "live-charts" ? {
+      drawer: id("drawer"), plugin: primary === "analysis-plots" ? id("plugin") : null, tool: id("tool"),
+    } : {},
     layout: {
       ...DEFAULT_LAYOUT,
       activeViewportMainModuleId: primary ?? DEFAULT_LAYOUT.activeViewportMainModuleId,
@@ -145,6 +151,12 @@ export function workspaceHref(base: string, location: WorkspaceLocation): string
     if (selected.length > 1) for (const object of selected) write("selected", object);
   }
   write("right", inspector.right, DEFAULT_INSPECTOR.right);
+  const analyze = layout.activeViewportMainModuleId === "analysis-plots";
+  if (analyze || layout.activeViewportMainModuleId === "live-charts") {
+    write("drawer", location.panels.drawer);
+    if (analyze) write("plugin", location.panels.plugin);
+    if (inspector.right === (analyze ? "analyze-tool" : "live-chart-tool")) write("tool", location.panels.tool);
+  }
   write("tab", inspector.tab);
   for (const key of inspector.sections) write("section", key);
   for (const key of inspector.closed) write("closed", key);
@@ -167,7 +179,9 @@ export function workspaceHistoryKey(view?: WorkspaceLocation) {
   if (!view) return "";
   return JSON.stringify([
     view.layout.activeViewportMainModuleId, view.layout.viewportCompanion?.moduleId, view.layout.activeModuleTab,
-    view.nodeId, view.selected, view.explorer.left, view.explorer.run ?? null,
+    view.nodeId, view.selected.length > 1 ? view.selected : [], view.explorer.left, view.explorer.run ?? null,
+    view.panels.drawer, view.panels.plugin,
+    view.inspector.right.endsWith("-tool") ? view.panels.tool : null,
     view.inspector.right, view.inspector.tab, view.layout.activeBottomPanelTab,
   ]);
 }

@@ -13,7 +13,14 @@ export interface ExplorerLocation {
   readonly revision: string | null;
 }
 
+export interface WorkspacePanels {
+  readonly drawer?: string | null;
+  readonly plugin?: string | null;
+  readonly tool?: string | null;
+}
+
 interface NavigationTarget {
+  readonly panels?: WorkspacePanels;
   readonly selected?: readonly string[];
   readonly nodeId: string | null;
   readonly inspector: InspectorLocation;
@@ -28,6 +35,7 @@ export interface ExplorerRestore extends ExplorerLocation {
 }
 
 interface NavigationSnapshot {
+  readonly panels: WorkspacePanels;
   readonly restoreId: number;
   readonly restore: ExplorerRestore | null;
   readonly explorer: ExplorerLocation;
@@ -45,7 +53,7 @@ function sameKeys(a: readonly string[], b: readonly string[]) {
 
 class WorkspaceNavigation {
   private state: NavigationSnapshot = {
-    restore: null, restoreId: 0, explorer: DEFAULT_EXPLORER, inspector: DEFAULT_INSPECTOR,
+    restore: null, restoreId: 0, explorer: DEFAULT_EXPLORER, inspector: DEFAULT_INSPECTOR, panels: {},
   };
   private sequence = 0;
   private readonly listeners = new Set<() => void>();
@@ -65,6 +73,7 @@ class WorkspaceNavigation {
     const id = ++this.sequence;
     this.update({
       restoreId: id,
+      panels: target.panels ?? {},
       explorer: target.explorer,
       inspector: target.inspector,
       restore: { ...target.explorer, id, sessionId, nodeId: target.nodeId, selected: target.selected },
@@ -86,6 +95,13 @@ class WorkspaceNavigation {
     if (this.state.restore || (current.left === explorer.left && current.tree === explorer.tree &&
       current.revision === explorer.revision && current.run === explorer.run)) return;
     this.update({ explorer });
+  }
+
+  publishPanels(panels: WorkspacePanels) {
+    const current = this.state.panels;
+    if (this.state.restore || (current.drawer === panels.drawer && current.plugin === panels.plugin &&
+      current.tool === panels.tool)) return;
+    this.update({ panels });
   }
 
   publishInspector(patch: Partial<InspectorLocation>) {

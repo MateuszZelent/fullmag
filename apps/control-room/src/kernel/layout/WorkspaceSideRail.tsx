@@ -22,6 +22,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -80,6 +81,7 @@ import {
   isLiveChartsViewportModule,
 } from "./ViewportTabHost.model";
 import { useWorkspaceSessionMode } from "./WorkspaceContentScope";
+import { workspaceNavigation } from "./workspaceNavigation";
 import {
   buildLeftRailZones,
   buildRightRailZones,
@@ -563,6 +565,61 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     spatialVisualMode,
     stagedDirtyCount,
     visibleAnalyzeManifests,
+  ]);
+
+  // Both rails observe the same controls. Only the right one owns the address
+  // projection because it also knows which plugin tools are currently available.
+  const navigation = workspaceNavigation(kernel);
+  const restoreId = useSyncExternalStore(navigation.subscribe, () => {
+    const state = navigation.getSnapshot();
+    return state.restore ? null : state.restoreId;
+  }, () => null);
+  const applied = useRef(0);
+  useLayoutEffect(() => {
+    if (side !== "right" || sessionMode !== "live-session" || restoreId === null) return;
+    const state = navigation.getSnapshot();
+    if (state.restore || state.restoreId !== restoreId) return;
+    if (applied.current !== restoreId) {
+      applied.current = restoreId;
+      const { drawer, plugin, tool } = state.panels;
+      if (isLiveCharts) {
+        liveChartsUiStore.setLeftDrawerMode(drawer === "model" ? "explorer" : "live-charts");
+        liveChartsUiStore.setLeftTab(drawer === "entries" || drawer === "windows" ? drawer : "explorer");
+        if (state.inspector.right === "live-chart-tool") {
+          liveChartsUiStore.setRightTool(tool === "measure" || tool === "export" ? tool : "inspector");
+        }
+      } else if (isAnalyze) {
+        const manifest = visibleAnalyzeManifests.find((entry) => entry.id === plugin);
+        const id = manifest?.id ?? "analysis.runs";
+        analyzeShellState.setLeftDrawerView(drawer === "model" ? "explorer" : "analyze-module");
+        kernel.analysisContext?.setActiveModuleId(id);
+        // The outlet validates the requested ID against available panels after lazy loading.
+        if (state.inspector.right === "analyze-tool") {
+          kernel.analysisContext?.setActiveRightToolId(id, manifest && tool ? tool : "");
+        }
+      }
+      return;
+    }
+    if (isLiveCharts) {
+      navigation.publishPanels({
+        drawer: liveChartsLeftDrawerMode === "explorer" ? "model" : activeLiveChartsLeftTab,
+        tool: liveChartsRightToolActive ? activeLiveChartsRightTool : null,
+      });
+    } else if (isAnalyze) {
+      const resolved = zones[1].find((item) => item.active)?.id.slice("analyze-tool:".length);
+      navigation.publishPanels({
+        plugin: activeAnalyzeModuleId,
+        drawer: leftDrawerView === "explorer" ? "model" : null,
+        tool: rightAnalyzeToolActive ? (activeLoadedPlugin ? resolved : activeAnalyzeRightToolId) : null,
+      });
+    } else {
+      navigation.publishPanels({});
+    }
+  }, [
+    activeAnalyzeModuleId, activeAnalyzeRightToolId, activeLiveChartsLeftTab, activeLiveChartsRightTool,
+    activeLoadedPlugin, isAnalyze, isLiveCharts, kernel.analysisContext, leftDrawerView, liveChartsLeftDrawerMode,
+    liveChartsRightToolActive, navigation, restoreId, rightAnalyzeToolActive, sessionMode, side,
+    visibleAnalyzeManifests, zones,
   ]);
 
   const railRef = useRef<HTMLDivElement | null>(null);

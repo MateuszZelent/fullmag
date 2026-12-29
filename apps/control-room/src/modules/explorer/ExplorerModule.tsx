@@ -927,7 +927,7 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
               fieldCatalog: runtimeSnapshot.source.fieldCatalog,
               observationFrames: runtimeResourceSnapshot(observationFrames),
               pinnedObservationFrameId:
-                pinnedObservationSource?.runId === effectiveResultsRunId
+                pinnedObservationSource && pinnedObservationSource.runId === effectiveResultsRunId
                   ? pinnedObservationSource.frameId
                   : null,
               pinnedQuickChart,

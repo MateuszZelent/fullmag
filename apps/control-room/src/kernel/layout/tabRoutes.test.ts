@@ -7,6 +7,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DiscoveredInstance, SessionListResource } from "../api/apiTypes";
 import { SESSIONS_PATH } from "../api/apiPaths";
+import { EventBus } from "../events/EventBus";
+import type { KernelEventMap } from "../events/eventTypes";
+import { SelectionController } from "../selection/SelectionController";
+import { toastStore } from "@/shared/ui/toastStore";
 import { KernelContext } from "../KernelContext";
 import { resourceRuntimeKeyForClientScope } from "../resources/resourceClientScope";
 import { sharedResourceRuntimeStore } from "../resources/ResourceRuntimeStore";
@@ -16,6 +20,8 @@ import { microLabModule } from "../remote/microLabModule";
 import { remoteBackends } from "../remote/remoteBackends";
 import { installSimulationPreparationTestDom } from "./simulationPreparationTestDom.test-support";
 import { TabRouteSync } from "./TabRouteSync";
+import { LayoutController } from "./LayoutController";
+import { workspaceNavigation } from "./workspaceNavigation";
 import {
   activeTabRoute,
   bindShownTabRouteSessionId,
@@ -836,6 +842,96 @@ describe("tab addresses", () => {
       expect(document.title).toBe("Settings · Home | Fullmag Control Room");
     } finally {
       await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("waits for the linked node, records tab changes and undoes a blocked Back without losing Forward", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const root = createRoot(dom.document.createElement("div") as unknown as Element);
+    const notify = vi.spyOn(toastStore, "notify").mockReturnValue("test");
+    const path = "/session/sess-1~disk/2dview/objects/disk/material";
+    const initial = path + "?tab=details&dock=logs";
+    const location = new URL(initial, "https://example.test");
+    let position = 7;
+    let dirty = false;
+    const write = (value: { fullmagPosition: number }, _title: string, href: string) => {
+      position = value.fullmagPosition;
+      location.href = new URL(href, location).href;
+    };
+    const listeners = new Set<() => void>();
+    const history = {
+      get state() { return { fullmagPosition: position }; },
+      pushState: vi.fn(write), replaceState: vi.fn(write), go: vi.fn(),
+    };
+    const traverse = async (target: number, href: string) => {
+      await act(async () => {
+        write({ fullmagPosition: target }, "", href);
+        for (const listener of listeners) listener();
+      });
+    };
+    Object.defineProperties(window, {
+      location: { configurable: true, value: location },
+      history: { configurable: true, value: history },
+      addEventListener: { configurable: true, value: (type: string, cb: () => void) => {
+        if (type === "popstate") listeners.add(cb);
+      } },
+      removeEventListener: { configurable: true, value: (type: string, cb: () => void) => {
+        if (type === "popstate") listeners.delete(cb);
+      } },
+    });
+    const bus = new EventBus<KernelEventMap>();
+    const clientScope = "linked-workspace-back-test";
+    const collection = {
+      schema_version: "2.0",
+      sessions: [{ current: true, name: "Disk", session_id: "sess-1", status: "awaiting_command" }],
+    } as SessionListResource;
+    const kernel = {
+      bus, layout: new LayoutController(bus), selection: new SelectionController(bus),
+      pendingForms: { getTransitionSnapshot: () => ({ computeDirtyOwnerCount: dirty ? 1 : 0 }) },
+      api: {
+        resourceCacheScope: clientScope,
+        getActiveSessionId: () => "sess-1", setActiveSessionId: vi.fn(),
+        subscribeActiveSessionId: () => () => undefined,
+        sessions: { list: async () => collection }, platform: { instances: async () => ({ instances: [] }) },
+      },
+      diagnosticRecorder: { mark: vi.fn(), record: vi.fn() },
+      resources: { getRevision: () => null, invalidate: vi.fn(), subscribe: () => () => undefined },
+    } as unknown as KernelApi;
+    const nav = workspaceNavigation(kernel);
+    sharedResourceRuntimeStore.updateData(resourceRuntimeKeyForClientScope(SESSIONS_PATH, clientScope), collection, "1");
+    try {
+      await act(async () => root.render(createElement(KernelContext.Provider, { value: kernel }, createElement(TabRouteSync))));
+      expect(kernel.layout.get()).toMatchObject({ activeViewportMainModuleId: "field-map", activeBottomPanelTab: "logs" });
+      expect(history.replaceState).not.toHaveBeenCalled();
+      const request = nav.getSnapshot().restore!;
+      expect(request.nodeId).toBe("model:object:disk:material");
+      await act(async () => {
+        kernel.selection.set({ nodeId: request.nodeId }, "explorer");
+        nav.finishExplorer(request.id, nav.getSnapshot().explorer);
+      });
+      expect(history.pushState).not.toHaveBeenCalled();
+      await act(async () => nav.publishInspector({ tab: "magnetic" }));
+      await act(async () => nav.publishInspector({ sections: ["exchange"] }));
+      expect(history.pushState).toHaveBeenCalledTimes(1);
+      expect(history.replaceState).toHaveBeenCalledTimes(1);
+      expect(position).toBe(8);
+      const latest = location.href;
+      dirty = true;
+      await traverse(7, initial);
+      expect(history.go).toHaveBeenCalledWith(1);
+      expect(notify).toHaveBeenCalledTimes(1);
+      await traverse(8, latest);
+      expect(nav.getSnapshot().inspector.tab).toBe("magnetic");
+      dirty = false;
+      await traverse(7, initial);
+      expect(nav.getSnapshot().inspector.tab).toBe("details");
+      await act(async () => nav.finishExplorer(nav.getSnapshot().restore!.id, nav.getSnapshot().explorer));
+      expect(history.pushState).toHaveBeenCalledTimes(1);
+      expect(position).toBe(7);
+    } finally {
+      await act(async () => root.unmount());
+      notify.mockRestore();
       dom.restore();
     }
   });

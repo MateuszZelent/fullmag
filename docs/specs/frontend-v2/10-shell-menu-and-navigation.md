@@ -139,13 +139,38 @@ Geometry menu actions that create or edit objects open inspector drafts and comm
 
 ## 4. Navigation State
 
-URL state owns only durable navigation:
+Adres opisuje miejsce w interfejsie. Przykładowe adresy lokalnej instancji
 
 ```text
-/workspace?context=mesh&selection=object:free-layer&view=3d
+/home/settings/resources
+/session/S42~disk/3dview
+/session/S42~disk/3dview/objects/free-layer/material?context=materials&dock=logs
+/session/S42~disk/2dview/airbox/visualization
+/session/S42~disk/live-charts?right=live-chart-tool&drawer=entries&tool=measure
 ```
 
-Local layout details such as panel width and chart brush range persist in layout stores, not in the URL. Session identity remains explicit when multiple sessions are supported.
+| Część | Znaczenie |
+|---|---|
+| `<id>~<slug>` | Dokładne ID sesji i etykieta z nazwy. Zmiana nazwy zachowuje cel. |
+| Widok środkowy | `3dview`, `2dview`, `live-charts`, `script` lub `analyze`. Bez wskazania widoku obowiązuje domyślny widok sesji. |
+| Zaznaczenie | `objects/<id>/…`, `airbox/…` lub `nodes/<id>`. Segmenty są kodowane osobno. Kolejne `selected` przechowują uporządkowany wybór wielu obiektów. |
+| Nawigacja | `context` wybiera kartę wstążki, `left` widoczną kartę Explorera, `tree` drzewo zaznaczenia, `run` przebieg, `rev` rewizję sceny dla identyfikatorów pozycyjnych. |
+| Inspector | `right` wybiera panel, `tab` zakładkę, a powtarzalne `section` i `closed` zmieniają domyślne rozwinięcie sekcji. `drawer`, `plugin` i `tool` dotyczą Analyze i Live Charts. |
+| Panele | `dock`, `collapsed` i `hide` ustawiają dolną kartę oraz widoczność paneli. `split`, `placement`, `focus` i `reversed` opisują podział środkowego widoku. |
+
+`TabRouteSync` zapisuje zatwierdzoną zmianę miejsca przez `pushState`.
+Zmiany rozwinięcia, kanonizacja, zmiana nazwy i korekty celu używają
+`replaceState`. Parametry instancji API i diagnostyki pozostają w adresie.
+Jeśli niezapisany formularz blokuje Wstecz/Dalej, powrót do przyjętego
+indeksu historii zachowuje następne wpisy. Przy F5 działa ostrzeżenie przeglądarki.
+
+Odtwarzanie czeka na potwierdzenie sesji i dostępność danych. Nowsze żądanie
+zastępuje wcześniejsze. Brak sesji prowadzi do Home. Po zniknięciu gałęzi
+obiektu pozostaje jego jednoznaczny korzeń, a po zniknięciu obiektu wybór jest
+czyszczony. Niedostępna zakładka otwiera domyślną zakładkę panelu.
+Zawartość formularzy, poświadczenia, ścieżki plików, rozmiary kolumn i zakresy
+wykresów pozostają poza adresem. Kamera i warstwy używają bieżącego stanu sesji.
+Zasady innych instancji i starszych linków określa [ADR 0069](../../adr/0069-control-room-instance-tabs.md).
 
 ## 5. Context Switching
 
