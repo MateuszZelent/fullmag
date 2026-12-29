@@ -480,7 +480,146 @@ def paired_harmonic_response(times, positions, transmitted, empty, *, recipe, fl
     return {"windows": windows, "frequency_hz": f, "basis": "exp(+iwt)", "power_normalized": False}
 
 
-def measured_protocol(sections: dict, summaries: dict, floor: float, recipe=None) -> dict:
+def validate_field_completeness(manifest, frame_count):
+    c = manifest.get("completeness") or {}
+    if (c.get("is_complete") is not True or c.get("gap_count") != 0
+            or c.get("planned_sample_count") != frame_count
+            or c.get("recorded_sample_count") != frame_count or c.get("gaps") != []):
+        raise ValueError("Field run is incomplete or does not match the measured clock")
+
+
+def validate_w2_track_job(result, request, identity, expected_hash):
+    """Bind the independent W2 track to the frozen request and reference archive."""
+    manifest, job = result["manifest"], result["job"]
+    if (not job.get("cache_key") or manifest.get("cache_key") != job["cache_key"]
+            or manifest.get("operation") != "waveguide"
+            or manifest["source"].get("content_sha256") != expected_hash
+            or manifest["source"].get("source_id") != identity["manifest"]["source"].get("source_id")):
+        raise ValueError("W2 track source or cache identity differs")
+    script = (manifest.get("provenance") or {}).get("python_script") or ""
+    match = re.fullmatch(
+        r"import json, base64\nfrom fullmag\.analysis\.textures\.worker import execute_texture_analysis_job\n"
+        r"spec = json\.loads\(base64\.b64decode\('([A-Za-z0-9+/=]+)'\)\)\n"
+        r"result = execute_texture_analysis_job\(spec\)\n", script)
+    if not match:
+        raise ValueError("W2 track lacks a reproducible worker specification")
+    spec = json.loads(base64.b64decode(match.group(1), validate=True))
+    if (spec.get("operation") != "waveguide" or spec.get("source_path") != request["source"]["path"]
+            or spec.get("stage_id") != request["source"].get("stage_id")
+            or spec.get("dataset_id") != request["source"].get("dataset_id")
+            or spec.get("object_id") != request.get("object_id")
+            or any((spec.get("support") or {}).get(k) != v for k, v in request["support"].items())
+            or (spec.get("support") or {}).get("flip_normal") is not False
+            or any((spec.get("support") or {}).get(k) is not None for k in (
+                "layer_index", "mask_id", "region_id", "roi_bounds_m", "slab_thickness_m", "slice_coordinate_m"))
+            or spec.get("reference_path") is not None or spec.get("parameters") != request["parameters"]):
+        raise ValueError("W2 track worker specification differs")
+
+
+def w2_track_request(sources, requests):
+    return {"operation": "waveguide", "source": sources["w2"]["api"], "object_id": "waveguide",
+            "analysis_device": "cpu", "support": {"plane": "xy", "slice_mode": "midplane"},
+            "parameters": {"waveguide": requests["w4_vs_w2"]["parameters"]["waveguide"]}}
+
+
+TEXTURE_COVERAGE_SCHEMA = "fullmag.waveguide_texture_coverage.v1"
+MOTION_REFERENCE_FRACTION = 1e-6
+
+
+def texture_track_coverage(times, summaries, w2_summary, spacing_m):
+    """Require one unambiguous, localized core at every recorded field time.
+
+    A complete field archive does not imply a complete texture trajectory.
+    The W2 track is measured independently and checked against the alignment
+    used for W4/W5, rather than inferred from the displacement difference.
+    """
+    t = finite_array(times, "field clock")
+    spacing = finite_array(spacing_m, "grid spacing")
+    if t.ndim != 1 or len(t) < 3 or np.any(np.diff(t) <= 0):
+        raise ValueError("Invalid field clock")
+    if spacing.ndim != 1 or len(spacing) < 2 or np.any(spacing[:2] <= 0):
+        raise ValueError("Invalid planar grid spacing")
+    dt = float(np.min(np.diff(t)))
+    time_tol = max(dt * 1e-6, 1e-24)
+    position_tol = max(float(min(spacing[:2])) * 1e-12, 1e-22)
+    result = {"schema": TEXTURE_COVERAGE_SCHEMA, "expected_count": len(t),
+              "grid_spacing_m": spacing.tolist(), "motion_reference_fraction_of_h": MOTION_REFERENCE_FRACTION,
+              "motion_reference_m": float(min(spacing[:2]) * MOTION_REFERENCE_FRACTION),
+              "reference_is_physical_uncertainty": False, "tracks": {}, "alignment_verified": {}}
+    arrays = {}
+    for case, summary in (("w2", w2_summary), ("w3", summaries.get("w3_vs_w1_trap")),
+                          ("w4", summaries.get("w4_vs_w2")), ("w5", summaries.get("w5_vs_w2"))):
+        summary = summary or {}
+        reasons = []
+        raw_t = summary.get("times_s")
+        count = len(raw_t) if isinstance(raw_t, (list, tuple, np.ndarray)) else 0
+        diag = {"selected_track_id": summary.get("selected_track_id"), "sample_count": count,
+                "first_time_s": None, "last_time_s": None, "complete": False, "reasons": reasons}
+        result["tracks"][case] = diag
+        if not isinstance(diag["selected_track_id"], str) or not diag["selected_track_id"]:
+            reasons.append("missing_selected_track")
+        if count:
+            try:
+                raw = finite_array(raw_t, case + " times")
+                if raw.ndim == 1:
+                    diag["first_time_s"], diag["last_time_s"] = float(raw[0]), float(raw[-1])
+            except (TypeError, ValueError):
+                reasons.append("invalid_track_clock")
+        try:
+            a = {k: finite_array(summary.get(k), case + " " + k)
+                 for k in ("times_s", "s_m", "u_m", "charges_q", "radii_m",
+                           "edge_clearance_m", "contour_edge_clearance_m")}
+            if any(v.ndim != 1 or len(v) != count for v in a.values()) or count == 0:
+                reasons.append("invalid_track_arrays")
+            else:
+                q = a["charges_q"]
+                diag["charge_range"] = [float(np.min(q)), float(np.max(q))]
+                if count != len(t) or not np.allclose(a["times_s"], t, rtol=0, atol=time_tol):
+                    reasons.append("incomplete_or_misaligned_clock")
+                if np.any(np.diff(a["times_s"]) <= 0):
+                    reasons.append("nonmonotonic_clock")
+                if np.any(np.abs(q) < .5) or np.any(np.abs(q) > 1.5) or np.any(q * q[0] <= 0):
+                    reasons.append("invalid_or_changed_skyrmion_charge")
+                if np.any(a["radii_m"] <= 0) or np.any(a["edge_clearance_m"] <= 0) or np.any(a["contour_edge_clearance_m"] <= 0):
+                    reasons.append("invalid_radius_or_boundary")
+                ambiguity = summary.get("projection_ambiguous")
+                if (not isinstance(ambiguity, (list, tuple, np.ndarray)) or len(ambiguity) != count
+                        or any(not isinstance(v, (bool, np.bool_)) or v for v in ambiguity)):
+                    reasons.append("ambiguous_projection")
+                arrays[case] = a
+        except (TypeError, ValueError):
+            reasons.append("missing_or_nonfinite_track_data")
+        diag["complete"] = not reasons
+    if all(d["complete"] for d in result["tracks"].values()):
+        qsign = np.sign(arrays["w2"]["charges_q"][0])
+        for case in ("w3", "w4", "w5"):
+            if np.sign(arrays[case]["charges_q"][0]) != qsign:
+                result["tracks"][case]["reasons"].append("charge_sign_differs_from_w2")
+                result["tracks"][case]["complete"] = False
+    for case in ("w4", "w5"):
+        key = case + "_vs_w2"
+        align = (summaries.get(key) or {}).get("control_alignment") or {}
+        ok = False
+        if result["tracks"][case]["complete"] and result["tracks"]["w2"]["complete"]:
+            try:
+                at = finite_array(align.get("times_s"), key + " alignment clock")
+                ds = finite_array(align.get("net_wave_displacement_s_m"), key + " longitudinal alignment")
+                du = finite_array(align.get("net_wave_displacement_u_m"), key + " transverse alignment")
+                if (at.shape == ds.shape == du.shape == t.shape and np.allclose(at, t, rtol=0, atol=time_tol)):
+                    c, r = arrays[case], arrays["w2"]
+                    expected_s = (c["s_m"] - c["s_m"][0]) - (r["s_m"] - r["s_m"][0])
+                    expected_u = (c["u_m"] - c["u_m"][0]) - (r["u_m"] - r["u_m"][0])
+                    ok = bool(np.allclose(ds, expected_s, rtol=1e-7, atol=position_tol)
+                              and np.allclose(du, expected_u, rtol=1e-7, atol=position_tol))
+            except (TypeError, ValueError):
+                pass
+        result["alignment_verified"][case] = ok
+    result["complete"] = (all(d["complete"] for d in result["tracks"].values())
+                          and all(result["alignment_verified"].values()))
+    return result
+
+
+def measured_protocol(sections: dict, summaries: dict, floor: float, recipe=None, w2_summary=None) -> dict:
     """Calculate differences on identical recorded clocks and geometries."""
     base = sections["w0"]
     for name, section in sections.items():
@@ -516,36 +655,47 @@ def measured_protocol(sections: dict, summaries: dict, floor: float, recipe=None
         if reverse_incident is not None:
             response["w5_over_w1_reverse"] = paired_harmonic_response(
                 t, left, reverse["left"], reverse_incident["left"], recipe=recipe, floor=floor)
+    coverage = texture_track_coverage(t, summaries, w2_summary, base["geometry"]["spacing_m"])
     motion = {}
-    for label, key in (("w4", "w4_vs_w2"), ("w5", "w5_vs_w2")):
-        summary = summaries.get(key) or {}
-        alignment = summary.get("control_alignment") or {}
-        ds = alignment.get("net_wave_displacement_s_m")
-        du = alignment.get("net_wave_displacement_u_m")
-        times = alignment.get("times_s")
-        motion[label] = {"times_s": times,
-                         "net_longitudinal_final_m": float(ds[-1]) if ds else None,
-                         "net_transverse_final_m": float(du[-1]) if du else None,
-                         "max_abs_longitudinal_m": float(np.max(np.abs(finite_array(ds, key)))) if ds else None,
-                         "warnings": alignment.get("warnings", []),
-                         "selected_track_id": summary.get("selected_track_id"),
-                         "charges_q": summary.get("charges_q")}
+    if coverage["complete"]:
+        for label, key in (("w4", "w4_vs_w2"), ("w5", "w5_vs_w2")):
+            summary = summaries[key]
+            alignment = summary["control_alignment"]
+            ds = finite_array(alignment["net_wave_displacement_s_m"], key)
+            du = finite_array(alignment["net_wave_displacement_u_m"], key)
+            motion[label] = {"times_s": alignment["times_s"],
+                             "net_longitudinal_final_m": float(ds[-1]),
+                             "net_transverse_final_m": float(du[-1]),
+                             "max_abs_longitudinal_m": float(np.max(np.abs(ds))),
+                             "warnings": alignment.get("warnings", []),
+                             "selected_track_id": summary["selected_track_id"],
+                             "charges_q": summary.get("charges_q")}
+    arithmetic_motion = (all(v["max_abs_longitudinal_m"] > 0 for v in motion.values())
+                         if motion else None)
+    threshold_motion = (all(v["max_abs_longitudinal_m"] > coverage["motion_reference_m"] for v in motion.values())
+                        if motion else None)
+    field_diagnostics = {
+        "w5_minus_w2_direction": direction_measurement(t, right, reverse["right"], reverse=True, floor=floor, recipe=recipe),
+        "w3_minus_w1_trap_rms": {s: [rms(v[:, i]) for i in range(v.shape[1])] for s, v in pinned.items()},
+        "factorial_w4_w2_w1_w0_rms": {s: [rms(v[:, i]) for i in range(v.shape[1])] for s, v in back.items()},
+        "factorial_residual_above_floor": any(rms(v) > floor for v in back.values()),
+    }
     return {
         "time_begin_s": float(t[0]), "time_end_s": float(t[-1]), "frame_count": len(t),
         "branch_signal_units": "sqrt(m)", "signal_floor_sqrt_m": floor,
         "incident_w1_minus_w0": direction_measurement(t, left, incident["left"], floor=floor, recipe=recipe),
-        "reverse_w5_minus_w2": direction_measurement(t, right, reverse["right"], reverse=True, floor=floor, recipe=recipe),
+        "reverse_w5_minus_w2": field_diagnostics["w5_minus_w2_direction"] if coverage["complete"] else None,
+        "field_diagnostics": field_diagnostics,
+        "texture_track_coverage": coverage,
         "reverse_incident_w1_minus_w0": (direction_measurement(t, right, reverse_incident["right"],
             reverse=True, floor=floor, recipe=recipe) if reverse_incident is not None else None),
-        "pinned_w3_minus_w1_trap_rms": {s: [rms(v[:, i]) for i in range(v.shape[1])]
-                                         for s, v in pinned.items()},
-        "wave_response_factorial_w4_w2_w1_w0_rms": {
-            s: [rms(v[:, i]) for i in range(v.shape[1])] for s, v in back.items()},
-        "texture_motion_vs_w2": motion,
-        "downstream_field_response": response,
-        "nonzero_net_motion_in_both_directions": all(motion[k]["max_abs_longitudinal_m"] is not None
-                                                   and motion[k]["max_abs_longitudinal_m"] > 0 for k in ("w4", "w5")),
-        "factorial_wavefield_residual_above_floor": any(rms(v) > floor for v in back.values()),
+        "pinned_w3_minus_w1_trap_rms": field_diagnostics["w3_minus_w1_trap_rms"] if coverage["complete"] else None,
+        "wave_response_factorial_w4_w2_w1_w0_rms": field_diagnostics["factorial_w4_w2_w1_w0_rms"] if coverage["complete"] else None,
+        "texture_motion_vs_w2": motion if coverage["complete"] else None,
+        "downstream_field_response": response if coverage["complete"] else None,
+        "nonzero_net_motion_in_both_directions": arithmetic_motion,
+        "motion_above_reference_threshold_in_both_directions": threshold_motion,
+        "factorial_wavefield_residual_above_floor": field_diagnostics["factorial_residual_above_floor"],
         "bidirectional_causal_coupling_verified": False,
         "force_attributed": False, "flux_normalized_scattering": False, "steady_state_verified": False,
         "limitations": [
@@ -596,7 +746,7 @@ def main():
                 "requests_sha256": hashlib.sha256(args.requests.read_bytes()).hexdigest(),
                 "sources": {name: {"path": s["api"]["path"], "local_sha256": hashes[name]}
                             for name, s in sources.items()},
-                "models": models, "jobs": {}, "reference_identity_jobs": {}, "measurements": None, "errors": [],
+                "models": models, "jobs": {}, "reference_identity_jobs": {}, "texture_track_jobs": {}, "measurements": None, "errors": [],
                 "qualification_recipe_sha256": recipe_sha256(recipe) if recipe is not None else None}
     summaries = {}
     # Three references never appear as primary sources. A single-frame detect
@@ -632,6 +782,11 @@ def main():
             evidence["errors"].append(f"{key}: {exc}")
     if not evidence["errors"]:
         try:
+            track_request = w2_track_request(sources, requests)
+            result = run_job(api, session, track_request, args.timeout)
+            evidence["texture_track_jobs"]["w2"] = result
+            manifest = result["manifest"]
+            validate_w2_track_job(result, track_request, evidence["reference_identity_jobs"]["w2"], hashes["w2"])
             sections = {}
             for key, request in requests.items():
                 src, ref = PAIRS[key][:2]
@@ -641,7 +796,11 @@ def main():
                 for name in names:
                     if name not in sections:
                         sections[name] = sections_for(sources[name], request)
-            evidence["measurements"] = measured_protocol(sections, summaries, args.signal_floor, recipe)
+            frame_count = len(sections["w0"]["times_s"])
+            for job in (*evidence["jobs"].values(), evidence["texture_track_jobs"]["w2"]):
+                validate_field_completeness(job["manifest"], frame_count)
+            evidence["measurements"] = measured_protocol(
+                sections, summaries, args.signal_floor, recipe, evidence["texture_track_jobs"]["w2"]["manifest"]["summary"])
             if any(fingerprint(s["local"]) != hashes[name] for name, s in sources.items()):
                 raise ValueError("A local source changed during qualification")
         except (ValueError, KeyError, RuntimeError, OSError) as exc:
@@ -650,14 +809,16 @@ def main():
     m = evidence["measurements"]
     gates = {
         "api_and_host_sources_match": not evidence["errors"],
+        "field_runs_complete": bool(m),
         "incident_delays_consistent": bool(m and m["incident_w1_minus_w0"]["consistent_positive_delays"]
                                            and m["incident_w1_minus_w0"]["drive_band_verified"]),
         "reverse_empty_delays_consistent": bool(m and m["reverse_incident_w1_minus_w0"]
                                                  and m["reverse_incident_w1_minus_w0"]["drive_band_verified"]
                                                  and m["reverse_incident_w1_minus_w0"]["consistent_positive_delays"]),
-        "reverse_delays_consistent": bool(m and m["reverse_w5_minus_w2"]["consistent_positive_delays"]
-                                          and m["reverse_w5_minus_w2"]["drive_band_verified"]),
-        "nonzero_net_motion_both_directions": bool(m and m["nonzero_net_motion_in_both_directions"]),
+        "reverse_case_difference_delays_consistent": bool(m and m["field_diagnostics"]["w5_minus_w2_direction"]["consistent_positive_delays"]
+                                          and m["field_diagnostics"]["w5_minus_w2_direction"]["drive_band_verified"]),
+        "texture_tracks_complete": bool(m and m["texture_track_coverage"]["complete"]),
+        "motion_above_reference_both_directions": bool(m and m["motion_above_reference_threshold_in_both_directions"]),
         "factorial_residual_above_floor": bool(m and m["factorial_wavefield_residual_above_floor"]),
         "model_result_links_verified": all(v["model_result_link_verified"] for v in models.values()),
     }

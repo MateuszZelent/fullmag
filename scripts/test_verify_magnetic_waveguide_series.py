@@ -146,21 +146,84 @@ class WaveguideQualificationTests(unittest.TestCase):
             sections[name] = dict(times_s=t, left_planes_m=x, right_planes_m=right,
                                   left_branch_signals=left_signal[..., None],
                                   right_branch_signals=right_signal[..., None],
-                                  geometry={"grid_shape": [200, 40, 1]}, component="x")
-        summaries = {key: {"selected_track_id": "track", "control_alignment": {
-            "times_s": t.tolist(), "net_wave_displacement_s_m": [0.0, 2e-9],
-            "net_wave_displacement_u_m": [0.0, 1e-9]}}
-            for key in ("w4_vs_w2", "w5_vs_w2")}
-        report = verify.measured_protocol(sections, summaries, 1e-10)
+                                  geometry={"grid_shape": [200, 40, 1], "spacing_m": [4e-9, 4e-9, 2e-9]}, component="x")
+        def track(s, u):
+            return {"selected_track_id": "track", "times_s": t.tolist(), "s_m": s.tolist(),
+                    "u_m": u.tolist(), "charges_q": [-1.] * len(t), "radii_m": [10e-9] * len(t),
+                    "edge_clearance_m": [50e-9] * len(t), "contour_edge_clearance_m": [40e-9] * len(t),
+                    "projection_ambiguous": [False] * len(t)}
+        zero = np.zeros(len(t))
+        ds, du = np.linspace(0, 2e-9, len(t)), np.linspace(0, 1e-9, len(t))
+        w2 = track(zero + 400e-9, zero)
+        summaries = {"w3_vs_w1_trap": track(zero + 400e-9, zero)}
+        for key in ("w4_vs_w2", "w5_vs_w2"):
+            summaries[key] = track(400e-9 + ds, du)
+            summaries[key]["control_alignment"] = {"times_s": t.tolist(),
+                "net_wave_displacement_s_m": ds.tolist(), "net_wave_displacement_u_m": du.tolist()}
+        report = verify.measured_protocol(sections, summaries, 1e-10, w2_summary=w2)
         self.assertTrue(report["incident_w1_minus_w0"]["consistent_positive_delays"])
         self.assertTrue(report["reverse_w5_minus_w2"]["consistent_positive_delays"])
         self.assertEqual(report["texture_motion_vs_w2"]["w4"]["net_longitudinal_final_m"], 2e-9)
         self.assertAlmostEqual(report["wave_response_factorial_w4_w2_w1_w0_rms"]["right"][0], 0.1)
         self.assertFalse(report["force_attributed"])
         self.assertFalse(report["bidirectional_causal_coupling_verified"])
+        for key in ("w4_vs_w2", "w5_vs_w2"):
+            summaries[key] = track(400e-9 + ds * 1e-8, du * 1e-8)
+            summaries[key]["control_alignment"] = {"times_s": t.tolist(),
+                "net_wave_displacement_s_m": (ds * 1e-8).tolist(),
+                "net_wave_displacement_u_m": (du * 1e-8).tolist()}
+        tiny = verify.measured_protocol(sections, summaries, 1e-10, w2_summary=w2)
+        self.assertTrue(tiny["texture_track_coverage"]["complete"])
+        self.assertTrue(tiny["nonzero_net_motion_in_both_directions"])
+        self.assertFalse(tiny["motion_above_reference_threshold_in_both_directions"])
         sections["w2"]["times_s"] = t + 1e-12
         with self.assertRaisesRegex(ValueError, "times_s differs"):
             verify.measured_protocol(sections, summaries, 1e-10)
+
+    def test_texture_coverage_rejects_partial_gap_and_false_motion(self):
+        t = np.arange(10) * 1e-12
+        def track():
+            return {"selected_track_id": "track", "times_s": t.tolist(),
+                    "s_m": [400e-9] * len(t), "u_m": [0.] * len(t),
+                    "charges_q": [-1.] * len(t), "radii_m": [10e-9] * len(t),
+                    "edge_clearance_m": [50e-9] * len(t), "contour_edge_clearance_m": [40e-9] * len(t),
+                    "projection_ambiguous": [False] * len(t)}
+        w2 = track()
+        summaries = {"w3_vs_w1_trap": track()}
+        for key in ("w4_vs_w2", "w5_vs_w2"):
+            summaries[key] = track()
+            summaries[key]["control_alignment"] = {"times_s": t.tolist(),
+                "net_wave_displacement_s_m": [0.] * len(t), "net_wave_displacement_u_m": [0.] * len(t)}
+        def coverage():
+            return verify.texture_track_coverage(t, summaries, w2, [4e-9, 4e-9, 2e-9])
+        self.assertTrue(coverage()["complete"])
+        self.assertAlmostEqual(coverage()["motion_reference_m"], 4e-15, delta=1e-29)
+        for key in ("w3_vs_w1_trap", "w4_vs_w2", "w5_vs_w2"):
+            import copy
+            original = copy.deepcopy(summaries[key])
+            for field in ("times_s", "s_m", "u_m", "charges_q", "radii_m", "edge_clearance_m",
+                          "contour_edge_clearance_m", "projection_ambiguous"):
+                summaries[key][field] = summaries[key][field][:3]
+            self.assertFalse(coverage()["complete"], key)
+            summaries[key] = original
+        summaries["w4_vs_w2"]["control_alignment"]["net_wave_displacement_s_m"][4] = 1e-13
+        self.assertFalse(coverage()["alignment_verified"]["w4"])
+        summaries["w4_vs_w2"]["control_alignment"]["net_wave_displacement_s_m"][4] = 0.
+        w2["charges_q"][3] = 1.
+        self.assertFalse(coverage()["complete"])
+        w2["charges_q"][3] = -1.
+        summaries["w5_vs_w2"]["projection_ambiguous"][4] = True
+        self.assertFalse(coverage()["complete"])
+
+    def test_field_completeness_is_independent_of_core_coverage(self):
+        manifest = {"completeness": {"is_complete": True, "planned_sample_count": 10,
+                    "recorded_sample_count": 10, "gap_count": 0, "gaps": []}}
+        verify.validate_field_completeness(manifest, 10)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            verify.validate_field_completeness(manifest, 11)
+        manifest["completeness"]["gap_count"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            verify.validate_field_completeness(manifest, 10)
 
     def test_delay_without_authored_drive_band_does_not_qualify(self):
         t = np.arange(201) * 2e-12
