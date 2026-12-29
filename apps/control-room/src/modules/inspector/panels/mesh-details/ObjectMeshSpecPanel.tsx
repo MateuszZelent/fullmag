@@ -27,7 +27,6 @@ import {
   MODEL_GEOMETRY_VALIDATION_PATH,
   MODEL_READINESS_PATH,
 } from "@/kernel/api/apiPaths";
-import type { JsonObject } from "@/kernel/api/apiTypes";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
 import * as geometryLifecycleResources from "@/kernel/resources/geometryLifecycleResources";

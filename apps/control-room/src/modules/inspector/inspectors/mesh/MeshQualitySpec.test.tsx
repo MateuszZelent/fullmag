@@ -63,8 +63,8 @@ vi.mock("@/kernel/resources/useSessionStatus", async (importOriginal) => {
   return {
     ...actual,
     useSessionResourceIdentity: () => ({ sessionId: "s1", sessionEpoch: "e1", requestScopeEpoch: "r1" }),
-    useSessionStatusSelector: (sel: (s: { data: { resources: { mesh_revision: number } } }) => unknown) =>
-      sel({ data: { resources: { mesh_revision: 5 } } }),
+    useSessionStatusSelector: (sel: (s: { data: { domain: { discretization: string; generation_id: string }; resources: { mesh_revision: number } } }) => unknown) =>
+      sel({ data: { domain: { discretization: "fem", generation_id: "gen-1" }, resources: { mesh_revision: 5 } } }),
   };
 });
 
@@ -151,6 +151,7 @@ describe("MeshQualityInspectorSpecPanel", () => {
 
   it("renders Global gates and realized cell-family breakdown on swept_hex mixed meshes instead of pure-tet text (H7)", () => {
     const prevManifest = mocks.manifestData;
+    const prevGates = mocks.qualityGatesData;
     try {
       mocks.manifestData = {
         generation_id: "gen-hex-1",
@@ -180,8 +181,32 @@ describe("MeshQualityInspectorSpecPanel", () => {
         />,
       );
 
+      // Global checks alone do not qualify the mixed cell families.
       expect(mocks.capturedSpec?.identity.statePill({ metric: "all" })).toEqual({
-        label: "Passed",
+        label: "Pending",
+        tone: "neutral",
+      });
+      mocks.qualityGatesData = {
+        ...prevGates,
+        mixed_certificate: {
+          status: "valid", certificate_status: "accepted", mesh_revision: 5,
+          topology_fingerprint: "sha256:mixed", certificate_fingerprint: "sha256:mixed",
+          certificate_schema_version: "mixed_layer_topology_certificate.v1",
+          family_gates: [{
+            family: "hex8", metric: "mixed_topology_scaled_jacobian.v1",
+            minimum_jacobian_m3: 2.5e-22, p05: 0.34, threshold: 0.1,
+            passed: true, positive_jacobian: true,
+          }],
+        },
+      };
+      renderToStaticMarkup(
+        <MeshQualityInspectorSpecPanel selection={{
+          kind: "mesh.quality", label: "Quality Gates", nodeId: "model:mesh:quality",
+          objectId: null, ref: null,
+        }} />,
+      );
+      expect(mocks.capturedSpec?.identity.statePill({ metric: "all" })).toEqual({
+        label: "Qualified",
         tone: "ok",
       });
       expect(html).toContain("Global gates");
@@ -191,6 +216,7 @@ describe("MeshQualityInspectorSpecPanel", () => {
       expect(html).not.toContain("pure tetrahedral mesh");
     } finally {
       mocks.manifestData = prevManifest;
+      mocks.qualityGatesData = prevGates;
     }
   });
 

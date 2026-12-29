@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, useImperativeHandle, useLayoutEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -15,10 +15,11 @@ import {
   mountWave4TestElement,
   TestEvent,
 } from "../model-roots/wave4TestDom.test-support";
-import { ObjectMeshInspectorSpecPanel } from "./ObjectMeshSpecPanel";
+import { useInspectorSpecController } from "../../template/useInspectorSpecController";
+import { ObjectMeshInspectorSpecPanel, type ObjectMeshSpecDraft } from "./ObjectMeshSpecPanel";
+import type { SpecInspectorHostProps } from "./SpecInspectorHost";
 
 const mocks = vi.hoisted(() => ({
-  acknowledgeCommitted: vi.fn(),
   executeCommand: vi.fn(),
   replaceObjectPolicy: vi.fn(),
   invalidate: vi.fn(),
@@ -99,7 +100,7 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", async (importOriginal) 
   return {
     ...actual,
     useSceneResource: () => ({ data: mocks.sceneData, status: "ready", error: null }),
-    useObjectMeshPolicyResource: () => ({ data: mocks.policyData, status: "ready", error: null }),
+    useObjectMeshPolicyResource: () => ({ data: mocks.policyData, status: "ready", error: null, refetch: vi.fn() }),
     useObjectMeshQualityResource: () => ({ data: null, status: "idle", error: null }),
     useObjectMeshReportResource: () => ({ data: null, status: "idle", error: null }),
     useObjectMeshSizeFieldResource: () => ({ data: null, status: "idle", error: null }),
@@ -119,38 +120,32 @@ vi.mock("./AutomaticMeshPreparationControl", () => ({
 
 vi.mock("./SpecInspectorHost", () => ({
   SpecInspectorHost: ({
-    spec,
-    baseline,
-    onAfterFieldChange,
-    onControllerReady,
-  }: {
-    spec: {
-      notices?: (draft: unknown) => Array<{ id: string; text: string; tone: string }>;
-      sections: Array<{
-        id: string;
-        footer?: (ctx: { draft: unknown; baseline: unknown }) => unknown;
-      }>;
-    };
-    baseline: Record<string, unknown>;
-    onAfterFieldChange?: typeof mocks.capturedOnAfterFieldChange;
-    onControllerReady?: (ctrl: { acknowledgeCommitted: () => void }) => void;
-  }) => {
+    spec, baseline, selection, applyRef, onAfterFieldChange, onControllerReady, onDraftDirtyChange,
+  }: SpecInspectorHostProps<ObjectMeshSpecDraft>) => {
+    const controller = useInspectorSpecController(spec, selection, baseline);
+    useImperativeHandle(applyRef, () => controller.requestApply, [controller.requestApply]);
+    useLayoutEffect(() => {
+      controller.patchDraft({ maximumElementSize: 8e-9 });
+    }, [controller.patchDraft]);
+    useLayoutEffect(() => {
+      onControllerReady?.(controller);
+    }, [controller, onControllerReady]);
+    useLayoutEffect(() => {
+      onDraftDirtyChange?.(controller.dirty);
+    }, [controller.dirty, onDraftDirtyChange]);
     mocks.capturedSpec = spec;
     mocks.capturedBaseline = baseline;
-    mocks.capturedOnAfterFieldChange = onAfterFieldChange ?? null;
-    onControllerReady?.({ acknowledgeCommitted: mocks.acknowledgeCommitted });
-    const policySection = spec.sections.find((s) => s.id === "policy-mode");
-    const dirtyDraft = { ...baseline, maximumElementSize: 8e-9 };
-    const notices = spec.notices?.(baseline) ?? [];
+    mocks.capturedOnAfterFieldChange = onAfterFieldChange as typeof mocks.capturedOnAfterFieldChange;
+    const policySection = spec.sections.find((section) => section.id === "policy-mode");
+    const notices = spec.notices?.(controller.draft) ?? [];
     return (
       <div data-testid="object-mesh-spec-host">
+        {controller.applyError && <div role="alert">{controller.applyError}</div>}
         {notices.map((n) => (
-          <div key={n.id} data-notice-tone={n.tone}>
-            {n.text}
-          </div>
+          <div key={n.id} data-notice-tone={n.tone}>{n.text}</div>
         ))}
         <div data-slot="policy-footer">
-          {policySection?.footer?.({ draft: dirtyDraft, baseline }) as never}
+          {policySection?.footer?.({ draft: controller.draft, baseline: controller.baseline } as never)}
         </div>
       </div>
     );
@@ -163,13 +158,12 @@ describe("ObjectMeshInspectorSpecPanel", () => {
   afterEach(() => {
     unmount?.();
     unmount = null;
-    mocks.acknowledgeCommitted.mockReset();
     mocks.executeCommand.mockReset();
     mocks.replaceObjectPolicy.mockReset();
     mocks.invalidate.mockReset();
   });
 
-  it("exposes all 5 mesh strategies and swept controls, calls acknowledgeCommitted and passes object_id + capabilities on Build Object Mesh, and defaults ObjectCoreRelaxation geometryName", async () => {
+  it("exposes all 5 mesh strategies and swept controls, applies the draft and passes object_id + capabilities on Build Domain from Selection, and defaults ObjectCoreRelaxation geometryName", async () => {
     mocks.replaceObjectPolicy.mockResolvedValue({ object_id: "slab", revision: 4, config: {} });
     mocks.executeCommand.mockResolvedValue({ status: "completed" });
 
@@ -269,7 +263,7 @@ describe("ObjectMeshInspectorSpecPanel", () => {
 
     const buildObjBtn = findElement(
       mounted.host,
-      (el) => el.tagName === "BUTTON" && (el.textContent ?? "").includes("Build Object Mesh"),
+      (el) => el.tagName === "BUTTON" && (el.textContent ?? "").includes("Apply & Build Domain from Selection"),
     );
     expect(buildObjBtn).not.toBeNull();
 
@@ -280,7 +274,6 @@ describe("ObjectMeshInspectorSpecPanel", () => {
     expect(mocks.replaceObjectPolicy).toHaveBeenCalledTimes(1);
     expect(mocks.invalidate).toHaveBeenCalledWith(MODEL_GEOMETRY_VALIDATION_PATH, 4);
     expect(mocks.invalidate).toHaveBeenCalledWith(MODEL_GEOMETRY_DIAGNOSTICS_PATH, 4);
-    expect(mocks.acknowledgeCommitted).toHaveBeenCalledTimes(1);
     expect(mocks.executeCommand).toHaveBeenCalledTimes(1);
     const [cmdId, ctx] = mocks.executeCommand.mock.calls[0]!;
     expect(cmdId).toBe("mesh.build-selected");
@@ -312,7 +305,7 @@ describe("ObjectMeshInspectorSpecPanel", () => {
     );
   });
 
-  it("catches validation errors during Build Object Mesh and surfaces them in status notices instead of rejecting", async () => {
+  it("surfaces policy validation errors and blocks the build command", async () => {
     mocks.replaceObjectPolicy.mockRejectedValue(new Error("Surface sampling is required."));
     const mounted = mountWave4TestElement(
       <ObjectMeshInspectorSpecPanel
@@ -329,12 +322,13 @@ describe("ObjectMeshInspectorSpecPanel", () => {
 
     const buildObjBtn = findElement(
       mounted.host,
-      (el) => el.tagName === "BUTTON" && (el.textContent ?? "").includes("Build Object Mesh"),
+      (el) => el.tagName === "BUTTON" && (el.textContent ?? "").includes("Apply & Build Domain from Selection"),
     );
     await act(async () => {
       buildObjBtn!.dispatchEvent(new TestEvent("click", { bubbles: true }));
     });
 
+    expect(mocks.replaceObjectPolicy).toHaveBeenCalledTimes(1);
     expect(mounted.host.textContent).toContain("Surface sampling is required.");
     expect(mocks.executeCommand).not.toHaveBeenCalled();
   });

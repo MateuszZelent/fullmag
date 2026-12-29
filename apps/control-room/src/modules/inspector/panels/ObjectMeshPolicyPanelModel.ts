@@ -573,7 +573,15 @@ export function updateObjectMeshPolicyDraft(
     if (patch.maximumElementGrowthRate !== undefined) delete config.growth_rate;
   }
   const configText = formatObjectMeshPolicyConfig(config);
-  return { ...formDraft, configText, syncedConfigText: configText, configSynchronized: true };
+  // Swept presets normalize connectivity to P1. Keep the structured value
+  // synchronized so a later validation cannot replay the previous order.
+  return {
+    ...formDraft,
+    order: readNumberText(config.order),
+    configText,
+    syncedConfigText: configText,
+    configSynchronized: true,
+  };
 }
 
 export function buildObjectMeshPolicyReplaceRequest(

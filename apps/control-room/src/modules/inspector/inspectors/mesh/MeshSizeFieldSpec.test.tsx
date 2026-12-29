@@ -6,6 +6,7 @@ import { MeshSizeFieldsInspectorSpecPanel } from "./MeshSizeFieldSpec";
 
 const mocks = vi.hoisted(() => ({
   sizeFieldsData: {
+    revision: 5,
     realized_size_fields: {
       fields: [
         {
@@ -35,6 +36,11 @@ const mocks = vi.hoisted(() => ({
       ],
     },
   } as Record<string, unknown>,
+}));
+
+vi.mock("@/kernel/resources/useSessionStatus", () => ({
+  useSessionStatusSelector: (select: (status: { data: { resources: { mesh_revision: number } } }) => unknown) =>
+    select({ data: { resources: { mesh_revision: 5 } } }),
 }));
 
 vi.mock("@/kernel/resources/geometryLifecycleResources", async (importOriginal) => {

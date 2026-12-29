@@ -2975,18 +2975,9 @@ def _qualified_mixed_per_geometry_body_hmax(
         "transition_policy",
         "exact_layer_count",
         "build_requested",
-        "compute_quality",
-        "per_element_quality",
-        "algorithm_2d",
-        "algorithm_3d",
-        "smoothing_steps",
         # Standard UI-serialized / inherited tetrahedral controls that are
         # benign or adapted when an object requests swept_prism / swept_hex.
         "optimize",
-        "optimize_iterations",
-        "optimize_iters",
-        "size_factor",
-        "size_from_curvature",
         "size_preset",
         "calibrate_for",
         "curvature_factor",
@@ -3011,16 +3002,33 @@ def _qualified_mixed_per_geometry_body_hmax(
     }
     for key, default in neutral_controls.items():
         aliases = (key, "optimize_iters") if key == "optimize_iterations" else (key,)
-        if _is_default_mesh_control(recipe.get(key), default) and all(
+        if all(
+            _is_default_mesh_control(recipe[alias], default)
+            for alias in aliases if recipe.get(alias) is not None
+        ) and all(
             _is_default_mesh_control(block[alias], default)
             for block in global_controls for alias in aliases
             if block.get(alias) is not None
         ):
-            allowed_keys.add(key)
+            allowed_keys.update(aliases)
 
     unsupported = sorted(str(key) for key in recipe if key not in allowed_keys)
-    body_hmax = _coerce_positive_float(recipe.get("maximum_element_size"))
-    alias_hmax = _coerce_positive_float(recipe.get("hmax"))
+
+    def read_size(key: str, alias: str) -> tuple[float | None, bool]:
+        raw = [recipe[name] for name in (key, alias) if recipe.get(name) not in (None, "")]
+        if not raw:
+            return None, True
+        values = [_coerce_positive_float(item) for item in raw]
+        size = values[0]
+        if size is None:
+            return None, False
+        return size, all(
+            value is not None and math.isclose(value, size, rel_tol=1e-9, abs_tol=1e-18)
+            for value in values[1:]
+        )
+
+    body_hmax, hmax_is_canonical = read_size("maximum_element_size", "hmax")
+    _, hmin_is_canonical = read_size("minimum_element_size", "hmin")
     optional_size_keys = (
         "interface_hmax",
         "interface_thickness",
@@ -3038,20 +3046,6 @@ def _qualified_mixed_per_geometry_body_hmax(
         if recipe.get(key) not in (None, "")
         and _coerce_positive_float(recipe.get(key)) is None
     ]
-    body_hmin = _coerce_positive_float(recipe.get("minimum_element_size"))
-    alias_hmin = _coerce_positive_float(recipe.get("hmin"))
-    hmin_is_canonical = (
-        recipe.get("minimum_element_size") in (None, "")
-        and recipe.get("hmin") in (None, "")
-    ) or (
-        (recipe.get("minimum_element_size") in (None, "") and alias_hmin is not None)
-        or (recipe.get("hmin") in (None, "") and body_hmin is not None)
-        or (
-            body_hmin is not None
-            and alias_hmin is not None
-            and math.isclose(alias_hmin, body_hmin, rel_tol=1e-9, abs_tol=1e-18)
-        )
-    )
     geometry_names = _geometry_name_aliases(geometries[0].geometry_name)
     geometry_matched = any(
         isinstance(recipe.get(key), str)

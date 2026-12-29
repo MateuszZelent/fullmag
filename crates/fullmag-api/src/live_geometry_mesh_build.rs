@@ -1088,14 +1088,14 @@ pub(crate) fn bind_reused_geometry_to_inputs(
                 baseline_auto_physics = Some(signature);
             }
         }
-        let (hint_order, hint_hmax, hint_mesh) = match problem
+        let (hint_order, geometry_order, hint_hmax, hint_mesh) = match problem
             .backend_policy
             .discretization_hints
             .as_ref()
             .and_then(|hints| hints.fem.as_ref())
         {
-            Some(hints) => (hints.order, Some(hints.hmax), hints.mesh.clone()),
-            None if has_automatic => (1, None, None),
+            Some(hints) => (hints.order, hints.geometry_order, Some(hints.hmax), hints.mesh.clone()),
+            None if has_automatic => (1, None, None, None),
             None => return Ok(false),
         };
         let Some(owner_to_geometry) = geometry_names_by_owner(problem, asset) else {
@@ -1108,7 +1108,7 @@ pub(crate) fn bind_reused_geometry_to_inputs(
         let metadata = &problem.problem_meta.runtime_metadata;
         recipes.push(json!({
             "order": hint_order,
-            "geometry_order": hints.geometry_order,
+            "geometry_order": geometry_order,
             "hmax": hint_hmax,
             "mesh": hint_mesh,
             "geometries": problem.geometry.entries,
@@ -1930,7 +1930,13 @@ pub(crate) async fn build_and_publish_geometry_mesh_with_handle(
         let frozen_scene = crate::imported_geometry_sources::snapshot_pinned_stl_sources(
             &repo_root, &workspace_root, Some(&source_asset_root), &scene,
         )?;
-        let region_owners = scene_object_region_owners(&frozen_scene);
+        let region_owners = fullmag_authoring::scene_solve_objects(&frozen_scene)
+            .flat_map(|object| {
+                object.regions.iter().map(move |region| {
+                    (region.region_id.clone(), object.id.clone())
+                })
+            })
+            .collect::<BTreeMap<_, _>>();
         let frozen_payload =
             geometry_only_mesh_execution_payload(&frozen_scene, Some(&source_asset_root))?;
         let _ = progress_tx.try_send(crate::script::PythonHelperProgress {
@@ -2887,6 +2893,7 @@ mod tests {
                 }],
                 quality: None,
                 quality_data_artifact: None,
+                typed_quality_summary: None,
                 mesh_statistics: None,
                 mesh_provenance: None,
             }
@@ -2925,6 +2932,7 @@ mod tests {
             object_region_markers: vec![],
             quality: None,
             quality_data_artifact: None,
+            typed_quality_summary: None,
             mesh_statistics: Some(json!({
                 "worst_elements": [{"element_index": 0, "marker": 0}],
                 "geometry_diagnostics": {

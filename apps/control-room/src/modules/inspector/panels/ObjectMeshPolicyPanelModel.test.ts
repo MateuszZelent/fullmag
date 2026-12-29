@@ -1240,7 +1240,7 @@ describe("mixed topologies, swept_hex, P2, and boundary-layer validation (remedi
     expect(capabilities.sweptHex.supportedLayerCounts).toEqual([1, 2, 3]);
   });
 
-  it("serializes thin_film_tetrahedral, swept_prism, swept_hex, sweep_direction, transition_policy, and order=2", () => {
+  it("serializes supported mesh strategies and rejects quadratic connectivity", () => {
     const thinFilm = buildObjectMeshPolicyReplaceRequest(
       objectMeshPolicyDraft({
         configText: "{}",
