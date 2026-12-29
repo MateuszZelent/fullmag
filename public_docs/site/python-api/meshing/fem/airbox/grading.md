@@ -86,7 +86,7 @@ film.Ms = 800.0e3
 film.Aex = 13.0e-12
 film.alpha = 0.02
 film.m = fm.texture.uniform(1.0, 0.0, 0.0)
-film.mesh(minimum_element_size=2.5 * nm, maximum_element_size=5 * nm)
+film.mesh(algorithm_2d=1, minimum_element_size=2.5 * nm, maximum_element_size=5 * nm)
 
 study.exchange()
 study.demag(model="airbox", variant="robin")
@@ -97,31 +97,36 @@ study.stages.add_relax(stage_id="equilibrium", algorithm="projected_gradient_bb"
 (python-api-meshing-fem-airbox-grading-python-api)=
 ## 4. Python API
 
+The example requests an air target of 8 nm near the film. Omit
+`minimum_element_size` in `study.universe.mesh(...)` to start at the film target
+of 5 nm. In a model with several bodies, each body supplies its own target.
+A smaller interface target still applies. The outer air size caps the result.
+Automatic sizing and swept layers keep their own rules.
+
 `study.universe.mesh(**kwargs)`:
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `minimum_element_size` / `hmin` | `float \| None` | `None` | $\mathrm{m}$ | positive | size near bodies | FEM CPU/GPU; FDM not applicable to this mesh policy | `mesh_workflow` |
-| `maximum_element_size` / `hmax` | `float \| None` | `None` | $\mathrm{m}$ | positive | size far from bodies | FEM CPU/GPU; FDM not applicable to this mesh policy | `mesh_workflow` |
-| `maximum_element_growth_rate` / `growth_rate` | `float \| None` | `None` | $1$ | positive | maximum growth rate | FEM CPU/GPU; FDM not applicable to this mesh policy | `mesh_workflow` |
-| `grading` | `str \| None` | `None` | $1$ | `"geometric"`, `"linear"` | grading type | FEM CPU/GPU; FDM not applicable to this mesh policy | `mesh_workflow` |
+| `minimum_element_size` / `hmin` | `float \| None` | `None` | $\mathrm{m}$ | positive, at most the maximum | inner target, default from the adjacent body | FEM CPU/GPU; FDM not applicable to this mesh policy | `study_universe.airbox_hmin` |
+| `maximum_element_size` / `hmax` | `float \| None` | `None` | $\mathrm{m}$ | positive | size far from bodies | FEM CPU/GPU; FDM not applicable to this mesh policy | `study_universe.airbox_hmax` |
+| `maximum_element_growth_rate` / `growth_rate` | `float \| None` | `None` | $1$ | finite, above 1 and at most 2.5 | growth control | FEM CPU/GPU; FDM not applicable to this mesh policy | `study_universe.airbox_growth_rate` |
+| `grading` | `str \| None` | `None` | $1$ | `"auto"`, `"geometric"`, `"linear"` | grading type | FEM CPU/GPU; FDM not applicable to this mesh policy | `study_universe.airbox_grading` |
 
 The advanced universe resource policy adds curvature and narrow-region resolution.
-All values are **targets**, not guaranteed extrema. For FEM GPU demagnetization
+Check the actual element sizes after meshing. For FEM GPU demagnetization
 performance on graded airbox meshes, see {ref}`numerical-methods-performance-fem-gpu-demag`.
 
-Failure behavior: non-positive values → `ValueError`; mixing FDM controls
-(`cell_size`) with FEM ones → `ValueError`; a growth rate that has no effect,
-because `minimum_element_size` is missing and the air starts at its maximum
-size → warning when the mesh is generated (not when it comes from the cache).
-
-ProblemIR mapping: airbox hmin/hmax/growth/grading in mesh workflow metadata;
-realization in the build report.
+Use positive sizes. The minimum cannot exceed the maximum. Keep FDM `cell_size`
+separate from FEM controls. During generation, a specified growth rate can give
+a warning if the air already starts at its maximum size at every interface.
+Use a smaller minimum or increase the maximum to allow growth.
 
 (python-api-meshing-fem-airbox-grading-problem-ir)=
 ## ProblemIR
 
-`mesh_workflow` records the air sizing limits, growth rate and grading rule.
+The fields in `problem_meta.runtime_metadata.study_universe` record the air sizes,
+growth rate and grading rule. If you omit the minimum, `airbox_hmin` stays null.
+Fullmag computes the interface targets when it builds the mesh.
 
 (python-api-meshing-fem-airbox-grading-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
@@ -130,8 +135,8 @@ realization in the build report.
 |---|---|
 | Requested intent | Minimum and maximum sizes and the way they change with distance. |
 | Resolved execution | Check the size distribution from the magnet surface to the outer boundary. |
-| Validation errors | Specify positive sizes and a positive growth rate. |
-| Unsupported combinations | Choose `linear` or `geometric` grading. |
+| Validation errors | Use positive sizes and a growth rate above 1 and at most 2.5. |
+| Unsupported combinations | Use `geometric` or `linear`. The `auto` setting selects `geometric`. |
 
 (python-api-meshing-fem-airbox-grading-discrete-realization)=
 ## Discrete realization
@@ -169,6 +174,13 @@ Reduce the growth rate with the same airbox and magnetic mesh. Compare field acc
 (python-api-meshing-fem-airbox-grading-limitations)=
 ## 7. Limitations
 
+- Omitting the air minimum can give more nodes than in earlier versions. Fullmag
+  rebuilds affected cached meshes. A conforming mesh can also change the number
+  of magnetic elements. Check convergence again.
+- For a uniform air target, set the minimum equal to the maximum only if local
+  refinements allow it. For example, a CAD rule with a 12 nm maximum in both
+  the body and the air conflicts with an explicit air minimum of 80 nm in the
+  same volume. Omit the minimum or set it to 12 nm or less.
 - Growth rates well above $1.5$ usually degrade transition element quality; check
   quality statistics after the build.
 - Realized extrema may deviate from the request — the report is authoritative.
@@ -184,8 +196,13 @@ Reduce the growth rate with the same airbox and magnetic mesh. Compare field acc
 
 | Claim | Path | Symbol | Evidence |
 |---|---|---|---|
-| Gmsh mesh sizing and grading options | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L544) | [`class MeshOptions`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L544) | meshing and API tests |
-| air sizing and grading | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5730) | `StudyUniverseHandle.mesh` | validation and `_configure_study_universe` |
-| FDM/FEM mutual exclusion | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5751) | `StudyUniverseHandle.mesh` | `cell_size` vs FEM controls branch |
-| Geometric size profile | [`packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py`](https://github.com/MateuszZelent/fullmag/blob/9241f9970c1d3e0cb0ab0fd76c322c714107ff09/packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py#L20) | `_geometric_size_profile_expression` | Airbox size-field construction |
-| Airbox grading field | [`packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py`](https://github.com/MateuszZelent/fullmag/blob/9241f9970c1d3e0cb0ab0fd76c322c714107ff09/packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py#L261) | `_add_airbox_grading_field` | Airbox size-field construction |
+| Gmsh mesh sizing and grading options | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L582) | [`class MeshOptions`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L582) | meshing and API tests |
+| air sizing and grading | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L9047) | `StudyUniverseHandle.mesh` | validation and `_configure_study_universe` |
+| FDM/FEM mutual exclusion | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/world.py#L9068) | `StudyUniverseHandle.mesh` | `cell_size` vs FEM controls branch |
+| Geometric size profile | [`packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py#L47) | `_geometric_size_profile_expression` | Airbox size-field construction |
+| Airbox grading field | [`packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py#L288) | `_add_airbox_grading_field` | Airbox size-field construction |
+| Air grading start | [`packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py#L11) | [`def _component_interface_size_targets`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py#L11) | Source |
+| Per-body targets | [`packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L3405) | [`def _realize_fem_domain_mesh_asset_from_components_impl`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L3405) | Source |
+| Growth warning | [`packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1978) | [`def _warn_if_air_cannot_grow`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L1978) | Source |
+| Cache identity | [`packages/fullmag-py/src/fullmag/model/problem.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/model/problem.py#L169) | [`def _air_grading_cache_contract`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/model/problem.py#L169) | Source |
+| Local CAD limits | [`packages/fullmag-py/src/fullmag/meshing/_cad_fields.py`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_cad_fields.py#L22) | [`def _plans`](https://github.com/MateuszZelent/fullmag/blob/d35bd71a3e40e1f2f8415f96f6fbb2287740a06e/packages/fullmag-py/src/fullmag/meshing/_cad_fields.py#L22) | Source |
