@@ -45,6 +45,7 @@ meshing = [
     "manifold3d>=3,<4",
     "meshio>=5.3,<6",
     "scipy>=1.10,<2",
+    "threadpoolctl>=3.6,<4",
     "trimesh>=4.2,<5",
 ]
 figures = [
