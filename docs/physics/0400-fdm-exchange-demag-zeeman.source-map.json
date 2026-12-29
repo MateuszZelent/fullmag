@@ -257,6 +257,10 @@
     }
   ],
   "sources": [
+    {"id": "fdm_mpi_grid", "path": "backends/fdm/cpu/distributed/grid.cpp", "symbol": "build_grid_partition", "responsibility": "Validate and partition global XY cells with full Z columns.", "backend": "FDM CPU MPI candidate"},
+    {"id": "fdm_mpi_halo", "path": "backends/fdm/cpu/distributed/halo.cpp", "symbol": "begin_halo", "responsibility": "Transfer current stage face-neighbor values.", "backend": "FDM CPU MPI candidate"},
+    {"id": "fdm_mpi_exchange", "path": "backends/fdm/cpu/distributed/exchange.cpp", "symbol": "ExchangeOperator::apply", "responsibility": "Evaluate owned exchange fields and single-counted local energy.", "backend": "FDM CPU MPI candidate"},
+    {"id": "fdm_mpi_test", "path": "backends/fdm/tests/mpi_exchange.cpp", "symbol": "main", "responsibility": "Compare partitioned fields and energy to a serial reference.", "backend": "FDM CPU MPI candidate"},
     {
       "id": "cuda_centered_xy_admission",
       "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",

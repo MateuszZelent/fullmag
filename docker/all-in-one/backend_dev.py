@@ -2462,6 +2462,9 @@ def _native_contract_receipt_matches(receipt: Mapping[str, Any], requested: tupl
         receipt.get("native_contracts"), requested=requested,
         source_snapshot_sha256=source.get("source_snapshot_sha256"),
         package_root=None, package_library_sha256=libraries[0],
+        **({"package_fdm_library_sha256": next((record.get("sha256") for record in artifacts
+             if isinstance(record, Mapping) and record.get("path") == "lib/libfullmag_fdm.so"), None)}
+           if requested == (backend_native_contracts.CPU_MPI,) else {}),
     )
 
 
