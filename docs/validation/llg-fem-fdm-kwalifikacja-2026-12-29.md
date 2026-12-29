@@ -2,7 +2,7 @@
 
 **Zakres.** Weryfikacja ograniczeń z audytu z 26 grudnia i [pierwszego etapu](llg-fem-fdm-weryfikacja-2026-12-26.md) zgodnie z [planem](../superpowers/plans/2026-12-29-llg-fem-fdm-qualification.md). Próby przeprowadzono w zarządzanym profilu `llg-cpu-cuda` z wymaganym GPU, na NVIDIA GeForce RTX 4080 SUPER, z celem CUDA `89-real`.
 
-**Wynik.** Testy obejmują trzy naprawy P1 i wykryte w trakcie prac błędy przekazywania stanu w złączach wielowarstwowych oraz zapisu na granicy pauzy. Dziesięć wpisów RK45 spełniło kryteria walidacji algebraicznej. W obliczeniach FEM z wieloma wątkami można oczekiwać zgodności numerycznej w sprawdzonym zakresie. Przy czterech wątkach uzyskano różnice rzędu precyzji maszynowej. Powtórzenia jednowątkowe były zgodne bitowo.
+**Wynik.** Testy obejmują trzy naprawy P1 i wykryte w trakcie prac błędy przekazywania stanu w złączach wielowarstwowych oraz zapisu na granicy pauzy. Dziesięć zmierzonych wariantów RK45 spełniło kryteria walidacji algebraicznej dla kodu z pomiaru. Po zmianie testu Rust wszystkie dziesięć wpisów w bieżącym rejestrze ponownie ma status `unvalidated`. W obliczeniach FEM z wieloma wątkami można oczekiwać zgodności numerycznej w sprawdzonym zakresie. Przy czterech wątkach uzyskano różnice rzędu precyzji maszynowej. Powtórzenia jednowątkowe były zgodne bitowo.
 
 ## Zakres potwierdzony bezpośrednio na sprzęcie
 
@@ -58,7 +58,7 @@ Ten poziom obejmuje makrospin w stałym polu, kontrolę energii Zeemana, kroku i
 - SHA-256 konfiguracji i obrazu narzędzi `f871d59479294334cca338d43547521dda89ccf72c64a68d21b364168659f328`.
 - SHA-256 pakietu dowodów `410722b91a89865172f29fd1b942a172b26ac6f081ea63610a7418f00f59f622`.
 - W zestawie Rust zarejestrowano 190 zaliczeń i 0 błędów. Dwie próby tworzące pomiary, pomijane przez zwykły zestaw, uruchomiono osobno.
-- Walidator sprawdził wszystkie 10 wpisów po ich dodaniu. Osobny test odczytu przez ponownie skompilowany program ma status `NOT VERIFIED`.
+- Walidator sprawdził komplet 10 wpisów na wersji pomiarowej. Nowy test sprawdza pakiet również po wyłączeniu historycznego powiązania.
 
 ## Statystyka termiczna
 
@@ -214,8 +214,10 @@ python3 -B scripts/resolve_llg_rk45_build_binding.py --repo-root . --verify-prom
 | Wcześniejsza | `91a6cd4ebba54c3d96c3beb7fcaa8c02` | `ef02e3fb68a04011a27a26914593097195c92813` | 190 |
 | Do rejestru | `ed4b5235dedb406aa6d8361b2506dd31` | `8d08cb03ae1ce15c56176692353b0614af1b70f8` | 190 |
 
-W obu przebiegach rejestr na wejściu nie zawierał jeszcze żadnej walidacji algebraicznej. Program poprawnie zgłosił `matched=0 total=10`. Po pierwszej aktualizacji rejestru kolejna próba zatrzymała się przed kompilacją. Atomowy zapis zmieniał uprawnienia na 0600 i uniemożliwiał odczyt przez użytkownika backendu. Po naprawie przetestowano zachowanie trybów 0644, 0640 i 0600, a następnie ponowiono pomiary z czystych źródeł. Tylko druga seria stanowi podstawę aktualnych wpisów.
+W obu przebiegach rejestr na wejściu nie zawierał jeszcze żadnej walidacji algebraicznej. Program poprawnie zgłosił `matched=0 total=10`. Po pierwszej aktualizacji rejestru kolejna próba zatrzymała się przed kompilacją. Atomowy zapis zmieniał uprawnienia na 0600 i uniemożliwiał odczyt przez użytkownika backendu. Po naprawie przetestowano zachowanie trybów 0644, 0640 i 0600, a następnie ponowiono pomiary z czystych źródeł. Druga seria jest podstawą zachowanego pakietu pomiarowego.
 
 Po aktualizacji na commicie `5f876e5486c55a819597b59986a61a74b0aca38c` walidator sprawdził wszystkie wpisy i zgodność skrótów z kodem. Narzędzie używane podczas kompilacji zwróciło poprawne skróty kodu i artefaktu dla zmierzonej konfiguracji i odrzuciło brak konfiguracji oraz inną konfigurację. Kontrole źródeł objęły 210 testów Pythona i 120 podprzypadków, osobno 77 testów fizyki oraz 158 testów narzędzi budowania. Sprawdzono również pięć map dokumentacji naukowej i manifest transferów FDM.
 
-**Ograniczenie weryfikacji.** Po publikacji dowodów nie powtórzono pełnej kompilacji ze względu na mały zapas miejsca na dysku fizycznym. Potwierdzeniem aktywacji w nowej aplikacji będzie wiersz `LLG_RK45_BUILD_BINDING matched=10 total=10` i pomyślne zakończenie powyższego profilu przy zgodnych źródłach i konfiguracji. Zmiana któregokolwiek z tych wejść wyłącza powiązanie. Ponowną kwalifikację trzeba wtedy oprzeć na nowych pomiarach.
+**Stan po kontroli CI.** Dwa zadania wykryły ten sam nieaktualny test tekstowy w `crates/fullmag-runner/src/lib.rs`. Test wymagał bezpośredniego wywołania funkcji GPU. Wspólny obiekt natywny rozstrzyga urządzenie na podstawie wybranego silnika. Test sprawdza teraz obie gałęzie i zastosowanie wybranego planu przy dopasowaniu i kontynuacji. Zmiana dotyczy modułu testów. Cały plik wchodzi jednak do identyfikatora wejść. Nowy skrót wynosi `4719e14bf51c7d1455565e90b3f3aa03db1b75062e010c5f022f45914172fe06`. Poprzedni pakiet został odrzucony dla nowych źródeł. Osobno naprawiono przygotowanie obrazu FEM CPU do CI, w którym APT odczytywał powtórzone puste wiersze z indeksu Intela jako pakiet bez nazwy. Zmiana zachowuje wszystkie wiersze zawierające dane.
+
+**Ograniczenie weryfikacji.** Mały zapas miejsca na fizycznym nośniku Docker uniemożliwił bezpieczne ponowienie pełnej kompilacji. Dla aktualnego kodu brak świeżego pomiaru i potwierdzenia aktywacji w aplikacji (`NOT VERIFIED`). Potrzebny jest przebieg z czystych źródeł, ponowne powiązanie kompletu dowodów i kolejna kompilacja. Potwierdzeniem aktywacji będzie wiersz `LLG_RK45_BUILD_BINDING matched=10 total=10` i pomyślne zakończenie powyższego profilu przy zgodnych źródłach i konfiguracji. Zmiana któregokolwiek z tych wejść wyłącza powiązanie. Ponowną kwalifikację trzeba wtedy oprzeć na nowych pomiarach.
