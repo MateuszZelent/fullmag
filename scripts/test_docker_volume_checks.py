@@ -877,6 +877,17 @@ class FrontendImportCheckTests(unittest.TestCase):
 
 
 class FrontendAntennaShellBoundaryTests(unittest.TestCase):
+    def test_dispatches_only_exact_fem_lagrange_cpu_scope(self):
+        scope = 'fem-lagrange-cpu-sweep-contracts'
+        recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
+                  f"--source-root '/selected' --scope '{scope}'")
+        result = self.dispatch(recipe)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        import json
+        self.assertEqual(json.loads(result.stdout), ['--source-root', '/selected', '--scope', scope])
+        for invalid in (recipe.replace(scope, scope + '-extra'), recipe + '; echo BAD'):
+            self.assertEqual(self.dispatch(invalid).returncode, 2)
+
     def dispatch(self, recipe):
         source = (Path(__file__).resolve().parent / 'just_storage_shell.sh').read_text(encoding='utf8')
         body = source.split('  *"scripts/docker_volume_checks.py"*)\n', 1)[1].split('\n    ;;', 1)[0]
