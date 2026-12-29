@@ -110,7 +110,8 @@ bitwise identity, while omitted seeds (`seed=None`) request `system_entropy` and
   `(seed, step, cell, stream)` (`thermal_field_add_into_step`, `thermal_field_add_into_soa`),
   supporting single-grid and variable-$\Delta z_l$ multilayer FP64 fixed-step Heun regardless of
   thread count.
-- **FDM GPU** uses cuRAND `Philox4x32-10` in both single-grid (`combine_effective_field_fp64_kernel`
+- **FDM GPU** uses cuRAND `Philox4x32-10` with a separate SplitMix64 key for every accepted
+  interval (`thermal_interval_key`), in both single-grid (`generate_thermal_noise_fp64_kernel`
   / `fp32`) and variable-$\Delta z_l$ multilayer FP64 Stratonovich Heun
   (`generate_multilayer_thermal_noise_fp64_kernel`) with SplitMix64 per-layer/step seed keys,
   per-cell `ms_field`/`alpha_field`, and zero warm-step H2D/D2H transfers.
@@ -240,6 +241,10 @@ configured in Python.
 
 (physics-thermal-noise-limitations)=
 ## Limitations
+
+Single-grid FDM GPU results at $T>0$ computed before 2026-12-22 used overlapping random words in
+consecutive intervals. They violate the covariance above, contain a spurious drift of the
+magnetization, and must be recomputed.
 
 Formal managed release qualification receipts remain pending (`validation_state = "unvalidated"`),
 and FEM GPU thermal support excludes `FP32`, adaptive stepping, and `Relaxation`/`Eigenmodes`. The

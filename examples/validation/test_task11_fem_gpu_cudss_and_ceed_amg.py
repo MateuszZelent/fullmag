@@ -43,6 +43,9 @@ for _p in (REPO_ROOT / "packages" / "fullmag-py" / "src", REPO_ROOT / "python"):
         sys.path.insert(0, str(_p))
 import fullmag as fm  # noqa: E402
 
+# These checks read the per-sample field files.
+os.environ.setdefault("FULLMAG_ARTIFACT_FIELD_STORAGE", "json")
+
 
 def find_fullmag_bin() -> str:
     candidates = [

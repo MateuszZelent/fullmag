@@ -303,8 +303,11 @@ of the resolved value, unchanged by this note:
    is represented by geometry or active masks, not by `Ms=0`.
 8. DMI interfaces between distinct materials are deferred to a separate physics
    note.
-9. Full RKKY runtime support is capability-gated. If authored RKKY cannot be
-   realized by the selected backend, the run is blocked.
+9. Active legacy `rkky` is rejected. Passing `execution="iec_v1"` explicitly
+   lowers it to one `interlayer_exchange` with zero biquadratic term. A named
+   nonmagnetic volume binds the physical gap to that same energy, with no
+   additional spin degrees of freedom. See the [constant IEC contract](1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md)
+   for the two execution modes and supported geometry.
 10. Exact through-thickness layers and structured in-plane meshing are odrębnymi
     własnościami; regionowa polityka rozmiaru nie gwarantuje żadnej z nich.
 11. A function field is a pointwise coefficient. FDM and FEM sample it at
@@ -625,6 +628,42 @@ where `(M_Ms)_ij = integral Ms(x) phi_i phi_j dV`. Solving an unweighted mass
 system and dividing its solution nodewise by `Ms_i` is not equivalent when
 `Ms` varies spatially. The lumped path may use the corresponding diagonal
 approximation `M_lumped,ii * Ms_i`.
+
+#### Lumped moment of a periodic node class
+
+For element-wise `Ms` the lumped diagonal is the magnetic moment of the node:
+
+```text
+W_i = sum_(e contains i) Ms_e integral_e phi_i dV        [A m^2]
+H_ex,i = -2 (K_A m)_i / (mu0 W_i)                        [A/m]
+```
+
+`W_i / M_lumped,i` is the volume-weighted mean of `Ms` around the node. It
+equals the material `Ms` away from an interface and depends on the shape of the
+adjacent elements on it. With periodic boundary conditions all nodes of a class
+`c` carry one degree of freedom, so the residual and the moment are both summed:
+
+```text
+H_ex,c = -2 sum_(i in c) (K_A m)_i / (mu0 W_c),   W_c = sum_(i in c) W_i
+```
+
+This scaling satisfies `delta E_ex = -mu0 sum_c W_c H_ex,c . delta m_c`.
+`Ms` of one representative node times the class volume replaces `W_c` only if
+all nodes of the class have the same `W_i / M_lumped,i`. A tetrahedral split
+breaks that at a two-material interface. In the six-tetrahedra rod of section
+4.5 the four interface nodes have 1100, 1000, 1000 and 900 kA/m, while the class
+mean is 1000 kA/m. The representative form makes the interface field 1/1.1 of
+its correct value at every resolution. The energy of a given `m` is unaffected,
+because it does not contain `Ms`, but the trajectory loses second-order
+convergence.
+
+CPU and CUDA both divide by `W_c`. The CUDA upload reduces `W_i` to
+`periodic_reduced_moment` and fails when the moment is missing, negative or not
+finite; `periodic_reduced_exchange_kernel` does not read nodal `Ms`. For nodal
+or uniform `Ms` both lanes use `W_i = Ms_r M_lumped,i` with the class
+representative `r`. Regression tests: `exchange_operator_contract.cpp` (class
+moment, also run in CI) and `periodic_two_material_interface_matches_cpu_on_cuda`
+in `exchange_contract.cpp` (node-by-node CUDA against CPU).
 
 Projection mode:
 
@@ -1143,12 +1182,16 @@ liczb do SI; nie ma automatycznej migracji, która zgadywałaby intencję.
 | `study.couplings.exchange.coupling_id` | `str \| None` | `None` | $1$ | None or the empty string selects the deterministic default id through coupling_id or default_id; a non-empty string is retained | coupling identity | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingIR.coupling_id` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.exchange` |
 | `study.couplings.exchange.enabled` | `bool` | `True` | $1$ | current lowering coerces by bool(value) rather than rejecting non-bool input; strict type validation is a current limitation | activation flag | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingIR.enabled` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.exchange` |
 | `study.couplings.exchange.capability_policy` | `Literal["require_runtime", "authored_only"]` | `"require_runtime"` | $1$ | any other token gives ValueError | runtime capability policy | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingIR.capability_policy` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.exchange` |
-| `study.couplings.rkky.source` | `object \| ObjectRegion \| CouplingEndpoint \| str` | `required` | $1$ | must resolve to CouplingEndpoint.surface with selector top/bottom/left/right/front/back; otherwise ValueError | source endpoint | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingIR.source` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
-| `study.couplings.rkky.target` | `object \| ObjectRegion \| CouplingEndpoint \| str` | `required` | $1$ | must resolve to CouplingEndpoint.surface with selector top/bottom/left/right/front/back; otherwise ValueError | target endpoint | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingIR.target` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
-| `study.couplings.rkky.J1` | `float` | `required` | $\mathrm{J/m^2}$ | must be finite; either sign is allowed; otherwise ValueError | bilinear RKKY surface density | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingParametersIR::Rkky.j1` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
-| `study.couplings.rkky.coupling_id` | `str \| None` | `None` | $1$ | None or the empty string selects the deterministic default id through coupling_id or default_id; a non-empty string is retained | coupling identity | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingIR.coupling_id` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
-| `study.couplings.rkky.enabled` | `bool` | `True` | $1$ | current lowering coerces by bool(value); strict type validation is a current limitation | activation flag | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingIR.enabled` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
-| `study.couplings.rkky.capability_policy` | `Literal["require_runtime", "authored_only"]` | `"require_runtime"` | $1$ | any other token gives ValueError | runtime capability policy | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingIR.capability_policy` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
+| `study.couplings.rkky.source` | `object \| ObjectRegion \| CouplingEndpoint \| str` | `required` | $1$ | a surface is required, with an axial face, auto_facing or marker:<name>. Execution requires facing surfaces | source endpoint | legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU | `CouplingIR.source` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
+| `study.couplings.rkky.target` | `object \| ObjectRegion \| CouplingEndpoint \| str` | `required` | $1$ | a surface is required, with an axial face, auto_facing or marker:<name>. Execution requires facing surfaces | target endpoint | legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU | `CouplingIR.target` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
+| `study.couplings.rkky.J1` | `float` | `required` | $\mathrm{J/m^2}$ | must be finite; either sign is allowed; otherwise ValueError | bilinear RKKY surface density | legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU | `Rkky.j1 or InterlayerExchange.j1` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
+| `study.couplings.rkky.coupling_id` | `str \| None` | `None` | $1$ | None or the empty string selects the deterministic default id through coupling_id or default_id; a non-empty string is retained | coupling identity | legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU | `CouplingIR.coupling_id` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
+| `study.couplings.rkky.enabled` | `bool` | `True` | $1$ | current lowering coerces by bool(value); strict type validation is a current limitation | activation flag | legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU | `CouplingIR.enabled` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
+| `study.couplings.rkky.capability_policy` | `Literal["require_runtime", "authored_only"]` | `"require_runtime"` | $1$ | any other token gives ValueError | runtime capability policy | legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU | `CouplingIR.capability_policy` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
+| `study.couplings.rkky.execution` | `str \| None` | `None` | $1$ | None preserves the legacy declaration. Only iec_v1 opts into execution | explicit bilinear conversion | multilayer FDM and FEM, CPU and GPU | `InterlayerExchange.binding.requested_kind` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
+| `study.couplings.rkky.spacer` | `str \| None` | `None` | $1$ | unique nonmagnetic conductor ID with iec_v1 and spacer_material | object filling the physical gap | multilayer FDM and FEM, CPU and GPU | `IecSpacerIR.object_id` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
+| `study.couplings.rkky.spacer_material` | `str \| None` | `None` | $1$ | nonempty with spacer, otherwise omitted | material label independent of J1 | multilayer FDM and FEM, CPU and GPU | `IecSpacerIR.material` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
+| `study.couplings.rkky.spacer_thickness_m` | `float \| None` | `None` | $\mathrm{m}$ | positive finite with spacer, matching the measured gap to 1e-15 m | optional nominal thickness | multilayer FDM and FEM, CPU and GPU | `IecSpacerIR.thickness_m` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky` |
 | `study.couplings.interlayer_exchange.source` | `object \| ObjectRegion \| CouplingEndpoint \| str` | `required` | $1$ | must resolve to CouplingEndpoint.surface with selector top/bottom/left/right/front/back; otherwise ValueError | source endpoint | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingIR.source` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.interlayer_exchange` |
 | `study.couplings.interlayer_exchange.target` | `object \| ObjectRegion \| CouplingEndpoint \| str` | `required` | $1$ | must resolve to CouplingEndpoint.surface with selector top/bottom/left/right/front/back; otherwise ValueError | target endpoint | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingIR.target` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.interlayer_exchange` |
 | `study.couplings.interlayer_exchange.J1` | `float` | `required` | $\mathrm{J/m^2}$ | must be finite; either sign is allowed; otherwise ValueError | bilinear interlayer surface density | authored IR on FDM/FEM CPU/GPU; runtime capability-gated | `CouplingParametersIR::InterlayerExchange.j1` | `packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.interlayer_exchange` |
@@ -1491,8 +1534,59 @@ i wynosi <=0,005. Defekt normy <=1e-10, względny przyrost energii między
 krokami <=1e-10. To kryteria kwalifikacji, a nie deklaracja uzyskanego wyniku;
 zmierzone wartości i ewentualne odmowy należą do raportu audytu.
 
-Wariant FullMagValid z publicznego DSL zachowuje geometrię, parametry i rozwiązanie
-analityczne powyżej. W FDM `realization_policy="inherit"` wyznacza materiał
+Powyższy problem mierzy zbieżność operatora w każdym materiale osobno. Nie sprawdza
+sprzężenia przez interfejs: z symetrii $\partial_x\theta(L/2)=0$, więc strumień wymiany
+$A\,\partial_x\theta$ znika tam dla każdej wartości współczynnika na ścianie, a równy stosunek
+$A/M_s$ ukrywa zamianę materiałów. Dlatego wariant FullMagValid używa innego rozwiązania.
+
+#### Mod własny pręta z obciążonym interfejsem (FullMagValid)
+
+Wariant FullMagValid z publicznego DSL zachowuje geometrię pręta, $\alpha=0{,}5$
+i $\gamma=2{,}211\times10^5\,\mathrm{m/(A\,s)}$. Lewa połowa ma
+$A_1=26\,\mathrm{pJ/m}$, $M_{s1}=0{,}8\,\mathrm{MA/m}$, a prawa $A_2=13\,\mathrm{pJ/m}$,
+$M_{s2}=1{,}2\,\mathrm{MA/m}$. Dla $\mathbf m=(\cos\theta,\sin\theta,0)$ czyste tłumienie daje
+ścisłe równanie liniowe w każdej połowie:
+
+$$
+\partial_t\theta=D_i\,\partial_{xx}\theta,\qquad
+D_i=\frac{\alpha\gamma}{1+\alpha^2}\,\frac{2A_i}{\mu_0M_{s,i}}.
+$$
+
+Na końcach $\partial_x\theta=0$, a w $x=L/2$ ciągłe są $\theta$ oraz $A\,\partial_x\theta$.
+Mod o wspólnym tempie zaniku $\lambda$ ma postać
+
+$$
+\theta(x,t)=a_0e^{-\lambda t}\begin{cases}\cos k_1x,&x<L/2\\ B\cos k_2(L-x),&x>L/2\end{cases},
+\qquad k_i=\sqrt{\lambda/D_i},\quad B=\frac{\cos(k_1L/2)}{\cos(k_2L/2)}.
+$$
+
+Ciągłość strumienia wyznacza $\lambda$ jako pierwszy dodatni pierwiastek
+$A_1k_1\tan(k_1L/2)+A_2k_2\tan(k_2L/2)=0$, z $k_2L/2\in(\pi/2,\pi)$. Dla podanych
+parametrów $\lambda=5{,}710\times10^9\,\mathrm{s^{-1}}$ i $B=-1{,}128$, a $a_0$ dobrano tak,
+że $\max|\theta|=0{,}2$. Pochodna $k_1\sin(k_1L/2)$ wynosi 90% największej możliwej wartości
+$k_1$, więc wynik zależy bezpośrednio od współczynnika na ścianie.
+
+Pole mierzymy w składowej stycznej, która wytwarza moment siły. Ponieważ cały mod zanika
+w jednym tempie, $H_t=-\lambda\theta(1+\alpha^2)/(\alpha\gamma)$ w obu materiałach i jest ciągłe na
+interfejsie. Składowa wzdłuż $\mathbf m$ ma tam skok i nie działa na magnetyzację. Jej
+udział obejmuje energia
+$E_\mathrm{ex}=w^2\int A(\partial_x\theta)^2\,dx$. Amplitudę wyznacza rzut z wagą $M_s$,
+ponieważ mody własne są ortogonalne z tą wagą.
+
+Przebieg obejmuje 7000 kroków RK4 po 25 fs, czyli 175 ps, około jednego czasu zaniku. Krok spełnia warunek
+planera FEM ($35\,\mathrm{fs}$ przy $h_{\min}=2\,\mathrm{nm}$). Dla $N_x=32$ obowiązują
+względne granice: energia 0,004, pole 0,002, amplituda 0,003. Błąd amplitudy na siatkach
+8/16/32 musi maleć z rzędem co najmniej 1,8. Defekt normy nie może przekroczyć
+$10^{-10}$ dla FP64 i $10^{-6}$ dla FP32. Wariant FDM GPU FP32 jest domyślnie wyłączony,
+ponieważ planer nie dopuszcza FP32 na CUDA z osiami okresowymi. Granice zapisuje `scenario.yaml`.
+
+Test `scripts/test_fullmagvalid_mutations.py` rozwiązuje ten sam problem niezależnym kodem NumPy.
+Poprawna realizacja FDM i FEM mieści się w granicach. Odrzucane są: średnia arytmetyczna
+na ścianie, sprzężenie osłabione o 10%, brak sprzężenia, tempo zaniku zmienione o 2%, pole
+zmienione o 1% oraz pominięcie $A_2$ albo $M_{s2}$. To dowód czułości kryteriów, a nie
+kwalifikacja ścieżek Fullmaga.
+
+W FDM `realization_policy="inherit"` wyznacza materiał
 w środkach komórek po obu stronach interfejsu. W FEM `realization_policy="conformal"`
 wymaga granicy na ścianach elementów. FEM stosuje diagonalną macierz masy P1
 (lumped moment). W obu przypadkach `material_transition(kind="sharp")`
@@ -1795,6 +1889,7 @@ must include:
 | FullMagValid | `testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py` | `periodic_rod_mesh` | Six conformal P1 tetrahedra per segment with periodic transverse nodes. |
 | FullMagValid | `testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/observables.py` | `_fem_quadrature` | Volume weights and sharp material checks on the executed mesh. |
 | FullMagValid | `scripts/test_fullmagvalid_study_variants.py` | `class StudyVariantTests` | Lower generated FDM and FEM variants to ProblemIR and compare topology and samples. |
+| FullMagValid | `scripts/test_fullmagvalid_mutations.py` | `class MutationTests` | Show that the acceptance limits reject wrong interface, material and rate realizations. |
 | Python API | `packages/fullmag-py/src/fullmag/model/structure.py` | `class ObjectRegion` | owner-scoped region i `mesh_policy` |
 | ProblemIR | `crates/fullmag-ir/src/model.rs` | `RegionMeshPolicyIR` | typowane cztery pola polityki |
 | Walidacja IR | `crates/fullmag-ir/src/lib.rs` | `validate_region_mesh_policy` | skończoność, dodatniość i order |
@@ -1850,6 +1945,8 @@ must include:
 | FEM observables | `backends/fem/core/fem_element_quadrature_material.cpp` | `ms_weighted_aos3_average_reduction_for_element_set` | Exact P1/DG0 moment reduction over the selected active elements, independent of shared interface nodes. |
 | FEM object ownership | `crates/fullmag-runner/src/native_fem/object_average.rs` | `object_element_indices` | Resolve object element selectors before native marker normalization. |
 | FEM mass policy import | `backends/fem/cpu/mfem/interactions/exchange.cpp` | `initialize_exchange_plan_fields` | Preserve requested consistent-mass policy independently of MFEM availability; no operator or stepping capability is added. |
+| FEM class moment | `backends/fem/gpu/cuda/exchange/exchange_operator.cpp` | `build_gpu_exchange_periodic_reduced_csr` | Sums the exchange stiffness and the lumped magnetic moment over periodic node classes. |
+| FEM CUDA periodic exchange | `backends/fem/gpu/cuda/exchange/exchange_kernels.cu` | `periodic_reduced_exchange_kernel` | Divides the class residual by the class moment in A m^2. |
 | FEM shared-node regression fixture | `backends/fem/tests/element_dg0_workflow_contract.cpp` | `make_dg0_shared_node_plan` | Analytical ABI regression with unequal volumes: selected elements give 0.5; the induced node set gives 9/14. The initial-state average contract runs separately from MFEM dynamics in CI. |
 | FEM Ms regressions | `crates/fullmag-plan/src/tests.rs` | `fem_spin_transport_ms_realization_admits_only_the_scalar_torque_coefficient` | Planner rejection table for transport with spatial `Ms`. |
 | CPU observation FFT | `crates/fullmag-engine/src/fdm/shared/problem.rs` | `observable_demag_field_with_workspace` | Full-domain stray field with reusable observation scratch and spectra. |

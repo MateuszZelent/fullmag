@@ -152,7 +152,7 @@ services:
       # variables admitted from the host environment; do not replace this
       # allowlist with an ambient environment passthrough.
       FULLMAG_MIXED_P1_DEVICE: ${FULLMAG_MIXED_P1_DEVICE:-gpu}
-      FULLMAG_ARTIFACT_FIELD_STORAGE: ${FULLMAG_ARTIFACT_FIELD_STORAGE:-json}
+      FULLMAG_ARTIFACT_FIELD_STORAGE: ${FULLMAG_ARTIFACT_FIELD_STORAGE:-single}
       FULLMAG_REPO_ROOT: /opt/fullmag/source
       FULLMAG_RUNTIME_PACKAGE_ROOT: /opt/fullmag/package
       FULLMAG_PACKAGE_PROVENANCE: /opt/fullmag/control/backend/runtime-provenance.json

@@ -26,7 +26,8 @@ bool gpu_rk_add_direct_torques(
     cudaStream_t stream,
     int n,
     double evaluation_time_s,
-    std::string &reason);
+    std::string &reason,
+    bool incoming = false);
 
 bool gpu_copy_direct_spin_torque(
     Context &ctx,

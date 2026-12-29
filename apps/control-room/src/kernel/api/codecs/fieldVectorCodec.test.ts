@@ -770,3 +770,18 @@ describe("decodeFieldVector", () => {
     expect(decoded.valueCount).toBe(24);
   });
 });
+
+it("keeps the negotiated Bernstein sample scope and MFEM digest in FMVP v3 and v5", () => {
+  const scopeKind = "bernstein_p2_midpoints_v1", scopeId = "sha256:" + "b".repeat(64);
+  const fields = { scopeKind, scopeId, indexing: 1, nodeIndices: [0, 5] };
+  const v3 = decodeFieldVector(makeFieldVectorV3Buffer({ ...fields, values: [0, 0, 0, 1, 0, 0] }));
+  const v5 = decodeFieldVector(makeFieldVectorV5Buffer({
+    ...fields, quantityId: "analysis:frequency-response:frequency-0000",
+    values: [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+  }));
+  for (const field of [v3, v5]) {
+    expect(field.scopeKind).toBe(scopeKind);
+    expect(field.scopeId).toBe(scopeId);
+    expect(Array.from(field.nodeIndices ?? [])).toEqual([0, 5]);
+  }
+});

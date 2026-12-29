@@ -10,11 +10,11 @@ timeout_s: 86400
 inputs:
   - input_id: sp4_nist_ref
     path: references/sp4_reference.json
-    sha256: "ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c"
+    sha256: ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c
     description: "NIST muMAG Standard Problem #4 Field 1 OOMMF reference zero-crossing time and equilibrium S-state averages."
   - input_id: sp4_s_state_ovf
     path: references/sp4_s_state.ovf
-    sha256: "d5061183fac16d9c34a1d368299a9489437da6559a4ca4bbd4d80615a454b3cd"
+    sha256: d5061183fac16d9c34a1d368299a9489437da6559a4ca4bbd4d80615a454b3cd
     description: "NIST muMAG Standard Problem #4 equilibrium Stage 1 S-state 3D unit magnetization field (OVF 2.0, 128x32x1)."
 steps:
   - step_id: solve
@@ -23,7 +23,7 @@ assertions:
   - assertion_id: solver_ok
     step_id: solve
     kind: solver.completed
-    description: "Solver variant completes both stages with verified all-stage provenance and zero GPU fallback."
+    description: Solver variant completes both stages with verified all-stage provenance and zero GPU fallback.
   - assertion_id: s_state_field3d
     step_id: solve
     kind: field3d.close
@@ -43,21 +43,23 @@ assertions:
     metric: mx
     unit: "1"
     baseline_source: oracle_mumax3
-    max_rel_l2: 0.08
-    max_linf: 0.2
-    max_switch_time_err_s: 2.5e-11
+    max_rel_l2: 0.02
+    max_linf: 0.05
+    max_switch_time_err_s: 1.5e-12
     min_domain_coverage: 0.98
-    description: "Longitudinal <mx(t)> switching trajectory and zero-crossing shift (<= 25 ps) match MuMax3 Oracle."
+    discretization_limits: {"fem":{"max_rel_l2":0.04,"max_linf":0.1,"max_switch_time_err_s":2.5e-12}}
+    description: "Longitudinal <mx(t)> trajectory and zero crossing match MuMax3."
   - assertion_id: my_switching_trajectory
     step_id: solve
     kind: series.close
     metric: my
     unit: "1"
     baseline_source: oracle_mumax3
-    max_rel_l2: 0.1
-    max_linf: 0.25
+    max_rel_l2: 0.05
+    max_linf: 0.08
     min_domain_coverage: 0.98
-    description: "Transverse <my(t)> domain-wall chirality and ringdown trajectory match MuMax3 Oracle."
+    discretization_limits: {"fem":{"max_rel_l2":0.2,"max_linf":0.2}}
+    description: "Transverse <my(t)> chirality and ringdown match MuMax3. FEM accumulates more phase error after 0.5 ns."
   - assertion_id: mx_zero_crossing_nist
     step_id: solve
     kind: numeric.close
@@ -65,11 +67,12 @@ assertions:
       artifact: observables.json
       field: t_mx_zero_s
     reference:
-      sha256: "ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c"
+      sha256: ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c
       field: t_mx_zero_s
       source: nist-mumag-sp4-field1
     norm: abs
     unit: s
-    atol: 2.5e-11
+    atol: 1.5e-12
     rtol: 0
-    description: "First <mx(t)> = 0 switching time agrees with NIST OOMMF SP4 Field 1 reference within 25 ps."
+    discretization_limits: {"fem":{"atol":2.5e-12}}
+    description: "First <mx(t)> = 0 agrees with the NIST OOMMF Field 1 reference (138.42 ps)."

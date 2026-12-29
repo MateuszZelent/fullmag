@@ -280,19 +280,6 @@ pub fn compute_boundary_geometry_periodic(
         }
     }
 
-    // ── Sparse demag correction (ΔN precomputation) ──
-    let (demag_corr_target_idx, demag_corr_source_idx, demag_corr_tensor, demag_corr_stencil_size) =
-        compute_sparse_demag_correction(
-            &volume_fraction,
-            nx as usize,
-            ny as usize,
-            nz as usize,
-            dx,
-            dy,
-            dz,
-            periodic,
-        );
-
     BoundaryGeometryIR {
         volume_fraction,
         face_link_xp,
@@ -307,10 +294,12 @@ pub fn compute_boundary_geometry_periodic(
         delta_ym,
         delta_zp,
         delta_zm,
-        demag_corr_target_idx,
-        demag_corr_source_idx,
-        demag_corr_tensor,
-        demag_corr_stencil_size,
+        // T0 already weights the FFT source. T1 would need a separate
+        // subcell near-field integral minus the coarse field (note 0550).
+        demag_corr_target_idx: Vec::new(),
+        demag_corr_source_idx: Vec::new(),
+        demag_corr_tensor: Vec::new(),
+        demag_corr_stencil_size: 0,
     }
 }
 
@@ -453,198 +442,4 @@ pub fn cylinder_hole_sdf(
         // CSG difference: inside outer AND outside inner
         sdf_outer.max(-sdf_inner)
     }
-}
-
-/// Stencil radius for sparse demag correction (cells).
-/// Each boundary target cell considers sources within ±CORR_RADIUS in each axis.
-const CORR_RADIUS: i32 = 3;
-
-/// Compute sparse demag correction tensors ΔN for boundary cells.
-///
-/// The FFT demag path already applies φ-weighted packing (M_eff = φ·Ms·m),
-/// but this introduces an error because the Newell convolution kernel N(r)
-/// was precomputed assuming unit occupancy. The correction is:
-///
-///   ΔH_i(t) = -Ms ∑_s ΔN_ij(t,s) · m_j(s)
-///
-/// where `ΔN_ij(t,s) = (φ_t · φ_s - 1) · N_ij(r_{ts})` for cell pairs
-/// involving at least one boundary cell.
-///
-/// Returns `(target_idx, source_idx, tensor, stencil_size)` in the format
-/// expected by the CUDA `demag_boundary_correction_fp64_kernel`:
-/// - `target_idx[target_count]` — flat cell indices of boundary targets
-/// - `source_idx[target_count × stencil_size]` — flat cell indices of sources per target
-///   (-1 for unused slots)
-/// - `tensor[target_count × stencil_size × 6]` — ΔN components (xx,yy,zz,xy,xz,yz)
-/// - `stencil_size` — max sources per target
-fn compute_sparse_demag_correction(
-    volume_fraction: &[f64],
-    nx: usize,
-    ny: usize,
-    nz: usize,
-    dx: f64,
-    dy: f64,
-    dz: f64,
-    periodic: [bool; 3],
-) -> (Vec<i32>, Vec<i32>, Vec<f64>, u32) {
-    let phi_thr_lo = 0.001; // cells with φ < this are empty
-    let phi_thr_hi = 0.999; // cells with φ > this are fully interior
-
-    // Identify boundary cells: 0 < φ < 1 (not empty, not fully interior)
-    let boundary_cells: Vec<usize> = (0..volume_fraction.len())
-        .filter(|&i| volume_fraction[i] > phi_thr_lo && volume_fraction[i] < phi_thr_hi)
-        .collect();
-
-    if boundary_cells.is_empty() {
-        return (vec![], vec![], vec![], 0);
-    }
-
-    // Compute the Newell kernel on the padded grid.
-    // We only need values up to CORR_RADIUS displacement, so use a small grid.
-    let kr = CORR_RADIUS as usize + 1; // need indices 0..CORR_RADIUS in positive octant
-    let nk = fullmag_fdm_demag::newell::compute_newell_kernels(kr, kr, kr, dx, dy, dz);
-    let kpx = nk.px;
-    let kpy = nk.py;
-    let kidx = |x: usize, y: usize, z: usize| -> usize { z * kpy * kpx + y * kpx + x };
-
-    // Look up N_ij at displacement (di, dj, dk) using octant symmetry encoded in the padded grid.
-    // The padded grid has size (2*nx_kern, 2*ny_kern, 2*nz_kern) with octant-reflected values.
-    let n_lookup = |di: i32, dj: i32, dk: i32| -> [f64; 6] {
-        let ax = di.unsigned_abs() as usize;
-        let ay = dj.unsigned_abs() as usize;
-        let az = dk.unsigned_abs() as usize;
-        if ax >= kpx / 2 || ay >= kpy / 2 || az >= nk.pz / 2 {
-            return [0.0; 6]; // outside kernel grid → negligible
-        }
-        // Map signed displacement to padded index:
-        // positive → index is the displacement itself
-        // negative → index is padded_size - |displacement|
-        let ix = if di >= 0 { ax } else { kpx - ax };
-        let iy = if dj >= 0 { ay } else { kpy - ay };
-        let iz = if dk >= 0 { az } else { nk.pz - az };
-        let p = kidx(ix, iy, iz);
-        [
-            nk.n_xx[p], nk.n_yy[p], nk.n_zz[p], nk.n_xy[p], nk.n_xz[p], nk.n_yz[p],
-        ]
-    };
-
-    // Build the stencil: for each boundary target, collect all sources within ±CORR_RADIUS
-    // that are active (φ > 0) and where the correction is non-negligible.
-    let stencil_diam = (2 * CORR_RADIUS + 1) as usize;
-    let max_stencil_size = stencil_diam * stencil_diam * stencil_diam;
-
-    // First pass: compute actual stencil entries per target to determine stencil_size
-    struct CorrEntry {
-        target: i32,
-        sources: Vec<i32>,
-        tensors: Vec<[f64; 6]>,
-    }
-
-    let cell_idx = |x: usize, y: usize, z: usize| -> usize { x + nx * (y + ny * z) };
-
-    let mut entries: Vec<CorrEntry> = Vec::with_capacity(boundary_cells.len());
-    let mut actual_max_stencil = 0usize;
-
-    for &t_flat in &boundary_cells {
-        let tz = t_flat / (nx * ny);
-        let ty = (t_flat % (nx * ny)) / nx;
-        let tx = t_flat % nx;
-        let phi_t = volume_fraction[t_flat];
-
-        let mut sources = Vec::with_capacity(max_stencil_size);
-        let mut tensors = Vec::with_capacity(max_stencil_size);
-
-        for dk in -CORR_RADIUS..=CORR_RADIUS {
-            let sz_raw = tz as i32 + dk;
-            let sz = if periodic[2] {
-                sz_raw.rem_euclid(nz as i32)
-            } else if sz_raw < 0 || sz_raw >= nz as i32 {
-                continue;
-            } else {
-                sz_raw
-            };
-            for dj in -CORR_RADIUS..=CORR_RADIUS {
-                let sy_raw = ty as i32 + dj;
-                let sy = if periodic[1] {
-                    sy_raw.rem_euclid(ny as i32)
-                } else if sy_raw < 0 || sy_raw >= ny as i32 {
-                    continue;
-                } else {
-                    sy_raw
-                };
-                for di in -CORR_RADIUS..=CORR_RADIUS {
-                    let sx_raw = tx as i32 + di;
-                    let sx = if periodic[0] {
-                        sx_raw.rem_euclid(nx as i32)
-                    } else if sx_raw < 0 || sx_raw >= nx as i32 {
-                        continue;
-                    } else {
-                        sx_raw
-                    };
-                    if di == 0 && dj == 0 && dk == 0 {
-                        continue;
-                    } // self-term handled by FFT
-
-                    let s_flat = cell_idx(sx as usize, sy as usize, sz as usize);
-                    if s_flat == t_flat {
-                        continue;
-                    }
-                    let phi_s = volume_fraction[s_flat];
-                    if phi_s < phi_thr_lo {
-                        continue;
-                    } // empty cell
-
-                    let correction_factor = phi_t * phi_s - 1.0;
-                    if correction_factor.abs() < 1e-12 {
-                        continue;
-                    } // no correction needed
-
-                    let n_raw = n_lookup(di, dj, dk);
-                    let dn = [
-                        correction_factor * n_raw[0],
-                        correction_factor * n_raw[1],
-                        correction_factor * n_raw[2],
-                        correction_factor * n_raw[3],
-                        correction_factor * n_raw[4],
-                        correction_factor * n_raw[5],
-                    ];
-
-                    sources.push(s_flat as i32);
-                    tensors.push(dn);
-                }
-            }
-        }
-
-        if !sources.is_empty() {
-            actual_max_stencil = actual_max_stencil.max(sources.len());
-            entries.push(CorrEntry {
-                target: t_flat as i32,
-                sources,
-                tensors,
-            });
-        }
-    }
-
-    if entries.is_empty() {
-        return (vec![], vec![], vec![], 0);
-    }
-
-    let stencil_size = actual_max_stencil as u32;
-    let target_count = entries.len();
-
-    // Flatten into the CSR-like format expected by the CUDA kernel
-    let mut target_idx = Vec::with_capacity(target_count);
-    let mut source_idx = vec![-1i32; target_count * stencil_size as usize];
-    let mut tensor = vec![0.0f64; target_count * stencil_size as usize * 6];
-
-    for (row, entry) in entries.iter().enumerate() {
-        target_idx.push(entry.target);
-        for (col, (&src, dn)) in entry.sources.iter().zip(entry.tensors.iter()).enumerate() {
-            source_idx[row * stencil_size as usize + col] = src;
-            let base = (row * stencil_size as usize + col) * 6;
-            tensor[base..base + 6].copy_from_slice(dn);
-        }
-    }
-
-    (target_idx, source_idx, tensor, stencil_size)
 }

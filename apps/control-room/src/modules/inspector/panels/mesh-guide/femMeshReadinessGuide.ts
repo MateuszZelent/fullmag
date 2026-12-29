@@ -1158,8 +1158,10 @@ export function evaluateFemMeshReadinessGuide(
   const qualityGatesOuter = asRecord(input.qualityGates);
   const gatesRecord =
     asRecord(qualityGatesOuter?.gates) ?? qualityGatesOuter;
-  const rawChecks = Array.isArray(gatesRecord?.checks)
-    ? gatesRecord.checks
+  const quadratic = gatesRecord?.geometry_order === 2;
+  const checksSource = quadratic ? asRecord(gatesRecord.corner_gates) : gatesRecord;
+  const rawChecks = Array.isArray(checksSource?.checks)
+    ? checksSource.checks
     : [];
   const parsedChecks: Array<{ id: string; status: string; value: string }> = [];
   for (const item of rawChecks) {
@@ -1253,7 +1255,7 @@ export function evaluateFemMeshReadinessGuide(
       };
     }
 
-    if (parsedChecks.length === 0) {
+    if (quadratic || parsedChecks.length === 0) {
       return {
         actionLabel: "Open Quality Statistics",
         actionTarget: {
@@ -1261,8 +1263,9 @@ export function evaluateFemMeshReadinessGuide(
           selection: buildMeshQualitySelection(),
           tab: "mesh",
         },
-        detail:
-          "Shared-domain mesh is built. Open Mesh Quality to inspect SICN, Gamma, and characteristic size histograms.",
+        detail: quadratic
+          ? "Per-cell Tet10 Jacobian bounds are unavailable. SICN and gamma describe corner tetrahedra."
+          : "Shared-domain mesh is built. Open Mesh Quality to inspect SICN, Gamma, and characteristic size histograms.",
         id: "quality-gates",
         optional: true,
         parameterChips: [
@@ -1270,7 +1273,7 @@ export function evaluateFemMeshReadinessGuide(
         ],
         status: "recommended",
         statusLabel: "Inspect",
-        summary: "Inspect element quality distributions",
+        summary: quadratic ? "Curved cell orientation unverified" : "Inspect element quality distributions",
         title: "6. Mesh Quality Gates & Inspection",
       };
     }

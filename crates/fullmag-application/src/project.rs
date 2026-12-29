@@ -204,7 +204,7 @@ impl OpaqueDocument {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpaqueAsset {
     path: String,
-    bytes: Vec<u8>,
+    bytes: std::sync::Arc<Vec<u8>>,
     media_type: Option<String>,
 }
 
@@ -223,7 +223,7 @@ impl OpaqueAsset {
         }
         Ok(Self {
             path,
-            bytes: bytes.into(),
+            bytes: std::sync::Arc::new(bytes.into()),
             media_type,
         })
     }
@@ -234,6 +234,11 @@ impl OpaqueAsset {
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Share immutable asset bytes with the durable publication without copying.
+    pub fn shared_bytes(&self) -> std::sync::Arc<Vec<u8>> {
+        std::sync::Arc::clone(&self.bytes)
     }
 
     pub fn media_type(&self) -> Option<&str> {

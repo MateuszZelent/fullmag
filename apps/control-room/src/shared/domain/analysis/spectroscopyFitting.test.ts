@@ -65,6 +65,32 @@ describe("spectroscopyFitting", () => {
     expect(spec.powerAbs).toEqual([12.5, 25.0]);
   });
 
+  it("keeps an unwrapped phase supplied with a polar-only response", () => {
+    const spec = extractComplexSusceptibility({
+      points: [{ frequency_hz: 1e9, response_amplitude: 1, response_phase: 7 }],
+    });
+    expect(spec.phaseRad).toEqual([7]);
+  });
+
+  it("uses the phase of the selected complex susceptibility and the applied-field sign", () => {
+    const spec = extractComplexSusceptibility({
+      susceptibility_tensor_provenance: {
+        kind: "drive_projected_si_susceptibility",
+        basis: "applied_field_a_per_m",
+        volume_weighted: true,
+      },
+      points: [
+        { frequency_hz: 2e9, susceptibility_tensor: [[0, -3]], response_phase: 1.25 },
+        { frequency_hz: 3e9, susceptibility_tensor: [[-1, 1]], response_phase: 0 },
+      ],
+    });
+    expect(spec.phaseRad[0]).toBeCloseTo(-Math.PI / 2);
+    expect(spec.phaseRad[1]).toBeCloseTo(3 * Math.PI / 4);
+    expect(spec.powerAbsKind).toBe("relative_omega_chi_imag");
+    expect(spec.powerAbs[0]).toBeCloseTo(12 * Math.PI);
+    expect(spec.powerAbs[1]).toBeCloseTo(-6 * Math.PI);
+  });
+
   it("keeps the signed dominant component of a full Cartesian SI tensor", () => {
     const spec = extractComplexSusceptibility({
       points: [{ frequency_hz: 4e9, susceptibility_tensor: [
@@ -521,5 +547,19 @@ describe("spectroscopyFitting", () => {
     );
     expect(ant.chiImag[0]).toBeLessThan(0);
     expect(ant.powerAbs[0]).toBeGreaterThan(0);
+
+    // Symmetric negative-going exp(+i*omega*t) absorption peak yields canonical |q| -> Infinity (not q = 0).
+    const fTrue = 10.0e9;
+    const gTrue = 0.25e9;
+    const freqsHz = Array.from({ length: 101 }, (_, i) => (8.0 + i * 0.04) * 1e9);
+    const negChiImag = freqsHz.map((f) => {
+      const df = f - fTrue;
+      return (-3.2 * gTrue * gTrue) / (df * df + gTrue * gTrue);
+    });
+    const negFit = fitResonancePeak(freqsHz, negChiImag, [8.5e9, 11.5e9], "fano");
+    expect(negFit.converged).toBe(true);
+    expect(negFit.fResHz).toBeCloseTo(fTrue, -5);
+    expect(negFit.fwhmHz).toBeCloseTo(2 * gTrue, -5);
+    expect(negFit.fanoQ).toBe(Number.POSITIVE_INFINITY);
   });
 });

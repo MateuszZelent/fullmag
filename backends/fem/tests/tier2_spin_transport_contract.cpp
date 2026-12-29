@@ -42,6 +42,8 @@ int main()
 #else
 
 #include "context.hpp"
+#include "cpu/mfem/integrators/rk_stage_rhs.hpp"
+#include "cpu/mfem/interactions/stt.hpp"
 #if FULLMAG_HAS_CUDA_RUNTIME
 #include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
 #endif
@@ -694,6 +696,44 @@ void test_broken_h1_mixing_sml_cpu_gpu_parity_and_residency()
                 std::fprintf(stderr, "FAIL: tier2 RK step %d failed (gpu=%d): %s\n", s, gpu ? 1 : 0, err ? err : "");
                 std::exit(1);
             }
+        }
+
+        if (!gpu) {
+            // A snapshot must solve at the observed state using an independent
+            // session, even if the cached torque is stale.
+            auto &ctx = bg.ptr->context;
+            auto &transport = ctx.tier2_spin_transport;
+            const auto session = transport.session;
+            const auto solve_count = transport.solve_count;
+            const auto torque = transport.torque_g_xyz_per_s;
+            fullmag_fem_step_stats snapshot{};
+            check(fullmag_fem_backend_snapshot_stats(bg.ptr, &snapshot) == FULLMAG_FEM_OK,
+                  "tier2 snapshot");
+            fullmag::fem::SttWorkspace scratch;
+            fullmag::fem::prepare_stt_workspace(
+                scratch, ctx.state.m_xyz.size(), ctx.mesh.n_nodes);
+            std::vector<double> rhs;
+            double expected_max = 0.0;
+            fullmag::fem::compose_rk_rhs_from_fields(
+                ctx, ctx.state.m_xyz, ctx.effective_field.h_xyz, ctx.state.current_time,
+                scratch, rhs, expected_max);
+            check_near_rel(snapshot.max_rhs_amplitude, expected_max, 1.0e-8, 1.0e-8,
+                           "tier2 snapshot includes current torque");
+            check(transport.session == session && transport.solve_count == solve_count &&
+                      transport.torque_g_xyz_per_s == torque,
+                  "tier2 snapshot preserves live session and cached outputs");
+            std::fill(transport.torque_g_xyz_per_s.begin(), transport.torque_g_xyz_per_s.end(), 0.0);
+            fullmag_fem_step_stats stale_snapshot{};
+            check(fullmag_fem_backend_snapshot_stats(bg.ptr, &stale_snapshot) == FULLMAG_FEM_OK,
+                  "tier2 snapshot with stale cached torque");
+            check_near_rel(stale_snapshot.max_rhs_amplitude, snapshot.max_rhs_amplitude,
+                           1.0e-8, 1.0e-8, "tier2 snapshot resamples instead of using stale torque");
+            check(transport.session == session && transport.solve_count == solve_count &&
+                      std::all_of(transport.torque_g_xyz_per_s.begin(),
+                                  transport.torque_g_xyz_per_s.end(),
+                                  [](double value) { return value == 0.0; }),
+                  "tier2 snapshot restores stale cache without changing live session");
+            transport.torque_g_xyz_per_s = torque;
         }
 
         if (gpu) {

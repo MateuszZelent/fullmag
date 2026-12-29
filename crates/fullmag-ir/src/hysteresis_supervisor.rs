@@ -842,6 +842,12 @@ pub struct PlannedHysteresisSupervisorIR {
     pub thermal_kick_qualified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal_kick_unavailable_reason: Option<String>,
+    /// Whether the lane can compute the smallest energy-Hessian eigenvalue, the
+    /// only basis for a `minimum_certified` outcome and for Stage B thermal kicks.
+    #[serde(default)]
+    pub stability_test_qualified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability_test_unavailable_reason: Option<String>,
     pub energy_lyapunov_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub energy_lyapunov_disabled_reason: Option<String>,

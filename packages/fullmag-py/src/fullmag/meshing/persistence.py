@@ -42,6 +42,7 @@ from ._gmsh_extraction import _derive_facet_roles
 from ._gmsh_infra import _import_meshio
 from ._gmsh_types import (
     MeshData,
+    OccGeometryBuild,
     _canonical_marker_array,
     MeshQualityReport,
     MeshRealizationReport,
@@ -56,6 +57,7 @@ from ._gmsh_types import (
     _certificate_payload_sha256,
     _mint_trusted_native_preflight_receipt_proof,
 )
+from ._quadratic_mesh import QuadraticGeometry
 
 
 def _certify_mixed_mesh(
@@ -145,6 +147,11 @@ def mesh_data_from_ir(payload: Mapping[str, object]) -> MeshData:
     per_domain_quality = payload.get("per_domain_quality", {})
     return MeshData(
         nodes=payload["nodes"],
+        occ_build=OccGeometryBuild.from_statistics(payload.get("mesh_statistics")),
+        quadratic_geometry=(
+            QuadraticGeometry.from_ir(payload["quadratic_geometry"])
+            if "quadratic_geometry" in payload else None
+        ),
         cell_types=cells["types"],
         cell_offsets=cells["offsets"],
         cell_nodes=cells["nodes"],
@@ -280,8 +287,16 @@ def _quality_from_dict(payload: object) -> MeshQualityReport | None:
 
 def _serialize_mesh(mesh: MeshData) -> bytes:
     stream = BytesIO()
+    geometry_arrays = {}
+    if mesh.quadratic_geometry is not None:
+        geometry_arrays = {
+            "geometry_order": np.asarray(2, dtype=np.uint8),
+            "geometry_edges": mesh.quadratic_geometry.edges,
+            "geometry_points_m": mesh.quadratic_geometry.points_m,
+        }
     np.savez_compressed(
         stream,
+        **geometry_arrays,
         nodes=mesh.nodes,
         cell_types=mesh.cell_types,
         cell_offsets=mesh.cell_offsets,
@@ -301,6 +316,8 @@ def _serialize_mesh(mesh: MeshData) -> bytes:
                     "periodic_boundary_pairs": mesh.periodic_boundary_pairs,
                     "periodic_node_pairs": mesh.periodic_node_pairs,
                     "periodic_mesh_certificate": mesh.periodic_mesh_certificate,
+                    **({"geometry_diagnostics": mesh.occ_build.to_dict()}
+                       if mesh.occ_build is not None else {}),
                     "quality": _quality_to_dict(mesh.quality),
                     "per_domain_quality": {
                         str(marker): _quality_to_dict(report)
@@ -329,6 +346,23 @@ def _serialize_mesh(mesh: MeshData) -> bytes:
     return stream.getvalue()
 
 
+def _geometry_from_npz(data: np.lib.npyio.NpzFile) -> QuadraticGeometry | None:
+    """Require the complete binary geometry before checking the topology fingerprint."""
+    names = ("geometry_order", "geometry_edges", "geometry_points_m")
+    if not any(name in data.files for name in names):
+        return None
+    if any(data.files.count(name) != 1 for name in names):
+        raise MeshArtifactCorruptionError("missing or duplicate quadratic geometry arrays")
+    order = data["geometry_order"]
+    if order.dtype != np.uint8 or order.shape != () or order.item() != 2:
+        raise MeshArtifactCorruptionError("invalid quadratic geometry order in topology.npz")
+    edges = data["geometry_edges"]
+    points = data["geometry_points_m"]
+    if edges.dtype.newbyteorder("=") != np.uint32 or points.dtype.newbyteorder("=") != np.float64:
+        raise MeshArtifactCorruptionError("quadratic geometry requires uint32 edges and float64 points")
+    return QuadraticGeometry(edges, points)
+
+
 def _deserialize_mesh_with_detached_certificate(
     payload: bytes,
 ) -> tuple[MeshData, MixedLayerTopologyCertificateLike | None]:
@@ -347,8 +381,14 @@ def _deserialize_mesh_with_detached_certificate(
             if certificate_payload is not None
             else None
         )
+        # A detached certificate would bypass the constructor's mutual exclusion check.
+        geometry = _geometry_from_npz(data)
+        if geometry is not None and certificate is not None:
+            raise MeshArtifactCorruptionError("mixed certificate cannot cover quadratic geometry")
         mesh = MeshData(
             nodes=data["nodes"],
+            quadratic_geometry=geometry,
+            occ_build=OccGeometryBuild.from_statistics(metadata),
             cell_types=data["cell_types"],
             cell_offsets=data["cell_offsets"],
             cell_nodes=data["cell_nodes"],
@@ -981,6 +1021,43 @@ def _load_mesh_artifact_forced_audit(path: str | Path) -> MeshArtifact:
     )
 
 
+def _match_relocated_geometry_sources(
+    archived: object, current: Mapping[str, object]
+) -> Mapping[str, object]:
+    """Compare exact pinned inputs across workspaces without changing their provenance."""
+    saved = archived.get("geometries") if isinstance(archived, Mapping) else None
+    local = current.get("geometries")
+    if not isinstance(saved, list) or not isinstance(local, list) or len(saved) != len(local):
+        return current
+    normalized = list(local)
+    for index, (old, new) in enumerate(zip(saved, local, strict=True)):
+        if not isinstance(old, Mapping) or not isinstance(new, Mapping):
+            continue
+        digest = old.get("source_sha256")
+        if (
+            old.get("kind") == new.get("kind") == "imported_geometry"
+            and isinstance(digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", digest)
+            and new.get("source_sha256") == digest
+            and isinstance(old.get("source"), str) and old["source"]
+            and isinstance(new.get("source"), str) and new["source"]
+        ):
+            normalized[index] = {**new, "source": old["source"]}
+    return {**current, "geometries": normalized}
+
+
+def mesh_inputs_match(saved: Mapping[str, object], current: Mapping[str, object]) -> bool:
+    """Compare already verified bindings independently of the Build command."""
+    def inputs(document: Mapping[str, object]) -> dict[str, object]:
+        result = dict(document)
+        if isinstance(defaults := result.get("default_mesh"), Mapping):
+            result["default_mesh"] = {k: v for k, v in defaults.items() if k != "build_requested"}
+        return result
+
+    normalized = _match_relocated_geometry_sources(saved, current)
+    return mesh_authoring_fingerprint(inputs(saved)) == mesh_authoring_fingerprint(inputs(normalized))
+
+
 def _load_mesh_artifact_full_audit(
     path: str | Path,
     *,
@@ -998,6 +1075,12 @@ def _load_mesh_artifact_full_audit(
         expected_sha256=expected_sha256,
         include_source_sha256=include_source_sha256,
     )
+    if expected_sha256 is not None and expected_authoring_document is not None:
+        # The archive digest was verified above. The study also independently
+        # hashes each imported source before calling load_mesh_artifact.
+        expected_authoring_document = _match_relocated_geometry_sources(
+            manifest.get("authoring_document"), expected_authoring_document
+        )
     artifact = _audit_mesh_artifact_members(
         source,
         manifest,
@@ -1502,6 +1585,10 @@ def export_gmsh_mesh(artifact: MeshArtifact, path: str | Path) -> Path:
     target = Path(path)
     if target.suffix.lower() != ".msh":
         raise ValueError("Gmsh interchange export requires a .msh destination")
+    if artifact.mesh.quadratic_geometry is not None:
+        raise MeshSemanticMappingError(
+            "The linear Gmsh exporter cannot preserve quadratic geometry. Use .fullmag-mesh."
+        )
     target.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=".msh", dir=target.parent
@@ -1683,6 +1770,10 @@ def import_gmsh_mesh(
     if scale != 1.0:
         mesh = MeshData(
             nodes=mesh.nodes * scale,
+            quadratic_geometry=(
+                mesh.quadratic_geometry.transformed(scale=scale)
+                if mesh.quadratic_geometry is not None else None
+            ),
             cell_types=mesh.cell_types,
             cell_offsets=mesh.cell_offsets,
             cell_nodes=mesh.cell_nodes,
@@ -1775,6 +1866,8 @@ def _remap_mesh_markers(
     )
     return MeshData(
         nodes=mesh.nodes,
+        quadratic_geometry=mesh.quadratic_geometry,
+        occ_build=mesh.occ_build,
         cell_types=mesh.cell_types,
         cell_offsets=mesh.cell_offsets,
         cell_nodes=mesh.cell_nodes,
@@ -1816,6 +1909,10 @@ def export_comsol_mesh(artifact: MeshArtifact, path: str | Path) -> Path:
     if target.suffix.lower() != ".mphtxt":
         raise ValueError("COMSOL interchange export requires a .mphtxt destination")
     mesh = artifact.mesh
+    if mesh.quadratic_geometry is not None:
+        raise MeshSemanticMappingError(
+            "The linear COMSOL exporter cannot preserve quadratic geometry. Use .fullmag-mesh."
+        )
     unsupported = sorted(
         (set(mesh.cell_types.tolist()) | set(mesh.facet_types.tolist()))
         - set(_COMSOL_TYPE_NAMES)

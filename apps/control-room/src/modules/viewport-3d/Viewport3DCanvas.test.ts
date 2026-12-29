@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { createViewport3DCanvasLifecycleController, sanitizeViewport3DCanvasMeasure } from "./Viewport3DCanvas.model";
 
 describe("Viewport3DCanvas", () => {
-  it("registers the cameras used by the Drei camera components", () => {
+  it("registers the cameras and buffers used by the viewport and mesh layers", () => {
     const source = readFileSync(
       new URL("./Viewport3DCanvas.tsx", import.meta.url),
       "utf8",
@@ -18,6 +18,8 @@ describe("Viewport3DCanvas", () => {
     expect(registration).toContain("OrthographicCamera,");
     expect(registration).toContain("PerspectiveCamera,");
     expect(registration).toContain("LineDashedMaterial,");
+    expect(registration).toContain("BufferAttribute,");
+    expect(registration).toContain("BufferGeometry,");
   });
 
   it("passes only stable R3F size keys to root.configure", () => {

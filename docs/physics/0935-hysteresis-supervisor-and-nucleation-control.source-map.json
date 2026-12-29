@@ -9,25 +9,25 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "implemented_pending_docker_test",
-      "reason": "Pre-allocated Rust CpuHostRingBuffer, Rayon philox4x32_10 + perturb_grid_slice_rayon low-k periodic mode perturbation, and in-place FP64 fixed-step Heun thermal toggle over the bounded 32 MiB Newell demag cache."
+      "reason": "Pre-allocated Rust CpuHostRingBuffer, Rayon philox4x32_10 + perturb_grid_slice_rayon low-k periodic mode perturbation, and in-place FP64 fixed-step Heun thermal toggle over the bounded 32 MiB Newell demag cache. Stability test (smallest tangent-Hessian eigenvalue): supported on FP64 single grids."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "implemented_pending_docker_test",
-      "reason": "Pre-allocated CUDA VRAM ring buffer (single-grid FP32/FP64 & multilayer), native CUDA supervisor_perturb_kernel (Philox-4x32-10 + PBC low-k modes), and pre-allocated thermal_noise with in-place set_thermal_v1 & set_integrator_v1 on FP64 Heun lanes (FP32 degrades thermal_kick in auto preset or fails closed when explicitly forced)."
+      "reason": "Pre-allocated CUDA VRAM ring buffer (single-grid FP32/FP64 & multilayer), native CUDA supervisor_perturb_kernel (Philox-4x32-10 + PBC low-k modes), and pre-allocated thermal_noise with in-place set_thermal_v1 & set_integrator_v1 on FP64 Heun lanes (FP32 degrades thermal_kick in auto preset or fails closed when explicitly forced). Stability test (smallest tangent-Hessian eigenvalue): supported on FP64 single grids; FP32 and multilayer unsupported."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "implemented_pending_docker_test",
-      "reason": "Pre-allocated C++ host ring buffer inside persistent native FEM CPU Context (hysteresis_supervisor.cpp), vertex-coordinate Philox-4x32-10 + low-k supervisor_perturb, and in-place fullmag_fem_backend_set_thermal_v1 & set_integrator_v1 on FP64 Heun with lumped P1 nodal moment weights."
+      "reason": "Pre-allocated C++ host ring buffer inside persistent native FEM CPU Context (hysteresis_supervisor.cpp), vertex-coordinate Philox-4x32-10 + low-k supervisor_perturb, and in-place fullmag_fem_backend_set_thermal_v1 & set_integrator_v1 on FP64 Heun with lumped P1 nodal moment weights. Stability test: unsupported (the recovered nodal field is not established as the lumped-mass energy gradient), so no minimum certificate is issued and Stage B does not run."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "implemented_pending_docker_test",
-      "reason": "Pre-allocated CUDA VRAM ring buffer in FemGpuState, native CUDA vertex-coordinate Philox-4x32-10 + low-k fem_supervisor_perturb_kernel, and pre-allocated thermal_brown with in-place fullmag_fem_backend_set_thermal_v1 & set_integrator_v1 retaining MFEM/hypre/cuDSS and dormant gpu_bb_preconditioner."
+      "reason": "Pre-allocated CUDA VRAM ring buffer in FemGpuState, native CUDA vertex-coordinate Philox-4x32-10 + low-k fem_supervisor_perturb_kernel, and pre-allocated thermal_brown with in-place fullmag_fem_backend_set_thermal_v1 & set_integrator_v1 retaining MFEM/hypre/cuDSS and dormant gpu_bb_preconditioner. Stability test: unsupported (the recovered nodal field is not established as the lumped-mass energy gradient), so no minimum certificate is issued and Stage B does not run."
     }
   ],
   "equations": [
@@ -132,6 +132,56 @@
         "runner-cursor"
       ],
       "evidence_status": "implemented_pending_docker_test"
+    },
+    {
+      "id": "supervisor-hessian-operator",
+      "symbols": [
+        "j",
+        "v_tangent",
+        "A_hess",
+        "eps_fd",
+        "m_vec",
+        "H_eff",
+        "W_moment",
+        "mu0",
+        "lambda_min"
+      ],
+      "sources": [
+        "runner-hessian-apply",
+        "runner-stability-test",
+        "runner-gpu-field"
+      ],
+      "evidence_status": "managed_runtime_verified_fdm_fp64_2026-12-22"
+    },
+    {
+      "id": "supervisor-stability-verdict",
+      "symbols": [
+        "lambda_min",
+        "Ms",
+        "mu0",
+        "A_ex_cell",
+        "N_apply"
+      ],
+      "sources": [
+        "runner-stability-test"
+      ],
+      "evidence_status": "managed_runtime_verified_fdm_fp64_2026-12-22"
+    },
+    {
+      "id": "supervisor-mode-descent",
+      "symbols": [
+        "j",
+        "theta_mode",
+        "v_tangent",
+        "m_vec",
+        "H_eff",
+        "W_moment",
+        "mu0"
+      ],
+      "sources": [
+        "runner-mode-descent"
+      ],
+      "evidence_status": "managed_runtime_verified_fdm_fp64_2026-12-22"
     },
     {
       "id": "supervisor-perturbation-field",
@@ -583,6 +633,60 @@
       "latex": "$\\mathbf{r}_{\\text{spot}}, r_{\\text{spot}}$",
       "meaning": "Nucleation-spot center and spherical radius",
       "si_unit": "$\\text{m}$"
+    },
+    {
+      "id": "v_tangent",
+      "latex": "$\\mathbf{v}, \\mathbf{v}_j, \\mathbf{v}_{\\min}$",
+      "meaning": "Tangent trial field, its value at DOF $j$, and the eigenvector of the smallest eigenvalue",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "A_hess",
+      "latex": "$\\mathcal{A}, \\delta^2 E$",
+      "meaning": "Tangent-space energy Hessian operator in field units and the second variation of the energy",
+      "si_unit": "$\\text{A/m}$ ($\\delta^2 E$: $\\text{J}$)"
+    },
+    {
+      "id": "lambda_min",
+      "latex": "$\\lambda_{\\min}, \\rho_\\lambda, \\kappa_{\\text{asym}}, \\epsilon_\\lambda$",
+      "meaning": "Smallest Hessian eigenvalue, its residual norm, measured operator asymmetry, and decision tolerance",
+      "si_unit": "$\\text{A/m}$"
+    },
+    {
+      "id": "eps_fd",
+      "latex": "$\\varepsilon, \\mathbf{m}_{\\pm\\varepsilon}$",
+      "meaning": "Finite-difference angle of the Hessian application and the two displaced states",
+      "si_unit": "$\\text{rad}$ ($\\mathbf{m}$: $1$)"
+    },
+    {
+      "id": "W_moment",
+      "latex": "$W_j$",
+      "meaning": "Magnetic moment of DOF $j$, $M_{s,j}V_j$ including the volume fraction",
+      "si_unit": "$\\text{A}\\cdot\\text{m}^2$"
+    },
+    {
+      "id": "theta_mode",
+      "latex": "$\\theta, \\theta^\\ast, \\theta_{\\text{cap}}, \\mathbf{m}_\\theta$",
+      "meaning": "Rotation along the unstable mode, its line minimum, its upper limit, and the rotated state",
+      "si_unit": "$\\text{rad}$ ($\\mathbf{m}$: $1$)"
+    },
+    {
+      "id": "A_ex_cell",
+      "latex": "$A_{\\text{ex}}, \\Delta_q, \\ell(\\mathbf{k}), c$",
+      "meaning": "Exchange stiffness, cell size along axis $q$, exchange symbol of the preconditioner, and its positive shift",
+      "si_unit": "$\\text{J/m}$, $\\text{m}$, $\\text{A/m}$, $\\text{A/m}$"
+    },
+    {
+      "id": "N_apply",
+      "latex": "$N_{\\mathcal{A},\\max}$",
+      "meaning": "Largest allowed number of Hessian applications per test",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "H_K",
+      "latex": "$H_K$",
+      "meaning": "Uniaxial anisotropy field $2K_{u1}/(\\mu_0 M_s)$",
+      "si_unit": "$\\text{A/m}$"
     }
   ],
   "public_api": {
@@ -1415,6 +1519,48 @@
       "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
       "symbol": "HysteresisSupervisorRecorder",
       "responsibility": "Emits hysteresis_supervisor_log.json, hysteresis_supervisor_summary.json, and live hysteresis_supervisor_live.jsonl."
+    },
+    {
+      "id": "runner-stability-test",
+      "path": "crates/fullmag-runner/src/hysteresis_stability.rs",
+      "symbol": "test_tangent_stability",
+      "responsibility": "Matrix-free block Davidson solve for the smallest energy-Hessian eigenvalue and the stability verdict."
+    },
+    {
+      "id": "runner-hessian-apply",
+      "path": "crates/fullmag-runner/src/hysteresis_stability.rs",
+      "symbol": "apply_hessian",
+      "responsibility": "Geodesic central difference of the effective field plus the unit-length curvature term."
+    },
+    {
+      "id": "runner-mode-descent",
+      "path": "crates/fullmag-runner/src/hysteresis_stability.rs",
+      "symbol": "descend_along_mode",
+      "responsibility": "Line minimum of the energy along the geodesic of the lowest eigenvector."
+    },
+    {
+      "id": "runner-stability-lane",
+      "path": "crates/fullmag-runner/src/hysteresis_stability.rs",
+      "symbol": "stability_lane_unsupported_reason",
+      "responsibility": "Names the reason why a resolved plan cannot be certified."
+    },
+    {
+      "id": "plan-stability-lane",
+      "path": "crates/fullmag-plan/src/hysteresis_supervisor.rs",
+      "symbol": "assess_stability_test_qualification",
+      "responsibility": "Resolves stability_test_qualified and disables Stage B where no verdict is available."
+    },
+    {
+      "id": "runner-gpu-field",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
+      "symbol": "supervisor_effective_field",
+      "responsibility": "Upload, refresh and download of the effective field on the persistent single-grid CUDA context."
+    },
+    {
+      "id": "runner-stability-validation",
+      "path": "examples/validation/hysteresis_stability_certificate.py",
+      "symbol": "check_easy_axis",
+      "responsibility": "Runs the periodic uniaxial cell on both axes and compares verdicts and eigenvalues with Stoner-Wohlfarth theory."
     }
   ]
 }

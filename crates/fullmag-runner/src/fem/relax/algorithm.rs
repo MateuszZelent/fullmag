@@ -23,6 +23,7 @@ pub fn algorithm_supported(algorithm: RelaxationAlgorithmIR, engine: FemEngineKi
     match (algorithm, engine) {
         // LlgOverdamped is the primary production path on both engines.
         (RelaxationAlgorithmIR::LlgOverdamped, _) => true,
+        (RelaxationAlgorithmIR::TangentNewton, engine) => matches!(engine, FemEngineKind::CpuNative),
 
         // PG-BB has production native FEM ABI paths on CPU/MFEM and CUDA.
         (RelaxationAlgorithmIR::ProjectedGradientBb, FemEngineKind::CpuNative) => true,
@@ -42,7 +43,7 @@ pub fn algorithm_supported(algorithm: RelaxationAlgorithmIR, engine: FemEngineKi
 
 /// Whether the algorithm currently requires the CPU/MFEM native relaxation lane.
 pub fn requires_cpu_mfem_relaxation_lane(algorithm: RelaxationAlgorithmIR) -> bool {
-    matches!(algorithm, RelaxationAlgorithmIR::TangentPlaneImplicit)
+    matches!(algorithm, RelaxationAlgorithmIR::TangentPlaneImplicit | RelaxationAlgorithmIR::TangentNewton)
 }
 
 /// Whether the algorithm uses the direct energy-minimization code path
@@ -64,7 +65,7 @@ pub(crate) fn native_step_control(
         RelaxationAlgorithmIR::ProjectedGradientBb
         | RelaxationAlgorithmIR::NonlinearCg
         | RelaxationAlgorithmIR::TangentPlaneImplicit => Some(control),
-        RelaxationAlgorithmIR::LlgOverdamped => None,
+        RelaxationAlgorithmIR::TangentNewton | RelaxationAlgorithmIR::LlgOverdamped => None,
     }
 }
 
@@ -77,6 +78,7 @@ pub fn is_pure_damping(algorithm: RelaxationAlgorithmIR) -> bool {
 /// Canonical provenance name for each algorithm, as stored in run artifacts.
 pub fn algorithm_provenance_name(algorithm: RelaxationAlgorithmIR) -> &'static str {
     match algorithm {
+        RelaxationAlgorithmIR::TangentNewton => "tangent_newton",
         RelaxationAlgorithmIR::LlgOverdamped => "llg_overdamped",
         RelaxationAlgorithmIR::ProjectedGradientBb => "projected_gradient_bb",
         RelaxationAlgorithmIR::NonlinearCg => "nonlinear_cg",
@@ -87,6 +89,7 @@ pub fn algorithm_provenance_name(algorithm: RelaxationAlgorithmIR) -> &'static s
 /// Short human-readable description of the algorithm for log messages.
 pub fn algorithm_description(algorithm: RelaxationAlgorithmIR) -> &'static str {
     match algorithm {
+        RelaxationAlgorithmIR::TangentNewton => "tangent Newton with a quadrature multiplier and full P2 mass",
         RelaxationAlgorithmIR::LlgOverdamped => {
             "overdamped LLG time-stepping (precession disabled)"
         }
@@ -120,7 +123,7 @@ pub fn check_algorithm_support(
     if !algorithm_supported(control.algorithm, engine) {
         let supported = match engine {
             FemEngineKind::CpuNative => {
-                "llg_overdamped, projected_gradient_bb, nonlinear_cg, tangent_plane_implicit"
+                "llg_overdamped, projected_gradient_bb, nonlinear_cg, tangent_plane_implicit, tangent_newton"
             }
             FemEngineKind::NativeGpu => "llg_overdamped, projected_gradient_bb, nonlinear_cg",
         };

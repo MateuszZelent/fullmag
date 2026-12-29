@@ -27,7 +27,13 @@ widać w oknie Compute Engine. W Home proces widnieje w Remote Tasks jako
 
 ## 2. Przydział w MicroLabie
 
-Wybierz procesor lub kartę, liczbę CPU, pamięć i czas. Dostępne partycje
+Każdy nowy przydział Fullmaga na PCSS wymaga co najmniej **10 CPU
+i 24 GB RAM**. Minimum dotyczy także zadań GPU. Wartości odnoszą się do
+jednego przydziału. Kolejne etapy na tym samym runnerze współdzielą jego
+zasoby. Wcześniejsze rezerwacje zachowują swoje parametry. Lokalne obliczenia
+korzystają z ustawień komputera.
+
+Wybierz urządzenie, liczbę CPU, pamięć i czas. Dostępne partycje
 zależą od odpowiedzi MicroLaba. Na `standard` i `proxima-cpu` pracuje obraz
 CPU, na `proxima` obraz GPU. Wymuszenie GPU wyklucza wykonanie na CPU.
 Przy `auto` manifest zachowuje preferencję i faktyczne urządzenie.
@@ -62,13 +68,20 @@ lub sekwencji etapów. Obowiązuje również walidacja konkretnego modelu.
 
 ### Jeden runner dla kilku lokalnych sesji
 
-1. Wejdź w **HOME → MicroLab → Shared runners**. Wyszukaj projekt z dostępnym
-   scratch, wybierz partycję, zasoby, czas i limit bezczynności. Naciśnij
+1. Wejdź w **HOME → MicroLab → Shared runners**. Wybierz partycję, zasoby,
+   czas i limit bezczynności. Projekt PCSS jest opcjonalny. Wybierz projekt
+   z dostępnym scratch, aby wyniki sesji trafiły do niego, albo **No PCSS project**,
+   aby wyniki po zakończeniu zostały automatycznie zsynchronizowane z lokalnym
+   Fullmagiem. W obu przypadkach klient weryfikuje manifest i pliki, zapisuje
+   wyniki lokalnie i dopiero potem wysyła ACK. Naciśnij
    **Check availability**. Przy pierwszym odczycie obrazu MicroLab sprawdza
    jego sumę SHA-256. Fullmag odświeża wtedy dostępność co 10 sekund przez
    maksymalnie 15 minut. Zmiana projektu lub partycji przerywa sprawdzanie
-   dla poprzedniego wyboru. Po komunikacie **Ready to reserve** naciśnij
-   **Reserve runner**. Kolejka MicroLaba przyjmie jedno zgłoszenie. Identyfikator Slurma pojawi się
+   dla poprzedniego wyboru. Przy **Ready to reserve** porównaj identyfikator
+   wydania i SHA-256 pliku SIF z obrazem aktywowanym przez administratora.
+   **Reserve runner** przekazuje oba identyfikatory do MicroLaba. Jeśli obraz
+   zmienił się w międzyczasie, ponownie sprawdź dostępność i potwierdź wybór. Kolejka MicroLaba przyjmie jedno zgłoszenie.
+   Identyfikator Slurma pojawi się
    po wysłaniu zadania na klaster. Po utracie odpowiedzi ponów zapisane
    zgłoszenie z tym samym UUID.
 2. Otwórz lokalną symulację A. W **Simulation → Compute Engine** wybierz
@@ -97,7 +110,7 @@ Po wymuszonym zakończeniu zadania przez Slurm limit nie przedłuża przydziału
 Link do HOME może zawierać ustawienia sprzętowe, np.
 `/home/microlab#shared-runner?partition=proxima&cpus=24&memory=128&hours=72`.
 Fullmag sprawdza je względem katalogu partycji i zakresów formularza.
-Projekt, dostęp do konta i limit bezczynności pozostają pod kontrolą użytkownika.
+Projekt (lub jego brak), dostęp do konta i limit bezczynności pozostają pod kontrolą użytkownika.
 Otwarcie takiego linku nie wysyła rezerwacji.
 
 Wymagany jest lokalny backend linuksowy (również Docker w WSL) i MicroLab
@@ -108,9 +121,47 @@ Fullmag pokazuje przyczynę i nie zamawia zastępczego zadania.
 
 W trybie **Hybrid** pierwszy odcinek kontynuacji musi trafić na wybrany
 runner. Etapy zdalne korzystają z jednego przydziału. Wejście stanowi
-utrwalony, samodzielny opis sceny w trybie `strict`, z liniowym przebiegiem
-etapów, do 2 MiB. Runner nie przyjmuje dowolnych skryptów użytkownika
-ani odwołań do plików lokalnych. Limit przesyłanej magnetyzacji to 128 MiB.
+utrwalony opis sceny w trybie `strict` do 2 MiB. Całe badanie może obejmować
+różne rodzaje obliczeń, w tym mody własne, odpowiedź częstotliwościową,
+histerezę i analizę nieliniową. Grupy rozwijają się w kolejności wykonania.
+Wyłączone węzły są pomijane. Do identyfikatorów obliczeń nie wlicza się
+operacji konfigurujących pole, prąd ani próbkowanie. Dostępność konkretnej
+metody zależy od renderera sceny, solvera oraz kwalifikacji obrazu.
+
+Pliki siatki FEM zapisz obok modelu lub w jego podkatalogu. Fullmag kopiuje
+je przed wysłaniem i sprawdza SHA-256 przy wznowieniu. Obsługiwane formaty
+to .fullmag-mesh, .mesh.json, .npz, .msh i .mphtxt. Dwa ostatnie wymagają
+sąsiedniego pliku z przyrostkiem .fullmag.json. Geometria importowana może
+też zawierać powierzchnię .stl. Jeżeli projekt zapisał skrót powierzchni,
+Fullmag sprawdza go przed wysłaniem. Łączny limit wynosi 32 pliki
+i 128 MiB. Poprzedni stan magnetyzacji ma oddzielny limit 128 MiB.
+
+Dla archiwum .fullmag-mesh o potwierdzonej sumie SHA-256 zmiana lokalizacji
+źródła geometrii jest dozwolona, jeśli zgadza się też SHA-256 tego źródła.
+Pozostałe parametry modelu nadal muszą odpowiadać danym zapisanym w siatce.
+Archiwum trafia do wyników bez zmian i może zawierać pierwotne ścieżki
+w metadanych pochodzenia.
+
+Runner nie przyjmuje kodu użytkownika, dowolnych ścieżek, zmiany urządzenia
+w trakcie badania ani dyrektyw zapisu, odczytu stanu i eksportu.
+Makra wymagają rozwinięcia do etapów, a pętle parametryczne obsługuje
+osobny mechanizm Study Sweep DAG.
+
+Odpowiedź `GET /v2/platform/microlab/runners/readiness` z
+`can_reserve=true` zawiera `release` i `sif_sha256`. Dla nowego żądania
+`POST /v2/platform/microlab/runners` klient kopiuje je do
+`expected_release` i `expected_sif_sha256`. Błąd HTTP 409
+`RUNNER_RELEASE_CHANGED` oznacza, że trzeba odświeżyć wybór. Żądanie
+z poprzedniej wersji aplikacji bez obu pól może wyłącznie odczytać istniejące
+potwierdzenie pod tym samym UUID. Karta przydziału i okno Compute Engine
+pokazują wersję zarezerwowaną dla tego zadania, także po kolejnej aktywacji.
+
+W profilu Docker DEV `linux-native-v1` operator WSL ma dostęp do
+zweryfikowanego katalogu etapu, danych Zarr, skryptu, manifestu i dziennika
+wykonania. Maska ACL przywraca uprawnienia operatora na otwartych plikach
+i katalogach przed potwierdzeniem odbioru. Nie przyznaje dostępu grupie ani
+innym użytkownikom. Prywatny stan koordynatora i części pobieranych plików
+pozostają oddzielone od wyników.
 
 ### Przydziały na żądanie i indywidualne rezerwacje
 
@@ -315,3 +366,31 @@ API i procesu kolejki MicroLaba, bramy oraz szablonu Slurma. Wykonaj
 próbę na oddzielnym przydziale CPU. Sprawdź scenariusz przerwy w
 pobieraniu, zgodność wyników lokalnych oraz zawartość katalogu próby
 po potwierdzeniu odbioru. Osobno sprawdź rzeczywiste wykonanie na GPU.
+
+### Przygotowanie samodzielnych operacji w kliencie Python
+
+Przed obliczeniem skrótu wejścia i wywołaniem `POST /steps` klient Python
+rozwija scenę przez `fullmag.live.prepare_shared_study(scene)`. Każdy zwrócony
+`SharedPoint` ma oddzielną scenę. Klient zapisuje operację, indeks i wartość
+parametru obok identyfikatora wykonania. Ponowienie tego samego punktu
+korzysta z zapisanego UUID żądania.
+
+- `mesh` inicjalizuje siatkę modelu magnetycznego wraz z pomiarem w chwili
+  początkowej. Przy eksporcie FEM sprawdź obecność topologii w wynikach.
+- `compute_fields` wykonuje pomiar bez kroku LLG. Dostępne są średnie
+  objętościowe `H_eff`, `H_ex`, `H_demag` i `H_ext` w A/m. Wyboru dokonuje
+  pole `quantity`. Pomiar nie zapewnia pełnej mapy przestrzennej.
+- `compute_energies` używa statystyk początkowych i dodaje energię całkowitą
+  do tabeli. Składowe energii znajdują się w wierszu zerowym `scalars.csv`.
+- `parameter_sweep` przyjmuje od 1 do 128 wartości `values` parametru
+  `alpha`, `Ms`, `Aex`, `Dind` albo `Dbulk`. Przy wielu materiałach podaj
+  `material_id`. Pole `stage` określa niezależną operację statyczną, Run lub
+  Relax. Domyślną operacją jest pomiar energii. Każdy punkt zaczyna od
+  oryginalnego stanu i dostaje osobny katalog wynikowy. Nie łącz punktów
+  przez `predecessor`.
+
+Po sprawdzeniu identyfikatorów klienta i dostawy pobierz pliki do prywatnego
+katalogu. Przed ACK wywołaj `fullmag.live.verify_shared_delivery(directory,
+snapshot=snapshot, step=step, manifest=manifest)`. Użyj własnej zapisanej
+kopii wejścia. Wyjątek wstrzymuje potwierdzenie. Funkcja weryfikuje transport
+i pochodzenie danych. Ocenę wyników fizycznych wykonuje odbiorca.

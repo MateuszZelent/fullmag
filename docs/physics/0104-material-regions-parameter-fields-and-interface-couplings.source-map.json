@@ -118,7 +118,7 @@
         "dot_operator"
       ],
       "sources": [
-        "rkky-runtime-gap"
+        "rkky-runtime-gate"
       ]
     },
     {
@@ -788,6 +788,12 @@
       "responsibility": "Lower generated FDM and FEM variants to ProblemIR and compare topology and samples."
     },
     {
+      "id": "fullmagvalid-mutations",
+      "path": "scripts/test_fullmagvalid_mutations.py",
+      "symbol": "class MutationTests",
+      "responsibility": "Show that the acceptance limits reject wrong interface, material and rate realizations."
+    },
+    {
       "id": "base-material-numeric-roundtrip",
       "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py",
       "symbol": "_render_geometry_and_materials",
@@ -1006,6 +1012,20 @@
       "evidence_status": "implemented"
     },
     {
+      "id": "fem-cuda-periodic-class-moment",
+      "path": "backends/fem/gpu/cuda/exchange/exchange_operator.cpp",
+      "symbol": "build_gpu_exchange_periodic_reduced_csr",
+      "responsibility": "Sums the exchange stiffness and the lumped magnetic moment over periodic node classes.",
+      "evidence_status": "implemented"
+    },
+    {
+      "id": "fem-cuda-periodic-exchange-field",
+      "path": "backends/fem/gpu/cuda/exchange/exchange_kernels.cu",
+      "symbol": "periodic_reduced_exchange_kernel",
+      "responsibility": "Divides the class residual by the class moment in A m^2.",
+      "evidence_status": "implemented"
+    },
+    {
       "id": "fdm-exchange-field",
       "path": "crates/fullmag-engine/src/fdm/cpu/fields/exchange.rs",
       "symbol": "cell_exchange_field",
@@ -1027,11 +1047,11 @@
       "evidence_status": "implemented"
     },
     {
-      "id": "rkky-runtime-gap",
+      "id": "rkky-runtime-gate",
       "path": "crates/fullmag-plan/src/validate.rs",
       "symbol": "region_coupling_is_executable_for_backend",
-      "responsibility": "Fail closed because RKKY is not executable on current backends; the surface-energy equation is a planned scientific contract, not implementation evidence.",
-      "evidence_status": "planned_contract"
+      "responsibility": "Block active legacy Rkky and admit the explicit constant-IEC representation for multilayer FDM and FEM.",
+      "evidence_status": "verified_fail_closed"
     },
     {
       "id": "v04-registry-identity-validation",
@@ -1945,9 +1965,9 @@
         "type": "object | ObjectRegion | CouplingEndpoint | str",
         "default": "required",
         "si_unit": "1",
-        "validation": "must resolve to CouplingEndpoint.surface with selector top/bottom/left/right/front/back; otherwise ValueError",
+        "validation": "a surface is required, with an axial face, auto_facing or marker:<name>. Execution requires facing surfaces",
         "meaning": "source endpoint",
-        "backend_support": "authored IR on FDM/FEM CPU/GPU; runtime capability-gated",
+        "backend_support": "legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU",
         "problem_ir": "CouplingIR.source",
         "source": "packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky"
       },
@@ -1956,9 +1976,9 @@
         "type": "object | ObjectRegion | CouplingEndpoint | str",
         "default": "required",
         "si_unit": "1",
-        "validation": "must resolve to CouplingEndpoint.surface with selector top/bottom/left/right/front/back; otherwise ValueError",
+        "validation": "a surface is required, with an axial face, auto_facing or marker:<name>. Execution requires facing surfaces",
         "meaning": "target endpoint",
-        "backend_support": "authored IR on FDM/FEM CPU/GPU; runtime capability-gated",
+        "backend_support": "legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU",
         "problem_ir": "CouplingIR.target",
         "source": "packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky"
       },
@@ -1969,8 +1989,8 @@
         "si_unit": "\\mathrm{J/m^2}",
         "validation": "must be finite; either sign is allowed; otherwise ValueError",
         "meaning": "bilinear RKKY surface density",
-        "backend_support": "authored IR on FDM/FEM CPU/GPU; runtime capability-gated",
-        "problem_ir": "CouplingParametersIR::Rkky.j1",
+        "backend_support": "legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU",
+        "problem_ir": "Rkky.j1 or InterlayerExchange.j1",
         "source": "packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky"
       },
       {
@@ -1980,7 +2000,7 @@
         "si_unit": "1",
         "validation": "None or the empty string selects the deterministic default id through coupling_id or default_id; a non-empty string is retained",
         "meaning": "coupling identity",
-        "backend_support": "authored IR on FDM/FEM CPU/GPU; runtime capability-gated",
+        "backend_support": "legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU",
         "problem_ir": "CouplingIR.coupling_id",
         "source": "packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky"
       },
@@ -1991,7 +2011,7 @@
         "si_unit": "1",
         "validation": "current lowering coerces by bool(value); strict type validation is a current limitation",
         "meaning": "activation flag",
-        "backend_support": "authored IR on FDM/FEM CPU/GPU; runtime capability-gated",
+        "backend_support": "legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU",
         "problem_ir": "CouplingIR.enabled",
         "source": "packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky"
       },
@@ -2002,8 +2022,52 @@
         "si_unit": "1",
         "validation": "any other token gives ValueError",
         "meaning": "runtime capability policy",
-        "backend_support": "authored IR on FDM/FEM CPU/GPU; runtime capability-gated",
+        "backend_support": "legacy declaration or explicit IEC on multilayer FDM and FEM, CPU and GPU",
         "problem_ir": "CouplingIR.capability_policy",
+        "source": "packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky"
+      },
+      {
+        "python": "study.couplings.rkky.execution",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "None preserves the legacy declaration. Only iec_v1 opts into execution",
+        "meaning": "explicit bilinear conversion",
+        "backend_support": "multilayer FDM and FEM, CPU and GPU",
+        "problem_ir": "InterlayerExchange.binding.requested_kind",
+        "source": "packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky"
+      },
+      {
+        "python": "study.couplings.rkky.spacer",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "unique nonmagnetic conductor ID with iec_v1 and spacer_material",
+        "meaning": "object filling the physical gap",
+        "backend_support": "multilayer FDM and FEM, CPU and GPU",
+        "problem_ir": "IecSpacerIR.object_id",
+        "source": "packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky"
+      },
+      {
+        "python": "study.couplings.rkky.spacer_material",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "nonempty with spacer, otherwise omitted",
+        "meaning": "material label independent of J1",
+        "backend_support": "multilayer FDM and FEM, CPU and GPU",
+        "problem_ir": "IecSpacerIR.material",
+        "source": "packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky"
+      },
+      {
+        "python": "study.couplings.rkky.spacer_thickness_m",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "\\mathrm{m}",
+        "validation": "positive finite with spacer, matching the measured gap to 1e-15 m",
+        "meaning": "optional nominal thickness",
+        "backend_support": "multilayer FDM and FEM, CPU and GPU",
+        "problem_ir": "IecSpacerIR.thickness_m",
         "source": "packages/fullmag-py/src/fullmag/world.py::StudyCouplingsHandle.rkky"
       },
       {

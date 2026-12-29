@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef } from "react";
+import { useRef, useState } from "react";
 
 import {
   CUSTOM_RELAX_TORQUE_PRESET_ID,
@@ -16,24 +16,39 @@ import {
   SelectValue,
 } from "@/shared/ui/Select";
 
-/** The preset is derived from the threshold, so both controls always agree. */
+const UNSET = "unset";
+
+/** Presets write their numeric threshold. Custom editing can start with an empty value. */
 export function RelaxTorquePresetSelect({
+  allowUnset = false,
   onCustom,
   onChange,
   thresholdApm,
 }: {
+  allowUnset?: boolean;
   onCustom: () => void;
-  onChange: (thresholdApm: number) => void;
-  thresholdApm: number;
+  onChange: (thresholdApm: number | null) => void;
+  thresholdApm: number | null;
 }) {
+  const [custom, setCustom] = useState(false);
   const customRequested = useRef(false);
+  const selected = custom ? CUSTOM_RELAX_TORQUE_PRESET_ID
+    : thresholdApm === null ? UNSET : relaxTorquePresetId(thresholdApm);
   return (
     <Select
-      value={relaxTorquePresetId(thresholdApm)}
+      value={selected}
       onValueChange={(id) => {
-        const preset = RELAX_TORQUE_PRESETS.find((candidate) => candidate.id === id);
-        if (preset) onChange(preset.thresholdApm);
-        else customRequested.current = true;
+        if (id === CUSTOM_RELAX_TORQUE_PRESET_ID) {
+          setCustom(true);
+          customRequested.current = true;
+          return;
+        }
+        setCustom(false);
+        if (id === UNSET) onChange(null);
+        else {
+          const preset = RELAX_TORQUE_PRESETS.find((candidate) => candidate.id === id);
+          if (preset) onChange(preset.thresholdApm);
+        }
       }}
     >
       <SelectTrigger aria-label="Relaxation strength">
@@ -44,12 +59,12 @@ export function RelaxTorquePresetSelect({
         position="popper"
         onCloseAutoFocus={(event) => {
           if (!customRequested.current) return;
-          // Closing returns focus to the trigger. Move it to the value instead.
           customRequested.current = false;
           event.preventDefault();
           onCustom();
         }}
       >
+        {allowUnset && <SelectItem value={UNSET}>Not set</SelectItem>}
         {RELAX_TORQUE_PRESETS.map((preset) => (
           <SelectItem key={preset.id} value={preset.id}>
             {preset.label} ({formatRelaxTorquePair(preset.thresholdApm)})

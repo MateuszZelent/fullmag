@@ -16,6 +16,7 @@ pub mod visualization;
 pub mod workspace;
 pub mod workspace_archive;
 pub mod workspace_archived_results;
+pub(crate) mod workspace_drafts;
 pub mod workspace_items;
 pub(crate) mod workspace_limits;
 pub(crate) mod workspace_limit_approvals;

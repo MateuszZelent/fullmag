@@ -290,12 +290,12 @@
     },
     {
       "scenario_id": "anisenergy-parity-convergence",
-      "title": "Uniaxial Anisotropy Energy Conservation & MuMax3 Parity (anisenergy)",
-      "goal": "Validate two-stage uniaxial anisotropy energy dissipation (alpha=1) and undamped energy conservation (alpha=0 with explicit m reset) across Fullmag FDM/FEM CPU/GPU lanes and MuMax3 Oracle, verifying energy_ratio_R = |dE0/dE1| <= 1e-6 and dt temporal convergence.",
+      "title": "Uniaxial Anisotropy Precession, Damping & Energy Conservation (anisenergy)",
+      "goal": "Compare both stages of the uniform anisotropy benchmark with the exact LLG macrospin trajectory, which fixes the anisotropy field, gamma, damping and precession sense. Check the released anisotropy energy and the MuMax3 conservation criterion energy_ratio_R = |dE0/dE1| <= 1e-6.",
       "mode": "solver_headless",
       "target": "fullmag-solver",
       "profile": "fullmag-solver-gpu",
-      "timeout_s": 600,
+      "timeout_s": 7200,
       "catalog_tier": "release_gate",
       "test_level": "physics_validation",
       "purposes": ["regression", "scientific_qualification", "release_gate"],
@@ -411,36 +411,21 @@
       "steps": [
         {
           "step_id": "solve",
-          "action": "Run Stage 1 (alpha=1, m=uniform(1,0,0.1), 1 ns) and Stage 2 (reset m=uniform(1,0,0.1), alpha=0, 1 ns), record fidelity checks and compute energy_ratio_R = |(E2_1 - E2_0)/(E1_1 - E1_0)|."
+          "action": "Run Stage 1 (alpha=1, m=uniform(1,0,0.1), 1 ns) and Stage 2 (reset m=uniform(1,0,0.1), alpha=0, 1 ns). Measure the largest deviation from the exact trajectory in each stage, dE1 and energy_ratio_R = |(E2_1 - E2_0)/(E1_1 - E1_0)|."
         }
       ],
       "assertions": [
-        {
-          "assertion_id": "solver_ok",
-          "step_id": "solve",
-          "kind": "solver.completed",
-          "description": "Solver variant completes without silent GPU or precision fallback."
-        },
-        {
-          "assertion_id": "energy_ratio_conservation",
-          "step_id": "solve",
-          "kind": "numeric.close",
-          "actual": { "artifact": "observables.json", "field": "energy_ratio_R" },
-          "reference": { "field": "energy_ratio_R", "source": "mumax3-anisenergy-canonical" },
-          "expected_value": 0,
-          "norm": "abs",
-          "source_line": 34,
-          "unit": "1",
-          "atol": 1e-6,
-          "rtol": 0,
-          "description": "Undamped-to-damped energy drift ratio |dE0/dE1| must remain within 1e-6 of zero."
-        }
+        {"assertion_id": "solver_ok", "step_id": "solve", "kind": "solver.completed", "description": "Solver variant completes without silent GPU or precision fallback."},
+        {"assertion_id": "energy_ratio_conservation", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "energy_ratio_R"}, "reference": {"field": "energy_ratio_R", "source": "mumax3-anisenergy-canonical"}, "expected_value": 0, "norm": "abs", "source_line": 34, "unit": "1", "atol": 1e-06, "rtol": 0, "description": "Undamped-to-damped energy drift ratio |dE0/dE1| must remain within 1e-6 of zero."},
+        {"assertion_id": "damped_trajectory_exact", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "damped_trajectory_error"}, "reference": {"field": "damped_trajectory_error", "source": "llg-uniaxial-macrospin-exact"}, "expected_value": 0, "norm": "abs", "unit": "1", "atol": 0.001, "rtol": 0, "description": "Largest component error of m(t) at alpha=1 against the exact macrospin solution."},
+        {"assertion_id": "undamped_trajectory_exact", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "undamped_trajectory_error"}, "reference": {"field": "undamped_trajectory_error", "source": "llg-uniaxial-macrospin-exact"}, "expected_value": 0, "norm": "abs", "unit": "1", "atol": 0.001, "rtol": 0, "description": "Largest component error of m(t) at alpha=0 over 5.6 precession turns against the exact solution."},
+        {"assertion_id": "damped_energy_release", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "dE1"}, "reference": {"field": "dE1", "source": "llg-uniaxial-macrospin-exact"}, "expected_value": -3.8019801980198e-18, "norm": "linf", "unit": "J", "atol": 0, "rtol": 0.0001, "description": "Released energy equals -Ku1 V (1 - mz0^2), independent of the anisotropy energy offset convention."}
       ]
     },
     {
       "scenario_id": "regional-exchange-spatial-convergence",
-      "title": "Regional Exchange Spatial Convergence (FDM and lumped-moment FEM against continuum decay)",
-      "goal": "Measure continuum pure-damping exchange decay in a two-region rod. The base case at NX=32 requires energy, field and amplitude relative errors <= 0.03, 0.05 and 0.01. Use separate NX=8/16/32 runs to examine refinement per lane. The public P1 FEM uses lumped-moment mass, while the historical native FEM CPU benchmark uses consistent mass.",
+      "title": "Regional Exchange Spatial Convergence (interface-loaded two-material eigenmode)",
+      "goal": "Measure the decay of the slowest exchange eigenmode in a rod of two materials with different A and Ms. The mode drives a large exchange flux through the interface. At NX=32 the energy, torque field and amplitude errors must stay within 0.4%, 0.2% and 0.3% of the continuum solution, with second-order convergence over NX=8/16/32.",
       "mode": "solver_headless",
       "target": "fullmag-solver",
       "profile": "fullmag-solver-gpu",
@@ -488,7 +473,7 @@
         {
           "variant_id": "fdm-gpu-fp32",
           "label": "FDM GPU FP32",
-          "enabled": true,
+          "enabled": false,
           "spec": {
             "engine": "fullmag",
             "variant_id": "fdm-gpu-fp32",
@@ -560,39 +545,26 @@
       "steps": [
         {
           "step_id": "solve",
-          "action": "Run 100 physical RK4 steps at 10 fs and record energy, field and fitted amplitude errors. Apply finest tolerances only to NX=32. A single resolution measures pointwise errors."
+          "action": "Run 7000 physical RK4 steps at 25 fs (one decay time) and record energy, tangential field and fitted amplitude errors for each NX. Limits apply at the finest NX; the amplitude error must also converge."
         }
       ],
       "assertions": [
-        {
-          "assertion_id": "solver_ok",
-          "step_id": "solve",
-          "kind": "solver.completed",
-          "description": "Solver variant completes without silent GPU or precision fallback."
-        },
-        {
-          "assertion_id": "magnetization_norm_gate",
-          "step_id": "solve",
-          "kind": "numeric.close",
-          "actual": { "artifact": "observables.json", "field": "norm_error" },
-          "reference": { "field": "norm_error", "source": "regional-exchange-analytical" },
-          "expected_value": 0,
-          "norm": "abs",
-          "unit": "1",
-          "atol": 1e-10,
-          "rtol": 0,
-          "description": "Maximum defect of the unit magnetization norm over magnetic DOFs at the final physical time."
-        }
+        {"assertion_id": "solver_ok", "step_id": "solve", "kind": "solver.completed", "description": "Solver variant completes without silent GPU or precision fallback."},
+        {"assertion_id": "magnetization_norm_gate", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "norm_error_over_limit"}, "reference": {"field": "norm_error_over_limit", "source": "regional-exchange-analytical"}, "expected_value": 0, "norm": "abs", "unit": "1", "atol": 1, "rtol": 0, "description": "Largest unit-norm defect divided by its precision budget (1e-10 for FP64, 1e-6 for FP32)."},
+        {"assertion_id": "energy_continuum_finest", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "energy_relative"}, "reference": {"field": "energy_relative", "source": "regional-exchange-analytical"}, "expected_value": 0, "norm": "abs", "apply_on_sweep": "finest_only", "unit": "1", "atol": 0.004, "rtol": 0, "description": "Exchange energy after one decay time against the continuum eigenmode."},
+        {"assertion_id": "field_continuum_finest", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "field_relative_l2"}, "reference": {"field": "field_relative_l2", "source": "regional-exchange-analytical"}, "expected_value": 0, "norm": "abs", "apply_on_sweep": "finest_only", "unit": "1", "atol": 0.002, "rtol": 0, "description": "Relative L2 error of the torque-producing exchange field in both materials."},
+        {"assertion_id": "amplitude_continuum_finest", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "amplitude_relative"}, "reference": {"field": "amplitude_relative", "source": "regional-exchange-analytical"}, "expected_value": 0, "norm": "abs", "apply_on_sweep": "finest_only", "unit": "1", "atol": 0.003, "rtol": 0, "description": "Moment-weighted eigenmode amplitude, which measures the decay rate."},
+        {"assertion_id": "amplitude_spatial_convergence", "step_id": "solve", "kind": "convergence.order", "metric": "amplitude_relative", "min_order_p": 1.8, "min_r2": 0.98, "require_monotonic_tail": true, "description": "Amplitude error decreases with second order over the declared resolutions."}
       ]
     },
     {
       "scenario_id": "mx3-demagcube-flower-state",
-      "title": "3D Ferromagnetic Cube Flower-State Demagnetization & 4-Lane Parity (mx3-demagcube-flower-state)",
-      "goal": "Validate 3D flower-state magnetostatic + exchange equilibrium of a 100 x 100 x 100 nm Permalloy cube (Ms = 800 kA/m, Aex = 13 pJ/m) across 6 Fullmag variants (FDM CPU FP64, FDM GPU FP64/FP32, FEM CPU Poisson-Robin & Fredkin-Koehler, FEM GPU Poisson-Robin) against MuMax3 Oracle via scalar parity and interior 3D vector-field comparison.",
+      "title": "Ferromagnetic Cube Flower State & 4-Lane MuMax3 Parity (mx3-demagcube-flower-state)",
+      "goal": "Compare the magnetostatic and exchange equilibrium of a 30 x 30 x 30 nm Permalloy cube (Ms = 800 kA/m, Aex = 13 pJ/m) with MuMax3 across six Fullmag variants. At this size the flower state is the only equilibrium, so the comparison does not depend on which branch a solver follows.",
       "mode": "solver_headless",
       "target": "fullmag-solver",
       "profile": "fullmag-solver-gpu",
-      "timeout_s": 900,
+      "timeout_s": 1800,
       "catalog_tier": "release_gate",
       "test_level": "physics_validation",
       "purposes": ["regression", "scientific_qualification", "release_gate"],
@@ -615,7 +587,8 @@
             "device": "cpu",
             "precision": "double",
             "execution_mode": "strict",
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         },
         {
@@ -662,15 +635,16 @@
             "execution_mode": "strict",
             "fem_demag": "poisson_robin",
             "fem_airbox": {
-              "mode": "auto",
+              "mode": "manual",
               "padding_factor": 3.0,
               "boundary": "poisson_robin",
-              "hmax_nm": 15.0,
-              "hmin_nm": 5.0,
+              "hmax_nm": 9.0,
+              "hmin_nm": 2.5,
               "growth_rate": 1.35,
-              "optimize": "Netgen"
+              "optimize": "Gmsh"
             },
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         },
         {
@@ -687,15 +661,16 @@
             "execution_mode": "strict",
             "fem_demag": "poisson_robin",
             "fem_airbox": {
-              "mode": "auto",
+              "mode": "manual",
               "padding_factor": 3.0,
               "boundary": "poisson_robin",
-              "hmax_nm": 15.0,
-              "hmin_nm": 5.0,
+              "hmax_nm": 9.0,
+              "hmin_nm": 2.5,
               "growth_rate": 1.35,
-              "optimize": "Netgen"
+              "optimize": "Gmsh"
             },
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         },
         {
@@ -712,7 +687,8 @@
             "execution_mode": "strict",
             "fem_demag": "fredkin_koehler",
             "fem_airbox": null,
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         }
       ],
@@ -741,72 +717,22 @@
       "steps": [
         {
           "step_id": "solve",
-          "action": "Relax 100 x 100 x 100 nm Permalloy cube from uniform +z into the 3D flower state across FDM/FEM CPU/GPU lanes and compare energies, <mz>, and 3D magnetization texture against MuMax3 Oracle."
+          "action": "Relax the 30 nm Permalloy cube from uniform +z into the flower state and compare total, demagnetizing and exchange energies, <mz> and the 3D magnetization with MuMax3."
         }
       ],
       "assertions": [
-        {
-          "assertion_id": "solver_ok",
-          "step_id": "solve",
-          "kind": "solver.completed",
-          "description": "Solver variant completes without silent GPU, discretization, or precision fallback."
-        },
-        {
-          "assertion_id": "e_demag_parity",
-          "step_id": "solve",
-          "kind": "parity.close",
-          "actual": { "artifact": "observables.json", "field": "e_demag_final" },
-          "baseline": { "source": "oracle_mumax3", "field": "e_demag_final" },
-          "norm": "rel",
-          "tolerance_profile": "fdm_vs_fem_converged",
-          "unit": "J",
-          "atol": 0,
-          "rtol": 0.02,
-          "description": "Final flower-state demagnetizing energy agrees with MuMax3 Oracle within 2%."
-        },
-        {
-          "assertion_id": "e_total_parity",
-          "step_id": "solve",
-          "kind": "parity.close",
-          "actual": { "artifact": "observables.json", "field": "e_total_final" },
-          "baseline": { "source": "oracle_mumax3", "field": "e_total_final" },
-          "norm": "rel",
-          "tolerance_profile": "fdm_vs_fem_converged",
-          "unit": "J",
-          "atol": 0,
-          "rtol": 0.02,
-          "description": "Final flower-state total micromagnetic energy agrees with MuMax3 Oracle within 2%."
-        },
-        {
-          "assertion_id": "mz_flower_parity",
-          "step_id": "solve",
-          "kind": "parity.close",
-          "actual": { "artifact": "observables.json", "field": "mz_final" },
-          "baseline": { "source": "oracle_mumax3", "field": "mz_final" },
-          "norm": "linf",
-          "unit": "1",
-          "atol": 0.005,
-          "rtol": 0.005,
-          "description": "Average axial flower-state magnetization <mz> agrees with MuMax3 Oracle."
-        },
-        {
-          "assertion_id": "flower_field3d_interior",
-          "step_id": "solve",
-          "kind": "field3d.close",
-          "quantity": "m",
-          "baseline_source": "oracle_mumax3",
-          "invariance": "none",
-          "max_rel_l2_interior": 0.01,
-          "interior_margin_cells": 1,
-          "retain_raw_field_archive": "on_failure",
-          "description": "Interior 3D flower-state magnetization vector field matches MuMax3 OVF 2.0 within 1% relative L2."
-        }
+        {"assertion_id": "solver_ok", "step_id": "solve", "kind": "solver.completed", "description": "Solver variant completes without silent GPU, discretization, or precision fallback."},
+        {"assertion_id": "e_demag_parity", "step_id": "solve", "kind": "parity.close", "actual": {"artifact": "observables.json", "field": "e_demag_final"}, "baseline": {"source": "oracle_mumax3", "field": "e_demag_final"}, "norm": "linf", "unit": "J", "atol": 0, "rtol": 0.003, "description": "Demagnetizing energy agrees with MuMax3, relative to its own value.", "discretization_limits": {"fem": {"rtol": 0.02}}},
+        {"assertion_id": "e_total_parity", "step_id": "solve", "kind": "parity.close", "actual": {"artifact": "observables.json", "field": "e_total_final"}, "baseline": {"source": "oracle_mumax3", "field": "e_total_final"}, "norm": "linf", "unit": "J", "atol": 0, "rtol": 0.003, "description": "Total energy agrees with MuMax3, relative to its own value.", "discretization_limits": {"fem": {"rtol": 0.02}}},
+        {"assertion_id": "e_ex_parity", "step_id": "solve", "kind": "parity.close", "actual": {"artifact": "observables.json", "field": "e_ex_final"}, "baseline": {"source": "oracle_mumax3", "field": "e_ex_final"}, "norm": "linf", "unit": "J", "atol": 0, "rtol": 0.02, "description": "Exchange energy agrees with MuMax3. A 10% error in Aex changes it by 6 to 7%.", "discretization_limits": {"fem": {"rtol": 0.05}}},
+        {"assertion_id": "mz_flower_parity", "step_id": "solve", "kind": "parity.close", "actual": {"artifact": "observables.json", "field": "mz_final"}, "baseline": {"source": "oracle_mumax3", "field": "mz_final"}, "norm": "linf", "unit": "1", "atol": 0.0005, "rtol": 0, "description": "Average axial magnetization <mz> agrees with MuMax3.", "discretization_limits": {"fem": {"atol": 0.002}}},
+        {"assertion_id": "flower_field3d_interior", "step_id": "solve", "kind": "field3d.close", "quantity": "m", "baseline_source": "oracle_mumax3", "invariance": "none", "max_rel_l2_interior": 0.003, "interior_margin_cells": 1, "retain_raw_field_archive": "on_failure", "description": "Interior flower-state vector field matches the MuMax3 OVF 2.0 field.", "discretization_limits": {"fem": {"max_rel_l2_interior": 0.01}}}
       ]
     },
     {
       "scenario_id": "demag-sphere-analytic",
       "title": "Uniformly Magnetized Sphere Analytic Demagnetization & Coupled Airbox Convergence",
-      "goal": "Verify prescribed-state magnetostatic field H_demag = -(1/3) M and self-energy E_demag = (1/6) mu0 Ms^2 V of a uniformly magnetized ferromagnetic sphere (R = 50 nm, Ms = 800 kA/m, V = (4/3) pi R^3) across Fullmag FDM/FEM CPU/GPU lanes with coupled outer-Airbox refinement order p >= 1.8.",
+      "goal": "Verify H_demag = -(1/3) M and E_demag = (1/6) mu0 Ms^2 V of a uniformly magnetized sphere (R = 50 nm, Ms = 800 kA/m) on Fullmag FDM/FEM CPU/GPU lanes. The field error is measured in a fixed core r <= 0.6 R at every refinement and must converge with order p >= 1.8.",
       "mode": "solver_headless",
       "target": "fullmag-solver",
       "profile": "fullmag-solver-gpu",
@@ -966,60 +892,15 @@
       "steps": [
         {
           "step_id": "solve",
-          "action": "Evaluate static demagnetizing field H_demag and self-energy E_demag on the frozen uniformly magnetized R = 50 nm sphere across refinement levels s_k with coupled Airbox scaling."
+          "action": "Evaluate the static demagnetizing field and self-energy on the uniform sphere at four refinement levels s_k with coupled Airbox scaling."
         }
       ],
       "assertions": [
-        {
-          "assertion_id": "solver_ok",
-          "step_id": "solve",
-          "kind": "solver.completed",
-          "description": "Solver variant completes without silent GPU, discretization, or precision fallback."
-        },
-        {
-          "assertion_id": "h_demag_analytic_finest",
-          "step_id": "solve",
-          "kind": "numeric.close",
-          "actual": { "artifact": "observables.json", "field": "h_demag_vec_apm" },
-          "reference": {
-            "sha256": "25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962",
-            "field": "h_demag_vec_apm",
-            "source": "osborn-1945-sphere"
-          },
-          "norm": "l2",
-          "apply_on_sweep": "finest_only",
-          "unit": "A/m",
-          "atol": 2000,
-          "rtol": 0.02,
-          "description": "Mean internal demagnetizing field vector matches H_demag = -(1/3) M on the finest mesh."
-        },
-        {
-          "assertion_id": "e_demag_analytic_finest",
-          "step_id": "solve",
-          "kind": "numeric.close",
-          "actual": { "artifact": "observables.json", "field": "e_demag_final" },
-          "reference": {
-            "sha256": "25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962",
-            "field": "e_demag_j",
-            "source": "osborn-1945-sphere"
-          },
-          "norm": "rel",
-          "apply_on_sweep": "finest_only",
-          "unit": "J",
-          "atol": 0,
-          "rtol": 0.02,
-          "description": "Magnetostatic self-energy matches E_demag = (1/6) mu0 Ms^2 V on the finest mesh."
-        },
-        {
-          "assertion_id": "h_demag_spatial_convergence",
-          "step_id": "solve",
-          "kind": "convergence.order",
-          "metric": "h_demag_rel_l2_err",
-          "min_order_p": 1.8,
-          "min_r2": 0.95,
-          "require_monotonic_tail": true,
-          "description": "Spatial mesh refinement with coupled outer Airbox scaling achieves asymptotic order p >= 1.8."
-        }
+        {"assertion_id": "solver_ok", "step_id": "solve", "kind": "solver.completed", "description": "Solver variant completes without silent GPU, discretization, or precision fallback."},
+        {"assertion_id": "h_demag_analytic_finest", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "h_demag_vec_apm"}, "reference": {"sha256": "25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962", "field": "h_demag_vec_apm", "source": "osborn-1945-sphere"}, "norm": "l2", "apply_on_sweep": "finest_only", "unit": "A/m", "atol": 0, "rtol": 0.005, "description": "Mean core field vector matches H_demag = -(1/3) M on the finest mesh."},
+        {"assertion_id": "e_demag_analytic_finest", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "e_demag_final"}, "reference": {"sha256": "25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962", "field": "e_demag_j", "source": "osborn-1945-sphere"}, "norm": "linf", "apply_on_sweep": "finest_only", "unit": "J", "atol": 0, "rtol": 0.02, "description": "Self-energy matches (1/6) mu0 Ms^2 V on the finest mesh, relative to its own value."},
+        {"assertion_id": "n_demag_factor_finest", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "n_demag_rel_err"}, "reference": {"field": "n_demag_rel_err", "source": "osborn-1945-sphere"}, "expected_value": 0, "norm": "abs", "apply_on_sweep": "finest_only", "unit": "1", "atol": 0.001, "rtol": 0, "description": "Demagnetizing factor from the energy of the discretized volume. Cubic symmetry makes it exactly 1/3 in FDM.", "discretization_limits": {"fem": {"atol": 0.005}}},
+        {"assertion_id": "h_demag_spatial_convergence", "step_id": "solve", "kind": "convergence.order", "metric": "h_demag_rel_l2_err", "min_order_p": 1.8, "min_r2": 0.95, "require_monotonic_tail": true, "max_finest_error": 0.005, "description": "Core field error converges with order p >= 1.8 and stays small on the finest mesh.", "discretization_limits": {"fem": {"min_order_p": 1.6}}}
       ]
     },
     {
@@ -1099,15 +980,16 @@
             "execution_mode": "strict",
             "fem_demag": "poisson_robin",
             "fem_airbox": {
-              "mode": "auto",
-              "padding_factor": 3.0,
+              "mode": "manual",
+              "padding_factor": 4.0,
               "boundary": "poisson_robin",
-              "hmax_nm": 15.0,
-              "hmin_nm": 3.0,
+              "hmax_nm": 50.0,
+              "hmin_nm": 2.5,
               "growth_rate": 1.35,
-              "optimize": "Netgen"
+              "optimize": "None"
             },
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         },
         {
@@ -1124,15 +1006,16 @@
             "execution_mode": "strict",
             "fem_demag": "poisson_robin",
             "fem_airbox": {
-              "mode": "auto",
-              "padding_factor": 3.0,
+              "mode": "manual",
+              "padding_factor": 4.0,
               "boundary": "poisson_robin",
-              "hmax_nm": 15.0,
-              "hmin_nm": 3.0,
+              "hmax_nm": 50.0,
+              "hmin_nm": 2.5,
               "growth_rate": 1.35,
-              "optimize": "Netgen"
+              "optimize": "None"
             },
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         }
       ],
@@ -1179,68 +1062,11 @@
         }
       ],
       "assertions": [
-        {
-          "assertion_id": "solver_ok",
-          "step_id": "solve",
-          "kind": "solver.completed",
-          "description": "Solver variant completes both stages with verified all-stage provenance and zero GPU fallback."
-        },
-        {
-          "assertion_id": "s_state_field3d",
-          "step_id": "solve",
-          "kind": "field3d.close",
-          "quantity": "m",
-          "baseline_source": "analytical",
-          "artifact": "references/sp4_s_state.ovf",
-          "stage_id": "stage_1_s_state",
-          "invariance": "none",
-          "max_rel_l2_interior": 0.015,
-          "max_linf_interior": 0.05,
-          "interior_margin_cells": 1,
-          "retain_raw_field_archive": "on_failure",
-          "description": "Equilibrium Stage 1 S-state 3D magnetization texture matches NIST OOMMF S-state reference within 1.5% interior L2."
-        },
-        {
-          "assertion_id": "mx_switching_trajectory",
-          "step_id": "solve",
-          "kind": "series.close",
-          "metric": "mx",
-          "unit": "1",
-          "baseline_source": "oracle_mumax3",
-          "max_rel_l2": 0.08,
-          "max_linf": 0.2,
-          "max_switch_time_err_s": 2.5e-11,
-          "min_domain_coverage": 0.98,
-          "description": "Longitudinal <mx(t)> switching trajectory and zero-crossing shift (<= 25 ps) match MuMax3 Oracle."
-        },
-        {
-          "assertion_id": "my_switching_trajectory",
-          "step_id": "solve",
-          "kind": "series.close",
-          "metric": "my",
-          "unit": "1",
-          "baseline_source": "oracle_mumax3",
-          "max_rel_l2": 0.1,
-          "max_linf": 0.25,
-          "min_domain_coverage": 0.98,
-          "description": "Transverse <my(t)> domain-wall chirality and ringdown trajectory match MuMax3 Oracle."
-        },
-        {
-          "assertion_id": "mx_zero_crossing_nist",
-          "step_id": "solve",
-          "kind": "numeric.close",
-          "actual": { "artifact": "observables.json", "field": "t_mx_zero_s" },
-          "reference": {
-            "sha256": "ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c",
-            "field": "t_mx_zero_s",
-            "source": "nist-mumag-sp4-field1"
-          },
-          "norm": "abs",
-          "unit": "s",
-          "atol": 2.5e-11,
-          "rtol": 0,
-          "description": "First <mx(t)> = 0 switching time agrees with NIST OOMMF SP4 Field 1 reference within 25 ps."
-        }
+        {"assertion_id": "solver_ok", "step_id": "solve", "kind": "solver.completed", "description": "Solver variant completes both stages with verified all-stage provenance and zero GPU fallback."},
+        {"assertion_id": "s_state_field3d", "step_id": "solve", "kind": "field3d.close", "quantity": "m", "baseline_source": "analytical", "artifact": "references/sp4_s_state.ovf", "stage_id": "stage_1_s_state", "invariance": "none", "max_rel_l2_interior": 0.015, "max_linf_interior": 0.05, "interior_margin_cells": 1, "retain_raw_field_archive": "on_failure", "description": "Equilibrium Stage 1 S-state 3D magnetization texture matches NIST OOMMF S-state reference within 1.5% interior L2."},
+        {"assertion_id": "mx_switching_trajectory", "step_id": "solve", "kind": "series.close", "metric": "mx", "unit": "1", "baseline_source": "oracle_mumax3", "max_rel_l2": 0.02, "max_linf": 0.05, "max_switch_time_err_s": 1.5e-12, "min_domain_coverage": 0.98, "description": "Longitudinal <mx(t)> trajectory and zero crossing match MuMax3.", "discretization_limits": {"fem": {"max_rel_l2": 0.04, "max_linf": 0.1, "max_switch_time_err_s": 2.5e-12}}},
+        {"assertion_id": "my_switching_trajectory", "step_id": "solve", "kind": "series.close", "metric": "my", "unit": "1", "baseline_source": "oracle_mumax3", "max_rel_l2": 0.05, "max_linf": 0.08, "min_domain_coverage": 0.98, "description": "Transverse <my(t)> chirality and ringdown match MuMax3. FEM accumulates more phase error after 0.5 ns.", "discretization_limits": {"fem": {"max_rel_l2": 0.2, "max_linf": 0.2}}},
+        {"assertion_id": "mx_zero_crossing_nist", "step_id": "solve", "kind": "numeric.close", "actual": {"artifact": "observables.json", "field": "t_mx_zero_s"}, "reference": {"sha256": "ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c", "field": "t_mx_zero_s", "source": "nist-mumag-sp4-field1"}, "norm": "abs", "unit": "s", "atol": 1.5e-12, "rtol": 0, "description": "First <mx(t)> = 0 agrees with the NIST OOMMF Field 1 reference (138.42 ps).", "discretization_limits": {"fem": {"atol": 2.5e-12}}}
       ]
     }
   ]

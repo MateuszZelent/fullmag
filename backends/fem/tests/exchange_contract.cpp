@@ -22,6 +22,7 @@
 #include <mfem.hpp>
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1574,6 +1575,186 @@ void production_mixed_p1_exchange_executes_on_cuda_without_tetrahedral_geometry(
     fullmag::fem::gpu_state_destroy(ctx.gpu_state.device);
     fullmag::fem::context_destroy_mfem(ctx);
 }
+
+void periodic_two_material_interface_matches_cpu_on_cuda()
+{
+    // Rod of four slabs along x, periodic in y and z. Each slab is split into
+    // six tetrahedra around the diagonal 0--7, so the four nodes of a section
+    // form one periodic class but see different shares of the two materials.
+    constexpr int slabs = 4;
+    constexpr int sections = slabs + 1;
+    constexpr int nodes = 4 * sections;
+    constexpr int elements = 6 * slabs;
+    constexpr double dx = 2.0e-9;
+    constexpr double width = 4.0e-9;
+    const int ring[7] = {4, 5, 1, 3, 2, 6, 4};
+    mfem::Mesh mesh(3, nodes, elements, 0, 3);
+    for (int section = 0; section < sections; ++section) {
+        for (int corner = 0; corner < 4; ++corner) {
+            const double x[3] = {
+                dx * section, width * (corner % 2), width * (corner / 2)};
+            mesh.AddVertex(x);
+        }
+    }
+    std::vector<fullmag::fem::P1TetrahedronMaterialTopology> topology;
+    std::vector<std::size_t> active;
+    std::vector<double> ms_elements;
+    std::vector<double> a_elements;
+    for (int slab = 0; slab < slabs; ++slab) {
+        const bool left = slab < slabs / 2;
+        for (int k = 0; k < 6; ++k) {
+            const int tet[4] = {
+                4 * slab, 4 * slab + ring[k], 4 * slab + ring[k + 1], 4 * slab + 7};
+            mesh.AddTet(tet, left ? 1 : 2);
+            topology.push_back({{{static_cast<std::uint64_t>(tet[0]),
+                                  static_cast<std::uint64_t>(tet[1]),
+                                  static_cast<std::uint64_t>(tet[2]),
+                                  static_cast<std::uint64_t>(tet[3])}},
+                                dx * width * width / 6.0});
+            active.push_back(active.size());
+            ms_elements.push_back(left ? 800.0e3 : 1200.0e3);
+            a_elements.push_back(left ? 26.0e-12 : 13.0e-12);
+        }
+    }
+    mesh.FinalizeTetMesh(1, 0, true);
+    mfem::H1_FECollection fec(1, 3);
+    mfem::FiniteElementSpace fes(&mesh, &fec);
+    check(fes.GetNDofs() == nodes, "two-material rod must have one P1 dof per vertex");
+
+    fullmag::fem::Context ctx;
+    ctx.mesh.n_nodes = static_cast<uint32_t>(nodes);
+    ctx.mesh.n_elements = static_cast<uint32_t>(elements);
+    ctx.mesh.periodic_reduced_node_count = static_cast<uint32_t>(sections);
+    for (int node = 0; node < nodes; ++node) {
+        ctx.mesh.periodic_reduced_node.push_back(static_cast<uint32_t>(node / 4));
+    }
+    for (int section = 0; section < sections; ++section) {
+        ctx.mesh.periodic_representative_nodes.push_back(static_cast<uint32_t>(4 * section));
+    }
+    ctx.material_fields.runtime.emplace(
+        fullmag::fem::P1TetrahedralMaterialRealization(
+            static_cast<std::size_t>(nodes), topology, active,
+            {fullmag::fem::MaterialCoefficientLocation::element_dg0, ms_elements},
+            {fullmag::fem::MaterialCoefficientLocation::element_dg0, a_elements}));
+    TestAdapterBackedElementwiseCoefficient a_coeff(
+        *ctx.material_fields.runtime, AdapterCoefficientKind::a);
+    TestAdapterBackedElementwiseCoefficient ms_coeff(
+        *ctx.material_fields.runtime, AdapterCoefficientKind::ms);
+    initialize_production_exchange(
+        ctx, mesh, fes, a_coeff, ms_coeff,
+        std::vector<uint8_t>(static_cast<size_t>(elements), 1u));
+    ctx.exchange.mfem.use_consistent_mass = false;
+
+    // The interface class must separate the two scalings, or parity proves nothing.
+    const auto moment = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+    const auto &volume = ctx.integration_weights.mfem_lumped_mass;
+    std::vector<double> nodal_ms(static_cast<size_t>(nodes));
+    for (size_t node = 0; node < nodal_ms.size(); ++node) {
+        nodal_ms[node] = moment[node] / volume[node];
+    }
+    const size_t interface_node = static_cast<size_t>(4 * (slabs / 2));
+    check_close(nodal_ms[interface_node], 1100.0e3, 1.0e-3,
+                "representative interface node must see one quarter of the left material");
+    double class_moment = 0.0;
+    double class_volume = 0.0;
+    for (size_t corner = 0; corner < 4u; ++corner) {
+        class_moment += moment[interface_node + corner];
+        class_volume += volume[interface_node + corner];
+    }
+    check_close(class_moment / class_volume, 1000.0e3, 1.0e-3,
+                "interface class must average both materials equally");
+
+    std::vector<double> m(static_cast<size_t>(nodes) * 3u, 0.0);
+    for (int node = 0; node < nodes; ++node) {
+        const double theta = 0.2 * std::cos(0.7 * (node / 4));
+        m[static_cast<size_t>(node) * 3u] = std::cos(theta);
+        m[static_cast<size_t>(node) * 3u + 1u] = std::sin(theta);
+    }
+    mfem::GridFunction unused_ms(&fes);
+    unused_ms = 0.0;
+    std::vector<double> expected(m.size(), 0.0);
+    for (size_t component = 0; component < 3u; ++component) {
+        mfem::GridFunction m_component(&fes);
+        for (int node = 0; node < nodes; ++node) {
+            m_component[node] = m[static_cast<size_t>(node) * 3u + component];
+        }
+        mfem::Vector tmp(nodes);
+        mfem::Vector h_component(nodes);
+        std::vector<double> h_host;
+        check(
+            fullmag::fem::apply_exchange_component_mass_projection(
+                &ctx, false, *ctx.exchange.mfem.exchange_form, m_component, unused_ms,
+                *ctx.exchange.mfem.inv_lumped_mass, *ctx.exchange.mfem.mass_form,
+                false, tmp, h_component, h_host, nullptr),
+            "CPU periodic two-material exchange reference must succeed");
+        for (size_t node = 0; node < h_host.size(); ++node) {
+            expected[node * 3u + component] = h_host[node];
+        }
+    }
+
+    std::string error;
+    check(
+        fullmag::fem::gpu_state_initialize(
+            ctx.gpu_state.device, static_cast<uint64_t>(nodes),
+            FULLMAG_FEM_INTEGRATOR_RK4, true, false,
+            m.data(), static_cast<uint64_t>(m.size()), ctx.transfer_audit.audit, error),
+        error.c_str());
+    ctx.mesh.magnetic_node_mask.assign(static_cast<size_t>(nodes), 1u);
+    check(
+        fullmag::fem::gpu_state_upload_runtime_coefficients(
+            ctx.gpu_state.device,
+            volume.data(), static_cast<uint64_t>(volume.size()),
+            nodal_ms.data(), static_cast<uint64_t>(nodal_ms.size()), 800.0e3,
+            nullptr, 0u, 26.0e-12,
+            nullptr, 0u, 0.5,
+            nullptr, 0u,
+            nullptr, 0u,
+            nullptr, 0u, 1.0,
+            nullptr, 0u, 0.0,
+            nullptr, 0u, 0.0,
+            nullptr, 0u,
+            nullptr, 0u,
+            nullptr, 0u,
+            nullptr, 0u,
+            nullptr, 0u,
+            ctx.mesh.magnetic_node_mask.data(),
+            static_cast<uint64_t>(ctx.mesh.magnetic_node_mask.size()),
+            ctx.mesh.periodic_reduced_node.data(),
+            static_cast<uint64_t>(ctx.mesh.periodic_reduced_node.size()),
+            ctx.mesh.periodic_representative_nodes.data(),
+            static_cast<uint64_t>(ctx.mesh.periodic_representative_nodes.size()),
+            ctx.transfer_audit.audit, error),
+        error.c_str());
+    check(
+        fullmag::fem::upload_legacy_sparse_exchange_to_gpu_state(
+            ctx, ctx.exchange.mfem.exchange_form->SpMat(), error),
+        error.c_str());
+    check(ctx.gpu_state.device.legacy_exchange.periodic_reduced_ready,
+          "two-material rod must use the periodic reduced exchange path");
+    for (const bool compensated : {false, true}) {
+        check(
+            fullmag::fem::gpu_rk_compute_legacy_sparse_exchange(
+                ctx.gpu_state.device, ctx.gpu_state.device.magnetization.m,
+                nullptr, error, nullptr, nullptr, compensated),
+            error.c_str());
+        std::vector<double> actual;
+        check(
+            fullmag::fem::gpu_state_download_component_aos(
+                ctx.gpu_state.device, ctx.gpu_state.device.fields.h_ex, actual,
+                ctx.transfer_audit.audit, "two-material exchange field", error),
+            error.c_str());
+        check(actual.size() == expected.size(), "two-material exchange fields must align");
+        double scale = 0.0;
+        for (double value : expected) scale = std::max(scale, std::abs(value));
+        check(scale > 0.0, "two-material reference field must not vanish");
+        for (size_t dof = 0; dof < expected.size(); ++dof) {
+            check_close(actual[dof], expected[dof], 1.0e-11 * scale,
+                        "CUDA exchange must match the CPU at a two-material periodic interface");
+        }
+    }
+    fullmag::fem::gpu_state_destroy(ctx.gpu_state.device);
+    fullmag::fem::context_destroy_mfem(ctx);
+}
 #endif
 
 void production_prism_exchange_converges_with_independent_all_tet_reference()
@@ -2073,6 +2254,7 @@ int main() {
     production_exchange_keeps_disconnected_body_blocks_and_nodal_coefficients();
 #if FULLMAG_HAS_CUDA_RUNTIME
     production_mixed_p1_exchange_executes_on_cuda_without_tetrahedral_geometry();
+    periodic_two_material_interface_matches_cpu_on_cuda();
 #endif
     production_prism_exchange_converges_with_independent_all_tet_reference();
     spatial_a_and_ms_exchange_pass_directional_derivative();

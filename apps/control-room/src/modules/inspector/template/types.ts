@@ -279,6 +279,8 @@ export type InspectorRowSpec<TDraft> =
   | (InspectorRowBase<TDraft, keyof TDraft & string, number> & {
       /** 2. Dimensionless, integer, or fixed-suffix scalar number. */
       type: "number";
+      allowEmpty?: boolean;
+      placeholder?: string;
       unitSuffix?: string;
       integer?: boolean;
       min?: number;

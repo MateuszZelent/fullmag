@@ -126,6 +126,7 @@ from ._gmsh_fields import (
     _apply_mesh_options,
     _apply_post_mesh_options,
     _configure_mesh_size_fields,
+    _finite_cylinder_field,
     _exact_plane_cap_seed_points,
 )
 from ._gmsh_airbox import (
@@ -389,44 +390,10 @@ def _add_source_face_lower_bound_fields(
                     shape_field, f"{name}Max", center[axis] + half_size
                 )
         elif shape_kind == "cylinder":
-            axis = [
-                float(value) for value in params.get("Axis", [0.0, 0.0, 1.0])
-            ]
-            if len(axis) != 3:
-                raise ValueError(
-                    "mesh_lower_bound_shape_unsupported: cylinder axis must be 3D"
-                )
-            axis_norm = math.sqrt(sum(value * value for value in axis))
-            if not math.isfinite(axis_norm) or axis_norm <= 0.0:
-                raise ValueError("mesh_lower_bound_shape_unsupported: cylinder axis is zero")
-            axis_unit = [value / axis_norm for value in axis]
-            height = float(params["Height"]) * hscale
-            half_axis = [0.5 * height * value for value in axis_unit]
-            cylinder_fields: list[int] = []
-            for origin, direction in (
-                ([center[index] - half_axis[index] for index in range(3)], axis_unit),
-                (
-                    [center[index] + half_axis[index] for index in range(3)],
-                    [-value for value in axis_unit],
-                ),
-            ):
-                cylinder = gmsh.model.mesh.field.add("Cylinder")
-                gmsh.model.mesh.field.setNumber(cylinder, "VIn", size)
-                gmsh.model.mesh.field.setNumber(cylinder, "VOut", 0.0)
-                gmsh.model.mesh.field.setNumber(
-                    cylinder, "Radius", float(params["Radius"]) * hscale
-                )
-                gmsh.model.mesh.field.setNumber(cylinder, "XCenter", origin[0])
-                gmsh.model.mesh.field.setNumber(cylinder, "YCenter", origin[1])
-                gmsh.model.mesh.field.setNumber(cylinder, "ZCenter", origin[2])
-                for axis_name, value in zip(("XAxis", "YAxis", "ZAxis"), direction):
-                    gmsh.model.mesh.field.setNumber(
-                        cylinder, axis_name, value * height
-                    )
-                cylinder_fields.append(int(cylinder))
-            shape_field = gmsh.model.mesh.field.add("Min")
-            gmsh.model.mesh.field.setNumbers(
-                shape_field, "FieldsList", cylinder_fields
+            shape_field = _finite_cylinder_field(
+                gmsh, center=center, axis=params.get("Axis", (0., 0., 1.)),
+                radius=float(params["Radius"]) * hscale, height=float(params["Height"]) * hscale,
+                vin=size, vout=0.,
             )
         elif shape_kind == "sphere":
             shape_field = gmsh.model.mesh.field.add("Ball")
@@ -8195,6 +8162,8 @@ class CoaxialStackLayerSpec:
     distribution: str = DISTRIBUTION_FIXED
     element_ratio: float = 1.0
     symmetric: bool = False
+    # A rectangular footprint replaces the radii for an aligned Box stack.
+    box_size_xy_m: tuple[float, float] | None = None
 
 
 def _build_unit_disk_triangulation_rings(
@@ -8348,6 +8317,83 @@ def _build_unit_disk_triangulation(
         radii = np.linalg.norm(xy_unit[perim_nodes], axis=1)
         xy_unit[perim_nodes] /= radii[:, np.newaxis]
         return xy_unit, tris, boundary_edges, gmsh_version
+    finally:
+        gmsh.finalize()
+
+
+def _build_box_footprint_triangulation(
+    size_xy_m: tuple[float, float],
+    hmax_m: float,
+    *,
+    options: MeshOptions,
+    use_gmsh: bool,
+) -> tuple[NDArray[np.float64], NDArray[np.int32], NDArray[np.int32], str]:
+    """Triangulate the centered rectangle in normalized XY coordinates."""
+    sx, sy = (float(v) for v in size_xy_m)
+    if not all(math.isfinite(v) and v > 0.0 for v in (sx, sy, hmax_m)):
+        raise ValueError("box footprint dimensions and hmax must be finite and positive")
+    if not use_gmsh:
+        nx = max(1, math.ceil(sx / hmax_m))
+        ny = max(1, math.ceil(sy / hmax_m))
+        xy = np.asarray(
+            [(i / nx - 0.5, j / ny - 0.5) for j in range(ny + 1) for i in range(nx + 1)],
+            dtype=np.float64,
+        )
+        tris = []
+        for j in range(ny):
+            for i in range(nx):
+                a = j * (nx + 1) + i
+                b, c, d = a + 1, a + nx + 2, a + nx + 1
+                tris.extend(((a, b, c), (a, c, d)))
+        tri_array = np.asarray(tris, dtype=np.int32)
+        return xy, tri_array, _extract_ccw_boundary_edges(tri_array), MIXED_ANALYTIC_GENERATOR_VERSION
+
+    # Gmsh operates in a dimensionless frame to avoid nanometre tolerances.
+    scale = max(sx, sy)
+    wx, wy = sx / scale, sy / scale
+    h_unit = hmax_m / scale
+    gmsh = _import_gmsh()
+    gmsh_version = str(getattr(gmsh, "__version__", "unknown"))
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    try:
+        _configure_gmsh_threads(gmsh, requested_threads=1, honor_environment=False)
+        gmsh.model.add("fullmag_swept_box_footprint_2d")
+        points = [
+            gmsh.model.geo.addPoint(x, y, 0.0, h_unit)
+            for x, y in ((-wx / 2, -wy / 2), (wx / 2, -wy / 2), (wx / 2, wy / 2), (-wx / 2, wy / 2))
+        ]
+        lines = [gmsh.model.geo.addLine(points[i], points[(i + 1) % 4]) for i in range(4)]
+        loop = gmsh.model.geo.addCurveLoop(lines)
+        surf = gmsh.model.geo.addPlaneSurface([loop])
+        gmsh.model.geo.synchronize()
+        gmsh.option.setNumber("Mesh.CharacteristicLengthMax", h_unit)
+        if options.hmin is not None:
+            gmsh.option.setNumber("Mesh.CharacteristicLengthMin", float(options.hmin) / scale)
+        gmsh.option.setNumber("Mesh.Algorithm", 6)
+        gmsh.option.setNumber("Mesh.RandomFactor", 0.0)
+        gmsh.option.setNumber("Mesh.ElementOrder", 1)
+        gmsh.model.mesh.generate(2)
+        elem_tags, elem_nodes = gmsh.model.mesh.getElementsByType(2, surf)
+        if len(elem_tags) == 0:
+            raise RuntimeError("Gmsh box footprint triangulation produced zero triangles")
+        raw_tris = np.asarray(elem_nodes, dtype=np.int64).reshape((-1, 3))
+        tags, coords, _ = gmsh.model.mesh.getNodes()
+        tags = np.asarray(tags, dtype=np.int64)
+        coords = np.asarray(coords, dtype=np.float64).reshape((-1, 3))
+        order = np.argsort(tags)
+        used = np.unique(raw_tris)
+        xy = coords[order][np.searchsorted(tags[order], used), :2].copy()
+        tris = np.searchsorted(used, raw_tris).astype(np.int32)
+        v0, v1, v2 = (xy[tris[:, i]] for i in range(3))
+        cross = (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1]) - (v1[:, 1] - v0[:, 1]) * (v2[:, 0] - v0[:, 0])
+        if np.any(cross == 0.0):
+            raise RuntimeError("Gmsh box footprint contains a degenerate triangle")
+        flip = cross < 0.0
+        tris[flip, 1], tris[flip, 2] = tris[flip, 2].copy(), tris[flip, 1].copy()
+        edges = _extract_ccw_boundary_edges(tris)
+        xy /= np.asarray([wx, wy])
+        return xy, tris, edges, gmsh_version
     finally:
         gmsh.finalize()
 
@@ -8594,8 +8640,8 @@ def attach_mixed_p1_certificate_v3(
             node_order_digest=node_digest,
         )
         geom_kind = (
-            "cylinder"
-            if math.isclose(spec.radius_bottom_m, spec.radius_top_m, rel_tol=1.0e-12, abs_tol=1.0e-15)
+            "box" if spec.box_size_xy_m is not None else
+            "cylinder" if math.isclose(spec.radius_bottom_m, spec.radius_top_m, rel_tol=1.0e-12, abs_tol=1.0e-15)
             else "cone_frustum"
         )
         regions.append(
@@ -8604,7 +8650,10 @@ def attach_mixed_p1_certificate_v3(
                 body_marker=bm,
                 material_marker=mm,
                 geometry_kind=geom_kind,
-                frustum_radii_m=(float(spec.radius_bottom_m), float(spec.radius_top_m)),
+                frustum_radii_m=(
+                    None if spec.box_size_xy_m is not None
+                    else (float(spec.radius_bottom_m), float(spec.radius_top_m))
+                ),
                 material_basis=basis,
                 cell_family_counts=dict(sorted(marker_counts[str(bm)].items())),
                 node_count=int(len(nodes)),
@@ -8828,9 +8877,10 @@ def generate_swept_frustum_stack_mesh(
     use_gmsh_2d: bool = True,
     requested_direction: str = "z",
 ) -> MeshData:
-    """Build a certified swept-prism coaxial frustum/cylinder multilayer MTJ mesh (v3).
+    """Build a certified swept-prism multilayer mesh (v3).
 
-    Supports arbitrary per-layer ``n_layers >= 1``, tapered ``Cone`` frustums with
+    Supports aligned rectangular footprints, arbitrary per-layer ``n_layers >= 1``,
+    tapered ``Cone`` frustums with
     exact top/bottom radii, physical nonmagnetic ``prism6`` spacer slabs with 1-to-1
     ``matched_facet_pair`` interface markers, ``touching_conformal`` sharp DG0 material
     jumps, ``touching_split_interface`` coincident slits with ``scalar_potential_tie_pairs``,
@@ -8864,7 +8914,16 @@ def generate_swept_frustum_stack_mesh(
     seen_ids: set[str] = set()
     seen_body_markers: set[int] = set()
     seen_mat_markers: set[int] = set()
+    box_size_xy = layer_list[0].box_size_xy_m
+    if box_size_xy is not None and requested_direction not in {"auto", "z"}:
+        raise ValueError("swept box stack requires sweep_direction='z' or 'auto'")
+    if box_size_xy is not None and not (
+        len(box_size_xy) == 2 and all(math.isfinite(v) and v > 0.0 for v in box_size_xy)
+    ):
+        raise ValueError("swept box stack requires finite positive XY dimensions")
     for idx, layer in enumerate(layer_list):
+        if layer.box_size_xy_m != box_size_xy:
+            raise ValueError("swept stack layers must have the same XY footprint")
         if not layer.object_id.strip() or layer.object_id in seen_ids:
             raise ValueError(f"swept frustum stack layer object_id {layer.object_id!r} is empty or duplicated")
         seen_ids.add(layer.object_id)
@@ -8874,11 +8933,14 @@ def generate_swept_frustum_stack_mesh(
             and layer.z_top_m > layer.z_bottom_m
             and math.isfinite(layer.radius_bottom_m)
             and math.isfinite(layer.radius_top_m)
-            and layer.radius_bottom_m > 0.0
-            and layer.radius_top_m > 0.0
+            and (
+                (box_size_xy is not None and layer.radius_bottom_m == layer.radius_top_m == 0.0)
+                or (box_size_xy is None and layer.radius_bottom_m > 0.0 and layer.radius_top_m > 0.0)
+            )
         ):
             raise ValueError(
-                f"swept frustum stack layer {layer.object_id!r} requires finite z_top > z_bottom and strictly positive radii"
+                f"swept stack layer {layer.object_id!r} requires finite z_top > z_bottom and "
+                "strictly positive radii or a rectangular footprint without radii"
             )
         if isinstance(layer.n_layers, bool) or not isinstance(layer.n_layers, int) or layer.n_layers < 1:
             raise ValueError(f"swept frustum stack layer {layer.object_id!r} requires integer n_layers >= 1")
@@ -8911,13 +8973,18 @@ def generate_swept_frustum_stack_mesh(
                         "contact_with_below='touching_conformal' or 'touching_split_interface'"
                     )
 
-    radius_ref = max(max(layer.radius_bottom_m, layer.radius_top_m) for layer in layer_list)
-    xy_unit, tris_2d, boundary_edges_2d, gmsh_version = _build_unit_disk_triangulation(
-        radius_ref,
-        hmax_f,
-        options=opts,
-        use_gmsh=use_gmsh_2d,
-    )
+    if box_size_xy is not None:
+        xy_unit, tris_2d, boundary_edges_2d, gmsh_version = _build_box_footprint_triangulation(
+            box_size_xy, hmax_f, options=opts, use_gmsh=use_gmsh_2d,
+        )
+    else:
+        radius_ref = max(max(layer.radius_bottom_m, layer.radius_top_m) for layer in layer_list)
+        xy_unit, tris_2d, boundary_edges_2d, gmsh_version = _build_unit_disk_triangulation(
+            radius_ref,
+            hmax_f,
+            options=opts,
+            use_gmsh=use_gmsh_2d,
+        )
     n2 = len(xy_unit)
     t2 = len(tris_2d)
     unit_disk_area = float(
@@ -8938,8 +9005,9 @@ def generate_swept_frustum_stack_mesh(
     def allocate_plane(z_m: float, radius_m: float) -> NDArray[np.int32]:
         nonlocal next_node
         pts = np.empty((n2, 3), dtype=np.float64)
-        pts[:, 0] = cx + radius_m * xy_unit[:, 0]
-        pts[:, 1] = cy + radius_m * xy_unit[:, 1]
+        scale_x, scale_y = box_size_xy if box_size_xy is not None else (radius_m, radius_m)
+        pts[:, 0] = cx + scale_x * xy_unit[:, 0]
+        pts[:, 1] = cy + scale_y * xy_unit[:, 1]
         pts[:, 2] = z_m
         ids = np.arange(next_node, next_node + n2, dtype=np.int32)
         node_blocks.append(pts)
@@ -9021,12 +9089,17 @@ def generate_swept_frustum_stack_mesh(
         lat_quad_blocks.append(slab_quads)
         lat_quad_is_magnetic.append(np.full(len(slab_quads), not layer.is_spacer, dtype=np.bool_))
 
-        exact_vol = (
-            unit_disk_area
-            * (layer.z_top_m - layer.z_bottom_m)
-            * (layer.radius_bottom_m**2 + layer.radius_bottom_m * layer.radius_top_m + layer.radius_top_m**2)
-            / 3.0
-        )
+        if box_size_xy is not None:
+            exact_vol = (
+                unit_disk_area * box_size_xy[0] * box_size_xy[1] * (layer.z_top_m - layer.z_bottom_m)
+            )
+        else:
+            exact_vol = (
+                unit_disk_area
+                * (layer.z_top_m - layer.z_bottom_m)
+                * (layer.radius_bottom_m**2 + layer.radius_bottom_m * layer.radius_top_m + layer.radius_top_m**2)
+                / 3.0
+            )
         expected_total_vol += exact_vol
         if not layer.is_spacer:
             expected_mag_vol += exact_vol
@@ -9226,12 +9299,17 @@ def generate_swept_frustum_stack_mesh(
                     facet_pairs=pairs,
                 )
             )
-            spacer_vol = (
-                unit_disk_area
-                * (layer.z_top_m - layer.z_bottom_m)
-                * (layer.radius_bottom_m**2 + layer.radius_bottom_m * layer.radius_top_m + layer.radius_top_m**2)
-                / 3.0
-            )
+            if box_size_xy is not None:
+                spacer_vol = (
+                    unit_disk_area * box_size_xy[0] * box_size_xy[1] * (layer.z_top_m - layer.z_bottom_m)
+                )
+            else:
+                spacer_vol = (
+                    unit_disk_area
+                    * (layer.z_top_m - layer.z_bottom_m)
+                    * (layer.radius_bottom_m**2 + layer.radius_bottom_m * layer.radius_top_m + layer.radius_top_m**2)
+                    / 3.0
+                )
             spacer_regions_list.append(
                 SpacerRegionV3(
                     spacer_id=layer.object_id,
@@ -9432,17 +9510,21 @@ def generate_swept_frustum_stack_mesh(
         facet_global_ordinals=np.arange(len(facet_types_list), dtype=np.int64),
         cell_mesh_parts=cell_mesh_parts,
     )
-    max_mag_radius = max(
-        max(spec.radius_bottom_m, spec.radius_top_m) for spec, _basis in magnetic_layer_specs
-    )
+    if box_size_xy is not None:
+        half_x, half_y = 0.5 * box_size_xy[0], 0.5 * box_size_xy[1]
+    else:
+        max_mag_radius = max(
+            max(spec.radius_bottom_m, spec.radius_top_m) for spec, _basis in magnetic_layer_specs
+        )
+        half_x = half_y = max_mag_radius
     expected_mag_min_m = (
-        cx - max_mag_radius,
-        cy - max_mag_radius,
+        cx - half_x,
+        cy - half_y,
         min(spec.z_bottom_m for spec, _basis in magnetic_layer_specs),
     )
     expected_mag_max_m = (
-        cx + max_mag_radius,
-        cy + max_mag_radius,
+        cx + half_x,
+        cy + half_y,
         max(spec.z_top_m for spec, _basis in magnetic_layer_specs),
     )
     return attach_mixed_p1_certificate_v3(

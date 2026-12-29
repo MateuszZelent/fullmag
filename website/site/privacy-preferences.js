@@ -3,9 +3,7 @@ window.FullMagPrivacy = (() => {
   const CHOICE_COOKIE = "fullmag-cookie-choice-v1";
   const INTRO_COOKIE = "fullmag-intro-day";
   const CHOICE_MAX_AGE = 180 * 24 * 60 * 60;
-  const INTRO_MAX_AGE = 24 * 60 * 60;
   let unsavedChoice;
-  let presentedAt = null;
 
   function readCookie(name) {
     try {
@@ -35,30 +33,14 @@ window.FullMagPrivacy = (() => {
     return ["daily-intro", "daily-full"].includes(choice());
   }
 
-  function hasDailyIntro() {
-    return allowsDailyIntro() && readCookie(INTRO_COOKIE) === "1";
-  }
-
-  function rememberPresentation() {
-    if (!allowsDailyIntro() || presentedAt === null || hasDailyIntro()) return;
-    const remaining = INTRO_MAX_AGE - Math.floor((Date.now() - presentedAt) / 1000);
-    if (remaining > 0) writeCookie(INTRO_COOKIE, "1", remaining);
-  }
-
-  function recordIntroPresentation() {
-    if (hasDailyIntro()) return;
-    const now = Date.now();
-    if (presentedAt === null || now - presentedAt >= INTRO_MAX_AGE * 1000) presentedAt = now;
-    rememberPresentation();
-  }
-
   function setChoice(value) {
     if (!["daily-intro", "daily-full", "essential-only"].includes(value)) return;
     writeCookie(CHOICE_COOKIE, value, CHOICE_MAX_AGE);
     unsavedChoice = readCookie(CHOICE_COOKIE) === value ? undefined : value;
-    if (value === "essential-only") writeCookie(INTRO_COOKIE, "", 0);
-    else rememberPresentation();
   }
+
+  // Retire the obsolete automatic-playback marker, even for existing opt-ins.
+  if (readCookie(INTRO_COOKIE) !== null) writeCookie(INTRO_COOKIE, "", 0);
 
   // Remove the obsolete permanent flag. The daily preference is a cookie.
   try { localStorage.removeItem("fullmag-intro-seen"); } catch { /* Storage is optional. */ }
@@ -67,19 +49,25 @@ window.FullMagPrivacy = (() => {
     const panel = document.getElementById("cookie-notice");
     if (!panel) return;
     const settings = document.querySelectorAll("[data-cookie-settings]");
+    const heading = panel.querySelector("#cookie-notice-title");
     const status = panel.querySelector("[data-cookie-status]");
-    const fullMotion = panel.querySelector("[data-full-motion-choice]");
+    const closeButton = panel.querySelector("[data-cookie-close]");
+    const fullMotion = document.querySelector("[data-full-motion-choice]");
     let opener = null;
+
+    function updateAnimationPreference() {
+      if (!fullMotion) return;
+      fullMotion.disabled = !allowsDailyIntro();
+      fullMotion.checked = choice() === "daily-full";
+    }
 
     function updateStatus() {
       const current = choice();
-      status.textContent = allowsDailyIntro() ? "Current choice: daily intro enabled."
-        : current === "essential-only" ? "Current choice: essential only." : "Choose whether to remember the daily intro.";
-      fullMotion.checked = current === "daily-full";
-      panel.querySelectorAll("[data-cookie-choice]").forEach((button) => {
-        const selected = button.dataset.cookieChoice === "daily-intro" ? allowsDailyIntro() : current === "essential-only";
-        button.setAttribute("aria-pressed", String(selected));
-      });
+      heading.textContent = current === null ? "We use cookies" : "Cookie settings";
+      status.hidden = current === null;
+      closeButton.hidden = current === null;
+      status.textContent = allowsDailyIntro() ? "Current choice: all cookies accepted."
+        : current === "essential-only" ? "Current choice: optional cookies rejected." : "";
     }
 
     function open(control = null) {
@@ -102,17 +90,23 @@ window.FullMagPrivacy = (() => {
     panel.querySelectorAll("[data-cookie-choice]").forEach((button) => {
       button.addEventListener("click", () => {
         const value = button.dataset.cookieChoice;
-        setChoice(value === "daily-intro" && fullMotion.checked ? "daily-full" : value);
+        setChoice(value === "daily-intro" && choice() === "daily-full" ? "daily-full" : value);
+        updateAnimationPreference();
         close();
       });
     });
-    panel.querySelector("[data-cookie-close]").addEventListener("click", close);
+    closeButton.addEventListener("click", close);
     panel.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") close();
+      if (event.key === "Escape" && choice() !== null) close();
     });
+    fullMotion?.addEventListener("change", () => {
+      if (!allowsDailyIntro()) return;
+      setChoice(fullMotion.checked ? "daily-full" : "daily-intro");
+    });
+    updateAnimationPreference();
     if (location.hash === "#cookie-settings" || choice() === null) open();
   }
 
   document.addEventListener("DOMContentLoaded", init, { once: true });
-  return { choice, hasDailyIntro, recordIntroPresentation };
+  return { choice };
 })();

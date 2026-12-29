@@ -121,7 +121,15 @@ function updateSnapshot(
   notifyAll();
 }
 
+let restoredAnalysisSession: string | null = null;
+/** Sessions left open by a close made from Home; showing one keeps Home. */
+let remainingSessions: ReadonlySet<string> | null = null;
+
 export const homeView = {
+  restoreAnalysis: (sessionId: string): void => {
+    restoredAnalysisSession = sessionId;
+    updateSnapshot({ open: true, section: "analyze" });
+  },
   isOpen: (): boolean => open,
   getSection: (): HomeSection => section,
   setSection: (nextSection: HomeSection): void => {
@@ -156,7 +164,18 @@ export const homeView = {
   },
   close: (options?: HomeViewTransitionOptions): void => {
     const source = options?.source ?? "user";
+    if (source === "user") {
+      restoredAnalysisSession = null;
+      remainingSessions = null;
+    }
     updateSnapshot({ open: false }, { bumpGeneration: source === "user" });
+  },
+  /**
+   * A session is being closed from Home, so the person stays there. The shell
+   * moves on to a remaining session or to none; only a new session ends Home.
+   */
+  keepOpenAfterSessionClose: (remainingSessionIds: readonly string[]): void => {
+    if (open) remainingSessions = new Set(remainingSessionIds);
   },
   /**
    * Automatic shell reconciliation when a live session activates or replaces
@@ -164,7 +183,17 @@ export const homeView = {
    * user-navigation generation so an import started from Home can finish
    * restoring its `ui_state`.
    */
-  closeForActiveSession: (): void => {
+  closeForActiveSession: (sessionId?: string): void => {
+    if (restoredAnalysisSession && sessionId === restoredAnalysisSession && section === "analyze") {
+      restoredAnalysisSession = null;
+      updateSnapshot({ open: true });
+      return;
+    }
+    if (open && remainingSessions && (!sessionId || remainingSessions.has(sessionId))) return;
+    if (sessionId) {
+      restoredAnalysisSession = null;
+      remainingSessions = null;
+    }
     updateSnapshot({ open: false }, { bumpGeneration: false });
   },
   toggle: (): void => {
@@ -187,6 +216,8 @@ export const homeView = {
     return () => docsListeners.delete(listener);
   },
   resetForTests: (): void => {
+    restoredAnalysisSession = null;
+    remainingSessions = null;
     open = false;
     section = "home";
     docPage = null;

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import copy
+import errno
 import json
 import math
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -55,6 +57,7 @@ from fullmag.model.current_transport import CurrentTransport
 from fullmag.model.discretization import DiscretizationHints, FEM, PerObjectMeshRecipe
 from fullmag.model.dynamics import LLBDynamics, LLG, MagneticDynamics, PrescribedStrain
 from fullmag.model.domain_frame import build_domain_frame, geometry_bounds
+from fullmag.model.execution_profile import _profile_execution_selectors
 from fullmag.model.energy import AirBoxPolicy, BulkDMI, CubicAnisotropy, Demag, DipolarTipField, Exchange, InterfacialDMI, Magnetoelastic, OerstedField, OerstedCylinder, PiecewiseLinear, RotatedInterfacialDMI, StaticFieldMap, ThermalNoise, UniaxialAnisotropy, Zeeman
 from fullmag.model.spin_torque import (
     LegacySpinTorque,
@@ -146,7 +149,7 @@ _FEM_M2_OPERATOR_VERSION = "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
 # Retain old artifacts, but never reuse their unbound zero-support state DOFs.
 # Shared-domain cache schema v2 also invalidates reports whose named Air
 # physical-group tag was not normalized to canonical marker 0.
-_FEM_MESH_CACHE_VERSION = "v11"
+_FEM_MESH_CACHE_VERSION = "v12"
 _FEM_SHARED_DOMAIN_CACHE_SCHEMA = "fullmag.fem.shared-domain-cache.v2"
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -161,6 +164,20 @@ def _fem_verified_source_snapshot_sha256() -> str | None:
     """
     raw = os.environ.get("FULLMAG_SOURCE_SNAPSHOT_SHA256", "").strip().lower()
     return raw if _SHA256_RE.fullmatch(raw) is not None else None
+
+
+def _region_geometry_cache_contract(
+    regions: Sequence[Mapping[str, object]] | None,
+) -> dict[str, str]:
+    # Older regional meshes could ignore rotations and cylinder end caps.
+    # Keep unrelated cache entries valid, including material-only regions.
+    if any(
+        region.get("enabled", True)
+        and (region.get("mesh_policy") is not None or region.get("realization_policy") == "conformal")
+        for region in regions or ()
+    ):
+        return {"region_field_geometry": "rigid_finite.v1"}
+    return {}
 
 
 def _fem_resolved_mesh_policy_sha256(
@@ -191,7 +208,7 @@ def _fem_resolved_mesh_policy_sha256(
     policy = {
         "schema": "fullmag.fem.mixed-resolved-policy.v1",
         "cache_version": _FEM_MESH_CACHE_VERSION,
-        "fem": hints.to_ir(),
+        "fem": hints.to_mesh_ir(),
         "study_universe": study_universe,
         "mesh_workflow": mesh_workflow,
         "per_object_recipes": {
@@ -199,6 +216,7 @@ def _fem_resolved_mesh_policy_sha256(
             for name, recipe in (per_object_recipes or {}).items()
         },
         "object_regions": [dict(region) for region in (object_regions or [])],
+        **_region_geometry_cache_contract(object_regions),
         "gmsh_version": MIXED_SHARED_GMSH_VERSION,
         "gmsh_threads": 1,
         "repair_algorithm_id": MIXED_REPAIR_ALGORITHM,
@@ -531,23 +549,25 @@ def _fsync_cache_directory(path: Path) -> None:
 
 
 def _save_fem_mesh_cache_atomically(mesh: MeshData, target: Path) -> None:
-    """Publish a per-object FEM cache archive without exposing partial bytes.
+    """Save a per-object FEM archive without exposing partial bytes."""
+    with _fem_cache_publication(target) as temporary_path:
+        mesh.save(temporary_path)
 
-    A unique sibling directory prevents two writers from sharing a temporary
-    filename.  The final path is replaced only after ``MeshData.save`` and an
-    explicit file flush have completed; a failed/interrupted writer therefore
-    leaves an existing cache entry untouched.
-    """
+
+@contextmanager
+def _fem_cache_publication(target: Path) -> Iterator[Path]:
+    """Stage both cache formats in a unique sibling and verify the owner at promotion."""
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with _fem_cache_write_lock(target):
+    with _fem_cache_write_lock(target) as token:
         temporary_dir = Path(
             tempfile.mkdtemp(prefix=f".{target.name}.", dir=str(target.parent))
         )
         temporary_path = temporary_dir / target.name
         try:
-            mesh.save(temporary_path)
+            yield temporary_path
             _fsync_cache_file(temporary_path)
+            _require_fem_cache_owner(target.with_name(f".{target.name}.lock"), token)
             os.replace(temporary_path, target)
             _fsync_cache_directory(target.parent)
         finally:
@@ -564,28 +584,20 @@ def _save_fem_mesh_cache_atomically(mesh: MeshData, target: Path) -> None:
                 pass
 
 
-def _quarantine_fem_mesh_cache_entry(path: Path, *, reason: str) -> Path | None:
-    """Move a corrupt cache entry aside without deleting or overwriting it.
-
-    The stat check closes the common race where a concurrent atomic writer has
-    already replaced the path with a fresh archive while this reader is
-    handling an older failure.  A failed rename is intentionally non-fatal:
-    the caller can still rebuild into the canonical path.
+def _quarantine_fem_mesh_cache_entry(
+    path: Path, *, reason: str, observed_lock: os.stat_result | None = None,
+) -> Path | None:
+    """Quarantine corrupt data best-effort. For lock metadata, preserve the
+    identity inspected for staleness and surface errors other than disappearance.
     """
     path = Path(path)
     try:
-        before = path.stat()
-    except OSError:
-        return None
-
-    quarantine_dir = path.parent / "quarantine"
-    try:
+        before = observed_lock if observed_lock is not None else path.stat()
+        quarantine_dir = path.parent / "quarantine"
         quarantine_dir.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            return None
-        current = path.stat()
+        current = path.lstat() if observed_lock is not None else path.stat()
         if (
-            current.st_ino != before.st_ino
+            not os.path.samestat(current, before)
             or current.st_size != before.st_size
             or current.st_mtime_ns != before.st_mtime_ns
         ):
@@ -598,12 +610,25 @@ def _quarantine_fem_mesh_cache_entry(path: Path, *, reason: str) -> Path | None:
         _fsync_cache_directory(quarantine_dir)
         _fsync_cache_directory(path.parent)
         return destination
+    except FileNotFoundError:
+        return None
     except OSError:
+        if observed_lock is not None:
+            raise
         return None
 
 
+def _require_fem_cache_owner(path: Path, token: str) -> None:
+    try:
+        owner = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError) as error:
+        raise RuntimeError(f"lost FEM cache writer ownership of '{path}'") from error
+    if not isinstance(owner, dict) or owner.get("token") != token:
+        raise RuntimeError(f"lost FEM cache writer ownership of '{path}'")
+
+
 def _write_fem_cache_lock_metadata(path: Path, payload: Mapping[str, object]) -> None:
-    """Atomically refresh a lock's owner/heartbeat metadata."""
+    """Refresh only this writer's marker while its native lock remains held."""
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
     )
@@ -615,10 +640,158 @@ def _write_fem_cache_lock_metadata(path: Path, payload: Mapping[str, object]) ->
             encoding="utf-8",
         )
         _fsync_cache_file(temporary)
+        _require_fem_cache_owner(path, str(payload["token"]))
         os.replace(temporary, path)
         _fsync_cache_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _wait_for_fem_cache_writer(path: Path, deadline: float, reason: str) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        time.sleep(min(remaining, 0.05))
+    if time.monotonic() >= deadline:
+        raise TimeoutError(f"timed out waiting for FEM cache writer lock '{path}': {reason}")
+
+
+def _set_fem_cache_guard(descriptor: int, *, release: bool) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        # The locked byte may extend beyond EOF. Never write or truncate the guard.
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK if release else msvcrt.LK_NBLCK, 1)
+    elif os.name == "posix":
+        import fcntl
+
+        fcntl.flock(descriptor, fcntl.LOCK_UN if release else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        raise OSError("FEM cache writers require native interprocess locking")
+
+
+@contextmanager
+def _native_fem_cache_guard(path: Path, deadline: float) -> Iterator[None]:
+    # The descriptor must stay at the same path across owners. Unlinking it
+    # would let a late opener lock a different inode while a waiter owns this one.
+    key = sha256(os.fsencode(os.path.normcase(path.name))).hexdigest()
+    guard = path.with_name(f".fullmag-fem-guard-{key}")
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(guard, flags | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # Never create the destination of a link on systems without O_NOFOLLOW.
+        existing = guard.lstat()
+        if not stat.S_ISREG(existing.st_mode) or (
+            getattr(existing, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise OSError(f"invalid FEM cache lock descriptor '{guard}'")
+        descriptor = os.open(guard, flags)
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+            raise OSError(f"invalid FEM cache lock descriptor '{guard}'")
+        while True:
+            try:
+                _set_fem_cache_guard(descriptor, release=False)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK) and not (
+                    os.name == "nt" and error.errno == errno.EACCES
+                ):
+                    raise
+                _wait_for_fem_cache_writer(path, deadline, "native lock is held")
+        try:
+            current = guard.lstat()
+            if not stat.S_ISREG(current.st_mode) or not os.path.samestat(opened, current):
+                raise OSError(f"FEM cache lock descriptor changed at '{guard}'")
+            yield
+        finally:
+            _set_fem_cache_guard(descriptor, release=True)
+    finally:
+        os.close(descriptor)
+
+
+def _legacy_fem_cache_owner_may_be_live(owner: dict[str, object], host: str) -> bool:
+    # Pre-upgrade processes do not hold our native guard. PID/host evidence
+    # may veto cleanup, but can never override a native lock.
+    pid = owner.get("pid")
+    if owner.get("guard") == "native-v1" or type(pid) is not int or pid <= 0:
+        return False
+    if os.name != "posix" or host == "unknown" or owner.get("host") != host:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OverflowError):
+        pass
+    return True
+
+
+def _claim_fem_cache_marker(
+    path: Path, owner: dict[str, object], deadline: float, stale_after_s: float,
+) -> None:
+    while True:
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            payload = None
+            try:
+                observed = path.lstat()
+                if not stat.S_ISREG(observed.st_mode):
+                    raise OSError(f"invalid FEM cache lock metadata '{path}'")
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("invalid owner")
+                heartbeat = int(payload["heartbeat_unix_ns"])
+                if heartbeat <= 0:
+                    raise ValueError("invalid heartbeat")
+            except FileNotFoundError:
+                # A legacy owner released the marker before we inspected it.
+                heartbeat = None
+            except (ValueError, KeyError, TypeError, OverflowError):
+                # O_EXCL creates an empty file before the writer publishes JSON.
+                heartbeat = observed.st_mtime_ns
+            if heartbeat is not None:
+                if time.time_ns() - heartbeat <= stale_after_s * 1.0e9 or (
+                    isinstance(payload, dict)
+                    and _legacy_fem_cache_owner_may_be_live(payload, str(owner["host"]))
+                ):
+                    _wait_for_fem_cache_writer(path, deadline, "owner metadata is still active")
+                    continue
+                moved = _quarantine_fem_mesh_cache_entry(
+                    path, observed_lock=observed,
+                    reason="stale-cache-lock" if payload else "stale-or-malformed-cache-lock",
+                )
+                if moved is None:
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        _wait_for_fem_cache_writer(
+                            path, deadline, "stale metadata could not be quarantined",
+                        )
+                        continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out waiting for FEM cache writer lock '{path}'")
+            continue
+        created = None
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                created = os.fstat(descriptor)
+                owner["heartbeat_unix_ns"] = time.time_ns()
+                stream.write(json.dumps(owner, sort_keys=True, separators=(",", ":")).encode())
+                stream.flush()
+                os.fsync(descriptor)
+        except BaseException:
+            try:
+                if created is not None and os.path.samestat(created, path.lstat()):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+        return
 
 
 @contextmanager
@@ -627,7 +800,7 @@ def _fem_cache_write_lock(
     *,
     timeout_s: float | None = None,
     stale_after_s: float = 300.0,
-) -> Iterator[None]:
+) -> Iterator[str]:
     """Serialize cache publication and expose an observable owner heartbeat."""
     target = Path(target)
     lock_path = target.with_name(f".{target.name}.lock")
@@ -646,6 +819,7 @@ def _fem_cache_write_lock(
     started_ns = time.time_ns()
     owner: dict[str, object] = {
         "schema": "fullmag.fem.cache-lock.v1",
+        "guard": "native-v1",
         "token": token,
         "pid": os.getpid(),
         "thread": threading.get_ident(),
@@ -655,89 +829,39 @@ def _fem_cache_write_lock(
         "heartbeat_unix_ns": started_ns,
     }
     deadline = time.monotonic() + timeout_s
-    acquired = False
-    while not acquired:
+    with _native_fem_cache_guard(lock_path, deadline):
+        _claim_fem_cache_marker(lock_path, owner, deadline, stale_after_s)
+        stop_heartbeat = threading.Event()
+
+        def heartbeat() -> None:
+            while not stop_heartbeat.wait(15.0):
+                owner["heartbeat_unix_ns"] = time.time_ns()
+                try:
+                    _write_fem_cache_lock_metadata(lock_path, owner)
+                except (OSError, RuntimeError):
+                    return
+
+        heartbeat_thread = threading.Thread(
+            target=heartbeat,
+            name="fullmag-fem-cache-heartbeat",
+            daemon=True,
+        )
         try:
-            descriptor = os.open(
-                str(lock_path),
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                0o600,
-            )
+            heartbeat_thread.start()
             try:
-                encoded = json.dumps(owner, sort_keys=True, separators=(",", ":")).encode(
-                    "utf-8"
-                )
-                written = 0
-                while written < len(encoded):
-                    written += os.write(descriptor, encoded[written:])
-                os.fsync(descriptor)
+                yield token
             finally:
-                os.close(descriptor)
-            acquired = True
-        except FileExistsError:
-            stale = False
-            malformed = False
-            lock_mtime_ns = 0
+                stop_heartbeat.set()
+                # A pending heartbeat must finish before the next owner enters.
+                heartbeat_thread.join()
+        finally:
             try:
-                lock_mtime_ns = lock_path.stat().st_mtime_ns
-                payload = json.loads(lock_path.read_text(encoding="utf-8"))
-                heartbeat_ns = int(payload.get("heartbeat_unix_ns", 0))
-                stale = heartbeat_ns <= 0 or (
-                    time.time_ns() - heartbeat_ns > int(stale_after_s * 1.0e9)
-                )
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                malformed = True
-                # O_EXCL creates the lock before its owner can write the JSON.
-                # A contender must not quarantine that short publication window
-                # and let a second writer enter concurrently.  Treat malformed
-                # metadata as stale only after the same owner-age budget.
-                stale = lock_mtime_ns <= 0 or (
-                    time.time_ns() - lock_mtime_ns > int(stale_after_s * 1.0e9)
-                )
-            if stale:
-                _quarantine_fem_mesh_cache_entry(
-                    lock_path,
-                    reason=(
-                        "stale-or-malformed-cache-lock"
-                        if malformed
-                        else "stale-cache-lock"
-                    ),
-                )
-                continue
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"timed out waiting for FEM cache writer lock '{lock_path}'"
-                )
-            time.sleep(0.05)
-
-    stop_heartbeat = threading.Event()
-
-    def heartbeat() -> None:
-        while not stop_heartbeat.wait(15.0):
-            owner["heartbeat_unix_ns"] = time.time_ns()
-            try:
-                _write_fem_cache_lock_metadata(lock_path, owner)
-            except OSError:
-                return
-
-    heartbeat_thread = threading.Thread(
-        target=heartbeat,
-        name="fullmag-fem-cache-heartbeat",
-        daemon=True,
-    )
-    heartbeat_thread.start()
-    try:
-        yield
-    finally:
-        stop_heartbeat.set()
-        heartbeat_thread.join(timeout=2.0)
-        try:
-            payload = json.loads(lock_path.read_text(encoding="utf-8"))
-            if payload.get("token") == token:
+                _require_fem_cache_owner(lock_path, token)
+            except RuntimeError:
+                pass
+            else:
                 lock_path.unlink()
                 _fsync_cache_directory(lock_path.parent)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            pass
 
 
 def _file_content_sha256(path: Path) -> str:
@@ -791,7 +915,7 @@ def _fem_mesh_cache_key(
         "version": _FEM_MESH_CACHE_VERSION,
         "geometry": _geometry_cache_fingerprint(geometry),
         "object_id": object_id,
-        "fem": hints.to_ir(),
+        "fem": hints.to_mesh_ir(),
         "study_universe": study_universe,
         "mesh_workflow": mesh_workflow,
         "owner_geometry_names": resolved_owner_geometry_names,
@@ -931,7 +1055,7 @@ def _fem_shared_domain_cache_document(
         "geometries": [
             _geometry_cache_fingerprint(geometry) for geometry in geometries
         ],
-        "fem": hints.to_ir(),
+        "fem": hints.to_mesh_ir(),
         "study_universe": study_universe,
         "mesh_workflow": mesh_workflow,
         "per_object_recipes": {
@@ -939,6 +1063,7 @@ def _fem_shared_domain_cache_document(
             for name, recipe in (per_object_recipes or {}).items()
         },
         "object_regions": [dict(region) for region in (object_regions or [])],
+        **_region_geometry_cache_contract(object_regions),
         "geometry_object_ids": {
             str(name): str(oid)
             for name, oid in sorted((geometry_object_ids or {}).items())
@@ -954,6 +1079,14 @@ def _fem_shared_domain_cache_document(
         "spacer_kinds_by_pair": _serialize_spacer_kinds_by_pair(spacer_kinds_by_pair),
         "vcma_interface_hints": [dict(entry) for entry in (vcma_interface_hints or ())],
     }
+    # CAD sizing semantics affect which curves are realized. Keep unrelated
+    # meshes reusable while rejecting cached results from older CAD policies.
+    from ..meshing._cad_entities import requires_cad
+
+    if requires_cad(mesh_workflow):
+        document["cad_centroid_coverage"] = "material_sides.v1"
+        # Bump only active CAD recipes. See live_geometry_mesh_build::mesh_input_sha256.
+        document["cad_selection_policy"] = "owner_sizing.v3"
     if cache_identity is not None:
         document["cache_identity"] = dict(cache_identity)
     encoded = json.dumps(
@@ -1080,8 +1213,10 @@ def build_geometry_assets_for_request(
     _coincident_closures: Mapping[str, object] | None = None,
     _frozen_source_meshes: Mapping[str, dict] | None = None,
     _automatic_mesh_inputs: dict[str, object] | None = None,
+    _periodic_boundary_conditions: Mapping[str, object] | None = None,
     _airbox_estimate_only: bool = False,
     _airbox_mesh_proposal: bool = False,
+    _iec_body_only: bool = False,
 ) -> dict[str, Any] | None:
     if discretization is None:
         if any(isinstance(entry, Mapping) and entry.get("source") is not None
@@ -1125,6 +1260,57 @@ def build_geometry_assets_for_request(
     if explicit_object_sources and (fdm_only or discretization.fem is None):
         raise ValueError("explicit owner-bound MeshData source requires FEM configuration, not FDM-only")
 
+    # Imported assets and preview-only builds bypass the shared-domain executor.
+    # Do not silently drop authored region splits on any of those routes.
+    from fullmag.meshing._curved_workflow import has_curved_operations
+
+    curved = has_curved_operations(mesh_workflow)
+    if curved:
+        if (fdm_only or discretization.fem is None or study_universe is None
+                or explicit_object_sources or _frozen_source_meshes or discretization.fem.mesh is not None):
+            raise ValueError("woodpile_shell requires a generated shared FEM domain with air and no mesh source")
+        source = mesh_workflow.get("domain_mesh_source")
+        if source is not None:
+            if (not isinstance(source, str) or Path(source).suffix != ".fullmag-mesh"
+                    or not mesh_workflow.get("domain_mesh_sha256") or per_object_recipes or object_regions
+                    or auxiliary_geometry_roles or spacer_kinds_by_pair or vcma_interface_hints):
+                raise ValueError("woodpile_shell can only reuse its own pinned native mesh archive")
+            # A mutable file can change after a successful materialization.
+            # Reopen the pinned archive for a full audit before each use.
+            asset_cache = None
+
+    # A physical IEC spacer needs one shared, certified FEM domain. Preserve
+    # an explicitly authored universe and explicit mesh sources.
+    implicit_iec_universe = False
+    if (
+        requested_backend == BackendTarget.FEM and discretization.fem is not None
+        and study_universe is None and not explicit_object_sources and not _frozen_source_meshes
+        and not (mesh_workflow or {}).get("domain_mesh_source")
+    ):
+        from fullmag.meshing.asset_pipeline import _box_spacer_stack_auto_sweep
+
+        if _box_spacer_stack_auto_sweep(
+            geometries,
+            body_material_fields=body_material_fields,
+            auxiliary_geometry_roles=auxiliary_geometry_roles,
+            spacer_kinds_by_pair=spacer_kinds_by_pair,
+            mesh_workflow=mesh_workflow,
+            per_object_recipes=per_object_recipes,
+        ):
+            bounds = [geometry_bounds(geometry, source_root=source_root) for geometry in geometries]
+            if any(bound is None for bound in bounds):
+                raise ValueError("certified box spacer stack requires known geometry bounds")
+            lower = [min(bound[0][axis] for bound in bounds if bound is not None) for axis in range(3)]
+            upper = [max(bound[1][axis] for bound in bounds if bound is not None) for axis in range(3)]
+            study_universe = (
+                {"mode": "auto", "_implicit_iec_body_only": True}
+                if _iec_body_only else {
+                    "mode": "auto",
+                    "padding": [0.5 * (upper[axis] - lower[axis]) for axis in range(3)],
+                }
+            )
+            implicit_iec_universe = True
+
     asset_cache_key = _geometry_asset_cache_key(
         requested_backend=requested_backend,
         geometries=geometries,
@@ -1149,12 +1335,31 @@ def build_geometry_assets_for_request(
             or (mesh_workflow or {}).get("domain_mesh_source")
             or (mesh_workflow or {}).get("frozen_magnetic_submesh_source")
             or (mesh_workflow or {}).get("operations")
-            or object_regions
         ):
             raise ValueError(
-                "automatic FEM mesh requires generated CAD geometry without pinned meshes, "
-                "explicit remeshing operations, or separately processed object regions"
+                "automatic FEM mesh requires generated CAD geometry without pinned meshes "
+                "or explicit remeshing operations"
             )
+        # The pilot samples one magnetic source per body marker. Sizing-only
+        # regions retain that marker and use the same fields on every trial.
+        for region in object_regions or ():
+            if not region.get("enabled", True):
+                continue
+            region_id = region.get("region_id")
+            if region.get("realization_policy") == "conformal":
+                raise ValueError(
+                    f"automatic FEM mesh region {region_id!r} requires a separate conformal "
+                    "marker. Use manual meshing for conformal regions."
+                )
+            if region.get("material_overrides") or region.get("texture_override"):
+                raise ValueError(
+                    f"automatic FEM mesh region {region_id!r} changes the magnetic source. "
+                    "Use manual meshing for regional material or texture overrides."
+                )
+            if region.get("mesh_policy") and region["shape"].get("kind") not in {"box", "cylinder", "sphere"}:
+                raise ValueError(
+                    f"automatic FEM mesh region {region_id!r} needs a box, cylinder or sphere for local sizing."
+                )
     if _coincident_closures:
         from fullmag.runtime.transport_identity import tagged_json_digest
         asset_cache_key += tagged_json_digest({name: closure.to_ir() for name, closure in _coincident_closures.items()})
@@ -1230,7 +1435,14 @@ def build_geometry_assets_for_request(
                         {"geometry_name": geometry_name, "marker": marker}
                     )
 
-    if discretization.fdm is not None and not _airbox_estimate_only:
+    from fullmag.model.geometry import contains_woodpile
+    woodpile_fem = any(contains_woodpile(item) for item in geometries)
+    if woodpile_fem and (fdm_only or requested_backend == BackendTarget.HYBRID):
+        raise ValueError("Woodpile requires FEM and cannot be voxelized for FDM")
+    if (
+        discretization.fdm is not None and not _airbox_estimate_only
+        and not woodpile_fem and not implicit_iec_universe
+    ):
         from fullmag.model.geometry import (
             CPWAntennaLayout,
             Cylinder,
@@ -1261,7 +1473,7 @@ def build_geometry_assets_for_request(
             requested_backend == BackendTarget.AUTO
             and discretization.fem is not None
             and (discretization.fem.mesh is not None or bool(explicit_object_sources)
-                 or _automatic_mesh_inputs is not None)
+                 or _automatic_mesh_inputs is not None or woodpile_fem)
         )
     )
 
@@ -1277,6 +1489,16 @@ def build_geometry_assets_for_request(
         )
         from fullmag.meshing.gmsh_bridge import MeshData
 
+        geometry_order = discretization.fem.geometry_order
+        geometry_request = {"geometry_order": geometry_order} if geometry_order is not None else {}
+
+        def check_coordinate_map(source: object) -> None:
+            if source is None or geometry_order not in ("linear", "quadratic"):
+                return
+            geometry = (source.get("quadratic_geometry") if isinstance(source, Mapping)
+                        else getattr(source, "quadratic_geometry", None))
+            if (geometry is not None) != (geometry_order == "quadratic"):
+                raise ValueError(f"Mesh geometry conflicts with fem_geometry_order={geometry_order!r}")
         authored_regions = list(object_regions or [])
 
         if _automatic_mesh_inputs is not None and per_object_recipes:
@@ -1290,6 +1512,7 @@ def build_geometry_assets_for_request(
             return realize_fem_domain_mesh_asset_from_components_with_report(
                 list(geometries),
                 discretization.fem,
+                **geometry_request,
                 study_universe=universe,
                 mesh_workflow=workflow,
                 per_object_recipes=dict(per_object_recipes or {}),
@@ -1440,6 +1663,7 @@ def build_geometry_assets_for_request(
                         mesh = realize_fem_mesh_asset(
                             geometry,
                             discretization.fem,
+                            **geometry_request,
                             study_universe=study_universe,
                             mesh_workflow=mesh_workflow,
                             per_object_recipes=dict(per_object_recipes or {}),
@@ -1453,6 +1677,7 @@ def build_geometry_assets_for_request(
                                 context=f"Generated FEM mesh for '{geometry.geometry_name}'",
                                 fallbacks_triggered=[],
                             )
+                        check_coordinate_map(mesh)
                         if cache_path is not None and not imported_surface_only:
                             _save_fem_mesh_cache_atomically(mesh, cache_path)
                             emit_progress(
@@ -1500,6 +1725,14 @@ def build_geometry_assets_for_request(
                         explicit_domain_mesh_source,
                         expected_sha256=(mesh_workflow or {}).get("domain_mesh_sha256"),
                     )
+                    if curved:
+                        from fullmag.meshing._shell_archive import validate_shell_inputs
+
+                        validate_shell_inputs(
+                            artifact, mesh_workflow, geometries, geometry_object_ids=geometry_object_ids,
+                            fem=discretization.fem, universe=study_universe,
+                            periodic_boundary_conditions=_periodic_boundary_conditions,
+                        )
                 elif source_suffix == ".mphtxt":
                     artifact = import_comsol_mesh(explicit_domain_mesh_source)
                 else:
@@ -1725,6 +1958,7 @@ def build_geometry_assets_for_request(
                         materials=body_material_fields or {}, object_ids=geometry_object_ids or {},
                         build=build_shared_domain, per_object_recipes=per_object_recipes,
                     )
+                check_coordinate_map(domain_mesh)
                 if shared_cache_path is not None:
                     from fullmag.meshing.persistence import save_mesh_artifact
 
@@ -1812,9 +2046,9 @@ def build_geometry_assets_for_request(
                             certifier_backend="rust_rayon",
                             certifier_threads=native_certificate_result.rayon_threads,
                         )
-                    with _fem_cache_write_lock(shared_cache_path):
+                    with _fem_cache_publication(shared_cache_path) as temporary_path:
                         save_mesh_artifact(
-                            shared_cache_path,
+                            temporary_path,
                             mesh=domain_mesh,
                             mesh_name="study_domain",
                             authoring_document=shared_cache_document or {},
@@ -1834,6 +2068,8 @@ def build_geometry_assets_for_request(
 
             assert domain_mesh is not None
             assert region_markers is not None
+            if cached_shared_domain:
+                check_coordinate_map(domain_mesh)
             if _include_domain_mesh_ir:
                 with indeterminate_progress_phase(
                     phase="postprocessing",
@@ -1911,6 +2147,12 @@ def build_geometry_assets_for_request(
                 )
             assets["fem_domain_mesh_asset"] = domain_asset
 
+        # Check user-supplied meshes as well as generated and cached ones.
+        for asset in assets["fem_mesh_assets"]:
+            check_coordinate_map(asset.get("mesh"))
+        if explicit_domain_mesh_source is not None:
+            check_coordinate_map(assets["fem_domain_mesh_asset"].get("mesh"))
+
     if (
         not assets["fdm_grid_assets"]
         and not assets["fem_mesh_assets"]
@@ -1950,10 +2192,13 @@ def _geometry_asset_cache_key(
     bounds.  Region coefficients, textures and FEM mesh policy are separate
     realization products and must not evict an identical grid asset.
     """
+    geometry_hints = discretization.to_ir()
+    if discretization.fem is not None:
+        geometry_hints["fem"] = discretization.fem.to_mesh_ir()
     payload: dict[str, object] = {
         "requested_backend": requested_backend.value,
         "geometries": [_geometry_cache_fingerprint(geometry) for geometry in geometries],
-        "discretization": discretization.to_ir(),
+        "discretization": geometry_hints,
         "study_universe": study_universe,
     }
     if not fdm_only:
@@ -1978,6 +2223,7 @@ def _geometry_asset_cache_key(
             for name, recipe in (per_object_recipes or {}).items()
         }
         payload["object_regions"] = list(object_regions or [])
+        payload.update(_region_geometry_cache_contract(object_regions))
     return json.dumps(payload, sort_keys=True)
 
 
@@ -3318,6 +3564,18 @@ class Problem:
                 + ", ".join(unknown_ids)
             )
         object.__setattr__(self, "auxiliary_geometry_object_ids", auxiliary_object_ids)
+        for coupling in self.couplings:
+            binding = coupling.parameters.get("binding")
+            if not isinstance(binding, Mapping) or binding.get("spacer") is None:
+                continue
+            volume = binding["spacer"]
+            if not isinstance(volume, Mapping):
+                raise ValueError(f"{coupling.coupling_id}: invalid IEC spacer")
+            oid = volume.get("object_id")
+            matches = [role for key, role in roles.items() if auxiliary_object_ids.get(key, key) == oid]
+            if matches != ["conductor"]:
+                raise ValueError(f"{coupling.coupling_id}: expected one nonmagnetic conductor {oid!r}")
+
         geometry_keys = [geometry.geometry_name for geometry in (
             *(magnet.geometry for magnet in self.magnets), *self.auxiliary_geometries
         )]
@@ -3478,13 +3736,11 @@ class Problem:
             }
             _ELASTIC_ONLY_RESPONSE_OBS = {
                 "u_complex",
-                "phi_e_complex",
                 "strain_complex",
                 "stress_complex",
                 "absorbed_power_density",
                 "response_amplitude",
                 "response_phase",
-                "mode_hybridization_index",
             }
             _ELASTIC_ONLY_MODE_FIELDS = {"mode", "eigenmode", "u", "u_dot", "eps", "sigma", "phi_e"}
             for out in getattr(self.study, "outputs", ()):
@@ -4126,6 +4382,67 @@ class Problem:
             for geometry in self._collect_geometries()
         ]
         discretization = self._resolve_discretization(runtime.backend_target)
+        fem = discretization.fem if discretization is not None else None
+        lagrange = fem is not None and fem.p2_formulation == "lagrange_consistent"
+        newton = isinstance(self.study, Relaxation) and self.study.algorithm == "tangent_newton"
+        direct = (
+            isinstance(self.study, FrequencyResponse)
+            and self.study.solver_policy is not None
+            and self.study.solver_policy.method == "lagrange_direct_fp32"
+        )
+        if lagrange and isinstance(self.study, FrequencyResponse) and (
+            self.study.equilibrium_source != "relax"
+            or len(self.study.frequencies_hz) != 1
+            or self.study.excitation_spatial_profile is not None
+            or self.study.excitation_phase_rad != 0.0
+            or self.study.damping_policy != "include"
+            or not self.study.include_demag
+        ):
+            raise ValueError(
+                "lagrange_consistent requires equilibrium_source='relax', a single uniform RF "
+                "frequency at zero phase, damping and demagnetization"
+            )
+        # The workspace carries the staged Study until the Rust materializer
+        # binds each physical stage. It is not itself a time integration.
+        pipeline = study_pipeline if study_pipeline is not None else self.runtime_metadata.get("study_pipeline")
+        carrier = (
+            isinstance(self.study, TimeEvolution)
+            and entrypoint_kind in ("flat_workspace", "flat_sequence")
+            and "active_stage_id" not in self.runtime_metadata
+            and isinstance(pipeline, Mapping) and bool(pipeline.get("nodes"))
+        )
+        if lagrange != (newton or direct) and not carrier:
+            raise ValueError(
+                "fem_p2_formulation('lagrange_consistent') requires tangent_newton relaxation "
+                "or lagrange_direct_fp32 frequency response, and vice versa"
+            )
+        if (discretization is not None and discretization.fem is not None
+                and (discretization.fem.magnetization_order is not None
+                     or discretization.fem.geometry_order is not None)):
+            magnetic_order = discretization.fem.magnetization_order
+            profile = (
+                _profile_execution_selectors(self.runtime_metadata, include_precision=True)
+                if "execution_profile" in self.runtime_metadata else {}
+            )
+            backend = profile.get("backend", runtime.backend_target.value)
+            device = profile.get("device", runtime.device_target.value)
+            precision = profile.get("precision", runtime.execution_precision.value)
+            if backend != "fem" or requested_backend not in (None, BackendTarget.FEM, BackendTarget.AUTO):
+                name = "fem_magnetization_order" if magnetic_order is not None else "fem_geometry_order"
+                raise ValueError(f"{name} requires an explicit FEM backend")
+            if magnetic_order == 2 and (
+                device != "cpu" or precision != "double"
+                or runtime_device_override not in (None, "cpu")
+                or execution_precision not in (None, ExecutionPrecision.DOUBLE)
+            ):
+                raise ValueError("fem_magnetization_order(2) requires explicit FEM CPU double precision")
+        if runtime.backend_target in {BackendTarget.FDM, BackendTarget.HYBRID} or (
+            runtime.backend_target == BackendTarget.AUTO
+            and discretization is not None and discretization.fdm is not None and discretization.fem is None
+        ):
+            from fullmag.model.geometry import contains_woodpile
+            if any(contains_woodpile(geometry) for geometry in geometries):
+                raise ValueError("Woodpile requires FEM and cannot be voxelized for FDM")
         if discretization is not None and discretization.fem is not None and discretization.fem.gpu_bb_preconditioner is not None:
             effective_device_is_gpu = (
                 runtime_device_override == "gpu"
@@ -4363,6 +4680,25 @@ class Problem:
                     },
                 }
         if include_geometry_assets:
+            from ..meshing._cad_entities import requires_cad
+
+            if requires_cad(geometry_mesh_workflow):
+                # Scene material references are shared across objects. The DSL
+                # also creates per-magnet material names for solver parameters.
+                from ..runtime.material_assets import canonical_material_assets
+
+                object_ids = self._geometry_object_ids()
+                assets = runtime_metadata.get("material_assets")
+                assignments = canonical_material_assets(assets)["assignments"] if assets is not None else {}
+                geometry_mesh_workflow = {
+                    **geometry_mesh_workflow,
+                    "geometry_material_ids": {
+                        object_ids[m.geometry.geometry_name]: assignments.get(
+                            object_ids[m.geometry.geometry_name], m.material.name
+                        )
+                        for m in self.magnets
+                    },
+                }
             per_object_recipes = {
                 magnet.geometry.geometry_name: magnet.mesh
                 for magnet in self.magnets
@@ -4428,8 +4764,10 @@ class Problem:
                 _realized_domain_mesh_sink=realized_domain_sink,
                 _frozen_source_meshes={name: item["document"]["source_mesh"] for name, item in source_preparations.items()},
                 _automatic_mesh_inputs=automatic_inputs,
+                _periodic_boundary_conditions=pbc_ir,
                 _airbox_estimate_only=_airbox_estimate_only,
                 _airbox_mesh_proposal=_airbox_mesh_proposal,
+                _iec_body_only=not any(isinstance(term, Demag) for term in self.energy),
             )
             if _airbox_estimate_only:
                 if not isinstance(geometry_assets, dict) or not isinstance(
@@ -4452,6 +4790,7 @@ class Problem:
                     "build_report": report_payload,
                     "hmax": float(discretization.fem.hmax),
                     "order": int(discretization.fem.order),
+                    "geometry_order": discretization.fem.geometry_order,
                 }
             if automatic_inputs is not None and geometry_assets is not None:
                 operations = geometry_assets["fem_domain_mesh_asset"]["build_report"]["operation_statuses"]
@@ -5196,6 +5535,7 @@ class Problem:
                 for magnet in self.magnets
             },
             auxiliary_geometry_roles=dict(self.auxiliary_geometry_roles),
+            _iec_body_only=not any(isinstance(term, Demag) for term in self.energy),
             spacer_kinds_by_pair=spacer_kinds_by_pair,
             vcma_interface_hints=vcma_interface_hints,
             mesh_workflow=(
@@ -5203,6 +5543,7 @@ class Problem:
                 if isinstance(self.runtime_metadata.get("mesh_workflow"), dict)
                 else None
             ),
+            _periodic_boundary_conditions=_pbc_to_ir(self.pbc),
             asset_cache=asset_cache,
         )
 

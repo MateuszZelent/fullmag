@@ -222,6 +222,11 @@ pub struct ScriptBuilderMeshState {
     /// the loaded script value during canonical rewrites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<i64>,
+    /// Retain the script-level Build request independently of per-object flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_requested: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub periodic_pair_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_mesh_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +279,8 @@ impl Default for ScriptBuilderMeshState {
             adaptive_max_passes: default_adaptive_mesh_max_passes(),
             adaptive_error_tolerance: String::new(),
             order: None,
+            periodic_pair_ids: Vec::new(),
+            build_requested: None,
             domain_mesh_mode: None,
             domain_mesh_source: None,
             domain_region_markers: None,
@@ -2024,6 +2031,13 @@ pub struct ScriptBuilderState {
     pub fem_demag_solver_policy: Option<fullmag_ir::FemLinearSolverPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_bb_preconditioner: Option<fullmag_ir::FemGpuBbPreconditionerIR>,
+    /// Global magnetic field space. Mesh controls keep their geometric order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_magnetization_order: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_geometry_order: Option<fullmag_ir::FemGeometryOrderIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_p2_formulation: Option<fullmag_ir::FemP2FormulationIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_demag_accuracy_contract: Option<fullmag_ir::FemDemagAccuracyContractIR>,
     #[serde(default = "default_true")]
@@ -2197,6 +2211,18 @@ mod tests {
         ScriptBuilderMeshState, ScriptBuilderPerGeometryMeshState, ScriptBuilderSolverState,
         StudyPipelineDocument, StudyPipelineNode, StudyPrimitiveStageKind,
     };
+
+    #[test]
+    fn global_build_request_round_trips_even_when_explicitly_disabled() {
+        for requested in [true, false] {
+            let raw = serde_json::json!({"build_requested": requested});
+            let mesh: ScriptBuilderMeshState = serde_json::from_value(raw).unwrap();
+            let wire = serde_json::to_value(mesh).unwrap();
+            assert_eq!(wire["build_requested"], requested);
+        }
+        let legacy = serde_json::to_value(ScriptBuilderMeshState::default()).unwrap();
+        assert!(legacy.get("build_requested").is_none());
+    }
 
     #[test]
     fn explicit_shared_domain_mesh_fields_survive_builder_serde_round_trip() {

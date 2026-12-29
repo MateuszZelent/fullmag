@@ -1018,15 +1018,9 @@ impl StoredWaveguideOrbitSource {
             .filter(|&count| count > 0 && count <= MAX_FRAME_VALUES)
             .ok_or_else(|| invalid("TW orbit phase array exceeds the Floquet input budget"))?;
         let array_metadata: Value = read_json(&stage_dir.join("fields/m/.zarray"), 16 * 1024)?;
+        let chunk_phases = phase_chunk_rows(&array_metadata, provenance.output_phase_count, width);
         if manifest.field_sample_count != provenance.output_phase_count as u64
-            || array_metadata["zarr_format"] != 2
-            || array_metadata["dtype"] != "<f8"
-            || array_metadata["order"] != "C"
-            || array_metadata["shape"] != json!([provenance.output_phase_count, width])
-            || array_metadata["chunks"] != json!([1, width])
-            || !array_metadata["compressor"].is_null()
-            || !array_metadata["filters"].is_null()
-            || array_metadata["dimension_separator"] != "."
+            || chunk_phases.is_none()
         {
             return Err(invalid(
                 "TW orbit lacks the exact complete phase-array layout",
@@ -1063,6 +1057,22 @@ impl StoredWaveguideOrbitSource {
     }
 }
 
+/// Phases stored in one chunk of a complete, uncompressed orbit array. Older
+/// stores keep one phase per chunk; newer ones group them to save files.
+fn phase_chunk_rows(metadata: &Value, phase_count: usize, width: usize) -> Option<usize> {
+    let rows = usize::try_from(metadata["chunks"][0].as_u64()?).ok()?;
+    let valid = metadata["zarr_format"] == 2
+        && metadata["dtype"] == "<f8"
+        && metadata["order"] == "C"
+        && metadata["shape"] == json!([phase_count, width])
+        && metadata["chunks"] == json!([rows, width])
+        && (1..=phase_count).contains(&rows)
+        && metadata["compressor"].is_null()
+        && metadata["filters"].is_null()
+        && metadata["dimension_separator"] == ".";
+    valid.then_some(rows)
+}
+
 fn read_dense_orbit_samples(
     point: &StoredOrbitPoint,
     phase_count: usize,
@@ -1093,28 +1103,22 @@ fn read_dense_orbit_samples(
         .ok_or_else(|| invalid("the source phase array exceeds the Floquet input budget"))?;
     let array = point.stage_dir.join("fields/m");
     let metadata: Value = read_json(&array.join(".zarray"), 16 * 1024)?;
-    if metadata["zarr_format"] != 2
-        || metadata["dtype"] != "<f8"
-        || metadata["order"] != "C"
-        || metadata["shape"] != json!([phase_count, width])
-        || metadata["chunks"] != json!([1, width])
-        || !metadata["compressor"].is_null()
-        || !metadata["filters"].is_null()
-        || metadata["dimension_separator"] != "."
-    {
-        return Err(invalid("unexpected orbit array encoding"));
-    }
+    let chunk_rows = phase_chunk_rows(&metadata, phase_count, width)
+        .ok_or_else(|| invalid("unexpected orbit array encoding"))?;
+    let chunk_bytes = chunk_rows * width * 8;
     let mut frames = Vec::new();
     frames.try_reserve_exact(count / 3).map_err(invalid)?;
     let mut digest = Sha256::new();
-    for phase in 0..phase_count {
-        let bytes = read_bytes(&array.join(format!("{phase}.0")), width * 8)?;
-        if bytes.len() != width * 8 {
+    for (chunk, first_phase) in (0..phase_count).step_by(chunk_rows).enumerate() {
+        let mut bytes = read_bytes(&array.join(format!("{chunk}.0")), chunk_bytes)?;
+        if bytes.len() != chunk_bytes {
             return Err(invalid(format_args!(
-                "point {} phase {phase} has the wrong width",
+                "point {} phase chunk {chunk} has the wrong size",
                 point.index
             )));
         }
+        // The last chunk may be padded; the digest covers real phases only.
+        bytes.truncate((phase_count - first_phase).min(chunk_rows) * width * 8);
         digest.update(&bytes);
         for spin in bytes.chunks_exact(24) {
             let m = std::array::from_fn(|axis| {
@@ -1411,7 +1415,9 @@ mod tests {
         let (stored, _) = super::read_dense_orbit_samples(&point, 8, 1).unwrap();
         assert_eq!(stored, frames);
         let field = point.stage_dir.join("fields/m");
-        fs::copy(field.join("4.0"), field.join("0.0")).unwrap();
+        let mut bytes = fs::read(field.join("0.0")).unwrap();
+        bytes.copy_within(4 * 24..5 * 24, 0);
+        fs::write(field.join("0.0"), bytes).unwrap();
         assert!(super::read_dense_orbit_samples(&point, 8, 1)
             .unwrap_err()
             .message

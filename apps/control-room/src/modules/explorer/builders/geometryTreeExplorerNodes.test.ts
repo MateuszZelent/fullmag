@@ -122,6 +122,7 @@ describe("Explorer Geometry Tree & model:objects context menu (Etap B)", () => {
         "geometry.add-cylinder",
         "geometry.add-sphere",
         "geometry.add-ellipsoid",
+        "geometry.add-woodpile",
         "geometry.add-cone",
         "geometry.add-torus",
         "geometry.add-polygon-prism",

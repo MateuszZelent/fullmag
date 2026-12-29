@@ -29,6 +29,7 @@ using AdaptiveResult = adaptive::AdaptiveStepDecision;
  */
 struct AdaptiveDtRuntimeState {
     bool enabled = false;
+    bool bounded_rk45_stage_end = false;
     double current_dt = 1e-13;
     double dt_min = 1e-16;
     double dt_max = 1e-10;
@@ -125,13 +126,11 @@ double compute_adaptive_error_norm(
     double rtol);
 
 /*
- * Compute the FEM-measure mass-weighted RMS error for an adaptive explicit RK
- * step. `node_weights` are lumped magnetic masses/dual volumes in m^3; their
- * common scale cancels from the normalized RMS denominator. Airbox/inactive
- * and frozen nodes are excluded before reading their vectors or weights.
- * Invalid extents, tolerances, active weights, or nonfinite values return
- * infinity so an adaptive attempt fails closed instead of silently falling
- * back to the unweighted maximum.
+ * Return the maximum active-node scaled error for adaptive acceptance. The
+ * optional metrics also report the FEM-measure weighted RMS as a diagnostic.
+ * Lumped masses/dual volumes are in m^3. Airbox, frozen and zero-Ms nodes are
+ * excluded before reading their vectors or weights. Invalid active data fail
+ * closed with infinity.
  */
 double compute_adaptive_error_norm_mass_weighted(
     const std::vector<double> &err,
@@ -142,7 +141,10 @@ double compute_adaptive_error_norm_mass_weighted(
     const std::vector<uint8_t> &frozen_node_mask,
     double atol,
     double rtol,
-    AdaptiveErrorNormMetrics *metrics = nullptr);
+    AdaptiveErrorNormMetrics *metrics = nullptr,
+    const std::vector<double> *ms_field = nullptr,
+    double uniform_ms = 1.0,
+    bool allow_zero_ms = false);
 
 bool compute_adaptive_attempt_guard_metric(
     const AdaptiveDtRuntimeState &policy,

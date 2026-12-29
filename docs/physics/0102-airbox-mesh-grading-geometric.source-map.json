@@ -276,6 +276,27 @@
       "evidence_status": "interpreted-gmsh-regression"
     },
     {
+      "id": "body-target-aliases",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_mesh_targets.py",
+      "symbol": "_entry_hmax",
+      "responsibility": "Resolve empty and explicitly disabled per-object size aliases for fields and target reports.",
+      "evidence_status": "implemented"
+    },
+    {
+      "id": "object-body-field",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_size_field_plan.py",
+      "symbol": "_build_object_bulk_fields",
+      "responsibility": "Use the resolved body target for each participating geometry.",
+      "evidence_status": "implemented"
+    },
+    {
+      "id": "field-alias-regression",
+      "path": "packages/fullmag-py/tests/test_mesh_bulk_fields.py",
+      "symbol": "test_control_room_sizes_survive_empty_aliases_and_python_reimport",
+      "responsibility": "Check both body fields and transition start sizes across the two UI and Python representations.",
+      "evidence_status": "source-test"
+    },
+    {
       "id": "universe-api",
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "class StudyUniverseHandle",

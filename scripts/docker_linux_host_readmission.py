@@ -547,26 +547,46 @@ def _protected_resource_mounts(actual, control_volume):
     return protected, protected_paths
 
 
+class _InventoryChanged(ValueError):
+    """Discard the whole observation when a container starts or exits mid-read."""
+
+
 def _running_inventory():
+    for index in range(5):
+        try:
+            return _observe_running_inventory()
+        except _InventoryChanged:
+            if index == 4:
+                raise
+
+
+def _observe_running_inventory():
     listed = docker_capture("ps", "--quiet", "--no-trunc", timeout=60).stdout.decode("utf-8", "strict").split()
     if len(listed) > MAX_RUNNING_CONTAINERS or len(set(listed)) != len(listed):
         raise ValueError("running Docker inventory is duplicated or exceeds its bound")
     if any(_CONTAINER_ID.fullmatch(item) is None for item in listed):
         raise ValueError("running Docker inventory contains an incomplete container ID")
-    if not listed:
-        return []
-    observed = _parse_json_list(docker_capture("inspect", *listed, timeout=90).stdout,
-                                "running Docker inspect inventory")
+    try:
+        observed = (_parse_json_list(docker_capture("inspect", *listed, timeout=90).stdout,
+                                     "running Docker inspect inventory") if listed else [])
+    except BuildControlError as error:
+        lines = str(error).strip().lower().splitlines()
+        if lines and all(re.fullmatch(r"error: no such object: [a-f0-9]{64}", line)
+                         and line.split()[-1] in listed for line in lines):
+            raise _InventoryChanged("running Docker container exited during inspect") from error
+        raise
     if len(observed) != len(listed) or {item.get("Id") for item in observed} != set(listed):
         raise ValueError("running Docker inspect inventory changed during observation")
     for item in observed:
         state = item.get("State")
+        if isinstance(state, dict) and state.get("Running") is False:
+            raise _InventoryChanged("running Docker inspect inventory disagrees with docker ps")
         if (not isinstance(state, dict) or state.get("Running") is not True
                 or type(state.get("Pid")) is not int or state["Pid"] <= 0):
             raise ValueError("running Docker inspect inventory disagrees with docker ps")
     after = docker_capture("ps", "--quiet", "--no-trunc", timeout=60).stdout.decode("utf-8", "strict").split()
-    if set(after) != set(listed):
-        raise ValueError("running Docker container inventory changed during consumer audit")
+    if len(after) != len(listed) or set(after) != set(listed):
+        raise _InventoryChanged("running Docker container inventory changed during consumer audit")
     return observed
 
 
@@ -575,10 +595,42 @@ def _under(path, root):
     return candidate == parent or parent in candidate.parents
 
 
+def _run_directory_is_standard():
+    directory = Path("/var/run")
+    return (directory.is_symlink() and directory.resolve(strict=True) == Path("/run")
+            and directory.samefile("/run"))
+
+
+def _local_wsl_unc(source):
+    """Only direct, existing paths on this distro's root filesystem are comparable."""
+    distro = os.environ.get("WSL_DISTRO_NAME", "")
+    prefix = "\\\\wsl.localhost\\" + distro + "\\"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", distro) or not source.startswith(prefix):
+        raise ValueError("foreign WSL share is not the selected distribution")
+    parts = source[len(prefix):].split("\\")
+    if any(not part or part in (".", "..") or "/" in part or ":" in part
+           or part.endswith((".", " ")) or any(ord(c) < 32 for c in part) for part in parts):
+        raise ValueError("unsafe WSL share path")
+    path = Path("/").joinpath(*parts)
+    if path.resolve(strict=True) != path:
+        raise ValueError("WSL share traverses a symlink")
+    before = path.stat()
+    if not (stat.S_ISDIR(before.st_mode) or (stat.S_ISREG(before.st_mode) and before.st_nlink == 1)):
+        raise ValueError("WSL share is not a directory or a single-link regular file")
+    mount = subprocess.run(
+        ["findmnt", "-rn", "-T", str(path), "-o", "TARGET,FSROOT"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+    )
+    if (mount.returncode or mount.stdout.strip() != b"/ /"
+            or not os.path.samestat(before, path.stat()) or path.resolve(strict=True) != path):
+        raise ValueError("WSL share lacks stable root filesystem identity")
+    return str(path)
+
+
 def _assert_no_live_consumers(containers, *, state_paths, control_volume,
                               ledger_mounts, allowed_ids, state_alias_sources=(),
                               protected_paths=(), canonicalize_foreign=None,
-                              prove_foreign_disjoint=None):
+                              prove_foreign_disjoint=None, local_wsl_binds=False):
     """Reject every unproved running bind alias or shared protected resource."""
     allowed = set(allowed_ids)
     known_aliases = set(state_alias_sources)
@@ -627,6 +679,8 @@ def _assert_no_live_consumers(containers, *, state_paths, control_volume,
                     raise ValueError("a live Docker consumer references the control volume or ledger")
             elif kind == "bind":
                 source = mount.get("Source")
+                if local_wsl_binds and isinstance(source, str) and source.startswith("\\\\"):
+                    source = _local_wsl_unc(source)
                 if (not isinstance(source, str) or not source.startswith("/") or source.startswith("//")
                         or ".." in PurePosixPath(source).parts
                         or str(PurePosixPath(source)) != source):
@@ -702,6 +756,11 @@ def _assert_no_live_consumers(containers, *, state_paths, control_volume,
                 if alias_was_authenticated:
                     resolved_text = canonical_source
                 else:
+                    # Docker Desktop reports its daemon socket in /var/run. The
+                    # raw source was checked above. Check the real /run path too.
+                    if (local_wsl_binds and source == "/var/run/docker.sock.raw"
+                            and _run_directory_is_standard()):
+                        source = "/run/docker.sock.raw"
                     try:
                         resolved_text = str(storage.absolute(Path(source), "running container bind source"))
                     except (OSError, RuntimeError, storage.StorageError) as error:
@@ -720,9 +779,30 @@ def _canonicalize_foreign_alias(context, container):
         import docker_foreign_bind_identity as foreign_identity
     except ImportError as error:
         raise ValueError("read-only foreign WSL alias authenticator is unavailable") from error
-    return foreign_identity.canonical_bind_sources(
-        container, repo_root=context["repo"]
-    )
+    try:
+        return foreign_identity.canonical_bind_sources(
+            container, repo_root=context["repo"]
+        )
+    except (BuildControlError, OSError, ValueError):
+        if context["identity"].get("checkout_kind") != "worktree":
+            raise
+
+    # A worktree undergoing device readmission cannot use the master-only
+    # daemon probe. Resolve live Desktop mounts using the same FSROOT and
+    # samefile checks as native readmission. The caller still checks overlap
+    # in both directions, for the raw alias and the authenticated path.
+    from docker_linux_native_readmission import live_bind_path
+
+    resolved = {}
+    for mount in container["Mounts"]:
+        source = mount.get("Source")
+        if (mount.get("Type") == "bind" and isinstance(source, str)
+                and source.startswith(foreign_identity.WSL_ALIAS)):
+            path = live_bind_path(source)
+            if path is None or str(path) == source:
+                raise ValueError("foreign WSL mount lacks a verified filesystem root")
+            resolved[source] = str(path)
+    return resolved
 
 
 def _prove_foreign_alias_for_readmission(control, backend, container, alias, state):
@@ -829,6 +909,7 @@ def _observe(context, request, request_raw, request_path, *, plan=None, allowed_
         allowed_ids=allowed,
         state_alias_sources=aliases,
         protected_paths=protected_paths,
+        local_wsl_binds=identity["checkout_kind"] == "worktree",
         canonicalize_foreign=lambda container: _canonicalize_foreign_alias(context, container),
         prove_foreign_disjoint=lambda container, alias: _prove_foreign_alias_for_readmission(
             control, actual_by_service["backend"], container, alias, state),
@@ -1171,6 +1252,19 @@ def _readline(process, timeout=90):
     return line.decode("utf-8", "replace").strip()
 
 
+def _owner_image_matches(reference, image_id):
+    """Docker reports a config digest for a container started by manifest digest."""
+    from docker_build_control import _exact_local_image_id
+
+    if not isinstance(image_id, str) or _IMAGE_ID.fullmatch(image_id) is None:
+        return False
+    if reference == image_id:
+        return True
+    return (isinstance(reference, str)
+            and re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", reference) is not None
+            and _exact_local_image_id(reference, image_id))
+
+
 def _authenticate_owner_helper(control, process, name, script):
     if process.poll() is not None:
         raise ReadmissionError("OWNER lock helper exited before it was authenticated")
@@ -1201,7 +1295,7 @@ def _authenticate_owner_helper(control, process, name, script):
     host_mounts = host_config.get("Mounts") if isinstance(host_config, dict) else None
     if (not isinstance(identifier, str) or _CONTAINER_ID.fullmatch(identifier) is None
             or actual.get("Name") != "/" + name
-            or actual.get("Image") != control.image
+            or not _owner_image_matches(control.image, actual.get("Image"))
             or not isinstance(config, dict) or config.get("Image") != control.image
             or config.get("Entrypoint") != ["/bin/bash"] or config.get("User") != "65532:65532"
             or not isinstance(labels, dict) or any(labels.get(k) != v for k, v in expected_labels.items())

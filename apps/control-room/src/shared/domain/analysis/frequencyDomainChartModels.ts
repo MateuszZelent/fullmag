@@ -840,6 +840,7 @@ export function routeFrequencyDomainCalculationMode(
       };
     }
     const hasSweep =
+      stringValue(artifacts?.response_sweep_v3_path) != null ||
       stringValue(artifacts?.response_sweep_v2_path) != null ||
       stringValue(artifacts?.response_sweep_v1_path) != null;
     return {
@@ -856,6 +857,7 @@ export function routeFrequencyDomainCalculationMode(
       stringValue(artifacts?.spectrum_v3_path) != null ||
       stringValue(artifacts?.spectrum_v2_path) != null;
     const hasDrivenArtifact =
+      stringValue(artifacts?.response_sweep_v3_path) != null ||
       stringValue(artifacts?.response_sweep_v2_path) != null ||
       stringValue(artifacts?.response_sweep_v1_path) != null;
     return {

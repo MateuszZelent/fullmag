@@ -1,0 +1,245 @@
+{
+ "scenario_id": "mx3-demagcube",
+ "title": "3D Ferromagnetic Cube Flower-State Demagnetization & 4-Lane Parity (mx3-demagcube)",
+ "goal": "Validate 3D flower-state magnetostatic + exchange equilibrium of a 100 x 100 x 100 nm Permalloy cube (Ms = 800 kA/m, Aex = 13 pJ/m) across 6 Fullmag variants (FDM CPU FP64, FDM GPU FP64/FP32, FEM CPU Poisson-Robin & Fredkin-Koehler, FEM GPU Poisson-Robin) against MuMax3 Oracle via scalar parity and interior 3D vector-field comparison.",
+ "mode": "solver_headless",
+ "target": "fullmag-solver",
+ "profile": "fullmag-solver-gpu",
+ "timeout_s": 900,
+ "catalog_tier": "release_gate",
+ "test_level": "physics_validation",
+ "purposes": [
+  "regression",
+  "scientific_qualification",
+  "release_gate"
+ ],
+ "product_area": "fem",
+ "evidence_tier": "runtime_solver",
+ "execution_adapter": "fullmag_solver",
+ "requested_lane": "auto",
+ "source_kind": "mx3",
+ "study_family": "magnetostatics_flower",
+ "default_variants": [
+  {
+   "variant_id": "fdm-cpu-fp64",
+   "label": "FDM CPU FP64",
+   "enabled": true,
+   "spec": {
+    "engine": "fullmag",
+    "variant_id": "fdm-cpu-fp64",
+    "label": "FDM CPU FP64",
+    "discretization": "fdm",
+    "device": "cpu",
+    "precision": "double",
+    "execution_mode": "strict",
+    "integrator": "rk45"
+   }
+  },
+  {
+   "variant_id": "fdm-gpu-fp64",
+   "label": "FDM GPU FP64",
+   "enabled": true,
+   "spec": {
+    "engine": "fullmag",
+    "variant_id": "fdm-gpu-fp64",
+    "label": "FDM GPU FP64",
+    "discretization": "fdm",
+    "device": "gpu",
+    "precision": "double",
+    "execution_mode": "strict",
+    "integrator": "rk45"
+   }
+  },
+  {
+   "variant_id": "fdm-gpu-fp32",
+   "label": "FDM GPU FP32 (mixed-red.)",
+   "enabled": true,
+   "spec": {
+    "engine": "fullmag",
+    "variant_id": "fdm-gpu-fp32",
+    "label": "FDM GPU FP32 (mixed-red.)",
+    "discretization": "fdm",
+    "device": "gpu",
+    "precision": "single",
+    "execution_mode": "strict",
+    "integrator": "rk45"
+   }
+  },
+  {
+   "variant_id": "fem-gpu-robin",
+   "label": "FEM GPU FP64 (Poisson-Robin)",
+   "enabled": true,
+   "spec": {
+    "engine": "fullmag",
+    "variant_id": "fem-gpu-robin",
+    "label": "FEM GPU FP64 (Poisson-Robin)",
+    "discretization": "fem",
+    "device": "gpu",
+    "precision": "double",
+    "execution_mode": "strict",
+    "fem_demag": "poisson_robin",
+    "fem_airbox": {
+     "mode": "auto",
+     "padding_factor": 3,
+     "boundary": "poisson_robin",
+     "hmax_nm": 15,
+     "hmin_nm": 5,
+     "growth_rate": 1.35,
+     "optimize": "Netgen"
+    },
+    "integrator": "rk45"
+   }
+  },
+  {
+   "variant_id": "fem-cpu-robin",
+   "label": "FEM CPU FP64 (Poisson-Robin)",
+   "enabled": true,
+   "spec": {
+    "engine": "fullmag",
+    "variant_id": "fem-cpu-robin",
+    "label": "FEM CPU FP64 (Poisson-Robin)",
+    "discretization": "fem",
+    "device": "cpu",
+    "precision": "double",
+    "execution_mode": "strict",
+    "fem_demag": "poisson_robin",
+    "fem_airbox": {
+     "mode": "auto",
+     "padding_factor": 3,
+     "boundary": "poisson_robin",
+     "hmax_nm": 15,
+     "hmin_nm": 5,
+     "growth_rate": 1.35,
+     "optimize": "Netgen"
+    },
+    "integrator": "rk45"
+   }
+  },
+  {
+   "variant_id": "fem-cpu-fk",
+   "label": "FEM CPU FP64 (Fredkin-Koehler, bez Airbox)",
+   "enabled": true,
+   "spec": {
+    "engine": "fullmag",
+    "variant_id": "fem-cpu-fk",
+    "label": "FEM CPU FP64 (Fredkin-Koehler, bez Airbox)",
+    "discretization": "fem",
+    "device": "cpu",
+    "precision": "double",
+    "execution_mode": "strict",
+    "fem_demag": "fredkin_koehler",
+    "fem_airbox": null,
+    "integrator": "rk45"
+   }
+  }
+ ],
+ "watch_paths": [
+  "crates/fullmag-fdm-*/**",
+  "crates/fullmag-fem-*/**",
+  "crates/fullmag-mesh*/**",
+  "crates/fullmag-engine/**",
+  "crates/fullmag-plan/**",
+  "crates/fullmag-ir/**",
+  "crates/fullmag-runner/**",
+  "crates/fullmag-py-core/**",
+  "backends/fdm/**",
+  "backends/fem/**",
+  "packages/fullmag-py/src/fullmag/world.py",
+  "packages/fullmag-py/src/fullmag/_core.py",
+  "packages/fullmag-py/src/fullmag/{shapes,select,antennas,fields,couplings,units}.py",
+  "packages/fullmag-py/src/fullmag/world/**",
+  "packages/fullmag-py/src/fullmag/model/**",
+  "packages/fullmag-py/src/fullmag/init/**",
+  "packages/fullmag-py/src/fullmag/runtime/**",
+  "packages/fullmag-py/src/fullmag/meshing/**",
+  "packages/fullmag-py/src/fullmag/importers/**",
+  "testlab/adapters/fullmag-scenarios/mx3-demagcube/**"
+ ],
+ "steps": [
+  {
+   "step_id": "solve",
+   "action": "Relax 100 x 100 x 100 nm Permalloy cube from uniform +z into the 3D flower state across FDM/FEM CPU/GPU lanes and compare energies, <mz>, and 3D magnetization texture against MuMax3 Oracle."
+  }
+ ],
+ "assertions": [
+  {
+   "assertion_id": "solver_ok",
+   "step_id": "solve",
+   "kind": "solver.completed",
+   "description": "Solver variant completes without silent GPU, discretization, or precision fallback."
+  },
+  {
+   "assertion_id": "e_demag_parity",
+   "step_id": "solve",
+   "kind": "parity.close",
+   "actual": {
+    "artifact": "observables.json",
+    "field": "e_demag_final"
+   },
+   "baseline": {
+    "source": "oracle_mumax3",
+    "field": "e_demag_final"
+   },
+   "norm": "rel",
+   "tolerance_profile": "fdm_vs_fem_converged",
+   "unit": "J",
+   "atol": 0,
+   "rtol": 0.02,
+   "description": "Final flower-state demagnetizing energy agrees with MuMax3 Oracle within 2%."
+  },
+  {
+   "assertion_id": "e_total_parity",
+   "step_id": "solve",
+   "kind": "parity.close",
+   "actual": {
+    "artifact": "observables.json",
+    "field": "e_total_final"
+   },
+   "baseline": {
+    "source": "oracle_mumax3",
+    "field": "e_total_final"
+   },
+   "norm": "rel",
+   "tolerance_profile": "fdm_vs_fem_converged",
+   "unit": "J",
+   "atol": 0,
+   "rtol": 0.02,
+   "description": "Final flower-state total micromagnetic energy agrees with MuMax3 Oracle within 2%."
+  },
+  {
+   "assertion_id": "mz_flower_parity",
+   "step_id": "solve",
+   "kind": "parity.close",
+   "actual": {
+    "artifact": "observables.json",
+    "field": "mz_final"
+   },
+   "baseline": {
+    "source": "oracle_mumax3",
+    "field": "mz_final"
+   },
+   "norm": "linf",
+   "unit": "1",
+   "atol": 0.005,
+   "rtol": 0.005,
+   "description": "Average axial flower-state magnetization <mz> agrees with MuMax3 Oracle."
+  },
+  {
+   "assertion_id": "flower_field3d_interior",
+   "step_id": "solve",
+   "kind": "field3d.close",
+   "quantity": "m",
+   "baseline_source": "oracle_mumax3",
+   "invariance": "none",
+   "max_rel_l2_interior": 0.01,
+   "interior_margin_cells": 1,
+   "retain_raw_field_archive": "on_failure",
+   "description": "Interior 3D flower-state magnetization vector field matches MuMax3 OVF 2.0 within 1% relative L2."
+  }
+ ],
+ "entrypoint_source": "\"\"\"3D Ferromagnetic Cube Flower-State Demagnetization & 4-Lane Parity (mx3-demagcube).\n\nCanonical Fullmag Python DSL translation via `fullmag.importers.mx3.valid_bridge` of `reference.mx3`:\n- Cube: 100 x 100 x 100 nm (20 x 20 x 20 cells of 5 x 5 x 5 nm on FDM), Ms = 800 kA/m, Aex = 13 pJ/m\n- Initial magnetization m = (0, 0, 1) relaxed to the symmetric 3D flower state (tolT = 1e-6 T)\n- Validated across 6 Fullmag variants (FDM CPU FP64, FDM GPU FP64/FP32, FEM CPU Poisson-Robin & Fredkin-Koehler,\n  FEM GPU Poisson-Robin) against MuMax3 Oracle on e_demag_final, e_total_final, mz_final, and 3D field m.\n\"\"\"\n\nfrom __future__ import annotations\n\nimport math\n\nimport fullmag as fm\n\nstudy = fm.study(\"mx3_demagcube\")\nstudy.engine(\"fdm\")\nstudy.device(\"auto\", precision=\"double\")\nstudy.mode(\"strict\")\n\nstudy.universe(\n    mode=\"manual\",\n    size=(1.0e-7, 1.0e-7, 1.0e-7),\n    center=(0.0, 0.0, 0.0),\n    padding=(0.0, 0.0, 0.0),\n)\nstudy.cell(5.0e-9, 5.0e-9, 5.0e-9)\n\nbody = study.geometry(fm.Box(1.0e-7, 1.0e-7, 1.0e-7), name=\"body\", object_id=\"body\")\nbody.Ms = 800000.0\nbody.Aex = 1.3e-11\nbody.alpha = 1.0\nbody.m = fm.texture.uniform(0.0, 0.0, 1.0)\n\nstudy.exchange()\nstudy.demag()\nstudy.solver(\n    integrator=\"rk45\",\n    gamma=1.7595e11 * 4e-7 * math.pi,\n    max_err=1.0e-5,\n    dt_max=1.0e-12,\n)\n\nstudy.stages.add_relax(\n    stage_id=\"flower_relax\",\n    tolT=1.0e-6,\n    max_steps=100000,\n    relax_alpha=1.0,\n    max_err=1.0e-5,\n    dt_min=1.0e-15,\n    dt_max=9.15449829132694e-13,\n)\n",
+ "package_files": {
+  "reference.mx3": "// Canonical MuMax3 3D Ferromagnetic Cube Flower-State Demagnetization Benchmark (mx3-demagcube)\n// 100 x 100 x 100 nm Permalloy cube (Ms = 800 kA/m, Aex = 13 pJ/m) relaxing from +z into the symmetric flower state.\n\nSetGridsize(20, 20, 20)\nSetCellsize(5e-9, 5e-9, 5e-9)\n\nMsat = 800e3\nAex = 13e-12\nalpha = 1.0\nMaxDt = 1e-12\nRelaxTorqueThreshold = 1e-6\nm = Uniform(0, 0, 1)\n\nTableAdd(E_total)\nTableAdd(E_demag)\nTableAdd(E_exch)\n\nRelax()\n",
+  "scenario.py": "\"\"\"3D Ferromagnetic Cube Flower-State Demagnetization & 4-Lane Parity (mx3-demagcube).\n\nCanonical Fullmag Python DSL translation via `fullmag.importers.mx3.valid_bridge` of `reference.mx3`:\n- Cube: 100 x 100 x 100 nm (20 x 20 x 20 cells of 5 x 5 x 5 nm on FDM), Ms = 800 kA/m, Aex = 13 pJ/m\n- Initial magnetization m = (0, 0, 1) relaxed to the symmetric 3D flower state (tolT = 1e-6 T)\n- Validated across 6 Fullmag variants (FDM CPU FP64, FDM GPU FP64/FP32, FEM CPU Poisson-Robin & Fredkin-Koehler,\n  FEM GPU Poisson-Robin) against MuMax3 Oracle on e_demag_final, e_total_final, mz_final, and 3D field m.\n\"\"\"\n\nfrom __future__ import annotations\n\nimport math\n\nimport fullmag as fm\n\nstudy = fm.study(\"mx3_demagcube\")\nstudy.engine(\"fdm\")\nstudy.device(\"auto\", precision=\"double\")\nstudy.mode(\"strict\")\n\nstudy.universe(\n    mode=\"manual\",\n    size=(1.0e-7, 1.0e-7, 1.0e-7),\n    center=(0.0, 0.0, 0.0),\n    padding=(0.0, 0.0, 0.0),\n)\nstudy.cell(5.0e-9, 5.0e-9, 5.0e-9)\n\nbody = study.geometry(fm.Box(1.0e-7, 1.0e-7, 1.0e-7), name=\"body\", object_id=\"body\")\nbody.Ms = 800000.0\nbody.Aex = 1.3e-11\nbody.alpha = 1.0\nbody.m = fm.texture.uniform(0.0, 0.0, 1.0)\n\nstudy.exchange()\nstudy.demag()\nstudy.solver(\n    integrator=\"rk45\",\n    gamma=1.7595e11 * 4e-7 * math.pi,\n    max_err=1.0e-5,\n    dt_max=1.0e-12,\n)\n\nstudy.stages.add_relax(\n    stage_id=\"flower_relax\",\n    tolT=1.0e-6,\n    max_steps=100000,\n    relax_alpha=1.0,\n    max_err=1.0e-5,\n    dt_min=1.0e-15,\n    dt_max=9.15449829132694e-13,\n)\n"
+ }
+}

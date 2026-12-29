@@ -1,0 +1,170 @@
+[
+  {
+    "device": "cpu",
+    "engine": "cpu_reference_multilayer",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "parallel",
+      "n": 12,
+      "rough": false
+    },
+    "measured_J": 4.059522286831989e-18,
+    "reference_J": 4.05940116311854e-18,
+    "relative": 2.9837827941081585e-05
+  },
+  {
+    "device": "cpu",
+    "engine": "cpu_reference_multilayer",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "antiparallel",
+      "n": 12,
+      "rough": false
+    },
+    "measured_J": 3.1868191539283953e-18,
+    "reference_J": 3.1866980302103863e-18,
+    "relative": 3.8009160849394874e-05
+  },
+  {
+    "device": "cpu",
+    "engine": "cpu_reference_multilayer",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "normal",
+      "n": 12,
+      "rough": false
+    },
+    "measured_J": 1.5319280581535495e-18,
+    "reference_J": 1.5321703055902928e-18,
+    "relative": -0.00015810738261889945
+  },
+  {
+    "device": "cpu",
+    "engine": "cpu_reference_multilayer",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "parallel",
+      "n": 12,
+      "rough": true
+    },
+    "measured_J": 4.069712057852553e-18,
+    "reference_J": 4.0695907443317915e-18,
+    "relative": 2.9809759354959553e-05
+  },
+  {
+    "device": "cpu",
+    "engine": "cpu_reference_multilayer",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "antiparallel",
+      "n": 12,
+      "rough": true
+    },
+    "measured_J": 3.2000830278718816e-18,
+    "reference_J": 3.1999617143465198e-18,
+    "relative": 3.7910930251960906e-05
+  },
+  {
+    "device": "cpu",
+    "engine": "cpu_reference_multilayer",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "normal",
+      "n": 12,
+      "rough": true
+    },
+    "measured_J": 1.5115485161124149e-18,
+    "reference_J": 1.5117911431637775e-18,
+    "relative": -0.00016048979547200748
+  },
+  {
+    "device": "gpu",
+    "engine": "cuda_native_multilayer_convolution",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "parallel",
+      "n": 12,
+      "rough": false
+    },
+    "measured_J": 4.05952228683167e-18,
+    "reference_J": 4.05940116311854e-18,
+    "relative": 2.9837827862477795e-05
+  },
+  {
+    "device": "gpu",
+    "engine": "cuda_native_multilayer_convolution",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "antiparallel",
+      "n": 12,
+      "rough": false
+    },
+    "measured_J": 3.186819153928719e-18,
+    "reference_J": 3.1866980302103863e-18,
+    "relative": 3.80091609510913e-05
+  },
+  {
+    "device": "gpu",
+    "engine": "cuda_native_multilayer_convolution",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "normal",
+      "n": 12,
+      "rough": false
+    },
+    "measured_J": 1.5319280581636349e-18,
+    "reference_J": 1.5321703055902928e-18,
+    "relative": -0.00015810737603649816
+  },
+  {
+    "device": "gpu",
+    "engine": "cuda_native_multilayer_convolution",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "parallel",
+      "n": 12,
+      "rough": true
+    },
+    "measured_J": 4.0697120578522326e-18,
+    "reference_J": 4.0695907443317915e-18,
+    "relative": 2.9809759276133718e-05
+  },
+  {
+    "device": "gpu",
+    "engine": "cuda_native_multilayer_convolution",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "antiparallel",
+      "n": 12,
+      "rough": true
+    },
+    "measured_J": 3.2000830278721924e-18,
+    "reference_J": 3.1999617143465198e-18,
+    "relative": 3.791093034921644e-05
+  },
+  {
+    "device": "gpu",
+    "engine": "cuda_native_multilayer_convolution",
+    "precision": "double",
+    "fallback": false,
+    "case": {
+      "mode": "normal",
+      "n": 12,
+      "rough": true
+    },
+    "measured_J": 1.5115485161224205e-18,
+    "reference_J": 1.5117911431637775e-18,
+    "relative": -0.00016048978885363496
+  }
+]

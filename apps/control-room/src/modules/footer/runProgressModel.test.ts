@@ -122,6 +122,34 @@ describe("runProgressModel", () => {
     expect(model.overallPercent).toBe(47);
   });
 
+  it.each([
+    ["completed", "gradient", "numerical_stagnation", false, "warning"],
+    ["completed", "gradient", "numerical_stagnation", true, "warning"],
+    ["completed", "gradient", null, false, "warning"],
+    ["completed", "gradient", null, true, "warning"],
+    ["cancelled", "torque", "max_torque_apm", false, "warning"],
+    ["failed", "gradient", "numerical_stagnation", false, "danger"],
+    ["failed", "energy", null, false, "danger"],
+  ] as const)("does not announce convergence for %s / %s / %s / %s", (
+    status, reason, metric_kind, converged, messageTone,
+  ) => {
+    const model = buildRunProgressModel({
+      commandQueue: null,
+      currentRun: null,
+      meshBuild: null,
+      preparation: null,
+      sessionSolverState: status,
+      stageExecution: {
+        ...execution,
+        stages: [{ ...execution.stages[0], reason, status, metric_kind, converged }],
+      },
+    });
+    const row = model.steps[0];
+    expect(row.messageTone).toBe(messageTone);
+    expect(row.message).not.toContain("Converged");
+    if (metric_kind === "numerical_stagnation") expect(row.message).toMatch(/stagnation/i);
+  });
+
   it("surfaces a failed stage with the error of the command that drove it", () => {
     const model = buildRunProgressModel({
       commandQueue: {
@@ -202,6 +230,13 @@ describe("runProgressModel", () => {
       },
     };
     expect(buildRunProgressModel(input).phase).toBe("completed");
+    expect(buildRunProgressModel({
+      ...input,
+      stageExecution: {
+        ...input.stageExecution,
+        stages: [{ ...execution.stages[0], status: "failed", reason: "gradient", converged: false }],
+      },
+    }).phase).toBe("failed");
     expect(buildRunProgressModel({
       ...input,
       currentRun: { ...currentRun, run_id: "next-run" },

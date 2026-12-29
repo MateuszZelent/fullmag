@@ -353,6 +353,7 @@ fn build_2b_column_mesh(nz_barrier: usize) -> Column2BTestFixture {
 
     let facet_count = facet_types.len();
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: format!("fem-m3-1b-2b-col-nz{nz_barrier}"),
         nodes,
         cells,
@@ -986,6 +987,7 @@ fn build_d40nm_pmtj_cylinder_problem(
 
     let facet_count = facet_types.len();
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: format!("fem-m3-1b-d40nm-pmtj-nz{nz_barrier}"),
         nodes,
         cells: FemConnectivityIR {

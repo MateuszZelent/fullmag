@@ -232,11 +232,29 @@ export function isDrivenExcitationMissing(manifestPayload: unknown): boolean {
   if (!manifestPayload) return false;
   const payload = record(manifestPayload);
   if (!payload) return true;
+  if (payload.excitation_missing === true) return true;
   const excitation = record(payload.excitation);
-  if (!excitation) return true;
-  const field = excitation.field_au_per_m || excitation.excitation_field;
-  if (!field || !Array.isArray(field)) return true;
-  return field.every(v => v === 0);
+  if (excitation) {
+    const kind = stringValue(excitation.kind);
+    const field = excitation.field_au_per_m ?? excitation.excitation_field;
+    if (Array.isArray(field)) {
+      return field.length === 0 || field.every((v) => typeof v === "number" && v === 0);
+    }
+    if (kind && kind !== "none" && kind !== "missing") {
+      return false;
+    }
+    return true;
+  }
+  const artifacts = record(payload.artifacts);
+  const hasNativeDrivenArtifact =
+    payload.study_product === "driven_response" ||
+    stringValue(artifacts?.response_sweep_v3_path) != null ||
+    stringValue(artifacts?.response_sweep_v2_path) != null ||
+    stringValue(artifacts?.response_sweep_v1_path) != null;
+  if (hasNativeDrivenArtifact) {
+    return false;
+  }
+  return true;
 }
 
 export function finiteNumber(value: unknown): number | null {

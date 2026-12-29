@@ -36,6 +36,7 @@ pub(super) async fn receive(
 
 #[cfg(unix)]
 mod implementation {
+    use super::super::super::super::result_access;
     use super::super::super::PoolOutputFile;
     use super::super::Client;
     use serde_json::{json, Value};
@@ -316,6 +317,10 @@ mod implementation {
         if entries.len() + dirs.len() > MAX_ENTRIES {
             return Err("Runner manifest has too many entries.".into());
         }
+        let meshes = request.snapshot["meshes"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let mut files = Vec::with_capacity(entries.len());
         let mut names = BTreeSet::new();
         let mut part_count = 0_usize;
@@ -325,7 +330,11 @@ mod implementation {
                 .as_str()
                 .ok_or("Invalid runner file path.")?
                 .to_owned();
-            allowed_file(&path)?;
+            if !meshes.iter().any(|mesh| mesh["name"] == path) {
+                allowed_file(&path)?;
+            } else if path_parts(&path)?.len() != 1 {
+                return Err("Invalid mesh input filename.".into());
+            }
             let size = entry["size"].as_u64().ok_or("Invalid runner file size.")?;
             let hash = entry["sha256"]
                 .as_str()
@@ -363,8 +372,13 @@ mod implementation {
         let predecessor_budget = request.snapshot["predecessor"]["size"]
             .as_u64()
             .unwrap_or(0);
+        let mesh_budget = meshes
+            .iter()
+            .try_fold(0_u64, |sum, mesh| sum.checked_add(mesh["size"].as_u64()?))
+            .ok_or("Invalid mesh budget.")?;
         let total_budget = requested_budget
-            .checked_add(predecessor_budget)
+            .checked_add(mesh_budget)
+            .and_then(|n| n.checked_add(predecessor_budget))
             .and_then(|n| n.checked_add(3 * 1024 * 1024))
             .unwrap_or(0);
         if part_count > MAX_PARTS || byte_count > total_budget {
@@ -399,6 +413,14 @@ mod implementation {
             }
         }
         let index: BTreeMap<_, _> = files.iter().map(|f| (f.path.as_str(), f)).collect();
+        for mesh in meshes {
+            let item = index
+                .get(mesh["name"].as_str().ok_or("Invalid mesh name.")?)
+                .ok_or("Missing mesh input in runner result.")?;
+            if mesh["sha256"] != item.sha256 || mesh["size"] != item.size {
+                return Err("Mesh input changed during execution.".into());
+            }
+        }
         if !["results.zarr/fullmag-run.json", "stage.py", "input.json"]
             .iter()
             .all(|p| index.contains_key(p))
@@ -548,14 +570,20 @@ mod implementation {
         Ok((size, format!("{:x}", hash.finalize())))
     }
 
-    fn read_beneath(root: &Path, relative: &str, limit: u64) -> Result<Vec<u8>, String> {
-        let mut file = open_beneath(root, relative)?;
+    pub(in super::super) fn read_beneath(
+        root: &Path,
+        relative: &str,
+        limit: u64,
+    ) -> Result<Vec<u8>, String> {
+        let file = open_beneath(root, relative)?;
         let size = file.metadata().map_err(io_error)?.len();
         if size > limit {
             return Err("Runner delivery file exceeds its limit.".into());
         }
         let mut bytes = Vec::with_capacity(size as usize);
-        file.read_to_end(&mut bytes).map_err(io_error)?;
+        file.take(size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
         if bytes.len() as u64 != size {
             return Err("Runner delivery file changed while being read.".into());
         }
@@ -1068,7 +1096,9 @@ mod implementation {
         let backend = request.snapshot["execution"]["method"]
             .as_str()
             .ok_or("Requested solver method is missing.")?;
-        load_magnetization(root, "results.zarr/artifacts/m_final.json", backend)?;
+        if request.snapshot["require_final"] == true {
+            load_magnetization(root, "results.zarr/artifacts/m_final.json", backend)?;
+        }
         if request.snapshot["predecessor"].is_null() {
             return Ok(());
         }
@@ -1310,12 +1340,17 @@ mod implementation {
     fn sync_tree(root: &Path, manifest: &CheckedManifest) -> Result<(), String> {
         for record in &manifest.files {
             let file = open_beneath(root, &record.path)?;
+            result_access::publish(&file).map_err(io_error)?;
             file.sync_all().map_err(io_error)?;
         }
         for dir in manifest.directories.iter().rev() {
-            sync_dir(&anchored(root, dir, false)?)?;
+            let nested = anchored(root, dir, false)?;
+            result_access::publish(&nested.dir_fd).map_err(io_error)?;
+            sync_dir(&nested)?;
         }
-        sync_dir(&anchored(root, "", false)?)
+        let root = anchored(root, "", false)?;
+        result_access::publish(&root.dir_fd).map_err(io_error)?;
+        sync_dir(&root)
     }
 
     fn publish_payload(parent: &Path, payload: &Path, target_name: &str) -> Result<(), String> {
@@ -1396,7 +1431,10 @@ mod implementation {
             if kind != libc::S_IFDIR as u32 {
                 return Err("Runner stage target already exists and is not a directory.".into());
             }
-            verify_existing_result(target, &manifest, &manifest_value, &request)?
+            let verified = verify_existing_result(target, &manifest, &manifest_value, &request)?;
+            // Recovery may encounter a result published by an older client.
+            sync_tree(target, &manifest)?;
+            verified
         } else {
             let work_name = format!(
                 ".fullmag-delivery-{}-{}",
@@ -1475,9 +1513,27 @@ mod implementation {
                 verify_existing_result(target, &manifest, &manifest_value, &request)?
             } else {
                 publish_payload(parent, &payload, target_name)?;
-                verify_existing_result(target, &manifest, &manifest_value, &request)?
+                let verified =
+                    verify_existing_result(target, &manifest, &manifest_value, &request)?;
+                // No payload or blocks remain. Let the host traverse the empty
+                // staging directory on the next launch; keep the marker private.
+                result_access::publish(&work_anchor.dir_fd).map_err(io_error)?;
+                sync_dir(&work_anchor)?;
+                verified
             }
         };
+        let sidecar_name = sidecar
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or("Invalid runner manifest name.")?;
+        let file = open_at(
+            &anchored(parent, "", false)?,
+            sidecar_name,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )?;
+        result_access::publish(&file).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
         acknowledge(client, &request).await?;
         Ok((output_files, manifest.provenance))
     }
@@ -1599,6 +1655,31 @@ mod implementation {
 
             let error = check_manifest(&manifest, &request).unwrap_err();
             assert!(error.contains("required result directory"));
+
+            let mut snapshot = snapshot.clone();
+            snapshot["meshes"] = json!([{"name":"mesh-0.npz","size":1,"sha256":sha256(b"m")}]);
+            let verify = |value: &Value| {
+                let digest = sha256(&python_canonical_json(value).unwrap());
+                check_manifest(
+                    value,
+                    &Delivery {
+                        manifest_sha256: &digest,
+                        snapshot: &snapshot,
+                        ..request
+                    },
+                )
+            };
+            let mut manifest = manifest;
+            manifest["directories"] = json!(["results.zarr", "results.zarr/artifacts"]);
+            assert!(verify(&manifest).unwrap_err().contains("Missing mesh"));
+            manifest["files"].as_array_mut().unwrap().push(json!({
+                "path":"mesh-0.npz","size":1,"sha256":sha256(b"m"),"parts":[sha256(b"m")]
+            }));
+            verify(&manifest).unwrap();
+            manifest["files"][4]["sha256"] = json!(sha256(b"x"));
+            assert!(verify(&manifest)
+                .unwrap_err()
+                .contains("Mesh input changed"));
         }
 
         #[cfg(target_os = "linux")]
@@ -1726,12 +1807,38 @@ mod implementation {
             };
             let error = check_manifest(&manifest, &request).unwrap_err();
             assert!(error.contains("final magnetization"));
+
+            // A spectrum can start from an earlier result without returning a
+            // new state. The original and loaded vectors must still agree.
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let artifacts = root.join("results.zarr/artifacts");
+            std::fs::create_dir_all(&artifacts).unwrap();
+            let mut state = json!({
+                "state_identity": { "schema_version": "magnetization_state.v1", "backend": "fdm",
+                    "layout_sha256": "a".repeat(64), "sample_count": 1 },
+                "values": [[1.0, 0.0, 0.0]]
+            });
+            let bytes = serde_json::to_vec(&state).unwrap();
+            std::fs::write(root.join("previous.json"), &bytes).unwrap();
+            std::fs::write(artifacts.join("m_initial.json"), &bytes).unwrap();
+            let mut continued = snapshot.clone();
+            continued["require_final"] = json!(false);
+            continued["predecessor"] = json!({"sha256": sha256(&bytes)});
+            let spectrum = Delivery {
+                snapshot: &continued,
+                ..request
+            };
+            verify_magnetization(root, &spectrum).unwrap();
+            state["values"] = json!([[0.0, 1.0, 0.0]]);
+            std::fs::write(artifacts.join("m_initial.json"), state.to_string()).unwrap();
+            assert!(verify_magnetization(root, &spectrum).is_err());
         }
     }
 }
 
 #[cfg(unix)]
-pub(super) use implementation::{receive, Delivery};
+pub(super) use implementation::{read_beneath, receive, Delivery};
 
 #[cfg(unix)]
 pub(super) const fn supported_platform() -> bool {

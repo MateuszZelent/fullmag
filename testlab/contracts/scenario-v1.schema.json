@@ -18,6 +18,7 @@
   ],
   "additionalProperties": false,
   "properties": {
+    "default_sweep": {"type": "object", "required": ["param_name", "points"], "additionalProperties": false, "properties": {"param_name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}, "param_unit": {"type": "string", "minLength": 1}, "points": {"type": "array", "minItems": 3, "items": {"type": "object", "required": ["label", "value"], "additionalProperties": false, "properties": {"label": {"type": "string", "minLength": 1}, "value": {"type": "number", "exclusiveMinimum": 0}}}}}},
     "schema_version": {
       "const": "testlab/v1"
     },
@@ -192,7 +193,7 @@
             "properties": {
               "assertion_id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" },
               "step_id": { "type": "string", "minLength": 1 },
-              "kind": { "const": "numeric.close" },
+              "kind": { "const": "numeric.close" }, "discretization_limits": { "$ref": "#/$defs/discretizationLimits" },
               "actual": {
                 "type": "object",
                 "required": ["artifact", "field"],
@@ -240,7 +241,7 @@
             "properties": {
               "assertion_id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" },
               "step_id": { "type": "string", "minLength": 1 },
-              "kind": { "const": "parity.close" },
+              "kind": { "const": "parity.close" }, "discretization_limits": { "$ref": "#/$defs/discretizationLimits" },
               "actual": {
                 "type": "object",
                 "required": ["artifact", "field"],
@@ -301,6 +302,7 @@
     }
   ],
   "$defs": {
+    "discretizationLimits": {"type": "object", "minProperties": 1, "additionalProperties": false, "properties": {"fdm": {"type": "object", "minProperties": 1, "additionalProperties": false, "properties": {"atol": {"type": "number", "minimum": 0}, "rtol": {"type": "number", "minimum": 0}}}, "fem": {"type": "object", "minProperties": 1, "additionalProperties": false, "properties": {"atol": {"type": "number", "minimum": 0}, "rtol": {"type": "number", "minimum": 0}}}}},
     "uiLocator": {
       "oneOf": [
         {

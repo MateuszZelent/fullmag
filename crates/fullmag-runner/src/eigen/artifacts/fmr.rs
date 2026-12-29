@@ -444,7 +444,10 @@ pub fn build_fmr_peaks_artifact_with_progress(
             "FMR peak extraction requires at least one driven response point",
         ));
     }
-    if source.excitation_kind != "field" {
+    if !matches!(
+        source.excitation_kind,
+        "field" | "uniform_field" | "spatial_rf_profile"
+    ) {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "FMR peak extraction requires a field-driven response source",
@@ -562,6 +565,7 @@ pub fn build_fmr_peaks_artifact(
 
 struct ShiftedPeakFit {
     model: &'static str,
+    fit_range_hz: [f64; 2],
     coefficients: [f64; 3],
     peak_frequency_hz: f64,
     linewidth_hz: Option<f64>,
@@ -653,6 +657,7 @@ fn shifted_local_quadratic_fit(
         .sqrt();
     Some(ShiftedPeakFit {
         model: "quadratic_local_peak",
+        fit_range_hz: [x0.min(x2), x0.max(x2)],
         coefficients: [a, b, c],
         peak_frequency_hz: vertex,
         linewidth_hz: None,
@@ -746,6 +751,7 @@ fn shifted_lorentzian_peak_fit(
     let diag_min = normal[0][0].min(normal[1][1]).min(normal[2][2]).max(f64::MIN_POSITIVE);
     Some(ShiftedPeakFit {
         model: "lorentzian_local_peak",
+        fit_range_hz: [f_min, f_max],
         coefficients: [c2, c1, c0],
         peak_frequency_hz,
         linewidth_hz: Some(fwhm_hz),
@@ -809,11 +815,7 @@ pub fn build_resonance_fits_artifact(
         if fit.model == "lorentzian_local_peak" {
             any_lorentzian = true;
         }
-        let fit_range_hz = if fit.model == "lorentzian_local_peak" {
-            [win_x[0], *win_x.last().unwrap()]
-        } else {
-            [x3[0], x3[2]]
-        };
+        let fit_range_hz = fit.fit_range_hz;
         fits.push(ResonanceFitArtifact {
             fit_id: format!("resonance-fit-{index:04}"),
             peak_id: Some(peak.peak_id.clone()),
@@ -904,6 +906,168 @@ pub fn write_fmr_analysis_artifacts(
     write_json_atomic(&fmr_dir.join("peaks.v1.json"), &peaks)?;
     write_json_atomic(&fmr_dir.join("resonance_fits.v1.json"), &fits)?;
     Ok(())
+}
+
+/// Extract and write `fmr/peaks.v1.json` and `fmr/resonance_fits.v1.json` from a completed
+/// or interrupted native C++/coupled `response/magnetic_response_sweep.v1.json` (or `.v2.json`).
+pub fn write_fmr_analysis_artifacts_from_native_sweep_json(
+    base_dir: &Path,
+    requested_point_count: usize,
+    interrupted: bool,
+) -> std::io::Result<bool> {
+    use crate::eigen::response_block_real::{
+        BlockRealSweepReuseProvenance, FieldDrivenResponseSweepPointArtifact,
+        ResponseExcitationProvenanceArtifact, TangentLeakageDiagnosticArtifact,
+    };
+    let v1_path = base_dir.join("response/magnetic_response_sweep.v1.json");
+    let v2_path = base_dir.join("response/magnetic_response_sweep.v2.json");
+    let raw_bytes = if v1_path.is_file() {
+        fs::read(&v1_path)?
+    } else if v2_path.is_file() {
+        fs::read(&v2_path)?
+    } else {
+        return Ok(false);
+    };
+    let root: serde_json::Value = serde_json::from_slice(&raw_bytes)
+        .map_err(|err| Error::new(ErrorKind::InvalidData, format!("invalid native sweep JSON: {err}")))?;
+    let Some(raw_points) = root.get("points").and_then(serde_json::Value::as_array) else {
+        return Ok(false);
+    };
+    if raw_points.is_empty() {
+        return Ok(false);
+    }
+    let excitation_kind_static: &'static str = match root
+        .get("excitation_kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("uniform_field")
+    {
+        "spatial_rf_profile" => "spatial_rf_profile",
+        "field" => "field",
+        "uniform_field" => "uniform_field",
+        _ => return Ok(false),
+    };
+    let mut points = Vec::with_capacity(raw_points.len());
+    for (idx, pt) in raw_points.iter().enumerate() {
+        let frequency_hz = pt
+            .get("frequency_hz")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(f64::NAN);
+        let angular_frequency_rad_per_s = pt
+            .get("angular_frequency_rad_per_s")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(2.0 * std::f64::consts::PI * frequency_hz);
+        let max_amp = pt
+            .get("max_response_amplitude")
+            .and_then(serde_json::Value::as_f64)
+            .or_else(|| {
+                pt.get("response_amplitude")
+                    .and_then(serde_json::Value::as_f64)
+            })
+            .or_else(|| {
+                pt.get("response_amplitude")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .reduce(f64::max)
+                    })
+            })
+            .or_else(|| {
+                pt.get("component_response_amplitude")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .reduce(f64::max)
+                    })
+            });
+        let Some(amp) = max_amp.filter(|v| v.is_finite() && *v >= 0.0) else {
+            return Ok(false);
+        };
+        let phase_rad = pt
+            .get("phase_rad")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let absorbed_power_density = pt
+            .get("absorbed_power_density")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let residual_l2_norm = pt
+            .get("residual_l2_norm")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let relative_residual_l2_norm = pt
+            .get("relative_residual_l2_norm")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        points.push(FieldDrivenResponseSweepPointArtifact {
+            point_id: pt
+                .get("point_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("frequency-point-{idx:04}")),
+            frequency_hz,
+            angular_frequency_rad_per_s,
+            m_complex: Vec::new(),
+            response_amplitude: vec![amp],
+            response_phase: vec![phase_rad],
+            susceptibility_tensor: Vec::new(),
+            absorbed_power_density,
+            residual_l2_norm,
+            relative_residual_l2_norm,
+            tangent_leakage: TangentLeakageDiagnosticArtifact {
+                kind: "tangent_basis",
+                l2_norm: Some(0.0),
+            },
+            excitation_provenance: ResponseExcitationProvenanceArtifact {
+                kind: excitation_kind_static,
+                phase_rad: 0.0,
+            },
+            sweep_reuse: BlockRealSweepReuseProvenance {
+                operator_template_reused: true,
+                warm_start: None,
+            },
+        });
+    }
+    let si_units = BTreeMap::from([
+        ("frequency", "Hz"),
+        ("angular_frequency", "rad/s"),
+        ("response_amplitude", "1"),
+        ("phase", "rad"),
+        ("absorbed_power_density", "W/m^3"),
+    ]);
+    let artifact = FieldDrivenResponseSweepArtifact {
+        schema_version: "magnetic_response_sweep.v1",
+        backend_engine_id: root
+            .get("backend_engine_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("native_fem_mfem")
+            .to_string(),
+        solver_model: root
+            .get("solver_model")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("linearized_llg_tangent")
+            .to_string(),
+        damping_policy: root
+            .get("damping_policy")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("linearized_llg_tangent")
+            .to_string(),
+        lane_classification: root
+            .get("lane_classification")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("production_cpu")
+            .to_string(),
+        matrix_layout: "matrix_free_block_real",
+        excitation_kind: excitation_kind_static,
+        si_units,
+        point_count: points.len(),
+        points,
+    };
+    write_fmr_analysis_artifacts(base_dir, &artifact, requested_point_count, interrupted)?;
+    Ok(true)
 }
 
 pub fn write_response_sweep_artifact(

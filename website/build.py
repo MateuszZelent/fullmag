@@ -35,6 +35,9 @@ ASSETS = {
     "eigenmode.png": UI / "viewport-3d-eigenmode-spatial-profile.png",
     "dispersion.png": TUTORIALS / "control-room-spin-wave-dispersion/13-dispersion-skf-2d.png",
     "hysteresis.png": UI / "charts-hysteresis-loop-playback.png",
+    "antidot-data.json": DOCS / "_static/data/mc-fmr-tutorial-data.json",
+    "fege-trajectory.png": DOCS / "_static/tutorials/skyrmion-fege/trajectory.png",
+    "fdm-benchmark.csv": ROOT / "benchmarks/mumax3-fdm-fem/benchmark_summary.csv",
 }
 
 

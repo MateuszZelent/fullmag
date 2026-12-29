@@ -20,6 +20,10 @@ pub struct ResourceSampler {
 
 fn read_u64(path: &Path) -> Result<Option<u64>, String> {
     let value = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_u64(path, &value)
+}
+
+fn parse_u64(path: &Path, value: &str) -> Result<Option<u64>, String> {
     if value.trim() == "max" {
         return Ok(None);
     }
@@ -219,6 +223,9 @@ fn memory_headroom_bytes(limit_bytes: u64, used_bytes: u64) -> u64 {
     limit_bytes.saturating_sub(used_bytes)
 }
 
+const SLURM_MEMORY_SCOPE_REQUIRED: &str =
+    "Slurm job memory allocation unavailable; require finite job cgroup memory.max or a finite ancestor";
+
 fn slurm_job_finite_memory_scope(
     job_scope_index: usize,
     mount_root_index: usize,
@@ -235,6 +242,109 @@ fn slurm_job_finite_memory_scope(
             *index >= job_scope_index && (*index == job_scope_index || *index < mount_root_index)
         })
         .min_by_key(|(index, _, _)| *index)
+}
+
+fn cgroup_memory_usage(directory: &Path) -> Result<Option<(u64, u64)>, String> {
+    let path = directory.join("memory.max");
+    let Some(value) = read_optional(&path)? else {
+        // The root cgroup has no memory.max file.
+        return Ok(None);
+    };
+    let Some(limit) = parse_u64(&path, &value)? else {
+        return Ok(None);
+    };
+    let used = read_u64(&directory.join("memory.current"))?
+        .ok_or("invalid cgroup memory.current")?;
+    Ok(Some((limit, used)))
+}
+
+fn slurm_memory_allocation_mib() -> Result<Option<(u64, &'static str)>, String> {
+    if std::env::var_os("SLURM_JOB_ID").is_none() {
+        // Inherited settings outside a Slurm job are not an allocation.
+        return Ok(None);
+    }
+    if let Some(mib) = allocation_integer("SLURM_MEM_PER_NODE")? {
+        return Ok(Some((mib, "slurm_memory_per_node")));
+    }
+    let Some(per_cpu) = allocation_integer("SLURM_MEM_PER_CPU")? else {
+        return Ok(None);
+    };
+    let node_cpus = allocation_integer("SLURM_CPUS_ON_NODE")?;
+    Ok(slurm_memory_limit_mib(None, Some(per_cpu), node_cpus)?
+        .map(|mib| (mib, "slurm_memory_per_cpu_x_cpus_on_node")))
+}
+
+fn slurm_job_scope(group_dirs: &[PathBuf]) -> Result<(usize, &'static str), String> {
+    let job_id = std::env::var("SLURM_JOB_ID")
+        .map_err(|_| "invalid SLURM_JOB_ID for memory accounting")?;
+    if job_id.trim().is_empty() {
+        return Err("empty SLURM_JOB_ID for memory accounting".into());
+    }
+    let step_id = std::env::var("SLURM_STEP_ID").ok();
+    slurm_job_memory_scope_index(group_dirs, &job_id, step_id.as_deref()).ok_or_else(|| {
+        "Slurm memory allocation cgroup scope unavailable; refusing unverified job usage".into()
+    })
+}
+
+fn slurm_job_memory_usage(directory: &Path, mib: u64) -> Result<(u64, u64), String> {
+    let limit = mib
+        .checked_mul(1024 * 1024)
+        .ok_or("Slurm memory allocation overflow")?;
+    if limit == 0 {
+        return Err("zero scheduler memory allocation".into());
+    }
+    let used = read_u64(&directory.join("memory.current"))?
+        .ok_or("invalid Slurm job cgroup memory.current")?;
+    Ok((limit, used))
+}
+
+#[cfg(all(feature = "fem-native", target_os = "linux"))]
+fn available_memory_for_scopes(
+    mut available: u64,
+    group_dirs: &[PathBuf],
+    // A verified job may have no explicit per-node or per-CPU allocation.
+    slurm_job: Option<(usize, Option<u64>)>,
+) -> Result<u64, String> {
+    let mut finite_memory_scopes = Vec::new();
+    for (index, directory) in group_dirs.iter().enumerate() {
+        if let Some((limit, used)) = cgroup_memory_usage(directory)? {
+            if matches!(slurm_job, Some((_, None))) {
+                finite_memory_scopes.push((index, limit, used));
+            }
+            available = available.min(memory_headroom_bytes(limit, used));
+        }
+    }
+    if let Some((index, mib)) = slurm_job {
+        let directory = group_dirs
+            .get(index)
+            .ok_or("missing Slurm job memory scope")?;
+        if let Some(mib) = mib {
+            let (limit, used) = slurm_job_memory_usage(directory, mib)?;
+            available = available.min(memory_headroom_bytes(limit, used));
+        } else {
+            // Already included in the minimum above. Check that at least
+            // one finite scope covers the whole job, as in ResourceSampler.
+            slurm_job_finite_memory_scope(index, group_dirs.len() - 1, &finite_memory_scopes)
+                .ok_or(SLURM_MEMORY_SCOPE_REQUIRED)?;
+        }
+    }
+    Ok(available)
+}
+
+/// Instantaneous RAM headroom for a single solve, without sampling CPU load.
+/// Outside Slurm, an unbounded cgroup can use measured host headroom.
+#[cfg(all(feature = "fem-native", target_os = "linux"))]
+pub(crate) fn available_memory_bytes() -> Result<u64, String> {
+    let group_dirs = cgroup_dirs()?;
+    let (total, available) = memory()?;
+    let slurm_job = if std::env::var_os("SLURM_JOB_ID").is_some() {
+        let (index, _) = slurm_job_scope(&group_dirs)?;
+        let mib = slurm_memory_allocation_mib()?.map(|(mib, _)| mib);
+        Some((index, mib))
+    } else {
+        None
+    };
+    available_memory_for_scopes(available.min(total), &group_dirs, slurm_job)
 }
 
 fn cpu_quota_cores(value: &str) -> Result<Option<f64>, String> {
@@ -351,20 +461,16 @@ impl ResourceSampler {
             ) {
                 cpu_scopes.push((directory.clone(), scope_cores));
             }
-            if read_optional(&directory.join("memory.max"))?.is_some() {
-                if let Some(maximum) = read_u64(&directory.join("memory.max"))? {
-                    let used = read_u64(&directory.join("memory.current"))?
-                        .ok_or("invalid cgroup memory.current")?;
-                    finite_memory_scopes.push((index, maximum, used));
-                    limit = limit.min(maximum);
-                    available = available.min(memory_headroom_bytes(maximum, used));
-                    sources.push("cgroup_v2_memory_max".into());
-                    sources.push(if index == 0 {
-                        "cgroup_v2_memory_scope_leaf".into()
-                    } else {
-                        format!("cgroup_v2_memory_scope_ancestor_{index}")
-                    });
-                }
+            if let Some((maximum, used)) = cgroup_memory_usage(directory)? {
+                finite_memory_scopes.push((index, maximum, used));
+                limit = limit.min(maximum);
+                available = available.min(memory_headroom_bytes(maximum, used));
+                sources.push("cgroup_v2_memory_max".into());
+                sources.push(if index == 0 {
+                    "cgroup_v2_memory_scope_leaf".into()
+                } else {
+                    format!("cgroup_v2_memory_scope_ancestor_{index}")
+                });
             }
         }
         let scheduler_cpus = scheduler_process_cpu_allocation()?;
@@ -373,56 +479,16 @@ impl ResourceSampler {
             sources.push("scheduler_cpu_allocation".into());
             sources.push(source.into());
         }
-        let (slurm_memory, slurm_memory_source) = if std::env::var_os("SLURM_JOB_ID").is_some() {
-            let per_node = allocation_integer("SLURM_MEM_PER_NODE")?;
-            if let Some(mebibytes) = per_node {
-                (Some(mebibytes), Some("slurm_memory_per_node"))
-            } else {
-                let per_cpu = allocation_integer("SLURM_MEM_PER_CPU")?;
-                let node_cpus = if per_cpu.is_some() {
-                    allocation_integer("SLURM_CPUS_ON_NODE")?
-                } else {
-                    None
-                };
-                (
-                    slurm_memory_limit_mib(per_node, per_cpu, node_cpus)?,
-                    per_cpu.map(|_| "slurm_memory_per_cpu_x_cpus_on_node"),
-                )
-            }
-        } else {
-            // Inherited settings outside a Slurm job are not an allocation.
-            (None, None)
-        };
+        let slurm_memory = slurm_memory_allocation_mib()?;
         if std::env::var_os("SLURM_JOB_ID").is_some() {
-            let job_id = std::env::var("SLURM_JOB_ID")
-                .map_err(|_| "invalid SLURM_JOB_ID for memory accounting")?;
-            if job_id.trim().is_empty() {
-                return Err("empty SLURM_JOB_ID for memory accounting".into());
-            }
-            let step_id = std::env::var("SLURM_STEP_ID").ok();
-            let (scope_index, scope_source) = slurm_job_memory_scope_index(
-                &self.group_dirs,
-                &job_id,
-                step_id.as_deref(),
-            )
-            .ok_or("Slurm memory allocation cgroup scope unavailable; refusing unverified job usage")?;
-            if let Some(mib) = slurm_memory {
-                let scheduler_limit = mib
-                    .checked_mul(1024 * 1024)
-                    .ok_or("Slurm memory allocation overflow")?;
-                if scheduler_limit == 0 {
-                    return Err("zero scheduler memory allocation".into());
-                }
-                let job_usage = read_u64(&self.group_dirs[scope_index].join("memory.current"))?
-                    .ok_or("invalid Slurm job cgroup memory.current")?;
+            let (scope_index, scope_source) = slurm_job_scope(&self.group_dirs)?;
+            if let Some((mib, source)) = slurm_memory {
+                let (scheduler_limit, job_usage) =
+                    slurm_job_memory_usage(&self.group_dirs[scope_index], mib)?;
                 available = available.min(memory_headroom_bytes(scheduler_limit, job_usage));
                 limit = limit.min(scheduler_limit);
                 sources.push("slurm_memory_allocation".into());
-                sources.push(
-                    slurm_memory_source
-                        .ok_or("Slurm memory allocation source unavailable")?
-                        .into(),
-                );
+                sources.push(source.into());
             } else {
                 let (limit_scope_index, cgroup_limit, used) =
                     slurm_job_finite_memory_scope(
@@ -430,7 +496,7 @@ impl ResourceSampler {
                         self.group_dirs.len().saturating_sub(1),
                         &finite_memory_scopes,
                     )
-                        .ok_or("Slurm job memory allocation unavailable; require finite job cgroup memory.max or a finite ancestor")?;
+                        .ok_or(SLURM_MEMORY_SCOPE_REQUIRED)?;
                 available = available.min(memory_headroom_bytes(cgroup_limit, used));
                 limit = limit.min(cgroup_limit);
                 sources.push("slurm_job_memory_cgroup_allocation".into());
@@ -634,6 +700,73 @@ fn process_measurement(pid: u32) -> Result<(u64, u64, u64), WorkerSampleError> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    #[cfg(feature = "fem-native")]
+    #[test]
+    fn available_memory_bytes_respects_host_and_cgroup_ancestors() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = [root.path().join("leaf"), root.path().to_owned()];
+        std::fs::create_dir(&dirs[0]).unwrap();
+        let available = |host| super::available_memory_for_scopes(host, &dirs, None);
+        std::fs::write(dirs[0].join("memory.max"), "max\n").unwrap();
+        assert_eq!(available(8192), Ok(8192));
+        std::fs::write(dirs[0].join("memory.max"), "4096").unwrap();
+        assert!(available(8192).is_err());
+        std::fs::write(dirs[0].join("memory.current"), "512").unwrap();
+        assert_eq!(available(8192), Ok(3584));
+        std::fs::write(dirs[1].join("memory.max"), "8192").unwrap();
+        std::fs::write(dirs[1].join("memory.current"), "7168").unwrap();
+        assert_eq!(available(8192), Ok(1024));
+        assert_eq!(available(256), Ok(256));
+        std::fs::write(dirs[1].join("memory.current"), "8193").unwrap();
+        assert_eq!(available(8192), Ok(0));
+    }
+
+    #[cfg(feature = "fem-native")]
+    #[test]
+    fn available_memory_bytes_checks_slurm_job_and_rejects_missing_usage() {
+        let root = tempfile::tempdir().unwrap();
+        let account = root.path().join("uid_7");
+        let job = account.join("job_42");
+        let dirs = [job.join("step_0"), job, account, root.path().to_owned()];
+        std::fs::create_dir_all(&dirs[0]).unwrap();
+        std::fs::write(dirs[0].join("memory.max"), "max").unwrap();
+        std::fs::write(dirs[0].join("memory.current"), "1024").unwrap();
+        let (index, _) = super::slurm_job_memory_scope_index(&dirs, "42", Some("0")).unwrap();
+        let available =
+            |mib| super::available_memory_for_scopes(8 << 20, &dirs, Some((index, Some(mib))));
+        assert!(available(4).is_err());
+        std::fs::write(dirs[1].join("memory.current"), (3_u64 << 20).to_string()).unwrap();
+        assert_eq!(available(4), Ok(1 << 20));
+        assert!(available(0).is_err());
+        assert!(available(u64::MAX).is_err());
+
+        // With no Slurm memory hint, neither the step nor an unrelated
+        // mount root establishes a finite limit for all sibling tasks.
+        let implicit = |paths: &[PathBuf]| {
+            super::available_memory_for_scopes(8 << 20, paths, Some((index, None)))
+        };
+        std::fs::write(dirs[1].join("memory.max"), "max").unwrap();
+        assert!(implicit(&dirs).is_err());
+        std::fs::write(dirs[0].join("memory.max"), (6_u64 << 20).to_string()).unwrap();
+        assert!(implicit(&dirs).is_err());
+        std::fs::write(dirs[3].join("memory.max"), (8_u64 << 20).to_string()).unwrap();
+        std::fs::write(dirs[3].join("memory.current"), "0").unwrap();
+        assert!(implicit(&dirs).is_err());
+
+        std::fs::write(dirs[2].join("memory.max"), (7_u64 << 20).to_string()).unwrap();
+        std::fs::write(dirs[2].join("memory.current"), (5_u64 << 20).to_string()).unwrap();
+        assert_eq!(implicit(&dirs), Ok(2 << 20));
+        std::fs::write(dirs[1].join("memory.max"), (4_u64 << 20).to_string()).unwrap();
+        assert_eq!(implicit(&dirs), Ok(1 << 20));
+        // A mount rooted at the verified job itself is valid.
+        assert_eq!(implicit(&dirs[..=index]), Ok(1 << 20));
+        std::fs::write(dirs[0].join("memory.max"), "4096").unwrap();
+        assert_eq!(implicit(&dirs), Ok(3072));
+        std::fs::write(dirs[0].join("memory.current"), "invalid").unwrap();
+        assert!(implicit(&dirs).is_err());
+        assert!(available(4).is_err());
+    }
 
     #[test]
     fn worker_owned_proc_not_found_is_a_typed_exit_race() {

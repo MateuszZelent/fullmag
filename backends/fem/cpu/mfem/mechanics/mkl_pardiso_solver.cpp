@@ -943,7 +943,8 @@ bool CpuMklPardisoSolver::factorize_csr(
     const std::vector<int64_t> &ja,
     const std::vector<double> &values,
     std::string &error,
-    uint64_t ram_budget_mb)
+    uint64_t ram_budget_mb,
+    FactorPolicy policy)
 {
     error.clear();
     // Preserve dynamic state only if called internally? No, factorize_csr resets clean.
@@ -993,6 +994,11 @@ bool CpuMklPardisoSolver::factorize_csr(
     }
     if (ooc_mode != 0 && ooc_mode != 1 && ooc_mode != 2) {
         error = "CpuMklPardisoSolver::factorize_csr: invalid ooc_mode=" + std::to_string(ooc_mode);
+        return false;
+    }
+    const bool fixed_linear = policy == FactorPolicy::FixedInCore;
+    if (fixed_linear && (mtype != 13 || ooc_mode != 0 || !ram_budget_mb || ram_budget_mb > UINT64_MAX/1024u)) {
+        error = "Fixed complex PARDISO requires an explicit in-core memory limit";
         return false;
     }
     const size_t expected_vals = ja.size() * (is_complex ? 2u : 1u);
@@ -1049,6 +1055,10 @@ bool CpuMklPardisoSolver::factorize_csr(
 
     std::memset(pt_, 0, sizeof(pt_));
     populate_iparm_for_mode(mtype_, ooc_mode_);
+    if (fixed_linear) {
+        iparm_[1] = 2; // Sequential METIS for repeatable local RAS ordering.
+        iparm_[7] = 0;
+    }
 
 #if defined(_OPENMP)
     mkl_set_num_threads_local(omp_get_max_threads());
@@ -1094,6 +1104,13 @@ bool CpuMklPardisoSolver::factorize_csr(
         static_cast<int64_t>(iparm_mkl[14]),
         static_cast<int64_t>(iparm_mkl[15]) + static_cast<int64_t>(iparm_mkl[16]));
 
+    if (fixed_linear && (peak_memory_kib_ <= 0 ||
+            static_cast<uint64_t>(peak_memory_kib_) > effective_budget_mb * 1024ull)) {
+        factorized_ = true;
+        release();
+        error = "PARDISO factor exceeds in-core memory budget. Disk storage disabled.";
+        return false;
+    }
     // Optional RAM-budget auto-escalation to Forced NVMe OOC (04 §5.1 table line 1068).
     if (ooc_mode_ == 0 && effective_budget_mb > 0u &&
         static_cast<uint64_t>(std::max<int64_t>(0, peak_memory_kib_)) > effective_budget_mb * 1024ull) {
@@ -1163,6 +1180,12 @@ bool CpuMklPardisoSolver::factorize_csr(
         return false;
     }
 
+    if (fixed_linear && iparm_mkl[13] != 0) {
+        factorized_ = true;
+        release();
+        error = "PARDISO perturbed a pivot in a fixed local correction";
+        return false;
+    }
     for (int i = 0; i < 64; ++i) {
         iparm_[i] = static_cast<int64_t>(iparm_mkl[i]);
     }

@@ -228,6 +228,9 @@ DrivenOrbitBranchResult run(
                 ? 0.0
                 : std::min(base_drive_step, target_drive_scale - current_drive_scale);
             std::size_t halvings = 0u;
+            std::size_t consecutive_successes = 0u;
+            std::size_t segment_substeps = 0u;
+            constexpr std::size_t kMaxSegmentSubsteps = 128u;
             while (true) {
                 if (branch_cancelled(callbacks) || poll_interruption(resolved)) {
                     result.status = DrivenOrbitBranchStatus::cancelled;
@@ -255,6 +258,7 @@ DrivenOrbitBranchResult run(
                     &ramp_result, solver_error.data(), solver_error.size());
                 result.last_solver_status = solver_status;
                 if (solver_status == DrivenOrbitStatus::success && ramp_result.certified) {
+                    const bool advanced = drive_scale > current_drive_scale + 1.0e-15;
                     current_drive_scale = drive_scale;
                     if (reaching_final) {
                         first_anchor = std::move(ramp_result);
@@ -268,10 +272,25 @@ DrivenOrbitBranchResult run(
                     if (ramp == 0u || current_drive_scale >= target_drive_scale - 1.0e-15) {
                         break;
                     }
-                    local_step = std::min(target_drive_scale - current_drive_scale,
-                                          std::min(base_drive_step, local_step * 2.0));
+                    if (advanced) {
+                        halvings = 0u;
+                        ++consecutive_successes;
+                        ++segment_substeps;
+                    }
+                    if (segment_substeps >= kMaxSegmentSubsteps) {
+                        result.status = DrivenOrbitBranchStatus::incomplete;
+                        set_branch_message(
+                            result,
+                            "RF startup ramp exceeded maximum adaptive substep budget without reaching target drive scale");
+                        return result;
+                    }
+                    const double grown_step = consecutive_successes >= 2u
+                        ? std::min(base_drive_step, local_step * 2.0)
+                        : local_step;
+                    local_step = std::min(target_drive_scale - current_drive_scale, grown_step);
                     continue;
                 }
+                consecutive_successes = 0u;
                 if (ramp > 0u && is_retryable(solver_status) && halvings < kMaxRampHalvings) {
                     const double reduced_step = local_step * 0.5;
                     if (reduced_step > 0.0 && current_drive_scale + reduced_step > current_drive_scale) {

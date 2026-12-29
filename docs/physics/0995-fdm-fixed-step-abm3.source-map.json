@@ -14,10 +14,10 @@
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "not-qualified",
-      "scope": "not promoted by this CPU contract",
+      "status": "source-mapped",
+      "scope": "single-grid CUDA FP32 and FP64; device qualification pending",
       "qualification": "requires independent device evidence",
-      "evidence": "none claimed"
+      "evidence": "source and regression tests; no device result claimed"
     },
     {
       "solver": "FEM",
@@ -37,42 +37,149 @@
   "equations": [
     {
       "id": "abm3-llg-rhs",
-      "symbols": ["m", "t", "f", "gamma", "alpha", "H_eff"],
-      "sources": ["aos_abm3", "buffer_soa_abm3", "persistent_soa_abm3"],
+      "symbols": [
+        "m",
+        "t",
+        "f",
+        "gamma",
+        "alpha",
+        "H_eff"
+      ],
+      "sources": [
+        "aos_abm3",
+        "buffer_soa_abm3",
+        "persistent_soa_abm3",
+        "cuda_abm3_fp32",
+        "cuda_abm3_fp64"
+      ],
       "publication_anchor": "Gilbert-form LLG initial-value problem"
     },
     {
       "id": "abm3-predictor",
-      "symbols": ["m", "m_predictor", "h", "f"],
-      "sources": ["aos_abm3", "buffer_soa_abm3", "persistent_soa_abm3"],
+      "symbols": [
+        "m",
+        "m_predictor",
+        "h",
+        "f"
+      ],
+      "sources": [
+        "aos_abm3",
+        "buffer_soa_abm3",
+        "persistent_soa_abm3",
+        "cuda_abm3_fp32",
+        "cuda_abm3_fp64"
+      ],
       "publication_anchor": "constant-step AB3 predictor"
     },
     {
       "id": "abm3-corrector",
-      "symbols": ["m", "m_predictor", "h", "f", "projection"],
-      "sources": ["aos_abm3", "buffer_soa_abm3", "persistent_soa_abm3"],
+      "symbols": [
+        "m",
+        "m_predictor",
+        "h",
+        "f",
+        "projection"
+      ],
+      "sources": [
+        "aos_abm3",
+        "buffer_soa_abm3",
+        "persistent_soa_abm3",
+        "cuda_abm3_fp32",
+        "cuda_abm3_fp64"
+      ],
       "publication_anchor": "constant-step AM3 corrector"
     },
     {
       "id": "abm3-accepted-history",
-      "symbols": ["m", "t", "f"],
-      "sources": ["aos_abm3", "buffer_soa_abm3", "persistent_soa_abm3", "abm_history"],
+      "symbols": [
+        "m",
+        "t",
+        "f"
+      ],
+      "sources": [
+        "aos_abm3",
+        "buffer_soa_abm3",
+        "persistent_soa_abm3",
+        "abm_history",
+        "cuda_abm3_fp32",
+        "cuda_abm3_fp64"
+      ],
       "publication_anchor": "accepted corrected endpoint RHS becomes the newest history sample"
     }
   ],
   "symbols": [
-    {"id": "t", "latex": "t,t_n", "meaning": "physical time and accepted-step time", "si_unit": "$\\mathrm{s}$"},
-    {"id": "h", "latex": "h", "meaning": "fixed integration step", "si_unit": "$\\mathrm{s}$"},
-    {"id": "m", "latex": "\\mathbf m,\\mathbf m_n", "meaning": "normalized magnetization", "si_unit": "$1$"},
-    {"id": "m_predictor", "latex": "\\mathbf m_{n+1}^{p}", "meaning": "projected AB3 predictor", "si_unit": "$1$"},
-    {"id": "f", "latex": "\\mathbf f,\\mathbf f_n", "meaning": "LLG RHS at an accepted state", "si_unit": "$\\mathrm{s^{-1}}$"},
-    {"id": "H_eff", "latex": "\\mathbf H_{\\mathrm{eff}}", "meaning": "effective magnetic field strength", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
-    {"id": "gamma", "latex": "\\gamma", "meaning": "gyromagnetic ratio", "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"},
-    {"id": "alpha", "latex": "\\alpha", "meaning": "Gilbert damping", "si_unit": "$1$"},
-    {"id": "projection", "latex": "\\mathcal P", "meaning": "unit-sphere stage projection", "si_unit": "$1$"},
-    {"id": "history_revision", "latex": "r_h", "meaning": "ABM history revision", "si_unit": "$1$"},
-    {"id": "history_resets", "latex": "N_{\\mathrm{reset}}", "meaning": "cumulative history-reset count", "si_unit": "$1$"},
-    {"id": "rhs_evaluations", "latex": "N_{\\mathrm{rhs}}", "meaning": "RHS evaluations in one accepted step", "si_unit": "$1$"}
+    {
+      "id": "t",
+      "latex": "t,t_n",
+      "meaning": "physical time and accepted-step time",
+      "si_unit": "$\\mathrm{s}$"
+    },
+    {
+      "id": "h",
+      "latex": "h",
+      "meaning": "fixed integration step",
+      "si_unit": "$\\mathrm{s}$"
+    },
+    {
+      "id": "m",
+      "latex": "\\mathbf m,\\mathbf m_n",
+      "meaning": "normalized magnetization",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "m_predictor",
+      "latex": "\\mathbf m_{n+1}^{p}",
+      "meaning": "projected AB3 predictor",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "f",
+      "latex": "\\mathbf f,\\mathbf f_n",
+      "meaning": "LLG RHS at an accepted state",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "H_eff",
+      "latex": "\\mathbf H_{\\mathrm{eff}}",
+      "meaning": "effective magnetic field strength",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "gamma",
+      "latex": "\\gamma",
+      "meaning": "gyromagnetic ratio",
+      "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"
+    },
+    {
+      "id": "alpha",
+      "latex": "\\alpha",
+      "meaning": "Gilbert damping",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "projection",
+      "latex": "\\mathcal P",
+      "meaning": "unit-sphere stage projection",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "history_revision",
+      "latex": "r_h",
+      "meaning": "ABM history revision",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "history_resets",
+      "latex": "N_{\\mathrm{reset}}",
+      "meaning": "cumulative history-reset count",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "rhs_evaluations",
+      "latex": "N_{\\mathrm{rhs}}",
+      "meaning": "RHS evaluations in one accepted step",
+      "si_unit": "$1$"
+    }
   ],
   "sources": [
     {
@@ -140,6 +247,18 @@
       "path": "crates/fullmag-runner/src/lib.rs",
       "symbol": "resume_reference_fdm_from_abm3_checkpoint",
       "responsibility": "Expose fail-closed fixed-step ABM3 continuation through the public runner API."
+    },
+    {
+      "id": "cuda_abm3_fp32",
+      "path": "backends/fdm/gpu/cuda/integrators/llg_abm3_fp32.cu",
+      "symbol": "launch_abm3_step_fp32",
+      "responsibility": "Execute fixed-step CUDA ABM3 startup and accepted-history recurrence."
+    },
+    {
+      "id": "cuda_abm3_fp64",
+      "path": "backends/fdm/gpu/cuda/integrators/llg_abm3_fp64.cu",
+      "symbol": "launch_abm3_step_fp64",
+      "responsibility": "Execute fixed-step CUDA ABM3 startup and accepted-history recurrence."
     }
   ],
   "public_api": {

@@ -64,6 +64,7 @@ import {
   type RelaxStageDraft,
   DEFAULT_RELAX_AUTOSAVE,
   toRelaxStudyStageDraft,
+  relaxStageDraftFromStudy,
 } from "./stageShared";
 import { RelaxTorquePresetSelect } from "./RelaxTorquePresetSelect";
 
@@ -97,61 +98,7 @@ function ConnectedRelaxStageInspectorPanel({ selection }: InspectorPanelProps) {
       (selection.ref?.type === "study-stage" && selection.ref.stageId
         ? selection.ref.stageId
         : `relax_${selectedStageIndex + 1}`);
-    const method: RelaxStageDraft["method"] =
-      d.algorithm === "nonlinear_cg" ||
-      d.algorithm === "llg_overdamped" ||
-      d.algorithm === "tangent_plane_implicit"
-        ? d.algorithm
-        : "projected_gradient_bb";
-    const integrator: RelaxStageDraft["integrator"] =
-      d.solver === "rk23" || d.solver === "rk45" || d.solver === "heun"
-        ? d.solver
-        : "";
-    return {
-      stageId,
-      stageEnabled: d.stageEnabled ?? true,
-      preservedMechanics: d.preservedMechanics,
-      method,
-      torqueToleranceApm: Number(d.torqueTolerance) || DEFAULT_RELAX_TORQUE_APM,
-      energyToleranceJ: d.energyTolerance?.trim()
-        ? Number(d.energyTolerance) || 0
-        : 0,
-      maxSteps: Number(d.maxSteps) || 50000,
-      maxRelaxationTimeS: d.maxRelaxationTime?.trim()
-        ? Number(d.maxRelaxationTime) || 0
-        : 0,
-      maxPhysicalTimeS: d.maxPhysicalTime?.trim()
-        ? Number(d.maxPhysicalTime) || 0
-        : 0,
-      maxPseudotimeS: d.maxPseudotime?.trim()
-        ? Number(d.maxPseudotime) || 0
-        : 0,
-      relaxAlpha: Number(d.relaxAlpha) || 1.0,
-      integrator,
-      timestepMode:
-        d.timestepMode === "fixed" || d.timestepMode === "adaptive"
-          ? d.timestepMode
-          : "auto",
-      dtS: Number(d.dt) || 1e-13,
-      dtMinS: Number(d.dtMin) || 1e-15,
-      dtMaxS: Number(d.dtMax) || 1e-11,
-      toleranceMode: d.toleranceMode === "advanced" ? "advanced" : "max_error",
-      maxVectorError: Number(d.maxError) || 1e-5,
-      atol: Number(d.atol) || 1e-7,
-      rtol: Number(d.rtol) || 1e-5,
-      safety: Number(d.safety) || 0.9,
-      growthLimit: Number(d.growthLimit) || 2,
-      shrinkLimit: Number(d.shrinkLimit) || 0.2,
-      maxSpinRotation: d.maxSpinRotation ?? "",
-      normTolerance: d.normTolerance ?? "",
-      demagIntervalS: d.demagInterval?.trim()
-        ? Number(d.demagInterval) || 0
-        : 0,
-      fieldEverySteps: d.fieldEvery ?? "",
-      stageAutosave: d.stageAutosave ?? DEFAULT_RELAX_AUTOSAVE,
-      stageMagnetizationAssignments: d.stageMagnetizationAssignments,
-      deviceLabel: `Requested ${globalDraft.requestedDevice || "auto"}`,
-    };
+    return relaxStageDraftFromStudy(d, stageId, globalDraft.requestedDevice);
   }, [globalDraft.requestedDevice, selectedStageDraft, selectedStageIndex, selection.ref]);
 
   const validationContext = useMemo<StageValidationContext>(
@@ -339,7 +286,7 @@ function RelaxStageInspectorPanelView({
         {
           id: "tol",
           label: "Stop |m×H|",
-          value: formatRelaxTorqueApm(d.torqueToleranceApm),
+          value: d.torqueToleranceApm === null ? "Not set" : formatRelaxTorqueApm(d.torqueToleranceApm),
         },
         { id: "dev", label: "Device", value: d.deviceLabel },
       ],
@@ -367,7 +314,7 @@ function RelaxStageInspectorPanelView({
             text: issue.message,
           });
         }
-        const caution = relaxTorqueCaution(
+        const caution = d.torqueToleranceApm === null ? null : relaxTorqueCaution(
           d.torqueToleranceApm,
           validationContext?.precision,
         );
@@ -460,6 +407,8 @@ function RelaxStageInspectorPanelView({
               type: "custom",
               render: (ctx) => (
                 <RelaxTorquePresetSelect
+                  key={ctx.draft.stageId}
+                  allowUnset={Boolean(pipelineNodeId)}
                   thresholdApm={ctx.draft.torqueToleranceApm}
                   onChange={(value) => ctx.setField("torqueToleranceApm", value)}
                   onCustom={() => ctx.focusField("torqueToleranceApm")}
@@ -478,6 +427,8 @@ function RelaxStageInspectorPanelView({
               type: "quantity",
               units: TORQUE_APM_UNITS_SI,
               defaultDisplayUnit: "A/m",
+              allowEmpty: true,
+              placeholder: "Not set",
               min: 0,
               minExclusive: true,
               scrub: "log",
@@ -505,6 +456,8 @@ function RelaxStageInspectorPanelView({
                 </>
               ),
               type: "number",
+              allowEmpty: true,
+              placeholder: "Not set",
               integer: true,
               min: 1,
               max: 10000000,

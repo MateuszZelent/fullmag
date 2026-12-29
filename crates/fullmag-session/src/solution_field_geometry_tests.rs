@@ -90,6 +90,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with_geometry(geometry())
+}
+
+fn fixture_with_geometry(geometry: SavedFemP1FieldGeometry) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let store = SessionStore::open(directory.path().join("store")).unwrap();
     let intent = FmsRunIntent::new(
@@ -98,7 +102,6 @@ fn fixture() -> Fixture {
         serde_json::json!({"run_id":"saved-geometry-run"}),
     );
     store.commit_run_intent(&intent).unwrap();
-    let geometry = geometry();
     let mut tensor =
         TensorDescriptor::new_f64("m", vec![4, 3], vec!["node".into(), "component".into()]);
     tensor.field_binding = Some(TensorFieldBinding {
@@ -198,6 +201,81 @@ fn archive_documents(fixture: &Fixture) -> HashMap<String, Vec<u8>> {
         );
     }
     documents
+}
+
+#[test]
+fn saved_linear_geometry_preserves_canonical_mesh_bytes_and_numeric_quality_order() {
+    // Frozen CanonicalMesh wire layout. Numeric marker 2 precedes 10 even
+    // when the quality map is built in reverse order.
+    let quality = concat!(
+        r#"{"n_elements":1,"sicn_min":0.5,"sicn_max":0.5,"sicn_mean":0.5,"sicn_p5":0.5,"#,
+        r#""gamma_min":0.5,"gamma_mean":0.5,"volume_min":1.0,"volume_max":1.0,"#,
+        r#""volume_mean":1.0,"volume_std":0.0,"avg_quality":0.5}"#,
+    );
+    let legacy_mesh = [
+        r#"{"mesh_name":"saved-tet","nodes":[[0.0,0.0,0.0],[1.0,0.0,0.0],"#,
+        r#"[0.0,1.0,0.0],[0.0,0.0,1.0]],"cells":{"types":["tet4"],"offsets":[0,4],"#,
+        r#""nodes":[0,1,2,3],"global_ordinals":[0],"mesh_parts":[]},"element_markers":[1],"#,
+        r#""facets":{"types":["tri3","tri3","tri3","tri3"],"#,
+        r#""roles":["exterior","exterior","exterior","exterior"],"offsets":[0,3,6,9,12],"#,
+        r#""nodes":[0,2,1,0,1,3,1,2,3,2,0,3],"global_ordinals":[0,1,2,3]},"#,
+        r#""boundary_markers":[1,1,1,1],"per_domain_quality":{"2":"#,
+        quality,
+        r#","10":"#,
+        quality,
+        "}}",
+    ]
+    .concat();
+    let mut saved = geometry();
+    for marker in [10, 2] {
+        saved.mesh.per_domain_quality.insert(
+            marker,
+            serde_json::from_str(quality).unwrap(),
+        );
+    }
+    let bytes = serde_json::to_string(&saved).unwrap();
+    assert!(bytes.contains(legacy_mesh.as_str()));
+    let decoded: MeshIR = serde_json::from_str(&legacy_mesh).unwrap();
+    assert_eq!(decoded, saved.mesh);
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), legacy_mesh);
+}
+
+#[test]
+fn saved_geometry_cas_keeps_quadratic_edges_and_detects_stale_field_semantics() {
+    let mut original = geometry();
+    assert!(serde_json::to_value(&original).unwrap()["mesh"]
+        .get("quadratic_geometry")
+        .is_none());
+    original.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+        points_m: vec![
+            [0.5, -0.0625, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.5, 0.5, 0.0],
+            [0.5, 0.0, 0.5],
+            [0.0, 0.5, 0.5],
+        ],
+    });
+    assert!(original.validate().is_err());
+    original.field_semantics = FemP1MagnetizationFieldSemantics::new(
+        &original.mesh.topology_fingerprint_v6(),
+        original.mesh.nodes.len(),
+        vec![true; 4],
+    )
+    .unwrap();
+    let fixture = fixture_with_geometry(original.clone());
+    let manifest =
+        read_solution_field_geometry_manifest(fixture.store.cas(), &fixture.geometry_artifact)
+            .unwrap();
+    let restored = read_saved_fem_p1_geometry(fixture.store.cas(), &manifest.geometry).unwrap();
+    assert_eq!(restored, original);
+
+    // Re-hashing a changed payload must not attach old field data to a new shape.
+    let mut value = serde_json::to_value(&restored).unwrap();
+    value["mesh"]["quadratic_geometry"]["points_m"][0][1] = serde_json::json!(-0.03125);
+    let bytes = serde_json::to_vec(&value).unwrap();
+    assert!(parse_saved_fem_p1_geometry(&bytes, &payload_ref(&bytes)).is_err());
 }
 
 #[test]

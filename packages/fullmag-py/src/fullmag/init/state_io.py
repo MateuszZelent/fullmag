@@ -13,10 +13,13 @@ from typing import Any, BinaryIO, Literal, Sequence
 
 from .magnetization import SampledMagnetization
 from .zarr_layouts import (
+    LAYOUT_FULLMAG_STAGE_AUTOSAVE,
     LAYOUT_ROWS,
+    StructuredZarrState,
     attrs_to_dict,
     classify_zarr_state_layout,
     find_zarr_state_dataset,
+    newest_stage_array,
     read_structured_zarr_state,
     split_zarr_array_path,
     zarr_node_kind,
@@ -669,6 +672,11 @@ def _load_h5_values(
         dataset_path = dataset or _find_h5_dataset(handle)
         if dataset_path is None:
             raise ValueError(f"{path} does not contain a suitable magnetization dataset")
+        stage = _read_h5_stage_state(handle[dataset_path], sample=sample, label=dataset_path)
+        if stage is not None:
+            if stage.values.shape[1] != 3:
+                raise ValueError(f"'{dataset_path}' in {path} is a scalar field, not a magnetization")
+            return stage.values, dataset_path
         values = np.asarray(handle[dataset_path], dtype=np.float64)
     return _select_state_sample(values, sample=sample), dataset_path
 
@@ -686,10 +694,47 @@ def _load_h5_field_values(
         if dataset_path is None:
             raise ValueError(f"{path} does not contain a suitable field state dataset")
         target = handle[dataset_path]
-        values = np.asarray(target, dtype=np.float64)
         metadata = _attrs_to_metadata(handle.attrs)
         metadata.update(_attrs_to_metadata(target.attrs))
+        stage = _read_h5_stage_state(target, sample=sample, label=dataset_path)
+        if stage is not None:
+            metadata["grid_shape"] = stage.grid_shape
+            metadata["grid_spacing"] = stage.grid_spacing
+            metadata["grid_origin"] = stage.grid_origin
+            metadata["origin_explicit"] = stage.origin_explicit
+            metadata.setdefault("quantity_id", metadata.get("quantity") or _quantity_id_from_dataset(dataset_path))
+            if isinstance(metadata.get("unit"), str) and metadata["unit"].strip():
+                metadata.setdefault("units", metadata["unit"].strip())
+            return stage.values, dataset_path, metadata
+        values = np.asarray(target, dtype=np.float64)
     return _select_field_sample(values, sample=sample), dataset_path, metadata
+
+
+def _read_h5_stage_state(target: Any, *, sample: int, label: str) -> StructuredZarrState | None:
+    """Decode a field of ``results.h5``; ``None`` when the dataset is another layout."""
+    attrs = _attrs_to_metadata(target.attrs)
+    shape = tuple(int(extent) for extent in target.shape)
+    if classify_zarr_state_layout(shape, attrs) != LAYOUT_FULLMAG_STAGE_AUTOSAVE:
+        return None
+    return read_structured_zarr_state(
+        target, array_attrs=attrs, store_attrs={}, sample=sample, label=label
+    )
+
+
+def _find_h5_stage_dataset(handle: Any) -> str | None:
+    """Field array of a fullmag ``results.h5``, without reading its values."""
+    h5py = _require_h5py()
+    names: list[str] = []
+
+    def visitor(name: str, obj: Any) -> None:
+        if isinstance(obj, h5py.Dataset) and "storage_layout" in obj.attrs:
+            shape = tuple(int(extent) for extent in obj.shape)
+            attrs = _attrs_to_metadata(obj.attrs)
+            if classify_zarr_state_layout(shape, attrs) == LAYOUT_FULLMAG_STAGE_AUTOSAVE:
+                names.append(name)
+
+    handle.visititems(visitor)
+    return newest_stage_array(names)
 
 
 def _load_zarr_values(
@@ -940,6 +985,9 @@ def _find_h5_dataset(handle: Any) -> str | None:
         if candidate in handle and isinstance(handle[candidate], h5py.Dataset):
             if _dataset_looks_like_state(np.asarray(handle[candidate])):
                 return candidate
+    stage = _find_h5_stage_dataset(handle)
+    if stage is not None:
+        return stage
 
     matches: list[str] = []
 
@@ -957,6 +1005,9 @@ def _find_h5_field_dataset(handle: Any) -> str | None:
     for candidate in preferred:
         if candidate in handle and isinstance(handle[candidate], h5py.Dataset):
             return candidate
+    stage = _find_h5_stage_dataset(handle)
+    if stage is not None:
+        return stage
 
     matches: list[str] = []
 

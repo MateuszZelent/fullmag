@@ -174,7 +174,7 @@ the numerical method must control both:
 | $\mathcal{N}$ | cellwise unit-vector projection | $1$ |
 | $k_1,k_2,k_3$ | Bogacki-Shampine stage derivatives | $\mathrm{s^{-1}}$ |
 | $m_i^n$ | accepted cell state used for error scaling | $1$ |
-| $m_i^{stage}$ | current cell stage state used for error scaling | $1$ |
+| $m_i^{stage}$ | raw high-order candidate of cell i before projection | $1$ |
 | $\epsilon$ | positive floor of error scale | $1$ |
 
 (assumptions-and-validity)=
@@ -250,7 +250,7 @@ This is not a fully geometric integrator, but it is practical, robust, and compa
 
 #### 3.1.3 Error norm and adaptive controller
 
-For the current CPU advanced mode with positive relative tolerance, define
+For the advanced mode with positive relative tolerance, let $m_i^{stage}$ be the raw high-order candidate before any unit-sphere projection. The projected candidate is used for the next field evaluation and accepted state, while the raw length sets the relative scale. FDM CUDA RK23 and DP45 reconstruct this candidate from the stored stage derivatives in the selected precision, then evaluate its length in double precision. The optional CUDA norm guard measures $|\|m_i^{stage}\|_2-1|$ before projection. Spin rotation uses the projected direction. The active, unfrozen cells participate in the maximum. Define
 
 ```{math}
 :label: eq-fdm-rk-cell-error
@@ -278,7 +278,23 @@ Accept the step if
 \eta \le 1
 ```
 
-and the post-step norm defect is below a configured threshold.
+and the configured backend-specific acceptance conditions hold. FDM CPU does
+not admit the separate norm-defect or spin-rotation controls in its public
+planner. For a physical stage endpoint, only adaptive RK45 may attempt a
+positive interval shorter than `dt_min`. A rejected subminimum interval
+terminates without committing the candidate. RK23 must use legal intervals
+or fail before crossing the endpoint. Ordinary accepted steps retain the
+controller's usual bounds.
+
+The CUDA conditional graph clips every proposed interval to the remaining
+physical time, including differences of one floating-point ULP. A roundoff
+comparison must never permit an interval larger than the remainder. Ordinary
+RK23 and RK45 batches still enforce `dt_min` after clipping. Only the explicit
+RK45 stage-end ABI may attempt a positive subminimum interval, with one
+attempt and no retry below the floor. A rejection leaves the accepted state,
+time and step count unchanged. The FP32 and FP64 device realizations share this
+FP64 clock policy; FP32 stage arithmetic still has its own rounding. The native
+ABI regression exercises both precisions and both embedded pairs directly.
 
 Historical proportional-controller proposal (actual acceptance, PI history,
 representable shrink and floor handling are owned by note 0960 and the runtime):
@@ -717,4 +733,6 @@ rejection/floor handling and CPU/GPU parity for the requested workload.
 | backends/fdm/gpu/cuda/integrators/multilayer_explicit_rk.cu | launch_multilayer_rk23_step_fp64 | Fixed staged CUDA FP64 RK23 realization. |
 | packages/fullmag-py/tests/test_rk32_alias.py | class Rk32AliasTests | Executable runtime-independent normalization and mutual-exclusion tests. |
 | docs/physics/0480-fdm-higher-order-and-adaptive-time-integrators.md | DOC-ANCHOR:fdm-rk-research-proposals | Historical proposed controller/RK families, not executable support evidence. |
-| crates/fullmag-runner/src/lib.rs | adaptive_fdm_cuda_identity_is_explicit_but_unvalidated_until_controller_artifact | Separate adaptive CUDA FP32/FP64 identity, without qualification inheritance. |
+| crates/fullmag-runner/src/lib.rs | adaptive_fdm_cuda_identity_requires_a_verified_build_binding | Separate adaptive CUDA FP32/FP64 identity, without qualification inheritance. |
+| backends/fdm/gpu/cuda/runtime/adaptive_graph.cu | prepare_adaptive_step_device | Clip the CUDA graph attempt to the physical remainder. |
+| backends/fdm/tests/adaptive_endpoint_contract.cpp | make_plan | Direct native ABI endpoint and rollback regression. |

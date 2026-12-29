@@ -114,6 +114,21 @@ pub(crate) fn fem(
     sample(&plan.time_stage, &field, weights.into_iter())
 }
 
+/// Publish the exact resolved FEM topology even when a zero-duration probe
+/// does not create a stage autosave store.
+#[cfg(any(feature = "fem-native", test))]
+pub(crate) fn mesh_artifact(
+    plan: &fullmag_ir::FemPlanIR,
+    generation_id: String,
+) -> Result<AuxiliaryArtifact, RunError> {
+    let mesh = crate::types::FemMeshPayload::from_fem_plan_with_generation(plan, generation_id);
+    let bytes = serde_json::to_vec(&mesh).map_err(|error| invalid(&error.to_string()))?;
+    Ok(AuxiliaryArtifact {
+        relative_path: "mesh/fem_mesh.json".into(),
+        bytes,
+    })
+}
+
 impl FieldSample {
     pub(crate) fn initial_row(&self, mut stats: StepStats) -> Result<StepStats, RunError> {
         if stats.step != 0 || stats.time != self.time_s || !stats.is_physical_observation() {

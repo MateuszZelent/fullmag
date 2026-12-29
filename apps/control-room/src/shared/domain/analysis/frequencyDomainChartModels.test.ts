@@ -2222,6 +2222,36 @@ describe("frequencyDomainChartModels", () => {
     );
   });
 
+  it("routes fmr_response and fmr_modal_driven when only response_sweep_v3_path is published", () => {
+    const fmrRoute = routeFrequencyDomainCalculationMode({
+      artifacts: {
+        response_sweep_v3_path: "response/magnetic_response_sweep.v3.json",
+      },
+      requested_execution: { calculation_mode: "fmr_response" },
+      stage_kind: "frequency_response",
+    });
+    expect(fmrRoute).toMatchObject({
+      mode: "fmr_response",
+      primaryChart: "response-sweep",
+      status: "available",
+      unavailableReason: null,
+    });
+
+    const comparisonRoute = routeFrequencyDomainCalculationMode({
+      artifacts: {
+        spectrum_v3_path: "eigen/spectrum.v3.json",
+        response_sweep_v3_path: "response/magnetic_response_sweep.v3.json",
+      },
+      requested_execution: { calculation_mode: "fmr_modal_driven" },
+    });
+    expect(comparisonRoute).toMatchObject({
+      mode: "fmr_modal_driven",
+      primaryChart: "comparison",
+      status: "available",
+      unavailableReason: null,
+    });
+  });
+
   it("routes fmr_modal_driven as available when spectrum_v3 and driven sweep artifacts both exist", () => {
     const route = routeFrequencyDomainCalculationMode({
       artifacts: {

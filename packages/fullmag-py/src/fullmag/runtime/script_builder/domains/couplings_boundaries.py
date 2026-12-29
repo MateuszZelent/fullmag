@@ -259,6 +259,12 @@ def _emit_coupling_statements(
         )
         params = _normalize_mapping(coupling.get("parameters"))
         kind = str(coupling.get("kind") or params.get("kind") or "")
+        binding = _normalize_mapping(params.get("binding"))
+        volume = _normalize_mapping(binding.get("spacer"))
+        if "thickness_map" in volume and (
+            kind != "interlayer_exchange" or params.get("kind") != "interlayer_exchange_table"
+        ):
+            raise ValueError("thickness map requires a tabulated IEC law")
         coupling_id = str(coupling.get("coupling_id") or "") or None
         common = _common_coupling_kwarg_pairs(coupling)
         if kind == "exchange":
@@ -304,13 +310,46 @@ def _emit_coupling_statements(
                 )
             )
         elif kind == "interlayer_exchange":
-            kwargs = [("J1", RawExpr(_py_parameter_literal(params.get("j1"))))]
-            if params.get("j2") is not None:
+            table = params.get("kind") == "interlayer_exchange_table"
+            binding = _normalize_mapping(params.get("binding"))
+            if table:
+                if (set(params) != {"kind", "law", "binding"} or not binding
+                        or binding.get("requested_kind") != "interlayer_exchange"):
+                    raise ValueError("invalid tabulated IEC declaration")
+                from fullmag.model.couplings import snapshot_table_binding
+
+                law, binding = snapshot_table_binding(binding, params["law"])
+                kwargs = [("law", RawExpr(_py_parameter_literal(law)))]
+            else:
+                if "law" in params:
+                    raise ValueError("unexpected IEC law on constant coupling")
+                kwargs = [("J1", RawExpr(_py_parameter_literal(params.get("j1"))))]
+            method = "interlayer_exchange"
+            if binding:
+                if binding.get("version") != ("table_iec.v1" if table else "constant_iec.v1"):
+                    raise ValueError("unsupported IEC binding version")
+                method = str(binding.get("requested_kind"))
+                if method == "rkky":
+                    if params.get("j2") != 0.0:
+                        raise ValueError("versioned RKKY requires zero J2")
+                    kwargs.append(("execution", RawExpr(_py_repr("iec_v1"))))
+                elif method != "interlayer_exchange" or not binding.get("spacer"):
+                    raise ValueError("invalid constant IEC binding")
+                if binding.get("spacer") is not None:
+                    volume = _normalize_mapping(binding["spacer"])
+                    for name, key in (("spacer", "object_id"), ("spacer_material", "material")):
+                        value = _required_nonempty_string(volume, key, context="IEC spacer")
+                        kwargs.append((name, RawExpr(_py_repr(value))))
+                    if volume.get("thickness_m") is not None:
+                        kwargs.append(("spacer_thickness_m", RawExpr(_py_parameter_literal(volume["thickness_m"]))))
+                    if "thickness_map" in volume:
+                        kwargs.append(("spacer_thickness_map", RawExpr(_py_parameter_literal(volume["thickness_map"]))))
+            if method == "interlayer_exchange" and params.get("j2") is not None:
                 kwargs.append(("J2", RawExpr(_py_parameter_literal(params.get("j2")))))
             kwargs.extend(common)
             statements.append(
                 CallStmt(
-                    callee=f"{root}.interlayer_exchange",
+                    callee=f"{root}.{method}",
                     args=(RawExpr(source_expr), RawExpr(target_expr)),
                     kwargs=tuple(kwargs),
                     meta=StatementMeta(

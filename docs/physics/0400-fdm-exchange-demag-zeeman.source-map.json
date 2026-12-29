@@ -35,15 +35,79 @@
   "equations": [
     {
       "id": "fdm-active-effective-field",
-      "symbols": ["Heffm", "A_m_LLG", "A_m_E", "A_m_obs", "Hdemag", "Hext", "Hoe", "Hant", "Omega_m"],
-      "sources": ["state_observables", "fdm_fields"],
+      "symbols": [
+        "Heffm",
+        "A_m_LLG",
+        "A_m_E",
+        "A_m_obs",
+        "Hdemag",
+        "Hext",
+        "Hoe",
+        "Hant",
+        "Omega_m"
+      ],
+      "sources": [
+        "state_observables",
+        "fdm_fields"
+      ],
       "publication_anchor": "Active-support effective-field sum for the FDM state"
     },
     {
       "id": "fdm-airbox-effective-field",
-      "symbols": ["Heffair", "Hdemag", "Hext", "Hoe", "Hant", "Omega_air"],
-      "sources": ["state_observables", "airbox_reconstruction", "field_materialization"],
+      "symbols": [
+        "Heffair",
+        "Hdemag",
+        "Hext",
+        "Hoe",
+        "Hant",
+        "Omega_air"
+      ],
+      "sources": [
+        "state_observables",
+        "airbox_reconstruction",
+        "field_materialization"
+      ],
       "publication_anchor": "Airbox observable built only from same-state materialized source fields"
+    },
+    {
+      "id": "fdm-cylinder-projection-width",
+      "symbols": [
+        "t0_mask_c_center",
+        "t0_mask_r",
+        "t0_mask_h",
+        "t0_mask_u",
+        "t0_mask_b",
+        "t0_mask_x"
+      ],
+      "sources": [
+        "t0_plan_0",
+        "t0_plan_1",
+        "t0_plan_8",
+        "t0_plan_9"
+      ]
+    },
+    {
+      "id": "fdm-masked-fft-t0",
+      "symbols": [
+        "t0_mask_chi",
+        "t0_mask_phi",
+        "t0_mask_ms",
+        "t0_mask_m",
+        "t0_mask_M",
+        "t0_mask_H",
+        "t0_mask_N"
+      ],
+      "sources": [
+        "t0_plan_2",
+        "t0_plan_3",
+        "t0_plan_4",
+        "t0_plan_5",
+        "t0_plan_6",
+        "t0_plan_7",
+        "t0_plan_8",
+        "t0_plan_9",
+        "t0_plan_10"
+      ]
     }
   ],
   "symbols": [
@@ -112,11 +176,99 @@
       "latex": "\\Omega_{\\mathrm{air}}",
       "meaning": "inactive FDM cells in the same structured grid",
       "si_unit": "m^3"
+    },
+    {
+      "id": "t0_mask_c_center",
+      "latex": "\\mathbf c",
+      "meaning": "środek walca",
+      "si_unit": "m"
+    },
+    {
+      "id": "t0_mask_r",
+      "latex": "r",
+      "meaning": "promień walca",
+      "si_unit": "m"
+    },
+    {
+      "id": "t0_mask_h",
+      "latex": "h",
+      "meaning": "wysokość walca",
+      "si_unit": "m"
+    },
+    {
+      "id": "t0_mask_u",
+      "latex": "\\mathbf u",
+      "meaning": "jednostkowy kierunek osi walca",
+      "si_unit": "1"
+    },
+    {
+      "id": "t0_mask_b",
+      "latex": "b_i",
+      "meaning": "połowa szerokości obwiedni",
+      "si_unit": "m"
+    },
+    {
+      "id": "t0_mask_x",
+      "latex": "x_i",
+      "meaning": "współrzędna punktu walca",
+      "si_unit": "m"
+    },
+    {
+      "id": "t0_mask_chi",
+      "latex": "\\chi_j",
+      "meaning": "wskaźnik aktywności magnetycznej",
+      "si_unit": "1"
+    },
+    {
+      "id": "t0_mask_phi",
+      "latex": "\\varphi_j",
+      "meaning": "udział objętości komórki",
+      "si_unit": "1"
+    },
+    {
+      "id": "t0_mask_ms",
+      "latex": "M_{s,j}",
+      "meaning": "magnetyzacja nasycenia",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "t0_mask_m",
+      "latex": "\\mathbf m_j",
+      "meaning": "kierunek magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "t0_mask_M",
+      "latex": "\\mathbf M_j^{(0)}",
+      "meaning": "średnia magnetyzacja źródłowa",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "t0_mask_H",
+      "latex": "\\mathbf H^{(0)}_{d,i}",
+      "meaning": "pole odmagnesowujące",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "t0_mask_N",
+      "latex": "N^{\\rm coarse}_{ij}",
+      "meaning": "tensor odmagnesowania w siatce FDM",
+      "si_unit": "1"
     }
   ],
   "sources": [
-    {"id": "cuda_centered_xy_admission", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs", "symbol": "centered_periodic_xy_images", "responsibility": "Check the expanded and compact host memory bounds and preserve explicit XY image counts."},
-    {"id": "centered_xy_tensor", "path": "crates/fullmag-fdm-demag/src/shifted_kernel.rs", "symbol": "try_compute_periodic_xy_kernel", "responsibility": "Build centered Newell tensor spectra for XY image truncation and open Z."},
+    {
+      "id": "cuda_centered_xy_admission",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "centered_periodic_xy_images",
+      "responsibility": "Check the expanded and compact host memory bounds and preserve explicit XY image counts."
+    },
+    {
+      "id": "centered_xy_tensor",
+      "path": "crates/fullmag-fdm-demag/src/shifted_kernel.rs",
+      "symbol": "try_compute_periodic_xy_kernel",
+      "responsibility": "Build centered Newell tensor spectra for XY image truncation and open Z."
+    },
     {
       "id": "cudaExchangeUniformLutLaunch",
       "path": "backends/fdm/gpu/cuda/interactions/exchange_fp64.cu",
@@ -252,6 +404,83 @@
       "path": "crates/fullmag-runner/src/accepted_materialization.rs",
       "symbol": "materialize_captured_observables",
       "responsibility": "binds original-context observables to the immutable accepted state before CAS publication; source-only, runtime NOT VERIFIED"
+    },
+    {
+      "id": "t0_plan_0",
+      "path": "packages/fullmag-py/src/fullmag/model/geometry.py",
+      "symbol": "class Cylinder",
+      "responsibility": "długości i kierunek",
+      "backend": "Python"
+    },
+    {
+      "id": "t0_plan_1",
+      "path": "crates/fullmag-plan/src/geometry.rs",
+      "symbol": "cylinder_half_extents",
+      "responsibility": "normalizacja i obwiednia",
+      "backend": "FDM CPU i GPU"
+    },
+    {
+      "id": "t0_plan_2",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class StudyBuilder",
+      "responsibility": "jawny tryb",
+      "backend": "Python"
+    },
+    {
+      "id": "t0_plan_3",
+      "path": "crates/fullmag-plan/src/boundary_geometry.rs",
+      "symbol": "compute_boundary_geometry_periodic",
+      "responsibility": "próbkowanie SDF",
+      "backend": "planer FDM"
+    },
+    {
+      "id": "t0_plan_4",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "ensure_cuda_boundary_correction_supported",
+      "responsibility": "kontrola planu",
+      "backend": "FDM GPU"
+    },
+    {
+      "id": "t0_plan_5",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_create",
+      "responsibility": "odmowa niewspieranych danych",
+      "backend": "FDM GPU"
+    },
+    {
+      "id": "t0_plan_6",
+      "path": "backends/fdm/gpu/cuda/interactions/demag_fp64.cu",
+      "symbol": "pack_magnetization_fft_fp64_kernel",
+      "responsibility": "źródła i splot",
+      "backend": "FDM GPU FP64"
+    },
+    {
+      "id": "t0_plan_7",
+      "path": "backends/fdm/gpu/cuda/interactions/demag_fp64.cu",
+      "symbol": "launch_demag_field_fp64",
+      "responsibility": "źródła i splot",
+      "backend": "FDM GPU FP64"
+    },
+    {
+      "id": "t0_plan_8",
+      "path": "crates/fullmag-plan/src/tests.rs",
+      "symbol": "tilted_cylinder_bounds_and_voxels_include_the_cap_rims",
+      "responsibility": "obwiednia i brak korekty w planie",
+      "backend": "Rust"
+    },
+    {
+      "id": "t0_plan_9",
+      "path": "crates/fullmag-plan/src/tests.rs",
+      "symbol": "fdm_t0_plans_volume_and_links_without_sparse_demag",
+      "responsibility": "obwiednia i brak korekty w planie",
+      "backend": "Rust"
+    },
+    {
+      "id": "t0_plan_10",
+      "path": "backends/fdm/tests/exchange_fp64_parity.cu",
+      "symbol": "main",
+      "responsibility": "jawna próba przez ABI i odmowa niezgodnych planów",
+      "backend": "FDM GPU FP64"
     }
   ],
   "public_api": {
@@ -282,7 +511,7 @@
         "default": "required",
         "si_unit": "T at the transitional API boundary",
         "validation": "three finite values",
-      "meaning": "external-field request; planner normalizes to $H$",
+        "meaning": "external-field request; planner normalizes to $H$",
         "backend_support": "FDM/FEM authoring; unit conversion gated",
         "problem_ir": "`energy_terms[].kind=zeeman` plus normalized field"
       }

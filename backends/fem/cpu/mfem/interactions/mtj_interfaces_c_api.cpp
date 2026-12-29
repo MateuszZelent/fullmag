@@ -29,6 +29,27 @@ namespace fullmag::fem {
 
 namespace {
 
+// Only call after a successful change. The retained spin state and exchange
+// matrix are still valid, but descent directions, secant information and
+// cached observables were computed for a different objective.
+void invalidate_mtj_objective_history(Context &ctx) noexcept
+{
+    auto &cpu = ctx.relaxation;
+    cpu.nonlinear_cg_direction.clear();
+    cpu.tangent_plane_prev_direction_xyz.clear();
+    cpu.cached_current_stats_valid = false;
+    cpu.pgbb_accepted_guard.valid = false;
+    cpu.accepted_energy_proof = {};
+    cpu.use_bb1 = true;
+    cpu.reset_consecutive = 0;
+    auto &gpu = ctx.gpu_state.device;
+    gpu_relax_note_external_state_change(gpu.relaxation);
+    gpu.relaxation.nonlinear_cg_direction_valid = false;
+    gpu.fields.accepted_observables_valid = false;
+    ctx.stepper.workspace.fsal_valid = false;
+    gpu.rk.fsal_valid = false;
+}
+
 bool gpu_lane_requested(const Context &ctx) noexcept
 {
     return ctx.mfem_device.device_info_cache.is_gpu_enabled != 0 ||
@@ -95,6 +116,10 @@ fullmag_fem_mesh_desc mesh_desc_from_context(const Context &ctx)
         m.periodic_boundary_pair_markers.empty() ? nullptr : m.periodic_boundary_pair_markers.data();
     desc.periodic_boundary_pair_markers_len =
         static_cast<uint64_t>(m.periodic_boundary_pair_markers.size());
+    desc.geometry_edges = m.geometry_edges.empty() ? nullptr : m.geometry_edges.data();
+    desc.geometry_edges_len = m.geometry_edges.size();
+    desc.geometry_points_m = m.geometry_points_m.empty() ? nullptr : m.geometry_points_m.data();
+    desc.geometry_points_m_len = m.geometry_points_m.size();
     return desc;
 }
 
@@ -346,6 +371,7 @@ uint64_t gpu_mtj_interfaces_signature(const Context &ctx) noexcept
     uint64_t seed = 0x71d67fffad92c3e1ULL;
     seed = gpu_mtj_mix_u64(seed, ctx.interlayer_exchange.enabled ? 1u : 0u);
     seed = gpu_mtj_mix_u64(seed, ctx.interlayer_exchange.config_revision);
+    seed = gpu_mtj_mix_u64(seed, ctx.interlayer_exchange.coefficient_fingerprint);
     seed = gpu_mtj_mix_u64(seed, ctx.interlayer_exchange.facet_pairs.size());
     seed = gpu_mtj_mix_u64(seed, ctx.exchange_bias.enabled ? 1u : 0u);
     seed = gpu_mtj_mix_u64(seed, ctx.exchange_bias.config_revision);
@@ -410,10 +436,16 @@ int fullmag_fem_validate_mixed_body_certificate_v3(
     return FULLMAG_FEM_OK;
 }
 
-int fullmag_fem_mtj_configure_interfaces_v1(
+static int configure_mtj_interfaces_impl(
     fullmag_fem_backend *handle,
-    const fullmag_fem_mtj_interfaces_config_v1 *config)
+    const fullmag_fem_mtj_interfaces_config_v1 *config,
+    uint64_t iec_quadrature_count,
+    const double *iec_j1_j_per_m2,
+    const double *iec_j2_j_per_m2)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error("fullmag_fem_mtj_configure_interfaces_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
@@ -439,8 +471,16 @@ int fullmag_fem_mtj_configure_interfaces_v1(
     auto &ctx = handle->context;
     std::string error;
 
+    if (config->iec_count > 0u && config->iec_terms == nullptr) {
+        fullmag_fem_set_handle_error(handle, "IEC terms pointer is required");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
     const bool any_terms_requested =
         config->iec_count > 0u || config->eb_count > 0u || config->ipma_count > 0u;
+    if (ctx.base_plan.fe_order == 2u && any_terms_requested) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support MTJ interfaces");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (any_terms_requested && config->mixed_certificate_v3 == nullptr) {
         const std::string err =
             "fullmag_fem_mtj_configure_interfaces_v1 requires non-null mixed_certificate_v3 when MTJ interface terms are configured";
@@ -457,11 +497,6 @@ int fullmag_fem_mtj_configure_interfaces_v1(
         }
         if (!fullmag::fem::validate_split_interface_demag_tie_contract(
                 ctx, config->mixed_certificate_v3, error)) {
-            fullmag_fem_set_handle_error(handle, error);
-            return FULLMAG_FEM_ERR_INVALID;
-        }
-        if (!fullmag::fem::validate_iec_not_touching_conformal(
-                config->mixed_certificate_v3, config->iec_terms, config->iec_count, error)) {
             fullmag_fem_set_handle_error(handle, error);
             return FULLMAG_FEM_ERR_INVALID;
         }
@@ -527,7 +562,10 @@ int fullmag_fem_mtj_configure_interfaces_v1(
     (void)rollback_guard;
 
     if (!fullmag::fem::configure_interlayer_exchange(
-            ctx, config->iec_terms, config->iec_count, ms_weighted_node_volumes, error) ||
+            ctx, config->iec_terms, config->iec_count, ms_weighted_node_volumes, error,
+            iec_quadrature_count, iec_j1_j_per_m2, iec_j2_j_per_m2) ||
+        !fullmag::fem::validate_iec_not_touching_conformal(
+            config->mixed_certificate_v3, config->iec_terms, config->iec_count, error) ||
         !fullmag::fem::configure_exchange_bias(
             ctx, config->eb_terms, config->eb_count, ms_weighted_node_volumes, error) ||
         !fullmag::fem::configure_interfacial_anisotropy(
@@ -571,18 +609,41 @@ int fullmag_fem_mtj_configure_interfaces_v1(
         }
     }
 
-    fullmag::fem::gpu_relax_invalidate_accepted_evaluation(ctx.gpu_state.device.relaxation);
-    ctx.stepper.workspace.fsal_valid = false;
-    ctx.gpu_state.device.rk.fsal_valid = false;
-
     if (config->refresh_effective_fields != 0) {
         if (!fullmag::fem::evaluate_mtj_fields_and_energies_internal(ctx, error)) {
             fullmag_fem_set_handle_error(handle, error);
             return FULLMAG_FEM_ERR_UNAVAILABLE;
         }
     }
+    fullmag::fem::invalidate_mtj_objective_history(ctx);
     committed = true;
     return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_mtj_configure_interfaces_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mtj_interfaces_config_v1 *config)
+{
+    return configure_mtj_interfaces_impl(handle, config, 0u, nullptr, nullptr);
+}
+
+int fullmag_fem_mtj_configure_interfaces_v2(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mtj_interfaces_config_v1 *config,
+    uint64_t iec_quadrature_count,
+    const double *iec_j1_j_per_m2,
+    const double *iec_j2_j_per_m2)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error("fullmag_fem_mtj_configure_interfaces_v2 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (iec_quadrature_count == 0u || iec_j1_j_per_m2 == nullptr || iec_j2_j_per_m2 == nullptr) {
+        fullmag_fem_set_handle_error(handle, "IEC quadrature arrays and nonzero count are required");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    return configure_mtj_interfaces_impl(
+        handle, config, iec_quadrature_count, iec_j1_j_per_m2, iec_j2_j_per_m2);
 }
 
 int fullmag_fem_mtj_set_barrier_voltage_view_v1(
@@ -616,9 +677,7 @@ int fullmag_fem_mtj_set_barrier_voltage_view_v1(
         fullmag_fem_set_handle_error(handle, err);
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
-    fullmag::fem::gpu_relax_invalidate_accepted_evaluation(ctx.gpu_state.device.relaxation);
-    ctx.stepper.workspace.fsal_valid = false;
-    ctx.gpu_state.device.rk.fsal_valid = false;
+    fullmag::fem::invalidate_mtj_objective_history(ctx);
     return FULLMAG_FEM_OK;
 }
 

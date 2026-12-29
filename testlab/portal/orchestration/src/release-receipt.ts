@@ -374,6 +374,20 @@ function doesRunMatchRequiredVariant(
   return true;
 }
 
+/**
+ * A study with a declared sweep qualifies on its finest declared point. Coarser points skip
+ * the `finest_only` limits, so accepting one would release a study whose finest point failed.
+ */
+function isQualifyingSweepPoint(run: LabRunRecord, version: ScenarioVersionRecord): boolean {
+  const sweep = version.manifest.default_sweep;
+  if (!sweep) return true;
+  const spec = run.requested_solver_spec;
+  return (
+    spec?.sweep_param_name === sweep.param_name &&
+    spec.sweep_param_numeric === sweep.points[sweep.points.length - 1]!.value
+  );
+}
+
 function scenarioRequiresVisualGuardian(version: ScenarioVersionRecord): boolean {
   const policy = version.ui_guardian_policy;
   if (!policy) return false;
@@ -452,6 +466,7 @@ export function evaluateReleaseQualification(
         (run) =>
           run.version_id === version.version_id &&
           run.solver_engine !== "mumax3" &&
+          isQualifyingSweepPoint(run, version) &&
           !run.target_dirty &&
           run.executed_worktree_state !== "dirty" &&
           !run.commit_mismatch &&

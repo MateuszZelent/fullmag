@@ -145,6 +145,16 @@ pub(crate) fn accepted_fem_clock_dt_seconds(
     Ok(None)
 }
 
+pub(crate) fn p2_layout_formulation(space: &Value) -> Option<fullmag_ir::FemP2FormulationIR> {
+    let formulation = match space.get("p2_formulation") {
+        Some(value) => Some(value.as_str()?),
+        None => None,
+    };
+    fullmag_application::p2_magnetization_formulation(
+        space["schema_version"].as_str()?, space["basis"].as_str()?, formulation,
+    )
+}
+
 fn validate_native_minimizer(provenance: &Value) -> Result<(), String> {
     let requested = provenance
         .get("requested_energy_minimizer")
@@ -161,6 +171,7 @@ fn validate_native_minimizer(provenance: &Value) -> Result<(), String> {
     let expected_realization = match (execution_engine, requested) {
         (Some("fem_cpu_native"), Some("projected_gradient_bb")) => Some("native_mfem_pgbb"),
         (Some("fem_cpu_native"), Some("nonlinear_cg")) => Some("native_mfem_nonlinear_cg"),
+        (Some("fem_cpu_native"), Some("tangent_newton")) => Some("native_mfem_tangent_newton"),
         (Some("fem_native_gpu"), Some("projected_gradient_bb")) => Some("native_cuda_pgbb"),
         (Some("fem_native_gpu"), Some("nonlinear_cg")) => Some("native_cuda_nonlinear_cg"),
         _ => None,
@@ -205,9 +216,9 @@ impl FemCpuAcceptedStateSnapshotV1 {
         Self::from_native_snapshot(state, probe, dt_seconds)
     }
 
-    /// Only a Relax producer with a verified modal handoff may terminate at
-    /// iteration zero. Preserve the native clock and all state digests verbatim.
-    pub(crate) fn from_stationary_relax_handoff(
+    /// Only a verified unchanged Relax input may terminate at iteration
+    /// zero without an explicit probe. Modal handoffs have separate checks.
+    pub(crate) fn from_stationary_relax(
         state: &MagnetizationStateArtifact,
         plan: &FemPlanIR,
         completion: &fullmag_ir::StageCompletionIR,
@@ -218,14 +229,21 @@ impl FemCpuAcceptedStateSnapshotV1 {
         let geometry = fullmag_ir::native_indexed_geometry::fem_native_indexed_geometry_sha256(
             &plan.mesh.nodes, &plan.mesh.cells,
         )?;
-        if plan.fe_order != 1
+        let initial_matches = if plan.is_p2_magnetization() {
+            let space = fullmag_runner::p2_magnetization_space(&plan.mesh)
+                .map_err(|error| error.to_string())?;
+            space.expand_initial(&plan.initial_magnetization)
+                .map_err(|error| error.to_string())? == state.values
+        } else {
+            plan.fe_order == 1 && state.values == plan.initial_magnetization
+        };
+        if !initial_matches
             || plan.time_stage.study_kind != fullmag_ir::StudyKindIR::Relaxation
             || plan.time_stage.static_field_probe.is_some()
             || state.step != 0
             || !state.time_s.is_finite() || state.time_s < 0.0
             || state.time_s.to_bits() != plan.time_stage.start_time_s.to_bits()
             || state.solver_dt_s.to_bits() != 0
-            || state.values != plan.initial_magnetization
             || state.native_state_snapshot.as_ref()
                 .and_then(|r| r.native_indexed_geometry_sha256.as_deref()) != Some(geometry.as_str())
             || state.provenance.get("execution_mode").and_then(Value::as_str) != Some("strict")
@@ -247,8 +265,9 @@ impl FemCpuAcceptedStateSnapshotV1 {
         probe: Option<&AcceptedFemStaticProbe>,
         dt_seconds: Option<f64>,
     ) -> Result<Self, String> {
+        let order = state.layout.get("fe_order").and_then(Value::as_u64);
         if state.layout.get("backend").and_then(Value::as_str) != Some("fem")
-            || state.layout.get("fe_order").and_then(Value::as_u64) != Some(1)
+            || !matches!(order, Some(1 | 2))
             || state
                 .layout
                 .get("n_nodes")
@@ -256,9 +275,20 @@ impl FemCpuAcceptedStateSnapshotV1 {
                 .and_then(|count| usize::try_from(count).ok())
                 != Some(state.values.len())
         {
-            return Err("accepted FEM CPU state requires H1/P1 nodal layout".into());
+            return Err("accepted FEM CPU state requires an identified H1 coefficient layout".into());
         }
-        if fullmag_application::decode_magnetization_field_semantics(state)
+        let newton = state.provenance.get("requested_energy_minimizer").and_then(Value::as_str)
+            == Some("tangent_newton");
+        if newton && (order != Some(2) || state.solver_dt_s.to_bits() != 0) {
+            return Err("Tangent Newton requires a static FEM P2 state".into());
+        }
+        if order == Some(2) {
+            let formulation = p2_layout_formulation(&state.layout["p2_magnetization"])
+                .ok_or("accepted P2 state requires an identified coefficient basis and formulation")?;
+            if probe.is_some() || newton != (formulation == fullmag_ir::FemP2FormulationIR::LagrangeConsistent) {
+                return Err("accepted P2 state differs from the native equilibrium formulation".into());
+            }
+        } else if fullmag_application::decode_magnetization_field_semantics(state)
             .map_err(|error| error.to_string())?
             .is_none()
         {

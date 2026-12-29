@@ -29,6 +29,7 @@ fn tet_mesh(name: &str, offset: [f64; 3]) -> fullmag_ir::MeshIR {
         ]
     };
     fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: name.to_string(),
         nodes: vec![
             shift([0.0, 0.0, 0.0]),
@@ -57,6 +58,7 @@ fn disconnected_tets_mesh() -> fullmag_ir::MeshIR {
         ]);
     }
     fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "three-disconnected-regions".to_string(),
         nodes,
         cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![
@@ -100,6 +102,7 @@ fn touching_tets_mesh(
         vec![10; 6]
     };
     fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "touching-conformal-regions".to_string(),
         nodes: vec![
             [1e-9, 0.0, 0.0],
@@ -120,6 +123,7 @@ fn touching_tets_mesh(
 
 fn distinct_owner_tets_mesh() -> fullmag_ir::MeshIR {
     fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "disjoint-magnetic-owners".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -659,6 +663,7 @@ fn fem_shared_face_between_distinct_magnetic_objects_is_rejected_before_packing(
         .and_then(|assets| assets.fem_domain_mesh_asset.as_mut())
         .expect("minimal fixture has a shared-domain asset");
     domain_asset.mesh = Some(fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "touching-magnets".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],

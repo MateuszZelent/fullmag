@@ -1439,6 +1439,11 @@ pub fn solve_fem_frequency_response_reference_operator(
     use crate::types::RunError;
     use nalgebra::DVector;
 
+    if plan.fe_order != 1 {
+        return Err(RunError {
+            message: "FD18 reference FEM frequency response requires P1 magnetization".into(),
+        });
+    }
     if plan.frequencies_hz.values_hz.is_empty() {
         return Err(RunError {
             message: "reference FEM frequency-response solver requires at least one frequency".into(),

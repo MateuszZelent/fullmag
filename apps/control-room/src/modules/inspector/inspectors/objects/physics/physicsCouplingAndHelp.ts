@@ -167,7 +167,9 @@ export interface CouplingSpecDraft {
   endpointASurfaceSelector: string;
   endpointBKey: string;
   endpointBSurfaceSelector: string;
-  jRkky: number;
+  table: Extract<SceneCouplingLocal["parameters"], { kind: "interlayer_exchange_table" }> | null;
+  iecBinding: NonNullable<Extract<SceneCouplingLocal["parameters"], { kind: "interlayer_exchange" }>["binding"]> | null;
+  legacyRkky: boolean;
   j1: number;
   j2: number;
   exchangeMode: "harmonic_mean" | "explicit" | "disabled";

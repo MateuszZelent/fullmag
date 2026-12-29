@@ -515,24 +515,30 @@ exposed in `ProblemIR`.
 ### 5.7 Stagnation and degenerate gradients
 
 An exactly zero metric gradient norm is not treated as convergence by itself.
-When the torque criterion is enabled, already satisfied, and no energy criterion
-is configured, the runner refreshes the field and runs the torque confirmation;
-otherwise, or if confirmation fails, the stop is `numerical_stagnation` with
-`converged=false`. A non-finite or negative gradient norm, or an invalid active
-magnetization, is a numerical error.
+When the torque criterion is enabled and already satisfied, the runner refreshes
+the field and runs the torque confirmation; otherwise, or if confirmation fails,
+the stop is `numerical_stagnation` with `converged=false`. An energy criterion
+configured next to the torque criterion does not block this confirmation: the two
+criteria are independent (`0580`, section 3.4), and a state without a
+gradient cannot produce the 50 accepted states an energy plateau needs. A run that
+starts exactly torque-free, such as a saturated film in a hysteresis preparation
+settle, therefore converges with reason `torque` after zero accepted steps. A
+non-finite or negative gradient norm, or an invalid active magnetization, is a
+numerical error.
 
 Na CPU wyczerpanie Armijo może wystąpić już poniżej jawnego progu torque,
 gdy energia nie ma reprezentowalnej ściśle mniejszej wartości. Wtedy PG-BB
 i NCG, AoS oraz SoA, ponownie wyliczają pole ostatniego zaakceptowanego
 stanu i stosują to samo potwierdzenie co przy zerowym gradiencie. Wymagane
-są skończone m/E/H, spełniony próg torque i brak kryterium energii. Do dwóch
-świeżych odczytów pola uzupełnia trzy próbki potwierdzenia; nie są trzema
+są skończone m/E/H i spełniony próg torque; dodatkowe kryterium energii nie
+blokuje potwierdzenia, bo oba kryteria są niezależne (`0580`, sekcja 3.4). Do
+dwóch świeżych odczytów pola uzupełnia trzy próbki potwierdzenia; nie są trzema
 różnymi zaakceptowanymi stanami. Magnetyzacja, energia, liczba kroków,
 ostatni zaakceptowany krok i okno plateau pozostają niezmienione. Liczniki
-pola odzwierciedlają wykonane ewaluacje. Niespełniony próg, błąd świeżego
-potwierdzenia albo obecne kryterium energii zachowują `numerical_stagnation`
-i `converged=false`. Nie akceptujemy odrzuconego kandydata Armijo ani
-nie promujemy błędu numerycznego do zbieżności. Jest to wyjątek CPU;
+pola odzwierciedlają wykonane ewaluacje. Niespełniony próg albo błąd świeżego
+potwierdzenia zachowują `numerical_stagnation` i `converged=false`, więc
+zatrzymanie przy dużym torque nadal nie jest zbieżnością. Nie akceptujemy
+odrzuconego kandydata Armijo ani nie promujemy błędu numerycznego do zbieżności. Jest to wyjątek CPU;
 legalność i polityka pozostałych realizacji pozostają jawnie odrębne.
 
 ### 5.8 Observable and artifact refresh on CPU

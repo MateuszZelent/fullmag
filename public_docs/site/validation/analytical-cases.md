@@ -266,7 +266,8 @@ zero hot-loop H2D/D2H transfers):
 | Sweep axis & mode | Analytical oracle | Measured $\lvert H_c\rvert$ [$\mathrm{mT}$] | Measured $\lvert M_r\rvert$ | Measured area [$\mathrm{mT}$] | Notes |
 |---|---|---:|---:|---:|---|
 | **Easy axis, `supervisor="off"`** | $100.0\;\mathrm{mT}$, area $400.0\;\mathrm{mT}$ | locked | `1.0000` | `0.00` | Trapped on zero-torque saddle ($E_{\mathrm{tot}}(-160) = +11.31\;\mathrm{aJ}$) |
-| **Easy axis, `supervisor="auto"`** | $100.0\;\mathrm{mT}$, area $400.0\;\mathrm{mT}$ | `98.44` (`-1.56%`) | `1.0000` | `393.75` | Stage A $k=0 + k_1$ escape + Stage B $150\;\mathrm{K}$ kick near vanishing barrier |
+| **Easy axis, `supervisor="auto"`** | $100.0\;\mathrm{mT}$, area $400.0\;\mathrm{mT}$ | `98.44` (`-1.56%`) | `1.0000` | `393.75` | Recorded before the $\lambda_{\min}$ test; the $150\;\mathrm{K}$ kick crossed a true barrier |
+| **Easy axis, `supervisor="auto"`, with $\lambda_{\min}$ test** | $100.0\;\mathrm{mT}$ | $99.375$–$100.0$ (last field step), same on both branches and for three seeds | `1.0000` | not recorded | `examples/validation/hysteresis_stability_certificate.py`; no thermal kick |
 | **Easy axis, `supervisor="pbc_realistic"`** | Polycrystalline Voronoi ($25\;\mathrm{nm}$) | `96.56` | `1.0000` | `386.22` | Physical grain softening (`-3.44%`), seed asymmetry $+0.625\;\mathrm{mT}$ |
 | **Hard axis, `supervisor="off"`** | $0.0\;\mathrm{mT}$, linear $m_y = H_y/H_K$ | locked | `1.0000` | `0.00` | Trapped on co-aligned pitchfork saddle for $\lvert H_y\rvert < H_K$ |
 | **Hard axis, `supervisor="auto"`** | $0.0\;\mathrm{mT}$, linear $m_y = H_y/H_K$ | `0.0170` | `0.0002` | `0.228` | Detector 4b escapes unloading saddle; $< 0.4\%$ error vs $H_y/H_K$ across $[-95, +95]\;\mathrm{mT}$ |
@@ -286,7 +287,7 @@ documented in {doc}`../tutorials/control-room-pbc-hysteresis-supervisor`.
 | **Macrospin LLG / STT / DMI / thermal** | unit/reference oracles | CUDA FP64/FP32 precision-policy oracles | local C++ contracts PASS | local C++ contracts + CSR DMI 15-config parity (`<= 1.12e-15`) | Boltzmann macrospin statistics remain unverified |
 | **Modal Kittel & Kalinikos–Slavin** | unsupported (`semantic_only`) | unsupported (`semantic_only`) | source-visible / bounded fixtures | bounded open-airbox `cuDSS` (PR #539) / source-visible Floquet (PR #558) | see {doc}`../numerical-methods/eigensolvers/modal-validation` |
 | **Magnetoelastic (`G1`–`G8`) & pure-phonon (`elastic_only`)** | executed PASS (FP64) | executed PASS (RTX 4080 SUPER, parity `< 1e-14`) | executed PASS (FP64 + 4-rank MPI `G8`) | executed PASS (RTX 4080 SUPER, parity `< 1e-14`) | see {doc}`../examples/magnetoelastic/index` and {doc}`qualification-status` |
-| **Stoner–Wohlfarth 2D-PBC uniaxial hysteresis** | unit/parity coverage | executed PASS (FP64, RTX 4080 SUPER: easy `98.44 mT`, hard `< 0.4%`, `fallback=0`) | unit/parity coverage | unit/parity coverage | see {doc}`../tutorials/control-room-pbc-hysteresis-supervisor` |
+| **Stoner–Wohlfarth 2D-PBC uniaxial hysteresis** | unit/parity coverage | executed PASS (FP64, RTX 4080 SUPER: easy `99.375`–`100.0 mT`, hard `< 0.5%`, `fallback=0`) | unit/parity coverage | unit/parity coverage | see {doc}`../tutorials/control-room-pbc-hysteresis-supervisor` |
 | **Full-wave FIT surface gap-port TEM** | research-only CPU script | unsupported | research-only (Palace external reference) | unsupported | not promoted to public `ProblemIR` or GPU |
 
 ## Symbols and SI units

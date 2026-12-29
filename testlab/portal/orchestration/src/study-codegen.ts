@@ -1646,7 +1646,7 @@ function analyzeMx3SourceDetailed(
       free.kind === "run" && free.alpha === 0 && free.durationS === 1e-9 &&
       matches(initialMVec, [1, 0, 0.1]) && matches(free.resetM, [1, 0, 0.1]) &&
       matches(grid, [32, 10, 2]) && matches(cell, [1e-9, 2e-9, 3e-9]) &&
-      matches([msatVal, aexVal, ku1Val], [1e6, 1e-11, 1e6]) && matches(anisUVal, [0, 0, 1]) &&
+      matches([msatVal, aexVal, ku1Val], [1e6, 1e-20, 1e6]) && matches(anisUVal, [0, 0, 1]) &&
       !enableDemag && !dindVal && !dbulkVal && !hasUnresolvedDmi &&
       !initialBExt?.some(Boolean) && !free.bExt?.some(Boolean)
     );
@@ -4542,7 +4542,8 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       bodyHmaxM =
         sweepMeshH !== null && sweepMeshH > 0
           ? sweepMeshH
-          : isSpatialSweep
+          : // An explicit body size bounds the magnet. The air size must not coarsen it.
+            isSpatialSweep || airbox?.hmin_nm != null
             ? coupled.hBodyM
             : airboxHmaxM;
       bodyHminM = Math.min(coupled.hBodyM, bodyHmaxM);
@@ -4617,7 +4618,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
           const autoBodyMeshLines = [
             `${bv}.mesh(`,
             `    maximum_element_size=${formatScaledNumber(pilotHmaxM)},`,
-            "    algorithm_3d=10,",
+            "    algorithm_3d=1,",
           ];
           if (meshOpt.method !== null) {
             autoBodyMeshLines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);
@@ -4681,12 +4682,12 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
 
       // Coupled outer airbox scaling R_air(s_k) = R_air,0 * s_k^beta and h_air(s_k) = h_air,0 / s_k
       // without the legacy 30 nm / 0.25 * min(airboxDims) floor.
-      const padScaleRatio = basePad > 0 ? pad / basePad : 1.0;
       const airboxDims: [number, number, number] | null = geomDims
         ? [
             geomDims[0] * pad,
             geomDims[1] * pad,
-            Math.max(geomDims[2] * basePad, Math.min(geomDims[0], geomDims[1])) * padScaleRatio,
+            // The stray field of a film extends over its width, not over its thickness.
+            Math.max(geomDims[2], Math.min(geomDims[0], geomDims[1])) * pad,
           ]
         : null;
       const uniHmaxM = Math.max(coupled ? coupled.hAirM : airboxHmaxM, bodyHmaxM);
@@ -4769,8 +4770,8 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
         const useThinFilmMesh =
           (hasAuthoredThinFilm && airbox !== null) || (isThinFilmBoxGeometry && airbox !== null);
 
-        // Use Gmsh's standard Delaunay recipe for isolated exchange-only boxes.
-        // HXT with the Netgen post-pass can introduce internal boundary triangles.
+        // Use Gmsh's standard Delaunay recipe. HXT with the Netgen post-pass can introduce
+        // internal boundary triangles, and on graded airboxes it may not finish.
         const bodyMeshBlock = useThinFilmMesh
           ? (() => {
               const interfaceH =
@@ -4790,7 +4791,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
                 `${bv}.mesh(`,
                 `    minimum_element_size=${formatScaledNumber(bodyHminM)},`,
                 `    maximum_element_size=${formatScaledNumber(bodyHmaxM)},`,
-                standaloneBox ? "    algorithm_3d=1," : "    algorithm_3d=10,",
+                "    algorithm_3d=1,",
               ];
               if (!standaloneBox && meshOpt.method !== null) {
                 lines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);

@@ -182,6 +182,7 @@ fn attach_split_two_layer_prism_v3_mesh(ir: &mut ProblemIR, l1: f64, l2: f64) {
     };
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fem-m22d1-split-two-layer".to_string(),
         nodes,
         cells,

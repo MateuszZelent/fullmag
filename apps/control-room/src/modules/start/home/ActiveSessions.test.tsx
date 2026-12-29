@@ -34,13 +34,84 @@ describe("ActiveSessions", () => {
     expect(renderToStaticMarkup(<ActiveSessions onOpen={vi.fn()} sessions={[]} />)).toBe("");
   });
 
-  it("offers to open the current session and shows its status word", () => {
+  it("offers to open the current session and shows an honest empty preview without geometry", () => {
     const html = renderToStaticMarkup(<ActiveSessions onOpen={vi.fn()} sessions={[session()]} />);
     expect(html).toContain("Active simulations");
     expect(html).toContain("fullmag-python-live");
     expect(html).toContain("awaiting_command");
     expect(html).toContain("Open simulation");
     expect(html).toContain('data-session-current="true"');
+    expect(html).toContain("No 3D geometry yet");
+    expect(html).not.toContain("Sample model");
+    expect(html).not.toContain("fm-study-art");
+  });
+
+  it("renders the session's real 3D preview thumbnail when available", () => {
+    const html = renderToStaticMarkup(
+      <ActiveSessions
+        onOpen={vi.fn()}
+        sessions={[
+          session({
+            hasThumbnail: true,
+            thumbnailUrl: "http://127.0.0.1:3265/v2/sessions/session-1/thumbnail?v=g-abc",
+          }),
+        ]}
+      />,
+    );
+    expect(html).toContain('data-has-thumbnail="true"');
+    expect(html).toContain("/v2/sessions/session-1/thumbnail?v=g-abc");
+    expect(html).toContain("3D model preview");
+    expect(html).not.toContain("Sample model");
+  });
+
+  it("renders individual session cards with thumbnails and switches hero selection on click", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const onOpen = vi.fn();
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    const sessions: ActiveSession[] = [
+      session({
+        sessionId: "s-film",
+        name: "Permalloy film",
+        current: true,
+        hasThumbnail: true,
+        thumbnailUrl: "/v2/sessions/s-film/thumbnail?v=g-1",
+      }),
+      session({
+        sessionId: "s-pillar",
+        name: "Nanopillar",
+        current: false,
+        hasThumbnail: true,
+        thumbnailUrl: "/v2/sessions/s-pillar/thumbnail?v=g-2",
+      }),
+    ];
+    try {
+      await act(async () => {
+        root.render(<ActiveSessions onOpen={onOpen} sessions={sessions} />);
+      });
+      expect(container.textContent).toContain("Permalloy film");
+      expect(container.textContent).toContain("Nanopillar");
+      const heroSection = findElement(
+        container,
+        (el) => el.getAttribute("data-start-active-sessions") !== null,
+        "Active sessions hero",
+      );
+      expect(heroSection.getAttribute("data-session-id")).toBe("s-film");
+
+      const pillarCard = findElement(
+        container,
+        (el) => el.getAttribute("data-active-session-card") === "s-pillar",
+        "Nanopillar card",
+      );
+      await act(async () => {
+        pillarCard.click();
+      });
+      expect(heroSection.getAttribute("data-session-id")).toBe("s-pillar");
+      expect(pillarCard.getAttribute("aria-pressed")).toBe("true");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
   });
 
   it("offers to open, open in new tab, and close non-current live sessions", () => {

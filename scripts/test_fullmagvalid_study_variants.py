@@ -69,7 +69,9 @@ class StudyVariantTests(unittest.TestCase):
 
     def test_regional_fdm_grid_and_initial_samples(self):
         jobs = [job for job in self.rod if job["spec"]["discretization"] == "fdm"]
-        self.assertEqual(len(jobs), 9)
+        # Single precision CUDA is disabled here: Fullmag rejects it with periodic axes.
+        self.assertEqual({job["spec"]["variant_id"] for job in jobs}, {"fdm-cpu-fp64", "fdm-gpu-fp64"})
+        self.assertEqual(len(jobs), 6)
         for job in jobs:
             with self.subTest(variant=job["label"]):
                 scope, (ir,) = _capture(job, self.root)
@@ -86,7 +88,8 @@ class StudyVariantTests(unittest.TestCase):
         jobs = [job for job in self.rod if job["spec"]["discretization"] == "fem"]
         self.assertEqual(len(jobs), 6)
         package = ROOT / "adapters/fullmag-scenarios/regional-exchange-spatial-convergence"
-        quadrature = runpy.run_path(str(package / "observables.py"))["_fem_quadrature"]
+        observe = runpy.run_path(str(package / "observables.py"))
+        quadrature = observe["_fem_quadrature"]
         for job in jobs:
             with self.subTest(variant=job["label"]):
                 scope, (ir,) = _capture(job, self.root)
@@ -122,16 +125,16 @@ class StudyVariantTests(unittest.TestCase):
                 self.assertTrue(certificate["corner_edge_cycle_unique"])
                 parts = [{"role": "magnetic_object",
                           "element_selector": {"kind": "element_marker_set", "markers": [1, 2]}}]
-                _, weights = quadrature(
-                    mesh, parts, np.choose(mesh["element_markers"], [0, 800e3, 1600e3]),
-                    np.choose(mesh["element_markers"], [0, 13e-12, 26e-12]), scope,
+                _, weights, _ = quadrature(
+                    mesh, parts, np.choose(mesh["element_markers"], [0, 800e3, 1200e3]),
+                    np.choose(mesh["element_markers"], [0, 26e-12, 13e-12]), scope,
                 )
                 # The transverse node classes recover the one-dimensional lumped mass.
                 section_volume = np.full(nx + 1, 64e-9 * (4e-9)**2 / nx)
                 section_volume[[0, -1]] *= 0.5
                 np.testing.assert_allclose(weights.reshape(-1, 4).sum(axis=1), section_volume, rtol=1e-12)
                 np.testing.assert_allclose(np.ptp(nodes, axis=0), [64e-9, 4e-9, 4e-9], rtol=1e-10)
-                angles = 0.2 * np.cos(2 * np.pi * (nodes[:, 0] + 32e-9) / 64e-9)
+                angles = scope["A0"] * observe["mode_shape"](nodes[:, 0] + 32e-9, scope)
                 expected = np.column_stack((np.cos(angles), np.sin(angles), np.zeros(len(nodes))))
                 actual = ir["magnets"][0]["initial_magnetization"]
                 self.assertEqual(actual["kind"], "sampled_field")

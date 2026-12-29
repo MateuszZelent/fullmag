@@ -191,7 +191,7 @@ export function evaluateInspectorRowError<TDraft>(
   const value = readDraftValue(draft, key);
 
   if (row.type === "quantity" || row.type === "number") {
-    const isEmptyAllowed = row.type === "quantity" && row.allowEmpty === true;
+    const isEmptyAllowed = row.allowEmpty === true;
     if (isEmptyAllowed && (value === null || value === undefined)) {
       return row.serverError?.(draft) ?? null;
     }
@@ -1166,10 +1166,12 @@ export function PropertyRow<TDraft>({
     }
 
     case "number": {
-      const numericValue = typeof value === "number" ? value : 0;
+      const numericValue = typeof value === "number" ? value : row.allowEmpty ? null : 0;
       controlNode = (
         <QuantityNumberField
           activeUnit={{ unit: row.unitSuffix ?? "", toSiFactor: 1 }}
+          allowEmpty={row.allowEmpty}
+          placeholder={row.placeholder}
           describedBy={describedBy}
           disabled={isDisabled}
           id={controlId}
@@ -1216,6 +1218,9 @@ export function PropertyRow<TDraft>({
     }
 
     case "select": {
+      // Radix reserves "" for an unselected trigger. Encode every option
+      // in rows with an explicit empty choice so values cannot collide.
+      const prefix = row.options.some(option => option.value === "") ? "option:" : "";
       const grouped = new Map<string, typeof row.options[number][]>();
       for (const option of row.options) {
         const groupKey = option.group ?? "";
@@ -1226,9 +1231,9 @@ export function PropertyRow<TDraft>({
       controlNode = (
         <Select
           disabled={isDisabled}
-          value={String(value ?? "")}
+          value={prefix + String(value ?? "")}
           onValueChange={(nextValue) => {
-            setTypedField(nextValue);
+            setTypedField(nextValue.slice(prefix.length));
             handleFieldTouch();
           }}
         >
@@ -1248,7 +1253,7 @@ export function PropertyRow<TDraft>({
                   <SelectItem
                     key={option.value}
                     disabled={Boolean(option.disabledReason)}
-                    value={option.value}
+                    value={prefix + option.value}
                   >
                     <span className="fm-inspector-select-item__body">
                       {option.swatchCss ? (

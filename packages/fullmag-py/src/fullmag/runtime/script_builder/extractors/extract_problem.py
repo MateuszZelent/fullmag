@@ -121,6 +121,7 @@ def export_builder_draft(
         adaptive_policy is not None and _is_exact_max_err_policy(adaptive_policy)
     )
     pbc = base_problem.pbc
+    fem = base_problem.discretization.fem if base_problem.discretization is not None else None
     if isinstance(pbc, FdmPbc):
         pbc_ir = pbc.to_ir()
     elif pbc is None:
@@ -142,6 +143,12 @@ def export_builder_draft(
         "pbc": pbc_ir,
         "fem_demag_solver_policy": _export_fem_demag_solver_policy(base_problem),
         "fem_bb_preconditioner": _export_fem_bb_preconditioner(base_problem),
+        **({"fem_magnetization_order": fem.magnetization_order}
+           if fem is not None and fem.magnetization_order is not None else {}),
+        **({"fem_p2_formulation": fem.p2_formulation}
+           if fem is not None and fem.p2_formulation is not None else {}),
+        **({"fem_geometry_order": fem.geometry_order}
+           if fem is not None and fem.geometry_order is not None else {}),
         "fem_demag_accuracy_contract": validate_authored_fem_demag_accuracy_contract(
             base_problem.runtime_metadata,
             context="runtime_metadata.fem_demag_accuracy_contract",
@@ -379,6 +386,15 @@ def export_builder_draft(
     )
     if fem_domain_mesh is not None:
         draft["fem_domain_mesh"] = fem_domain_mesh
+        from fullmag.meshing._curved_operations import has_shell_profile
+
+        if has_shell_profile(_normalize_mapping(base_problem.runtime_metadata.get("mesh_workflow"))):
+            # The pinned load is the sole source declaration for a generated
+            # shell. Replaying domain_mesh as well would request a foreign import.
+            draft.pop("shared_domain_mesh_source", None)
+            for key in ("domain_mesh_mode", "domain_mesh_source", "domain_region_markers",
+                        "domain_object_region_markers"):
+                draft["mesh"].pop(key, None)
     fdm_draft = _export_fdm(base_problem)
     if fdm_draft is not None:
         draft["fdm"] = fdm_draft

@@ -9,6 +9,7 @@ import { microLabModule } from "@/kernel/remote/microLabModule";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
 import { isEngineRunActive, publishEngineRun, updateStoreEntry } from "@/kernel/resources/computeEngineStore";
 import { getMicroLabSessionHandle } from "@/kernel/resources/useMicroLabSession";
+import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 
 import { isRemoteBackend } from "./runtimeContext";
 
@@ -94,9 +95,17 @@ export async function routeStudyCompute(
       if (remoteTargets.has("pcss_runner") && remoteTargets.size !== 1) {
         return settings("A study using a shared runner must route all PCSS stages through that runner.");
       }
+      if (remoteTargets.has("pcss_per_compute") &&
+        (!Number.isInteger(policy.pcss_defaults.num_cpus) || policy.pcss_defaults.num_cpus < PCSS_MINIMUM_NUM_CPUS ||
+          !Number.isInteger(policy.pcss_defaults.memory_gb) || policy.pcss_defaults.memory_gb < PCSS_MINIMUM_MEMORY_GB)) {
+        return settings(`New on-demand PCSS allocations require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores and ${PCSS_MINIMUM_MEMORY_GB} GB RAM. Update the resources in Compute Engine first.`);
+      }
       if (!handle || !state.auth_preflight.signed_in) return settings("Sign in to MicroLab before computing on PCSS.");
       const projectId = policy.pcss_defaults.project_id;
-      if (!projectId) return settings("Choose a MicroLab project in Compute Engine.");
+      if ((!remoteTargets.has("pcss_runner") && !projectId) ||
+          (projectId != null && (!Number.isSafeInteger(projectId) || projectId < 1))) {
+        return settings("Choose a valid MicroLab project in Compute Engine.");
+      }
       let reservationId: string | undefined;
       if (remoteTargets.has("pcss_runner") && !policy.runner_id) {
         return settings("Choose an active shared runner in Compute Engine before computing.");
@@ -133,7 +142,7 @@ export async function routeStudyCompute(
       lastIntents.set(api, intents);
       const detail = await api.createRun(handle, {
         name: "Study · revision " + revision,
-        project_id: projectId,
+        ...(projectId == null ? {} : { project_id: projectId }),
         workspace_project_id: sessionId,
         ...(reservationId ? { reservation_id: reservationId } : {}),
         current_study: { session_id: sessionId, scene_revision: revision, request_id: requestId },

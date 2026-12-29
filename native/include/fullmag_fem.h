@@ -433,10 +433,10 @@ typedef struct {
     fullmag_fem_stage_transport_attempt_fn rollback_attempt;
 } fullmag_fem_stage_transport_callback_v1;
 
-/* Canonical typed P1 mesh descriptor. Wire values are stable ABI, not Gmsh IDs. */
-#define FULLMAG_FEM_MESH_DESC_ABI_VERSION 2u
+/* Canonical typed mesh descriptor. Wire values are stable ABI, not Gmsh IDs. */
+#define FULLMAG_FEM_MESH_DESC_ABI_VERSION 3u
 #define FULLMAG_FEM_MESH_DESC_ABI_LAYOUT_FINGERPRINT \
-    "fullmag:fem-mesh-desc:abi:v2:lp64:size232:typed-csr-global-ordinals"
+    "fullmag:fem-mesh-desc:abi:v3:lp64:size264:typed-csr-quadratic-geometry"
 
 #define FULLMAG_FEM_CELL_TET4 1u
 #define FULLMAG_FEM_CELL_PRISM6 2u
@@ -495,6 +495,16 @@ typedef struct {
        when demag PBC is enabled.  Pass NULL / 0 when not applicable. */
     const uint32_t *periodic_boundary_pair_markers;
     uint64_t periodic_boundary_pair_markers_len;
+
+    /* Optional quadratic Tet4 geometry. Both pairs must be NULL/0 for
+       linear geometry. Otherwise include all E edges, even straight and air
+       edges. List zero-based (a,b), a < b, in strict lexicographic order.
+       The corresponding xyz triple is the physical image in metres of the
+       reference edge midpoint (Lagrange geometry, not a field coefficient). */
+    const uint32_t *geometry_edges;
+    uint64_t geometry_edges_len;    /* scalar count = 2E */
+    const double *geometry_points_m;
+    uint64_t geometry_points_m_len; /* scalar count = 3E */
 } fullmag_fem_mesh_desc;
 
 /*
@@ -542,8 +552,8 @@ typedef struct {
     char space_fingerprint[FULLMAG_FEM_MESH_SPACE_PREPARATION_FINGERPRINT_CAPACITY];
 } fullmag_fem_mesh_space_preparation_evidence_v1;
 
-#define FULLMAG_FEM_MESH_ABI_LAYOUT_VERSION 1u
-#define FULLMAG_FEM_MESH_ABI_FIELD_COUNT 30u
+#define FULLMAG_FEM_MESH_ABI_LAYOUT_VERSION 2u
+#define FULLMAG_FEM_MESH_ABI_FIELD_COUNT 34u
 #define FULLMAG_FEM_MESH_ABI_FINGERPRINT_CAPACITY 96u
 #define FULLMAG_FEM_MESH_ABI_RECORD_VERSION 1u
 #define FULLMAG_FEM_MESH_ABI_RECORD_MAGIC_CAPACITY 40u
@@ -908,11 +918,11 @@ typedef struct fullmag_fem_vdw_thermo_llb_ext_v1 {
 
 /* Versioned plan wrapper delivering vdw_thermo_llb_ext BEFORE backend
    material validation, exchange operator assembly, and GPU bootstrap.
-   Exact LP64 size = 1704 bytes, alignment = 8 bytes. */
+   Exact LP64 size = 1736 bytes, alignment = 8 bytes. */
 #define FULLMAG_FEM_PLAN_DESC_V6_ABI_VERSION 6u
 typedef struct fullmag_fem_plan_desc_v6 {
     uint32_t abi_version;                                       /* FULLMAG_FEM_PLAN_DESC_V6_ABI_VERSION */
-    uint32_t struct_size;                                       /* sizeof(fullmag_fem_plan_desc_v6) == 1704 */
+    uint32_t struct_size;                                       /* sizeof(fullmag_fem_plan_desc_v6) == 1736 */
     const fullmag_fem_vdw_thermo_llb_ext_v1 *vdw_thermo_llb_ext;/* nullable => defaults */
     fullmag_fem_plan_desc_v5 base;
 } fullmag_fem_plan_desc_v6;
@@ -1531,8 +1541,8 @@ static_assert(sizeof(fullmag_fem_prepared_closed_loop_binding_v2) == 136, "prepa
 static_assert(sizeof(fullmag_fem_prepared_closed_loop_material_part_v2) == 32, "prepared part ABI");
 static_assert(sizeof(fullmag_fem_prepared_closed_loop_observation_face_v2) == 40, "prepared observation face ABI");
 static_assert(sizeof(fullmag_fem_prepared_closed_loop_observation_v2) == 48, "prepared observation ABI");
-static_assert(sizeof(fullmag_fem_prepared_closed_loop_request_v2) == 608, "prepared request ABI");
-static_assert(sizeof(fullmag_fem_prepared_closed_loop_oersted_request_v2) == 672, "prepared Oersted ABI");
+static_assert(sizeof(fullmag_fem_prepared_closed_loop_request_v2) == 640, "prepared request ABI");
+static_assert(sizeof(fullmag_fem_prepared_closed_loop_oersted_request_v2) == 704, "prepared Oersted ABI");
 static_assert(sizeof(fullmag_fem_prepared_closed_loop_source_snapshot_result_v2) == 1336, "prepared source outer ABI");
 static_assert(offsetof(fullmag_fem_prepared_closed_loop_source_snapshot_result_v2, canonical_balance_certificate_bytes) == 1312, "prepared certificate pointer ABI");
 #endif
@@ -1592,7 +1602,7 @@ typedef struct {
 static_assert(sizeof(fullmag_fem_surface_rt0_work_limits_v1) == 272, "surface limits ABI");
 static_assert(sizeof(fullmag_fem_surface_rt0_tolerances_v1) == 88, "surface tolerances ABI");
 static_assert(sizeof(fullmag_fem_surface_rt0_options_v1) == 368, "surface options ABI");
-static_assert(sizeof(fullmag_fem_prepared_closed_loop_rt0_surface_request_v1) == 1008, "surface request ABI");
+static_assert(sizeof(fullmag_fem_prepared_closed_loop_rt0_surface_request_v1) == 1040, "surface request ABI");
 static_assert(sizeof(fullmag_fem_prepared_closed_loop_rt0_surface_result_v1) == 2072, "surface result ABI");
 static_assert(offsetof(fullmag_fem_prepared_closed_loop_rt0_surface_result_v1, evidence_json) == 1792, "surface evidence pointer ABI");
 #endif
@@ -2574,6 +2584,10 @@ typedef struct {
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_DEMAG_COARSE 3u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI 4u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE 5u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL 6u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON 7u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS 8u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32 9u
 
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK 0x000000F0u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT 4u
@@ -4243,6 +4257,7 @@ FULLMAG_FEM_API int fullmag_fem_get_frequency_domain_modal_abi_layout_v5(
 FULLMAG_FEM_API int fullmag_fem_get_frequency_domain_modal_abi_layout_v6(
     fullmag_fem_frequency_domain_modal_abi_layout_v6 *out_layout
 );
+/* Initialize abi_version and struct_size on entry. Stale buffers are rejected. */
 FULLMAG_FEM_API int fullmag_fem_get_mesh_abi_layout(fullmag_fem_mesh_abi_layout *out_layout);
 FULLMAG_FEM_API int fullmag_fem_prepare_mesh_space_v1(
     const fullmag_fem_mesh_space_preparation_request_v1 *request,
@@ -4376,6 +4391,11 @@ typedef struct fullmag_fem_frequency_domain_linearization_physics_v1 {
     uint32_t struct_size;   /* sizeof(fullmag_fem_frequency_domain_linearization_physics_v1) == 104 */
     uint32_t flags;         /* Reserved, must be 0. */
     uint32_t reserved;      /* Reserved, must be 0. */
+    /* Per-node exchange dual-to-field conversion factor:
+     *   inv_w[u] = |C(u)| / (sum_{v in C(u)} mu_0 * M_{s,v} * V_v)   [m/(A*J)]
+     * where C(u) is the periodic equivalence class of node u (|C(u)| == 1 for interior/open nodes).
+     * Combined with the native periodic seam average (1 / |C(u)|) * sum_{v in C(u)} inv_w[v] * r_v,
+     * this divides the summed class dual residual by the exact total class magnetic moment M_C. */
     const double *exchange_inv_mu0_ms_volume;        /* nullable; len == node_count [m/(A*J)] */
     uint64_t exchange_inv_mu0_ms_volume_len;
     const double *static_h_eff_parallel_a_per_m;     /* nullable; len == node_count [A/m] */
@@ -4405,6 +4425,145 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_v15(
     fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
     const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
     const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
+/* Nonperiodic production CPU P1 only, without DMI. Both arrays are borrowed
+ * for this call and have node_count entries in compact magnetic node order.
+ * Exchange edge stiffness is the signed off-diagonal K_A,ij [J]. Row scales
+ * are 2/(mu0 Ms_i V_i), and the longitudinal shift is m0 dot
+ * (H_ex0 + H_demag0 + H_ani0) [A/m]. The Zeeman block handles H_ext. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    uint64_t row_count,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
+/* Open CPU P1/P2. Same borrowed rows as v1, with physical normalization
+ * also required when exchange is disabled. Pass b = -gamma0 T^T(m0 x h)
+ * in the drive arrays, sum_i w_i |h_i|^2 [A^2 m] on the magnetic domain
+ * (including longitudinal components), and the source phase [rad].
+ * The phase convention is exp(+i omega t). */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v2(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    uint64_t row_count,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
+/* Mapped DG0, current ABI request with full struct_size required.
+ * All four row arrays have row_count entries in the same compact
+ * magnetic order. The observable Ms field is W/V. Pass the original V and W
+ * to validate that both the response and exchange use the same material. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    const double *node_volumes_m3,
+    const double *node_moments_am2,
+    uint64_t row_count,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
+/* Explicit Bernstein two-level CPU preconditioner (code 6), P2/Q2 only.
+ * V, W, exchange scales and longitudinal fields have row_count entries.
+ * Use scalar Ms or a full W/V array. In the compact magnetic order the
+ * first active_vertex_count rows are vertices. For each following row
+ * pass its two compact endpoints a<b in MFEM row order. edge_vertices_len
+ * counts u32 scalars (2 per edge). All pointers are borrowed synchronously.
+ * The caller must bind the map and all arrays to the same validated space. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v4(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    const double *node_volumes_m3,
+    const double *node_moments_am2,
+    uint64_t row_count,
+    uint32_t magnetic_order,
+    uint32_t geometry_order,
+    uint64_t active_vertex_count,
+    const uint32_t *edge_vertices,
+    uint64_t edge_vertices_len,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
+/* Coupled correction on a single mapped, uniform CPU point.
+ * Code 7 selects the P2/P1 cycle. Code 8 selects in-core oneMKL RAS.
+ * v5 retains its 5 GiB correction limit and 1536 MiB block extraction limit.
+ * Caller must revalidate stationarity and supply matching physical callbacks.
+ * Borrow the live backend of the demag callbacks and one full scalar MFEM
+ * index per active row. Preparation copies the free
+ * Poisson blocks before invoking the callbacks. No ownership is transferred. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v5(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    const double *node_volumes_m3,
+    const double *node_moments_am2,
+    uint64_t row_count,
+    uint32_t magnetic_order,
+    uint32_t geometry_order,
+    uint64_t active_vertex_count,
+    const uint32_t *edge_vertices,
+    uint64_t edge_vertices_len,
+    fullmag_fem_backend *poisson_backend,
+    const uint64_t *compact_to_full,
+    uint64_t compact_to_full_len,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
+/* As v5, with a required in-core correction budget in [1, 2^36] bytes.
+ * Only codes 7, 8 and 9 are valid. Code 9 uses one scaled complex FP32
+ * factorization, with the physical operator and GMRES remaining FP64.
+ * The budget covers Poisson block extraction and the coupled correction,
+ * separately from Krylov storage. No implicit default at the C boundary. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v6(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    const double *node_volumes_m3,
+    const double *node_moments_am2,
+    uint64_t row_count,
+    uint32_t magnetic_order,
+    uint32_t geometry_order,
+    uint64_t active_vertex_count,
+    const uint32_t *edge_vertices,
+    uint64_t edge_vertices_len,
+    fullmag_fem_backend *poisson_backend,
+    const uint64_t *compact_to_full,
+    uint64_t compact_to_full_len,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    uint64_t preconditioner_workspace_bytes,
     fullmag_fem_frequency_domain_solve_result *out_result
 );
 
@@ -4605,6 +4764,11 @@ FULLMAG_FEM_API int fullmag_fem_backend_set_thermal_v1(
     uint64_t thermal_seed
 );
 
+/* Bind the first thermal interval of a continuing trajectory before stepping.
+ * Local step and physical clocks remain unchanged. */
+FULLMAG_FEM_API int fullmag_fem_backend_set_thermal_interval_offset_v1(
+    fullmag_fem_backend *handle, uint64_t interval_offset);
+
 /* In-place integrator switch on FEM GPU & FEM CPU without rebuilding operators
  * or reallocating GPU stage buffers. Always permits FULLMAG_FEM_INTEGRATOR_HEUN
  * or any integrator fitting within the pre-allocated RK stage workspace. */
@@ -4668,10 +4832,36 @@ FULLMAG_FEM_API int fullmag_fem_backend_step(
     fullmag_fem_step_stats *out_stats
 );
 
+/* A single RK45 attempt bounded by the physical stage end. The interval must
+ * be positive and shorter than dt_min. A rejected attempt restores state. */
+FULLMAG_FEM_API int fullmag_fem_backend_step_bounded_rk45_stage_end(
+    fullmag_fem_backend *handle,
+    double dt_seconds,
+    fullmag_fem_step_stats *out_stats
+);
+
 FULLMAG_FEM_API int fullmag_fem_backend_relax_step(
     fullmag_fem_backend *handle,
     fullmag_fem_relax_algorithm algorithm,
     fullmag_fem_step_stats *out_stats
+);
+
+/* Full magnetic control order, including zeros on air-only DOFs.
+ * The two count-sized output buffers must be disjoint. */
+FULLMAG_FEM_API int fullmag_fem_backend_copy_mapped_dg0_measures_v1(
+    fullmag_fem_backend *handle,
+    double *out_volumes_m3,
+    double *out_moments_am2,
+    uint64_t count
+);
+
+/* Fresh field evaluation on the current state without advancing time or PG-BB.
+ * On success returns max |m x H| and its Poisson-error upper bound, both A/m.
+ * A successful measurement alone is not a stationarity decision. */
+FULLMAG_FEM_API int fullmag_fem_backend_mapped_dg0_stationarity_v1(
+    fullmag_fem_backend *handle,
+    double *out_max_torque_apm,
+    double *out_upper_apm
 );
 
 FULLMAG_FEM_API int fullmag_fem_backend_set_interrupt_poll(
@@ -4935,6 +5125,17 @@ FULLMAG_FEM_API int fullmag_fem_backend_current_time(
 FULLMAG_FEM_API int fullmag_fem_backend_snapshot_stats(
     fullmag_fem_backend *handle,
     fullmag_fem_step_stats *out_stats
+);
+
+/* Observe CPU stages with reciprocal transport and/or Oersted callbacks.
+ * Supply one independent evaluator for each installed source, NULL otherwise.
+ * These evaluators borrow their user_data only until this call returns. Their
+ * attempt hooks are never invoked. No time, history or stream index advances. */
+FULLMAG_FEM_API int fullmag_fem_backend_snapshot_stats_with_sources_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_step_stats *out_stats,
+    const fullmag_fem_stage_transport_callback_v1 *transport,
+    const fullmag_fem_stage_oersted_callback_v1 *oersted
 );
 
 /* Evaluate the prescribed initial magnetic state without integration. A
@@ -6151,6 +6352,54 @@ FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_piezo_v1(
     double *out_strain,
     double *out_stress,
     uint64_t tensor_capacity);
+
+/* Compact magnetic control DOFs in ascending MFEM order. The sink borrows
+ * the complete symmetric CSR and positive volume weights for one call only. */
+typedef int (*fullmag_fem_rf_rows_sink_v1)(
+    void *user_data, uint64_t n, const double *volume_m3,
+    const int32_t *offsets, const int32_t *columns, const double *stiffness_j,
+    uint64_t nnz);
+/* P1 volume moments (m^3) per curved cell in canonical cell_nodes order.
+ * entries_per_cell: 4 row sums or 10 row-major upper-triangle mass entries.
+ * Includes air. weights_len counts scalars. Only success publishes weights. */
+FULLMAG_FEM_API int fullmag_fem_curved_p1_cell_weights_v1(
+    const fullmag_fem_mesh_desc *mesh, uint32_t entries_per_cell,
+    double *weights_m3, uint64_t weights_len,
+    char *error_buffer, size_t error_buffer_len);
+
+FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v1(
+    const fullmag_fem_mesh_desc *mesh, double exchange_j_per_m,
+    const uint64_t *compact_to_full, uint64_t compact_count, uint64_t full_count,
+    fullmag_fem_rf_rows_sink_v1 sink, void *user_data,
+    char *error_buffer, size_t error_buffer_len);
+
+/* P1 or Bernstein P2 on the same geometry. v1 always requests P2.
+ * full_count is checked against the declared order, including air DOFs.
+ * The scalar stiffness is uniform. Zero cell markers are nonmagnetic. */
+FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
+    const fullmag_fem_mesh_desc *mesh, uint32_t fe_order, double exchange_j_per_m,
+    const uint64_t *compact_to_full, uint64_t compact_count, uint64_t full_count,
+    fullmag_fem_rf_rows_sink_v1 sink, void *user_data,
+    char *error_buffer, size_t error_buffer_len);
+
+/* v3 assembles cellwise DG0 on open quadratic tetrahedra (P1 or P2).
+ * The two material arrays follow all mesh cells in their packed order.
+ * A >= 0 and Ms > 0 on active cells. Both are zero for marker 0.
+ * A single synchronous callback borrows all three outputs together:
+ * geometric volume [m^3], magnetic moment [A m^2] and symmetric CSR [J].
+ * The map must contain exactly the active MFEM indices, strictly ascending.
+ * Callers must discard all outputs on error, including callback rejection. */
+typedef int (*fullmag_fem_rf_rows_sink_v3)(
+    void *user_data, uint64_t n, const double *volume_m3, const double *moment_am2,
+    const int32_t *offsets, const int32_t *columns, const double *stiffness_j,
+    uint64_t nnz);
+FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v3(
+    const fullmag_fem_mesh_desc *mesh, uint32_t fe_order,
+    const double *exchange_j_per_m, uint64_t exchange_count,
+    const double *ms_a_per_m, uint64_t ms_count,
+    const uint64_t *compact_to_full, uint64_t compact_count, uint64_t full_count,
+    fullmag_fem_rf_rows_sink_v3 sink, void *user_data,
+    char *error_buffer, size_t error_buffer_len);
 
 FULLMAG_FEM_API int fullmag_fem_compute_p2_tet4_edge_dofs(
     const fullmag_fem_mesh_desc *mesh,

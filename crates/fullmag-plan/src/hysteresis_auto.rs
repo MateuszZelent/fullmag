@@ -435,8 +435,13 @@ pub fn extract_auto_field_model_input(problem: &ProblemIR, field_axis: [f64; 3])
             CouplingParametersIR::Rkky { j1 } if j1.is_finite() => {
                 max_rkky_j_per_m2 = max_rkky_j_per_m2.max(j1.abs());
             }
-            CouplingParametersIR::InterlayerExchange { j1, j2 } => {
-                let total = j1.abs() + j2.unwrap_or(0.0).abs();
+            // Before geometry resolution, bound the whole piecewise-linear series.
+            // This estimate sizes the field sweep only, never the IEC operator.
+            CouplingParametersIR::InterlayerExchangeTable { ref law, .. } => {
+                max_rkky_j_per_m2 = max_rkky_j_per_m2.max(law.field_scale_bound());
+            }
+            CouplingParametersIR::InterlayerExchange { j1, j2, .. } => {
+                let total = j1.abs() + 2.0 * j2.unwrap_or(0.0).abs();
                 if total.is_finite() {
                     max_rkky_j_per_m2 = max_rkky_j_per_m2.max(total);
                 }
@@ -1076,6 +1081,42 @@ mod tests {
             est.estimated_field_min_mT,
             est.estimated_field_max_mT
         );
+    }
+
+    #[test]
+    fn constant_interlayer_field_scale_matches_table_with_biquadratic_exchange() {
+        let mut ir = py_film_problem([100e-9, 100e-9, 4e-9], false);
+        ir.couplings.push(CouplingIR {
+            coupling_id: "iec".into(),
+            kind: CouplingKindIR::InterlayerExchange,
+            source: CouplingEndpointIR::Surface { object: "lower".into(), selector: "top".into() },
+            target: CouplingEndpointIR::Surface { object: "upper".into(), selector: "bottom".into() },
+            enabled: true,
+            parameters: CouplingParametersIR::InterlayerExchange {
+                j1: -3e-4, j2: Some(-2e-4), binding: None,
+            },
+            capability_policy: CouplingCapabilityPolicyIR::RequireRuntime,
+        });
+        let constant = extract_auto_field_model_input(&ir, [1., 0., 0.]).max_rkky_j_per_m2;
+        assert!((constant - 7e-4).abs() < 1e-18);
+        let point = |d| fullmag_ir::IecTablePointIR {
+            d_m: d, j1: -3e-4, j2: -2e-4, j1_error: None, j2_error: None,
+        };
+        let law = fullmag_ir::IecTableIR {
+            version: "iec_table.v1".into(), series_id: "test".into(),
+            material: "Ru".into(), stack: "test".into(), source: "test".into(),
+            conditions: "test".into(), temperature_k: None, interpolation: "linear".into(),
+            thickness_unit: "m".into(), energy_unit: "J/m2".into(),
+            thickness_uncertainty_m: None, points: vec![point(0.5e-9), point(1e-9)],
+        };
+        ir.couplings[0].parameters = CouplingParametersIR::InterlayerExchangeTable {
+            binding: fullmag_ir::IecBindingIR {
+                version: "table_iec.v1".into(), requested_kind: "interlayer_exchange".into(),
+                spacer: None,
+            },
+            law: Box::new(law),
+        };
+        assert_eq!(extract_auto_field_model_input(&ir, [1., 0., 0.]).max_rkky_j_per_m2, constant);
     }
 
     #[test]

@@ -108,7 +108,8 @@ bool gpu_rk_compute_demag_for_device_stage_with_request(
     const FemGpuComponentField &m,
     cudaStream_t stream,
     const GpuDemagApplyRequest &stage_request,
-    std::string &reason)
+    std::string &reason,
+    bool accept_converged_initial_guess = false)
 {
     if (!ctx.demag.enabled) {
         return true;
@@ -120,7 +121,8 @@ bool gpu_rk_compute_demag_for_device_stage_with_request(
             reinterpret_cast<void *>(stream),
             ctx.poisson_demag.fresh_initial_guess_required,
             false,
-            reason);
+            reason,
+            accept_converged_initial_guess);
         if (computed) {
             ctx.poisson_demag.fresh_initial_guess_required = false;
         }
@@ -164,14 +166,15 @@ bool gpu_rk_compute_demag_for_device_stage(
     cudaStream_t stream,
     double stage_time_s,
     double step_dt_s,
-    std::string &reason)
+    std::string &reason,
+    bool accept_converged_initial_guess)
 {
     GpuDemagApplyRequest stage_request = kRkStageDemagRequest;
     stage_request.has_stage_time = true;
     stage_request.stage_time_s = stage_time_s;
     stage_request.step_dt_s = step_dt_s;
     return gpu_rk_compute_demag_for_device_stage_with_request(
-        ctx, m, stream, stage_request, reason);
+        ctx, m, stream, stage_request, reason, accept_converged_initial_guess);
 }
 
 bool gpu_rk_compute_demag_for_device_stage_fresh(

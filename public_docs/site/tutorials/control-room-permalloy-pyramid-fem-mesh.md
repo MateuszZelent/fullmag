@@ -62,4 +62,8 @@ The counts include the pyramid and the surrounding airbox. They can vary
 between builds. Record the element type and count for each mesh. To check
 convergence, run the same study on both meshes and compare a physical
 quantity such as the relaxed exchange energy. See
-{doc}`/numerical-methods/meshing/refinement`.
+{doc}`/numerical-methods/meshing/refinement`. For a full multi-axis FEM GPU
+hysteresis study on a $200 \times 200 \times 50\ \mathrm{nm}$ Permalloy
+pyramid—including `HysteresisSupervisor`, Voronoi grains, a corner
+`NucleationSpot`, and `SlonczewskiSTT` spin injection—continue to
+{doc}`control-room-pyramid-hysteresis`.

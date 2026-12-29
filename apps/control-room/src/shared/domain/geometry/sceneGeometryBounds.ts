@@ -1,3 +1,4 @@
+import { readWoodpileParams, validateWoodpile, woodpileMetrics } from "./woodpile";
 import {
   computeArray3DWorldBounds,
   parseArray3DGeometry,
@@ -394,6 +395,24 @@ function computeLocalSceneGeometryBoundsMeters(
     const size = asVec3(params.size ?? params.dimensions);
     if (!size) return null;
     return centeredBounds(size, center);
+  }
+
+  if (rawKind === "woodpile") {
+    const p = readWoodpileParams(params);
+    if (validateWoodpile(p)) return null;
+    const { size } = woodpileMetrics(p);
+    const reach = (p.rods_per_layer - 1) * p.pitch / 2 + p.radius;
+    const min: Vec3Tuple = [-size[0] / 2, -size[1] / 2, -size[2] / 2];
+    const max: Vec3Tuple = [size[0] / 2, size[1] / 2, size[2] / 2];
+    if (p.layers > 2) {
+      min[1] = Math.min(min[1], p.stagger - reach);
+      max[1] = Math.max(max[1], p.stagger + reach);
+    }
+    if (p.layers > 3) {
+      min[0] = Math.min(min[0], p.stagger - reach);
+      max[0] = Math.max(max[0], p.stagger + reach);
+    }
+    return makeBounds(min, max);
   }
 
   if (rawKind === "sphere") {

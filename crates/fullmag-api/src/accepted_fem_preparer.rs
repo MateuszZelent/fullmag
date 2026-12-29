@@ -93,7 +93,7 @@ pub(crate) fn prepare_accepted_fem_task(
         };
         let started = std::time::Instant::now();
         retry_preparation_launch_within(
-            std::time::Duration::from_secs(35),
+            preparation_launch_budget(std::env::var("FULLMAG_HOST_LEDGER_PROFILE").ok().as_deref()),
             || {
                 fullmag_session::host_resource_ledger::HostResourceLedger::open_for_current_application(
                     &binding.ledger_root,
@@ -393,7 +393,9 @@ fn publish_prepared_observation(
     else {
         return Ok(());
     };
-    let values = &fem.initial_magnetization;
+    let coefficients = crate::prepared_observation_bundle::prepared_fem_coefficients(fem)
+        .map_err(anyhow::Error::msg)?;
+    let values = coefficients.as_ref();
     let flattened = values.iter().flatten().copied().collect::<Vec<_>>();
     let identity = fullmag_runner::PreparedStateIdentity {
         run_id: target.run_id.to_owned(),
@@ -492,10 +494,29 @@ fn store_prepared_bundle(
     };
     let mut object_refs = Vec::new();
     let mut fields = Vec::new();
-    for field in batch.fields {
+    for mut field in batch.fields {
         // The prepared magnetization is already published by the API.
         if field.quantity_id == "m" || field.role == "airbox" {
             continue;
+        }
+        // This bundle feeds the linear viewport. Its identity still binds
+        // all coefficients and the evaluator used the complete state.
+        if let Some(space) = field.layout.get("p2_magnetization") {
+            let count = field.layout["n_nodes"].as_u64().and_then(|n| usize::try_from(n).ok())
+                .context("missing P2 field size")?;
+            let vertices = space["vertex_count"].as_u64().and_then(|n| usize::try_from(n).ok())
+                .context("missing P2 vertex count")?;
+            if field.n_comp == 0 || count.checked_mul(field.n_comp) != Some(field.values.len())
+                || vertices == 0 || vertices >= count || space["ordering"] != "vertices_then_mfem_edges"
+            {
+                bail!("prepared P2 field does not cover the coefficient domain");
+            }
+            field.values.truncate(vertices * field.n_comp);
+            field.layout = serde_json::json!({
+                "backend": "fem", "location": "node", "node_count": vertices,
+                "sampling": "tet4_vertex_trace", "source_fe_order": 2,
+                "source_coefficient_count": count, "source_map_sha256": space["map_sha256"],
+            });
         }
         let max_read_bytes = (field.values.len() as u64).saturating_mul(8);
         let mut chunks = Vec::new();
@@ -662,6 +683,16 @@ fn retry_preparation_store_writer_busy<T>(operation: impl FnMut() -> Result<T>) 
     fullmag_runtime_control::retry_store_writer_busy(operation)
 }
 
+/// A private Docker DEV ledger may experience prolonged filesystem contention.
+/// Keep the runtime generation, permit and compute sample freshness checks intact.
+fn preparation_launch_budget(profile: Option<&str>) -> std::time::Duration {
+    let seconds = match profile {
+        Some("group-ledger-v1") => 180,
+        _ => 35,
+    };
+    std::time::Duration::from_secs(seconds)
+}
+
 /// Opening the ledger and validating the consumed permit share one deadline.
 /// Drop the ledger before waiting. Native preparation starts after this gate.
 fn retry_preparation_launch_within<L, T>(
@@ -730,6 +761,28 @@ fn produce_native_fem_evidence(
 mod tests {
     use super::*;
     use anyhow::Error;
+
+    #[test]
+    fn preparation_launch_extended_wait_is_limited_to_the_dev_group_ledger() {
+        use std::time::Duration;
+        for profile in [None, Some("host-ledger-v1"), Some("unknown")] {
+            assert_eq!(preparation_launch_budget(profile), Duration::from_secs(35));
+        }
+        let budget = preparation_launch_budget(Some("group-ledger-v1"));
+        assert_eq!(budget, Duration::from_secs(180));
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        retry_preparation_launch_within(
+            budget,
+            || Ok(()),
+            |()| {
+                elapsed.set(Duration::from_secs(40));
+                Ok(())
+            },
+            || elapsed.get(),
+            |_| panic!("a successful validation must not replay"),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn preparation_launch_wait_covers_ledger_open_before_validating_the_permit() {

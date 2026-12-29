@@ -15,6 +15,8 @@
 #include "cpu/mfem/interactions/dmi.hpp"
 #include "cpu/mfem/interactions/dmi_workspace.hpp"
 #include "cpu/mfem/runtime/element_parallel_policy.hpp"
+#include "cpu/mfem/interactions/curved_poisson.hpp"
+#include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
 #include "cpu/mfem/interactions/demag_poisson_runtime.hpp"
 #include "cpu/mfem/interactions/demag_fem_bem_telemetry.hpp"
 #include "cpu/mfem/interactions/demag_poisson.hpp"
@@ -1813,6 +1815,97 @@ std::vector<double> cpu_transfer_vector(const mfem::Vector &value) {
     return std::vector<double>(data, data + value.Size());
 }
 
+// The two cells share a nonlinear parametrization x -> x + a*x*y of face 012.
+// For u=x, the exact magnetic source work is V and the recovered H is -e_x.
+void curved_tet_poisson_transfer_and_bound() {
+    for (int order : {1, 2}) {
+        mfem::Mesh mesh(3, 5, 2, 0, 3);
+        const double vertices[][3] = {
+            {0,0,0}, {1,0,0}, {0,1,0}, {0,0,1}, {0,0,-1}};
+        for (const auto &vertex : vertices) mesh.AddVertex(vertex);
+        int cells[2][4] = {{0,1,2,3}, {0,2,1,4}};
+        mesh.AddTet(cells[0], 7);
+        mesh.AddTet(cells[1], 8);
+        mesh.FinalizeTetMesh(1, 0, true);
+        for (int i = 0; i < mesh.GetNBE(); ++i) mesh.GetBdrElement(i)->SetAttribute(9);
+        mesh.SetAttributes();
+        mesh.SetCurvature(2);
+        constexpr double a = 0.8;
+        mfem::VectorFunctionCoefficient deformation(3,
+            [](const mfem::Vector &x, mfem::Vector &y) {
+                y = x;
+                y[0] += a * x[0] * x[1];
+            });
+        mesh.Transform(deformation);
+        mfem::H1_FECollection state_fec(order, 3, order == 2
+            ? mfem::BasisType::Positive : mfem::BasisType::GaussLobatto);
+        mfem::FiniteElementSpace state_fes(&mesh, &state_fec);
+        fullmag::fem::Context ctx;
+        const auto mask = element_mask_for_attribute(mesh, 7);
+        mixed_poisson_context(ctx, mesh, state_fes, mask);
+        ctx.base_plan.fe_order = order;
+        ctx.mesh.n_nodes = mesh.GetNV();
+        ctx.mesh.magnetization_edge_dofs = state_fes.GetNDofs() - mesh.GetNV();
+        ctx.mfem_device.device_string_override = "cpu";
+        ctx.poisson_demag.robin_beta_mode = 1;
+        constexpr double volume = (4.0 + a) / 24.0;
+        const auto center = fullmag::fem::poisson_curved_centroid(mesh, mask.data(), mask.size());
+        check_near(center[0], (1./24 + a/60 + a*a/360) / volume, 1.e-13, "curved center x");
+        check_near(center[1], (1./24 + a/60) / volume, 1.e-13, "curved center y");
+        check_near(center[2], (1./24 + a/120) / volume, 1.e-13, "curved center z");
+
+        std::string error;
+        check_result(fullmag::fem::context_initialize_poisson(ctx, error), error,
+                     "curved Poisson setup");
+        auto *potential_fes = ctx.poisson_demag.potential_fes;
+        mfem::GridFunction potential(potential_fes);
+        mfem::FunctionCoefficient x([](const mfem::Vector &v) { return v[0]; });
+        potential.ProjectCoefficient(x);
+        mfem::Vector u;
+        potential.GetTrueDofs(u);
+        std::vector<double> m(3u * static_cast<size_t>(state_fes.GetNDofs()), 0.);
+        for (size_t i = 0; i < m.size(); i += 3u) m[i] = 1.;
+        mfem::Vector *rhs = nullptr;
+        check_result(fullmag::fem::assemble_demag_poisson_rhs(ctx, m, rhs, error),
+                     error, "curved cached source");
+        const mfem::Vector cached(*rhs);
+        check_result(fullmag::fem::assemble_demag_poisson_rhs_quadrature(ctx, m, rhs, error),
+                     error, "curved quadrature source");
+        check_cpu_transfer_vectors(cpu_transfer_vector(cached), cpu_transfer_vector(*rhs),
+                                   0.0, "curved source transfer");
+        check_near(cached * u, volume, 1.e-12, "curved source work");
+        std::vector<double> field;
+        double energy = 0.;
+        uint64_t ns = 0;
+        check_result(fullmag::fem::recover_demag_poisson_field(
+            ctx, u, field, energy, m, &ns, error, &cached), error, "curved recovery");
+        check(field.size() == m.size(), "curved recovery size");
+        for (size_t i = 0; i < field.size(); ++i) {
+            const bool active = ctx.mesh.magnetic_node_mask[i/3u] != 0;
+            check_near(field[i], active ? -m[i] : 0., 1.e-11, "curved H = -grad(x)");
+        }
+        fullmag::fem::build_demag_poisson_error_weights(ctx);
+        const auto &inverse = ctx.poisson_demag.error_inverse_diagonal;
+        check(inverse.size() == static_cast<size_t>(u.Size()), "curved error certificate");
+        auto *op = static_cast<mfem::SparseMatrix *>(ctx.poisson_demag.poisson_bc_op);
+        mfem::Vector action(u.Size());
+        for (int sample = 0; sample < 16; ++sample) {
+            double lower = 0.;
+            for (int j = 0; j < u.Size(); ++j) {
+                u[j] = std::cos(0.13 * sample * (j+1));
+                check(inverse[j] > 0. && std::isfinite(inverse[j]), "positive curved weights");
+                lower += u[j] * u[j] / inverse[j];
+            }
+            op->Mult(u, action);
+            check(u * action >= lower, "curved discrete coercivity");
+        }
+        ctx.poisson_demag.robin_beta_mode = 4;
+        fullmag::fem::build_demag_poisson_error_weights(ctx);
+        check(inverse.empty(), "local Robin must not inherit constant-beta certificate");
+        fullmag::fem::context_destroy_poisson(ctx);
+    }
+}
+
 void cpu_fixed_transfers_match_retained_quadrature_and_reuse_setup() {
     for (int mesh_kind = 0; mesh_kind < 4; ++mesh_kind) {
         for (int material_kind = 0; material_kind < 3; ++material_kind) {
@@ -3294,15 +3387,33 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
     check(cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0,
           "managed mixed-P1 GPU Poisson contract requires a CUDA device");
 
-    constexpr std::array<int, 2> realizations = {
-        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
-        FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET};
+    // Every vertex of the unrefined fixture lies on the outer boundary, so its
+    // homogeneous Dirichlet problem has no free DOF and a zero RHS. HYPRE PCG
+    // returns x=0 for a zero RHS without setting its converged flag, and the
+    // validator must then certify independently (one fence). Two refinements
+    // create interior DOFs and exercise a real Dirichlet Krylov solve.
+    struct FixtureCase {
+        int realization;
+        int refinements;
+        bool zero_rhs;
+    };
+    constexpr std::array<FixtureCase, 3> cases = {{
+        {FULLMAG_FEM_DEMAG_AIRBOX_ROBIN, 0, false},
+        {FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET, 2, false},
+        {FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET, 0, true}}};
+    const auto make_fixture_mesh = [](const FixtureCase &fixture) {
+        mfem::Mesh mesh = mixed_prism_pyramid_tet_poisson_mesh();
+        for (int level = 0; level < fixture.refinements; ++level) {
+            mesh.UniformRefinement();
+        }
+        return mesh;
+    };
     struct CpuOracle {
         std::vector<double> magnetization;
         std::vector<double> field;
         double energy = 0.0;
     };
-    std::array<CpuOracle, realizations.size()> cpu_oracles;
+    std::array<CpuOracle, cases.size()> cpu_oracles;
     {
         fullmag::fem::Context uninitialized_context;
         uninitialized_context.poisson_demag.gpu_demag_mode =
@@ -3317,13 +3428,13 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
     }
     // Finish and destroy every CPU workspace before configuring MFEM's
     // process-wide CUDA backend, as the production MFEM entry point does.
-    for (size_t index = 0; index < realizations.size(); ++index) {
-        mfem::Mesh mesh = mixed_prism_pyramid_tet_poisson_mesh();
+    for (size_t index = 0; index < cases.size(); ++index) {
+        mfem::Mesh mesh = make_fixture_mesh(cases[index]);
         mfem::H1_FECollection fixture_fec(1, 3);
         mfem::FiniteElementSpace fixture_fes(&mesh, &fixture_fec);
         fullmag::fem::Context ctx;
-        mixed_poisson_context(ctx, mesh, fixture_fes, {1u, 0u, 0u});
-        ctx.demag.realization = realizations[index];
+        mixed_poisson_context(ctx, mesh, fixture_fes, element_mask_for_attribute(mesh, 7));
+        ctx.demag.realization = cases[index].realization;
         auto &oracle = cpu_oracles[index];
         oracle.magnetization = smooth_magnetization(mesh, 0.2);
         std::string error;
@@ -3333,6 +3444,8 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
                   ctx, oracle.magnetization, oracle.field, oracle.energy,
                   false, nullptr, error),
               error, "mixed CUDA/Hypre CPU oracle solve");
+        check(cases[index].zero_rhs ? oracle.energy == 0.0 : oracle.energy > 0.0,
+              "mixed CUDA/Hypre fixture must be nontrivial unless it is the zero-RHS case");
         fullmag::fem::context_destroy_poisson(ctx);
     }
     int selected_device = 0;
@@ -3342,13 +3455,13 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
                  static_cast<int>(HYPRE_GetError()), selected_device);
     // Device must outlive both GPU cases, including all MFEM/Hypre objects.
     mfem::Device cuda_device("cuda", selected_device);
-    for (size_t index = 0; index < realizations.size(); ++index) {
-    mfem::Mesh mesh = mixed_prism_pyramid_tet_poisson_mesh();
+    for (size_t index = 0; index < cases.size(); ++index) {
+    mfem::Mesh mesh = make_fixture_mesh(cases[index]);
     mfem::H1_FECollection fixture_fec(1, 3);
     mfem::FiniteElementSpace fixture_fes(&mesh, &fixture_fec);
     fullmag::fem::Context ctx;
-    mixed_poisson_context(ctx, mesh, fixture_fes, {1u, 0u, 0u});
-    ctx.demag.realization = realizations[index];
+    mixed_poisson_context(ctx, mesh, fixture_fes, element_mask_for_attribute(mesh, 7));
+    ctx.demag.realization = cases[index].realization;
     const std::vector<double> m_xyz = smooth_magnetization(mesh, 0.2);
     const auto &oracle = cpu_oracles[index];
     check(m_xyz == oracle.magnetization,
@@ -3396,7 +3509,7 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
     ctx.poisson_demag.gpu_demag_mode = FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON;
     ctx.poisson_demag.gpu_solver_strategy = fullmag::fem::GpuDemagSolverStrategy::CgAmg;
     std::fprintf(stderr, "mixed CUDA/Hypre before device policy: hypre_error=%d bc=%d\n",
-                 static_cast<int>(HYPRE_GetError()), realizations[index]);
+                 static_cast<int>(HYPRE_GetError()), cases[index].realization);
     const bool gpu_initialized = fullmag::fem::gpu_demag_poisson_initialize(ctx, error);
     if (!gpu_initialized) {
         const auto policy = fullmag::fem::configure_hypre_cuda_device_policy();
@@ -3513,7 +3626,8 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
               gpu_workspace->warm_start_count == 1u,
           "mixed-P1 GPU Poisson build/upload/setup/fresh/warm counters must each be one");
     // Hot-stage RK Krylov solve on already-converged potential: zero host
-    // control fences and 0-iteration Euclidean two-norm warm-start short-circuit.
+    // control fences when HYPRE reports convergence. The zero-RHS case has no
+    // such report and must fail closed into exactly one certification fence.
     {
         fullmag::fem::GpuDemagApplyRequest rk_req{};
         rk_req.reset_initial_solution = false;
@@ -3535,17 +3649,22 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
         check(cudaDeviceSynchronize() == cudaSuccess,
               "mixed-P1 IntermediateRkStage sync");
         const auto rk_after = fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        const uint64_t expected_fences = cases[index].zero_rhs ? 1u : 0u;
         check(rk_after.hot_loop_control_scalar_host_sync_count -
                       rk_before.hot_loop_control_scalar_host_sync_count ==
-                  0u &&
+                  expected_fences &&
                   rk_after.hot_loop_control_scalar_d2h_bytes -
                       rk_before.hot_loop_control_scalar_d2h_bytes ==
-                      0u,
-              "mixed-P1 converged IntermediateRkStage Krylov solve must execute zero control fences");
+                      expected_fences * 2u * sizeof(double),
+              cases[index].zero_rhs
+                  ? "mixed-P1 zero-RHS IntermediateRkStage solve must certify with exactly one control fence"
+                  : "mixed-P1 converged IntermediateRkStage Krylov solve must execute zero control fences");
         std::fprintf(
             stderr,
-            "mixed_p1_gpu_warm_start_iters: bc=%d warm=%d residual=%.17g\n",
+            "mixed_p1_gpu_warm_start_iters: bc=%d zero_rhs=%d dofs=%u warm=%d residual=%.17g\n",
             ctx.demag.realization,
+            cases[index].zero_rhs ? 1 : 0,
+            ctx.mesh.n_nodes,
             ctx.poisson_demag.last_iterations,
             ctx.poisson_demag.last_residual);
         check(ctx.poisson_demag.last_iterations <= 1,
@@ -5568,6 +5687,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--wave2-gpu-poisson-only") {
 #if FULLMAG_HAS_MFEM_STACK
+        run_contract_case("curved_tet_poisson_transfer_and_bound", curved_tet_poisson_transfer_and_bound);
         run_contract_case("element_evaluation_thread_requests_preserve_p2_recovery_and_dmi", element_evaluation_thread_requests_preserve_p2_recovery_and_dmi);
 #endif
 #if FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME && defined(MFEM_USE_MPI)
@@ -5600,6 +5720,7 @@ int main(int argc, char **argv) {
     run_contract_case("sharp_ms_demag_rhs_uses_typed_element_accessor", sharp_ms_demag_rhs_uses_typed_element_accessor);
 #if FULLMAG_HAS_MFEM_STACK
     run_contract_case("sharp_ms_demag_rhs_matches_elementwise_p1_gradient_oracle", sharp_ms_demag_rhs_matches_elementwise_p1_gradient_oracle);
+    run_contract_case("curved_tet_poisson_transfer_and_bound", curved_tet_poisson_transfer_and_bound);
     run_contract_case("element_evaluation_thread_requests_preserve_p2_recovery_and_dmi", element_evaluation_thread_requests_preserve_p2_recovery_and_dmi);
     run_contract_case("cpu_fixed_transfers_match_retained_quadrature_and_reuse_setup", cpu_fixed_transfers_match_retained_quadrature_and_reuse_setup);
     run_contract_case("cpu_fixed_transfers_refuse_budget_without_changing_quadrature", cpu_fixed_transfers_refuse_budget_without_changing_quadrature);

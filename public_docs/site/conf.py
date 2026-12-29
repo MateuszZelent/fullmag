@@ -125,6 +125,7 @@ html_js_files = [
     "interactive-dispersion-figures.js",
     "interactive-mc-fmr-figures.js",
     "interactive-hysteresis-figures.js",
+    "interactive-pyramid-hysteresis-figures.js",
 ]
 
 page_last_modified_label = "Last changes:"

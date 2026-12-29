@@ -190,6 +190,24 @@ export type Field3dInvarianceKind =
   | "zero_mean_gauge"
   | "u1_complex_phase";
 
+/** Looser or tighter limits for evidence produced by one discretization. */
+export interface AssertionLimitOverrides {
+  readonly fdm?: Readonly<Record<string, number>>;
+  readonly fem?: Readonly<Record<string, number>>;
+}
+
+export interface SweepPointConfig {
+  readonly label: string;
+  readonly value: number;
+}
+
+/** Refinement levels that belong to the test definition, ordered coarse to fine. */
+export interface ManifestSweep {
+  readonly param_name: string;
+  readonly param_unit?: string;
+  readonly points: readonly SweepPointConfig[];
+}
+
 export interface NumericCloseAssertion {
   readonly assertion_id: string;
   readonly step_id: string;
@@ -214,6 +232,7 @@ export interface NumericCloseAssertion {
   readonly unit: string;
   readonly atol: number;
   readonly rtol: number;
+  readonly discretization_limits?: AssertionLimitOverrides;
   readonly description?: string;
 }
 
@@ -237,6 +256,7 @@ export interface ParityCloseAssertion {
   readonly unit: string;
   readonly atol: number;
   readonly rtol: number;
+  readonly discretization_limits?: AssertionLimitOverrides;
   readonly description?: string;
 }
 
@@ -256,6 +276,7 @@ export interface SeriesCloseAssertion {
   readonly min_domain_coverage?: number | null;
   readonly tolerance_profile?: ToleranceProfileId;
   readonly apply_on_sweep?: SweepApplicationScope;
+  readonly discretization_limits?: AssertionLimitOverrides;
   readonly description?: string;
 }
 
@@ -281,6 +302,7 @@ export interface Field3dCloseAssertion {
   readonly retain_raw_field_archive?: "on_failure" | "always" | "never";
   readonly tolerance_profile?: ToleranceProfileId;
   readonly apply_on_sweep?: SweepApplicationScope;
+  readonly discretization_limits?: AssertionLimitOverrides;
   readonly description?: string;
 }
 
@@ -296,6 +318,7 @@ export interface ConvergenceOrderAssertion {
   readonly noise_floor?: number | null;
   readonly max_finest_error?: number | null;
   readonly max_gci_fine?: number | null;
+  readonly discretization_limits?: AssertionLimitOverrides;
   readonly description?: string;
 }
 
@@ -398,6 +421,7 @@ export interface ScenarioManifestV1 {
   readonly functional_verdict?: FunctionalVerdict;
   readonly visual_hygiene?: VisualHygieneVerdict;
   readonly inputs: readonly ScenarioInputRef[];
+  readonly default_sweep?: ManifestSweep;
   readonly steps: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
 }
@@ -439,6 +463,7 @@ export interface ScenarioDraftInput {
   readonly functional_verdict?: FunctionalVerdict | null;
   readonly visual_hygiene?: VisualHygieneVerdict | null;
   readonly inputs?: readonly ScenarioInputRef[];
+  readonly default_sweep?: ManifestSweep | null;
   readonly steps?: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
   readonly source_commit?: string | null;
@@ -1828,6 +1853,7 @@ export interface CiIngestRunResponse {
 }
 
 export interface DeclarativeCatalogEntry {
+  readonly default_sweep?: ManifestSweep | null;
   readonly scenario_id: string;
   readonly title: string;
   readonly goal: string;

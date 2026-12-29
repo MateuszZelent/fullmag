@@ -77,6 +77,8 @@ import type {
 } from "../api/apiTypes";
 import type { CommandContext, CommandResult } from "../commands/commandTypes";
 import type { CommandActiveResource } from "../commands/commandTypes";
+import { sceneDocumentPayload } from "../authoring/sceneDocumentPayload";
+import { exportReport, restoreReport } from "../persistence/skyrmionWorkspace";
 import type { CommandContribution } from "../commands/commandTypes";
 import {
   assertCurrentSessionScope,
@@ -3447,7 +3449,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         profile: "resume",
         ...(targetPath ? { target_path: targetPath } : {}),
         save_to_source: true,
-        ui_state: exportControlRoomUiState(context),
+        ui_state: { ...exportControlRoomUiState(context), ...exportReport(context.api.getActiveSessionId?.() ?? null, true) },
       }, sessionRequestOptions(context));
       const obsolete = obsoleteSessionResult(context);
       if (obsolete) return obsolete;
@@ -3468,9 +3470,9 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       };
     },
   },
-  {
-    id: "study.export-state",
-    title: "Export State",
+  ...(["resume", "compact"] as const).map((profile): CommandContribution => ({
+    id: profile === "resume" ? "study.export-state" : "study.export-without-results",
+    title: profile === "resume" ? "Save Workspace" : "Save without results",
     category: "Study",
     group: "study-recovery",
     scope: "runtime",
@@ -3482,13 +3484,36 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       }
 
       assertCurrentSessionScope(context);
+      const ui = { ...exportControlRoomUiState(context), ...exportReport(context.api.getActiveSessionId?.() ?? null, profile !== "compact") };
+      if (profile === "compact") {
+        // Session imports are read-only. Save an editable project without run history instead.
+        const projects = context.api.persistence.projects;
+        const scene = sceneDocumentPayload(await context.api.model.scene(sessionRequestOptions(context)));
+        assertCurrentSessionScope(context);
+        scene.editor = { ...(scene.editor as JsonObject), workspace_ui: ui };
+        const name = context.projectDocument?.getSnapshot().resource?.name ?? "Fullmag";
+        const fresh = await projects.create({ name });
+        if (!fresh.archive_base64) throw new Error("Missing project archive.");
+        const copy = await projects.authoringUpdate({
+          archive_base64: fresh.archive_base64,
+          display_name: name + ".fms",
+          expected_project_id: fresh.project_id,
+          expected_revision: fresh.revision,
+          scene_document: scene,
+        });
+        const obsolete = obsoleteSessionResult(context);
+        if (obsolete) return obsolete;
+        if (!copy.archive_base64) throw new Error("Missing model archive.");
+        maybeDownloadFmsExport(name + "-model.fms", copy.archive_base64);
+        return { status: "completed", message: "Project exported without results." };
+      }
       const targetPath = resolveSessionSaveTarget(context.input);
       if (targetPath) {
         const saved = await context.api.persistence.exports.create({
-          profile: "resume",
+          profile,
           target_path: targetPath,
           save_to_source: true,
-          ui_state: exportControlRoomUiState(context),
+          ui_state: ui,
         }, sessionRequestOptions(context));
         const obsolete = obsoleteSessionResult(context);
         if (obsolete) return obsolete;
@@ -3501,8 +3526,8 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         };
       }
       const response = await context.api.persistence.exports.create({
-        profile: "resume",
-        ui_state: exportControlRoomUiState(context),
+        profile,
+        ui_state: ui,
       }, sessionRequestOptions(context));
       const obsolete = obsoleteSessionResult(context);
       if (obsolete) return obsolete;
@@ -3517,7 +3542,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         status: "completed",
       };
     },
-  },
+  })),
   {
     id: "study.import-state",
     title: "Restore Runtime State",
@@ -3769,7 +3794,8 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           status: "pending",
         };
       }
-      applyControlRoomUiState(context, response.ui_state);
+      restoreReport(response.session_id, response.ui_state);
+      applyControlRoomUiState(context, response.ui_state, response.session_id);
       invalidateImportedSessionResources(context, response.session_id);
 
       return {

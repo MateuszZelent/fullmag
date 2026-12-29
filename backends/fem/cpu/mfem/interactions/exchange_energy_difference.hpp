@@ -36,6 +36,7 @@ relaxation::EnergyDifference exchange_energy_difference(
     const std::vector<double> &base_m_xyz,
     const std::vector<double> &trial_m_xyz,
     bool allow_interrupt,
-    std::string &error);
+    std::string &error,
+    bool compensated = false);
 
 } // namespace fullmag::fem

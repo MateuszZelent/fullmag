@@ -11,6 +11,8 @@ import {
 } from "@/modules/inspector/panels/antenna/MicrostripGeometryEditorModel";
 
 import {
+  DATA_DOMAIN_META_PATH,
+  DATA_DOMAIN_TOPOLOGY_PATH,
   MESHING_BUILDS_CURRENT_PATH,
   MESHING_BUILDS_PATH,
   MESHING_CAPABILITIES_PATH,
@@ -283,6 +285,90 @@ describe("geometry lifecycle command contributions", () => {
     expect(resources.getRevision(MODEL_GEOMETRY_VALIDATION_PATH)).toBeNull();
     expect(resources.getRevision(MODEL_GEOMETRY_DIAGNOSTICS_PATH)).toBeNull();
     expect(resources.getRevision(MODEL_READINESS_PATH)).toBeNull();
+  });
+
+  it("activates 3D and opens Mesh Edge for an editable owner even without a current selection", async () => {
+    const registry = registryWithLifecycleCommands();
+    const selection = new SelectionController(new EventBus<KernelEventMap>());
+    const layout = { setPanelVisible: vi.fn(), setActiveViewportMainModule: vi.fn() };
+    const context: CommandContext = {
+      selection, source: "test", layout: layout as never,
+      resourceData: { ...sessionStatus("fem"), [MODEL_SCENE_PATH]: {
+        objects: [{id:"air", role:"airbox"}, {id:"box", role:"magnet", name:"Body"}],
+      } },
+    };
+    expect(registry.isEnabled("mesh.edge", { ...context, resourceData: sessionStatus("fdm") })).toBe(false);
+    await registry.execute("mesh.edge", context);
+    expect(layout.setActiveViewportMainModule).toHaveBeenCalledWith("viewport-3d");
+    expect(selection.get()).toMatchObject({ kind: "object.mesh", objectId: "box",
+      ref: { initialMeshTab: "refinement", cadRequest: expect.any(String) } });
+    const first = selection.get().ref;
+    await registry.execute("mesh.edge", context);
+    expect(selection.get().ref).not.toEqual(first);
+  });
+
+  it("allows CAD Edge preview with authored FEM before the solver lane is resolved", async () => {
+    const registry = registryWithLifecycleCommands();
+    const selection = new SelectionController(new EventBus<KernelEventMap>());
+    const status = sessionStatus("fem")[SESSION_STATUS_RESOURCE_KEY];
+    const lane = status.capabilities.active_lane;
+    const context: CommandContext = {
+      selection,
+      source: "test",
+      resourceData: {
+        [SESSION_STATUS_RESOURCE_KEY]: {
+          ...status,
+          capabilities: { active_lane: { ...lane, resolved: null, operations: {
+            ...lane.operations,
+            shared_mesh_build: { ...lane.operations.shared_mesh_build, state: "stale" },
+          } } },
+        },
+        [MODEL_SCENE_PATH]: { objects: [{ id: "box", role: "magnet" }] },
+      },
+    };
+    expect(registry.isEnabled("mesh.edge", context)).toBe(true);
+    expect(await registry.execute("mesh.edge", context)).toMatchObject({ status: "completed" });
+    expect(selection.get()).toMatchObject({ kind: "object.mesh", objectId: "box" });
+    expect(registry.isEnabled("mesh.build-shared-domain", context)).toBe(false);
+  });
+
+  it("uses actual FEM mesh command readiness while the solver lane is unresolved", () => {
+    const registry = registryWithLifecycleCommands();
+    const status = sessionStatus("fem")[SESSION_STATUS_RESOURCE_KEY];
+    const lane = status.capabilities.active_lane;
+    const context: CommandContext = {
+      source: "test",
+      resourceData: {
+        [SESSION_STATUS_RESOURCE_KEY]: {
+          ...status,
+          capabilities: {
+            active_lane: {
+              ...lane,
+              resolved: null,
+              operations: {
+                ...lane.operations,
+                shared_mesh_build: { ...lane.operations.shared_mesh_build, state: "stale" },
+              },
+            },
+          },
+        },
+      },
+    };
+    const withQueue = (enabled: boolean, canAccept = true): CommandContext => ({
+      ...context,
+      resourceData: {
+        ...context.resourceData,
+        [SIMULATION_COMMANDS_PATH]: {
+          can_accept_commands: canAccept,
+          runtime_controls: [{ kind: "mesh_build", enabled, reason: enabled ? null : "Build in progress." }],
+        },
+      },
+    });
+    const id = "mesh.build-shared-domain";
+    expect(registry.isEnabled(id, context)).toBe(false);
+    expect(registry.isEnabled(id, withQueue(true))).toBe(true);
+    expect(registry.isEnabled(id, withQueue(false))).toBe(false);
+    expect(registry.isEnabled(id, withQueue(true, false))).toBe(false);
   });
 
   it("submits selected-object mesh builds through the command registry", async () => {
@@ -643,6 +729,7 @@ describe("geometry lifecycle command contributions", () => {
       compute_quality: true,
       per_element_quality: true,
       quality_refinement: {
+        generation_id: "gen-ranked",
         element_index: 7,
         kind: "worst_element_box",
         metric: "gamma",
@@ -687,7 +774,7 @@ describe("geometry lifecycle command contributions", () => {
           commands: { submit, detail },
         } as never,
         resources,
-        resourceData: sessionStatus("fem"),
+        resourceData: { ...sessionStatus("fem"), [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: { generation_id: "gen-ranked" } },
         source: "test",
       },
       { elementIndex: 7, meshOptions },
@@ -714,6 +801,33 @@ describe("geometry lifecycle command contributions", () => {
     expect(
       resources.getRevision(MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH),
     ).toBe(3);
+  });
+
+  it.each([undefined, "gen-obsolete"])("blocks an unbound or stale quality refinement (%s)", async (generation_id) => {
+    const registry = registryWithLifecycleCommands();
+    const submit = vi.fn();
+    const context: CommandContext = {
+      api: { commands: { submit } } as never, source: "test",
+      resourceData: { ...sessionStatus("fem"), [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: { generation_id: "gen-current" } },
+      input: { meshOptions: { quality_refinement: { generation_id } } },
+    };
+    expect(registry.isEnabled("mesh.refine-worst-quality-element", context)).toBe(false);
+    await registry.execute("mesh.refine-worst-quality-element", context, context.input);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("rejects a changed ranking while waiting for confirmation instead of rebinding the old element", async () => {
+    const registry = registryWithLifecycleCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const submit = vi.fn();
+    const manifest = { generation_id: "g1" };
+    bus.on("mesh:build-confirm-requested", () => { manifest.generation_id = "g2"; });
+    const result = await registry.execute("mesh.refine-worst-quality-element", {
+      api: { commands: { submit } } as never, bus, source: "test",
+      resourceData: { ...sessionStatus("fem"), [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: manifest },
+    }, { meshOptions: { quality_refinement: { generation_id: "g1", element_index: 42 } } });
+    expect(result.status).toBe("failed");
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it("uses the FEM capability resource to gate quality refinement", () => {
@@ -1850,6 +1964,10 @@ describe("geometry lifecycle command contributions", () => {
     const bus = new EventBus<KernelEventMap>();
     const resources = new ResourceInvalidationController(bus);
     resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, 7);
+    // The previous scene has a higher revision than the next mesh.
+    // No websocket notification is delivered during this build.
+    resources.invalidate(DATA_DOMAIN_META_PATH, 41);
+    resources.invalidate(DATA_DOMAIN_TOPOLOGY_PATH, 41);
     const confirmations = vi.fn();
     bus.on("mesh:build-confirm-requested", confirmations);
     const submit = vi.fn(async () => ({ accepted: true, command_id: "cmd-resume" }));
@@ -1867,12 +1985,15 @@ describe("geometry lifecycle command contributions", () => {
       commandId: "cmd-resume", observation: "waiting", status: "pending",
     });
     expect(detail).toHaveBeenCalledOnce();
+    expect(resources.getRevision(DATA_DOMAIN_TOPOLOGY_PATH)).toBe(41);
     expect(await resumeMeshBuildObservation(context)).toEqual({
       commandId: "cmd-resume", status: "completed",
     });
     expect(submit).toHaveBeenCalledOnce();
     expect(confirmations).toHaveBeenCalledOnce();
     expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(8);
+    expect(resources.getRevision(DATA_DOMAIN_META_PATH)).toBe("mesh-completion:cmd-resume:8");
+    expect(resources.getRevision(DATA_DOMAIN_TOPOLOGY_PATH)).toBe("mesh-completion:cmd-resume:8");
   });
 
   it("preserves mesh resource generations after an authoritative failed build", async () => {
@@ -1951,8 +2072,9 @@ describe("geometry lifecycle command contributions", () => {
       const submit = vi.fn();
       expect(await registry.execute(commandId, {
         api: { commands: { submit } } as never, selection,
-        resourceData: sessionStatus("fem"), source: "test",
-      }, { meshOptions: { compute_quality: true } })).toEqual({ status: "cancelled" });
+        resourceData: { ...sessionStatus("fem"), [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: { generation_id: "gen-current" } },
+        source: "test",
+      }, { meshOptions: { compute_quality: true, quality_refinement: { generation_id: "gen-current" } } })).toEqual({ status: "cancelled" });
       expect(submit).not.toHaveBeenCalled();
     },
   );
@@ -2509,6 +2631,7 @@ describe("geometry lifecycle command contributions", () => {
       source: "test",
     };
     expect(registry.isEnabled("geometry.add-box", fdmContext)).toBe(true);
+    expect(registry.isEnabled("geometry.add-woodpile", fdmContext)).toBe(false);
     expect(registry.isEnabled("geometry.add-cylinder", fdmContext)).toBe(false);
     expect(registry.isEnabled("geometry.add-sphere", fdmContext)).toBe(false);
     expect(primitiveCapabilityDisabled(fdmContext, "box")).toBe(false);
@@ -2525,6 +2648,7 @@ describe("geometry lifecycle command contributions", () => {
       },
       source: "test",
     };
+    expect(registry.isEnabled("geometry.add-woodpile", femContext)).toBe(true);
     expect(registry.isEnabled("geometry.add-cylinder", femContext)).toBe(true);
     expect(registry.isEnabled("geometry.add-sphere", femContext)).toBe(false);
     expect(csgCapabilityDisabled(femContext, "difference")).toBe(false);

@@ -99,6 +99,7 @@ fn output_name(output: &OutputIR) -> String {
         OutputIR::FrequencyResponseOutput { .. } => "frequency_response".into(),
         OutputIR::EigenDiagnostics { .. } => "eigen_diagnostics".into(),
         OutputIR::SaveQuantity { quantity_id, .. } => quantity_id.clone(),
+        OutputIR::TextureMonitor(monitor) => format!("texture_monitor:{}", monitor.monitor_id),
     }
 }
 

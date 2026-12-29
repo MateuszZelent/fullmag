@@ -95,6 +95,9 @@ fn output_field_was_sampled_at(
 }
 
 fn record_accepted_step_autosave_fields(
+    plan: &FdmMultilayerPlanIR,
+    contexts: &[LayerContext],
+    backend: &NativeFdmBackend,
     names: &[String],
     observables: &StateObservables,
     step: u64,
@@ -105,6 +108,12 @@ fn record_accepted_step_autosave_fields(
 ) -> Result<(), RunError> {
     for name in names {
         if output_field_was_sampled_at(name, time, field_schedules) {
+            continue;
+        }
+        if let Some(snapshot) = native_multilayer_spatial_output(
+            plan, contexts, backend, observables, name, step, time, solver_dt,
+        )? {
+            artifacts.record_field_snapshot(snapshot)?;
             continue;
         }
         artifacts.record_field_snapshot(FieldSnapshot {
@@ -2311,25 +2320,28 @@ fn prescribed_mode(plan: &FdmMultilayerPlanIR) -> bool {
     plan.elastodynamics.as_ref().is_some_and(|p| p.mode == fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
 }
 
-fn prescribed_multilayer_output(plan: &FdmMultilayerPlanIR, contexts: &[LayerContext], backend: &NativeFdmBackend,
+fn native_multilayer_spatial_output(plan: &FdmMultilayerPlanIR, contexts: &[LayerContext], backend: &NativeFdmBackend,
     observables: &StateObservables, name: &str, step: u64, time: f64, dt: f64) -> Result<Option<FieldSnapshot>, RunError> {
-    if matches!(name, "H_mel" | "eden_mel") {
+    if prescribed_mode(plan) && matches!(name, "H_mel" | "eden_mel") {
         return super::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(backend,
             plan.elastodynamics.as_ref().expect("prescribed plan"), observables.magnetization.len(), name, step, time, dt).map(Some);
     }
-    if name != "eden_total" { return Ok(None); }
-    Ok(Some(FieldSnapshot { name: name.into(), step, time, solver_dt: dt, component_count: 1,
-        component_order: "scalar".into(), location: "sample".into(), scope: "full".into(),
-        revision: step.saturating_add(1), values: accepted_multilayer_scalar_field(plan, contexts, observables, name)? }))
+    if !matches!(name, "eden_ex" | "eden_total") {
+        return Ok(None);
+    }
+    let values = accepted_multilayer_scalar_field(plan, contexts, observables, name)?;
+    Ok(Some(FieldSnapshot::spatial_scalar(name, step, time, dt, values)))
 }
 
-fn record_native_prescribed_due_fields(plan: &FdmMultilayerPlanIR, contexts: &[LayerContext], backend: &NativeFdmBackend,
+fn record_native_multilayer_due_fields(plan: &FdmMultilayerPlanIR, contexts: &[LayerContext], backend: &NativeFdmBackend,
     observables: &StateObservables, step: u64, time: f64, dt: f64, schedules: &mut [crate::schedules::OutputSchedule],
     artifacts: &mut ArtifactRecorder) -> Result<(), RunError> {
-    if !prescribed_mode(plan) { return record_due_fields(observables, step, time, dt, schedules, artifacts); }
+    if !prescribed_mode(plan) && !schedules.iter().any(|s| matches!(s.name.as_str(), "eden_ex" | "eden_total")) {
+        return record_due_fields(observables, step, time, dt, schedules, artifacts);
+    }
     for schedule in schedules {
         if !is_due(time, schedule.next_time) { continue; }
-        if let Some(snap) = prescribed_multilayer_output(plan, contexts, backend, observables, &schedule.name, step, time, dt)? {
+        if let Some(snap) = native_multilayer_spatial_output(plan, contexts, backend, observables, &schedule.name, step, time, dt)? {
             artifacts.record_field_snapshot(snap)?;
             advance_due_schedules(std::slice::from_mut(schedule), time);
         } else {
@@ -2440,7 +2452,7 @@ fn execute_native_device_resident_cuda_multilayer(
             &mut transfer_counters,
         )?;
         let initial_stats = make_step_stats(0, 0.0, 0.0, 0, &initial_observables);
-        record_native_prescribed_due_fields(plan, &contexts, &backend,
+        record_native_multilayer_due_fields(plan, &contexts, &backend,
             &initial_observables,
             0,
             0.0,
@@ -2449,6 +2461,9 @@ fn execute_native_device_resident_cuda_multilayer(
             &mut artifacts,
         )?;
         record_accepted_step_autosave_fields(
+            plan,
+            &contexts,
+            &backend,
             &initial_autosave_fields,
             &initial_observables,
             0,
@@ -2579,7 +2594,7 @@ fn execute_native_device_resident_cuda_multilayer(
             advance_due_schedules(&mut scalar_schedules, stats.time);
         }
         if let Some(observables) = observables.as_ref() {
-            record_native_prescribed_due_fields(plan, &contexts, &backend,
+            record_native_multilayer_due_fields(plan, &contexts, &backend,
                 observables,
                 stats.step,
                 stats.time,
@@ -2588,6 +2603,9 @@ fn execute_native_device_resident_cuda_multilayer(
                 &mut artifacts,
             )?;
             record_accepted_step_autosave_fields(
+                plan,
+                &contexts,
+                &backend,
                 &autosave_fields,
                 observables,
                 stats.step,
@@ -2772,13 +2790,14 @@ fn execute_native_device_resident_cuda_multilayer(
         {
             continue;
         }
-        if prescribed_mode(plan) {
-            if let Some(obs) = final_observables.as_ref() {
-                if let Some(snap) = prescribed_multilayer_output(plan, &contexts, &backend, obs, &schedule.name, final_stats.step, final_stats.time, final_stats.dt)? {
-                    artifacts.record_field_snapshot(snap)?;
-                    schedule.last_sampled_time = Some(final_stats.time);
-                    continue;
-                }
+        if let Some(obs) = final_observables.as_ref() {
+            if let Some(snap) = native_multilayer_spatial_output(
+                plan, &contexts, &backend, obs, &schedule.name,
+                final_stats.step, final_stats.time, final_stats.dt,
+            )? {
+                artifacts.record_field_snapshot(snap)?;
+                schedule.last_sampled_time = Some(final_stats.time);
+                continue;
             }
         }
         artifacts.record_field_snapshot(FieldSnapshot {
@@ -2809,6 +2828,9 @@ fn execute_native_device_resident_cuda_multilayer(
             }),
         })?;
         record_accepted_step_autosave_fields(
+            plan,
+            &contexts,
+            &backend,
             &final_autosave_fields,
             observables,
             final_stats.step,
@@ -3380,7 +3402,6 @@ fn snapshot_native_multilayer_observables(
         };
 
         let cell_volume = context.problem.cell_size.volume();
-        let ms = context.problem.material.saturation_magnetisation;
         let mtj_exchange_energy = mtj_accum
             .as_ref()
             .map_or(0.0, |acc| acc.exchange_energy_delta_j[layer_index]);
@@ -3390,19 +3411,22 @@ fn snapshot_native_multilayer_observables(
         let local_exchange_energy = m
             .iter()
             .zip(h_ex.iter())
-            .map(|(m, h)| -0.5 * MU0 * ms * cell_volume * dot(*m, *h))
+            .enumerate()
+            .map(|(cell, (m, h))| -0.5 * MU0 * context.problem.ms_at(cell) * cell_volume * dot(*m, *h))
             .sum::<f64>()
             + mtj_exchange_energy;
         let local_demag_energy = m
             .iter()
             .zip(h_demag.iter())
-            .map(|(m, h)| -0.5 * MU0 * ms * cell_volume * dot(*m, *h))
+            .enumerate()
+            .map(|(cell, (m, h))| -0.5 * MU0 * context.problem.ms_at(cell) * cell_volume * dot(*m, *h))
             .sum::<f64>();
         // Non-variational Oersted H_oe MUST NEVER enter conservative external/total energy.
         let local_external_energy = m
             .iter()
             .zip(h_ext.iter())
-            .map(|(m, h)| -MU0 * ms * cell_volume * dot(*m, *h))
+            .enumerate()
+            .map(|(cell, (m, h))| -MU0 * context.problem.ms_at(cell) * cell_volume * dot(*m, *h))
             .sum::<f64>();
         // Local energies must not call problem.observe(): that convenience
         // method constructs a CPU FFT/Newell workspace even with demag off.
@@ -4467,6 +4491,27 @@ fn accepted_multilayer_scalar_field(
         return Err(RunError {
             message: "accepted CUDA multilayer scalar map does not cover the complete M carrier".into(),
         });
+    }
+    if matches!(quantity, "eden_ex" | "eden_total") && !plan.interlayer_couplings.is_empty() {
+        let mut start = 0;
+        let mut views = Vec::with_capacity(contexts.len());
+        for (layer, context) in plan.layers.iter().zip(contexts) {
+            let end = start + layer.initial_magnetization.len();
+            views.push(MtjLayerView {
+                magnetization: &observables.magnetization[start..end],
+                active_mask: context.problem.active_mask.as_deref(),
+                ms_scalar: context.problem.material.saturation_magnetisation,
+                ms_field: context.problem.ms_field.as_deref(),
+                cell_volume_m3: context.problem.cell_size.volume(),
+            });
+            start = end;
+        }
+        let density = crate::fdm::cpu::multilayer_reference::interlayer_energy_density(
+            &views, &plan.interlayer_couplings,
+        );
+        for (value, interface) in values.iter_mut().zip(density.iter().flatten()) {
+            *value += interface;
+        }
     }
     Ok(values)
 }

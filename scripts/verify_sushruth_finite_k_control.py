@@ -123,7 +123,8 @@ def read_trajectory(store, quantity):
     array = zarr.open_group(str(root), mode="r")[array_path]
     metadata = json.loads((root/array_path/".zarray").read_text())
     if (array.ndim != 2 or array.shape[1] != 384 or metadata.get("dtype") != "<f8"
-            or metadata.get("chunks") != [1, 384] or metadata.get("compressor") is not None):
+            or metadata.get("chunks", [0])[0] < 1 or metadata["chunks"][1:] != [384]
+            or metadata.get("compressor") is not None):
         raise ValueError("expected the registered 128-cell uncompressed float64 field layout")
     index = [json.loads(line) for line in (root/"continuous/index.jsonl").read_text().splitlines() if line.strip()]
     prefix = array_path+"/"
@@ -133,9 +134,10 @@ def read_trajectory(store, quantity):
         raise ValueError("continuous field index is incomplete or duplicated")
     if any(r.get("coordinate", {}).get("kind") != "physical_time" for r in rows):
         raise ValueError("field times must be explicit physical coordinates")
-    for sample in range(array.shape[0]):
-        chunk = root/array_path/f"{sample}.0"
-        if not chunk.is_file() or chunk.stat().st_size != 384*8:
+    chunk_rows = metadata["chunks"][0]
+    for index in range(-(-array.shape[0] // chunk_rows)):
+        chunk = root/array_path/f"{index}.0"
+        if not chunk.is_file() or chunk.stat().st_size != chunk_rows*384*8:
             raise ValueError("missing or truncated field chunk; fill values are not measurement data")
     times = np.array([r["coordinate"]["time_s"] for r in rows], dtype=np.float64)
     values = np.asarray(array[:], dtype=np.float64).reshape(-1, 128, 3)

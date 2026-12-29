@@ -1,9 +1,9 @@
 """Post-processing observables for uniformly magnetized sphere magnetostatics (demag-sphere-analytic).
 
 Integrates the native executed H_demag vector field and E_demag scalar over the magnetic sphere
-elements (lumped Tet4 volumes on FEM, active magnetic cell volumes on FDM), excises the outer
-staircase boundary shell via an interior core ball r <= min(0.75 * R, max(0.35 * R, R - 2 * h))
-so both Cartesian FDM and unstructured FEM measure true O(h^2) interior magnetostatic convergence,
+elements (lumped Tet4 volumes on FEM, active magnetic cell volumes on FDM), measures the field
+in the same physical core r <= 0.6 R at every refinement (a core that grows with 1/h would compare
+different regions and spoil the observed order),
 and computes exact analytical errors against H_demag = -(1/3) M and E_demag = (1/6) mu0 Ms^2 V.
 """
 
@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any
 
 
+CORE_FRACTION = 0.6
+
+
 def _tet4_abs_volume(p0: list[float], p1: list[float], p2: list[float], p3: list[float]) -> float:
     ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
     bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
@@ -25,26 +28,10 @@ def _tet4_abs_volume(p0: list[float], p1: list[float], p2: list[float], p3: list
     return abs(det) / 6.0
 
 
-def _tet4_max_edge(p0: list[float], p1: list[float], p2: list[float], p3: list[float]) -> float:
-    pts = (p0, p1, p2, p3)
-    best_sq = 0.0
-    for i in range(4):
-        pi = pts[i]
-        for j in range(i + 1, 4):
-            pj = pts[j]
-            dx = pi[0] - pj[0]
-            dy = pi[1] - pj[1]
-            dz = pi[2] - pj[2]
-            dsq = dx * dx + dy * dy + dz * dz
-            if dsq > best_sq:
-                best_sq = dsq
-    return math.sqrt(best_sq)
-
-
-def _fem_magnetic_node_weights_and_spacing(
+def _fem_magnetic_node_weights(
     mesh: dict[str, Any],
     parts: list[dict[str, Any]],
-) -> tuple[list[float], list[tuple[float, float, float]], float]:
+) -> tuple[list[float], list[tuple[float, float, float]]]:
     nodes = mesh["nodes"]
     cells = mesh["cells"]
     types = cells["types"]
@@ -74,8 +61,6 @@ def _fem_magnetic_node_weights_and_spacing(
         magnetic = [True] * n_cells
 
     weights = [0.0] * len(nodes)
-    edge_sum = 0.0
-    mag_tet_count = 0
     for idx in range(n_cells):
         if not magnetic[idx]:
             continue
@@ -87,21 +72,12 @@ def _fem_magnetic_node_weights_and_spacing(
             p2 = nodes[cell_nodes[2]]
             p3 = nodes[cell_nodes[3]]
             vol = _tet4_abs_volume(p0, p1, p2, p3)
-            edge_sum += _tet4_max_edge(p0, p1, p2, p3)
-            mag_tet_count += 1
             share = vol / 4.0
             for nid in cell_nodes:
                 weights[nid] += share
 
     coords = [(float(nd[0]), float(nd[1]), float(nd[2])) for nd in nodes]
-    total_vol = sum(w for w in weights if w > 0.0)
-    if mag_tet_count > 0:
-        h_char = edge_sum / mag_tet_count
-    elif total_vol > 0.0:
-        h_char = (total_vol / max(1, len(nodes))) ** (1.0 / 3.0)
-    else:
-        h_char = 5.0e-9
-    return weights, coords, h_char
+    return weights, coords
 
 
 def _read_h_demag_vectors(root: Path, count: int) -> list[tuple[float, float, float]]:
@@ -174,7 +150,7 @@ def compute_observables(results: list[dict[str, Any]], script_globals: dict[str,
 
     if backend == "fem":
         mesh = plan["mesh"]
-        weights, coords, h_char = _fem_magnetic_node_weights_and_spacing(
+        weights, coords = _fem_magnetic_node_weights(
             mesh,
             plan.get("mesh_parts") or [],
         )
@@ -183,7 +159,6 @@ def compute_observables(results: list[dict[str, Any]], script_globals: dict[str,
         cell_size = layout.get("cell_size") or plan.get("cell_size")
         dx, dy, dz = float(cell_size[0]), float(cell_size[1]), float(cell_size[2])
         cell_vol = dx * dy * dz
-        h_char = max(dx, dy, dz)
         grid_cells = layout.get("grid_cells") or (plan.get("grid") or {}).get("cells")
         mask = layout.get("active_mask") or plan.get("active_mask")
         if isinstance(grid_cells, (list, tuple)) and len(grid_cells) == 3:
@@ -225,12 +200,11 @@ def compute_observables(results: list[dict[str, Any]], script_globals: dict[str,
     if weighted_vol <= 0.0:
         raise ValueError("Zero active magnetic volume in demag-sphere-analytic")
 
-    # Active magnetic centroid + interior core ball r <= min(0.75 * R, max(0.35 * R, R - 2 * h))
-    # excising the O(1) Cartesian FDM staircase surface-charge layer near r = R (Spec §5.5.3).
+    # Active magnetic centroid + fixed core, clear of the O(1) FDM staircase error near r = R.
     cx = sum(w * c[0] for w, c in zip(weights, coords) if w > 0.0) / weighted_vol
     cy = sum(w * c[1] for w, c in zip(weights, coords) if w > 0.0) / weighted_vol
     cz = sum(w * c[2] for w, c in zip(weights, coords) if w > 0.0) / weighted_vol
-    r_core = min(0.75 * radius, max(0.35 * radius, radius - 2.0 * h_char))
+    r_core = CORE_FRACTION * radius
     r_core_sq = r_core * r_core
 
     core_weights = [

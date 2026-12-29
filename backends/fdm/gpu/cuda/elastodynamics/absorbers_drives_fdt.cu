@@ -10,6 +10,7 @@
  */
 
 #include "elastodynamics_gpu.hpp"
+#include "../runtime/thermal_stream.cuh"
 
 #include <curand_kernel.h>
 
@@ -477,19 +478,17 @@ __global__ void fdt_langevin_half_kick_kernel(
     const DeviceFaceInfo *__restrict__ faces_z,
     uint64_t n_fx, uint64_t n_fy, uint64_t n_fz,
     bool plane_stress_2d,
-    double temperature_k, uint64_t seed,
-    uint32_t step_id, uint32_t half_kick_id, double dt_sub,
+    double temperature_k, uint64_t kick_key, double dt_sub,
     double *__restrict__ vx_pad,
     double *__restrict__ vy_pad,
     double *__restrict__ vz_pad)
 {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t seed_mix = seed ^ (static_cast<uint64_t>(half_kick_id) * 0x9e3779b97f4a7c15ULL);
     if (i < n_fx) {
         const auto &info = faces_x[i];
         if (info.active && !info.is_dirichlet && info.thermal_mass_damping > 0.0 && info.mass > 0.0) {
             curandStatePhilox4_32_10_t st;
-            curand_init(seed_mix, i, static_cast<unsigned long long>(step_id), &st);
+            curand_init(kick_key, i, 0ULL, &st);
             const double z = curand_normal_double(&st);
             const double dv = sqrt(info.thermal_mass_damping * kBoltzmann * temperature_k * dt_sub / info.mass) * z;
             vx_pad[dims.compact_fx_to_padded(static_cast<int32_t>(i))] += dv;
@@ -499,7 +498,7 @@ __global__ void fdt_langevin_half_kick_kernel(
         const auto &info = faces_y[i];
         if (info.active && !info.is_dirichlet && info.thermal_mass_damping > 0.0 && info.mass > 0.0) {
             curandStatePhilox4_32_10_t st;
-            curand_init(seed_mix, n_fx + i, static_cast<unsigned long long>(step_id), &st);
+            curand_init(kick_key, n_fx + i, 0ULL, &st);
             const double z = curand_normal_double(&st);
             const double dv = sqrt(info.thermal_mass_damping * kBoltzmann * temperature_k * dt_sub / info.mass) * z;
             vy_pad[dims.compact_fy_to_padded(static_cast<int32_t>(i))] += dv;
@@ -509,7 +508,7 @@ __global__ void fdt_langevin_half_kick_kernel(
         const auto &info = faces_z[i];
         if (info.active && !info.is_dirichlet && info.thermal_mass_damping > 0.0 && info.mass > 0.0) {
             curandStatePhilox4_32_10_t st;
-            curand_init(seed_mix, n_fx + n_fy + i, static_cast<unsigned long long>(step_id), &st);
+            curand_init(kick_key, n_fx + n_fy + i, 0ULL, &st);
             const double z = curand_normal_double(&st);
             const double dv = sqrt(info.thermal_mass_damping * kBoltzmann * temperature_k * dt_sub / info.mass) * z;
             vz_pad[dims.compact_fz_to_padded(static_cast<int32_t>(i))] += dv;
@@ -884,7 +883,8 @@ bool elasto_add_fdt_langevin_half_kick(
     fdt_langevin_half_kick_kernel<<<blocks, threads, 0, stream>>>(
         dims, ws->d_faces_x, ws->d_faces_y, ws->d_faces_z,
         ws->n_fx, ws->n_fy, ws->n_fz, ws->plane_stress_2d,
-        ws->temperature_k, ws->thermal_seed, step_id, half_kick_id, dt_sub,
+        ws->temperature_k,
+        thermal_interval_key(thermal_interval_key(ws->thermal_seed, half_kick_id), step_id), dt_sub,
         ws->v.x, ws->v.y, ws->v.z);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) { set_abs_cuda_error(ctx, "fdt_half_kick", err); return false; }

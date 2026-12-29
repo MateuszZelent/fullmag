@@ -2,6 +2,8 @@
 
 #include "fullmag_fem.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <unordered_set>
@@ -15,8 +17,8 @@ struct Context;
  * Runtime mesh state owned by the FEM mesh core module.
  *
  * The scalar counts and buffers hold imported topology, optional boundary/
- * marker metadata, static-periodic reduction maps, magnetic masks, and P1
- * nodal dual volumes. They are geometry/topology data consumed by interactions
+ * marker metadata, static-periodic reduction maps, magnetic masks, and
+ * magnetic integration weights. They are geometry/topology data consumed by interactions
  * and runtimes, not interaction outputs or material overrides.
  */
 struct FemMeshRuntimeState {
@@ -24,6 +26,10 @@ struct FemMeshRuntimeState {
     uint32_t n_elements = 0;
     uint32_t n_boundary_faces = 0;
     std::vector<double> nodes_xyz;
+    // Lexicographic vertex pairs and corresponding Lagrange positions (SI).
+    // Independent of the coefficient basis and order of all physical fields.
+    std::vector<uint32_t> geometry_edges;
+    std::vector<double> geometry_points_m;
     std::vector<uint32_t> cell_types;
     std::vector<uint32_t> cell_offsets;
     std::vector<uint32_t> cell_nodes;
@@ -54,6 +60,12 @@ struct FemMeshRuntimeState {
     std::vector<uint8_t> magnetic_element_mask;
     std::vector<uint8_t> magnetic_node_mask;
     std::vector<double> node_volumes;
+    // n_nodes always counts physical vertices. P2 additionally stores one
+    // control coefficient per edge, including edges entirely in air.
+    uint32_t magnetization_edge_dofs = 0;
+    uint32_t magnetization_dof_count() const noexcept {
+        return n_nodes + magnetization_edge_dofs;
+    }
 };
 
 /*
@@ -65,6 +77,20 @@ bool import_mesh_descriptor(
     const fullmag_fem_mesh_desc &descriptor,
     FemMeshRuntimeState &mesh,
     std::string &error);
+
+// Import and mesh-space preparation are independent of solver qualifications.
+bool require_linear_solver_geometry(const fullmag_fem_mesh_desc &mesh, std::string &error);
+
+// Requires a validated vertex CSR. Recheck after changes to either coordinate array.
+bool validate_quadratic_geometry(const FemMeshRuntimeState &source, std::string &error);
+
+// Consistent row-major P1 mass on a validated quadratic tetrahedron, in m^3.
+bool quadratic_tet_p1_mass(const FemMeshRuntimeState &source, std::size_t element,
+                           std::array<double, 16> &mass, std::string &error,
+                           std::array<double, 20> *determinant = nullptr);
+
+// Lookup by global endpoints. Returns geometry_edges.size()/2 if absent.
+std::size_t geometry_edge_index(const FemMeshRuntimeState &source, uint32_t a, uint32_t b);
 
 struct LocalEntityTopology {
     const uint8_t *offsets = nullptr;
@@ -93,6 +119,13 @@ bool element_topology(uint32_t cell_type, ElementTopology &topology);
 bool initialize_mesh_plan_fields(
     Context &ctx,
     const fullmag_fem_mesh_desc &mesh,
+    std::string &error);
+
+// Called only after initialize_base_plan_fields has checked the ABI, lane and material.
+bool initialize_magnetic_mesh_plan_fields(
+    Context &ctx,
+    const fullmag_fem_plan_desc &plan,
+    const uint32_t *canonical_boundary_marker,
     std::string &error);
 
 /*
@@ -151,6 +184,6 @@ bool validate_periodic_scalar_field_classes(
     const char *field_name,
     std::string &error);
 
-void compute_node_volumes(Context &ctx);
+bool compute_node_volumes(Context &ctx, std::string *failure = nullptr);
 
 } // namespace fullmag::fem

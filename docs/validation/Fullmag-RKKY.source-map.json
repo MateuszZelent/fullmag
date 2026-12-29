@@ -1,0 +1,1405 @@
+{
+  "document": {
+    "path": "docs/validation/Fullmag-RKKY.md",
+    "role": "read_only_validation_plan",
+    "source_commit": "63a6e201ceef94d136b14bcde331691c1bfe5803"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "Odczyt kodu FP64, historyczna kwalifikacja MTJ v1. Bez nowego pomiaru natywnego."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "documented",
+      "reason": "Odczyt kodu FP64, historyczna kwalifikacja MTJ v1. Bez nowego pomiaru natywnego."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "Odczyt kodu FP64, historyczna kwalifikacja MTJ v1. Bez nowego pomiaru natywnego."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "documented",
+      "reason": "Odczyt kodu FP64, historyczna kwalifikacja MTJ v1. Bez nowego pomiaru natywnego."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-iec-energy",
+      "symbols": [
+        "c",
+        "m",
+        "theta",
+        "e",
+        "E",
+        "J1",
+        "J2",
+        "q",
+        "G",
+        "dS"
+      ],
+      "sources": [
+        "F1",
+        "F3",
+        "M2",
+        "M4"
+      ],
+      "scope": "energia wdrożona"
+    },
+    {
+      "id": "eq-iec-field",
+      "symbols": [
+        "Bi",
+        "mu0",
+        "Hi",
+        "M",
+        "V",
+        "E",
+        "m",
+        "Sp",
+        "q",
+        "ids",
+        "tau",
+        "S",
+        "e",
+        "theta"
+      ],
+      "sources": [
+        "F1",
+        "F2",
+        "M2",
+        "M3"
+      ],
+      "scope": "pole oraz analityczna wariacja"
+    },
+    {
+      "id": "eq-iec-fit",
+      "symbols": [
+        "J1",
+        "J2",
+        "e"
+      ],
+      "sources": [
+        "F1",
+        "M2"
+      ],
+      "scope": "własne odwrócenie modelu energii"
+    },
+    {
+      "id": "eq-iec-bc",
+      "symbols": [
+        "A",
+        "der",
+        "m",
+        "q",
+        "c",
+        "n"
+      ],
+      "sources": [
+        "M2",
+        "F1"
+      ],
+      "scope": "wzorzec ciągły L1, implementacja przez energię"
+    },
+    {
+      "id": "eq-iec-fem",
+      "symbols": [
+        "Eh",
+        "Sp",
+        "wr",
+        "J1",
+        "J2",
+        "cpr",
+        "mu0",
+        "Wa",
+        "Ha",
+        "Na",
+        "q",
+        "mp",
+        "M",
+        "O",
+        "dV",
+        "ids"
+      ],
+      "sources": [
+        "M1",
+        "M2",
+        "M3",
+        "M4"
+      ],
+      "scope": "forma dyskretna"
+    },
+    {
+      "id": "eq-iec-thin",
+      "symbols": [
+        "Bs",
+        "J1",
+        "M",
+        "t",
+        "mx",
+        "B",
+        "c"
+      ],
+      "sources": [
+        "F1",
+        "M2"
+      ],
+      "scope": "wzorzec L1, A09"
+    },
+    {
+      "id": "eq-iec-thick",
+      "symbols": [
+        "h",
+        "js",
+        "Hx",
+        "K",
+        "hs",
+        "J1",
+        "A",
+        "Bs",
+        "M"
+      ],
+      "sources": [
+        "F1",
+        "M2"
+      ],
+      "scope": "wzorzec L1, A10"
+    },
+    {
+      "id": "eq-iec-discrete",
+      "symbols": [
+        "Q",
+        "A",
+        "dz",
+        "phi",
+        "K",
+        "h",
+        "J1",
+        "hd",
+        "ids"
+      ],
+      "sources": [
+        "F1",
+        "P3"
+      ],
+      "scope": "własny wzorzec dyskretnej półprzestrzeni, A10"
+    },
+    {
+      "id": "eq-iec-table",
+      "symbols": [
+        "d",
+        "u",
+        "jb",
+        "ids"
+      ],
+      "sources": [
+        "I3",
+        "I4",
+        "P4",
+        "P6"
+      ],
+      "scope": "propozycja interpolacji przed złożeniem deskryptorów, C01"
+    },
+    {
+      "id": "eq-iec-electron",
+      "symbols": [
+        "ham",
+        "hop",
+        "id",
+        "del",
+        "m",
+        "sig",
+        "om",
+        "kb",
+        "T",
+        "mu",
+        "eps",
+        "theta",
+        "ids"
+      ],
+      "sources": [
+        "I3",
+        "I4"
+      ],
+      "scope": "zewnętrzny test D01, bez operatora elektronowego w Fullmag"
+    },
+    {
+      "id": "eq-iec-profile",
+      "symbols": [
+        "rho",
+        "occ",
+        "pol",
+        "sig",
+        "eps",
+        "mu",
+        "kb",
+        "T",
+        "ids",
+        "del",
+        "theta",
+        "tauy",
+        "om"
+      ],
+      "sources": [
+        "I3",
+        "I4"
+      ],
+      "scope": "test wyłącznie w załączniku referencje.py, funkcja quantum. Docelowe mapowanie przez J1 i J2."
+    },
+    {
+      "id": "eq-iec-stray",
+      "symbols": [
+        "fa",
+        "ax",
+        "z",
+        "hz",
+        "M",
+        "d",
+        "t"
+      ],
+      "sources": [
+        "P8"
+      ],
+      "scope": "wzorzec pola osiowego, B05"
+    }
+  ],
+  "symbols": [
+    {
+      "id": "c",
+      "latex": "c",
+      "meaning": "Iloczyn skalarny dwóch śladów FM, w modelu jednostkowym cosinus kąta",
+      "si_unit": "1"
+    },
+    {
+      "id": "m",
+      "latex": "\\mathbf m_i",
+      "meaning": "Zredukowana magnetyzacja strony i. Warianty 1, 2 i j oznaczają obie strony i partnera",
+      "si_unit": "1"
+    },
+    {
+      "id": "theta",
+      "latex": "\\theta",
+      "meaning": "Kąt skierowany drugiego momentu względem pierwszego",
+      "si_unit": "1"
+    },
+    {
+      "id": "e",
+      "latex": "e",
+      "meaning": "Energia IEC przypadająca na jednostkę obszaru, także e dla P, AP i 90°",
+      "si_unit": "\\mathrm{J\\,m^{-2}}"
+    },
+    {
+      "id": "E",
+      "latex": "E",
+      "meaning": "Energia IEC całej pary",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "J1",
+      "latex": "J_1",
+      "meaning": "Stała biliniowa, dodatnia dla sprzężenia FM",
+      "si_unit": "\\mathrm{J\\,m^{-2}}"
+    },
+    {
+      "id": "J2",
+      "latex": "J_2",
+      "meaning": "Współczynnik członu kwadratowego w c",
+      "si_unit": "\\mathrm{J\\,m^{-2}}"
+    },
+    {
+      "id": "q",
+      "latex": "q",
+      "meaning": "Ujemna pochodna gęstości powierzchniowej po c",
+      "si_unit": "\\mathrm{J\\,m^{-2}}"
+    },
+    {
+      "id": "G",
+      "latex": "\\Gamma",
+      "meaning": "Obszar powiązanych śladów, liczony jednokrotnie",
+      "si_unit": "\\mathrm{m^2}"
+    },
+    {
+      "id": "S",
+      "latex": "S",
+      "meaning": "Pole powierzchni pary lub pojedynczej komórki modelu atomowego",
+      "si_unit": "\\mathrm{m^2}"
+    },
+    {
+      "id": "dS",
+      "latex": "\\mathrm dS",
+      "meaning": "Element pola powierzchni",
+      "si_unit": "\\mathrm{m^2}"
+    },
+    {
+      "id": "dV",
+      "latex": "\\mathrm dV",
+      "meaning": "Element objętości",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "mu0",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni w konwencji projektu",
+      "si_unit": "\\mathrm{H\\,m^{-1}}"
+    },
+    {
+      "id": "M",
+      "latex": "M_s",
+      "meaning": "Magnetyzacja nasycenia, indeks i oznacza wartość lokalną",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "V",
+      "latex": "V_i",
+      "meaning": "Objętość komórki magnetycznej po stronie i",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "Bi",
+      "latex": "\\mathbf B_i",
+      "meaning": "Pole efektywne IEC w konwencji indukcji, bez dodatkowego składnika magnetyzacji",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "Hi",
+      "latex": "\\mathbf H_i",
+      "meaning": "Pole efektywne IEC w konwencji natężenia",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "Sp",
+      "latex": "S_p",
+      "meaning": "Miara powiązanej pary powierzchni p",
+      "si_unit": "\\mathrm{m^2}"
+    },
+    {
+      "id": "tau",
+      "latex": "\\tau_{2,z}",
+      "meaning": "Składowa momentu siły po stronie 2, dodatnia dla wzrostu kąta",
+      "si_unit": "\\mathrm{N\\,m}"
+    },
+    {
+      "id": "ids",
+      "latex": "i,j,p,r,a,l,k,b,\\nu",
+      "meaning": "Indeksy strony, partnera, pary, punktu, węzła, pozycji, węzła tabeli, stopnia i stanu",
+      "si_unit": "1"
+    },
+    {
+      "id": "A",
+      "latex": "A",
+      "meaning": "Sztywność objętościowej wymiany FM, również lokalna A z indeksem i",
+      "si_unit": "\\mathrm{J\\,m^{-1}}"
+    },
+    {
+      "id": "n",
+      "latex": "\\mathbf n_i",
+      "meaning": "Jednostkowa normalna wychodząca z danego FM",
+      "si_unit": "1"
+    },
+    {
+      "id": "der",
+      "latex": "\\partial_{\\mathbf n_i}",
+      "meaning": "Operator pochodnej w kierunku normalnej",
+      "si_unit": "\\mathrm{m^{-1}}"
+    },
+    {
+      "id": "Eh",
+      "latex": "E_h",
+      "meaning": "Dyskretna energia powierzchniowa FEM",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "wr",
+      "latex": "w_r",
+      "meaning": "Waga kwadratury trójkąta znormalizowana do sumy 1",
+      "si_unit": "1"
+    },
+    {
+      "id": "Na",
+      "latex": "N_a",
+      "meaning": "Barycentryczna funkcja kształtu węzła a",
+      "si_unit": "1"
+    },
+    {
+      "id": "Wa",
+      "latex": "W_a",
+      "meaning": "Skupiona masa magnetyczna węzła a, ważona magnetyzacją nasycenia",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "O",
+      "latex": "\\Omega_{\\rm FM}",
+      "meaning": "Objętość magnetyczna w dziedzinie obliczeń",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "Ha",
+      "latex": "\\mathbf H_a",
+      "meaning": "Pole efektywne IEC w węźle FEM",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "cpr",
+      "latex": "c_{pr}",
+      "meaning": "Iloczyn skalarny interpolowanych śladów na parze p w punkcie r",
+      "si_unit": "1"
+    },
+    {
+      "id": "mp",
+      "latex": "\\mathbf m_{j,pr}",
+      "meaning": "Interpolowany wektor na drugiej powierzchni, bez renormalizacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "t",
+      "latex": "t",
+      "meaning": "Grubość jednorodnego filmu, w teście B05 grubość źródła i odbiornika",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "B",
+      "latex": "B",
+      "meaning": "Zewnętrzne pole w konwencji indukcji",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "Bs",
+      "latex": "B_{\\rm sat}",
+      "meaning": "Pole nasycenia w konwencji indukcji",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "mx",
+      "latex": "m_x",
+      "meaning": "Składowa zredukowanej magnetyzacji wzdłuż pola",
+      "si_unit": "1"
+    },
+    {
+      "id": "js",
+      "latex": "J_s",
+      "meaning": "Polaryzacja nasycenia w teście L1",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "Hx",
+      "latex": "H_x",
+      "meaning": "Natężenie zewnętrznego pola w osi x",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "K",
+      "latex": "K",
+      "meaning": "Dodatnia gęstość jednoosiowej anizotropii łatwej osi y",
+      "si_unit": "\\mathrm{J\\,m^{-3}}"
+    },
+    {
+      "id": "h",
+      "latex": "h",
+      "meaning": "Zredukowane pole benchmarku grubych FM",
+      "si_unit": "1"
+    },
+    {
+      "id": "hs",
+      "latex": "h_{\\rm sat}",
+      "meaning": "Zredukowany próg nasycenia w kontinuum",
+      "si_unit": "1"
+    },
+    {
+      "id": "hd",
+      "latex": "h_\\Delta",
+      "meaning": "Zredukowany próg dyskretnego układu półnieskończonego",
+      "si_unit": "1"
+    },
+    {
+      "id": "dz",
+      "latex": "\\Delta z",
+      "meaning": "Krok siatki magnetycznej w osi stosu",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "Q",
+      "latex": "Q",
+      "meaning": "Część kwadratowa energii na powierzchnię jednej połowy stosu",
+      "si_unit": "\\mathrm{J\\,m^{-2}}"
+    },
+    {
+      "id": "phi",
+      "latex": "\\varphi_l",
+      "meaning": "Niewielkie wychylenie kątowe w komórce o indeksie l",
+      "si_unit": "1"
+    },
+    {
+      "id": "d",
+      "latex": "d",
+      "meaning": "Fizyczna grubość NM, z indeksem k grubość tablicowa",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "u",
+      "latex": "u",
+      "meaning": "Waga interpolacji liniowej",
+      "si_unit": "1"
+    },
+    {
+      "id": "jb",
+      "latex": "J_{b,k}",
+      "meaning": "Współczynnik rzędu b w punkcie k tabeli",
+      "si_unit": "\\mathrm{J\\,m^{-2}}"
+    },
+    {
+      "id": "ham",
+      "latex": "\\mathcal H",
+      "meaning": "Jednoelektronowy Hamiltonian modelu kontrolnego",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "hop",
+      "latex": "t_0",
+      "meaning": "Amplituda przeskoku elektronu pomiędzy kolejnymi pozycjami",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "id",
+      "latex": "I_2",
+      "meaning": "Macierz jednostkowa dla spinu o dwóch składowych",
+      "si_unit": "1"
+    },
+    {
+      "id": "del",
+      "latex": "\\Delta",
+      "meaning": "Połowa rozszczepienia poziomów na miejscu FM",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "sig",
+      "latex": "\\boldsymbol\\sigma",
+      "meaning": "Wektor macierzy Pauliego, odrębny od współczynników OOMMF",
+      "si_unit": "1"
+    },
+    {
+      "id": "om",
+      "latex": "\\Omega",
+      "meaning": "Wielki potencjał termodynamiczny skończonego układu",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "kb",
+      "latex": "k_B",
+      "meaning": "Stała Boltzmanna",
+      "si_unit": "\\mathrm{J\\,K^{-1}}"
+    },
+    {
+      "id": "T",
+      "latex": "T",
+      "meaning": "Temperatura bezwzględna",
+      "si_unit": "\\mathrm K"
+    },
+    {
+      "id": "mu",
+      "latex": "\\mu",
+      "meaning": "Potencjał chemiczny elektronów",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "eps",
+      "latex": "\\varepsilon_\\nu",
+      "meaning": "Energia jednoelektronowego stanu o numerze ν",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "fa",
+      "latex": "F(z)",
+      "meaning": "Kąt bryłowy prostokąta unormowany przez pełny kąt bryłowy",
+      "si_unit": "1"
+    },
+    {
+      "id": "ax",
+      "latex": "a_x,a_y",
+      "meaning": "Połówki długości boków prostokąta w płaszczyźnie źródła",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "z",
+      "latex": "z",
+      "meaning": "Odległość od rozważanej płaszczyzny powierzchni źródła",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "hz",
+      "latex": "H_z",
+      "meaning": "Pole pochodzące wyłącznie od drugiego FM na osi z",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "op",
+      "latex": "\\sum,\\int,\\partial,\\nabla",
+      "meaning": "Suma, całka, pochodna cząstkowa i gradient. Wymiar wynika z miary lub zmiennej, gradient przestrzenny ma wymiar odwrotności długości",
+      "si_unit": "\\mathrm{m^{-1}}\\ (\\nabla)"
+    },
+    {
+      "id": "os",
+      "latex": "\\sigma,\\sigma_2",
+      "meaning": "Współczynniki liniowy i kwadratowy z konwencji OOMMF",
+      "si_unit": "\\mathrm{J\\,m^{-2}}"
+    },
+    {
+      "id": "A12",
+      "latex": "A_{12}",
+      "meaning": "Sztywność wiązania sąsiadujących regionów w przykładzie MuMax3",
+      "si_unit": "\\mathrm{J\\,m^{-1}}"
+    },
+    {
+      "id": "rho",
+      "latex": "\\rho_{ll}",
+      "meaning": "Lokalny blok jednoelektronowej macierzy gęstości w bazie spinowej",
+      "si_unit": "1"
+    },
+    {
+      "id": "occ",
+      "latex": "f_\\nu",
+      "meaning": "Obsadzenie poziomu w rozkładzie Fermiego i Diraca",
+      "si_unit": "1"
+    },
+    {
+      "id": "pol",
+      "latex": "\\mathbf p_l",
+      "meaning": "Ślad lokalnego bloku macierzy gęstości z macierzami Pauliego. Indeks R wskazuje prawy koniec",
+      "si_unit": "1"
+    },
+    {
+      "id": "tauy",
+      "latex": "\\tau_{2,y}",
+      "meaning": "Moment na prawym końcu w płaszczyźnie obrotu xz, wokół osi y",
+      "si_unit": "\\mathrm{N\\,m}"
+    }
+  ],
+  "sources": [
+    {
+      "id": "A1",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class StudyCouplingsHandle",
+      "responsibility": "Wejście study.couplings, delegacja do rejestru",
+      "evidence": "API · A01, test Python",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/src/fullmag/world.py#L9097"
+    },
+    {
+      "id": "A2",
+      "path": "packages/fullmag-py/src/fullmag/model/couplings.py",
+      "symbol": "interlayer_exchange",
+      "responsibility": "Walidacja J₁ i J₂, składanie końców",
+      "evidence": "API · A01, test Python",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/src/fullmag/model/couplings.py#L154"
+    },
+    {
+      "id": "A3",
+      "path": "packages/fullmag-py/src/fullmag/model/couplings.py",
+      "symbol": "_normalize_surface_selector",
+      "responsibility": "Ściany i zapis prefiksu markera",
+      "evidence": "API · A03, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/src/fullmag/model/couplings.py#L346"
+    },
+    {
+      "id": "A4",
+      "path": "packages/fullmag-py/src/fullmag/model/couplings.py",
+      "symbol": "class InterlayerExchangeCoupling",
+      "responsibility": "Obiekt pomocniczy i jego dwa formaty",
+      "evidence": "API · A01, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/src/fullmag/model/couplings.py#L266"
+    },
+    {
+      "id": "A5",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/couplings_boundaries.py",
+      "symbol": "_emit_coupling_statements",
+      "responsibility": "Eksport odrębnych rodzajów sprzężenia",
+      "evidence": "API · R02, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/src/fullmag/runtime/script_builder/domains/couplings_boundaries.py#L215"
+    },
+    {
+      "id": "A6",
+      "path": "packages/fullmag-py/src/fullmag/model/problem.py",
+      "symbol": "class Problem",
+      "responsibility": "Serializacja sprzężeń i wersji MTJ",
+      "evidence": "IR · A01, wykonany zapis",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/src/fullmag/model/problem.py#L3023"
+    },
+    {
+      "id": "A7",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_hysteresis_sweep",
+      "responsibility": "Definicja etapu i warstwowego zapisu",
+      "evidence": "API · A09, wykonany zapis",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/src/fullmag/world.py#L8199"
+    },
+    {
+      "id": "I1",
+      "path": "crates/fullmag-ir/src/model.rs",
+      "symbol": "CouplingIR",
+      "responsibility": "Identyfikacja, końce, parametry i polityka",
+      "evidence": "IR · A01, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-ir/src/model.rs#L728"
+    },
+    {
+      "id": "I2",
+      "path": "crates/fullmag-ir/src/model.rs",
+      "symbol": "CouplingParametersIR",
+      "responsibility": "Rkky i InterlayerExchange",
+      "evidence": "IR · A01, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-ir/src/model.rs#L758"
+    },
+    {
+      "id": "I3",
+      "path": "crates/fullmag-ir/src/mtj.rs",
+      "symbol": "ResolvedFdmInterlayerCouplingIR",
+      "responsibility": "Tablice indeksów i wag oraz stałe IEC",
+      "evidence": "FDM · A07, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-ir/src/mtj.rs#L655"
+    },
+    {
+      "id": "I4",
+      "path": "crates/fullmag-ir/src/mtj.rs",
+      "symbol": "ResolvedFemInterlayerCouplingIR",
+      "responsibility": "Pary tri3 i identyfikator topologii",
+      "evidence": "FEM · B01, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-ir/src/mtj.rs#L691"
+    },
+    {
+      "id": "I5",
+      "path": "crates/fullmag-ir/src/lib.rs",
+      "symbol": "validate_region_owned_semantics",
+      "responsibility": "Kontrola unikatowych ID i skończonych wartości",
+      "evidence": "IR · A02, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-ir/src/lib.rs#L1924"
+    },
+    {
+      "id": "I6",
+      "path": "crates/fullmag-ir/src/lib.rs",
+      "symbol": "validate_coupling_endpoint",
+      "responsibility": "Weryfikacja obiektu i selektora",
+      "evidence": "IR · A03, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-ir/src/lib.rs#L3403"
+    },
+    {
+      "id": "P1",
+      "path": "crates/fullmag-plan/src/validate.rs",
+      "symbol": "region_coupling_is_executable_for_backend",
+      "responsibility": "Dopuszczalność nazw oraz typów końców",
+      "evidence": "Plan · A01, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/validate.rs#L367"
+    },
+    {
+      "id": "P2",
+      "path": "crates/fullmag-plan/src/mtj.rs",
+      "symbol": "validate_mtj_problem_legality",
+      "responsibility": "Wymagania ścieżki i wymuszonego GPU",
+      "evidence": "Plan · R01, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/mtj.rs#L721"
+    },
+    {
+      "id": "P3",
+      "path": "crates/fullmag-plan/src/mtj.rs",
+      "symbol": "resolve_z_facing_pair_cells",
+      "responsibility": "Aktywne komórki i przecięcia w XY",
+      "evidence": "FDM · A07, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/mtj.rs#L1797"
+    },
+    {
+      "id": "P4",
+      "path": "crates/fullmag-plan/src/mtj.rs",
+      "symbol": "resolve_fdm_multilayer_mtj_interfaces",
+      "responsibility": "Rozstrzygnięcie par, identyfikacja ryzyk P0",
+      "evidence": "FDM · A02–03, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/mtj.rs#L1934"
+    },
+    {
+      "id": "P5",
+      "path": "crates/fullmag-plan/src/mtj.rs",
+      "symbol": "resolve_v3_pair_interface",
+      "responsibility": "Selekcja par w certyfikacie v3",
+      "evidence": "FEM · A03, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/mtj.rs#L565"
+    },
+    {
+      "id": "P6",
+      "path": "crates/fullmag-plan/src/mtj.rs",
+      "symbol": "resolve_fem_mtj_interfaces",
+      "responsibility": "Przekazanie węzłów i współczynników",
+      "evidence": "FEM · B03, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/mtj.rs#L3139"
+    },
+    {
+      "id": "P7",
+      "path": "crates/fullmag-plan/src/bdmm.rs",
+      "symbol": "flatten_stack",
+      "responsibility": "Dodatkowe warunki dla BDMM",
+      "evidence": "FDM · A02, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/bdmm.rs#L145"
+    },
+    {
+      "id": "P8",
+      "path": "crates/fullmag-plan/src/fdm.rs",
+      "symbol": "plan_fdm_multilayer",
+      "responsibility": "Plan siatek i pól magnetostatycznych",
+      "evidence": "FDM · B05, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/fdm.rs#L5775"
+    },
+    {
+      "id": "G1",
+      "path": "packages/fullmag-py/src/fullmag/model/problem.py",
+      "symbol": "compute_coaxial_spacer_metadata",
+      "responsibility": "Wnioskowana rola NM na podstawie IEC",
+      "evidence": "FEM · B01, test siatki",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/src/fullmag/model/problem.py#L838"
+    },
+    {
+      "id": "G2",
+      "path": "packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py",
+      "symbol": "_resolve_coaxial_swept_frustum_stack",
+      "responsibility": "Jawna lub wyprowadzona przekładka stosu",
+      "evidence": "FEM · B01, test szczeliny",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L2961"
+    },
+    {
+      "id": "G3",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py",
+      "symbol": "class SpacerRegionV3",
+      "responsibility": "Region NM, grubość, objętość i pryzmaty",
+      "evidence": "FEM · B01, test siatki",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L2459"
+    },
+    {
+      "id": "G4",
+      "path": "crates/fullmag-ir/src/mixed_certificate_v3.rs",
+      "symbol": "interface_marker_by_name",
+      "responsibility": "Dokładne porównanie nazwy interfejsu",
+      "evidence": "FEM · A03, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-ir/src/mixed_certificate_v3.rs#L776"
+    },
+    {
+      "id": "G5",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_swept.py",
+      "symbol": "generate_swept_frustum_stack_mesh",
+      "responsibility": "Generacja domeny i mapowanie powierzchni",
+      "evidence": "FEM · B01, test siatki",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/src/fullmag/meshing/_gmsh_swept.py#L8818"
+    },
+    {
+      "id": "G6",
+      "path": "packages/fullmag-py/tests/test_mtj_m21_public_script_e2e.py",
+      "symbol": "_configure_coaxial_cone_study",
+      "responsibility": "Dane geometryczne testu stożka",
+      "evidence": "FEM · B01, wykonano",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/tests/test_mtj_m21_public_script_e2e.py#L38"
+    },
+    {
+      "id": "F1",
+      "path": "crates/fullmag-engine/src/multilayer_mtj.rs",
+      "symbol": "visit_mtj_interfaces",
+      "responsibility": "Wkłady obu stron, energia i objętości",
+      "evidence": "FDM CPU · A04–06, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-engine/src/multilayer_mtj.rs#L132"
+    },
+    {
+      "id": "F2",
+      "path": "backends/fdm/gpu/cuda/interactions/multilayer_interlayer_exchange.cu",
+      "symbol": "multilayer_mtj_iec_field_kernel",
+      "responsibility": "Zbieranie pola CSR",
+      "evidence": "FDM GPU · R01, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/backends/fdm/gpu/cuda/interactions/multilayer_interlayer_exchange.cu#L35"
+    },
+    {
+      "id": "F3",
+      "path": "backends/fdm/gpu/cuda/interactions/multilayer_interlayer_exchange.cu",
+      "symbol": "multilayer_mtj_iec_energy_partials_kernel",
+      "responsibility": "Energia raz na parę",
+      "evidence": "FDM GPU · A04, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/backends/fdm/gpu/cuda/interactions/multilayer_interlayer_exchange.cu#L104"
+    },
+    {
+      "id": "F4",
+      "path": "crates/fullmag-plan/src/spin_transport.rs",
+      "symbol": "resolve_fdm_multilayer_tier2_spin_transport",
+      "responsibility": "Niemagnetyczny przewodnik w transporcie",
+      "evidence": "FDM · B07, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/spin_transport.rs#L2599"
+    },
+    {
+      "id": "F5",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "create_multilayer_v2",
+      "responsibility": "Przekazanie planu do CUDA",
+      "evidence": "FDM GPU · R01, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-runner/src/fdm/gpu/cuda/native.rs#L1779"
+    },
+    {
+      "id": "F6",
+      "path": "crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs",
+      "symbol": "accumulate_multilayer_mtj_for_contexts_with_vcma",
+      "responsibility": "Przekazanie stanów do operatora",
+      "evidence": "FDM CPU · A09, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs#L3654"
+    },
+    {
+      "id": "M1",
+      "path": "backends/fem/cpu/mfem/interactions/interlayer_exchange.cpp",
+      "symbol": "configure_interlayer_exchange",
+      "responsibility": "Kontrola węzłów i symetryczna miara",
+      "evidence": "FEM CPU · B01–03, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/backends/fem/cpu/mfem/interactions/interlayer_exchange.cpp#L66"
+    },
+    {
+      "id": "M2",
+      "path": "backends/fem/cpu/mfem/interactions/interlayer_exchange.cpp",
+      "symbol": "compute_interlayer_exchange_field",
+      "responsibility": "Wariacja P1 i energia",
+      "evidence": "FEM CPU · A04–06, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/backends/fem/cpu/mfem/interactions/interlayer_exchange.cpp#L183"
+    },
+    {
+      "id": "M3",
+      "path": "backends/fem/gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu",
+      "symbol": "iec_field_csr_gather_kernel",
+      "responsibility": "Kwadratura i pole na GPU",
+      "evidence": "FEM GPU · R01, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/backends/fem/gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu#L193"
+    },
+    {
+      "id": "M4",
+      "path": "backends/fem/gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu",
+      "symbol": "iec_energy_blocks_kernel",
+      "responsibility": "Redukcja energii",
+      "evidence": "FEM GPU · A04, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/backends/fem/gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu#L282"
+    },
+    {
+      "id": "M5",
+      "path": "crates/fullmag-runner/src/native_fem/mtj_interfaces.rs",
+      "symbol": "session_key_signature",
+      "responsibility": "Tożsamość stanu interfejsów",
+      "evidence": "FEM · R02, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-runner/src/native_fem/mtj_interfaces.rs#L784"
+    },
+    {
+      "id": "M6",
+      "path": "crates/fullmag-plan/src/mtj.rs",
+      "symbol": "build_fem_mtj_dg0_material_fields",
+      "responsibility": "Składanie pól elementowych materiału",
+      "evidence": "FEM · B03, kod",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/mtj.rs#L3034"
+    },
+    {
+      "id": "T1",
+      "path": "crates/fullmag-plan/src/tests.rs",
+      "symbol": "rkky_unsupported_blocks_runtime_plan",
+      "responsibility": "Wymagane odrzucenie starej ścieżki",
+      "evidence": "Plan · A01, odczyt",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/tests.rs#L4402"
+    },
+    {
+      "id": "T2",
+      "path": "packages/fullmag-py/tests/test_api.py",
+      "symbol": "test_two_object_couplings_example_uses_explicit_exchange_and_rkky",
+      "responsibility": "Deklaracja przykładu z dwiema interakcjami",
+      "evidence": "API · A01, wykonano",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/tests/test_api.py#L4011"
+    },
+    {
+      "id": "T3",
+      "path": "crates/fullmag-engine/src/multilayer_mtj.rs",
+      "symbol": "mtj_multilayer_energy_gradient",
+      "responsibility": "Kontrola gradientu dyskretnego",
+      "evidence": "FDM CPU · A05, odczyt",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-engine/src/multilayer_mtj.rs#L332"
+    },
+    {
+      "id": "T4",
+      "path": "crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs",
+      "symbol": "benchmark_b1_saf_spin_flop_hysteresis_cpu",
+      "responsibility": "Progi B1 z polaryzacją wymienną",
+      "evidence": "FDM CPU · A12, odczyt",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs#L373"
+    },
+    {
+      "id": "T5",
+      "path": "crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs",
+      "symbol": "fem_b1_saf_v3_hysteresis_matches_fdm_multilayer_within_2_percent",
+      "responsibility": "Porównanie FDM i FEM",
+      "evidence": "FEM CPU · A12, odczyt",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs#L900"
+    },
+    {
+      "id": "T6",
+      "path": "backends/fem/tests/fem_mtj_interfaces_variational_fd_test.cpp",
+      "symbol": "main",
+      "responsibility": "Uruchamia test_cpu_variational_fd_direct, różnice skończone i odrzucenie sprzężonych węzłów",
+      "evidence": "FEM CPU · A05, odczyt",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/backends/fem/tests/fem_mtj_interfaces_variational_fd_test.cpp#L1369"
+    },
+    {
+      "id": "T7",
+      "path": "backends/fem/tests/fem_eigen_mtj_analytical_test.cpp",
+      "symbol": "add_rkky",
+      "responsibility": "Buduje parę dla test_rkky_saf_and_dg0_analytical sprawdzającego mody własne",
+      "evidence": "FEM · A11, odczyt",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/backends/fem/tests/fem_eigen_mtj_analytical_test.cpp#L763"
+    },
+    {
+      "id": "T8",
+      "path": "crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs",
+      "symbol": "cuda_heun_heterogeneous_dz_no_demag_matches_cpu_reference_with_combined_mtj_terms",
+      "responsibility": "Kontrola niejednakowych grubości i parytetu",
+      "evidence": "FDM GPU · R01, odczyt",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs#L647"
+    },
+    {
+      "id": "T9",
+      "path": "crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs",
+      "symbol": "cuda_fem_b1_saf_rk4_and_pgbb_match_cpu_within_1e_8_with_zero_warm_transfers",
+      "responsibility": "Próby RK4 i minimalizacji",
+      "evidence": "FEM GPU · R01, odczyt",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs#L1267"
+    },
+    {
+      "id": "T10",
+      "path": "packages/fullmag-py/tests/test_mtj_m21_public_script_e2e.py",
+      "symbol": "test_coaxial_cone_save_or_load_and_v3_certificate",
+      "responsibility": "Zapis i odczyt certyfikatu",
+      "evidence": "FEM · B01, wykonano",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/tests/test_mtj_m21_public_script_e2e.py#L325"
+    },
+    {
+      "id": "T11",
+      "path": "packages/fullmag-py/tests/test_mtj_api.py",
+      "symbol": "test_b1_study_lowering_emits_additive_mtj_ir_and_legacy_ir_stays_clean",
+      "responsibility": "Wpisy MTJ w ProblemIR",
+      "evidence": "API · A01, wykonano",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/packages/fullmag-py/tests/test_mtj_api.py#L198"
+    },
+    {
+      "id": "T12",
+      "path": "scripts/run_mtj_qualification.py",
+      "symbol": "_write_receipt",
+      "responsibility": "Tworzenie dowodów kwalifikacji",
+      "evidence": "Proces · R03, odczyt",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/scripts/run_mtj_qualification.py#L450"
+    },
+    {
+      "id": "T13",
+      "path": "crates/fullmag-plan/src/mtj.rs",
+      "symbol": "mtj_m21_fem_admits_v3_tapered_spacer_stack_and_resolves_interfaces",
+      "responsibility": "Plan dla stożka z NM",
+      "evidence": "FEM · B02, odczyt",
+      "link": "https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/crates/fullmag-plan/src/mtj.rs#L5425"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "C.rkky.source, C.rkky.target",
+        "type": "obiekt",
+        "default": "wymagane",
+        "si_unit": "1",
+        "validation": "dwa końce typu surface, inaczej ValueError",
+        "meaning": "para powierzchni",
+        "backend_support": "zapis",
+        "problem_ir": "c[].source, c[].target"
+      },
+      {
+        "python": "C.interlayer_exchange.source, C.interlayer_exchange.target",
+        "type": "obiekt",
+        "default": "wymagane",
+        "si_unit": "1",
+        "validation": "powierzchnie lub obiekty z selektorem, dwa różne FM dla planu",
+        "meaning": "para IEC",
+        "backend_support": "4×FP64",
+        "problem_ir": "c[].source, c[].target"
+      },
+      {
+        "python": "C.rkky.J1",
+        "type": "float",
+        "default": "wymagany",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "skończony, dowolny znak",
+        "meaning": "człon liniowy",
+        "backend_support": "zapis",
+        "problem_ir": "c[].parameters.j1"
+      },
+      {
+        "python": "C.interlayer_exchange.J1",
+        "type": "float",
+        "default": "wymagany",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "skończony, dowolny znak",
+        "meaning": "człon liniowy",
+        "backend_support": "4×FP64",
+        "problem_ir": "c[].parameters.j1"
+      },
+      {
+        "python": "C.interlayer_exchange.J2",
+        "type": "float lub None",
+        "default": "None",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "skończony lub brak, pominięty daje 0 w planie",
+        "meaning": "człon kwadratowy",
+        "backend_support": "4×FP64",
+        "problem_ir": "c[].parameters.j2"
+      },
+      {
+        "python": "C.interlayer_exchange.surface_selector",
+        "type": "obiekt lub str",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "top, bottom, left, right, front, back, auto_facing, marker:nazwa lub obsługiwany selektor. Wykonanie zależy od metody",
+        "meaning": "reguła wyboru",
+        "backend_support": "4×FP64 z ograniczeniami",
+        "problem_ir": "c[].source.selector, c[].target.selector"
+      },
+      {
+        "python": "C.rkky.coupling_id, C.interlayer_exchange.coupling_id",
+        "type": "str lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "brak lub pusty daje ID pochodne, identyfikator unikatowy w IR",
+        "meaning": "tożsamość",
+        "backend_support": "zapis / 4×FP64",
+        "problem_ir": "c[].coupling_id"
+      },
+      {
+        "python": "C.rkky.enabled, C.interlayer_exchange.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "1",
+        "validation": "konwersja bool, wyłączony pomijany",
+        "meaning": "aktywacja",
+        "backend_support": "zapis / 4×FP64",
+        "problem_ir": "c[].enabled"
+      },
+      {
+        "python": "C.rkky.capability_policy, C.interlayer_exchange.capability_policy",
+        "type": "str",
+        "default": "require_runtime",
+        "si_unit": "1",
+        "validation": "require_runtime lub authored_only, pozostałe ValueError",
+        "meaning": "polityka wykonania",
+        "backend_support": "zapis / 4×FP64",
+        "problem_ir": "c[].capability_policy"
+      },
+      {
+        "python": "I.source, I.target",
+        "type": "obiekt",
+        "default": "wymagane",
+        "si_unit": "1",
+        "validation": "po rozwiązaniu powierzchnie dwóch FM",
+        "meaning": "końce obiektu IEC",
+        "backend_support": "4×FP64",
+        "problem_ir": "c[].source, c[].target"
+      },
+      {
+        "python": "I.J1, I.J2",
+        "type": "float",
+        "default": "J1 wymagany, J2 0.0",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "wartości skończone przy konwersji",
+        "meaning": "stałe obiektu IEC",
+        "backend_support": "4×FP64",
+        "problem_ir": "c[].parameters.j1, c[].parameters.j2"
+      },
+      {
+        "python": "I.surface_selector",
+        "type": "obiekt lub str",
+        "default": "auto_facing",
+        "si_unit": "1",
+        "validation": "jak w C.interlayer_exchange",
+        "meaning": "odpowiadające ściany",
+        "backend_support": "4×FP64 z ograniczeniami",
+        "problem_ir": "c[].source.selector, c[].target.selector"
+      },
+      {
+        "python": "I.id, I.enabled, I.capability_policy",
+        "type": "str lub None, bool, str",
+        "default": "None, True, require_runtime",
+        "si_unit": "1",
+        "validation": "jak w rejestrze, po to_coupling",
+        "meaning": "ID, aktywacja i polityka",
+        "backend_support": "4×FP64",
+        "problem_ir": "c[].coupling_id, c[].enabled, c[].capability_policy"
+      },
+      {
+        "python": "fm.study.problem_name",
+        "type": "str lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "jawna niepusta nazwa w przykładzie",
+        "meaning": "nazwa problemu",
+        "backend_support": "4×FP64",
+        "problem_ir": "problem_meta.name"
+      },
+      {
+        "python": "study.engine",
+        "type": "str",
+        "default": "wymagany przy wywołaniu",
+        "si_unit": "1",
+        "validation": "tutaj fdm, jawna metoda",
+        "meaning": "rodzina solvera",
+        "backend_support": "FDM w przykładzie",
+        "problem_ir": "BP.requested_backend"
+      },
+      {
+        "python": "study.device.spec, study.device.precision",
+        "type": "str, str lub None",
+        "default": "spec wymagany, precision None",
+        "si_unit": "1",
+        "validation": "tu cpu i double, gpu wymaga urządzenia",
+        "meaning": "sprzęt i precyzja",
+        "backend_support": "CPU w przykładzie",
+        "problem_ir": "R.device, BP.execution_precision"
+      },
+      {
+        "python": "study.mode.execution_mode",
+        "type": "str",
+        "default": "wymagany",
+        "si_unit": "1",
+        "validation": "tu strict",
+        "meaning": "tryb",
+        "backend_support": "4×FP64",
+        "problem_ir": "validation_profile.execution_mode"
+      },
+      {
+        "python": "study.cell.dx, dy, dz",
+        "type": "float",
+        "default": "wymagane",
+        "si_unit": "\\mathrm m",
+        "validation": "dodatnie skończone długości",
+        "meaning": "rozmiar komórki",
+        "backend_support": "FDM",
+        "problem_ir": "BP.discretization_hints.fdm.cell"
+      },
+      {
+        "python": "fm.Box, translate",
+        "type": "trzy długości i wektor",
+        "default": "podane jawnie",
+        "si_unit": "\\mathrm m",
+        "validation": "dodatnie wymiary, skończone przesunięcie",
+        "meaning": "rozmiar i środek",
+        "backend_support": "FDM w przykładzie",
+        "problem_ir": "geometry.entries[].base.size, geometry.entries[].by"
+      },
+      {
+        "python": "study.geometry.shape, name",
+        "type": "kształt, str",
+        "default": "kształt wymagany, body",
+        "si_unit": "1",
+        "validation": "unikatowa nazwa w tym stosie",
+        "meaning": "przypisanie bryły",
+        "backend_support": "4×FP64",
+        "problem_ir": "geometry.entries[], regions[], magnets[].name"
+      },
+      {
+        "python": "layer.Ms",
+        "type": "float",
+        "default": "podano jawnie",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "dodatnie i skończone w FM",
+        "meaning": "magnetyzacja nasycenia",
+        "backend_support": "4×FP64",
+        "problem_ir": "materials[].saturation_magnetisation"
+      },
+      {
+        "python": "layer.Aex",
+        "type": "float",
+        "default": "podano jawnie",
+        "si_unit": "\\mathrm{J\\,m^{-1}}",
+        "validation": "skończone, dodatnie w przykładzie",
+        "meaning": "wymiana w FM",
+        "backend_support": "4×FP64",
+        "problem_ir": "materials[].exchange_stiffness"
+      },
+      {
+        "python": "layer.alpha",
+        "type": "float",
+        "default": "podano jawnie",
+        "si_unit": "1",
+        "validation": "nieujemne i skończone",
+        "meaning": "tłumienie",
+        "backend_support": "4×FP64",
+        "problem_ir": "materials[].damping"
+      },
+      {
+        "python": "layer.m, fm.init.UniformMagnetization",
+        "type": "wektor 3D",
+        "default": "wymagany w przykładzie",
+        "si_unit": "1",
+        "validation": "jednostkowy, skończony",
+        "meaning": "początkowy stan",
+        "backend_support": "4×FP64",
+        "problem_ir": "magnets[].initial_magnetization.value"
+      },
+      {
+        "python": "study.exchange.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "1",
+        "validation": "włączyć w obu FM",
+        "meaning": "wymiana objętościowa",
+        "backend_support": "4×FP64",
+        "problem_ir": "energy_terms[].kind = exchange"
+      },
+      {
+        "python": "study.disable_demag()",
+        "type": "bez argumentów",
+        "default": "jawne wywołanie",
+        "si_unit": "1",
+        "validation": "sprawdzić nieobecność demag",
+        "meaning": "izolacja IEC",
+        "backend_support": "4×FP64",
+        "problem_ir": "energy_terms[] bez demag"
+      },
+      {
+        "python": "U.field_values_mT",
+        "type": "sekwencja float",
+        "default": "None",
+        "si_unit": "\\mathrm T",
+        "validation": "skończone wartości, osobna lista zamiast zakresu. W IR mT i metadane konwersji",
+        "meaning": "pole kontrolne",
+        "backend_support": "FDM CPU w przykładzie",
+        "problem_ir": "study.field_values_mT"
+      },
+      {
+        "python": "U.initial_protocol, U.branch_mode",
+        "type": "str, str",
+        "default": "positive_saturation, major_loop",
+        "si_unit": "1",
+        "validation": "tu as_authored i virgin_curve",
+        "meaning": "początek i gałąź",
+        "backend_support": "FDM CPU w przykładzie",
+        "problem_ir": "study.initial_protocol, study.branch_mode"
+      },
+      {
+        "python": "U.direction",
+        "type": "trzy liczby",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "niezerowy wektor, tu jednostkowy w osi x",
+        "meaning": "kierunek pomiaru",
+        "backend_support": "FDM CPU w przykładzie",
+        "problem_ir": "study.direction"
+      },
+      {
+        "python": "U.per_layer_magnetization",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "1",
+        "validation": "True w teście",
+        "meaning": "wynik na warstwę",
+        "backend_support": "FDM CPU w przykładzie",
+        "problem_ir": "study.per_layer_magnetization"
+      }
+    ]
+  }
+}

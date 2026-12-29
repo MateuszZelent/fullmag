@@ -83,7 +83,7 @@ bool build_context_from_plan(
     if (!copy_regional_field_drive_plan(ctx, plan, error)) {
         return false;
     }
-    if (!initialize_mesh_plan_fields(ctx, plan.mesh, error)) {
+    if (!initialize_magnetic_mesh_plan_fields(ctx, plan, canonical_boundary_marker, error)) {
         return false;
     }
     fem_memory_trace_phase("builder:mesh_imported");
@@ -121,6 +121,22 @@ bool build_context_from_plan(
     if (!validate_material_fields(ctx, error)) {
         return false;
     }
+    if (!ctx.mesh.geometry_edges.empty() && !ctx.material_fields.Ms_element_field.empty()) {
+        const auto &ms = ctx.material_fields.Ms_element_field;
+        const auto &a = ctx.material_fields.A_element_field;
+        if (ms.size() != ctx.mesh.cell_markers.size() || a.size() != ms.size()) {
+            error = "Mapped DG0 material extent mismatch";
+            return false;
+        }
+        for (std::size_t e = 0; e < ms.size(); ++e) {
+            const bool active = ctx.mesh.cell_markers[e] != 0;
+            if (!std::isfinite(ms[e]) || !std::isfinite(a[e]) ||
+                (active ? !(ms[e] > 0. && a[e] > 0.) : ms[e] != 0. || a[e] != 0.)) {
+                error = "Mapped DG0 requires positive Ms and A in magnetic cells and zeros in air";
+                return false;
+            }
+        }
+    }
 
     if (!initialize_material_runtime(ctx, error)) {
         return false;
@@ -134,6 +150,21 @@ bool build_context_from_plan(
         return false;
     }
 
+#if FULLMAG_HAS_MFEM_STACK
+    PreparedMfemMagnetization prepared;
+    if (plan.fe_order == 2u && !prepare_quadratic_magnetization(ctx, prepared, error)) {
+        return false;
+    }
+#else
+    if (!ctx.mesh.geometry_edges.empty()) {
+        error = "Mapped magnetic FEM requires the native MFEM stack. fallback=none";
+        return false;
+    }
+    if (plan.fe_order == 2u) {
+        error = "P2 magnetization requires the native MFEM stack";
+        return false;
+    }
+#endif
     if (!initialize_state_plan_fields(ctx, plan, error)) {
         return false;
     }
@@ -149,8 +180,9 @@ bool build_context_from_plan(
     }
     ctx.state.current_time = plan.stage_start_time_s;
 
-    // Precompute per-node dual volumes for thermal noise after mesh masks exist.
-    compute_node_volumes(ctx);
+    // P1 thermal noise needs vertex dual volumes at startup. P2 publishes
+    // magnetic row sums directly from the assembled Bernstein mass matrix.
+    if (plan.fe_order == 1u && !compute_node_volumes(ctx, &error)) return false;
 
     initialize_uniform_zeeman_field(ctx);
     initialize_context_field_buffers(ctx);
@@ -198,7 +230,10 @@ bool build_context_from_plan(
 
     fem_memory_trace_phase("builder:plan_fields_ready");
 #if FULLMAG_HAS_MFEM_STACK
-    if (!context_initialize_mfem(ctx, error)) {
+    const bool mfem_ready = plan.fe_order == 2u
+        ? context_initialize_mfem(ctx, error, &prepared)
+        : context_initialize_mfem(ctx, error);
+    if (!mfem_ready) {
         return false;
     }
     fem_memory_trace_phase("builder:mfem_ready");

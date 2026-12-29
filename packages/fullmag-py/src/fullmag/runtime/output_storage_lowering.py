@@ -10,6 +10,9 @@ from typing import Any
 from fullmag.model.output_storage import OutputStorage
 from fullmag.runtime.static_field_probe import stage_probe_quantity
 
+# Same accepted-step cadence as `configure_project_autosave_policy` in fullmag-ir.
+_RELAXATION_FIELD_EVERY_STEPS = 100
+
 
 def configure_scene_stage_autosaves(
     stages: object,
@@ -79,9 +82,6 @@ def configure_study_pipeline_autosaves(
 def configure_problem_ir_autosave(
     ir: dict[str, object],
     output_storage: object,
-    *,
-    until_seconds: float | None,
-    output_every_seconds: float | None = None,
 ) -> None:
     if output_storage is None:
         return
@@ -96,8 +96,6 @@ def configure_problem_ir_autosave(
         study.get("kind"),
         sampling,
         storage,
-        until_seconds=until_seconds,
-        output_every_seconds=output_every_seconds,
     )
 
 
@@ -129,8 +127,6 @@ def _configure_stage_mapping(
         kind,
         sampling,
         storage,
-        until_seconds=_positive_stage_time(stage.get("until_seconds")),
-        output_every_seconds=_positive_stage_time(stage.get("output_every_seconds")),
         explicit_autosave=stage.get("autosave"),
         table_autosave=stage_table,
         set_stage_autosave=lambda policy: stage.__setitem__("autosave", policy),
@@ -143,8 +139,6 @@ def _configure_sampling(
     sampling: dict[str, object],
     storage: OutputStorage,
     *,
-    until_seconds: float | None,
-    output_every_seconds: float | None = None,
     explicit_autosave: object = None,
     table_autosave: object = None,
     set_stage_autosave: Any = None,
@@ -172,29 +166,21 @@ def _configure_sampling(
 
     normalized_kind = str(kind or "").lower()
     if normalized_kind in {"relax", "relaxation"}:
-        fields: list[dict[str, object]] = [
+        # Relaxation has no physical clock, so fields follow accepted steps.
+        fields = [
             {
                 "kind": "field_autosave",
-                "quantity": "m",
-                "every_steps": 100,
+                "quantity": field["quantity"],
+                "every_steps": _RELAXATION_FIELD_EVERY_STEPS,
             }
+            for field in _requested_fields(sampling)
         ]
     elif normalized_kind in {"run", "time_evolution", "time-evolution"}:
-        fields = _existing_time_fields(sampling)
-        if not fields:
-            cadence = output_every_seconds or until_seconds
-            if cadence is None or cadence <= 0:
-                raise ValueError(
-                    "time-evolution storage autosave requires a positive output cadence or until_seconds"
-                )
-            fields = [
-                {
-                    "kind": "field_autosave",
-                    "quantity": "m",
-                    "every_seconds": cadence,
-                }
-            ]
+        fields = _requested_fields(sampling)
     else:
+        return
+    # The storage format alone is not a request to save anything.
+    if not fields and table_autosave is None:
         return
 
     autosave: dict[str, object] = {
@@ -211,7 +197,7 @@ def _configure_sampling(
         sampling["stage_autosave"] = autosave
 
 
-def _existing_time_fields(sampling: Mapping[str, object]) -> list[dict[str, object]]:
+def _requested_fields(sampling: Mapping[str, object]) -> list[dict[str, object]]:
     outputs = sampling.get("outputs")
     if not isinstance(outputs, list):
         return []
@@ -238,16 +224,6 @@ def _existing_time_fields(sampling: Mapping[str, object]) -> list[dict[str, obje
             continue
         fields.append(field)
     return fields
-
-
-def _positive_stage_time(value: object) -> float | None:
-    # Canonical authoring stages retain numeric literals as text, unlike IR.
-    if isinstance(value, str):
-        try:
-            value = float(value)
-        except ValueError:
-            return None
-    return _positive_number(value)
 
 
 def _positive_number(value: object) -> float | None:

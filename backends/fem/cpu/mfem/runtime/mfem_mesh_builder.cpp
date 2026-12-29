@@ -52,12 +52,7 @@ struct FaceRecord {
     uint8_t owner_count = 0;
 };
 
-struct BoundaryRecord {
-    uint32_t type = 0;
-    std::array<uint32_t, 4> nodes{{0, 0, 0, 0}};
-    uint32_t canonical_marker = 1u;
-    int attribute = 1;
-};
+using BoundaryRecord = MfemBoundaryRecord;
 
 uint8_t facet_arity(uint32_t type)
 {
@@ -314,6 +309,62 @@ mfem::Geometry::Type expected_geometry(uint32_t type)
     }
 }
 
+bool install_quadratic_geometry(
+    const FemMeshRuntimeState &source,
+    mfem::Mesh &mesh,
+    std::string &error)
+{
+    if (source.geometry_edges.empty()) return true;
+    const auto count = source.geometry_edges.size() / 2;
+    if (count != static_cast<std::size_t>(mesh.GetNEdges())) {
+        error = "MFEM edge count differs from the canonical quadratic geometry";
+        return false;
+    }
+
+    // Create a continuous nodal H1 Lagrange space independent of the magnetic
+    // basis. MFEM enumerates edges at finalization, not in input order.
+    mesh.SetCurvature(2);
+    auto *nodes = mesh.GetNodes();
+    auto *space = nodes ? nodes->FESpace() : nullptr;
+    if (!space || space->GetVDim() != 3 ||
+        space->GetNDofs() != mesh.GetNV() + mesh.GetNEdges()) {
+        error = "MFEM quadratic geometry requires one scalar DOF per vertex and edge";
+        return false;
+    }
+    auto *coordinates = nodes->HostWrite();
+    mfem::Array<int> dofs, vertices;
+    const auto set_position = [&](const double *point) {
+        if (dofs.Size() != 1 || dofs[0] < 0 || dofs[0] >= space->GetNDofs()) {
+            error = "MFEM quadratic geometry has an invalid nodal DOF";
+            return false;
+        }
+        for (int axis = 0; axis < 3; ++axis) {
+            coordinates[space->DofToVDof(dofs[0], axis)] = point[axis];
+        }
+        return true;
+    };
+    for (int vertex = 0; vertex < mesh.GetNV(); ++vertex) {
+        space->GetVertexDofs(vertex, dofs);
+        if (!set_position(source.nodes_xyz.data() + 3*vertex)) return false;
+    }
+    for (int edge = 0; edge < mesh.GetNEdges(); ++edge) {
+        mesh.GetEdgeVertices(edge, vertices);
+        if (vertices.Size() != 2) {
+            error = "MFEM quadratic geometry requires two edge endpoints";
+            return false;
+        }
+        const auto index = geometry_edge_index(source, vertices[0], vertices[1]);
+        if (index == count) {
+            error = "MFEM edge has no canonical Lagrange position";
+            return false;
+        }
+        space->GetEdgeInteriorDofs(edge, dofs);
+        if (!set_position(source.geometry_points_m.data() + 3*index)) return false;
+    }
+    mesh.NodesUpdated();
+    return true;
+}
+
 bool verify_finalized_mesh(
     const FemMeshRuntimeState &source,
     const std::vector<BoundaryRecord> &boundaries,
@@ -380,48 +431,52 @@ bool verify_finalized_mesh(
             }
         }
     }
-    std::vector<bool> matched_boundaries(boundaries.size(), false);
-    for (const BoundaryRecord &expected_boundary : boundaries) {
-        const mfem::Geometry::Type expected_geometry =
-            expected_boundary.type == FULLMAG_FEM_FACET_TRI3
-                ? mfem::Geometry::TRIANGLE
-                : mfem::Geometry::SQUARE;
-        const uint8_t expected_arity = facet_arity(expected_boundary.type);
-        bool found = false;
-        for (int boundary = 0; boundary < mesh.GetNBE(); ++boundary) {
-            if (matched_boundaries[static_cast<size_t>(boundary)] ||
-                mesh.GetBdrElementGeometry(boundary) != expected_geometry ||
-                mesh.GetBdrAttribute(boundary) != expected_boundary.attribute) {
-                continue;
-            }
-            mfem::Array<int> vertices;
-            mesh.GetBdrElementVertices(boundary, vertices);
-            if (vertices.Size() != static_cast<int>(expected_arity)) {
-                continue;
-            }
-            bool same_owner_connectivity = true;
-            for (uint8_t node = 0; node < expected_arity; ++node) {
-                if (vertices[node] != static_cast<int>(expected_boundary.nodes[node])) {
-                    same_owner_connectivity = false;
-                    break;
-                }
-            }
-            if (!same_owner_connectivity) {
-                continue;
-            }
-            matched_boundaries[static_cast<size_t>(boundary)] = true;
-            found = true;
-            break;
-        }
-        if (!found) {
-            error = "finalized MFEM boundary connectivity or marker differs from the canonical owner face";
-            return false;
-        }
-    }
-    return true;
+    return verify_mfem_boundary_records(boundaries, mesh, error);
 }
 
 } // namespace
+
+bool verify_mfem_boundary_records(
+    const std::vector<MfemBoundaryRecord> &boundaries,
+    const mfem::Mesh &mesh,
+    std::string &error)
+{
+    if (static_cast<size_t>(mesh.GetNBE()) != boundaries.size()) {
+        error = "finalized MFEM boundary count differs from canonical topology";
+        return false;
+    }
+    // Keep the vertex order (unlike face_key used for incidence), and consume
+    // each expectation once. Matching B facets costs O(B log B) even if MFEM
+    // enumerates the final boundary in a different order.
+    std::map<FaceKey, int> unmatched;
+    for (const auto &record : boundaries) {
+        const uint8_t arity = facet_arity(record.type);
+        if (!arity || !unmatched.emplace(FaceKey{arity, record.nodes}, record.attribute).second) {
+            error = "invalid or duplicate canonical oriented boundary face";
+            return false;
+        }
+    }
+    mfem::Array<int> vertices;
+    for (int boundary = 0; boundary < mesh.GetNBE(); ++boundary) {
+        const auto geometry = mesh.GetBdrElementGeometry(boundary);
+        FaceKey actual{};
+        actual.arity = geometry == mfem::Geometry::TRIANGLE ? 3u :
+            geometry == mfem::Geometry::SQUARE ? 4u : 0u;
+        mesh.GetBdrElementVertices(boundary, vertices);
+        if (!actual.arity || vertices.Size() != actual.arity) {
+            error = "finalized MFEM boundary geometry differs from canonical topology";
+            return false;
+        }
+        std::copy_n(vertices.GetData(), actual.arity, actual.nodes.begin());
+        const auto found = unmatched.find(actual);
+        if (found == unmatched.end() || found->second != mesh.GetBdrAttribute(boundary)) {
+            error = "finalized MFEM boundary connectivity or marker differs from the canonical owner face";
+            return false;
+        }
+        unmatched.erase(found);
+    }
+    return true;
+}
 
 bool verify_mfem_local_node_ordering(
     const FemMeshRuntimeState &source,
@@ -441,6 +496,64 @@ bool verify_mfem_local_node_ordering(
         space.GetVertexDofs(static_cast<int>(node), dofs);
         if (dofs.Size() != 1 || dofs[0] != static_cast<int>(node)) {
             error = "MFEM local vertex DOF ordering differs from canonical node ordering";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool verify_mfem_magnetization_ordering(
+    const FemMeshRuntimeState &source,
+    const mfem::FiniteElementSpace &space,
+    uint32_t order,
+    std::string &error)
+{
+    if (order == 1u) {
+        return verify_mfem_local_node_ordering(source, space, error);
+    }
+    const auto *mesh = space.GetMesh();
+    if (order != 2u || !mesh || mesh->GetNE() <= 0 ||
+        static_cast<uint32_t>(mesh->GetNE()) != source.n_elements ||
+        static_cast<uint32_t>(mesh->GetNV()) != source.n_nodes ||
+        !std::all_of(source.cell_types.begin(), source.cell_types.end(),
+                     [](uint32_t t) { return t == FULLMAG_FEM_CELL_TET4; }) ||
+        space.GetVDim() != 1 || space.GetTrueVSize() != space.GetNDofs() ||
+        mesh->GetNEdges() <= 0 || mesh->GetNV() > std::numeric_limits<int>::max() - mesh->GetNEdges() ||
+        space.GetNDofs() != mesh->GetNV() + mesh->GetNEdges()) {
+        error = "P2 magnetization requires a conforming scalar Tet4 space with V+E coefficients";
+        return false;
+    }
+    mfem::Array<int> dofs;
+    for (int vertex = 0; vertex < mesh->GetNV(); ++vertex) {
+        space.GetVertexDofs(vertex, dofs);
+        if (dofs.Size() != 1 || dofs[0] != vertex) {
+            error = "P2 magnetization vertex DOF ordering is not canonical";
+            return false;
+        }
+    }
+    for (int edge = 0; edge < mesh->GetNEdges(); ++edge) {
+        space.GetEdgeInteriorDofs(edge, dofs);
+        if (dofs.Size() != 1 || dofs[0] != mesh->GetNV() + edge) {
+            error = "P2 magnetization edge DOF ordering differs from the canonical MFEM edge map";
+            return false;
+        }
+    }
+    // Cardinalities alone cannot distinguish the positive basis from Lagrange
+    // P2. All elements share the same fixed-order tetrahedral collection.
+    const auto *element = space.GetFE(0);
+    space.GetElementDofs(0, dofs);
+    if (!element || element->GetOrder() != 2 || element->GetDof() != 10 || dofs.Size() != 10) {
+        error = "P2 magnetization requires ten scalar coefficients per tetrahedron";
+        return false;
+    }
+    mfem::IntegrationPoint centroid;
+    centroid.Set3(.25, .25, .25);
+    mfem::Vector shape(10);
+    element->CalcShape(centroid, shape);
+    for (int local = 0; local < 10; ++local) {
+        const double expected = dofs[local] < mesh->GetNV() ? 1. / 16. : 1. / 8.;
+        if (!std::isfinite(shape[local]) || std::abs(shape[local] - expected) > 1.e-14) {
+            error = "P2 magnetization requires the positive Bernstein basis";
             return false;
         }
     }
@@ -467,7 +580,8 @@ bool build_mfem_mesh(
             return false;
         }
         std::vector<BoundaryRecord> boundaries;
-        if (!collect_boundaries(source, faces, boundaries, error)) {
+        if (!collect_boundaries(source, faces, boundaries, error) ||
+            !validate_quadratic_geometry(source, error)) {
             return false;
         }
         FemMarkerMaps maps;
@@ -534,7 +648,8 @@ bool build_mfem_mesh(
 
         candidate->FinalizeTopology(false);
         candidate->Finalize(false, false);
-        if (!verify_finalized_mesh(source, boundaries, maps.domain, *candidate, error)) {
+        if (!install_quadratic_geometry(source, *candidate, error) ||
+            !verify_finalized_mesh(source, boundaries, maps.domain, *candidate, error)) {
             return false;
         }
         mesh = std::move(candidate);

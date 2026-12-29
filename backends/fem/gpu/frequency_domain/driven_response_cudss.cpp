@@ -541,6 +541,11 @@ bool build_phi_reduction(
 
     if (is_floquet && blocks->is_periodic_reduced == 0u &&
         request.periodic_airbox_magnetostatic_periodic_node_pair_count > 0u) {
+        if (blocks->phi_dof_count != blocks->full_node_count) {
+            out_missing_phase_metadata = true;
+            error = "cuDSS driven response Floquet airbox requires full potential-DOF phase pairs (higher-order P2 edge DOFs lack Bloch pair metadata)";
+            return false;
+        }
         if (request.periodic_airbox_magnetostatic_periodic_node_pairs == nullptr ||
             request.floquet_periodic_pairs == nullptr ||
             request.floquet_periodic_pair_count == 0u) {
@@ -2167,29 +2172,41 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
             bool phi_ok = true;
             double rel_r_phi = 0.0;
 
+            bool used_retry_equilibration = false;
+            std::vector<double2> retry_scaled_base_values;
+            std::vector<double2> retry_slot_base_values;
+            std::vector<double> retry_slot_omega_imag_coeffs;
+            std::vector<double2> retry_b_scaled;
+
             for (int eq_attempt = 0; eq_attempt < 2; ++eq_attempt) {
                 if (eq_attempt == 1) {
                     // Adaptive Ruiz re-equilibration at the exact current omega_k
-                    // (preserves CSR sparsity pattern and 1x symbolic analysis).
+                    // (preserves CSR sparsity pattern, 1x symbolic analysis, and
+                    // baseline omega_ref scales for subsequent sweep points).
                     std::vector<double> retry_row_scale;
                     std::vector<double> retry_col_scale;
                     std::string retry_err;
                     if (!compute_ruiz_equilibration(csr, omega_k, retry_row_scale, retry_col_scale, retry_err)) {
-                        break;
+                        outcome.used_cudss = true;
+                        outcome.fallback_to_krylov = false;
+                        outcome.completed_frequency_count = k;
+                        outcome.error_message = "cudss_adaptive_ruiz_reequilibration_failed: " + retry_err;
+                        return finish(FrequencyDomainStatus::solve_error);
                     }
-                    row_scale = std::move(retry_row_scale);
-                    col_scale = std::move(retry_col_scale);
+                    retry_scaled_base_values.resize(nnz);
                     for (std::size_t row = 0; row < n_aug; ++row) {
-                        const double dr = row_scale[row];
+                        const double dr = retry_row_scale[row];
                         const std::uint32_t begin = csr.row_ptr[row];
                         const std::uint32_t end = csr.row_ptr[row + 1u];
                         for (std::uint32_t idx = begin; idx < end; ++idx) {
-                            const double scale_rc = dr * col_scale[csr.col_indices[idx]];
-                            h_scaled_base_values[idx] = make_double2(
+                            const double scale_rc = dr * retry_col_scale[csr.col_indices[idx]];
+                            retry_scaled_base_values[idx] = make_double2(
                                 scale_rc * csr.base_values[idx].x,
                                 scale_rc * csr.base_values[idx].y);
                         }
                     }
+                    retry_slot_base_values.resize(slot_count);
+                    retry_slot_omega_imag_coeffs.resize(slot_count);
                     for (std::size_t slot = 0; slot < slot_count; ++slot) {
                         const std::uint32_t node_r = static_cast<std::uint32_t>(slot / 4u);
                         const std::uint32_t local_row = static_cast<std::uint32_t>((slot % 4u) / 2u);
@@ -2197,36 +2214,63 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
                         const std::uint32_t row = 2u * node_r + local_row;
                         const std::uint32_t col = 2u * node_r + local_col;
                         const std::uint32_t csr_idx = csr.slot_csr_indices[slot];
-                        h_slot_base_values[slot] = h_scaled_base_values[csr_idx];
-                        h_slot_omega_imag_coeffs[slot] =
-                            row_scale[row] * csr.slot_mass_entries[slot] * col_scale[col];
+                        retry_slot_base_values[slot] = retry_scaled_base_values[csr_idx];
+                        retry_slot_omega_imag_coeffs[slot] =
+                            retry_row_scale[row] * csr.slot_mass_entries[slot] * retry_col_scale[col];
                     }
+                    retry_b_scaled.resize(n_aug);
                     for (std::size_t i = 0; i < n_aug; ++i) {
-                        h_b_scaled[i] = make_double2(
-                            row_scale[i] * h_b_unscaled[i].x,
-                            row_scale[i] * h_b_unscaled[i].y);
+                        retry_b_scaled[i] = make_double2(
+                            retry_row_scale[i] * h_b_unscaled[i].x,
+                            retry_row_scale[i] * h_b_unscaled[i].y);
                     }
-                    if (cudaMemcpyAsync(dev.d_csr_values, h_scaled_base_values.data(), nnz * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
-                        cudaMemcpyAsync(dev.d_slot_base_values, h_slot_base_values.data(), slot_count * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
-                        cudaMemcpyAsync(dev.d_slot_omega_imag_coeffs, h_slot_omega_imag_coeffs.data(), slot_count * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
-                        cudaMemcpyAsync(dev.d_row_scale, row_scale.data(), n_aug * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
-                        cudaMemcpyAsync(dev.d_col_scale, col_scale.data(), n_aug * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
-                        cudaMemcpyAsync(dev.d_b_scaled, h_b_scaled.data(), n_aug * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                    used_retry_equilibration = true;
+                    if (cudaMemcpyAsync(dev.d_csr_values, retry_scaled_base_values.data(), nnz * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(dev.d_slot_base_values, retry_slot_base_values.data(), slot_count * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(dev.d_slot_omega_imag_coeffs, retry_slot_omega_imag_coeffs.data(), slot_count * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(dev.d_row_scale, retry_row_scale.data(), n_aug * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(dev.d_col_scale, retry_col_scale.data(), n_aug * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(dev.d_b_scaled, retry_b_scaled.data(), n_aug * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
                         detail::launch_driven_response_update_omega_entries(
                             dev.d_slot_csr_indices, dev.d_slot_base_values, dev.d_slot_omega_imag_coeffs,
                             omega_k, dev.d_csr_values, static_cast<std::uint32_t>(slot_count), dev.stream) != cudaSuccess ||
-                        cudssMatrixSetValues(dev.matrix, dev.d_csr_values) != CUDSS_STATUS_SUCCESS ||
-                        cudssExecute(dev.handle, CUDSS_PHASE_FACTORIZATION, dev.config, dev.data, dev.matrix, dev.sol_desc, dev.rhs_desc) != CUDSS_STATUS_SUCCESS ||
-                        cudaStreamSynchronize(dev.stream) != cudaSuccess) {
-                        break;
+                        cudssMatrixSetValues(dev.matrix, dev.d_csr_values) != CUDSS_STATUS_SUCCESS) {
+                        outcome.used_cudss = true;
+                        outcome.fallback_to_krylov = false;
+                        outcome.completed_frequency_count = k;
+                        outcome.error_message = "cuDSS driven response adaptive Ruiz device upload or diagonal update failed";
+                        return finish(FrequencyDomainStatus::operator_error);
+                    }
+                    const cudssStatus_t retry_fact_status = cudssExecute(
+                        dev.handle, CUDSS_PHASE_FACTORIZATION, dev.config, dev.data, dev.matrix, dev.sol_desc, dev.rhs_desc);
+                    const cudaError_t retry_fact_sync = cudaStreamSynchronize(dev.stream);
+                    if (retry_fact_status != CUDSS_STATUS_SUCCESS || retry_fact_sync != cudaSuccess) {
+                        outcome.used_cudss = true;
+                        outcome.fallback_to_krylov = false;
+                        outcome.completed_frequency_count = k;
+                        outcome.error_message =
+                            "cudss_factorization_singular_or_failed: adaptive Ruiz numerical factorization failed";
+                        return finish(FrequencyDomainStatus::solve_error);
                     }
                     outcome.numeric_factorization_count += 1u;
                     int retry_info = 0;
                     std::size_t retry_info_written = 0;
                     if (cudssDataGet(dev.handle, dev.data, CUDSS_DATA_INFO, &retry_info, sizeof(retry_info), &retry_info_written) != CUDSS_STATUS_SUCCESS ||
-                        retry_info_written != sizeof(retry_info) || retry_info != 0 ||
-                        cudssExecute(dev.handle, CUDSS_PHASE_SOLVE, dev.config, dev.data, dev.matrix, dev.sol_desc, dev.rhs_desc) != CUDSS_STATUS_SUCCESS) {
-                        break;
+                        retry_info_written != sizeof(retry_info) || retry_info != 0) {
+                        outcome.used_cudss = true;
+                        outcome.fallback_to_krylov = false;
+                        outcome.completed_frequency_count = k;
+                        outcome.error_message =
+                            "cudss_factorization_singular_or_failed: adaptive Ruiz CUDSS_DATA_INFO=" +
+                            std::to_string(retry_info);
+                        return finish(FrequencyDomainStatus::solve_error);
+                    }
+                    if (cudssExecute(dev.handle, CUDSS_PHASE_SOLVE, dev.config, dev.data, dev.matrix, dev.sol_desc, dev.rhs_desc) != CUDSS_STATUS_SUCCESS) {
+                        outcome.used_cudss = true;
+                        outcome.fallback_to_krylov = false;
+                        outcome.completed_frequency_count = k;
+                        outcome.error_message = "cuDSS driven response adaptive Ruiz solve phase failed";
+                        return finish(FrequencyDomainStatus::solve_error);
                     }
                 }
 
@@ -2252,24 +2296,13 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
                         8u * sizeof(double),
                         cudaMemcpyDeviceToHost,
                         dev.stream) != cudaSuccess ||
-                    cudaMemcpyAsync(
-                        h_x_unscaled.data(),
-                        dev.d_x_unscaled,
-                        solution_d2h_bytes_per_freq,
-                        cudaMemcpyDeviceToHost,
-                        dev.stream) != cudaSuccess ||
                     cudaStreamSynchronize(dev.stream) != cudaSuccess) {
                     outcome.used_cudss = true;
                     outcome.fallback_to_krylov = false;
                     outcome.completed_frequency_count = k;
                     outcome.error_message =
-                        "cuDSS driven response GPU residual certification readback failed";
+                        "cuDSS driven response GPU residual certification norm readback failed";
                     return finish(FrequencyDomainStatus::solve_error);
-                }
-                outcome.solution_d2h_bytes += static_cast<std::uint64_t>(solution_d2h_bytes_per_freq);
-                if (need_phi_d2h && csr.n_phi > 0u) {
-                    outcome.airbox_phi_d2h_bytes +=
-                        static_cast<std::uint64_t>(csr.n_phi) * sizeof(double2);
                 }
 
                 norm_r_q = dev.h_out_norms[0];
@@ -2342,6 +2375,45 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
                     rel_r_phi);
                 outcome.error_message = msg;
                 return finish(FrequencyDomainStatus::solve_error);
+            }
+
+            if (cudaMemcpyAsync(
+                    h_x_unscaled.data(),
+                    dev.d_x_unscaled,
+                    solution_d2h_bytes_per_freq,
+                    cudaMemcpyDeviceToHost,
+                    dev.stream) != cudaSuccess ||
+                cudaStreamSynchronize(dev.stream) != cudaSuccess) {
+                outcome.used_cudss = true;
+                outcome.fallback_to_krylov = false;
+                outcome.completed_frequency_count = k;
+                outcome.error_message =
+                    "cuDSS driven response accepted solution readback failed";
+                return finish(FrequencyDomainStatus::solve_error);
+            }
+            outcome.solution_d2h_bytes += static_cast<std::uint64_t>(solution_d2h_bytes_per_freq);
+            if (need_phi_d2h && csr.n_phi > 0u) {
+                outcome.airbox_phi_d2h_bytes +=
+                    static_cast<std::uint64_t>(csr.n_phi) * sizeof(double2);
+            }
+
+            if (used_retry_equilibration && (k + 1u) < freq_count) {
+                // Restore baseline omega_ref Ruiz equilibration buffers so subsequent
+                // sweep frequencies retain the deterministic sweep-wide scaling.
+                if (cudaMemcpyAsync(dev.d_csr_values, h_scaled_base_values.data(), nnz * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                    cudaMemcpyAsync(dev.d_slot_base_values, h_slot_base_values.data(), slot_count * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                    cudaMemcpyAsync(dev.d_slot_omega_imag_coeffs, h_slot_omega_imag_coeffs.data(), slot_count * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                    cudaMemcpyAsync(dev.d_row_scale, row_scale.data(), n_aug * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                    cudaMemcpyAsync(dev.d_col_scale, col_scale.data(), n_aug * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                    cudaMemcpyAsync(dev.d_b_scaled, h_b_scaled.data(), n_aug * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                    cudaStreamSynchronize(dev.stream) != cudaSuccess) {
+                    outcome.used_cudss = true;
+                    outcome.fallback_to_krylov = false;
+                    outcome.completed_frequency_count = k;
+                    outcome.error_message =
+                        "cuDSS driven response failed to restore baseline Ruiz equilibration buffers";
+                    return finish(FrequencyDomainStatus::operator_error);
+                }
             }
 
             outcome.max_magnetic_relative_residual_l2 =

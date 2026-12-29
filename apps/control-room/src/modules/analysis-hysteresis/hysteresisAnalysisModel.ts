@@ -910,6 +910,7 @@ export function buildHysteresisLoopChartOption({
         ev.action === "rollback_and_shrink" ||
         ev.action === "escalate_solver" ||
         ev.outcome === "saddle_escaped" ||
+        ev.outcome === "saddle_not_escaped" ||
         ev.outcome === "minimum_certified",
     );
     if (markerEvents.length > 0) {

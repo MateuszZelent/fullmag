@@ -29,7 +29,8 @@ pub use field_sweep::{
 };
 pub use fmr::{
     build_fmr_peaks_artifact, build_fmr_peaks_artifact_with_progress,
-    build_resonance_fits_artifact, write_fmr_analysis_artifacts, write_response_sweep_artifact,
+    build_resonance_fits_artifact, write_fmr_analysis_artifacts,
+    write_fmr_analysis_artifacts_from_native_sweep_json, write_response_sweep_artifact,
     write_response_sweep_bundle, write_response_sweep_bundle_with_identity,
     write_response_sweep_bundle_with_progress,
     write_response_sweep_bundle_with_progress_and_identity, FmrPeakArtifact, FmrPeakSource,

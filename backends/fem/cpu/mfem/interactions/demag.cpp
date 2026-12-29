@@ -28,6 +28,7 @@ struct FreshDemagSolveSideEffects {
     uint64_t call_count = 0;
     int last_iterations = 0;
     double last_residual = 0.0;
+    double last_residual_dual_norm = 0.0;
     uint64_t last_setup_wall_time_ns = 0;
     uint64_t last_solver_apply_wall_time_ns = 0;
     uint64_t step_assemble_wall_time_ns = 0;
@@ -44,6 +45,7 @@ struct FreshDemagSolveSideEffects {
         , call_count(ctx.demag.call_count)
         , last_iterations(ctx.poisson_demag.last_iterations)
         , last_residual(ctx.poisson_demag.last_residual)
+        , last_residual_dual_norm(ctx.poisson_demag.last_residual_dual_norm)
         , last_setup_wall_time_ns(ctx.poisson_demag.last_setup_wall_time_ns)
         , last_solver_apply_wall_time_ns(ctx.poisson_demag.last_solver_apply_wall_time_ns)
         , step_assemble_wall_time_ns(ctx.poisson_demag.step_assemble_wall_time_ns)
@@ -63,6 +65,7 @@ struct FreshDemagSolveSideEffects {
         ctx.demag.call_count = call_count;
         ctx.poisson_demag.last_iterations = last_iterations;
         ctx.poisson_demag.last_residual = last_residual;
+        ctx.poisson_demag.last_residual_dual_norm = last_residual_dual_norm;
         ctx.poisson_demag.last_setup_wall_time_ns = last_setup_wall_time_ns;
         ctx.poisson_demag.last_solver_apply_wall_time_ns = last_solver_apply_wall_time_ns;
         ctx.poisson_demag.step_assemble_wall_time_ns = step_assemble_wall_time_ns;
@@ -171,7 +174,8 @@ bool compute_demag_field_for_magnetization(
     double &demag_energy,
     bool allow_interrupt,
     PhaseTimings *timings,
-    std::string &error)
+    std::string &error,
+    bool accept_converged_initial_guess)
 {
     demag_energy = 0.0;
 
@@ -185,7 +189,8 @@ bool compute_demag_field_for_magnetization(
     switch (decision.action) {
         case DemagFieldUpdateAction::FreshFemBemSolve:
             if (!context_compute_demag_fem_bem(
-                    ctx, m_xyz, h_demag_xyz, demag_energy, allow_interrupt, timings, error)) {
+                    ctx, m_xyz, h_demag_xyz, demag_energy, allow_interrupt, timings, error,
+                    accept_converged_initial_guess)) {
                 return false;
             }
             break;

@@ -38,7 +38,8 @@ bool gpu_rk_add_prescribed_sot_torque(
     cudaStream_t stream,
     int n,
     double evaluation_time_s,
-    std::string &reason)
+    std::string &reason,
+    bool incoming)
 {
     if (!ctx.sot.enabled) {
         return true;
@@ -69,7 +70,7 @@ bool gpu_rk_add_prescribed_sot_torque(
         ctx.sot.current_density_am2,
         ctx.sot.xi_dl,
         ctx.sot.xi_fl,
-        evaluate_sot_envelope(ctx.sot, evaluation_time_s, ctx.zeeman.stage_start_time_s),
+        evaluate_sot_envelope(ctx.sot, evaluation_time_s, ctx.zeeman.stage_start_time_s, incoming),
         ctx.material_fields.material.gyromagnetic_ratio,
         ctx.sot.thickness,
         ctx.sot.sigma[0],

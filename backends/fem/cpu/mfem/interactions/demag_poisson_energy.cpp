@@ -9,6 +9,7 @@
 #include "cpu/mfem/interactions/demag_poisson_energy.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/relaxation/compensated_increment.hpp"
 #include "fem_common.hpp"
 
 #include <algorithm>
@@ -103,7 +104,8 @@ relaxation::EnergyDifference demag_poisson_energy_difference_from_endpoint_field
     const std::vector<double> &current_m_xyz,
     const std::vector<double> &trial_m_xyz,
     const std::vector<double> &current_h_demag_xyz,
-    const std::vector<double> &trial_h_demag_xyz)
+    const std::vector<double> &trial_h_demag_xyz,
+    bool compensated)
 {
     relaxation::EnergyDifference result;
     const size_t field_size = current_m_xyz.size();
@@ -151,6 +153,7 @@ relaxation::EnergyDifference demag_poisson_energy_difference_from_endpoint_field
         result.roundoff_bound_joules = std::numeric_limits<double>::quiet_NaN();
         return result;
     }
+    relaxation::CompensatedIncrement sum;
     for (size_t node = 0; node < nodes; ++node) {
         if (!ctx.mesh.magnetic_node_mask.empty() && ctx.mesh.magnetic_node_mask[node] == 0u) {
             continue;
@@ -168,9 +171,19 @@ relaxation::EnergyDifference demag_poisson_energy_difference_from_endpoint_field
             const double term = weight *
                 (trial_m_xyz[base + component] - current_m_xyz[base + component]) *
                 (trial_h_demag_xyz[base + component] + current_h_demag_xyz[base + component]);
-            result.delta_joules += term;
+            if (compensated) {
+                sum.add(term);
+            } else {
+                result.delta_joules += term;
+            }
             result.absolute_term_sum_joules += std::abs(term);
         }
+    }
+    if (compensated) {
+        result.delta_joules = sum.value();
+        result.roundoff_bound_joules = sum.roundoff() +
+            relaxation::reduction_roundoff_bound(6u) * result.absolute_term_sum_joules;
+        return result;
     }
     result.roundoff_bound_joules = relaxation::reduction_roundoff_bound(field_size) *
         result.absolute_term_sum_joules;
