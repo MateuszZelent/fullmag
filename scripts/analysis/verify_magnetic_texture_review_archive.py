@@ -1,9 +1,10 @@
 """Verify Magnetic Textures scene records through a real isolated FMS round trip.
 
-Requires an explicitly scoped, completed, current source session with a saved
+Requires an explicitly scoped, completed source session with a saved
 workspace, track selection and analysis recipe. Creates one non-current slot,
 copies the authored scene, exports compact FMS and imports it into that same
-slot. No Solve, activation, deletion or import into the source is performed.
+slot. The default session stays pinned even when the source is another tab.
+No Solve, activation, deletion or import into the source is performed.
 
 Compact FMS deliberately omits solver fields. This verifies scene registry
 retention, not measured data restoration or UI selection/rebinding.
@@ -222,15 +223,24 @@ def sessions(api):
     return values
 
 
-def require_current(rows, owner_id):
-    require([r.get("session_id") for r in rows if r.get("current")] == [owner_id],
-            "Source must remain the current session")
+def default_session(rows):
+    current = [r for r in rows if r.get("current")]
+    require(len(current) == 1, "Expected one default session")
+    return parse_scope(current[0].get("session_scope") or "", current[0].get("session_id"))
 
 
-def target_owner(api, target_id, source_id, name):
+def require_pinned(rows, source, baseline):
+    require(default_session(rows) == baseline, "Default session changed")
+    matches = [r for r in rows if r.get("session_id") == source["session_id"]]
+    require(len(matches) == 1 and matches[0].get("session_scope") == scope_header(source),
+            "Source session changed")
+
+
+def target_owner(api, target_id, source, name, baseline):
+    source_id = source["session_id"]
     require(target_id != source_id and re.fullmatch(r"[A-Za-z0-9_-]+", target_id or ""), "Invalid target ID")
     rows = sessions(api)
-    require_current(rows, source_id)
+    require_pinned(rows, source, baseline)
     matches = [r for r in rows if r.get("session_id") == target_id]
     require(len(matches) == 1 and not matches[0].get("current") and matches[0].get("name") == name
             and isinstance(matches[0].get("session_scope"), str), "Target is not the isolated named slot")
@@ -242,9 +252,9 @@ def target_owner(api, target_id, source_id, name):
     return owner
 
 
-def check_source(api, owner, run_id):
-    status = checked_status(api, owner)
-    require_current(sessions(api), owner["session_id"])
+def check_source(api, owner, run_id, baseline):
+    require_pinned(sessions(api), owner, baseline)
+    checked_status(api, owner)
     run = api.request(CURRENT + "/simulation/runs/current", scope=scope_header(owner))
     require(run.get("session_id") == owner["session_id"] and run.get("run_id") == run_id
             and run.get("status") in ("completed", "succeeded"), "Source run is not confirmed complete")
@@ -276,8 +286,8 @@ def verify_source_recipe(api, owner, run_id, records):
 
 
 def verify_roundtrip(api, owner, run_id, archive_path, journal):
-    check_source(api, owner, run_id)
-    scope = scope_header(owner)
+    baseline = default_session(sessions(api))
+    check_source(api, owner, run_id, baseline)
     scene, registry = read_state(api, owner)
     require(len(canonical([scene, registry])) <= MAX_SCENE_BYTES, "Source scene exceeds verification budget")
     require(self_contained_magnetization(scene) and all(
@@ -291,6 +301,7 @@ def verify_roundtrip(api, owner, run_id, archive_path, journal):
     changed = {**proof, "sha256": ("0" if proof["sha256"][0] != "0" else "1") + proof["sha256"][1:]}
     require(not same_proof(proof, changed), "Changed field proof was not rejected")
     journal("source_verified", source_session_id=owner["session_id"], run_id=run_id,
+            default_session_id=baseline["session_id"],
             scene_sha256=sha(canonical([scene, registry])), result_id=result_id, changed_proof_rejected=True)
     nonce = uuid4().hex
     name = "Magnetic texture review verification " + nonce
@@ -300,7 +311,7 @@ def verify_roundtrip(api, owner, run_id, archive_path, journal):
                          "precision": "double", "replace_current": False, "create_new_slot": True})
     target_id = created["session_id"]
     journal("slot_created", session_id=target_id)
-    target = target_owner(api, target_id, owner["session_id"], name)
+    target = target_owner(api, target_id, owner, name, baseline)
     target_scope = scope_header(target)
     pristine, pristine_registry = read_state(api, target)
     solver = api.request(CURRENT + "/simulation/solver/status", scope=target_scope)
@@ -328,9 +339,9 @@ def verify_roundtrip(api, owner, run_id, archive_path, journal):
     write_new(archive_path, raw)
     journal("archive_verified", **archive)
     # Revalidate both ownership and target epoch immediately before import.
-    check_source(api, owner, run_id)
+    check_source(api, owner, run_id, baseline)
     require(read_state(api, owner) == (scene, registry), "Source scene changed")
-    require(target_owner(api, target_id, owner["session_id"], name) == target, "Target scope changed")
+    require(target_owner(api, target_id, owner, name, baseline) == target, "Target scope changed")
     require(texture_records(read_state(api, target)[1], True) == target_records,
             "Target registry changed")
     journal("importing", target_session_id=target_id, archive_sha256=archive["sha256"])
@@ -338,11 +349,11 @@ def verify_roundtrip(api, owner, run_id, archive_path, journal):
         "fms_base64": base64.b64encode(raw).decode(), "restore_mode": "visualization_only"})
     require(imported.get("session_id") == target_id and imported.get("restore_mode") == "visualization_only",
             "Import did not confirm the intended slot")
-    restored_owner = target_owner(api, target_id, owner["session_id"], name)
+    restored_owner = target_owner(api, target_id, owner, name, baseline)
     require(restored_owner["request_scope_epoch"] != target["request_scope_epoch"], "Import did not allocate a new request epoch")
     _, restored = read_state(api, restored_owner)
     require(texture_records(restored, True) == target_records, "Restored registry differs")
-    check_source(api, owner, run_id)
+    check_source(api, owner, run_id, baseline)
     require(read_state(api, owner) == (scene, registry), "Source scene changed")
     journal("verified", source_session_id=owner["session_id"], target_session_id=target_id,
             old_epoch=target["request_scope_epoch"], new_epoch=restored_owner["request_scope_epoch"],

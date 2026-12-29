@@ -53,6 +53,7 @@ class FakeAPI:
     def __init__(self):
         self.owners = {"source": SOURCE}
         self.names = {"source": "Source"}
+        self.current_id = "source"
         self.scene = {"source": {"revision": 8, "objects": [{"id": "disk"}]}, "target": None}
         self.defs = {"source": records(), "target": []}
         self.writes = []
@@ -70,7 +71,7 @@ class FakeAPI:
                                          "request_scope_epoch": "instance:2"}
                 self.scene["target"] = {"revision": 0}
                 return {"session_id": "target"}
-            return {"sessions": [{"session_id": k, "name": self.names[k], "current": k == "source",
+            return {"sessions": [{"session_id": k, "name": self.names[k], "current": k == self.current_id,
                                   "session_scope": verify.scope_header(v)} for k, v in self.owners.items()]}
         assert scope is not None, (path, body)
         owner = next((v for v in self.owners.values() if verify.scope_header(v) == scope), None)
@@ -146,6 +147,29 @@ class ReviewArchiveTests(unittest.TestCase):
         self.assertFalse(events[-1][1]["field_restored"])
         self.assertFalse(events[-1][1]["ui_rebound"])
         self.assertTrue(events[-1][1]["changed_proof_rejected"])
+
+    def test_nondefault_source_and_epoch_guard(self):
+        for changed in (None, "source", "default"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as tmp:
+                api = FakeAPI()
+                api.current_id = "default"
+                api.owners["default"] = {"session_id": "default", "session_epoch": "default@0",
+                                         "request_scope_epoch": "instance:1"}
+                api.names["default"] = "Default"
+
+                def journal(event, **values):
+                    if event == "archive_verified" and changed:
+                        api.owners[changed] = dict(api.owners[changed], request_scope_epoch="other:1")
+
+                args = (api, SOURCE, "run-source", Path(tmp) / "review.fms", journal)
+                if changed:
+                    with self.assertRaisesRegex(ValueError, "session changed"):
+                        verify.verify_roundtrip(*args)
+                    self.assertNotIn("import", [kind for kind, _ in api.writes])
+                else:
+                    verify.verify_roundtrip(*args)
+                    self.assertEqual(api.writes[-1][0], "import")
+                self.assertEqual(api.current_id, "default")
 
     def test_scene_presets_are_embedded_but_external_sources_are_not(self):
         preset = {"id": "mag:nanotrack", "kind": "preset_texture", "preset_kind": "uniform",
