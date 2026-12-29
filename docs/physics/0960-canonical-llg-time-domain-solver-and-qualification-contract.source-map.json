@@ -276,16 +276,16 @@
       "responsibility": "Assemble the FEM GPU effective field for an RK magnetization state."
     },
     {
-      "id": "auto-time-integrator",
-      "path": "crates/fullmag-plan/src/validate.rs",
-      "symbol": "planned_study_controls",
-      "responsibility": "Resolve the automatic time integrator and keep the request."
-    },
-    {
       "id": "adaptive-norm",
       "path": "backends/fem/cpu/mfem/integrators/adaptive_dt.cpp",
       "symbol": "compute_adaptive_error_norm",
       "responsibility": "Compute the maximum active-node scaled embedded vector error using the resolved tolerances."
+    },
+    {
+      "id": "auto-time-integrator",
+      "path": "crates/fullmag-plan/src/validate.rs",
+      "symbol": "planned_study_controls",
+      "responsibility": "Resolve the automatic time integrator and keep the request."
     },
     {
       "id": "adaptive-decision",

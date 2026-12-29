@@ -1,6 +1,6 @@
 {
   "document": {
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
+    "reviewed_revision": "f4db560b4e9a05cc1c244cabc132d249ddefcb47",
     "path": "public_docs/site/python-api/dynamics/llg.md"
   },
   "backend_matrix": [
@@ -26,6 +26,12 @@
     {"id": "t", "latex": "t", "meaning": "Physical simulation time", "si_unit": "\\mathrm{s}"}
   ],
   "sources": [
+    {
+      "id": "auto-time-integrator",
+      "path": "crates/fullmag-plan/src/validate.rs",
+      "symbol": "planned_study_controls",
+      "responsibility": "Resolve the automatic time integrator and keep the request."
+    },
     {
       "id": "owner",
       "path": "packages/fullmag-py/src/fullmag/model/dynamics.py",

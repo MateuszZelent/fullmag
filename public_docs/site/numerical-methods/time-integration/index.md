@@ -32,7 +32,7 @@ FullMag separates public time-integration requests (`LLG.integrator`) from backe
 | `"rk45"` | `"dp54"` | Dormand–Prince 5(4) embedded pair with FSAL | $S=7$, $p=4$ (error), $5$ (state) | Adaptive PI ($\Delta t \in [\Delta t_{\min}, \Delta t_{\max}]$) or fixed $\Delta t$ | FEM CPU/GPU, FDM CPU/GPU |
 | `"abm3"` | — | Three-step Adams–Bashforth–Moulton predictor–corrector with RK4 bootstrap | 3-step multistep ($p=3$) | Fixed $\Delta t$ + checkpoint resume (`FdmCpuSolverCheckpointV1`) | FDM CPU/GPU (FP64/FP32), FEM CPU reference (rejected by native FEM GPU ABI) |
 | `"coupled_imex_ark2"` | — | Additive implicit–explicit Runge–Kutta (ARS(2,3,2)) for coupled transient spin-transport | $S=2$, $p=2$ | Adaptive step-halving (full step vs two half steps) or fixed $\Delta t$ | Coupled transient spin-transport lanes only (rejected for standalone LLG) |
-| `"auto"` | — | Planner-resolved default (`"rk45"` for adaptive time evolution; `"rk23"` at relaxation stage lowering) | Resolved in plan receipt | Adaptive or fixed | FEM CPU/GPU, FDM CPU/GPU |
+| `"auto"` | — | RK45 for LLG time evolution, with RK23 for [adaptive FEM waveguides with weak damping and face absorbers](../../python-api/dynamics/integrators.md). Relaxation uses its own rule. | Resolved in plan receipt | Adaptive or fixed | FEM CPU/GPU, FDM CPU/GPU |
 
 ## Core mathematical formulation
 
