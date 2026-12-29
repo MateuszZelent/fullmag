@@ -190,6 +190,13 @@ wynik kandydatem. Parametr `axisymmetric_symmetry_verified` oznacza deklarację
 niezależnej weryfikacji symetrii przestrzennej. Sama bikoherencja i zgodność
 indeksów $m$ nie wykluczają wspólnego wymuszenia.
 
+Publiczny worker traktuje przestrzenne i czasowe tablice przekazane w
+parametrach jako dane operatora. Same identyfikatory źródła nie wiążą tablic
+z wybranym archiwum. Worker zachowuje wynik warunkowej kontroli w
+`conditional_criteria_satisfied`, lecz do czasu niezależnego odczytu i
+powiązania pól oraz napędu ze źródłem nie ustawia `confirmed_3ms`.
+Bezpośrednie wywołanie estymatora przyjmuje dane i deklaracje od wywołującego.
+
 Flaga `confirmed_3ms` oznacza kandydata z potwierdzoną zgodnością
 widmową, przestrzenną i kontrolą napędu. Nie dowodzi przyczynowego
 sprzężenia nieliniowego. Wymaga zgodnych kształtów modów i zmierzonego
@@ -604,6 +611,7 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `solve_conservative_orbit` | Referencyjny korektor okresowych orbit nieliniowych | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Detekcja zmian znaku wykładników Floqueta | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `validate_floquet_stability_data` | Wspólna kontrola certyfikatów widma i przejść | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/worker.py` | `execute_texture_analysis_job` | Odróżnia warunkową kontrolę 3MS od potwierdzenia pochodzenia danych | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/textures/worker.py` | `_driven_frc_analysis` | Powiązanie punktów Driven-FRC z widmem Floqueta | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `suhl_pair_threshold` | Próg parametryczny par 3- i 4-magnonowych | Istnieje |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_eigenmodes` | Publiczny etap liniowej analizy modalnej | Istnieje |

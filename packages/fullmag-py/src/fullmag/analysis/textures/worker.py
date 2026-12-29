@@ -1568,7 +1568,21 @@ def execute_texture_analysis_job(spec: Mapping[str, Any], *, binary_output_path:
                 mode_m_by_frequency_hz=mode_map,
                 axisymmetric_symmetry_verified=params.get("axisymmetric_symmetry_verified", False),
                 mode_evidence=params.get("mode_evidence"), drive_evidence=params.get("drive_evidence"))
-            base["summary"]["bicoherence_evidence"] = bic.provenance
+            # The worker accepts caller-supplied spatial and drive arrays.
+            # Their identifiers do not bind them to the selected source.
+            # Preserve the numerical screen without certifying source provenance.
+            evidence = dict(bic.provenance)
+            evidence["source_binding_verified"] = False
+            evidence["operator_drive_screen_passed"] = evidence["drive_qualified"]
+            evidence["drive_qualified"] = False
+            evidence["candidate_qualifications"] = [
+                {**q, "conditional_criteria_satisfied": q["confirmed_3ms"],
+                 "confirmed_3ms": False, "drive_qualified": False}
+                for q in evidence["candidate_qualifications"]
+            ]
+            if any(c.confirmed_3ms for c in bic.detected_channels):
+                bic_warnings.append("Spatial and drive evidence is caller supplied and is not bound to the selected source.")
+            base["summary"]["bicoherence_evidence"] = evidence
             nf = len(bic.f_axis_hz)
             base["raw_blocks"].extend([
                 {"block_id": "bicoherence_f_axis_hz", "kind": "frequency_axis_hz", "units": "Hz",
@@ -1583,8 +1597,9 @@ def execute_texture_analysis_job(spec: Mapping[str, Any], *, binary_output_path:
                 "detected_channels": [{"f_pump_hz": c.f_pump_hz, "f_1_hz": c.f_1_hz, "f_2_hz": c.f_2_hz,
                     "b2_peak": c.b2_peak, "m_pump": c.m_pump, "m_1": c.m_1, "m_2": c.m_2,
                     "selection_rule_residual_hz": c.selection_rule_residual_hz,
-                    "angular_momentum_conserved": c.angular_momentum_conserved, "channel_kind": c.channel_kind,
-                    "confirmed_3ms": c.confirmed_3ms} for c in bic.detected_channels], "warnings": bic_warnings}
+                     "angular_momentum_conserved": c.angular_momentum_conserved,
+                    "channel_kind": "phase_coupled_candidate" if c.confirmed_3ms else c.channel_kind,
+                    "confirmed_3ms": False} for c in bic.detected_channels], "warnings": bic_warnings}
         base["summary"]["selected_track_id"] = tid
         return _finish_job_payload(base)
     raise AssertionError(f"Unhandled operation {op}")

@@ -378,15 +378,19 @@ def test_periodic_3ms_requires_measured_bloch_phase_and_declared_support() -> No
         analyze(invalid)
 
 
-def test_public_worker_preserves_bloch_qualification() -> None:
+def test_public_worker_keeps_bloch_geometry_conditional_for_operator_signals() -> None:
     t, signal, evidence = _periodic_triad()
     job = {"operation": "bicoherence_3ms", "inline_payload": _trajectory(len(t)),
            "parameters": {"signal": signal.tolist(), "drive_signal": np.zeros_like(t).tolist(),
                "drive_evidence": {"kind": "verified_off", "source_id": "drive-log"},
                "mode_evidence": evidence, "segment_samples": 256, "surrogate_trials": 2, "window": "rectangular"}}
     result = execute_texture_analysis_job(job)
-    assert any(c["confirmed_3ms"] for c in result["bicoherence_3ms"]["detected_channels"])
-    assert result["summary"]["bicoherence_evidence"]["spatial_evidence"]["bloch_geometry_complete"]
+    channels = result["bicoherence_3ms"]["detected_channels"]
+    assert channels and not any(c["confirmed_3ms"] for c in channels)
+    proof = result["summary"]["bicoherence_evidence"]
+    assert not proof["source_binding_verified"]
+    assert proof["spatial_evidence"]["bloch_geometry_complete"]
+    assert any(q["conditional_criteria_satisfied"] for q in proof["candidate_qualifications"])
     json.dumps(result, allow_nan=False)
 
 

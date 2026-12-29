@@ -95,8 +95,12 @@ def test_worker_routes_spatial_evidence_and_rejects_unrelated_readout():
         "schema_version": "fullmag.skyrmion.v1", "samples": samples}, "parameters": params}
     result = execute_texture_analysis_job(job)
     json.dumps(result, allow_nan=False)
-    assert any(c["confirmed_3ms"] for c in result["bicoherence_3ms"]["detected_channels"])
-    assert result["summary"]["bicoherence_evidence"]["drive_qualified"]
+    assert not any(c["confirmed_3ms"] for c in result["bicoherence_3ms"]["detected_channels"])
+    evidence_out = result["summary"]["bicoherence_evidence"]
+    assert not evidence_out["source_binding_verified"]
+    assert not evidence_out["drive_qualified"]
+    assert evidence_out["operator_drive_screen_passed"]
+    assert any(q["conditional_criteria_satisfied"] for q in evidence_out["candidate_qualifications"])
     evidence["readout_weights"][0][0] = 2
     with pytest.raises(ValueError, match="readout does not reproduce"):
         execute_texture_analysis_job(job)
