@@ -1,4 +1,7 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import type { SkyrmionReport } from "@/shared/domain/analysis/skyrmionReport";
 
 import { MagneticTexturesModuleStore } from "./magneticTexturesStore";
 import { buildCoreTracksChartOption, exportTracksToCsv } from "./magneticTexturesModel";
@@ -9,6 +12,26 @@ const palette = {
 };
 
 describe("portable report energy scope", () => {
+  it("retains every field of the original public FeGe report in the studio", () => {
+    const original = JSON.parse(readFileSync(resolve(
+      import.meta.dirname,
+      "../../../../../public_docs/site/_static/tutorials/skyrmion-fege/fig3_5.skyrmion.json",
+    ), "utf8")) as SkyrmionReport;
+    const store = new MagneticTexturesModuleStore();
+    const report = store.loadReferenceFeGeSkyrmionSample();
+    const tracks = store.getSnapshot().tracks;
+    expect(report.layer).toBe(15);
+    expect(report.source).toBe(original.source);
+    expect(report.samples).toEqual(original.samples);
+    expect(tracks).toHaveLength(1);
+    expect(tracks[0]?.label).toContain(`layer ${original.layer}`);
+    expect(tracks[0]?.points).toHaveLength(151);
+    expect(tracks[0]?.points.map(point => ({
+      time_s: point.timeS, x_m: point.xM, y_m: point.yM, q: point.qLocal,
+      vx_m_s: point.vxMS, vy_m_s: point.vyMS, energy_J: point.energyJ, status: point.qualityCode,
+    }))).toEqual(original.samples);
+  });
+
   it("keeps the bundled FeGe total energy separate from local core energy", () => {
     const store = new MagneticTexturesModuleStore();
     const report = store.loadReferenceFeGeSkyrmionSample();
