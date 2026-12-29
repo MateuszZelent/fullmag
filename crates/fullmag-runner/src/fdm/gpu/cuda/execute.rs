@@ -360,7 +360,14 @@ fn capture_cuda_fields_for_quantities(
         let field = if quantity == "m" {
             build_grid_preview_field(&request, magnetization, grid, plan.active_mask.as_deref())
         } else {
-            backend.copy_live_preview_field(&request, grid, plan.active_mask.as_deref())?
+            super::artifacts::copy_cuda_live_preview_field(
+                backend,
+                plan,
+                &request,
+                grid,
+                plan.active_mask.as_deref(),
+                source_time_seconds,
+            )?
         };
         let expected_components = quantity_spec(quantity)
             .map(|spec| spec.n_comp as usize)

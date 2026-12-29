@@ -784,6 +784,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev', '-p',
              'fullmag-runner', '--features', 'cuda', '--lib', '--', '--test-threads=1', '--exact', '--nocapture',
              'fdm::gpu::cuda::native::tests::native_fdm_periodic_truncated_demag_matches_cpu_reference_when_cuda_is_available',
+             'fdm::gpu::cuda::artifacts::tests::terminal_preview_resolves_regional_drive_without_native_observable',
              'fdm::gpu::cuda::native::tests::native_fdm_without_async_preview_pool_preserves_field_snapshots_when_cuda_is_available'),
         ),
         "gpu-temperature-contracts": (
