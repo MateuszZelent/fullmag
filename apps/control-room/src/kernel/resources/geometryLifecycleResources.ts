@@ -8,6 +8,7 @@ import {
   DATA_FDM_REGION_MEMBERSHIP_SCOPED_PATH,
   DATA_FDM_REGION_MEMBERSHIPS_PATH,
   DATA_DOMAIN_META_PATH,
+  DATA_DOMAIN_TOPOLOGY_PATH,
   DATA_DOMAIN_FDM_MULTILAYER_LAYOUT_PATH,
   DATA_DOMAIN_FDM_MULTILAYER_LAYER_ACTIVE_MASK_PATH,
   DATA_MESH_REGION_MEMBERSHIP_PATH,
@@ -132,9 +133,9 @@ export {
 
 import { resourceHasDisplayableData } from "./resourceState";
 import { useResource } from "./useResource";
-import { sessionRequestScopeKey, sessionResourceIdentityKey, sessionScopedResourceKey } from "./sessionResourceIdentity";
+import { sessionRequestScopeKey, sessionResourceIdentityKey, sessionScopedResourceKey, type SessionResourceIdentity } from "./sessionResourceIdentity";
 import { useSessionScopedResourceKey } from "./useSessionScopedResourceKey";
-import { useSessionStatusSelector } from "./useSessionStatus";
+import { SESSION_STATUS_RESOURCE_KEY, useSessionStatusSelector } from "./useSessionStatus";
 import type { ResourceResult, ResourceStatus } from "./resourceTypes";
 
 interface ResourceHookOptions {
@@ -1039,8 +1040,39 @@ export function useModelCouplingsResource(
   });
 }
 
+/**
+ * The original command observer is cancelled on a session switch. A newer
+ * publication on return must refresh the status used by the viewport and
+ * Compute. Every subscriber to this build emits the same deduplicated token.
+ */
+export function refreshPublishedMesh(
+  resources: Pick<ResourceInvalidationController, "invalidate" | "invalidatePrefix">,
+  identity: SessionResourceIdentity | null,
+  statusRevision: number | null,
+  publishedRevision: number | null,
+): void {
+  if (!identity || statusRevision == null || publishedRevision == null ||
+      !Number.isSafeInteger(statusRevision) || !Number.isSafeInteger(publishedRevision) ||
+      statusRevision < 0 || publishedRevision <= statusRevision) return;
+  const token = `mesh-published:${sessionRequestScopeKey(identity)}:${publishedRevision}`;
+  resources.invalidate(SESSION_STATUS_RESOURCE_KEY, token);
+  for (const key of [
+    MODEL_SCENE_PATH, DATA_DOMAIN_META_PATH, DATA_DOMAIN_TOPOLOGY_PATH,
+    MESHING_BUILDS_PATH, MESH_BUILD_LATEST_SUCCESSFUL_RESOURCE_KEY,
+    MESH_SUMMARY_RESOURCE_KEY, MESH_SEMANTICS_RESOURCE_KEY,
+  ]) {
+    resources.invalidate(sessionScopedResourceKey(identity, key), token);
+  }
+  // Report, topology and quality for all objects, regions, shared domain and
+  // airbox share this prefix. Exclude editable policies and builds/current.
+  const meshesPrefix = MESHING_SHARED_DOMAIN_MANIFEST_PATH.slice(
+    0, MESHING_SHARED_DOMAIN_MANIFEST_PATH.lastIndexOf("shared-domain/"),
+  );
+  resources.invalidatePrefix(sessionScopedResourceKey(identity, meshesPrefix), token);
+}
+
 export function useMeshBuildCurrent(options: ResourceHookOptions = {}) {
-  const { api } = useKernel();
+  const { api, resources } = useKernel();
   const { resourceKey, sessionIdentity } = useSessionScopedResourceKey(
     MESH_BUILD_CURRENT_RESOURCE_KEY,
   );
@@ -1051,12 +1083,23 @@ export function useMeshBuildCurrent(options: ResourceHookOptions = {}) {
     [api],
   );
 
-  return useResource<MeshActiveBuildResource>({
+  const current = useResource<MeshActiveBuildResource>({
     enabled: options.enabled !== false && sessionIdentity !== null && hasMeshBuildApi,
     load,
     resolveRevision: resolveJsonResourceRevision,
     resourceKey,
   });
+  const published = current.status === "ready" && !current.refreshError && options.enabled !== false
+    ? current.data?.published_resources?.mesh_revision ?? null
+    : null;
+  const statusRevision = useSessionStatusSelector(
+    status => status.data?.resources.mesh_revision ?? null,
+    { enabled: published !== null && sessionIdentity !== null },
+  );
+  useEffect(() => {
+    refreshPublishedMesh(resources, sessionIdentity, statusRevision, published);
+  }, [resources, sessionIdentity, statusRevision, published]);
+  return current;
 }
 
 export function useMeshBuildLatestSuccessful(
@@ -2090,7 +2133,9 @@ export function useObjectMeshSizeFieldResource(
     resourceKey,
     // Both policy commits and shared builds invalidate mesh semantics.
     // Keep separate per-object caches while refreshing their build counts.
-    revisionKey: MESH_SEMANTICS_RESOURCE_KEY,
+    revisionKey: sessionIdentity
+      ? sessionScopedResourceKey(sessionIdentity, MESH_SEMANTICS_RESOURCE_KEY)
+      : MESH_SEMANTICS_RESOURCE_KEY,
   });
 }
 

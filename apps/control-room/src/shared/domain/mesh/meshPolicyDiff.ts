@@ -51,7 +51,11 @@ function flatten(
 
   for (const [key, nested] of Object.entries(value)) {
     const path = prefix.length > 0 ? `${prefix}.${key}` : key;
-    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    // Mesh operations are ordered. Compare their named settings, independent
+    // of JSON key order, without rendering a whole recipe in one cell.
+    if (key === "operations" && Array.isArray(nested) && nested.length) {
+      nested.forEach((op, index) => flatten(op, `${path}[${index + 1}]`, output));
+    } else if (nested && typeof nested === "object" && !Array.isArray(nested)) {
       flatten(nested, path, output);
     } else {
       output.set(path, primitiveValue(nested));

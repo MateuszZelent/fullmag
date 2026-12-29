@@ -1,4 +1,12 @@
+import type { JsonObject, SceneResource } from "@/kernel/api/apiTypes";
 import { UNKNOWN_MESH_COMMAND_LANE_REASON, resolveMeshCommandLane, type MeshCommandLane } from "@/kernel/authoring/geometryLifecycleCommandContributions";
+
+// Match canonical_mesh_policy_snapshot, including objects without an override.
+export function sceneObjectMeshPolicies(objects: SceneResource["objects"]): JsonObject {
+  return Object.fromEntries((objects ?? []).map(object =>
+    [object.id, (object.object_mesh ?? object.mesh_override ?? null) as JsonObject | null],
+  ));
+}
 
 export function resolveMeshBuildDialogLane(
   discretization: unknown,

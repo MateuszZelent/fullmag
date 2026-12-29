@@ -14,6 +14,8 @@ import {
 } from "@/kernel/layout/simulationPreparationTestDom.test-support";
 import { buildFdmMeshPolicyNode } from "@/modules/explorer/builders/meshExplorerNodes";
 import { InspectorEditSessionProvider } from "@/modules/inspector/InspectorEditSession";
+import { normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStatistics";
+import { MeshQualityStatisticsSpecView } from "./MeshQualityAndHistorySpecViews";
 import { resetPersistedInspectorModeTabs } from "../../template";
 import { evaluateFemMeshReadinessGuide } from "../mesh-guide/femMeshReadinessGuide";
 
@@ -62,6 +64,9 @@ const mocks = vi.hoisted(() => ({
   cadIds: ["E1", "E2"],
   cadRevision: 3,
   useWoodpile: false,
+  useShell: false,
+  activeShellBuild: false,
+  shellRole: "magnet",
   useStl: false,
   addGrains: false,
   sharedPolicyHmax: 5e-9 as number | string | null,
@@ -218,7 +223,7 @@ vi.mock(
     useGeometryValidationResource: () => ready({ errors: [], valid: true }),
     useMeshBuildCurrent: () =>
       ready({
-        active_build: null,
+        active_build: mocks.activeShellBuild ? { status: "running" } : null,
         last_build_error: mocks.previousSuccessGeneration ? "candidate rejected" : null,
         shared_domain_build_report: {
           operation_statuses: [
@@ -485,14 +490,21 @@ vi.mock(
         ],
         objects: [
           {
-            geometry: mocks.useStl
+            geometry: mocks.useShell ? { geometry_kind: "Difference", geometry_params: {
+              base: { geometry_kind: "Woodpile", geometry_params: {
+                length: 4.31e-6, layers: 1, rods_per_layer: 1, radius: 155e-9, half_height: 380e-9,
+              } },
+              tool: { geometry_kind: "Woodpile", geometry_params: {
+                length: 4.25e-6, layers: 1, rods_per_layer: 1, radius: 125e-9, half_height: 350e-9,
+              } },
+            } } : mocks.useStl
               ? { geometry_kind: "ImportedGeometry", geometry_params: { format: "stl", scale: 1e-9 } }
               : mocks.useWoodpile ? { geometry_kind: "Woodpile", geometry_params: {} } :
               { geometry_kind: "Box", geometry_params: { lx: 1.6e-6, ly: 8e-7, lz: 2e-9 } },
             id: "wg-1",
             material_ref: "permalloy",
             name: "Waveguide",
-            role: "magnet",
+            role: mocks.shellRole,
           },
           ...(mocks.addGrains ? [
             { id: "py2", role: "magnet", name: "Grain 2", material_ref: "permalloy" },
@@ -547,6 +559,9 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     mocks.cadIds = ["E1", "E2"];
     mocks.cadRevision = 3;
     mocks.useWoodpile = false;
+    mocks.useShell = false;
+    mocks.activeShellBuild = false;
+    mocks.shellRole = "magnet";
     mocks.useStl = false;
     mocks.addGrains = false;
     mocks.rankedGeneration = "gen-fem-2";
@@ -871,6 +886,40 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(harness.container.textContent).toContain("History");
   });
 
+  type CompatInput = TestElement & {
+    _valueTracker?: { setValue: (v: string) => void };
+    _onPropertyChange?: (e: { propertyName: string; target: TestElement; srcElement: TestElement }) => void;
+    attachEvent?: (
+      name: string,
+      fn: (e: { propertyName: string; target: TestElement; srcElement: TestElement }) => void,
+    ) => void;
+    detachEvent?: (
+      name: string,
+      fn: (e: { propertyName: string; target: TestElement; srcElement: TestElement }) => void,
+    ) => void;
+  };
+  const ensureCompat = (input: TestElement): CompatInput => {
+    const compat = input as CompatInput;
+    compat.attachEvent ??= (_name, fn) => {
+      compat._onPropertyChange = fn;
+    };
+    compat.detachEvent ??= () => {
+      compat._onPropertyChange = undefined;
+    };
+    return compat;
+  };
+  const setInput = (input: TestElement, next: string) => {
+    const compat = ensureCompat(input);
+    const prev = input.value;
+    input.value = next;
+    compat._valueTracker?.setValue(prev);
+    if (compat._onPropertyChange) {
+      compat._onPropertyChange({ propertyName: "value", target: input, srcElement: input });
+    } else {
+      input.dispatchEvent(new TestEvent("input", { bubbles: true }));
+    }
+  };
+
   async function showRulePanel(cadRequest?: string) {
     mocks.discretization = "fem";
     await act(async () => {
@@ -1013,6 +1062,216 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
         (el.getAttribute("aria-label") === label || Boolean(el.textContent?.trim().startsWith(label))), label);
     await act(async () => { button!.click(); });
   }
+
+  it.each([
+    [8, 207148, "99.9961%"],
+    [1, 200000000, ">99.9999%"],
+    [0, 207148, "100%"],
+  ] as const)("distinguishes a small SICN tail from a complete pass (%i of %i)", async (below, count, label) => {
+    const statistics = normalizeMeshQualityStatistics({ global: {
+      element_count: count, sicn: { min: 0.12, threshold: 0.2, below_threshold_count: below },
+    } });
+    await act(async () => { harness.root.render(createElement(MeshQualityStatisticsSpecView, { statistics })); });
+    const pass = findElement(harness.container, el => el.getAttribute("data-status") === "ready", "Meets target");
+    expect(pass.textContent).toContain(label);
+    expect(pass.textContent).toContain((count - below).toLocaleString("en-US"));
+  });
+
+  it("labels threshold counts inferred from a split histogram bin as estimates", async () => {
+    const statistics = normalizeMeshQualityStatistics({ global: {
+      element_count: 100, sicn: { min: 0.1, threshold: 0.2, histogram: [{ lo: 0.1, hi: 0.3, count: 100 }] },
+    } });
+    await act(async () => { harness.root.render(createElement(MeshQualityStatisticsSpecView, { statistics })); });
+    expect(harness.container.textContent).toContain("Estimated from histogram");
+  });
+
+  const shell = {
+    kind: "woodpile_shell",
+    params: {
+      cap_start: 1.9e-6, cap_maximum_element_size: 78e-9, transition_distance: 160e-9,
+      grading_half_size: [2155e-9, 2155e-9, 1616e-9], interface_tolerance: 4e-9,
+    },
+  };
+  const caps = { kind: "refine_region", params: {
+    outside_xy: 1.9e-6, priority_ramp: [1.975e-6, 2.125e-6], splits: 14500,
+  } };
+  const band = { kind: "refine_region", params: {
+    bounds: [[-1e-6, -1e-6, -30e-9], [1e-6, 1e-6, 30e-9]], splits: 480,
+  } };
+  function shellPolicy(operations: unknown[]) {
+    mocks.useShell = true;
+    mocks.cadRevision = 4;
+    mocks.currentObjectPolicy = { object_id: "wg-1", revision: 3, config: {
+      mode: "custom", minimum_element_size: "2.5e-8", maximum_element_size: "1e-7",
+      operations, build_requested: true,
+    } };
+  }
+
+  it("edits a shell in the existing object draft, preserves SI, order and the scene revision", async () => {
+    shellPolicy([shell, caps, band]);
+    await showRulePanel();
+    const input = findElement(harness.container, el => el.getAttribute("aria-label") === "Cap start (nm)", "Cap start");
+    expect(input.value).toBe("1900");
+    input.focus();
+    await showRulePanel();
+    expect(input.ownerDocument.activeElement).toBe(input);
+    const preview = vi.fn();
+    mocks.events.set("mesh:local-rule-preview", new Set([preview]));
+    await clickRuleAction("Preview region 2");
+    expect(preview).toHaveBeenLastCalledWith(expect.objectContaining({
+      objectId: "wg-1", shellZones: { label: "Region 2", boxes: [
+        { center: [0, 0, 0], size: [2e-6, 2e-6, 60e-9] },
+      ] },
+    }));
+    await clickRuleAction("Preview region 1");
+    expect(preview.mock.lastCall?.[0].shellZones.boxes.length).toBe(2);
+    const current = preview.mock.lastCall?.[0];
+    expect(current.session).toBeTruthy();
+    preview.mockClear();
+    for (const listener of mocks.events.get("mesh:local-rule-preview-requested") ?? []) {
+      listener({ session: "unrelated" });
+      listener({ session: current.session });
+    }
+    expect(preview).toHaveBeenCalledExactlyOnceWith(current);
+    await clickRuleAction("Move region 2 up");
+    await clickRuleAction("Add cap region");
+    await clickRuleAction("Remove region 3");
+    expect(mocks.replaceObjectPolicy).not.toHaveBeenCalled();
+    await clickRuleAction("Apply");
+    expect(mocks.replaceObjectPolicy.mock.calls[0]?.[1]).toMatchObject({
+      expected_revision: 3, expected_scene_revision: 4,
+      config: { mode: "custom", build_requested: true, operations: [shell, band, caps] },
+    });
+    expect(harness.container.textContent).toContain("Sync Script from Scene");
+  });
+
+  it("clears every staged change when the saved split count is typed back", async () => {
+    shellPolicy([shell, caps]);
+    await showRulePanel();
+    await clickRuleAction("Preview region 1");
+    const input = ensureCompat(findElement(harness.container, el => el.getAttribute("aria-label") === "Edge splits", "Edge splits"));
+    const edit = async (value: string) => {
+      await act(async () => {
+        input.dispatchEvent(new TestEvent("focusin", { bubbles: true }));
+        setInput(input, value);
+        input.dispatchEvent(new TestEvent("focusout", { bubbles: true }));
+      });
+    };
+    await edit("25");
+    expect(harness.container.textContent).toContain("Apply and rebuild");
+    expect(findElements(harness.container, el => el.tagName === "BUTTON" && !el.disabled &&
+      el.textContent?.trim().startsWith("Apply")).length).toBeGreaterThan(0);
+    await edit("14500");
+    expect(harness.container.textContent).not.toContain("Apply and rebuild");
+    const apply = findElements(harness.container, el => el.tagName === "BUTTON" && el.textContent?.trim().startsWith("Apply"));
+    expect(apply.some(button => !button.disabled)).toBe(false);
+    expect(mocks.replaceObjectPolicy).not.toHaveBeenCalled();
+  });
+
+  it("consumes an Edge command on a malformed shell instead of leaving it pending", async () => {
+    shellPolicy([caps, shell]);
+    await showRulePanel("open-edge");
+    expect(harness.container.textContent).toContain("Expected woodpile_shell");
+    expect(harness.container.textContent).toContain("ordered refinement regions");
+  });
+
+  it("shows shell results only for the published generation, owner and saved draft", async () => {
+    shellPolicy([shell, caps]);
+    mocks.objectFieldReport = { object_id: "wg-1", revision: 2 };
+    const report = (generation: string) => ({
+      revision: 2,
+      report: { mesh_generation_id: generation, last_build_summary: { source_scene_revision: 4 },
+        operation_statuses: [
+          { kind: "woodpile_shell", scope: "other", status: "applied", details: { cells_after: 9999 } },
+          { kind: "woodpile_shell", scope: "wg-1", status: "applied", details: { cells_after: 573162 } },
+          { kind: "refine_region", scope: "wg-1", status: "applied",
+            details: { splits: 14500, rejected: 127, cells_after: 647761, min_relative_det_j: 0.104371 } },
+        ],
+      },
+    });
+    mocks.automaticReport = report("old");
+    await showRulePanel();
+    expect(harness.container.textContent).not.toContain("573,162");
+    mocks.automaticReport = report("g1");
+    mocks.activeShellBuild = true;
+    await showRulePanel();
+    expect(harness.container.textContent).toContain("Mesh build in progress");
+    expect(harness.container.textContent).not.toContain("573,162");
+    mocks.activeShellBuild = false;
+    mocks.objectFieldReport = { object_id: "wg-1", revision: 2, size_field: {
+      realization_summary: { status: "stale", mesh_generation_id: "g1" },
+    } };
+    await showRulePanel();
+    expect(harness.container.textContent).not.toContain("573,162");
+    mocks.objectFieldReport = { object_id: "wg-1", revision: 2 };
+    await showRulePanel();
+    expect(harness.container.textContent).toContain("573,162");
+    expect(harness.container.textContent).not.toContain("9,999");
+    mocks.cadRevision = 5;
+    await showRulePanel();
+    expect(harness.container.textContent).not.toContain("573,162");
+    mocks.objectFieldReport = { object_id: "wg-1", revision: 2, size_field: {
+      realization_summary: { status: "current", mesh_generation_id: "g1", reported: 0, applied: 0, skipped: 0, hits: 0 },
+    } };
+    await showRulePanel();
+    expect(harness.container.textContent).toContain("573,162");
+    await clickRuleAction("Preview region 1");
+    expect(harness.container.textContent).toContain("127 rejected");
+    expect(harness.container.textContent).toContain("647,761");
+    await clickRuleAction("Add box region");
+    expect(harness.container.textContent).not.toContain("647,761");
+    expect(harness.container.textContent).toContain("Apply and rebuild");
+  });
+
+  it("opens a shell from an inherited magnetic policy and leaves other owners untouched", async () => {
+    shellPolicy([]);
+    mocks.currentObjectPolicy!.config = null;
+    mocks.shellRole = "carrier";
+    await showRulePanel();
+    expect(harness.container.textContent).not.toContain("Add woodpile shell");
+    mocks.shellRole = "magnet";
+    await showRulePanel();
+    await clickRuleAction("Add woodpile shell");
+    await clickRuleAction("Apply");
+    const config = mocks.replaceObjectPolicy.mock.calls[0]?.[1].config;
+    expect(config?.operations?.[0]?.kind).toBe("woodpile_shell");
+    expect(config).not.toHaveProperty("algorithm_2d");
+  });
+
+  it("consumes a CAD request that conflicts with the shell without queuing an extra field", async () => {
+    shellPolicy([shell, caps]);
+    await showRulePanel("open-edge");
+    expect(harness.container.textContent).toContain("ordered refinement regions");
+    await clickRuleAction("Remove shell and regions");
+    expect(harness.container.textContent).not.toContain("Select at least one CAD entity.");
+    expect(harness.container.textContent).not.toContain("Add E1");
+    expect(mocks.replaceObjectPolicy).not.toHaveBeenCalled();
+  });
+
+  it("creates a P2 shell and ordered regions from a compatible Difference without raw JSON", async () => {
+    shellPolicy([]);
+    await showRulePanel();
+    await clickRuleAction("Add woodpile shell");
+    await clickRuleAction("Add cap region");
+    await clickRuleAction("Add box region");
+    await clickRuleAction("Apply");
+    expect(mocks.replaceObjectPolicy.mock.calls[0]?.[1].config.operations).toMatchObject([
+      { kind: "woodpile_shell", params: { cap_start: expect.any(Number) } },
+      { kind: "refine_region", params: { outside_xy: expect.any(Number) } },
+      { kind: "refine_region", params: { bounds: [expect.any(Array), expect.any(Array)] } },
+    ]);
+  });
+
+  it("keeps ordinary objects on the existing rule editor and reverts a removed shell", async () => {
+    await showRulePanel();
+    expect(harness.container.textContent).not.toContain("Add woodpile shell");
+    shellPolicy([shell, caps]);
+    await showRulePanel();
+    await clickRuleAction("Remove shell and regions");
+    await clickRuleAction("Revert");
+    expect(harness.container.textContent).toContain("14,500");
+    expect(mocks.replaceObjectPolicy).not.toHaveBeenCalled();
+  });
 
   function ruleNameField() {
     return findElements(harness.container, (el) => el.getAttribute("aria-label") === "Rule name")[0] ?? null;
@@ -1787,40 +2046,6 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     );
     expect(hmaxUnitBtn).not.toBeNull();
     expect(hmaxUnitBtn!.textContent).toContain("nm");
-
-    type CompatInput = TestElement & {
-      _valueTracker?: { setValue: (v: string) => void };
-      _onPropertyChange?: (e: { propertyName: string; target: TestElement; srcElement: TestElement }) => void;
-      attachEvent?: (
-        name: string,
-        fn: (e: { propertyName: string; target: TestElement; srcElement: TestElement }) => void,
-      ) => void;
-      detachEvent?: (
-        name: string,
-        fn: (e: { propertyName: string; target: TestElement; srcElement: TestElement }) => void,
-      ) => void;
-    };
-    const ensureCompat = (input: TestElement): CompatInput => {
-      const compat = input as CompatInput;
-      compat.attachEvent ??= (_name, fn) => {
-        compat._onPropertyChange = fn;
-      };
-      compat.detachEvent ??= () => {
-        compat._onPropertyChange = undefined;
-      };
-      return compat;
-    };
-    const setInput = (input: TestElement, next: string) => {
-      const compat = ensureCompat(input);
-      const prev = input.value;
-      input.value = next;
-      compat._valueTracker?.setValue(prev);
-      if (compat._onPropertyChange) {
-        compat._onPropertyChange({ propertyName: "value", target: input, srcElement: input });
-      } else {
-        input.dispatchEvent(new TestEvent("input", { bubbles: true }));
-      }
-    };
 
     // Edit hmax to 5 nm and clear hmin to empty (inherit).
     await act(async () => {

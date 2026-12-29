@@ -63,6 +63,7 @@ import {
   fdmPhysicsBlockReason,
   femMeshAirboxBlockReason,
   hasExplicitDomainMesh,
+  sceneObjectMeshPolicies,
   meshBuildDialogUnavailableMessage,
   resolveFdmCellSpacingFromShape,
   resolveMeshBuildDialogLane,
@@ -178,6 +179,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     objectId
       ? { override: objectPolicy.data?.config ?? null }
       : {
+          objects: explicitFemLane ? sceneObjectMeshPolicies(scene.data?.objects) : {},
           shared_domain: sharedPolicy.data?.config ?? null,
           universe: universePolicy.data?.config ?? null,
         },
@@ -262,7 +264,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     const previousSnapshot = asRecord(asRecord(latestBuild.data?.last_success)?.canonical_policy_snapshot);
     const previousPolicy = objectId
       ? previousSnapshot && { override: asRecord(previousSnapshot.objects)?.[objectId] ?? null }
-      : previousSnapshot && { shared_domain: previousSnapshot.shared_domain, universe: previousSnapshot.universe };
+      : previousSnapshot && { objects: previousSnapshot.objects ?? {}, shared_domain: previousSnapshot.shared_domain, universe: previousSnapshot.universe };
     return {
       requestId: state.request.requestId,
       sceneRevision,
