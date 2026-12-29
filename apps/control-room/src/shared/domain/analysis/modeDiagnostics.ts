@@ -169,6 +169,8 @@ export interface ComplexModeGrid3DSource {
   nx: number;
   ny: number;
   nz: number;
+  /** Optional x-fastest vector support. A zero excludes that sample from slices. */
+  supportMask?: Uint8Array;
   /** Physical bounding box [minX, maxX, minY, maxY, minZ, maxZ] (defaults to [-1,1]^3). */
   bounds?: readonly [number, number, number, number, number, number];
   vector: ComplexModeVector;
@@ -195,7 +197,7 @@ export interface ComplexModeSlice2D {
   uMax: number;
   vMin: number;
   vMax: number;
-  /** 1 = inside geometry/occupied, 0 = empty background (for crisp domain boundary rendering). */
+  /** 1 = available vector sample, 0 = outside the domain or missing vector support. */
   occupancyMask: Uint8Array;
   /** Row-major [v * nu + u] 6-component complex vector across the 2D slice. */
   vector: {
@@ -209,6 +211,8 @@ export interface ComplexModeSlice2D {
 }
 
 export interface ModeChordCutResult {
+  /** Positions on the original sampling grid when the cut skips unsupported cells. */
+  support?: { count: number; indices: number[] };
   coords: number[];
   re: number[];
   im: number[];
@@ -986,7 +990,10 @@ function sliceStructuredGrid3D(
   plane: SlicePlaneAxis,
   frac: number,
 ): ComplexModeSlice2D {
-  const { nx, ny, nz, vector } = source;
+  const { nx, ny, nz, vector, supportMask } = source;
+  if (supportMask && supportMask.length !== nx * ny * nz) {
+    throw new RangeError("Mode support mask length does not match the grid.");
+  }
   const bounds = source.bounds ?? [-1, 1, -1, 1, -1, 1];
   const [xMin, xMax, yMin, yMax, zMin, zMax] = bounds;
 
@@ -1070,6 +1077,9 @@ function sliceStructuredGrid3D(
         idx1 = flatIndex(s1, iu, iv);
       }
 
+      // Every contributing layer must support the vector. An exact layer
+      // sample does not depend on the next layer when its weight is zero.
+      if (supportMask && (!supportMask[idx0] || (w1 > 0 && !supportMask[idx1]))) continue;
       const outIdx = iv * nu + iu;
       occupancyMask[outIdx] = 1;
       reX[outIdx] = w0 * (vector.reX[idx0] ?? 0) + w1 * (vector.reX[idx1] ?? 0);
@@ -1392,6 +1402,7 @@ export function extractModeChordCut(
       ? Math.round(frac * Math.max(0, slice.nv - 1))
       : Math.round(frac * Math.max(0, slice.nu - 1));
 
+  const indices: number[] = [];
   const coords: number[] = [];
   const re: number[] = [];
   const im: number[] = [];
@@ -1420,13 +1431,17 @@ export function extractModeChordCut(
       prevRe = rv;
     }
 
+    indices.push(k);
     coords.push(coord);
     re.push(rv);
     im.push(iv);
     amplitude.push(av);
   }
 
-  return { coords, re, im, amplitude, zeroCrossings };
+  return {
+    coords, re, im, amplitude, zeroCrossings,
+    ...(indices.length < count ? { support: { count, indices } } : {}),
+  };
 }
 
 /**

@@ -116,6 +116,8 @@ export function resolveSpatialModeViewerRangeProps(input: {
 
 export interface SpatialRegularGridFieldData {
   readonly kind: "fdm-grid";
+  /** Per-mode vector support, independent of the sample geometry. */
+  readonly supportMask?: Uint8Array;
   readonly nx: number;
   readonly ny: number;
   readonly nz: number;
@@ -1708,6 +1710,7 @@ export function resolveSpatialFieldDataFromPayload(
         ny: src.ny,
         nz: src.nz,
         bounds: src.bounds,
+        supportMask: src.supportMask,
         vector: src.vector,
         label: ref?.label,
         frequencyHz: ref?.frequencyHz,
@@ -1858,6 +1861,7 @@ export function toComplexMode3DSource(field: SpatialModeFieldData): ComplexMode3
       ny: field.ny,
       nz: field.nz,
       bounds: field.bounds,
+      supportMask: field.supportMask,
       vector: field.vector,
     };
   }
@@ -1885,7 +1889,8 @@ export function isCircularNanodiskGeometry(
     return true;
   }
 
-  if (slice) {
+  // Nodal corners in a mode's support carry no information about the specimen shape.
+  if (slice && !(field.kind === "fdm-grid" && field.supportMask)) {
     const du = Math.abs(slice.uMax - slice.uMin);
     const dv = Math.abs(slice.vMax - slice.vMin);
     const ratio = dv > 1e-12 ? du / dv : 1;
@@ -2734,11 +2739,15 @@ export function renderModeChordCutToCanvas(
     ctx.strokeStyle = strokeCss;
     ctx.lineWidth = lineWidth;
     ctx.beginPath();
+    const count = chord.support?.count ?? n;
+    let previous: number | null = null;
     for (let i = 0; i < n; i++) {
-      const x = padX + (i / (n - 1)) * plotW;
+      const index = chord.support?.indices[i] ?? i;
+      const x = padX + (index / (count - 1)) * plotW;
       const y = midY - ((values[i] ?? 0) / maxAbs) * halfH;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (previous !== null && index === previous + 1) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+      previous = index;
     }
     ctx.stroke();
     ctx.restore?.();

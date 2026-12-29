@@ -2048,6 +2048,19 @@ Pole ma układ `[nz,ny,nx,6]` w kolejności C. Każda komórka przechowuje
 poza maską mają wartości zerowe. Silny ETag jest skrótem SHA-256 całej
 odpowiedzi FMVP. Zmienione lub uszkodzone rozmiary pliku powodują `409`.
 
+W **Analyze Studio → Empty session → Dispersion → FDM Bloch modes** wybierz
+`Calculate`, podaj ścieżkę w `Equilibrium Zarr path` i wybierz drogę w
+`Wavevector path`. Dla Γ–X–M–Y–Γ wpisanie `3` w `Intervals per segment`
+oraz `10` w `Modes per point` daje 13 punktów i 130 pól. Uruchom
+`Compute bands`. Zachowaj `Job ID`. W innej karcie lub po zakończeniu
+obliczeń wybierz `Open job`, wklej identyfikator i użyj `Load job`.
+Kliknięcie punktu pasma lub wybór z listy `Spatial mode` otwiera mapę.
+
+Przekrój 2D i profil liniowy pomijają próbki, dla których wszystkie sześć
+wartości wektora wynosi dokładnie zero. Pozwala to zachować przerwę w otworze
+i pominąć nieokreśloną fazę w węźle całego wektora. Ta reguła dotyczy
+wyświetlania. Operator korzysta z maski materiału zapisanej w relaksacji.
+
 ## 5. Frontend client policy
 
 OpenAPI v2 and generated TypeScript types are the transport contract.

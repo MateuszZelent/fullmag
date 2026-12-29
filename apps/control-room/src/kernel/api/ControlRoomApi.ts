@@ -282,6 +282,10 @@ import {
   MODEL_OBJECT_REGIONS_PATH,
   MODEL_OBJECTS_PATH,
   MODEL_PHYSICS_GRAPH_PATH,
+  ANALYSIS_FDM_BLOCH_CANCEL_PATH,
+  ANALYSIS_FDM_BLOCH_JOB_PATH,
+  ANALYSIS_FDM_BLOCH_JOBS_PATH,
+  ANALYSIS_FDM_BLOCH_MODE_PATH,
   ANALYSIS_POSTPROCESSING_DEFINITION_PATH,
   ANALYSIS_ANALYTIC_REFERENCE_MODELS_PATH,
   ANALYSIS_POSTPROCESSING_DEFINITIONS_PATH,
@@ -551,6 +555,8 @@ import type {
   FieldStateImportResponse,
   FieldStateInspectRequest,
   FieldStateInspectResponse,
+  FdmBlochJob,
+  FdmBlochRequest,
   FdmScopedFieldVectorQuery,
   FieldVectorQuery,
   PlanarFieldMetaResource,
@@ -3700,6 +3706,25 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     },
     /** User-created Results nodes saved with the project (ADR 0054, spec 32 §8). */
     postprocessing: {
+      fdmBloch: {
+        submit: (request: FdmBlochRequest, options?: RequestOptions) =>
+          this.postJson<FdmBlochJob, FdmBlochRequest>(ANALYSIS_FDM_BLOCH_JOBS_PATH, request, options),
+        get: (jobId: string, options?: RequestOptions) =>
+          this.requestJson<FdmBlochJob>(
+            ANALYSIS_FDM_BLOCH_JOB_PATH, options, { path: { job_id: jobId } },
+          ),
+        cancel: (jobId: string, options?: RequestOptions) =>
+          this.postJson<FdmBlochJob, undefined>(
+            ANALYSIS_FDM_BLOCH_CANCEL_PATH, undefined, options, { path: { job_id: jobId } },
+          ),
+        mode: (jobId: string, sampleIndex: number, modeIndex: number, options?: BinaryRequestOptions) =>
+          this.requestBinaryResource<DecodedFieldVector>(
+            ANALYSIS_FDM_BLOCH_MODE_PATH, "field-vector", decodeFieldVector,
+            // One FMVP v2 header plus six doubles per grid cell.
+            { ...options, maxResponseBytes: Math.min(options?.maxResponseBytes ?? Infinity, 48 + 65536 * 6 * 8) },
+            { job_id: jobId, sample_index: sampleIndex, mode_index: modeIndex },
+          ),
+      },
       definitions: {
         list: (options?: RequestOptions) =>
           this.requestJson<PostprocessingDefinitionCollectionResource>(
