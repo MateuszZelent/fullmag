@@ -597,6 +597,12 @@ trzy przebiegi muszą mieć ten sam współczynnik międzyfazowego DMI. Pierwsza
 kontrola przy $D = 3{,}0$ mJ/m² utraciła skyrmion, więc nie wyznaczamy z niej
 podatności. Oddzielny zestaw przy $D = 3{,}65$ mJ/m² podlega tym samym testom
 ładunku, dryfu tła, uwarunkowania macierzy wymuszeń i zaniku odpowiedzi.
+Dla 1 i 0,5 mT mierzymy każdą trójkę niezależnie. Częstotliwości,
+które przeszły kontrolę obu serii, porównujemy za pomocą ilorazu normy
+Frobeniusa różnicy zespolonych tensorów podatności i większej z ich norm.
+Przy nierozróżnialnej od zera odpowiedzi iloraz pozostaje nieokreślony.
+Próg 10% jest konfigurowalnym kryterium tego porównania. Dwie amplitudy nie
+wystarczą do potwierdzenia liniowości w całym zakresie pól.
 Przebieg wymuszony nie jest obliczeniem wartości własnych.
 
 1. **Testy analityczne syntetycznych tekstur:** weryfikacja dokładnych wartości $(Q, W, P, C, \gamma_{\mathrm{hel}})$ dla vorteksu ($P=\pm 1, C=\pm 1$), skyrmionu Néela ($\gamma_{\mathrm{hel}}=0, \pi$), skyrmionu Blocha ($\gamma_{\mathrm{hel}}=\pm\pi/2$), antyskyrmionu ($W=-1$) oraz skyrmionium ($Q \approx 0$).

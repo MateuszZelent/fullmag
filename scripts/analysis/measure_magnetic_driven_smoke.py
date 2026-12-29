@@ -14,7 +14,7 @@ import re
 
 import numpy as np
 
-from prepare_magnetic_driven_smoke import CASES, DMI_INPUTS, MS_A_PER_M, render
+from prepare_magnetic_driven_smoke import AMPLITUDES_MT, AMPLITUDE_B_T, CASES, DMI_INPUTS, MS_A_PER_M, render
 from prepare_magnetic_waveguide_smoke import read_activation
 from verify_magnetic_texture_modes import store_sha256
 from fullmag.analysis.textures.sources import _unpack_fdm_mask
@@ -22,9 +22,9 @@ from fullmag.analysis.textures.sources import _unpack_fdm_mask
 BAND_HZ = (3e9, 20e9)
 
 
-def resolve_store(local_root, server_root, models, activations, label):
+def resolve_store(local_root, server_root, models, activations, label, *, amplitude_b_mt=1.0):
     script = (models / (label + ".py")).read_bytes()
-    strengths = [d for d in DMI_INPUTS if script == render(label, server_root, dmi_mj_m2=d).encode()]
+    strengths = [d for d in DMI_INPUTS if script == render(label, server_root, dmi_mj_m2=d, amplitude_b_mt=amplitude_b_mt).encode()]
     if len(strengths) != 1:
         raise ValueError(f"{label}: script differs from the authored model")
     receipt = read_activation(activations, label)
@@ -67,7 +67,9 @@ def resolve_store(local_root, server_root, models, activations, label):
         raise ValueError(f"{label}: expected one completed strict GPU response for the activated run, found {len(matches)}")
     main, stage, run_id = matches[0]
     return main, stage, {"activation": receipt, "output_run_id": run_id,
-                         "Dind_J_per_m2": strengths[0] * 1e-3, "store_sha256": store_sha256(main)}
+                         "Dind_J_per_m2": strengths[0] * 1e-3,
+                         "drive_amplitude_B_T": None if label == "control" else amplitude_b_mt * 1e-3,
+                         "store_sha256": store_sha256(main)}
 
 
 def field_series(group, quantity, unit, expected_layout=None):
@@ -167,7 +169,7 @@ def topology_check(cases):
 
 
 def measure_series(cases, min_input_fraction=0.1, max_initial_error=1e-6, max_control_drift=0.02,
-                   max_tail_fraction=0.1):
+                   max_tail_fraction=0.1, amplitude_b_t=AMPLITUDE_B_T):
     """Estimate M/H with measured independent drive columns and explicit gates."""
     from fullmag.analysis.textures_driven import compute_circular_dichroism_spectrum
 
@@ -203,10 +205,11 @@ def measure_series(cases, min_input_fraction=0.1, max_initial_error=1e-6, max_co
         off_axis.append(float(np.max(np.abs(np.delete(mean, axis, axis=1)))) / peak)
     if max(uniform_error + off_axis) > 1e-5:
         raise ValueError("Drive is not spatially uniform and aligned with its declared axis")
-    from prepare_magnetic_driven_smoke import AMPLITUDE_B_T
+    if amplitude_b_t not in tuple(a * 1e-3 for a in AMPLITUDES_MT):
+        raise ValueError("Unsupported drive amplitude")
     envelope = np.interp(t - t[0], [0, 1e-11, 2e-11, 3e-11, 4e-11],
                          [0, 0.5, 1, 0.5, 0], left=0, right=0)
-    expected_h = envelope * AMPLITUDE_B_T / (4e-7 * np.pi)
+    expected_h = envelope * amplitude_b_t / (4e-7 * np.pi)
     waveform_error = [float(np.max(np.abs(h.mean(axis=1)[:, axis] - expected_h)))
                       / float(np.max(expected_h)) for h, axis in ((hx, 0), (hy, 1))]
     if max(waveform_error) > 1e-5:

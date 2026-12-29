@@ -19,9 +19,12 @@ SAMPLE_S = 2e-12
 AMPLITUDE_B_T = 1e-3
 # Keep the original unstable control reproducible, including its exact source bytes.
 DMI_INPUTS = {3.0: "3e-3", 3.65: "3.65e-3"}
+AMPLITUDES_MT = (1.0, 0.5)
 
 
-def render(label: str, server_root: Path, *, dmi_mj_m2: float = 3.65) -> str:
+def render(label: str, server_root: Path, *, dmi_mj_m2: float = 3.65, amplitude_b_mt: float = 1.0) -> str:
+    if amplitude_b_mt not in AMPLITUDES_MT:
+        raise ValueError("Unknown driven control amplitude")
     if dmi_mj_m2 not in DMI_INPUTS:
         raise ValueError("Unknown driven control DMI")
     if label not in CASES:
@@ -35,7 +38,7 @@ def render(label: str, server_root: Path, *, dmi_mj_m2: float = 3.65) -> str:
 study.field_drives.add(
     fm.RegionalFieldDrive(
         id="probe-{label}", name="Weak in-plane probe",
-        target=fm.FieldTarget.object("film"), amplitude_B_T={AMPLITUDE_B_T!r},
+        target=fm.FieldTarget.object("film"), amplitude_B_T={amplitude_b_mt * 1e-3!r},
         direction={direction!r}, spatial_profile=fm.UniformFieldProfile(),
         waveform=fm.PiecewiseLinear([(0.0, 0.0), (1e-11, 0.5), (2e-11, 1.0),
                                      (3e-11, 0.5), (4e-11, 0.0)]),
@@ -91,12 +94,14 @@ def main():
     parser.add_argument("--output-dir", required=True, type=Path, help="Host directory for generated scripts")
     parser.add_argument("--results-dir", required=True, type=Path, help="Absolute solver-visible output root")
     parser.add_argument("--dmi-mj-m2", type=float, choices=tuple(DMI_INPUTS), default=3.65)
+    parser.add_argument("--amplitude-b-mt", type=float, choices=AMPLITUDES_MT, default=1.0)
     args = parser.parse_args()
-    files = {args.output_dir / (label + ".py"): render(label, args.results_dir, dmi_mj_m2=args.dmi_mj_m2)
+    files = {args.output_dir / (label + ".py"): render(label, args.results_dir, dmi_mj_m2=args.dmi_mj_m2, amplitude_b_mt=args.amplitude_b_mt)
              for label in CASES}
     files[args.output_dir / "models.json"] = json.dumps({
         "schema": "fullmag.magnetic_driven_smoke_models.v1",
         "device": "fdm_gpu", "precision": "double", "mode": "strict",
+        "drive_amplitude_B_T": args.amplitude_b_mt * 1e-3,
         "Dind_J_per_m2": args.dmi_mj_m2 * 1e-3, "Ms_A_per_m": MS_A_PER_M, "sample_s": SAMPLE_S, "duration_s": DURATION_S,
         "source_sha256": {label: hashlib.sha256(files[args.output_dir / (label + ".py")].encode()).hexdigest()
                           for label in CASES},
