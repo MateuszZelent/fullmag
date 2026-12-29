@@ -1580,7 +1580,9 @@ def open_texture_frames_from_zarr(
         try:
             arr_node = rt[ds_path] if ds_path else rt
             nx, ny, nz = grid_shape
-            streamed_digest = hashlib.sha256() if portable_identity else None
+            # Reopening must verify the same decoded fields used to bind the source,
+            # regardless of whether its identity is portable or path-bound.
+            streamed_digest = hashlib.sha256()
             for idx in range(frame_count):
                 decoded = read_structured_zarr_state(
                     arr_node,
@@ -1590,8 +1592,7 @@ def open_texture_frames_from_zarr(
                     label=str(ds_path or resolved_path.name),
                 )
                 values = np.asarray(decoded.values, dtype=np.float64)
-                if streamed_digest is not None:
-                    streamed_digest.update(array_sha256(values).encode("ascii"))
+                streamed_digest.update(_live_array_sha256(values).encode("ascii"))
                 if native is not None:
                     values = values[native.offset:native.offset + native.count]
                 vol = values.reshape((nz, ny, nx, 3))
@@ -1607,8 +1608,8 @@ def open_texture_frames_from_zarr(
                     storage_index=idx,
                     energy_J=energies_list[idx],
                 )
-            if streamed_digest is not None and streamed_digest.hexdigest() != field_digest:
-                raise ValueError("Portable source changed while reading; refusing stale content")
+            if streamed_digest.hexdigest() != field_digest:
+                raise ValueError("Zarr source changed while reading; refusing stale content")
         finally:
             close_fn()
 
@@ -1756,12 +1757,10 @@ def open_texture_frames_from_hdf5(
             orientation_sign=orientation_sign,
         )
 
+        field_digest = _field_series_digest(dset, array_attrs=array_attrs, store_attrs=store_attrs,
+                                            frame_count=frame_count, label=str(ds_path))
         c_hash = canonical_sha256(
-            str(resolved_path),
-            ds_path,
-            shape,
-            _field_series_digest(dset, array_attrs=array_attrs, store_attrs=store_attrs,
-                                 frame_count=frame_count, label=str(ds_path)),
+            str(resolved_path), ds_path, shape, field_digest,
             times_list, support.space_fingerprint(),
         )
         source_meta = _source_manifest_meta(handle, ds_path, layout=layout, shape=shape, attribute_format="hdf5")
@@ -1783,6 +1782,7 @@ def open_texture_frames_from_hdf5(
         with h5py.File(resolved_path, "r") as h5f:
             dset_live = h5f[ds_path]
             nx, ny, nz = grid_shape
+            streamed_digest = hashlib.sha256()
             for idx in range(frame_count):
                 decoded = read_structured_zarr_state(
                     dset_live,
@@ -1792,6 +1792,7 @@ def open_texture_frames_from_hdf5(
                     label=str(ds_path),
                 )
                 values = np.asarray(decoded.values, dtype=np.float64)
+                streamed_digest.update(_live_array_sha256(values).encode("ascii"))
                 if native is not None:
                     values = values[native.offset:native.offset + native.count]
                 vol = values.reshape((nz, ny, nx, 3))
@@ -1807,6 +1808,8 @@ def open_texture_frames_from_hdf5(
                     storage_index=idx,
                     energy_J=energies_list[idx],
                 )
+            if streamed_digest.hexdigest() != field_digest:
+                raise ValueError("HDF5 source changed while reading; refusing stale content")
 
     return TextureFrameStream(source=src, support=support, frame_count=frame_count, _factory=_iter)
 

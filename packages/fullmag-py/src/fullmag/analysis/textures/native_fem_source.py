@@ -6,6 +6,7 @@ must be explicit. A Cartesian grid is never inferred from node coordinates.
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -144,7 +145,8 @@ def open_native_fem_zarr(
     manifest_meta: dict[str, Any],
 ) -> Any:
     """Construct a stream using native sidecar geometry and explicit nodal layout."""
-    from .sources import TextureFrameStream, _execution_content_hash, _open_zarr_root_and_closer
+    from .sources import (TextureFrameStream, _execution_content_hash, _live_array_sha256,
+                          _open_zarr_root_and_closer)
 
     mesh = _mesh_member(store, dataset_path)
     if mesh is None:
@@ -204,25 +206,28 @@ def open_native_fem_zarr(
     support = first[0]
 
     def frames():
+        if canonical_sha256(_mesh_member(store, dataset_path)) != mesh_hash:
+            raise ValueError("FEM mesh changed while reading; refusing stale content")
         root, close, _ = _open_zarr_root_and_closer(store)
         try:
             target = root[dataset_path] if dataset_path else root
             from fullmag.init.zarr_layouts import read_structured_zarr_state
+            streamed_digest = hashlib.sha256()
             for index in range(shape[0]):
-                if index == 0:
-                    current_support, section_frame = first
-                else:
-                    values = read_structured_zarr_state(
-                        target, array_attrs=array_attrs, store_attrs=store_attrs,
-                        sample=index, label=dataset_path,
-                    ).values
-                    current_support, section_frame = cut(np.asarray(values, dtype=np.float64), index)
+                values = np.asarray(read_structured_zarr_state(
+                    target, array_attrs=array_attrs, store_attrs=store_attrs,
+                    sample=index, label=dataset_path,
+                ).values, dtype=np.float64)
+                streamed_digest.update(_live_array_sha256(values).encode("ascii"))
+                current_support, section_frame = cut(values, index)
                 yield TextureFrameV1.build(
                     sequence=index, magnetization=section_frame.magnetization, support=current_support,
                     source_id=src.source_id, source_step=index, source_time_s=times[index],
                     time_kind=resolved_time_kind, storage_index=index, mesh_revision=mesh_hash,
                     quality=section_frame.quality, reason_codes=section_frame.reason_codes,
                 )
+            if streamed_digest.hexdigest() != digest:
+                raise ValueError("FEM source changed while reading; refusing stale content")
         finally:
             close()
 

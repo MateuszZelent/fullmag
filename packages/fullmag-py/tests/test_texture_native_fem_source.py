@@ -155,3 +155,21 @@ def test_managed_script_bundle_uses_mesh_inside_the_selected_attempt(tmp_path):
     stream = open_texture_source(path, object_id="disk", stage_id="drive", slice_coordinate_m=0.5e-9)
     assert stream.source.run_id == "run-live-abc"
     assert [f.source_time_s for f in stream] == [0.0, 1e-12]
+
+
+def test_native_fem_reopen_rejects_modified_field_or_mesh(tmp_path):
+    store = write_store(tmp_path)
+    opts = dict(stage_id="drive", object_id="disk", slice_coordinate_m=0.5e-9)
+    stream = open_texture_source(store, **opts)
+    root = zarr.open_group(str(store), mode="a")
+    data = root["stages/stage_0000_drive/fields/m"]
+    data[1, 0] = float(data[1, 0]) + 0.125
+    with pytest.raises(ValueError, match="FEM source changed while reading"):
+        list(stream)
+    stream = open_texture_source(store, **opts)
+    sidecar = store / "stages/stage_0000_drive/fem_mesh.json"
+    mesh = json.loads(sidecar.read_text())
+    mesh["mesh_name"] = "changed"
+    sidecar.write_text(json.dumps(mesh))
+    with pytest.raises(ValueError, match="FEM mesh changed while reading"):
+        list(stream)
