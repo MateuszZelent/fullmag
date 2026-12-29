@@ -1220,7 +1220,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
                 }
             }
         }
-        if cancelled || paused {
+        if cancelled || (paused && (!dt_is_fixed || !physical_clock)) {
             break;
         }
 
@@ -1251,6 +1251,10 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         apply_artifact_enqueue_metrics(&mut stats, artifact_metrics);
         artifacts.record_solver_step(&stats);
         steps.push(stats);
+        // The callback pauses after acceptance. Publish the same step as the terminal field.
+        if paused {
+            break;
+        }
 
         let latest = steps.last().expect("just pushed stats");
         let energy_plateau_range = energy_plateau.record(latest.e_total);
@@ -1397,6 +1401,34 @@ mod tests {
                 },
             });
             plan
+        }
+
+        #[test]
+        fn pausing_after_acceptance_keeps_the_last_step() {
+            use crate::types::{LiveStepConsumer, RunStatus, StepAction, StepUpdate};
+            let mut pause = |update: StepUpdate| {
+                if update.stats.step == 2 { StepAction::Pause } else { StepAction::Continue }
+            };
+            let live = LiveStepConsumer {
+                grid: [0; 3],
+                field_cadence: crate::LiveFieldCadence::every_n_steps(1),
+                initial_snapshot: false,
+                display_selection: None,
+                interrupt_requested: None,
+                on_step: &mut pause,
+            };
+            let engine = FemEngine::CpuNative;
+            let mut active = plan(engine, None);
+            active.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+            let run = execute_fem(engine, &active, 4.0 * DT, &[], Some(live), None)
+                .expect("native fixed-step pause");
+            assert_eq!(run.result.status, RunStatus::Paused);
+            let steps: Vec<_> = run.result.steps.iter()
+                .filter(|s| s.step > 0)
+                .map(|s| s.step)
+                .collect();
+            assert_eq!(steps, [1, 2]);
+            assert_eq!(run.result.steps.last().unwrap().time, 2.0 * DT);
         }
 
         fn run(engine: FemEngine, plan: &FemPlanIR, horizon: f64, recovery: StepRecovery) -> ExecutedRun {

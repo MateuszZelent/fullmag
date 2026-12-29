@@ -411,7 +411,7 @@ impl FieldScheduleClock {
     }
 
     pub(crate) fn for_fem(plan: &fullmag_ir::FemPlanIR, end: f64) -> Self {
-        let origin = plan.time_stage.start_time_s;
+        let origin = plan.time_stage.output_origin_time_s();
         if plan.relaxation.is_some() {
             Self::Solver
         } else if plan.mechanics.is_some() || plan.magnetoelastic.is_some() {

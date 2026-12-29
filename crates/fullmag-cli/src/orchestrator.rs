@@ -29,7 +29,7 @@ use crate::step_utils::*;
 use crate::types::*;
 
 mod llg_pause;
-use llg_pause::PausedLlg;
+use llg_pause::{PausedFixedFem, PausedLlg};
 mod manual_remesh;
 use manual_remesh::execute_manual_interactive_remesh;
 mod antenna_external_lead_inspection;
@@ -8381,6 +8381,7 @@ pub(crate) fn run_manifest_from_steps(
 struct PausedInteractiveStage {
     command: SessionCommand,
     llg: Option<Box<PausedLlg>>,
+    fixed_fem: Option<Box<PausedFixedFem>>,
     source_kind: String,
     checkpoint_ref: Option<String>,
     checkpoint_resume_error: Option<String>,
@@ -14217,6 +14218,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     elapsed_seconds,
                 )
                     .map(|command| PausedInteractiveStage {
+                        fixed_fem: PausedFixedFem::capture(
+                            &stage, &execution_plan, command.until_seconds,
+                        ),
                         command,
                         llg,
                         source_kind: stage.entrypoint_kind.clone(),
@@ -14833,6 +14837,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
 
             let mut resumed_llg = None;
+            let mut resumed_fixed_fem = None;
             let (command, resume_label_hint, resumed_waveform_origin_time_s) =
                 if matches!(typed_cmd, Some(fullmag_runner::LiveControlCommand::Resume)) {
                     if let Some(saved) = paused_stage.as_ref().and_then(|paused| paused.llg.as_ref()) {
@@ -14864,6 +14869,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             paused.command.until_seconds.context("Missing paused LLG duration")?,
                         )?);
                     }
+                    resumed_fixed_fem = paused.fixed_fem;
                     (
                         paused.command,
                         Some(format!("resume ({})", paused.source_kind)),
@@ -15142,9 +15148,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
 
             let mut resumed_plan = None;
+            let mut resumed_output_origin = None;
             let materialized_stage = if let Some((stage, plan)) = resumed_llg {
                 resumed_plan = Some(plan);
                 Ok(Some(stage))
+            } else if let Some(saved) = resumed_fixed_fem {
+                resumed_output_origin = Some(saved.output_origin_time_s);
+                Ok(Some(saved.stage))
             } else {
                 build_interactive_command_stage(&interactive_template_ir, &command)
             };
@@ -15291,6 +15301,12 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             } else {
                 let mut plan = fullmag_plan::plan(&stage.ir).map_err(|error| anyhow!(error.to_string()))?;
                 bind_mapped_fem_continuation(&mut plan, mapped_fem)?;
+                if let Some(origin) = resumed_output_origin {
+                    let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else {
+                        bail!("The paused fixed-step FEM stage requires its original backend");
+                    };
+                    fem.time_stage.output_origin_time_s = Some(origin);
+                }
                 plan
             };
             let thermal_continues = matches!(&stage.ir.study, StudyIR::TimeEvolution { .. })
@@ -15548,7 +15564,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         fullmag_runner::StepAction::Continue
                     };
 
-                    let one_shot = matches!(&stage.ir.study, StudyIR::Hysteresis { .. })
+                    let one_shot = resumed_output_origin.is_some()
+                        || matches!(&stage.ir.study, StudyIR::Hysteresis { .. })
                         || llg_pause::needs_transport_workflow(&execution_plan)
                         || (!keep_live_llg && llg_pause::requires_live_state(&stage, &execution_plan));
                     let mut preparation_error = None;
@@ -15884,6 +15901,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         }
                     }
                     paused_stage = Some(PausedInteractiveStage {
+                        fixed_fem: PausedFixedFem::capture(
+                            &stage, &execution_plan, resumable_command.until_seconds,
+                        ),
                         command: resumable_command,
                         llg,
                         source_kind: command.kind.clone(),

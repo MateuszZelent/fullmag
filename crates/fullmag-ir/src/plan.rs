@@ -884,6 +884,9 @@ pub struct TimeStageContextIR {
     /// Absolute origin of stage-local waveforms. None preserves legacy plans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waveform_origin_time_s: Option<f64>,
+    /// Original sampling grid when a fixed FEM run resumes in a new segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_origin_time_s: Option<f64>,
     /// Semantic study family used by stage-scoped drive activation.  Missing
     /// values from older serialized plans remain `Unknown` and therefore do
     /// not enable an `AllTimeEvolution` drive accidentally.
@@ -892,6 +895,10 @@ pub struct TimeStageContextIR {
 }
 
 impl TimeStageContextIR {
+    pub fn output_origin_time_s(&self) -> f64 {
+        self.output_origin_time_s.unwrap_or(self.start_time_s)
+    }
+
     pub fn waveform_origin_time_s(&self) -> f64 {
         self.waveform_origin_time_s.unwrap_or(self.start_time_s)
     }
@@ -3591,13 +3598,16 @@ mod tests {
         }))
         .expect("legacy stage context deserializes");
         assert_eq!(legacy.waveform_origin_time_s(), 10.5);
+        assert_eq!(legacy.output_origin_time_s(), 10.5);
 
         let mut resumed = legacy;
         resumed.waveform_origin_time_s = Some(10.0);
+        resumed.output_origin_time_s = Some(9.0);
         let decoded: TimeStageContextIR =
             serde_json::from_value(serde_json::to_value(&resumed).unwrap()).unwrap();
         assert_eq!(decoded.start_time_s, 10.5);
         assert_eq!(decoded.waveform_origin_time_s(), 10.0);
+        assert_eq!(decoded.output_origin_time_s(), 9.0);
     }
 
     fn resolved_frozen_spins_fixture() -> ResolvedFrozenSpinsPlanIR {

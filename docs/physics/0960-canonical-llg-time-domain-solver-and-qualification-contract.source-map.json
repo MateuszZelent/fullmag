@@ -246,6 +246,18 @@
   },
   "sources": [
     {
+      "id": "paused-fixed-fem",
+      "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
+      "symbol": "PausedFixedFem",
+      "responsibility": "Keep the original fixed-step FEM stage and its sampling origin when the CLI resumes."
+    },
+    {
+      "id": "paused-fem-accepted-step",
+      "path": "crates/fullmag-runner/src/fem/relax/llg_overdamped.rs",
+      "symbol": "execute_llg_overdamped_with_vortex",
+      "responsibility": "Record the accepted step before a pause ends a segment."
+    },
+    {
       "id": "paused-llg-session",
       "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
       "symbol": "PausedLlg",
@@ -404,6 +416,21 @@
       "path": "crates/fullmag-runner/src/interactive_runtime.rs",
       "symbol": "paused_fdm_resume_after_rejected_proposal",
       "scope": "Compare FDM CPU and CUDA resumption with an uninterrupted RK45 trajectory after a rejection."
+    },
+    {
+      "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
+      "symbol": "fixed_fem_pause_keeps_the_authored_stage",
+      "scope": "Check the fixed-step FEM stage and the remaining duration."
+    },
+    {
+      "path": "crates/fullmag-runner/src/fem/relax/llg_overdamped.rs",
+      "symbol": "pausing_after_acceptance_keeps_the_last_step",
+      "scope": "Check the terminal step and time after a pause."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "resumed_fixed_fem_events_keep_the_original_grid",
+      "scope": "A pause between output ticks preserves the original schedule."
     },
     {
       "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",

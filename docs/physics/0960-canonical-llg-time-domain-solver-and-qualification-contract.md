@@ -314,6 +314,20 @@ a stage that starts at 10 ps and has a pulse from 100 ps to 1700 ps
 must switch the field off at 1710 ps even after a pause at 818 ps.
 Absolute drive times do not move.
 
+For an interactive fixed-step FEM LLG stage without thermal noise or a
+time-dependent drive, record the accepted step before pausing. The step
+number, time, table and terminal field must refer to the same state.
+Resume the remaining duration with the interrupted stage's field, solver
+and output definitions. For example, if the field is 75 mT for 400 ps
+and the next stage requests 25 mT, a pause at 166.5 ps must leave 75 mT
+active for the remaining 233.5 ps. The interactive command resumes that
+stage only. Later scripted stages remain skipped.
+
+The CLI keeps the original sampling origin in the execution plan when
+it rebuilds the stage from the accepted magnetization. The segment start
+and the waveform origin have separate meanings. This adds no Python
+parameter and does not change the LLG equation or the requested step.
+
 When a sample and an interior drive edge differ by at most two ULPs,
 use the drive time for both. The field changes at the prescribed time.
 If the adaptive upper bound would stop the solver just before this edge,
@@ -1139,6 +1153,11 @@ increment, while each relaxation must independently hold a strict certificate.
 | `crates/fullmag-ir/src/study.rs` | `AdaptiveTimeStepIR` | Preserve requested adaptive-timestep policy in ProblemIR. |
 | `crates/fullmag-ir/src/validation.rs` | `validate_adaptive_timestep` | Reject invalid adaptive settings and incompatible integrators. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `PausedLlg` | Zachowanie etapu i planu wraz z tożsamością właściwego solvera podczas pauzy. |
+| `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `PausedFixedFem` | Preserve the active fixed-step FEM stage and its sampling origin. |
+| `crates/fullmag-runner/src/fem/relax/llg_overdamped.rs` | `execute_llg_overdamped_with_vortex` | Record the accepted step before a pause ends a segment. |
+| `crates/fullmag-runner/src/fem/relax/llg_overdamped.rs` | `pausing_after_acceptance_keeps_the_last_step` | Check the terminal step and time after a pause. |
+| `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `fixed_fem_pause_keeps_the_authored_stage` | Check the original stage and the remaining duration on resume. |
+| `crates/fullmag-runner/src/time_events.rs` | `resumed_fixed_fem_events_keep_the_original_grid` | Check the next sample after a pause between ticks. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `llg_pause_retains_thermal_stream_and_rejects_lost_runtime` | Odrzucenie wznowienia po utracie solvera i kontrola ziarna oraz przesunięcia. |
 | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | Expose the public study-level solver authoring API. |
 | `backends/fem/tests/llg_rhs_contract.cpp` | `llg_rhs_uses_llg_gilbert_form_and_nodewise_damping` | Check the FEM LLG RHS convention and nodewise damping behavior. |

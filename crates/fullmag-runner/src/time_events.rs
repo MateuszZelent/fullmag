@@ -160,6 +160,25 @@ pub(crate) fn build_resolved_stage_event_schedule_with_origin(
     outputs: &[OutputIR],
     tolerance_s: f64,
 ) -> TimeEventSchedule {
+    let stage = TimeStageContextIR {
+        start_time_s: stage_start_s,
+        waveform_origin_time_s: Some(waveform_origin_s),
+        ..Default::default()
+    };
+    build_resolved_stage_events(drives, solved_bases, &stage, stage_end_s, outputs, tolerance_s)
+}
+
+pub(crate) fn build_resolved_stage_events(
+    drives: &[RegionalFieldDriveIR],
+    solved_bases: &[ResolvedSolvedAntennaDriveBasisIR],
+    stage: &TimeStageContextIR,
+    stage_end_s: f64,
+    outputs: &[OutputIR],
+    tolerance_s: f64,
+) -> TimeEventSchedule {
+    let stage_start_s = stage.start_time_s;
+    let waveform_origin_s = stage.waveform_origin_time_s();
+    let output_origin_s = stage.output_origin_time_s();
     let mut times = vec![stage_start_s, stage_end_s];
     for (waveform, time_origin) in drives
         .iter()
@@ -181,7 +200,7 @@ pub(crate) fn build_resolved_stage_event_schedule_with_origin(
             }
         }
     }
-    let finite_stage_span = stage_end_s - stage_start_s;
+    let finite_stage_span = stage_end_s - output_origin_s;
     if finite_stage_span.is_finite() && finite_stage_span >= 0.0 {
         for every_s in outputs.iter().filter_map(|output| match output {
             OutputIR::Scalar { every_seconds, .. }
@@ -193,8 +212,12 @@ pub(crate) fn build_resolved_stage_event_schedule_with_origin(
         }) {
             if every_s.is_finite() && every_s > 0.0 {
                 let count = (finite_stage_span / every_s).floor() as u64;
-                for index in 0..=count {
-                    times.push(stage_start_s + index as f64 * every_s);
+                let first = ((stage_start_s - output_origin_s) / every_s).floor() as u64;
+                for index in first..=count {
+                    let tick = output_origin_s + index as f64 * every_s;
+                    if tick >= stage_start_s {
+                        times.push(tick);
+                    }
                 }
             }
         }
@@ -265,11 +288,10 @@ pub(crate) fn build_native_fem_stage_event_schedule(
     physical_time_events_required.then(|| {
         let start = stage.start_time_s;
         let end = start + duration_s;
-        let mut schedule = build_resolved_stage_event_schedule_with_origin(
+        let mut schedule = build_resolved_stage_events(
             drives,
             solved_bases,
-            start,
-            stage.waveform_origin_time_s(),
+            stage,
             end,
             outputs,
             0.0,
@@ -865,6 +887,7 @@ mod tests {
             active_stage_id: Some("run".into()),
             start_time_s: 0.0,
             waveform_origin_time_s: None,
+            output_origin_time_s: None,
             study_kind: StudyKindIR::Relaxation,
         };
         assert!(!resolved_field_drive_is_active(&drive, &stage));
@@ -1086,6 +1109,20 @@ mod tests {
         )
         .expect("native FEM Run has a physical event schedule");
         assert_eq!(schedule.times_s, [10.0, 10.25, 10.75, 11.25, 11.5, 12.0]);
+    }
+
+    #[test]
+    fn resumed_fixed_fem_events_keep_the_original_grid() {
+        let stage = TimeStageContextIR {
+            start_time_s: 166.5,
+            output_origin_time_s: Some(0.0),
+            waveform_origin_time_s: Some(100.0),
+            ..Default::default()
+        };
+        let outputs = [OutputIR::Scalar { name: "mx".into(), every_seconds: 8.0 }];
+        let events = build_native_fem_stage_event_schedule(&[], &[], &stage, 13.5, &outputs, true)
+            .expect("resumed FEM run");
+        assert_eq!(events.times_s, [166.5, 168.0, 176.0, 180.0]);
     }
 
     #[test]

@@ -115,6 +115,48 @@ pub(super) struct PausedLlg {
     plan: ExecutionPlanIR,
 }
 
+/// A fixed-step script can rebuild from the accepted field. The command
+/// template belongs to the last script stage, which can have a different field.
+#[derive(Debug, Clone)]
+pub(super) struct PausedFixedFem {
+    pub(super) stage: ResolvedScriptStage,
+    pub(super) output_origin_time_s: f64,
+}
+
+impl PausedFixedFem {
+    pub(super) fn capture(
+        stage: &ResolvedScriptStage,
+        plan: &ExecutionPlanIR,
+        remaining_s: Option<f64>,
+    ) -> Option<Box<Self>> {
+        let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
+            return None;
+        };
+        let remaining_s = remaining_s?;
+        if !matches!(
+            stage.ir.study,
+            StudyIR::TimeEvolution {
+                dynamics: DynamicsIR::Llg { .. },
+                ..
+            }
+        )
+            || fem.fixed_timestep.is_none()
+            || fem.time_stage.static_field_probe.is_some()
+            || fem.mechanics.is_some()
+            || fem.magnetoelastic.is_some()
+            || requires_live_state(stage, plan)
+        {
+            return None;
+        }
+        let mut stage = stage.clone();
+        stage.until_seconds = remaining_s;
+        Some(Box::new(Self {
+            stage,
+            output_origin_time_s: fem.time_stage.output_origin_time_s(),
+        }))
+    }
+}
+
 pub(super) fn requires_live_state(stage: &ResolvedScriptStage, plan: &ExecutionPlanIR) -> bool {
     if !matches!(
         stage.ir.study,
@@ -210,6 +252,34 @@ impl PausedLlg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_fem_pause_keeps_the_authored_stage() {
+        let ir = ProblemIR::bootstrap_example();
+        let mut plan = fullmag_plan::plan(&ir).unwrap();
+        let mut stage = ResolvedScriptStage::solver(ir, 400e-12, "flat_run");
+        stage.ir.energy_terms = vec![fullmag_ir::EnergyTermIR::Zeeman { b: [0.0, 0.0, 0.075] }];
+        assert!(PausedFixedFem::capture(&stage, &plan, Some(230e-12)).is_none());
+        let mut fem = fullmag_ir::FemPlanIR::default();
+        fem.fixed_timestep = Some(0.5e-12);
+        fem.time_stage.start_time_s = 10e-12;
+        fem.time_stage.waveform_origin_time_s = Some(0.0);
+        plan.backend_plan = BackendPlanIR::Fem(fem);
+        let saved = PausedFixedFem::capture(&stage, &plan, Some(230e-12)).unwrap();
+        assert_eq!(saved.stage.until_seconds, 230e-12);
+        assert_eq!(saved.stage.ir.energy_terms, stage.ir.energy_terms);
+        assert_eq!(saved.stage.entrypoint_kind, "flat_run");
+        assert_eq!(saved.output_origin_time_s, 10e-12);
+
+        let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else { unreachable!() };
+        fem.time_stage.start_time_s = 180e-12;
+        fem.time_stage.output_origin_time_s = Some(saved.output_origin_time_s);
+        let again = PausedFixedFem::capture(&saved.stage, &plan, Some(80e-12)).unwrap();
+        assert_eq!(again.output_origin_time_s, 10e-12);
+        let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else { unreachable!() };
+        fem.temperature = Some(300.0);
+        assert!(PausedFixedFem::capture(&stage, &plan, Some(230e-12)).is_none());
+    }
 
     #[test]
     fn llg_pause_retains_thermal_stream_and_rejects_lost_runtime() {

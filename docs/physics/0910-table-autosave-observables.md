@@ -105,6 +105,14 @@ Save the times relative to the segment start. Two adjacent solver times
 can round to the same local time. The stage writer and the study table
 use the same segment offset for their stored times.
 
+When a fixed-step FEM LLG stage resumes from its accepted field, keep the
+original sampling origin in `TimeStageContextIR.output_origin_time_s`.
+This path stores absolute times. A segment can include its initial field
+and first scalar row. For an 8 ps period starting at zero, a pause at
+166.5 ps leaves the next scheduled sample at 168 ps. A second pause
+keeps the same origin. The segment endpoint is always a separate
+boundary when it falls between ticks.
+
 (table-time-origin-contract)=
 
 When adaptive stepping crosses several requested sample times in one solver
@@ -754,6 +762,7 @@ kwalifikacji pełnego biegu na urządzeniu.
 | `crates/fullmag-runner/src/scalar_metrics.rs` | `moment_weighted_average_magnetization` | Compute the magnetic-moment-weighted global magnetization components. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `append_if_due` | Apply physical-time or accepted-step cadence to solver-state samples. |
 | `crates/fullmag-runner/src/schedules.rs` | `FieldScheduleClock` | Use the same grid for FEM field and table samples. |
+| `crates/fullmag-ir/src/plan.rs` | `TimeStageContextIR` | Distinguish the sampling origin from the segment start and the waveform origin. |
 | `crates/fullmag-runner/src/interactive_runtime.rs` | `record_due_native_fem_runtime_outputs` | Use the stage offset to compare local FEM times on the absolute clock. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `append_if_due_on_clock` | Compare the accepted time with the next table deadline. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `append_final_if_needed` | Append the last accepted state once on the selected clock. |
