@@ -20,15 +20,40 @@ class PreviewUnavailable(ValueError):
     """The fast preview cannot qualify this field."""
 
 
-def _charge(a, b, c):
-    ab = np.einsum("...i,...i->...", a, b)
-    bc = np.einsum("...i,...i->...", b, c)
-    ca = np.einsum("...i,...i->...", c, a)
+def _dot(a, b):
+    return a[..., 0] * b[..., 0] + a[..., 1] * b[..., 1] + a[..., 2] * b[..., 2]
+
+
+def _charge(a, b, c, *, ab=None, ca=None):
+    if ab is None:
+        ab = _dot(a, b)
+    bc = _dot(b, c)
+    if ca is None:
+        ca = _dot(c, a)
     # A nonpositive dot product means an edge reaches the full detector's
     # under-resolution threshold of pi/2.
     resolved = (ab > 0) & (bc > 0) & (ca > 0)
-    numerator = np.einsum("...i,...i->...", a, np.cross(b, c))
+    # Compute the scalar triple product directly without an array of cross vectors.
+    numerator = (a[..., 0] * (b[..., 1] * c[..., 2] - b[..., 2] * c[..., 1])
+                 + a[..., 1] * (b[..., 2] * c[..., 0] - b[..., 0] * c[..., 2])
+                 + a[..., 2] * (b[..., 0] * c[..., 1] - b[..., 1] * c[..., 0]))
     return np.arctan2(numerator, 1 + ab + bc + ca) / (2 * math.pi), resolved
+
+
+def _local_components(unit, axes):
+    # The common canonical planes are signed permutations. Check the actual
+    # basis exactly, then use a view for identity. All other bases use the
+    # general projection, including oblique or numerically approximate axes.
+    if np.array_equal(axes, np.eye(3)):
+        return unit
+    indices = np.argmax(np.abs(axes), axis=1)
+    signs = axes[np.arange(3), indices]
+    if len(set(indices.tolist())) == 3 and np.all(np.abs(signs) == 1):
+        permutation = np.zeros((3, 3), dtype=axes.dtype)
+        permutation[np.arange(3), indices] = signs
+        if np.array_equal(axes, permutation):
+            return unit[..., indices] * signs
+    return np.einsum("...j,ij->...i", unit, axes)
 
 
 def detect_textures_preview(frame: TextureFrameV1, *, config: TextureConfigV1) -> TextureFrameResultV1:
@@ -53,7 +78,7 @@ def detect_textures_preview(frame: TextureFrameV1, *, config: TextureConfigV1) -
     unit = np.zeros_like(raw)
     np.divide(raw, norms[..., None], out=unit, where=active[..., None] & (norms[..., None] > 1e-12))
     axes = np.asarray((support.u_axis, support.v_axis, support.normal_axis))
-    local = np.einsum("...j,ij->...i", unit, axes)
+    local = _local_components(unit, axes)
     mn = local[..., 2]
     valid = active[:-1, :-1] & active[:-1, 1:] & active[1:, 1:] & active[1:, :-1]
     if not np.any(valid):
@@ -67,10 +92,18 @@ def detect_textures_preview(frame: TextureFrameV1, *, config: TextureConfigV1) -
             or (config.background_mode == "minus_n" and bg != -1)):
         raise PreviewUnavailable("Preview requires a uniform out-of-plane boundary")
     a, b, c, d = local[:-1, :-1], local[:-1, 1:], local[1:, 1:], local[1:, :-1]
-    q0, ok0 = _charge(a, b, c)
-    q1, ok1 = _charge(a, c, d)
-    if np.any(valid & ~(ok0 & ok1)):
-        raise PreviewUnavailable("Preview encountered an under-resolved edge")
+    # Bounded tiles keep the intermediate dot and triple products in cache.
+    # The same two oriented triangles are evaluated for every plaquette.
+    q0 = np.empty(valid.shape, dtype=np.float64)
+    q1 = np.empty(valid.shape, dtype=np.float64)
+    for start in range(0, nv - 1, 32):
+        rows = slice(start, min(start + 32, nv - 1))
+        aa, bb, cc, dd = a[rows], b[rows], c[rows], d[rows]
+        diagonal = _dot(aa, cc)
+        q0[rows], ok0 = _charge(aa, bb, cc, ca=diagonal)
+        q1[rows], ok1 = _charge(aa, cc, dd, ab=diagonal)
+        if np.any(valid[rows] & ~(ok0 & ok1)):
+            raise PreviewUnavailable("Preview encountered an under-resolved edge")
     q0 = np.where(valid, q0, 0)
     q1 = np.where(valid, q1, 0)
     q_total = float(np.sum(q0) + np.sum(q1))
@@ -79,8 +112,11 @@ def detect_textures_preview(frame: TextureFrameV1, *, config: TextureConfigV1) -
     if count > 4096 or np.any(core & boundary) or np.any(ndimage.binary_fill_holes(core) & ~core):
         raise PreviewUnavailable("Preview cannot resolve clipped, ring or crowded textures")
     if count:
-        peaks = ndimage.maximum(-bg * mn, labels, index=np.arange(1, count + 1))
-        if np.any(peaks < config.min_core_abs_mn):
+        # Only core cells have nonzero labels. Avoid sorting the entire grid
+        # for a per-label reduction when the cores occupy a small area.
+        peaks = np.full(count + 1, -np.inf)
+        np.maximum.at(peaks, labels[core], -bg * mn[core])
+        if np.any(peaks[1:] < config.min_core_abs_mn):
             raise PreviewUnavailable("Core threshold requires full segmentation")
     if config.max_cores is not None and count > config.max_cores:
         raise PreviewUnavailable("Core limit requires full segmentation")
