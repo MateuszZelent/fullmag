@@ -75,6 +75,11 @@ pub fn validate_fem_relaxation_producer_source_scope(
             message: "P2 Bernstein equilibrium has no modal certificate. Use the signed driven-response state.".into(),
         });
     }
+    if plan.llb.is_some() {
+        return Err(crate::types::RunError {
+            message: "The LLG modal certificate does not include the LLB longitudinal field.".into(),
+        });
+    }
     if plan.time_stage.static_field_probe.is_some() {
         return Err(crate::types::RunError {
             message: "static field observation without equilibrium certification".into(),
