@@ -130,6 +130,8 @@ export interface MagneticLatticeSnapshot {
 }
 
 export interface WaveguideScatteringSnapshot {
+  readonly resultId: string | null;
+  readonly fieldFrameCount: number | null;
   readonly activeProtocol: WaveguideControlProtocolId | null;
   readonly measuredProtocol: WaveguideControlProtocolId | null;
   readonly probeTimeS: readonly number[];
@@ -284,6 +286,7 @@ export interface MagneticTexturesModuleState {
   readonly followMode: "follow_live" | "inspect_frame";
   readonly inspectedFrameIndex: number;
   readonly waveguideCursorIndex: number;
+  readonly waveguideMapTimeS: number | null;
   readonly trackFilterQuery: string;
   readonly filterNr: number | null;
   readonly filterM: number | null;

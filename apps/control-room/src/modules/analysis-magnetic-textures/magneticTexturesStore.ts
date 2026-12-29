@@ -169,6 +169,7 @@ function createInitialBundle() {
     followMode: "follow_live",
     inspectedFrameIndex: 0,
     waveguideCursorIndex: 0,
+    waveguideMapTimeS: null,
     trackFilterQuery: "",
     filterNr: null, filterM: null, filterNz: null,
     selectedTrackIds: [], focusedTrackId: null,
@@ -185,7 +186,7 @@ function createInitialBundle() {
       pairCorrelationG: [], structureFactorKxRadPerM: [], structureFactorKyRadPerM: [],
       structureFactorS: [], collectiveTimeS: [], labDriftRmsM: [], comovingResidualRmsM: [],
       collectiveFrequenciesHz: [], collectivePower: [] },
-    waveguide: { activeProtocol: null, measuredProtocol: null, probeTimeS:[], netWaveDisplacementSM:[], netWaveDisplacementUM:[],
+    waveguide: { resultId:null, fieldFrameCount:null, activeProtocol: null, measuredProtocol: null, probeTimeS:[], netWaveDisplacementSM:[], netWaveDisplacementUM:[],
       netWaveVelocityMS:[], controlWarnings:[], movingScattering:null, protocols: [
       { id: "W0", title: "W0 · Empty guide, no wave", summary: "Background", meanVelocityMS: null, stationaryValid: false },
       { id: "W1", title: "W1 · Empty guide, wave", summary: "Incident reference", meanVelocityMS: null, stationaryValid: false },
@@ -606,11 +607,24 @@ export class MagneticTexturesModuleStore {
     }
   }
 
-  setWaveguideProtocol(protocol: WaveguideControlProtocolId): void {
+  setWaveguideProtocol(protocol: WaveguideControlProtocolId | null): void {
     this.patchState({
       waveguide: { ...this.snapshot.waveguide, activeProtocol: protocol },
       waveguideCursorIndex: 0,
+      waveguideMapTimeS: null,
     });
+  }
+
+  // A field map can outlive a texture. Keep untracked times on the map only.
+  setWaveguideMapTime(timeS: number, analysisContext?: AnalysisContextStore): void {
+    const {timeS:times, resultId, activeProtocol, measuredProtocol} = this.snapshot.waveguide;
+    if (!resultId || activeProtocol !== measuredProtocol || !Number.isFinite(timeS)) return;
+    const index = nearestTextureTimeIndex(times, timeS);
+    if (index === null || Math.abs(times[index]! - timeS) > Math.max(1e-21, Math.abs(timeS)*1e-10)) {
+      this.patchState({waveguideMapTimeS:timeS});
+      return;
+    }
+    this.setWaveguideCursorIndex(index, analysisContext);
   }
 
   setWaveguideCursorIndex(index: number, analysisContext?: AnalysisContextStore): void {
@@ -618,7 +632,7 @@ export class MagneticTexturesModuleStore {
     if (!times.length || !Number.isFinite(index)) return;
     const next = Math.max(0, Math.min(times.length - 1, Math.trunc(index)));
     const time = times[next];
-    this.patchState({waveguideCursorIndex:next});
+    this.patchState({waveguideCursorIndex:next,waveguideMapTimeS:null});
     const track = this.snapshot.tracks.find(t => t.trackId === this.snapshot.focusedTrackId);
     if (time == null || !track) return;
     const i = nearestTextureTimeIndex(track.points.map(p => p.timeS), time);
@@ -681,8 +695,8 @@ export class MagneticTexturesModuleStore {
       focusedTrackId: nextTrack,
       selectedTrackIds: nextSelected,
       inspectedFrameIndex: nextFrame,
-      ...(this.snapshot.waveguide.measuredProtocol && this.snapshot.waveguide.activeProtocol === this.snapshot.waveguide.measuredProtocol
-        ? {waveguideCursorIndex: this.waveguideIndexForFrame(nextTrack, nextFrame) ?? this.snapshot.waveguideCursorIndex} : {}),
+      ...(this.snapshot.waveguide.resultId && this.snapshot.waveguide.activeProtocol === this.snapshot.waveguide.measuredProtocol
+        ? {waveguideMapTimeS:null, waveguideCursorIndex: this.waveguideIndexForFrame(nextTrack, nextFrame) ?? this.snapshot.waveguideCursorIndex} : {}),
       followMode:
         typeof input.frameIndex === "number" && nextFrame < maxIdx
           ? "inspect_frame"
@@ -1360,7 +1374,9 @@ export class MagneticTexturesModuleStore {
       const currentTime = this.snapshot.tracks.find(t => t.trackId === this.snapshot.focusedTrackId)
         ?.points.find(p => p.sampleIndex === this.snapshot.inspectedFrameIndex)?.timeS;
       const cursor = currentTime == null ? 0 : nearestTextureTimeIndex(nums(s.times_s), currentTime) ?? 0;
-      this.patchState({waveguideCursorIndex:cursor, waveguide:{ ...this.snapshot.waveguide, activeProtocol:measuredProtocol, measuredProtocol,
+      this.patchState({waveguideCursorIndex:cursor, waveguideMapTimeS:null, waveguide:{ ...this.snapshot.waveguide,
+        resultId:manifest.result_id, fieldFrameCount:manifest.frame_count > 0 ? manifest.frame_count : null,
+        activeProtocol:measuredProtocol, measuredProtocol,
         timeS:nums(s.times_s),
         sCurvilinearM:nums(s.s_m), uTransverseM:nums(s.u_m), edgeClearanceM:nums(s.edge_clearance_m),
         tangentialSpeedMS:nums(s.velocity_s_m_s), glsHallAngleDeg:n(s.hall_angle_deg),
@@ -1651,8 +1667,8 @@ export class MagneticTexturesModuleStore {
     const focused = selected.includes(track!.trackId) ? track!.trackId : selected[0] ?? null;
     this.patchState({selectedTrackIds:selected, focusedTrackId:focused,
       inspectedFrameIndex:point.sampleIndex, followMode:"inspect_frame",
-      ...(this.snapshot.waveguide.measuredProtocol && this.snapshot.waveguide.activeProtocol === this.snapshot.waveguide.measuredProtocol
-        ? {waveguideCursorIndex:this.waveguideIndexForFrame(focused, point.sampleIndex) ?? this.snapshot.waveguideCursorIndex} : {})});
+      ...(this.snapshot.waveguide.resultId && this.snapshot.waveguide.activeProtocol === this.snapshot.waveguide.measuredProtocol
+        ? {waveguideMapTimeS:null, waveguideCursorIndex:this.waveguideIndexForFrame(focused, point.sampleIndex) ?? this.snapshot.waveguideCursorIndex} : {})});
     this.queueTrackReviewSave();
     this.publishSpatialContext(analysisContext);
   }

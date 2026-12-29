@@ -12,13 +12,17 @@ import {
 } from "@/shared/charts/ScientificEChart";
 
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
+import { WaveguideMapView } from "./WaveguideMapView";
 
 export function WaveguideDomainView(): JSX.Element {
   const analysisContext = useAnalysisContextStore();
   const waveguide = useMagneticTexturesSelector((s) => s.waveguide);
   const cursorIdx = useMagneticTexturesSelector((s) => s.waveguideCursorIndex);
-
-  const showingMeasurement = waveguide.activeProtocol === waveguide.measuredProtocol;
+  const mapOnlyTime = useMagneticTexturesSelector(s => s.waveguideMapTimeS);
+  const showingMeasurement = waveguide.resultId !== null && waveguide.activeProtocol === waveguide.measuredProtocol;
+  const mapResultId = showingMeasurement ? waveguide.resultId : null;
+  const shortTrack = waveguide.fieldFrameCount !== null && waveguide.timeS.length > 0 &&
+    waveguide.timeS.length < waveguide.fieldFrameCount;
   const clampedIdx = Math.max(0, Math.min(waveguide.timeS.length - 1, cursorIdx));
   const activeTimeNs = (waveguide.timeS[clampedIdx] ?? 0) * 1e9;
   const activeS_Nm = (waveguide.sCurvilinearM[clampedIdx] ?? 0) * 1e9;
@@ -226,6 +230,10 @@ export function WaveguideDomainView(): JSX.Element {
     if (index !== null) magneticTexturesStore.setWaveguideCursorIndex(index, analysisContext);
   }, [analysisContext, waveguide.probeTimeS, waveguide.timeS]);
 
+  const handleMapTimeSelect = useCallback((timeS: number) => {
+    magneticTexturesStore.setWaveguideMapTime(timeS, analysisContext);
+  }, [analysisContext]);
+
   const activeProtocolMeta =
     waveguide.protocols.find((p) => p.id === waveguide.activeProtocol) ?? waveguide.protocols[0];
 
@@ -269,7 +277,14 @@ export function WaveguideDomainView(): JSX.Element {
           ))}
         </div>
 
-        {!showingMeasurement && <p>No measurement is loaded for this protocol. Run the corresponding analysis to view it.</p>}
+        {!showingMeasurement && <p>No measurement is loaded for this protocol. Run the corresponding analysis to view it.
+          {waveguide.resultId && <button className="fm-magtex-btn" type="button"
+            onClick={()=>magneticTexturesStore.setWaveguideProtocol(waveguide.measuredProtocol)}>Return to measured result</button>}
+        </p>}
+        {showingMeasurement && shortTrack && <p role="status">The selected track covers {waveguide.timeS.length} of {waveguide.fieldFrameCount} field frames.
+          Motion is available only at the observed times.</p>}
+        {showingMeasurement && mapOnlyTime !== null && <p role="status">No track sample at this map time.
+          The trajectory cursor stays at its last measured position.</p>}
         {showingMeasurement && waveguide.timeS.length > 0 && <div className="fm-magtex-field-row">
           <label htmlFor="magtex-waveguide-cursor">
             Synchronized Cursor:{" "}
@@ -290,11 +305,15 @@ export function WaveguideDomainView(): JSX.Element {
         </div>}
       </section>
 
+      {mapResultId && <WaveguideMapView key={mapResultId} resultId={mapResultId}
+        cursorTimeS={mapOnlyTime ?? waveguide.timeS[clampedIdx] ?? null}
+        corePositionM={mapOnlyTime === null && Number.isFinite(waveguide.sCurvilinearM[clampedIdx]) ? waveguide.sCurvilinearM[clampedIdx]! : null}
+        onTimeSelect={handleMapTimeSelect} />}
       {showingMeasurement && <>
       {waveguide.netWaveDisplacementSM.length > 0 && <section className="fm-magtex-card">
-        <h3 className="fm-magtex-card__title">Wave-induced motion</h3>
-        <p>Measured longitudinal displacement {(waveguide.netWaveDisplacementSM.at(-1)! * 1e9).toFixed(2)} nm
-          {waveguide.netWaveDisplacementUM.length ? " · transverse " + (waveguide.netWaveDisplacementUM.at(-1)! * 1e9).toFixed(2) + " nm" : ""}
+        <h3 className="fm-magtex-card__title">Displacement relative to the control</h3>
+        <p>Last measured difference along the guide {(waveguide.netWaveDisplacementSM.at(-1)! * 1e9).toPrecision(4)} nm
+          {waveguide.netWaveDisplacementUM.length ? " · transverse " + (waveguide.netWaveDisplacementUM.at(-1)! * 1e9).toPrecision(4) + " nm" : ""}
         </p>
         <p>{waveguide.controlWarnings.join(" · ") || "No control warnings reported."}</p>
       </section>}

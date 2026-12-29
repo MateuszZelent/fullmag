@@ -45,5 +45,17 @@ describe("texture time cursor", () => {
     expect(publish).toHaveBeenCalledWith(context);
     store.selectTrackAndFrame({trackId:"B",frameIndex:1},context);
     expect(store.getSnapshot().waveguideCursorIndex).toBe(1);
+    expect(store.getSnapshot().waveguide.resultId).toBe("waveguide");
+    for (const t of [5e-9,1.5e-9]) {
+      store.setWaveguideMapTime(t,context);
+      expect(store.getSnapshot()).toMatchObject({waveguideMapTimeS:t, waveguideCursorIndex:1, inspectedFrameIndex:1});
+    }
+    store.setWaveguideMapTime(2e-9,context);
+    expect(store.getSnapshot()).toMatchObject({waveguideMapTimeS:null, waveguideCursorIndex:2, inspectedFrameIndex:2});
+    store.setWaveguideProtocol("W2");
+    store.setWaveguideMapTime(1e-9,context);
+    expect(store.getSnapshot()).toMatchObject({waveguideMapTimeS:null, waveguideCursorIndex:0, inspectedFrameIndex:2});
+    store.syncSourceOwner({kind:"saved-run",id:"saved:s",runId:"s",folderPath:"/data/s",label:"S"});
+    expect(store.getSnapshot().waveguide.resultId).toBeNull();
   });
 });
