@@ -374,6 +374,96 @@ const selectSessionTab = async (page, session) => {
   await tab.click({ timeout });
 };
 
+// Exercise the real texture subscription, spatial viewport and a source-bound replay.
+async function runMagneticTexturesBrowserQa(page, session) {
+  const objectId = process.env.CONTROL_ROOM_BROWSER_QA_MAGNETIC_OBJECT_ID;
+  const sourcePath = process.env.CONTROL_ROOM_BROWSER_QA_MAGNETIC_ZARR ||
+    "/opt/fullmag/script-output/magnetic_textures/two_cores_cpu_smoke.zarr";
+  if (!objectId || !sourcePath.startsWith("/") || sourcePath.split("/").includes("..")) {
+    throw new Error("Magnetic Textures QA requires an object ID and a safe absolute trajectory path.");
+  }
+  const oldTabs = await page.locator('[data-tab-kind="analyze"]').evaluateAll(tabs => tabs.map(t=>t.dataset.analyzeTabId));
+  const newTab = page.getByRole("button", {name:"New Analyze Studio tab"});
+  if (await newTab.isVisible()) await newTab.click();
+  else await page.keyboard.press("Control+Shift+A");
+  await page.waitForFunction(old => [...document.querySelectorAll('[data-tab-kind="analyze"]')]
+    .some(t=>!old.includes(t.dataset.analyzeTabId)), oldTabs, {timeout});
+  const tabId = await page.locator('[data-tab-kind="analyze"]').evaluateAll(
+    (tabs, old) => tabs.find(t=>!old.includes(t.dataset.analyzeTabId))?.dataset.analyzeTabId, oldTabs);
+  if (!tabId) throw new Error("Could not identify the new Analyze Studio tab.");
+  const analyzeTab = page.locator('[data-tab-kind="analyze"][data-analyze-tab-id="' + await page.evaluate(v=>CSS.escape(v),tabId) + '"]');
+  const summary = page.getByTestId("magtex-measurement-summary");
+  const waitForTracks = async (needsResult) => {
+    await page.waitForFunction(({needsResult}) => {
+      const el = document.querySelector('[data-testid="magtex-measurement-summary"]');
+      return Number(el?.dataset.trackCount ?? 0) > 0 && (!needsResult || Boolean(el?.dataset.resultId));
+    }, {needsResult}, {timeout});
+    return {count:Number(await summary.getAttribute("data-track-count")), resultId:await summary.getAttribute("data-result-id")};
+  };
+  const capture = async (locator, label) => {
+    await locator.waitFor({state:"visible", timeout});
+    const png = await locator.screenshot({type:"png",timeout});
+    if (png.length < 24 || !png.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])) ||
+        png.length > maxCanvasScreenshotBytes) throw new Error(label + ": invalid or oversized PNG.");
+    return {image_proof:true,media_type:"image/png",width:png.readUInt32BE(16),height:png.readUInt32BE(20),
+      byte_length:png.length,png_base64:png.toString("base64")};
+  };
+  let subscriptionStarted = false;
+  try {
+    await page.locator('[data-rail-item="analysis.magnetic-textures"]').click({timeout});
+    await page.getByTestId("magnetic-textures-workspace").waitFor({state:"visible",timeout});
+    const useLive = page.getByRole("button",{name:"Use current session",exact:true});
+    const start = page.getByRole("button",{name:"Start live",exact:true});
+    const stop = page.getByRole("button",{name:"Stop live",exact:true});
+    const startMeasured = async () => {
+      await useLive.click({timeout});
+      await start.waitFor({state:"visible",timeout});
+      const picker = page.getByLabel("Authored monitor", {exact:true});
+      await page.waitForFunction(id => [...document.querySelectorAll("label select option")]
+        .some(o=>o.textContent?.endsWith("· " + id)), objectId, {timeout:Math.min(timeout, 8000)}).catch(()=>{});
+      const option = await picker.locator("option").evaluateAll((opts,id) =>
+        opts.find(o=>o.textContent?.endsWith("· " + id))?.value ?? null, objectId);
+      if (option) await picker.selectOption(option);
+      else await page.getByLabel("Object ID",{exact:true}).fill(objectId);
+      await start.click({timeout});
+      subscriptionStarted = true;
+      return waitForTracks(false);
+    };
+    const live = await startMeasured();
+    const chart = page.getByTestId("magtex-core-chart").locator("canvas").first();
+    const liveChart = await capture(chart, "live 2D texture chart");
+    await selectSessionTab(page, session);
+    const liveCanvas = await assertCanvas(page, "magnetic live viewport");
+    const liveViewport = await capture(page.locator(".fm-viewport-3d canvas").first(), "live 3D viewport");
+    await analyzeTab.click({timeout});
+    await page.getByTestId("magnetic-textures-workspace").waitFor({state:"visible",timeout});
+    await page.getByText("Open a trajectory",{exact:true}).click();
+    await page.getByLabel("Trajectory path",{exact:true}).fill(sourcePath);
+    await page.getByRole("button",{name:"Open trajectory",exact:true}).click();
+    await page.getByLabel("Object ID",{exact:true}).fill("");
+    await page.getByRole("button",{name:"Load tracks",exact:true}).click({timeout});
+    const replay = await waitForTracks(true);
+    const replayChart = await capture(page.getByTestId("magtex-core-chart").locator("canvas").first(), "replay 2D texture chart");
+    const resumed = await startMeasured();
+    await stop.click({timeout});
+    subscriptionStarted = false;
+    const sessionAfter = await sessionIdentity(page);
+    const unchanged = JSON.stringify(sessionAfter) === JSON.stringify(session);
+    if (!unchanged) throw new Error("Magnetic Textures QA changed the active session identity.");
+    return {object_id:objectId,source_path:sourcePath,live_core_count:live.count,replay_core_count:replay.count,
+      result_id:replay.resultId,returned_live_core_count:resumed.count,session_unchanged:unchanged,
+      live_canvas:liveCanvas,live_chart:liveChart,live_viewport:liveViewport,replay_chart:replayChart};
+  } finally {
+    if (subscriptionStarted) {
+      await analyzeTab.click({timeout}).catch(()=>undefined);
+      await page.getByRole("button",{name:"Stop live",exact:true}).click({timeout}).catch(()=>undefined);
+    }
+    const close = analyzeTab.locator("..").getByRole("button",{name:/Close Analyze tab/});
+    await close.click({timeout}).catch(()=>undefined);
+    await selectSessionTab(page,session).catch(()=>undefined);
+  }
+}
+
 const activeFemRunIdentity = async (page) => {
   const endpoint = new URL("/v2/sessions/current/status", page.url()).toString();
   const response = await page.request.get(endpoint, { timeout });
@@ -2118,6 +2208,11 @@ const runAutomaticPerformanceBrowserQa = async (page, expectedSession) => {
 };
 
 const main = async () => {
+  if (scenarioSetting === "magnetic-textures" && (!canvasOnly || expectedLiveField || expectAirboxVectors ||
+      expectFemAirboxVectors || expectAmbiguousComputeFields || expectTerminalTelemetry || expectRunPerformance ||
+      expectPlanarAirbox || process.env.CONTROL_ROOM_PREPARE_VIEWPORT_FIXTURE === "1")) {
+    throw new Error("Magnetic Textures QA requires standalone canvas-only scope.");
+  }
   if (!["0", "1"].includes(canvasOnlySetting)) {
     throw new Error("CONTROL_ROOM_BROWSER_QA_CANVAS_ONLY must be exactly 0 or 1");
   }
@@ -2247,6 +2342,22 @@ const main = async () => {
         if (new URL(request.url()).pathname === "/v2/sessions/current/visualization/state") {
           displayPatchRequestCount += 1;
         }
+      });
+    }
+    if (scenarioSetting === "magnetic-textures") {
+      await page.route("**/v2/**", async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const method = request.method();
+        const allowed = ["GET","HEAD","OPTIONS"].includes(method) ||
+          (method === "PATCH" && url.pathname === "/v2/sessions/current/visualization/state") ||
+          (method === "POST" && url.pathname === "/v2/sessions/current/visualization/client-acks") ||
+          (method === "POST" && url.pathname === "/v2/sessions/current/analysis/textures/subscriptions") ||
+          (method === "DELETE" && /^\/v2\/sessions\/current\/analysis\/textures\/subscriptions\/[^/]+$/.test(url.pathname)) ||
+          (method === "POST" && url.pathname === "/v2/analysis/textures/jobs" && request.postDataJSON()?.operation === "track");
+        if (allowed && url.origin === loopbackProxy.origin) return route.continue();
+        if (blockedMutations.length < 16) blockedMutations.push({method,path:url.pathname});
+        return route.abort("blockedbyclient");
       });
     }
     if (expectRunPerformance) {
@@ -2491,6 +2602,12 @@ const main = async () => {
     }
     const before = await assertCanvas(page, "before Home");
     partialProof.canvas_before = before;
+    let magneticTexturesObservation = null;
+    if (scenarioSetting === "magnetic-textures") {
+      magneticTexturesObservation = await runMagneticTexturesBrowserQa(page, sessionBefore);
+      partialProof.magnetic_textures_observation = magneticTexturesObservation;
+      if (blockedMutations.length) throw new Error("Magnetic Textures QA blocked unexpected mutations: " + JSON.stringify(blockedMutations));
+    }
     let runPerformanceProof = null;
     if (expectRunPerformance) {
       try {
@@ -2702,6 +2819,7 @@ const main = async () => {
         },
         canvas_screenshot: await captureCanvasScreenshot(page, after),
       } : {}),
+      ...(magneticTexturesObservation ? {magnetic_textures_observation:magneticTexturesObservation} : {}),
       ...(expectPlanarAirbox ? { planar_airbox_observation: planarAirboxObservation } : {}),
       ...(expectFemAirboxVectors ? { fem_airbox_observation: femAirboxObservation } : {}),
       ...(expectAmbiguousComputeFields ? {

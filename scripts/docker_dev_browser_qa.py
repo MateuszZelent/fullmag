@@ -1348,6 +1348,42 @@ def _ensure_browser_image(
     return image_id, pulled_image
 
 
+def _magnetic_environment(object_id: str | None, source_path: str | None) -> dict[str, str]:
+    if object_id is None and source_path is None:
+        return {}
+    if not isinstance(object_id, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", object_id):
+        raise BuildControlError("Magnetic Textures QA requires one explicit object identifier")
+    result = {"CONTROL_ROOM_BROWSER_QA_SCENARIO": "magnetic-textures",
+              "CONTROL_ROOM_BROWSER_QA_MAGNETIC_OBJECT_ID": object_id}
+    if not isinstance(source_path, str) or not re.fullmatch(
+            r"/opt/fullmag/script-output/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.zarr",
+            source_path):
+        raise BuildControlError("Magnetic Textures QA requires a Zarr archive under the script output grant")
+    result["CONTROL_ROOM_BROWSER_QA_MAGNETIC_ZARR"] = source_path
+    return result
+
+
+def _check_magnetic_observation(payload, object_id, source_path):
+    if object_id is None:
+        if "magnetic_textures_observation" in payload:
+            raise BuildControlError("Unexpected Magnetic Textures observation")
+        return
+    obs = payload.get("magnetic_textures_observation")
+    if (not isinstance(obs, dict) or obs.get("object_id") != object_id
+            or obs.get("source_path") != source_path or obs.get("session_unchanged") is not True
+            or not isinstance(obs.get("result_id"), str) or not obs["result_id"].strip()
+            or any(type(obs.get(k)) is not int or obs[k] <= 0
+                   for k in ("live_core_count", "replay_core_count", "returned_live_core_count"))):
+        raise BuildControlError("Magnetic Textures QA did not identify live and replay samples for the selected source")
+    _validate_canvas_result(obs.get("live_canvas"), "magnetic texture viewport")
+    for slot in ("live_chart", "live_viewport", "replay_chart"):
+        shot = obs.get(slot)
+        if not isinstance(shot, dict):
+            raise BuildControlError(f"Missing magnetic texture image {slot}")
+        _validate_canvas_screenshot({**shot, "state": "captured"})
+
+
+
 def _compose_document(
     selected: Path,
     identity: Mapping[str, str],
@@ -1380,6 +1416,8 @@ def _compose_document(
     study_stage_rerun_resume_evidence: Mapping[str, object] | None = None,
     expect_fdm_cell_physics: bool = False,
     playwright_version: str = PLAYWRIGHT_VERSION,
+    magnetic_object_id: str | None = None,
+    magnetic_zarr: str | None = None,
 ) -> dict[str, object]:
     if type(woodpile) is not bool or type(quadratic_geometry) is not bool or (woodpile and quadratic_geometry):
         raise BuildControlError("Select exactly one mesh browser scenario")
@@ -1609,6 +1647,13 @@ def _compose_document(
     elif expect_planar_airbox:
         environment["CONTROL_ROOM_BROWSER_QA_SCENARIO"] = "planar-airbox"
         environment["CONTROL_ROOM_BROWSER_QA_EXPECT_PLANAR_AIRBOX"] = "1"
+    magnetic = _magnetic_environment(magnetic_object_id, magnetic_zarr)
+    if magnetic:
+        if (canvas_only is not True or prepare_viewport_fixture or expect_live_field or expect_airbox_vectors
+                or expect_fem_airbox_vectors or expect_terminal_telemetry or expect_ambiguous_compute_fields
+                or expect_run_performance or expect_fdm_cell_physics or "CONTROL_ROOM_BROWSER_QA_SCENARIO" in environment):
+            raise BuildControlError("Magnetic Textures requires a standalone canvas-only observation")
+        environment.update(magnetic)
     if prepare_viewport_fixture:
         environment["CONTROL_ROOM_PREPARE_VIEWPORT_FIXTURE"] = "1"
     if canvas_only is not None:
@@ -1758,6 +1803,8 @@ def _validate_browser_helper(
     study_stage_rerun_source_sha256: Mapping[str, str] | None = None,
     study_stage_rerun_resume_evidence: Mapping[str, object] | None = None,
     expect_fdm_cell_physics: bool = False,
+    magnetic_object_id: str | None = None,
+    magnetic_zarr: str | None = None,
 ) -> None:
     if type(expect_fdm_cell_physics) is not bool:
         raise ControlOutcomeUnknown("FDM cell physics helper expectation must be boolean")
@@ -1809,6 +1856,14 @@ def _validate_browser_helper(
                        if entry.startswith("CONTROL_ROOM_INSPECTOR_ACK_SOURCE_SHA256=")]
     ack_scenario = [entry for entry in raw_environment
                     if entry.startswith("CONTROL_ROOM_BROWSER_QA_SCENARIO=")]
+    magnetic = _magnetic_environment(magnetic_object_id, magnetic_zarr)
+    magnetic_env = [entry for entry in raw_environment if entry.startswith("CONTROL_ROOM_BROWSER_QA_MAGNETIC_")]
+    if magnetic:
+        if (canvas_only is not True or ack_scenario != ["CONTROL_ROOM_BROWSER_QA_SCENARIO=magnetic-textures"]
+                or sorted(ack_scenario + magnetic_env) != sorted(f"{k}={v}" for k, v in magnetic.items())):
+            raise ControlOutcomeUnknown("Magnetic Textures helper target or scope differs")
+    elif magnetic_env or "CONTROL_ROOM_BROWSER_QA_SCENARIO=magnetic-textures" in ack_scenario:
+        raise ControlOutcomeUnknown("Unexpected Magnetic Textures helper")
     rerun_source_environment = [entry for entry in raw_environment
                                 if entry.startswith("CONTROL_ROOM_STUDY_STAGE_RERUN_SOURCE_SHA256=")]
     rerun_mode_environment = [entry for entry in raw_environment
@@ -6543,6 +6598,8 @@ def _run(
     receipt_inputs = (operation.get("receipt") or {}).get("inputs", {})
     if not isinstance(receipt_inputs, Mapping):
         raise BuildControlError("Browser QA operation inputs are malformed")
+    magnetic_object_id = receipt_inputs.get("magnetic_object_id")
+    magnetic_zarr = receipt_inputs.get("magnetic_zarr")
     expect_fdm_cell_physics = receipt_inputs.get("expect_fdm_cell_physics", False)
     if type(expect_fdm_cell_physics) is not bool:
         raise BuildControlError("Browser QA FDM cell physics input must be boolean")
@@ -6633,6 +6690,7 @@ def _run(
         study_stage_rerun_source_sha256=study_stage_rerun_source_sha256,
         study_stage_rerun_resume_evidence=study_stage_rerun_resume_evidence,
         saved_playback_item_id=saved_playback_item_id,
+        magnetic_object_id=magnetic_object_id, magnetic_zarr=magnetic_zarr,
         source_script_sha256=source_script_sha256,
         expect_planar_airbox=expect_planar_airbox,
         private_group_storage=private_group_storage)
@@ -6685,6 +6743,10 @@ def _run(
                 planar_field_evidence_sha256=planar_field_evidence_sha256,
                 fdm_cell_physics_harness_sha256=fdm_cell_physics_harness_sha256,
                 expect_fdm_cell_physics=expect_fdm_cell_physics)
+            _check_magnetic_observation(payload, magnetic_object_id, magnetic_zarr)
+            if (magnetic_object_id is not None and
+                    _run_performance_harness_sha256(selected) != receipt_inputs["magnetic_harness_sha256"]):
+                raise BuildControlError("Magnetic Textures browser harness changed during verification")
     except BuildControlError as error:
         study_no_dispatch_proven = (
             study_stage_rerun is not None
@@ -6907,7 +6969,15 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     if private_group_storage and inputs.get("frontend_volume") != control.volume:
         raise BuildControlError("QA reconciliation frontend volume differs from its group profile")
     scenario = inputs.get("scenario", "standard")
-    if scenario not in {"standard", "airbox-inspector", "saved-playback", "planar-airbox", "inspector-ack", "woodpile", "quadratic-geometry", "study-stage-rerun"}:
+    magnetic_object_id = inputs.get("magnetic_object_id")
+    magnetic_zarr = inputs.get("magnetic_zarr")
+    if scenario == "magnetic-textures":
+        if (not _magnetic_environment(magnetic_object_id, magnetic_zarr)
+                or inputs.get("magnetic_harness_sha256") != _run_performance_harness_sha256(selected)):
+            raise BuildControlError("Magnetic Textures browser proof source differs")
+    elif any(key in inputs for key in ("magnetic_object_id", "magnetic_zarr", "magnetic_harness_sha256")):
+        raise BuildControlError("Unexpected Magnetic Textures browser pins")
+    if scenario not in {"standard", "magnetic-textures", "airbox-inspector", "saved-playback", "planar-airbox", "inspector-ack", "woodpile", "quadratic-geometry", "study-stage-rerun"}:
         raise BuildControlError("QA reconciliation scenario is unsupported")
     woodpile = scenario == "woodpile"
     quadratic_geometry = scenario == "quadratic-geometry"
@@ -7212,6 +7282,7 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         study_stage_rerun_source_sha256=study_stage_rerun_sources if study_stage_rerun else None,
         study_stage_rerun_resume_evidence=study_stage_rerun_resume_evidence,
         saved_playback_item_id=saved_playback_item_id,
+        magnetic_object_id=magnetic_object_id, magnetic_zarr=magnetic_zarr,
         source_script_sha256=source_script_sha256,
         control=control,
         private_group_storage=private_group_storage,
@@ -7292,6 +7363,7 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         study_stage_rerun_source_sha256=study_stage_rerun_sources if study_stage_rerun else None,
         study_stage_rerun_resume_evidence=study_stage_rerun_resume_evidence,
         saved_playback_item_id=saved_playback_item_id,
+        magnetic_object_id=magnetic_object_id, magnetic_zarr=magnetic_zarr,
         source_script_sha256=source_script_sha256,
         expect_planar_airbox=expect_planar_airbox_input,
         private_group_storage=private_group_storage)
@@ -7460,7 +7532,17 @@ def main(argv: list[str] | None = None) -> int:
         "--browser-image",
         default=os.environ.get("FULLMAG_BROWSER_QA_IMAGE", DEFAULT_BROWSER_IMAGE),
     )
+    parser.add_argument("--magnetic-object-id", help="Check live and replay overlays for this object in the current session")
+    parser.add_argument("--magnetic-zarr", help="Read the replay from a solver Zarr under /opt/fullmag/script-output")
     args = parser.parse_args(argv)
+    if _magnetic_environment(args.magnetic_object_id, args.magnetic_zarr) and (
+            not args.canvas_only or args.prepare_viewport_fixture or args.expect_live_field
+            or args.expect_airbox_vectors or args.expect_fem_airbox_vectors or args.expect_terminal_telemetry
+            or args.expect_fdm_cell_physics or args.expect_run_performance or args.expect_ambiguous_compute_fields
+            or args.expect_planar_airbox or args.airbox_inspector or args.inspector_ack or args.woodpile
+            or args.quadratic_geometry or args.saved_playback_item_id or args.study_stage_rerun
+            or args.resume_fdm_grid_attempt or args.reconcile_attempt):
+        raise BuildControlError("--magnetic-object-id requires standalone --canvas-only")
     if args.reconcile_interrupted and (not args.reconcile_attempt or args.reconcile_prestart):
         raise BuildControlError("--reconcile-interrupted requires a launched --reconcile-attempt")
     if args.reconcile_prestart and not args.reconcile_attempt:
@@ -7708,6 +7790,7 @@ def main(argv: list[str] | None = None) -> int:
         study_stage_rerun=args.study_stage_rerun,
         study_stage_rerun_source_sha256=study_stage_rerun_sources,
         study_stage_rerun_resume_evidence=study_stage_rerun_resume_evidence,
+        magnetic_object_id=args.magnetic_object_id, magnetic_zarr=args.magnetic_zarr,
         saved_playback_item_id=args.saved_playback_item_id,
         source_script_sha256=source_script_sha256,
         control=control,
@@ -7752,11 +7835,15 @@ def main(argv: list[str] | None = None) -> int:
             else "quadratic-geometry" if args.quadratic_geometry
             else "inspector-ack" if args.inspector_ack
             else "airbox-inspector" if args.airbox_inspector
+            else "magnetic-textures" if args.magnetic_object_id
             else "planar-airbox" if args.expect_planar_airbox
             else "standard"
         ),
         "airbox_inspector_script_sha256": airbox_inspector_script_sha256,
     }
+    if args.magnetic_object_id:
+        inputs.update(magnetic_object_id=args.magnetic_object_id, magnetic_zarr=args.magnetic_zarr,
+                      magnetic_harness_sha256=_run_performance_harness_sha256(selected))
     if args.woodpile:
         inputs["woodpile_source_sha256"] = woodpile_sources
     if args.quadratic_geometry:

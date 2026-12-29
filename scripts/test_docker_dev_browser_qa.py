@@ -656,6 +656,33 @@ def _mock_browser_qa_reconciliation(qa, case):
 
 
 class DockerDevBrowserQaContractTests(unittest.TestCase):
+    def test_magnetic_textures_require_real_live_and_replay_observations(self):
+        qa = _load_qa_module()
+        zarr = "/opt/fullmag/script-output/magnetic_textures/two_cores.zarr"
+        env = qa._magnetic_environment("nanotrack", zarr)
+        self.assertEqual(env["CONTROL_ROOM_BROWSER_QA_MAGNETIC_ZARR"], zarr)
+        for obj, path in [(None, zarr), ("a/b", None), ("a", "/other.zarr"), ("a", zarr.replace("two_", "../"))]:
+            with self.assertRaises(qa.BuildControlError):
+                qa._magnetic_environment(obj, path)
+        png = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (10).to_bytes(4, "big") * 2
+        shot = dict(media_type="image/png", image_proof=True, width=10, height=10,
+                    byte_length=len(png), png_base64=base64.b64encode(png).decode())
+        canvas = dict(rect=dict(width=10, height=10), width=10, height=10,
+                      drawing_buffer_width=10, drawing_buffer_height=10, context_lost=False, context_type="webgl2")
+        observation = dict(object_id="nanotrack", source_path=zarr, result_id="r",
+                           live_chart=shot, live_viewport=shot, replay_chart=shot, live_canvas=canvas,
+                           returned_live_core_count=2,
+                           live_core_count=2, replay_core_count=2, session_unchanged=True)
+        proof = {"magnetic_textures_observation": observation}
+        qa._check_magnetic_observation(proof, "nanotrack", zarr)
+        for key, invalid in (("returned_live_core_count", 0), ("live_core_count", 0), ("replay_core_count", True),
+                             ("live_canvas", {}), ("live_viewport", {}), ("live_chart", None),
+                             ("object_id", "other"), ("source_path", None),
+                             ("session_unchanged", False), ("result_id", "")):
+            with self.assertRaises(qa.BuildControlError):
+                qa._check_magnetic_observation(
+                    {"magnetic_textures_observation": {**observation, key: invalid}}, "nanotrack", zarr)
+
     def test_prestart_probe_refuses_exec_browser_presence_and_host_controller(self):
         qa=self.qa
         import docker_volume_activation_reconcile as reconcile

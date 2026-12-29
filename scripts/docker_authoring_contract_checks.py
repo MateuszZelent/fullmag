@@ -804,6 +804,17 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         ),
         # Source-only tests keep native solver/runtime packages untouched.
         # Disable debug output and incremental duplication in this private target.
+        "magnetic-textures-contracts": tuple(
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', 'CARGO_INCREMENTAL=0',
+             'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', 'CARGO_PROFILE_BACKEND_DEV_OPT_LEVEL=0',
+             'CARGO_BUILD_JOBS=6',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev', *target)
+            for target in (
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker',
+                 'texture', '--', '--test-threads=2'),
+                ('-p', 'fullmag-runner', '--test', 'texture_monitor_stream', '--test', 'texture_support'),
+            )
+        ),
         "live-observation-contracts": (
             ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', 'CARGO_INCREMENTAL=0',
              'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
