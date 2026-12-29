@@ -38,6 +38,7 @@ def result():
 
 class TwoCoreSolverSeriesTests(unittest.TestCase):
     def test_prepared_sources_and_independent_refinement(self):
+        self.assertEqual(prep.TEMPLATE, prep.ROOT / "examples/magnetic_textures/two_cores_cpu_live.py")
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp) / "series"
             manifest = prep.prepare(directory, results_dir=Path("/opt/fullmag/script-output/qualification"))

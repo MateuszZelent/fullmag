@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[2]
-TEMPLATE = ROOT / "examples/magnetic_textures/qualification/two_cores_cpu_live.py"
+TEMPLATE = ROOT / "examples/magnetic_textures/two_cores_cpu_live.py"
 SCHEMA = "fullmag.magnetic_two_core_solver_series.v1"
 SAMPLE_S = 2e-12
 STAGE = "drive_opposing"
