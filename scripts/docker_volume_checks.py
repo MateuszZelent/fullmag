@@ -998,6 +998,11 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                       'src/modules/viewport-3d/layers/TextureTracksLayer.test.ts',
                       'src/modules/start/sections/AnalyzeSection.usePreview.ts',
                       'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx')
+    texture_history_tests = tuple('src/kernel/authoring/' + name + '.test.ts' for name in (
+        'sceneDocumentPayload', 'AuthoringHistoryController', 'ScriptSyncGuardsAndHistory',
+        'authoringHistoryMutation'))
+    texture_files += ('src/kernel/authoring/sceneDocumentPayload.ts',
+                      'src/kernel/authoring/AuthoringHistoryController.ts', *texture_history_tests)
     texture_tests = ('scripts/lib/texture-detached-dom-proof.mjs',
                      'scripts/lib/texture-detached-dom-proof.node-test.mjs',
                      'scripts/lib/texture-overlay-presentation.mjs',
@@ -1013,7 +1018,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                     'src/kernel/resources/textureInteraction.test.ts',
                     'src/modules/viewport-3d/layers/TextureTracksLayer.test.ts',
                     'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx',
-                    '--pool=threads', '--maxWorkers=1')),
+                    *texture_history_tests, '--pool=threads', '--maxWorkers=1')),
         ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint',
                     *(name for name in texture_files if not name.endswith('.json')), '--max-warnings=0')))
     if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
