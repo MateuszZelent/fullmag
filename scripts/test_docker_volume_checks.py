@@ -7,6 +7,90 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import docker_volume_checks as checks
 
 
+class FdmCudaRelaxStopChecks(unittest.TestCase):
+    gpu = b'0, NVIDIA GeForce RTX 4080 SUPER, GPU-12345678-1234-1234-1234-123456789abc, 8.9\n'
+
+    def test_device_requires_one_gpu_and_matching_architecture(self):
+        import docker_authoring_contract_checks as authoring
+
+        self.assertEqual(authoring._relax_stop_gpu(self.gpu, '89-real')['name'],
+                         'NVIDIA GeForce RTX 4080 SUPER')
+        for data, target in ((self.gpu * 2, '89-real'), (self.gpu, '86-real'),
+                             (b'', '89-real'), (self.gpu.replace(b'GPU-', b'unknown-'), '89-real')):
+            with self.subTest(data=data, target=target), self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_gpu(data, target)
+
+    def test_report_requires_all_lanes_controls_and_real_stop_reasons(self):
+        import docker_authoring_contract_checks as authoring
+
+        lanes = ('single layer projected_gradient_bb double', 'single layer projected_gradient_bb single',
+                 'single layer nonlinear_cg double', 'single layer nonlinear_cg single',
+                 'multilayer projected_gradient_bb double')
+        lines = [f'PASS {lane}, satisfied torque, energy={energy}: converged=True reason=torque'
+                 for lane in lanes for energy in ('None', '1e-20', '1e-28')]
+        lines += [f'PASS {lane}, torque above tolerance: converged=False reason=max_steps'
+                  for lane in lanes if not lane.endswith(' single')]
+        report = ('\n'.join(lines + ['failures: 0']) + '\n').encode()
+        self.assertEqual(authoring._relax_stop_report(report), {'satisfied_cases': 15, 'control_cases': 3})
+        for invalid in (report.replace(b'failures: 0', b'failures: 1'),
+                        report.replace(b'reason=max_steps', b'reason=line_search_error'),
+                        report.replace(b'reason=torque', b'reason=energy', 1),
+                        report.replace(lines[0].encode(), b'')):
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_report(invalid)
+
+    def test_cli_must_match_published_artifact_and_provenance(self):
+        import docker_authoring_contract_checks as authoring
+
+        digest = 'a' * 64
+        receipt = {'artifacts': [{'path': 'bin/fullmag-bin', 'sha256': digest}]}
+        provenance = {'binary_hashes': {'fullmag-bin': digest}}
+        result = subprocess.CompletedProcess([], 0, stdout=(digest + '  /opt/fullmag/package/bin/fullmag-bin\n').encode())
+        with mock.patch.object(authoring.codegen, '_backend_documents', return_value=(receipt, provenance, '', '')), \
+                mock.patch.object(authoring, 'docker_capture', return_value=result) as capture:
+            self.assertEqual(authoring._relax_stop_cli_binding('backend'), digest)
+            result.stdout = b'wrong  /opt/fullmag/package/bin/fullmag-bin\n'
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_cli_binding('backend')
+            capture.reset_mock()
+            provenance['binary_hashes']['fullmag-bin'] = 'b' * 64
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_cli_binding('backend')
+            capture.assert_not_called()
+
+    def test_scope_qualifies_only_after_gpu_and_complete_report(self):
+        import docker_authoring_contract_checks as authoring
+
+        backend = {'Image': 'image', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
+                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
+                              for path in ('/build', '/opt/fullmag/control')]}
+        for report_ok in (True, False):
+            with self.subTest(report_ok=report_ok):
+                control = mock.MagicMock(project='selected', volume='control')
+                receipt = {}
+                control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
+                results = [subprocess.CompletedProcess([], 0, stdout=self.gpu, stderr=b''),
+                           subprocess.CompletedProcess([], 0, stdout=b'report', stderr=b'')]
+                with mock.patch.object(authoring.codegen, '_running_service', return_value=('backend', backend)), \
+                        mock.patch.object(authoring, '_source_hashes', return_value={}), \
+                        mock.patch.object(authoring, '_fdm_cuda_build', return_value={'package_receipt_sha256': 'd' * 64}), \
+                        mock.patch.object(authoring.codegen, '_backend_documents', return_value=(
+                            {'build': {'cuda_architectures': '89-real'}}, {}, 'd' * 64, '')), \
+                        mock.patch.object(authoring, '_relax_stop_cli_binding', return_value='a' * 64), \
+                        mock.patch.object(authoring, '_relax_stop_report', side_effect=(
+                            None if report_ok else authoring.BuildControlError('incomplete')),
+                            return_value={'satisfied_cases': 15, 'control_cases': 3}), \
+                        mock.patch.object(authoring, 'docker_capture', side_effect=results) as capture, \
+                        mock.patch('builtins.print'):
+                    self.assertEqual(authoring.run(control, Path('.'), {}, scope='fdm-cuda-relax-stop'),
+                                     0 if report_ok else 1)
+                    commands = [call.args for call in capture.call_args_list]
+                    self.assertIn('nvidia-smi', commands[0])
+                    self.assertIn('/opt/fullmag/source/examples/validation/fdm_gpu_relax_stop_independence.py', commands[1])
+                    self.assertEqual(receipt['runtime_qualification'] == 'NOT VERIFIED', not report_ok)
+                    self.assertEqual(receipt['gpu']['compute_capability'], '8.9')
+
+
 class FdmCudaPackageBindingTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "the backend uses Linux flock")
     def test_authoring_verification_reports_a_busy_backend_without_running_the_command(self):
@@ -1182,7 +1266,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                          ['--source-root', '/selected', '--scope', 'frontend-field-map'])
 
     def test_dispatches_closed_material_and_authoring_scopes(self):
-        for scope in ('fdm-cuda-single-layer', 'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
+        for scope in ('fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
                       'material-library-contracts',
                       'material-library-python-contracts', 'frontend-materials', 'frontend-materials-full'):
             with self.subTest(scope=scope):

@@ -1,6 +1,7 @@
 """Fixed Rust source regressions in the selected healthy Compose backend."""
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import re
@@ -45,7 +46,7 @@ sys.exit(result)
 
 
 def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False,
-                   woodpile: bool = False) -> dict[str, str]:
+                   woodpile: bool = False, relax_stop: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
                                          'scripts/docker_diagnostic_source_checks.py',
@@ -56,6 +57,8 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
                      if path.is_file() and path.suffix in ('.rs', '.toml'))
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
+    if relax_stop:
+        paths.append(selected / 'examples/validation/fdm_gpu_relax_stop_independence.py')
     if woodpile:
         paths.append(selected / 'packages/fullmag-py/src/fullmag/runtime/dsl_schema.v1.json')
         paths.append(selected / 'examples/fem_woodpile_mesh_qa.py')
@@ -112,6 +115,46 @@ def _fdm_cuda_build(backend: str, selected: Path, *, include_fem: bool = False) 
             **{f'{lib}_library_sha256': actual[f'lib/libfullmag_{lib}.so'] for lib in libraries},
             **({'python_core_sha256': actual['_fullmag_core.so']} if include_fem else {}),
             'package_receipt_sha256': receipt_sha}
+
+
+def _relax_stop_cli_binding(backend):
+    receipt, provenance, _, _ = codegen._backend_documents(backend)
+    artifacts = [item for item in receipt.get('artifacts', [])
+                 if item.get('path') == 'bin/fullmag-bin']
+    if (len(artifacts) != 1 or not re.fullmatch(r'[0-9a-f]{64}', artifacts[0].get('sha256', ''))
+            or provenance.get('binary_hashes', {}).get('fullmag-bin') != artifacts[0]['sha256']):
+        raise BuildControlError('Relaxation CLI is not bound to the published package')
+    actual = docker_capture('exec', backend, 'sha256sum', '--', '/opt/fullmag/package/bin/fullmag-bin')
+    if actual.stdout.decode().split() != [artifacts[0]['sha256'], '/opt/fullmag/package/bin/fullmag-bin']:
+        raise BuildControlError('Relaxation CLI differs from the published package')
+    return artifacts[0]['sha256']
+
+
+def _relax_stop_gpu(stdout, target):
+    rows = list(csv.reader(stdout.decode('utf-8', 'strict').splitlines(), skipinitialspace=True))
+    if len(rows) != 1 or len(rows[0]) != 4:
+        raise BuildControlError('Relaxation verification requires exactly one visible CUDA GPU')
+    index, name, uuid, capability = (value.strip() for value in rows[0])
+    match = re.fullmatch(r'([1-9][0-9]?)\.([0-9])', capability)
+    if (not index.isdigit() or not name or not re.fullmatch(r'GPU-[0-9a-fA-F-]{36}', uuid)
+            or match is None or ''.join(match.groups()) + '-real' != target):
+        raise BuildControlError('Visible CUDA GPU does not match the published architecture')
+    return dict(index=int(index), name=name, uuid=uuid, compute_capability=capability)
+
+
+def _relax_stop_report(stdout):
+    lines = stdout.decode('utf-8', 'strict').splitlines()
+    lanes = ('single layer projected_gradient_bb double', 'single layer projected_gradient_bb single',
+             'single layer nonlinear_cg double', 'single layer nonlinear_cg single',
+             'multilayer projected_gradient_bb double')
+    expected = {f'PASS {lane}, satisfied torque, energy={energy}: converged=True reason=torque'
+                for lane in lanes for energy in ('None', '1e-20', '1e-28')}
+    controls = {f'PASS {lane}, torque above tolerance: converged=False reason=max_steps'
+                for lane in lanes if not lane.endswith(' single')}
+    if (len(lines) != len(expected) + len(controls) + 1 or lines[-1] != 'failures: 0'
+            or set(lines[:-1]) != expected | controls):
+        raise BuildControlError('Relaxation verification did not pass every CUDA lane and control')
+    return {'satisfied_cases': len(expected), 'control_cases': len(controls)}
 
 
 def _static_probe_tests():
@@ -777,6 +820,14 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              '-p', 'test_fdm_ui_roundtrip.py', '-k',
              'scene_ui_round_trip_keeps_exchange_only_time_dependent_stt', '-v'),
         ),
+        "fdm-cuda-relax-stop": (
+            ('nvidia-smi', '--query-gpu=index,name,uuid,compute_cap', '--format=csv,noheader'),
+            ('/usr/bin/env', 'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
+             'PYTHONDONTWRITEBYTECODE=1', 'FULLMAG_BIN=/opt/fullmag/package/bin/fullmag-bin',
+             'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib',
+             '/usr/local/bin/python3', '-B',
+             '/opt/fullmag/source/examples/validation/fdm_gpu_relax_stop_independence.py'),
+        ),
         "fdm-cuda-single-layer": (
             ('nvidia-smi', '--query-gpu=index,name,uuid,compute_cap', '--format=csv,noheader'),
             ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
@@ -933,7 +984,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
            for destination in ('/build', '/opt/fullmag/control')):
         raise BuildControlError('Authoring checks require the selected private build/control volume')
     probes = scope == 'static-field-probes'
-    source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS)
+    source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS,
+                          relax_stop=scope == 'fdm-cuda-relax-stop')
     before = _source_hashes(selected, **source_options)
     inputs = {'scope': scope, 'container_id': backend,
               'image_id': document['Image'], 'source_hashes': before,
@@ -942,9 +994,15 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
     requires_fem = (probes or scope in ('magnetoelastic-native-contracts', 'woodpile-relaxation-contracts')
                     or scope == 'woodpile-quadratic-geometry-rust'
                     or scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3)
-    native_checks = requires_fem or scope == 'fdm-cuda-single-layer'
+    native_checks = requires_fem or scope in ('fdm-cuda-single-layer', 'fdm-cuda-relax-stop')
     if native_checks:
         inputs['fdm_cuda_package'] = _fdm_cuda_build(backend, selected, include_fem=requires_fem)
+    if scope == 'fdm-cuda-relax-stop':
+        receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
+        if receipt_sha != inputs['fdm_cuda_package']['package_receipt_sha256']:
+            raise BuildControlError('Native package changed before relaxation verification')
+        inputs['cuda_architectures'] = _relaxation_architecture(receipt)
+        inputs['cli_sha256'] = _relax_stop_cli_binding(backend)
     if scope == 'woodpile-relaxation-contracts':
         receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
         package = inputs['fdm_cuda_package']
@@ -958,6 +1016,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         root = operation['root']
         qualification = {
             'fdm-cuda-single-layer': 'single-layer FDM CUDA device regressions',
+            'fdm-cuda-relax-stop': 'FDM CUDA relaxation stopping criteria, five lanes and three controls',
             'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
             'woodpile-relaxation-contracts': 'Isolated checks of FEM relaxation, energy, operators, magnetic spaces and stage completion',
@@ -986,6 +1045,15 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     operation['receipt']['error'] = 'Backend build lock busy before command, retry after package maintenance'
                     operation['receipt']['blocked_command_index'] = len(outputs) - 1
                 break
+            if scope == 'fdm-cuda-relax-stop':
+                try:
+                    if command[0] == 'nvidia-smi':
+                        operation['receipt']['gpu'] = _relax_stop_gpu(result.stdout, inputs['cuda_architectures'])
+                    else:
+                        operation['receipt']['cases'] = _relax_stop_report(result.stdout)
+                except (BuildControlError, UnicodeError, csv.Error) as error:
+                    harness_error = str(error)
+                    break
             output = result.stdout.decode('utf-8', 'replace')
             if ('/root/.cargo/bin/cargo' in command
                     and ('test result: ok.' not in output or 'running 0 tests' in output)):
@@ -1065,6 +1133,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Diagnostic source-check authority changed during tests')
         if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem) != inputs['fdm_cuda_package']:
             raise BuildControlError('Native solver package changed during the device regressions')
+        if scope == 'fdm-cuda-relax-stop' and _relax_stop_cli_binding(backend) != inputs['cli_sha256']:
+            raise BuildControlError('Relaxation CLI changed during verification')
         if _source_hashes(selected, **source_options) != before:
             raise BuildControlError('Authoring inputs changed during tests')
         for stdout, stderr in outputs:
@@ -1074,6 +1144,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             print(harness_error)
             exit_code = 1
             operation['receipt']['error'] = harness_error
+        if scope == 'fdm-cuda-relax-stop' and exit_code == 0:
+            operation['receipt']['runtime_qualification'] = qualification
         if scope == 'fdm-cuda-single-layer' and exit_code == 0:
             operation['receipt']['runtime_qualification'] = 'single-layer FDM CUDA field, energy and preview residency'
         if (scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3) and exit_code == 0:
