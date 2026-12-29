@@ -799,6 +799,13 @@ else()
 endif()
 add_test(NAME fdm_llg_time_policy_contract COMMAND fdm_llg_time_policy_contract)
 
+if(FULLMAG_ENABLE_CUDA)
+    add_executable(fdm_adaptive_endpoint_contract tests/adaptive_endpoint_contract.cpp)
+    target_include_directories(fdm_adaptive_endpoint_contract PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(fdm_adaptive_endpoint_contract PRIVATE fullmag_fdm)
+    add_test(NAME fdm_adaptive_endpoint_contract COMMAND fdm_adaptive_endpoint_contract)
+endif()
+
 add_executable(fdm_fsal_retry_transaction_contract
     tests/fsal_retry_transaction_contract.cpp)
 target_include_directories(fdm_fsal_retry_transaction_contract PRIVATE

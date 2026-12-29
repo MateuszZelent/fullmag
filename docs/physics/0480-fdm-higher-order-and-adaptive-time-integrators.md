@@ -286,6 +286,16 @@ terminates without committing the candidate. RK23 must use legal intervals
 or fail before crossing the endpoint. Ordinary accepted steps retain the
 controller's usual bounds.
 
+The CUDA conditional graph clips every proposed interval to the remaining
+physical time, including differences of one floating-point ULP. A roundoff
+comparison must never permit an interval larger than the remainder. Ordinary
+RK23 and RK45 batches still enforce `dt_min` after clipping. Only the explicit
+RK45 stage-end ABI may attempt a positive subminimum interval, with one
+attempt and no retry below the floor. A rejection leaves the accepted state,
+time and step count unchanged. The FP32 and FP64 device realizations share this
+FP64 clock policy; FP32 stage arithmetic still has its own rounding. The native
+ABI regression exercises both precisions and both embedded pairs directly.
+
 Historical proportional-controller proposal (actual acceptance, PI history,
 representable shrink and floor handling are owned by note 0960 and the runtime):
 
@@ -724,3 +734,5 @@ rejection/floor handling and CPU/GPU parity for the requested workload.
 | packages/fullmag-py/tests/test_rk32_alias.py | class Rk32AliasTests | Executable runtime-independent normalization and mutual-exclusion tests. |
 | docs/physics/0480-fdm-higher-order-and-adaptive-time-integrators.md | DOC-ANCHOR:fdm-rk-research-proposals | Historical proposed controller/RK families, not executable support evidence. |
 | crates/fullmag-runner/src/lib.rs | adaptive_fdm_cuda_identity_is_explicit_but_unvalidated_until_controller_artifact | Separate adaptive CUDA FP32/FP64 identity, without qualification inheritance. |
+| backends/fdm/gpu/cuda/runtime/adaptive_graph.cu | prepare_adaptive_step_device | Clip the CUDA graph attempt to the physical remainder. |
+| backends/fdm/tests/adaptive_endpoint_contract.cpp | make_plan | Direct native ABI endpoint and rollback regression. |

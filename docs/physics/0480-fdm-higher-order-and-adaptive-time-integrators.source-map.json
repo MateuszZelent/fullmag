@@ -648,6 +648,18 @@
       "solver_backend": "FDM GPU",
       "evidence_status": "source_visible",
       "evidence": "Registry21/21 PASS after RED missing row; A9 public CUDA/single two Run Completed with exact identity, native device/no-fallback receipt and bounded m/total-energy oracle PASS; publication clock/energy decomposition remain RED. No registry promotion."
+    },
+    {
+      "id": "cuda-adaptive-endpoint",
+      "path": "backends/fdm/gpu/cuda/runtime/adaptive_graph.cu",
+      "symbol": "prepare_adaptive_step_device",
+      "responsibility": "Clip CUDA graph attempts to the remaining physical interval without a roundoff exemption."
+    },
+    {
+      "id": "cuda-adaptive-endpoint-contract",
+      "path": "backends/fdm/tests/adaptive_endpoint_contract.cpp",
+      "symbol": "make_plan",
+      "responsibility": "Direct native ABI regression for endpoint clipping and rollback in CUDA FP32 and FP64."
     }
   ],
   "public_api": {
