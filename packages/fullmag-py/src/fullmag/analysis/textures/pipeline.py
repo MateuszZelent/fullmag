@@ -30,6 +30,7 @@ from .models import (
 )
 from .sources import (
     TextureFrameStream,
+    execution_provenance_from_meta,
     import_skyrmion_v1_report,
     open_texture_frames_from_zarr,
     open_texture_source,
@@ -307,6 +308,7 @@ def track_textures(
         "discretization": resolved_support.discretization,
         "method_id": resolved_support.method_id,
         "ownership_epoch": resolved_source.ownership_epoch,
+        **execution_provenance_from_meta(resolved_source.manifest_meta),
     }
 
     target_out: Path | None = None
@@ -570,6 +572,16 @@ def open_textures(
                 norm_tex = dict(payload)
                 norm_tex.setdefault("schema", TEXTURE_SCHEMA_V1)
                 return _validate_loaded_selection(TextureResultV1.from_dict(norm_tex), stage_id, dataset_id)
+        if p.is_file() and p.name.lower().endswith(".zip"):
+            from .sources import _open_zarr_root_and_closer
+
+            grp, close, _ = _open_zarr_root_and_closer(p)
+            try:
+                is_result = grp.attrs.get("schema") == TEXTURE_SCHEMA_V1
+            finally:
+                close()
+            if is_result:
+                return _validate_loaded_selection(load_texture_result(p), stage_id, dataset_id)
         if p.is_dir():
             # Once identified as a result, propagate every integrity failure.
             if p.name.endswith(".textures.zarr") or (p / ".zgroup").is_file() or (p / "zarr.json").is_file():

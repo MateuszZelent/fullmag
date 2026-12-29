@@ -11,7 +11,9 @@ from pathlib import Path
 import shutil
 import stat
 import sys
+import tempfile
 import warnings
+import zipfile
 from contextlib import contextmanager
 from uuid import uuid4
 from typing import Any, Mapping, Sequence
@@ -773,5 +775,64 @@ def load_texture_result(path: str | Path) -> TextureResultV1:
     resolved = _validate_safe_path(path, role="result")
     if not resolved.exists():
         raise FileNotFoundError(f"Texture result store does not exist: {resolved}")
+    if resolved.is_file() and resolved.name.lower().endswith(".zip"):
+        from .sources import _open_zarr_root_and_closer
+
+        root, close, _ = _open_zarr_root_and_closer(resolved)
+        try:
+            return _read_store_records(root, store_path=resolved)
+        finally:
+            close()
     root = _require_zarr().open_group(str(resolved), mode="r")
     return _read_store_records(root, store_path=resolved)
+
+
+def export_texture_result_zip(
+    source: str | Path, output_path: str | Path, *, overwrite: bool = False,
+) -> Path:
+    """Publish a verified, portable ZIP of a completed or checkpointed texture store."""
+    raw_source, raw_output = Path(source), Path(output_path)
+    if raw_source.is_symlink() or raw_output.is_symlink():
+        raise ValueError("Texture ZIP source and output must not be symbolic links")
+    source_path = _validate_safe_path(raw_source, role="source")
+    destination = _validate_safe_path(raw_output, role="output")
+    if not source_path.is_dir() or not destination.name.lower().endswith(".zip"):
+        raise ValueError("Texture ZIP requires a result directory and a .zip output")
+    if destination == source_path or source_path in destination.parents:
+        raise ValueError("Texture ZIP output must be outside the source store")
+    if destination.exists() and not overwrite:
+        raise FileExistsError(destination)
+    source_identity = _path_identity(source_path)
+    original = load_texture_result(source_path).to_dict(include_records=False)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".texture-export-", suffix=".zip", dir=destination.parent)
+    os.close(fd)
+    temporary = Path(name)
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+            for directory, dirs, files in os.walk(source_path, followlinks=False):
+                dirs.sort()
+                files.sort()
+                parent = Path(directory)
+                if any((parent / entry).is_symlink() for entry in dirs + files):
+                    raise ValueError("Symbolic links are not allowed in texture ZIP exports")
+                for entry in files:
+                    member = parent / entry
+                    fd = os.open(member, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    with os.fdopen(fd, "rb") as stream:
+                        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                            raise ValueError("Texture ZIP members must be regular files")
+                        with archive.open(member.relative_to(source_path).as_posix(), "w", force_zip64=True) as target:
+                            shutil.copyfileobj(stream, target)
+        archived = load_texture_result(temporary).to_dict(include_records=False)
+        if _path_identity(source_path) != source_identity or archived != original:
+            raise ValueError("Texture result changed during ZIP export")
+        if overwrite:
+            if destination.is_symlink():
+                raise ValueError("Texture ZIP output became a symbolic link")
+            os.replace(temporary, destination)
+        else:
+            os.link(temporary, destination)
+        return destination
+    finally:
+        temporary.unlink(missing_ok=True)

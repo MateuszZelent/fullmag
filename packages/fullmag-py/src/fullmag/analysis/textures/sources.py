@@ -1183,12 +1183,103 @@ def _resolve_field_dataset(root: Any, path: Path, *, stage_id: str | None,
     return found
 
 
-def _source_manifest_meta(root: Any, dataset_path: str, *, layout: str, shape: Sequence[int]) -> dict[str, Any]:
+def _execution_evidence(attrs: Mapping[str, Any], provenance: Mapping[str, Any],
+                        path: str, attribute_format: str) -> dict[str, Any] | None:
+    """Retain the solver's recorded execution resolution and its attribute location."""
+    resolution = provenance.get("execution_resolution")
+    if not isinstance(resolution, Mapping):
+        return None
+    # Keep only bounded, documented fields. An incomplete receipt remains incomplete.
+    lanes: dict[str, Any] = {}
+    for key in ("authored_request", "effective_request", "resolved_execution"):
+        lane = resolution.get(key)
+        if isinstance(lane, Mapping):
+            lanes[key] = {k: v for k in ("backend", "device", "precision", "mode")
+                          if isinstance((v := lane.get(k)), str) and 0 < len(v) <= 128}
+    for key in ("fallback_occurred", "lossy_fallback_used"):
+        if type(resolution.get(key)) is bool:
+            lanes[key] = resolution[key]
+    for key in ("resolution_mode", "fallback_reason"):
+        value = resolution.get(key)
+        if value is None or isinstance(value, str) and len(value) <= 1024:
+            if key in resolution:
+                lanes[key] = value
+    if attribute_format == "hdf5":
+        attribute_path = f"/{path}@provenance"
+    else:
+        filename = "zarr.json" if attribute_format == "zarr_v3" else ".zattrs"
+        attribute_path = f"{path}/{filename}" if path else filename
+    evidence: dict[str, Any] = {
+        "schema": "fullmag.texture_source_execution.v1",
+        "attribute_path": attribute_path,
+        "execution_resolution": lanes,
+    }
+    for key in ("execution_engine", "device_name"):
+        value = provenance.get(key)
+        if isinstance(value, str) and len(value) <= 256:
+            evidence[key] = value
+    identity = provenance.get("build_identity")
+    if isinstance(identity, Mapping):
+        evidence["build_identity"] = {
+            k: v for k in ("git_commit", "source_snapshot_sha256", "worktree_state", "built_at_utc")
+            if isinstance((v := identity.get(k)), str) and len(v) <= 256
+        }
+    stage = attrs.get("completion_stage_identity")
+    if isinstance(stage, Mapping) and isinstance(stage.get("stage_id"), str):
+        evidence["stage_id"] = stage["stage_id"]
+    return evidence
+
+
+def execution_provenance_from_meta(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """Project recorded solver lanes without deriving execution from the filename or engine."""
+    evidence = meta.get("source_execution_provenance")
+    if not isinstance(evidence, Mapping):
+        return {}
+    result: dict[str, Any] = {"source_execution_provenance": dict(evidence)}
+    resolution = evidence.get("execution_resolution")
+    if not isinstance(resolution, Mapping):
+        return result
+    fields = ("backend", "device", "precision", "mode")
+
+    def lane(key: str) -> dict[str, Any] | None:
+        value = resolution.get(key)
+        if not isinstance(value, Mapping) or any(
+            not isinstance(value.get(k), str) or not value[k] or value[k] == "unknown" for k in fields
+        ):
+            return None
+        return {k: value[k] for k in fields}
+
+    requested = lane("authored_request")
+    if requested is not None:
+        result["requested_execution"] = {**requested, "lossy_fallback_used": False}
+    resolved = lane("resolved_execution")
+    fallback = resolution.get("fallback_occurred")
+    lossiness = resolution.get("lossy_fallback_used")
+    # A fallback does not by itself establish whether precision or fidelity was lost.
+    if resolved is not None and type(fallback) is bool and (
+        not fallback or type(lossiness) is bool
+    ):
+        result["resolved_execution"] = {
+            **resolved, "lossy_fallback_used": lossiness if fallback else False,
+        }
+    return result
+
+
+def _source_manifest_meta(root: Any, dataset_path: str, *, layout: str, shape: Sequence[int],
+                          attribute_format: str | None = None) -> dict[str, Any]:
     """Read the selected dataset's declared physics identity, including stage attributes."""
     meta: dict[str, Any] = {"layout": layout, "shape": list(shape)}
+    if attribute_format is None:
+        attribute_format = "zarr_v3" if isinstance(root, (_ZarrV3GroupProxy, _ZarrV3ArrayProxy)) else "zarr_v2"
     paths = [""]
     parts = dataset_path.strip("/").split("/") if dataset_path else []
     paths.extend("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    stage_name = None
+    if "stages" in parts and parts.index("stages") + 1 < len(parts):
+        stage_part = parts[parts.index("stages") + 1]
+        match = re.fullmatch(r"(?:stage_)?[0-9]+_(.+)", stage_part)
+        stage_name = match.group(1) if match else stage_part
+    stage_prefix = "/".join(parts[:parts.index("stages") + 2]) if stage_name is not None else None
     for path in paths:
         node = root[path] if path else root
         attrs = attrs_to_dict(getattr(node, "attrs", {}))
@@ -1198,6 +1289,23 @@ def _source_manifest_meta(root: Any, dataset_path: str, *, layout: str, shape: S
                 provenance = json.loads(provenance)
             except ValueError:
                 provenance = None
+        if isinstance(provenance, Mapping):
+            stage_identity = attrs.get("completion_stage_identity")
+            if isinstance(stage_identity, str):
+                try:
+                    stage_identity = json.loads(stage_identity)
+                except ValueError:
+                    stage_identity = None
+            recorded_stage = stage_identity.get("stage_id") if isinstance(stage_identity, Mapping) else None
+            within_stage = stage_prefix is not None and (path == stage_prefix or path.startswith(stage_prefix + "/"))
+            # A continuous root can describe a different, more recently written stage.
+            eligible = stage_name is None or within_stage or recorded_stage == stage_name
+            if within_stage and recorded_stage is not None and recorded_stage != stage_name:
+                raise ValueError("Execution provenance stage identity does not match the selected dataset")
+            if eligible:
+                evidence = _execution_evidence(attrs, provenance, path, attribute_format)
+                if evidence is not None:
+                    meta["source_execution_provenance"] = evidence
         for values in (provenance, attrs):
             if not isinstance(values, Mapping):
                 continue
@@ -1205,6 +1313,12 @@ def _source_manifest_meta(root: Any, dataset_path: str, *, layout: str, shape: S
             if isinstance(digest, str) and digest:
                 meta["physics_sha256"] = digest
     return meta
+
+
+def _execution_content_hash(content_hash: str, meta: Mapping[str, Any]) -> str:
+    """Bind the recorded execution evidence to the source content identity."""
+    evidence = meta.get("source_execution_provenance")
+    return canonical_sha256(content_hash, evidence) if evidence is not None else content_hash
 
 
 def _field_series_digest(
@@ -1402,17 +1516,17 @@ def open_texture_frames_from_zarr(
                                  frame_count=frame_count, label=str(ds_path)),
             times_list, support.space_fingerprint(),
         )
+        source_meta = _source_manifest_meta(root, ds_path, layout=layout, shape=shape)
         src = TextureSourceV1.create_standalone(
             source_kind=source_kind,
             label=resolved_path.name,
-            content_hash=c_hash,
+            content_hash=_execution_content_hash(c_hash, source_meta),
             stage_id=stage_id or _dataset_stage_identity(root, resolved_path, ds_path) or merged_attrs.get("stage_id"),
             dataset_id=ds_path or "root",
             run_id=next((x for x in (store_path.name, *ds_path.split("/"))
                          if x.startswith("run-live-")), merged_attrs.get("run_id")),
             path=str(resolved_path),
-            manifest_meta={**_source_manifest_meta(root, ds_path, layout=layout, shape=shape),
-                           **({"fdm_support": dict(native.evidence)} if native else {})},
+            manifest_meta={**source_meta, **({"fdm_support": dict(native.evidence)} if native else {})},
         )
         src = replace(src, source_id=deterministic_id(
             "src", source_kind, str(resolved_path), ds_path, src.run_id, src.stage_id, support.space_fingerprint(),
@@ -1601,16 +1715,16 @@ def open_texture_frames_from_hdf5(
                                  frame_count=frame_count, label=str(ds_path)),
             times_list, support.space_fingerprint(),
         )
+        source_meta = _source_manifest_meta(handle, ds_path, layout=layout, shape=shape, attribute_format="hdf5")
         src = TextureSourceV1.create_standalone(
             source_kind="hdf5",
             label=resolved_path.name,
-            content_hash=c_hash,
+            content_hash=_execution_content_hash(c_hash, source_meta),
             stage_id=stage_id or _dataset_stage_identity(handle, resolved_path, ds_path) or merged_attrs.get("stage_id"),
             dataset_id=ds_path,
             run_id=merged_attrs.get("run_id"),
             path=str(resolved_path),
-            manifest_meta={**_source_manifest_meta(handle, ds_path, layout=layout, shape=shape),
-                           **({"fdm_support": dict(native.evidence)} if native else {})},
+            manifest_meta={**source_meta, **({"fdm_support": dict(native.evidence)} if native else {})},
         )
         src = replace(src, source_id=deterministic_id(
             "src", "hdf5", str(resolved_path), ds_path, src.run_id, src.stage_id, support.space_fingerprint(),
@@ -1648,6 +1762,14 @@ def open_texture_frames_from_hdf5(
     return TextureFrameStream(source=src, support=support, frame_count=frame_count, _factory=_iter)
 
 
+def _live_array_sha256(array: NDArray[Any]) -> str:
+    """Match array_sha256 without making a full bytes copy of a live frame."""
+    contiguous = np.ascontiguousarray(array)
+    digest = hashlib.sha256(f"{contiguous.dtype}:{contiguous.shape}:".encode("ascii"))
+    digest.update(memoryview(contiguous).cast("B"))
+    return digest.hexdigest()
+
+
 def _snapshot_identity(snapshot: Mapping[str, Any], support: TextureSupportV1,
                        arrays: Mapping[str, NDArray[Any]] | None = None) -> TextureSourceV1:
     """Identify a live stream and hash numeric payloads without serializing them as JSON."""
@@ -1661,7 +1783,7 @@ def _snapshot_identity(snapshot: Mapping[str, Any], support: TextureSupportV1,
         content = canonical_sha256(dict(snapshot), support.space_fingerprint())
     else:
         metadata = {k: v for k, v in snapshot.items() if k not in arrays}
-        content = canonical_sha256(metadata, {k: array_sha256(v) for k, v in arrays.items()},
+        content = canonical_sha256(metadata, {k: _live_array_sha256(v) for k, v in arrays.items()},
                                    support.space_fingerprint())
     return TextureSourceV1(
         source_id=deterministic_id("src", "live", *selection),
@@ -1855,7 +1977,12 @@ def _open_active_fem_snapshot_frames(snapshot: Mapping[str, Any], **kwargs: Any)
         ))
     if any(cut.support.periodic_axes):
         build_fem_support_triangulation(cut.support, cut.frame.magnetization)
-    src = _snapshot_identity(snapshot, cut.support)
+    # Both legacy JSON and binary IPC use the same numeric identity. Avoid
+    # attempting to serialize a NumPy array as JSON for binary snapshots.
+    identity_snapshot = {k: v for k, v in snapshot.items() if k != "latest_magnetization"}
+    src = _snapshot_identity(identity_snapshot, cut.support, {
+        "magnetization": np.asarray(snapshot["magnetization"], dtype=np.float64),
+    })
     def _iter() -> Iterator[TextureFrameV1]:
         yield TextureFrameV1.build(
             sequence=int(snapshot.get("sequence", 0)), magnetization=cut.frame.magnetization, support=cut.support,

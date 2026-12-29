@@ -333,6 +333,8 @@ def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
             "result_id": identity, "source": source, "operation": manifest.get("operation", summary.get("operation")),
             "cache_key": manifest.get("cache_key"), "algorithm_version": manifest.get("algorithm_version"),
             "provenance": provenance, "python_script": provenance.get("python_script"),
+            "source_execution_provenance": summary.get("source_execution_provenance")
+                or provenance.get("source_execution_provenance"),
             "comparison_sources": [{"result_id": m["result_id"], "source": m["source"]} for m in comparands],
             "comparison_sampling": [
                 {"result_id": m["result_id"], "settings_sha256": p["settings_sha256"],
@@ -375,6 +377,7 @@ def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
             f"Source    {source.get('source_id') or identity}",
             f"Stage    {source.get('stage_id') or '—'}      Dataset    {source.get('dataset_id') or '—'}",
             f"Backend    {lane.get('backend', 'unknown')}      Device    {lane.get('device', 'unknown')}",
+            f"Precision    {lane.get('precision', 'unknown')}      Mode    {lane.get('mode', 'unknown')}",
             f"Measurement    {summary.get('operation') or manifest.get('operation') or '—'}",
             f"Trajectory samples    {len(samples)}      Selected modes    {len(modes)}",
             f"SHA-256    {source.get('content_sha256') or '—'}",

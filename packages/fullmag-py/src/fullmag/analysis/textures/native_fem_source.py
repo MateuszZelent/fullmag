@@ -144,7 +144,7 @@ def open_native_fem_zarr(
     manifest_meta: dict[str, Any],
 ) -> Any:
     """Construct a stream using native sidecar geometry and explicit nodal layout."""
-    from .sources import TextureFrameStream, _open_zarr_root_and_closer
+    from .sources import TextureFrameStream, _execution_content_hash, _open_zarr_root_and_closer
 
     mesh = _mesh_member(store, dataset_path)
     if mesh is None:
@@ -178,7 +178,8 @@ def open_native_fem_zarr(
             raise ValueError("Invalid native FEM ROI bounds")
     mesh_hash = canonical_sha256(mesh)
     src = TextureSourceV1.create_standalone(
-        source_kind=source_kind, label=store.name, content_hash=canonical_sha256(digest, mesh_hash),
+        source_kind=source_kind, label=store.name,
+        content_hash=_execution_content_hash(canonical_sha256(digest, mesh_hash), manifest_meta),
         stage_id=stage_id, dataset_id=dataset_path, path=str(store),
         run_id=next((x for x in (store.name, *dataset_path.split("/")) if x.startswith("run-live-")), None),
         manifest_meta={**manifest_meta, "discretization": "fem", "mesh_sha256": mesh_hash},
