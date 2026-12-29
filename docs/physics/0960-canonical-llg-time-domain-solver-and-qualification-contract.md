@@ -1106,11 +1106,11 @@ increment, while each relaxation must independently hold a strict certificate.
 | `backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu` | `gpu_rk_compute_effective_field_for_magnetization` | Assemble the FEM GPU effective field for a magnetization state. |
 | `backends/fem/cpu/mfem/integrators/adaptive_dt.cpp` | `compute_adaptive_error_norm` | Compute the maximum active-node scaled embedded error. |
 | `native/include/fullmag_adaptive_step_decision.hpp` | `decide` | Implement the shared order-aware scalar adaptive timestep decision. |
-| `crates/fullmag-ir/src/study.rs` | `AdaptiveTimeStepIR` | Preserve requested adaptive-timestep policy in ProblemIR. |
-| `crates/fullmag-ir/src/validation.rs` | `validate_adaptive_timestep` | Reject invalid adaptive settings and incompatible integrators. |
 | `crates/fullmag-plan/src/fem_step_limit.rs` | `check_fixed_step` | Compare a fixed FEM step with the estimated stability limit, then refuse it or warn. |
 | `crates/fullmag-plan/src/fem_step_limit.rs` | `fastest_wave` | Estimate the largest angular rate from exchange, applied field, demagnetizing field and anisotropy. |
 | `crates/fullmag-plan/src/fem_step_limit.rs` | `field_bound` | Compute the upper bound of the exchange eigenvalue. |
+| `crates/fullmag-ir/src/study.rs` | `AdaptiveTimeStepIR` | Preserve requested adaptive-timestep policy in ProblemIR. |
+| `crates/fullmag-ir/src/validation.rs` | `validate_adaptive_timestep` | Reject invalid adaptive settings and incompatible integrators. |
 | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | Expose the public study-level solver authoring API. |
 | `backends/fem/tests/llg_rhs_contract.cpp` | `llg_rhs_uses_llg_gilbert_form_and_nodewise_damping` | Check the FEM LLG RHS convention and nodewise damping behavior. |
 | `backends/fem/tests/adaptive_dt_contract.cpp` | `adaptive_error_norm_uses_nodewise_vector_l2_scale` | Check the adaptive vector-error norm against nodewise golden expectations. |
