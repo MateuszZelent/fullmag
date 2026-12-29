@@ -704,9 +704,8 @@ pub(crate) fn validate_plan_scope(
         Some(fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32) => {
             if !plan.is_lagrange_consistent()
                 || plan.equilibrium != fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-                || plan.frequencies_hz.values_hz.len() != 1
             {
-                bail!("lagrange_direct_fp32 requires one frequency and a matching Lagrange P2 relaxation");
+                bail!("lagrange_direct_fp32 requires a matching Lagrange P2 relaxation");
             }
         }
         Some(fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced) => {
@@ -1589,6 +1588,30 @@ mod tests {
         p2.requested_device = fullmag_ir::ExecutionDevice::Cpu;
         p2.equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
         assert!(validate_plan_scope(&problem, &wrap(p2.clone()), "cpu").is_err());
+
+        #[cfg(feature = "fem-native")]
+        {
+            let mut lagrange = p2.clone();
+            lagrange.operator.include_demag = true;
+            lagrange.enable_demag = true;
+            lagrange.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet);
+            lagrange.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;
+            lagrange.solver_policy = plan_ir.solver_policy.clone();
+            lagrange.solver_policy.as_mut().unwrap().method =
+                Some(fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32);
+            let mut request = problem.clone();
+            request.backend_policy.discretization_hints = Some(serde_json::from_value(serde_json::json!({
+                "fem": {"order": 2, "hmax": 1e-8, "p2_formulation": "lagrange_consistent"}
+            })).unwrap());
+            lagrange.frequencies_hz.values_hz = vec![14.163e9, 14.263e9, 14.363e9];
+            validate_plan_scope(&request, &wrap(lagrange.clone()), "cpu").unwrap();
+            assert!(validate_plan_scope(&request, &wrap(lagrange.clone()), "gpu").is_err());
+            assert!(validate_plan_scope(&problem, &wrap(lagrange.clone()), "cpu").is_err());
+            for values in [vec![], vec![1e9, 0.0], vec![1e9, f64::NAN]] {
+                lagrange.frequencies_hz.values_hz = values;
+                assert!(validate_plan_scope(&request, &wrap(lagrange.clone()), "cpu").is_err());
+            }
+        }
         p2.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
         p2.spin_wave_bc = fullmag_ir::SpinWaveBoundaryConditionIR::Legacy(
             fullmag_ir::SpinWaveBoundaryKindIR::Periodic,

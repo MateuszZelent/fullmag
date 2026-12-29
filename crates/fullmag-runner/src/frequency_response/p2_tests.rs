@@ -754,7 +754,7 @@ fn uniform_handoff(order: u32) -> (fullmag_ir::ExecutionPlanIR, fullmag_ir::Exec
 }
 
 #[cfg(feature = "fem-gpu")]
-fn lagrange_handoff() -> (fullmag_ir::ExecutionPlanIR, fullmag_ir::ExecutionPlanIR, serde_json::Value) {
+pub(super) fn lagrange_handoff() -> (fullmag_ir::ExecutionPlanIR, fullmag_ir::ExecutionPlanIR, serde_json::Value) {
     use fullmag_ir::{BackendPlanIR, EquilibriumSourceIR, FrequencyResponseSolverMethodIR};
     let (mut source, mut target) = uniform_handoff(2);
     let old = crate::study_magnetization_layout_for_plan(&source).unwrap();
@@ -847,6 +847,74 @@ fn lagrange_cpu_newton_publishes_one_verified_driven_point() {
     ).unwrap();
     assert_eq!(preflight["magnetization_basis"], "lagrange");
     assert_eq!(preflight["p2_formulation"], "lagrange_consistent");
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn lagrange_cpu_sweep_matches_separate_fields_and_honors_stop() {
+    use crate::types::{FemStageExecutionContext, RunStatus, StageFemMeshAsset, StepAction};
+    use fullmag_ir::BackendPlanIR;
+    let (source, target, _) = lagrange_handoff();
+    let BackendPlanIR::Fem(producer) = &source.backend_plan else { unreachable!() };
+    let BackendPlanIR::FemFrequencyResponse(response) = &target.backend_plan else { unreachable!() };
+    let identity = super::FrequencyDomainArtifactIdentity::try_new(
+        "session:series", "run:series", "stage:series", "runtime:series",
+    ).unwrap();
+    let mesh = StageFemMeshAsset::build_from_fem_frequency_response_plan(response);
+    let context = FemStageExecutionContext::from_mesh_identity(mesh.identity);
+    let relaxed = crate::fem::relax::lagrange::execute(producer, &context, None, None).unwrap();
+    let layout = crate::study_magnetization_layout_for_plan(&source).unwrap();
+    let input = &relaxed.result.final_magnetization;
+    let bound = crate::materialize_study_magnetization_input(&target, &layout, input).unwrap();
+    let BackendPlanIR::FemFrequencyResponse(mut plan) = bound.backend_plan else { unreachable!() };
+    let run = super::execute_fem_frequency_response_validation_with_artifact_context;
+    let read = |dir: &std::path::Path, i: usize| {
+        let path = format!("response/field_payloads.zarr/frequency_{i:04}/vector_xyz_complex/0.0.0");
+        let bytes = std::fs::read(dir.join(path)).unwrap();
+        assert!(!bytes.is_empty() && bytes.len() % 48 == 0);
+        bytes.chunks_exact(8).map(|v| f64::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>()
+    };
+    let grid = [14.363e9, 14.163e9, 14.363e9];
+    plan.frequencies_hz.values_hz = grid.to_vec();
+    let dir = tempfile::tempdir().unwrap();
+    let solved = run(&plan, &[], &context, Some(&identity), Some(false), dir.path(), None, None).unwrap();
+    assert_eq!(solved.result.status, RunStatus::Completed);
+    assert_eq!(&solved.result.final_magnetization, input);
+    assert_eq!(solved.result.steps.last().unwrap().step, 3);
+    let published = super::collect_publish_accepted_frequency_response_artifacts(
+        &plan, &identity, dir.path(), &dir.path().join("published"), Default::default(),
+    ).unwrap();
+    assert_eq!(published.points.len(), grid.len());
+    for (index, hz) in grid.into_iter().enumerate() {
+        let point = &published.points[index];
+        assert_eq!(point.frequency_index, index as u64);
+        assert_eq!(point.frequency_hz, hz);
+        assert!(point.converged);
+        let mut single = plan.clone();
+        single.frequencies_hz.values_hz = vec![hz];
+        let reference = tempfile::tempdir().unwrap();
+        run(&single, &[], &context, Some(&identity), Some(false), reference.path(), None, None).unwrap();
+        let a = read(dir.path(), index);
+        let b = read(reference.path(), 0);
+        assert_eq!(a.len(), b.len());
+        let delta2 = a.iter().zip(&b).map(|(x, y)| (x - y).powi(2)).sum::<f64>();
+        let norm2 = b.iter().map(|x| x*x).sum::<f64>();
+        assert!(norm2 > 0. && delta2 <= 1e-16 * norm2);
+    }
+    assert_ne!(read(dir.path(), 0), read(dir.path(), 1));
+
+    let stopped = tempfile::tempdir().unwrap();
+    let cancelled = run(&plan, &[], &context, Some(&identity), Some(false), stopped.path(), None,
+                        Some(&mut |_| StepAction::Stop)).unwrap();
+    assert_eq!(cancelled.result.status, RunStatus::Cancelled);
+    let progress: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(stopped.path().join("response/progress.v1.json")).unwrap(),
+    ).unwrap();
+    assert_eq!(progress["status"], "interrupted");
+    assert_eq!(progress["completed_frequency_points"], 1);
+    assert_eq!(progress["total_frequency_points"], 3);
+    assert!(!stopped.path().join("frequency_domain/manifest.v1.json").exists());
+    assert!(!stopped.path().join("response/frequency_points/frequency_0001.json").exists());
 }
 
 #[cfg(feature = "fem-gpu")]
