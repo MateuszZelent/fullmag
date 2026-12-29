@@ -143,7 +143,7 @@ export function SessionFilesPanel({ kernel }: { readonly kernel: KernelApi }) {
     Exclude<SessionUploadPolicyChoice, "fail"> | "cancel" | null
   >(null);
 
-  const { hasActiveSession, resource, sessionId } =
+  const { hasActiveSession, resource, sessionId, sessionScopeKey } =
     useSessionFilesResource(currentRelPath);
 
   // Abort any in-flight uploads on unmount or session switch.
@@ -559,9 +559,14 @@ export function SessionFilesPanel({ kernel }: { readonly kernel: KernelApi }) {
           return;
         }
         if (action.kind === "bind-script") {
-          await kernel.api.model.bindScript({
-            server_path: entry.absolute_path,
-          } as Parameters<typeof kernel.api.model.bindScript>[0]);
+          if (!sessionScopeKey || resource.data?.session_id !== sessionId) {
+            setActionError("Refresh the session files before binding a script.");
+            return;
+          }
+          await kernel.api.model.bindScript(
+            { server_path: entry.absolute_path },
+            { sessionScopeKey },
+          );
           toast.success("Bound session script", entry.relative_path);
           return;
         }
@@ -588,7 +593,7 @@ export function SessionFilesPanel({ kernel }: { readonly kernel: KernelApi }) {
         );
       }
     },
-    [kernel],
+    [kernel, resource.data?.session_id, sessionId, sessionScopeKey],
   );
 
   const handleOpenServerBrowser = useCallback(() => {

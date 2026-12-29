@@ -9,6 +9,7 @@ import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
 import { useResource } from "@/kernel/resources/useResource";
 import { useSessionScopedResourceKey } from "@/kernel/resources/useSessionScopedResourceKey";
 import type { ResourceResult } from "@/kernel/resources/resourceTypes";
+import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 
 import { cleanRelativeSessionPath } from "./SessionFilesPanel.model";
 
@@ -16,6 +17,7 @@ export interface SessionFilesResourceState {
   readonly hasActiveSession: boolean;
   readonly resource: ResourceResult<SessionFileListResource>;
   readonly sessionId: string | null;
+  readonly sessionScopeKey: string | null;
 }
 
 function resolveSessionFilesRevision(
@@ -68,5 +70,6 @@ export function useSessionFilesResource(
     hasActiveSession,
     resource,
     sessionId: sessionIdentity?.sessionId ?? null,
+    sessionScopeKey: hasActiveSession ? sessionRequestScopeKey(sessionIdentity) : null,
   };
 }

@@ -251,6 +251,10 @@ IMPORT_FILES = (
     'src/modules/start/ui/CreateProjectAction.test.tsx',
     'src/kernel/layout/shellCommands.ts',
     'src/kernel/layout/shellCommands.test.ts',
+    'src/modules/explorer/session-files/SessionFilesPanel.tsx',
+    'src/modules/explorer/session-files/useSessionFilesResource.ts',
+    'src/modules/explorer/session-files/SessionFilesPanel.test.tsx',
+    'src/shared/domain/mesh/meshBuildHistory.test.ts',
     'next.config.ts',
     'next.config.test.ts',
 )
@@ -262,6 +266,8 @@ IMPORT_TESTS = (
     'src/modules/start/sections/ImportSection.test.tsx',
     'src/modules/start/ui/CreateProjectAction.test.tsx',
     'src/kernel/layout/shellCommands.test.ts',
+    'src/modules/explorer/session-files/SessionFilesPanel.test.tsx',
+    'src/shared/domain/mesh/meshBuildHistory.test.ts',
     'next.config.test.ts',
 )
 FRONTEND_COMMANDS = (
