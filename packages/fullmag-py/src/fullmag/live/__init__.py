@@ -19,6 +19,7 @@ from fullmag.client.fmvp import FieldVector
 
 from . import _hooks
 from ._session import LiveCommandResult, LiveSession
+from .microlab_cpu_mpi import plan_microlab_cpu_mpi
 from .microlab_pool import (
     ExecutionLaneViolationError,
     MicroLabAuthenticationError,
@@ -66,6 +67,7 @@ __all__ = [
     "export_script",
     "field",
     "microlab_pool",
+    "plan_microlab_cpu_mpi",
     "on",
     "pause",
     "paused",
