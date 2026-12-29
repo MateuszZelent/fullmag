@@ -521,6 +521,7 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "orchestrator::tests::p2_continuation_binds_only_the_matching_plan_and_preserves_every_edge",
             "orchestrator::tests::p2_continuation_checks_named_state_before_restoring_the_map",
             "orchestrator::tests::lagrange_relaxation_keeps_typed_equilibrium_and_refuses_bernstein_or_lax_completion",
+            "orchestrator::tests::fem_llb_endpoint_has_no_llg_modal_certificate",
         )),
         (("fullmag-api", "--features", "fem-native", "--bin", "fullmag-api"), (
             "router_v2::handlers::data::bernstein_trace::tests::bernstein_trace_reads_real_mfem_layout_and_preserves_the_restart",
