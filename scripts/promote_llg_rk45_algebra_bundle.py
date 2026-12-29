@@ -109,18 +109,29 @@ def main():
         registry = promote(strict_json(registry_path.read_bytes()), bundle, output.relative_to(root).as_posix(),
                            hashlib.sha256(payload).hexdigest())
         output.parent.mkdir(parents=True, exist_ok=True)
-        with output.open("xb") as file:
-            created = True
+        # The managed backend reads this checkout as a different user.
+        # Preserve its access, without widening a private registry's audience.
+        access = registry_path.stat().st_mode & 0o666
+        fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        created = True
+        with os.fdopen(fd, "wb") as file:
             file.write(payload)
+            file.flush()
+            if os.name == "posix":
+                os.fchmod(file.fileno(), access)
+            os.fsync(file.fileno())
         validate_registry(registry, root)
         if args.write_registry:
             # Replace only the explicitly selected registry after all checks pass.
-            with tempfile.NamedTemporaryFile(dir=registry_path.parent, delete=False) as file:
-                temp = Path(file.name)
-                file.write((json.dumps(registry, indent=2) + "\n").encode())
-                file.flush()
-                os.fsync(file.fileno())
+            temporary = tempfile.NamedTemporaryFile(dir=registry_path.parent, delete=False)
+            temp = Path(temporary.name)
             try:
+                with temporary as file:
+                    file.write((json.dumps(registry, indent=2) + "\n").encode())
+                    file.flush()
+                    if os.name == "posix":
+                        os.fchmod(file.fileno(), access)
+                    os.fsync(file.fileno())
                 os.replace(temp, registry_path)
             finally:
                 temp.unlink(missing_ok=True)

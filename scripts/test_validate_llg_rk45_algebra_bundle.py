@@ -83,11 +83,7 @@ def test_real_source_tableaus_and_order_conditions():
     algebra.verify_source_tableaus(ROOT)
 
 
-def test_complete_bundle_and_registry(isolated_bundle, tmp_path):
-    payload = (json.dumps(isolated_bundle, sort_keys=True) + "\n").encode()
-    path = tmp_path / "bundle.json"
-    path.write_bytes(payload)
-    from promote_llg_rk45_algebra_bundle import promote
+def empty_registry():
     entries = []
     for name, (backend, device, precision, policy) in registry.QUALIFICATION_LANES.items():
         key = {"capability_id": "llg_td_policy_v1", "qualification_id": name, "backend": backend,
@@ -96,7 +92,45 @@ def test_complete_bundle_and_registry(isolated_bundle, tmp_path):
                         "artifact_sha256": None, "runtime_source_inputs_sha256": None,
                         "runtime_dirty": None, "runtime_dirty_patch_sha256": None, "validated_scope": None,
                         "validated_at": None, "validator_schema": None, "completed_gates": [], "reason": "test"})
-    doc = promote({"schema_version": registry.REGISTRY_SCHEMA, "entries": entries}, isolated_bundle,
+    return {"schema_version": registry.REGISTRY_SCHEMA, "entries": entries}
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o600])
+def test_atomic_promotion_preserves_registry_access(isolated_bundle, tmp_path, monkeypatch, mode):
+    import os
+    import stat
+    import sys
+    from promote_llg_rk45_algebra_bundle import main
+
+    if os.name != "posix":
+        pytest.skip("Unix file permissions")
+    registry_file = tmp_path / "benchmarks/fem-llg/qualification-registry-v1.json"
+    registry_file.parent.mkdir(parents=True)
+    registry_file.write_text(json.dumps(empty_registry()))
+    registry_file.chmod(mode)
+    output = registry_file.parent / "qualification-evidence/bundle.json"
+    for name, record in isolated_bundle["measurements"].items():
+        (tmp_path / name).write_bytes(record["json_utf8"].encode())
+    parity = tmp_path / "rk45-parity.json"
+    parity.write_text(json.dumps(isolated_bundle["parity"]))
+    receipt = tmp_path / "rk45-managed-run.json"
+    receipt.write_text(json.dumps(isolated_bundle["managed_run_receipt"]))
+    monkeypatch.setattr(sys, "argv", ["promote", "--repo-root", str(tmp_path),
+        "--measurements", str(tmp_path), "--parity-report", str(parity), "--run-receipt", str(receipt),
+        "--source-snapshot-sha256", HASH, "--runtime-inputs-sha256", HASH,
+        "--output", str(output), "--registry", str(registry_file), "--write-registry"])
+    assert main() == 0
+    assert stat.S_IMODE(registry_file.stat().st_mode) == mode
+    assert stat.S_IMODE(output.stat().st_mode) == mode
+    assert len(json.loads(registry_file.read_bytes())["entries"]) == 10
+
+
+def test_complete_bundle_and_registry(isolated_bundle, tmp_path):
+    payload = (json.dumps(isolated_bundle, sort_keys=True) + "\n").encode()
+    path = tmp_path / "bundle.json"
+    path.write_bytes(payload)
+    from promote_llg_rk45_algebra_bundle import promote
+    doc = promote(empty_registry(), isolated_bundle,
                   path.name, hashlib.sha256(payload).hexdigest())
     registry.validate_registry(doc, tmp_path)
     for entry in doc["entries"]:
