@@ -893,6 +893,20 @@ function useOrbitCameraControlsModel({
     ],
   );
 
+  // A reload can come before the pose has rested long enough to be committed.
+  // Capture runs ahead of the camera registry's own `pagehide` flush, which
+  // then sends this pose.
+  useEffect(() => {
+    const commitBeforeLeaving = () => {
+      const epoch = activeGestureEpochRef.current;
+      if (epoch === null) return;
+      clearCameraControlsPoseCommit();
+      commitCameraControlsPose(epoch);
+    };
+    window.addEventListener("pagehide", commitBeforeLeaving, { capture: true });
+    return () => window.removeEventListener("pagehide", commitBeforeLeaving, { capture: true });
+  }, [clearCameraControlsPoseCommit, commitCameraControlsPose]);
+
   const recordOrbitControlFrame = useCallback(() => {
     tracker.recordDirtyFrame("camera-control");
     // OrbitControls emits change events continuously while the pointer is

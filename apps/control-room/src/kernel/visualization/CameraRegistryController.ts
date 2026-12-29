@@ -294,7 +294,9 @@ export class CameraRegistryController {
   }
 
   flushDue(reason: CameraRegistryFlushReason = "manual"): Promise<void> {
-    if (this.interactionActive) {
+    // A leaving page has no later moment to flush, so it does not wait for the
+    // gesture to end.
+    if (this.interactionActive && reason !== "pagehide") {
       this.setPendingFlushReason(reason);
       return Promise.resolve();
     }
@@ -321,7 +323,19 @@ export class CameraRegistryController {
   flushNow(reason: CameraRegistryFlushReason = "manual"): Promise<void> {
     if (this.sessionScopeKey === null) return Promise.resolve();
     if (this.getSessionScopeKey && this.getSessionScopeKey() !== this.sessionScopeKey) return Promise.resolve();
-    if (this.flushPromise) return this.flushPromise;
+    if (this.flushPromise) {
+      // The write in flight dies with the page unless it was sent with
+      // keepalive, and it may carry an older pose: send the current one too.
+      if (reason === "pagehide" && this.snapshot.dirty) {
+        void this.api
+          .patch({ camera: cameraStatePatch(this.snapshot.camera) }, {
+            keepalive: true,
+            ...(this.sessionScopeKey === undefined ? {} : { sessionScopeKey: this.sessionScopeKey }),
+          })
+          .catch(() => undefined);
+      }
+      return this.flushPromise;
+    }
     if (!this.snapshot.dirty) return Promise.resolve();
     const generation = this.scopeGeneration;
     const sessionScopeKey = this.sessionScopeKey;
@@ -344,9 +358,11 @@ export class CameraRegistryController {
     this.notify();
 
     const patch = { camera: cameraStatePatch(camera) };
-    const request = sessionScopeKey === undefined
-      ? this.api.patch(patch)
-      : this.api.patch(patch, { sessionScopeKey, signal: abort.signal });
+    const keepalive = reason === "pagehide" || reason === "visibilitychange";
+    const request = this.api.patch(patch, {
+      ...(sessionScopeKey === undefined ? {} : { sessionScopeKey, signal: abort.signal }),
+      ...(keepalive ? { keepalive } : {}),
+    });
     this.flushPromise = request
       .then((state) => {
         if (!isCurrent()) return;
