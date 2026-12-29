@@ -1210,8 +1210,12 @@ export class MagneticTexturesModuleStore {
   async runAnalysis(api: ControlRoomApi, operation: TextureAnalysisJobOperationV2,
       parameters: Readonly<Record<string, unknown>> = {},
       phasorOverride?: TextureReview["phasorConvention"], parentSignal?: AbortSignal,
-      options?: {readonly expectedSourceProof?:TextureSourceProof; readonly recordHistory?:boolean}): Promise<void> {
-    if (this.source?.kind === "folder-batch") return this.runBatchAnalysis(api, this.source, operation, parameters, parentSignal);
+      options?: {readonly expectedSourceProof?:TextureSourceProof; readonly recordHistory?:boolean;
+        readonly validateManifest?:(manifest:TextureResultManifestResourceV2) => boolean}): Promise<void> {
+    if (this.source?.kind === "folder-batch") {
+      if (options?.validateManifest) throw new Error("Select a single source for validated evidence.");
+      return this.runBatchAnalysis(api, this.source, operation, parameters, parentSignal);
+    }
     const source = this.resolveJobSourceSpec();
     const generation = this.generation;
     const cfg = this.snapshot.classifierConfig;
@@ -1263,6 +1267,9 @@ export class MagneticTexturesModuleStore {
       let manifest = await api.analysis.textures.result(resultId);
       if (options?.expectedSourceProof && !sameTextureSourceProof(options.expectedSourceProof, textureSourceProof(manifest))) {
         throw new Error("The measured source or execution has changed. The saved recipe was not applied.");
+      }
+      if (manifest.result_id !== resultId || (options?.validateManifest && !options.validateManifest(manifest))) {
+        throw new Error("The result identity or physical support differs. The result was not applied.");
       }
       if (manifest.bicoherence && operation === "bicoherence_3ms") {
         const axis = manifest.blocks.find(b=>b.kind === "frequency_axis_hz" || b.block_id === "bicoherence_f_axis_hz");
@@ -1334,7 +1341,8 @@ export class MagneticTexturesModuleStore {
          populationWindow:readPopulationWindow(manifest.summary.population_window_drift),
          modeIds:manifest.mode_classification?.modes.map(m=>m.mode_id) ?? []}],
         reportConfig:{...this.snapshot.reportConfig,resultId}});
-      if (operation === "classify_modes" && !effective.branch_tracking) {
+      if (operation === "classify_modes" && !effective.branch_tracking &&
+          (effective.modes != null || effective.recorded_modes != null)) {
         this.classificationParameters = effective;
         const measured = measuredModeSlices(effective);
         this.equilibrium = measured.equilibrium;
@@ -1389,6 +1397,9 @@ export class MagneticTexturesModuleStore {
     const frame = tracks.find(t => t.trackId === focused)?.points.some(p => p.sampleIndex === priorFrame)
       ? priorFrame : tracks.find(t => t.trackId === focused)?.points[0]?.sampleIndex ?? 0;
     const cd = manifest.summary.circular_dichroism;
+    const responseOnly = operation === "classify_modes" && !modes && !!cd;
+    const frcOnly = operation === "bicoherence_3ms" && !!manifest.summary.driven_frc &&
+      !manifest.bicoherence && !manifest.summary.hilbert && !manifest.summary.core_energy_polarity;
     const cdData = cd && typeof cd === "object" ? cd as Record<string, unknown> : {};
     const measuredNumbers = (v: unknown): number[] => Array.isArray(v)
       ? v.map(n => typeof n === "number" && Number.isFinite(n) ? n : NaN) : [];
@@ -1399,8 +1410,8 @@ export class MagneticTexturesModuleStore {
           ? focused && !priorSelection.includes(focused) ? [...priorSelection, focused] : priorSelection
           : tracks.map(t=>t.trackId),
         focusedTrackId: focused, inspectedFrameIndex: frame, followMode: "inspect_frame" as const}),
-      hasSavedFieldFrames: false, provenance: manifest.provenance,
-      ...(modes || (operation === "classify_modes" && !manifest.summary.branch_tracking) ? {classifiedModes, selectedModeId: classifiedModes[0]?.modeId ?? null,
+      ...(!responseOnly && !frcOnly ? {hasSavedFieldFrames: false} : {}), provenance: manifest.provenance,
+      ...(modes || (operation === "classify_modes" && !manifest.summary.branch_tracking && !responseOnly) ? {classifiedModes, selectedModeId: classifiedModes[0]?.modeId ?? null,
       doublets: modes?.doublets.map(d=>({nR:d.n_r, absM:d.abs_m, modePlusId:d.mode_plus_id,
         modeMinusId:d.mode_minus_id, frequencyPlusHz: classifiedModes.find(m=>m.modeId===d.mode_plus_id)?.frequencyHz ?? 0,
         frequencyMinusHz: classifiedModes.find(m=>m.modeId===d.mode_minus_id)?.frequencyHz ?? 0, splittingHz:d.splitting_hz})) ?? []} : {}),
@@ -1414,13 +1425,13 @@ export class MagneticTexturesModuleStore {
       spectroscopy: { ...this.snapshot.spectroscopy,
         ...(operation === "thiele_fit" ? {thieleFit:manifest.thiele_fit ?? createInitialBundle().state.spectroscopy.thieleFit,
           hasThieleFit:!!manifest.thiele_fit} : {}),
-        ...(operation === "bicoherence_3ms" && !manifest.summary.core_energy_polarity ? {
+        ...(operation === "bicoherence_3ms" && !manifest.summary.core_energy_polarity && !frcOnly ? {
           bicoherence:manifest.bicoherence ?? createInitialBundle().state.spectroscopy.bicoherence,
           hilbertTimeS:[], hilbertEnvelopeM:[], hilbertInstFreqHz:[],
           frcFrequenciesHz:[], frcAmplitude:[], frcStableMask:[], backboneFrequenciesHz:[], backboneAmplitude:[],
           floquetExponentsRealPerS:[], floquetGrowthResolutionPerS:NaN,
         } : {}),
-        ...(operation === "classify_modes" && !manifest.summary.branch_tracking ? {
+        ...(operation === "classify_modes" && !manifest.summary.branch_tracking && !!cd ? {
           frequenciesHz:measuredNumbers(cdData.frequencies_hz),
           chiPlusImag:measuredNumbers(cdData.chi_plus_imag_loss),
           chiMinusImag:measuredNumbers(cdData.chi_minus_imag_loss),
@@ -1445,8 +1456,9 @@ export class MagneticTexturesModuleStore {
     ];
     const nextMeasurements = {...this.snapshot.measurementResults};
     const relevant = operation === "collective" ? ["collective"] :
-      operation === "classify_modes" ? ["branches"] :
-      operation === "bicoherence_3ms" ? ["bicoherence", "energy_polarity"] : [];
+      operation === "classify_modes" && (!s.circular_dichroism && !s.rf_diagnostics || s.branch_tracking) ? ["branches"] :
+      operation === "bicoherence_3ms" && !(s.driven_frc && !manifest.bicoherence && !s.hilbert && !s.core_energy_polarity)
+        ? ["bicoherence", "energy_polarity"] : [];
     for (const kind of relevant) delete nextMeasurements[kind as TextureMeasurementKind];
     for (const [kind, key] of measurementKeys) {
       if (!relevant.includes(kind) || !s[key] || typeof s[key] !== "object") continue;
