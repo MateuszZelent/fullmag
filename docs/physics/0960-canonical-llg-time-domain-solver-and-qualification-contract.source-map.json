@@ -312,6 +312,12 @@
       "responsibility": "Use the same physical time grid and step limits in interactive FEM runs."
     },
     {
+      "id": "fem-paused-waveform-origin",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "waveform_origin",
+      "responsibility": "Keep the original FEM drive clock when a live stage resumes."
+    },
+    {
       "id": "fem-output-step",
       "path": "crates/fullmag-runner/src/time_events.rs",
       "symbol": "native_fem_next_dt",
@@ -383,6 +389,11 @@
       "path": "scripts/test_validate_llg_rk45_algebra_bundle.py",
       "symbol": "test_real_source_tableaus_and_order_conditions",
       "scope": "Check the actual Dormand-Prince coefficients and exact order conditions."
+    },
+    {
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fem_keeps_the_stage_local_pulse_edge",
+      "scope": "Check the pulse edge before and after a pause, the explicit origin and the next stage."
     },
     {
       "path": "crates/fullmag-runner/src/interactive_runtime.rs",

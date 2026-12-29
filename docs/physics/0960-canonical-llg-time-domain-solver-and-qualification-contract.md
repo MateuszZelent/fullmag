@@ -305,6 +305,14 @@ very short interval. If the driver requested exactly the difference
 between a scheduled event and the current time, the event itself remains
 the timestamp even when re-addition rounds to an adjacent float.
 
+After a pause in an interactive FEM run, keep the same waveform origin
+for the field and the event schedule. For a stage-local drive, use the
+explicit waveform origin if present. Otherwise use the original stage
+start. The resume time starts a new output segment only. For example,
+a stage that starts at 10 ps and has a pulse from 100 ps to 1700 ps
+must switch the field off at 1710 ps even after a pause at 818 ps.
+Absolute drive times do not move.
+
 When a sample and an interior drive edge differ by at most two ULPs,
 use the drive time for both. The field changes at the prescribed time.
 If the adaptive upper bound would stop the solver just before this edge,
@@ -1119,6 +1127,7 @@ increment, while each relaxation must independently hold a strict certificate.
 | `crates/fullmag-runner/src/time_events.rs` | `native_fem_event_end` | Stop at the in-stage edge when only rounding separates it from the end. |
 | `crates/fullmag-runner/src/time_events.rs` | `native_fem_physical_event_dt_with_terminal` | Keep adaptive intervals within bounds at a sample, drive edge or stage end. |
 | `crates/fullmag-runner/src/interactive_runtime.rs` | `native_interactive_fem_dt` | Use the same event grid and step limits during interactive FEM runs. |
+| `crates/fullmag-runner/src/interactive_runtime.rs` | `waveform_origin` | Keep the stage-local drive clock through a pause. |
 | `crates/fullmag-runner/src/time_events.rs` | `native_fem_next_dt` | Select the next proposal after an adaptive FEM output step. |
 | `backends/fem/cpu/mfem/integrators/rk_stage_rhs.cpp` | `evaluate_rk_stage_rhs` | Compose FEM CPU effective fields, LLG contribution, and enabled direct-torque terms for an RK stage. |
 | `backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu` | `gpu_rk_compute_rhs_for_magnetization` | Compose the FEM GPU effective-field, LLG, and direct-torque RHS for an RK stage. |

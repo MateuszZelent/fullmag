@@ -459,12 +459,12 @@ mod tests {
     };
     use sha2::{Digest, Sha256};
 
-    #[test]
-    fn llg_interactive_physical_pulse_edges_survive_output_tolerance() {
-        let on = 0.8e-18;
-        let off = 1.2e-18;
-        let end = 2.0e-18;
-        let drive = fullmag_ir::RegionalFieldDriveIR {
+    fn interactive_pulse(
+        on: f64,
+        off: f64,
+        time_origin: fullmag_ir::FieldTimeOriginIR,
+    ) -> fullmag_ir::RegionalFieldDriveIR {
+        fullmag_ir::RegionalFieldDriveIR {
             id: "pulse".into(),
             name: "Pulse".into(),
             kind: fullmag_ir::FieldDriveKindIR::Regional,
@@ -474,10 +474,18 @@ mod tests {
             direction: [0.0, 1.0, 0.0],
             spatial_profile: fullmag_ir::FieldSpatialProfileIR::Uniform {},
             waveform: TimeDependenceIR::Pulse { t_on: on, t_off: off },
-            time_origin: fullmag_ir::FieldTimeOriginIR::Absolute,
+            time_origin,
             activation: fullmag_ir::DriveActivationIR::AllTimeEvolution {},
             migration: None,
-        };
+        }
+    }
+
+    #[test]
+    fn llg_interactive_physical_pulse_edges_survive_output_tolerance() {
+        let on = 0.8e-18;
+        let off = 1.2e-18;
+        let end = 2.0e-18;
+        let drive = interactive_pulse(on, off, fullmag_ir::FieldTimeOriginIR::Absolute);
         let physical = super::native_interactive_physical_events(&[drive], &[], 0.0, 0.0, end);
         let coalesced = interactive_time_event_schedule(
             &[], &[], 0.0, 0.0, end, None, None, std::iter::empty(),
@@ -536,6 +544,35 @@ mod tests {
         assert_eq!(middle + step(middle, None), end);
         assert_eq!(step(max, Some(end)), max);
         assert_eq!(step(2e-12, Some(end)), end - 2e-12);
+    }
+
+    #[test]
+    fn paused_fem_keeps_the_stage_local_pulse_edge() {
+        let start = 10e-12;
+        let end = start + 2096e-12;
+        let on = 100e-12;
+        let off = 1700e-12;
+        let drives = [interactive_pulse(on, off, fullmag_ir::FieldTimeOriginIR::StageLocal)];
+        let mut clock = super::PausedTimestep::default();
+        clock.begin(1e-12, start);
+        for (resume, next) in [(70e-12, start + on), (818e-12, start + off)] {
+            clock.pause(1e-12);
+            clock.arm().unwrap();
+            let origin = clock.waveform_origin(resume, None);
+            let edges = super::native_interactive_physical_events(&drives, &[], resume, origin, end);
+            assert_eq!(edges[1], next);
+            assert_eq!(clock.waveform_origin(resume, Some(0.0)), 0.0);
+            let events = super::interactive_fem_time_events(
+                &edges, resume, end - resume, [8e-12], clock.stage_origin(resume),
+            );
+            let now = next - 0.5e-12;
+            let dt = super::native_interactive_fem_dt(
+                now, 1e-12, None, &events, &edges, Some((1e-16, 1e-12)), Some(end),
+            ).unwrap();
+            assert_eq!(now + dt, next);
+            clock.begin(1e-12, resume);
+        }
+        assert_eq!(clock.waveform_origin(end, None), end);
     }
 
     #[test]
@@ -3162,6 +3199,11 @@ impl PausedTimestep {
 
     fn stage_origin(&self, current_time: f64) -> f64 {
         if self.armed { self.stage_origin.unwrap_or(current_time) } else { current_time }
+    }
+
+    fn waveform_origin(&self, current_time: f64, explicit_origin: Option<f64>) -> f64 {
+        // A retained plan can omit the origin. The live solver still uses the original stage clock.
+        explicit_origin.unwrap_or_else(|| self.stage_origin(current_time))
     }
 
     fn restore_output_schedules(&self, scalars: &mut Vec<OutputSchedule>, fields: &mut Vec<OutputSchedule>) -> Result<(), RunError> {
@@ -6056,7 +6098,7 @@ impl CpuInteractiveFemPreviewRuntime {
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
             base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
+            self.paused_timestep.waveform_origin(base_time, plan.time_stage.waveform_origin_time_s),
             until_seconds,
             None,
             None,
@@ -6411,7 +6453,7 @@ impl CpuInteractiveFemPreviewRuntime {
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
             base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
+            self.paused_timestep.waveform_origin(base_time, plan.time_stage.waveform_origin_time_s),
             until_seconds,
             None,
             None,
@@ -6860,17 +6902,16 @@ impl GpuInteractiveFemPreviewRuntime {
                 message: "interactive stage end must be finite and after its start".to_string(),
             });
         }
+        let waveform_origin_time_s = self.paused_timestep
+            .waveform_origin(base_time, plan.time_stage.waveform_origin_time_s);
         if !self.paused_timestep.armed {
-            self.backend.begin_stage_with_waveform_origin(
-                base_time,
-                plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
-            )?;
+            self.backend.begin_stage_with_waveform_origin(base_time, waveform_origin_time_s)?;
         }
         let physical_events = native_interactive_physical_events(
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
             base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
+            waveform_origin_time_s,
             stage_end_s,
         );
         let time_events = physical_events.as_slice();
@@ -7177,7 +7218,8 @@ impl GpuInteractiveFemPreviewRuntime {
                 message: "interactive stage end must be finite and after its start".to_string(),
             });
         }
-        let waveform_origin_time_s = plan.time_stage.waveform_origin_time_s.unwrap_or(base_time);
+        let waveform_origin_time_s = self.paused_timestep
+            .waveform_origin(base_time, plan.time_stage.waveform_origin_time_s);
         let split_waveform_clock = waveform_origin_time_s != base_time;
         if split_waveform_clock && !self.paused_timestep.armed {
             self.backend
@@ -7223,7 +7265,7 @@ impl GpuInteractiveFemPreviewRuntime {
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
             base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
+            waveform_origin_time_s,
             stage_end_s,
         );
         let time_events = if absolute_outputs {
@@ -7235,7 +7277,7 @@ impl GpuInteractiveFemPreviewRuntime {
                 &plan.field_drives,
                 &plan.solved_antenna_drive_bases,
                 base_time,
-                plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
+                waveform_origin_time_s,
                 until_seconds,
                 None,
                 None,
