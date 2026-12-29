@@ -15,7 +15,7 @@ Eksport skryptu i ponowny import zachowują wszystkie pola.
 | `temp_dir` | Katalog nadrzędny prywatnych danych tymczasowych | `.fullmag-tmp` obok katalogu wyników |
 | `data_format` | Format tablic pól i tabel etapów | `zarr`; `h5` normalizowane do `hdf5` |
 | `cleanup` | Usuwanie prywatnego tmp po zakończonym wykonaniu | `on_success`; również `always`, `never` |
-| `existing_output` | Reakcja na zajęty katalog konkretnego wykonania | `timestamp`; również `error` |
+| `existing_output` | Policy for an existing result | `timestamp` (default), `error`, or `continue` (headless FEM only) |
 
 Ścieżki nie mogą być puste, zawierać NUL ani komponentu `..`. UI wymaga ścieżek absolutnych
 na hoście backendu. Runtime dodatkowo odmawia dowiązań i Windows junction/reparse points
@@ -96,6 +96,46 @@ Requested policy pozostaje niezmieniona w `output_storage`. `resolved_output_sto
 rejestruje pełne skuteczne ścieżki, prywatny tmp, format i identyfikator wykonania;
 `output_storage_source_dir` wyjaśnia bazę ścieżek względnych. Nie używa się zmiany globalnych
 zmiennych `TMPDIR`/`TEMP` do sterowania równoległymi wykonaniami w procesie Pythona.
+
+### Continue a headless FEM script
+
+Set the policy **before the first run**. Use the same result path on each launch.
+
+```python
+study.storage(data_format="zarr", existing_output="continue")
+```
+
+The native CLI also accepts `--headless --existing-output continue`. In Docker
+DEV, use a single rank and pass a stable `--output-dir` on the writable result
+mount. The `--output-group` option reserves a fresh directory and sets
+`--existing-output error`. The UI, the Python execution helper and
+`--checkpoint-only` do not start a continuation.
+
+Use one P1 FP64 time stage with physical-time Zarr tables or magnetization
+fields. A completed uncoupled FEM relaxation can precede it. Use separate
+targets for the two stages. See [the state and solver limits](../physics/interactive-observation-and-restart-semantics.md).
+
+The runner saves the first nonterminal accepted step and then checks for
+a new checkpoint every 60 seconds of wall time. A managed stop request
+during the time stage asks the runner to save at an accepted step. After
+a crash, the runner uses a verified checkpoint. It can repeat work after
+that step. If no checkpoint exists yet, it starts again. It reuses a
+verified completed relaxation.
+
+Keep the original directory, its hidden recovery files and its sibling
+attempts together. A retry writes a new sibling. The CLI prints its path.
+A completed result returns without another solve. Keep the same build,
+solver, mesh, physical inputs, sampling, end time and device, including
+the GPU UUID. To extend the run, select a new output and supply an explicit
+initial state. A live writer, incompatible inputs or damaged required
+data stop the retry.
+
+In `artifacts/metadata.json`, `solver_resume.step` identifies the last
+accepted step from the previous attempt. On repeated restarts,
+`earlier_restart_steps` lists the older boundaries. The native transfer
+and representation counters start again after each boundary. An empty
+device cache can require another field evaluation on the first new step.
+The trace includes that cost.
 
 ### Zapis tylko magnetyzacji z wybranego etapu
 

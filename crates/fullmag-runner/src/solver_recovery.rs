@@ -52,6 +52,8 @@ struct Header {
     binary_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     script_slot: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier_restart_steps: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -68,7 +70,8 @@ pub struct CheckpointSource {
     pub sha256: String,
 }
 
-/// The published continuation carries only the new attempt's samples.
+/// Workers publish one attempt. A script includes earlier samples, with
+/// native transfer counters that restart after each saved boundary.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ResumeProvenance {
     previous_attempt_id: String,
@@ -77,6 +80,8 @@ pub(crate) struct ResumeProvenance {
     pub(crate) step: u64,
     time_s: f64,
     earlier_samples_included: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    earlier_restart_steps: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +249,14 @@ fn verified_slot(
     if header.owner != *owner
         || header.script_slot.unwrap_or((header.step % 2) as usize) != slot
         || header.build_sha256 != build_hash()
+        || header
+            .earlier_restart_steps
+            .iter()
+            .any(|&s| s == 0 || s >= header.step)
+        || header
+            .earlier_restart_steps
+            .windows(2)
+            .any(|w| w[0] >= w[1])
     {
         return Err(error("checkpoint identity, generation or build changed"));
     }
@@ -484,6 +497,13 @@ impl StepRecovery {
             &self.directory,
             SLOTS[script_slot.unwrap_or((step % 2) as usize)],
         )?;
+        let mut earlier_restart_steps = Vec::new();
+        if let Some(origin) = self.restored.get().filter(|r| r.earlier_samples_included) {
+            earlier_restart_steps.clone_from(&origin.earlier_restart_steps);
+            if origin.step < step {
+                earlier_restart_steps.push(origin.step);
+            }
+        }
         let header = serde_json::to_vec(&Header {
             owner: self.owner.clone(),
             execution_sha256: self.execution_sha256.clone(),
@@ -492,6 +512,7 @@ impl StepRecovery {
             time_s,
             binary_bytes: binary.len() as u64,
             script_slot,
+            earlier_restart_steps,
         })
         .map_err(error)?;
         if header.len() > HEADER_LIMIT {
@@ -594,6 +615,7 @@ impl StepRecovery {
             step: record.header.step,
             time_s: record.header.time_s,
             earlier_samples_included: self.script_outputs(),
+            earlier_restart_steps: record.header.earlier_restart_steps.clone(),
         });
         Ok(Some((
             record.header.step,
