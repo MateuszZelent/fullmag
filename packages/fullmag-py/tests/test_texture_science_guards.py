@@ -1,0 +1,177 @@
+"""Regression checks for scientific qualification and worker parameter routing."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+import json
+
+import numpy as np
+import pytest
+
+from fullmag.analysis.nonlinear_spectroscopy import BicoherenceConfig, compute_three_magnon_bicoherence
+from fullmag.analysis.textures.backaction import (
+    WaveguideControlRun,
+    align_waveguide_control_protocol,
+    analyze_moving_texture_scattering,
+)
+from fullmag.analysis.textures.worker import (
+    _driven_frc_analysis,
+    _driven_mode_analysis,
+    _result_to_api_v2_job_payload,
+    execute_texture_analysis_job,
+)
+
+
+def test_missing_angular_indices_cannot_confirm_three_magnon() -> None:
+    t = np.arange(2048) * 1e-12
+    f1, f2 = 9.765625e9, 14.6484375e9
+    signal = np.cos(2 * np.pi * f1 * t) + np.cos(2 * np.pi * f2 * t)
+    signal += np.cos(2 * np.pi * (f1 + f2) * t)
+    cfg = BicoherenceConfig(segment_samples=256, min_segments=4, surrogate_trials=0)
+    result = compute_three_magnon_bicoherence(t, signal, config=cfg)
+    assert result.detected_channels
+    assert not any(c.confirmed_3ms for c in result.detected_channels)
+    assert all(c.channel_kind == "phase_coupled_candidate" for c in result.detected_channels)
+
+
+def test_rejected_scattering_windows_do_not_produce_power() -> None:
+    t = np.arange(256) * 1e-12
+    signal = np.sin(2 * np.pi * 10e9 * t)
+    result = analyze_moving_texture_scattering(
+        times_s=t, incident_signal=signal, transmitted_signal=signal, reflected_signal=signal,
+        core_s_m=np.zeros_like(t), core_radius_m=10e-9, probe_positions_s_m=[0.0],
+        window_duration_s=64e-12, carrier_frequency_hz=10e9, carrier_half_bandwidth_hz=1e9,
+    )
+    assert result.windows
+    assert not any(w.accepted for w in result.windows)
+    assert result.sideband_power is None
+    assert result.sideband_ratio is None
+    assert result.frequency_transfer_matrix is None
+
+
+def test_force_attribution_needs_background_and_incident_controls() -> None:
+    t = np.arange(100) * 1e-11
+    runs = {
+        "W2": WaveguideControlRun(case_id="W2", times_s=t, trajectory_s_m=t),
+        "W4": WaveguideControlRun(case_id="W4", times_s=t, trajectory_s_m=2 * t),
+    }
+    out = align_waveguide_control_protocol(runs, core_initial_s_m=0, momentum_flux_balance_verified=True)
+    assert not out.magnonic_force_attributed
+    assert out.net_wave_velocity_s_m_s is not None
+
+
+def _trajectory(n: int = 128) -> dict:
+    return {"schema_version": "fullmag.skyrmion.v1", "samples": [
+        {"time_s": i * 1e-12, "x_m": 50e-9 + 1e-9 * np.sin(i * 0.2),
+         "y_m": 50e-9, "q": -1.0} for i in range(n)
+    ]}
+
+
+def test_worker_hilbert_and_driven_frc_are_real_and_strict_json() -> None:
+    job = {"operation": "bicoherence_3ms", "inline_payload": _trajectory(),
+           "parameters": {"compute_bicoherence": False, "hilbert": {"edge_trim_fraction": 0.03}}}
+    result = execute_texture_analysis_job(job)
+    assert len(result["summary"]["hilbert"]["envelope"]) == 128
+    assert "bicoherence_3ms" not in result
+    json.dumps(result, allow_nan=False)
+    job["parameters"] = {"compute_bicoherence": False, "driven_frc": {
+        "frequencies_hz": [1e9, 2e9, 3e9, 4e9, 5e9], "power_p": [1, 2, 3, 4, 5],
+        "power_definition": "normalized orbit area",
+    }}
+    result = execute_texture_analysis_job(job)
+    assert set(result["summary"]["driven_frc"]["point_stability"]) == {"unverified_no_floquet"}
+
+
+def test_floquet_overlay_requires_matching_source_and_frequency() -> None:
+    source = SimpleNamespace(source=SimpleNamespace(stage_id="orbit", manifest_meta={"physics_sha256": "a" * 64}))
+    frc = {"frequencies_hz": [1e9, 2e9, 3e9, 4e9, 5e9], "power_p": [1, 2, 3, 4, 5],
+           "power_definition": "normalized orbit area",
+           "floquet_overlay": {"source_orbit_stage_id": "orbit", "source_physics_sha256": "a" * 64,
+                               "points": [{"point_index": 1, "pump_frequency_hz": 2e9,
+                                           "max_growth_per_s": -10, "growth_sign_resolution_per_s": 1}]}}
+    result = _driven_frc_analysis({"driven_frc": frc}, source)
+    assert result["point_stability"][1] == "stable"
+    assert result["point_stability"][0] == "unverified_no_floquet"
+    assert result["floquet_provenance"]["qualification"] == "user_supplied_matching_provenance"
+    frc["floquet_overlay"]["points"][0]["pump_frequency_hz"] = 3e9
+    with pytest.raises(ValueError, match="frequencies"):
+        _driven_frc_analysis({"driven_frc": frc}, source)
+    frc["floquet_overlay"]["source_orbit_stage_id"] = "other"
+    with pytest.raises(ValueError, match="provenance"):
+        _driven_frc_analysis({"driven_frc": frc}, source)
+
+
+def test_missing_track_coordinates_are_gaps_not_zero_samples() -> None:
+    from fullmag.analysis.textures.pipeline import open_textures
+    result = open_textures(_trajectory())
+    broken = replace(result.tracks[0], unwrapped_m=None)
+    result = replace(result, tracks=(broken, *result.tracks[1:]))
+    payload = _result_to_api_v2_job_payload(result, operation="track")
+    assert len(payload["samples"]) == 127
+    assert payload["projection_gaps"][0]["reason"] == "missing_track_time_or_position"
+
+
+def test_measured_susceptibility_is_used_and_invalid_complex_shapes_rejected() -> None:
+    chi = {"real": [[[1, 0], [0, 1]]], "imag": [[[-1, 0], [0, -2]]]}
+    out = _driven_mode_analysis({"driven_response": {"frequencies_hz": [1e9],
+                                "susceptibility_tensor": chi}}, None, "exp_plus_i_omega_t")
+    assert len(out["circular_dichroism"]["d_cd"]) == 1
+    chi["imag"] = [[[1]]]
+    with pytest.raises(ValueError, match="matching shapes"):
+        _driven_mode_analysis({"driven_response": {"frequencies_hz": [1e9],
+                              "susceptibility_tensor": chi}}, None, "exp_plus_i_omega_t")
+
+def test_worker_three_magnon_qualification_preserves_drive_and_indices() -> None:
+    n, dt, segment = 512, 1e-12, 64
+    t = np.arange(n) * dt
+    df = 1 / (segment * dt)
+    f1, f2, fp = 3 * df, 7 * df, 10 * df
+    signal = np.cos(2 * np.pi * f1 * t) + np.cos(2 * np.pi * f2 * t) + np.cos(2 * np.pi * fp * t)
+    parameters = {"signal": signal.tolist(), "segment_samples": segment, "surrogate_trials": 0}
+    job = {"operation": "bicoherence_3ms", "inline_payload": _trajectory(n), "parameters": parameters}
+
+    def target_channel():
+        result = execute_texture_analysis_job(job)
+        json.dumps(result, allow_nan=False)
+        return next(c for c in result["bicoherence_3ms"]["detected_channels"]
+                    if abs(c["f_pump_hz"] - fp) < df / 4 and
+                    {round(c["f_1_hz"] / df), round(c["f_2_hz"] / df)} == {3, 7})
+
+    assert not target_channel()["confirmed_3ms"]
+    parameters["mode_m_by_frequency_hz"] = {str(f1): 1, str(f2): 1, str(fp): 2}
+    assert target_channel()["confirmed_3ms"]
+    parameters["mode_m_by_frequency_hz"][str(fp)] = 3
+    assert not target_channel()["confirmed_3ms"]
+    parameters["mode_m_by_frequency_hz"][str(fp)] = 2
+    parameters["drive_signal"] = (np.cos(2 * np.pi * f1 * t) + np.cos(2 * np.pi * f2 * t)).tolist()
+    parameters["drive_frequencies_hz"] = [f1, f2]
+    channel = target_channel()
+    assert not channel["confirmed_3ms"]
+    assert channel["channel_kind"] == "driven_harmonic_artifact"
+
+
+def test_scattering_qualification_is_per_frequency() -> None:
+    from fullmag.analysis.textures.scattering import WaveguideBranchSpec, analyze_waveguide_scattering
+    t = np.arange(1000) * 1e-12
+    planes_l = np.array([-100e-9, -75e-9, -40e-9])
+    planes_r = np.array([40e-9, 75e-9, 100e-9])
+    k = 30e6
+    f1, f2 = 10e9, 20e9
+    def signals(planes):
+        spatial = np.exp(-1j * k * planes)
+        return np.real(np.exp(2j * np.pi * f1 * t[:, None]) * spatial[None, :])
+    calibrated = WaveguideBranchSpec("n0", k, -k, modal_energy_flux_plus=1, modal_energy_flux_minus=1)
+    uncalibrated = WaveguideBranchSpec("n0", k, -k)
+    kwargs = dict(left_planes_m=planes_l, left_branch_signals=signals(planes_l),
+                  right_planes_m=planes_r, right_branch_signals=signals(planes_r), times_s=t,
+                  branches=[[calibrated], [uncalibrated]], target_frequencies_hz=[f1, f2])
+    reference = analyze_waveguide_scattering(**kwargs)
+    result = analyze_waveguide_scattering(**kwargs, empty_reference=reference)
+    assert result.absorption_identifiable_by_frequency.tolist() == [True, False]
+    assert not result.absorption_identifiable
+    assert result.transmission_power is not None
+    assert np.isfinite(result.transmission_power[0, 0])
+    assert np.isnan(result.transmission_power[1, 0])
+    zero = analyze_waveguide_scattering(**{**kwargs, "left_branch_signals": np.zeros_like(signals(planes_l))},
+                                        empty_reference=reference)
+    assert not np.any(zero.absorption_identifiable_by_frequency)
+    assert zero.quality_codes == ("no_excitation", "no_excitation")

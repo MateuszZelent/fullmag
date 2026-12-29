@@ -35,6 +35,7 @@ PointStabilityLiteral = Literal[
 ]
 ThreeMagnonChannelKindLiteral = Literal[
     "spontaneous_3ms_candidate",
+    "phase_coupled_candidate",
     "driven_harmonic_artifact",
 ]
 
@@ -749,8 +750,8 @@ def compute_three_magnon_bicoherence(
                 ch_kind: ThreeMagnonChannelKindLiteral = "driven_harmonic_artifact"
                 confirmed = False
             else:
-                ch_kind = "spontaneous_3ms_candidate"
-                confirmed = (ang_ok is not False)
+                confirmed = (ang_ok is True)
+                ch_kind = "spontaneous_3ms_candidate" if confirmed else "phase_coupled_candidate"
 
             candidates.append(
                 DetectedThreeMagnonChannel(
@@ -787,6 +788,11 @@ def compute_three_magnon_bicoherence(
             "rng_seed": cfg.rng_seed,
             "surrogate_trials": cfg.surrogate_trials,
             "dt_s": t_info.dt_s,
+            "drive_signal_supplied": drive_signal is not None,
+            "drive_frequencies_hz": drive_freqs,
+            "mode_indices_supplied": bool(mode_m_by_frequency_hz),
+            "multiple_comparison_threshold_95": fwer_95,
+            "surrogate_null_95": surrogate_95,
         },
     )
 

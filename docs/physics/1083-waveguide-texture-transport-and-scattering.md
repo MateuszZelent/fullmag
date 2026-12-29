@@ -106,6 +106,16 @@ Protokół przyczynowy zestawia sześć biegów: `W0` (pusty tor bez fali — dr
 ```
 
 Dla czystej sztywnej translacji $\mathbf{m}(\mathbf{r}, t) = \mathbf{m}_{\mathrm{rigid}}(\mathbf{r} - \mathbf{R}_c(t))$ zachodzi tożsamościowo $\delta\mathbf{m}_{\mathrm{def}}(\boldsymbol{\xi}, t) \equiv \mathbf{0}$, co eliminuje pozorny mod oddychający ($m = 0$) powstający w nieruchomym oknie laboratoryjnym. Okna czasowe, w których kontur tekstury wkracza w strefę przekrojów sondowych ($\lvert s(t) - s_p\rvert \le 2 r_{\mathrm{eq}}(t)$), są automatycznie odrzucane z estymacji stacjonarnego $T_{ba}(\omega), R_{ba}(\omega)$.
+Przypisanie siły magnonowej wymaga porównania trajektorii `W4` i `W2`,
+kalibracji padającej fali w `W1` z odniesieniem `W0`, kontroli bezpośredniego
+pola napędu przy rdzeniu i niezależnej weryfikacji bilansu strumienia pędu.
+Bez tych danych różnicę prędkości można raportować jako obserwablę kinematyczną.
+Okna odrzucone z powodu kolizji z sondą lub niepoprawnego rozdziału kierunków
+nie uczestniczą w estymacji mocy pasm bocznych. Gdy nie ma zaakceptowanych
+okien, moc i współczynnik pasm bocznych pozostają nieokreślone. Macierz
+transferu wymaga jawnego pasma wejściowego i normalizacji względem mocy
+padającej.
+
 
 ---
 

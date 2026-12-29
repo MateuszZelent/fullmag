@@ -108,9 +108,20 @@ def _result_to_api_v2_job_payload(
     tracks_v2: list[dict[str, Any]] = []
     events_v2: list[dict[str, Any]] = []
 
+    projection_gaps: list[dict[str, Any]] = []
+    valid_tracks = []
     for smp in res.tracks:
-        pos_w = list(smp.wrapped_m) if smp.wrapped_m is not None else [0.0, 0.0]
-        pos_u = list(smp.unwrapped_m) if smp.unwrapped_m is not None else pos_w
+        if (smp.time_s is None or not math.isfinite(smp.time_s) or smp.wrapped_m is None or
+            smp.unwrapped_m is None or not all(math.isfinite(v) for v in (*smp.wrapped_m, *smp.unwrapped_m))):
+            projection_gaps.append({"reason": "missing_track_time_or_position",
+                                    "first_missing_sequence": max(0, smp.sequence),
+                                    "last_missing_sequence": max(0, smp.sequence),
+                                    "t_begin_s": smp.time_s if smp.time_s is not None and math.isfinite(smp.time_s) else None,
+                                    "t_end_s": smp.time_s if smp.time_s is not None and math.isfinite(smp.time_s) else None})
+            continue
+        valid_tracks.append(smp)
+        pos_w = list(smp.wrapped_m)
+        pos_u = list(smp.unwrapped_m)
         samples_v2.append(
             {
                 "analysis_id": res.analysis_id or cache_key[:16],
@@ -134,7 +145,7 @@ def _result_to_api_v2_job_payload(
         )
 
     for tid in res.track_ids():
-        t_samples = [s for s in res.get_track(tid) if s.unwrapped_m is not None]
+        t_samples = [s for s in valid_tracks if s.track_id == tid]
         if not t_samples:
             continue
         ts_valid = [s.time_s for s in t_samples if s.time_s is not None]
@@ -165,18 +176,15 @@ def _result_to_api_v2_job_payload(
 
     for ev in res.events:
         ev_dict = ev.to_dict()
-        t_beg = (
-            float(ev.t_begin_s)
-            if ev.t_begin_s is not None and math.isfinite(ev.t_begin_s)
-            else 0.0
-        )
-        t_end = (
-            float(ev.t_end_s)
-            if ev.t_end_s is not None and math.isfinite(ev.t_end_s)
-            else t_beg
-        )
-        ev_dict["t_begin_s"] = t_beg
-        ev_dict["t_end_s"] = t_end
+        if (ev.t_begin_s is None or ev.t_end_s is None or not math.isfinite(ev.t_begin_s) or
+            not math.isfinite(ev.t_end_s) or ev.t_end_s < ev.t_begin_s):
+            projection_gaps.append({"reason": "missing_event_time",
+                                    "first_missing_sequence": max(0, ev.frame_begin_seq),
+                                    "last_missing_sequence": max(0, ev.frame_end_seq),
+                                    "t_begin_s": None, "t_end_s": None})
+            continue
+        ev_dict["t_begin_s"] = float(ev.t_begin_s)
+        ev_dict["t_end_s"] = float(ev.t_end_s)
         events_v2.append(ev_dict)
 
     return {
@@ -190,626 +198,733 @@ def _result_to_api_v2_job_payload(
         "planned_sample_count": len(res.frame_summaries),
         "recorded_sample_count": len(res.frame_summaries),
         "summary": {"operation": operation, "coverage": res.coverage},
-        "warnings": [],
+        "warnings": ["Some records lack physical times or positions and were omitted from the API projection."]
+                    if projection_gaps else [],
+        "projection_gaps": projection_gaps,
         "manifest": res.to_dict(include_records=False),
     }
 
 
+def _json_safe(value: Any) -> Any:
+    """Convert numerical results to strict JSON without inventing missing values."""
+    if isinstance(value, np.ndarray):
+        return _json_safe(value.tolist())
+    if isinstance(value, np.generic):
+        return _json_safe(value.item())
+    if isinstance(value, complex):
+        return {"real": _json_safe(value.real), "imag": _json_safe(value.imag)}
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _source_options(spec: Mapping[str, Any], src_input: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve the public support request or fail if the source cannot honor it."""
+    support = spec.get("support") or {}
+    if not isinstance(support, Mapping):
+        raise ValueError("support must be a mapping")
+    allowed = {"plane", "slice_mode", "slice_coordinate_m", "layer_index", "slab_thickness_m",
+               "region_id", "mask_id", "roi_bounds_m", "flip_normal"}
+    if set(support) - allowed:
+        raise ValueError(f"Unsupported support options: {sorted(set(support) - allowed)}")
+    if support.get("region_id") is not None or support.get("mask_id") is not None:
+        raise ValueError("ERR_CODE:unsupported_support: named regions and masks require resolved geometry")
+    mode = support.get("slice_mode", "auto")
+    if mode not in ("auto", "midplane", "coordinate", "layer_index"):
+        raise ValueError(f"ERR_CODE:unsupported_support: {mode} is not a single plane")
+    if support.get("slab_thickness_m") is not None:
+        raise ValueError("ERR_CODE:unsupported_support: slab averaging is not a single plane")
+    plane = spec.get("plane") or support.get("plane") or "auto"
+    if plane not in ("auto", "xy", "xz", "yz"):
+        raise ValueError("Invalid support plane")
+    layer = spec.get("layer", support.get("layer_index"))
+    coord = support.get("slice_coordinate_m")
+    if mode == "coordinate" and coord is None:
+        raise ValueError("Coordinate slice requires slice_coordinate_m")
+    if mode == "layer_index" and layer is None:
+        raise ValueError("Layer slice requires layer_index")
+    if coord is not None and (not math.isfinite(float(coord)) or layer is not None):
+        raise ValueError("Select either a finite slice_coordinate_m or a layer_index")
+    flip = support.get("flip_normal", False)
+    if not isinstance(flip, bool):
+        raise ValueError("flip_normal must be boolean")
+    roi = support.get("roi_bounds_m")
+    bounds = None
+    if roi is not None:
+        if not isinstance(roi, Mapping):
+            raise ValueError("roi_bounds_m must be a bounds object")
+        bounds = tuple(float(roi[k]) for k in ("u_min_m", "u_max_m", "v_min_m", "v_max_m"))
+        if not all(math.isfinite(v) for v in bounds) or bounds[0] >= bounds[1] or bounds[2] >= bounds[3]:
+            raise ValueError("Invalid roi_bounds_m")
+    requested = {"plane": plane, "layer": layer, "coordinate": coord,
+                 "flip": flip, "bounds": bounds, "mode": mode}
+    if isinstance(src_input, Mapping) and src_input.get("kind") in ("active_session_snapshot", "active_fem_snapshot"):
+        # Active snapshots are already sliced. Never silently reinterpret their geometry.
+        if plane != "auto" and src_input.get("plane") != plane:
+            raise ValueError("ERR_CODE:support_mismatch: snapshot plane differs from request")
+        if layer is not None and src_input.get("layer") != layer:
+            raise ValueError("ERR_CODE:support_mismatch: snapshot layer differs from request")
+        if coord is not None and not math.isclose(float(src_input.get("slice_coordinate_m", float("nan"))),
+                                                  float(coord), rel_tol=1e-10, abs_tol=1e-18):
+            raise ValueError("ERR_CODE:support_mismatch: snapshot coordinate differs from request")
+        if flip != bool(src_input.get("flip_normal", False)):
+            raise ValueError("ERR_CODE:support_mismatch: snapshot orientation differs from request")
+        if bounds is not None and tuple(src_input.get("roi_bounds_uv_m") or ()) != bounds:
+            raise ValueError("ERR_CODE:support_mismatch: snapshot ROI differs from request")
+        return {}, requested
+    options = {"plane": plane, "orientation_sign": -1 if flip else 1}
+    if spec.get("object_id"):
+        options["object_id"] = spec["object_id"]
+    if layer is not None:
+        options["layer"] = layer
+    if coord is not None:
+        options["slice_coordinate_m"] = coord
+    if bounds is not None:
+        options["roi_bounds_uv_m"] = bounds
+    return options, requested
+
+
+def _validate_resolved_support(support: TextureSupportV1, requested: Mapping[str, Any], object_id: str | None) -> None:
+    if object_id and support.object_id != object_id:
+        raise ValueError(f"ERR_CODE:object_mismatch: requested {object_id!r}, source contains {support.object_id!r}")
+    if requested["plane"] != "auto" and support.plane != requested["plane"]:
+        raise ValueError("ERR_CODE:support_mismatch: resolved plane differs from request")
+    if requested["layer"] is not None and support.layer_index != requested["layer"]:
+        raise ValueError("ERR_CODE:support_mismatch: resolved layer differs from request")
+    if requested["flip"] != (support.orientation_sign == -1):
+        raise ValueError("ERR_CODE:support_mismatch: resolved orientation differs from request")
+    if requested["bounds"] is not None and support.roi_bounds_uv_m != requested["bounds"]:
+        raise ValueError("ERR_CODE:support_mismatch: resolved ROI differs from request")
+    coord = requested["coordinate"]
+    if coord is not None and abs(support.slice_coordinate_m - float(coord)) > max(
+        support.characteristic_cell_size_m * 1e-6, 1e-18
+    ):
+        raise ValueError("ERR_CODE:support_mismatch: coordinate must match the resolved grid plane")
+
+
+def _selected_track(result: TextureResultV1, params: Mapping[str, Any]) -> tuple[str, list[Any]]:
+    ids = result.track_ids()
+    tid = params.get("track_id")
+    if tid is None:
+        if len(ids) != 1:
+            raise ValueError("ERR_CODE:track_selection_required: select one track_id")
+        tid = ids[0]
+    if tid not in ids:
+        raise ValueError(f"ERR_CODE:unknown_track: {tid!r}")
+    samples = list(result.get_track(str(tid)))
+    if params.get("segment_id") is not None:
+        samples = [s for s in samples if s.segment_id == params["segment_id"]]
+    elif len({s.segment_id for s in samples}) > 1:
+        raise ValueError("ERR_CODE:segment_selection_required: select a continuous segment_id")
+    if not samples:
+        raise ValueError("ERR_CODE:empty_track: selected track segment has no samples")
+    return str(tid), samples
+
+
+def _waveguide_from_parameters(params: Mapping[str, Any]) -> Any:
+    from .transport import (
+        CircularArcWaveguide, ConstrictedWaveguide, PolylineWaveguide, StraightWaveguide,
+    )
+    g = params.get("waveguide")
+    if not isinstance(g, Mapping):
+        raise ValueError("ERR_CODE:waveguide_geometry_required: provide measured waveguide geometry")
+    kind = g.get("kind", "polyline" if "centerline_points_m" in g else "straight")
+    if kind == "polyline":
+        return PolylineWaveguide(tuple(tuple(p) for p in g["centerline_points_m"]), float(g["width_m"]))
+    if kind == "arc":
+        return CircularArcWaveguide(tuple(g["center_m"]), float(g["radius_m"]),
+                                    float(g["start_angle_rad"]), float(g["arc_angle_rad"]), float(g["width_m"]))
+    if kind == "constricted":
+        return ConstrictedWaveguide(**{k: g[k] for k in (
+            "origin_m", "direction", "length_m", "nominal_width_m", "neck_width_m", "neck_s_m", "neck_length_m"
+        )})
+    if kind == "straight":
+        return StraightWaveguide(tuple(g["origin_m"]), tuple(g["direction"]),
+                                 float(g["length_m"]), float(g["width_m"]))
+    raise ValueError(f"Unsupported waveguide kind {kind!r}")
+
+
+def _control_analysis(params: Mapping[str, Any]) -> dict[str, Any] | None:
+    from .backaction import WaveguideControlRun, align_waveguide_control_protocol
+    controls = params.get("controls")
+    if controls is None:
+        return None
+    if not isinstance(controls, Mapping) or not controls:
+        raise ValueError("controls must map W0–W5 to measured runs")
+    runs = {}
+    array_fields = ("upstream_probe_signal", "downstream_probe_signal", "trajectory_s_m",
+                    "trajectory_u_m", "radii_m", "charges_q", "orientations_rad", "local_energy_j")
+    for key, raw in controls.items():
+        if key not in {"W0", "W1", "W2", "W3", "W4", "W5", "W1_trap"} or not isinstance(raw, Mapping):
+            raise ValueError("Invalid waveguide control case")
+        kwargs = {name: np.asarray(raw[name], dtype=np.float64) for name in array_fields if raw.get(name) is not None}
+        times = np.asarray(raw["times_s"], dtype=np.float64)
+        if times.ndim != 1 or len(times) < 3 or not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0):
+            raise ValueError(f"{key}: times_s must contain increasing finite samples")
+        if any(v.shape != times.shape or not np.all(np.isfinite(v)) for v in kwargs.values()):
+            raise ValueError(f"{key}: control signals must match times_s")
+        kwargs.update({name: raw[name] for name in (
+            "drive_frequency_hz", "drive_direction", "has_pinning_trap", "direct_drive_field_at_core_t"
+        ) if name in raw})
+        runs[key] = WaveguideControlRun(case_id=key, times_s=times, **kwargs)
+    aligned = align_waveguide_control_protocol(
+        runs, **{k: params[k] for k in ("core_initial_s_m", "upstream_probe_s_m", "group_velocity_m_s")
+                 if k in params},
+        # Verification must come from an independent momentum-flux calculation.
+        momentum_flux_balance_verified=False,
+    )
+    return {"times_s": aligned.times_s, "aligned_times_s": aligned.aligned_times_s,
+            "wave_arrival_time_s": aligned.wave_arrival_time_s, "present_cases": aligned.present_cases,
+            "background_subtracted_incident": aligned.background_subtracted_incident,
+            "net_wave_displacement_s_m": aligned.net_wave_displacement_s_m,
+            "net_wave_displacement_u_m": aligned.net_wave_displacement_u_m,
+            "net_wave_velocity_s_m_s": aligned.net_wave_velocity_s_m_s,
+            "magnonic_force_attributed": aligned.magnonic_force_attributed, "warnings": aligned.warnings}
+
+
+def _scattering_analysis(params: Mapping[str, Any]) -> dict[str, Any] | None:
+    from .scattering import WaveguideBranchSpec, analyze_waveguide_scattering
+    data = params.get("scattering")
+    if data is None:
+        return None
+    if not isinstance(data, Mapping):
+        raise ValueError("scattering must contain measured probe signals and dispersion")
+    from dataclasses import asdict
+
+    def analyze(measurement: Mapping[str, Any], reference: Any = None) -> Any:
+        raw_branches = measurement["branches"]
+        if raw_branches and isinstance(raw_branches[0], (list, tuple)):
+            branches = [[WaveguideBranchSpec(**dict(b)) for b in row] for row in raw_branches]
+        else:
+            branches = [WaveguideBranchSpec(**dict(b)) for b in raw_branches]
+        kwargs = {k: measurement[k] for k in (
+            "left_reference_m", "right_reference_m", "target_frequencies_hz", "incident_branch",
+            "min_incident_amplitude", "max_condition_number", "flux_normalized", "is_steady_state",
+            "all_propagating_channels_collected", "window"
+        ) if k in measurement}
+        # Flux normalization requires explicit modal flux values in the branch data.
+        kwargs.setdefault("flux_normalized", False)
+        kwargs.setdefault("all_propagating_channels_collected", False)
+        return analyze_waveguide_scattering(
+            left_planes_m=measurement["left_planes_m"], left_branch_signals=measurement["left_branch_signals"],
+            right_planes_m=measurement["right_planes_m"], right_branch_signals=measurement["right_branch_signals"],
+            times_s=measurement["times_s"], branches=branches, empty_reference=reference, **kwargs,
+        )
+
+    reference_data = data.get("empty_reference")
+    if reference_data is not None and not isinstance(reference_data, Mapping):
+        raise ValueError("empty_reference must be a measured scattering data object")
+    reference = analyze(reference_data) if reference_data is not None else None
+    return asdict(analyze(data, reference))
+
+
+def _moving_scattering_analysis(params: Mapping[str, Any]) -> dict[str, Any] | None:
+    data = params.get("moving_scattering")
+    if data is None:
+        return None
+    if not isinstance(data, Mapping):
+        raise ValueError("moving_scattering must contain measured signals and trajectory")
+    from dataclasses import asdict
+    from .backaction import analyze_moving_texture_scattering
+    return asdict(analyze_moving_texture_scattering(**dict(data)))
+
+
+def _complex_array(data: Mapping[str, Any], name: str) -> np.ndarray:
+    if not isinstance(data, Mapping) or "real" not in data or "imag" not in data:
+        raise ValueError(f"{name} requires real and imag arrays")
+    real, imag = np.asarray(data["real"], dtype=np.float64), np.asarray(data["imag"], dtype=np.float64)
+    if real.shape != imag.shape or not np.all(np.isfinite(real)) or not np.all(np.isfinite(imag)):
+        raise ValueError(f"{name} real and imag must have matching shapes and finite values")
+    return real + 1j * imag
+
+
+def _driven_mode_analysis(params: Mapping[str, Any], classification: dict[str, Any] | None,
+                          phasor: str) -> dict[str, Any]:
+    from dataclasses import asdict
+    from fullmag.analysis.textures_driven import (
+        LinearDriveResponseSlice, compute_circular_dichroism_spectrum,
+        compute_rf_selection_and_modal_diagnostics,
+    )
+    out: dict[str, Any] = {}
+    response = params.get("driven_response")
+    if response is not None:
+        if not isinstance(response, Mapping):
+            raise ValueError("driven_response must be an object")
+        if "susceptibility_tensor" in response:
+            cd = compute_circular_dichroism_spectrum(
+                frequencies_hz=response["frequencies_hz"],
+                susceptibility_tensor=_complex_array(response["susceptibility_tensor"], "susceptibility_tensor"),
+                phasor_convention=phasor)
+        else:
+            def drive_slice(raw: Mapping[str, Any]) -> LinearDriveResponseSlice:
+                return LinearDriveResponseSlice(
+                    frequencies_hz=raw["frequencies_hz"],
+                    excitation_field_a_per_m=tuple(raw["excitation_field_a_per_m"]),
+                    mean_magnetization_complex=_complex_array(raw["mean_magnetization_complex"], "mean_magnetization_complex"),
+                    equilibrium_id=raw.get("equilibrium_id"), equilibrium_sha256=raw.get("equilibrium_sha256"),
+                    phasor_convention=raw.get("phasor_convention", phasor),
+                    normalization=raw.get("normalization", "dimensionless_unit_m"))
+            dx, dy = drive_slice(response["drive_x"]), drive_slice(response["drive_y"])
+            if dx.phasor_convention != phasor or dy.phasor_convention != phasor:
+                raise ValueError("Paired drive phasor convention must match the request")
+            cd = compute_circular_dichroism_spectrum(drive_x=dx, drive_y=dy, phasor_convention=phasor)
+        out["circular_dichroism"] = asdict(cd)
+        if classification is not None and np.any(cd.valid_mask):
+            idx = int(np.nanargmax(np.abs(cd.d_cd)))
+            classification["circular_dichroism"] = {"frequencies_block_id": None,
+                "peak_d_cd": float(cd.d_cd[idx]), "peak_frequency_hz": float(cd.frequencies_hz[idx])}
+    diagnostics = params.get("rf_diagnostics")
+    if diagnostics is not None:
+        if classification is None:
+            raise ValueError("RF diagnostics require classified spatial modes and equilibrium")
+        if not isinstance(diagnostics, Mapping):
+            raise ValueError("rf_diagnostics must map mode_id to measured parameters")
+        modes = {str(m["mode_id"]): m for m in params["modes"]}
+        out["rf_diagnostics"] = {}
+        for mode_id, settings in diagnostics.items():
+            if mode_id not in modes or not isinstance(settings, Mapping):
+                raise ValueError(f"Unknown RF diagnostic mode {mode_id!r}")
+            mode = modes[mode_id]
+            kwargs = {k: settings[k] for k in ("alpha", "imaginary_frequency_hz", "q_top", "modal_energy_scale_j")
+                      if k in settings}
+            if "weights" in settings:
+                kwargs["weights"] = np.asarray(settings["weights"], dtype=np.float64)
+            if "antenna_profile" in settings:
+                kwargs["antenna_profile"] = _complex_array(settings["antenna_profile"], "antenna_profile")
+            diag = compute_rf_selection_and_modal_diagnostics(_complex_array(mode, "mode"),
+                frequency_hz=float(mode["frequency_hz"]), equilibrium_m0=np.asarray(params["equilibrium"], dtype=np.float64),
+                phasor_convention=phasor, **kwargs)
+            out["rf_diagnostics"][mode_id] = asdict(diag)
+    return out
+
+
+def _driven_frc_analysis(params: Mapping[str, Any], result: TextureResultV1) -> dict[str, Any] | None:
+    data = params.get("driven_frc")
+    if data is None:
+        return None
+    if not isinstance(data, Mapping):
+        raise ValueError("driven_frc must contain a measured continuation curve")
+    from dataclasses import asdict
+    from fullmag.analysis.nonlinear_spectroscopy import (
+        analyze_driven_frc_backbone, FloquetPointOverlay, FloquetStabilityOverlay,
+    )
+    if data.get("floquet_path") is not None:
+        raise ValueError("Floquet paths are not accepted; supply authorized Floquet points with provenance")
+    overlay = None
+    raw_overlay = data.get("floquet_overlay")
+    if raw_overlay is not None:
+        if not isinstance(raw_overlay, Mapping):
+            raise ValueError("floquet_overlay must contain source identity and points")
+        stage = raw_overlay.get("source_orbit_stage_id")
+        digest = raw_overlay.get("source_physics_sha256")
+        if (not result.source.stage_id or not result.source.manifest_meta.get("physics_sha256") or
+            stage != result.source.stage_id or digest != result.source.manifest_meta["physics_sha256"]):
+            raise ValueError("Floquet overlay does not match source stage and physics provenance")
+        freqs = np.asarray(data["frequencies_hz"], dtype=np.float64)
+        points = []
+        seen = set()
+        for raw in raw_overlay["points"]:
+            index = raw["point_index"]
+            growth = float(raw["max_growth_per_s"])
+            resolution = float(raw["growth_sign_resolution_per_s"])
+            freq = float(raw["pump_frequency_hz"])
+            if (isinstance(index, bool) or not isinstance(index, int) or index < 0 or index >= len(freqs)
+                or index in seen or not all(math.isfinite(v) for v in (growth, resolution, freq))
+                or resolution <= 0 or not np.isclose(freqs[index], freq, rtol=1e-8, atol=1e-3)):
+                raise ValueError("Floquet points must match unique continuation indices and frequencies with positive resolution")
+            seen.add(index)
+            stability = "unresolved_within_band" if abs(growth) <= resolution else ("unstable" if growth > 0 else "stable")
+            points.append(FloquetPointOverlay(index, freq, growth, resolution, stability))
+        if not points:
+            raise ValueError("Floquet overlay requires at least one measured point")
+        overlay = FloquetStabilityOverlay(stage, digest, tuple(points), ())
+    curve = analyze_driven_frc_backbone(frequencies_hz=data["frequencies_hz"], power_p=data["power_p"],
+                                       power_definition=data["power_definition"], floquet_overlay=overlay)
+    out = asdict(curve)
+    out["floquet_provenance"] = None if overlay is None else {
+        "source_orbit_stage_id": overlay.source_orbit_stage_id,
+        "source_physics_sha256": overlay.source_physics_sha256,
+        "qualification": "user_supplied_matching_provenance",
+        "crossings": [asdict(c) for c in overlay.crossings],
+    }
+    return out
+
+
+def _hilbert_analysis(params: Mapping[str, Any], ts: np.ndarray, signal: np.ndarray) -> dict[str, Any] | None:
+    options = params.get("hilbert")
+    if options is None:
+        return None
+    if not isinstance(options, Mapping):
+        raise ValueError("hilbert must be an options object")
+    from dataclasses import asdict
+    from fullmag.analysis.nonlinear_spectroscopy import compute_hilbert_instantaneous_frequency
+    kwargs = {k: options[k] for k in ("min_amplitude_rel", "edge_trim_fraction", "detrend_mean",
+              "fit_slavin_tiberkevich", "power_scale", "power_definition") if k in options}
+    return asdict(compute_hilbert_instantaneous_frequency(ts, signal, **kwargs))
+
+
+def _classify_modes(params: Mapping[str, Any], result: TextureResultV1, phasor: str, cache_key: str) -> dict[str, Any] | None:
+    from fullmag.analysis.topological_modes import TopologicalModeConfig, TopologicalModeInput, classify_topological_modes
+    if "equilibrium" not in params or not params.get("modes"):
+        return None
+    raw_config = params.get("classifier_config") or {}
+    if not isinstance(raw_config, Mapping):
+        raise ValueError("classifier_config must be an object")
+    settings = dict(raw_config)
+    if "phasor_convention" in settings and settings["phasor_convention"] != phasor:
+        raise ValueError("Classifier phasor convention must match the request")
+    settings["phasor_convention"] = phasor
+    center_mode = settings.get("center_mode", "auto_core")
+    center = settings.get("center_xy_m")
+    if center_mode == "auto_core":
+        if center is not None:
+            raise ValueError("Explicit center_xy_m requires center_mode=manual")
+        if params.get("track_id") is not None:
+            _, track = _selected_track(result, params)
+            fid = params.get("frame_id") or track[-1].frame_id
+            matched = [s for s in track if s.frame_id == fid and s.unwrapped_m is not None]
+            if len(matched) != 1:
+                raise ValueError("ERR_CODE:unknown_frame: selected track is absent in requested frame")
+            center = matched[0].unwrapped_m
+        elif len(result.track_ids()) > 1:
+            raise ValueError("ERR_CODE:track_selection_required: select one track_id for mode classification")
+        elif result.track_ids():
+            track = result.get_track(result.track_ids()[0])
+            fid = params.get("frame_id") or track[-1].frame_id
+            matched = [s for s in track if s.frame_id == fid and s.unwrapped_m is not None]
+            if len(matched) != 1:
+                raise ValueError("ERR_CODE:unknown_frame: selected track is absent in requested frame")
+            center = matched[0].unwrapped_m
+    settings["center_xy_m"] = center
+    cfg = TopologicalModeConfig(**settings)
+    modes = [
+        TopologicalModeInput(mode_id=str(m["mode_id"]), frequency_hz=float(m["frequency_hz"]),
+                             mode_field=np.asarray(m["real"], dtype=np.float64) +
+                             1j * np.asarray(m["imag"], dtype=np.float64),
+                             source_kind=m.get("source_kind", "modal_eigen"))
+        for m in params["modes"]
+    ]
+    cls = classify_topological_modes(modes, equilibrium=np.asarray(params["equilibrium"], dtype=np.float64),
+                                     x_coords_m=np.asarray(params["x_coords_m"], dtype=np.float64),
+                                     y_coords_m=np.asarray(params["y_coords_m"], dtype=np.float64), config=cfg)
+    inv = cls.texture_invariants
+    return {
+        "schema_version": "topological_modes.v1", "cache_key": cache_key, "phasor_convention": phasor,
+        "texture_invariants": {"q": inv.Q, "trust": inv.trust, "polarity": inv.P, "circulation": inv.C,
+                               "winding": inv.W, "helicity_rad": inv.helicity_rad, "texture_class": inv.texture_class,
+                               "center_xy_m": inv.center_xy_m, "core_radius_m": inv.core_radius_m,
+                               "core_local_energy_j": inv.core_local_energy_j, "multi_core_detected": inv.multi_core_detected},
+        "modes": [{"mode_id": m.mode_id, "frequency_hz": m.frequency_hz, "n_r": m.n_r, "m": m.m,
+                   "m_lab_plus": m.m_lab_plus, "m_lab_minus": m.m_lab_minus, "n_z": m.n_z,
+                   "rotary_sense": m.rotary_sense, "purity": m.purity, "rotary_asymmetry": m.rotary_asymmetry,
+                   "classification_confidence": m.classification_confidence, "classification_status": m.classification_status,
+                   "core_localization_eta": m.core_localization_eta,
+                   "top_harmonics": [{"m": h.m, "weight": h.weight} for h in m.top_harmonics],
+                   "radial_nodes_m": m.radial_nodes_m} for m in cls.modes],
+        "doublets": [{"n_r": d.n_r, "abs_m": d.abs_m, "mode_plus_id": d.mode_plus_id,
+                      "mode_minus_id": d.mode_minus_id, "splitting_hz": d.splitting_hz} for d in cls.doublets],
+        "circular_dichroism": None, "warnings": cls.warnings,
+    }
+
+
 def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
-    """Execute any of the 8 API v2 texture analysis operations + ``export_pptx``."""
+    """Execute a source-bound texture analysis. Unsupported measurements fail explicitly."""
     op = str(spec.get("operation") or spec.get("job_kind") or "track")
     if op not in SUPPORTED_JOB_OPERATIONS:
-        raise ValueError(f"Unsupported worker operation {op!r}; expected one of {SUPPORTED_JOB_OPERATIONS}")
-
+        raise ValueError(f"Unsupported worker operation {op!r}")
     params = dict(spec.get("parameters") or {})
     cfg = TextureConfigV1.from_dict(spec.get("config") or params.get("config"))
     cache_key = str(spec.get("cache_key") or "")
     phasor = str(spec.get("phasor_convention") or params.get("phasor_convention") or "exp_plus_i_omega_t")
-
     if op == "export_pptx":
-        from fullmag.analysis.pptx_report import (
-            PptxReportConfig,
-            UiCaptureAttachment,
-            export_topological_excitation_pptx,
-            verify_pptx_integrity,
-        )
-        from fullmag.analysis.topological_modes import (
-            ClassifiedTopologicalMode,
-            EquilibriumTextureInvariants,
-            GyroscopicDoublet,
-            HarmonicContribution,
-            TopologicalModeClassificationResult,
-        )
+        from .report_job import export_texture_report
+        return export_texture_report(spec)
 
-        out_pptx_raw = spec.get("output_path") or spec.get("staging_pptx_path")
-        if not isinstance(out_pptx_raw, str) or ".." in Path(out_pptx_raw).parts:
-            raise ValueError(f"Invalid or unsafe PPTX output path: {out_pptx_raw!r}")
-        theme = str(spec.get("theme") or params.get("theme") or "publication_light")
-        title = str(spec.get("title") or params.get("title") or "Magnetic Textures Report")
-        raw_manifest = spec.get("manifest") or params.get("manifest") or {}
-        manifest_map = dict(raw_manifest) if isinstance(raw_manifest, Mapping) else {}
-
-        ui_attachments: list[UiCaptureAttachment] = []
-        for idx, item in enumerate(spec.get("ui_captures") or ()):
-            if not isinstance(item, Mapping):
-                continue
-            p_bytes: bytes | None = None
-            if item.get("path"):
-                c_path = Path(str(item["path"]))
-                if ".." in c_path.parts:
-                    raise ValueError(f"Unsafe ui_capture path: {c_path}")
-                p_bytes = c_path.read_bytes()
-            ui_attachments.append(
-                UiCaptureAttachment(
-                    slot_id=str(item.get("slot_id", f"ui_{idx}")),
-                    label=str(item.get("label", "UI view")),
-                    png_bytes=p_bytes,
-                    png_base64=item.get("png_base64"),
-                    sha256=item.get("sha256"),
-                    target_mode_id=item.get("target_mode_id"),
-                )
-            )
-
-        mc_raw = manifest_map.get("mode_classification")
-        ti_raw = mc_raw.get("texture_invariants") if isinstance(mc_raw, Mapping) else None
-        inv = EquilibriumTextureInvariants(
-            Q=float(ti_raw.get("q", -1.0)) if isinstance(ti_raw, Mapping) else -1.0,
-            trust=str(ti_raw.get("trust", "qualified")) if isinstance(ti_raw, Mapping) else "qualified",  # type: ignore[arg-type]
-            P=int(ti_raw.get("polarity", -1)) if isinstance(ti_raw, Mapping) else -1,
-            C=int(ti_raw.get("circulation", 1)) if isinstance(ti_raw, Mapping) else 1,
-            W=int(ti_raw.get("winding", 1)) if isinstance(ti_raw, Mapping) else 1,
-            helicity_rad=float(ti_raw.get("helicity_rad", 0.0)) if isinstance(ti_raw, Mapping) else 0.0,
-            texture_class=str(ti_raw.get("texture_class", "neel_skyrmion")) if isinstance(ti_raw, Mapping) else "neel_skyrmion",
-            center_xy_m=(
-                (float(ti_raw["center_xy_m"][0]), float(ti_raw["center_xy_m"][1]))
-                if isinstance(ti_raw, Mapping) and isinstance(ti_raw.get("center_xy_m"), (list, tuple)) and len(ti_raw["center_xy_m"]) >= 2
-                else (50e-9, 50e-9)
-            ),
-            core_radius_m=float(ti_raw.get("core_radius_m", 12e-9)) if isinstance(ti_raw, Mapping) else 12e-9,
-            core_local_energy_j=(
-                float(ti_raw["core_local_energy_j"])
-                if isinstance(ti_raw, Mapping) and ti_raw.get("core_local_energy_j") is not None
-                else None
-            ),
-            multi_core_detected=bool(ti_raw.get("multi_core_detected", False)) if isinstance(ti_raw, Mapping) else False,
-            secondary_core_distance_m=None,
-        )
-
-        modes_list: list[ClassifiedTopologicalMode] = []
-        raw_modes = mc_raw.get("modes") if isinstance(mc_raw, Mapping) else None
-        if isinstance(raw_modes, (list, tuple)) and raw_modes:
-            for idx_m, rm in enumerate(raw_modes):
-                if not isinstance(rm, Mapping):
-                    continue
-                m_val = int(rm.get("m", -1))
-                top_h = tuple(
-                    HarmonicContribution(m=int(h["m"]), weight=float(h["weight"]))
-                    for h in (rm.get("top_harmonics") or [{"m": m_val, "weight": 1.0}])
-                    if isinstance(h, Mapping) and "m" in h and "weight" in h
-                )
-                hw = {h.m: h.weight for h in top_h} or {m_val: 1.0}
-                modes_list.append(
-                    ClassifiedTopologicalMode(
-                        mode_id=str(rm.get("mode_id", f"mode-{idx_m}")),
-                        frequency_hz=float(rm.get("frequency_hz", 1.25e9)),
-                        source_kind="eigenmode",
-                        n_r=int(rm.get("n_r", 0)),
-                        m=m_val,
-                        m_lab_plus=int(rm.get("m_lab_plus", m_val + 1)),
-                        m_lab_minus=int(rm.get("m_lab_minus", m_val - 1)),
-                        n_z=int(rm["n_z"]) if rm.get("n_z") is not None else None,
-                        rotary_sense=str(rm.get("rotary_sense", "ccw")),  # type: ignore[arg-type]
-                        purity=float(rm.get("purity", 0.98)),
-                        rotary_asymmetry=float(rm.get("rotary_asymmetry", 0.96)),
-                        classification_confidence=float(rm.get("classification_confidence", 0.98)),
-                        classification_status=str(rm.get("classification_status", "classified")),  # type: ignore[arg-type]
-                        core_localization_eta=float(rm.get("core_localization_eta", 0.84)),
-                        ring_coverage=1.0,
-                        outside_roi_energy_fraction=0.02,
-                        top_harmonics=top_h,
-                        harmonic_weights=hw,
-                        radial_nodes_m=tuple(float(v) for v in (rm.get("radial_nodes_m") or ())),
-                    )
-                )
-        if not modes_list:
-            conj = phasor == "exp_minus_i_omega_t"
-            modes_list.append(
-                ClassifiedTopologicalMode(
-                    mode_id="mode-0",
-                    frequency_hz=1.25e9,
-                    source_kind="eigenmode",
-                    n_r=0,
-                    m=-1,
-                    m_lab_plus=0,
-                    m_lab_minus=-2,
-                    n_z=None,
-                    rotary_sense="cw" if conj else "ccw",
-                    purity=0.98,
-                    rotary_asymmetry=-0.96 if conj else 0.96,
-                    classification_confidence=0.98,
-                    classification_status="classified",
-                    core_localization_eta=0.84,
-                    ring_coverage=1.0,
-                    outside_roi_energy_fraction=0.02,
-                    top_harmonics=(HarmonicContribution(m=-1, weight=0.98), HarmonicContribution(m=1, weight=0.02)),
-                    harmonic_weights={-1: 0.98, 1: 0.02},
-                    radial_nodes_m=(),
-                )
-            )
-
-        doublets_list: list[GyroscopicDoublet] = []
-        raw_doublets = mc_raw.get("doublets") if isinstance(mc_raw, Mapping) else None
-        if isinstance(raw_doublets, (list, tuple)):
-            mode_freq_by_id = {m.mode_id: m.frequency_hz for m in modes_list}
-            for rd in raw_doublets:
-                if not isinstance(rd, Mapping):
-                    continue
-                mp_id = str(rd.get("mode_plus_id", "mode-1"))
-                mm_id = str(rd.get("mode_minus_id", "mode-0"))
-                fp = mode_freq_by_id.get(mp_id, 2.85e9)
-                fm_hz = mode_freq_by_id.get(mm_id, 1.25e9)
-                doublets_list.append(
-                    GyroscopicDoublet(
-                        n_r=int(rd.get("n_r", 0)),
-                        abs_m=int(rd.get("abs_m", 1)),
-                        n_z=None,
-                        mode_plus_id=mp_id,
-                        mode_minus_id=mm_id,
-                        frequency_plus_hz=fp,
-                        frequency_minus_hz=fm_hz,
-                        splitting_hz=float(rd.get("splitting_hz", abs(fp - fm_hz))),
-                    )
-                )
-
-        mode_res = TopologicalModeClassificationResult(
-            schema_version="topological_modes.v1",
-            cache_key=cache_key or str(manifest_map.get("cache_key") or "pptx-export-v1"),
-            phasor_convention=phasor,  # type: ignore[arg-type]
-            discretization="fdm",
-            texture_invariants=inv,
-            modes=tuple(modes_list),
-            doublets=tuple(doublets_list),
-            r_range_m=(0.0, max(50e-9, 3.0 * inv.core_radius_m)),
-            provenance={
-                "requested_config": {
-                    "m_max": 6,
-                    "n_r": 48,
-                    "n_phi": 96,
-                    "purity_threshold": 0.65,
-                    "device": "auto",
-                },
-                "resolved_execution": {"device": "cpu"},
-            },
-            warnings=(),
-        )
-        pptx_cfg = PptxReportConfig(
-            theme=theme,  # type: ignore[arg-type]
-            overwrite=bool(spec.get("overwrite", True)),
-        )
-        study_meta = dict(manifest_map)
-        study_meta.setdefault("study_name", title)
-        receipt = export_topological_excitation_pptx(
-            output_path=Path(out_pptx_raw),
-            mode_result=mode_res,
-            ui_capture_attachments=ui_attachments,
-            study_metadata=study_meta,
-            config=pptx_cfg,
-        )
-        audit = verify_pptx_integrity(receipt.output_path)
-        prov_sum = receipt.plot_provenance_summary if isinstance(receipt.plot_provenance_summary, Mapping) else {}
-        return {
-            "ok": bool(audit.verified_zip_integrity),
-            "op": "run_job",
-            "operation": "export_pptx",
-            "output_path": str(receipt.output_path),
-            "sha256": receipt.sha256,
-            "slide_count": receipt.slide_count,
-            "notes_count": receipt.notes_count,
-            "embedded_image_count": receipt.embedded_image_count,
-            "data_render_count": int(prov_sum.get("data_render", receipt.embedded_image_count - len(ui_attachments))),
-            "ui_capture_count": int(prov_sum.get("ui_capture", len(ui_attachments))),
-            "warnings": list(receipt.warnings),
-        }
-
-    # Resolve source input (file path or inline payload)
     src_path_raw = spec.get("source_path")
-    inline_payload = spec.get("inline_payload")
     if src_path_raw is not None:
         if not isinstance(src_path_raw, str) or ".." in Path(src_path_raw).parts:
             raise ValueError(f"Invalid or unsafe source_path: {src_path_raw!r}")
         src_input: Any = Path(src_path_raw).resolve()
-    elif inline_payload is not None:
-        src_input = inline_payload
+    elif spec.get("inline_payload") is not None:
+        src_input = spec["inline_payload"]
     else:
-        raise ValueError("Job request requires either 'source_path' or 'inline_payload'")
+        raise ValueError("Job request requires either source_path or inline_payload")
+    out_path = spec.get("output_path")
+    if out_path is not None and ".." in Path(str(out_path)).parts:
+        raise ValueError("Unsafe output_path")
 
-    out_path_raw = spec.get("output_path")
-    if out_path_raw is not None and ".." in Path(str(out_path_raw)).parts:
-        raise ValueError(f"Unsafe output_path: {out_path_raw!r}")
-
-    if isinstance(src_input, Mapping) and src_input.get("time_kind") == "assumed_1ps":
-        if op in ("track", "collective", "waveguide", "thiele_fit", "bicoherence_3ms"):
-            raise ValueError("ERR_CODE:assumed_time_forbidden:assumed_1ps cannot produce physical velocities or Hz spectra")
+    source_kwargs, requested_support = _source_options(spec, src_input)
+    stage_id = spec.get("stage_id")
+    dataset_id = spec.get("dataset_id")
 
     if op == "detect":
-        stream = open_texture_source(
-            src_input,
-            stage_id=spec.get("stage_id"),
-            dataset=spec.get("dataset_id"),
-            plane=spec.get("plane", "xy"),
-            layer=spec.get("layer"),
-        )
-        first_f = next(iter(stream))
-        f_res = detect_textures(first_f, config=cfg)
-        return {
-            "ok": True,
-            "op": "run_job",
-            "job_kind": "detect",
-            "operation": "detect",
-            "frame_summary": f_res.to_summary_dict(),
-            "detections": [d.to_dict(include_contours=True) for d in f_res.detections],
-            "detection_count": len(f_res.detections),
-            "tracks": [],
-            "samples": [],
-            "events": [],
-            "raw_blocks": [],
-            "summary": f_res.to_summary_dict(),
-            "warnings": [],
-        }
+        stream = open_texture_source(src_input, stage_id=stage_id, dataset=dataset_id, **source_kwargs)
+        _validate_resolved_support(stream.support, requested_support, spec.get("object_id"))
+        f_res = detect_textures(next(iter(stream)), config=cfg)
+        return _json_safe({"ok": True, "op": "run_job", "job_kind": op, "operation": op,
+                           "frame_summary": f_res.to_summary_dict(),
+                           "detections": [d.to_dict(include_contours=True) for d in f_res.detections],
+                           "detection_count": len(f_res.detections), "tracks": [], "samples": [],
+                           "events": [], "raw_blocks": [], "summary": f_res.to_summary_dict(), "warnings": [],
+                           "planned_sample_count": 1, "recorded_sample_count": 1, "is_complete": True,
+                           "gaps": [], "manifest": {"support": stream.support.to_dict()}})
 
-    # Load or run causal tracking for trajectory-based operations
-    if op == "track" and (out_path_raw is not None or bool(spec.get("persist", False))):
-        tex_res = track_textures(
-            src_input,
-            config=cfg,
-            output_path=out_path_raw,
-            persist=True,
-            chunk_size=int(spec.get("chunk_size", 32)),
-            resume=bool(spec.get("resume", False)),
-            stage_id=spec.get("stage_id"),
-            dataset=spec.get("dataset_id"),
-            plane=spec.get("plane", "xy"),
-            layer=spec.get("layer"),
-        )
+    # Legacy trajectory reports have no field support to reslice. The caller may
+    # assign their object identity when importing, while the original file hash
+    # and path remain in provenance.
+    legacy = None
+    if isinstance(src_input, Path) and src_input.suffix.lower() == ".json" and src_input.is_file():
+        payload = json.loads(src_input.read_text(encoding="utf-8"))
+        if payload.get("schema") == "fullmag.skyrmion.v1":
+            from .sources import import_skyrmion_v1_report
+            legacy = import_skyrmion_v1_report(src_input, object_id=spec.get("object_id") or "default")
+    elif isinstance(src_input, Mapping) and src_input.get("schema") == "fullmag.skyrmion.v1":
+        from .sources import import_skyrmion_v1_report
+        legacy = import_skyrmion_v1_report(src_input, object_id=spec.get("object_id") or "default")
+    if legacy is not None:
+        tex_res = legacy
+        if op == "track" and (out_path is not None or spec.get("persist")):
+            if out_path is None:
+                raise ValueError("Persisting a legacy trajectory requires output_path")
+            from .storage import save_texture_result
+            from .storage import load_texture_result
+            saved_path = save_texture_result(tex_res, out_path)
+            tex_res = load_texture_result(saved_path)
+    elif op == "track" and (out_path is not None or spec.get("persist")):
+        tex_res = track_textures(src_input, config=cfg, output_path=out_path, persist=True,
+                                 chunk_size=int(spec.get("chunk_size", 32)), resume=bool(spec.get("resume", False)),
+                                 stage_id=stage_id, dataset=dataset_id, **source_kwargs)
     else:
-        tex_res = open_textures(
-            src_input,
-            stage_id=spec.get("stage_id"),
-            dataset_id=spec.get("dataset_id"),
-            config=cfg,
-        )
+        tex_res = open_textures(src_input, stage_id=stage_id, dataset_id=dataset_id, config=cfg, **source_kwargs)
 
-    has_assumed_time = (
-        tex_res.provenance.get("time_kind") == "assumed_1ps"
-        or any(f.time_kind == "assumed_1ps" for f in tex_res.frame_summaries)
-    )
-    if has_assumed_time and op in ("track", "collective", "waveguide", "thiele_fit", "bicoherence_3ms"):
-        raise ValueError("ERR_CODE:assumed_time_forbidden:assumed_1ps cannot produce physical velocities or Hz spectra")
+    _validate_resolved_support(tex_res.support, requested_support, spec.get("object_id"))
+    overrides = params.get("overrides") or []
+    if overrides:
+        from .events import apply_event_assignment_override
+        for override in overrides:
+            tex_res = apply_event_assignment_override(tex_res, **dict(override))
+
+    if any(f.time_kind == "assumed_1ps" for f in tex_res.frame_summaries) and op in (
+        "track", "collective", "waveguide", "thiele_fit", "bicoherence_3ms"
+    ):
+        raise ValueError("ERR_CODE:assumed_time_forbidden: assumed_1ps cannot produce physical velocities or Hz spectra")
 
     base = _result_to_api_v2_job_payload(tex_res, operation=op, cache_key=cache_key)
-    base["ok"] = True
-    base["op"] = "run_job"
-    base["job_kind"] = op
-    base["operation"] = op
-
+    planned = tex_res.coverage.get("planned_sample_count", tex_res.coverage.get("planned_frames"))
+    recorded = len(tex_res.frame_summaries)
+    projection_gaps = base.pop("projection_gaps", [])
+    source_gaps = []
+    for gap in tex_res.gaps:
+        seq = gap.get("sequence")
+        if seq is not None:
+            source_gaps.append({"first_missing_sequence": max(0, int(seq)), "last_missing_sequence": max(0, int(seq)),
+                                "t_begin_s": gap.get("time_s"), "t_end_s": gap.get("time_s"),
+                                "reason": ",".join(gap.get("reason_codes") or []) or "source_gap"})
+        elif "first_missing_sequence" in gap and "last_missing_sequence" in gap:
+            source_gaps.append(dict(gap))
+        else:
+            base["warnings"].append("Source gap has no sequence bounds; see manifest coverage.")
+    base.update(ok=True, op="run_job", job_kind=op, operation=op,
+                planned_sample_count=planned if planned is not None else (recorded if tex_res.complete else None),
+                recorded_sample_count=recorded, is_complete=bool(tex_res.complete and not projection_gaps),
+                gaps=[*source_gaps, *projection_gaps])
+    if not tex_res.complete:
+        base["warnings"].append("Analysis source is incomplete; derived results may cover only recorded samples.")
     if op == "track":
-        return base
+        return _json_safe(base)
 
     if op == "lattice":
-        from fullmag.analysis.textures.lattice import LatticeAnalysisConfig, analyze_lattice
-
-        first_fid = tex_res.frame_summaries[0].frame_id if tex_res.frame_summaries else ""
-        dets0 = tex_res.detections_for_frame(first_fid) if first_fid else tex_res.detections
-        lat_res = analyze_lattice(dets0, config=LatticeAnalysisConfig())
-        base["summary"] = {
-            "operation": "lattice",
-            "site_count": int(lat_res.site_count),
-            "resolved_symmetry": str(lat_res.resolved_symmetry),
-            "mean_psi6_abs": float(lat_res.psi6_mean_of_modulus),
-            "global_psi6_abs": float(lat_res.psi6_modulus_of_mean),
-            "mean_psi4_abs": float(lat_res.psi4_mean_of_modulus),
-            "bulk_defect_count": len(lat_res.bulk_disclinations),
-            "dislocation_57_count": len(lat_res.dislocation_pairs_5_7),
-        }
-        return base
+        from .lattice import analyze_lattice
+        frame_id = params.get("frame_id")
+        if frame_id is None:
+            if not tex_res.frame_summaries:
+                raise ValueError("ERR_CODE:empty_source: no frames for lattice analysis")
+            frame_id = tex_res.frame_summaries[0].frame_id
+        if frame_id not in {f.frame_id for f in tex_res.frame_summaries}:
+            raise ValueError(f"ERR_CODE:unknown_frame: {frame_id!r}")
+        lat = analyze_lattice(tex_res, frame_id=frame_id)
+        base["summary"] = {"operation": op, "frame_id": frame_id, "site_count": lat.site_count,
+                           "resolved_symmetry": lat.resolved_symmetry, "mean_psi6_abs": lat.psi6_mean_of_modulus,
+                           "global_psi6_abs": lat.psi6_modulus_of_mean, "mean_psi4_abs": lat.psi4_mean_of_modulus,
+                           "global_psi4_abs": lat.psi4_modulus_of_mean,
+                           "bulk_defect_count": len(lat.bulk_disclinations),
+                           "dislocation_57_count": len(lat.dislocation_pairs_5_7),
+                           "site_ids": lat.site_ids, "positions_m": lat.positions_m,
+                           "coordination_numbers": lat.coordination_numbers,
+                           "psi4_local": lat.psi4_local, "psi6_local": lat.psi6_local,
+                           "is_boundary": lat.is_boundary,
+                           "edges": [{"source_id": b.source_id, "target_id": b.target_id,
+                                      "displacement_m": b.displacement_m, "distance_m": b.distance_m,
+                                      "image_shift": b.image_shift} for row in lat.neighbors for b in row],
+                           "neighbors": [[b.target_id for b in row] for row in lat.neighbors]}
+        return _json_safe(base)
 
     if op == "collective":
-        from fullmag.analysis.textures.collective import decompose_population_motion
-
-        decomp = decompose_population_motion(tex_res.tracks)
-        base["summary"] = {
-            "operation": "collective",
-            "frame_count": int(len(decomp.times_s)),
-            "common_track_count": int(decomp.common_id_count),
-            "drift_displacement_m": decomp.drift_m[-1].tolist() if len(decomp.drift_m) > 0 else [0.0, 0.0],
-        }
-        return base
+        from .collective import CollectiveSpectrumConfig, analyze_collective_modes, decompose_population_motion
+        dec = decompose_population_motion(tex_res, method=params.get("removal_method", "drift"))
+        summary = {"operation": op, "frame_count": len(dec.times_s), "common_track_count": dec.common_id_count,
+                   "times_s": dec.times_s, "track_ids": dec.track_ids, "drift_m": dec.drift_m,
+                   "comoving_positions_m": dec.comoving_positions_m,
+                   "residual_displacements_m": dec.residual_displacements_m}
+        if params.get("k_vectors_rad_m") is not None:
+            spectrum = analyze_collective_modes(tex_res, k_vectors_rad_m=params["k_vectors_rad_m"],
+                delta_m=np.asarray(params["delta_m"], dtype=np.float64) if params.get("delta_m") is not None else None,
+                config=CollectiveSpectrumConfig(removal_method=params.get("removal_method", "drift")))
+            summary.update(frequencies_hz=spectrum.frequencies_hz, k_vectors_rad_m=spectrum.k_vectors_rad_m,
+                           spectrum_kind=spectrum.spectrum_kind)
+            for name in ("density_power", "longitudinal_power", "transverse_power", "radius_power", "delta_m_power"):
+                arr = getattr(spectrum, name)
+                if arr is not None:
+                    summary[name] = arr
+                    base["raw_blocks"].append({"block_id": name, "kind": name, "units": "1",
+                                               "shape": list(arr.shape), "values": arr.ravel().tolist()})
+            if params.get("peak") is not None:
+                from .collective import reconstruct_collective_mode_at_peak
+                peak = reconstruct_collective_mode_at_peak(spectrum, **dict(params["peak"]))
+                summary["peak"] = {"track_ids": peak.track_ids, "amplitudes": peak.amplitudes,
+                                   "phases_rad": peak.phases_rad, "phasors": peak.phasors}
+        base["summary"] = summary
+        return _json_safe(base)
 
     if op == "waveguide":
-        from fullmag.analysis.textures.transport import (
-            StraightWaveguide,
-            analyze_skyrmion_hall_angle_v1,
-            project_trajectory_to_waveguide,
-        )
+        from .transport import analyze_skyrmion_hall_angle_v1, project_trajectory_to_waveguide
+        tid, track = _selected_track(tex_res, params)
+        guide = _waveguide_from_parameters(params)
+        proj = project_trajectory_to_waveguide(track, guide)
+        hall = analyze_skyrmion_hall_angle_v1(tex_res, track_id=tid)
+        base["summary"] = {"operation": op, "selected_track_id": tid, "times_s": proj.times_s,
+                           "s_m": proj.s_m, "u_m": proj.u_m, "velocity_s_m_s": proj.v_tangent_m_s,
+                           "velocity_u_m_s": proj.v_normal_m_s, "radii_m": [s.radius_m for s in track],
+                           "charges_q": [s.q_local for s in track], "curvature_per_m": proj.curvature_per_m,
+                           "edge_clearance_m": proj.center_edge_clearance_m,
+                           "projection_ambiguous": proj.projection_ambiguous, "hall_qualified": hall.reason_code == "ok",
+                           "hall_reason_code": hall.reason_code, "hall_angle_rad": hall.angle_rad,
+                           "hall_angle_deg": hall.angle_deg, "control_alignment": _control_analysis(params),
+                           "scattering": _scattering_analysis(params),
+                           "moving_scattering": _moving_scattering_analysis(params)}
+        return _json_safe(base)
 
-        tids = tex_res.track_ids()
-        trk0 = tex_res.get_track(tids[0]) if tids else ()
-        y_mid = float(np.median([s.unwrapped_m[1] for s in trk0 if s.unwrapped_m is not None])) if trk0 else 50.0e-9
-        guide = StraightWaveguide(
-            origin_m=(0.0, y_mid),
-            direction=(1.0, 0.0),
-            length_m=float(params.get("waveguide_length_m", 1000.0e-9)),
-            width_m=float(params.get("waveguide_width_m", 200.0e-9)),
-        )
-        proj = project_trajectory_to_waveguide(trk0, guide) if trk0 else None
-        hall_res = analyze_skyrmion_hall_angle_v1(trk0) if trk0 else None
-        base["summary"] = {
-            "operation": "waveguide",
-            "sample_count": len(trk0),
-            "s_span_m": float(proj.s_m[-1] - proj.s_m[0]) if (proj is not None and len(proj.s_m) >= 2) else 0.0,
-            "hall_qualified": bool(hall_res is not None and hall_res.reason_code == "ok"),
-            "hall_reason_code": hall_res.reason_code if hall_res is not None else "insufficient_sampling",
-            "hall_angle_rad": hall_res.angle_rad if hall_res is not None else None,
-            "hall_angle_deg": hall_res.angle_deg if hall_res is not None else None,
-        }
-        return base
-
-    if op == "thiele_fit":
-        from fullmag.analysis.nonlinear_spectroscopy import resample_to_uniform_grid, validate_uniform_time_axis
-        from fullmag.analysis.thiele import fit_thiele_trajectory
-
-        tids = tex_res.track_ids()
-        trk0 = [s for s in (tex_res.get_track(tids[0]) if tids else ()) if s.time_s is not None and s.unwrapped_m is not None]
-        if len(trk0) >= 5:
-            ts_arr = np.array([float(s.time_s) for s in trk0], dtype=np.float64)
-            xy_arr = np.array([s.unwrapped_m for s in trk0], dtype=np.float64)
-            extra_warn: list[str] = []
-            try:
-                validate_uniform_time_axis(ts_arr)
-            except ValueError:
-                if not bool(params.get("allow_resample", True)):
-                    raise
-                rx = resample_to_uniform_grid(ts_arr, xy_arr[:, 0])
-                ry = resample_to_uniform_grid(ts_arr, xy_arr[:, 1])
-                ts_arr = rx.timestamps_s
-                xy_arr = np.column_stack([rx.values, ry.values])
-                extra_warn.append("Trajectory resampled to uniform time grid before Thiele Savitzky-Golay differentiation.")
-            tfit = fit_thiele_trajectory(ts_arr, xy_arr)
-            base["thiele_fit"] = {
-                "schema_version": "thiele_fit.v1",
-                "gyromagnetic_z": tfit.gyromagnetic_z,
-                "mass_kg": tfit.mass_kg,
-                "dissipation_tensor_2x2": (
-                    tfit.dissipation_tensor_2x2.tolist() if tfit.dissipation_tensor_2x2 is not None else None
-                ),
-                "spring_tensor_2x2": (
-                    tfit.spring_tensor_2x2.tolist() if tfit.spring_tensor_2x2 is not None else None
-                ),
-                "skyrmion_hall_angle_rad": tfit.skyrmion_hall_angle_rad,
-                "identifiable_ratios": dict(tfit.identifiable_ratios),
-                "std_errors": dict(tfit.std_errors),
-                "r_squared": float(tfit.r_squared),
-                "residual_rms_n": tfit.residual_rms_n,
-                "fit_regime": tfit.fit_regime,
-                "warnings": [*extra_warn, *list(tfit.warnings)],
-            }
-        return base
-
-    if op == "bicoherence_3ms":
-        from fullmag.analysis.nonlinear_spectroscopy import (
-            BicoherenceConfig,
-            compute_three_magnon_bicoherence,
-            resample_to_uniform_grid,
-            validate_uniform_time_axis,
-        )
-
-        tids = tex_res.track_ids()
-        trk0 = [s for s in (tex_res.get_track(tids[0]) if tids else ()) if s.time_s is not None and s.unwrapped_m is not None]
-        ts_arr = np.array([float(s.time_s) for s in trk0], dtype=np.float64)
-        sig_arr = np.array([float(s.unwrapped_m[0]) for s in trk0], dtype=np.float64)
-        validate_physical_time_axis(ts_arr.tolist(), purpose="3MS bicoherence")
-        bic_warn: list[str] = []
-        try:
-            validate_uniform_time_axis(ts_arr)
-        except ValueError:
-            if not bool(params.get("allow_resample", True)):
-                raise
-            rs = resample_to_uniform_grid(ts_arr, sig_arr)
-            ts_arr = rs.timestamps_s
-            sig_arr = rs.values
-            bic_warn.append("Signal resampled to uniform time grid before Welch 3MS bicoherence estimation.")
-        n_ts = len(ts_arr)
-        if n_ts < 48:
-            raise ValueError(
-                "ERR_CODE:insufficient_sampling:bicoherence_3ms requires at least 48 uniform samples"
-            )
-        if n_ts < 56:
-            dt_up = float(ts_arr[-1] - ts_arr[0]) / 56.0
-            rs_up = resample_to_uniform_grid(ts_arr, sig_arr, dt_s=dt_up)
-            ts_arr = rs_up.timestamps_s
-            sig_arr = rs_up.values
-            n_ts = len(ts_arr)
-            bic_warn.append("Trajectory of 48..55 samples resampled to 57 uniform samples to form 4 Welch segments of 32 samples.")
-        if params.get("segment_samples") is not None:
-            seg_samples = int(params["segment_samples"])
-            overlap_frac = float(params.get("overlap_fraction", 0.5))
-        elif n_ts < 80:
-            seg_samples = 32
-            overlap_frac = 0.75
+    if op == "classify_modes":
+        classification = _classify_modes(params, tex_res, phasor, cache_key)
+        if classification is None:
+            base["warnings"].append("insufficient_reference: complex spatial modes and equilibrium are required")
         else:
-            overlap_frac = min(0.75, max(0.0, float(params.get("overlap_fraction", 0.5))))
-            denom = 1.0 + 3.0 * max(0.25, 1.0 - overlap_frac)
-            max_seg_for_4 = max(32, 2 * (int(n_ts / denom) // 2))
-            seg_samples = min(64, max_seg_for_4)
-        bic = compute_three_magnon_bicoherence(
-            ts_arr,
-            sig_arr,
-            config=BicoherenceConfig(
-                segment_samples=seg_samples,
-                overlap_fraction=overlap_frac,
-                min_segments=4,
-                surrogate_trials=int(params.get("surrogate_trials", 32)),
-            ),
-        )
-        nf = len(bic.f_axis_hz)
-        base["raw_blocks"] = [
-            {
-                "block_id": "bicoherence_f_axis_hz",
-                "kind": "frequency_axis_hz",
-                "units": "Hz",
-                "shape": [nf],
-                "values": bic.f_axis_hz.tolist(),
-            },
-            {
-                "block_id": "bicoherence_sq_matrix",
-                "kind": "bicoherence_sq",
-                "units": "dimensionless",
-                "shape": [nf, nf],
-                "values": np.asarray(bic.bicoherence_sq, dtype=np.float64).ravel().tolist(),
-            },
-        ]
-        base["bicoherence_3ms"] = {
-            "schema_version": "bicoherence_3ms.v1",
-            "frequency_count": nf,
-            "f_min_hz": float(bic.f_axis_hz[0]) if nf > 0 else 0.0,
-            "f_max_hz": float(bic.f_axis_hz[-1]) if nf > 0 else 0.0,
-            "f_axis_block_id": "bicoherence_f_axis_hz",
-            "bicoherence_sq_block_id": "bicoherence_sq_matrix",
-            "segment_count": int(bic.segment_count),
-            "significance_threshold_95": float(bic.significance_threshold_95),
-            "detected_channels": [
-                {
-                    "f_pump_hz": float(ch.f_pump_hz),
-                    "f_1_hz": float(ch.f_1_hz),
-                    "f_2_hz": float(ch.f_2_hz),
-                    "b2_peak": float(ch.b2_peak),
-                    "m_pump": ch.m_pump,
-                    "m_1": ch.m_1,
-                    "m_2": ch.m_2,
-                    "selection_rule_residual_hz": float(ch.selection_rule_residual_hz),
-                }
-                for ch in bic.detected_channels
-            ],
-            "warnings": bic_warn,
-        }
-        return base
+            base["mode_classification"] = classification
+        # Retain the original direct tensor form as well as paired measured drives.
+        mode_params = dict(params)
+        if params.get("susceptibility_tensor") is not None:
+            if params.get("driven_response") is not None:
+                raise ValueError("Select susceptibility_tensor or driven_response, not both")
+            mode_params["driven_response"] = {"frequencies_hz": params["frequencies_hz"],
+                                               "susceptibility_tensor": params["susceptibility_tensor"]}
+        base["summary"].update(_driven_mode_analysis(mode_params, classification, phasor))
+        return _json_safe(base)
 
-    # op == "classify_modes"
-    from fullmag.analysis.topological_modes import (
-        TopologicalModeConfig,
-        TopologicalModeInput,
-        classify_topological_modes,
-    )
-
-    if "equilibrium" in params and "modes" in params:
-        eq_arr = np.asarray(params["equilibrium"], dtype=np.float64)
-        x_arr = np.asarray(params["x_coords_m"], dtype=np.float64)
-        y_arr = np.asarray(params["y_coords_m"], dtype=np.float64)
-        mode_inputs = [
-            TopologicalModeInput(
-                mode_id=str(m.get("mode_id", f"mode-{k}")),
-                frequency_hz=float(m["frequency_hz"]),
-                mode_field=(
-                    np.asarray(m["real"], dtype=np.float64)
-                    + 1j * np.asarray(m["imag"], dtype=np.float64)
-                ),
-            )
-            for k, m in enumerate(params["modes"])
-        ]
-        m_cfg = TopologicalModeConfig(phasor_convention=phasor)  # type: ignore[arg-type]
-        cls_res = classify_topological_modes(
-            mode_inputs,
-            equilibrium=eq_arr,
-            x_coords_m=x_arr,
-            y_coords_m=y_arr,
-            config=m_cfg,
-        )
-        base["mode_classification"] = {
-            "schema_version": "topological_modes.v1",
-            "cache_key": cache_key,
-            "phasor_convention": phasor,
-            "texture_invariants": {
-                "q": cls_res.texture_invariants.Q,
-                "trust": cls_res.texture_invariants.trust,
-                "polarity": cls_res.texture_invariants.P,
-                "circulation": cls_res.texture_invariants.C,
-                "winding": cls_res.texture_invariants.W,
-                "helicity_rad": cls_res.texture_invariants.helicity_rad,
-                "texture_class": cls_res.texture_invariants.texture_class,
-                "center_xy_m": list(cls_res.texture_invariants.center_xy_m),
-                "core_radius_m": cls_res.texture_invariants.core_radius_m,
-                "core_local_energy_j": cls_res.texture_invariants.core_local_energy_j,
-                "multi_core_detected": cls_res.texture_invariants.multi_core_detected,
-            },
-            "modes": [
-                {
-                    "mode_id": cm.mode_id,
-                    "frequency_hz": cm.frequency_hz,
-                    "n_r": cm.n_r,
-                    "m": cm.m,
-                    "m_lab_plus": cm.m_lab_plus,
-                    "m_lab_minus": cm.m_lab_minus,
-                    "n_z": cm.n_z,
-                    "rotary_sense": cm.rotary_sense,
-                    "purity": cm.purity,
-                    "rotary_asymmetry": cm.rotary_asymmetry,
-                    "classification_confidence": cm.classification_confidence,
-                    "classification_status": cm.classification_status,
-                    "core_localization_eta": cm.core_localization_eta,
-                    "top_harmonics": [
-                        {"m": h.m, "weight": h.weight} for h in cm.top_harmonics
-                    ],
-                    "radial_nodes_m": list(cm.radial_nodes_m),
-                    "radial_profile_block_id": None,
-                }
-                for cm in cls_res.modes
-            ],
-            "doublets": [
-                {
-                    "n_r": db.n_r,
-                    "abs_m": db.abs_m,
-                    "mode_plus_id": db.mode_plus_id,
-                    "mode_minus_id": db.mode_minus_id,
-                    "splitting_hz": db.splitting_hz,
-                }
-                for db in cls_res.doublets
-            ],
-            "circular_dichroism": None,
-            "warnings": list(cls_res.warnings),
-        }
-    else:
-        det0 = tex_res.detections[0] if tex_res.detections else None
-        q0 = float(det0.q_local) if (det0 is not None and det0.q_local is not None) else -1.0
-        p0 = int(det0.polarity) if (det0 is not None and det0.polarity is not None) else (-1 if q0 < 0 else 1)
-        c0 = int(det0.circulation) if (det0 is not None and det0.circulation is not None) else 1
-        w0 = int(det0.winding) if (det0 is not None and det0.winding is not None) else 1
-        h0 = float(det0.helicity_rad) if (det0 is not None and det0.helicity_rad is not None) else 0.0
-        cls0 = str(det0.texture_class) if det0 is not None else "neel_skyrmion"
-        cxy0 = list(det0.center_m) if (det0 is not None and det0.center_m is not None) else [50e-9, 50e-9]
-        r0 = float(det0.radius_m) if (det0 is not None and det0.radius_m is not None) else 12e-9
-        base["mode_classification"] = {
-            "schema_version": "topological_modes.v1",
-            "cache_key": cache_key,
-            "phasor_convention": phasor,
-            "texture_invariants": {
-                "q": q0,
-                "trust": "qualified" if (det0 is not None and det0.quality == "ok") else "diagnostic",
-                "polarity": p0,
-                "circulation": c0,
-                "winding": w0,
-                "helicity_rad": h0,
-                "texture_class": cls0,
-                "center_xy_m": cxy0,
-                "core_radius_m": r0,
-                "core_local_energy_j": None,
-                "multi_core_detected": len(tex_res.track_ids()) > 1,
-            },
-            "modes": [],
-            "doublets": [],
-            "circular_dichroism": None,
-            "warnings": ["No complex spatial eigenmodes supplied; equilibrium invariants extracted from source."],
-        }
-    return base
+    if op in ("thiele_fit", "bicoherence_3ms"):
+        if op == "bicoherence_3ms" and params.get("driven_frc") is not None:
+            base["summary"]["driven_frc"] = _driven_frc_analysis(params, tex_res)
+        if op == "bicoherence_3ms" and params.get("compute_bicoherence") is False and params.get("hilbert") is None:
+            if params.get("driven_frc") is None:
+                raise ValueError("Select at least one of bicoherence, hilbert or driven_frc")
+            return _json_safe(base)
+        tid, track = _selected_track(tex_res, params)
+        if any(s.time_s is None or s.unwrapped_m is None for s in track):
+            raise ValueError("ERR_CODE:incomplete_track: physical positions and times required")
+        ts = np.asarray([s.time_s for s in track], dtype=np.float64)
+        xy = np.asarray([s.unwrapped_m for s in track], dtype=np.float64)
+        if op == "thiele_fit":
+            from fullmag.analysis.thiele import ThieleFitConfig, fit_thiele_trajectory
+            from fullmag.analysis.nonlinear_spectroscopy import resample_to_uniform_grid, validate_uniform_time_axis
+            fit_warnings = []
+            try:
+                validate_uniform_time_axis(ts)
+            except ValueError:
+                if not params.get("allow_resample", True):
+                    raise
+                resampled = resample_to_uniform_grid(ts, xy)
+                ts, xy = resampled.timestamps_s, resampled.values
+                fit_warnings.append("Trajectory resampled to uniform time grid for Thiele differentiation.")
+            fit_cfg = ThieleFitConfig(**dict(params.get("fit_config") or {}))
+            fit = fit_thiele_trajectory(ts, xy, config=fit_cfg)
+            base["thiele_fit"] = {"schema_version": "thiele_fit.v1", "gyromagnetic_z": fit.gyromagnetic_z,
+                "mass_kg": fit.mass_kg, "dissipation_tensor_2x2": fit.dissipation_tensor_2x2,
+                "spring_tensor_2x2": fit.spring_tensor_2x2, "skyrmion_hall_angle_rad": fit.skyrmion_hall_angle_rad,
+                "identifiable_ratios": dict(fit.identifiable_ratios), "std_errors": dict(fit.std_errors),
+                "r_squared": fit.r_squared, "residual_rms_n": fit.residual_rms_n, "fit_regime": fit.fit_regime,
+                "warnings": [*fit_warnings, *fit.warnings]}
+        else:
+            from fullmag.analysis.nonlinear_spectroscopy import BicoherenceConfig, compute_three_magnon_bicoherence
+            axis = params.get("coordinate", "x")
+            if axis not in ("x", "y"):
+                raise ValueError("coordinate must be x or y")
+            signal = np.asarray(params.get("signal", xy[:, 0 if axis == "x" else 1]), dtype=np.float64)
+            if signal.shape != ts.shape:
+                raise ValueError("signal must match selected track times")
+            drive = params.get("drive_signal")
+            if drive is not None:
+                drive = np.asarray(drive, dtype=np.float64)
+                if drive.shape != ts.shape:
+                    raise ValueError("drive_signal must match selected track times")
+            bic_warnings = []
+            from fullmag.analysis.nonlinear_spectroscopy import resample_to_uniform_grid, validate_uniform_time_axis
+            try:
+                validate_uniform_time_axis(ts)
+            except ValueError:
+                if not params.get("allow_resample", True):
+                    raise
+                values = np.column_stack((signal, drive)) if drive is not None else signal
+                resampled = resample_to_uniform_grid(ts, values)
+                ts = resampled.timestamps_s
+                if drive is not None:
+                    signal, drive = resampled.values[:, 0], resampled.values[:, 1]
+                else:
+                    signal = resampled.values
+                bic_warnings.append("Signal resampled to uniform time grid; bandwidth is limited by the largest source gap.")
+            base["warnings"].extend(bic_warnings)
+            hilbert_result = _hilbert_analysis(params, ts, signal)
+            if hilbert_result is not None:
+                base["summary"]["hilbert"] = hilbert_result
+            if params.get("compute_bicoherence") is False:
+                base["summary"]["selected_track_id"] = tid
+                return _json_safe(base)
+            mode_map = params.get("mode_m_by_frequency_hz")
+            if mode_map is not None:
+                mode_map = {float(k): int(v) for k, v in mode_map.items()}
+            cfg_b = {k: params[k] for k in ("segment_samples", "overlap_fraction", "surrogate_trials") if k in params}
+            if "segment_samples" not in cfg_b:
+                overlap = float(cfg_b.get("overlap_fraction", 0.5))
+                max_seg = int(len(ts) / (1 + 3 * (1 - overlap)))
+                cfg_b["segment_samples"] = min(256, max_seg - max_seg % 2)
+            cfg_b["min_segments"] = 4
+            if cfg_b["segment_samples"] < 32:
+                raise ValueError("ERR_CODE:insufficient_sampling: 3MS requires at least four Welch segments of >= 32 samples")
+            bic = compute_three_magnon_bicoherence(ts, signal, config=BicoherenceConfig(**cfg_b),
+                drive_signal=drive, drive_frequencies_hz=params.get("drive_frequencies_hz"),
+                mode_m_by_frequency_hz=mode_map)
+            base["summary"]["bicoherence_evidence"] = bic.provenance
+            nf = len(bic.f_axis_hz)
+            base["raw_blocks"] = [
+                {"block_id": "bicoherence_f_axis_hz", "kind": "frequency_axis_hz", "units": "Hz",
+                 "shape": [nf], "values": bic.f_axis_hz.tolist()},
+                {"block_id": "bicoherence_sq_matrix", "kind": "bicoherence_sq", "units": "1",
+                 "shape": [nf, nf], "values": bic.bicoherence_sq.ravel().tolist()},
+            ]
+            base["bicoherence_3ms"] = {"schema_version": "bicoherence_3ms.v1", "frequency_count": nf,
+                "f_min_hz": bic.f_axis_hz[0], "f_max_hz": bic.f_axis_hz[-1],
+                "f_axis_block_id": "bicoherence_f_axis_hz", "bicoherence_sq_block_id": "bicoherence_sq_matrix",
+                "segment_count": bic.segment_count, "significance_threshold_95": bic.significance_threshold_95,
+                "detected_channels": [{"f_pump_hz": c.f_pump_hz, "f_1_hz": c.f_1_hz, "f_2_hz": c.f_2_hz,
+                    "b2_peak": c.b2_peak, "m_pump": c.m_pump, "m_1": c.m_1, "m_2": c.m_2,
+                    "selection_rule_residual_hz": c.selection_rule_residual_hz,
+                    "angular_momentum_conserved": c.angular_momentum_conserved, "channel_kind": c.channel_kind,
+                    "confirmed_3ms": c.confirmed_3ms} for c in bic.detected_channels], "warnings": bic_warnings}
+        base["summary"]["selected_track_id"] = tid
+        return _json_safe(base)
+    raise AssertionError(f"Unhandled operation {op}")
 
 
 def run_texture_worker_stdio(

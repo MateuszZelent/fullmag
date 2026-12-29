@@ -218,6 +218,7 @@ class WaveguideScatteringResult:
     background_propagation_loss: NDArray[np.float64] | None
     balance_residual: NDArray[np.float64] | None
     absorption_identifiable: bool
+    absorption_identifiable_by_frequency: NDArray[np.bool_]
     has_uncollected_channels: bool
     evanescent_branch_flags: tuple[bool, ...]
     condition_numbers_left: NDArray[np.float64]
@@ -288,6 +289,10 @@ def analyze_waveguide_scattering(
     all_propagating_channels_collected: bool = True,
 ) -> WaveguideScatteringResult:
     """Compute directional complex S-parameters, empty-guide phase/group delay, and power balance."""
+    if not math.isfinite(min_incident_amplitude) or min_incident_amplitude <= 0:
+        raise ValueError("min_incident_amplitude must be finite and positive")
+    if not math.isfinite(max_condition_number) or max_condition_number <= 1:
+        raise ValueError("max_condition_number must be finite and greater than one")
     t_arr = np.asarray(times_s, dtype=np.float64)
     l_pos = np.asarray(left_planes_m, dtype=np.float64).ravel()
     r_pos = np.asarray(right_planes_m, dtype=np.float64).ravel()
@@ -313,7 +318,10 @@ def analyze_waveguide_scattering(
     _, r_phasors_all = _extract_phasor_spectrum_plus_iwt(r_sig, t_arr, window=window)
 
     if target_frequencies_hz is not None:
-        targets = np.asarray(target_frequencies_hz, dtype=np.float64).ravel()
+        targets = np.asarray(target_frequencies_hz, dtype=np.float64)
+        if (targets.ndim != 1 or targets.size == 0 or not np.all(np.isfinite(targets)) or
+            np.any(np.diff(targets) <= 0) or targets[0] < all_freqs[0] or targets[-1] > all_freqs[-1]):
+            raise ValueError("target_frequencies_hz must be nonempty, increasing and within the measured bandwidth")
         f_indices = np.array(
             [int(np.argmin(np.abs(all_freqs - f_t))) for f_t in targets],
             dtype=np.int64,
@@ -321,6 +329,8 @@ def analyze_waveguide_scattering(
     else:
         f_indices = np.arange(len(all_freqs), dtype=np.int64)
 
+    if len(np.unique(f_indices)) != len(f_indices):
+        raise ValueError("target frequencies resolve to duplicate Fourier bins")
     freqs = all_freqs[f_indices]
     nf = len(freqs)
     l_phasors = l_phasors_all[f_indices]  # (Nf, N_l, Nb)
@@ -346,28 +356,27 @@ def analyze_waveguide_scattering(
         any(per_freq_branches[kf][ib].is_evanescent for kf in range(nf)) for ib in range(nb)
     )
 
-    # Check whether ALL propagating branches have positive modal energy-flux calibration
-    flux_calibrated = bool(flux_normalized)
-    for kf in range(nf):
-        for br in per_freq_branches[kf]:
+    # Calibration is a per-frequency property. Preserve valid frequencies even
+    # when another branch lacks flux calibration.
+    flux_by_frequency = np.full(nf, bool(flux_normalized), dtype=bool)
+    for kf, row in enumerate(per_freq_branches):
+        for br in row:
             if br.is_evanescent:
                 continue
-            if (
-                br.modal_energy_flux_plus is None
-                or br.modal_energy_flux_minus is None
-                or br.modal_energy_flux_plus <= 0.0
-                or br.modal_energy_flux_minus <= 0.0
-            ):
-                flux_calibrated = False
+            if (br.modal_energy_flux_plus is None or br.modal_energy_flux_minus is None or
+                not math.isfinite(br.modal_energy_flux_plus) or not math.isfinite(br.modal_energy_flux_minus) or
+                br.modal_energy_flux_plus <= 0 or br.modal_energy_flux_minus <= 0):
+                flux_by_frequency[kf] = False
                 break
-
+    flux_calibrated = bool(np.all(flux_by_frequency))
+    any_flux = bool(np.any(flux_by_frequency))
     inc_amps = np.zeros(nf, dtype=np.complex128)
     t_amps = np.full((nf, nb), np.nan + 0.0j, dtype=np.complex128)
     r_amps = np.full((nf, nb), np.nan + 0.0j, dtype=np.complex128)
-    t_pow = np.full((nf, nb), np.nan, dtype=np.float64) if flux_calibrated else None
-    r_pow = np.full((nf, nb), np.nan, dtype=np.float64) if flux_calibrated else None
-    conv_pow = np.full(nf, np.nan, dtype=np.float64) if flux_calibrated else None
-    bal_res = np.full(nf, np.nan, dtype=np.float64) if flux_calibrated else None
+    t_pow = np.full((nf, nb), np.nan, dtype=np.float64) if any_flux else None
+    r_pow = np.full((nf, nb), np.nan, dtype=np.float64) if any_flux else None
+    conv_pow = np.full(nf, np.nan, dtype=np.float64) if any_flux else None
+    bal_res = np.full(nf, np.nan, dtype=np.float64) if any_flux else None
     cond_l = np.zeros((nf, nb), dtype=np.float64)
     cond_r = np.zeros((nf, nb), dtype=np.float64)
     q_codes: list[str] = []
@@ -422,7 +431,7 @@ def analyze_waveguide_scattering(
             t_amps[kf, ib] = r_decs[ib].forward_flux_amp / a_in
             r_amps[kf, ib] = l_decs[ib].backward_flux_amp / a_in
 
-        if flux_calibrated and not ill_cond and t_pow is not None and r_pow is not None:
+        if flux_by_frequency[kf] and not ill_cond and t_pow is not None and r_pow is not None:
             f_in_plus = float(inc_br.modal_energy_flux_plus)  # type: ignore[arg-type]
             p_in = f_in_plus * (abs(a_in) ** 2)
             t_tot = 0.0
@@ -456,6 +465,8 @@ def analyze_waveguide_scattering(
             empty_reference.frequencies_hz, freqs
         ):
             raise ValueError("empty_reference must be evaluated on the exact same frequencies_hz")
+        if empty_reference.branch_ids != branch_ids or empty_reference.incident_branch != incident_branch:
+            raise ValueError("empty_reference must use the same branches and incident branch")
         t_ref_diag = empty_reference.t_amplitudes[:, incident_branch]
         t_cur_diag = t_amps[:, incident_branch]
         valid_ref = (
@@ -481,14 +492,21 @@ def analyze_waveguide_scattering(
                 dphi_df = np.gradient(rel_phase[coh_idx], freqs[coh_idx])
                 group_delay[coh_idx] = -dphi_df / (2.0 * math.pi)
         if empty_reference.transmission_power is not None:
-            bg_loss = 1.0 - empty_reference.transmission_power[:, incident_branch]
+            bg_loss = (1.0 - np.sum(empty_reference.transmission_power, axis=1)
+                       - np.sum(empty_reference.reflection_power, axis=1)
+                       if empty_reference.reflection_power is not None else None)
 
-    absorption_ok = bool(
-        flux_calibrated
-        and is_steady_state
-        and all_propagating_channels_collected
-        and (empty_reference is not None or all(b.spatial_damping_per_m >= 0.0 for b in per_freq_branches[0]))
-    )
+    absorption_by_frequency = np.zeros(nf, dtype=bool)
+    if (bal_res is not None and bg_loss is not None and empty_reference is not None
+        and is_steady_state and all_propagating_channels_collected
+        and not empty_reference.has_uncollected_channels
+        and empty_reference.metadata.get("is_steady_state") is True):
+        absorption_by_frequency = (
+            flux_by_frequency & np.isfinite(bal_res) & np.isfinite(bg_loss)
+            & np.asarray([code == "ok" for code in q_codes])
+            & np.asarray([code == "ok" for code in empty_reference.quality_codes])
+        )
+    absorption_ok = bool(nf and np.all(absorption_by_frequency))
 
     return WaveguideScatteringResult(
         schema_version="texture_waveguide_scattering.v1",
@@ -510,9 +528,13 @@ def analyze_waveguide_scattering(
         background_propagation_loss=bg_loss,
         balance_residual=bal_res,
         absorption_identifiable=absorption_ok,
+        absorption_identifiable_by_frequency=absorption_by_frequency,
         has_uncollected_channels=not all_propagating_channels_collected,
         evanescent_branch_flags=ev_flags,
         condition_numbers_left=cond_l,
         condition_numbers_right=cond_r,
         quality_codes=tuple(q_codes),
+        metadata={"is_steady_state": bool(is_steady_state),
+                  "all_propagating_channels_collected": bool(all_propagating_channels_collected),
+                  "flux_calibrated_by_frequency": flux_by_frequency.tolist()},
     )

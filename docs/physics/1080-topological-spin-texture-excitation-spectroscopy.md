@@ -159,6 +159,13 @@ b^2(f_1, f_2) = \frac{\left\lvert \left\langle S(f_1)\,S(f_2)\,S^*(f_1 + f_2) \r
 
 Wartość $b^2(f_1, f_2) \approx 1$ wskazuje na ścisłą blokadę fazową trójki częstotliwości, odróżniając ją od nieskorelowanego szumu lub niezależnych pików liniowych. Ponieważ deterministyczne wymuszenie wielotonowe lub nieliniowe harmoniczne wspólnego generatora RF ($H_{\mathrm{drive}}(t)$ zawierające składowe na $f_1, f_2$ i $f_1 + f_2$) również dają wysoką surową bikoherencję bez rzeczywistego rozpadu magnonowego, potwierdzenie kanału 3MS wymaga przejścia ochrony przed wspólnym wymuszeniem (*common-drive false-positive guard*): odrzucenia trójek, w których $f_1$ lub $f_2$ występują bezpośrednio w widmie sygnału wymuszającego $H_{\mathrm{drive}}(t)$ (wysoka koherencja liniowa odpowiedzi z napędem na częstotliwościach potomnych), weryfikacji progu istotności względem zrandomizowanych fazowo sygnałów kontrolnych z korektą na wielokrotne porównania oraz sprawdzenia przestrzennej reguły wyboru $m_0 = m_1 + m_2$ (w przeciwnym razie pik otrzymuje wyłącznie status `phase_coupled_candidate`).
 
+Brak identyfikacji liczb azymutalnych któregokolwiek z trzech modów pozostawia
+$ m_0 = m_1 + m_2 $ niesprawdzone. W takim przypadku wynik pozostaje kandydatem
+ze sprzężeniem fazowym i nie otrzymuje flagi `confirmed_3ms`. Wysoka bikoherencja
+w obecności bezpośrednio wzbudzanych częstotliwości potomnych również nie
+potwierdza rozpadu. W analizie danych wymuszanych należy zachować sygnał napędu
+lub jego częstotliwości oraz sposób wyznaczenia liczb azymutalnych.
+
 ---
 
 (symbols-and-si-units)=

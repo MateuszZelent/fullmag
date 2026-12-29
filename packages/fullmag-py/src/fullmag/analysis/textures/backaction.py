@@ -176,7 +176,13 @@ def align_waveguide_control_protocol(
 
     force_ok = bool(
         momentum_flux_balance_verified
-        and ("missing_w2_no_wave_drift_control" not in warnings)
+        and w4 is not None
+        and w4.trajectory_s_m is not None
+        and w2 is not None
+        and w2.trajectory_s_m is not None
+        and w1 is not None
+        and w1.upstream_probe_signal is not None
+        and w0 is not None
         and ("direct_drive_source_field_at_core" not in warnings)
     )
 
@@ -389,11 +395,11 @@ class MovingScatteringBackactionResult:
     is_stationary: bool
     stationary_transmission: NDArray[np.float64] | None
     stationary_reason_code: str | None
-    elastic_power: float
-    sideband_power: float
-    sideband_ratio: float
+    elastic_power: float | None
+    sideband_power: float | None
+    sideband_ratio: float | None
     dominant_sideband_offsets_hz: NDArray[np.float64]
-    frequency_transfer_matrix: NDArray[np.float64]
+    frequency_transfer_matrix: NDArray[np.float64] | None
 
 
 def analyze_moving_texture_scattering(
@@ -552,8 +558,9 @@ def analyze_moving_texture_scattering(
             else "non_stationary_scattering"
         )
 
-    # Compute high-resolution elastic vs inelastic sideband spectrum on the longest
-    # contiguous collision-free & separation-valid sample interval (falls back to window PSD if none).
+    # Only accepted windows contribute to scientific estimates. Raw spectrograms
+    # retain all windows alongside their quality flags for diagnostic inspection.
+    accepted_indices = [w.window_index for w in windows_meta if w.accepted]
     sample_valid = (
         np.min(np.abs(cs[:, None] - probes_s[None, :]) - cr[:, None], axis=1)
         >= probe_exclusion_margin_m
@@ -563,75 +570,60 @@ def analyze_moving_texture_scattering(
     for idx_s, ok_flag in enumerate(sample_valid):
         if ok_flag and cur_s0 is None:
             cur_s0 = idx_s
-        elif (not ok_flag) and cur_s0 is not None:
+        elif not ok_flag and cur_s0 is not None:
             if idx_s - cur_s0 > best_s1 - best_s0:
                 best_s0, best_s1 = cur_s0, idx_s
             cur_s0 = None
-    if cur_s0 is not None and (nt - cur_s0 > best_s1 - best_s0):
+    if cur_s0 is not None and nt - cur_s0 > best_s1 - best_s0:
         best_s0, best_s1 = cur_s0, nt
 
-    if best_s1 - best_s0 >= max(16, n_win):
-        n_seg = best_s1 - best_s0
-        w_seg = 0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(n_seg, dtype=np.float64) / float(n_seg))
-        w_seg /= float(np.mean(w_seg))
-        tr_seg = trans[best_s0:best_s1]
-        psd_freqs = np.fft.rfftfreq(n_seg, d=dt)
-        eval_psd = np.abs(np.fft.rfft((tr_seg - np.mean(tr_seg)) * w_seg) * (2.0 / float(n_seg))) ** 2
-    else:
-        accepted_indices = [w.window_index for w in windows_meta if w.accepted]
-        psd_freqs = freqs
-        eval_psd = (
-            np.mean(trans_spec[accepted_indices], axis=0)
-            if accepted_indices
-            else np.mean(trans_spec, axis=0)
-        )
-
-    df_psd = float(psd_freqs[1] - psd_freqs[0]) if len(psd_freqs) > 1 else 1.0
-    f_car = (
-        float(carrier_frequency_hz)
-        if carrier_frequency_hz is not None
-        else float(psd_freqs[int(np.argmax(eval_psd))])
-    )
-    half_bw = (
-        float(carrier_half_bandwidth_hz)
-        if carrier_half_bandwidth_hz is not None
-        else 1.6 * df_psd
-    )
-    carrier_mask = np.abs(psd_freqs - f_car) <= half_bw
-    sideband_mask = (~carrier_mask) & (psd_freqs > 0.0)
-
-    elastic_p = float(np.sum(eval_psd[carrier_mask]))
-    sideband_p = float(np.sum(eval_psd[sideband_mask]))
-    tot_p = elastic_p + sideband_p
-    sb_ratio = sideband_p / tot_p if tot_p > 0.0 else 0.0
-
-    sb_indices = np.flatnonzero(sideband_mask)
-    if sb_indices.size:
-        # Pick local spectral peaks in sideband region so Hann neighbor bins don't duplicate one peak
-        peak_candidates: list[int] = []
-        for idx_b in sb_indices:
-            left_ok = idx_b == 0 or eval_psd[idx_b] >= eval_psd[idx_b - 1]
-            right_ok = idx_b == len(eval_psd) - 1 or eval_psd[idx_b] >= eval_psd[idx_b + 1]
-            if left_ok and right_ok:
-                peak_candidates.append(int(idx_b))
-        cand_arr = np.asarray(peak_candidates if peak_candidates else sb_indices, dtype=np.int64)
-        order_sb = cand_arr[np.argsort(eval_psd[cand_arr])[::-1][:top_sidebands]]
-        sb_offsets = psd_freqs[order_sb] - f_car
-    else:
-        sb_offsets = np.zeros(0, dtype=np.float64)
-
-    # Input-output frequency transfer matrix M(f_out, f_in) on STFT window frequency grid
-    accepted_indices = [w.window_index for w in windows_meta if w.accepted]
-    mean_tr_win = (
-        np.mean(trans_spec[accepted_indices], axis=0)
-        if accepted_indices
-        else np.mean(trans_spec, axis=0)
-    )
-    c_bin = int(np.argmin(np.abs(freqs - f_car)))
-    transfer_mat = np.zeros((nf, nf), dtype=np.float64)
-    tot_win_p = float(np.sum(mean_tr_win))
-    if tot_win_p > 0.0:
-        transfer_mat[:, c_bin] = mean_tr_win / tot_win_p
+    elastic_p: float | None = None
+    sideband_p: float | None = None
+    sb_ratio: float | None = None
+    sb_offsets = np.zeros(0, dtype=np.float64)
+    transfer_mat: NDArray[np.float64] | None = None
+    if accepted_indices:
+        if best_s1 - best_s0 >= max(16, n_win):
+            n_seg = best_s1 - best_s0
+            w_seg = 0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(n_seg) / n_seg)
+            w_seg /= float(np.mean(w_seg))
+            tr_seg = trans[best_s0:best_s1]
+            psd_freqs = np.fft.rfftfreq(n_seg, d=dt)
+            eval_psd = np.abs(np.fft.rfft((tr_seg - np.mean(tr_seg)) * w_seg) * (2.0 / n_seg)) ** 2
+        else:
+            psd_freqs = freqs
+            eval_psd = np.mean(trans_spec[accepted_indices], axis=0)
+        f_car = (float(carrier_frequency_hz) if carrier_frequency_hz is not None
+                 else float(psd_freqs[int(np.argmax(eval_psd))]))
+        df_psd = float(psd_freqs[1] - psd_freqs[0]) if len(psd_freqs) > 1 else 1.0
+        half_bw = float(carrier_half_bandwidth_hz) if carrier_half_bandwidth_hz is not None else 1.6 * df_psd
+        carrier_mask = np.abs(psd_freqs - f_car) <= half_bw
+        sideband_mask = (~carrier_mask) & (psd_freqs > 0.0)
+        elastic_p = float(np.sum(eval_psd[carrier_mask]))
+        sideband_p = float(np.sum(eval_psd[sideband_mask]))
+        total = elastic_p + sideband_p
+        sb_ratio = sideband_p / total if total > 0.0 else None
+        indices = np.flatnonzero(sideband_mask)
+        if indices.size:
+            peaks = [int(i) for i in indices if
+                     (i == 0 or eval_psd[i] >= eval_psd[i-1]) and
+                     (i == len(eval_psd)-1 or eval_psd[i] >= eval_psd[i+1])]
+            candidates = np.asarray(peaks if peaks else indices, dtype=np.int64)
+            order = candidates[np.argsort(eval_psd[candidates])[::-1][:top_sidebands]]
+            sb_offsets = psd_freqs[order] - f_car
+        # A single measured input cannot identify a general frequency-transfer
+        # matrix. Report only a driven carrier column when input is narrowband.
+        if carrier_frequency_hz is not None:
+            c_bin = int(np.argmin(np.abs(freqs - carrier_frequency_hz)))
+            inc_p = np.mean([
+                np.abs(np.fft.rfft((inc[i:i+n_win] - np.mean(inc[i:i+n_win])) * w_hann) * scale) ** 2
+                for i in (starts[j] for j in accepted_indices)
+            ], axis=0)
+            carrier_region = np.abs(freqs - carrier_frequency_hz) <= (carrier_half_bandwidth_hz or 1.6 * (freqs[1] - freqs[0]))
+            total_input = float(np.sum(inc_p[1:]))
+            if inc_p[c_bin] > 1e-24 and total_input > 0 and float(np.sum(inc_p[carrier_region])) >= 0.95 * total_input:
+                transfer_mat = np.full((nf, nf), np.nan, dtype=np.float64)
+                transfer_mat[:, c_bin] = np.mean(trans_spec[accepted_indices], axis=0) / inc_p[c_bin]
 
     return MovingScatteringBackactionResult(
         frequencies_hz=freqs,
