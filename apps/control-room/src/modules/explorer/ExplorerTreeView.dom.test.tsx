@@ -321,6 +321,81 @@ describe("ExplorerTreeView branch interaction", () => {
 });
 
 describe("ExplorerTreeView selected-row reveal", () => {
+  it("restores each session and tree after reload, then gives the linked row and manual scrolling priority", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    const storage = new Map<string, string>();
+    const pagehide = new Set<() => void>();
+    Object.assign(window, {
+      addEventListener: (type: string, listener: () => void) => {
+        if (type === "pagehide") pagehide.add(listener);
+      },
+      removeEventListener: (type: string, listener: () => void) => {
+        if (type === "pagehide") pagehide.delete(listener);
+      },
+    });
+    Object.defineProperty(window, "sessionStorage", { value: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+    } });
+    const rows: ExplorerNode[] = Array.from({ length: 60 }, (_, index) => ({
+      id: `row-${index}`, kind: "object.root", label: `Row ${index}`, parentId: null,
+    }));
+    const render = async (session: string, tab: "model" | "results", selected: string | null, restoring = false) => {
+      await act(async () => root.render(
+        <ExplorerTreeView
+          activeNodeId={selected}
+          expandedIds={new Set()}
+          keyboardRowId={null}
+          kernel={{} as KernelApi}
+          moduleId="explorer"
+          nodes={rows}
+          restoring={restoring}
+          sceneResourceData={null}
+          sessionScopeKey={session}
+          sharedCommandResources={{}}
+          tabId={tab}
+        />,
+      ));
+      return findElement(container, (element) => element.getAttribute("role") === "tree", "Explorer tree");
+    };
+    const scroll = async (tree: TestElement, position: number) => {
+      tree.scrollTop = position;
+      await act(async () => { tree.dispatchEvent(new TestEvent("scroll")); });
+    };
+    try {
+      const tree = await render("A", "model", null, true);
+      tree.clientHeight = 420;
+      await render("A", "model", "row-23");
+      await scroll(tree, 455);
+      tree.scrollTop = 460;
+      for (const listener of pagehide) listener();
+      expect([...storage.values()]).toEqual(["460"]);
+      await act(async () => root.render(null));
+      expect(pagehide.size).toBe(0);
+      const reloaded = await render("A", "model", null, true);
+      reloaded.clientHeight = 420;
+      expect((await render("A", "model", "row-23")).scrollTop).toBe(460);
+      expect((await render("B", "model", null)).scrollTop).toBe(0);
+      const other = await render("A", "results", null);
+      expect(other.scrollTop).toBe(0);
+      await scroll(other, 94);
+      expect((await render("A", "model", null)).scrollTop).toBe(460);
+      expect((await render("A", "results", null)).scrollTop).toBe(94);
+      const linked = await render("A", "model", "row-52");
+      expect(linked.scrollTop).toBeGreaterThan(460);
+      await scroll(linked, 52);
+      expect((await render("A", "model", "row-52")).scrollTop).toBe(52);
+      const pending = await render("A", "results", null, true);
+      await scroll(pending, 220);
+      expect((await render("A", "results", null)).scrollTop).toBe(220);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
   it(
     "preserves manual scroll across refreshes and reveals changed or newly materialized selections",
     async () => {
