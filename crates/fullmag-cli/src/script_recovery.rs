@@ -413,11 +413,13 @@ impl ScriptRecovery {
             stage,
             self.relaxation_digest()?,
         ))?);
-        let budget = checkpoint_budget(
-            fem.mesh.nodes.len() as u64,
-            fem.enable_demag,
-            fem.integrator,
-        )?;
+        let potential_dofs = if fem.enable_demag {
+            poisson_dof_bound(&fem.mesh)?
+        } else {
+            0
+        };
+        let budget =
+            checkpoint_budget(fem.mesh.nodes.len() as u64, potential_dofs, fem.integrator)?;
         let available = fullmag_session::available_storage_bytes(&self.directory)?;
         ensure!(
             available >= budget,
@@ -439,23 +441,48 @@ impl ScriptRecovery {
     }
 }
 
-// Allow for CPU execution before the runner binds the device. A P1 node
-// needs m, one Poisson value and, for RK23, up to three derivative values.
+// The magnetization is P1. The native Poisson solve normally uses P2,
+// including the air region. A pyramid selects P1 on the whole mesh.
+fn poisson_dof_bound(mesh: &fullmag_ir::MeshIR) -> Result<u64> {
+    use fullmag_ir::FemCellTypeIR::{Hex8, Prism6, Pyramid5, Tet4};
+
+    let cells = &mesh.cells.types;
+    if cells.contains(&Pyramid5) {
+        return Ok(mesh.nodes.len() as u64);
+    }
+    if cells.iter().all(|cell| *cell == Tet4) {
+        return mesh
+            .p2_tet4_dof_count()
+            .map(|n| n as u64)
+            .map_err(anyhow::Error::msg);
+    }
+    // Bound the extra edge, face and interior values by counting shared
+    // entities in each incident cell. No extra connectivity map is needed.
+    cells
+        .iter()
+        .try_fold(mesh.nodes.len() as u64, |count, cell| {
+            let extra = match cell {
+                Tet4 => 6,
+                Prism6 => 12,
+                Hex8 => 19,
+                Pyramid5 => 0,
+            };
+            count.checked_add(extra).context("Poisson size overflow")
+        })
+}
+
 fn checkpoint_budget(
     nodes: u64,
-    demag: bool,
+    potential_dofs: u64,
     integrator: Option<fullmag_ir::IntegratorChoice>,
 ) -> Result<u64> {
-    let bytes_per_node = if !demag {
-        24
-    } else if integrator == Some(fullmag_ir::IntegratorChoice::Rk23) {
-        56
-    } else {
-        32
-    };
+    let save_derivative =
+        potential_dofs != 0 && integrator == Some(fullmag_ir::IntegratorChoice::Rk23);
     // Two generations and one in-flight replacement. Each has a control record.
     nodes
-        .checked_mul(bytes_per_node)
+        .checked_mul(if save_derivative { 6 } else { 3 })
+        .and_then(|n| n.checked_add(potential_dofs))
+        .and_then(|n| n.checked_mul(8))
         .and_then(|n| n.checked_add(8 * 1024 * 1024))
         .and_then(|n| n.checked_mul(3))
         .context("checkpoint budget overflow")

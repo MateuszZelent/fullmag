@@ -151,20 +151,42 @@ fn only_a_direct_sibling_from_the_same_run_can_supply_a_checkpoint() {
 }
 
 #[test]
+fn poisson_storage_counts_shared_p2_edges_only_once() {
+    let mesh = fullmag_ir::MeshIR::from_legacy_tet4(
+        "two tetrahedra".into(),
+        vec![
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [0., 0., 1.],
+            [0., 0., -1.],
+        ],
+        vec![[0, 1, 2, 3], [0, 2, 1, 4]],
+        vec![1, 0],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        Default::default(),
+    );
+    // Five vertices and nine edges. Air also contributes to the potential.
+    assert_eq!(poisson_dof_bound(&mesh).unwrap(), 14);
+}
+
+#[test]
 fn checkpoint_budget_includes_the_poisson_iterate_and_reusable_derivative() {
     use fullmag_ir::IntegratorChoice::{Heun, Rk23, Rk4};
 
-    let nodes = 670_801;
-    for (demag, solver, words) in [
-        (false, Rk23, 3),
-        (true, Heun, 4),
-        (true, Rk4, 4),
-        (true, Rk23, 7),
+    for (dofs, solver, words) in [
+        (0, Rk23, 378),
+        (873, Heun, 1251),
+        (873, Rk4, 1251),
+        (873, Rk23, 1629),
     ] {
-        let slot = checkpoint_budget(nodes, demag, Some(solver)).unwrap() / 3;
-        assert!(slot >= nodes * words * 8 + 8 * 1024 * 1024);
+        let slot = checkpoint_budget(126, dofs, Some(solver)).unwrap() / 3;
+        assert_eq!(slot, words * 8 + 8 * 1024 * 1024);
     }
-    assert!(checkpoint_budget(u64::MAX, true, Some(Rk23)).is_err());
-    assert!(checkpoint_budget(u64::MAX / 56, true, Some(Rk23)).is_err());
-    assert!(checkpoint_budget(u64::MAX / 112, true, Some(Rk23)).is_err());
+    assert!(checkpoint_budget(u64::MAX, 1, Some(Rk23)).is_err());
+    assert!(checkpoint_budget(1, u64::MAX, Some(Heun)).is_err());
+    assert!(checkpoint_budget(u64::MAX / 96, 1, Some(Rk23)).is_err());
 }
