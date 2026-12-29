@@ -5563,10 +5563,32 @@ mod tests {
             .find("pub(crate) fn execute_cuda_fdm(")
             .expect("active CUDA execution body should be present");
         let execution = &execute[execution_start..];
+        let live_step = execution
+            .split_once("let heavy_payload_due =")
+            .expect("live publication must check the field cadence")
+            .1;
+        let (before_payload, _) = live_step
+            .split_once("let magnetization = if heavy_payload_due")
+            .expect("live publication must gate full magnetization payloads");
+        let (cadence, extra_row) = before_payload
+            .split_once("if heavy_payload_due && !due_scalar_row")
+            .expect("a full live row can fall between scalar samples");
         assert!(
-            execution.contains("let heavy_payload_due = live.field_cadence.heavy_payload_due_at(stats.step, stats.is_physical_observation().then_some(stats.time));")
-                && execution.contains("if heavy_payload_due && !due_scalar_row")
-                && execution.contains("let magnetization = if heavy_payload_due"),
+            cadence.contains("heavy_payload_due_at")
+                && cadence.contains("stats.is_physical_observation()")
+                && cadence.contains("plan.relaxation.is_none()")
+                && cadence.contains("canonical_fdm_publication_time(plan, stats.time)"),
+            "live texture cadence must use the accepted physical clock outside relaxation"
+        );
+        let extra_row = extra_row
+            .split_once("let display_selection =")
+            .expect("the heavy row must be independent of preview selection")
+            .0;
+        assert!(
+            extra_row.contains("apply_average_m_to_step_stats_with_active_mask(")
+                && extra_row.contains("&mut sampled_stats,")
+                && extra_row.contains("plan.active_mask.as_deref()")
+                && extra_row.contains("plan.material.ms_field.as_deref()"),
             "native CUDA live rows carrying a full magnetization payload must use the averaged stats"
         );
         assert!(

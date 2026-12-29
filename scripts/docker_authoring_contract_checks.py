@@ -815,6 +815,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                  'texture', '--', '--test-threads=2'),
                 ('-p', 'fullmag-runner', '--test', 'texture_monitor_stream', '--test', 'texture_support'),
                 ('-p', 'fullmag-runner', '--lib', '--', 'live_field_cadence::tests',
+                 'native_cuda_scalar_output_boundary_reduces_m_before_recording',
                  'fdm_texture_layout_preserves_magnetic_owner_mask_and_periodicity',
                  'stage_field_uses_current_fdm_layout_without_replacing_other_provenance',
                  'fixed_step_endpoint_roundoff',
