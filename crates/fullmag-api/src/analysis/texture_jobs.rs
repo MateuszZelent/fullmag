@@ -690,7 +690,7 @@ impl LiveSessionTexturesStore {
     }
 }
 
-// ── Process-wide Supervised Job Runner, Result Cache & PPTX Store ──────────
+// ── Session-owned Supervised Job Runner, Result Cache & PPTX Store ──────────
 
 #[derive(Debug, Clone)]
 pub struct StoredTextureResult {
@@ -841,8 +841,61 @@ pub struct StoredPptxReport {
     pub sanitized_filename: String,
 }
 
+/// Ownership is pinned to the live context and its current incarnation. An
+/// empty workspace also has a distinct epoch for portable file-based imports.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct TextureJobScope {
+    session_id: Option<String>,
+    epoch: u64,
+}
+
+impl TextureJobScope {
+    pub(crate) async fn capture(state: &Arc<AppState>) -> Result<Self, ApiError> {
+        let context = crate::capture_optional_current_live_request_context(state).await?;
+        if context.is_some() && *state.closed_tx.borrow() {
+            return Err(ApiError::conflict_with_code(
+                "texture_session_changed",
+                "Session context is closed",
+            ));
+        }
+        Ok(match context {
+            Some(context) => Self {
+                session_id: Some(context.session_id),
+                epoch: context.session_epoch,
+            },
+            None => Self {
+                session_id: None,
+                epoch: state.current_live_session_epoch.load(Ordering::Acquire),
+            },
+        })
+    }
+
+    // Call while holding current_live_session_transition.
+    async fn ensure_current(&self, state: &AppState) -> Result<(), ApiError> {
+        let snapshot = state.current_live_state.read().await;
+        let actual_id = snapshot.as_ref().map(|s| s.session.session_id.as_str());
+        if (self.session_id.is_some() && *state.closed_tx.borrow())
+            || actual_id != self.session_id.as_deref()
+            || state.current_live_session_epoch.load(Ordering::Acquire) != self.epoch
+        {
+            return Err(ApiError::conflict_with_code(
+                "texture_session_changed",
+                "Session changed during texture analysis admission",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct ScopedTextureResource<T> {
+    scope: TextureJobScope,
+    value: T,
+}
+
 #[derive(Debug)]
 struct ActiveJobEntry {
+    scope: TextureJobScope,
     resource: TextureAnalysisJobResourceV2,
     cancel: PythonHelperCancelHandle,
     revision: u64,
@@ -859,7 +912,7 @@ impl ActiveJobEntry {
 
 fn start_texture_job_realtime(
     state: Arc<AppState>,
-    owner_session_id: String,
+    scope: TextureJobScope,
     job_id: String,
     mut changes: tokio::sync::mpsc::UnboundedReceiver<(u64, TextureJobStatusV2)>,
 ) {
@@ -881,7 +934,10 @@ fn start_texture_job_realtime(
                     (snapshot.session.session_id.clone(), snapshot.run.as_ref().map(|run| run.run_id.clone()))
                 });
                 let Some((session_id, run_id)) = identity else { break; };
-                if session_id != owner_session_id || *closed.borrow() { break; }
+                if Some(&session_id) != scope.session_id.as_ref()
+                    || state.current_live_session_epoch.load(Ordering::Acquire) != scope.epoch
+                    || *closed.borrow()
+                { break; }
                 let change = crate::schemas::realtime::RealtimeResourceChange {
                     resource: crate::schemas::realtime::RealtimeResourceName::AnalysisTextureJobs,
                     revision,
@@ -929,10 +985,10 @@ pub struct TextureJobSupervisor {
     next_report_seq: AtomicU64,
     policy: RwLock<TextureJobSupervisorPolicy>,
     jobs: Mutex<HashMap<String, ActiveJobEntry>>,
-    idempotency_jobs: Mutex<HashMap<String, String>>,
-    results_by_id: RwLock<HashMap<String, Arc<StoredTextureResult>>>,
-    cache_key_to_result_id: RwLock<HashMap<String, String>>,
-    reports_by_id: RwLock<HashMap<String, StoredPptxReport>>,
+    idempotency_jobs: Mutex<HashMap<(TextureJobScope, String), String>>,
+    results_by_id: RwLock<HashMap<String, ScopedTextureResource<Arc<StoredTextureResult>>>>,
+    cache_key_to_result_id: RwLock<HashMap<(TextureJobScope, String), String>>,
+    reports_by_id: RwLock<HashMap<String, ScopedTextureResource<StoredPptxReport>>>,
 }
 
 impl Default for TextureJobSupervisor {
@@ -970,34 +1026,49 @@ impl TextureJobSupervisor {
             .clone()
     }
 
-    async fn insert_job(
+    // Admission holds the session transition lock until the job and its
+    // idempotency entry are installed. This function never awaits.
+    fn insert_job(
         &self,
         state: &Arc<AppState>,
+        scope: &TextureJobScope,
         resource: TextureAnalysisJobResourceV2,
         cancel: PythonHelperCancelHandle,
     ) {
-        let _transition = state.current_live_session_transition.lock().await;
-        let owner = state.current_live_state.read().await.as_ref()
-            .map(|snapshot| snapshot.session.session_id.clone());
         let job_id = resource.job_id.clone();
         let status = resource.status;
         let (changes, receiver) = tokio::sync::mpsc::unbounded_channel();
         let _ = changes.send((1, status));
-        self.jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
-            job_id.clone(), ActiveJobEntry { resource, cancel, revision: 1, changes },
-        );
-        if let Some(owner) = owner {
-            start_texture_job_realtime(state.clone(), owner, job_id, receiver);
+        self.jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                job_id.clone(),
+                ActiveJobEntry {
+                    scope: scope.clone(),
+                    resource,
+                    cancel,
+                    revision: 1,
+                    changes,
+                },
+            );
+        if scope.session_id.is_some() {
+            start_texture_job_realtime(state.clone(), scope.clone(), job_id, receiver);
         }
     }
 
-    pub fn get_job(&self, job_id: &str) -> Result<TextureAnalysisJobResourceV2, ApiError> {
+    pub(crate) fn get_job(
+        &self,
+        scope: &TextureJobScope,
+        job_id: &str,
+    ) -> Result<TextureAnalysisJobResourceV2, ApiError> {
         let guard = self
             .jobs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .get(job_id)
+            .filter(|entry| &entry.scope == scope)
             .map(|entry| entry.resource.clone())
             .ok_or_else(|| {
                 ApiError::not_found_with_code(
@@ -1007,22 +1078,31 @@ impl TextureJobSupervisor {
             })
     }
 
-    pub fn cancel_job(&self, job_id: &str) -> Result<TextureAnalysisJobResourceV2, ApiError> {
+    pub(crate) fn cancel_job(
+        &self,
+        scope: &TextureJobScope,
+        job_id: &str,
+    ) -> Result<TextureAnalysisJobResourceV2, ApiError> {
         let cancel_handle = {
             let mut guard = self
                 .jobs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = guard.get_mut(job_id).ok_or_else(|| {
-                ApiError::not_found_with_code(
-                    "texture_job_not_found",
-                    format!("texture analysis job '{job_id}' not found"),
-                )
-            })?;
+            let entry = guard
+                .get_mut(job_id)
+                .filter(|entry| &entry.scope == scope)
+                .ok_or_else(|| {
+                    ApiError::not_found_with_code(
+                        "texture_job_not_found",
+                        format!("texture analysis job '{job_id}' not found"),
+                    )
+                })?;
             // Never overwrite an already-completed or failed terminal job!
             if matches!(
                 entry.resource.status,
-                TextureJobStatusV2::Completed | TextureJobStatusV2::Failed | TextureJobStatusV2::Cancelled
+                TextureJobStatusV2::Completed
+                    | TextureJobStatusV2::Failed
+                    | TextureJobStatusV2::Cancelled
             ) {
                 return Ok(entry.resource.clone());
             }
@@ -1043,39 +1123,53 @@ impl TextureJobSupervisor {
         {
             terminate_subprocess_pid(pid);
         }
-        self.get_job(job_id)
+        self.get_job(scope, job_id)
     }
 
-    pub fn get_result(&self, result_id: &str) -> Result<Arc<StoredTextureResult>, ApiError> {
+    pub(crate) fn get_result(
+        &self,
+        scope: &TextureJobScope,
+        result_id: &str,
+    ) -> Result<Arc<StoredTextureResult>, ApiError> {
         let guard = self
             .results_by_id
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(result_id).cloned().ok_or_else(|| {
-            ApiError::not_found_with_code(
-                "texture_result_not_found",
-                format!("texture analysis result '{result_id}' not found"),
-            )
-        })
+        guard
+            .get(result_id)
+            .filter(|entry| &entry.scope == scope)
+            .map(|entry| entry.value.clone())
+            .ok_or_else(|| {
+                ApiError::not_found_with_code(
+                    "texture_result_not_found",
+                    format!("texture analysis result '{result_id}' not found"),
+                )
+            })
     }
 
-    pub fn get_cached_result_id(&self, cache_key: &str) -> Option<String> {
+    fn get_cached_result_id(&self, scope: &TextureJobScope, cache_key: &str) -> Option<String> {
         let cache = self
             .cache_key_to_result_id
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let id = cache.get(cache_key)?.clone();
+        let id = cache.get(&(scope.clone(), cache_key.to_owned()))?.clone();
         let results = self
             .results_by_id
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        results.contains_key(&id).then_some(id)
+        results
+            .get(&id)
+            .is_some_and(|entry| &entry.scope == scope)
+            .then_some(id)
     }
 
-    /// Atomically publish a verified result. Partial/failed jobs never call this method,
-    /// and if an existing verified result is already cached under `cache_key` (unless `allow_cache_bind`
-    /// finds none), existing completed results are never corrupted.
-    pub fn publish_result_atomically(&self, mut stored: StoredTextureResult) -> String {
+    /// Publish only verified results. An existing complete cache entry remains
+    /// authoritative even when a forced recomputation produces another result.
+    fn publish_result_atomically(
+        &self,
+        scope: &TextureJobScope,
+        mut stored: StoredTextureResult,
+    ) -> String {
         if stored.manifest.result_id.is_empty() {
             let seq = self.next_result_seq.fetch_add(1, Ordering::AcqRel);
             stored.manifest.result_id = format!(
@@ -1092,29 +1186,45 @@ impl TextureJobSupervisor {
                 .results_by_id
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            results.insert(result_id.clone(), arc);
+            results.insert(
+                result_id.clone(),
+                ScopedTextureResource {
+                    scope: scope.clone(),
+                    value: arc,
+                },
+            );
         }
         if cacheable {
             let mut cache = self
                 .cache_key_to_result_id
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.entry(cache_key).or_insert_with(|| result_id.clone());
+            cache
+                .entry((scope.clone(), cache_key))
+                .or_insert_with(|| result_id.clone());
         }
         result_id
     }
 
-    pub fn get_report(&self, report_id: &str) -> Result<StoredPptxReport, ApiError> {
+    pub(crate) fn get_report(
+        &self,
+        scope: &TextureJobScope,
+        report_id: &str,
+    ) -> Result<StoredPptxReport, ApiError> {
         let guard = self
             .reports_by_id
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(report_id).cloned().ok_or_else(|| {
-            ApiError::not_found_with_code(
-                "pptx_report_not_found",
-                format!("PPTX report '{report_id}' not found"),
-            )
-        })
+        guard
+            .get(report_id)
+            .filter(|entry| &entry.scope == scope)
+            .map(|entry| entry.value.clone())
+            .ok_or_else(|| {
+                ApiError::not_found_with_code(
+                    "pptx_report_not_found",
+                    format!("PPTX report '{report_id}' not found"),
+                )
+            })
     }
 
     pub async fn submit_job(
@@ -1129,6 +1239,7 @@ impl TextureJobSupervisor {
             ));
         }
 
+        let scope = TextureJobScope::capture(state).await?;
         let resolved_input = resolve_and_validate_job_source(state, &req.source, &req).await?;
         let resolved_ref = match &req.reference_source {
             Some(ref_spec) => Some(resolve_and_validate_job_source(state, ref_spec, &req).await?),
@@ -1150,6 +1261,10 @@ impl TextureJobSupervisor {
 
         let cache_key =
             compute_job_cache_key(&req, &resolved_input, resolved_ref.as_ref(), &incident);
+        // Serialize the check and installation with other submissions and
+        // session replacement. Source resolution happens before this lock.
+        let _transition = state.current_live_session_transition.lock().await;
+        scope.ensure_current(state).await?;
         if let Some(idem) = req
             .idempotency_key
             .as_deref()
@@ -1160,10 +1275,10 @@ impl TextureJobSupervisor {
                 .idempotency_jobs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(idem)
+                .get(&(scope.clone(), idem.to_owned()))
                 .cloned()
             {
-                if let Ok(job) = self.get_job(&existing_job_id) {
+                if let Ok(job) = self.get_job(&scope, &existing_job_id) {
                     if job.cache_key != cache_key {
                         return Err(ApiError::conflict_with_code(
                             "idempotency_key_conflict",
@@ -1180,7 +1295,7 @@ impl TextureJobSupervisor {
         let job_id = format!("texjob-{seq:04}-{}", &cache_key[..8]);
 
         if !bypass_cache {
-            if let Some(cached_result_id) = self.get_cached_result_id(&cache_key) {
+            if let Some(cached_result_id) = self.get_cached_result_id(&scope, &cache_key) {
                 let job_res = TextureAnalysisJobResourceV2 {
                     schema_version: TEXTURE_JOB_SCHEMA_V1.to_string(),
                     job_id: job_id.clone(),
@@ -1200,7 +1315,12 @@ impl TextureJobSupervisor {
                     error_message: None,
                     warnings: Vec::new(),
                 };
-                self.insert_job(state, job_res.clone(), PythonHelperCancelHandle::new()).await;
+                self.insert_job(
+                    state,
+                    &scope,
+                    job_res.clone(),
+                    PythonHelperCancelHandle::new(),
+                );
                 if let Some(idem) = req
                     .idempotency_key
                     .as_deref()
@@ -1210,7 +1330,7 @@ impl TextureJobSupervisor {
                     self.idempotency_jobs
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(idem.to_string(), job_id);
+                        .insert((scope.clone(), idem.to_string()), job_id);
                 }
                 return Ok(job_res);
             }
@@ -1236,7 +1356,7 @@ impl TextureJobSupervisor {
             error_message: None,
             warnings: Vec::new(),
         };
-        self.insert_job(state, initial_job.clone(), cancel.clone()).await;
+        self.insert_job(state, &scope, initial_job.clone(), cancel.clone());
         if let Some(idem) = req
             .idempotency_key
             .as_deref()
@@ -1246,15 +1366,42 @@ impl TextureJobSupervisor {
             self.idempotency_jobs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(idem.to_string(), job_id.clone());
+                .insert((scope.clone(), idem.to_string()), job_id.clone());
         }
 
         let supervisor = Arc::clone(self);
         let repo_root = state.repo_root.clone();
         let policy = self.current_policy();
         let job_id_bg = job_id.clone();
+        // A retired session must not keep consuming a worker until timeout.
+        // The completion signal also retires this watcher after normal exit.
+        let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel::<()>();
+        if scope.session_id.is_some() {
+            let mut closed = state.closed_tx.subscribe();
+            let cancel_supervisor = Arc::clone(self);
+            let cancel_scope = scope.clone();
+            let cancel_job_id = job_id.clone();
+            tokio::spawn(async move {
+                loop {
+                    if *closed.borrow() {
+                        let _ = cancel_supervisor.cancel_job(&cancel_scope, &cancel_job_id);
+                        break;
+                    }
+                    tokio::select! {
+                        _ = &mut finished_rx => break,
+                        result = closed.changed() => {
+                            if result.is_err() {
+                                let _ = cancel_supervisor.cancel_job(&cancel_scope, &cancel_job_id);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
         tokio::task::spawn_blocking(move || {
             supervisor.execute_job_blocking(
+                &scope,
                 &repo_root,
                 &job_id_bg,
                 &cache_key,
@@ -1265,6 +1412,7 @@ impl TextureJobSupervisor {
                 policy,
                 cancel,
             );
+            let _ = finished_tx.send(());
         });
 
         Ok(initial_job)
@@ -1273,6 +1421,7 @@ impl TextureJobSupervisor {
     #[allow(clippy::too_many_arguments)]
     fn execute_job_blocking(
         &self,
+        scope: &TextureJobScope,
         repo_root: &Path,
         job_id: &str,
         cache_key: &str,
@@ -1283,9 +1432,6 @@ impl TextureJobSupervisor {
         policy: TextureJobSupervisorPolicy,
         cancel: PythonHelperCancelHandle,
     ) {
-        if cancel.is_cancelled() {
-            return;
-        }
         {
             let mut guard = self
                 .jobs
@@ -1293,6 +1439,15 @@ impl TextureJobSupervisor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(entry) = guard.get_mut(job_id) {
                 if entry.resource.status == TextureJobStatusV2::Cancelled {
+                    return;
+                }
+                if cancel.is_cancelled() {
+                    let now = unix_ms_now();
+                    entry.resource.status = TextureJobStatusV2::Cancelled;
+                    entry.resource.progress_message = Some("Cancelled".to_string());
+                    entry.resource.updated_at_unix_ms = now;
+                    entry.resource.finished_at_unix_ms = Some(now);
+                    entry.announce_change();
                     return;
                 }
                 entry.resource.status = TextureJobStatusV2::Running;
@@ -1319,17 +1474,22 @@ impl TextureJobSupervisor {
         let now = unix_ms_now();
         match outcome {
             Ok(stored_result) => {
-                if cancel.is_cancelled() {
-                    return;
-                }
-                // Atomic publication: only verified results reach the store!
-                let result_id = self.publish_result_atomically(stored_result);
                 let mut guard = self
                     .jobs
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(entry) = guard.get_mut(job_id) {
                     if entry.resource.status != TextureJobStatusV2::Cancelled {
+                        if cancel.is_cancelled() {
+                            entry.resource.status = TextureJobStatusV2::Cancelled;
+                            entry.resource.progress_message = Some("Cancelled".to_string());
+                            entry.resource.updated_at_unix_ms = now;
+                            entry.resource.finished_at_unix_ms = Some(now);
+                            entry.announce_change();
+                            return;
+                        }
+                        // Cancellation and publication share the jobs lock.
+                        let result_id = self.publish_result_atomically(scope, stored_result);
                         entry.resource.status = TextureJobStatusV2::Completed;
                         entry.resource.progress_fraction = 1.0;
                         entry.resource.progress_message = Some("Completed".to_string());
@@ -1364,9 +1524,10 @@ impl TextureJobSupervisor {
         }
     }
 
-    pub async fn export_pptx_report(
+    pub(crate) async fn export_pptx_report(
         &self,
         state: &Arc<AppState>,
+        scope: &TextureJobScope,
         req: TopologicalPptxExportRequestV2,
     ) -> Result<TopologicalPptxExportReceiptV2, ApiError> {
         let sanitized_filename = validate_pptx_filename(&req.output_filename)?;
@@ -1446,7 +1607,7 @@ impl TextureJobSupervisor {
                 "Specify only result_id for a measured report",
             ));
         }
-        let source_result = self.get_result(result_id)?;
+        let source_result = self.get_result(scope, result_id)?;
         if !source_result.manifest.completeness.is_complete {
             return Err(ApiError::unprocessable_with_code(
                 "texture_result_incomplete",
@@ -1465,7 +1626,7 @@ impl TextureJobSupervisor {
                     "Report comparisons need distinct result IDs",
                 ));
             }
-            let reference = self.get_result(id)?;
+            let reference = self.get_result(scope, id)?;
             let other = &reference.manifest;
             if !report_comparison_compatible(&source_result.manifest, other)
                 || source_result.report_settings_sha256 != reference.report_settings_sha256
@@ -1511,6 +1672,9 @@ impl TextureJobSupervisor {
         .await
         .map_err(|err| ApiError::internal(format!("PPTX worker join error: {err}")))??;
 
+        // Fence the filesystem publication and receipt against session replacement.
+        let _transition = state.current_live_session_transition.lock().await;
+        scope.ensure_current(state).await?;
         // Publish without a check-then-replace race if another exporter won the filename.
         let publish = if req.overwrite {
             fs::rename(&staging_path, &final_path)
@@ -1550,10 +1714,13 @@ impl TextureJobSupervisor {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(
                 report_id,
-                StoredPptxReport {
-                    receipt: receipt.clone(),
-                    canonical_file_path: canonical_file,
-                    sanitized_filename,
+                ScopedTextureResource {
+                    scope: scope.clone(),
+                    value: StoredPptxReport {
+                        receipt: receipt.clone(),
+                        canonical_file_path: canonical_file,
+                        sanitized_filename,
+                    },
                 },
             );
 
@@ -3342,6 +3509,126 @@ mod texture_job_realtime_tests {
         }).await.expect("texture job invalidation")
     }
 
+    #[test]
+    fn results_cache_and_reports_are_scoped_to_session_and_epoch() {
+        let supervisor = TextureJobSupervisor::new();
+        let owner = TextureJobScope {
+            session_id: Some("session-a".into()),
+            epoch: 1,
+        };
+        let other = TextureJobScope {
+            session_id: Some("session-b".into()),
+            epoch: 1,
+        };
+        let later = TextureJobScope {
+            session_id: Some("session-a".into()),
+            epoch: 2,
+        };
+        let empty = TextureJobScope {
+            session_id: None,
+            epoch: 1,
+        };
+        let cache_key = "a".repeat(64);
+        let result = StoredTextureResult {
+            report_settings_sha256: "b".repeat(64),
+            manifest: TextureAnalysisResultManifestV2 {
+                schema_version: TEXTURE_RESULT_SCHEMA_V1.into(),
+                result_id: String::new(),
+                cache_key: cache_key.clone(),
+                operation: TextureJobOperationV2::Track,
+                algorithm_version: "test".into(),
+                source: TextureSourceSummaryV2 {
+                    source_id: "artifact:test".into(),
+                    source_kind: "standalone_file".into(),
+                    run_id: None,
+                    stage_id: None,
+                    dataset_id: None,
+                    dataset_revision: None,
+                    session_id: None,
+                    session_epoch: None,
+                    content_sha256: "c".repeat(64),
+                    portable_content_sha256: None,
+                },
+                support: None,
+                provenance: default_file_provenance(),
+                completeness: TextureResultCompletenessV2 {
+                    is_complete: true,
+                    planned_sample_count: Some(0),
+                    recorded_sample_count: 0,
+                    gap_count: 0,
+                    gaps: Vec::new(),
+                },
+                track_count: 0,
+                detection_count: 0,
+                event_count: 0,
+                summary: serde_json::Value::Null,
+                mode_classification: None,
+                thiele_fit: None,
+                bicoherence_3ms: None,
+                blocks: Vec::new(),
+                created_at_unix_ms: 0,
+                warnings: Vec::new(),
+            },
+            tracks: Vec::new(),
+            samples: Vec::new(),
+            events: Vec::new(),
+            binary_blocks: BTreeMap::new(),
+        };
+        let result_id = supervisor.publish_result_atomically(&owner, result);
+        assert!(supervisor.get_result(&owner, &result_id).is_ok());
+        assert_eq!(
+            supervisor.get_cached_result_id(&owner, &cache_key),
+            Some(result_id.clone())
+        );
+        let receipt = TopologicalPptxExportReceiptV2 {
+            schema_version: TOPOLOGICAL_REPORT_PPTX_SCHEMA_V1.into(),
+            report_id: "report-a".into(),
+            download_path: String::new(),
+            output_path: String::new(),
+            size_bytes: 0,
+            sha256: String::new(),
+            slide_count: 0,
+            notes_count: 0,
+            embedded_image_count: 0,
+            verified_zip_integrity: true,
+            theme: Default::default(),
+            plot_provenance_summary: PlotProvenanceSummaryV2 {
+                data_render_count: 0,
+                ui_capture_count: 0,
+            },
+            warnings: Vec::new(),
+        };
+        supervisor.reports_by_id.write().unwrap().insert(
+            "report-a".into(),
+            ScopedTextureResource {
+                scope: owner.clone(),
+                value: StoredPptxReport {
+                    receipt,
+                    canonical_file_path: PathBuf::from("report-a.pptx"),
+                    sanitized_filename: "report-a.pptx".into(),
+                },
+            },
+        );
+        assert!(supervisor.get_report(&owner, "report-a").is_ok());
+        for foreign in [other, later, empty] {
+            assert!(supervisor.get_result(&foreign, &result_id).is_err());
+            assert!(supervisor
+                .get_cached_result_id(&foreign, &cache_key)
+                .is_none());
+            assert!(supervisor.get_report(&foreign, "report-a").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_workspace_after_retirement_allows_portable_scope() {
+        let state = crate::router_v2::tests::test_app_state();
+        state.closed_tx.send_replace(true);
+        let scope = TextureJobScope::capture(&state).await.unwrap();
+        assert_eq!(scope.session_id, None);
+        let _transition = state.current_live_session_transition.lock().await;
+        assert!(scope.ensure_current(&state).await.is_ok());
+    }
+
     #[tokio::test]
     async fn job_transitions_are_replayed_and_isolated_from_other_sessions() {
         let root = crate::router_v2::tests::test_app_state_with_live_session().await;
@@ -3355,7 +3642,9 @@ mod texture_job_realtime_tests {
         let mut original_events = root.current_live_realtime_events.subscribe();
         let mut other_events = other.current_live_realtime_events.subscribe();
 
-        root.texture_jobs.insert_job(&root, queued_job("texjob-test"), PythonHelperCancelHandle::new()).await;
+        let scope = TextureJobScope::capture(&root).await.unwrap();
+        let other_scope = TextureJobScope::capture(&other).await.unwrap();
+        root.texture_jobs.insert_job(&root, &scope, queued_job("texjob-test"), PythonHelperCancelHandle::new());
         let queued = next_job_event(&mut original_events).await;
         assert_eq!(queued["session_id"], "test-session");
         assert_eq!(queued["contract_version"], "1.0.0");
@@ -3373,11 +3662,18 @@ mod texture_job_realtime_tests {
         }
         let running = next_job_event(&mut original_events).await;
         assert_eq!(running["payload"]["changes"][0]["revision"], 2);
-        root.texture_jobs.cancel_job("texjob-test").unwrap();
+        root.texture_jobs.cancel_job(&scope, "texjob-test").unwrap();
         let cancelled = next_job_event(&mut original_events).await;
         assert_eq!(cancelled["payload"]["changes"][0]["revision"], 3);
-        assert_eq!(root.texture_jobs.get_job("texjob-test").unwrap().status, TextureJobStatusV2::Cancelled);
-        assert!(other.texture_jobs.get_job("texjob-test").is_err());
+        assert_eq!(root.texture_jobs.get_job(&scope, "texjob-test").unwrap().status, TextureJobStatusV2::Cancelled);
+        assert!(other.texture_jobs.get_job(&other_scope, "texjob-test").is_err());
+        // Even if a supervisor is shared accidentally, neither another
+        // session nor a later incarnation can access or cancel this job.
+        assert!(root.texture_jobs.get_job(&other_scope, "texjob-test").is_err());
+        assert!(root.texture_jobs.cancel_job(&other_scope, "texjob-test").is_err());
+        let next_epoch = TextureJobScope { session_id: scope.session_id.clone(), epoch: scope.epoch + 1 };
+        assert!(root.texture_jobs.get_job(&next_epoch, "texjob-test").is_err());
+        assert!(root.texture_jobs.cancel_job(&next_epoch, "texjob-test").is_err());
         assert!(other_events.try_recv().is_err());
         let replay = root.current_live_realtime_replay.lock().await;
         assert!(replay.iter().any(|record| serde_json::from_str::<serde_json::Value>(&record.json)

@@ -14,7 +14,7 @@ use axum::{
 };
 
 use crate::{
-    analysis::texture_jobs::{sha256_hex_bytes, FMTB_CODEC_V1},
+    analysis::texture_jobs::{sha256_hex_bytes, TextureJobScope, FMTB_CODEC_V1},
     error::ApiError,
     router_v2::handlers::{
         data::field_resolution::is_fdm_snapshot,
@@ -709,7 +709,6 @@ pub async fn submit_texture_analysis_job(
     State(state): State<Arc<AppState>>,
     Json(request): Json<CreateTextureAnalysisJobRequestV2>,
 ) -> Result<Response, ApiError> {
-    crate::capture_optional_current_live_request_context(&state).await?;
     let job = state.texture_jobs.submit_job(&state, request).await?;
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
@@ -728,8 +727,8 @@ pub async fn get_texture_analysis_job(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<String>,
 ) -> Result<Json<TextureAnalysisJobResourceV2>, ApiError> {
-    crate::capture_optional_current_live_request_context(&state).await?;
-    let job = state.texture_jobs.get_job(&job_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let job = state.texture_jobs.get_job(&scope, &job_id)?;
     Ok(Json(job))
 }
 
@@ -747,8 +746,8 @@ pub async fn cancel_texture_analysis_job(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<String>,
 ) -> Result<Json<TextureAnalysisJobResourceV2>, ApiError> {
-    crate::capture_optional_current_live_request_context(&state).await?;
-    let job = state.texture_jobs.cancel_job(&job_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let job = state.texture_jobs.cancel_job(&scope, &job_id)?;
     Ok(Json(job))
 }
 
@@ -772,8 +771,8 @@ pub async fn get_texture_analysis_result(
     headers: HeaderMap,
     Path(result_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    crate::capture_optional_current_live_request_context(&state).await?;
-    let stored = state.texture_jobs.get_result(&result_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let stored = state.texture_jobs.get_result(&scope, &result_id)?;
     let etag = build_etag(&format!("sha256:{}", stored.manifest.cache_key));
     if etag_matches(&headers, &etag) {
         return Ok((
@@ -807,8 +806,8 @@ pub async fn get_texture_analysis_result_tracks(
     Path(result_id): Path<String>,
     Query(query): Query<TextureTracksQueryV2>,
 ) -> Result<Json<TextureTracksPageResourceV2>, ApiError> {
-    crate::capture_optional_current_live_request_context(&state).await?;
-    let stored = state.texture_jobs.get_result(&result_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let stored = state.texture_jobs.get_result(&scope, &result_id)?;
     let filtered_tracks: Vec<TextureTrackSummaryV2> = stored
         .tracks
         .iter()
@@ -868,8 +867,8 @@ pub async fn get_texture_analysis_result_events(
     Path(result_id): Path<String>,
     Query(query): Query<TextureEventsQueryV2>,
 ) -> Result<Json<TextureEventsPageResourceV2>, ApiError> {
-    crate::capture_optional_current_live_request_context(&state).await?;
-    let stored = state.texture_jobs.get_result(&result_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let stored = state.texture_jobs.get_result(&scope, &result_id)?;
     let filtered: Vec<TextureEventSummaryV2> = stored
         .events
         .iter()
@@ -927,8 +926,8 @@ pub async fn get_texture_analysis_result_block(
     headers: HeaderMap,
     Path((result_id, block_id)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    crate::capture_optional_current_live_request_context(&state).await?;
-    let stored = state.texture_jobs.get_result(&result_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let stored = state.texture_jobs.get_result(&scope, &result_id)?;
     let (desc, bytes) = stored.binary_blocks.get(&block_id).ok_or_else(|| {
         ApiError::not_found_with_code(
             "texture_block_not_found",
@@ -988,10 +987,10 @@ pub async fn export_topological_pptx_report(
     State(state): State<Arc<AppState>>,
     Json(request): Json<TopologicalPptxExportRequestV2>,
 ) -> Result<Json<TopologicalPptxExportReceiptV2>, ApiError> {
-    crate::capture_optional_current_live_request_context(&state).await?;
+    let scope = TextureJobScope::capture(&state).await?;
     let receipt = state
         .texture_jobs
-        .export_pptx_report(&state, request)
+        .export_pptx_report(&state, &scope, request)
         .await?;
     Ok(Json(receipt))
 }
@@ -1018,8 +1017,8 @@ pub async fn download_topological_pptx_report(
     State(state): State<Arc<AppState>>,
     Path(report_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    crate::capture_optional_current_live_request_context(&state).await?;
-    let stored = state.texture_jobs.get_report(&report_id)?;
+    let scope = TextureJobScope::capture(&state).await?;
+    let stored = state.texture_jobs.get_report(&scope, &report_id)?;
     let bytes = fs::read(&stored.canonical_file_path).map_err(|_| {
         ApiError::not_found_with_code(
             "pptx_file_missing",

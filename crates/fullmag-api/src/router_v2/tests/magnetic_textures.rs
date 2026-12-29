@@ -469,7 +469,7 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
     let workspace_dir = temp.path().join("workspace");
     fs::create_dir_all(&workspace_dir).unwrap();
 
-    let mut state_mut = (*test_app_state_with_live_session().await).clone();
+    let mut state_mut = (*test_app_state()).clone();
     state_mut.current_workspace_root = workspace_dir.clone();
     state_mut.submit_store_root = Some(workspace_dir.clone());
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -549,18 +549,29 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
     }
 
     // 3. Submit valid 202 job -> wait for completed -> fetch result, tracks, and binary FMTB.v1 block
-    let (status, _, submitted) = send_json(
-        &app,
-        "POST",
-        "/v2/analysis/textures/jobs",
-        Some(serde_json::json!({
-            "operation": "track",
-            "source": {"kind": "artifact_path", "path": traj_path.display().to_string()},
-            "analysis_device": "auto"
-        })),
-    )
-    .await;
+    // Portable artifacts can be analyzed without an active live session.
+    // Concurrent retries with the same key must install exactly one job.
+    let request = serde_json::json!({
+        "operation": "track",
+        "source": {"kind": "artifact_path", "path": traj_path.display().to_string()},
+        "analysis_device": "auto",
+        "idempotency_key": "portable-track-1"
+    });
+    let (first, retry) = tokio::join!(
+        send_json(&app, "POST", "/v2/analysis/textures/jobs", Some(request.clone())),
+        send_json(&app, "POST", "/v2/analysis/textures/jobs", Some(request.clone())),
+    );
+    let (status, _, submitted) = first;
     assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
+    assert_eq!(retry.0, StatusCode::ACCEPTED, "{}", retry.2);
+    assert_eq!(submitted["job_id"], retry.2["job_id"]);
+    let mut changed = request;
+    changed["parameters"] = serde_json::json!({"different_measurement": true});
+    let (status, _, conflict) = send_json(
+        &app, "POST", "/v2/analysis/textures/jobs", Some(changed),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "idempotency_key_conflict");
     assert_eq!(submitted["cache_hit"], false);
     let job_id = submitted["job_id"].as_str().unwrap().to_string();
     let cache_key = submitted["cache_key"].as_str().unwrap().to_string();
@@ -711,6 +722,34 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
     assert_eq!(status, StatusCode::ACCEPTED);
     let oom_terminal = wait_for_terminal_job(&app, oom_job["job_id"].as_str().unwrap()).await;
     assert_eq!(oom_terminal["status"], "failed", "{oom_terminal}");
+
+    // A later incarnation cannot read or cancel a portable job, its result,
+    // or its binary blocks, even when the identifiers are known.
+    {
+        let _transition = state.current_live_session_transition.lock().await;
+        state.current_live_session_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    for uri in [
+        format!("/v2/analysis/textures/jobs/{job_id}"),
+        format!("/v2/analysis/textures/results/{result_id}"),
+        format!("/v2/analysis/textures/results/{result_id}/tracks"),
+        format!("/v2/analysis/textures/results/{result_id}/events"),
+        format!("/v2/analysis/textures/results/{result_id}/blocks/tracks_txy"),
+    ] {
+        let (status, _, body) = send_json(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+    }
+    let (status, _, body) = send_json(
+        &app, "POST", &format!("/v2/analysis/textures/jobs/{job_id}/cancel"), None,
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, body) = send_json(
+        &app, "POST", "/v2/analysis/reports/pptx",
+        Some(serde_json::json!({"result_id": result_id, "output_filename": "foreign.pptx",
+            "output_dir": workspace_dir.display().to_string()})),
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(!workspace_dir.join("foreign.pptx").exists());
 }
 
 #[tokio::test]
@@ -730,7 +769,7 @@ async fn pptx_report_export_verifies_ooxml_zip_attachments_overwrite_guard_and_d
         .to_path_buf();
     state_mut.repo_root = repo_root;
     let state = Arc::new(state_mut);
-    let app = build_v2_router().with_state(state);
+    let app = build_v2_router().with_state(state.clone());
 
     // 1. Path traversal in output_filename rejected
     let (status, _, bad_fn) = send_json(
@@ -884,4 +923,22 @@ async fn pptx_report_export_verifies_ooxml_zip_attachments_overwrite_guard_and_d
         .unwrap();
     assert_eq!(&dl_bytes[0..4], b"PK\x03\x04");
     assert_eq!(sha256_hex_bytes(&dl_bytes), expected_pptx_sha);
+
+    // A report receipt and its source stay owned by the original epoch.
+    {
+        let _transition = state.current_live_session_transition.lock().await;
+        state.current_live_session_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    let (status, _, body) = send_json(
+        &app, "GET", &format!("/v2/analysis/reports/pptx/{report_id}"), None,
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, body) = send_json(
+        &app, "POST", "/v2/analysis/reports/pptx",
+        Some(serde_json::json!({"result_id": measurement["result_id"],
+            "comparison_result_ids": [measurement["result_id"]],
+            "output_filename": "foreign.pptx", "output_dir": workspace_dir.display().to_string()})),
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(!workspace_dir.join("foreign.pptx").exists());
 }
