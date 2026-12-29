@@ -4,6 +4,8 @@
 //! across multiple files within the same crate.
 
 use crate::fdm::cpu::soa_par::{soa_for_each_mut, soa_try_fill};
+#[cfg(feature = "parallel")]
+use crate::fdm::cpu::soa_par::SOA_PAR_CHUNK;
 use crate::fdm::shared::terms::{DriveTimeFunction, FieldTime, TimeEvaluationSide};
 use crate::vector::{add, cross, norm, scale};
 use crate::{
@@ -5179,13 +5181,12 @@ impl ExchangeLlgProblem {
         };
 
         #[cfg(feature = "parallel")]
-        {
-            (0..n)
+        if n > SOA_PAR_CHUNK && rayon::current_num_threads() > 1 {
+            return (0..n)
                 .into_par_iter()
                 .map(compute_err)
-                .reduce(|| 0.0f64, max_error_preserving_nonfinite)
+                .reduce(|| 0.0f64, max_error_preserving_nonfinite);
         }
-        #[cfg(not(feature = "parallel"))]
         {
             let mut max_err = 0.0f64;
             for i in 0..n {
@@ -5249,13 +5250,12 @@ impl ExchangeLlgProblem {
         };
 
         #[cfg(feature = "parallel")]
-        {
-            (0..n)
+        if n > SOA_PAR_CHUNK && rayon::current_num_threads() > 1 {
+            return (0..n)
                 .into_par_iter()
                 .map(compute_err)
-                .reduce(|| 0.0f64, max_error_preserving_nonfinite)
+                .reduce(|| 0.0f64, max_error_preserving_nonfinite);
         }
-        #[cfg(not(feature = "parallel"))]
         {
             let mut max_err = 0.0f64;
             for i in 0..n {
@@ -5359,17 +5359,14 @@ where
     F: Fn(usize) -> f64 + Sync + Send,
 {
     #[cfg(feature = "parallel")]
-    {
-        (0..n)
+    if n > SOA_PAR_CHUNK && rayon::current_num_threads() > 1 {
+        return (0..n)
             .into_par_iter()
-            .with_min_len(4096)
+            .with_min_len(SOA_PAR_CHUNK)
             .map(f)
-            .reduce(|| 0.0f64, f64::max)
+            .reduce(|| 0.0f64, f64::max);
     }
-    #[cfg(not(feature = "parallel"))]
-    {
-        (0..n).map(f).fold(0.0f64, f64::max)
-    }
+    (0..n).map(f).fold(0.0f64, f64::max)
 }
 
 fn max_norm_soa(field: &VectorFieldSoA) -> f64 {

@@ -13,7 +13,7 @@ use rayon::prelude::*;
 /// Cells per parallel task.  Large enough to amortise scheduling for the
 /// cheap per-cell stage updates, small enough to balance 2D films.
 #[cfg(feature = "parallel")]
-const SOA_PAR_CHUNK: usize = 4096;
+pub(crate) const SOA_PAR_CHUNK: usize = 4096;
 
 /// Call `f(i, x, y, z)` with mutable references to the components of cell
 /// `i` of `out`, for every `i < n`.
