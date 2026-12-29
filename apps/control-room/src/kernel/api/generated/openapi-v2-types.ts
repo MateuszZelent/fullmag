@@ -19399,11 +19399,21 @@ export interface components {
             /** Format: int64 */
             field_revision?: number | null;
             frame_id: string;
+            /**
+             * Format: int64
+             * @description Host wall clock at the accepted field handoff. Absent for legacy and unspooled samples.
+             */
+            handoff_unix_ms?: number | null;
             /** Format: int64 */
             mesh_revision?: number | null;
             monitor_id: string;
             overlay_block_id?: string | null;
             provenance: components["schemas"]["TextureExecutionProvenanceV2"];
+            /**
+             * Format: int64
+             * @description Host wall clock when inserting the measured frame into the subscription.
+             */
+            published_at_unix_ms?: number | null;
             /** Format: double */
             q_total?: number | null;
             /** Format: double */
@@ -26006,6 +26016,13 @@ export interface components {
             acoustic_drives?: {
                 [key: string]: unknown;
             }[];
+            /**
+             * @description Results definitions are part of the authored scene and must survive
+             *     scene projection into project saves and authoring history.
+             */
+            analysis?: {
+                [key: string]: unknown;
+            };
             antenna_field_solve_stages?: components["schemas"]["AntennaFieldSolveStageResource"][];
             antenna_port_modes?: components["schemas"]["AntennaPortModeResource"][];
             antenna_spectrum_requests?: components["schemas"]["AntennaSpectrumRequestResource"][];
@@ -29434,6 +29451,8 @@ export interface components {
             content_sha256: string;
             dataset_id?: string | null;
             dataset_revision?: string | null;
+            /** @description Hash of the physical source excluding live session ownership and revision counters. */
+            portable_content_sha256?: string | null;
             run_id?: string | null;
             /** Format: int64 */
             session_epoch?: number | null;
