@@ -203,7 +203,9 @@ def compute_region_morphology(
     segments: list[tuple[tuple[float, float], tuple[float, float], bool]] = []
     clipped_boundary = False
 
-    for k in range(m_count):
+    # All-negative triangles contribute neither area nor an isoline. Preserve
+    # the original triangle order for the subsequent floating-point sums.
+    for k in np.flatnonzero(np.any(triangle_vertex_scalar >= 0.0, axis=1)):
         pts = unwrapped_triangle_corners_uv_m[k]
         vals = triangle_vertex_scalar[k]
         on_bnd = bool(triangle_on_boundary[k])

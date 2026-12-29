@@ -123,6 +123,15 @@ def _gather_unwrapped_basin_vertices(
     """Collect unique seam-unwrapped vertex positions and ``m_n`` values across a basin."""
     tris = triangulation.triangles[basin.basin_triangle_indices]  # (M, 3)
     corners = basin.unwrapped_basin_corners_uv_m  # (M, 3, 2)
+    # When each vertex has exactly one local coordinate, the quantized
+    # coordinate in the key cannot distinguish any copies of the same ID.
+    # Preserve first occurrence order, as in the general seam-aware path.
+    if not triangulation.periodic_domain.is_periodic:
+        flat_ids = tris.reshape(-1)
+        if np.array_equal(corners, triangulation.vertices_uv_m[tris]):
+            _, first = np.unique(flat_ids, return_index=True)
+            first.sort()
+            return corners.reshape(-1, 2)[first], unit_m_uvn[flat_ids[first], 2]
     seen: dict[tuple[int, int, int], int] = {}
     uv_list: list[tuple[float, float]] = []
     mn_list: list[float] = []
