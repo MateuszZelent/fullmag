@@ -194,6 +194,73 @@ dla tej geometrii oraz jawnego `dispersion_geometry: "this_waveguide"`
 w `scattering_from_probes`. Nie używaj kalibracji prostej dla toru
 zakrzywionego. Różnica ruchu `W4/W2` sama nie wyznacza siły magnonowej.
 
+## Mapa czasowo-przestrzenna i lokalne widma
+
+W Analyze Studio wybierz zapis magnetyzacji, obiekt, etap oraz przekrój.
+W domenie falowodu podaj geometrię osi i uruchom analizę ruchu. Jeśli
+istnieje kilka torów, wybierz interesujący Cię odcinek. W sekcji
+**Space–time map and local spectra** podaj zakres odległości od początku
+osi w nm, liczbę próbek podłużnych i poprzecznych, składową magnetyzacji
+oraz zakres klatek. Po obliczeniu użyj **Load measured map and spectra**.
+Kursor czasu łączy mapę z trajektorią. Przy włączonym **Follow core position**
+lokalne widmo czasowe pochodzi z próby najbliższej położeniu rdzenia.
+
+Dla eksperymentu W4 przy 62,5 GHz można przekazać następujące
+`parameters` operacji `waveguide`. Odległości w API są w metrach.
+Jeśli wybór jest niejednoznaczny, dodaj `track_id` oraz `segment_id` z
+wyniku śledzenia tego samego pola.
+
+```json
+{
+  "waveguide": {
+    "kind": "straight",
+    "origin_m": [-4e-7, 0],
+    "direction": [1, 0],
+    "length_m": 8e-7,
+    "width_m": 1.6e-7
+  },
+  "waveguide_map": {
+    "s_range_m": [1.5e-7, 6.5e-7],
+    "s_samples": 64,
+    "transverse_samples": 8,
+    "component": "x",
+    "equilibrium_frame_index": 0,
+    "start_index": 0,
+    "sample_count": 801,
+    "window_samples": 128,
+    "hop_samples": 64
+  }
+}
+```
+
+Wynik zawiera siedem bloków FMTB. Trzy osie opisują czas w sekundach,
+odległość w metrach i częstotliwość w Hz. Mapa i jej maska mają wymiary
+`[czas, pozycja]`. Widma i maska widm używają kolejności
+`[okno, pozycja, częstotliwość]`. Próbka poza materiałem albo nieuwzględnione
+okno nie mogą zastępować sygnału zerem. Odczyt wymaga zgodności rozmiaru,
+kształtu i SHA-256. Limit wynosi 8 MiB na blok i 16 MiB łącznie. Przy
+przekroczeniu limitu zmniejsz zakres czasu, liczbę przekrojów lub liczbę okien.
+Mapa opisuje zmiany wybranej składowej względem próbki odniesienia.
+Do rozdzielenia fal padających i odbitych potrzebne są odrębne pomiary sond.
+
+### Profil zespolony z zapisanego pola
+
+W operacji `classify_modes` pole `parameters.recorded_modes` może wskazywać
+`{"frequencies_hz":[6.25e10],"equilibrium_frame_index":0}`. W tym samym
+`parameters` przekaż identyfikatory toru, segmentu i klatki
+(`track_id`, `segment_id`, `frame_id`) odpowiadające wybranemu środkowi.
+Wybór częstości musi odpowiadać próbkowaniu i długości pomiaru.
+Ta ścieżka dopasowuje od jednej do ośmiu częstości na płaszczyźnie FDM
+`xy` z rzeczywistą maską. Odczytaj udział wyjaśnionej zmienności oraz
+jakość klasyfikacji. Wybór klatki zerowej nie dowodzi równowagi.
+Profil dopasowany do wymuszenia może zawierać kilka modów własnych.
+
+Skrypt `scripts/analysis/verify_magnetic_waveguide_modes.py` sprawdza
+dla tego przykładu tor, bloki mapy, maski i widma. Osobno dopasowuje
+fazory metodą QR do oryginalnego zapisu dla obu konwencji znaku i porównuje
+je z wynikiem zadań API. Wymaga pełnego katalogu W4 wraz z modelem i
+potwierdzeniem zakończenia symulacji w sąsiednim katalogu `activations`.
+
 ## Krótki eksperyment FDM
 
 Generator przygotowuje siedem niezależnych skryptów i żądania porównania. Korzysta

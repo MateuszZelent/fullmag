@@ -17,7 +17,7 @@ from fullmag.analysis.textures.waveguide_sources import _section_geometry
 from fullmag.analysis.textures.worker import execute_texture_analysis_job
 
 
-def _write_native(path: Path, case: str, *, v3: bool = False) -> None:
+def _write_native(path: Path, case: str, *, v3: bool = False, core_until: int = 16) -> None:
     nt, nx, ny, nz = 16, 120, 40, 1
     dx = dy = dz = 2e-9
     dt = 4e-12
@@ -26,7 +26,7 @@ def _write_native(path: Path, case: str, *, v3: bool = False) -> None:
     frames = []
     x = (np.arange(nx) + 0.5) * dx
     for i, t in enumerate(times):
-        if case in ("W2", "W3", "W4", "W5"):
+        if i < core_until and case in ("W2", "W3", "W4", "W5"):
             shift = ({"W2": -0.07e-9, "W3": 0.0, "W4": 0.22e-9, "W5": -0.22e-9}[case]) * i
             m = make_multi_skyrmion_plane([(120e-9 + shift, 40e-9)], nu=nx, nv=ny,
                                            du=dx, dv=dy, radius_m=11e-9, wall_width_m=3.5e-9)
@@ -119,6 +119,30 @@ def test_measured_motion_and_scattering_from_native_zarr(tmp_path: Path, v3: boo
         assert curved["scattering"] is None
         assert "curved_guide_dispersion_not_qualified" in curved["warnings"]
     json.dumps(motion, allow_nan=False)
+
+
+def test_source_and_reference_need_the_core_for_the_whole_scattering_window(tmp_path: Path) -> None:
+    paths = {case: tmp_path / f"{case}.zarr" for case in ("W1", "W2", "W3", "W4")}
+    for case, path in paths.items():
+        _write_native(path, case, core_until=8)
+    job = _job(paths["W3"], paths["W1"], "W3", "W1")
+    job["parameters"]["scattering_from_probes"] = {
+        "branches": [{"branch_id": "n0", "k_plus_flux_rad_m": 40e6, "k_minus_flux_rad_m": -40e6}],
+        "target_frequencies_hz": [1 / (16 * 4e-12)],
+    }
+    summary = execute_texture_analysis_job(job)["summary"]
+    assert summary["scattering"] is None
+    assert "stationary_scattering_requires_complete_w3_track" in summary["warnings"]
+    assert "incomplete_texture_track_w3" in summary["control_alignment"]["warnings"]
+    alignment = execute_texture_analysis_job(
+        _job(paths["W4"], paths["W2"], "W4", "W2"))["summary"]["control_alignment"]
+    assert {"incomplete_texture_track_w2", "incomplete_texture_track_w4"} <= set(alignment["warnings"])
+    for case in ("W2", "W4"):
+        coverage = alignment["texture_track_coverage"][case]
+        assert coverage["tracked_count"] == 8
+        assert coverage["field_count"] == 16
+        assert not coverage["covers_all_fields"]
+        assert coverage["last_time_s"] == pytest.approx(7 * 4e-12, abs=1e-22)
 
 
 def test_polyline_sections_and_reference_guards(tmp_path: Path) -> None:

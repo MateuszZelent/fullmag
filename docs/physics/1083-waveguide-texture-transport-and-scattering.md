@@ -177,6 +177,40 @@ padającej.
 
 ---
 
+
+Zapis pola i tor rdzenia mają odrębne kryteria kompletności. Dla każdej
+kontroli z teksturą porównujemy czasy wybranego ciągłego segmentu z czasami
+zapisanych pól. Jeżeli rdzeń zanika, ginie jego identyfikacja lub wybrany
+segment obejmuje tylko część zegara próbek, zachowujemy pomiar w dostępnym
+przedziale. Nie przedłużamy toru do końca pomiaru sond. Stacjonarne
+rozpraszanie W3 wymaga obecności wybranego rdzenia w całym analizowanym oknie.
+Dla W4 i W5 należy sprawdzić również niezależny tor odniesienia W2.
+Brak lokalizacji rdzenia w próbce sam w sobie nie rozstrzyga o anihilacji.
+
+### 2.6. Mapa podłużna i lokalne widmo
+
+Mapa laboratoryjna zachowuje oś $s$ także bez wykrytego rdzenia. Dla każdej
+pozycji próbkujemy równomiernie przekrój, odejmujemy jawnie wskazaną klatkę
+równowagi i uśredniamy wybraną składową. Pełny przekrój musi leżeć na
+aktywnym materiale. Brakująca próbka unieważnia odpowiednie okna.
+
+```{math}
+:label: eq-1083-waveguide-map-window-power
+d_i(s) = \frac{1}{M}\sum_{j=0}^{M-1}
+\left[m_c(s,u_j,t_i)-m_c(s,u_j,t_{\mathrm{eq}})\right],\qquad
+f_k=\frac{k}{N\Delta t},\qquad
+P_k(s)=\frac{g_k\left|\sum_{n=0}^{N-1} w_n d_{i+n}(s)
+\exp(-2\pi\mathrm{i}kn/N)\right|^2}{N\sum_{n=0}^{N-1}w_n^2}.
+```
+
+Współrzędne $s$ i $u$ opisują oś i kierunek poprzeczny falowodu. Czynnik
+$g_k$ wynosi 1 dla składowej stałej i częstotliwości Nyquista przy parzystym
+$N$, a 2 dla pozostałych prążków. Symbol $\mathrm{i}$ oznacza jednostkę
+urojoną ($1$). Suma mocy po prążkach odpowiada średniemu kwadratowi sygnału
+ważonemu kwadratem okna. Wynik ma jednostkę $1$ na prążek i nie jest gęstością
+widmową na herc. Średnia poprzeczna może wyzerować mod antysymetryczny.
+Mapa nie wyznacza kierunku przepływu energii ani macierzy rozpraszania.
+
 (symbols-and-si-units)=
 ## 3. Tabela symboli i jednostek SI
 
@@ -248,6 +282,23 @@ padającej.
 ---
 
 (assumptions-and-validity)=
+| $d_i$ | Średnia poprzeczna składowej zaburzenia w próbce czasu | $1$ |
+| $m_c$ | Wybrana kartezjańska składowa jednostkowej magnetyzacji | $1$ |
+| $M$ | Liczba równomiernych punktów próbkowania przekroju | $1$ |
+| $u_j$ | Położenie poprzeczne punktu przekroju o indeksie $j$ | $\mathrm{m}$ |
+| $t_i$ | Czas fizyczny próbki o indeksie $i$ | $\mathrm{s}$ |
+| $t_{\mathrm{eq}}$ | Czas jawnie wybranego pomiaru równowagi | $\mathrm{s}$ |
+| $P_k$ | Jednostronna moc średniokwadratowa w prążku widma | $1$ |
+| $N$ | Liczba próbek w oknie czasowym | $1$ |
+| $w_n$ | Waga symetrycznego okna Hann dla próbki $n$ | $1$ |
+| $g_k$ | Czynnik widma jednostronnego dla prążka $k$ | $1$ |
+| $\Delta t$ | Odstęp czasu równomiernie próbkowanego sygnału | $\mathrm{s}$ |
+| $f_k$ | Częstotliwość prążka o indeksie $k$ | $\mathrm{Hz}$ |
+| $j$ | Indeks punktu przekroju od zera | $1$ |
+| $i$ | Indeks początku okna lub próbki czasu | $1$ |
+| $n$ | Indeks próbki w oknie od zera | $1$ |
+| $k$ | Indeks prążka widma od zera | $1$ |
+
 ## 4. Założenia i granice ważności
 
 1. **Jednoznaczność współrzędnych krzywoliniowych $(s, u)$:** rzut ortogonalny na oś $\boldsymbol{\Gamma}_{\mathrm{wg}}(s)$ jest dyfeomorfizmem wyłącznie w otoczeniu tubularnym spełniającym $1 - \kappa_{\mathrm{wg}}(s)u > 0$. W obszarach rozgałęzień typu Y/T lub ostrych załamań rzut zwraca status `ambiguous`, zachowując dokładne współrzędne kartezjańskie $(X_c, Y_c)$.
@@ -348,6 +399,16 @@ waveguide_analysis_spec = {
 }
 ```
 
+Mapa i widmo są opcjonalne. Żądanie operacji `waveguide` zawiera obiekt
+`parameters.waveguide_map`. Wymaga zakresu osi i indeksu równowagi.
+Okna odnoszą się do zwróconej osi czasu. Bloki FMTB przechowują wartości
+i osobne maski 0/1. Zapis przekracza budżet po przekroczeniu 8 MiB na blok,
+16 MiB łącznie lub 128 okien. Niepróbkowane miejsca pozostają nieważne.
+Czas musi być równomierny. Próbki leżą na płaszczyźnie XY. Dla FEM P1
+interpolacja korzysta z istniejących trójkątów przekroju i odrzuca
+periodyczne lub niekwalifikowane przekroje. Dostępność danych wejściowych
+zależy od czytnika źródła.
+
 ### 5.2. Wyczerpująca tabela parametrów publicznego API
 
 (contract-1083-curvilinear-waveguide-transport)=
@@ -356,6 +417,16 @@ waveguide_analysis_spec = {
 
 | Parametr | Typ | Domyślny | Jednostka SI | Walidacja | Znaczenie | Wsparcie backendów | Destynacja `ProblemIR` |
 |---|---|---|---|---|---|---|---|
+| `parameters.waveguide_map.s_range_m` | `list[float]` | `required` | $\mathrm{m}$ | Dwie skończone rosnące wartości | Zakres osi falowodu | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.s_range_m` |
+| `parameters.waveguide_map.s_samples` | `int` | `128` | $1$ | Liczba całkowita od 2 do 2048 | Liczba pozycji wzdłuż osi | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.s_samples` |
+| `parameters.waveguide_map.transverse_samples` | `int` | `16` | $1$ | Liczba całkowita od 2 do 256 | Liczba punktów przekroju | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.transverse_samples` |
+| `parameters.waveguide_map.component` | `str` | `z` | $1$ | Jedno z x, y, z | Składowa jednostkowej magnetyzacji | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.component` |
+| `parameters.waveguide_map.start_index` | `int` | `0` | $1$ | Nieujemny indeks istniejącej próbki | Początek przedziału źródła | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.start_index` |
+| `parameters.waveguide_map.sample_count` | `int` | `min(256, dostępne)` | $1$ | Od 4 do 4096 i w zakresie źródła | Liczba próbek czasu | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.sample_count` |
+| `parameters.waveguide_map.equilibrium_frame_index` | `int` | `required` | $1$ | Indeks w wybranym przedziale | Indeks zmierzonej równowagi | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.equilibrium_frame_index` |
+| `parameters.waveguide_map.window_samples` | `int` | `min(64, sample_count)` | $1$ | Od 4 do sample_count | Długość okna Hann | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.window_samples` |
+| `parameters.waveguide_map.hop_samples` | `int` | `window_samples // 2` | $1$ | Od 1 do window_samples | Krok okna czasowego | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.hop_samples` |
+| `parameters.waveguide_map.propagation_direction` | `Optional[int]` | `None` | $1$ | None, -1 lub +1 | Jawna deklaracja kierunku propagacji | FDM/FEM CPU/GPU (postprocess CPU) | `postprocess_only:waveguide_map.propagation_direction` |
 | `RegionalFieldDrive.amplitude_B_T` | `float` | `required` | $\mathrm{T}$ | Skończona wartość `amplitude_B_T >= 0.0` | Amplituda indukcji lokalnego wymuszenia fali spinowej | FDM CPU (ref) / planowanie regionalne (`0920`) | `study.field_drives[].amplitude_B_T` |
 | `WaveguideTransportConfig.centerline_points_m` | `Sequence[tuple[float, float]]` | `required` | $\mathrm{m}$ | Co najmniej 2 punkty o dodatniej długości łuku i $1 - \kappa_{\mathrm{wg}}u > 0$ | Węzły gładkiej osi centralnej falowodu $\boldsymbol{\Gamma}_{\mathrm{wg}}(s)$ | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.textures.transport.centerline_points_m` |
 | `WaveguideTransportConfig.min_edge_clearance_m` | `float` | `16.0e-9` | $\mathrm{m}$ | `min_edge_clearance_m >= 0.0` | Minimalny dystans od brzegu dla kwalifikacji kąta Halla GLS `skyrmion_hall_angle.v1` | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.textures.transport.min_edge_clearance_m` |
@@ -422,7 +493,8 @@ Wymuszenia falowe (`RegionalFieldDrive` / `MaskFieldDrive`), regiony tłumiące 
 3. **Test zerowego pozornego *breathing* w układzie współporuszającym się (Zadanie 15):** sztywno przesuwający się skyrmion $\mathbf{m}(\mathbf{r}, t) = \mathbf{m}_0(\mathbf{r} - \mathbf{v}_0 t)$ bez fali i bez deformacji musi dać $\lVert\delta\mathbf{m}_{\mathrm{def}}\rVert_\infty \to 0$ (w granicach błędu interpolacji siatki) oraz brak fałszywego piku $m = 0$, podczas gdy nieruchome okno laboratoryjne wykazałoby silną modulację pozorną.
 4. **Protokół `W0`–`W5` i kolizja z sondą (Zadanie 15):** automatyczne odrzucenie okna czasowego, w którym rdzeń przekracza płaszczyznę sondy $s_p$, oraz odtworzenie pasm bocznych $\omega_{\mathrm{in}} \pm \Omega_{\mathrm{mod}}$ dla oscylującej tekstury.
 5. **Niezależna kontrola kierunku w pustym falowodzie:** impuls i bieg bez wymuszenia są powtarzane od prawej strony. Współrzędna laboratoryjna zachowuje znak $k_a$. Dopasowanie w osi skierowanej ku $-x$ jest przeliczane na ujemną liczbę falową w laboratorium. Porównanie sprawdza osobno oba kierunki w pobliżu zadanej częstotliwości i odrzuca zbyt słabe, źle dopasowane lub przekraczające zadany limit prążki. Wynik wiąże skrót recepty ze skrótami obu raportów.
-6. **Status kwalifikacji runtime:** testy kontraktowe i syntetyczne wykonywane są w `test_texture_transport.py`, `test_texture_waveguide.py` i `test_texture_backaction.py`; pełne przebiegi czasowe FDM/FEM GPU serii `W0`–`W5` w Docker DEV pozostają `NOT VERIFIED` (`docs/validation/magnetic-textures/README.md`).
+6. **Mapa i widmo:** `test_texture_waveguide_map.py` sprawdza sinusoidę, normalizację, maski, brakujące próbki, interpolację P1 i limity bloków. Test źródłowy nie kwalifikuje solvera GPU.
+7. **Status kwalifikacji runtime:** testy kontraktowe i syntetyczne wykonywane są w `test_texture_transport.py`, `test_texture_waveguide.py` i `test_texture_backaction.py`; pełne przebiegi czasowe FDM/FEM GPU serii `W0`–`W5` w Docker DEV pozostają `NOT VERIFIED` (`docs/validation/magnetic-textures/README.md`).
 
 ---
 
@@ -464,8 +536,14 @@ Wymuszenia falowe (`RegionalFieldDrive` / `MaskFieldDrive`), regiony tłumiące 
 | `scripts/analysis/prepare_magnetic_waveguide_reverse_dispersion.py` | `render_reverse` | Niezależny model impulsu i tła dla propagacji ku $-x$ | Zaimplementowane |
 | `scripts/analysis/measure_magnetic_waveguide_reverse_dispersion.py` | `compare_directional_reports` | Kontrola limitu $\lvert k_a\rvert$ dla obu kierunków w pobliżu zadanej częstotliwości | Zaimplementowane |
 | `scripts/analysis/verify_magnetic_waveguide_series.py` | `paired_harmonic_response` | Porównanie odpowiedzi przy jednakowym położeniu sond po obu stronach eksperymentu | Zaimplementowane |
+| `scripts/analysis/verify_magnetic_waveguide_series.py` | `texture_track_coverage` | Sprawdzenie obecności rdzenia w całym oknie W2–W5 | Zaimplementowane |
+| `scripts/analysis/verify_magnetic_waveguide_modes.py` | `independent_fields` | Niezależny odczyt pola W4 i dopasowanie fazorów metodą QR | Zaimplementowane |
 | `scripts/analysis/verify_magnetic_waveguide_series.py` | `phase_direction_measurement` | Pomiar opóźnienia fazowego w paśmie wymuszenia | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/worker.py` | `_protocol_from_sources` | Wybór strony wejściowej i tych samych sond dla pomiaru i kontroli | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/backaction.py` | `align_waveguide_control_protocol` | Wyrównanie przyczynowego protokołu `W0`–`W5` względem czasu dotarcia pakietu fali spinowej | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/backaction.py` | `decompose_comoving_core_field` | Dekompozycja deformacji $\delta\mathbf{m}_{\mathrm{def}}$ w układzie współporuszającym się bez pozornego *breathing* | Zaimplementowane |
 | `crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs` | `submit_texture_analysis_job` | Endpoint OpenAPI v2 asynchronicznych zadań analizy falowodu i tekstur (`/v2/analysis/textures/jobs`) | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/waveguide_map.py` | `measure_waveguide_map` | Próbkowanie przekrojów, odejmowanie równowagi i widmo Hann z maską. | Testy źródłowe |
+| `packages/fullmag-py/src/fullmag/analysis/textures/waveguide_map.py` | `_fem_geometry` | Interpolacja barycentryczna na istniejącym przekroju P1. | Testy źródłowe |
+| `crates/fullmag-api/src/analysis/texture_binary_sidecar.rs` | `take_sidecar_blocks` | Walidacja rozmiaru, sum kontrolnych i kodowanie bloków FMTB. | Testy źródłowe |
+| `packages/fullmag-py/tests/test_texture_waveguide_map.py` | `test_measured_delta_and_window_power` | Test amplitudy, osi czasu i normalizacji mocy. | Testy źródłowe |

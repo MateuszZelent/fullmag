@@ -410,6 +410,14 @@ impl LiveSessionTexturesStore {
             .monitor_runtime
             .entry(subscription_id.to_string())
             .or_default();
+        // An idle source can report the same fault on every worker tick.
+        // Do not fill the realtime replay buffer with identical invalidations.
+        if counters.status == Some(LiveTextureMonitorStatusV2::Faulted)
+            && counters.warnings.len() == 1
+            && counters.warnings[0] == reason
+        {
+            return;
+        }
         counters.status = Some(LiveTextureMonitorStatusV2::Faulted);
         counters.warnings = vec![reason];
         self.bump_revision();
@@ -2288,20 +2296,9 @@ fn run_python_texture_job_worker(
         cancel,
     );
 
-    let parsed = match result {
+    let mut parsed = match result {
         Ok(()) => {
-            let bytes = fs::read(&out_path).map_err(|e| {
-                (
-                    "worker_missing_output".to_string(),
-                    format!("Python worker exited cleanly without writing output: {e}"),
-                )
-            })?;
-            if bytes.len() > policy.max_stdout_bytes {
-                return Err((
-                    "worker_output_limit_exceeded".to_string(),
-                    "Python worker output exceeded byte budget".to_string(),
-                ));
-            }
+            let bytes = read_bounded_worker_output(&out_path, policy.max_stdout_bytes)?;
             serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
                 (
                     "worker_invalid_json".to_string(),
@@ -2329,15 +2326,72 @@ fn run_python_texture_job_worker(
             }
         }
     }
+    // JSON and sidecar share the worker output budget. The sidecar path is
+    // derived only from the private supervisor output path.
+    let json_len = fs::metadata(&out_path)
+        .map_err(|e| ("worker_missing_output".into(), e.to_string()))?.len();
+    let remaining = policy.max_stdout_bytes.saturating_sub(usize::try_from(json_len).unwrap_or(usize::MAX));
+    let sidecars = super::texture_binary_sidecar::take_sidecar_blocks(
+        &mut parsed, &out_path.with_extension("blocks.bin"), remaining)?;
     let mut stored = materialize_stored_result_from_worker_json(cache_key, req, input, parsed)?;
+    for (descriptor, bytes) in sidecars {
+        let id = descriptor.block_id.clone();
+        if stored.binary_blocks.contains_key(&id) {
+            return Err(invalid_worker(format!("Duplicate binary block {id}")));
+        }
+        stored.manifest.blocks.push(descriptor.clone());
+        stored.binary_blocks.insert(id, (descriptor, bytes));
+    }
     // Reproduce the exact, validated selection without interpolating user strings into source.
     if input.canonical_path.is_some() && reference.is_none_or(|r| r.canonical_path.is_some()) {
         let encoded = base64::engine::general_purpose::STANDARD.encode(worker_payload.to_string());
+        let invocation = if req.parameters.as_ref().and_then(|p| p.get("waveguide_map")).is_some() {
+            "from pathlib import Path\nresult = execute_texture_analysis_job(spec, binary_output_path=Path('waveguide_map.blocks.bin'))\n"
+        } else {
+            "result = execute_texture_analysis_job(spec)\n"
+        };
         stored.manifest.provenance.python_script = Some(format!(
-            "import json, base64\nfrom fullmag.analysis.textures.worker import execute_texture_analysis_job\nspec = json.loads(base64.b64decode('{encoded}'))\nresult = execute_texture_analysis_job(spec)\n"
+            "import json, base64\nfrom fullmag.analysis.textures.worker import execute_texture_analysis_job\nspec = json.loads(base64.b64decode('{encoded}'))\n{invocation}"
         ));
     }
     Ok(stored)
+}
+
+/// Read at most the admitted output budget plus one sentinel byte.
+fn read_bounded_worker_output(path: &Path, limit: usize) -> Result<Vec<u8>, (String, String)> {
+    let file = File::open(path).map_err(|error| (
+        "worker_missing_output".to_string(),
+        format!("Python worker output is unavailable: {error}"),
+    ))?;
+    let mut bytes = Vec::new();
+    let max_read = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    file.take(max_read).read_to_end(&mut bytes).map_err(|error| (
+        "worker_output_read_failed".to_string(), error.to_string(),
+    ))?;
+    if bytes.len() > limit {
+        return Err(("worker_output_limit_exceeded".to_string(),
+            "Python worker output exceeded byte budget".to_string()));
+    }
+    Ok(bytes)
+}
+
+/// Drain stderr while the child runs, retaining only the diagnostic prefix.
+fn drain_worker_stderr(mut stderr: impl Read) -> Vec<u8> {
+    const LIMIT: usize = 64 * 1024;
+    let mut retained = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        match stderr.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                let keep = count.min(LIMIT - retained.len());
+                retained.extend_from_slice(&buffer[..keep]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    retained
 }
 
 pub(crate) fn execute_supervised_python_script(
@@ -2374,6 +2428,17 @@ pub(crate) fn execute_supervised_python_script(
             format!("failed to spawn supervised Python worker: {err}"),
         )
     })?;
+    // A full stderr pipe must never prevent the worker from exiting.
+    let stderr = child.stderr.take().expect("piped Python stderr");
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel(1);
+    if let Err(error) = std::thread::Builder::new()
+        .name("texture-worker-stderr".into())
+        .spawn(move || { let _ = stderr_tx.send(drain_worker_stderr(stderr)); })
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(("python_worker_reader_failed".into(), error.to_string()));
+    }
     let pid = child.id();
     *cancel
         .child_pid
@@ -2431,10 +2496,8 @@ pub(crate) fn execute_supervised_python_script(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 
-    let mut stderr_buf = Vec::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = (&mut stderr).take(64 * 1024).read_to_end(&mut stderr_buf);
-    }
+    // An inherited descriptor in a descendant must not stall the API.
+    let stderr_buf = stderr_rx.recv_timeout(Duration::from_millis(250)).unwrap_or_default();
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_string();
         let code = if stderr_text.contains("MemoryError") || status.code() == Some(137) {
@@ -2728,6 +2791,23 @@ struct VerifiedStagedPptxMeta {
     warnings: Vec<String>,
 }
 
+// Borrow the measured arrays while serializing. Large reports must not clone
+// the result or allocate a second complete JSON string in the API process.
+#[derive(serde::Serialize)]
+struct TextureReportSpec<'a, M: ?Sized, S> {
+    output_path: String,
+    meta_json_path: String,
+    theme: &'a str,
+    title: &'a str,
+    include_sections: &'a [String],
+    manifest: &'a M,
+    samples: &'a [S],
+    selected_mode_ids: &'a [String],
+    comparison_results: &'a [serde_json::Value],
+    report_preview: serde_json::Value,
+    ui_captures: &'a [serde_json::Value],
+}
+
 fn generate_and_verify_staged_pptx(
     repo_root: &Path,
     staging_pptx_path: &Path,
@@ -2755,22 +2835,24 @@ fn generate_and_verify_staged_pptx(
         }));
     }
 
-    let spec = serde_json::json!({
-        "output_path": staging_pptx_path.display().to_string(),
-        "meta_json_path": meta_json_path.display().to_string(),
-        "theme": req.theme.as_str(),
-        "title": req.title.as_deref().unwrap_or("Magnetic Textures & Topological Excitation Report"),
-        "include_sections": req.include_sections,
-        "manifest": result.manifest,
-        "tracks": result.tracks,
-        "samples": result.samples,
-        "events": result.events,
-        "selected_mode_ids": req.selected_mode_ids,
-        "comparison_results": comparisons,
-        "report_preview": report_preview(result, &req.selected_mode_ids),
-        "ui_captures": ui_files,
-    });
-    fs::write(&spec_json_path, spec.to_string())?;
+    let spec = TextureReportSpec {
+        output_path: staging_pptx_path.display().to_string(),
+        meta_json_path: meta_json_path.display().to_string(),
+        theme: req.theme.as_str(),
+        title: req.title.as_deref().unwrap_or("Magnetic Textures & Topological Excitation Report"),
+        include_sections: &req.include_sections,
+        manifest: &result.manifest,
+        samples: &result.samples,
+        selected_mode_ids: &req.selected_mode_ids,
+        comparison_results: comparisons,
+        report_preview: report_preview(result, &req.selected_mode_ids),
+        ui_captures: &ui_files,
+    };
+    let mut spec_file = std::io::BufWriter::new(File::create(&spec_json_path)?);
+    serde_json::to_writer(&mut spec_file, &spec)
+        .map_err(|error| ApiError::internal(format!("Serialize texture report: {error}")))?;
+    spec_file.flush()?;
+    drop(spec_file);
 
     let cancel = PythonHelperCancelHandle::new();
     let run_res = execute_supervised_python_script(
@@ -2870,7 +2952,7 @@ try:
             limit = min(limit, hard)
         resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
     from fullmag.analysis.textures.worker import execute_texture_analysis_job
-    result = execute_texture_analysis_job(spec)
+    result = execute_texture_analysis_job(spec, binary_output_path=output.with_suffix(".blocks.bin"))
     output.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
 except ValueError as exc:
     sys.exit(str(exc) if str(exc).startswith("ERR_CODE:") else f"ERR_CODE:invalid_analysis_input:{exc}")
@@ -2924,6 +3006,51 @@ mod magnetic_textures_contracts {
         b = a.clone();
         b.content_sha256 = "invalid".into();
         assert!(!report_sources_compatible(&a, &b));
+    }
+
+    #[test]
+    fn report_spec_serializes_borrowed_samples_without_unused_arrays() {
+        let manifest = serde_json::json!({"result_id": "result-1"});
+        let samples = vec![serde_json::json!({"track_id": "track-1", "source_time_s": 0.0})];
+        let spec = TextureReportSpec {
+            output_path: "report.pptx".into(),
+            meta_json_path: "meta.json".into(),
+            theme: "publication_light",
+            title: "Test",
+            include_sections: &[],
+            manifest: &manifest,
+            samples: &samples,
+            selected_mode_ids: &[],
+            comparison_results: &[],
+            report_preview: serde_json::json!({}),
+            ui_captures: &[],
+        };
+        let mut bytes = Vec::new();
+        serde_json::to_writer(&mut bytes, &spec).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["manifest"], manifest);
+        assert_eq!(value["samples"][0], samples[0]);
+        assert!(value.get("tracks").is_none());
+        assert!(value.get("events").is_none());
+    }
+
+    #[test]
+    fn identical_idle_faults_do_not_publish_repeated_revisions() {
+        let store = LiveSessionTexturesStore::default();
+        let mut revisions = store.subscribe_revisions();
+        let initial = store.current_revision();
+        store.record_live_fault("subscription", "waiting for source".into());
+        assert_eq!(store.current_revision(), initial + 1);
+        assert!(revisions.has_changed().unwrap());
+        revisions.borrow_and_update();
+        for _ in 0..100 {
+            store.record_live_fault("subscription", "waiting for source".into());
+        }
+        assert_eq!(store.current_revision(), initial + 1);
+        assert!(!revisions.has_changed().unwrap());
+        store.record_live_fault("subscription", "source failed".into());
+        assert_eq!(store.current_revision(), initial + 2);
+        assert!(revisions.has_changed().unwrap());
     }
 
     #[test]
@@ -3067,6 +3194,44 @@ mod magnetic_textures_contracts {
             json!({"operation":"track", "ok":true, "tracks":[{}], "events":[], "samples":[]});
         let error = materialize_stored_result_from_worker_json(&key, &request, &input, malformed);
         assert!(matches!(error, Err((ref code, _)) if code == "worker_invalid_output"));
+    }
+}
+
+#[cfg(test)]
+mod texture_worker_bounds_tests {
+    #[test]
+    fn texture_worker_output_is_bounded_before_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.json");
+        std::fs::write(&path, b"12345").unwrap();
+        assert_eq!(super::read_bounded_worker_output(&path, 5).unwrap(), b"12345");
+        assert_eq!(super::read_bounded_worker_output(&path, 4).unwrap_err().0,
+            "worker_output_limit_exceeded");
+        assert_eq!(super::read_bounded_worker_output(&dir.path().join("missing"), 4)
+            .unwrap_err().0, "worker_missing_output");
+    }
+
+    #[test]
+    fn texture_worker_drains_stderr_beyond_the_retained_prefix() {
+        let mut bytes = std::io::Cursor::new(vec![b'x'; 200_000]);
+        let retained = super::drain_worker_stderr(&mut bytes);
+        assert_eq!(retained.len(), 64 * 1024);
+        assert_eq!(bytes.position(), 200_000);
+    }
+
+    #[test]
+    fn texture_worker_noisy_stderr_does_not_deadlock() {
+        let policy = super::TextureJobSupervisorPolicy {
+            timeout: std::time::Duration::from_secs(10),
+            ..Default::default()
+        };
+        let cancel = crate::types::PythonHelperCancelHandle::new();
+        let result = super::execute_supervised_python_script(
+            std::path::Path::new("."),
+            "import sys; sys.stderr.write('x' * 200000); sys.exit(7)",
+            &[], &policy, &cancel,
+        );
+        assert_eq!(result.unwrap_err().0, "python_worker_failed");
     }
 }
 

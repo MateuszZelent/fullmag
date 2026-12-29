@@ -476,9 +476,24 @@ def _protocol_from_sources(spec: Mapping[str, Any], params: Mapping[str, Any], r
         ref_proj = project_trajectory_to_waveguide(ref_track, guide)
         runs["W2"] = WaveguideControlRun(case_id="W2", times_s=ref_proj.times_s,
                                          trajectory_s_m=ref_proj.s_m, trajectory_u_m=ref_proj.u_m)
+    # The field series may continue long after annihilation or loss of the
+    # tracked branch. Preserve the observed interval, never extend the track.
+    coverage = {}
+    for case, tracked in ((source_case, result),
+                          (reference_case, ref_result if reference_case == "W2" else None)):
+        if tracked is None or case not in runs:
+            continue
+        clock = runs[case].times_s
+        fields = [frame.time_s for frame in tracked.frame_summaries]
+        complete = (len(fields) == len(clock) and all(t is not None for t in fields)
+                    and np.array_equal(clock, np.asarray(fields, dtype=float)))
+        coverage[case] = {"field_count": len(fields), "tracked_count": len(clock),
+                          "first_time_s": float(clock[0]), "last_time_s": float(clock[-1]),
+                          "covers_all_fields": bool(complete)}
     settings = params.get("waveguide_probes")
     source_sections = reference_sections = None
-    warnings = []
+    warnings = [f"incomplete_texture_track_{case.lower()}" for case, info in coverage.items()
+                if not info["covers_all_fields"]]
     if settings is not None:
         if not isinstance(settings, Mapping):
             raise ValueError("waveguide_probes must be an object")
@@ -579,6 +594,7 @@ def _protocol_from_sources(spec: Mapping[str, Any], params: Mapping[str, Any], r
     )
     from dataclasses import asdict
     alignment = asdict(aligned)
+    alignment["texture_track_coverage"] = coverage
     alignment["warnings"] = [*alignment["warnings"], *warnings]
     scattering = None
     scattering_options = params.get("scattering_from_probes")
@@ -608,7 +624,9 @@ def _protocol_from_sources(spec: Mapping[str, Any], params: Mapping[str, Any], r
         measurement_data = {**measurement(source_sections), **dict(scattering_options),
                             "empty_reference": ref_measurement}
         # A bent guide needs dispersion measured for that specific geometry.
-        if not hasattr(guide, "direction") and scattering_options.get("dispersion_geometry") != "this_waveguide":
+        if not coverage["W3"]["covers_all_fields"]:
+            warnings.append("stationary_scattering_requires_complete_w3_track")
+        elif not hasattr(guide, "direction") and scattering_options.get("dispersion_geometry") != "this_waveguide":
             warnings.append("curved_guide_dispersion_not_qualified")
         elif (reference_case == "W1" and protocol.get("has_pinning_trap", True) and
               protocol.get("reference_has_matching_pinning_trap") is not True):
@@ -911,7 +929,7 @@ def _classify_modes(params: Mapping[str, Any], result: TextureResultV1, phasor: 
     }
 
 
-def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
+def execute_texture_analysis_job(spec: Mapping[str, Any], *, binary_output_path: Path | None = None) -> dict[str, Any]:
     """Execute a source-bound texture analysis. Unsupported measurements fail explicitly."""
     op = str(spec.get("operation") or spec.get("job_kind") or "track")
     if op not in SUPPORTED_JOB_OPERATIONS:
@@ -1320,6 +1338,17 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
             if any(params.get(k) is not None for k in ("controls", "scattering", "moving_scattering")):
                 raise ValueError("Select measured protocol sources or explicit measurements, not both")
             summary.update(measured)
+        if params.get("waveguide_map") is not None:
+            if binary_output_path is None:
+                raise ValueError("waveguide_map requires an explicit binary_output_path")
+            from .waveguide_map import write_waveguide_map
+            stream = open_texture_source(src_input, stage_id=stage_id, dataset=dataset_id, **source_kwargs)
+            if stream.support.space_fingerprint() != tex_res.support.space_fingerprint():
+                raise ValueError("Waveguide map and texture analysis have different physical support")
+            map_meta, map_blocks = write_waveguide_map(
+                stream, guide, params["waveguide_map"], binary_output_path)
+            summary["waveguide_map"] = map_meta
+            base["raw_blocks"].extend(map_blocks)
         base["summary"] = summary
         return _finish_job_payload(base)
 
