@@ -87,6 +87,32 @@ def completed_stage(root: Path, run_id: str | None, stage_id: str) -> Path:
     return candidates[0].resolve().relative_to(root.resolve())
 
 
+def release_prepared_run(request, identity, session, run_id, script_path, source_sha, deadline):
+    """Wait only for an explicit, pre-dispatch preparation rejection."""
+    command = {
+        "client_intent_id": "magnetic-live-" + uuid4().hex, "kind": "solve",
+        "requested_at_unix_ms": int(time.time() * 1000), "reason": "magnetic_texture_verification",
+        "target": {"kind": "study"},
+    }
+    while True:
+        status = request("/sessions/current/simulation/solver/status")
+        script = request("/sessions/current/model/script")
+        if (identity() != session or status.get("run_id") != run_id or status["is_busy"]
+                or not status.get("can_accept_commands") or script.get("source_sha256") != source_sha
+                or script_path.with_suffix(".zarr").exists()):
+            raise ValueError("Held model, session or run changed before Compute")
+        try:
+            return request("/sessions/current/simulation/commands", "POST", command)
+        except RuntimeError as error:
+            response = error.__cause__
+            if not isinstance(response, HTTPError) or response.code != 503:
+                raise
+            if (getattr(error, "api_code", None) != "accepted_preparation_pending"
+                    or time.monotonic() >= deadline):
+                raise
+            time.sleep(0.35)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
@@ -119,7 +145,15 @@ def main():
             with opener.open(Request(base + path, data=data, method=method, headers=headers), timeout=30) as resp:
                 return json.load(resp)
         except HTTPError as exc:
-            raise RuntimeError(f"{method} {path} returned {exc.code}: {exc.read(2048).decode(errors='replace')}") from exc
+            detail = exc.read(2048).decode(errors="replace")
+            error = RuntimeError(f"{method} {path} returned {exc.code}: {detail}")
+            try:
+                payload = json.loads(detail)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                error.api_code = payload.get("code")
+            raise error from exc
 
     def wait(read, ready, what):
         while True:
@@ -182,11 +216,8 @@ def main():
     command = None
     try:
         if args.start_held_run:
-            command = request("/sessions/current/simulation/commands", "POST", {
-                "client_intent_id": "magnetic-live-" + uuid4().hex, "kind": "solve",
-                "requested_at_unix_ms": int(time.time() * 1000), "reason": "magnetic_texture_verification",
-                "target": {"kind": "study"},
-            })
+            command = release_prepared_run(request, identity, session, status["run_id"], args.start_held_run,
+                                           stored["source_sha256"], deadline)
             if not command.get("accepted"):
                 raise RuntimeError(f"Solve was rejected: {command}")
             print("solve", command["command_id"], flush=True)

@@ -5,13 +5,49 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 
-from scripts.analysis.verify_magnetic_texture_session import compare_samples, completed_stage
+from scripts.analysis.verify_magnetic_texture_session import compare_samples, completed_stage, release_prepared_run
 
 
 def sample(track_id, x, time_s):
     return {"track_id": track_id, "wrapped_m": [x, 0], "unwrapped_m": [x, 0],
             "source_time_s": time_s, "q_local": -0.98}
+
+
+class PreparationTests(unittest.TestCase):
+    @patch("scripts.analysis.verify_magnetic_texture_session.time.sleep", return_value=None)
+    def test_explicit_pending_only_and_same_intent(self, sleep):
+        for fault in ("accepted_preparation_pending", "unknown", "changed"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as td:
+                intents = []
+
+                def request(path, method="GET", body=None):
+                    if path.endswith("/script"):
+                        return {"source_sha256": "source"}
+                    if path.endswith("/status"):
+                        run_id = "other" if intents and fault == "changed" else "my-run"
+                        return dict(run_id=run_id, is_busy=False, can_accept_commands=True)
+                    intents.append(body["client_intent_id"])
+                    if len(intents) > 1:
+                        return {"accepted": True}
+                    error = RuntimeError("Compute refused")
+                    error.api_code = fault if fault != "changed" else "accepted_preparation_pending"
+                    raise error from HTTPError(path, 503, "not ready", {}, None)
+
+                def release():
+                    return release_prepared_run(request, lambda: "session", "session", "my-run",
+                                                Path(td) / "held.py", "source", float("inf"))
+
+                if fault == "accepted_preparation_pending":
+                    self.assertTrue(release()["accepted"])
+                    self.assertEqual(len(intents), 2)
+                    self.assertEqual(intents[0], intents[1])
+                else:
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        release()
+                    self.assertEqual(len(intents), 1)
 
 
 class SessionQualificationTests(unittest.TestCase):

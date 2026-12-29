@@ -1,6 +1,6 @@
 """Prepare short, independent magnetic-texture solver checks without running them.
 
-The scripts share one Néel seed, a fixed timestep and a physical sampling plane.
+The scripts share one Néel seed, a physical sampling plane and fixed-step RK4.
 They exercise live and replay plumbing. The short runs do not establish drift,
 equilibrium or convergence. Each lane explicitly requests its solver device.
 """
@@ -20,9 +20,15 @@ FEM_DOMAIN_SIZE_M = (120e-9, 120e-9, 18e-9)
 SLICE_Z_M = -1.5e-9
 
 
+def held_clock(engine: str) -> tuple[int, float]:
+    # The short CUDA case can finish before the first live IPC round trip.
+    # Retain five observations but keep the GPU busy long enough to verify them.
+    return (80, DT_S) if engine == "fem" else (40_000, 2e-16)
+
+
 def render(lane: str, results_dir: Path, *, held: bool = False) -> str:
     engine, device = LANES[lane]
-    steps = (80 if engine == "fem" else 400) if held else STEPS
+    steps, dt_s = held_clock(engine) if held else (STEPS, DT_S)
     sample_steps = steps // 4 if held else SAMPLE_STEPS
     mesh = (
         "film.mesh.thin_film(maximum_element_size=4e-9, layers=2, "
@@ -41,7 +47,7 @@ is sampled through a single plane. No relaxation or convergence is claimed.
 import fullmag as fm
 from fullmag.model.texture_monitor import TextureMonitorConfig, TextureSupportSpec
 
-DT_S = {DT_S!r}
+DT_S = {dt_s!r}
 STEPS = {steps}
 SAMPLE_STEPS = {sample_steps}
 FILM_SIZE_M = {FILM_SIZE_M!r}
@@ -136,13 +142,14 @@ def manifest(results_dir: Path, *, held: bool = False) -> dict:
     }
     if held:
         result.pop("steps")
+        result.pop("dt_s")
         result.pop("sample_period_s")
         result["held_for_solve"] = True
         for lane, (engine, _) in LANES.items():
-            steps = 80 if engine == "fem" else 400
+            steps, dt_s = held_clock(engine)
             stride = steps // 4
-            result["lanes"][lane].update(steps=steps, sample_steps=stride,
-                                         sample_period_s=stride * DT_S, duration_s=steps * DT_S)
+            result["lanes"][lane].update(steps=steps, sample_steps=stride, dt_s=dt_s,
+                                         sample_period_s=stride * dt_s, duration_s=steps * dt_s)
     return result
 
 

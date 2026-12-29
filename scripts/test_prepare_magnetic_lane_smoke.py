@@ -91,9 +91,10 @@ class MagneticLaneSmokePreparationTests(unittest.TestCase):
                 normal = MODULE.render(lane, root)
                 held = MODULE.render(lane, root, held=True)
                 self.assertNotIn(".wait_for_solve(True)", normal)
-                expected = 80 if MODULE.LANES[lane][0] == "fem" else 400
+                expected, dt_s = (80, 2e-15) if MODULE.LANES[lane][0] == "fem" else (40_000, 2e-16)
                 expected_source = normal.replace("STEPS = 8\nSAMPLE_STEPS = 2",
                                                  f"STEPS = {expected}\nSAMPLE_STEPS = {expected // 4}")
+                expected_source = expected_source.replace("DT_S = 2e-15", f"DT_S = {dt_s!r}")
                 self.assertTrue(held.startswith(expected_source))
                 self.assertTrue(held.endswith("study.interactive(True)\nstudy.wait_for_solve(True)\n"))
                 tree = ast.parse(held)
@@ -105,7 +106,8 @@ class MagneticLaneSmokePreparationTests(unittest.TestCase):
                 lane_info = MODULE.manifest(root, held=True)["lanes"][lane]
                 self.assertEqual(lane_info["steps"], expected)
                 self.assertEqual(lane_info["sample_steps"], expected // 4)
-                self.assertEqual(lane_info["sample_period_s"], expected // 4 * MODULE.DT_S)
+                self.assertEqual(lane_info["sample_period_s"], expected // 4 * dt_s)
+                self.assertEqual(lane_info["dt_s"], dt_s)
         with tempfile.TemporaryDirectory(prefix="magnetic-lane-held-", dir="/tmp") as tmp:
             root = Path(tmp)
             subprocess.run([sys.executable, "-B", str(SCRIPT), "--held", "--output-dir", str(root / "scripts"),
