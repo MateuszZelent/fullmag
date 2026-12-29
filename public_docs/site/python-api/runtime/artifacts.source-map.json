@@ -69,6 +69,12 @@
       "path": "crates/fullmag-cli/src/script_recovery.rs",
       "symbol": "ScriptRecovery",
       "responsibility": "Check the prior result before accepting corrected inputs or reusing saved state."
+    },
+    {
+      "id": "source-8",
+      "path": "crates/fullmag-cli/src/orchestrator.rs",
+      "symbol": "run_script_mode",
+      "responsibility": "Keep the antenna equilibrium with the attempt that ran the relaxation."
     }
   ],
   "public_api": {

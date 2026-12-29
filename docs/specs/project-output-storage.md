@@ -120,7 +120,9 @@ a new checkpoint every 60 seconds of wall time. A managed stop request
 during the time stage asks the runner to save at an accepted step. After
 a crash, the runner uses a verified checkpoint. It can repeat work after
 that step. If no checkpoint exists yet, it starts again. It reuses a
-verified completed relaxation.
+verified completed relaxation. When a retry reuses this state, the equilibrium
+certificate for antenna analysis stays in `artifacts/antenna/accepted_equilibria/`
+of the attempt that ran the relaxation.
 
 If the CLI refuses the first launch before it saves a checkpoint or a
 completed relaxation, correct the inputs and use the same output path.

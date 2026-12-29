@@ -104,6 +104,10 @@ Thermal noise requires a fixed seed and a fixed step. Use physical-time
 Zarr tables or magnetization fields. If you enable demagnetization, use
 Robin or Dirichlet Poisson without a field update interval.
 
+If a retry reuses a completed relaxation, the equilibrium for antenna
+analysis stays in the attempt that ran the relaxation. Use that result's
+`artifacts/antenna/accepted_equilibria/` directory.
+
 ### `FieldState` dataclass fields
 
 `fm.FieldState` (`packages/fullmag-py/src/fullmag/init/state_io.py`) carries both sample values and
@@ -233,3 +237,4 @@ Frontend source owner: `apps/control-room/src/modules/inspector/panels/RuntimeEx
 | General field state container and I/O | [`packages/fullmag-py/src/fullmag/init/state_io.py`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/packages/fullmag-py/src/fullmag/init/state_io.py#L37) | [`class FieldState`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/packages/fullmag-py/src/fullmag/init/state_io.py#L37), `load_field_state`, `save_field_state` | Multi-format field-state container and metadata | Read/write tests |
 | Run output storage policy | [`packages/fullmag-py/src/fullmag/model/output_storage.py`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/packages/fullmag-py/src/fullmag/model/output_storage.py#L35) | [`class OutputStorage`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/packages/fullmag-py/src/fullmag/model/output_storage.py#L35) | Output directory, scratch, format, cleanup, and collision policies | Output storage tests |
 | Headless FEM recovery | [`crates/fullmag-cli/src/script_recovery.rs`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/crates/fullmag-cli/src/script_recovery.rs#L203) | [`ScriptRecovery`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/crates/fullmag-cli/src/script_recovery.rs#L203) | Check the prior result before accepting corrected inputs or reusing saved state. | Script recovery tests |
+| Reused relaxation | [`crates/fullmag-cli/src/orchestrator.rs`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/crates/fullmag-cli/src/orchestrator.rs#L14105) | [`run_script_mode`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/crates/fullmag-cli/src/orchestrator.rs#L14105) | Keep the antenna equilibrium with the attempt that ran the relaxation. | Reuse a completed relaxation |

@@ -7402,8 +7402,10 @@ pub fn validate_script_recovery_plan(
             message: format!(
                 "the selected FEM plan cannot resume a script (requested {requested}, resolved {resolved}). \
                  Use heun or rk4 with fix_dt, or adaptive rk23 with dt_max. \
-                 Use double precision. For demagnetization, use Robin or Dirichlet Poisson without demag_interval_s. \
-                 Thermal noise requires fix_dt and a fixed seed."
+                 Use P1 magnetization (order=1) and double precision. For demagnetization, \
+                 use Robin or Dirichlet Poisson without demag_interval_s. \
+                 Thermal noise requires fix_dt and a fixed seed. \
+                 Spin torque, frozen spins, periodic meshes and antenna currents cannot resume."
             ),
         });
     }
