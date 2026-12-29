@@ -4,7 +4,7 @@
 import math
 import fullmag as fm
 
-study = fm.study("py_gamma_d200_g5")
+study = fm.study("py_gamma_d100_g5")
 study.engine("fdm")
 study.device("gpu", precision="double")
 study.mode("strict")
@@ -12,7 +12,7 @@ study.interactive(False)
 
 period = 500e-9
 thickness = 20e-9
-diameter = 200e-9
+diameter = 100e-9
 pitch = 5e-9
 angle = math.radians(0.001)
 bias = (0.05 * math.cos(angle), 0.05 * math.sin(angle), 0.0)

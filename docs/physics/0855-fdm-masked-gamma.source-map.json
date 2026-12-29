@@ -93,6 +93,24 @@
         "preconditioner",
         "output"
       ]
+    },
+    {
+      "id": "masked-gamma-line",
+      "symbols": [
+        "indices",
+        "dm",
+        "f",
+        "mode",
+        "nactive",
+        "weight",
+        "fmode",
+        "width",
+        "line"
+      ],
+      "sources": [
+        "lines",
+        "output"
+      ]
     }
   ],
   "symbols": [
@@ -251,6 +269,42 @@
       "latex": "r",
       "meaning": "Względne residuum",
       "si_unit": "1"
+    },
+    {
+      "id": "mode",
+      "latex": "\\nu",
+      "meaning": "Numer modu",
+      "si_unit": "1"
+    },
+    {
+      "id": "nactive",
+      "latex": "N_\\mathrm{a}",
+      "meaning": "Liczba komórek magnetycznych",
+      "si_unit": "1"
+    },
+    {
+      "id": "weight",
+      "latex": "W_\\nu",
+      "meaning": "Udział jednorodnej składowej w osi y",
+      "si_unit": "1"
+    },
+    {
+      "id": "fmode",
+      "latex": "f_\\nu",
+      "meaning": "Częstotliwość własna modu",
+      "si_unit": "\\mathrm{Hz}"
+    },
+    {
+      "id": "width",
+      "latex": "\\Delta f",
+      "meaning": "Pełna szerokość w połowie maksimum",
+      "si_unit": "\\mathrm{Hz}"
+    },
+    {
+      "id": "line",
+      "latex": "S",
+      "meaning": "Suma poszerzonych linii",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -313,6 +367,12 @@
       "path": "examples/validation/fdm_antidot_gamma/solve_gamma.py",
       "symbol": "write_outputs",
       "responsibility": "Profile, widmo i udziały"
+    },
+    {
+      "id": "lines",
+      "path": "examples/validation/fdm_antidot_gamma/solve_gamma.py",
+      "symbol": "spectrum_line",
+      "responsibility": "Linia widma do analizy tabelarycznej"
     }
   ],
   "public_api": {

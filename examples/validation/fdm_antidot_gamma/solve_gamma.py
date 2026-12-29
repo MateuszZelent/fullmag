@@ -240,6 +240,24 @@ def solve_modes(op, gamma0, count, *, tolerance_t=1e-6):
     return fields * gamma0 / (2 * np.pi * MU0), modes, residuals, checks
 
 
+def spectrum_line(frequencies_hz, weights, width_hz=40e6):
+    """Sum peak-normalized Lorentzians for display, independent of damping."""
+    f = np.asarray(frequencies_hz, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    if (f.ndim != 1 or f.size == 0 or f.size > 400 or w.shape != f.shape
+            or not np.isfinite(f).all() or not np.isfinite(w).all()
+            or np.any(f <= 0) or np.any(w < 0) or np.any(np.diff(f) < 0)
+            or not np.isfinite(width_hz) or width_hz <= 0):
+        raise ValueError("Expected 1 to 400 ordered positive frequencies, nonnegative weights and a positive FWHM")
+    # Keep every peak center and stay within the 4000-row Analyze Studio request.
+    grid = np.linspace(max(0, f[0] - 8*width_hz), f[-1] + 8*width_hz, 3600)
+    grid = np.unique(np.concatenate((grid, f)))
+    curve = np.zeros_like(grid)
+    for center, amplitude in zip(f, w):
+        curve += amplitude / (1 + (2*(grid-center)/width_hz)**2)
+    return grid, curve
+
+
 def write_outputs(destination, op, m0, cell_m, bias_t, metadata, frequencies, modes, residuals):
     """Export all layers in C-order (mode, z, y, x, Cartesian component)."""
     mask = op.mask
@@ -251,7 +269,10 @@ def write_outputs(destination, op, m0, cell_m, bias_t, metadata, frequencies, mo
     norm = power.sum(axis=(1, 2, 3))
     weight = abs(modes[..., 1].sum(axis=(1, 2, 3)))**2 / (op.n * norm)
     ring = power[:, near].sum(axis=1) / norm
-    metadata.update(n_active=op.n, n_dof=2*op.n, ring_width_m=25e-9,
+    width_hz = 40e6
+    grid, curve = spectrum_line(frequencies, weight, width_hz)
+    metadata.update(display_fwhm_hz=width_hz, display_profile="Lorentzian, unit peak",
+                    n_active=op.n, n_dof=2*op.n, ring_width_m=25e-9,
                     ring_active_fraction=float(near.sum()/op.n), max_residual=float(max(residuals)),
                     frequencies_hz=frequencies.tolist(), bias_t=list(bias_t), cell_m=list(cell_m),
                     axis_order=["mode", "z", "y", "x", "xyz"], time_convention="exp(+i omega t)")
@@ -268,6 +289,10 @@ def write_outputs(destination, op, m0, cell_m, bias_t, metadata, frequencies, mo
             writer.writerow([i+1, f/1e9, residuals[i], 100*weight[i], 100*ring[i]])
             print(f"M{i+1:02d} {f/1e9:.8f} GHz  r={residuals[i]:.2e}  "
                   f"Wy={100*weight[i]:.6g}%  ring={100*ring[i]:.3f}%")
+    with (destination / "gamma_line.csv").open("x", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["Frequency (GHz)", "Uniform y (%)"])
+        writer.writerows(zip(grid / 1e9, 100*curve))
     with (destination / "verification.json").open("x", encoding="utf-8") as stream:
         json.dump(metadata, stream, indent=2, allow_nan=False)
         stream.write("\n")
@@ -312,9 +337,10 @@ def read_equilibrium(bundle):
                                                      rtol=0, atol=1e-14)):
         raise ValueError("Grid, material or bias differs from the Py reference")
     y, x = np.indices(shape[1:]) - 49.5
-    expected = np.broadcast_to(x*x + y*y >= 20**2, shape)
-    if not np.array_equal(mask, expected) or not np.array_equal(mask.ravel(), plan["active_mask"]):
-        raise ValueError("The mask differs from a centered 200 nm hole")
+    diameters = [d for d in (100, 200) if np.array_equal(
+        mask, np.broadcast_to(x*x + y*y >= (d/10)**2, shape))]
+    if len(diameters) != 1 or not np.array_equal(mask.ravel(), plan["active_mask"]):
+        raise ValueError("Expected a centered through-hole of diameter 100 or 200 nm")
 
     def snapshot(key):
         path = stage / "fields" / key
@@ -343,7 +369,7 @@ def read_equilibrium(bundle):
         requested=meta["requested_execution"], device=provenance["device"],
         executed=provenance["executed"], precision=provenance["precision"], step=final["step"],
         kernel=pbc["executed_fft_kernel"], images=images, relaxation=completion,
-        max_torque_t=float(op.torque), field_max_abs_error_t=errors, diameter_m=200e-9,
+        max_torque_t=float(op.torque), field_max_abs_error_t=errors, diameter_m=diameters[0]*1e-9,
         ms_am=ms_am, aex_jm=aex_jm, gamma0_m_per_as=gamma0, analysis="CPU FP64, undamped LL",
         m0_sha256=hashlib.sha256(m0.astype("<f8").tobytes()).hexdigest(),
     )
@@ -352,11 +378,13 @@ def read_equilibrium(bundle):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bundle", type=Path, help="Fullmag py_gamma_d200_g5.zarr run directory")
+    parser.add_argument("bundle", type=Path, help="Fullmag py_gamma_d100_g5.zarr run directory")
     parser.add_argument("destination", type=Path, help="Directory for NPZ, CSV and verification")
     parser.add_argument("--count", type=int, default=32)
     args = parser.parse_args()
-    for name in ("modes.npz", "spectrum.csv", "verification.json"):
+    if not 1 <= args.count <= 400:
+        parser.error("--count must be in [1, 400] for Analyze Studio export")
+    for name in ("modes.npz", "spectrum.csv", "gamma_line.csv", "verification.json"):
         if (args.destination / name).exists():
             parser.error(f"Output already exists: {args.destination / name}")
     start = time.perf_counter()

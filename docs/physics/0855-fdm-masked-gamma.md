@@ -56,6 +56,25 @@ Wynika to z $J^2=-I$. Wartości o największym module w problemie
 odwróconym odpowiadają najniższym częstotliwościom. Dla każdej dodatniej
 częstotliwości sprawdzamy residuum pierwotnego równania, bez odwracania.
 
+## Wykres liniowy w punkcie Γ
+
+Dla jednorodnego pola próbnego wzdłuż $y$ sumujemy amplitudy zespolone przed
+podniesieniem do kwadratu. Względne udziały poszczególnych modów nie są
+rozkładem prawdopodobieństwa. W celu prezentacji widma dyskretnego
+każdej częstotliwości przypisujemy profil Lorentza z jednostkowym maksimum.
+
+```{math}
+:label: masked-gamma-line
+W_\nu=\frac{|\sum_i\delta m_{\nu,i,y}|^2}
+{N_\mathrm{a}\sum_i\|\delta m_{\nu,i}\|^2},\qquad
+S(f)=\sum_\nu\frac{W_\nu}{1+4(f-f_\nu)^2/\Delta f^2}.
+```
+
+Pełna szerokość każdego składnika w połowie maksimum wynosi 40 MHz.
+Jest to wybór graficzny. W pobliżu sąsiadujących modów maksimum sumy
+może się przesunąć. Częstotliwości własne odczytujemy z tabeli modów.
+Krzywa $S$ nie modeluje absorpcji mocy ani strat Gilberta.
+
 (symbols-and-si-units)=
 ## Symbole i jednostki SI
 
@@ -87,6 +106,12 @@ częstotliwości sprawdzamy residuum pierwotnego równania, bez odwracania.
 | $t$ | Czas | $\mathrm s$ |
 | $f$ | Częstotliwość | $\mathrm{Hz}$ |
 | $r$ | Względne residuum | $1$ |
+| $\nu$ | Numer modu | $1$ |
+| $N_\mathrm{a}$ | Liczba komórek magnetycznych | $1$ |
+| $W_\nu$ | Udział jednorodnej składowej w osi y | $1$ |
+| $f_\nu$ | Częstotliwość własna modu | $\mathrm{Hz}$ |
+| $\Delta f$ | Pełna szerokość w połowie maksimum | $\mathrm{Hz}$ |
+| $S$ | Suma poszerzonych linii | $1$ |
 
 (assumptions-and-validity)=
 ## Warunki stosowalności
@@ -106,10 +131,10 @@ są źródłami niepewności niezależnymi od residuum algebraicznego.
 (python-api)=
 ## Skrypt i obliczenie referencyjne
 
-Najpierw uruchom skrypt `py_gamma_d200_g5.py` z katalogu
+Najpierw uruchom skrypt `py_gamma_d100_g5.py` z katalogu
 `examples/validation/fdm_antidot_gamma`. Wymaga FDM CUDA FP64.
 Następnie w katalogu przykładu uruchom
-`python3 solve_gamma.py /ścieżka/py_gamma_d200_g5.zarr /ścieżka/wyniki --count 32`.
+`python3 solve_gamma.py /ścieżka/py_gamma_d100_g5.zarr /ścieżka/wyniki --count 32`.
 Analiza na CPU wymaga NumPy, SciPy od 1.12 i Zarr 2. Skrypt odczytuje
 `artifacts/relax.zarr` oraz końcową magnetyzację i metadane Fullmaga.
 Wzorzec etapów pochodzi z
@@ -123,7 +148,7 @@ Ten przykład jest wewnętrzną procedurą walidacyjną. Nie dodaje parametrów 
 import math
 import fullmag as fm
 
-study = fm.study("py_gamma_d200_g5")
+study = fm.study("py_gamma_d100_g5")
 study.engine("fdm")
 study.device("gpu", precision="double")
 study.mode("strict")
@@ -131,7 +156,7 @@ study.interactive(False)
 
 period = 500e-9
 thickness = 20e-9
-diameter = 200e-9
+diameter = 100e-9
 pitch = 5e-9
 angle = math.radians(0.001)
 bias = (0.05 * math.cos(angle), 0.05 * math.sin(angle), 0.0)
@@ -177,7 +202,8 @@ materiał. `study.pbc` przekazuje osie, model demagnetyzacji i liczbę obrazów.
 `study.exchange`, `study.demag` oraz `study.b_ext` rejestrują oddziaływania.
 `study.solver` określa stałą żyromagnetyczną, a `add_relax` konfiguruje
 minimalizację i zapis pól. W obliczeniu przyjęto sześcienne komórki o boku 5 nm i otwór walcowy
-o średnicy 200 nm przechodzący przez środek warstwy. Pole o indukcji
+o średnicy 100 nm przechodzący przez środek warstwy. Walidator rozpoznaje również
+wcześniejszą maskę kontrolną o średnicy 200 nm na podstawie wszystkich wokseli. Pole o indukcji
 50 mT odchylono od dodatniej osi $x$ ku dodatniej osi $y$ o 0,001°.
 Wybór 16 obrazów w każdym kierunku każdej osi okresowej daje 1089
 przesunięć razem z komórką pierwotną. Obliczenie wymaga potwierdzenia
@@ -223,6 +249,9 @@ w procentach. Jednorodną składową $y$ charakteryzuje kwadrat modułu sumy
 zespolonych składowych $y$ podzielony przez liczbę aktywnych komórek
 i sumę kwadratów norm profilu. Ta miara zależy od symetrii i polaryzacji
 modu. Do wyznaczenia mocy absorpcji potrzebna byłaby odpowiedź z tłumieniem.
+Plik `gamma_line.csv` zawiera linię widma w GHz i procentach, do wczytania
+w Control Room przez Analyze Studio → Time & Tables. Częstotliwości próbkowania
+obejmują także obliczone częstotliwości własne.
 Druga miara to część sumy kwadratów norm w pierścieniu do 25 nm od
 krawędzi otworu. Plik `verification.json` zapisuje m.in. porównanie pól z GPU,
 liczbę kroków oraz identyfikatory źródeł relaksacji.
@@ -281,3 +310,4 @@ siatki i niezależna kwalifikacja urządzeń wymagają osobnych prób.
 | `examples/validation/fdm_antidot_gamma/solve_gamma.py` | `read_equilibrium` | Kontrola klatki i pól końcowych |
 | `examples/validation/fdm_antidot_gamma/solve_gamma.py` | `film_preconditioner` | Wstępne uwarunkowanie |
 | `examples/validation/fdm_antidot_gamma/solve_gamma.py` | `write_outputs` | Profile, widmo i udziały |
+| `examples/validation/fdm_antidot_gamma/solve_gamma.py` | `spectrum_line` | Linia widma do analizy tabelarycznej |

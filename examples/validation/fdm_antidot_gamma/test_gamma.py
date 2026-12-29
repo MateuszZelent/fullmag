@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from solve_gamma import GammaOperator, MU0, periodic_tensor, solve_modes
+from solve_gamma import GammaOperator, MU0, periodic_tensor, solve_modes, spectrum_line
 from verify_fdm_multilayer_independent_oracle import cubature_cell_pair_tensor
 
 GAMMA = 2.211e5
@@ -16,6 +16,19 @@ def fixture(mask, direction, bias):
 
 
 class GammaChecks(unittest.TestCase):
+    def test_display_line_is_centered_and_has_requested_width(self):
+        centers = np.array([4e9, 5e9, 5.02e9, 7e9])
+        grid, curve = spectrum_line(centers, [0, 0.6, 0, 0], width_hz=40e6)
+        self.assertTrue(np.all(np.diff(grid) > 0))
+        self.assertLessEqual(len(grid), 4000)
+        self.assertEqual(grid[curve.argmax()], centers[1])
+        self.assertAlmostEqual(max(curve), 0.6)
+        self.assertAlmostEqual(curve[grid == centers[2]].item(), 0.3)
+        with self.assertRaises(ValueError):
+            spectrum_line(centers[::-1], np.ones(4))
+        with self.assertRaises(ValueError):
+            spectrum_line(centers, np.ones(4), width_hz=0)
+
     def test_uniform_kittel(self):
         op = fixture(np.ones((1, 6, 8), bool), (1, 0, 0), (0.05, 0, 0))
         f, modes, residuals, _ = solve_modes(op, GAMMA, 3)
