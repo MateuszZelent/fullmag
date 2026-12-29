@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 
 import fullmag as fm
+from fullmag.model.texture_monitor import TextureMonitorConfig, TextureSupportSpec
 
 
 RADIUS_M = 90.0e-9
@@ -20,7 +21,7 @@ DYNAMICS_DURATION_S = float(os.environ.get("FULLMAG_FEM_TUBE_DURATION_S", "1.5e-
 
 study = fm.study("magnetic_textures_fem_tube")
 study.engine("fem")
-study.device(os.environ.get("FULLMAG_FEM_DEVICE", "auto"), precision="double")
+study.device(os.environ.get("FULLMAG_FEM_DEVICE", "cpu"), precision="double")
 study.mode("strict")
 
 study.universe(
@@ -71,7 +72,7 @@ study.fem_demag_solver(
 )
 study.solver(
     integrator="rk45",
-    max_error=1.0e-5,
+    max_err=1.0e-5,
     dt_min=1.0e-17,
     dt_max=5.0e-13,
     gamma=221_100.0,
@@ -85,6 +86,21 @@ study.runtime_metadata(
         "z_section_planes_m": [-25.0e-9, -15.0e-9, -5.0e-9, 5.0e-9, 15.0e-9, 25.0e-9],
     },
 )
+
+# Sample the interior sections of the pillar independently.
+for idx, z_m in enumerate((-25.0e-9, -15.0e-9, -5.0e-9, 5.0e-9, 15.0e-9, 25.0e-9)):
+    study.monitors.add_textures(
+        monitor_id=f"tube-section-{idx}",
+        name=f"tube_section_{idx}",
+        stage_id="tube_dynamics",
+        support=TextureSupportSpec(
+            plane="xy", slice_mode="coordinate", slice_coordinate_m=z_m, object_id="chiral_pillar"
+        ),
+        every_s=SAMPLE_PERIOD_S,
+        storage="tracks",
+        config=TextureMonitorConfig(texture_family="skyrmion", max_cores=1),
+        analysis_device="cpu",
+    )
 
 study.stages.add_relax(
     stage_id="relax_tube",

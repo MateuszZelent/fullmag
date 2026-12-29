@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 
 import fullmag as fm
+from fullmag.model.texture_monitor import TextureMonitorConfig, TextureSupportSpec
 
 
 LENGTH_M = 400.0e-9
@@ -140,6 +141,18 @@ study.runtime_metadata(
         "expected_core_count": 2,
         "opposing_drive_current_A_m2": CURRENT_DENSITY_A_M2,
     },
+)
+
+# The monitor writes live tracks; saved magnetization remains available for replay.
+study.monitors.add_textures(
+    monitor_id="two_cores-textures",
+    name="two_cores_textures",
+    stage_id="drive_opposing",
+    support=TextureSupportSpec(plane="xy", slice_mode="midplane", object_id="nanotrack"),
+    every_s=SAMPLE_PERIOD_S,
+    storage="tracks",
+    config=TextureMonitorConfig(texture_family="skyrmion", max_cores=2),
+    analysis_device="cpu",
 )
 
 study.stages.set_spin_torque_enabled(
