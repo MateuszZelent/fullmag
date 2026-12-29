@@ -186,21 +186,21 @@ export async function awaitMeshCommandTerminal(
   commandId: string,
   options: MeshCommandTerminalOptions = {},
 ): Promise<MeshCommandTerminalResult> {
-  const delays = options.pollDelaysMs ?? DEFAULT_MESH_COMMAND_POLL_DELAYS_MS;
+  const schedule = (options.pollDelaysMs ?? DEFAULT_MESH_COMMAND_POLL_DELAYS_MS).values();
   let lastDetail: CommandDetailResource | null = null;
 
   // A long build can outlive the initial polling schedule. Only a live,
   // session-owned observer may continue. Explicit budgets (including a
   // single reconciliation read) and disconnected observations stay finite.
-  for (let poll = 0; ; poll += 1) {
-    const scheduled = delays[poll];
-    if (scheduled === undefined && (
+  for (;;) {
+    const scheduled = schedule.next();
+    if (scheduled.done && (
       options.pollDelaysMs !== undefined ||
       !options.isCurrentSessionScope ||
       !lastDetail ||
       !["queued", "accepted", "dispatched", "running"].includes(commandStatus(lastDetail))
     )) break;
-    const delay = scheduled ?? 10_000;
+    const delay = scheduled.done ? 10_000 : scheduled.value;
     const signal = options.requestOptions?.signal;
     if (delay > 0) await waitForMeshPoll(delay, signal);
     if (signal?.aborted || options.isCurrentSessionScope?.() === false) break;
