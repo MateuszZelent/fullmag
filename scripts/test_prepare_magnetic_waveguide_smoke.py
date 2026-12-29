@@ -1,0 +1,57 @@
+"""Regression checks for the solver-free waveguide experiment generator."""
+
+import ast
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parent / "analysis/prepare_magnetic_waveguide_smoke.py"
+SPEC = importlib.util.spec_from_file_location("prepare_magnetic_waveguide_smoke", SCRIPT)
+MODULE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MODULE)
+
+
+class WaveguideSmokePreparationTests(unittest.TestCase):
+    def test_independent_scripts_and_matched_protocols(self):
+        template = MODULE.TEMPLATE.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for label, (case, trap) in MODULE.CASES.items():
+                source = MODULE.render(template, label, root)
+                tree = ast.parse(source)
+                values = {
+                    node.targets[0].id: node.value.value
+                    for node in tree.body
+                    if isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)
+                }
+                self.assertEqual(values["CASE"], case)
+                self.assertEqual(values["HAS_PINNING_TRAP"], trap)
+                self.assertIn(str(root / (label + ".zarr")), source)
+                self.assertNotIn("FULLMAG_WAVEGUIDE_CASE", source)
+            requests = MODULE.requests(root, False)["requests"]
+            json.dumps(requests, allow_nan=False)
+            self.assertEqual(requests["w3_vs_w1_trap"]["parameters"]["protocol"]["reference_case"], "W1_trap")
+            self.assertEqual(requests["w4_vs_w2"]["parameters"]["protocol"]["reference_case"], "W2")
+
+    def test_resolves_only_unambiguous_existing_stores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(FileNotFoundError):
+                MODULE.source_for(root, "w3", True)
+            store = root / "w3.zarr"
+            store.mkdir()
+            stage = store / "stage_02_flat_run.zarr"
+            stage.mkdir()
+            self.assertEqual(MODULE.source_for(root, "w3", True)["path"], str(stage))
+            (store / "stage_03_flat_run.zarr").mkdir()
+            with self.assertRaises(ValueError):
+                MODULE.source_for(root, "w3", True)
+            (store / "stages").mkdir()
+            self.assertEqual(MODULE.source_for(root, "w3", True)["stage_id"], "propagate")
+
+
+if __name__ == "__main__":
+    unittest.main()
