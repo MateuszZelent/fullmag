@@ -7,6 +7,7 @@ import ast
 import hashlib
 import json
 import math
+import re
 from pathlib import Path, PurePosixPath
 import time
 from urllib.error import HTTPError, URLError
@@ -293,7 +294,7 @@ def source_rate(frames):
 
 def measure(api, source: bytes, variant: str, timeout: float, poll: float, telemetry: bool,
             clock=time.monotonic, sleep=time.sleep, report=None, expected_steps=None, sample_steps=None,
-            *, script_path: Path, result_dir=None):
+            *, script_path: Path, result_dir=None, accepted_runs_dir=None):
     if variant not in VARIANTS or not all(math.isfinite(x) and x > 0 for x in (timeout, poll)):
         raise ValueError("Invalid measurement parameters")
     if (expected_steps is None) != (sample_steps is None) or (
@@ -476,7 +477,8 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
                             from prepare_magnetic_waveguide_smoke import resolve_run
                             store = resolve_run(result_dir, {"run_id": run_id})
                             result["saved_workload"] = verify_saved_workload(
-                                store.parent, workload, source_sha256=digest(source))
+                                store.parent, workload, source_sha256=digest(source),
+                                accepted_runs_dir=accepted_runs_dir, run_id=run_id, owner=session)
                             max_step = result["saved_workload"]["accepted_steps"]
                         else:
                             perf = api.request("/sessions/current/diagnostics/performance")[0]
@@ -576,7 +578,55 @@ def check_result_target(script: Path, directory: Path, output: str) -> None:
         raise ValueError("Result directory already exists. Prepare a new run instead.")
 
 
-def verify_saved_workload(path: Path, workload: dict, *, source_sha256=None) -> dict:
+def check_accepted_source(directory: Path, attempt: Path, run_id: str, owner: dict, expected: str) -> dict:
+    """Bind the startup script to the same API epoch, accepted run and saved project."""
+    if (not isinstance(run_id, str) or not re.fullmatch(r"run-live-[0-9a-f]+", run_id)
+            or not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected)
+            or attempt.parent.name != run_id or attempt.is_symlink() or attempt.parent.is_symlink()
+            or directory.is_symlink() or (directory / run_id).is_symlink()):
+        raise ValueError("Invalid accepted run identity or path")
+    index = re.fullmatch(r"propagate-attempt-([1-9][0-9]*)", attempt.name)
+    if not index:
+        raise ValueError("Expected the accepted propagation attempt")
+
+    def read_small(path):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 16 * 1024**2:
+            raise ValueError("Missing or oversized accepted run metadata")
+        return path.read_bytes()
+
+    raw = read_small(directory / run_id / "run_intent.json")
+    saved_raw = read_small(attempt / "fullmag-run.json")
+    try:
+        intent, saved = json.loads(raw), json.loads(saved_raw)
+        spec = intent["specification"]
+        workspace = spec["parameters"]["live_workspace"]
+        command = workspace["command"]
+        definition = spec["snapshot"]["definition_sha256"]
+        resolved = saved["resolved"]
+        valid = (
+            intent["schema_version"] == "run_intent.v1"
+            and intent["run_id"] == spec["run_id"] == run_id
+            and workspace["session_id"] == owner["session_id"]
+            and type(workspace["session_epoch"]) is int
+            and owner["request_scope_epoch"] == f"{workspace['api_instance_id']}:{workspace['session_epoch']}"
+            and command["kind"] == "startup_script"
+            and workspace["startup_source_sha256"] == command["source_sha256"] == expected
+            and saved["schema"] == "fullmag.run_manifest.v1" and saved["status"] == "completed"
+            and saved["run_id"] == f"{run_id}-{index.group(1)}"
+            and saved["source"]["kind"] == "project" and re.fullmatch(r"[0-9a-f]{64}", definition)
+            and saved["source"]["sha256"] == intent["definition_object_ref"] == definition
+            and (resolved["backend"], resolved["device"], resolved["mode"], resolved["precision"])
+            == ("fdm", "gpu", "strict", "double"))
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Incomplete accepted GPU run identity") from exc
+    if not valid:
+        raise ValueError("Accepted GPU run differs from the measured script, session or project")
+    return {"script_sha256": expected, "definition_sha256": definition,
+            "run_intent_sha256": digest(raw), "run_manifest_sha256": digest(saved_raw)}
+
+
+def verify_saved_workload(path: Path, workload: dict, *, source_sha256=None,
+                          accepted_runs_dir=None, run_id=None, owner=None) -> dict:
     """Check the actual saved FDM grid and frame count using only Zarr metadata."""
     if path.is_symlink() or not path.is_dir():
         raise ValueError("Result directory must be a real directory")
@@ -600,7 +650,14 @@ def verify_saved_workload(path: Path, workload: dict, *, source_sha256=None) -> 
         provenance = manifest["provenance"]
         counters = provenance.get("fdm_gpu_step_transaction_telemetry") or {}
         steps = counters.get("accepted_step_index")
-        if (provenance.get("source_hash") != source_sha256
+        # A startup script resolved through a project may carry the script digest
+        # only in run_intent.json. Never substitute it for a conflicting digest.
+        bound = provenance.get("source_hash") == source_sha256
+        if provenance.get("source_hash") is None and accepted_runs_dir is not None:
+            observed["accepted_source"] = check_accepted_source(
+                accepted_runs_dir, path, run_id, owner, source_sha256)
+            bound = True
+        if (not bound
                 or provenance.get("execution_engine") not in ("fdm_cuda", "cuda_fdm")
                 or counters.get("accounting_valid") is not True
                 or type(steps) is not int or steps < 1):
@@ -663,6 +720,8 @@ def main():
     r.add_argument("--poll", type=float, default=.1)
     r.add_argument("--telemetry", action="store_true")
     r.add_argument("--result-dir", type=Path, help="Optional host-visible result directory for byte count")
+    r.add_argument("--accepted-runs-dir", type=Path,
+                   help="Selected session-store/runs directory for startup-script evidence")
     c = commands.add_parser("compare", help="Compare three completed reports offline")
     for variant in VARIANTS:
         c.add_argument("--" + variant, type=Path, required=True)
@@ -694,7 +753,8 @@ def main():
     try:
         measure(SessionAPI(args.port), source, args.variant, args.timeout, args.poll, args.telemetry,
                 report=result, expected_steps=manifest["steps"], sample_steps=manifest["sample_steps"],
-                script_path=args.manifest.parent / item["file"], result_dir=args.result_dir)
+                script_path=args.manifest.parent / item["file"], result_dir=args.result_dir,
+                accepted_runs_dir=args.accepted_runs_dir)
         if args.result_dir:
             result["result_directory_bytes"] = directory_bytes(args.result_dir)
             if result.get("workload") and not result.get("saved_workload"):

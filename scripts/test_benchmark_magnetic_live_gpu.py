@@ -134,6 +134,43 @@ class GPUWorkloadTests(unittest.TestCase):
         self.assertEqual(result["status"], "partial")
         self.assertEqual(len(result["core_count_mismatches"]), 7)
 
+    def test_held_gpu_script_matches_the_accepted_run_and_its_saved_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            run_id, script, project = "run-live-abc", "a" * 64, "b" * 64
+            receipt = directory / run_id / "run_intent.json"
+            receipt.parent.mkdir()
+            attempt = directory / "result.zarr" / run_id / "propagate-attempt-1"
+            attempt.mkdir(parents=True)
+            owner = {"session_id": "tab", "request_scope_epoch": "api:5"}
+            workspace = {"api_instance_id": "api", "session_id": "tab", "session_epoch": 5,
+                         "startup_source_sha256": script,
+                         "command": {"kind": "startup_script", "source_sha256": script}}
+            spec = {"run_id": run_id, "snapshot": {"definition_sha256": project},
+                    "parameters": {"live_workspace": workspace}}
+            intent = {"schema_version": "run_intent.v1", "run_id": run_id, "specification": spec,
+                      "definition_object_ref": project}
+            saved = {"schema": "fullmag.run_manifest.v1", "source": {"kind": "project", "sha256": project},
+                     "run_id": run_id + "-1", "status": "completed", "resolved": {
+                         "backend": "fdm", "device": "gpu", "precision": "double", "mode": "strict"}}
+            def check():
+                receipt.write_text(json.dumps(intent))
+                (attempt / "fullmag-run.json").write_text(json.dumps(saved))
+                return bench.check_accepted_source(directory, attempt, run_id, owner, script)
+            self.assertEqual(check()["definition_sha256"], project)
+            for record, key, wrong in (
+                (workspace, "session_id", "other"), (workspace, "session_epoch", 6),
+                (workspace, "api_instance_id", "old"), (workspace, "startup_source_sha256", "0" * 64),
+                (workspace["command"], "source_sha256", "0" * 64), (workspace["command"], "kind", "compute"),
+                (spec, "run_id", "different"), (intent, "run_id", "different"),
+                (saved, "run_id", run_id + "-2"), (saved["source"], "sha256", "c" * 64),
+                (saved["resolved"], "device", "cpu"), (saved, "status", "running"),
+            ):
+                old, record[key] = record[key], wrong
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    check()
+                record[key] = old
+
     def test_saved_grid_and_frame_count_are_checked_without_reading_payload(self):
         workload = bench.check_workload_schedule(SOURCE.read_bytes(), 120, 20)
         with tempfile.TemporaryDirectory() as tmp:
@@ -156,6 +193,12 @@ class GPUWorkloadTests(unittest.TestCase):
             self.assertEqual(recorded["accepted_steps"], 120)
             with self.assertRaisesRegex(ValueError, "GPU script"):
                 bench.verify_saved_workload(root, workload, source_sha256="0" * 64)
+            # A missing hash alone must not weaken the standalone verification.
+            provenance["source_hash"] = None
+            (stage / "manifest.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "GPU script"):
+                bench.verify_saved_workload(root, workload, source_sha256=fingerprint)
+            provenance["source_hash"] = fingerprint
             for counter, valid in ((True, True), (0, True), (120, False), (None, True)):
                 counters.update(accepted_step_index=counter, accounting_valid=valid)
                 (stage / "manifest.json").write_text(json.dumps(manifest))
