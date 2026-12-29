@@ -93,7 +93,7 @@ bool gpu_rk_run_rk23_stage_sequence(
             gpu.rk.k[2],
             stream,
             n,
-            ctx.state.current_time + 0.75 * active_dt,
+            rk_stage_time(ctx, active_dt, 0.75),
             "launch GPU RK stage-2 h_eff accumulation",
             reason, false, rk_incoming_stage(ctx, active_dt, 0.75))) {
         gpu.rk.fsal_valid = false;

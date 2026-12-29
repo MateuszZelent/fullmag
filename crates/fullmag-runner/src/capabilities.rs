@@ -1495,17 +1495,14 @@ pub(crate) fn capabilities_for_fem_frequency_response_validation_engine(
     let mut capabilities =
         without_rotated_dmi_for_modal_fem(base_capabilities_for_fem_engine(engine));
     capabilities.supports_frequency_domain_elastodynamics = true;
-    #[cfg(feature = "fem-gpu")]
-    {
-        capabilities.engine_id = match engine {
-            FemEngine::CpuNative => RuntimeEngineId::FemFrequencyResponseProductionCpu,
-            FemEngine::NativeGpu => RuntimeEngineId::FemFrequencyResponseProductionGpu,
-        };
-    }
-    #[cfg(not(feature = "fem-gpu"))]
-    {
-        capabilities.engine_id = RuntimeEngineId::FemFrequencyResponseDenseValidation;
-    }
+    capabilities.engine_id = match engine {
+        #[cfg(feature = "fem-native")]
+        FemEngine::CpuNative => RuntimeEngineId::FemFrequencyResponseProductionCpu,
+        #[cfg(feature = "fem-gpu")]
+        FemEngine::NativeGpu => RuntimeEngineId::FemFrequencyResponseProductionGpu,
+        #[allow(unreachable_patterns)]
+        _ => RuntimeEngineId::FemFrequencyResponseDenseValidation,
+    };
     align_compatibility_registry_to_final_engine(capabilities)
 }
 
@@ -1880,20 +1877,24 @@ mod tests {
 
         assert_eq!(fem_cpu.engine_id.as_str(), "fem_cpu_native");
         assert_eq!(fem_eigen_cpu.engine_id.as_str(), "fem_eigen_cpu_baseline");
-        #[cfg(feature = "fem-gpu")]
-        {
-            assert_eq!(
-                fem_response_cpu.engine_id.as_str(),
-                "fem_frequency_response_production_cpu"
-            );
-            assert_eq!(
-                fem_response_gpu.engine_id.as_str(),
-                "fem_frequency_response_production_gpu"
-            );
-        }
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(feature = "fem-native")]
         assert_eq!(
             fem_response_cpu.engine_id.as_str(),
+            "fem_frequency_response_production_cpu"
+        );
+        #[cfg(not(feature = "fem-native"))]
+        assert_eq!(
+            fem_response_cpu.engine_id.as_str(),
+            "fem_frequency_response_dense_validation"
+        );
+        #[cfg(feature = "fem-gpu")]
+        assert_eq!(
+            fem_response_gpu.engine_id.as_str(),
+            "fem_frequency_response_production_gpu"
+        );
+        #[cfg(not(feature = "fem-gpu"))]
+        assert_eq!(
+            fem_response_gpu.engine_id.as_str(),
             "fem_frequency_response_dense_validation"
         );
         assert_eq!(fem_gpu.engine_id.as_str(), "fem_native_gpu");

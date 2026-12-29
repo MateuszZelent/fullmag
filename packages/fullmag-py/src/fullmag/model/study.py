@@ -43,6 +43,7 @@ SUPPORTED_RELAXATION_ALGORITHMS = {
     "projected_gradient_bb",
     "nonlinear_cg",
     "tangent_plane_implicit",
+    "tangent_newton",
 }
 DEFAULT_RELAXATION_TORQUE_TOLERANCE_T = 1e-6
 DEFAULT_RELAXATION_TORQUE_TOLERANCE_APM = (
@@ -237,6 +238,7 @@ SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS = {
     "auto",
     "dense_reference",
     "cpu_sparse_direct",
+    "lagrange_direct_fp32",
     "full_coupled_field_split",
     "schur_reduced",
     "modal_reduced",
@@ -263,11 +265,15 @@ _COUPLED_POISSON_PRECONDITIONERS = frozenset({
 })
 
 
-def validate_preconditioner_workspace(preconditioner: object, value: object) -> int:
+def validate_preconditioner_workspace(
+    preconditioner: object, value: object, *, method: object = None,
+) -> int:
     field_name = "solver_preconditioner_workspace_bytes"
     budget = _positive_int(value, field_name)
     if budget > 64 << 30:
         raise ValueError(f"{field_name} must be <= 68719476736 (64 GiB)")
+    if method == "lagrange_direct_fp32" and preconditioner is None:
+        return budget
     if not isinstance(preconditioner, str) or preconditioner not in _COUPLED_POISSON_PRECONDITIONERS:
         raise ValueError(f"{field_name} requires a coupled Bernstein + Poisson preconditioner")
     return budget
@@ -301,7 +307,9 @@ class FrequencyResponseSolverPolicy:
                 raise ValueError(f"solver_preconditioner must be one of: {supported}")
             object.__setattr__(self, "preconditioner", preconditioner)
         if self.preconditioner_workspace_bytes is not None:
-            validate_preconditioner_workspace(self.preconditioner, self.preconditioner_workspace_bytes)
+            validate_preconditioner_workspace(
+                self.preconditioner, self.preconditioner_workspace_bytes, method=self.method
+            )
         if self.rtol is not None:
             rtol = float(self.rtol)
             if not math.isfinite(rtol) or rtol <= 0.0:
@@ -323,6 +331,13 @@ class FrequencyResponseSolverPolicy:
                     "solver_restart_iterations must be <= solver_max_iterations"
                 )
             object.__setattr__(self, "restart_iterations", restart_iterations)
+        if self.method == "lagrange_direct_fp32":
+            if self.preconditioner is not None or self.restart_iterations is not None:
+                raise ValueError("lagrange_direct_fp32 does not use a preconditioner or Krylov restart")
+            if self.rtol is not None and self.rtol > 1e-5:
+                raise ValueError("lagrange_direct_fp32 requires solver_rtol <= 1e-5")
+            if self.max_iterations is not None and self.max_iterations > 64:
+                raise ValueError("lagrange_direct_fp32 supports up to 64 refinement iterations")
 
     def to_ir(self) -> dict[str, object]:
         policy: dict[str, object] = {}
@@ -1232,10 +1247,9 @@ class RelaxStop:
 
 @dataclass(frozen=True, slots=True)
 class Relaxation:
-    """Energy minimization study that drives the system toward a (meta)stable
-    equilibrium satisfying m × H_eff ≈ 0 under the constraint |m| = 1.
+    """Find a constrained equilibrium for the selected magnetic formulation.
 
-    Three algorithms are implemented (see ``docs/physics/0500-fdm-relaxation-algorithms.md``):
+    See the relaxation and frequency-domain equations in physics notes 0500 and 0700.
 
     * ``"llg_overdamped"`` — damping-only Landau–Lifshitz–Gilbert relaxation.
       Reuses the LLG pipeline but disables precession during relax(), matching
@@ -1251,6 +1265,9 @@ class Relaxation:
     * ``"nonlinear_cg"`` — nonlinear conjugate gradient (Polak–Ribière+) with
       tangent-space vector transport, periodic restarts every 50 iterations,
       and Armijo backtracking.  Generally the fastest for large-scale problems.
+
+    * ``"tangent_newton"`` — FEM CPU equilibrium in the nodal P2 tangent space
+      with consistent mass and a quadrature-point constraint multiplier.
 
     * ``"tangent_plane_implicit"`` — FEM-only linearly implicit tangent-plane
       relaxation.  Not yet executable; reserved for future FEM production use.
@@ -1386,6 +1403,12 @@ class Relaxation:
         if self.algorithm not in SUPPORTED_RELAXATION_ALGORITHMS:
             supported = ", ".join(sorted(SUPPORTED_RELAXATION_ALGORITHMS))
             raise ValueError(f"algorithm must be one of: {supported}")
+        if self.algorithm == "tangent_newton" and (
+            self.stop.torque_tolerance_apm is None
+            or not 0.0 < self.stop.torque_tolerance_apm <= 0.003
+            or self.stop.energy_tolerance_j is not None
+        ):
+            raise ValueError("tangent_newton requires 0 < tolA <= 0.003 A/m and no energy stop")
         is_llg = self.algorithm == "llg_overdamped"
         if is_llg and self.dynamics is None:
             object.__setattr__(self, "dynamics", LLG(integrator="auto"))

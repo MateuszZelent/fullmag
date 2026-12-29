@@ -1566,6 +1566,22 @@ def render_scene_document_as_script(
     scene = dict(scene_document)
     if include_authored_stages:
         study = scene.get("study")
+        if isinstance(study, Mapping) and any(
+            isinstance(stage, Mapping) and stage.get("kind") in (
+                "mesh", "compute_fields", "compute_energies", "parameter_sweep"
+            )
+            for stage in study.get("stages") or ()
+        ):
+            from fullmag.live.shared_study import prepare_shared_study
+
+            points = prepare_shared_study(scene)
+            scene = next(points).scene
+            if next(points, None) is not None:
+                raise ValueError(
+                    "parameter_sweep requires separate scripts. Render each scene "
+                    "from fullmag.live.prepare_shared_study independently."
+                )
+            study = scene["study"]
         if isinstance(study, Mapping) and study.get("study_pipeline") is None:
             pipeline = _flat_pipeline_for_stage_magnetization(study)
             if pipeline is not None:

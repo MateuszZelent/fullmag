@@ -400,6 +400,33 @@ describe("ComputeEngineDialog", () => {
     }));
   });
 
+  it("selects the smallest compatible idle runner without reserving or moving a session", async () => {
+    const idle = makeRunner({
+      state: "ready", busy: false, active_execution_id: null, project_id: null,
+      idle_since: "2026-12-17T12:01:00Z", remaining_seconds: 9000,
+      configuration: { partition: "proxima", num_cpus: 12, memory_gb: 48, time_limit: "04:00:00", idle_seconds: 0 },
+    });
+    const { updatePolicy, createReservation } = setup({ runnerUpdatedAtMs: Date.now(), runners: [
+      { ...idle, runner_id: "busy", busy: true },
+      { ...idle, runner_id: "waiting", ready_count: 1 },
+      { ...idle, runner_id: "project", project_id: 8 },
+      { ...idle, runner_id: "small", configuration: { ...idle.configuration, memory_gb: 4 } },
+      { ...idle, runner_id: "short", remaining_seconds: 120 },
+      { ...idle, runner_id: "stale", heartbeat: "2026-12-17T11:00:00Z" },
+      { ...idle, runner_id: "solver", lanes: ["fem:double"] },
+      { ...idle, runner_id: "large", configuration: { ...idle.configuration, num_cpus: 32 } },
+      idle,
+    ] });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    await act(async () => document.querySelectorAll<HTMLInputElement>(".fm-ce__toggle input")[2].click());
+    expect(document.body.textContent).toContain("Automatic selection");
+    expect(updatePolicy).not.toHaveBeenCalled();
+    await act(async () => button("Apply").click());
+    expect(updatePolicy).toHaveBeenCalledWith(expect.objectContaining({ runner_id: idle.runner_id }));
+    expect(createReservation).not.toHaveBeenCalled();
+  });
+
   it("attaches an existing shared runner for this session without reserving another node", async () => {
     const runner = makeRunner();
     const { updatePolicy, createReservation } = setup({ runners: [runner] });

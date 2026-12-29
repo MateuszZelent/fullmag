@@ -71,6 +71,26 @@ void snapshot_stats_are_owned_by_runtime_module() {
         "snapshot header must document scalar snapshot ownership");
 }
 
+void only_state_snapshots_accept_a_converged_demag_guess() {
+    // The check costs a matvec per solve, so minimizer trial snapshots and RK
+    // stages must not request it.
+    const std::filesystem::path root = fem_source_root();
+    const std::string request = "/*accept_converged_demag_guess=*/true";
+    check(
+        read_text_file(root / "src" / "api.cpp").find(request) != std::string::npos,
+        "the public state snapshot must keep a converged Fredkin-Koehler solution");
+    for (const char *directory : {"relaxation", "integrators"}) {
+        for (const auto &entry :
+             std::filesystem::directory_iterator(root / "cpu" / "mfem" / directory)) {
+            const std::string source = read_text_file(entry.path());
+            check(
+                source.find(request) == std::string::npos &&
+                    source.find("RefreshUnchangedState") == std::string::npos,
+                "CPU RK stages and minimizers must not request the converged-guess check");
+        }
+    }
+}
+
 void demag_phi_snapshot_contract_is_declared() {
     const std::filesystem::path root = fem_source_root();
     const std::string header =
@@ -519,6 +539,7 @@ void gpu_snapshot_composes_full_domain_effective_field_in_staging() {
 
 int main() {
     snapshot_stats_are_owned_by_runtime_module();
+    only_state_snapshots_accept_a_converged_demag_guess();
     demag_phi_snapshot_contract_is_declared();
     gpu_snapshot_preserves_full_domain_observable_fields();
     gpu_snapshot_preserves_fresh_demag_solver_intent();

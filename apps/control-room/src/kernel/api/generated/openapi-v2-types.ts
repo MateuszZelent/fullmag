@@ -24422,7 +24422,7 @@ export interface components {
             waveform: components["schemas"]["TimeDependenceResource"];
         };
         /** @enum {string} */
-        RelaxationAlgorithm: "llg_overdamped" | "projected_gradient_bb" | "nonlinear_cg" | "tangent_plane_implicit";
+        RelaxationAlgorithm: "llg_overdamped" | "projected_gradient_bb" | "nonlinear_cg" | "tangent_plane_implicit" | "tangent_newton";
         /** @enum {string} */
         RequestedDevice: "auto" | "gpu" | "cpu";
         RequestedExecutionPreviewSchema: {
@@ -37406,6 +37406,29 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    allocation: {
+                        /** @enum {string} */
+                        fabric: "infiniband_required";
+                        memory_mib_per_node: number;
+                        nodes: number;
+                        ranks_per_node: number;
+                        /** @enum {string} */
+                        schema: "fullmag.microlab.cpu_mpi.v1";
+                        threads_per_rank: number;
+                    };
+                    /** @description One except for independent workers in pool mode. */
+                    max_workers?: number;
+                    /** @enum {string} */
+                    mode: "pcss_runner" | "pcss_per_compute" | "pcss_reserved" | "headless" | "remote-controlled" | "remote" | "pool";
+                    /** @enum {integer} */
+                    num_gpus?: 0;
+                    /** @enum {string} */
+                    operation: "plan_cpu_mpi";
+                    /** @enum {string} */
+                    partition: "standard" | "proxima-cpu";
+                    /** @description Only a personal Shared Runner can omit the project. */
+                    project_id?: number | null;
+                } | {
                     /** @enum {string} */
                     operation: "catalog";
                 } | {
@@ -37467,6 +37490,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        allocation: {
+                            /** @enum {string} */
+                            fabric: "infiniband_required";
+                            memory_mib_per_node: number;
+                            nodes: number;
+                            ranks_per_node: number;
+                            /** @enum {string} */
+                            schema: "fullmag.microlab.cpu_mpi.v1";
+                            threads_per_rank: number;
+                        };
+                        allocation_sha256: string;
+                        budget: {
+                            allocated_cpus: number;
+                            allocated_cpus_per_node: number;
+                            concurrent_nodes: number;
+                            memory_mib: number;
+                            ranks: number;
+                            slurm_cpus_per_task: number;
+                            solver_cpus: number;
+                        };
+                        /** @enum {boolean} */
+                        can_submit: false;
+                        /** @description One except for independent workers in pool mode. */
+                        max_workers: number;
+                        /** @enum {string} */
+                        mode: "pcss_runner" | "pcss_per_compute" | "pcss_reserved" | "headless" | "remote-controlled" | "remote" | "pool";
+                        /** @enum {string} */
+                        operation: "plan_cpu_mpi";
+                        /** @enum {string} */
+                        partition: "standard" | "proxima-cpu";
+                        /** @description Only a personal Shared Runner can omit the project. */
+                        project_id: number | null;
+                        reasons: "MPI_RUNTIME_UNQUALIFIED"[];
+                    } | {
                         activity?: {
                             created_at: string | null;
                             error_code: string | null;

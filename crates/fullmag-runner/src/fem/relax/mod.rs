@@ -18,6 +18,8 @@ pub mod algorithm;
 pub(crate) mod direct_minimizer;
 #[cfg(feature = "fem-native")]
 pub(crate) mod finalize;
+#[cfg(feature = "fem-native")]
+pub(crate) mod lagrange;
 pub mod llg_overdamped;
 #[cfg(feature = "fem-native")]
 pub(crate) mod preview;

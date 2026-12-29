@@ -228,7 +228,8 @@ bool context_static_field_probe_mfem(
 bool context_snapshot_stats_mfem(
     Context &ctx,
     fullmag_fem_step_stats &stats,
-    std::string &error)
+    std::string &error,
+    bool accept_converged_demag_guess)
 {
     const auto wall_start = FemSteadyClock::now();
     PhaseTimings timings;
@@ -319,7 +320,11 @@ bool context_snapshot_stats_mfem(
             &demag_energy,
             false,
             &timings,
-            error)) {
+            error,
+            /*stage_identity=*/0,
+            accept_converged_demag_guess
+                ? DemagFieldEvaluation::RefreshUnchangedState
+                : DemagFieldEvaluation::FollowRefreshPolicy)) {
         return false;
     }
     if (poll_interrupt(ctx)) {

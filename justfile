@@ -253,6 +253,10 @@ docker-dev-readmit-linux-storage request request_sha256 source_root image_id app
 docker-dev-reconcile-toolchain request request_sha256 source_root preview="true":
     @{{storage_python}} "{{repo_root}}/scripts/docker_volume_toolchain_reconcile.py" --request {{quote(request)}} --request-sha256 {{quote(request_sha256)}} --source-root {{quote(source_root)}}{{if preview == "true" { " --preview" } else if preview == "false" { "" } else { error("preview must be true or false") } }}
 
+# Preview or release one stale control lease whose helper and service pair no longer exist.
+docker-dev-reconcile-orphaned-lease source_root attempt apply="false" expected_plan_sha256="" helper_image="":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_orphaned_lease.py" --source-root {{quote(source_root)}} --attempt {{quote(attempt)}}{{if helper_image == "" { "" } else { " --helper-image " + quote(helper_image) } }}{{if apply == "true" { if expected_plan_sha256 == "" { error("apply requires the exact preview plan digest") } else { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } } else if apply == "false" { if expected_plan_sha256 == "" { "" } else { error("a plan digest requires apply=true") } } else { error("apply must be true or false") } }}
+
 # Validate or reconcile one exact completed output-preflight HTTP rejection; never retry Solve.
 docker-dev-reconcile-activation request request_sha256 source_root port="3197" preview="false":
     @{{storage_python}} "{{repo_root}}/scripts/docker_volume_reconcile.py" --request {{quote(request)}} --request-sha256 {{quote(request_sha256)}} --source-root {{quote(source_root)}} --port {{quote(port)}}{{if preview == "true" { " --preview" } else if preview == "false" { "" } else { error("preview must be true or false") } }}

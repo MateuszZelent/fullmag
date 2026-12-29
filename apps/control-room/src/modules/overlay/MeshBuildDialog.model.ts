@@ -127,4 +127,5 @@ export {
   extractSceneAutomaticMesh,
   fdmPhysicsBlockReason,
   femMeshAirboxBlockReason,
+  hasExplicitDomainMesh,
 } from "@/shared/domain/mesh/meshPreflightChecks";

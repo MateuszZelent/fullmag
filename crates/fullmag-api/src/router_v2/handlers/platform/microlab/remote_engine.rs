@@ -1140,6 +1140,9 @@ pub(super) struct HybridStageRunInput {
     // Only the backend may freeze a study into a runner segment.
     #[serde(skip)]
     scene: Option<shared::Segment>,
+    // Captured by the server, never deserialized from a browser request.
+    #[serde(skip)]
+    mesh_bytes: Vec<Arc<Vec<u8>>>,
     stage_id: String,
     label: String,
     stage_kind: String,
@@ -1940,9 +1943,6 @@ impl HybridEngineCoordinator {
                     if policy.runner_id.is_none() || req.reservation_id.is_some() {
                         blockers.push("Apply one shared runner to this session before computing.".into());
                     }
-                    if !matches!(norm_kind.as_str(), "relax" | "run") {
-                        blockers.push("The shared runner accepts only linear Relax and Run stages.".into());
-                    }
                     let device = policy.pcss_defaults.requested_device.as_str();
                     (device.to_owned(), format!("Shared PCSS runner ({})", device.to_uppercase()))
                 }
@@ -2421,7 +2421,7 @@ impl HybridEngineCoordinator {
             if let Some(run) = &entry.shared {
                 let prior = guard.shared.clone();
                 guard.shared.consume_continuation(run);
-                if let Err(error) = shared::initialize(&entry)
+                if let Err(error) = shared::initialize(&entry, &req.stages)
                     .and_then(|_| self.try_persist_locked(&guard).map_err(|e| e.to_string())) {
                     guard.shared = prior;
                     guard.runs.remove(&run_id);

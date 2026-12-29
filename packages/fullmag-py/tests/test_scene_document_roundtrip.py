@@ -1,4 +1,5 @@
 import builtins
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,8 +13,12 @@ from fullmag.runtime.scene_document import (
 )
 from fullmag.runtime.script_builder import (
     export_builder_draft,
+    render_domain_fragment,
     render_scene_document_as_script,
     rewrite_loaded_problem_script,
+)
+from fullmag.runtime.script_builder.extractors.extract_stages import (
+    _infer_pipeline_stage_kind,
 )
 from fullmag.runtime.script_builder.domains.mesh_workflow import (
     _omit_scene_mesh_editor_defaults,
@@ -48,6 +53,123 @@ body.m = fm.texture.uniform(1, 0, 0)
         reloaded = fm.load_problem_from_script(canonical, lightweight_assets=True)
         reloaded_geometry = reloaded.problem.to_ir(include_geometry_assets=False)["geometry"]
         assert tuple(reloaded_geometry["entries"][0]["radii"]) == radii
+
+
+def test_run_response_survives_scene_without_extra_fft_stages(tmp_path: Path) -> None:
+    for directive in (
+        'study.stages.fft_response("mz", detrend="mean", stage_id="spectrum")',
+        'study.stages.fft_response(fm.FiniteKResponseAnalysis(probe_count=64, '
+        'thermal_sample_period_s=25e-12, thermal_warmup_s=5e-9), stage_id="thermal")',
+        'study.runtime_metadata("spin_wave_response", '
+        'fm.GammaResponseAnalysis(response_component="mz").to_runtime_metadata())',
+    ):
+        source = tmp_path / "response.py"
+        source.write_text(
+            f"""import fullmag as fm
+study = fm.study("fft")
+study.engine("fem")
+body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name="film")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.01
+{directive}
+study.stages.add_run(stage_id="excite", until=2e-9)
+""",
+            encoding="utf-8",
+        )
+        original = fm.load_problem_from_script(source, lightweight_assets=True)
+        scene = build_scene_document_from_builder(export_builder_draft(original))
+        canonical = tmp_path / "rendered.py"
+        canonical.write_text(
+            render_scene_document_as_script(scene, _source_root=tmp_path), encoding="utf-8"
+        )
+        restored = fm.load_problem_from_script(canonical, lightweight_assets=True)
+        assert [s.stage_id for s in restored.stages] == [s.stage_id for s in original.stages]
+        assert restored.stages[-1].problem.runtime_metadata["spin_wave_response"] == (
+            original.stages[-1].problem.runtime_metadata["spin_wave_response"]
+        )
+
+
+def test_run_response_rejects_unrepresentable_spectrum_settings() -> None:
+    import pytest
+
+    for request in (
+        {"schema_version": "spin_wave_response.request.v2"},
+        {"analysis": "unknown"},
+        {"analysis": "gamma", "probe_count": 12},
+        {"analysis": "finite_k", "probe_count": 1},
+    ):
+        with pytest.raises(ValueError):
+            render_domain_fragment(
+                "stages",
+                {"stages": [{"kind": "run", "until_seconds": 1e-9, "spin_wave_response": request}]},
+            )
+
+
+def test_pipeline_stage_inference_preserves_sweep_kinds() -> None:
+    for kind in ("iv_sweep", "bias_current_sweep", "rf_frequency_sweep"):
+        assert _infer_pipeline_stage_kind({"kind": kind}) == kind
+
+
+def test_sweep_sampling_is_rendered_before_stage_registration() -> None:
+    sampling = {
+        "outputs": [{"kind": "field", "name": "m", "every_seconds": 2e-12}],
+        "table_autosave": {
+            "kind": "table_autosave",
+            "sample_period_s": 3e-12,
+            "quantities": ["t", "mx"],
+        },
+    }
+    cases = (
+        ("iv_sweep", {"mode": "voltage", "schedule": [1.0, 2.0]}),
+        ("bias_current_sweep", {"currents_a": [1e-3, 2e-3]}),
+        ("rf_frequency_sweep", {"frequencies_hz": [1e9, 2e9]}),
+    )
+    source = Path(__file__).resolve().parents[3] / "examples" / "fdm_hysteresis_smoke.py"
+    base_scene = build_scene_document_from_builder(
+        export_builder_draft(fm.load_problem_from_script(source, lightweight_assets=True))
+    )
+    for kind, fields in cases:
+        code = render_domain_fragment(
+            "stages",
+            {"stages": [{"kind": kind, **fields, "sampling": sampling}]},
+        )
+        stage_call = f"study.stages.add_{kind}("
+        assert code.index("study.clear_outputs()") < code.index(stage_call)
+        assert code.index('study.save("m", every=2e-12)') < code.index(stage_call)
+        assert code.index('study.tableautosave(3e-12') < code.index(stage_call)
+
+        scene = copy.deepcopy(base_scene)
+        node = scene["study"]["study_pipeline"]["nodes"][0]
+        stage_id = f"{kind}-1"
+        node["stage_kind"] = kind
+        node["id"] = stage_id
+        node["payload"] = {"kind": kind, **fields, "sampling": sampling, "stage_id": stage_id}
+        rendered = render_scene_document_as_script(scene, _source_root=source.parent)
+        call_index = rendered.index(stage_call)
+        assert rendered.index('study.save("m", every=2e-12)') < call_index
+        assert rendered.index('study.tableautosave(3e-12, quantities=["t", "mx"])') < call_index
+
+
+def test_fdm_hysteresis_sampling_survives_scene_script_roundtrip(tmp_path: Path) -> None:
+    source = Path(__file__).resolve().parents[3] / "examples" / "fdm_hysteresis_smoke.py"
+    loaded = fm.load_problem_from_script(source, lightweight_assets=True)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    pipeline = scene["study"]["study_pipeline"]
+    node = next(item for item in pipeline["nodes"] if item.get("stage_kind") == "hysteresis")
+    node["payload"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "m", "every_seconds": 2e-13}
+    ]
+    expected_sampling = node["payload"]["sampling"]
+
+    rendered = render_scene_document_as_script(scene, _source_root=source.parent)
+    assert 'study.save("m", every=2e-13)' in rendered
+    assert "study.tableautosave(" in rendered
+    canonical = tmp_path / "hysteresis_sampling_roundtrip.py"
+    canonical.write_text(rendered, encoding="utf-8")
+    roundtripped = fm.load_problem_from_script(canonical, lightweight_assets=True)
+    actual_sampling = export_builder_draft(roundtripped)["stages"][0]["sampling"]
+    assert actual_sampling == expected_sampling
 
 
 def test_scene_document_round_trips_eigenmode_periodic_airbox_k0() -> None:

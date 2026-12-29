@@ -1,4 +1,4 @@
-//! Access to published MicroLab results on the Linux Docker DEV bind mount.
+//! Access to published results on the Linux Docker DEV bind mount.
 //!
 //! The launcher grants the WSL operator and the runtime an inheritable ACL.
 //! A private 0600/0700 creation mode masks the named users. Do not chmod a
@@ -6,12 +6,12 @@
 //! other named users and groups. Restore only the managed ACL, by descriptor.
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn publish(_: &std::fs::File) -> std::io::Result<()> {
+pub fn publish(_: &std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn publish(file: &std::fs::File) -> std::io::Result<()> {
+pub fn publish(file: &std::fs::File) -> std::io::Result<()> {
     use std::{fs, io, os::unix::fs::MetadataExt};
     if std::env::var_os("FULLMAG_SESSION_STORAGE_PROFILE").as_deref()
         != Some(std::ffi::OsStr::new("linux-native-v1"))
@@ -86,7 +86,7 @@ mod linux {
         let meta = file.metadata()?;
         if meta.uid() != runtime || !(meta.is_dir() || meta.is_file() && meta.nlink() == 1) {
             return Err(io::Error::other(
-                "Unexpected owner or link in MicroLab results",
+                "Unexpected owner or link in published results",
             ));
         }
         let mode = if meta.is_dir() { 7 } else { 6 };
@@ -106,7 +106,7 @@ mod linux {
         }
         actual.truncate(n as usize);
         if !trusted(&actual, operator, mode) {
-            return Err(io::Error::other("Unexpected inherited MicroLab result ACL"));
+            return Err(io::Error::other("Unexpected inherited result ACL"));
         }
         if actual != expected {
             set_acl(file, &expected, libc::XATTR_REPLACE)?;
@@ -135,6 +135,48 @@ mod tests {
             acl[offset] ^= 1;
             assert!(!trusted(&acl, 1000, 7));
         }
+    }
+
+    #[test]
+    fn inherited_default_acl_stays_private_until_publication() {
+        use std::{io::Write, os::fd::AsRawFd};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = fs::File::open(temp.path()).unwrap();
+        let owner = dir.metadata().unwrap().uid();
+        let operator = if owner == 1000 { 1001 } else { 1000 };
+        let default = access_acl(operator, 7, 7);
+        // SAFETY: the directory and ACL buffers outlive this call.
+        let rc = unsafe {
+            libc::fsetxattr(
+                dir.as_raw_fd(),
+                c"system.posix_acl_default".as_ptr(),
+                default.as_ptr().cast(),
+                default.len(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        let mut pending = tempfile::NamedTempFile::new_in(temp.path()).unwrap();
+        pending.write_all(b"finished").unwrap();
+        let private = tempfile::NamedTempFile::new_in(temp.path()).unwrap();
+        assert_eq!(pending.as_file().metadata().unwrap().mode() & 0o777, 0o600);
+        admit(pending.as_file(), operator, owner).unwrap();
+        let path = temp.path().join("stage-output.json");
+        pending.persist_noclobber(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o660);
+        assert_eq!(fs::read(&path).unwrap(), b"finished");
+        assert_eq!(private.as_file().metadata().unwrap().mode() & 0o777, 0o600);
+
+        use std::os::unix::fs::DirBuilderExt;
+        let staging = temp.path().join(".stage");
+        let published = temp.path().join("generation");
+        fs::DirBuilder::new().mode(0o700).create(&staging).unwrap();
+        fs::rename(staging, &published).unwrap();
+        let generation = fs::File::open(published).unwrap();
+        assert_eq!(generation.metadata().unwrap().mode() & 0o777, 0o700);
+        admit(&generation, operator, owner).unwrap();
+        assert_eq!(generation.metadata().unwrap().mode() & 0o777, 0o770);
     }
 
     #[test]

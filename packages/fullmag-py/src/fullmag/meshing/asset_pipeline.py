@@ -975,9 +975,8 @@ def _validate_declared_mesh_operations(
 ) -> None:
     """Reject authored operations that have no realized shared-mesh executor.
 
-    Operations are part of the public authoring contract, but the shared-domain
-    pipeline currently realizes sizing/algorithm options rather than a mutable
-    post-mesh operation sequence.  Accepting these records would silently turn
+    A validated shell recipe has its own executor. For ordinary builders,
+    accepting other operation records would silently turn
     ``refine``, ``smooth`` or ``optimize`` into no-ops, so fail closed before any
     mesh or artifact is created.
     """
@@ -3410,7 +3409,19 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     # Do this before study-universe resolution or any cache/Gmsh work.  A
     # non-default policy is not silently downgraded to the canonical builder.
     assembly_policy = _validate_shared_mesh_assembly_policy(assembly_policy)
-    _validate_declared_mesh_operations(mesh_workflow)
+    from ._curved_workflow import build_shell, has_curved_operations, shell_recipe
+
+    shell = None
+    if mesh_workflow and has_curved_operations(mesh_workflow):
+        if (per_object_recipes or object_regions or auxiliary_geometry_roles or hints.mesh
+                or spacer_kinds_by_pair or vcma_interface_hints):
+            raise ValueError("woodpile_shell requires one generated body without other mesh recipes or regions")
+        shell = shell_recipe(
+            mesh_workflow, geometries, geometry_order=geometry_order,
+            geometry_object_ids=geometry_object_ids, universe=study_universe,
+        )
+    else:
+        _validate_declared_mesh_operations(mesh_workflow)
     _validate_per_object_recipe_operations(per_object_recipes)
     frozen_payload = _validate_domain_mesh_workflow(mesh_workflow)
     from ._gmsh_occ import _requires_rod_provenance
@@ -3442,7 +3453,27 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             "(manual size/center or auto padding)"
         )
 
-    if frozen_payload is not None:
+    applied_operations: list[MeshOperationStatus] = []
+    if shell is not None:
+        if rod_provenance or needs_cad or airbox is None:
+            raise ValueError("woodpile_shell requires union rods, a box and no extra CAD selections")
+        try:
+            merged_mesh, applied_operations = build_shell(geometries[0], shell, airbox)
+            merged_mesh.validate_strict(require_positive_orientation=True)
+        except Exception as exc:
+            emit_progress_event({
+                "kind": "mesh_build_failed", "phase": "woodpile_shell",
+                "shared_domain_build_mode": "conformal_occ",
+                "error": _mesh_build_failure_text(exc),
+                "message": "Curved shell and air mesh build failed",
+            })
+            raise
+        region_markers = [{"geometry_name": geometries[0].geometry_name, "marker": 1}]
+        mesh_options = MeshOptions(hmin=shell.hmin)
+        build_mode = "conformal_occ"
+        signatures = _magnetic_submesh_signatures(merged_mesh, region_markers)
+        summary_message = "Curved shell and air mesh build finished"
+    elif frozen_payload is not None:
         _check_linear_geometry(frozen_payload.mesh, geometry_order)
         air_mesh_source = _frozen_magnetic_submesh_air_mesh_source(mesh_workflow)
         if geometry_options and air_mesh_source is None:
@@ -3482,6 +3513,11 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             object_regions=object_regions,
         )
         region_markers = [dict(marker) for marker in frozen_payload.region_markers]
+        build_mode = "frozen_magnetic_submesh_merge"
+        signatures = frozen_payload.magnetic_submesh_signatures
+        summary_message = "Frozen magnetic submesh and air mesh merge finished"
+
+    if shell is not None or frozen_payload is not None:
         requested_airbox_hmax, requested_hmax_by_geometry = _resolve_requested_partition_hmaxs(
             geometries, hints, airbox=airbox, mesh_workflow=mesh_workflow,
             per_object_recipes=per_object_recipes,
@@ -3501,14 +3537,18 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             size_fields=list(mesh_options.size_fields),
             lower_bound_fields=list(mesh_options.lower_bound_fields),
             region_markers=region_markers,
-            build_mode="frozen_magnetic_submesh_merge",
+            build_mode=build_mode,
             fallbacks_triggered=[],
             mesh_options=mesh_options,
             realized_mesh=merged_mesh,
             geometry_object_ids=geometry_object_ids,
             object_regions=object_regions,
-            magnetic_submesh_signatures=frozen_payload.magnetic_submesh_signatures,
+            magnetic_submesh_signatures=signatures,
         )
+        if applied_operations:
+            report = _dc_replace(
+                report, operation_statuses=[*report.operation_statuses, *applied_operations],
+            )
         emit_progress_event(
             {
                 "kind": "mesh_build_summary",
@@ -3518,7 +3558,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 "n_boundary_faces": merged_mesh.n_boundary_faces,
                 "mesh_statistics": merged_mesh.statistics_ir("shared_domain"),
                 **{k: v for k, v in report.to_dict().items() if k != "build_mode"},
-                "message": "Frozen magnetic submesh and air mesh merge finished",
+                "message": summary_message,
             }
         )
         return merged_mesh, region_markers, report

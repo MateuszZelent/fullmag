@@ -1,6 +1,8 @@
 //! ExchangeLlgProblem struct definition, constructors, and public API dispatch.
 
 use crate::fdm::cpu::state::FdmCpuStateLayout;
+#[cfg(feature = "parallel")]
+use crate::fdm::cpu::soa_par::SOA_PAR_CHUNK;
 use crate::{
     CellSize, EffectiveFieldObservables, EffectiveFieldTerms, EngineError, EngineErrorCode,
     EvaluationRequest, ExchangeLlgState, ExchangeLlgStateSoA, FdmBoundaryPolicy, FdmDemagBoundary,
@@ -22,8 +24,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// 31 injections).
 #[cfg(feature = "parallel")]
 #[inline]
-fn run_in_rayon_worker<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    if rayon::current_thread_index().is_some() || rayon::current_num_threads() <= 1 {
+fn run_in_rayon_worker<R: Send>(cell_count: usize, f: impl FnOnce() -> R + Send) -> R {
+    if cell_count <= SOA_PAR_CHUNK
+        || rayon::current_thread_index().is_some()
+        || rayon::current_num_threads() <= 1
+    {
         f()
     } else {
         rayon::join(f, || ()).0
@@ -32,7 +37,7 @@ fn run_in_rayon_worker<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 #[cfg(not(feature = "parallel"))]
 #[inline]
-fn run_in_rayon_worker<R>(f: impl FnOnce() -> R) -> R {
+fn run_in_rayon_worker<R>(_: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
@@ -937,7 +942,7 @@ impl ExchangeLlgProblem {
         bufs.begin_adaptive_step();
         self.set_thermal_dt_for_attempt(dt);
 
-        let result = run_in_rayon_worker(|| {
+        let result = run_in_rayon_worker(self.grid.cell_count(), || {
             if self.llb.is_some() {
                 if endpoint_policy != StepEndpointPolicy::Ordinary {
                     return Err(EngineError::with_code(
@@ -1075,7 +1080,7 @@ impl ExchangeLlgProblem {
         bufs.begin_adaptive_step();
         self.set_thermal_dt_for_attempt(dt);
 
-        let result = run_in_rayon_worker(|| match endpoint_policy {
+        let result = run_in_rayon_worker(self.grid.cell_count(), || match endpoint_policy {
             StepEndpointPolicy::HardPhysicalEndpoint => match self.dynamics.integrator {
                 TimeIntegrator::RK45 => {
                     self.rk45_step_soa_state_buf_at_hard_endpoint(state, dt, ws, bufs, evaluation)

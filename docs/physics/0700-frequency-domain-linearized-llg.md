@@ -1582,6 +1582,159 @@ przygotowanie. To odczyt chwilowy. Poza sprawdzonym budżetem pozostają
 operator fizyczny i narzut alokatora. Komunikat o braku pamięci podaje
 rozmiar i długość restartu. Nie skracamy restartu automatycznie.
 
+### Pełna masa i więzy w węzłach Lagrange'a P2
+
+Przesunięcie rezonansu zlokalizowanego na końcu cienkiej powłoki
+może zmienić fazę przy ustalonej częstości. Wariant `lagrange_consistent`
+zmienia dyskretyzację zarówno w równowadze, jak i w linearyzacji.
+Wariant `bernstein_lumped` pozostaje ustawieniem standardowym.
+Wybór bazy magnetyzacji nie zastępuje wyboru mapy geometrycznej.
+Rozważamy jeden materiał, stałe nasycenie i sztywność wymiany,
+jednorodne pole, swobodną wymianę i ciągły potencjał w niklu
+i powietrzu. Na zewnętrznym brzegu stosujemy zerowy potencjał
+albo warunek Robina z dodatnim współczynnikiem. Tetraedry mogą
+mieć mapę liniową lub kwadratową. Całkujemy iloczynową regułą
+Gaussa po transformacji Duffy’ego, po pięć punktów na kierunek. Rozszerzenie dotyczy FEM CPU
+w podwójnej precyzji. FDM CPU, FDM GPU i FEM GPU nie realizują tej
+opcji. Stan kwalifikacji jest niezależny od zgodności skryptu.
+
+W węzłach wierzchołkowych i środkach krawędzi nakładamy normę jeden
+na **wartość pola**. W zapisie Bernsteina wartość w środku krawędzi
+jest połową współczynnika krawędzi i jedną czwartą sumy wartości końców.
+Normowanie współczynników przed zmianą bazy zmienia zbiór dopuszczalnych
+stanów. W przestrzeni Lagrange'a poszczególne całki z funkcji kształtu
+mogą być ujemne. Nie dzielimy przez nie reszty.
+
+```{math}
+:label: eq-rf-lagrange-equilibrium
+
+m_h=\sum_i N_i m_i,\qquad \|m_i\|=1,\qquad
+h=\frac{B_0}{\mu_0 M_s},\quad
+d^2=\frac{2A}{\mu_0 M_s^2},\qquad
+K_{kl}=\int_\Omega\nabla\psi_k\cdot\nabla\psi_l\,dV,\qquad
+(Gm)_k=\int_{\Omega_m}\nabla\psi_k\cdot m_h\,dV,\qquad Kp=Gm .
+```
+
+Potencjał jest podzielony przez nasycenie, więc pole własne w jednostkach
+nasycenia wynosi $-\nabla p$. Energia to suma wymiany
+$A\int_{\Omega_m}\|\nabla m_h\|^2dV$, składnika Zeemana
+$-M_s\int_{\Omega_m}B_0\cdot m_h\,dV$ i energii pola
+$\mu_0 M_s^2 p^T Kp/2$. Przybliżamy mnożnik przez rzut punktowy
+z tożsamości $m\cdot\Delta m=-\|\nabla m\|^2$ dla ciągłego pola
+jednostkowego. Interpolant wewnątrz elementu może odchylać się od
+sfery. Dzielimy przez lokalną normę do kwadratu, a degeneracja
+lub brak skończonych danych oznacza przerwanie.
+
+```{math}
+:label: eq-rf-lagrange-multiplier
+
+\lambda_q=\frac{(h-\nabla p)_q\cdot m_h(q)-d^2\|\nabla m_h(q)\|^2}
+                      {\|m_h(q)\|^2},\qquad
+S_{ij}=\int_{\Omega_m}\left(d^2\nabla N_i\cdot\nabla N_j+
+  \lambda N_iN_j\right)dV,\qquad b_i(v)=\int_{\Omega_m}N_i v\,dV,\qquad
+U^T r=U^T\left(Sm+G^Tp-b(h)\right)=0 .
+```
+
+Dwukolumnowa rama styczna w każdym węźle tworzy macierz blokową
+$U$. Statyczna iteracja Newtona stosuje przybliżony jakobian z zamrożonym
+mnożnikiem. Rozwiązujemy poniższy układ przy zerowej częstości z prawą
+stroną $(-U^Tr,0)$, ograniczamy obrót, normalizujemy wartości węzłowe
+i przeliczamy potencjał oraz mnożnik. Dla $M_{ij}=\int_{\Omega_m}N_iN_j\,dV$ rozwiązujemy
+$(U^T(M\otimes I)U)H=M_s U^Tr$. Największa norma dwójki
+współrzędnych $H$ odpowiadającej jednemu węzłowi daje miarę
+stacjonarności w A/m. Podajemy również względną resztę.
+Sama stacjonarność nie potwierdza stabilności minimum.
+
+```{math}
+:label: eq-rf-lagrange-driven
+
+D_{ij}=\int_{\Omega_m} N_i N_j\left([m_h]_\times+\alpha I\right)dV,\qquad
+\begin{bmatrix}
+U^T(S+i\omega D/(\gamma_B\mu_0 M_s))U & U^T G^T\\
+GU & -K
+\end{bmatrix}
+\begin{bmatrix}u\\ \delta p\end{bmatrix}
+=\begin{bmatrix}U^T b(B_{\rm rf}/(\mu_0 M_s))\\0\end{bmatrix},\qquad
+\delta m=Uu .
+```
+
+Iloczyn wektorowy działa z lewej. Skalarne bloki $S$ działają
+na każdą składową. Przyjmujemy $\exp(+i\omega t)$ i dodatnie
+$\gamma_B=\gamma_0/\mu_0$. Potencjał RF ma ten sam brzeg co statyczny.
+Weryfikujemy resztę pełnego układu po podstawieniu w FP64,
+włącznie z równaniem potencjału. Rozkład FP32 i kolejne poprawki
+nie zastępują tej kontroli. Limit pamięci, przekroczenie liczby
+poprawek, niezgodny stan lub nieobsługiwana metoda kończą próbę
+z diagnostyką. Brak podmiany na P1 lub masę skupioną.
+
+| Symbol | Znaczenie | Jednostka SI |
+|---|---|---|
+| $m_h$ | Interpolant magnetyzacji zredukowanej | $1$ |
+| $N_i$ | Funkcja Lagrange'a na magnesie | $1$ |
+| $m_i$ | Wartość w węźle | $1$ |
+| $h$ | Pole zredukowane | $1$ |
+| $B_0$ | Indukcja zewnętrzna w próżni | $\mathrm{T}$ |
+| $\mu_0$ | Przenikalność próżni | $\mathrm{H/m}$ |
+| $M_s$ | Magnetyzacja nasycenia | $\mathrm{A/m}$ |
+| $d$ | Długość wymiany | $\mathrm m$ |
+| $A$ | Sztywność wymiany | $\mathrm{J/m}$ |
+| $K$ | Sztywność potencjału | $\mathrm m$ |
+| $\psi_k$ | Funkcja kształtu potencjału | $1$ |
+| $G$ | Sprzężenie potencjału i magnetyzacji | $\mathrm{m^2}$ |
+| $\Omega_m$ | Obszar magnetyczny | $\mathrm{m^3}$ |
+| $\Omega$ | Cała domena | $\mathrm{m^3}$ |
+| $p$ | Potencjał statyczny przez nasycenie | $\mathrm m$ |
+| $\lambda_q$ | Mnożnik w punkcie kwadratury | $1$ |
+| $S$ | Sztywność i całka z mnożnikiem | $\mathrm{m^3}$ |
+| $b_i$ | Wymuszenie dla pola zredukowanego | $\mathrm{m^3}$ |
+| $U$ | Osadzenie ramy stycznej | $1$ |
+| $r$ | Słaba reszta równowagi | $\mathrm{m^3}$ |
+| $D$ | Macierz żyroskopii i tłumienia | $\mathrm{m^3}$ |
+| $\alpha$ | Tłumienie Gilberta | $1$ |
+| $I$ | Macierz jednostkowa | $1$ |
+| $\omega$ | Częstość kołowa | $\mathrm{rad/s}$ |
+| $\gamma_B$ | Współczynnik żyromagnetyczny dla indukcji | $\mathrm{rad/(T\,s)}$ |
+| $u$ | Współrzędne styczne amplitudy | $1$ |
+| $\delta p$ | Zredukowany potencjał RF | $\mathrm m$ |
+| $B_{\rm rf}$ | Wymuszenie RF | $\mathrm T$ |
+| $\delta m$ | Zespolona odpowiedź magnetyzacji | $1$ |
+
+W Pythonie przed etapami ustawiamy `study.fem_magnetization_order(2)`,
+`study.fem_p2_formulation("lagrange_consistent")` i odpowiednią mapę geometryczną.
+Dla tej opcji pominięte metody otrzymują `algorithm="tangent_newton"`
+i `solver_method="lagrange_direct_fp32"`. Domyślny próg Newtona to 0,001 A/m.
+Domyślna względna tolerancja odpowiedzi to $10^{-9}$, z limitem 10 korekt.
+Zastosowanie rozkładu FP32 zachowuje obliczanie reszty w FP64. Zgodność potwierdzają geometria,
+indeksy aktywne, materiał, pole stałe, sposób liczenia demagnetyzacji
+i identyczny stan węzłowy. W RF ponownie kontrolujemy równowagę
+do $0{,}003\,\mathrm{A/m}$. Metadane mają rozróżniać postać równań,
+kryterium relaksacji, rzeczywistą resztę i rozkład mieszanej precyzji.
+Sama zmiana macierzy dynamicznej przy zachowaniu stanu uzyskanego
+przez normowanie współczynników Bernsteina nie realizuje tego wariantu.
+
+W etapie równowagi parametr `study.fem_demag_solver(newton_workspace_bytes=...)`
+ogranicza pamięć roboczą sprzężonego rozwiązania Newtona i Poissona w bajtach.
+Rezerwacja obejmuje także rozkład potencjału utrzymywany między poprawkami.
+Etap RF stosuje osobny limit `solver_preconditioner_workspace_bytes`.
+Pominięcie danego parametru pozostawia dla tego etapu 5 GiB. Limity nie sumują
+się przy wykonaniu sekwencyjnym. Nie określają całej pamięci procesu.
+Wartość użyta w każdym etapie trafia do `workspace_budget_bytes` w diagnostyce.
+Przekroczenie budżetu zatrzymuje obliczenia bez zmiany metody lub tolerancji.
+
+Przy warunku Robina dodajemy do $K_{kl}$ całkę brzegową
+$\int_{\partial\Omega}\beta\psi_k\psi_l\,dS$ z $\beta$ w odwrotnych
+metrach. Ta sama poprawka obowiązuje w statyce i RF.
+
+Warunkiem kwalifikacji jest kontrola całek, znaku sprzężenia, przejścia
+stanu i zespolonej odpowiedzi na małej próbce. Następnie dla odciętego
+kapturka porównujemy pole zespolone i rozkład modu blisko 14,263 GHz
+bez dopasowania fazy. Dopiero po tych próbach porównujemy 28 końców
+pełnej próbki z filmem S6 z [pracy Guo i in.](https://doi.org/10.1002/smll.202508983)
+i [archiwum obliczeń](https://doi.org/10.5281/zenodo.18552513).
+Badamy osobno zależność od siatki, promienia powietrza i pola.
+Poza tym zakresem pozostają dynamika czasowa, wartości własne,
+wiele materiałów i kwalifikacja GPU.
+
 ## Boundary conditions
 
 Periodic and Floquet studies use the convention in
@@ -1830,9 +1983,13 @@ be treated as an open-space or zero-wave-vector substitute.
 (python-api)=
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
+| `study.fem_p2_formulation` | `str` | `"bernstein_lumped"` | $1$ | bernstein_lumped or lagrange_consistent with order 2 | Normalization and mass formulation | FEM CPU double | `backend_policy.discretization_hints.fem.p2_formulation` |
+| `study.stages.add_relax.algorithm` | `str` | `llg_overdamped` | $1$ | tangent_newton for lagrange_consistent | Static equilibrium iteration | FEM CPU double for tangent_newton | `study.algorithm` |
+| `study.stages.add_frequency_response.solver_method` | `str \| None` | `None` | $1$ | lagrange_direct_fp32 for lagrange_consistent | Driven solution method | FEM CPU double for lagrange_direct_fp32 | `study.solver_policy.method` |
 | `study.fem_magnetization_order` | `Literal[1, 2]` | `1` | $1$ | P2 requires explicit FEM CPU double on Tet4 connectivity with a linear or supported quadratic geometry map | polynomial order of magnetization | P1 as before, P2 for PG-BB and forced LLG | `backend_policy.discretization_hints.fem.order` |
 | `study.stages.add_frequency_response.solver_preconditioner` | `str \| None` | `None` | $1$ | Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras` and `bernstein_poisson_fp32`. All Bernstein options require one open, uniform drive at Γ with solver method auto. | Explicit preconditioner choice for the driven linear system. | Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner` |
-| `study.stages.add_frequency_response.solver_preconditioner_workspace_bytes` | `int \| None` | `None` | B | Integer 1 to 68719476736, only for a coupled Bernstein Poisson preconditioner. | Maximum additional memory for the coupled correction. The default is 5 GiB. | FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner_workspace_bytes` |
+| `study.fem_demag_solver.newton_workspace_bytes` | `int \| None` | `None` | B | Integer from 1 to 68719476736 for `lagrange_consistent` only. | Workspace limit for the coupled Newton and Poisson solve. The default is 5 GiB. The RF stage has a separate limit. | FEM CPU double, tangent Newton. | `backend_policy.discretization_hints.fem.demag_solver_policy.newton_workspace_bytes` |
+| `study.stages.add_frequency_response.solver_preconditioner_workspace_bytes` | `int \| None` | `None` | B | Integer from 1 to 68719476736 for a coupled Bernstein Poisson preconditioner or `lagrange_direct_fp32`. | Maximum additional memory for the coupled correction. The default is 5 GiB. | FEM CPU double with P2 on supported tetrahedra. | `study.solver_policy.preconditioner_workspace_bytes` |
 | `study.stages.add_frequency_response.frequencies_hz` | `Sequence[float]` | `required` | $\mathrm{Hz}$ | finite non-empty positive sequence | driven-frequency samples | FEM CPU/GPU authoring; runtime gated | `studies[].frequency_response.frequencies_hz` |
 
 ```python
@@ -1896,6 +2053,7 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 (source-code-index)=
 | Path | Symbol | Responsibility |
 |---|---|---|
+| `backends/fem/cpu/lagrange_p2/lagrange_p2.cpp` | `solve` | Wspólne obliczenia stanu węzłowego i wymuszonej odpowiedzi z pełną masą styczną. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class FrequencyResponse` | Validate public driven-response parameters. |
 | `packages/fullmag-py/src/fullmag/world.py` | `frequency_response_stage` | Lower stage-first authoring to the frequency-response IR. |
 | `apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts` | `computeGlobalModeMetrics` | Derive the complex-frequency width or estimate modal damping and FWHM from Gilbert damping and ellipticity; preserve zero damping exactly. |

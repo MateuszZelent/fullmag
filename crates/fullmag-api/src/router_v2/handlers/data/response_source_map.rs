@@ -14,6 +14,15 @@ pub(crate) struct ResponseSourceMeshIdentity {
     pub p2_map_sha256: Option<String>,
 }
 
+const BERNSTEIN_P2: &str = "bernstein_p2_vertices_then_mfem_edges";
+const LAGRANGE_P2: &str = "lagrange_p2_vertices_then_mfem_edges";
+
+impl ResponseSourceMeshIdentity {
+    fn is_p2(&self) -> bool {
+        matches!(self.indexing.as_str(), BERNSTEIN_P2 | LAGRANGE_P2)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ResponseInputEnvelope {
     pub schema_version: String,
@@ -47,7 +56,7 @@ pub(crate) fn validate_source_map(
         |reason: &str| ApiError::conflict(format!("response_field_source_map_invalid: {reason}"));
     let descriptor = &envelope.descriptor;
     let source = &envelope.source_mesh_identity;
-    let p2 = source.indexing == "bernstein_p2_vertices_then_mfem_edges";
+    let p2 = source.is_p2();
     let valid_indexing = if p2 {
         source.node_count < descriptor.full_node_count
             && source.p2_map_sha256.as_deref().is_some_and(|sha|
@@ -59,15 +68,16 @@ pub(crate) fn validate_source_map(
             && source.node_count == descriptor.full_node_count
             && source.p2_map_sha256.is_none()
     };
-    // FD18 can publish a verified RelaxedInitialState for P1. Only a
-    // provided equilibrium is admitted for P2. Older unverified inputs
-    // may lack both redundant manifest fields.
+    // Lagrange requires the verified Newton state. Legacy Bernstein uses
+    // Provided. Older unverified inputs may lack both manifest fields.
     let verified = envelope.equilibrium_verified;
+    if p2 && verified != (source.indexing == LAGRANGE_P2) {
+        return Err(invalid("equilibrium proof differs from the P2 formulation"));
+    }
     if verified || manifest.get("equilibrium_verified").is_some()
         || manifest.get("input_provenance").is_some()
     {
-        if (p2 && verified)
-            || manifest.get("equilibrium_verified").and_then(serde_json::Value::as_bool) != Some(verified)
+        if manifest.get("equilibrium_verified").and_then(serde_json::Value::as_bool) != Some(verified)
             || manifest.pointer("/input_provenance/equilibrium_verified").and_then(serde_json::Value::as_bool)
                 != Some(verified)
             || manifest.pointer("/input_provenance/equilibrium_sha256").and_then(serde_json::Value::as_str)
@@ -285,7 +295,11 @@ mod tests {
             }
         });
         assert!(checked_with_manifest(&e, &p, Some(&bytes), &manifest).is_err());
+        e.source_mesh_identity.indexing = LAGRANGE_P2.into();
+        assert_eq!(checked_with_manifest(&e, &p, Some(&bytes), &manifest).unwrap(), vec![3]);
         e.equilibrium_verified = false;
+        assert!(checked(&e, &p, Some(&bytes)).is_err());
+        e.source_mesh_identity.indexing = BERNSTEIN_P2.into();
         bytes[8] ^= 1;
         assert!(checked(&e, &p, Some(&bytes)).is_err());
     }
@@ -407,7 +421,7 @@ pub(crate) fn resolve_source_map(
         .native_node_count
         .checked_mul(8)
         .ok_or_else(|| ApiError::conflict("response_field_source_map_size_overflow"))?;
-    let capacity = if envelope.source_mesh_identity.indexing == "bernstein_p2_vertices_then_mfem_edges" {
+    let capacity = if envelope.source_mesh_identity.is_p2() {
         mesh.nodes.len().saturating_add(mesh.cell_count().saturating_mul(6))
     } else {
         mesh.nodes.len()
@@ -478,6 +492,11 @@ pub(crate) fn resolve_source_map(
         raw_map.as_deref(),
         point_count,
     )?;
+    // The linear viewport uses the verified vertex prefix for Lagrange.
+    // Bernstein midpoint reconstruction would corrupt nodal edge values.
+    if envelope.source_mesh_identity.indexing == LAGRANGE_P2 {
+        return Ok(Some(ResponseTraceMap { indices, map_sha256: None }));
+    }
     // Only the immutable P2 input attests to the edge order. Neither a
     // quadratic geometry nor the number of samples implies a P2 field.
     let (Some(values), Some(hash), Some(geometry)) = (

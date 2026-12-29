@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -76,6 +77,66 @@ def projected_distance(rows, period_nm=200):
     return dx + start["G_over_alpha_Dxx"] * dy
 
 
+def two_nm_trace(folder, key, reference):
+    """Sample a periodic run at the original digitized times, without shifting the clock."""
+    t, d, _ = trace(folder / "two-nm", key)
+    time, target = np.asarray(reference[key + "_time_ns_d_nm"]).T
+    if not (np.all(np.isfinite([t, d])) and np.all(np.diff(t) > 0)
+            and t[0] <= time[0] and t[-1] + 1e-6 >= time[-1]):
+        raise ValueError(f"{key} does not cover the reference times")
+    return t, d, time, target, np.interp(time, t, d) - target
+
+
+def open_track_comparison(study):
+    """The two open ends contribute to Q, so compare local moments separately."""
+    import csv
+
+    with (study / "open-track.csv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    clock = np.arange(7) * 2.5
+    x = {}
+    if len(rows) != 2 * len(clock):
+        raise ValueError("Expected seven open-track samples per solver")
+    for solver in ("FDM", "FEM"):
+        pairs = [row for row in rows if row["solver"] == solver]
+        report = read(study, f"open_{solver.lower()}.skyrmion.json")["samples"]
+        if len(pairs) != len(clock) or len(report) != len(clock):
+            raise ValueError(f"Missing {solver} open-track samples")
+        for t, row, sample in zip(clock, pairs, report):
+            if None in row or None in row.values() or not all(
+                    np.isfinite(float(v)) for k, v in row.items() if k != "solver"):
+                raise ValueError(f"Invalid {solver} open-track data")
+            if (sample["status"] != "ok" or abs(float(row["t_ns"]) - t) > 0.001
+                    or not np.isclose(float(row["t_ns"]), sample["time_s"] * 1e9, rtol=0, atol=1e-9)
+                    or not np.isclose(float(row["q"]), sample["q"], rtol=0, atol=1e-10)):
+                raise ValueError(f"Mismatched {solver} open-track report")
+        x[solver] = np.array([float(row["x_nm"]) for row in pairs])
+    # The JSON reports contain the full-plane moment only. Validate the
+    # local moments against the published table before applying tolerances.
+    expected = read(study, "runs.json")["csv_sha256"]["open-track.csv"]
+    if hashlib.sha256((study / "open-track.csv").read_bytes()).hexdigest() != expected:
+        raise ValueError("The open-track.csv digest differs from the published comparison")
+    gap = abs(x["FDM"] - x["FEM"])
+    failed = gap > np.maximum(1., 0.05 * abs(x["FDM"]))
+    return dict(dx_gap_nm=gap.tolist(), failed_times_ns=clock[failed].tolist(),
+                max_abs_local_Q_plus_one=max(abs(float(r["q32"]) + 1) for r in rows),
+                max_abs_plane_Q_plus_one=max(abs(float(r["q"]) + 1) for r in rows))
+
+
+def two_nm_comparison(folder):
+    """Keep calibration on the three Song simulations separate from the open-track test."""
+    reference = read(folder, "song-figures.json")
+    periodic, errors = {}, []
+    for key in ("s8a", "s8b", "fig3c"):
+        *_, delta = two_nm_trace(folder, key, reference)
+        errors.extend(np.abs(delta))
+        periodic[key] = dict(mae_nm=np.mean(abs(delta)), rmse_nm=np.mean(delta**2)**0.5,
+                             final_error_nm=delta[-1])
+    return dict(periodic=periodic, samples=len(errors), mae_nm=np.mean(errors),
+                over_10_nm=int(np.sum(np.asarray(errors) > 10)),
+                open_track=open_track_comparison(folder / "two-nm"))
+
+
 def comparison(folder):
     validation = read(folder, "validation.json")
     data = read(folder, "song-figures.json")
@@ -107,17 +168,20 @@ def comparison(folder):
         delta = np.interp(time, t, d) - ref
         extra[key] = dict(rmse_nm=np.mean(delta**2)**0.5,
                           mae_nm=np.mean(abs(delta)), error_150_nm=delta[-1])
-    return {
+    result = {
         "fig3c": errors,
         "figS8": extra,
         "recovery": predictions,
         "clean_J_and_projected_v": np.column_stack((current, estimates)).tolist(),
         "flow": compare_flow(data, mobility),
     }
+    if (folder / "two-nm").is_dir():
+        result["two_nm"] = two_nm_comparison(folder)
+    return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path, nargs="?", default=DEFAULT_REPORTS, help="directory with reports, validation.json and song-fig2.json")
+    parser.add_argument("folder", type=Path, nargs="?", default=DEFAULT_REPORTS, help="directory with reports, validation.json and song-figures.json")
     args = parser.parse_args()
     print(json.dumps(comparison(args.folder), indent=2, allow_nan=False))

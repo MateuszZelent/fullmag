@@ -149,14 +149,23 @@ pub(crate) fn relaxed_source_step(
 }
 
 fn matching_relaxation_plan(
-    fem: &fullmag_ir::FemPlanIR, response_order: u32, require_pg_bb: bool,
+    fem: &fullmag_ir::FemPlanIR,
+    rf: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> bool {
-    matches!(response_order, 1 | 2)
-        && fem.fe_order == response_order
-        && fem.mechanics.is_none()
-        && fem.relaxation.as_ref().is_some_and(|control|
-            (!require_pg_bb && response_order == 1)
-                || control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb)
+    use fullmag_ir::{EquilibriumSourceIR, RelaxationAlgorithmIR};
+    if !matches!(rf.fe_order, 1 | 2) || fem.fe_order != rf.fe_order || fem.mechanics.is_some() {
+        return false;
+    }
+    let Some(control) = fem.relaxation.as_ref() else { return false; };
+    if rf.is_lagrange_consistent() || control.algorithm == RelaxationAlgorithmIR::TangentNewton {
+        return rf.is_lagrange_consistent() && fem.is_lagrange_consistent()
+            && rf.equilibrium == EquilibriumSourceIR::RelaxedInitialState;
+    }
+    // Older explicit linear P1 graphs retain the typed request. Validate
+    // their producer and completion without narrowing the relaxation method.
+    control.algorithm == RelaxationAlgorithmIR::ProjectedGradientBb
+        || (rf.fe_order == 1 && rf.mesh.quadratic_geometry.is_none()
+            && rf.equilibrium == EquilibriumSourceIR::RelaxedInitialState)
 }
 
 fn check_relaxation_dependency(
@@ -181,20 +190,16 @@ fn check_relaxation_dependency(
     else {
         bail!("equilibrium_source='relax' requires a FEM relaxation and FEM driven response");
     };
-    // Older explicit linear P1 graphs retain the typed request. Validate
-    // their producer and completion without narrowing the relaxation method.
-    let require_pg_bb = rf.mesh.quadratic_geometry.is_some()
-        || rf.equilibrium != fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
     if !source.enabled
         || !matches!(&source.status, fullmag_plan::StudyStepLoweringStatus::Planned)
         || !matches!(&source.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax })
         || !source.outputs.iter().any(|p| p.port_id == "final_state" && p.data_kind == StudyPortDataKind::State)
         || plan.common.resolved_backend != BackendTarget::Fem
-        || !matching_relaxation_plan(fem, rf.fe_order, require_pg_bb)
+        || !matching_relaxation_plan(fem, rf)
         || rf.mechanical_plan.is_some()
         || !rf.supports_accepted_equilibrium()
     {
-        bail!("equilibrium_source='relax' requires a matching FEM relaxation (PG-BB for mapped or converted states)");
+        bail!("equilibrium_source='relax' requires matching FEM order and formulation (tangent_newton for consistent P2, PG-BB for mapped or converted Bernstein states)");
     }
     Ok(())
 }
@@ -391,7 +396,11 @@ pub(crate) fn prepare(
     let BackendPlanIR::FemFrequencyResponse(plan) = &execution_plan.backend_plan else {
         bail!("accepted driven response requires its dedicated FEM frequency-response plan");
     };
-    if plan.equilibrium != fullmag_ir::EquilibriumSourceIR::Provided {
+    if plan.is_lagrange_consistent() {
+        if relaxed_input.is_none() || plan.equilibrium != fullmag_ir::EquilibriumSourceIR::RelaxedInitialState {
+            bail!("Lagrange P2 RF requires the verified tangent_newton final_state");
+        }
+    } else if plan.equilibrium != fullmag_ir::EquilibriumSourceIR::Provided {
         bail!("accepted driven response requires a materialized equilibrium M0 before execution");
     }
     validate_plan_scope(&step.problem, &execution_plan, &runtime.resolved_device)?;
@@ -446,6 +455,12 @@ pub(crate) fn prepare(
         fullmag_runner::preflight_frequency_response_artifact_resources(plan, artifact_limits)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     if estimate.bernstein_solver_reserved_bytes > memory_budget {
+        if plan.is_lagrange_consistent() {
+            bail!(
+                "Lagrange CPU direct factorization reserves {} bytes, accepted lease covers {} bytes. Request more memory. fallback=none",
+                estimate.bernstein_solver_reserved_bytes, memory_budget,
+            );
+        }
         bail!(
             "Bernstein CPU GMRES reserves {} bytes including {} bytes for iterations, accepted lease covers {} bytes. Reduce solver_restart_iterations or request more memory. fallback=none",
             estimate.bernstein_solver_reserved_bytes, estimate.bernstein_gmres_min_bytes, memory_budget,
@@ -576,18 +591,19 @@ pub(crate) fn validate_plan_scope(
         || execution_plan.common.execution_mode != ExecutionMode::Strict
         || plan.precision != ExecutionPrecision::Double
         || !plan.supports_accepted_equilibrium()
+        || problem.requests_lagrange_consistent() != plan.is_lagrange_consistent()
     {
-        bail!("accepted driven response requires H1 double/strict FEM. P1 accepts Provided or RelaxedInitialState. P2 requires Provided.");
+        bail!("accepted driven response requires H1 double/strict FEM and matching formulations. P1 accepts Provided or RelaxedInitialState, Bernstein P2 requires Provided and Lagrange P2 requires RelaxedInitialState.");
     }
 
-    // The FD18 lanes are P1. A P2 Relax predecessor supplies the full
-    // vertex + edge state via the Provided port, without a modal certificate.
+    // Both P2 formulations require the full vertex + edge state. Only
+    // Bernstein uses the legacy Provided port without a relaxation proof.
     if plan.fe_order == 2
         && (requested_device != "cpu"
             || plan.requested_device != fullmag_ir::ExecutionDevice::Cpu
             || plan.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Free)
     {
-        bail!("accepted P2 driven response requires explicit CPU, provided equilibrium, and free spin-wave boundaries");
+        bail!("accepted P2 driven response requires explicit CPU, matching equilibrium and free spin-wave boundaries");
     }
 
     let is_gamma = plan
@@ -685,6 +701,14 @@ pub(crate) fn validate_plan_scope(
                 bail!("accepted driven response GPU solver methods (gpu_operator_host_krylov / gpu_sparse_direct) require a GPU request and non-CPU plan");
             }
         }
+        Some(fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32) => {
+            if !plan.is_lagrange_consistent()
+                || plan.equilibrium != fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+                || plan.frequencies_hz.values_hz.len() != 1
+            {
+                bail!("lagrange_direct_fp32 requires one frequency and a matching Lagrange P2 relaxation");
+            }
+        }
         Some(fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced) => {
             if !uses_periodic_airbox {
                 bail!("accepted driven response solver_method=schur_reduced requires periodic_airbox_k0 or floquet_airbox");
@@ -692,7 +716,7 @@ pub(crate) fn validate_plan_scope(
         }
         Some(other) => {
             bail!(
-                "accepted driven response does not admit solver_method={other:?}; supported production methods are auto, gpu_operator_host_krylov, gpu_sparse_direct (cuDSS), and schur_reduced"
+                "accepted driven response does not admit solver_method={other:?}; supported production methods are auto, gpu_operator_host_krylov, gpu_sparse_direct (cuDSS), schur_reduced and lagrange_direct_fp32"
             );
         }
     }
@@ -1207,7 +1231,10 @@ mod tests {
 
     #[test]
     fn relaxed_response_requires_magnetic_pg_bb_at_the_same_order() {
-        use fullmag_ir::{FemPlanIR, RelaxationAlgorithmIR, RelaxationControlIR, RelaxStopIR};
+        use fullmag_ir::{
+            EquilibriumSourceIR, FemPlanIR, FrequencyResponseSolverMethodIR,
+            RelaxationAlgorithmIR, RelaxationControlIR, RelaxStopIR,
+        };
         let mut producer = FemPlanIR::default();
         for order in [1, 2] {
             producer.fe_order = order;
@@ -1218,14 +1245,30 @@ mod tests {
                     max_steps: Some(100), max_relaxation_time_s: None,
                 },
             });
-            assert!(matching_relaxation_plan(&producer, order, true));
-            assert!(!matching_relaxation_plan(&producer, 3 - order, true));
+            let mut rf = response_test_plan();
+            rf.fe_order = order;
+            rf.solver_policy.as_mut().unwrap().method = None;
+            rf.equilibrium = EquilibriumSourceIR::Provided;
+            assert!(matching_relaxation_plan(&producer, &rf));
+            rf.fe_order = 3 - order;
+            assert!(!matching_relaxation_plan(&producer, &rf));
+            rf.fe_order = order;
             producer.relaxation.as_mut().unwrap().algorithm = RelaxationAlgorithmIR::LlgOverdamped;
-            assert!(!matching_relaxation_plan(&producer, order, true));
-            assert_eq!(matching_relaxation_plan(&producer, order, false), order == 1);
+            assert!(!matching_relaxation_plan(&producer, &rf));
+            rf.equilibrium = EquilibriumSourceIR::RelaxedInitialState;
+            assert_eq!(matching_relaxation_plan(&producer, &rf), order == 1);
+            producer.relaxation.as_mut().unwrap().algorithm = RelaxationAlgorithmIR::TangentNewton;
+            assert!(!matching_relaxation_plan(&producer, &rf));
+            rf.solver_policy.as_mut().unwrap().method = Some(FrequencyResponseSolverMethodIR::LagrangeDirectFp32);
+            assert_eq!(matching_relaxation_plan(&producer, &rf), order == 2);
+            producer.relaxation.as_mut().unwrap().algorithm = RelaxationAlgorithmIR::ProjectedGradientBb;
+            if order == 2 {
+                assert!(!matching_relaxation_plan(&producer, &rf));
+            }
             producer.relaxation = None;
-            assert!(!matching_relaxation_plan(&producer, order, true));
-            assert!(!matching_relaxation_plan(&producer, order, false));
+            assert!(!matching_relaxation_plan(&producer, &rf));
+            rf.equilibrium = EquilibriumSourceIR::Provided;
+            assert!(!matching_relaxation_plan(&producer, &rf));
         }
     }
 

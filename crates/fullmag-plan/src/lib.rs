@@ -1201,6 +1201,14 @@ fn finalize_execution_plan(
     compute_resources: Option<&fullmag_ir::ComputeResourcesIR>,
     mut execution_plan: ExecutionPlanIR,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    if let Some(formulation) = problem.backend_policy.discretization_hints.as_ref()
+        .and_then(|hints| hints.fem.as_ref())
+        .and_then(|fem| fem.p2_formulation)
+    {
+        execution_plan.provenance.notes.push(format!(
+            "fem.p2_formulation={}", formulation.as_str()
+        ));
+    }
     for monitor_plan in sampling::resolve_texture_monitors(problem)? {
         execution_plan
             .provenance

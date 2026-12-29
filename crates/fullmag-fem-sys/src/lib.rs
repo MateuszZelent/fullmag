@@ -5,6 +5,7 @@
 
 #![allow(non_camel_case_types)]
 
+pub mod lagrange_p2;
 pub mod node_map;
 pub mod cuda_trace;
 pub mod mtj_interfaces;

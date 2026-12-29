@@ -5834,17 +5834,21 @@ fn validate_observation_publication_candidate(
     Ok(())
 }
 
-/// A quadratic Bernstein coefficient is a nodal sample only at a vertex.
-/// Keep the original N-coefficient source and its fingerprint in the artifact.
+/// Only vertices are shared by both magnetic bases and the linear viewport.
+/// Keep the original V+E source and its fingerprint in the artifact.
 pub(crate) fn display_trace(layout: &Value, count: usize) -> Result<(usize, std::borrow::Cow<'_, Value>), ApiError> {
     let Some(space) = layout.get("p2_magnetization") else {
         return Ok((count, std::borrow::Cow::Borrowed(layout)));
     };
     let v = layout["geometry_node_count"].as_u64().and_then(|n| usize::try_from(n).ok())
         .ok_or_else(|| domain_mismatch("P2 display trace has no geometric domain"))?;
+    // Historical linear traces only carried the Bernstein basis label.
+    let legacy = space.get("schema_version").is_none() && space.get("p2_formulation").is_none()
+        && space["basis"] == "bernstein";
     if v == 0 || v >= count || space["vertex_count"].as_u64() != Some(v as u64)
         || space["edge_count"].as_u64() != Some((count - v) as u64)
-        || space["ordering"] != "vertices_then_mfem_edges" || space["basis"] != "bernstein"
+        || space["ordering"] != "vertices_then_mfem_edges"
+        || (!legacy && crate::accepted_fem_state::p2_layout_formulation(space).is_none())
         || layout["n_nodes"].as_u64() != Some(count as u64)
         || layout["fe_order"].as_u64() != Some(2)
     {
@@ -6821,6 +6825,14 @@ mod tests {
         assert_eq!(trace["source_coefficient_count"], 10);
         assert_eq!(layout["n_nodes"], 10);
         assert!(super::display_trace(&layout, 9).is_err());
+        layout["p2_magnetization"]["schema_version"] = json!("fullmag.fem.lagrange-magnetization.v1");
+        layout["p2_magnetization"]["basis"] = json!("lagrange");
+        assert!(super::display_trace(&layout, 10).is_err());
+        layout["p2_magnetization"]["p2_formulation"] = json!("lagrange_consistent");
+        assert_eq!(super::display_trace(&layout, 10).unwrap().0, 4);
+        layout["p2_magnetization"]["basis"] = json!("bernstein");
+        assert!(super::display_trace(&layout, 10).is_err());
+        layout["p2_magnetization"]["basis"] = json!("lagrange");
         layout["p2_magnetization"]["ordering"] = serde_json::json!("unknown");
         assert!(super::display_trace(&layout, 10).is_err());
         let p1 = serde_json::json!({"backend": "fem", "fe_order": 1, "n_nodes": 4});

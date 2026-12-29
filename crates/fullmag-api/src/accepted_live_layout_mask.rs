@@ -254,8 +254,8 @@ fn validate_p2_layout(layout: &Value, count: u64) -> Result<()> {
         || layout["geometry_node_count"].as_u64() != Some(vertices)
         || layout["n_nodes"].as_u64() != Some(count) || layout["backend"] != "fem"
         || layout["fe_order"].as_u64() != Some(2) || layout.get("field_semantics").is_some()
-        || space["schema_version"] != "fullmag.fem.bernstein-magnetization.v1"
-        || space["basis"] != "bernstein" || space["order"].as_u64() != Some(2)
+        || crate::accepted_fem_state::p2_layout_formulation(space).is_none()
+        || space["order"].as_u64() != Some(2)
         || space["ordering"] != "vertices_then_mfem_edges"
         || !space["map_sha256"].as_str().and_then(|s| s.strip_prefix("sha256:"))
             .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))

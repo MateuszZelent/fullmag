@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -96,6 +98,7 @@ jobs:
           packages/fullmag-py/tests/test_fem_autonomous_2c_phase.py
           packages/fullmag-py/tests/test_fem_autonomous_2c_fold.py
           packages/fullmag-py/tests/test_fem_p1_p2_reference.py
+          packages/fullmag-py/tests/test_fem_magnetization_order.py
           scripts/test_fem_spectral_certificates.py
           packages/fullmag-py/tests/test_floquet_dispersive_stages.py
           packages/fullmag-py/tests/test_parametric_stability.py
@@ -155,7 +158,15 @@ jobs:
       - name: Verify LLG qualification identities, physical evidence and gate failures
         run: |
           python -B scripts/validate_llg_qualification_registry.py benchmarks/fem-llg/qualification-registry-v1.json --repo-root .
+          # Validate the current checkout when a PR publishes new evidence.
+          # Unrelated future changes retain a readable archive and cannot bind it.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && ! git diff --quiet HEAD^1 HEAD -- benchmarks/fem-llg/qualification-registry-v1.json benchmarks/fem-llg/qualification-evidence; then
+            python -B scripts/resolve_llg_rk45_build_binding.py --repo-root . --verify-promoted-sources
+          fi
           python -B -m pytest -q scripts/test_validate_llg_qualification_registry.py \
+            scripts/test_validate_llg_rk45_lane_evidence.py \
+            scripts/test_validate_llg_rk45_algebra_bundle.py \
+            scripts/test_resolve_llg_rk45_build_binding.py \
             scripts/test_validate_fem_llg_time_domain_qualification.py \
             scripts/test_compare_fem_llg_time_domain_qualification.py \
             scripts/test_run_llg_dev_contract.py
@@ -321,6 +332,7 @@ jobs:
           python -B -m unittest discover -s packages/fullmag-py/tests -p 'test_mesh_bulk_fields.py' -v
           python -B -m unittest discover -s packages/fullmag-py/tests -p 'test_shared_domain_body_hmax.py' -v
           python -B -m unittest discover -s packages/fullmag-py/tests -p 'test_geometry_mesh_build.py' -v
+          python -B -m unittest discover -s packages/fullmag-py/tests -p 'test_quadratic_persistence.py' -v
           python -B -m unittest discover -s packages/fullmag-py/tests -p 'test_local_mesh_rules.py' -v
           python -X faulthandler -m unittest discover -s packages/fullmag-py/tests -p 'test_meshing.py' -v 2>&1 | tee "$FULLMAG_MESH_FAILURE_ARTIFACT_DIR/unittest.log"
 

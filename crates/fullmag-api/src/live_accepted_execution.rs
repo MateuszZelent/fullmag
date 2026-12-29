@@ -2604,7 +2604,7 @@ fn stamp_applied_script_provenance<'a>(
 }
 
 /// Only an unambiguous PG-BB -> driven-response pair may resolve "relax"
-/// as a provided state. The accepted worker checks the source completion
+/// as a provided state. Lagrange P2 retains its typed relaxation request. The accepted worker checks the source completion
 /// against this exact input before allowing linearization.
 fn bind_relaxed_rf_execution_input(
     study: &fullmag_authoring::StudyPlan,
@@ -3766,7 +3766,7 @@ fn prepare_live_accepted_with_session_dir(
                 });
             let preflight_plan = if awaiting_relaxation || expand_p2 {
                 let mut sizing_plan = plan.clone();
-                if awaiting_relaxation {
+                if awaiting_relaxation && !plan.is_lagrange_consistent() {
                     sizing_plan.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
                 }
                 if expand_p2 {
@@ -5097,8 +5097,38 @@ mod tests {
                 assert!(provided_p1.steps[1].completion_dependencies.is_empty());
             }
         }
+        // An identical mesh and number of unknowns do not allow crossing
+        // from the Bernstein control basis to Lagrange midpoint values.
+        let mut nodal: Vec<_> = inputs.iter().map(|input| {
+            fullmag_application::StudyStepExecutionInput {
+                step_id: input.step_id.clone(), problem: input.problem.clone(), layers: Vec::new(),
+            }
+        }).collect();
+        for input in &mut nodal {
+            input.problem.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap()
+                .p2_formulation = Some(fullmag_ir::FemP2FormulationIR::LagrangeConsistent);
+        }
+        let fullmag_ir::StudyIR::FrequencyResponse { equilibrium, solver_policy, .. } =
+            &mut nodal[1].problem.study else { unreachable!() };
+        *equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
+        *solver_policy = Some(serde_json::from_value(serde_json::json!({"method":"lagrange_direct_fp32"})).unwrap());
+        assert!(fullmag_application::bind_scene_study_physical_state_flow(
+            &mut study.clone(), None, &nodal,
+        ).is_err());
+        let fullmag_ir::StudyIR::Relaxation { algorithm, .. } = &mut nodal[0].problem.study else { unreachable!() };
+        *algorithm = fullmag_ir::RelaxationAlgorithmIR::TangentNewton;
+        let mut lagrange = study.clone();
+        fullmag_application::bind_scene_study_physical_state_flow(&mut lagrange, None, &nodal).unwrap();
+        super::bind_relaxed_rf_execution_input(&lagrange, &mut nodal).unwrap();
+        assert_eq!(lagrange.steps[1].inputs.len(), 1);
+        assert!(matches!(&nodal[1].problem.study, fullmag_ir::StudyIR::FrequencyResponse {
+            equilibrium: fullmag_ir::EquilibriumSourceIR::RelaxedInitialState, ..
+        }));
         let mut standalone = study.clone();
         standalone.steps.remove(0);
+        assert!(fullmag_application::bind_scene_study_physical_state_flow(
+            &mut standalone.clone(), None, &nodal[1..],
+        ).is_err());
         fullmag_application::bind_scene_study_physical_state_flow(
             &mut standalone, None, &inputs[1..],
         ).unwrap();

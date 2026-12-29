@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/discretization/mesh-controls.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "980bdf2192229d0ddd293bbd383d98d996fbb17e"
   },
   "backend_matrix": [
     {
@@ -256,6 +256,16 @@
         "meaning": "Native FEM linear-solver diagnostic verbosity level.",
         "backend_support": "FEM CPU/GPU demag lanes",
         "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.print_level`"
+      },
+      {
+        "python": "FemLinearSolverPolicy.newton_workspace_bytes",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "B",
+        "validation": "Integer from 1 to 68719476736 for `lagrange_consistent` only.",
+        "meaning": "Workspace limit for the coupled Newton and Poisson solve. The default is 5 GiB. The RF stage has a separate limit.",
+        "backend_support": "FEM CPU double, tangent Newton.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.newton_workspace_bytes`"
       },
       {
         "python": "FemLinearSolverPolicy.gpu_strategy",

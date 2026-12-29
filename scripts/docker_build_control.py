@@ -211,6 +211,10 @@ class ControlOutcomeUnknown(BuildControlError):
     """The client observation ended without proving a daemon-side outcome."""
 
 
+class ControlHelperExited(BuildControlError):
+    """The lease helper ended without the acknowledgement it owed."""
+
+
 class DockerObservationBudgetExceeded(ControlOutcomeUnknown):
     """A Docker client observation did not finish within its bounded budget."""
 
@@ -918,7 +922,7 @@ class BuildControl:
         except queue.Empty as error:
             raise BuildControlError("Control helper outcome unknown; named resources retained") from error
         if not line:
-            raise BuildControlError("Control helper exited before acknowledging its durable lease")
+            raise ControlHelperExited("Control helper exited before acknowledging its durable lease")
         return line.decode("utf-8", "replace").strip()
 
     def operation_script(self, phase, token):
@@ -1014,7 +1018,20 @@ class BuildControl:
                            namespace_registry_sha256=self.namespace_registry_sha256)
         operation = {"receipt": receipt, "root": root, "logger": logger, "daemon_pending": False, "lease_ready": False}
         try:
-            first = self._line(logger)
+            try:
+                first = self._line(logger)
+            except ControlHelperExited as error:
+                # Recoveries authenticate a live helper by its exact command,
+                # so explain the refusal here instead of changing that script.
+                from docker_orphaned_lease import active_lease_error
+                try:
+                    logger.wait(timeout=30)  # The refused helper is not a remaining consumer.
+                except subprocess.TimeoutExpired:
+                    pass
+                conflict = active_lease_error(self)
+                if conflict is None:
+                    raise
+                raise conflict from error
             if first != "READY":
                 raise BuildControlError("Control helper admission failed: " + first)
             operation["lease_ready"] = True

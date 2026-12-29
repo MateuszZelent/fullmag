@@ -18533,6 +18533,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
                 geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
@@ -18812,6 +18813,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
                 geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,

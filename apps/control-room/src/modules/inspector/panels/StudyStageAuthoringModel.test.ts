@@ -51,6 +51,32 @@ describe("frequency response preconditioner", () => {
       .toEqual({ solverPreconditionerWorkspaceBytes: "" });
   });
 
+  it("keeps the CPU P2 choices and direct solve budget in an imported study on save", () => {
+    const relax = createStudyStageDraft({
+      kind: "relax", relax_algorithm: "tangent_newton", torque_tolerance: 1e-3, max_steps: "10",
+    }, 0);
+    expect(studyStageDraftToSceneStage(relax)).toMatchObject({
+      algorithm: "tangent_newton", torque_tolerance_apm: 1e-3,
+    });
+    const rf = createStudyStageDraft({
+      kind: "frequency_response", frequency_solver_method: "lagrange_direct_fp32",
+      frequency_solver_preconditioner_workspace_bytes: 5368709120,
+      frequency_values_hz: [14.263e9], frequency_equilibrium_source: "relax",
+    }, 1);
+    const saved = toFrequencyResponseStudyStageDraft({
+      ...createFallbackFrequencyResponseBaseline(rf.stageId),
+      explicitFrequenciesText: "14.263GHz", sweepMode: "explicit_list", equilibriumSource: "relax",
+    }, rf);
+    expect(studyStageDraftToSceneStage(saved)).toMatchObject({
+      frequency_solver_method: "lagrange_direct_fp32",
+      frequency_solver_preconditioner_workspace_bytes: 5368709120,
+      frequency_equilibrium_source: "relax",
+    });
+    expect(() => studyStageDraftToSceneStage({
+      ...saved, solverPreconditionerWorkspaceBytes: "-1",
+    })).toThrow(/workspace/);
+  });
+
   it("rejects fractional, excessive or unrelated workspace limits before Apply", () => {
     const draft = {
       ...createDefaultStudyStageDraft("frequency_response", 0),

@@ -53,7 +53,7 @@ pub(super) fn rejection(plan: &Plan) -> Option<&'static str> {
     {
         return Some("Mapped P1 and P2 RF require scalar or certified DG0 exchange and Ms, uniform drive, Zeeman and optional Poisson demagnetization");
     }
-    if !cfg!(feature = "fem-gpu")
+    if !cfg!(feature = "fem-native")
         || plan.solver_policy.as_ref().and_then(|p| p.method) == Some(FrequencyResponseSolverMethodIR::DenseReference)
     {
         return Some("Mapped P1 and P2 RF require the native CPU driven operator; dense reference is unavailable");
@@ -145,7 +145,7 @@ pub(super) fn active_in_space(
 
 // Only the two endpoints of one edge are sorted. Ordering the table by
 // vertex pairs would detach the exchange rows and m0 from their MFEM DOFs.
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 pub(super) fn compact_bernstein_edges(
     space: &crate::native_fem::P2MagnetizationSpace,
     ids: &[usize],
@@ -166,7 +166,7 @@ pub(super) fn compact_bernstein_edges(
     }).collect()
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 pub(super) mod native {
     use super::Plan;
     use crate::frequency_response::{
@@ -436,5 +436,5 @@ pub(super) mod native {
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 pub(super) use native::assemble;

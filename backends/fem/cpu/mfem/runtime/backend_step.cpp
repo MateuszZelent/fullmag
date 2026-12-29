@@ -255,7 +255,8 @@ int run_backend_step_attempt(
     }
     if (ctx.interrupt.step_interrupted) {
         rollback();
-        if (!context_snapshot_stats_mfem(ctx, out_stats, error)) {
+        if (!context_snapshot_stats_mfem(
+                ctx, out_stats, error, /*accept_converged_demag_guess=*/true)) {
             set_stage_completion(
                 ctx,
                 FULLMAG_FEM_STAGE_STOP_REASON_BACKEND_ERROR,
@@ -469,7 +470,8 @@ int run_backend_step(
                 "numerical_stagnation",
                 1.0,
                 0.0);
-            if (!context_snapshot_stats_mfem(ctx, out_stats, error)) {
+            if (!context_snapshot_stats_mfem(
+                    ctx, out_stats, error, /*accept_converged_demag_guess=*/true)) {
                 set_stage_completion(
                     ctx,
                     FULLMAG_FEM_STAGE_STOP_REASON_BACKEND_ERROR,

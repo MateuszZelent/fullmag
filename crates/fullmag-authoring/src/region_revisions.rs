@@ -83,8 +83,11 @@ pub fn classify_region_realization_impact(
     }
 
     // The same mesh carries a different set of magnetic coefficients.
+    let default_p2 = fullmag_ir::FemP2FormulationIR::BernsteinLumped;
     if before.study.fem_magnetization_order.unwrap_or(1)
         != after.study.fem_magnetization_order.unwrap_or(1)
+        || before.study.fem_p2_formulation.unwrap_or(default_p2)
+            != after.study.fem_p2_formulation.unwrap_or(default_p2)
     {
         impact.membership = true;
         impact.coefficients = true;
@@ -344,6 +347,21 @@ mod tests {
                 initial_state: true,
             }
         );
+    }
+
+    #[test]
+    fn changing_p2_basis_rebuilds_magnetic_fields_without_remeshing() {
+        use fullmag_ir::FemP2FormulationIR::{BernsteinLumped, LagrangeConsistent};
+
+        let mut before = scene();
+        before.study.fem_magnetization_order = Some(2);
+        let mut after = before.clone();
+        after.study.fem_p2_formulation = Some(BernsteinLumped);
+        assert!(classify_region_realization_impact(&before, &after).is_empty());
+        after.study.fem_p2_formulation = Some(LagrangeConsistent);
+        let impact = classify_region_realization_impact(&before, &after);
+        assert!(!impact.topology);
+        assert!(impact.membership && impact.coefficients && impact.initial_state);
     }
 
     #[test]

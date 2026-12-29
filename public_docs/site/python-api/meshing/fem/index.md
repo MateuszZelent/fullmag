@@ -25,6 +25,11 @@ applies to the entire shared geometry, including the air. Neither choice
 sets the scalar potential order. See {doc}`../../discretization/fem` for the two interpolants,
 the nickel example and the support limits.
 
+After selecting order 2, call `study.fem_p2_formulation("lagrange_consistent")`
+before adding stages to use nodal P2 for both equilibrium and driven response.
+Keep the default `bernstein_lumped` for existing studies. A state saved with
+one basis cannot serve as input to the other, even on the same mesh.
+
 (python-api-meshing-fem-symbols-and-si-units)=
 ## Symbols and SI units
 
@@ -45,6 +50,7 @@ subject to native validation. Element-family/device support is capability-gated.
 |---|---|---:|---:|---|---|---|---|
 | `FEM.order` | `int` | required | $1$ | Positive integer. Use `1` with an explicit magnetization order. | Mesh order, also used as the legacy field order if no separate order is set. | FEM CPU and GPU | `problem_meta.runtime_metadata.mesh_workflow.fem.order` |
 | `FEM.magnetization_order` | `Literal[1, 2] \| None` | `None` | $1$ | `1` or `2` with Tet4 connectivity. Omit for legacy settings. | Polynomial order of reduced magnetization. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
+| `FEM.p2_formulation` | `FemP2Formulation \| None` | `None` | $1$ | Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`. | Omission preserves lumped Bernstein P2. Consistent P2 uses Lagrange nodal values, full mass and a quadrature multiplier. | FEM CPU double on Tet4 with air. | `backend_policy.discretization_hints.fem.p2_formulation` |
 | `FEM.geometry_order` | `Literal["auto", "linear", "quadratic"] \| None` | `None` | $1$ | Exact lowercase value. Select FEM before the first stage. Use connectivity order 1. | Coordinate map for materials and air. Omission preserves the previous recipe. | FEM Build. Curved Solve requires explicit operator and device support. | `backend_policy.discretization_hints.fem.geometry_order` |
 | `FEM.maximum_element_size` | `float \| None` | `None` | $\mathrm{m}$ | Finite and positive; required unless `hmax` is supplied. | Canonical study-level maximum-size target. | FEM | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.hmax` | `float \| None` | `None` | $\mathrm{m}$ | Finite positive alias; equal to `maximum_element_size` when both are supplied. | Compatibility spelling of the same target. | FEM | `backend_policy.discretization_hints.fem.hmax` |
@@ -121,7 +127,7 @@ semantics.
 
 | Solver | Device | Contract |
 |---|---|---|
-| FEM | CPU | P1 by default. Experimental P2 uses Tet4 connectivity, one uniform magnetic material, double precision, PG-BB relaxation and driven FMR. Check operator support before using curved geometry. |
+| FEM | CPU | P1 by default. Experimental P2 uses Tet4 connectivity, one uniform magnetic material and double precision. Use PG-BB for lumped Bernstein or tangent Newton for consistent Lagrange before driven FMR. Check operator support before using curved geometry. |
 | FEM | GPU | P1 magnetization. Quadratic scalar potential on certified pure prisms remains a separate choice. |
 | FDM | CPU | Cartesian cells have no magnetic FE order. |
 | FDM | GPU | Cartesian cells have no magnetic FE order. |

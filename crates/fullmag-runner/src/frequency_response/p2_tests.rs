@@ -754,6 +754,102 @@ fn uniform_handoff(order: u32) -> (fullmag_ir::ExecutionPlanIR, fullmag_ir::Exec
 }
 
 #[cfg(feature = "fem-gpu")]
+fn lagrange_handoff() -> (fullmag_ir::ExecutionPlanIR, fullmag_ir::ExecutionPlanIR, serde_json::Value) {
+    use fullmag_ir::{BackendPlanIR, EquilibriumSourceIR, FrequencyResponseSolverMethodIR};
+    let (mut source, mut target) = uniform_handoff(2);
+    let old = crate::study_magnetization_layout_for_plan(&source).unwrap();
+    let BackendPlanIR::Fem(plan) = &mut source.backend_plan else { unreachable!() };
+    plan.relaxation.as_mut().unwrap().algorithm = fullmag_ir::RelaxationAlgorithmIR::TangentNewton;
+    plan.use_consistent_mass = Some(true);
+    let BackendPlanIR::FemFrequencyResponse(rf) = &mut target.backend_plan else { unreachable!() };
+    rf.excitation.phase_rad = 0.;
+    let policy = rf.solver_policy.as_mut().unwrap();
+    policy.method = Some(FrequencyResponseSolverMethodIR::LagrangeDirectFp32);
+    policy.max_iterations = Some(10);
+    policy.restart_iterations = None;
+    rf.equilibrium = EquilibriumSourceIR::RelaxedInitialState;
+    (source, target, old)
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn lagrange_handoff_rejects_bernstein_and_different_static_problem() {
+    use fullmag_ir::BackendPlanIR;
+    let (source, target, old) = lagrange_handoff();
+    let BackendPlanIR::FemFrequencyResponse(rf) = &target.backend_plan else { unreachable!() };
+    let values = rf.equilibrium_magnetization.clone();
+    let layout = crate::study_magnetization_layout_for_plan(&source).unwrap();
+    assert_eq!(layout["p2_magnetization"]["basis"], "lagrange");
+    assert!(crate::materialize_study_magnetization_input(&target, &old, &values).is_err());
+    let bound = crate::materialize_study_magnetization_input(&target, &layout, &values).unwrap();
+    let BackendPlanIR::FemFrequencyResponse(mut plan) = bound.backend_plan else { unreachable!() };
+    assert!(super::materialize_frequency_response_equilibrium_plan(&plan).is_ok());
+    plan.material.exchange_stiffness *= 1.01;
+    assert!(super::materialize_frequency_response_equilibrium_plan(&plan).is_err());
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn lagrange_cpu_newton_publishes_one_verified_driven_point() {
+    use crate::types::{FemStageExecutionContext, RunStatus, StageFemMeshAsset};
+    use fullmag_ir::BackendPlanIR;
+    let (mut source, target, _) = lagrange_handoff();
+    let BackendPlanIR::Fem(producer) = &mut source.backend_plan else { unreachable!() };
+    let budget = 32_u64 << 30;
+    producer.demag_solver_policy.get_or_insert_with(Default::default).newton_workspace_bytes = Some(budget);
+    let BackendPlanIR::FemFrequencyResponse(response) = &target.backend_plan else { unreachable!() };
+    let identity = super::FrequencyDomainArtifactIdentity::try_new(
+        "session:lagrange", "run:lagrange", "stage:lagrange", "runtime:lagrange",
+    ).unwrap();
+    let mesh = StageFemMeshAsset::build_from_fem_frequency_response_plan(response);
+    let context = FemStageExecutionContext::from_mesh_identity(mesh.identity);
+    let relaxed = crate::fem::relax::lagrange::execute(producer, &context, None, None).unwrap();
+    assert_eq!(relaxed.result.status, RunStatus::Completed);
+    assert!(relaxed.result.steps.len() >= 2);
+    let endpoint = relaxed.result.steps.last().unwrap();
+    assert!(endpoint.max_torque_Apm <= 0.001);
+    let diagnostics = relaxed.auxiliary_artifacts.iter().find(|artifact|
+        artifact.relative_path == "diagnostics/lagrange_p2.v1.json").unwrap();
+    let newton: serde_json::Value = serde_json::from_slice(&diagnostics.bytes).unwrap();
+    assert_eq!(newton["workspace_budget_bytes"], budget);
+    // The scripted producer must pass the same nonmodal check as a saved study.
+    let mut markers = relaxed.auxiliary_artifacts.iter().filter(|artifact| {
+        artifact.relative_path == "equilibrium/certification_unavailable.v1.json"
+    });
+    let marker: serde_json::Value = serde_json::from_slice(&markers.next().unwrap().bytes).unwrap();
+    assert!(markers.next().is_none());
+    let reason = crate::validate_fem_relaxation_producer_source_scope(producer).unwrap_err();
+    assert_eq!(marker, serde_json::json!({
+        "schema_version": "fullmag.fem_equilibrium_certification_unavailable.v1",
+        "reason": reason.message,
+        "accepted_step": endpoint.step,
+        "time_seconds": endpoint.time,
+        "state_role": "time_domain_observation_only",
+    }));
+
+    let layout = crate::study_magnetization_layout_for_plan(&source).unwrap();
+    let input = &relaxed.result.final_magnetization;
+    let bound = crate::materialize_study_magnetization_input(&target, &layout, input).unwrap();
+    let BackendPlanIR::FemFrequencyResponse(plan) = bound.backend_plan else { unreachable!() };
+    let dir = tempfile::tempdir().unwrap();
+    let solved = super::execute_fem_frequency_response_validation_with_artifact_context(
+        &plan, &[], &context, Some(&identity), Some(false), dir.path(), None, None,
+    ).unwrap();
+    assert_eq!(&solved.result.final_magnetization, input);
+    let published = super::collect_publish_accepted_frequency_response_artifacts(
+        &plan, &identity, dir.path(), &dir.path().join("published"), Default::default(),
+    ).unwrap();
+    assert!(published.equilibrium_verified);
+    assert_eq!(published.points.len(), 1);
+    assert!(published.points[0].converged);
+    let preflight: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("response/diagnostics/input_preflight.v1.json")).unwrap(),
+    ).unwrap();
+    assert_eq!(preflight["magnetization_basis"], "lagrange");
+    assert_eq!(preflight["p2_formulation"], "lagrange_consistent");
+}
+
+#[cfg(feature = "fem-gpu")]
 #[test]
 fn pending_m0_bounds_mapped_p1_p2_and_counts_each_materialized_plan_once() {
     use fullmag_ir::BackendPlanIR;

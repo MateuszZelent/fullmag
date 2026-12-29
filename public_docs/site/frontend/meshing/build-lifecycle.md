@@ -32,6 +32,43 @@ domain. Refining one crossing can change the mesh in neighbouring
 volumes. Review the scope before confirming a rebuild. Cancelling a
 build request leaves settings that were already saved in effect.
 
+## Check a mesh supplied by the script
+
+When the viewport says **CAD preview**, **Points** samples the display
+surface. A rounded end can have many more display points than a straight
+side. **Shaded + Wireframe** can also hide edges between coplanar faces.
+Use **Mesh → Statistics** to check whether the solver mesh is available.
+A revision number alone does not establish that it has been published.
+
+For a script that attaches a native archive with `study.domain_mesh(...)`,
+keep the `.fullmag-mesh` file beside the script or in a subdirectory.
+
+In a local FEM session, open **Files → Upload files…** and select the
+script and its archive together if both belong in the same folder.
+Choose **Bind script** on the Python file. Check the contents in **Code**
+before choosing **Apply to Scene**. Binding opens the file for review.
+If the file changed during the operation, keep a copy of any edits, then
+bind the file again.
+
+1. Choose **Mesh → Build All**. The build reads the saved cells, material
+   markers and any quadratic edge points. It does not need a body
+   `h_max` or start a solve.
+2. Open **Mesh → Statistics → Open mesh overview** and check the counts.
+   **Mesh → Regions And Mesh Parts** lists cells per object and for the
+   air domain. Interfaces and the outer boundary are surfaces. Their
+   face counts are separate from the volume element total.
+3. In **Objects → Visualization** switch to **Shaded + Wireframe**.
+   For a uniformly magnetized object select **Surface Coloring → Color
+   source → Solid (plain material)** to make the shape easier to see.
+   For a thin coating, inspect a section through a side and a rounded end.
+4. If the file changes, repeat Build and open **Mesh file SHA-256** in
+   **Build History** to compare the two file digests. An invalid archive, a marker mismatch or a
+   conflicting geometry order stops the import.
+
+To test local refinement, use a separate copy of the model with a
+generated domain. Sizing rules do not change the cells in a supplied
+archive. Keep the original file as a reference for comparison.
+
 ## Recover from a conflict or failure
 
 If **Object mesh policy changed** appears, compare the draft revision
@@ -66,6 +103,8 @@ published domain before starting the study.
 
 | Repository path | Stable symbol | Responsibility |
 |---|---|---|
+| `packages/fullmag-py/src/fullmag/meshing/geometry_mesh_build.py` | `build_geometry_only_mesh` | Archive validation, mesh generation and publication data |
+| `crates/fullmag-api/src/live_geometry_mesh_build.rs` | `geometry_only_mesh_payload` | Domain source and object ownership for Build |
 | `apps/control-room/src/kernel/authoring/geometryLifecycleCommandContributions.ts` | `GEOMETRY_LIFECYCLE_COMMANDS` | Registered build actions and lane gates |
 | `apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx` | `MeshRootInspectorSpecPanel` | FDM grid build and FEM shared-domain rebuild triggers |
 | `apps/control-room/src/modules/inspector/inspectors/mesh/MeshBuildHistorySpec.tsx` | `MeshBuildsInspectorSpecPanel` | Current vs. latest-successful mesh build history |

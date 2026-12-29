@@ -326,7 +326,32 @@ definitions in `TimeEnvelopeIR`; PWL endpoints are held and pulse support is
 tabulated envelope remains fail-closed until its artifact is materialized into
 an owned native buffer. The native FEM step wrapper now clips a trial step at
 the first future pulse/PWL knot inside the requested interval, converting
-stage-local knots to absolute time before the RK transaction starts. The
+stage-local knots to absolute time before the RK transaction starts.
+
+At a pulse discontinuity, the RK derivative at the right endpoint of
+a trial interval uses the incoming (left) limit. The next interval starts
+with the outgoing (right) value. Thus the incoming multiplier is
+$A\,\mathbf{1}_{(t_\mathrm{on},t_\mathrm{off}]}(t)$ and the outgoing
+multiplier is $A\,\mathbf{1}_{[t_\mathrm{on},t_\mathrm{off})}(t)$, with
+$A$ the dimensionless envelope amplitude. The same rule applies if an
+interior stage rounds to the endpoint in binary64. A stage rounded to the
+start uses the outgoing value. Snapshot and direct torque queries use the
+outgoing value at the observed time. Cached endpoint derivatives from
+a pulse cannot be reused as outgoing FSAL derivatives.
+
+Event search compares representable absolute knots strictly after the
+accepted time and within the requested duration, without an absolute
+one-second tolerance. A stage-local knot is formed by adding the stage
+origin before comparison. An endpoint clipped by subtracting a knot
+retains that exact knot when the stage time and accepted clock are
+published. PWL knots use the same event search and remain continuous.
+If distinct authored knots collapse to the same binary64 absolute time,
+the intervening interval is not representable and cannot be resolved by
+the integrator. Regression coverage compares pulse intervals with the
+corresponding constant-drive and zero-drive evolutions on CPU and CUDA,
+and separately checks the two one-sided values and sub-femtosecond knots.
+
+The
 event search is stateless (it uses the immutable descriptor and accepted
 `current_time`), so there is no mutable envelope cursor to restore. The managed
 native FEM CPU Heun contract covers the failure-after-candidate boundary: the
@@ -818,6 +843,11 @@ hidden change to `alpha`.
 
 | Path | Symbol | Responsibility |
 |---|---|---|
+| `backends/fem/cpu/mfem/interactions/sot.cpp` | `next_sot_envelope_event_time` | Find representable pulse and PWL knots in the requested interval. |
+| `backends/fem/core/fem_rk_stage_time.hpp` | `rk_stage_time` | Retain exact clipped SOT knots in the stage and accepted clocks. |
+| `backends/fem/core/fem_rk_stage_time.hpp` | `rk_incoming_stage` | Select the incoming limit when an RK stage reaches the endpoint. |
+| `backends/fem/tests/rk_explicit_contract.cpp` | `main` | Run CPU pulse evolution against constant and zero drives. |
+| `backends/fem/tests/cuda_rk_heun_rk4_fsal_predictor_contract.cpp` | `main` | Run strict CUDA pulse evolution against constant and zero drives. |
 | `packages/fullmag-py/src/fullmag/model/spin_torque.py` | `class TimeExpression` | Preserve expression source, finite constants and absolute physical event times in public Slonczewski authoring. |
 | `crates/fullmag-ir/src/time_expression.rs` | `compile` | Validate declared events and compile the existing safe field-expression dialect for time. |
 | `crates/fullmag-expr/src/bytecode.rs` | `eval_time_program_adjacent` | Resolve one-sided Heaviside values when the event times are adjacent binary64 numbers. |

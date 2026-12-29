@@ -618,6 +618,7 @@ mod tests {
             }),
             fem: Some(fullmag_ir::FemHintsIR {
                 geometry_order: None,
+                p2_formulation: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 2e-9,

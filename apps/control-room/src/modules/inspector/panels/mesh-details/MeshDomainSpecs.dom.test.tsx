@@ -58,6 +58,7 @@ const mocks = vi.hoisted(() => ({
   previousMeasurements: [] as unknown[],
   events: new Map<string, Set<(payload: unknown) => void>>(),
   automaticBodyIds: [] as string[],
+  explicitDomain: false,
   cadIds: ["E1", "E2"],
   cadRevision: 3,
   useWoodpile: false,
@@ -260,6 +261,7 @@ vi.mock(
             element_count: 18400,
             id: "entry-2",
             mesh_name: "mesh-v2",
+            mesh_reason: mocks.explicitDomain ? "explicit_mesh_import" : "geometry_only_build",
             mesh_target: "study_domain",
             node_count: 4200,
             restorable: true,
@@ -344,8 +346,19 @@ vi.mock(
             element_count: 12000,
             id: "part-wg-1",
             label: "Waveguide Part",
-            owner_object_id: "wg-1",
+            object_id: "wg-1",
             role: "magnetic",
+          },
+          {
+            element_count: 5980,
+            id: "part-air",
+            label: "External air",
+            role: "air",
+          },
+          { id: "outer", role: "outer_boundary", label: "Outer shell", boundary_face_count: 17 },
+          {
+            id: "contact", role: "interface", label: "Contact", object_id: "wg-1",
+            element_count: 0, boundary_face_indices: [0, 3, 5],
           },
           {
             element_count: 420,
@@ -486,7 +499,9 @@ vi.mock(
             { id: "fe", role: "magnet", name: "Iron grain", material_ref: "iron" },
           ] : []),
         ],
-        study: { automatic_mesh: { body_object_ids: mocks.automaticBodyIds } },
+        study: mocks.explicitDomain
+          ? { shared_domain_mesh_source: { kind: "explicit" } }
+          : { automatic_mesh: { body_object_ids: mocks.automaticBodyIds } },
         revision: mocks.cadRevision,
         scene_revision: mocks.cadRevision,
       }),
@@ -539,6 +554,7 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     mocks.sizeFieldReport = null;
     mocks.objectFieldReport = null;
     mocks.previousMeasurements = [];
+    mocks.explicitDomain = false;
     mocks.automaticReport = null;
     mocks.requestAutomaticReport.mockClear();
     mocks.automaticBodyIds = [];
@@ -1434,6 +1450,30 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     }
   });
 
+  it("reports the file source without CAD sizing controls for an explicit domain", async () => {
+    mocks.discretization = "fem";
+    mocks.explicitDomain = true;
+    for (const [Panel, kind, nodeId] of [
+      [MeshRootInspectorSpecPanel, "mesh.root", "model:mesh"],
+      [MeshSharedDomainInspectorSpecPanel, "mesh.shared-domain", "model:mesh:shared-domain"],
+      [MeshBuildsInspectorSpecPanel, "mesh.builds", "model:mesh:builds"],
+    ] as const) {
+      await act(async () => {
+        harness.root.render(
+          <InspectorEditSessionProvider>
+            <Panel selection={{ kind, nodeId, label: "Mesh", moduleSource: "explorer", objectId: null, ref: null }} />
+          </InspectorEditSessionProvider>,
+        );
+      });
+      const text = harness.container.textContent;
+      expect(text).toContain("Mesh file");
+      expect(text).not.toContain("Gmsh OCC");
+      expect(text).not.toContain("Global max element size");
+      expect(text).not.toContain("Load Effective Defaults");
+      expect(text).not.toContain("quality metrics pending");
+    }
+  });
+
   it("renders real build comparison diff and Restore buttons on mesh.builds without fake FDM timings", async () => {
     mocks.discretization = "fem";
     await act(async () => {
@@ -1483,6 +1523,11 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     });
     expect(harness.container.textContent).toContain("Waveguide");
     expect(harness.container.textContent).toContain("Waveguide Part");
+    expect(harness.container.textContent).toContain("12,000");
+    expect(harness.container.textContent).toContain("External air");
+    expect(harness.container.textContent).toContain("17 faces");
+    expect(harness.container.textContent).toContain("3 faces");
+    expect(harness.container.textContent?.match(/Unassigned part/g)).toHaveLength(1);
 
     await act(async () => {
       harness.root.render(
@@ -1503,6 +1548,9 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
       );
     });
     expect(harness.container.textContent).toContain("Imported Bracket");
+    expect(harness.container.textContent).not.toContain("Waveguide Part");
+    expect(harness.container.textContent).not.toContain("External air");
+    expect(harness.container.textContent).not.toContain("Outer shell");
 
     await act(async () => {
       harness.root.render(

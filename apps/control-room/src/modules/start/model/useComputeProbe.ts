@@ -11,6 +11,7 @@ import {
   usePlatformGpuInventoryResource,
   usePlatformRuntimeServiceResource,
 } from "@/kernel/resources/runtimeExplorerResources";
+import { useComputeRefresh, useComputeSamplingDelay } from "@/kernel/resources/useComputeSampling";
 import { useCpuTelemetryResource, useGpuTelemetryResource } from "@/kernel/resources/studyRuntimeResources";
 
 import { probeCompute } from "./computeProbe";
@@ -26,8 +27,6 @@ import {
   summarizeComputeNodeInventory,
 } from "./computeNodeInventory";
 import type { ComputeProbeController, ComputeProbeState } from "./types";
-
-export const COMPUTE_POLL_MS = 5000;
 
 function monotonicNow(): number {
   return typeof performance === "undefined" ? 0 : performance.now();
@@ -55,7 +54,11 @@ function elapsedSinceResourceReceipt<TData>(
 }
 
 /** One owner for the rail, settings, templates and project compatibility checks. */
-export function useComputeProbe(localScript = false): ComputeProbeController {
+export function useComputeProbe(
+  localScript = false,
+  view: "summary" | "details" | "limits" = "summary",
+): ComputeProbeController {
+  const delay = useComputeSamplingDelay(localScript || view === "details");
   const { api } = useKernel();
   const cpu = useCpuTelemetryResource();
   const gpu = useGpuTelemetryResource();
@@ -66,10 +69,10 @@ export function useComputeProbe(localScript = false): ComputeProbeController {
     nodeInventoryData.nodes.length === 0 && typeof api.platform?.runtimeService === "function";
   const runtimeService = usePlatformRuntimeServiceResource({
     enabled: checkStandalone,
-    pollIntervalMs: COMPUTE_POLL_MS,
+    pollIntervalMs: delay,
   });
   const platformGpus = usePlatformGpuInventoryResource({
-    pollIntervalMs: checkStandalone ? COMPUTE_POLL_MS : 0,
+    pollIntervalMs: checkStandalone ? delay : 0,
   });
   const nodeInventoryStatus = nodeInventoryResource.status;
   const nodeInventoryRefreshError = nodeInventoryResource.refreshError;
@@ -167,28 +170,24 @@ export function useComputeProbe(localScript = false): ComputeProbeController {
     let timer: number | undefined;
     const tick = async () => {
       if (cancelled) return;
-      if (document.hidden) {
-        timer = window.setTimeout(() => void tick(), COMPUTE_POLL_MS);
-        return;
-      }
       setPendingDesktopRefresh(desktopRefreshId);
       try {
         const next = await probeCompute();
         if (cancelled) return;
         setDesktop((previous) => next ? { ...next, sampledAt: Date.now() } : previous ?? null);
         setDesktopFailed(!next);
-        if (next) timer = window.setTimeout(() => void tick(), COMPUTE_POLL_MS);
+        if (next) timer = window.setTimeout(() => void tick(), delay);
       } finally {
         if (!cancelled) setPendingDesktopRefresh(null);
       }
     };
-    if (needsDesktop) void tick();
+    if (needsDesktop && delay > 0) void tick();
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [needsDesktop, desktopRefreshId]);
+  }, [needsDesktop, desktopRefreshId, delay]);
 
   const { refetch: refetchCpu } = cpu;
   const { refetch: refetchGpu } = gpu;
@@ -230,31 +229,20 @@ export function useComputeProbe(localScript = false): ComputeProbeController {
   }, [checkStandalone, refetchCpu, refetchGpu, refetchCapabilities, refetchPlatformGpus,
     refetchNodeInventory, refetchRuntimeService]);
 
-  // Sampling owns no extra cache or transport. Hidden windows do not request samples.
-  useEffect(() => {
-    const sample = () => {
-      if (document.hidden) return;
-      setFreshnessNow(Date.now());
-      setResourceClockNow(monotonicNow());
+  useComputeRefresh(delay, (resuming) => {
+    setFreshnessNow(Date.now());
+    setResourceClockNow(monotonicNow());
+    // The visible Limits panel owns CPU/GPU refreshes while mounted.
+    if (view !== "limits") {
       if (cpu.data?.status === "available" && cpu.status === "ready") refetchCpu();
       if (gpu.data?.status === "available" && gpu.status === "ready") refetchGpu();
-      refetchNodeInventory();
-    };
-    const timer = setInterval(sample, COMPUTE_POLL_MS);
-    document.addEventListener("visibilitychange", sample);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", sample);
-    };
-  }, [
-    cpu.data?.status,
-    cpu.status,
-    gpu.data?.status,
-    gpu.status,
-    refetchCpu,
-    refetchGpu,
-    refetchNodeInventory,
-  ]);
+    }
+    if (resuming && checkStandalone) {
+      refetchPlatformGpus();
+      refetchRuntimeService();
+    }
+    refetchNodeInventory();
+  });
 
   const compute = useMemo<ComputeProbeState>(() => {
     if (!gpu.data && gpu.status === "loading" && !desktop) return undefined;

@@ -569,6 +569,7 @@ impl ExternalCircuitIR {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum VoronoiAxisDistributionIR {
+    #[serde(rename = "uniform_3d", alias = "uniform3d")]
     Uniform3d,
     UniformInPlane,
     ConeAroundAxis,

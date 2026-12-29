@@ -37,6 +37,8 @@ mod mtj_interfaces;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) mod mtj_transport;
 mod plan;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) mod lagrange_p2;
 mod p2_magnetization;
 pub use p2_magnetization::{p2_magnetization_space, P2MagnetizationSpace};
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
@@ -5512,7 +5514,7 @@ impl NativeFemBackend {
         Self::create_backend_with_options(plan, eager_initial_effective_field, true, false, None)
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub(crate) fn create_for_dg0_response(
         plan: &fullmag_ir::FemPlanIR,
         active: &[usize],
@@ -6791,7 +6793,7 @@ impl NativeFemBackend {
         Ok((volumes, moments))
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub(crate) fn verify_mapped_stationarity(
         &mut self,
         active: &[usize],
@@ -6829,7 +6831,7 @@ impl NativeFemBackend {
         Ok((measured, upper))
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub(crate) fn require_mapped_stationarity(measured: f64, upper: f64) -> Result<(), RunError> {
         // Independent of the PG-BB stopping tolerance, iteration budget or
         // convergence reason. Never consume a field with unknown residual.
@@ -9975,6 +9977,9 @@ impl NativeFemBackend {
             }
             fullmag_ir::RelaxationAlgorithmIR::NonlinearCg => {
                 ffi::fullmag_fem_relax_algorithm::FULLMAG_FEM_RELAX_NONLINEAR_CG
+            }
+            fullmag_ir::RelaxationAlgorithmIR::TangentNewton => {
+                return Err(RunError { message: "Tangent Newton requires the dedicated Lagrange P2 ABI".into() });
             }
             fullmag_ir::RelaxationAlgorithmIR::TangentPlaneImplicit => {
                 ffi::fullmag_fem_relax_algorithm::FULLMAG_FEM_RELAX_TANGENT_PLANE_IMPLICIT

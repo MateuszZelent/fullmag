@@ -21,6 +21,7 @@ import {
   type InspectorSpec,
   type InspectorTone,
 } from "@/modules/inspector/shared";
+import { hasExplicitDomainMesh } from "@/shared/domain/mesh/meshPreflightChecks";
 import { Button } from "@/shared/ui/Button";
 
 import { FdmMeshWorkflowCard } from "../../panels/mesh-details/FdmMeshWorkflowCard";
@@ -155,6 +156,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
   );
 
   const spec = useMemo<InspectorSpec<MeshRootDraft>>(() => {
+    const imported = hasExplicitDomainMesh(scene.data);
     const resolveGridShape = (draft: MeshRootDraft) =>
       resolveEffectiveFdmGridShape(scene.data, draft);
     const runBuildFdmGrid = async (draft: MeshRootDraft, base: MeshRootDraft) => {
@@ -370,8 +372,8 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
           },
           {
             id: "hmax",
-            label: "Global h_max",
-            value: formatLengthSmart(draft.hmaxM),
+            label: imported ? "Source" : "Global h_max",
+            value: imported ? "Mesh file" : formatLengthSmart(draft.hmaxM),
           },
         ];
       },
@@ -486,7 +488,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
               wide: true,
             },
           ],
-          showWhen: (d) => d.lane === "fem",
+          showWhen: (d) => d.lane === "fem" && !imported,
           summary: () => (manifest.data ? "Shared-domain mesh built" : "Follow steps 1 → 6"),
           title: "FEM mesh workflow",
         },
@@ -658,23 +660,25 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
           defaultOpen: true,
           footer: (ctx) => (
             <div className="flex flex-wrap gap-2">
-              <Button
-                size="sm"
-                type="button"
-                variant="secondary"
-                onClick={() => {
-                  ctx.patchDraft(
-                    buildEffectiveFemDefaultsPatch(
-                      sharedPolicy.data,
-                      universePolicy.data,
-                      baseline.hmaxM,
-                    ),
-                  );
-                  setFemDefaultsLoaded(true);
-                }}
-              >
-                Load Effective Defaults
-              </Button>
+              {!imported && (
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="secondary"
+                  onClick={() => {
+                    ctx.patchDraft(
+                      buildEffectiveFemDefaultsPatch(
+                        sharedPolicy.data,
+                        universePolicy.data,
+                        baseline.hmaxM,
+                      ),
+                    );
+                    setFemDefaultsLoaded(true);
+                  }}
+                >
+                  Load Effective Defaults
+                </Button>
+              )}
               <Button
                 size="sm"
                 type="button"
@@ -696,7 +700,13 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
           ),
           icon: Ruler,
           id: "fem-sizing",
-          rows: [
+          rows: imported ? [
+            {
+              type: "custom",
+              wide: true,
+              render: () => <p>The file defines the mesh. CAD sizing does not change imported cells.</p>,
+            },
+          ] : [
             {
               defaultDisplayUnit: "nm",
               key: "hmaxM",
@@ -790,9 +800,9 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
             },
           ],
           showWhen: (d) => d.lane === "fem",
-          summary: (d) =>
+          summary: (d) => imported ? "Mesh file" :
             `h_min ${formatLengthSmart(d.hminM)} → h_max ${formatLengthSmart(d.hmaxM)}`,
-          title: "Global FEM sizing & narrow-region resolution",
+          title: imported ? "Imported mesh" : "Global FEM sizing & narrow-region resolution",
         },
       ],
       details: () => [
@@ -823,6 +833,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
             ? hasAuthoredFdmSizing
               ? "FDM grid sizing matches session policy"
               : "Review cell size Δ and click Apply Grid Sizing or Build Structured Grid"
+            : imported ? "Build reads the attached mesh file"
             : femDefaultsLoaded
               ? "Effective FEM defaults loaded — click Apply to persist shared-domain policy"
               : "FEM shared-domain policy is up to date",

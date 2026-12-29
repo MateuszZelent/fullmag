@@ -1373,8 +1373,27 @@ impl FemGpuBbPreconditionerIR {
     }
 }
 
+/// Basis, unit-vector constraints and mass used throughout magnetic P2.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FemP2FormulationIR {
+    BernsteinLumped,
+    LagrangeConsistent,
+}
+
+impl FemP2FormulationIR {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BernsteinLumped => "bernstein_lumped",
+            Self::LagrangeConsistent => "lagrange_consistent",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FemHintsIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2_formulation: Option<FemP2FormulationIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry_order: Option<FemGeometryOrderIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1391,6 +1410,22 @@ pub struct FemHintsIR {
 mod multilayer_contract_tests {
     use super::*;
     use crate::plan::FdmGridCertificateIR;
+
+    #[test]
+    fn formulation_is_opt_in_and_does_not_change_legacy_fem_hints() {
+        let legacy = serde_json::json!({"order": 2, "hmax": 1e-8});
+        let hints: FemHintsIR = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(hints.p2_formulation, None);
+        assert_eq!(serde_json::to_value(hints).unwrap(), legacy);
+        for value in ["lagrange_consistent", "bernstein_lumped"] {
+            let input = serde_json::json!({"order": 2, "hmax": 1e-8, "p2_formulation": value});
+            let hints: FemHintsIR = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(hints.p2_formulation.unwrap().as_str(), value);
+            assert_eq!(serde_json::to_value(hints).unwrap(), input);
+        }
+        let invalid = serde_json::json!({"order": 2, "hmax": 1e-8, "p2_formulation": "auto"});
+        assert!(serde_json::from_value::<FemHintsIR>(invalid).is_err());
+    }
 
     #[test]
     fn geometry_order_survives_without_changing_the_solver_order() {

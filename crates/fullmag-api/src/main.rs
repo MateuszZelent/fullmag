@@ -11844,6 +11844,9 @@ pub(crate) fn scene_mesh_signature(scene: &SceneDocument) -> Value {
     if let Some(reference) = scene.study.fem_domain_mesh.as_ref() {
         signature["fem_domain_mesh"] = json!(reference);
     }
+    if let Some(source) = live_geometry_mesh_build::explicit_domain_source(scene) {
+        signature["shared_domain_mesh_source"] = json!(source);
+    }
     if let Some(order) = scene.study.fem_geometry_order {
         signature["fem_geometry_order"] = json!(order);
     }

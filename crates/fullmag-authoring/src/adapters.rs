@@ -120,6 +120,7 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
             fem_bb_preconditioner: builder.fem_bb_preconditioner,
             fem_magnetization_order: builder.fem_magnetization_order,
             fem_geometry_order: builder.fem_geometry_order,
+            fem_p2_formulation: builder.fem_p2_formulation,
             fem_demag_accuracy_contract: builder.fem_demag_accuracy_contract.clone(),
             exchange_enabled: builder.exchange_enabled,
             demag_enabled: builder.demag_enabled,
@@ -282,6 +283,7 @@ pub fn scene_document_to_script_builder(
         fem_bb_preconditioner: normalized_scene.study.fem_bb_preconditioner,
         fem_magnetization_order: normalized_scene.study.fem_magnetization_order,
         fem_geometry_order: normalized_scene.study.fem_geometry_order,
+        fem_p2_formulation: normalized_scene.study.fem_p2_formulation,
         fem_demag_accuracy_contract: normalized_scene.study.fem_demag_accuracy_contract.clone(),
         exchange_enabled: normalized_scene.study.exchange_enabled,
         demag_enabled: normalized_scene.study.demag_enabled,
@@ -1217,6 +1219,9 @@ pub fn scene_document_to_script_builder_overrides(
         if let Some(value) = value {
             overrides[key] = Value::Bool(value);
         }
+    }
+    if let Some(formulation) = scene.study.fem_p2_formulation {
+        overrides["runtime_selection"]["fem_p2_formulation"] = serde_json::json!(formulation);
     }
     if scene.study.thermal_noise.is_none() {
         overrides.as_object_mut().expect("script builder overrides are an object")
@@ -3597,6 +3602,7 @@ mod tests {
             fem_bb_preconditioner: None,
             fem_magnetization_order: None,
             fem_geometry_order: None,
+            fem_p2_formulation: None,
             fem_demag_accuracy_contract: None,
             fem_domain_mesh: None,
             exchange_enabled: true,
@@ -3659,6 +3665,7 @@ mod tests {
                 adaptive_error_tolerance: "1e-3".to_string(),
                 order: None,
                 periodic_pair_ids: Vec::new(),
+                build_requested: None,
                 domain_mesh_mode: None,
                 domain_mesh_source: None,
                 domain_region_markers: None,
@@ -4704,6 +4711,41 @@ mod tests {
             assert_eq!(draft.mesh.order, Some(1));
             let overrides = scene_document_to_script_builder_overrides(&restored).unwrap();
             assert_eq!(overrides["runtime_selection"]["fem_geometry_order"], serde_json::json!(order));
+        }
+    }
+
+    #[test]
+    fn p2_formulation_is_optional_and_round_trips_as_explicit_intent_only() {
+        use fullmag_ir::FemP2FormulationIR::{BernsteinLumped, LagrangeConsistent};
+
+        let mut builder = sample_builder();
+        builder.requested_backend = Some("fem".into());
+        builder.requested_device = Some("cpu".into());
+        builder.requested_precision = Some("double".into());
+        builder.mesh.order = Some(1);
+        builder.fem_magnetization_order = Some(2);
+        builder.fem_geometry_order = Some(fullmag_ir::FemGeometryOrderIR::Quadratic);
+        for formulation in [None, Some(BernsteinLumped), Some(LagrangeConsistent)] {
+            builder.fem_p2_formulation = formulation;
+            let scene = scene_document_from_script_builder(&builder);
+            let wire = serde_json::to_value(&scene).unwrap();
+            assert_eq!(wire["study"].get("fem_p2_formulation").is_some(), formulation.is_some());
+            let restored: SceneDocument = serde_json::from_value(wire).unwrap();
+            let draft = scene_document_to_script_builder(&restored).unwrap();
+            assert_eq!(draft.fem_p2_formulation, formulation);
+            let overrides = scene_document_to_script_builder_overrides(&restored).unwrap();
+            assert_eq!(overrides["runtime_selection"].get("fem_p2_formulation").is_some(), formulation.is_some());
+            assert_eq!(overrides["runtime_selection"]["fem_p2_formulation"], serde_json::json!(formulation));
+        }
+        let mut invalid = scene_document_from_script_builder(&builder);
+        invalid.study.fem_geometry_order = Some(fullmag_ir::FemGeometryOrderIR::Linear);
+        assert_eq!(
+            scene_document_to_script_builder(&invalid).unwrap().fem_p2_formulation,
+            Some(LagrangeConsistent),
+        );
+        for order in [None, Some(1)] {
+            invalid.study.fem_magnetization_order = order;
+            assert!(scene_document_to_script_builder(&invalid).unwrap_err().message.contains("fem_p2_formulation"));
         }
     }
 

@@ -861,7 +861,7 @@ void native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain() {
     cuda_dmi.dind_field_len = dind.size();
     cuda_dmi.dbulk_field = dbulk.data();
     cuda_dmi.dbulk_field_len = dbulk.size();
-    for (const char *device : {"cpu", "cuda"}) {
+    for (const char *device : {"cpu", "cuda", "ceed-cuda:/gpu/cuda/shared"}) {
         cuda_dmi.mfem_device_string = device;
         error.clear();
         check(fullmag::fem::validate_supported_physics_topology(ctx, cuda_dmi, error),
@@ -880,6 +880,15 @@ void native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain() {
           "pure prism P2 must require explicit cpu or cuda device");
     check(error.find("explicit_cpu_or_cuda_device") != std::string::npos, error.c_str());
     check(error.find("fallback=none") != std::string::npos, error.c_str());
+
+    for (const char *device : {"ceed-cuda:/cpu/self", "ceed-cuda:/gpu/cuda/ref"}) {
+        auto unsupported_device = plan;
+        unsupported_device.mfem_device_string = device;
+        error.clear();
+        check(!fullmag::fem::validate_supported_physics_topology(ctx, unsupported_device, error),
+              "unqualified libCEED device strings must fail closed");
+        check(error.find("explicit_cpu_or_cuda_device") != std::string::npos, error.c_str());
+    }
 
     auto cuda_stt = cuda;
     cuda_stt.has_zhang_li_stt = 1;
@@ -916,7 +925,7 @@ void native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain() {
     check(fullmag::fem::initialize_mesh_plan_fields(mtj_ctx, mtj_prism.desc(), error), error.c_str());
     auto mtj_no_demag = qualified_mixed_operator_plan(mtj_prism);
     mtj_no_demag.enable_demag = 0;
-    for (const char *device : {"cpu", "cuda"}) {
+    for (const char *device : {"cpu", "cuda", "ceed-cuda:/gpu/cuda/shared"}) {
         mtj_no_demag.mfem_device_string = device;
         error.clear();
         check(fullmag::fem::validate_supported_physics_topology(mtj_ctx, mtj_no_demag, error),
@@ -984,7 +993,7 @@ void native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain() {
     split_plan.ms_element_field_len = 2u;
     split_plan.a_element_field = split_a;
     split_plan.a_element_field_len = 2u;
-    for (const char *device : {"cpu", "cuda"}) {
+    for (const char *device : {"cpu", "cuda", "ceed-cuda:/gpu/cuda/shared"}) {
         split_plan.mfem_device_string = device;
         error.clear();
         check(fullmag::fem::validate_supported_physics_topology(
@@ -1036,11 +1045,25 @@ void native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain() {
     adaptive_cfg.shrink_limit = 0.2;
     adaptive_cfg.max_reject = 16u;
     split_thermal_gpu_adaptive.adaptive_config = &adaptive_cfg;
-    error.clear();
-    check(!fullmag::fem::validate_supported_physics_topology(
-              split_ctx, split_thermal_gpu_adaptive, error),
-          "pure prism split thermal on cuda with adaptive_config must fail closed");
-    check(error.find("fallback=none") != std::string::npos, error.c_str());
+    for (const char *device : {"cuda", "ceed-cuda:/gpu/cuda/shared"}) {
+        split_thermal_gpu_adaptive.mfem_device_string = device;
+        error.clear();
+        check(!fullmag::fem::validate_supported_physics_topology(
+                  split_ctx, split_thermal_gpu_adaptive, error),
+              "pure prism split thermal on CUDA with adaptive_config must fail closed");
+        check(error.find("fallback=none") != std::string::npos, error.c_str());
+    }
+
+    auto split_dg0_consistent_mass = split_plan;
+    split_dg0_consistent_mass.use_consistent_mass = 1;
+    for (const char *device : {"cuda", "ceed-cuda:/gpu/cuda/shared"}) {
+        split_dg0_consistent_mass.mfem_device_string = device;
+        error.clear();
+        check(!fullmag::fem::validate_supported_physics_topology(
+                  split_ctx, split_dg0_consistent_mass, error),
+              "pure prism split DG0 CUDA with consistent mass must fail closed");
+        check(error.find("fallback=none") != std::string::npos, error.c_str());
+    }
 
     auto split_with_demag = split_plan;
     split_with_demag.enable_demag = 1;

@@ -1002,6 +1002,70 @@ void test_drives_continuous_vs_pulse_and_invalidation()
     fullmag_fem_backend_destroy(sot_backend);
 }
 
+void test_sot_pulse_endpoint_contract()
+{
+    const OwnedTetMesh cube = make_kuhn_cube_mesh(1u, 1u, 1u, 20.0e-9, 20.0e-9, 20.0e-9, 99u);
+    const auto m0 = make_smooth_magnetization(cube, 20.0e-9);
+    constexpr double on = 1.0e-13;
+    constexpr double off = 2.0e-13;
+    for (const auto integrator : {
+             FULLMAG_FEM_INTEGRATOR_HEUN,
+             FULLMAG_FEM_INTEGRATOR_RK4,
+             FULLMAG_FEM_INTEGRATOR_RK23_BS,
+             FULLMAG_FEM_INTEGRATOR_RK45_DP54,
+         }) {
+        auto plan = make_base_gpu_plan(cube, m0, integrator, 3.0e-13, false, 99u);
+        plan.enable_exchange = 0;
+        plan.has_external_field = 0;
+        plan.has_prescribed_sot = 1;
+        plan.sot_formula_version = FULLMAG_FEM_SOT_FORMULA_PRESCRIBED_V1;
+        plan.sot_current_density_am2 = 1.0e11;
+        plan.sot_xi_dl = 0.12;
+        plan.sot_xi_fl = -0.02;
+        plan.sot_thickness = 1.5e-9;
+        plan.sot_sigma[1] = 1.0;
+        plan.sot_envelope_value = 1.0;
+        auto pulse_plan = plan;
+        pulse_plan.sot_envelope.abi_version = FULLMAG_FEM_SOT_ENVELOPE_ABI_VERSION;
+        pulse_plan.sot_envelope.struct_size = sizeof(pulse_plan.sot_envelope);
+        pulse_plan.sot_envelope.kind = FULLMAG_FEM_TIME_PULSE;
+        pulse_plan.sot_envelope.time_origin = FULLMAG_FEM_TIME_ABSOLUTE;
+        pulse_plan.sot_envelope.amplitude = 1.0;
+        pulse_plan.sot_envelope.t_on_s = on;
+        pulse_plan.sot_envelope.t_off_s = off;
+        auto *pulse = create_strict_gpu_backend(
+            pulse_plan, 99u, FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG);
+        auto *constant = create_strict_gpu_backend(
+            plan, 99u, FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG);
+
+        fullmag_fem_step_stats stats{};
+        check(fullmag_fem_backend_step(pulse, 3.0e-13, &stats) == FULLMAG_FEM_OK,
+              "CUDA SOT step before onset");
+        check(stats.time_seconds == on, "CUDA SOT step must end at onset");
+        check(max_abs_diff(copy_m(pulse, cube.node_count()), m0) <= 2e-14,
+              "CUDA SOT must be zero before onset");
+
+        check(fullmag_fem_backend_step(pulse, 3.0e-13, &stats) == FULLMAG_FEM_OK,
+              "CUDA SOT active interval");
+        check(stats.time_seconds == off && stats.fsal_reused == 0u,
+              "CUDA SOT step must end at offset without stale FSAL");
+        fullmag_fem_step_stats constant_stats{};
+        check(fullmag_fem_backend_step(constant, off - on, &constant_stats) == FULLMAG_FEM_OK,
+              "CUDA constant SOT reference step");
+        const auto active_m = copy_m(pulse, cube.node_count());
+        check(max_abs_diff(active_m, copy_m(constant, cube.node_count())) <= 2e-13,
+              "CUDA SOT pulse interval must match constant drive");
+        check(max_abs_diff(active_m, m0) > 1e-8, "CUDA SOT pulse must produce a nonzero torque");
+
+        check(fullmag_fem_backend_step(pulse, 3.0e-13, &stats) == FULLMAG_FEM_OK,
+              "CUDA SOT step after offset");
+        check(max_abs_diff(copy_m(pulse, cube.node_count()), active_m) <= 2e-14,
+              "CUDA SOT must be zero after offset");
+        fullmag_fem_backend_destroy(constant);
+        fullmag_fem_backend_destroy(pulse);
+    }
+}
+
 void test_frozen_spins_and_pbc_fsal_and_endpoint_separation()
 {
     constexpr double kDt = 1.0e-13;
@@ -1807,6 +1871,7 @@ int main()
     test_predictor_kernel_math_and_equal_stage_and_guards();
     test_heun_and_rk4_fsal_demag_reduction_and_parity();
     test_drives_continuous_vs_pulse_and_invalidation();
+    test_sot_pulse_endpoint_contract();
     test_frozen_spins_and_pbc_fsal_and_endpoint_separation();
     test_transaction_rollback_during_final_field_refresh();
     test_non_rk_purpose_and_invalidate_fsal_clear_predictor();

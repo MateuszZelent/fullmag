@@ -30,7 +30,10 @@ const RELAXATION_ALGORITHMS_AVAILABLE: [&str; 4] = [
 const CONNECTIVITY_DEGRADED_AFTER_MS: u64 = 15_000;
 const CONNECTIVITY_DISCONNECTED_AFTER_MS: u64 = 45_000;
 
-fn relaxation_algorithms_available() -> Vec<String> {
+fn relaxation_algorithms_available(consistent_p2: bool) -> Vec<String> {
+    if consistent_p2 {
+        return vec![RelaxationAlgorithm::TangentNewton.as_str().to_string()];
+    }
     RELAXATION_ALGORITHMS_AVAILABLE
         .iter()
         .map(|algorithm| (*algorithm).to_string())
@@ -426,7 +429,8 @@ pub(crate) fn build_live_status(
         gpu_telemetry: true,
         preview_2d: true,
         preview_3d: true,
-        algorithms_available: relaxation_algorithms_available(),
+        algorithms_available: relaxation_algorithms_available(snapshot.scene_document.as_ref()
+            .is_some_and(|scene| scene.study.fem_p2_formulation == Some(fullmag_ir::FemP2FormulationIR::LagrangeConsistent))),
         field_state_import_formats: vec![
             "field_state_json".to_string(),
             "ovf".to_string(),
@@ -2129,8 +2133,9 @@ mod tests {
 
     #[test]
     fn session_status_advertises_production_relaxation_algorithms() {
+        assert_eq!(relaxation_algorithms_available(true), vec!["tangent_newton".to_string()]);
         assert_eq!(
-            relaxation_algorithms_available(),
+            relaxation_algorithms_available(false),
             vec![
                 "llg_overdamped".to_string(),
                 "projected_gradient_bb".to_string(),

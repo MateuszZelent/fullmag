@@ -1228,6 +1228,9 @@ pub struct FemLinearSolverPolicy {
     pub print_level: u32,
     #[serde(default = "default_fem_gpu_strategy")]
     pub gpu_strategy: String,
+    /// Combined potential and tangent Newton workspace for consistent P2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newton_workspace_bytes: Option<u64>,
 }
 
 fn default_linear_solver() -> String {
@@ -1246,6 +1249,17 @@ fn default_fem_gpu_strategy() -> String {
     "auto".to_string()
 }
 
+impl FemLinearSolverPolicy {
+    pub fn resolve_newton_workspace_bytes(policy: Option<&Self>) -> Result<u64, &'static str> {
+        let bytes = policy.and_then(|p| p.newton_workspace_bytes)
+            .unwrap_or(FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES);
+        if !(1..=(64_u64 << 30)).contains(&bytes) {
+            return Err("fem.demag_solver_policy.newton_workspace_bytes must be in 1..=68719476736");
+        }
+        Ok(bytes)
+    }
+}
+
 impl Default for FemLinearSolverPolicy {
     fn default() -> Self {
         Self {
@@ -1256,6 +1270,7 @@ impl Default for FemLinearSolverPolicy {
             max_iterations: default_max_iterations(),
             print_level: 0,
             gpu_strategy: default_fem_gpu_strategy(),
+            newton_workspace_bytes: None,
         }
     }
 }
@@ -2099,6 +2114,8 @@ pub enum FrequencyResponseSolverMethodIR {
     GpuOperatorHostKrylov,
     GpuDeviceKrylov,
     GpuSparseDirect,
+    /// Consistent Lagrange P2 mixed solve with FP64 residual refinement.
+    LagrangeDirectFp32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2142,15 +2159,28 @@ pub struct FrequencyResponseSolverPolicyIR {
 
 impl FrequencyResponseSolverPolicyIR {
     pub const DEFAULT_PRECONDITIONER_WORKSPACE_BYTES: u64 = 5 << 30;
+    pub const LAGRANGE_DEFAULT_RTOL: f64 = 1e-9;
+    pub const LAGRANGE_DEFAULT_MAX_ITERATIONS: u64 = 10;
 
     pub fn validate_preconditioner_workspace(&self) -> Result<(), &'static str> {
+        let lagrange = self.method == Some(FrequencyResponseSolverMethodIR::LagrangeDirectFp32);
+        if lagrange {
+            if self.preconditioner.is_some() || self.restart_iterations.is_some() {
+                return Err("lagrange_direct_fp32 does not accept a preconditioner or restart_iterations");
+            }
+            if self.rtol.is_some_and(|tol| !tol.is_finite() || tol <= 0.0 || tol > 1e-5)
+                || self.max_iterations.is_some_and(|n| !(1..=64).contains(&n))
+            {
+                return Err("lagrange_direct_fp32 requires 0 < rtol <= 1e-5 and 1..=64 refinement iterations");
+            }
+        }
         let Some(bytes) = self.preconditioner_workspace_bytes else {
             return Ok(());
         };
         if !(1..=(64_u64 << 30)).contains(&bytes) {
             return Err("frequency_response.solver_policy.preconditioner_workspace_bytes must be in 1..=68719476736");
         }
-        if !self.preconditioner.is_some_and(FrequencyResponsePreconditionerIR::is_bernstein_poisson) {
+        if !lagrange && !self.preconditioner.is_some_and(FrequencyResponsePreconditionerIR::is_bernstein_poisson) {
             return Err("frequency_response.solver_policy.preconditioner_workspace_bytes requires a coupled Bernstein + Poisson preconditioner");
         }
         Ok(())
@@ -3737,6 +3767,27 @@ mod frequency_preconditioner_tests {
     use super::{FrequencyResponsePreconditionerIR, FrequencyResponseSolverPolicyIR};
 
     #[test]
+    fn lagrange_refinement_rejects_krylov_options_and_excessive_tolerances() {
+        let mut policy: FrequencyResponseSolverPolicyIR = serde_json::from_value(serde_json::json!({
+            "method": "lagrange_direct_fp32", "rtol": 1e-9, "max_iterations": 10,
+            "preconditioner_workspace_bytes": 5_u64 << 30,
+        })).unwrap();
+        assert!(policy.validate_preconditioner_workspace().is_ok());
+        policy.preconditioner_workspace_bytes = None;
+        for invalid in [
+            serde_json::json!({"rtol": 2e-5}),
+            serde_json::json!({"max_iterations": 65}),
+            serde_json::json!({"preconditioner": "bernstein_poisson_fp32"}),
+            serde_json::json!({"restart_iterations": 1}),
+        ] {
+            let mut input = serde_json::to_value(&policy).unwrap();
+            input.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
+            let invalid: FrequencyResponseSolverPolicyIR = serde_json::from_value(input).unwrap();
+            assert!(invalid.validate_preconditioner_workspace().is_err());
+        }
+    }
+
+    #[test]
     fn coupled_preconditioner_workspace_is_optional_and_bounded() {
         use FrequencyResponsePreconditionerIR as Pc;
         let absent: FrequencyResponseSolverPolicyIR = serde_json::from_str("{}").unwrap();
@@ -3820,6 +3871,27 @@ mod fem_linear_solver_policy_tests {
         .expect("legacy policy JSON without gpu_strategy must deserialize");
         assert_eq!(legacy.gpu_strategy, "auto");
         assert_eq!(legacy, FemLinearSolverPolicy::default());
+        assert!(legacy.newton_workspace_bytes.is_none());
+        assert!(serde_json::to_value(&legacy).unwrap().get("newton_workspace_bytes").is_none());
+    }
+
+    #[test]
+    fn newton_workspace_is_bounded_and_preserves_the_legacy_default() {
+        let resolve = FemLinearSolverPolicy::resolve_newton_workspace_bytes;
+        assert_eq!(resolve(None).unwrap(), 5_u64 << 30);
+        let mut policy = FemLinearSolverPolicy::default();
+        assert_eq!(resolve(Some(&policy)).unwrap(), 5_u64 << 30);
+        for bytes in [1, 32_u64 << 30, 64_u64 << 30] {
+            policy.newton_workspace_bytes = Some(bytes);
+            let wire = serde_json::to_value(&policy).unwrap();
+            assert_eq!(wire["newton_workspace_bytes"], bytes);
+            let decoded = serde_json::from_value(wire).unwrap();
+            assert_eq!(resolve(Some(&decoded)).unwrap(), bytes);
+        }
+        for bytes in [0, (64_u64 << 30) + 1] {
+            policy.newton_workspace_bytes = Some(bytes);
+            assert!(resolve(Some(&policy)).is_err());
+        }
     }
 
     #[test]

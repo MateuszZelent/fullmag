@@ -690,4 +690,7 @@ ENV FULLMAG_HYPRE_MEMORY_VARIANT=${FULLMAG_HYPRE_MEMORY_VARIANT}
 WORKDIR /workspace
 RUN git config --global --add safe.directory /workspace
 
+# Scope BLAS reductions to a single thread during curved P2 mesh correction.
+RUN python3 -m pip install --no-cache-dir threadpoolctl==3.6.0
+
 CMD ["sleep", "infinity"]
