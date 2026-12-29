@@ -515,13 +515,20 @@ async function runMagneticTexturesBrowserQa(page, session) {
       const picker = page.getByLabel("Authored monitor", {exact:true});
       await picker.waitFor({state:"visible",timeout});
       const choices = picker.locator("option");
-      await page.waitForFunction(({select,id}) => [...select.options].some(o =>
-        o.value && o.textContent?.split("·").at(-1)?.trim() === id),
-      {select:await picker.elementHandle(), id:objectId}, {timeout:20000}).catch(async cause => {
-        throw new Error("Missing authored monitor for " + objectId + " " + JSON.stringify({
-          options:await choices.allTextContents(), requests:textureRequests,
-        }), {cause});
-      });
+      const pickerHandle = await picker.elementHandle();
+      if (!pickerHandle) throw new Error("Authored monitor selector disappeared.");
+      try {
+        const ready = await page.waitForFunction(({select,id}) => [...select.options].some(o =>
+          o.value && o.textContent?.split("·").at(-1)?.trim() === id),
+        {select:pickerHandle, id:objectId}, {timeout:20000}).catch(async cause => {
+          throw new Error("Missing authored monitor for " + objectId + " " + JSON.stringify({
+            options:await choices.allTextContents(), requests:textureRequests,
+          }), {cause});
+        });
+        await ready.dispose();
+      } finally {
+        await pickerHandle.dispose();
+      }
       const option = await choices.evaluateAll((opts,id) =>
         opts.find(o=>o.value && o.textContent?.split("·").at(-1)?.trim() === id)?.value ?? null, objectId);
       if (!option) throw new Error("Authored monitor disappeared before subscription.");
@@ -708,7 +715,7 @@ async function runMagneticTexturesBrowserQa(page, session) {
     const marker = planar.locator("[data-texture-marker]").last();
     await marker.focus({timeout});
     await page.keyboard.press("Enter");
-    await page.waitForFunction(() => document.querySelector(".fm-planar-texture-overlay [data-texture-marker][aria-pressed=true]"),
+    await page.waitForFunction(() => Boolean(document.querySelector(".fm-planar-texture-overlay [data-texture-marker][aria-pressed=true]")),
       null, {timeout:10000});
     const planarImage = await capture(page.locator(".fm-field-map__stage").first(), "planar magnetic texture overlay");
     const swap = page.getByRole("button",{name:"Swap split panes",exact:true});
