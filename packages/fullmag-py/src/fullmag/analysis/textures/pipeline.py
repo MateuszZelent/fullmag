@@ -456,6 +456,10 @@ def _normalize_inline_skyrmion_mapping(payload: Mapping[str, Any]) -> dict[str, 
     raw_samples = payload.get("samples")
     if not isinstance(raw_samples, list):
         raise ValueError("Inline trajectory payload requires a 'samples' list")
+    if payload.get("time_kind") == "physical_time_s" and (
+        not raw_samples or any(not isinstance(row, Mapping) or row.get("time_s") is None for row in raw_samples)
+    ):
+        raise ValueError("physical_time_s requires explicit time_s for every sample")
     norm_samples: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_samples):
         if not isinstance(item, Mapping):
@@ -495,6 +499,16 @@ def _normalize_inline_skyrmion_mapping(payload: Mapping[str, Any]) -> dict[str, 
     }
 
 
+def _validate_loaded_selection(result: TextureResultV1, stage_id: str | None,
+                               dataset_id: str | None) -> TextureResultV1:
+    """A persisted result is already scoped and cannot be silently reselected."""
+    if stage_id is not None and result.source.stage_id != stage_id:
+        raise ValueError(f"Result stage {result.source.stage_id!r} does not match {stage_id!r}")
+    if dataset_id is not None and result.source.dataset_id != dataset_id:
+        raise ValueError(f"Result dataset {result.source.dataset_id!r} does not match {dataset_id!r}")
+    return result
+
+
 def open_textures(
     source: str | Path | Mapping[str, Any] | NDArray[Any] | TextureFrameStream,
     *,
@@ -518,7 +532,7 @@ def open_textures(
         if schema_tag == TEXTURE_SCHEMA_V1:
             norm_tex = dict(source)
             norm_tex.setdefault("schema", TEXTURE_SCHEMA_V1)
-            return TextureResultV1.from_dict(norm_tex)
+            return _validate_loaded_selection(TextureResultV1.from_dict(norm_tex), stage_id, dataset_id)
         if schema_tag == SKYRMION_SCHEMA_V1 or isinstance(source.get("samples"), list):
             if source.get("schema") == SKYRMION_SCHEMA_V1 and isinstance(source.get("source"), str) and isinstance(source.get("layer"), int):
                 res = import_skyrmion_v1_report(source)
@@ -526,7 +540,7 @@ def open_textures(
                 res = import_skyrmion_v1_report(_normalize_inline_skyrmion_mapping(source))
             if source.get("time_kind") == "assumed_1ps":
                 res.provenance["time_kind"] = "assumed_1ps"
-            return res
+            return _validate_loaded_selection(res, stage_id, dataset_id)
         raise ValueError(f"Unsupported mapping schema: {schema_tag!r}")
 
     if isinstance(source, (str, Path)):
@@ -535,31 +549,44 @@ def open_textures(
             payload = json.loads(p.read_text(encoding="utf-8"))
             schema_tag = payload.get("schema") or payload.get("schema_version")
             if schema_tag == SKYRMION_SCHEMA_V1 and payload.get("schema") == SKYRMION_SCHEMA_V1:
-                return import_skyrmion_v1_report(p)
+                return _validate_loaded_selection(import_skyrmion_v1_report(p), stage_id, dataset_id)
             if schema_tag == SKYRMION_SCHEMA_V1 or isinstance(payload.get("samples"), list):
                 res = import_skyrmion_v1_report(_normalize_inline_skyrmion_mapping(payload))
                 if payload.get("time_kind") == "assumed_1ps":
                     res.provenance["time_kind"] = "assumed_1ps"
-                return res
+                return _validate_loaded_selection(res, stage_id, dataset_id)
             if schema_tag == TEXTURE_SCHEMA_V1:
                 norm_tex = dict(payload)
                 norm_tex.setdefault("schema", TEXTURE_SCHEMA_V1)
-                return TextureResultV1.from_dict(norm_tex)
+                return _validate_loaded_selection(TextureResultV1.from_dict(norm_tex), stage_id, dataset_id)
         if p.is_dir():
-            # Check if it's already a persisted fullmag.magnetic_textures.v1 Zarr store
-            try:
-                import zarr
+            # Once identified as a result, propagate every integrity failure.
+            if p.name.endswith(".textures.zarr") or (p / ".zgroup").is_file() or (p / "zarr.json").is_file():
+                from .sources import _open_zarr_root_and_closer
 
-                grp = zarr.open_group(str(p), mode="r")
-                if grp.attrs.get("schema") == TEXTURE_SCHEMA_V1:
-                    return load_texture_result(p)
-            except Exception:
-                pass
-            # Check if it's a multi-stage study directory with stages/*/manifest.json
-            if stage_id is None and dataset_id is None and (
-                list(p.glob("stages/*/manifest.json")) or list(p.glob("main.zarr/stages/*/manifest.json"))
-            ):
-                ms_stream = open_multistage_zarr_frames(p, **kwargs)
+                grp, close, _ = _open_zarr_root_and_closer(p)
+                try:
+                    def has_node(key: str) -> bool:
+                        try:
+                            grp[key]
+                            return True
+                        except KeyError:
+                            return False
+                    is_result = (grp.attrs.get("schema") == TEXTURE_SCHEMA_V1 or
+                                 all(has_node(k) for k in ("frames", "detections", "tracks", "events")) or
+                                 p.name.endswith(".textures.zarr"))
+                finally:
+                    close()
+                if is_result:
+                    return _validate_loaded_selection(load_texture_result(p), stage_id, dataset_id)
+            # A study directory may contain the actual main.zarr store.
+            main = p / "main.zarr" if (p / "main.zarr").is_dir() else p
+            has_manifests = bool(list(main.glob("stages/*/manifest.json")))
+            if has_manifests and dataset_id is None:
+                selection = [stage_id] if stage_id is not None else None
+                ms_stream = open_multistage_zarr_frames(main, stage_ids=selection, **kwargs)
                 return track_textures(ms_stream, config=config)
+            if main != p:
+                return track_textures(main, config=config, **open_kwargs)
 
     return track_textures(source, config=config, **open_kwargs)  # type: ignore[arg-type]

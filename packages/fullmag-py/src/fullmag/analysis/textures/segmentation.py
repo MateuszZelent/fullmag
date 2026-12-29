@@ -311,57 +311,71 @@ def _check_skyrmionium_ring_component(
     If so, absorbs the enclosed inner hole triangles (with coherent periodic seam shifts!) into
     the ring's topological basin so ``Q_local = Q_inner + Q_outer ~= 0``.
     """
+    if not comp_tris:
+        return False, comp_tris, shifts, None
     comp_set = set(comp_tris)
+    visited = set(comp_tris)
     n_tri = len(triangulation.triangles)
-    visited = np.zeros(n_tri, dtype=bool)
-    for t in comp_tris:
-        visited[t] = True
-
     neighbors = triangulation.triangle_neighbors
     b_mask = triangulation.boundary_triangle_mask
+    pdom = triangulation.periodic_domain
     h = triangulation.support.characteristic_cell_size_m
     tris = triangulation.triangles
-    tri_mn = np.mean(unit_m_uvn[tris, 2], axis=1)
-
+    _, _, component_corners, _ = _unwrap_component_geometry(comp_tris, shifts, triangulation)
+    low = np.min(component_corners, axis=(0, 1))
+    high = np.max(component_corners, axis=(0, 1))
+    tol = max(float(np.max(high - low)), h, 1e-30) * 1e-10
     enclosed_holes: list[tuple[list[int], dict[int, tuple[int, int]]]] = []
 
-    # Check complement components adjacent to comp_tris
+    def exterior(t: int, shift: tuple[int, int]) -> bool:
+        # A hole enclosed by this component cannot extend beyond its bounding
+        # box in the same unwrapped chart. Stop as soon as exterior is reached.
+        if b_mask[t]:
+            return True
+        center = triangulation.triangle_centroids_uv_m[t]
+        dx, dy = pdom.shift_to_uv(shift) if pdom.is_periodic else (0.0, 0.0)
+        x, y = float(center[0]) + dx, float(center[1]) + dy
+        return x < low[0] - tol or x > high[0] + tol or y < low[1] - tol or y > high[1] + tol
+
     for c_tri in comp_tris:
         c_s0, c_s1 = shifts[c_tri]
         for nb, (ds0, ds1) in neighbors[c_tri]:
-            if visited[nb]:
+            if nb in visited:
                 continue
-            # Flood-fill this complement component; if it stays small and doesn't hit physical boundary
-            # or span the whole periodic box, it is an enclosed interior island!
-            visited[nb] = True
+            initial_shift = (c_s0 + ds0, c_s1 + ds1)
+            visited.add(nb)
             hole_tris = [nb]
-            hole_shifts: dict[int, tuple[int, int]] = {nb: (c_s0 + ds0, c_s1 + ds1)}
-            touches_bnd = bool(b_mask[nb])
-            q_hole = deque([nb])
+            hole_shifts = {nb: initial_shift}
+            queue = deque([nb])
+            outside = exterior(nb, initial_shift)
             max_hole_tris = max(int(0.45 * n_tri), 16)
-            aborted_large = False
-            while q_hole:
-                curr = q_hole.popleft()
+            while queue and not outside:
+                curr = queue.popleft()
                 hs0, hs1 = hole_shifts[curr]
                 for h_nb, (hds0, hds1) in neighbors[curr]:
-                    if h_nb in comp_set or visited[h_nb]:
+                    if h_nb in comp_set:
                         continue
-                    visited[h_nb] = True
-                    if b_mask[h_nb]:
-                        touches_bnd = True
-                    hole_shifts[h_nb] = (hs0 + hds0, hs1 + hds1)
-                    hole_tris.append(h_nb)
-                    if len(hole_tris) > max_hole_tris:
-                        aborted_large = True
+                    next_shift = (hs0 + hds0, hs1 + hds1)
+                    if h_nb in hole_shifts:
+                        if hole_shifts[h_nb] != next_shift:
+                            outside = True
+                            break
+                        continue
+                    if h_nb in visited:
+                        # An earlier search reached exterior in this component.
+                        outside = True
                         break
-                    q_hole.append(h_nb)
-                if aborted_large:
-                    break
+                    visited.add(h_nb)
+                    hole_shifts[h_nb] = next_shift
+                    hole_tris.append(h_nb)
+                    if len(hole_tris) > max_hole_tris or exterior(h_nb, next_shift):
+                        outside = True
+                        break
+                    queue.append(h_nb)
 
-            if not touches_bnd and not aborted_large and len(hole_tris) >= 2:
-                # Verify the interior island genuinely returns toward the background polarity (+bg_sign)
+            if not outside and len(hole_tris) >= 2:
                 hole_idx = np.asarray(hole_tris, dtype=np.int64)
-                peak_inner_bg = float(np.max(bg_sign * tri_mn[hole_idx]))
+                peak_inner_bg = float(np.max(bg_sign * np.mean(unit_m_uvn[tris[hole_idx], 2], axis=1)))
                 hole_area = float(np.sum(triangulation.triangle_areas_m2[hole_idx]))
                 if peak_inner_bg > 0.35 and hole_area >= 1.5 * h * h:
                     enclosed_holes.append((hole_tris, hole_shifts))

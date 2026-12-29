@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Literal
 import zipfile
@@ -858,6 +859,80 @@ def _open_zarr_root_and_closer(
     return root, (lambda: None), source_kind
 
 
+def _stage_identity(name: str, node: Any, directory: Path) -> str:
+    manifest = directory / "manifest.json"
+    if manifest.is_file():
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        if payload.get("stage_id"):
+            return str(payload["stage_id"])
+    attrs = attrs_to_dict(getattr(node, "attrs", {}))
+    if attrs.get("stage_id"):
+        return str(attrs["stage_id"])
+    match = re.fullmatch(r"(?:stage_)?[0-9]+_(.+)", name)
+    return match.group(1) if match else name
+
+
+def _dataset_stage_identity(root: Any, path: Path, dataset_path: str) -> str | None:
+    parts = dataset_path.strip("/").split("/")
+    if len(parts) >= 2 and parts[0] == "stages":
+        name = parts[1]
+        return _stage_identity(name, root[f"stages/{name}"], path / "stages" / name)
+    return attrs_to_dict(getattr(root, "attrs", {})).get("stage_id")
+
+
+def _resolve_field_dataset(root: Any, path: Path, *, stage_id: str | None,
+                           dataset: str | None) -> str:
+    """Resolve an exact stage and dataset, rejecting ambiguous or conflicting selections."""
+    def exists(key: str) -> bool:
+        try:
+            return hasattr(root[key], "shape")
+        except (KeyError, ValueError, IndexError):
+            return False
+
+    try:
+        stages = root["stages"] if not hasattr(root, "shape") else None
+    except (KeyError, ValueError, IndexError):
+        stages = None
+    prefix = ""
+    if stages is not None and (hasattr(stages, "keys") or hasattr(stages, "visititems")):
+        if hasattr(stages, "keys"):
+            names = sorted(stages.keys())
+        else:
+            names = []
+            stages.visititems(lambda name, node: names.append(name)
+                              if "/" not in name else None)
+            names.sort()
+        matches = [(name, _stage_identity(name, stages[name], path / "stages" / name))
+                   for name in names if not hasattr(stages[name], "shape")]
+        if stage_id is not None:
+            selected = [name for name, sid in matches if sid == stage_id]
+            if len(selected) != 1:
+                raise ValueError(f"Stage {stage_id!r} is {'ambiguous' if selected else 'missing'} in {path}")
+            prefix = f"stages/{selected[0]}/"
+        elif dataset is None and len(matches) > 1:
+            raise ValueError(f"Multiple stages in {path}; select stage_id or an explicit dataset")
+    elif stage_id is not None:
+        declared = _stage_identity(path.name, root, path)
+        if declared != stage_id:
+            raise ValueError(f"Stage {stage_id!r} does not match {declared!r} in {path}")
+
+    key = (dataset or "fields/m").strip("/") if prefix else (dataset or "").strip("/")
+    if prefix:
+        if key.startswith("stages/"):
+            if not key.startswith(prefix):
+                raise ValueError(f"Dataset {dataset!r} does not belong to stage {stage_id!r}")
+        else:
+            key = prefix + key
+    if key:
+        if not exists(key):
+            raise ValueError(f"Magnetization dataset {key!r} not found in {path}")
+        return key
+    found = find_zarr_state_dataset(root, path, vector_only=True)
+    if found is None:
+        raise ValueError(f"No vector magnetization dataset found in {path}")
+    return found
+
+
 def _source_manifest_meta(root: Any, dataset_path: str, *, layout: str, shape: Sequence[int]) -> dict[str, Any]:
     """Read the selected dataset's declared physics identity, including stage attributes."""
     meta: dict[str, Any] = {"layout": layout, "shape": list(shape)}
@@ -922,34 +997,10 @@ def open_texture_frames_from_zarr(
     store_path, array_path = split_zarr_array_path(resolved_path)
     root, closer, source_kind = _open_zarr_root_and_closer(store_path)
     try:
-        if array_path is not None:
-            ds_path = array_path
-        elif dataset is not None:
-            ds_path = dataset
-        elif stage_id is not None and not hasattr(root, "shape"):
-            # Locate stage_<idx>_<stage_id>/fields/m
-            ds_path = f"stages/{stage_id}/fields/m"
-            try:
-                _ = root[ds_path]
-            except Exception:
-                matched = None
-                if hasattr(root, "visititems"):
-                    candidates: list[str] = []
-                    root.visititems(
-                        lambda name, obj: candidates.append(name)
-                        if hasattr(obj, "shape") and name.endswith("/fields/m") and stage_id in name.split("/")
-                        else None
-                    )
-                    if candidates:
-                        matched = sorted(candidates)[0]
-                if matched is None:
-                    raise ValueError(f"Stage {stage_id!r} not found in {resolved_path}")
-                ds_path = matched
-        else:
-            found = find_zarr_state_dataset(root, resolved_path, vector_only=True)
-            if found is None:
-                raise ValueError(f"No vector magnetization dataset found in {resolved_path}")
-            ds_path = found
+        if array_path is not None and dataset is not None and array_path.strip("/") != dataset.strip("/"):
+            raise ValueError("The array path and dataset selection disagree")
+        selected_dataset = array_path if array_path is not None else dataset
+        ds_path = _resolve_field_dataset(root, store_path, stage_id=stage_id, dataset=selected_dataset)
 
         target = root[ds_path] if ds_path else root
         store_attrs = attrs_to_dict(getattr(root, "attrs", {}))
@@ -1059,7 +1110,7 @@ def open_texture_frames_from_zarr(
             source_kind=source_kind,
             label=resolved_path.name,
             content_hash=c_hash,
-            stage_id=stage_id or merged_attrs.get("stage_id"),
+            stage_id=stage_id or _dataset_stage_identity(root, resolved_path, ds_path) or merged_attrs.get("stage_id"),
             dataset_id=ds_path or "root",
             run_id=merged_attrs.get("run_id"),
             path=str(resolved_path),
@@ -1132,25 +1183,7 @@ def open_texture_frames_from_hdf5(
         raise FileNotFoundError(f"HDF5 file does not exist: {resolved_path}")
 
     with h5py.File(resolved_path, "r") as handle:
-        if dataset is not None:
-            ds_path = dataset
-        elif stage_id is not None:
-            candidates: list[str] = []
-            handle.visititems(
-                lambda name, obj: candidates.append(name)
-                if isinstance(obj, h5py.Dataset)
-                and name.endswith("/fields/m")
-                and stage_id in name.split("/")
-                else None
-            )
-            if not candidates:
-                raise ValueError(f"Stage {stage_id!r} not found in HDF5 {resolved_path}")
-            ds_path = sorted(candidates)[0]
-        else:
-            found = find_zarr_state_dataset(handle, resolved_path, vector_only=True)
-            if found is None:
-                raise ValueError(f"No vector magnetization dataset found in HDF5 {resolved_path}")
-            ds_path = found
+        ds_path = _resolve_field_dataset(handle, resolved_path, stage_id=stage_id, dataset=dataset)
 
         dset = handle[ds_path]
         if not isinstance(dset, h5py.Dataset):
@@ -1251,7 +1284,7 @@ def open_texture_frames_from_hdf5(
             source_kind="hdf5",
             label=resolved_path.name,
             content_hash=c_hash,
-            stage_id=stage_id or merged_attrs.get("stage_id"),
+            stage_id=stage_id or _dataset_stage_identity(handle, resolved_path, ds_path) or merged_attrs.get("stage_id"),
             dataset_id=ds_path,
             run_id=merged_attrs.get("run_id"),
             path=str(resolved_path),
@@ -1290,15 +1323,21 @@ def open_texture_frames_from_hdf5(
     return TextureFrameStream(source=src, support=support, frame_count=frame_count, _factory=_iter)
 
 
-def _snapshot_identity(snapshot: Mapping[str, Any], support: TextureSupportV1) -> TextureSourceV1:
-    """Identify a live stream by ownership and selection, and hash its actual sample."""
+def _snapshot_identity(snapshot: Mapping[str, Any], support: TextureSupportV1,
+                       arrays: Mapping[str, NDArray[Any]] | None = None) -> TextureSourceV1:
+    """Identify a live stream and hash numeric payloads without serializing them as JSON."""
     session_id = snapshot.get("session_id")
     epoch = snapshot.get("session_epoch")
     if not session_id or epoch is None:
         raise ValueError("Active snapshot requires session_id and session_epoch")
     selection = (session_id, epoch, snapshot.get("stage_id"), snapshot.get("monitor_id"),
                  support.object_id, support.plane, support.layer_index, support.slice_coordinate_m)
-    content = canonical_sha256(dict(snapshot), support.space_fingerprint())
+    if arrays is None:
+        content = canonical_sha256(dict(snapshot), support.space_fingerprint())
+    else:
+        metadata = {k: v for k, v in snapshot.items() if k not in arrays}
+        content = canonical_sha256(metadata, {k: array_sha256(v) for k, v in arrays.items()},
+                                   support.space_fingerprint())
     return TextureSourceV1(
         source_id=deterministic_id("src", "live", *selection),
         source_kind="live_session", stage_id=snapshot.get("stage_id"),
@@ -1370,8 +1409,12 @@ def _open_active_session_snapshot_frames(
     if kind == "physical_s" and (time is None or not math.isfinite(float(time))):
         raise ValueError("Physical active snapshot requires a finite time_s")
     options = dict(kwargs)
-    for k in ("stage_id", "dataset"):
-        options.pop(k, None)
+    requested_stage = options.pop("stage_id", None)
+    requested_dataset = options.pop("dataset", None)
+    if requested_stage is not None and requested_stage != snapshot.get("stage_id"):
+        raise ValueError("Active snapshot stage does not match the requested stage")
+    if requested_dataset is not None:
+        raise ValueError("Active snapshots do not expose a selectable dataset")
     if options:
         raise ValueError(f"Unexpected active snapshot overrides: {sorted(options)}")
     pvecs_raw = snapshot.get("period_vectors_uv_m")
@@ -1386,30 +1429,34 @@ def _open_active_session_snapshot_frames(
     flip = snapshot.get("flip_normal", False)
     if not isinstance(flip, bool):
         raise ValueError("flip_normal must be boolean")
-    opened = open_texture_frames_from_array(
-        mag, cell_size_m=cell, origin_m=origin, times_s=[time], time_kind=kind,
-        plane=plane, layer=int(layer), object_id=object_id, active_mask=mask,
+    support, resolved_layer = _build_fdm_support_metadata(
+        grid_shape_xyz=(nx, ny, nz), cell_size_xyz_m=cell, origin_xyz_m=origin,
+        plane=plane, layer=int(layer), slice_coordinate_m=snapshot.get("slice_coordinate_m"),
+        object_id=object_id, active_mask=mask,
         periodic_axes=axes, period_vectors_uv_m=pvecs, roi_bounds_uv_m=roi,
         orientation_sign=-1 if flip else 1,
     )
     requested_slice = snapshot.get("slice_coordinate_m")
     if requested_slice is not None and not math.isclose(
-        float(requested_slice), opened.support.slice_coordinate_m, rel_tol=1e-10,
+        float(requested_slice), support.slice_coordinate_m, rel_tol=1e-10,
         abs_tol=min(cell) * 1e-6,
     ):
         raise ValueError("Active slice_coordinate_m does not match selected grid layer")
-    if any(axes) and any(axes[i] and opened.support.period_vectors_uv_m[i] is None for i in range(2)):
+    if any(axes) and any(axes[i] and support.period_vectors_uv_m[i] is None for i in range(2)):
         raise ValueError("Periodic active snapshot requires physical period vectors")
-    src = _snapshot_identity(snapshot, opened.support)
+    arrays = {"latest_magnetization": mag}
+    if mask is not None:
+        arrays["active_mask"] = mask
+    src = _snapshot_identity(snapshot, support, arrays)
     def _iter() -> Iterator[TextureFrameV1]:
-        for f in opened:
-            yield TextureFrameV1.build(
-                sequence=int(snapshot.get("sequence", f.sequence)), magnetization=f.magnetization, support=f.support,
-                source_id=src.source_id, source_step=snapshot.get("step"),
-                source_time_s=f.source_time_s, time_kind=f.time_kind,
-                field_revision=snapshot.get("field_revision"), mesh_revision=snapshot.get("mesh_revision"),
-            )
-    return TextureFrameStream(source=src, support=opened.support, frame_count=1, _factory=_iter)
+        plane_arr = _extract_fdm_plane_from_zyxc(mag[0], support, resolved_layer)
+        yield TextureFrameV1.build(
+            sequence=int(snapshot.get("sequence", 0)), magnetization=plane_arr, support=support,
+            source_id=src.source_id, source_step=snapshot.get("step"),
+            source_time_s=time, time_kind=kind,
+            field_revision=snapshot.get("field_revision"), mesh_revision=snapshot.get("mesh_revision"),
+        )
+    return TextureFrameStream(source=src, support=support, frame_count=1, _factory=_iter)
 
 
 def _snapshot_period_vectors(snapshot: Mapping[str, Any]) -> tuple[tuple[float, float] | None, tuple[float, float] | None]:
@@ -1430,8 +1477,12 @@ def _snapshot_period_vectors(snapshot: Mapping[str, Any]) -> tuple[tuple[float, 
 def _open_active_fem_snapshot_frames(snapshot: Mapping[str, Any], **kwargs: Any) -> TextureFrameStream:
     """Cut the selected object from an explicit Tet4 P1 field."""
     from .support import build_fem_support_triangulation, cut_fem_p1_plane
-    for key in ("stage_id", "dataset"):
-        kwargs.pop(key, None)
+    requested_stage = kwargs.pop("stage_id", None)
+    requested_dataset = kwargs.pop("dataset", None)
+    if requested_stage is not None and requested_stage != snapshot.get("stage_id"):
+        raise ValueError("Active snapshot stage does not match the requested stage")
+    if requested_dataset is not None:
+        raise ValueError("Active snapshots do not expose a selectable dataset")
     if kwargs:
         raise ValueError(f"Unexpected active FEM snapshot overrides: {sorted(kwargs)}")
     axes = snapshot.get("periodic_axes")
@@ -1573,6 +1624,11 @@ def import_skyrmion_v1_report(
     if not isinstance(raw_samples, list):
         raise ValueError("skyrmion.v1 'samples' must be a list")
     time_kind = payload.get("time_kind", "physical_s")
+    # Older API clients used physical_time_s for an explicitly sampled clock.
+    if time_kind == "physical_time_s":
+        if not raw_samples or any(not isinstance(row, Mapping) or row.get("time_s") is None for row in raw_samples):
+            raise ValueError("physical_time_s requires explicit time_s for every sample")
+        time_kind = "physical_s"
     if time_kind not in ("physical_s", "assumed_1ps"):
         raise ValueError(f"Unsupported skyrmion.v1 time_kind: {time_kind!r}")
 
