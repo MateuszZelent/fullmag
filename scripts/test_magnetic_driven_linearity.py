@@ -1,5 +1,6 @@
 """Offline regression checks for two-amplitude driven diagnostics."""
 from pathlib import Path
+import json
 import sys
 import tempfile
 import unittest
@@ -85,6 +86,21 @@ class DrivenLinearityTests(unittest.TestCase):
                 for call in resolve.call_args_list:
                     self.assertEqual(call.kwargs["amplitude_b_mt"], .5)
                 self.assertEqual(spectra.call_args.kwargs["amplitude_b_t"], .5e-3)
+
+    def test_two_series_cli_records_missing_inputs_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "comparison.json"
+            args = ["compare", "--output", str(output)]
+            for name in ("high", "low"):
+                for kind in ("models", "activation", "local-results", "server-results"):
+                    args.extend([f"--{name}-{kind}-dir", root])
+            with patch.object(sys, "argv", args):
+                self.assertEqual(compare.main(), 2)
+                data = output.read_bytes()
+                self.assertEqual(json.loads(data)["status"], "not_verified")
+                with self.assertRaises(SystemExit):
+                    compare.main()
+                self.assertEqual(output.read_bytes(), data)
 
     def test_linear_and_nonlinear_complex_responses(self):
         high = cases()

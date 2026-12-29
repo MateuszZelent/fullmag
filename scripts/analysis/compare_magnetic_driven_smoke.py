@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 
 import numpy as np
 
@@ -117,7 +118,7 @@ def main():
         parser.error("Use a new output file and absolute server result roots without '..'")
     report = {"schema": "fullmag.magnetic_driven_linearity.v1", "sources": {}, "comparison": None}
     try:
-        cases, measurements = {}, {}
+        cases = {}
         for name, amplitude in (("high", 1.0), ("low", 0.5)):
             root = getattr(args, name + "_local_results_dir")
             server = getattr(args, name + "_server_results_dir")
