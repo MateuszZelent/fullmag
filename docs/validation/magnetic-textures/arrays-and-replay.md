@@ -60,6 +60,34 @@ przekazania pola do publikacji w API narastało do 104,67 s. Percentyl
 Ten pomiar dotyczy zapisu torów pod obciążeniem. Nie obejmuje czasu
 rysowania ani próby dla źródła dostarczającego 5 klatek/s.
 
+### Powtórzenie z poprawioną obsługą kolejki
+
+Dla wersji `dd4ec59fbb7a701ebd13d0918df55efae4503b34` powtórzono pełny
+przebieg okresowy. W skrypcie zmieniła się wyłącznie ścieżka zapisu.
+Po potwierdzeniu próbki proces od razu sprawdza następny zapis.
+Proces Pythona ponownie wykorzystuje geometrię po sprawdzeniu jej zgodności.
+Każdy krok nadal dostaje jawny stan śledzenia.
+
+| Przebieg | Źródło [kl./s] | Publikacja API [kl./s] | Odebrane podczas Solve | p50 [s] | p95 [s] | Maks. [s] |
+|---|---:|---:|---:|---:|---:|---:|
+| Pierwszy | 51,66 | 10,11 | 247 | 53,488 | 99,625 | 104,671 |
+| Powtórzenie | 53,58 | 10,62 | 274 | 49,804 | 95,026 | 99,700 |
+
+Czas liczono od przekazania próbki do publikacji w API. W obu próbach
+klient odebrał 1281 klatek bez luk. Położenia w komórce i po rozwinięciu,
+numery obrazu, czasy, promienie, prędkości, lokalne Q i kody jakości
+były identyczne we wszystkich 1281 chwilach. Ponownie 130 zapisanych pól
+dało zgodne położenia i Q bez utraty tożsamości. W obu próbach powstał
+jeden tor i jeden segment. Nie doliczamy drugiego pomiaru tego samego
+przypadku do 373 porównań z tabeli.
+
+Przepustowość publikacji wzrosła w tej parze pomiarów o około 5%.
+Przy dopływie ponad 50 klatek/s kolejka nadal narasta. Do bieżącej obserwacji
+na tym stanowisku trzeba dobrać rzadsze próbkowanie. Do pełnej analizy
+służą zachowane próbki, także te odebrane po zakończeniu symulacji.
+Pojedyncze powtórzenie przy innej prędkości źródła nie rozstrzyga
+o powtarzalnej poprawie wydajności.
+
 ## Identyfikatory prób z 29 grudnia 2026
 
 Dla sieci użyto solvera `6443287da50fb923be1ef5f5baf439b8d4e7dd74`.
@@ -71,6 +99,7 @@ i identyfikator biegu z obserwacjami.
 - Pełna sieć ma identyfikator `run-live-8f32af150957e34d71af2eb3d06b1616f870532cb9970d643a2b08851ec93bb7`.
 - Sieć z wakansem ma identyfikator `run-live-9343042cf003863dc6b7478095580ebc0fbbcf61cb0cc880b47803e8e481d887`.
 - Macierz wirów ma identyfikator `run-live-a9cc191e3d3427dc7589da21e6c15b4ac90d319ded5fe0d559b9cb68aa98dfe8`.
+- Powtórzenie po zmianie obsługi kolejki ma identyfikator `run-live-55d593046c1f73ccea4b0d41d48c7f3f28a4665e85931640f5c54ca578c78ec3`.
 - Ruch okresowy ma identyfikator `run-live-a07b25db28697655692be6b1c45565f8373daa2caf30f7735f1319dfcd24f439`.
 
 ## Odtworzenie
