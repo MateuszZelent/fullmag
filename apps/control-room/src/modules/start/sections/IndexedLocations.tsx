@@ -1,5 +1,6 @@
 "use client";
 
+import { RefreshWarning } from "../ui/RefreshWarning";
 import { FolderOpen, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
 import { useId, useState } from "react";
 
@@ -217,6 +218,9 @@ export function IndexedLocations({ workspace, onDirty }: IndexedLocationsProps) 
         <p className="fm-start-inspector__note">{roots.state.reason}</p>
       ) : null}
 
+      {roots.state.kind === "ready" && (
+        <RefreshWarning label="Could not refresh indexed locations." retry={roots.state.retry} />
+      )}
       {merge && served && revision && !saving ? (
         <div role="alert" className="fm-start-scan">
           <h3>Indexed locations changed elsewhere</h3>

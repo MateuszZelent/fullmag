@@ -4,21 +4,18 @@ import { useCallback, useMemo } from "react";
 
 import { useKernel } from "@/kernel/KernelContext";
 import type { WorkspaceRootWire } from "@/kernel/api/apiTypes";
+import { nextWorkspaceRevision, notifyWorkspacePeers, WORKSPACE_ROOTS_RESOURCE_KEY } from "@/kernel/resources/workspaceSync";
 import { useResource } from "@/kernel/resources/useResource";
 
 import {
   WORKSPACE_API_UNAVAILABLE,
-  WORKSPACE_RESOURCE_PREFIX,
-  WORKSPACE_ROOTS_RESOURCE_KEY,
   isRouteMissing,
-  useWorkspaceFocusRefetch,
-  nextWorkspaceRevision,
 } from "./useWorkspaceItems";
 import { parseApiRoots, type ApiWorkspaceRoot } from "./workspaceApiTypes";
 
 export type WorkspaceRootsState =
   | { readonly kind: "loading" }
-  | { readonly kind: "ready"; readonly revision: string; readonly roots: readonly ApiWorkspaceRoot[] }
+  | { readonly kind: "ready"; readonly retry?: () => void; readonly revision: string; readonly roots: readonly ApiWorkspaceRoot[] }
   | { readonly kind: "unavailable"; readonly reason: string }
   | { readonly kind: "error"; readonly message: string };
 
@@ -30,8 +27,7 @@ export interface WorkspaceRootsController {
 
 /**
  * The folders the backend scans for projects, scripts and result folders.
- * Reads go through the resource layer; a save invalidates the `workspace:`
- * prefix so the list re-reads once the roots changed.
+ * Save against the revision captured when editing started.
  */
 export function useWorkspaceRoots(): WorkspaceRootsController {
   const { api, resources } = useKernel();
@@ -54,17 +50,20 @@ export function useWorkspaceRoots(): WorkspaceRootsController {
   });
 
   const { refetch } = resource;
-  useWorkspaceFocusRefetch(refetch, true);
 
   const state = useMemo<WorkspaceRootsState>(() => {
-    if (resource.data) return { kind: "ready", ...resource.data };
+    if (resource.data) return {
+      kind: "ready",
+      ...(resource.refreshError || resource.error ? { retry: refetch } : {}),
+      ...resource.data,
+    };
     if (resource.status === "error" && resource.error) {
       return isRouteMissing(resource.error)
         ? { kind: "unavailable", reason: WORKSPACE_API_UNAVAILABLE }
         : { kind: "error", message: resource.error.message };
     }
     return { kind: "loading" };
-  }, [resource.data, resource.error, resource.status]);
+  }, [resource.data, resource.error, resource.refreshError, resource.status, refetch]);
 
   const save = useCallback(
     async (roots: readonly ApiWorkspaceRoot[], expectedRevision: string): Promise<string | null> => {
@@ -82,7 +81,8 @@ export function useWorkspaceRoots(): WorkspaceRootsController {
         }
         return `Could not save the locations: ${error instanceof Error ? error.message : String(error)}`;
       }
-      resources.invalidatePrefix(WORKSPACE_RESOURCE_PREFIX, nextWorkspaceRevision());
+      resources.invalidate(WORKSPACE_ROOTS_RESOURCE_KEY, nextWorkspaceRevision());
+      notifyWorkspacePeers(api, "roots");
       return null;
     },
     [api, resources, refetch],

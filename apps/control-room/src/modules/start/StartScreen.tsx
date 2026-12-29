@@ -1,5 +1,6 @@
 "use client";
 
+import { RefreshWarning } from "./ui/RefreshWarning";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { ANALYZE_VIEWPORT_MODULE_ID } from "@/kernel/analysis";
@@ -957,6 +958,15 @@ export function StartScreen({ kernel }: ModuleProps) {
         section={section}
       />
       <main className="fm-start__content" id="fm-main-content" ref={mainRef} tabIndex={-1}>
+        {workspaceApi.state.kind === "ready" && workspaceApi.state.refreshFailed && (
+          <RefreshWarning label="Could not refresh recent items. Showing the last list." retry={workspaceApi.refresh} />
+        )}
+        {showInspector && itemDetail.kind === "ready" && (
+          <RefreshWarning label="Could not refresh item details." retry={itemDetail.retry} />
+        )}
+        {showInspector && itemDetail.kind === "unavailable" && itemDetail.retry && (
+          <RefreshWarning label={itemDetail.reason} retry={() => { workspaceApi.refresh(); itemDetail.retry?.(); }} />
+        )}
         {isCompact && showInspector ? (
           <div className="fm-start__details-action">
             <SheetTrigger asChild>
