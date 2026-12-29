@@ -947,7 +947,7 @@ def _render_nonlinear_dynamics_figure(
         )
     elif parameter_series is not None:
         labels = [c.case_id for c in parameter_series.valid_cases]
-        q_vals = [c.q_top if c.q_top is not None else 0.0 for c in parameter_series.valid_cases]
+        q_vals = [c.q_top if c.q_top is not None else math.nan for c in parameter_series.valid_cases]
         ax2.bar(range(len(labels)), q_vals, color=pal.mpl_accent3)
         ax2.set_xticks(range(len(labels)))
         ax2.set_xticklabels(labels, rotation=20, fontsize=7.5)

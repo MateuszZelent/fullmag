@@ -50,14 +50,74 @@ def _plot(samples, modes, palette):
             # Never join samples across an explicit gap or a segment boundary.
             for _, group in itertools.groupby(enumerate(rows), lambda pair: pair[1].get("sequence", pair[0]) - pair[0]):
                 part = [s for _, s in group]
-                ax.plot([s["source_time_s"] * 1e9 for s in part],
-                        [s["unwrapped_m"][0] * 1e9 for s in part],
-                        marker=".", linewidth=1.5, label=f"{track_id} {segment}")
+                ts = [s["source_time_s"] * 1e9 for s in part]
+                for index, name in enumerate(("u", "v")):
+                    ax.plot(ts, [s["unwrapped_m"][index] * 1e9 for s in part],
+                            marker=".", linewidth=1.5, linestyle="--" if index else "-",
+                            label=f"{track_id} {segment} · {name}")
         ax.set_xlabel("Time (ns)")
-        ax.set_ylabel("Unwrapped position u (nm)")
+        ax.set_ylabel("Unwrapped position (nm)")
         if 0 < len(ax.lines) <= 8:
             ax.legend(fontsize=8, loc="best")
     return ppt._finalize_png(fig, palette, 160)
+
+
+def _domain_plots(summary, palette):
+    """Render only source measurements. Missing frequency bins break the line."""
+    figure, _ = ppt._require_matplotlib()
+    def axes():
+        fig = figure(figsize=(10.2, 4.4), constrained_layout=True)
+        ax = fig.subplots()
+        ppt._style_ax(ax, palette)
+        return fig, ax
+
+    positions = summary.get("positions_m")
+    if positions:
+        coordination = summary.get("coordination_numbers")
+        if coordination is None or len(coordination) != len(positions):
+            raise ValueError("Site coordination must match the measured positions")
+        fig, ax = axes()
+        points = ax.scatter([p[0] * 1e9 for p in positions], [p[1] * 1e9 for p in positions],
+                            c=coordination, cmap="viridis", s=32)
+        fig.colorbar(points, ax=ax, label="Neighbours")
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.set(xlabel="u (nm)", ylabel="v (nm)")
+        yield "Lattice coordination", "lattice", ppt._finalize_png(fig, palette, 160)
+    ts = summary.get("times_s")
+    if ts:
+        curves = []
+        if summary.get("drift_m"):
+            curves.extend((label, [row[i] for row in summary["drift_m"]])
+                          for i, label in enumerate(("Drift u", "Drift v")))
+        for key, label in (("s_m", "Along the guide"), ("u_m", "Across the guide")):
+            if summary.get(key):
+                curves.append((label, summary[key]))
+        if curves:
+            fig, ax = axes()
+            for label, series in curves:
+                ax.plot([t * 1e9 for t in ts], [v * 1e9 if v is not None else math.nan for v in series],
+                        label=label, linewidth=1.5, marker=".")
+            ax.set(xlabel="Time (ns)", ylabel="Position or displacement (nm)")
+            ax.legend(loc="best")
+            yield "Motion in local coordinates", "transport", ppt._finalize_png(fig, palette, 160)
+    scattering = summary.get("scattering") or {}
+    frequencies = scattering.get("frequencies_hz")
+    if frequencies:
+        for keys, label, slot in (
+            (("transmission_power", "reflection_power"), "Calibrated power ratio", "power"),
+            (("relative_phase_shift_rad",), "Relative phase (rad)", "phase"),
+        ):
+            series = [(k, scattering.get(k)) for k in keys]
+            series = [(k, values) for k, values in series if values and any(v is not None for v in values)]
+            if not series:
+                continue
+            fig, ax = axes()
+            for k, values in series:
+                ax.plot([f * 1e-9 for f in frequencies], [v if v is not None else math.nan for v in values],
+                        label=k.replace("_", " "), marker=".")
+            ax.set(xlabel="Frequency (GHz)", ylabel=label)
+            ax.legend(loc="best")
+            yield label, slot, ppt._finalize_png(fig, palette, 160)
 
 
 def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
@@ -78,6 +138,20 @@ def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
         modes = [m for m in modes if m["mode_id"] in selected]
         if {m["mode_id"] for m in modes} != selected:
             raise ValueError("Requested modes are absent from this result")
+    comparisons = spec.get("comparison_results") or []
+    comparands = []
+    observed = {identity}
+    for ref in comparisons:
+        ref_id = ref.get("result_id")
+        if not ref_id or ref_id in observed or ref.get("completeness", {}).get("is_complete") is not True:
+            raise ValueError("Comparison requires distinct, completed result IDs")
+        if ref.get("operation") != manifest.get("operation") or ref.get("algorithm_version") != manifest.get("algorithm_version"):
+            raise ValueError("Comparison requires the same operation and algorithm")
+        for key in ("plane", "normal", "u_axis", "v_axis", "periodic_axes", "method_id"):
+            if (ref.get("support") or {}).get(key) != (manifest.get("support") or {}).get(key):
+                raise ValueError(f"Incompatible measurement support for comparison: {key}")
+        observed.add(ref_id)
+        comparands.append(ref)
     sections = {_SECTIONS.get(s, s) for s in (spec.get("include_sections") or ppt.ALL_SECTIONS_ORDERED)}
     if not sections.issubset(ppt.ALL_SECTIONS_ORDERED):
         raise ValueError("Unknown report section")
@@ -103,6 +177,8 @@ def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
             "result_id": identity, "source": source, "operation": manifest.get("operation", summary.get("operation")),
             "cache_key": manifest.get("cache_key"), "algorithm_version": manifest.get("algorithm_version"),
             "provenance": provenance, "python_script": provenance.get("python_script"),
+            "comparison_sources": [{"result_id": m["result_id"], "source": m["source"]} for m in comparands],
+            "protocol": summary.get("protocol_provenance"),
             "selected_mode_ids": sorted(selected), "completeness": completeness, "plot_provenance": [],
         }
         slides.append(page)
@@ -166,14 +242,24 @@ def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
                   [f"{k}    {v}" for k, v in m.items() if isinstance(v, (int, float, str))][:12])
     if "nonlinear_dynamics" in sections:
         if samples:
-            image(slide("nonlinear_dynamics", "Motion along the first in-plane axis"),
+            image(slide("nonlinear_dynamics", "Motion in the measurement plane"),
                   _plot(samples, [], palette), "data_render", "trajectory")
+        for heading, slot, graphic in _domain_plots(summary, palette):
+            image(slide("nonlinear_dynamics", heading), graphic, "data_render", slot)
+        if comparands:
+            tables("nonlinear_dynamics", "Measurement coverage by result",
+                   ["Result ID", "Frames", "Tracks", "Detections", "Events"],
+                   [[str(m["result_id"]), _number(m["completeness"].get("recorded_sample_count")),
+                     _number(m.get("track_count")), _number(m.get("detection_count")), _number(m.get("event_count"))]
+                    for m in [manifest, *comparands]])
         metrics = []
         for domain in (summary, manifest.get("thiele_fit"), manifest.get("bicoherence_3ms")):
             for k, v in (domain or {}).items():
                 if isinstance(v, (int, float, str)) and k not in ("operation", "schema_version"):
                     metrics.append([k, str(v)])
         tables("nonlinear_dynamics", "Analysis results", ["Observable (SI unless specified)", "Value"], metrics)
+    elif comparands:
+        raise ValueError("Include the dynamics section for comparisons")
     if "limitations_bibliography" in sections:
         slide("limitations_bibliography", "Measurement limits and references",
               [*warnings[:5], "Only quantities present in the selected result are included.",

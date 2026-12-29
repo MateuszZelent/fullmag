@@ -75,3 +75,33 @@ def test_trajectory_report_includes_exact_ui_capture(tmp_path: Path):
     })
     assert result["data_render_count"] == result["ui_capture_count"] == 1
     assert shot in _slides(path)[1]
+
+
+def test_specialized_charts_and_result_comparison_require_matching_evidence(tmp_path: Path):
+    doc = {"result_id": "primary", "source": {"source_id": "control"}, "operation": "waveguide",
+           "support": {"plane": "xy"}, "algorithm_version": "v2",
+           "completeness": {"is_complete": True, "recorded_sample_count": 3},
+           "summary": {"operation": "waveguide", "s_m": [0., 1e-9, 2e-9],
+                       "times_s": [0., 1e-9, 2e-9], "u_m": [0., None, 1e-9],
+                       "scattering": {"frequencies_hz": [4e9, 5e9, 6e9],
+                                      "transmission_power": [0.8, None, 0.6],
+                                      "relative_phase_shift_rad": [0.33, None, 0.9]}}}
+    second = {**doc, "result_id": "matched-reference"}
+    path = tmp_path / "compare.pptx"
+    spec = dict(manifest=doc, output_path=str(path), include_sections=["waveguide"])
+    for other in (doc, {**second, "operation": "track"},
+                  {**second, "support": {"plane": "xz"}}, {**second, "completeness": {"is_complete": False}}):
+        with pytest.raises(ValueError):
+            export_texture_report({**spec, "comparison_results": [other]})
+        assert not path.exists()
+    receipt = export_texture_report({**spec, "comparison_results": [second]})
+    assert receipt["data_render_count"] == 3
+    assert b"matched-reference" in _slides(path)[0]
+
+
+def test_requested_lattice_coordinates_are_rendered(tmp_path: Path):
+    result = export_texture_report({
+        "analysis_id": "lattice", "include_sections": ["lattice"], "output_path": str(tmp_path / "sites.pptx"),
+        "summary": {"positions_m": [[0., 1e-9], [1e-9, 2e-9]], "coordination_numbers": [1, 1]},
+    })
+    assert result["data_render_count"] == 1
