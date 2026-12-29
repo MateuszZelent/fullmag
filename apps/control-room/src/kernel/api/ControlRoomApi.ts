@@ -7944,7 +7944,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    if (options.keepalive) {
+    if (options.keepalive && path === VISUALIZATION_STATE_PATH && !params) {
       return this.patchJsonKeepalive<TResponse, TBody>(path, body, options);
     }
     const result = await this.transport.PATCH(this.rewritePath(path, options.sessionId) as never, {

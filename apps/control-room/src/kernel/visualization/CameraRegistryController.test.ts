@@ -471,6 +471,37 @@ describe("CameraRegistryController", () => {
     controller.stop();
   });
 
+  it("supersedes a pending write even when the camera returned to its original pose", async () => {
+    const calls: Array<{ signal?: AbortSignal; keepalive?: boolean }> = [];
+    let finishFirst!: (state: VisualizationStateResource) => void;
+    const first = new Promise<VisualizationStateResource>((resolve) => { finishFirst = resolve; });
+    const initial = camera({ position: [1, 1, 1] });
+    const moved = camera({ position: [2, 2, 2] });
+    const controller = new CameraRegistryController({
+      api: { patch: async (body, options) => {
+        calls.push(options ?? {});
+        if (calls.length === 1) return first;
+        return visualizationState(3, camera(body.camera ?? {}));
+      } },
+      idleFlushMs: null,
+    });
+    controller.setSessionScopeKey("session=a");
+    controller.observeRemoteState(visualizationState(1, initial));
+    controller.patchCamera(moved);
+    const older = controller.flushDue("idle");
+    controller.patchCamera(initial);
+    controller.observeRemoteState(visualizationState(1, initial));
+    const leaving = controller.flushDue("visibilitychange");
+    void controller.flushDue("pagehide");
+    expect(calls).toHaveLength(2);
+    expect(calls[0].signal?.aborted).toBe(true);
+    expect(calls[1].keepalive).toBe(true);
+    await leaving;
+    finishFirst(visualizationState(4, moved));
+    await older;
+    expect(controller.getSnapshot()).toMatchObject({ camera: initial, dirty: false, lastRemoteRevision: 3 });
+  });
+
   it("suppresses visualization invalidation for its own camera sync revision", async () => {
     const { controller } = createController({
       patch: vi.fn(async (nextPatch: VisualizationStatePatch) =>

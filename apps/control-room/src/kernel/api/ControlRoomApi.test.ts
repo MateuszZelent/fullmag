@@ -1297,6 +1297,19 @@ describe("ControlRoomApi", () => {
     await expect(saved).resolves.toEqual({ revision: 7 });
   });
 
+  it("keeps parameterized model PATCHes on the generated transport", async () => {
+    const requests: string[] = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (url) => {
+        requests.push(String(url));
+        return jsonResponse({ revision: 3 });
+      },
+    });
+    await api.model.patchObject("free layer", { base_revision: 2, name: "Film" }, { keepalive: true });
+    expect(requests).toEqual(["http://127.0.0.1:8765/v2/sessions/current/model/objects/free%20layer"]);
+  });
+
   it("reports the API error of a rejected keepalive PATCH", async () => {
     const api = new ControlRoomApi({
       baseUrl: "http://127.0.0.1:8765",
