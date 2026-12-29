@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, type ReactElement } from "react";
+import { act, StrictMode, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -162,11 +162,12 @@ describe("SpatialModeViewerPane phase playback", () => {
     mode: "2d" | "3d" | "compare-ab",
     phaseClock?: AnalysisFieldOverlayPhaseClock,
     fieldRef: ActiveResultFieldRef = FIELD_REF,
+    strictStore?: ReturnType<typeof createAnalysisContextStore>,
   ) {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
-    const store = createAnalysisContextStore();
+    const store = strictStore ?? createAnalysisContextStore();
     store.patchSpatialVisualization({ component: "x" });
     const element: ReactElement = (
       <SpatialModeViewerPane
@@ -179,7 +180,7 @@ describe("SpatialModeViewerPane phase playback", () => {
         store={store}
       />
     );
-    act(() => root.render(element));
+    act(() => root.render(strictStore ? <StrictMode>{element}</StrictMode> : element));
     cleanups.push(() => {
       act(() => root.unmount());
       container.remove();
@@ -227,6 +228,18 @@ describe("SpatialModeViewerPane phase playback", () => {
     const phase = Number(slider(container).value);
     expect(phase).toBeGreaterThan(1);
     expect(probes.planar.at(-1)!.scalar[0]).toBeCloseTo(Math.cos(phase), 5);
+  });
+
+  it("switches from amplitude to phasor only once when playback starts in StrictMode", () => {
+    const store = createAnalysisContextStore();
+    const update = vi.spyOn(store, "setActiveResultFieldRef");
+    const container = mount("3d", undefined, { ...FIELD_REF, representation: "amplitude" }, store);
+    update.mockClear();
+    play(container);
+    expect(update).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ representation: "phasor" }));
+    playFrames(20);
+    expect(probes.volume.at(-1)!.scalarValues[0]).toBeLessThan(0.5);
+    expect(update).toHaveBeenCalledTimes(1);
   });
 
   it("animates the 3D field without rendering the pane", () => {
