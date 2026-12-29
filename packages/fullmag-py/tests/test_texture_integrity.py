@@ -36,18 +36,19 @@ def test_publication_failure_restores_previous_result(tmp_path: Path, monkeypatc
     out = tmp_path / "result.textures.zarr"
     track_textures(_stream(field), output_path=out)
     before = load_texture_result(out)
-    real_replace = os.replace
+    from fullmag.analysis.textures import storage
+    real_rename = storage._rename_atomic
 
-    def fail_publish(src, dst):
-        if Path(dst) == out and ".staging." in Path(src).name:
+    def fail_publish(parent_fd, src, dst, *, exchange):
+        if exchange:
             raise OSError("injected publication failure")
-        return real_replace(src, dst)
+        return real_rename(parent_fd, src, dst, exchange=exchange)
 
-    monkeypatch.setattr(os, "replace", fail_publish)
+    monkeypatch.setattr(storage, "_rename_atomic", fail_publish)
     with pytest.raises(OSError, match="injected"):
         track_textures(_stream(field), output_path=out)
     assert load_texture_result(out).data_hashes == before.data_hashes
-    assert not list(tmp_path.glob(".*.old.*"))
+    assert not list(tmp_path.glob(".*.staging.*"))
     with pytest.raises(ValueError):
         resolve_textures_output_path(out / "input.zarr", tmp_path)
     other = tmp_path / "unrelated"
@@ -226,3 +227,111 @@ def test_active_fem_selects_only_owned_tetrahedra():
         open_texture_source({**snapshot, "object_id": "absent"})
     with pytest.raises(ValueError, match="element_object_ids"):
         open_texture_source({k: v for k, v in snapshot.items() if k != "element_object_ids"})
+
+
+def _publication_field():
+    field = np.zeros((2, 1, 8, 8, 3))
+    field[..., 2] = 1
+    return field
+
+
+def test_replaced_output_is_preserved_after_writer_initialization(tmp_path, monkeypatch):
+    from fullmag.analysis.textures import storage
+    field = _publication_field()
+    out = tmp_path / "result.textures.zarr"
+    track_textures(_stream(field), output_path=out)
+    saved = tmp_path / "original"
+    publish = storage.IncrementalTextureStore._publish_staging
+
+    def replace_before_publish(writer):
+        out.rename(saved)
+        out.mkdir()
+        (out / "foreign").write_text("keep")
+        return publish(writer)
+
+    monkeypatch.setattr(storage.IncrementalTextureStore, "_publish_staging", replace_before_publish)
+    with pytest.raises(ValueError, match="output directory changed"):
+        track_textures(_stream(field), output_path=out)
+    assert (out / "foreign").read_text() == "keep"
+    assert load_texture_result(saved).complete
+
+
+def test_replaced_staging_is_never_deleted(tmp_path, monkeypatch):
+    from fullmag.analysis.textures import storage
+    out = tmp_path / "result.textures.zarr"
+    stage = []
+    saved = tmp_path / "original-stage"
+    publish = storage.IncrementalTextureStore._publish_staging
+
+    def replace_before_publish(writer):
+        stage.append(writer._work_path)
+        writer._work_path.rename(saved)
+        writer._work_path.mkdir()
+        (writer._work_path / "foreign").write_text("keep")
+        return publish(writer)
+
+    monkeypatch.setattr(storage.IncrementalTextureStore, "_publish_staging", replace_before_publish)
+    with pytest.warns(RuntimeWarning, match="Preserving texture directory"):
+        with pytest.raises(ValueError, match="staging directory changed"):
+            track_textures(_stream(_publication_field()), output_path=out)
+    assert (stage[0] / "foreign").read_text() == "keep"
+    assert saved.is_dir()
+    assert not out.exists()
+
+
+@pytest.mark.skipif(not __import__("sys").platform.startswith("linux"), reason="Linux renameat2")
+def test_exchange_race_restores_displaced_foreign_directory(tmp_path, monkeypatch):
+    from fullmag.analysis.textures import storage
+    out = tmp_path / "result.textures.zarr"
+    field = _publication_field()
+    track_textures(_stream(field), output_path=out)
+    saved = tmp_path / "original"
+    rename = storage._rename_atomic
+    raced = False
+
+    def race(parent_fd, src, dst, *, exchange):
+        nonlocal raced
+        if exchange and not raced:
+            raced = True
+            out.rename(saved)
+            out.mkdir()
+            (out / "foreign").write_text("keep")
+        return rename(parent_fd, src, dst, exchange=exchange)
+
+    monkeypatch.setattr(storage, "_rename_atomic", race)
+    with pytest.raises(ValueError, match="changed during atomic publication"):
+        track_textures(_stream(field), output_path=out)
+    assert (out / "foreign").read_text() == "keep"
+    assert load_texture_result(saved).complete
+
+
+@pytest.mark.skipif(not hasattr(os, "fork") or not __import__("sys").platform.startswith("linux"),
+                    reason="Linux fork and renameat2")
+def test_sigkill_after_exchange_keeps_published_and_previous_results(tmp_path):
+    import signal
+    from fullmag.analysis.textures import storage
+    out = tmp_path / "result.textures.zarr"
+    field = _publication_field()
+    track_textures(_stream(field), output_path=out)
+    pid = os.fork()
+    if pid == 0:
+        rename = storage._rename_atomic
+
+        def kill_after_exchange(parent_fd, src, dst, *, exchange):
+            rename(parent_fd, src, dst, exchange=exchange)
+            if exchange:
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        storage._rename_atomic = kill_after_exchange
+        try:
+            track_textures(_stream(field, times=[5e-9, 6e-9]), output_path=out)
+        except BaseException:
+            os._exit(90)
+        os._exit(91)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+    published = load_texture_result(out)
+    assert published.complete and published.frame_summaries[0].time_s == pytest.approx(5e-9)
+    previous = list(tmp_path.glob(".*.staging.*"))
+    assert len(previous) == 1
+    assert load_texture_result(previous[0]).frame_summaries[0].time_s == 0

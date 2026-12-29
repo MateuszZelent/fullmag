@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
+import sys
+import warnings
+from contextlib import contextmanager
 from uuid import uuid4
 from typing import Any, Mapping, Sequence
 
@@ -53,6 +59,8 @@ def resolve_textures_output_path(
     src_resolved = _validate_safe_path(source_path, role="source") if source_path is not None else None
 
     if output_path is not None:
+        if Path(output_path).is_symlink():
+            raise ValueError(f"Refusing symbolic link output path: {output_path}")
         out_resolved = _validate_safe_path(output_path, role="output")
     else:
         if src_resolved is None:
@@ -64,7 +72,10 @@ def resolve_textures_output_path(
                 break
         else:
             stem = src_resolved.stem
-        out_resolved = (src_resolved.parent / f"{stem}.textures.zarr").resolve()
+        candidate = src_resolved.parent / f"{stem}.textures.zarr"
+        if candidate.is_symlink():
+            raise ValueError(f"Refusing symbolic link output path: {candidate}")
+        out_resolved = candidate.resolve()
 
     if src_resolved is not None:
         if (out_resolved == src_resolved or src_resolved in out_resolved.parents
@@ -73,6 +84,114 @@ def resolve_textures_output_path(
                 f"Refusing to write texture analysis inside source archive {src_resolved}"
             )
     return out_resolved
+
+
+_DirectoryIdentity = tuple[int, int]
+
+
+def _directory_identity(info: os.stat_result) -> _DirectoryIdentity:
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Expected a directory without a symbolic link")
+    return (info.st_dev, info.st_ino)
+
+
+def _path_identity(path: Path) -> _DirectoryIdentity | None:
+    try:
+        return _directory_identity(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
+def _entry_identity(parent_fd: int | None, path: Path) -> _DirectoryIdentity | None:
+    try:
+        info = (os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                if parent_fd is not None else path.lstat())
+        return (info.st_dev, info.st_ino)
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def _owned_parent(path: Path, expected: _DirectoryIdentity):
+    """Anchor operations to the directory originally selected by the writer."""
+    if os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if _directory_identity(os.fstat(fd)) != expected:
+                raise ValueError("Texture output parent changed during analysis")
+            yield fd
+        finally:
+            os.close(fd)
+    else:
+        if _path_identity(path) != expected:
+            raise ValueError("Texture output parent changed during analysis")
+        yield None
+
+
+def _rename_atomic(parent_fd: int | None, source: Path, destination: Path, *, exchange: bool) -> None:
+    """Never emulate exchange with a sequence of renames."""
+    if sys.platform.startswith("linux") and parent_fd is not None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        rename = getattr(libc, "renameat2", None)
+        if rename is None:
+            raise OSError(errno.ENOTSUP, "Atomic directory publication requires renameat2")
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        # Linux RENAME_EXCHANGE and RENAME_NOREPLACE.
+        flags = 2 if exchange else 1
+        if rename(parent_fd, os.fsencode(source.name), parent_fd, os.fsencode(destination.name), flags):
+            code = ctypes.get_errno()
+            raise OSError(code, f"Atomic texture publication failed: {os.strerror(code)}")
+        return
+    if os.name == "nt" and parent_fd is None and not exchange:
+        # Windows rename fails if the destination already exists.
+        os.rename(source, destination)
+        return
+    raise OSError(errno.ENOTSUP, "Atomic texture directory exchange is unavailable on this platform")
+
+
+def _remove_directory_contents(fd: int) -> None:
+    """Remove entries through an opened directory, never following links."""
+    for name in os.listdir(fd):
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                if _directory_identity(os.fstat(child)) != _directory_identity(info):
+                    raise ValueError("Texture directory changed during cleanup")
+                _remove_directory_contents(child)
+                current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if _directory_identity(current) != _directory_identity(info):
+                    raise ValueError("Texture directory changed during cleanup")
+                os.rmdir(name, dir_fd=fd)
+            finally:
+                os.close(child)
+        else:
+            os.unlink(name, dir_fd=fd)
+
+
+def _remove_owned_directory(parent_fd: int | None, path: Path, expected: _DirectoryIdentity) -> None:
+    """Preserve any unexpected directory and leave it available for inspection."""
+    try:
+        if parent_fd is None or not hasattr(os, "O_NOFOLLOW"):
+            raise OSError(errno.ENOTSUP, "Safe directory cleanup is unavailable")
+        fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            if _directory_identity(os.fstat(fd)) != expected:
+                raise ValueError("Texture directory changed before cleanup")
+            _remove_directory_contents(fd)
+            if _entry_identity(parent_fd, path) != expected:
+                raise ValueError("Texture directory changed during cleanup")
+            os.rmdir(path.name, dir_fd=parent_fd)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        warnings.warn(f"Preserving texture directory {path}: {exc}", RuntimeWarning, stacklevel=2)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -148,9 +267,14 @@ class IncrementalTextureStore:
         self.config = config
         self.provenance = dict(provenance or {})
 
-        # Never replace an unrelated file or directory, even with an explicit output path.
+        # Capture the identity before reading the result, and check it again
+        # before publication. Concurrent writers must not replace each other.
+        self.final_path.parent.mkdir(parents=True, exist_ok=True)
+        self._parent_identity = _directory_identity(self.final_path.parent.lstat())
+        self._final_identity = _path_identity(self.final_path)
+        self._existing_analysis_id = None
         has_existing_complete = False
-        if self.final_path.exists():
+        if self._final_identity is not None:
             if not self.final_path.is_dir():
                 raise ValueError(f"Refusing to replace non-result path {self.final_path}")
             try:
@@ -158,6 +282,9 @@ class IncrementalTextureStore:
                 if existing_grp.attrs.get("schema") != TEXTURE_SCHEMA_V1:
                     raise ValueError("not a magnetic texture result")
                 has_existing_complete = bool(existing_grp.attrs.get("complete") is True)
+                self._existing_analysis_id = existing_grp.attrs.get("analysis_id")
+                if _path_identity(self.final_path) != self._final_identity:
+                    raise ValueError("Texture result changed while opening")
             except Exception as exc:
                 raise ValueError(f"Refusing to replace non-result directory {self.final_path}") from exc
 
@@ -170,21 +297,31 @@ class IncrementalTextureStore:
 
         self._work_path = self.final_path.parent / f".{self.final_path.name}.staging.{uuid4().hex}"
         self._using_staging = True
-        if resume:
-            if not self.final_path.exists() or has_existing_complete:
-                raise ValueError("Resume requires an existing incomplete texture result")
-            # Resume into a private copy so a crash cannot damage the published checkpoint.
-            shutil.copytree(self.final_path, self._work_path)
-            try:
+        if resume and (self._final_identity is None or has_existing_complete):
+            raise ValueError("Resume requires an existing incomplete texture result")
+        with _owned_parent(self.final_path.parent, self._parent_identity) as parent_fd:
+            if parent_fd is None:
+                self._work_path.mkdir(mode=0o700)
+            else:
+                os.mkdir(self._work_path.name, mode=0o700, dir_fd=parent_fd)
+            self._work_identity = _entry_identity(parent_fd, self._work_path)
+        assert self._work_identity is not None
+        try:
+            if resume:
+                # A crash while copying or writing cannot damage the published checkpoint.
+                shutil.copytree(self.final_path, self._work_path, dirs_exist_ok=True, symlinks=True)
+                for root, dirs, files in os.walk(self._work_path, followlinks=False):
+                    if any((Path(root) / name).is_symlink() for name in dirs + files):
+                        raise ValueError("Refusing symbolic links in a texture checkpoint")
                 self._load_checkpoint()
-            except Exception:
-                self.abort_staging()
-                raise
-        else:
-            self._init_store()
+            else:
+                self._init_store()
+        except BaseException:
+            self.abort_staging()
+            raise
 
     def _init_store(self) -> None:
-        root = _require_zarr().open_group(str(self._work_path), mode="w")
+        root = _require_zarr().open_group(str(self._work_path), mode="a")
         root.attrs.update(
             {
                 "schema": TEXTURE_SCHEMA_V1,
@@ -268,23 +405,38 @@ class IncrementalTextureStore:
         self._flush_tables(tracker_state=tracker_state, complete=False)
 
     def _publish_staging(self) -> None:
-        """Publish the new directory, restoring the old result if the rename fails."""
-        backup = self.final_path.parent / f".{self.final_path.name}.old.{uuid4().hex}"
-        moved_old = False
-        if self.final_path.exists():
-            os.replace(self.final_path, backup)
-            moved_old = True
-        try:
-            os.replace(self._work_path, self.final_path)
-        except BaseException:
-            if moved_old:
-                # A failed restore leaves the backup intact for recovery.
-                os.replace(backup, self.final_path)
-            raise
-        self._using_staging = False
-        self._work_path = self.final_path
-        if moved_old:
-            shutil.rmtree(backup)
+        """Atomically publish or leave both directories intact on failure."""
+        with _owned_parent(self.final_path.parent, self._parent_identity) as parent_fd:
+            if _entry_identity(parent_fd, self._work_path) != self._work_identity:
+                raise ValueError("Texture staging directory changed before publication")
+            if _entry_identity(parent_fd, self.final_path) != self._final_identity:
+                raise ValueError("Texture output directory changed before publication")
+            if self._final_identity is not None:
+                existing = _require_zarr().open_group(str(self.final_path), mode="r")
+                if (existing.attrs.get("schema") != TEXTURE_SCHEMA_V1
+                        or existing.attrs.get("analysis_id") != self._existing_analysis_id
+                        or _entry_identity(parent_fd, self.final_path) != self._final_identity):
+                    raise ValueError("Texture output ownership changed before publication")
+            _rename_atomic(parent_fd, self._work_path, self.final_path,
+                           exchange=self._final_identity is not None)
+            # If a non-cooperating process replaced the destination between the
+            # check and exchange, retain its directory and try to restore it.
+            published = _entry_identity(parent_fd, self.final_path)
+            displaced = _entry_identity(parent_fd, self._work_path)
+            if published != self._work_identity or displaced != self._final_identity:
+                if (self._final_identity is not None and published is not None and displaced is not None
+                        and (published == self._work_identity or displaced == self._final_identity)
+                        and _entry_identity(parent_fd, self.final_path) == published
+                        and _entry_identity(parent_fd, self._work_path) == displaced):
+                    _rename_atomic(parent_fd, self._work_path, self.final_path, exchange=True)
+                raise ValueError("Texture output changed during atomic publication")
+            old_path = self._work_path
+            self._using_staging = False
+            self._work_path = self.final_path
+            if parent_fd is not None:
+                os.fsync(parent_fd)
+            if self._final_identity is not None:
+                _remove_owned_directory(parent_fd, old_path, self._final_identity)
 
     def finalize(self, *, tracker_state: TextureTrackerState | None = None, complete: bool = True) -> TextureResultV1:
         """Write the final manifest and publish without losing the previous result on failure."""
@@ -294,9 +446,14 @@ class IncrementalTextureStore:
         return result.with_store_path(self.final_path)
 
     def abort_staging(self) -> None:
-        """Remove only this writer's private staging directory."""
-        if self._using_staging and self._work_path.exists():
-            shutil.rmtree(self._work_path, ignore_errors=True)
+        """Remove only the directory created by this writer."""
+        if self._using_staging:
+            try:
+                with _owned_parent(self.final_path.parent, self._parent_identity) as parent_fd:
+                    _remove_owned_directory(parent_fd, self._work_path, self._work_identity)
+            except (OSError, ValueError) as exc:
+                warnings.warn(f"Preserving texture staging directory {self._work_path}: {exc}",
+                              RuntimeWarning, stacklevel=2)
 
     def persist_checkpoint_for_resume(self) -> Path:
         """Publish an incomplete checkpoint without replacing a completed result."""
