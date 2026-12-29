@@ -29,6 +29,8 @@ import {
 } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
+import { publishTextureOverlaySelection } from "@/kernel/resources/textureInteraction";
+import { projectTextureOverlayToPlane, texturePlaneCoordinate } from "@/shared/domain/analysis/textureSpatialGeometry";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import {
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
@@ -647,6 +649,31 @@ export function SpatialModeViewerPane({
     }
   }
 
+  const appliedTexturePlaneKey = useRef<string | null>(null);
+  useEffect(() => {
+    const key = effectiveOverlaySpec?.interactionKey;
+    if (!key) { appliedTexturePlaneKey.current = null; return; }
+    if (appliedTexturePlaneKey.current === key || !primaryResolved.data ||
+        primaryRef?.sourceId !== effectiveOverlaySpec?.sourceId || !effectiveOverlaySpec) return;
+    appliedTexturePlaneKey.current = key;
+    const support = effectiveOverlaySpec.support;
+    const coordinate = texturePlaneCoordinate(support);
+    const field = primaryResolved.data;
+    const axis = support.plane === "xy" ? 2 : support.plane === "xz" ? 1 : 0;
+    let min = Infinity, max = -Infinity;
+    if (field.kind === "fdm-grid" && field.bounds) {
+      min = field.bounds[axis * 2]; max = field.bounds[axis * 2 + 1];
+    } else if (field.kind === "fem-surface") {
+      for (let i = axis; i < field.positions.length; i += 3) {
+        const v = field.positions[i];
+        if (Number.isFinite(v)) { min = Math.min(min, v); max = Math.max(max, v); }
+      }
+    }
+    const fraction = Number.isFinite(min) && Number.isFinite(max) && max > min &&
+      coordinate >= min && coordinate <= max ? (coordinate - min) / (max - min) : null;
+    store.patchSpatialVisualization({plane:support.plane, ...(fraction != null ? {sliceFraction:fraction} : {})});
+  }, [effectiveOverlaySpec, primaryRef?.sourceId, primaryResolved.data, store]);
+
   const plane = spatialViz.plane;
   const sliceFraction = spatialViz.sliceFraction;
   const showNodes = spatialViz.showContours;
@@ -746,29 +773,22 @@ export function SpatialModeViewerPane({
   );
 
   // Build validated 2D & 3D texture overlay models (strictly guarded against source/revision mismatch)
-  const overlayModel2D = useMemo(
-    () =>
-      effectiveOverlaySpec && effectiveOverlaySpec.support.plane === plane
-        ? buildTextureOverlayModel(effectiveOverlaySpec, {
-            activeSourceId: primaryRef?.sourceId ?? null,
-            activeRevision: primaryRef?.fieldRevision ?? primaryRef?.datasetRevision ?? null,
-            phaseTauRad: phaseClock.uniform.value,
-            modeSliceForDynamicContour: primarySlice,
-          })
-        : null,
-    [
-      effectiveOverlaySpec,
-      phaseClock.uniform.value,
-      plane,
-      primaryRef?.datasetRevision,
-      primaryRef?.fieldRevision,
-      primaryRef?.sourceId,
-      primarySlice,
-    ],
-  );
+  const overlayModel2D = useMemo(() => {
+    if (!effectiveOverlaySpec || !primarySlice || primaryRef?.sourceId !== effectiveOverlaySpec.sourceId ||
+        effectiveOverlaySpec.support.plane !== plane) return null;
+    const coordinate = texturePlaneCoordinate(effectiveOverlaySpec.support);
+    if (Math.abs(primarySlice.sliceCoordinate - coordinate) > Math.max(1e-15, Math.abs(coordinate)*1e-12)) return null;
+    const model = buildTextureOverlayModel(effectiveOverlaySpec, {
+      activeSourceId:primaryRef.sourceId,
+      activeRevision:primaryRef.fieldRevision ?? primaryRef.datasetRevision ?? null,
+      phaseTauRad:phaseClock.uniform.value, modeSliceForDynamicContour:primarySlice,
+    });
+    return projectTextureOverlayToPlane(model, plane);
+  }, [effectiveOverlaySpec, plane, phaseClock.uniform.value, primaryRef?.sourceId,
+      primaryRef?.fieldRevision, primaryRef?.datasetRevision, primarySlice]);
 
   const overlayModel3D = useMemo(() => {
-    if (!effectiveOverlaySpec || mode !== "3d") return null;
+    if (!effectiveOverlaySpec || mode !== "3d" || primaryRef?.sourceId !== effectiveOverlaySpec.sourceId) return null;
     const rawSpan =
       primaryResolved.data?.kind === "fdm-grid" && primaryResolved.data.bounds
         ? Math.max(
@@ -2205,6 +2225,7 @@ export function SpatialModeViewerPane({
                       overlayModel2D ? (
                         <PlanarTextureOverlay
                           model={overlayModel2D}
+                          onSelectTrack={(id, additive) => publishTextureOverlaySelection(overlayModel2D, id, additive)}
                           viewportBoundsUvM={inputs.bounds}
                         />
                       ) : null
@@ -2425,6 +2446,7 @@ export function SpatialModeViewerPane({
                       surfaceRenderStyle={spatialViz.surfaceRenderStyle3D}
                       targetLabel={titleLabel}
                       textureOverlay={overlayModel3D}
+                      onSelectTextureTrack={(id, additive) => publishTextureOverlaySelection(overlayModel3D, id, additive)}
                       vectorBudget={spatialViz.vectorBudget}
                       vectorColorMode={spatialViz.vectorColorMode}
                       vectorLengthMode={spatialViz.vectorLengthMode}

@@ -1,5 +1,7 @@
 "use client";
 
+import { TextureMeasurementPanel } from "./TextureMeasurementPanel";
+
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type JSX, type MouseEvent } from "react";
 
 import type { EChartsOption } from "echarts";
@@ -319,6 +321,7 @@ export function LatticeDomainView(): JSX.Element {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-3)" }}>
+      <TextureMeasurementPanel kind="collective" />
       <section className="fm-magtex-card" aria-label="Orientational order and defect metrics">
         <div className="fm-magtex-card__header">
           <h3 className="fm-magtex-card__title">

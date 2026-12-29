@@ -84,6 +84,10 @@ export interface TextureOverlaySpec {
   readonly overlayId: string;
   /** Source identity guard: overlay renders ONLY when matching `ActiveResultFieldRef.sourceId`. */
   readonly sourceId: string;
+  /** Source-scoped identity for explicit marker selection. */
+  readonly interactionKey?: string | null;
+  /** Hide a marker when this time has no measurement for the track. */
+  readonly requireExactTime?: boolean;
   /** Optional field/dataset revision guard: mismatches suppress stale overlay rendering. */
   readonly expectedRevision?: string | null;
   readonly support: TextureSupportTransform;
@@ -126,6 +130,7 @@ export interface TextureOverlaySpec {
 
 export interface TextureMarkerModel {
   readonly trackId: string;
+  readonly timeS: number;
   readonly label: string;
   readonly objectId?: string;
   readonly textureClass?: string;
@@ -158,6 +163,7 @@ export interface TexturePolylineSegmentModel {
 export interface TextureOverlayModel {
   readonly overlayId: string;
   readonly sourceId: string;
+  readonly interactionKey?: string | null;
   readonly support: ResolvedSupportBasis;
   readonly markers: readonly TextureMarkerModel[];
   readonly trackSegments: readonly TexturePolylineSegmentModel[];
@@ -690,6 +696,10 @@ export function buildTextureOverlayModel(
       }
     }
 
+    if (spec.requireExactTime && spec.activeTimeS != null && currentSample &&
+        Math.abs(currentSample.timeS - spec.activeTimeS) > Math.max(1e-18, Math.abs(spec.activeTimeS) * 1e-12)) {
+      currentSample = null;
+    }
     if (currentSample?.wrappedUvM) {
       const [u, v] = currentSample.wrappedUvM;
       const insideCrop =
@@ -725,6 +735,7 @@ export function buildTextureOverlayModel(
 
         markers.push({
           trackId: track.trackId,
+          timeS: currentSample.timeS,
           label: track.label ?? track.trackId,
           objectId: track.objectId,
           textureClass: track.textureClass,
@@ -807,6 +818,7 @@ export function buildTextureOverlayModel(
   return {
     overlayId: spec.overlayId,
     sourceId: spec.sourceId,
+    ...(spec.interactionKey ? {interactionKey:spec.interactionKey} : {}),
     support: basis,
     markers,
     trackSegments,

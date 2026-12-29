@@ -1,7 +1,9 @@
+import type { TextureMeasurementResults } from "./textureDomainMeasurements";
 import type {
   PptxReportSectionIdV2,
   PptxReportThemeV2,
   TextureEventWireV2,
+  TextureSupportWireV2,
   TextureExecutionProvenanceV2,
   ThieleTrajectoryFitResourceV2,
   ThreeMagnonBicoherenceResourceV2,
@@ -259,6 +261,9 @@ export interface MagneticTexturesReportConfig {
 
 export interface MagneticTexturesModuleState {
   readonly ownerSourceId: string | null;
+  readonly spatialSupport: TextureSupportWireV2 | null;
+  readonly spatialResultId: string | null;
+  readonly spatialResultRevision: string | null;
   readonly reportResults: readonly {readonly id:string; readonly operation:string; readonly complete:boolean;
     readonly modeIds:readonly string[]}[];
   readonly activeDomain: MagneticTexturesDomainId;
@@ -291,6 +296,7 @@ export interface MagneticTexturesModuleState {
   readonly classifiedModes: readonly ClassifiedTopologicalMode[];
   readonly doublets: readonly TopologicalGyroscopicDoublet[];
   readonly spectroscopy: DrivenAndNonlinearSpectroscopySnapshot;
+  readonly measurementResults: TextureMeasurementResults;
   readonly sweepRows: readonly MultiRunSweepComparisonRow[];
   readonly provenance: TextureExecutionProvenanceV2;
   readonly classifierConfig: MagneticTexturesClassifierConfig;

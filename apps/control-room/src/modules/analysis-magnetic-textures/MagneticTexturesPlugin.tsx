@@ -2,6 +2,7 @@
 
 import { useContext, useEffect, useRef, useState, type JSX } from "react";
 import { KernelContext } from "@/kernel/KernelContext";
+import { textureInteractions } from "@/kernel/resources/textureInteraction";
 import { textureStatusMatchesSession, useTextureLiveStatusResource } from "@/kernel/resources/textureResources";
 import type { TextureAnalysisJobOperationV2, TextureMonitorSummaryV2 } from "@/kernel/api/apiTypes";
 import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
@@ -128,7 +129,10 @@ export function LiveTextureFrameSync(): null {
         },
         applyFrame: frame => magneticTexturesStore.acceptLiveFrame(frame, subscriptionId, scope),
       });
-      if (!controller.signal.aborted) magneticTexturesStore.publishSpatialContext(analysisContext);
+      if (!controller.signal.aborted) {
+        magneticTexturesStore.restoreLiveSpatialSelection();
+        magneticTexturesStore.publishSpatialContext(analysisContext);
+      }
     })().catch(error => {
       if (!controller.signal.aborted) magneticTexturesStore.failLiveMonitor(subscriptionId,
         error instanceof Error ? error.message : "Could not recover live frames.");
@@ -155,11 +159,16 @@ export function MagneticTexturesSyncController(): JSX.Element | null {
   const analysisContext = useAnalysisContextStore();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
 
+  useEffect(() => textureInteractions.subscribe(interaction => {
+    magneticTexturesStore.acceptSpatialInteraction(interaction, analysisContext);
+  }), [analysisContext]);
+
   useEffect(() => {
     if (kernel?.api && magneticTexturesStore.getSnapshot().ownerSourceId !== (activeSource?.id ?? null)) {
       void magneticTexturesStore.stopLive(kernel.api).catch(() => undefined);
     }
     magneticTexturesStore.syncSourceOwner(activeSource, analysisContext);
+    magneticTexturesStore.restoreLiveSpatialSelection();
     if (kernel?.api && activeSource) {
       void magneticTexturesStore.loadSavedTrackReview(kernel.api);
     }
@@ -252,6 +261,8 @@ function TextureSourceControls(): JSX.Element {
         }}>Open trajectory</button>
     </details>
     <p data-testid="magtex-measurement-summary" data-track-count={tracks.length}
+      data-time-count={tracks.reduce((n, track) => Math.max(n, track.points.length), 0)}
+      data-latest-time-s={tracks.reduce((t, track) => Math.max(t, track.points.at(-1)?.timeS ?? 0), 0)}
       data-result-id={magneticTexturesStore.getResultId() ?? ""}>
       {tracks.length} measured tracks
     </p>

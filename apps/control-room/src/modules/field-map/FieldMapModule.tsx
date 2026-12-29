@@ -17,7 +17,7 @@ import {
   resolveCanonicalQuantityId,
 } from "@/kernel/api/quantityIds";
 import {
-  liveTextureTracksStore,
+  selectLiveTextureOverlayTrack,
   useActiveLiveTextureOverlay,
 } from "@/kernel/resources/textureResources";
 import { useQuantityCatalogResource } from "@/kernel/resources/studyRuntimeResources";
@@ -1479,6 +1479,7 @@ function LiveFieldMapModule() {
     liveTextureOverlayModel && renderModel ? (
       <PlanarTextureOverlay
         model={liveTextureOverlayModel}
+        onSelectTrack={(trackId, additive) => selectLiveTextureOverlayTrack(liveTextureOverlayModel, trackId, additive)}
         viewportBoundsUvM={renderModel.viewport}
       />
     ) : null;
@@ -1503,7 +1504,7 @@ function LiveFieldMapModule() {
           { cropBoundsUvM: activeCropBounds },
         );
         if (hit) {
-          liveTextureTracksStore.selectTrack(hit.trackId);
+          selectLiveTextureOverlayTrack(liveTextureOverlayModel, hit.trackId);
           return;
         }
       }

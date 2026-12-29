@@ -1,5 +1,7 @@
 "use client";
 
+import { TextureMeasurementPanel } from "./TextureMeasurementPanel";
+
 import {
   useCallback,
   useContext,
@@ -518,6 +520,8 @@ export function ModesDomainView(): JSX.Element {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-3)" }}>
+      {modesRegimeTab === "eigensolve" && <TextureMeasurementPanel kind="branches" />}
+      {modesRegimeTab === "nonlinear" && <TextureMeasurementPanel kind="bicoherence" />}
       <div className="fm-magtex-grid-2">
         <section
           className="fm-magtex-card fm-magtex-region"
@@ -884,16 +888,6 @@ export function ModesDomainView(): JSX.Element {
                   <h4 className="fm-magtex-card__title">
                     Welch 3-Magnon Bicoherence b²(f₁, f₂)
                   </h4>
-                  <button
-                    type="button"
-                    className="fm-magtex-btn"
-                    data-testid="magtex-compute-bicoherence-btn"
-                    onClick={() => {
-                      void magneticTexturesStore.computeBicoherence(kernel?.api);
-                    }}
-                  >
-                    Compute 3MS Bicoherence
-                  </button>
                 </div>
                 <div className="fm-magtex-canvas-box">
                   <canvas

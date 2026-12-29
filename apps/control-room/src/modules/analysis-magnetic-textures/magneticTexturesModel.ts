@@ -7,7 +7,7 @@ import type {
 } from "@/kernel/api/apiTypes";
 import { minMaxFinite, type ResolvedChartThemePalette } from "@/shared/charts/ScientificEChart";
 import type { SkyrmionReport } from "@/shared/domain/analysis/skyrmionReport";
-import type { TextureOverlaySpec } from "@/shared/domain/analysis/textureOverlay";
+import type { TextureOverlaySpec, TextureSupportTransform } from "@/shared/domain/analysis/textureOverlay";
 import {
   adaptSkyrmionReportToTextureTracks,
   type ClassifiedTopologicalMode,
@@ -185,6 +185,8 @@ export function convertSkyrmionReportToTrackSeries(report: SkyrmionReport): {
 /** Builds a `TextureOverlaySpec` synchronized with the active source, inspected frame, and spatial overlay controls. */
 export function buildSpatialOverlaySpecFromState(input: {
   readonly sourceId: string;
+  readonly support: TextureSupportTransform;
+  readonly interactionKey: string;
   readonly expectedRevision?: string | null;
   readonly tracks: readonly MagneticTextureTrackSeries[];
   readonly selectedTrackIds: readonly string[];
@@ -212,11 +214,10 @@ export function buildSpatialOverlaySpecFromState(input: {
   return {
     overlayId: `magtex:${input.sourceId}:${input.inspectedFrameIndex}:${input.selectedMode?.modeId ?? "tracks"}`,
     sourceId: input.sourceId,
+    interactionKey: input.interactionKey,
+    requireExactTime: true,
     expectedRevision: input.expectedRevision ?? null,
-    support: {
-      plane: "xy",
-      originM: [0, 0, 0],
-    },
+    support: input.support,
     tracks: input.tracks.map((track) => ({
       trackId: track.trackId,
       label: track.label,

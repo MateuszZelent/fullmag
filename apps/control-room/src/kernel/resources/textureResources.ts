@@ -28,6 +28,8 @@ import {
   type TextureTrackSampleInput,
 } from "@/shared/domain/analysis/textureOverlay";
 
+import { liveTextureInteractionKey, publishTextureOverlaySelection } from "./textureInteraction";
+import { projectTextureOverlayToPlane, textureSupportToOverlay } from "@/shared/domain/analysis/textureSpatialGeometry";
 import { sessionRequestScopeKey, type SessionResourceIdentity } from "./sessionResourceIdentity";
 import { useSessionResourceIdentity } from "./useSessionStatus";
 import { useSessionScopedResourceKey } from "./useSessionScopedResourceKey";
@@ -45,6 +47,9 @@ export interface LiveTextureTracksPresentationState {
   readonly showContours: boolean;
   readonly selectedTrackIds: readonly string[];
   readonly focusedTrackId: string | null;
+  readonly ownerKey?: string | null;
+  readonly inspectionTimeS?: number | null;
+  readonly pendingInteraction?: boolean;
 }
 
 const DEFAULT_LIVE_TEXTURE_TRACKS_PRESENTATION: LiveTextureTracksPresentationState = {
@@ -89,6 +94,40 @@ export class LiveTextureTracksStore {
     this.notify();
   }
 
+  setOwnedSelection(ownerKey: string, selectedTrackIds: readonly string[], focusedTrackId: string | null,
+      inspectionTimeS: number | null): void {
+    const current = this.state;
+    if (current.ownerKey === ownerKey && current.pendingInteraction) return;
+    if (current.ownerKey === ownerKey && current.focusedTrackId === focusedTrackId &&
+        current.inspectionTimeS === inspectionTimeS && current.selectedTrackIds.length === selectedTrackIds.length &&
+        current.selectedTrackIds.every((id, i) => id === selectedTrackIds[i])) return;
+    this.state = {...current, ownerKey, selectedTrackIds:[...selectedTrackIds], focusedTrackId, inspectionTimeS};
+    this.notify();
+  }
+
+  clearOwnedSelection(ownerKey: string): void {
+    if (this.state.ownerKey === ownerKey) {
+      this.state = {...this.state, ownerKey:null, selectedTrackIds:[], focusedTrackId:null,
+        inspectionTimeS:null, pendingInteraction:false};
+      this.notify();
+    }
+  }
+
+  acknowledgeOwnedSelection(ownerKey: string): void {
+    if (this.state.ownerKey !== ownerKey || !this.state.pendingInteraction) return;
+    this.state = {...this.state, pendingInteraction:false};
+    this.notify();
+  }
+
+  selectOwnedTrack(ownerKey: string, trackId: string, additive = false, timeS: number | null = null): void {
+    const ids = this.state.ownerKey === ownerKey ? this.state.selectedTrackIds : [];
+    const selected = additive ? ids.includes(trackId) ? ids.filter(id => id !== trackId) : [...ids, trackId] : [trackId];
+    this.state = {...this.state, ownerKey, selectedTrackIds:selected,
+      focusedTrackId:selected.includes(trackId) ? trackId : selected[0] ?? null,
+      inspectionTimeS:timeS, pendingInteraction:true};
+    this.notify();
+  }
+
   selectTrack(trackId: string | null, additive = false): void {
     if (!trackId) {
       if (this.state.selectedTrackIds.length === 0 && this.state.focusedTrackId === null) {
@@ -124,6 +163,13 @@ export class LiveTextureTracksStore {
 }
 
 export const liveTextureTracksStore = new LiveTextureTracksStore();
+
+export function selectLiveTextureOverlayTrack(model: TextureOverlayModel | null, trackId: string, additive = false): void {
+  const marker = model?.markers.find(m => m.trackId === trackId);
+  if (!model?.interactionKey || !marker) return;
+  liveTextureTracksStore.selectOwnedTrack(model.interactionKey, trackId, additive, marker.timeS);
+  publishTextureOverlaySelection(model, trackId, additive);
+}
 
 export function useLiveTextureTracksPresentation(
   store: LiveTextureTracksStore = liveTextureTracksStore,
@@ -698,6 +744,7 @@ export function buildLiveFrameOverlayModel(
     readonly planeOverride?: "xy" | "xz" | "yz" | null;
     readonly cropBoundsUvM?: readonly [number, number, number, number] | null;
     readonly worldCoordScale?: number;
+    readonly interactionKey?: string | null;
   } = {},
 ): TextureOverlayModel | null {
   if (!presentation.visible || !frame) return null;
@@ -733,26 +780,25 @@ export function buildLiveFrameOverlayModel(
       };
     });
 
+  const support = textureSupportToOverlay({
+    ...frame.support, slice_offset_m:frame.support.slice_offset_m ?? 0,
+  });
+  if (!support) return null;
+  const owned = options.interactionKey ? presentation.ownerKey === options.interactionKey : true;
   const spec: TextureOverlaySpec = {
+    interactionKey:options.interactionKey ?? null,
+    requireExactTime:true,
     overlayId: `live:${frame.monitor_id}:${frame.frame_id}`,
     sourceId: `live:${frame.monitor_id}`,
     support: {
-      plane: frame.support.plane,
-      originM: frame.support.origin_m,
-      uAxis: frame.support.u_axis,
-      vAxis: frame.support.v_axis,
-      normal: frame.support.normal,
-      sliceOffsetM: frame.support.slice_offset_m,
-      cellSizeUvM: frame.support.cell_size_m ?? null,
-      cropBoundsUvM: options.cropBoundsUvM ?? null,
-      periodicAxes: frame.support.periodic_axes,
-      periodicBoundsUvM: frame.support.periodic_bounds_uv_m ?? null,
+      ...support,
+      cropBoundsUvM: null,
       worldCoordScale: options.worldCoordScale ?? 1,
     },
     tracks,
-    activeTimeS: frame.source_time_s,
-    selectedTrackIds: presentation.selectedTrackIds,
-    focusedTrackId: presentation.focusedTrackId,
+    activeTimeS: (owned ? presentation.inspectionTimeS : null) ?? frame.source_time_s,
+    selectedTrackIds: owned ? presentation.selectedTrackIds : [],
+    focusedTrackId: owned ? presentation.focusedTrackId : null,
     maxTrailSamples: presentation.maxTrailSamples,
     showLabels: presentation.showLabels,
     showVelocityVectors: presentation.showVelocityVectors,
@@ -898,11 +944,12 @@ export function useActiveLiveTextureOverlay(options: {
     const activeHistory = primaryMonitor
       ? (streamSnapshot.historyByMonitor[primaryMonitor.monitor_id] ?? {})
       : {};
-    return buildLiveFrameOverlayModel(activeFrame, activeHistory, presentation, {
-      planeOverride: options.planeFilter,
-      cropBoundsUvM: options.cropBoundsUvM,
-      worldCoordScale: options.worldCoordScale,
+    const key = sessionScopeKey && primaryMonitor
+      ? liveTextureInteractionKey(sessionScopeKey, primaryMonitor.monitor_id, primaryMonitor.subscription_id ?? null) : null;
+    const model = buildLiveFrameOverlayModel(activeFrame, activeHistory, presentation, {
+      planeOverride: options.planeFilter, worldCoordScale: options.worldCoordScale, interactionKey:key,
     });
+    return options.planeFilter ? projectTextureOverlayToPlane(model, options.planeFilter, options.cropBoundsUvM) : model;
   }, [
     activeFrame,
     enabled,
@@ -911,6 +958,7 @@ export function useActiveLiveTextureOverlay(options: {
     options.worldCoordScale,
     presentation,
     primaryMonitor,
+    sessionScopeKey,
     streamSnapshot.historyByMonitor,
   ]);
 

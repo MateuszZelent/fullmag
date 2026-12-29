@@ -1502,8 +1502,13 @@ function normalizeTextureSupportWire(raw: unknown): import("./apiTypes").Texture
   if (Array.isArray(rec.periodic_axes)) {
     if (rec.periodic_axes.every((v) => typeof v === "boolean")) {
       const bools = rec.periodic_axes as boolean[];
-      const uIdx = plane === "yz" ? 1 : 0;
-      const vIdx = plane === "xy" ? 1 : 2;
+      const axisIndex = (axis: unknown, fallback: number) => {
+        if (!Array.isArray(axis) || axis.length !== 3) return fallback;
+        const index = axis.findIndex(value => typeof value === "number" && Math.abs(value) > 0.5);
+        return index < 0 ? fallback : index;
+      };
+      const uIdx = axisIndex(rec.u_axis, plane === "yz" ? 1 : 0);
+      const vIdx = axisIndex(rec.v_axis, plane === "xy" ? 1 : 2);
       const mapped: ("u" | "v")[] = [];
       if (bools[uIdx]) mapped.push("u");
       if (bools[vIdx]) mapped.push("v");
@@ -1523,16 +1528,6 @@ function normalizeTextureSupportWire(raw: unknown): import("./apiTypes").Texture
       Number(rec.periodic_bounds_uv_m[2] ?? 0),
       Number(rec.periodic_bounds_uv_m[3] ?? 0),
     ];
-  } else if (rec.roi_bounds_m && typeof rec.roi_bounds_m === "object") {
-    const roi = asWireRecord(rec.roi_bounds_m);
-    if (
-      typeof roi.u_min_m === "number" &&
-      typeof roi.u_max_m === "number" &&
-      typeof roi.v_min_m === "number" &&
-      typeof roi.v_max_m === "number"
-    ) {
-      periodic_bounds_uv_m = [roi.u_min_m, roi.u_max_m, roi.v_min_m, roi.v_max_m];
-    }
   }
 
   return {

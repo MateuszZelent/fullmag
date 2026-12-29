@@ -284,6 +284,14 @@ describe("textureResources monotonic revision, session isolation, and reconnect 
     expect(model!.trackSegments).toHaveLength(2);
     expect(model!.markers[0]!.velocityUvMS).toEqual([10, 0]);
     expect(model!.markers[1]!.velocityUvMS).toEqual([-10, 0]);
+    const shifted = buildLiveFrameOverlayModel({
+      ...latest,
+      support:{...latest.support, origin_m:[-80e-9, -40e-9, -1e-9], slice_offset_m:0.5e-9},
+    }, history, store.getSnapshot());
+    expect(shifted?.markers).toHaveLength(2);
+    for (const point of shifted!.markers) {
+      expect(point.worldM).toEqual([point.uvM[0], point.uvM[1], 0.5e-9]);
+    }
   });
 
   it("encodes canonical resource keys cleanly", () => {
@@ -446,6 +454,18 @@ describe("textureResources monotonic revision, session isolation, and reconnect 
     expect(normFrame.support.slice_offset_m).toBe(5e-9);
     expect(normFrame.support.periodic_axes).toEqual(["u", "v"]);
     expect(normFrame.track_samples[0]?.time_s).toBe(1.2e-9);
+
+    expect(normFrame.support.periodic_bounds_uv_m).toBeNull();
+    const flipped = normalizeLiveTextureFrameWire({
+      support: {
+        plane: "xz", u_axis: [0, 0, 1], v_axis: [1, 0, 0],
+        periodic_axes: [true, false, false],
+        periodic_bounds_uv_m: [-3e-9, 3e-9, -80e-9, 80e-9],
+        roi_bounds_m: { u_min_m: 0, u_max_m: 2e-9, v_min_m: 0, v_max_m: 50e-9 },
+      },
+    });
+    expect(flipped.support.periodic_axes).toEqual(["v"]);
+    expect(flipped.support.periodic_bounds_uv_m).toEqual([-3e-9, 3e-9, -80e-9, 80e-9]);
 
     const normManifest = normalizeTextureResultManifestWire({
       result_id: "res-1",

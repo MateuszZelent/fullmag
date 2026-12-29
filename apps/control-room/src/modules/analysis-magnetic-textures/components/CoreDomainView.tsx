@@ -1,5 +1,7 @@
 "use client";
 
+import { TextureMeasurementPanel } from "./TextureMeasurementPanel";
+
 import { useCallback, useContext, useState, type CSSProperties, type JSX } from "react";
 import { AlertCircle, Download } from "lucide-react";
 
@@ -69,6 +71,7 @@ export function CoreDomainView(): JSX.Element {
   const events = useMagneticTexturesSelector((s) => s.events);
   const eventLinkOverrides = useMagneticTexturesSelector((s) => s.eventLinkOverrides);
   const hasSavedTrackReview = useMagneticTexturesSelector((s) => s.hasSavedTrackReview);
+  const canSaveSelection = useMagneticTexturesSelector(() => magneticTexturesStore.canSaveTrackSelection());
   const selectedTrackIds = useMagneticTexturesSelector((s) => s.selectedTrackIds);
   const focusedTrackId = useMagneticTexturesSelector((s) => s.focusedTrackId);
   const inspectedFrameIndex = useMagneticTexturesSelector((s) => s.inspectedFrameIndex);
@@ -164,6 +167,7 @@ export function CoreDomainView(): JSX.Element {
         </div>
       </div>
 
+      {coreSubView === "dynamics" && <TextureMeasurementPanel kind="energy_polarity" />}
       {!hasSavedFieldFrames ? (
         <div
           className="fm-magtex-card"
@@ -220,11 +224,15 @@ export function CoreDomainView(): JSX.Element {
             <h3 className="fm-magtex-card__title">Topological Event Journal</h3>
             <span className="fm-magtex-pill">{events.length} events</span>
           </div>
+          {kernel?.api && canSaveSelection && <button type="button" className="fm-magtex-btn" onClick={() => {
+            if (kernel?.api) void magneticTexturesStore.saveTrackSelection(kernel.api)
+              .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Could not save this review."}));
+          }}>Save track selection</button>}
           {kernel?.api && hasSavedTrackReview && <button type="button" className="fm-magtex-btn" onClick={() => {
             if (kernel?.api) void magneticTexturesStore.restoreSavedTrackReview(kernel.api)
               .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Could not restore the saved review."}));
           }}>Restore saved track review</button>}
-          {(hasSavedTrackReview || Object.keys(eventLinkOverrides).length > 0) && <button type="button" className="fm-magtex-btn" onClick={() => {
+          {(canSaveSelection || hasSavedTrackReview || Object.keys(eventLinkOverrides).length > 0) && <button type="button" className="fm-magtex-btn" onClick={() => {
             const script = magneticTexturesStore.getTrackReviewPythonScript();
             if (script) triggerBrowserBlobDownload(new Blob([script], {type:"text/x-python;charset=utf-8"}), "magnetic_texture_track_review.py");
           }}>Export review Python</button>}

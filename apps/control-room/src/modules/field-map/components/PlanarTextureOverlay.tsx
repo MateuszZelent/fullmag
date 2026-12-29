@@ -15,6 +15,7 @@ export interface PlanarTextureOverlayProps {
   /** Virtual pixel budget used for collision-free label culling (default 480x480). */
   readonly labelRefSizePx?: { readonly width: number; readonly height: number };
   readonly showLegend?: boolean;
+  readonly onSelectTrack?: (trackId: string, additive: boolean) => void;
 }
 
 function toPct(
@@ -35,17 +36,15 @@ function polarityStrokeVar(polarity: -1 | 0 | 1 | null, selected: boolean): stri
 }
 
 /**
- * Non-interactive (`pointer-events: none`) vector overlay rendered inside `PlanarSurface`'s
- * `fieldOverlayContent` slot so pan, pinch-zoom, wheel-zoom, crop, and line-profile gestures
- * on the underlying canvas are never hijacked while core trajectories, PBC-split polylines,
- * dynamic `m_z(r, tau) = 0` contours, reference rings, and non-color polarity glyphs (`+`/`×`)
- * remain aligned within < 1 CSS pixel.
+ * Only selectable core markers receive pointer and keyboard events. The
+ * remaining geometry shares the field's crop and forwards gestures to the map.
  */
 export function PlanarTextureOverlay({
   model,
   viewportBoundsUvM,
   labelRefSizePx = { width: 480, height: 480 },
   showLegend = true,
+  onSelectTrack,
 }: PlanarTextureOverlayProps): JSX.Element {
   const crop = model.support.cropBoundsUvM;
   const spanU = Math.max(1e-30, Math.abs(viewportBoundsUvM[1] - viewportBoundsUvM[0]));
@@ -200,6 +199,22 @@ export function PlanarTextureOverlay({
 
         return (
           <div
+            role={onSelectTrack ? "button" : undefined}
+            tabIndex={onSelectTrack ? 0 : undefined}
+            aria-label={onSelectTrack ? `Select texture ${marker.label}` : undefined}
+            aria-pressed={onSelectTrack ? marker.selected : undefined}
+            data-texture-u-m={marker.uvM[0]}
+            data-texture-v-m={marker.uvM[1]}
+            onPointerDown={onSelectTrack ? event => event.stopPropagation() : undefined}
+            onClick={onSelectTrack ? event => {
+              event.stopPropagation();
+              onSelectTrack(marker.trackId, event.shiftKey || event.ctrlKey || event.metaKey);
+            } : undefined}
+            onKeyDown={onSelectTrack ? event => {
+              if (event.key !== "Enter" && event.key !== " ") return;
+              event.preventDefault(); event.stopPropagation();
+              onSelectTrack(marker.trackId, event.shiftKey || event.ctrlKey || event.metaKey);
+            } : undefined}
             data-polarity={String(marker.polarity ?? 0)}
             data-selected={String(marker.selected)}
             data-texture-marker={marker.trackId}
@@ -210,6 +225,8 @@ export function PlanarTextureOverlay({
               gap: "3px",
               left: `${p.xPct}%`,
               position: "absolute",
+              pointerEvents:onSelectTrack ? "auto" : undefined,
+              cursor:onSelectTrack ? "pointer" : undefined,
               top: `${p.yPct}%`,
               transform: "translate(-8px, -8px)",
             }}

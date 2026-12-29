@@ -37,6 +37,30 @@ function analysisApi(baseId = "base") {
 }
 
 describe("magnetic texture track review persistence", () => {
+  it("saves a selection without manufacturing an event correction or changing source data", async () => {
+    const {adapter, records} = persistence();
+    const {api, submitJob} = analysisApi();
+    const first = new MagneticTexturesModuleStore();
+    first.syncSourceOwner(source);
+    expect(first.canSaveTrackSelection()).toBe(false);
+    await first.loadSavedTrackReview(api, adapter);
+    await first.runAnalysis(api, "track", {object_id:"obj"});
+    first.selectTrackAndFrame({trackId:"B",frameIndex:0});
+    expect(first.canSaveTrackSelection()).toBe(true);
+    await first.saveTrackSelection(api);
+    expect(submitJob).toHaveBeenCalledTimes(1);
+    expect(readTextureReview([...records.values()], source.id)).toMatchObject({
+      corrections:[], eventIds:[], focusedTrackId:"B", frameIndex:0,
+    });
+    const reopened = new MagneticTexturesModuleStore();
+    reopened.syncSourceOwner(source);
+    await reopened.loadSavedTrackReview(api, adapter);
+    await reopened.restoreSavedTrackReview(api);
+    expect(reopened.getSnapshot().focusedTrackId).toBe("B");
+    expect(submitJob).toHaveBeenCalledTimes(2);
+    expect(submitJob.mock.calls.at(-1)?.[0].parameters).not.toHaveProperty("overrides");
+  });
+
   it("restores justified corrections and selection after reopening and persists undo", async () => {
     const {adapter, records} = persistence();
     const {api, submitJob} = analysisApi();
