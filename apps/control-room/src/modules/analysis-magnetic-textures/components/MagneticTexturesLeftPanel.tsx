@@ -16,6 +16,7 @@ import {
 } from "@/kernel/resources/textureResources";
 import { SKYRMION_MAX_FILE_BYTES } from "@/shared/domain/analysis/skyrmionReport";
 
+import { maxTextureSampleIndex } from "../textureTimeCursor";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
 
 function formatTrustBadge(trust: "qualified" | "diagnostic" | "unavailable"): {
@@ -61,8 +62,9 @@ export function MagneticTexturesLeftPanel(_props: AnalyzeModulePanelProps): JSX.
   const sourceDatasetLabel = useMagneticTexturesSelector((s) => s.sourceDatasetLabel);
   const liveTracksVisible = useLiveTextureTracksPresentation().visible;
 
-  const maxFrameIdx = Math.max(0, ...tracks.flatMap(t => t.points.map(p => p.sampleIndex)));
-  const activeTimeS = tracks.flatMap(t => t.points).find(p => p.sampleIndex === inspectedFrameIndex)?.timeS ?? null;
+  const maxFrameIdx = maxTextureSampleIndex(tracks);
+  const focusedTrack = tracks.find(t => t.trackId === focusedTrackId);
+  const activeTimeS = focusedTrack?.points.find(p => p.sampleIndex === inspectedFrameIndex)?.timeS ?? null;
   const trustBadge = formatTrustBadge(invariants.trust);
 
   const filteredTracks = tracks.filter((t) => {
@@ -301,7 +303,7 @@ export function MagneticTexturesLeftPanel(_props: AnalyzeModulePanelProps): JSX.
           {filteredTracks.map((track) => {
             const checked = selectedTrackIdSet.has(track.trackId);
             const focused = focusedTrackId === track.trackId;
-            const latest = track.points[Math.min(inspectedFrameIndex, track.points.length - 1)];
+            const latest = track.points.find(p => p.sampleIndex === inspectedFrameIndex);
             const glyph = latest?.polarity === 1 ? "+" : latest?.polarity === -1 ? "×" : "○";
             return (
               <label

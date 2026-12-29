@@ -896,7 +896,7 @@ export function exportTracksToCsv(tracks: readonly MagneticTextureTrackSeries[],
 /** Exports tracks, invariants, events, and execution provenance as self-describing JSON. */
 export function exportTexturesDatasetToJson(input: {
   readonly sourceLabel: string;
-  readonly invariants: TopologicalTextureInvariants;
+  readonly invariants: TopologicalTextureInvariants | null;
   readonly tracks: readonly MagneticTextureTrackSeries[];
   readonly events: readonly TextureEventWireV2[];
   readonly provenance: TextureExecutionProvenanceV2;

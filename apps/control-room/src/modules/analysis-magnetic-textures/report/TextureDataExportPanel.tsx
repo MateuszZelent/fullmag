@@ -14,6 +14,9 @@ import {
   type TexturePlotKind,
 } from "./textureDataExport";
 import { exportTextureBlocksZarr, MAX_ZARR_EXPORT_BYTES } from "./textureZarrExport";
+import { loadTextureExportResult } from "./loadTextureExportResult";
+
+const EMPTY_ROWS = [] as const;
 
 function downloadText(text: string, type: string, name: string) {
   triggerBrowserBlobDownload(new Blob([text], {type}), name);
@@ -21,13 +24,19 @@ function downloadText(text: string, type: string, name: string) {
 
 export function TextureDataExportPanel() {
   const state = useMagneticTexturesSelector(s => s);
-  const resultId = magneticTexturesStore.getResultId();
+  const resultId = state.reportConfig.resultId ?? magneticTexturesStore.getResultId();
   return <TextureDataExportControls key={JSON.stringify([state.ownerSourceId, resultId])} resultId={resultId} />;
 }
 
 function TextureDataExportControls({resultId}: {resultId: string | null}) {
   const state = useMagneticTexturesSelector(s => s);
   const kernel = useContext(KernelContext);
+  const currentMatches = resultId === null;
+  const [loaded, setLoaded] = useState<Awaited<ReturnType<typeof loadTextureExportResult>> | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const loading = Boolean(resultId && kernel?.api && !loaded && !loadError);
+  const [initialSelection] = useState(() =>
+    resultId && resultId === state.spatialResultId ? state.selectedTrackIds : null);
   const [catalog, setCatalog] = useState<TextureResultManifestResourceV2 | null>(null);
   const [blockIds, setBlockIds] = useState<readonly string[]>([]);
   const [zarrBusy, setZarrBusy] = useState(false);
@@ -40,21 +49,39 @@ function TextureDataExportControls({resultId}: {resultId: string | null}) {
   const [edited, setEdited] = useState<{base: string; text: string} | null>(null);
   const [copied, setCopied] = useState(false);
   const [rendering, setRendering] = useState(false);
-  const selected = useMemo(() => selectTextureExportData(state.tracks, state.events, ids), [state.tracks,state.events,ids]);
+  useEffect(() => {
+    if (!resultId || currentMatches || !kernel?.api) return;
+    const controller = new AbortController();
+    void loadTextureExportResult(kernel.api, resultId, controller.signal).then(data => {
+      if (controller.signal.aborted) return;
+      setLoaded(data);
+      const selected = initialSelection && new Set(initialSelection);
+      setIds(data.tracks.filter(track => !selected || selected.has(track.trackId)).map(track => track.trackId));
+    }).catch(error => {
+      if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : "Result could not be loaded.");
+    });
+    return () => controller.abort();
+  }, [resultId, currentMatches, kernel?.api, initialSelection]);
+  const tracks = currentMatches ? state.tracks : loaded?.tracks ?? EMPTY_ROWS;
+  const events = currentMatches ? state.events : loaded?.events ?? EMPTY_ROWS;
+  const provenance = currentMatches ? state.provenance : loaded?.manifest.provenance;
+  const support = currentMatches ? state.spatialSupport : loaded?.manifest.support;
+  const sourceLabel = currentMatches ? state.sourceDatasetLabel : loaded?.manifest.source_id ?? state.sourceDatasetLabel;
+  const selected = useMemo(() => selectTextureExportData(tracks, events, ids), [tracks,events,ids]);
   const selectedIds = useMemo(() => selected.tracks.map(track => track.trackId), [selected.tracks]);
   const plot = useMemo(() => buildTextureVectorPlot(selected.tracks, kind, state.reportConfig.theme),
     [selected.tracks,kind,state.reportConfig.theme]);
-  const analysisMatches = Boolean(resultId && state.reportConfig.resultId === resultId);
-  const analysis = analysisMatches ? magneticTexturesStore.getLastAnalysis() : null;
+  const analysis = resultId ? magneticTexturesStore.getAnalysisForResult(resultId) : null;
   const python = useMemo(() => buildMagneticTexturesPythonScript({
-    sourceLabel:state.sourceDatasetLabel, classifier:state.classifierConfig,
+    sourceLabel, classifier:state.classifierConfig,
     reportTheme:state.reportConfig.theme, outputPptxFilename:state.reportConfig.outputFilename,
-    analysis, plotKind:kind, selectedModeIds:state.selectedModeId ? [state.selectedModeId] : [],
-    ...(state.tracks.length ? {selectedTrackIds:selectedIds} : {}), sections:state.reportConfig.includeSections,
-  }), [state.sourceDatasetLabel,state.classifierConfig,state.reportConfig,state.selectedModeId,state.tracks.length,analysis,selectedIds,kind]);
+    analysis, plotKind:kind, selectedModeIds:state.selectedModeId &&
+      state.reportResults.find(r => r.id === resultId)?.modeIds.includes(state.selectedModeId) ? [state.selectedModeId] : [],
+    ...(tracks.length ? {selectedTrackIds:selectedIds} : {}), sections:state.reportConfig.includeSections,
+  }), [sourceLabel,state.classifierConfig,state.reportConfig,state.reportResults,state.selectedModeId,resultId,tracks.length,analysis,selectedIds,kind]);
   const script = edited?.base === python ? edited.text : python;
   const hasTracks = selected.tracks.length > 0;
-  const canScript = Boolean(analysis && (!state.tracks.length || hasTracks));
+  const canScript = Boolean(analysis && (currentMatches || loaded) && (!tracks.length || hasTracks));
   const toggle = (id: string) => setIds(current => current.includes(id) ? current.filter(v => v !== id) : [...current,id]);
 
   const exportPng = async () => {
@@ -73,7 +100,7 @@ function TextureDataExportControls({resultId}: {resultId: string | null}) {
     transfer.current = controller;
     setZarrBusy(true); setError(null);
     try {
-      const manifest = await kernel.api.analysis.textures.result(resultId, {signal:controller.signal});
+      const manifest = await kernel.api.analysis.textures.result(resultId, {signal:controller.signal,sessionScopeKey:kernel.api.getSessionScopeKey() ?? undefined});
       if (manifest.result_id !== resultId) throw new Error("Result identity changed.");
       if (!controller.signal.aborted) { setCatalog(manifest); setBlockIds([]); }
     } catch (e) {
@@ -89,7 +116,7 @@ function TextureDataExportControls({resultId}: {resultId: string | null}) {
     try {
       const blob = await exportTextureBlocksZarr(catalog, blockIds, async id => {
         if (controller.signal.aborted) throw new Error("Export cancelled.");
-        const block = await kernel.api.analysis.textures.block(resultId, id, {signal:controller.signal});
+        const block = await kernel.api.analysis.textures.block(resultId, id, {signal:controller.signal,sessionScopeKey:kernel.api.getSessionScopeKey() ?? undefined});
         if (block.status !== "ready") throw new Error(`Block ${id} is unavailable.`);
         return block.data;
       });
@@ -110,32 +137,34 @@ function TextureDataExportControls({resultId}: {resultId: string | null}) {
 
   return <section className="fm-magtex-card fm-magtex-region" aria-label="Scientific data export">
     <h3 className="fm-magtex-card__title">Scientific data export</h3>
+    {loading && <p role="status">Loading the selected measured result…</p>}
+    {!currentMatches && !loaded && !loading && <p role="status">Selected result data are unavailable.</p>}
     <p className="fm-magtex-card__subtitle">
-      Loaded source · {state.sourceDatasetLabel} · {resultId ?? "live / no saved result"}. Data use SI units.
+      Loaded source · {sourceLabel} · {resultId ?? "live / no saved result"}. Data use SI units.
       Source-level invariants and analysis parameters describe the full result. Trajectories use local u/v coordinates.
     </p>
     <fieldset>
-      <legend>Tracks to export ({selected.tracks.length} of {state.tracks.length})</legend>
+      <legend>Tracks to export ({selected.tracks.length} of {tracks.length})</legend>
       <div style={{display:"flex", gap:"var(--fm-space-1-5)"}}>
-        <button type="button" className="fm-magtex-btn" onClick={() => setIds(state.tracks.map(t=>t.trackId))}>Select all</button>
+        <button type="button" className="fm-magtex-btn" onClick={() => setIds(tracks.map(t=>t.trackId))}>Select all</button>
         <button type="button" className="fm-magtex-btn" onClick={() => setIds([])}>Clear</button>
       </div>
       <div style={{maxHeight:160,overflowY:"auto"}}>
-        {state.tracks.map(track => <label key={track.trackId} style={{display:"block"}}>
+        {tracks.map(track => <label key={track.trackId} style={{display:"block"}}>
           <input type="checkbox" checked={ids.includes(track.trackId)} onChange={() => toggle(track.trackId)} /> {track.label} · {track.trackId}
         </label>)}
       </div>
-      {!state.tracks.length && <p>No measured tracks are loaded.</p>}
+      {!tracks.length && <p>No measured tracks are loaded.</p>}
     </fieldset>
     <div style={{display:"flex",gap:"var(--fm-space-1-5)",flexWrap:"wrap"}}>
       <button type="button" className="fm-magtex-btn" disabled={!hasTracks} onClick={() =>
-        downloadText(exportTracksToCsv(selected.tracks, state.spatialSupport), "text/csv;charset=utf-8", "magnetic_texture_tracks_si.csv")}>
+        downloadText(exportTracksToCsv(selected.tracks, support), "text/csv;charset=utf-8", "magnetic_texture_tracks_si.csv")}>
         <Download size={12} /> CSV (SI)
       </button>
-      <button type="button" className="fm-magtex-btn" disabled={!hasTracks} onClick={() =>
-        downloadText(exportTexturesDatasetToJson({sourceLabel:state.sourceDatasetLabel,resultId,
-          selectedTrackIds:selectedIds,spatialSupport:state.spatialSupport,ownerSourceId:state.ownerSourceId,invariants:state.invariants,tracks:selected.tracks,
-          events:selected.events,provenance:state.provenance}), "application/json;charset=utf-8", "magnetic_texture_analysis.json")}>
+      <button type="button" className="fm-magtex-btn" disabled={!hasTracks || !provenance} onClick={() =>
+        downloadText(exportTexturesDatasetToJson({sourceLabel,resultId,
+          selectedTrackIds:selectedIds,spatialSupport:support,ownerSourceId:state.ownerSourceId,invariants:currentMatches ? state.invariants : null,tracks:selected.tracks,
+          events:selected.events,provenance:provenance!}), "application/json;charset=utf-8", "magnetic_texture_analysis.json")}>
         <Download size={12} /> JSON
       </button>
     </div>
@@ -188,6 +217,7 @@ function TextureDataExportControls({resultId}: {resultId: string | null}) {
           downloadText(script, "text/x-python;charset=utf-8", "magnetic_textures_workflow.py")}>Download .py</button>
       </div>
     </>}
+    {loadError && !loaded && <p role="alert">{loadError}</p>}
     {error && <p role="alert">{error}</p>}
   </section>;
 }

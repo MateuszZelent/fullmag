@@ -2,7 +2,7 @@
 
 import { useSyncExternalStore } from "react";
 import { resolveStudyTextureSource } from "./textureStudySource";
-import { nearestTextureTimeIndex } from "./textureTimeCursor";
+import { maxTextureSampleIndex, nearestTextureTimeIndex, resolveTextureSampleIndex } from "./textureTimeCursor";
 import { hydrateLatticeSummary } from "./magneticLatticeBlocks";
 import { TextureJobObserver } from "./textureJobObserver";
 import { populationComparisonKey, readPopulationWindow } from "./textureSweepDiagnostics";
@@ -465,7 +465,7 @@ export class MagneticTexturesModuleStore {
   private applyReviewSelection(review: Pick<TextureReview, "selectedTrackIds" | "focusedTrackId" | "frameIndex" | "followMode">): void {
     const ids = new Set(this.snapshot.tracks.map(t=>t.trackId));
     const selected = review.selectedTrackIds.filter(id=>ids.has(id));
-    const maxIndex = Math.max(0, ...this.snapshot.tracks.flatMap(t=>t.points.map(p=>p.sampleIndex)));
+    const maxIndex = maxTextureSampleIndex(this.snapshot.tracks);
     this.patchState({selectedTrackIds:selected.length ? selected : this.snapshot.selectedTrackIds,
       focusedTrackId:review.focusedTrackId && ids.has(review.focusedTrackId) ? review.focusedTrackId : this.snapshot.focusedTrackId,
       inspectedFrameIndex:Math.min(maxIndex, review.frameIndex), followMode:review.followMode});
@@ -597,6 +597,9 @@ export class MagneticTexturesModuleStore {
   getLastAnalysis() {
     return (this.snapshot.reportConfig.resultId ? this.reportAnalyses.get(this.snapshot.reportConfig.resultId) : null) ?? this.lastAnalysis;
   }
+  getAnalysisForResult(id: string) {
+    return this.reportAnalyses.get(id) ?? null;
+  }
   selectReportResult(id: string): void {
     if (this.snapshot.reportResults.some(r=>r.id === id)) this.patchReportConfig({resultId:id});
   }
@@ -695,7 +698,7 @@ export class MagneticTexturesModuleStore {
   ): void {
     const key = this.spatialInteractionKey();
     if (key) liveTextureTracksStore.acknowledgeOwnedSelection(key);
-    const latestIdx = Math.max(0, ...this.snapshot.tracks.flatMap(t => t.points.map(p => p.sampleIndex)));
+    const latestIdx = maxTextureSampleIndex(this.snapshot.tracks);
     this.patchState({
       followMode,
       inspectedFrameIndex:
@@ -761,9 +764,15 @@ export class MagneticTexturesModuleStore {
     const current = this.snapshot.selectedTrackIds;
     const exists = current.includes(trackId);
     const next = exists ? current.filter((id) => id !== trackId) : [...current, trackId];
+    const selected = next.length > 0 ? next : [trackId];
+    const focused = !exists || selected.length === 1 && selected[0] === trackId ? trackId
+      : this.snapshot.focusedTrackId && selected.includes(this.snapshot.focusedTrackId)
+        ? this.snapshot.focusedTrackId : selected[0] ?? null;
+    const points = this.snapshot.tracks.find(t => t.trackId === focused)?.points ?? [];
+    const frame = resolveTextureSampleIndex(points, this.snapshot.inspectedFrameIndex) ?? this.snapshot.inspectedFrameIndex;
     this.patchState({
-      selectedTrackIds: next.length > 0 ? next : [trackId],
-      focusedTrackId: trackId,
+      selectedTrackIds: selected, focusedTrackId: focused, inspectedFrameIndex: frame,
+      ...(frame !== this.snapshot.inspectedFrameIndex ? {followMode:"inspect_frame" as const} : {}),
     });
     this.queueTrackReviewSave();
     if (analysisContext) {
@@ -780,12 +789,14 @@ export class MagneticTexturesModuleStore {
   ): void {
     const key = this.spatialInteractionKey();
     if (key) liveTextureTracksStore.acknowledgeOwnedSelection(key);
-    const maxIdx = Math.max(0, ...this.snapshot.tracks.flatMap(t => t.points.map(p => p.sampleIndex)));
-    const nextFrame =
-      typeof input.frameIndex === "number" && Number.isFinite(input.frameIndex)
-        ? Math.max(0, Math.min(maxIdx, Math.trunc(input.frameIndex)))
-        : this.snapshot.inspectedFrameIndex;
+    const maxIdx = maxTextureSampleIndex(this.snapshot.tracks);
+    const requested = typeof input.frameIndex === "number" && Number.isFinite(input.frameIndex)
+      ? Math.max(0, Math.min(maxIdx, Math.trunc(input.frameIndex))) : this.snapshot.inspectedFrameIndex;
     const nextTrack = input.trackId ?? this.snapshot.focusedTrackId;
+    const points = this.snapshot.tracks.find(t => t.trackId === nextTrack)?.points ?? [];
+    const direction = input.trackId == null && typeof input.frameIndex === "number"
+      ? Math.sign(requested - this.snapshot.inspectedFrameIndex) : 0;
+    const nextFrame = resolveTextureSampleIndex(points, requested, direction) ?? requested;
     const nextSelected =
       nextTrack && !this.snapshot.selectedTrackIds.includes(nextTrack)
         ? [...this.snapshot.selectedTrackIds, nextTrack]
@@ -1094,7 +1105,7 @@ export class MagneticTexturesModuleStore {
     this.patchState({ tracks, events, spatialSupport:frame.support, spatialResultId:null, spatialResultRevision:null, hasSavedFieldFrames: Object.keys(this.modeSlicesById).length > 0,
       selectedTrackIds: this.snapshot.selectedTrackIds.length ? this.snapshot.selectedTrackIds : tracks.map(t=>t.trackId),
       focusedTrackId: this.snapshot.focusedTrackId ?? tracks[0]?.trackId ?? null,
-      inspectedFrameIndex: this.snapshot.followMode === "follow_live" ? Math.max(0,...tracks.flatMap(t=>t.points.map(p=>p.sampleIndex))) : this.snapshot.inspectedFrameIndex,
+      inspectedFrameIndex: this.snapshot.followMode === "follow_live" ? maxTextureSampleIndex(tracks) : this.snapshot.inspectedFrameIndex,
       statusMessage: `Live frame ${frame.frame_id} at ${frame.source_time_s} s.` });
   }
 

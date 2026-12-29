@@ -27,6 +27,26 @@ afterEach(() => {
 });
 
 describe("texture export panel", () => {
+  it("never exports the active result as a different selected result", () => {
+    (globalThis as {IS_REACT_ACT_ENVIRONMENT?:boolean}).IS_REACT_ACT_ENVIRONMENT = true;
+    magneticTexturesStore.resetToDefault();
+    magneticTexturesStore.patchState({tracks,selectedTrackIds:["A"],spatialResultId:"new"});
+    magneticTexturesStore.patchReportConfig({resultId:"old"});
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      act(() => root.render(<TextureDataExportPanel />));
+      const button = (label: string) => Array.from(container.querySelectorAll("button"))
+        .find(b=>b.textContent?.trim() === label)!;
+      expect(button("CSV (SI)").disabled).toBe(true);
+      expect(container.querySelector("svg[role=img]")).toBeNull();
+      expect(container.textContent).toContain("Selected result data are unavailable.");
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
   it("uses the chosen tracks for downloads and previews a measured vector plot", () => {
     (globalThis as {IS_REACT_ACT_ENVIRONMENT?:boolean}).IS_REACT_ACT_ENVIRONMENT = true;
     magneticTexturesStore.resetToDefault();
