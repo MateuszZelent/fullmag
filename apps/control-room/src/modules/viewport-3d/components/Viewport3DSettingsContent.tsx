@@ -332,6 +332,26 @@ export function Viewport3DSettingsContent({
           </TabsContent>
 
           <TabsContent forceMount hidden={activeSection !== "quality"} className="fm-viewport-3d-settings__panel pb-16" value="quality">
+            <SettingsGroup title="Viewport performance">
+              <TogglePreference
+                checked={appearance.showFps}
+                description="Show a small frame-rate readout over the 3D viewport."
+                id="fm-viewport-3d-fps"
+                label="FPS monitor"
+                onCheckedChange={(showFps) => viewport3dStore.setAppearance({ showFps })}
+              />
+              <Choice
+                describedBy="fm-viewport-3d-interaction-mesh-help"
+                id="fm-viewport-3d-interaction-mesh"
+                label="Simplify mesh during motion"
+                onChange={(value) => viewport3dStore.setAppearance({ interactionMeshMode: value as typeof appearance.interactionMeshMode })}
+                options={[["auto", "Auto"], ["on", "On"], ["off", "Off"]]}
+                value={appearance.interactionMeshMode}
+              />
+              <p className="fm-viewport-3d-settings__help" id="fm-viewport-3d-interaction-mesh-help">
+                Auto reduces wireframe detail when the frame rate stays low during motion.
+              </p>
+            </SettingsGroup>
             <SettingsGroup title="Quality and effects">
               <Viewport3DQualityControl
                 isTemporaryCapture={isTemporaryCapture}

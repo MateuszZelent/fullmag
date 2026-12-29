@@ -35,8 +35,7 @@ For exact layers see {doc}`swept-prism`. For an ordinary solid see
 (python-api-meshing-fem-ferromagnet-thin-film-tetrahedral-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-For a first-order mesh, estimate the target spacing normal to the film
-from the film thickness and the requested layer count.
+For a first-order mesh, divide the film thickness by the requested layer count to estimate the target spacing normal to the film:
 
 $$
 h_{\perp} \;\approx\; \frac{t_{\mathrm{film}}}{N_{\mathrm{layers}}},

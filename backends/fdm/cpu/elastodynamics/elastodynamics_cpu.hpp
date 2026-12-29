@@ -1094,6 +1094,9 @@ struct CpuHpcWorkspace {
     std::vector<uint16_t> material_id_mask;
     std::vector<double> theta_cell;
     std::vector<double> static_cell_stress_voigt; /* empty or 6 * n_cells */
+    bool has_static_load_potential = false;
+    bool has_static_face_loads = false;
+    bool has_static_tangential_loads = false;
 
     /* Staggered topology */
     std::vector<CpuFaceInfo> faces_x;
@@ -1504,6 +1507,10 @@ bool cpu_hpc_eval_h_mel_and_energies(
     double time_s,
     double *out_h_mel_soa,
     bool solve_ghost_if_needed);
+
+bool cpu_hpc_quasistatic_load_potential_j(
+    const CpuHpcWorkspace &ws,
+    double &out_load_potential_j);
 
 bool cpu_hpc_reconstruct_and_copy_field_f64(
     const CpuHpcWorkspace &ws,

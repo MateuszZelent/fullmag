@@ -542,7 +542,7 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
             >
               Extract Mode in Postprocess
             </Button>
-            {Number.isFinite(fit.fResHz) && fit.fResHz > 0 ? (
+            {bundle.isCudssProvenance && Number.isFinite(fit.fResHz) && fit.fResHz > 0 ? (
               <Badge variant="secondary" data-slot="resonance-cudss-refine-band">
                 cuDSS Band: [{formatResonanceNumber(refineLowGHz, 2)}, {formatResonanceNumber(refineHighGHz, 2)}] GHz
               </Badge>

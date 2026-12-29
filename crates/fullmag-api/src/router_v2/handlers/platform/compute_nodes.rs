@@ -11,7 +11,6 @@ use axum::{
 use chrono::Utc;
 use fullmag_session::compute_node_snapshot::{
     SampleFreshness, COMPUTE_NODE_SAMPLE_STALE_AFTER_SECONDS,
-    COMPUTE_NODE_SNAPSHOT_SCHEMA_V2,
 };
 use fullmag_session::{
     compute_node_policy::NodePolicy,
@@ -468,10 +467,7 @@ fn observe_compute_nodes_once(
     store_root: Option<&std::path::Path>,
     explicit_config_path: Option<PathBuf>,
 ) -> anyhow::Result<ComputeNodesResource> {
-    use fullmag_session::{
-        host_resource_ledger::HostResourceLedger,
-        runtime_service::RuntimeServiceConfig,
-    };
+    use fullmag_session::runtime_service::RuntimeServiceConfig;
 
     let Some(config_path) = super::runtime_service::resolve_config_path(
         store_root,
@@ -483,13 +479,13 @@ fn observe_compute_nodes_once(
     let Some(binding) = config.host_execution else {
         return Ok(ComputeNodesResource::not_probed());
     };
-    let ledger = HostResourceLedger::open_for_current_application(
+    let Some(observation) = HostResourceLedger::observe_compute_node_for_current_application(
         &binding.ledger_root,
-        binding.policy.clone(),
-    )?;
-    let Some(mut snapshot) = ledger.read_compute_node_snapshot()? else {
+        binding.policy,
+    )? else {
         return Ok(ComputeNodesResource::not_probed());
     };
+    let mut snapshot = observation.snapshot;
 
     let now = Utc::now();
     let boot_clock = fullmag_session::compute_node_snapshot::current_boot_clock_sample();
@@ -499,31 +495,14 @@ fn observe_compute_nodes_once(
         boot_clock.as_ref().map(|(_, ns)| *ns),
     );
     snapshot.validate()?;
-    if snapshot.node_id != ledger.node_id()
-        || snapshot.runtime_owner_id != ledger.owner_id()
-        || snapshot.owner_epoch != binding.policy.owner_epoch
-    {
-        anyhow::bail!("compute-node snapshot does not match the configured host owner");
-    }
-
-    let host_owner_current = if snapshot.schema_version == COMPUTE_NODE_SNAPSHOT_SCHEMA_V2 {
-        ledger
-            .active_inventory_owner()?
-            .is_some_and(|owner| {
-                snapshot.host_owner_id.as_deref() == Some(owner.host_owner_id.as_str())
-                    && snapshot.host_owner_epoch == Some(owner.host_owner_epoch)
-            })
-    } else {
-        false
-    };
 
     let current_boot_id =
         fullmag_runtime_control::compute_node_probe::current_host_boot_id(now.clone())?;
     let state = compute_node_state(
         &snapshot.sample.freshness,
-        snapshot.boot_id == current_boot_id && host_owner_current,
+        snapshot.boot_id == current_boot_id && observation.host_owner_current,
     );
-    let ledger_snapshot = ledger.read()?;
+    let ledger_snapshot = observation.ledger;
     let node_policy = if ledger_snapshot.node_policy.is_some() {
         Some(policy_resource(&ledger_snapshot)?)
     } else {

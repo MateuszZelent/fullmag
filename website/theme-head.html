@@ -1,0 +1,15 @@
+<meta name="color-scheme" content="light dark" />
+<script src="@@THEME_SCRIPT@@"></script>
+<script>
+  const siteTheme = FullMagThemePreference.connect(
+    "fullmag-color-scheme",
+    (scheme, preference) => {
+      document.querySelector('meta[name="color-scheme"]').content =
+        preference === "system" ? "light dark" : preference;
+      document.dispatchEvent(new Event("fullmag-themechange"));
+    },
+  );
+</script>
+<link rel="stylesheet" href="@@THEME_CSS@@" />
+<link rel="stylesheet" href="@@PRIVACY_CSS@@" />
+<script src="@@PRIVACY_SCRIPT@@"></script>

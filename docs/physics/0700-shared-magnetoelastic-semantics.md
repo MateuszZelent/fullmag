@@ -743,6 +743,14 @@ All magnetoelastic authoring lowers into `ProblemIR` + `PhysicsGraphIR` as speci
 (shared-mel-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
+The CLI preflight does not solve the mechanical equilibrium. Its simplified
+magnetic evaluator omits the strain contribution to the effective field.
+For FDM and FEM plans with a prescribed strain or a mechanical state, leave
+the preflight field and torque estimates unavailable. In particular, uniform
+magnetization with no demagnetizing or applied field does not imply zero
+magnetoelastic field. Use the solver's initialized observables to check the
+field in A/m. Damping and mesh consistency checks remain independent.
+
 - **Requested intent vs. resolved execution:** `ProblemIR` preserves user requested intent
   (requested engine, device, mechanics mode, `anisotropy_reference`, `include_lattice_rotation`,
   solver policy) separately from resolved execution recorded in planner outputs and
@@ -894,6 +902,8 @@ Every execution lane must pass the eight v2.0 physics gates `G1`–`G8` and the 
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
+| `crates/fullmag-cli/src/diagnostics.rs` | `diagnose_initial_backend_plan` | Defer coupled and prescribed-strain field estimates to the initialized solver. | `source` |
+| `crates/fullmag-cli/src/main.rs` | `magnetoelastic_preflight_defers_field_and_torque_to_the_solver` | Verify FDM and FEM preflight behavior and the independent damping warning. | `source` |
 | `crates/fullmag-plan/src/mechanics.rs` | `resolve_absorbing_layers` | Resolve target amplitude reflection and enforce support limits. | `implemented` |
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `PerObjectAblDamping` | Sample face damping rates for the two FDM devices. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `evaluate_sponge_abl_eta` | Apply the normalized ramp at FEM quadrature points. | `implemented` |

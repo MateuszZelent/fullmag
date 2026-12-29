@@ -4,6 +4,7 @@ import {
   Database,
   LineChart,
   Magnet,
+  Orbit,
   SlidersHorizontal,
   Waves,
 } from "lucide-react";
@@ -55,6 +56,7 @@ export const CORE_ANALYZE_MODULE_MANIFESTS: readonly AnalyzeModuleManifest[] = [
       "fmr_spectrum",
       "fmr_field_map",
       "eigen_spectrum",
+      "parametric_cube",
       "hysteresis_loop",
       "saved_scalar_trace",
       "time_trajectory",
@@ -91,6 +93,7 @@ export const CORE_ANALYZE_MODULE_MANIFESTS: readonly AnalyzeModuleManifest[] = [
       "dsf_3d",
       "folder_sweep_map",
       "folder_overlay_bundle",
+      "parametric_cube",
     ],
     supportsBatchFolder: true,
     spatialCapabilities: {
@@ -141,7 +144,7 @@ export const CORE_ANALYZE_MODULE_MANIFESTS: readonly AnalyzeModuleManifest[] = [
     order: 40,
     core: true,
     acceptsSources: ["active-study", "saved-run"],
-    acceptsDatasetKinds: ["eigen_spectrum"],
+    acceptsDatasetKinds: ["eigen_spectrum", "parametric_cube"],
     supportsBatchFolder: false,
     spatialCapabilities: {
       supports2D: true,
@@ -203,6 +206,37 @@ export const CORE_ANALYZE_MODULE_MANIFESTS: readonly AnalyzeModuleManifest[] = [
       resolvePluginModule(
         () => import("@/modules/analysis-time-tables/public"),
         "analysis.time-tables",
+      ),
+  },
+  {
+    id: "analysis.magnetic-textures",
+    label: "Magnetic Textures",
+    icon: Orbit,
+    order: 58,
+    core: true,
+    acceptsSources: ["active-study", "saved-run", "folder-batch", "standalone-file"],
+    acceptsDatasetKinds: [
+      "core_trajectory",
+      "time_trajectory",
+      "eigen_spectrum",
+      "fmr_spectrum",
+      "stft_spectrogram",
+      "folder_sweep_map",
+      "folder_overlay_bundle",
+      "saved_scalar_trace",
+    ],
+    supportsBatchFolder: true,
+    spatialCapabilities: {
+      supports2D: true,
+      supports3D: true,
+      supportsCompareAB: true,
+      supportsRoiBrushing: true,
+      defaultSplitMode: "split-2d",
+    },
+    load: () =>
+      resolvePluginModule(
+        () => import("@/modules/analysis-magnetic-textures/public"),
+        "analysis.magnetic-textures",
       ),
   },
   {

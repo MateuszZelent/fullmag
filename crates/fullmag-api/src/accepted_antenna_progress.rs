@@ -117,7 +117,7 @@ fn with_initial_progress<T>(
                         written_at_unix_ms: std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|duration| duration.as_millis() as u64).unwrap_or(0),
-                        stats: None, operation_progress: Some(progress), magnetization: None,
+                        stats: None, hysteresis_progress: None, operation_progress: Some(progress), magnetization: None,
                     };
                     let result = serde_json::to_vec(&header).map_err(anyhow::Error::from)
                         .and_then(|bytes| super::write_live_file_atomically(
@@ -200,7 +200,7 @@ mod tests {
             task_id: "task-a".into(), step_id: "step-a".into(), attempt_id: "attempt-a".into(),
             ownership_epoch: 1, realization: "fem_cpu".into(), sequence: 1,
             written_at_unix_ms: 1, stats: Some(fullmag_runner::StepStats::default()),
-            operation_progress: None, magnetization: None,
+            hysteresis_progress: None, operation_progress: None, magnetization: None,
         };
         let encoded = serde_json::to_value(&header).unwrap();
         assert!(encoded.get("operation_progress").is_none());
@@ -226,7 +226,7 @@ mod tests {
             schema_version: ACCEPTED_LIVE_OBSERVATION_SCHEMA.into(), run_id: "run-a".into(),
             task_id: "task-a".into(), step_id: "step-a".into(), attempt_id: "attempt-a".into(),
             ownership_epoch: 1, realization: "fem_cpu".into(), sequence: 1,
-            written_at_unix_ms: 1, stats: None,
+            written_at_unix_ms: 1, stats: None, hysteresis_progress: None,
             operation_progress: Some(progress(Phase::EvaluatingField, 4)), magnetization: None,
         };
         for field in ["run_id", "task_id", "step_id", "attempt_id", "ownership_epoch", "sequence"] {

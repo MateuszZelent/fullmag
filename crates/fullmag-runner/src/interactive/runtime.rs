@@ -182,6 +182,12 @@ impl InteractiveRuntime {
         })
     }
 
+    /// Resume the retained solver at its last accepted state. Call only when
+    /// continuing the same paused stage and its original execution plan.
+    pub fn resume_paused_stage(&mut self) -> Result<(), RunError> {
+        self.backend.resume_paused_stage()
+    }
+
     /// Upload new magnetization into the backend.
     /// Increments `state_revision`.
     pub fn upload_magnetization(&mut self, magnetization: &[[f64; 3]]) -> Result<(), RunError> {
@@ -446,6 +452,27 @@ impl InteractiveRuntime {
         interrupt_requested: Option<&AtomicBool>,
         on_step: impl FnMut(StepUpdate) -> StepAction + Send,
     ) -> Result<RunResult, RunError> {
+        self.execute_planned_streaming_with_autosave_root(
+            problem, plan, until_seconds, output_dir, output_dir, field_every_n,
+            display_selection, interrupt_requested, on_step,
+        )
+    }
+
+    /// Retain the script's autosave root when a live solver spans a pause.
+    pub fn execute_planned_streaming_with_autosave_root(
+        &mut self,
+        problem: &ProblemIR,
+        plan: &ExecutionPlanIR,
+        until_seconds: f64,
+        output_dir: &Path,
+        autosave_root: &Path,
+        field_every_n: u64,
+        display_selection: &(dyn Fn() -> DisplaySelectionState + Send + Sync),
+        interrupt_requested: Option<&AtomicBool>,
+        on_step: impl FnMut(StepUpdate) -> StepAction + Send,
+    ) -> Result<RunResult, RunError> {
+        crate::require_magnetic_execution_plan(plan)?;
+        crate::require_physics_graph_runtime_provenance(problem, plan)?;
         crate::validate_execution_plan_mechanics_support(plan)?;
         let mut performance = crate::run_performance_integration::start(problem, plan, output_dir, "live_callback");
         let result = (|| {
@@ -477,10 +504,11 @@ impl InteractiveRuntime {
             return Ok(result);
         }
 
-        let mut artifact_pipeline = ArtifactPipeline::start_for_problem_and_plan(
+        let mut artifact_pipeline = ArtifactPipeline::start_for_problem_and_plan_with_autosave_root(
             problem,
             plan,
             output_dir.to_path_buf(),
+            autosave_root.to_path_buf(),
             artifacts::build_field_context(problem, plan),
             crate::artifact_pipeline::DEFAULT_ARTIFACT_PIPELINE_CAPACITY,
         )?;
@@ -518,12 +546,17 @@ impl InteractiveRuntime {
         let pipeline_summary = pipeline_summary?;
         crate::physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
 
-        if let Err(error) = artifacts::write_artifacts(
+        let thermal_stream = self.backend.thermal_stream_state()?;
+        if let Some(stream) = thermal_stream {
+            executed.provenance.random_seed = Some(stream.resolved_seed);
+        }
+        if let Err(error) = artifacts::write_artifacts_with_thermal_state(
             output_dir,
             problem,
             plan,
             &executed,
             Some(&pipeline_summary),
+            thermal_stream,
         ) {
             return Err(RunError {
                 message: format!("Failed to write artifacts: {}", error),

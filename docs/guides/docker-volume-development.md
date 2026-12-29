@@ -155,6 +155,14 @@ a wynik w `terminal.json` w tym samym katalogu wolumenu. SHA konfiguracji to
 SHA256 kanonicznego JSON (`docker_build_control.canonical`), nie pliku z newline.
 Nie kopiuj tych plików do hostowego `storage/builds`.
 
+Długa seria testów i przeliczeń w jednej grupie może zapisać maksymalnie
+256 prób w katalogu `verification/attempts`. Każda próba ma osobny
+`receipt.json` z polem `attempt_limit`. Limit obejmuje też próby
+zakończone błędem. Po jego osiągnięciu kontroler odmawia kolejnego startu
+i zachowuje wcześniejsze wyniki. Blokada grupy i rezerwa miejsca dla
+weryfikacji pozostają bez zmian. Katalogi etapów `toolchain` i `iteration`
+mają po 128 miejsc, a pozostałe etapy po 64.
+
 ## Wyniki obok skryptu
 
 Po jawnej zgodzie na zapis wybranego podkatalogu ustaw w `.env` głównego
@@ -215,6 +223,33 @@ odebranie pakietu. Kolejne odczyty tego samego wpisu nie wydłużają czasu.
 Jawny limit i operacje odzyskiwania zachowują jeden wspólny budżet czasu.
 Po przekroczeniu limitu launcher zachowuje usługi, wolumeny i dzierżawę.
 
+### Przerwany nadzór podczas kompilacji na Linuxie
+
+Gdy proces hosta został zakończony podczas kompilacji, a **obie** usługi
+i pierwotny kontroler nadal działają, można obserwować tę samą próbę GUI.
+Najpierw potwierdź utratę procesu hosta. Z logu kontrolera wymagane są oba
+potwierdzenia `READY` oraz `LOGGED`. Stan próby musi wynosić `starting-services`.
+Odrzucone są wcześniejsza publikacja pakietu, automatyczny Solve przy starcie,
+zmiana instancji usług i inny projekt. Operacja obsługuje grupę z własnym
+ledgerem i kontrolą poza migrowaną przestrzenią nazw.
+
+```bash
+python3 -B scripts/docker_dev.py --repo-root "$PWD" observe-pending-development \
+  --source-root "$PWD" --port "$port" --attempt "$attempt" \
+  --config-sha256 "$config_sha256" --receipt-sha256 "$receipt_sha256" \
+  --helper-container-id "$helper_id"
+```
+
+Podaj SHA-256 kanonicznego renderu Compose oraz oryginalnych bajtów
+`receipt.json` w katalogu próby i pełny identyfikator pierwotnego kontrolera.
+Domyślnie polecenie sprawdza dowody pod blokadą obserwatora. Z `--apply`
+zachowuje oryginalny dokument, sprawdza publikację pakietu, magazyn sesji,
+delegację cgroup, ledger oraz gotowość API i frontendu. Po potwierdzeniu
+zgodności obu instancji publikuje terminal jako ostatni dokument. Wyłącznie
+pierwotny kontroler zwalnia `active`. Operacja nie tworzy usług i nie ponawia
+uruchomienia symulacji. Jeżeli obserwacja zostanie przerwana po `BEGIN`,
+blokada i identyfikator obserwatora pozostają do odrębnego rozstrzygnięcia.
+
 ### Utrata obserwacji pierwszego startu przed przyjęciem pakietu na Linuxie
 
 Jeżeli początkowa próba `development` zakończyła się błędem
@@ -248,6 +283,62 @@ dla każdego takiego czytnika. Kontroler weryfikuje grupę, obraz, komendę,
 uprawnienia i montowanie, kończy pierwotny odczyt i sprawdza automatyczne
 usunięcie kontenera przez Dockera. Opcja jest niedostępna przy `--apply`.
 
+### Przekroczenie czasu zapisu po odtworzeniu usług z nowym stanem
+
+Osobny przypadek dotyczy GUI po udanej operacji `fresh_state=true`.
+Jeśli zapis `write_bytes` przekroczył 90 s po uruchomieniu obu usług,
+poczekaj na zakończenie backendu. Użyj poniższego podglądu tylko wtedy,
+gdy Make i weryfikacja pakietu zakończyły się poprawnie, a Linux odmówił
+pierwszego dopuszczenia przed startem API. Potrzebne są piny tej konkretnej
+próby, a także numer i SHA-256 pliku `terminal.json` poprzedniej operacji
+`recreate-services`.
+
+```bash
+python3 -B scripts/docker_volume_publication_timeout.py --source-root "$PWD" \
+  --attempt "$attempt" --engine-id "$engine_id" \
+  --receipt-sha256 "$receipt_sha256" --compose-sha256 "$compose_sha256" \
+  --recreation-attempt "$recreation" --recreation-sha256 "$recreation_sha256"
+```
+
+Podgląd sprawdza poprzednie wskaźniki i zakończone operacje, oba archiwa,
+zgodność plików montowanych przez WSL, pusty magazyn nowej próby i pierwotny
+proces kontrolny. Po ocenie wyniku powtórz z `--apply --expected-plan-sha256`
+i sumą planu. Kontroler może jedynie potwierdzić niepowodzenie. Zachowuje
+poprzednie `current.json` i `verified.json`. Dopiero po `failed-confirmed`
+i zwolnieniu blokady przez właściciela ponownie użyj
+`just docker-dev-recreate-volume "$attempt" "$config_sha256" "$PWD" "$port" true`.
+Użyj sumy kanonicznej konfiguracji z podglądu. Ta ścieżka pozostawia stare
+dane i nie ponawia Solve.
+
+### Przerwanie przygotowania środowiska przed uruchomieniem solvera
+
+W obu przypadkach najpierw sprawdź stan kolejki, właściciela próby,
+identyfikator silnika i dokładne sumy SHA-256 plików. Użyj podglądu
+bez flagi wykonania. Pierwotny proces kontrolny musi nadal posiadać blokadę
+i potwierdzić zapis logu. Procedury zachowują zasoby oraz zapisują wyłącznie
+potwierdzenie niepowodzenia. Nie ponawiają obliczeń.
+
+- Przy pierwszym budowaniu obrazu backendu pomiar miejsca może przekroczyć
+  60 s przed uruchomieniem BuildKit. Wskaż pliki z katalogu
+  `image-backend/attempts/<attempt>`. Wymagany jest pusty log, brak pomiaru
+  sprzed budowania oraz brak usług i sieci grupy.
+
+  ```bash
+  python3 -B scripts/docker_volume_precompose_timeout_reconcile.py --source-root "$PWD" \
+    --attempt "$attempt" --engine-id "$engine_id" --receipt-sha256 "$receipt_sha256" \
+    --image-backend-compose-sha256 "$compose_sha256"
+  ```
+
+  Po sprawdzeniu podglądu powtórz polecenie z `--apply`.
+
+- Przy pierwszej próbie GPU bez interfejsu sterownik może zgłosić
+  `nvml error: driver not loaded` przed startem backendu. Użyj opisanego
+  wyżej polecenia `docker_volume_publication_timeout.py` dla fazy
+  `development`, dodając `--nvml-prestart`. Obie usługi muszą pozostawać
+  w stanie `created` bez śladów startu. Po sprawdzeniu planu dodaj
+  `--apply --expected-plan-sha256 "$plan_sha256"`. Przed kolejnym
+  zadaniem GPU sprawdź dostępność sterownika na hoście i w wykonawcy.
+
 Profil GPU udostępnia CPU i po jednej ofercie dla każdej karty z pełnym
 UUID. Każda oferta musi odpowiadać tej samej karcie w wykazie urządzeń,
 raporcie gotowości i budżecie VRAM. Jeden proces obliczeniowy wybiera jedną
@@ -268,6 +359,30 @@ z restartem backendu. Poprawka w `runtime_service.py` wymaga nowego obrazu.
 Dla potwierdzonej pustej grupy `docker-dev-recreate-volume` z argumentem
 `fresh_state=true` zachowuje poprzedni katalog sesji i archiwizuje dotychczasowy
 stan wykonania. Nowe usługi przechodzą wszystkie kontrole startu.
+
+Przy restarcie przez `docker-dev` może upłynąć limit czasu pomiaru
+`nvidia-smi` jeszcze przed przejęciem sesji. Dla próby `iteration`
+z wynikiem `failed-confirmed` po udanym `development` sprawdź najpierw
+dostępność karty i odczytaj plan dla tej pary prób.
+
+```bash
+just docker-dev-stop-iteration-gpu-timeout "$attempt" "$iteration_attempt" "$config_sha256" "$PWD" "$image_id" "$port"
+```
+
+Procedura wymaga obu pierwotnych kontenerów, tego samego zakończonego
+procesu co w zapisie restartu i dokładnego powodu awarii w diagnostyce API.
+Odrzuca start ze skryptem, aktywną sesję, zadania oraz rezerwacje.
+Jeżeli oryginalny frontend zakończył pracę z kodem 0 bez restartu,
+kontroler wymaga odłączonego portu i interfejsu sieciowego. W planie
+zapisuje chwilę zakończenia i weryfikuje ją po zatrzymaniu backendu.
+W tym wariancie nie wysyła sygnału do frontendu. Zmiana stanu wymaga
+nowego podglądu przed wysłaniem pierwszego sygnału.
+
+Po sprawdzeniu planu powtórz polecenie z końcowymi argumentami
+`true "$plan_sha256"`. Kontroler ponownie sprawdzi plan, zatrzyma działające
+usługi i porówna stan właściciela, konfigurację, przyczynę awarii oraz
+rejestr rezerwacji z podglądem. Dopiero po `stopped-confirmed` uruchom
+`just docker-dev "$PWD" "$port"` z tym samym profilem urządzeń.
 
 ### Publikacja po nieudanej próbie
 
@@ -542,6 +657,28 @@ domyślnie wykonuje preview; jawne `--apply` zatwierdza wyłącznie
 `failed-confirmed` pod blokadą i CAS. Receipty zachowują nieznany status wyjścia
 producenta, a dalszy start lub odtworzenie usług przechodzi własne bramki.
 
+Jeżeli kompilacja zakończyła się poprawnie, ale proces uruchamiający został
+przerwany, backend może zakończyć się kodem 2 podczas oczekiwania na dopuszczenie
+katalogu sesji Linux. Dla tej sytuacji kontroler sprawdza, czy nadal działa
+oryginalny proces trzymający blokadę i czy frontend jest zdrowy. Porównuje
+identyfikatory kontenerów, czas ich uruchomienia, konfigurację Compose, pakiet
+i log błędu. W katalogu sesji mogą pozostać początkowe pliki właściciela,
+certyfikatu i znacznika oraz puste katalogi przygotowane przez launcher.
+Ślad uruchomienia API, sesja, wynik, zmiana właściciela lub działający
+launcher w tym samym checkoutcie zatrzymują procedurę. Inne grupy mogą
+dalej pracować, jeśli nie używają chronionych zasobów tej próby.
+
+1. W wybranym checkoutcie uruchom `python3 -B scripts/docker_volume_development_interrupted.py --source-root "$PWD" --build-gate-active-helper-request --attempt <id> --expected-port <port> --expected-network-subnet <CIDR>`.
+   Zachowaj ścieżkę żądania w wolumenie grupy i jego SHA-256.
+2. Wywołaj ten sam skrypt z `--source-root "$PWD" --request <ścieżka> --request-sha256 <sha256>`.
+   Sprawdź wynik podglądu `validated-only` oraz tożsamość próby.
+3. Powtórz krok 2 z `--apply`. Po ponownej weryfikacji kontroler zapisze
+   `failed-confirmed`. Oryginalny proces sam zwolni blokadę. Jeśli wynik
+   operacji pozostaje nieznany, zachowaj żądanie i sprawdź stan tej samej próby.
+4. Po potwierdzeniu zwolnienia blokady uruchom `just docker-dev "$PWD" <port>`
+   z tymi samymi opcjami grupy. Sprawdź wynik wznowienia i dostępność API.
+   Domknięcie poprzedniej próby nie uruchamia usług ani obliczeń.
+
 Jeżeli późniejsze resume zatrzyma się przed PID1 na błędzie OCI `not a directory`
 przy montowaniu `/run/fullmag/linux-native-host.json`, builder
 `scripts/docker_volume_resume_mount_refusal.py --source-root <checkout>
@@ -561,9 +698,12 @@ konfiguracji; brak opcji zachowuje listę poprzedniej próby. Obowiązują te sa
 kontrole dokładnych ścieżek, regularności i spójnego capture co przy `up`.
 
 Po przekroczeniu 30 s przez próbkę tego samego właściciela nadzorca przygotowania
-FEM zachowuje dzierżawę i ponawia pełny preflight przed publikacją pierwszego
-zamiaru uruchomienia procesu. Bramka przyznania zasobów nadal wymaga aktualnej
-próbki. Rezerwacja i kontrola jednokrotnego startu należą do ledgera.
+FEM zachowuje dzierżawę i ponawia pełny preflight. Gdy zamiar startu jest już
+zapisany, dopuszcza oczekiwanie tylko dla tej samej aktywnej dzierżawy, jednego
+zgodnego zamiaru, bez anulowania i przy potwierdzonym pozwoleniu `pending`
+bez właściciela uruchomionego procesu. Odczyt takiego stanu nie uprawnia do
+startu. Bramka przyznania zasobów nadal wymaga aktualnej próbki. Rezerwacja
+i kontrola jednokrotnego startu należą do ledgera.
 
 Starsza generacja może zachować przyjęte zadania `relax` i `eigenmodes` oraz
 oczekującą dzierżawę drugiego zadania po takim błędzie. Dla tej generacji wykonaj
@@ -581,6 +721,21 @@ w miejscu `--preview`. Po potwierdzeniu stopu użyj `recreate-volume --fresh-sta
 grupy. Oryginalny RunIntent, zablokowany katalog, dzierżawa, ledger i przyczyna
 awarii pozostają w archiwum. Następne wywołanie `run-script` wymaga jawnego
 startu nowej generacji.
+
+Jeśli operator anulował przed startem przygotowania ręczne zadanie FEM CPU
+z jednym krokiem `relax` i starszy scheduler zakończył się komunikatem
+`preparation supervisor found a released lease without a durable process exit`,
+użyj `stop-diagnostic-volume --cancelled-before-spawn --iteration-attempt <iteration> --pending-activation <activation> --preview`
+z pinami grupy opisanymi wyżej. Kontroler wymaga zgodności intencji anulowania,
+zablokowanego zadania w stanie `cancelled`, zamkniętego pozwolenia, zwolnionej
+dzierżawy bez postępu i dowodu `preparation_no_spawn` z prywatnego ledgera.
+Sprawdza skróty plików, tożsamość obu usług i brak wyników w przebiegu.
+Po sprawdzeniu planu zastąp `--preview` argumentami
+`--apply --expected-plan-sha256 <plan_sha256>`. Tylko po potwierdzeniu
+`stopped-awaiting-fresh-archive` zarchiwizuj tę generację przez
+`recreate-volume --fresh-state --retire-only --held-fem-study-plan-sha256 <plan_sha256>`
+z pinami grupy, bez argumentów aktywacji i iteracji. Zachowaj archiwum.
+Następny start grupy otwiera pustą sesję. Stare żądanie pozostaje zamknięte.
 
 Jeżeli początkowy odczyt `namespaces/current.json` podczas takiej archiwizacji
 pozostawił kontener w stanie `Created`, przekaż jego pełny ID przez
@@ -623,6 +778,49 @@ Nadzór startu odczytuje receipt PID 1 przez kanoniczne `runtime_service.process
 
 Każdy wariant wymaga zakończonego API, braku żywych procesów i aktywnych lease’ów oraz zwolnionych rezerwacji hosta. Bezpośrednio przed zapisem journalu komenda ponownie pobiera dowody i porównuje receipt oraz surowe piny `OWNER`; drift przerywa operację. Po zatrzymaniu weryfikuje niezmienionego ownera. Sam stop nie odzyskuje GPU, nie zmienia ownera i nie powtarza skryptu; dalszy start nadal podlega natywnym bramkom recovery. Obserwacja nieznana lub aktywne zasoby blokują komendę.
 Stara komenda odtwarzania przez hostowy receipt DEV odmawia wykonania.
+
+#### Zakończony worker v4 z zachowaną obserwacją procesu
+
+Gdy po `Start` worker zakończył się błędem, a jego nadzorca nie zdążył zapisać
+potwierdzenia zakończenia, zachowaj działający kontener i jego przestrzenie
+nazw. Restart przed weryfikacją może uniemożliwić potwierdzenie dowodu.
+Plik `owner.v2.json` rozpoznawaj po polu `schema_version`. Wersja v4 wymaga
+właściciela, tożsamości procesu, wyniku `wait` oraz potwierdzenia zakończenia
+drzewa procesów. Przerwanie v3 i brak dowodu wyjścia mają inne znaczenie.
+
+W Linux DEV użyj faz programu `scripts/docker_volume_claimed_interruption.py`
+w wybranym worktree. Każda faza wymaga tych samych identyfikatorów kontenera,
+obrazu, runu oraz zadania i tych samych skrótów dokumentu procesu i właściciela.
+Program sprawdza diagnostyczny stan API, oryginalny kontener i pakiet, pojedynczą
+zajętą rezerwację, próbę i jej historię. Uruchom `--help`, aby odczytać nazwy opcji.
+
+1. `collect-observed-exit` wymaga też unikatowego `--collection-id` w formacie
+   32 małych cyfr szesnastkowych. Zachowaj ścieżkę i SHA-256 pliku `build-pin.json`.
+   W razie potrzeby zbuduj i opublikuj zgodny pakiet w tej samej usłudze
+   przez `scripts/docker_dev_recovery_build.py` z `--diagnostic-api-only` oraz
+   obiema wartościami `--claimed-build-pin` i `--claimed-build-pin-sha256`.
+   Samo zbudowanie lub opublikowanie pakietu nie zwalnia rezerwacji.
+2. `verify-observed-exit` wymaga obu powyższych wartości oraz
+   `--package-receipt-sha256` z zainstalowanego pakietu. Natywny nadzorca
+   weryfikuje zapis pod blokadami usługi bez publikacji wyniku zadania.
+   Kontroler porównuje skróty danych sprzed sprawdzenia i po nim. Zachowaj
+   `attempt` oraz `terminal_sha256` z wyniku `verified`.
+3. `settle-observed-exit` wymaga identycznych wejść oraz tych dwóch wartości
+   jako `--verification-attempt` i `--verification-sha256`. Nadzorca zapisuje
+   potwierdzenie wyjścia, archiwizuje cztery dokumenty, oznacza zadanie jako
+   zakończone błędem i zwalnia zasoby na podstawie oryginalnego dowodu.
+   Kontroler wymaga zgodności wpisu końcowego, katalogu, rezerwacji oraz
+   treści dowodu zwolnienia zasobów. Operacja nie uruchamia kolejnego Solve.
+4. Dopiero wynik `settled` z `retry_scheduled=false` pozwala przejść do
+   podglądu `stop-diagnostic-volume`. Sprawdź stan grupy i zapisane wyniki po
+   wznowieniu bez argumentu skryptu. Ewentualne niepowodzenie numeryczne
+   pierwotnego Solve nadal pozostaje niepowodzeniem.
+
+Zmiana wejść, niepełne dowody, aktywny proces lub niezgodność rejestru
+wykluczają potwierdzenie. Przy wyniku nieznanym zachowaj identyfikator
+operacji i jej blokadę do sprawdzenia stanu. Nie powtarzaj zapisu na podstawie
+samego braku odpowiedzi. Kontroler ponawia tylko odczyt zajętej blokady,
+maksymalnie przez 30 sekund.
 
 #### Diagnostyczny stop po udanym przygotowaniu, bez Start
 
@@ -1035,6 +1233,32 @@ pomocnik w stanie `Created`, przekaż również `--pending-namespace-read <pełn
 Launcher sprawdza jego źródło, obraz, komendę i montowanie, dokańcza pierwotny
 odczyt i zapisuje kod wyjścia w receipcie archiwizacji.
 
+### Odmowa po bezpośrednim odtworzeniu usług ze zmianą CPU i RAM
+
+Gdy po udanym `stop-volume` i zachowującym dane `recreate-volume` sama próba
+`development` kończy się odmową polityki zasobów, zastosuj
+`cold-recreate-restore-stored-budget`. Użyj poniższego polecenia podglądu
+z identyfikatorami bieżącej próby, historycznego zatrzymania oraz odtworzenia.
+
+```bash
+python3 -B scripts/docker_dev.py --repo-root <source> stop-preowner-policy-volume \
+  --variant cold-recreate-restore-stored-budget \
+  --source-root <source> --attempt <failed-development-uuid> \
+  --config-sha256 <compose-sha256> --backend-container-id <full-container-id> \
+  --image-id <sha256:image-id> --drain-attempt <successful-idle-drain-uuid> \
+  --recreate-attempt <completed-historical-recreate-uuid>
+```
+
+W tym wariancie bieżący dokument `development`, jego terminal i receipt muszą
+być identyczne. Identyfikator kontenera musi zgadzać się z dowodem cgroup tej
+próby. Parametr `--resume-attempt` jest zabroniony. Obowiązuje opisana niżej
+weryfikacja projekcji limitów CPU i RAM z historycznego stanu CAS, ciągłości
+sesji oraz braku aktywnych zadań. Przed zastosowaniem sprawdź wynik podglądu.
+Powtórz wyłącznie potwierdzony plan z `--apply --expected-plan-sha256 <sha256>`,
+następnie użyj `recreate-volume` z zachowaniem stanu. Przywracany jest
+poprzedni budżet tej grupy. Zwiększenie limitów nadal wymaga osobnego
+uzgodnienia z polityką rejestru.
+
 ### Odmowa po wznowieniu nieudanego buildu
 
 Wariant `cold-resume-restore-stored-budget` obejmuje odmowę polityki podczas
@@ -1343,6 +1567,13 @@ stare/nowe bajty i piny w host-device-reattest/<old-sha>/intent.json oraz dopusz
 ponowienie wyłącznie tych dwóch wersji po przerwanym zapisie. Zmienia tylko
 host_device; nie potwierdza nowej symulacji ani nie uruchamia API/solvera.
 
+Gdy pierwszy start zakończył się stanem `failed-confirmed`, launcher wymaga
+aktualnego, udanego wznowienia powiązanego z tą próbą. Sprawdza zgodność
+zapisów `current`, `verified` i wyniku wznowienia, identyfikatory obu kontenerów
+z pierwszego startu oraz czasy ich uruchomienia z potwierdzonego wznowienia.
+Zapisuje skrót tego potwierdzenia w dzienniku operacji. Sam zapis nieudanego
+startu nie wystarcza do zmiany numeru urządzenia.
+
 Jeśli po przerwaniu hosta active wskazuje osieroconą iterację, można dodatkowo
 podać --interrupted-iteration <exact-uuid>. Ścieżka jest ograniczona do starej
 głównej przestrzeni kontrolnej, nieobecnego helpera, obu zatrzymanych usług i
@@ -1419,6 +1650,31 @@ nowej kompilacji wymaga osobnego, zakończonego wywołania `docker-dev`.
 Restart przygotowanej sesji dopuszcza zakończone polecenia Build Grid i
 Compute Fields, jeżeli solver pozostaje w czasie i kroku zero, a wszystkie
 zadania zachowały ręczne, niezwolnione bramki startu.
+
+### Zatrzymanie przed restartem przy fladze OOM
+
+Jeśli obie usługi zakończyły pracę z kodem 0, ale Docker sygnalizuje
+`OOMKilled=true` dla backendu, launcher zachowuje zasoby i wstrzymuje
+restart. Flaga sama w sobie nie identyfikuje procesu ani chwili zdarzenia.
+Przed wznowieniem sprawdź stan sesji, zabezpiecz projekty i odczytaj
+SHA-256 uwierzytelnionego `runtime-control/runtime-service/process-tree.json`
+w wolumenie tej grupy. Poniższe polecenia dotyczą wyłącznie zatrzymanej
+pary usług z ostatniej udanej iteracji i aktywnego oryginalnego pomocnika.
+
+```sh
+just docker-dev-reconcile-interrupted-idle "$attempt" "$receipt_sha256" false "" "$process_sha256"
+# Po sprawdzeniu wyniku podglądu
+just docker-dev-reconcile-interrupted-idle "$attempt" "$receipt_sha256" true "$plan_sha256" "$process_sha256"
+```
+
+Kontroler sprawdza właściciela procesów, zakończenie obu procesów roboczych,
+tożsamość API, końcowy stan zadania, pustą kolejkę, okno czasowe,
+poprzedni pakiet i wyłączność dostępu do prywatnego wolumenu. Pod blokadą
+ponownie porównuje dowody. Zapisuje `failed-confirmed` dla przerwanej
+iteracji. Zachowuje jej pierwotny zapis, flagę OOM i ostatni zweryfikowany
+pakiet. Blokadę zwalnia pierwotny pomocnik. Uruchomienie wymaga osobnego
+`just docker-dev "$PWD" "$port"`. Testy i obliczenia bez potwierdzonego
+wyniku trzeba powtórzyć.
 
 ## Authored input after accepted recovery
 

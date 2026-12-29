@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-magnets-and-textures-initial-magnetization-problem-statement)=
 ## Problem statement
 
-Initializers are explicit object-level values and are lowered without assuming a particular mesh.
+An initializer specifies the magnetization before a run or relaxation begins. Assign a texture or an `fm.init` value to `body.m`. A sampled state can also be loaded from a file with `fm.load_magnetization`. The initializer is serialized before the planner maps it to the final mesh.
 
 This page covers the Python authoring contract: construction validates initial magnetization directions, non-negative PRNG seeds, or sampled field arrays and file-provenance metadata in Python, while `to_ir()` emits the canonical `ProblemIR` initializer record before mesh mapping. It also documents the magnetization and vector-field state I/O helpers (`fm.load_magnetization`, `fm.save_magnetization`, `fm.FieldState`, `fm.load_field_state`, `fm.save_field_state`) that bridge external state files (`json`, `zarr`, `h5`, `ovf`, `npz`, `npy`) with `SampledMagnetization`.
 
 (python-api-magnets-and-textures-initial-magnetization-governing-equations)=
 ## Governing equations
 
-Continuum micromagnetics specifies an initial condition $\mathbf{m}(\mathbf{x}, t=0) = \mathbf{m}_0(\mathbf{x})$ obeying the unit-norm constraint $\lVert\mathbf{m}_0(\mathbf{x})\rVert_2 = 1$ at active magnetic cells or nodes prior to LLG integration or energy minimization. Continuum initial-value semantics and high-level analytic texture helpers are documented in {doc}`../../physics/foundations/llg-equation`, {doc}`uniform-texture`, and {doc}`preset-textures`.
+The initial condition is $\mathbf m(\mathbf x,0)=\mathbf m_0(\mathbf x)$. At each active magnetic cell or node, $\lVert\mathbf m_0(\mathbf x)\rVert_2=1$. The vector gives direction while the material supplies the saturation magnetization. See {doc}`../../physics/foundations/llg-equation`, {doc}`uniform-texture` and {doc}`preset-textures`.
 
 (python-api-magnets-and-textures-initial-magnetization-symbols-and-si-units)=
 ## Symbols and SI units
@@ -108,7 +108,7 @@ Notice that `SampledMagnetization.to_ir()` emits `"kind": "sampled_field"` (not 
 (python-api-magnets-and-textures-initial-magnetization-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves uniform vectors, random seeds, and sampled vector arrays in `ProblemIR` independently of `resolved execution`. `Validation errors` reject malformed sequences, non-finite coordinates, empty `values`, or negative/boolean seeds, while `unsupported combinations` (such as mismatched sampled DOF counts against the resolved FEM mesh or FDM grid at load time) fail closed during discretization.
+ProblemIR records the requested intent, including uniform vectors, random seeds, and sampled vector arrays in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify malformed sequences, non-finite coordinates, empty `values`, or negative/boolean seeds, while `unsupported combinations` (such as mismatched sampled DOF counts against the resolved FEM mesh or FDM grid at load time) fail closed during discretization.
 
 (python-api-magnets-and-textures-initial-magnetization-discrete-realization)=
 ## Discrete realization

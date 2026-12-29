@@ -34,7 +34,7 @@ For periodic spin-wave bands, see
 (python-api-studies-eigenmodes-governing-equations)=
 ## 2. Governing equations
 
-The modal study solves the tangent-projected generalized eigenvalue problem around $\mathbf m_0$:
+The modal study projects small perturbations about $\mathbf m_0$ onto its tangent plane and solves the generalized eigenvalue problem
 
 ```{math}
 :label: eq-python-api-eigenmodes-pencil
@@ -45,11 +45,9 @@ The modal study solves the tangent-projected generalized eigenvalue problem arou
 f = \frac{\omega}{2\pi},
 ```
 
-where `operator="linearized_llg"` selects the scalar projected $N_m\times N_m$ operator along the
-primary tangent axis $\mathbf e_1$, and `operator="full_2x2"` selects the coupled $2N_m\times 2N_m$
-Herring–Kittel tangent-plane block pencil in $(\mathbf e_1, \mathbf e_2)$ required for elliptical
-precession, coupled Poisson-airbox magnetostatics (`include_demag=True`), and nonzero Bloch wave
-vectors ($\mathbf k \neq \mathbf 0$).
+The vector $\mathbf q$ contains the tangent-plane mode coordinates. $\mathsf K$ is the linearized dynamic stiffness and $\mathsf G$ is the corresponding tangent metric. With time dependence $\mathrm e^{\lambda t}$, $\sigma$ is the growth rate and $\omega$ is the angular frequency. A negative $\sigma$ describes decay.
+
+For $N_m$ magnetic degrees of freedom, `operator="linearized_llg"` uses an $N_m\times N_m$ projection along $\mathbf e_1$. `operator="full_2x2"` couples both tangent directions in a $2N_m\times 2N_m$ Herring–Kittel pencil. Use the coupled form for elliptical precession, dynamic Poisson-airbox demagnetization or nonzero Bloch wave vectors.
 
 (python-api-studies-eigenmodes-symbols-and-si-units)=
 ## 3. Symbols and SI units
@@ -81,6 +79,14 @@ vectors ($\mathbf k \neq \mathbf 0$).
   `surface_anisotropy` at the magnetic boundary. Check the device limits
   before choosing the latter. The {doc}`mode output example <../outputs/modes-and-spectra>`
   uses a free boundary.
+
+* The defaults `target="lowest"` and `operator="linearized_llg"` select the
+  reference solver, which has no gyrotropic coupling. It rejects dynamic
+  demagnetization, DMI, and anisotropy that is not isotropic around the
+  equilibrium. For those terms use `operator="full_2x2"`,
+  `damping_policy="ignore"`, and `target="nearest"` or `"frequency_window"`.
+* A $k=0$ calculation without demagnetization on the GPU returns only the
+  uniform mode, so it requires `count=1`.
 
 (python-api-studies-eigenmodes-python-api)=
 ## 5. Python API and complete parameter reference

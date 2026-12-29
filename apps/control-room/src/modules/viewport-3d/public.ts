@@ -60,8 +60,17 @@ export {
   type Viewport3DQualityControlProps,
 } from "./components/Viewport3DQualityControl";
 
+export {
+  prepareBernsteinDisplay,
+  prepareQuadraticSelection,
+  type QuadraticGeometryExport,
+} from "./viewport3dQuadraticSelection";
 export { SessionPreviewViewport } from "./SessionPreviewViewport";
-export { buildTopologySurfaceIndicesForElements } from "./viewport3dTopologyIndexModel";
+export {
+  buildTopologySurfaceIndicesForElements,
+  quadraticSliceTetrahedra,
+  quadraticSurfaceIndices,
+} from "./viewport3dTopologyIndexModel";
 export {
   captureStandaloneViewport3DCanvas,
   captureStandaloneViewport3DPng,

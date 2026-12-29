@@ -1,4 +1,5 @@
 #include "cpu/frequency_domain/operators/poisson_airbox_shared_domain.hpp"
+#include "cpu/mfem/interactions/curved_poisson.hpp"
 #include "cpu/frequency_domain/floquet_airbox_operator.hpp"
 #include "cpu/frequency_domain/floquet_k_classification.hpp"
 #include "cpu/frequency_domain/mfem_linearized_operator.hpp"
@@ -61,6 +62,8 @@ constexpr int kFrequencyDomainP1TetrahedronQuadratureOrder = 5;
 constexpr int kFrequencyDomainP1PrismQuadratureOrder = 4;
 constexpr char kFrequencyDomainP1QuadraturePolicy[] =
     "p1_geometry_aware_tet5_prism4_positive";
+constexpr char kFrequencyDomainCurvedQuadraturePolicy[] =
+    "tet10_duffy_volume7_face8_adaptive_diffusion_v1";
 
 struct QuadratureProvenanceKey {
     std::string geometry{};
@@ -88,11 +91,12 @@ struct QuadratureProvenanceKey {
 
 std::string quadrature_provenance_json(
     const std::map<QuadratureProvenanceKey, std::uint64_t> &entries,
-    std::uint64_t element_count)
+    std::uint64_t element_count,
+    const char *policy)
 {
     std::string json =
         "{\"schema_version\":\"poisson_airbox_shared_domain_quadrature.v1\","
-        "\"policy\":\"" + std::string(kFrequencyDomainP1QuadraturePolicy) +
+        "\"policy\":\"" + std::string(policy) +
         "\",\"element_count\":" + std::to_string(element_count) +
         ",\"entries\":[";
     bool first = true;
@@ -141,8 +145,9 @@ int frequency_domain_p1_quadrature_order(mfem::Geometry::Type geometry)
 }
 
 const mfem::IntegrationRule &frequency_domain_p1_quadrature(
-    const mfem::FiniteElement &finite_element)
+    mfem::Mesh &mesh, const mfem::FiniteElement &finite_element)
 {
+    if (poisson_curved(mesh)) return curved_tet_rule<5>();
     const mfem::IntegrationRule &rule = mfem::IntRules.Get(
         finite_element.GetGeomType(),
         frequency_domain_p1_quadrature_order(finite_element.GetGeomType()));
@@ -2059,6 +2064,9 @@ std::array<double, 3> compute_magnetic_domain_centroid(
     const std::uint8_t *magnetic_element_mask,
     std::uint64_t magnetic_element_count)
 {
+    if (poisson_curved(mesh)) {
+        return poisson_curved_centroid(mesh, magnetic_element_mask, magnetic_element_count);
+    }
     double vol_sum = 0.0;
     std::array<double, 3> sum{0.0, 0.0, 0.0};
     mfem::Vector pt(3);
@@ -2122,7 +2130,9 @@ void assemble_local_robin_boundary_matrix(
         mfem::ElementTransformation *btr = mesh->GetBdrElementTransformation(be);
         scalar_space.GetBdrElementDofs(be, bdofs);
         shape.SetSize(bdofs.Size());
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(
+        const bool curved = poisson_curved(*mesh);
+        const bool flip = curved && poisson_flip_normal(*mesh, be, adj_elem);
+        const auto &ir = curved ? curved_tri_rule<5>() : mfem::IntRules.Get(
             bfe->GetGeomType(), std::max(4, 2 * bfe->GetOrder() + 2));
         for (int p = 0; p < ir.GetNPoints(); ++p) {
             const mfem::IntegrationPoint &ip = ir.IntPoint(p);
@@ -2132,6 +2142,7 @@ void assemble_local_robin_boundary_matrix(
             mfem::CalcOrtho(btr->Jacobian(), normal);
             const double n_norm = normal.Norml2();
             if (!(n_norm > 0.0) || !std::isfinite(n_norm)) {
+                if (curved) throw std::runtime_error("Degenerate curved Robin face");
                 continue;
             }
             double n_unit[3] = {normal[0] / n_norm, normal[1] / n_norm, normal[2] / n_norm};
@@ -2139,7 +2150,7 @@ void assemble_local_robin_boundary_matrix(
                 (x_pt[0] - elem_center[0]) * n_unit[0] +
                 (x_pt[1] - elem_center[1]) * n_unit[1] +
                 (x_pt[2] - elem_center[2]) * n_unit[2];
-            if (out_dot < 0.0) {
+            if (curved ? flip : out_dot < 0.0) {
                 n_unit[0] = -n_unit[0];
                 n_unit[1] = -n_unit[1];
                 n_unit[2] = -n_unit[2];
@@ -2785,7 +2796,7 @@ bool recompute_shared_domain_static_demag_p1(
             : static_boundary_kind;
 
     mfem::BilinearForm form(&phi_space);
-    form.AddDomainIntegrator(new mfem::DiffusionIntegrator());
+    form.AddDomainIntegrator(poisson_diffusion_integrator(*mesh));
     std::unique_ptr<mfem::ConstantCoefficient> robin_coefficient;
     if (effective_bc == PoissonAirboxBoundaryKind::robin) {
         if (boundary_marker.Size() == 0 || !finite_positive(robin_beta)) {
@@ -2794,7 +2805,7 @@ bool recompute_shared_domain_static_demag_p1(
         }
         robin_coefficient = std::make_unique<mfem::ConstantCoefficient>(robin_beta);
         form.AddBoundaryIntegrator(
-            new mfem::BoundaryMassIntegrator(*robin_coefficient), boundary_marker);
+            poisson_boundary_mass(*mesh, new mfem::BoundaryMassIntegrator(*robin_coefficient)), boundary_marker);
     }
     form.Assemble();
     form.Finalize();
@@ -2856,12 +2867,12 @@ bool recompute_shared_domain_static_demag_p1(
         const mfem::FiniteElement *mag_fe = scalar_space.GetFE(element);
         const mfem::FiniteElement *phi_fe = phi_space.GetFE(element);
         mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
-        const mfem::IntegrationRule &rule = is_mixed_p2
+        const mfem::IntegrationRule &rule = is_mixed_p2 && !poisson_curved(*mesh)
             ? mfem::IntRules.Get(
                   phi_fe->GetGeomType(),
                   std::max(frequency_domain_p1_quadrature_order(mag_fe->GetGeomType()),
                            2 * phi_fe->GetOrder()))
-            : frequency_domain_p1_quadrature(*mag_fe);
+            : frequency_domain_p1_quadrature(*mesh, *mag_fe);
         mag_shape.SetSize(mag_dofs.Size());
         phi_dshape.SetSize(phi_dofs.Size(), 3);
         for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
@@ -2952,12 +2963,12 @@ bool recompute_shared_domain_static_demag_p1(
         const mfem::FiniteElement *mag_fe = scalar_space.GetFE(element);
         const mfem::FiniteElement *phi_fe = phi_space.GetFE(element);
         mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
-        const mfem::IntegrationRule &rule = is_mixed_p2
+        const mfem::IntegrationRule &rule = is_mixed_p2 && !poisson_curved(*mesh)
             ? mfem::IntRules.Get(
                   phi_fe->GetGeomType(),
                   std::max(frequency_domain_p1_quadrature_order(mag_fe->GetGeomType()),
                            2 * phi_fe->GetOrder()))
-            : frequency_domain_p1_quadrature(*mag_fe);
+            : frequency_domain_p1_quadrature(*mesh, *mag_fe);
         mag_shape.SetSize(mag_dofs.Size());
         phi_dshape.SetSize(phi_dofs.Size(), 3);
         for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
@@ -3059,6 +3070,15 @@ bool import_modal_shared_domain_mesh(
     fullmag::fem::FemMeshRuntimeState &out_mesh,
     std::string &error)
 {
+    // Topology and gradient adapters can consume a validated Tet10 map
+    // without creating a solver. A curved descriptor cannot carry periodic
+    // seams. Retain the derived periodic classes for linear descriptors.
+    if (mesh.abi_version == FULLMAG_FEM_MESH_DESC_ABI_VERSION &&
+        mesh.struct_size == sizeof(mesh) &&
+        (mesh.geometry_edges || mesh.geometry_edges_len ||
+         mesh.geometry_points_m || mesh.geometry_points_m_len)) {
+        return fullmag::fem::import_mesh_descriptor(mesh, out_mesh, error);
+    }
     fullmag::fem::Context context;
     if (!fullmag::fem::initialize_mesh_plan_fields(context, mesh, error)) {
         return false;
@@ -3803,9 +3823,11 @@ bool assemble_mtj_surface_hessians(
 
     // 1. RKKY IEC (J1, J2) over matched tri3 facet pairs via 6-pt Dunavant rule (degree 4).
     if ((mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE) != 0u) {
-        for (std::uint64_t i = 0u; i < ext.rkky_facet_pair_count; ++i) {
+        const bool mapped = (ext.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE) != 0u;
+        const std::uint64_t stride = mapped ? FULLMAG_FEM_MODAL_MTJ_IEC_QUADRATURE_COUNT : 1u;
+        for (std::uint64_t i = 0u; i < ext.rkky_facet_pair_count; i += stride) {
             const auto &pair = ext.rkky_facet_pairs[i];
-            if (pair.j1_j_per_m2 == 0.0 && pair.j2_j_per_m2 == 0.0) {
+            if (!mapped && pair.j1_j_per_m2 == 0.0 && pair.j2_j_per_m2 == 0.0) {
                 continue;
             }
             std::uint32_t plus_paired[3]{};
@@ -3816,6 +3838,10 @@ bool assemble_mtj_surface_hessians(
                 return false;
             }
             for (int p = 0; p < 6; ++p) {
+                const auto &coeff = ext.rkky_facet_pairs[i + (mapped ? static_cast<std::uint64_t>(p) : 0u)];
+                if (coeff.j1_j_per_m2 == 0.0 && coeff.j2_j_per_m2 == 0.0) {
+                    continue;
+                }
                 const double *shape = kDunavant6Coords[p];
                 const double w_p = area * kDunavant6Weights[p];
                 double m10[3]{};
@@ -3827,8 +3853,8 @@ bool assemble_mtj_surface_hessians(
                     return false;
                 }
                 const double c0 = dot3(m10, m20);
-                const double j_eff = pair.j1_j_per_m2 + 2.0 * pair.j2_j_per_m2 * c0;
-                const double j2 = pair.j2_j_per_m2;
+                const double j_eff = coeff.j1_j_per_m2 + 2.0 * coeff.j2_j_per_m2 * c0;
+                const double j2 = coeff.j2_j_per_m2;
                 for (int a = 0; a < 3; ++a) {
                     const std::uint32_t n1_r = pair.minus_nodes[a];
                     const std::uint32_t n2_r = plus_paired[a];
@@ -4631,7 +4657,7 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                 mfem::ElementTransformation *transformation =
                     exchange_mesh->GetElementTransformation(element);
                 const mfem::IntegrationRule &rule =
-                    frequency_domain_p1_quadrature(*finite_element);
+                    frequency_domain_p1_quadrature(*mesh, *finite_element);
                 mfem::Vector shape(dofs.Size());
                 mfem::DenseMatrix physical_dshape(dofs.Size(), 3);
                 for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
@@ -4861,7 +4887,7 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                 const mfem::FiniteElement *finite_element = scalar_space->GetFE(element);
                 mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
                 const mfem::IntegrationRule &rule =
-                    frequency_domain_p1_quadrature(*finite_element);
+                    frequency_domain_p1_quadrature(*mesh, *finite_element);
                 mfem::Vector shape(dofs.Size());
                 for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
                     const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
@@ -5037,9 +5063,11 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                 return true;
             };
             if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE) != 0u) {
-                for (std::uint64_t i = 0u; i < ext.rkky_facet_pair_count; ++i) {
+                const bool mapped = (ext.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE) != 0u;
+                const std::uint64_t stride = mapped ? FULLMAG_FEM_MODAL_MTJ_IEC_QUADRATURE_COUNT : 1u;
+                for (std::uint64_t i = 0u; i < ext.rkky_facet_pair_count; i += stride) {
                     const auto &pair = ext.rkky_facet_pairs[i];
-                    if (pair.j1_j_per_m2 == 0.0 && pair.j2_j_per_m2 == 0.0) {
+                    if (!mapped && pair.j1_j_per_m2 == 0.0 && pair.j2_j_per_m2 == 0.0) {
                         continue;
                     }
                     if (!valid_surface_tri(pair.minus_nodes) ||
@@ -5057,6 +5085,10 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                         return FrequencyDomainStatus::validation_error;
                     }
                     for (int p = 0; p < 6; ++p) {
+                        const auto &coeff = ext.rkky_facet_pairs[i + (mapped ? static_cast<std::uint64_t>(p) : 0u)];
+                        if (coeff.j1_j_per_m2 == 0.0 && coeff.j2_j_per_m2 == 0.0) {
+                            continue;
+                        }
                         const double *shape = kDunavant6Coords[p];
                         const double w_p = area * kDunavant6Weights[p];
                         double m10[3]{};
@@ -5069,7 +5101,7 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                             return FrequencyDomainStatus::validation_error;
                         }
                         const double c0 = dot3(m10, m20);
-                        const double j_eff = pair.j1_j_per_m2 + 2.0 * pair.j2_j_per_m2 * c0;
+                        const double j_eff = coeff.j1_j_per_m2 + 2.0 * coeff.j2_j_per_m2 * c0;
                         for (int a = 0; a < 3; ++a) {
                             const double coeff = w_p * shape[a] * j_eff;
                             for (int axis = 0; axis < 3; ++axis) {
@@ -5387,7 +5419,7 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                     const mfem::FiniteElement *finite_element = scalar_space->GetFE(element);
                     mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
                     const mfem::IntegrationRule &rule =
-                        frequency_domain_p1_quadrature(*finite_element);
+                        frequency_domain_p1_quadrature(*mesh, *finite_element);
                     mfem::Vector shape(dofs.Size());
                     for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
                         const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
@@ -5632,7 +5664,7 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                 const mfem::FiniteElement *finite_element = scalar_space->GetFE(element);
                 mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
                 const mfem::IntegrationRule &rule =
-                    frequency_domain_p1_quadrature(*finite_element);
+                    frequency_domain_p1_quadrature(*mesh, *finite_element);
                 mfem::Vector shape(dofs.Size());
                 mfem::DenseMatrix physical_dshape(dofs.Size(), 3);
                 for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
@@ -5807,8 +5839,8 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                 }
                 scalar_space->GetFaceDofs(face, face_dofs);
                 shape.SetSize(face_dofs.Size());
-                const mfem::IntegrationRule &ir = mfem::IntRules.Get(
-                    ffe->GetGeomType(), std::max(4, 2 * ffe->GetOrder() + 2));
+                const auto &ir = poisson_curved(*mesh) ? curved_tri_rule<5>() :
+                    mfem::IntRules.Get(ffe->GetGeomType(), std::max(4, 2 * ffe->GetOrder() + 2));
                 for (int p = 0; p < ir.GetNPoints(); ++p) {
                     const mfem::IntegrationPoint &ip = ir.IntPoint(p);
                     ftr->Face->SetIntPoint(&ip);
@@ -6360,12 +6392,12 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
         if (!skip_k0_blocks) {
             std::unique_ptr<mfem::ConstantCoefficient> robin_coefficient;
             mfem::BilinearForm scalar_form(&phi_space);
-            scalar_form.AddDomainIntegrator(new mfem::DiffusionIntegrator());
+            scalar_form.AddDomainIntegrator(poisson_diffusion_integrator(*mesh));
             if (request.boundary_kind == PoissonAirboxBoundaryKind::robin ||
                 request.boundary_kind == PoissonAirboxBoundaryKind::dtn_robin) {
                 robin_coefficient = std::make_unique<mfem::ConstantCoefficient>(request.robin_beta);
                 scalar_form.AddBoundaryIntegrator(
-                    new mfem::BoundaryMassIntegrator(*robin_coefficient),
+                    poisson_boundary_mass(*mesh, new mfem::BoundaryMassIntegrator(*robin_coefficient)),
                     *request.robin_boundary_marker);
             }
             scalar_form.Assemble();
@@ -6496,12 +6528,12 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
             const mfem::FiniteElement *phi_element = phi_space.GetFE(element);
             mfem::ElementTransformation *transformation =
                 mesh->GetElementTransformation(element);
-            const mfem::IntegrationRule &rule = is_mixed_p2
+            const mfem::IntegrationRule &rule = is_mixed_p2 && !poisson_curved(*mesh)
                 ? mfem::IntRules.Get(
                       phi_element->GetGeomType(),
                       std::max(frequency_domain_p1_quadrature_order(finite_element->GetGeomType()),
                                2 * phi_element->GetOrder()))
-                : frequency_domain_p1_quadrature(*finite_element);
+                : frequency_domain_p1_quadrature(*mesh, *finite_element);
             shape.SetSize(dofs.Size());
             phi_physical_dshape.SetSize(phi_dofs.Size(), 3);
             for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
@@ -6924,7 +6956,9 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
             if (!is_mixed_p2) {
                 mfem::ConstantCoefficient one(1.0);
                 mfem::LinearForm mean_form(&phi_space);
-                mean_form.AddDomainIntegrator(new mfem::DomainLFIntegrator(one));
+                auto *mean = new mfem::DomainLFIntegrator(one);
+                if (poisson_curved(*mesh)) mean->SetIntRule(&curved_tet_rule<5>());
+                mean_form.AddDomainIntegrator(mean);
                 mean_form.Assemble();
                 for (std::uint64_t dof = 0; dof < full_phi_count; ++dof) {
                     out_result->phi_mean_weights[
@@ -6938,6 +6972,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                 // pure-Neumann shift without affecting grad(phi) or eigenvalues.
                 mfem::ConstantCoefficient one(1.0);
                 mfem::MassIntegrator mass_integrator(one);
+                if (poisson_curved(*mesh)) mass_integrator.SetIntRule(&curved_tet_rule<5>());
                 mfem::Array<int> element_dofs;
                 mfem::DenseMatrix element_mass;
                 const int element_count = mesh->GetNE();
@@ -7030,7 +7065,16 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
         }
         digest.add_string("boundary_kind", boundary);
         digest.add_string("gauge_policy", gauge);
-        digest.add_string("quadrature_policy", kFrequencyDomainP1QuadraturePolicy);
+        const bool curved = poisson_curved(*mesh);
+        const char *policy = curved ? kFrequencyDomainCurvedQuadraturePolicy :
+                                      kFrequencyDomainP1QuadraturePolicy;
+        digest.add_string("quadrature_policy", policy);
+        if (curved) {
+            const auto &nodes = *mesh->GetNodes();
+            const auto *coordinates = nodes.HostRead();
+            digest.add_u64("geometry.coordinate_count", static_cast<std::uint64_t>(nodes.Size()));
+            for (int i = 0; i < nodes.Size(); ++i) digest.add_double("x", coordinates[i]);
+        }
         std::uint64_t quadrature_element_count = 0u;
         std::map<QuadratureProvenanceKey, std::uint64_t> quadrature_entries;
         for (int element = 0; element < mesh->GetNE(); ++element) {
@@ -7043,10 +7087,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                     "shared-domain quadrature provenance requires one finite element per magnetic cell");
             }
             const mfem::IntegrationRule &rule =
-                frequency_domain_p1_quadrature(*finite_element);
+                frequency_domain_p1_quadrature(*mesh, *finite_element);
             const std::string geometry =
                 frequency_domain_p1_geometry_name(finite_element->GetGeomType());
-            const int requested_quadrature_order =
+            const int requested_quadrature_order = curved ? 7 :
                 frequency_domain_p1_quadrature_order(finite_element->GetGeomType());
             const int resolved_quadrature_order = rule.GetOrder();
             const int rule_npoints = rule.GetNPoints();
@@ -7073,7 +7117,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
         }
         digest.add_u64("quadrature.element_count", quadrature_element_count);
         out_result->quadrature_provenance_json = quadrature_provenance_json(
-            quadrature_entries, quadrature_element_count);
+            quadrature_entries, quadrature_element_count, policy);
         digest.add_double("robin_beta", request.robin_beta);
         digest.add_double("gamma0_m_per_a_s", request.gamma0_m_per_a_s);
         digest.add_double("mu0_T_m_A", request.mu0_T_m_A);
@@ -7273,6 +7317,8 @@ bool make_bdmm_magnetic_hessian_key(
         BdmmAssemblyCacheKey key;
         if (!key.scalar(mesh.abi_version) ||
             !key.span(mesh.nodes_xyz, mesh.nodes_xyz_len) ||
+            !key.span(mesh.geometry_edges, mesh.geometry_edges_len) ||
+            !key.span(mesh.geometry_points_m, mesh.geometry_points_m_len) ||
             !key.span(mesh.cell_types, mesh.cell_types_len) ||
             !key.span(mesh.cell_offsets, mesh.cell_offsets_len) ||
             !key.span(mesh.cell_nodes, mesh.cell_nodes_len) ||
@@ -7408,7 +7454,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         }
         fullmag::fem::FemMeshRuntimeState source{};
         std::string error;
-        if (!import_modal_shared_domain_mesh(*payload.mesh, source, error)) {
+        // The modal payload also owns unqualified Floquet and eigen paths.
+        // Geometry-aware DOF preparation must not grant solver admission.
+        if (!fullmag::fem::require_linear_solver_geometry(*payload.mesh, error) ||
+            !import_modal_shared_domain_mesh(*payload.mesh, source, error)) {
             copy_error(out_result->error_message, error.c_str());
             return out_result->status;
         }
@@ -8806,8 +8855,8 @@ extern "C" FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_
             const mfem::FiniteElement *fe = workspace.space->GetFE(element);
             mfem::ElementTransformation *transformation =
                 workspace.mesh->GetElementTransformation(element);
-            const mfem::IntegrationRule &rule = mfem::IntRules.Get(
-                fe->GetGeomType(), 2 * fe->GetOrder() + 4);
+            const auto &rule = poisson_curved(*workspace.mesh) ? curved_tet_rule<5>() :
+                mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder() + 4);
             long double volume = 0.0L;
             long double gradient_re[3] = {0.0L, 0.0L, 0.0L};
             long double gradient_im[3] = {0.0L, 0.0L, 0.0L};

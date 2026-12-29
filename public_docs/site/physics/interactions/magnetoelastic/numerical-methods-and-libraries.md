@@ -34,11 +34,11 @@ checks; this page does not assign them a G1–G11 check count.
 
 ### Why coupled magnon–phonon dynamics is numerically challenging
 
-Four distinct stiffness mechanisms govern coupled magnetoelastic integration:
+Four numerical difficulties shape the choice of integrator and solver.
 
 1. **Multi-scale geometric stiffness:** magnetic films are often $d_{\mathrm{FM}} = 1\text{--}50\,\mathrm{nm}$
    thick while substrates extend $H_{\mathrm{sub}} = 1\text{--}50\,\mu\mathrm{m}$ deep, creating
-   cell aspect ratios $\Delta x / \Delta z \sim 10\text{--}100$ that cripple naive explicit
+   cell aspect ratios $\Delta x / \Delta z \sim 10\text{--}100$ that restrict the time step in explicit
    elastodynamics ($\Delta t_{\mathrm{CFL}} \propto \Delta z / c_{\max}$).
 2. **Parabolic Kelvin–Voigt viscous stiffness:** explicit strain-rate viscosity scales as
    $\Delta t_{\mathrm{visc}} \propto \rho \Delta z^2 / \lVert\boldsymbol{\eta}_{\mathrm{KM}}\rVert_2$,
@@ -47,7 +47,7 @@ Four distinct stiffness mechanisms govern coupled magnetoelastic integration:
    exceeds micromagnetic energy density ($\mu_0 M_s^2 \sim 10^4\text{--}10^6\,\mathrm{J\,m^{-3}}$)
    by $5\text{--}7$ orders of magnitude, causing severe ill-conditioning in unscaled coupled
    frequency-domain eigenproblems.
-4. **Cross-platform residency & ABI discipline:** GPU performance collapses if displacement or
+4. **Memory transfers and library compatibility:** GPU performance collapses if displacement or
    magnetization arrays cross PCIe every time step, while MPI scalability collapses if magnetic
    elements are unbalanced across ranks or if OpenMP thread runtimes (`libgomp` vs. `libiomp5`)
    conflict inside `oneMKL PARDISO`.
@@ -119,6 +119,8 @@ for 4-grid Lebedev). For HEVI IMEX-$z$, the planner computes the bounded lateral
 $v_{\mathrm{imex}}$ from the horizontal Christoffel spectrum with vertical-coupling stabilization
 so strongly coupled anisotropic cuts cannot yield an unbounded lateral CFL ceiling.
 
+The acoustic bound scales with grid spacing divided by wave speed. The viscous bound scales with spacing squared. An explicit step must satisfy both limits.
+
 #### Symplectic Velocity-Verlet with FSAL-safe Cubic Hermite multirate LLG coupling
 
 When $\Delta t_{\mathrm{mech}} < \Delta t_{\mathrm{LLG}}$, FullMag sub-steps elastodynamics
@@ -136,6 +138,8 @@ magnetic macro-step using symplectic staggered velocity–stress leapfrog:
 \end{aligned}
 ```
 
+The velocity update includes mass damping and the current stress divergence. The displacement then advances using the half-step velocity.
+
 Across sub-steps $s \in [0, 1]$ inside $[t_k, t_k + \Delta t_{\mathrm{LLG}}]$, magnetization is
 reconstructed via **Cubic Hermite interpolation** using the endpoint states $(\mathbf{m}_k, \mathbf{m}_{k+1})$
 and already-computed LLG time derivatives $(\dot{\mathbf{m}}_k, \dot{\mathbf{m}}_{k+1})$:
@@ -152,6 +156,8 @@ and already-computed LLG time derivatives $(\dot{\mathbf{m}}_k, \dot{\mathbf{m}}
 \widehat{\mathbf{m}}(s) = \frac{\mathbf{m}_H(s)}{\left\lVert\mathbf{m}_H(s)\right\rVert_2}.
 ```
 
+The cubic interpolant matches magnetization and its time derivative at both ends of the magnetic step. Normalization restores unit length at intermediate times.
+
 Because `Dormand–Prince` (`RK45`) is FSAL (First Same As Last), both $\dot{\mathbf{m}}_k$ and
 $\dot{\mathbf{m}}_{k+1}$ are already available at **zero additional magnetic field evaluations**,
 preserving $\mathcal{O}(\Delta t_{\mathrm{LLG}}^2)$ coupling accuracy without breaking FSAL reuse.
@@ -163,7 +169,7 @@ splitting the discrete elastic–viscous operator into explicit lateral derivati
 $\mathcal{L}_{xy}$ and implicit vertical derivatives $\mathcal{L}_z$ eliminates $\Delta z$ from
 the explicit stability ceiling. Naive implicit–explicit splitting of anisotropic Kelvin–Voigt
 viscosity suffers a subtle vertical blow-up ($\lvert\xi\rvert \approx 1.761$) when off-diagonal
-$z$-viscosity terms are left explicit. FullMag v2 eliminates this instability completely through
+$z$-viscosity terms are left explicit. FullMag v2 uses
 an **adaptive diagonal viscous stabilization factor** $\alpha_{\mathrm{KV},z,c}$ inside a 2-stage
 trapezoidal predictor–corrector (`PC2`) scheme:
 
@@ -180,6 +186,8 @@ is its decoupled diagonal part. Each stage solves strictly independent batched t
 vertical systems of size $N_z$ per $(i,j)$ column ($\mathcal{O}(N_z)$ FLOPs via Thomas algorithm
 with zero inter-column coupling), maintaining unconditional vertical stability ($\lvert\xi\rvert \le 1$)
 and $\mathcal{O}(\Delta t^2)$ temporal accuracy across the resolved viscous regime.
+
+The largest eigenvalue compares the full vertical viscosity block with its diagonal part. The factor sets the diagonal stabilization used in the implicit vertical step.
 
 #### FDM quasistatic solvers
 
@@ -217,6 +225,8 @@ f_{\mathrm{mel},a}
 -\frac{1}{\mu_0 M_{s,i} m_{L,i}}\frac{\partial E_{\mathrm{mel}}}{\partial \mathbf{m}_i},
 ```
 
+Both quantities differentiate the same discrete energy. Using the same quadrature for force and field makes their coupling work cancel in the total energy balance.
+
 evaluated with the identical quadrature rule (mandatory 12-point `IntRules(PRISM, 3)` on `Prism6`).
 This guarantees exact discrete cancellation of cross-coupling work
 $\sum_a f_{\mathrm{mel},a}\dot{u}_a - \sum_i \mu_0 M_{s,i} m_{L,i} \mathbf{H}_{\mathrm{mel},i}\cdot\dot{\mathbf{m}}_i = -\frac{d}{dt}E_{\mathrm{mel}}$
@@ -242,6 +252,8 @@ the high-frequency spectral radius $\rho_\infty \in [0, 1]$:
 \beta = \frac{1}{4}\left(1 - \alpha_m + \alpha_f\right)^2.
 ```
 
+The spectral radius $\rho_\infty$ sets the damping of unresolved high-frequency modes. The remaining parameters follow from it.
+
 At each step $t_n \to t_{n+1}$, the linearized dynamic equilibrium evaluates at midpoint stages
 $(1-\alpha_m)\mathbf{A}^{n+1} + \alpha_m\mathbf{A}^n$ and $(1-\alpha_f)\mathbf{U}^{n+1} + \alpha_f\mathbf{U}^n$,
 leading to the strictly symmetric positive-definite effective dynamic stiffness matrix
@@ -255,6 +267,8 @@ leading to the strictly symmetric positive-definite effective dynamic stiffness 
 + (1 - \alpha_f)\,\mathbf{K}
 \succ 0.
 ```
+
+The effective tangent combines mass, damping and stiffness with time-step-dependent weights. Under the stated positive-definiteness assumptions, it supports a symmetric positive-definite solve.
 
 Setting $\rho_\infty = 1.0$ recovers the energy-conserving Newmark trapezoidal rule ($\alpha_m = \alpha_f = \frac{1}{2}$,
 zero numerical dissipation, ideal for G3 energy conservation and G8 thermal equipartition);
@@ -295,6 +309,8 @@ elastodynamics cost. FullMag v2 employs a two-tier GPU acceleration strategy:
 \epsilon_{\mathrm{rel}} \left\lVert \mathbf{R} \right\rVert_2,
 ```
 
+The stopping test uses the residual of the current time-step system. The cached factor can precondition that system while the time step changes.
+
    preventing false convergence from preconditioned-norm drift when $\Delta t$ shifts; `cuDSS`
    re-factorizes automatically only when PCG exceeds $6\text{--}8$ iterations.
 2. **Matrix-Free `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG` ($> 10^6$ DOFs & multi-GPU MPI):**
@@ -334,6 +350,8 @@ the first-order coupled generalized eigenvalue pencil:
 where $\mathbf{G}_m$ encodes the skew-symmetric gyroscopic + Gilbert damping LLG metric and
 $\mathbf{K}_{mu}$ is the discrete linearized magnetoelastic + Melcher rotational coupling block.
 
+The three block rows represent magnetic tangent coordinates, elastic displacement and velocity. The off-diagonal coupling blocks exchange work between the magnetic and elastic variables.
+
 #### Symmetric congruence scaling $\mathbf{S}$
 
 Because $\lVert\mathbf{K}_{uu}\rVert / \lVert\mathbf{H}_{mm}\rVert \sim 10^5\text{--}10^{11}$ in
@@ -353,6 +371,8 @@ s_u = \frac{1}{\sqrt{C_{\mathrm{ref}} L_{\mathrm{ref}}}},
 \qquad
 s_v = \frac{1}{\omega_{\mathrm{ref}}\sqrt{\rho_{\mathrm{ref}} V_{\mathrm{ref}}}}.
 ```
+
+The three scale factors balance the magnetic, displacement and velocity blocks. Applying the same nonsingular scaling on both sides preserves the generalized eigenvalues.
 
 #### `SLEPc`, `CudssModalShift`, `MUMPS` inertia, and FDM Floquet–Bloch
 

@@ -137,6 +137,7 @@ export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.El
     }
   }, [controller, deviceInfo]);
 
+  const femNodal = inspectMeta?.axis_order === "fem_nodal";
   const selectedArrayInfo = inspectMeta?.arrays.find(
     (a) => a.name === inspectMeta.selected_array,
   ) ?? inspectMeta?.arrays[0];
@@ -196,7 +197,7 @@ export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.El
     (downsample
       ? Math.max(1, strides[3]) * (Math.ceil(roiNx / Math.max(1, strides[3])) / Math.max(1, effNx))
       : Math.max(1, strides[3]));
-  const kMaxEff = dxEff > 0 ? Math.PI / dxEff : null;
+  const kMaxEff = !femNodal && dxEff > 0 ? Math.PI / dxEff : null;
   const estWorkingBytes = effNt * effNz * effNy * effNx * 3 * 8;
 
   const activeDevice = inspectMeta?.device_info ?? deviceInfo;
@@ -248,32 +249,34 @@ export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.El
       </div>
 
       {/* Quick Speed / Downsampling Presets */}
-      <div className="flex flex-col gap-fm-1">
-        <span className="text-fm-2xs font-medium text-fm-muted">Resolution Preset</span>
-        <div className="grid grid-cols-3 gap-1">
-          <Button
-            size="sm"
-            variant={!spec.strides && !spec.downsample_shape ? "primary" : "secondary"}
-            onClick={() => controller.applyQuickSpeedPreset("full")}
-          >
-            Full Res
-          </Button>
-          <Button
-            size="sm"
-            variant={spec.downsample_shape ? "primary" : "secondary"}
-            onClick={() => controller.applyQuickSpeedPreset("draft_50")}
-          >
-            Draft 50×50
-          </Button>
-          <Button
-            size="sm"
-            variant={spec.strides && !spec.downsample_shape ? "primary" : "secondary"}
-            onClick={() => controller.applyQuickSpeedPreset("stride_2")}
-          >
-            Stride ::2
-          </Button>
+      {!femNodal && (
+        <div className="flex flex-col gap-fm-1">
+          <span className="text-fm-2xs font-medium text-fm-muted">Resolution Preset</span>
+          <div className="grid grid-cols-3 gap-1">
+            <Button
+              size="sm"
+              variant={!spec.strides && !spec.downsample_shape ? "primary" : "secondary"}
+              onClick={() => controller.applyQuickSpeedPreset("full")}
+            >
+              Full Res
+            </Button>
+            <Button
+              size="sm"
+              variant={spec.downsample_shape ? "primary" : "secondary"}
+              onClick={() => controller.applyQuickSpeedPreset("draft_50")}
+            >
+              Draft 50×50
+            </Button>
+            <Button
+              size="sm"
+              variant={spec.strides && !spec.downsample_shape ? "primary" : "secondary"}
+              onClick={() => controller.applyQuickSpeedPreset("stride_2")}
+            >
+              Stride ::2
+            </Button>
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="flex flex-col gap-fm-1">
         <span className="text-fm-2xs font-medium text-fm-muted">Component</span>
@@ -493,7 +496,7 @@ export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.El
       <div className="flex flex-col gap-fm-2">
         <div className="flex items-center justify-between gap-fm-2">
           <span className="text-fm-xs font-medium text-fm-primary">
-            Spatial ROI &amp; Slice (<span className="font-fm-mono">{maxX}×{maxY}×{maxZ}</span>)
+            {femNodal ? "Frame range" : <>Spatial ROI &amp; Slice (<span className="font-fm-mono">{maxX}×{maxY}×{maxZ}</span>)</>}
           </span>
           {spec.roi_box || spec.z_range || spec.frame_start != null || spec.frame_end != null ? (
             <Button
@@ -508,96 +511,100 @@ export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.El
             </Button>
           ) : null}
         </div>
-        <span className="font-fm-mono text-fm-2xs tabular-nums text-fm-muted">
-          {formatRoiBoxSummary(spec.roi_box)} · z: [{zRange[0]}, {zRange[1]})
-        </span>
+        {!femNodal && (
+          <div className="grid grid-cols-2 gap-fm-2">
+          <span className="font-fm-mono text-fm-2xs tabular-nums text-fm-muted">
+            {formatRoiBoxSummary(spec.roi_box)} · z: [{zRange[0]}, {zRange[1]})
+          </span>
+            <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
+              <span>x₀ (cell)</span>
+              <NumericDraftInput
+                aria-label="ROI x0"
+                className="font-fm-mono text-fm-xs tabular-nums"
+                integer
+                min={0}
+                max={Math.max(0, maxX - 1)}
+                value={roi[0]}
+                onCommit={(v) => updateRoiCoord(0, v)}
+              />
+            </label>
+            <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
+              <span>x₁ (excl.)</span>
+              <NumericDraftInput
+                aria-label="ROI x1"
+                className="font-fm-mono text-fm-xs tabular-nums"
+                integer
+                min={1}
+                max={maxX}
+                value={roi[1]}
+                onCommit={(v) => updateRoiCoord(1, v)}
+              />
+            </label>
+            <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
+              <span>y₀ (cell)</span>
+              <NumericDraftInput
+                aria-label="ROI y0"
+                className="font-fm-mono text-fm-xs tabular-nums"
+                integer
+                min={0}
+                max={Math.max(0, maxY - 1)}
+                value={roi[2]}
+                onCommit={(v) => updateRoiCoord(2, v)}
+              />
+            </label>
+            <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
+              <span>y₁ (excl.)</span>
+              <NumericDraftInput
+                aria-label="ROI y1"
+                className="font-fm-mono text-fm-xs tabular-nums"
+                integer
+                min={1}
+                max={maxY}
+                value={roi[3]}
+                onCommit={(v) => updateRoiCoord(3, v)}
+              />
+            </label>
+            {maxZ > 1 ? (
+              <>
+                <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
+                  <span>z₀ (layer)</span>
+                  <NumericDraftInput
+                    aria-label="ROI z0"
+                    className="font-fm-mono text-fm-xs tabular-nums"
+                    integer
+                    min={0}
+                    max={maxZ - 1}
+                    value={zRange[0]}
+                    onCommit={(v) => {
+                      if (v !== null) {
+                        controller.updateSpec({ z_range: [v, Math.max(v + 1, zRange[1])] });
+                      }
+                    }}
+                  />
+                </label>
+                <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
+                  <span>z₁ (excl.)</span>
+                  <NumericDraftInput
+                    aria-label="ROI z1"
+                    className="font-fm-mono text-fm-xs tabular-nums"
+                    integer
+                    min={1}
+                    max={maxZ}
+                    value={zRange[1]}
+                    onCommit={(v) => {
+                      if (v !== null) {
+                        controller.updateSpec({
+                          z_range: [zRange[0], Math.max(zRange[0] + 1, v)],
+                        });
+                      }
+                    }}
+                  />
+                </label>
+              </>
+            ) : null}
+          </div>
+        )}
         <div className="grid grid-cols-2 gap-fm-2">
-          <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
-            <span>x₀ (cell)</span>
-            <NumericDraftInput
-              aria-label="ROI x0"
-              className="font-fm-mono text-fm-xs tabular-nums"
-              integer
-              min={0}
-              max={Math.max(0, maxX - 1)}
-              value={roi[0]}
-              onCommit={(v) => updateRoiCoord(0, v)}
-            />
-          </label>
-          <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
-            <span>x₁ (excl.)</span>
-            <NumericDraftInput
-              aria-label="ROI x1"
-              className="font-fm-mono text-fm-xs tabular-nums"
-              integer
-              min={1}
-              max={maxX}
-              value={roi[1]}
-              onCommit={(v) => updateRoiCoord(1, v)}
-            />
-          </label>
-          <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
-            <span>y₀ (cell)</span>
-            <NumericDraftInput
-              aria-label="ROI y0"
-              className="font-fm-mono text-fm-xs tabular-nums"
-              integer
-              min={0}
-              max={Math.max(0, maxY - 1)}
-              value={roi[2]}
-              onCommit={(v) => updateRoiCoord(2, v)}
-            />
-          </label>
-          <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
-            <span>y₁ (excl.)</span>
-            <NumericDraftInput
-              aria-label="ROI y1"
-              className="font-fm-mono text-fm-xs tabular-nums"
-              integer
-              min={1}
-              max={maxY}
-              value={roi[3]}
-              onCommit={(v) => updateRoiCoord(3, v)}
-            />
-          </label>
-          {maxZ > 1 ? (
-            <>
-              <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
-                <span>z₀ (layer)</span>
-                <NumericDraftInput
-                  aria-label="ROI z0"
-                  className="font-fm-mono text-fm-xs tabular-nums"
-                  integer
-                  min={0}
-                  max={maxZ - 1}
-                  value={zRange[0]}
-                  onCommit={(v) => {
-                    if (v !== null) {
-                      controller.updateSpec({ z_range: [v, Math.max(v + 1, zRange[1])] });
-                    }
-                  }}
-                />
-              </label>
-              <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
-                <span>z₁ (excl.)</span>
-                <NumericDraftInput
-                  aria-label="ROI z1"
-                  className="font-fm-mono text-fm-xs tabular-nums"
-                  integer
-                  min={1}
-                  max={maxZ}
-                  value={zRange[1]}
-                  onCommit={(v) => {
-                    if (v !== null) {
-                      controller.updateSpec({
-                        z_range: [zRange[0], Math.max(zRange[0] + 1, v)],
-                      });
-                    }
-                  }}
-                />
-              </label>
-            </>
-          ) : null}
           <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
             <span>Frame Start</span>
             <NumericDraftInput
@@ -631,7 +638,7 @@ export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.El
             Strides [<span className="font-fm-mono">::t, ::z, ::y, ::x</span>]
           </span>
           <div className="grid grid-cols-2 gap-fm-2">
-            {(["t", "z", "y", "x"] as const).map((axis, idx) => (
+            {(["t", "z", "y", "x"] as const).slice(0, femNodal ? 1 : 4).map((axis, idx) => (
               <label key={axis} className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
                 <span className="font-fm-mono">::{axis}</span>
                 <NumericDraftInput
@@ -647,64 +654,65 @@ export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.El
           </div>
         </div>
 
-        <div className="flex flex-col gap-fm-1">
-          <div className="flex items-center justify-between gap-fm-2">
-            <span className="text-fm-2xs font-medium text-fm-muted">
-              Block-Mean Downsample [x, y, z]
-            </span>
-            {downsample ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => controller.updateSpec({ downsample_shape: null })}
-              >
-                Off
-              </Button>
-            ) : null}
+        {!femNodal && (
+          <div className="flex flex-col gap-fm-1">
+            <div className="flex items-center justify-between gap-fm-2">
+              <span className="text-fm-2xs font-medium text-fm-muted">
+                Block-Mean Downsample [x, y, z]
+              </span>
+              {downsample ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => controller.updateSpec({ downsample_shape: null })}
+                >
+                  Off
+                </Button>
+              ) : null}
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
+                <span>N_x</span>
+                <NumericDraftInput
+                  aria-label="Downsample target Nx"
+                  className="font-fm-mono text-fm-xs tabular-nums"
+                  allowEmpty
+                  integer
+                  min={1}
+                  placeholder={String(roiNx)}
+                  value={downsample ? downsample[2] : null}
+                  onCommit={(v) => updateDownsample(2, v)}
+                />
+              </label>
+              <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
+                <span>N_y</span>
+                <NumericDraftInput
+                  aria-label="Downsample target Ny"
+                  className="font-fm-mono text-fm-xs tabular-nums"
+                  allowEmpty
+                  integer
+                  min={1}
+                  placeholder={String(roiNy)}
+                  value={downsample ? downsample[1] : null}
+                  onCommit={(v) => updateDownsample(1, v)}
+                />
+              </label>
+              <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
+                <span>N_z</span>
+                <NumericDraftInput
+                  aria-label="Downsample target Nz"
+                  className="font-fm-mono text-fm-xs tabular-nums"
+                  allowEmpty
+                  integer
+                  min={1}
+                  placeholder={String(roiNz)}
+                  value={downsample ? downsample[0] : null}
+                  onCommit={(v) => updateDownsample(0, v)}
+                />
+              </label>
+            </div>
           </div>
-          <div className="grid grid-cols-3 gap-1">
-            <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
-              <span>N_x</span>
-              <NumericDraftInput
-                aria-label="Downsample target Nx"
-                className="font-fm-mono text-fm-xs tabular-nums"
-                allowEmpty
-                integer
-                min={1}
-                placeholder={String(roiNx)}
-                value={downsample ? downsample[2] : null}
-                onCommit={(v) => updateDownsample(2, v)}
-              />
-            </label>
-            <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
-              <span>N_y</span>
-              <NumericDraftInput
-                aria-label="Downsample target Ny"
-                className="font-fm-mono text-fm-xs tabular-nums"
-                allowEmpty
-                integer
-                min={1}
-                placeholder={String(roiNy)}
-                value={downsample ? downsample[1] : null}
-                onCommit={(v) => updateDownsample(1, v)}
-              />
-            </label>
-            <label className="flex min-w-0 flex-col gap-0.5 text-fm-2xs text-fm-muted">
-              <span>N_z</span>
-              <NumericDraftInput
-                aria-label="Downsample target Nz"
-                className="font-fm-mono text-fm-xs tabular-nums"
-                allowEmpty
-                integer
-                min={1}
-                placeholder={String(roiNz)}
-                value={downsample ? downsample[0] : null}
-                onCommit={(v) => updateDownsample(0, v)}
-              />
-            </label>
-          </div>
-        </div>
-
+        )}
         <div className="rounded-fm-sm border border-fm-subtle bg-fm-field px-fm-2 py-1.5 font-fm-mono text-fm-2xs tabular-nums text-fm-muted">
           <div>
             Eff: {effNt}×{effNx}×{effNy}×{effNz} · {formatByteSize(estWorkingBytes)}
@@ -717,16 +725,18 @@ export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.El
           ) : null}
         </div>
 
-        <label className="flex items-center justify-between gap-fm-2 text-fm-xs text-fm-secondary">
-          <span>Absorber ROI Crop</span>
-          <Switch
-            aria-label="Toggle absorber crop"
-            checked={spec.roi_crop_absorber}
-            onCheckedChange={(checked) =>
-              controller.updateSpec({ roi_crop_absorber: checked })
-            }
-          />
-        </label>
+        {!femNodal && (
+          <label className="flex items-center justify-between gap-fm-2 text-fm-xs text-fm-secondary">
+            <span>Absorber ROI Crop</span>
+            <Switch
+              aria-label="Toggle absorber crop"
+              checked={spec.roi_crop_absorber}
+              onCheckedChange={(checked) =>
+                controller.updateSpec({ roi_crop_absorber: checked })
+              }
+            />
+          </label>
+        )}
       </div>
 
       <Separator />
@@ -809,6 +819,7 @@ export function TransformBatchToolPanel(_props: AnalyzeModulePanelProps): JSX.El
     (s) => s.batchConcurrency,
     controller,
   );
+  const femNodal = usePostprocessWorkspaceSelector((s) => s.inspectMeta?.axis_order === "fem_nodal", controller);
   const batchRunning = usePostprocessWorkspaceSelector((s) => s.batchRunning, controller);
 
   return (
@@ -821,7 +832,7 @@ export function TransformBatchToolPanel(_props: AnalyzeModulePanelProps): JSX.El
       <div className="flex flex-col gap-fm-1">
         <span className="text-fm-2xs font-medium text-fm-muted">Operation</span>
         <div className="flex flex-col gap-1" role="group" aria-label="Transform operation">
-          {POSTPROCESS_OPERATIONS.map((op) => {
+          {POSTPROCESS_OPERATIONS.filter((op) => !femNodal || op.id === "temporal_fft" || op.id === "stft").map((op) => {
             const active = spec.operation === op.id;
             return (
               <button

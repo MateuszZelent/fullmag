@@ -4,6 +4,7 @@
 
 #include "frequency_domain/frequency_domain_contract.hpp"
 #include "frequency_domain/anisotropy_operator.hpp"
+#include "frequency_domain/checked_extent.hpp"
 #include "frequency_domain/driven_response_solver.hpp"
 #include "frequency_domain/dense_full_coupled_oracle.hpp"
 #include "frequency_domain/equilibrium_state.hpp"
@@ -41,12 +42,16 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #ifndef FULLMAG_FEM_WITH_SLEPC
 #define FULLMAG_FEM_WITH_SLEPC 0
@@ -5766,32 +5771,39 @@ void cpu_sparse_direct_engine_matches_dense_tiny_and_reports_true_residual()
     double sparse_real[2]{};
     double sparse_imag[2]{};
     fd::CpuSparseDirectSolveResult sparse_result{};
-    check(
-        fd::solve_cpu_sparse_direct_real_split(
-            fd::CpuSparseDirectRealSplitProblem{
-                2,
-                frequencies_hz[0],
-                stiffness,
-                4,
-                mass,
-                4,
-                drive_real,
-                2,
-                drive_imag,
-                2,
-                sparse_real,
-                sparse_imag,
-                2,
-            },
-            &sparse_result) == fd::FrequencyDomainStatus::ok,
-        "CPU sparse/direct real-split engine solves tiny problem");
+    const auto status = fd::solve_cpu_sparse_direct_real_split(
+        fd::CpuSparseDirectRealSplitProblem{
+            2,
+            frequencies_hz[0],
+            stiffness,
+            4,
+            mass,
+            4,
+            drive_real,
+            2,
+            drive_imag,
+            2,
+            sparse_real,
+            sparse_imag,
+            2,
+        },
+        &sparse_result);
+    check(sparse_result.nnz > 0, "CPU sparse/direct engine reports assembled CSR nnz");
+#if !FULLMAG_FEM_WITH_SLEPC
+    check(status == fd::FrequencyDomainStatus::unavailable &&
+              contains(sparse_result.error_message, "PETSc") &&
+              std::strcmp(sparse_result.solver_package, "unavailable") == 0,
+          "a build without PETSc must reject the sparse/direct request after assembly");
+    return;
+#endif
+    check(status == fd::FrequencyDomainStatus::ok,
+          "CPU sparse/direct real-split engine solves tiny problem");
     check(
         std::strcmp(sparse_result.solver_package, "petsc") == 0,
         "CPU sparse/direct engine uses PETSc when available in managed runtime");
     check(
         std::strcmp(sparse_result.linear_solver, "ksppreonly_pclu") == 0,
         "CPU sparse/direct engine reports PETSc KSPPREONLY/PCLU");
-    check(sparse_result.nnz > 0, "CPU sparse/direct engine reports assembled CSR nnz");
     check(
         sparse_result.relative_residual_l2_norm < 1.0e-12,
         "CPU sparse/direct engine reports true residual");
@@ -5861,33 +5873,40 @@ void modal_response_diagonal_validation_matches_dense_direct()
             fd::FrequencyDomainStatus::ok,
         "dense direct diagonal modal reference succeeds");
 
-    const fd::FrequencyDomainStatus status =
-        fd::solve_modal_response_diagonal_validation_problem(
-            fd::ModalResponseDiagonalValidationProblem{
-                2,
-                2,
-                frequencies_hz,
-                2,
-                mode_shapes_row_major,
-                4,
-                modal_stiffness_diagonal,
-                2,
-                modal_mass_diagonal,
-                2,
-                drive_real,
-                drive_imag,
-                modal_real,
-                modal_imag,
-                4,
-                frequencies_hz,
-                2,
-            },
-            &modal_result);
-
+    fd::ModalResponseDiagonalValidationProblem problem{
+        2,
+        2,
+        frequencies_hz,
+        2,
+        mode_shapes_row_major,
+        4,
+        modal_stiffness_diagonal,
+        2,
+        modal_mass_diagonal,
+        2,
+        drive_real,
+        drive_imag,
+        modal_real,
+        modal_imag,
+        4,
+        frequencies_hz,
+        2,
+    };
+#if !FULLMAG_FEM_WITH_SLEPC
+    check(fd::solve_modal_response_diagonal_validation_problem(problem, &modal_result) ==
+              fd::FrequencyDomainStatus::unavailable &&
+              contains(modal_result.error_message, "PETSc") &&
+              modal_result.sparse_direct_sample_count == 0,
+          "an explicit sparse sample must fail without PETSc");
+    // A separate modal-only request must still agree with the dense reference.
+    problem.sparse_direct_sample_frequencies_hz = nullptr;
+    problem.sparse_direct_sample_frequency_count = 0;
+#endif
+    const auto status = fd::solve_modal_response_diagonal_validation_problem(problem, &modal_result);
     check(status == fd::FrequencyDomainStatus::ok, "modal response validation succeeds");
     check(modal_result.completed_frequency_count == 2, "modal response completes sweep");
     check(
-        modal_result.sparse_direct_sample_count == 2,
+        modal_result.sparse_direct_sample_count == problem.sparse_direct_sample_frequency_count,
         "modal response validates every requested sparse/direct sample");
     check(modal_result.mode_count == 2, "modal response reports mode count");
     check(modal_result.max_sample_error_l2_norm < 1.0e-12, "modal response reports tiny sample error");
@@ -5902,6 +5921,9 @@ void modal_response_diagonal_validation_matches_dense_direct()
         check(std::abs(modal_imag[index] - dense_imag[index]) < 1.0e-12, "modal response imag matches dense direct");
     }
 
+#if !FULLMAG_FEM_WITH_SLEPC
+    return;
+#endif
     check(
         fd::solve_cpu_sparse_direct_real_split(
             fd::CpuSparseDirectRealSplitProblem{
@@ -7252,6 +7274,186 @@ void full_coupled_field_split_prototype_improves_residual_and_reuses_poisson_set
     check(
         result_256.poisson_solve_count >= result_256.completed_iterations,
         "256-iteration field-split solve reports Poisson reuse applications");
+}
+
+void production_cpu_preflights_the_active_gmres_bases()
+{
+    using Status = fd::FrequencyDomainStatus;
+    constexpr auto restart = fd::kMaxFrequencyDomainKrylovRestartDimension;
+    constexpr auto limit = std::min<std::uint64_t>(
+        fd::kMaxFrequencyDomainWorkspaceBytes, std::numeric_limits<std::size_t>::max());
+    // At this dimension each basis fits but the two together exceed the cap.
+    constexpr auto n = 2 * (limit / (4 * sizeof(double) * (2 * restart + 1)) + 1);
+    static_assert(n * 2 * sizeof(double) * (restart + 1) <= limit);
+    static_assert(n * 2 * sizeof(double) * (2 * restart + 1) > limit);
+    static_assert(n * 2 * sizeof(double) * (2 * restart - 1) <= limit);
+    const double frequency = 1.;
+    const std::vector<double> drive(n, 1.);
+    fd::ProductionCpuDrivenResponseProblem problem{};
+    problem.tangent_dof_count = n;
+    problem.frequencies_hz = &frequency;
+    problem.frequency_count = 1;
+    problem.drive_real = drive.data();
+    problem.apply_stiffness = apply_diagonal_stiffness;
+    problem.apply_mass = apply_diagonal_mass;
+    problem.max_iterations = problem.restart_iterations = restart;
+    problem.apply_right_preconditioner =
+        [](void *, double, const double *, double *, std::uint64_t, char *) { return Status::operator_error; };
+    // Always stop before any Krylov allocation, including on a broken build.
+    int projections = 0;
+    problem.project_block_user_data = &projections;
+    problem.project_block = [](void *user, const double *, double *, std::uint64_t, char *) {
+        ++(*static_cast<int *>(user));
+        return Status::interrupted;
+    };
+    fd::ProductionCpuDrivenResponseResult result{};
+    const auto solve = [&]() { return fd::solve_production_cpu_driven_response(problem, &result); };
+    check(solve() == Status::validation_error && contains(result.error_message, "GMRES basis") &&
+              projections == 0 && result.completed_frequency_count == 0,
+          "combined GMRES basis extent must reject before any callback");
+    problem.max_iterations = restart - 1;
+    check(solve() == Status::interrupted && projections == 1,
+          "preflight respects the effective restart bounded by max iterations");
+    problem.max_iterations = restart;
+    problem.apply_right_preconditioner = nullptr;
+    check(solve() == Status::interrupted && projections == 2,
+          "plain GMRES does not reserve a second basis");
+}
+
+void production_cpu_converts_allocation_failures_to_status()
+{
+    using Status = fd::FrequencyDomainStatus;
+    const double frequencies[] = {1., 2.}, diagonal[] = {1., 1.}, mass[] = {0., 0.};
+    const double drive[] = {1., 0.}, moments[] = {1.e-22};
+    double x[] = {42., 42., 42., 42.}, y[] = {42., 42., 42., 42.};
+    DiagonalProductionOperator op{diagonal, mass, 2};
+    fd::ProductionCpuMomentDiagnostics metrics{};
+    metrics.control_moments_am2 = moments;
+    metrics.node_count = 1;
+    metrics.dynamic_demag_apply_count = &op.stiffness_call_count;
+    fd::ProductionCpuDrivenResponseProblem problem{};
+    problem.tangent_dof_count = 2;
+    problem.frequencies_hz = frequencies;
+    problem.frequency_count = 1;
+    problem.drive_real = drive;
+    problem.apply_stiffness = apply_diagonal_stiffness;
+    problem.apply_mass = apply_diagonal_mass;
+    problem.operator_user_data = &op;
+    problem.max_iterations = problem.restart_iterations = 2;
+    problem.out_response_real = x;
+    problem.out_response_imag = y;
+    problem.response_capacity = 4;
+    problem.moment_diagnostics = &metrics;
+    // Trigger a real pilot with a harmful probe, then inject allocation
+    // failure beneath GMRES without replacing the process allocator.
+    problem.auto_disable_harmful_right_preconditioner = true;
+    problem.right_preconditioner_auto_pilot_iterations = 1;
+    problem.right_preconditioner_user_data = &op;
+    problem.apply_right_preconditioner =
+        [](void *user, double, const double *in, double *out, std::uint64_t n, char *) {
+            auto &state = *static_cast<DiagonalProductionOperator *>(user);
+            if (++state.preconditioner_call_count == 2) {
+                throw std::bad_alloc{};
+            }
+            for (std::uint64_t i = 0; i < 2 * n; ++i) out[i] = -in[i];
+            return Status::ok;
+        };
+    fd::ProductionCpuDrivenResponseResult result{};
+    static_assert(noexcept(fd::solve_production_cpu_driven_response(problem, &result)));
+    const auto solve = [&]() { return fd::solve_production_cpu_driven_response(problem, &result); };
+    check(solve() == Status::operator_error && contains(result.error_message, "memory allocation failed") &&
+              op.preconditioner_call_count == 2 && result.completed_frequency_count == 0 &&
+              !result.right_preconditioner_auto_disabled && !metrics.points.at(0).available &&
+              x[0] == 42. && y[0] == 42.,
+          "failed pilot allocation cannot terminate, fall back or publish a point");
+    problem.apply_right_preconditioner = nullptr;
+    problem.frequency_count = 2;
+    problem.progress_callback = [](void *, const fd::ProductionCpuDrivenResponseProgress &progress) {
+        if (progress.frequency_index == 1) {
+            throw std::length_error("injected impossible extent");
+        }
+    };
+    check(solve() == Status::validation_error && contains(result.error_message, "length") &&
+              result.completed_frequency_count == 1 && metrics.points.at(0).accepted &&
+              !metrics.points.at(1).available && x[0] == 1. && y[0] == 0. &&
+              x[2] == 42. && y[2] == 42.,
+          "vector length failure preserves the previous completed point only");
+    problem.progress_callback = nullptr;
+    check(solve() == Status::ok && result.completed_frequency_count == 2 &&
+              result.error_message[0] == '\0' && metrics.points.at(1).accepted &&
+              x[2] == 1. && y[2] == 0.,
+          "a subsequent solve returns a fresh, accepted response");
+}
+
+void production_cpu_reports_per_point_moment_norm_without_changing_gmres()
+{
+    // One GMRES step for diag(1,1,2,2), M=0 gives x=0.6 b and
+    // r=(0.4 b_0, -0.2 b_1) in node blocks. Each |b_i|^2 is 2.
+    const double frequencies[] = {1., 2.};
+    const double stiffness[] = {1., 1., 2., 2.};
+    const double mass[] = {0., 0., 0., 0.};
+    double real[] = {1., 0., 1., 0.};
+    double imag[] = {0., 1., 0., -1.};
+    double moments[] = {1.e-22, 9.e-22};
+    DiagonalProductionOperator op{stiffness, mass, 4};
+    op.stiffness_call_count = 11; // unrelated work before the sweep
+    fd::ProductionCpuMomentDiagnostics metrics{};
+    metrics.control_moments_am2 = moments;
+    metrics.node_count = 2;
+    metrics.dynamic_demag_apply_count = &op.stiffness_call_count;
+    fd::ProductionCpuDrivenResponseProblem problem{};
+    problem.tangent_dof_count = 4;
+    problem.frequencies_hz = frequencies;
+    problem.frequency_count = 2;
+    problem.drive_real = real;
+    problem.drive_imag = imag;
+    problem.apply_stiffness = apply_diagonal_stiffness;
+    problem.apply_mass = apply_diagonal_mass;
+    problem.operator_user_data = &op;
+    problem.max_iterations = problem.restart_iterations = 1;
+    problem.relative_tolerance = .25;
+    problem.moment_diagnostics = &metrics;
+    fd::ProductionCpuDrivenResponseResult result{};
+    const auto solve = [&]() { return fd::solve_production_cpu_driven_response(problem, &result); };
+    check(solve() == fd::FrequencyDomainStatus::solve_error && !result.completed_frequency_count,
+          "a small W residual must not accept a point rejected in L2");
+    const auto first = metrics.points.at(0);
+    check(first.available && !first.accepted && first.dynamic_demag_apply_count == 4 &&
+          !metrics.points.at(1).available && op.stiffness_call_count == 15 &&
+          std::abs(first.rhs_w_norm / std::sqrt(20.e-22) - 1.) < 1.e-14 &&
+          std::abs(first.residual_w_norm / std::sqrt(1.04e-22) - 1.) < 1.e-14 &&
+          std::abs(first.relative_residual_w_norm - std::sqrt(.052)) < 1.e-14,
+          "the rejected point reports its recomputed complex moment norm without an extra apply");
+
+    for (double &x : real) x *= -3.;
+    for (double &x : imag) x *= -3.;
+    check(solve() == fd::FrequencyDomainStatus::solve_error &&
+          std::abs(metrics.points.at(0).residual_w_norm / first.residual_w_norm - 3.) < 1.e-14 &&
+          std::abs(metrics.points.at(0).relative_residual_w_norm - first.relative_residual_w_norm) < 1.e-14,
+          "rescaling the complex drive scales the absolute norm but not its relative error");
+    const auto before = op.stiffness_call_count;
+    const double volumes[] = {9.e-28, 1.e-28};
+    metrics.control_moments_am2 = nullptr;
+    metrics.node_volumes_m3 = volumes;
+    metrics.uniform_ms = 1.e6;
+    problem.relative_tolerance = .33;
+    check(solve() == fd::FrequencyDomainStatus::ok && result.completed_frequency_count == 2,
+          "a larger W residual must not reject a point accepted in L2");
+    for (const auto &point : metrics.points) {
+        check(point.available && point.accepted &&
+              std::abs(point.rhs_w_norm / first.rhs_w_norm - 3.) < 1.e-14 &&
+              std::abs(point.relative_residual_w_norm - std::sqrt(.148)) < 1.e-14,
+              "uniform Ms times V weights both components of the scaled complex drive");
+    }
+    check(metrics.points.at(0).dynamic_demag_apply_count == 4 &&
+          metrics.points.at(1).dynamic_demag_apply_count == 2 && op.stiffness_call_count == before + 6,
+          "the second point verifies the warm start without charging earlier applications");
+    metrics.uniform_ms = 0.;
+    check(solve() == fd::FrequencyDomainStatus::ok && !metrics.points.at(0).available,
+          "invalid moments cannot reuse a previous metric or fall back to Euclidean weights");
+    problem.moment_diagnostics = nullptr;
+    check(solve() == fd::FrequencyDomainStatus::ok && result.total_iteration_count == 1,
+          "the original solver path is unchanged without a diagnostic request");
 }
 
 void production_cpu_matrix_free_solver_skips_zero_initial_residual_operator()
@@ -12208,6 +12410,48 @@ void production_cpu_lane_writes_matrix_free_response_artifacts()
         "production CPU diagnostics records temporal phasor convention");
 
     fd::release_driven_frequency_response_result(&result);
+
+#if defined(__linux__)
+    // Exercise the real writer down to the deepest Zarr member. Keep every
+    // component below NAME_MAX and vary only the complete path length.
+    const std::string deepest =
+        "/response/field_payloads.zarr/frequency_0000/vector_tangent_complex/.zarray";
+    const std::string sandbox = std::string(output_directory) + "/long-rf-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    check(std::filesystem::create_directory(sandbox), "create private RF path test root");
+    std::string root = sandbox;
+    while (root.size() + deepest.size() + 200 < 4095) {
+        root += "/" + std::string(160, 'p');
+    }
+    std::filesystem::create_directories(root);
+    root += "/" + std::string(4095 - deepest.size() - root.size() - 1, 'n');
+    check(root.size() + deepest.size() == 4095, "long RF fixture spans 4095 bytes");
+
+    request.output_directory = root.c_str();
+    check(fd::solve_driven_frequency_response(request, &result) == fd::FrequencyDomainStatus::ok,
+          "production CPU writes RF fields at the path limit");
+    const auto full_manifest = root + "/frequency_domain/manifest.v1.json";
+    check(result.artifact_manifest_path && full_manifest == result.artifact_manifest_path &&
+          result.result_json && contains(result.result_json, full_manifest.c_str()) &&
+          file_exists(full_manifest.c_str()), "RF manifest and JSON keep the complete path");
+    const auto group = root + "/response/field_payloads.zarr/frequency_0000";
+    check(file_exists((root + deepest).c_str()) &&
+          file_exists((group + "/vector_tangent_complex/.zattrs").c_str()) &&
+          file_exists((root + "/response/frequency_points/frequency_0000.json").c_str()) &&
+          file_size_bytes((group + "/vector_tangent_complex/0.0.0").c_str()) == 4 * sizeof(double) &&
+          file_size_bytes((group + "/vector_xyz_complex/0.0.0").c_str()) == 6 * sizeof(double),
+          "RF point, Zarr metadata and both complex payloads are complete");
+    fd::release_driven_frequency_response_result(&result);
+
+    root += "x";
+    request.output_directory = root.c_str();
+    check(fd::solve_driven_frequency_response(request, &result) == fd::FrequencyDomainStatus::artifact_error &&
+          result.error_message && contains(result.error_message, "4095") &&
+          !std::filesystem::exists(root),
+          "reject a 4096-byte Zarr member before writing any partial RF artifacts");
+    fd::release_driven_frequency_response_result(&result);
+    std::filesystem::remove_all(sandbox);
+#endif
 }
 
 void production_cpu_lane_writes_large_matrix_free_field_payload()
@@ -12506,12 +12750,12 @@ void driven_response_solver_writes_minimal_assembled_validation_artifacts()
     check(contains(sweep.c_str(), "\"frequency_hz\":0.15915494309189535"), "response sweep records first frequency point");
     check(contains(sweep.c_str(), "\"frequency_hz\":0.079577471545947"), "response sweep records second frequency point");
     check(contains(sweep.c_str(), "\"response_amplitude\":0.666666666666666"), "response sweep records amplitude");
-    check(contains(sweep.c_str(), "\"response_phase\":3.141592653589793"), "response sweep records phase of max component");
-    check(contains(sweep.c_str(), "\"phase_rad\":3.141592653589793"), "response sweep records scalar chart phase");
-    check(contains(sweep.c_str(), "\"m_complex\":[[0,-0.333333333333333"), "response sweep records first complex tangent component");
-    check(contains(sweep.c_str(), "[-0.666666666666666"), "response sweep records second complex tangent component");
+    check(contains(sweep.c_str(), "\"response_phase\":0,"), "response sweep records phase of max component");
+    check(contains(sweep.c_str(), "\"phase_rad\":0,"), "response sweep records scalar chart phase");
+    check(contains(sweep.c_str(), "\"m_complex\":[[0,0.333333333333333"), "response sweep records first complex tangent component");
+    check(contains(sweep.c_str(), "[0.666666666666666"), "response sweep records second complex tangent component");
     check(contains(sweep.c_str(), "\"component_response_amplitude\":[0.333333333333333"), "response sweep records component amplitudes");
-    check(contains(sweep.c_str(), "\"component_response_phase\":[-1.570796326794896"), "response sweep records first component phase");
+    check(contains(sweep.c_str(), "\"component_response_phase\":[1.570796326794896"), "response sweep records first component phase");
     check(contains(sweep.c_str(), "\"residual_source\":\"dense_block_real\""), "response sweep records residual source");
     check(
         contains(sweep.c_str(), "\"excitation_provenance\":{\"kind\":\"field\",\"phase_rad\":0"),
@@ -12670,19 +12914,19 @@ void driven_response_solver_writes_minimal_assembled_validation_artifacts()
         contains(point.c_str(), "\"angular_frequency_rad_per_s\":1"),
         "frequency point metadata records angular frequency");
     check(
-        contains(point.c_str(), "\"m_complex\":[[0,-0.333333333333333"),
+        contains(point.c_str(), "\"m_complex\":[[0,0.333333333333333"),
         "frequency point metadata records complex tangent response");
     check(
         contains(point.c_str(), "\"response_amplitude\":0.666666666666666"),
         "frequency point metadata records scalar response amplitude");
     check(
-        contains(point.c_str(), "\"response_phase\":3.141592653589793"),
+        contains(point.c_str(), "\"response_phase\":0,"),
         "frequency point metadata records scalar response phase");
     check(
         contains(point.c_str(), "\"component_response_amplitude\":[0.333333333333333"),
         "frequency point metadata records component response amplitudes");
     check(
-        contains(point.c_str(), "\"component_response_phase\":[-1.570796326794896"),
+        contains(point.c_str(), "\"component_response_phase\":[1.570796326794896"),
         "frequency point metadata records component response phases");
     check(
         contains(point.c_str(), "\"tangent_field_payload_path\":\"response/field_payloads.zarr/frequency_0000/vector_tangent_complex/0.0.0\""),
@@ -17401,21 +17645,93 @@ void mfem_linearized_operator_combines_exchange_zeeman_precession_and_mass()
     check(diagnostics.node_count == 2, "MFEM linearized diagnostics keep node count");
     check(diagnostics.tangent_dof_count == 4, "MFEM linearized diagnostics keep tangent DOFs");
     check(diagnostics.exchange_edge_count == 1, "MFEM linearized diagnostics keep exchange edge count");
-    check(std::abs(diagnostics.max_abs_effective_field - 10.0) < 1.0e-12, "MFEM linearized diagnostics effective field max");
-    check(std::abs(diagnostics.max_abs_stiffness_rhs - 100.0) < 1.0e-12, "MFEM linearized diagnostics stiffness max");
+    check(std::abs(diagnostics.max_abs_effective_field - 17.0) < 1.0e-12, "MFEM linearized diagnostics effective field max");
+    check(std::abs(diagnostics.max_abs_stiffness_rhs - 170.0) < 1.0e-12, "MFEM linearized diagnostics stiffness max");
     check(std::abs(diagnostics.max_abs_mass_rhs - 4.3) < 1.0e-12, "MFEM linearized diagnostics mass max");
-    check(std::abs(effective_field_workspace[0] - 5.0) < 1.0e-12, "MFEM linearized effective node0 e1");
-    check(std::abs(effective_field_workspace[1] + 10.0) < 1.0e-12, "MFEM linearized effective node0 e2");
-    check(std::abs(effective_field_workspace[2] - 1.0) < 1.0e-12, "MFEM linearized effective node1 e1");
-    check(std::abs(effective_field_workspace[3] + 8.0) < 1.0e-12, "MFEM linearized effective node1 e2");
-    check(std::abs(stiffness_rhs[0] + 100.0) < 1.0e-12, "MFEM linearized stiffness node0 e1");
-    check(std::abs(stiffness_rhs[1] + 50.0) < 1.0e-12, "MFEM linearized stiffness node0 e2");
-    check(std::abs(stiffness_rhs[2] + 80.0) < 1.0e-12, "MFEM linearized stiffness node1 e1");
-    check(std::abs(stiffness_rhs[3] + 10.0) < 1.0e-12, "MFEM linearized stiffness node1 e2");
+    check(std::abs(effective_field_workspace[0] + 11.0) < 1.0e-12, "MFEM linearized effective node0 e1");
+    check(std::abs(effective_field_workspace[1] + 2.0) < 1.0e-12, "MFEM linearized effective node0 e2");
+    check(std::abs(effective_field_workspace[2] - 17.0) < 1.0e-12, "MFEM linearized effective node1 e1");
+    check(std::abs(effective_field_workspace[3] + 16.0) < 1.0e-12, "MFEM linearized effective node1 e2");
+    check(std::abs(stiffness_rhs[0] + 20.0) < 1.0e-12, "MFEM linearized stiffness node0 e1");
+    check(std::abs(stiffness_rhs[1] - 110.0) < 1.0e-12, "MFEM linearized stiffness node0 e2");
+    check(std::abs(stiffness_rhs[2] + 160.0) < 1.0e-12, "MFEM linearized stiffness node1 e1");
+    check(std::abs(stiffness_rhs[3] + 170.0) < 1.0e-12, "MFEM linearized stiffness node1 e2");
     check(std::abs(mass_rhs[0] - 1.2) < 1.0e-12, "MFEM linearized mass node0 e1");
     check(std::abs(mass_rhs[1] - 1.9) < 1.0e-12, "MFEM linearized mass node0 e2");
     check(std::abs(mass_rhs[2] + 2.6) < 1.0e-12, "MFEM linearized mass node1 e1");
     check(std::abs(mass_rhs[3] - 4.3) < 1.0e-12, "MFEM linearized mass node1 e2");
+}
+
+void mfem_open_p1_rows_match_cartesian_torque_derivative()
+{
+    // One signed off-diagonal K_ij, different lumped masses, nonparallel local frames.
+    const double equilibrium[] = {0., 0., 1., 0.6, 0., 0.8};
+    fd::TangentFrameNode nodes[2]{};
+    fd::TangentFrameDiagnostics frame{};
+    check(fd::build_tangent_frame(equilibrium, 2, nodes, &frame) == fd::FrequencyDomainStatus::ok,
+          "P1 derivative frames");
+    fd::MfemOperatorContextDescriptor d{};
+    d.node_count = 2;
+    d.element_count = 1;
+    d.element_node_count = 2;
+    d.full_dof_count = 6;
+    d.tangent_dof_count = 4;
+    d.material_region_count = 1;
+    d.exchange_enabled = true;
+    d.zeeman_enabled = true;
+    d.mfem_mesh_available = true;
+    fd::MfemTangentSpaceLayout layout{};
+    fd::MfemTangentSpaceDiagnostics layout_info{};
+    check(fd::build_mfem_tangent_space_layout(d, &layout, &layout_info) == fd::FrequencyDomainStatus::ok,
+          "P1 derivative layout");
+    // ABI v15 stores -2 K_ij and 1/(mu0 Ms V_i); K_01 = -2 in this test.
+    const fd::TangentOperatorEdgeBlock edge{fd::FrequencyDomainOperatorTermKind::exchange, 0, 1, 4.};
+    const double inverse_mass[] = {1.5, 2.5};
+    const double scale[] = {3., 5.};
+    const double internal[] = {-1.2, -2.}; // -2 scale_i (1 - dot(m0, m1))
+    const double ext[] = {1., 2., 3.};
+    const double q[] = {0.25, -0.5, 0.75, 0.125};
+    fd::TangentOperatorLocalBlock zeeman[2]{}, ani[2]{};
+    double ex[4]{}, hz[4]{}, ha[4]{}, field[4]{}, l[4]{}, b[4]{};
+    fd::MfemLinearizedOperatorWorkspace w{zeeman, ani, ex, hz, ha, field};
+    w.exchange_inv_mu0_ms_volume = inverse_mass;
+    w.static_h_eff_parallel_a_per_m = internal;
+    fd::MfemLinearizedOperatorDiagnostics diagnostics{};
+    check(fd::apply_mfem_linearized_cpu_operator(d, layout, nodes, &edge, 1, ext, nullptr,
+          0., nullptr, 10., 0.1, w, q, l, b, &diagnostics) == fd::FrequencyDomainStatus::ok,
+          "open P1 operator applies row masses and longitudinal field");
+    // Difference the nonlinear Cartesian torque with the projection frame held fixed.
+    auto sample = [&](double epsilon, double *out) {
+        double m[2][3]{};
+        for (int i = 0; i < 2; ++i) {
+            double length2 = 0.;
+            for (int k = 0; k < 3; ++k) {
+                m[i][k] = equilibrium[3*i+k] + epsilon *
+                    (q[2*i] * nodes[i].e1[k] + q[2*i+1] * nodes[i].e2[k]);
+                length2 += m[i][k] * m[i][k];
+            }
+            for (double &v : m[i]) v /= std::sqrt(length2);
+        }
+        for (int i = 0; i < 2; ++i) {
+            double h[3]{};
+            for (int k = 0; k < 3; ++k)
+                h[k] = ext[k] + 2. * scale[i] * (m[1-i][k] - m[i][k]);
+            for (int k = 0; k < 3; ++k) {
+                const int a = (k+1)%3, c = (k+2)%3;
+                const double torque = -10. * (m[i][a]*h[c] - m[i][c]*h[a]);
+                out[2*i] += nodes[i].e1[k] * torque;
+                out[2*i+1] += nodes[i].e2[k] * torque;
+            }
+        }
+    };
+    constexpr double eps = 1.e-5;
+    double plus[4]{}, minus[4]{};
+    sample(eps, plus);
+    sample(-eps, minus);
+    for (int i = 0; i < 4; ++i) {
+        check(std::abs((plus[i] - minus[i]) / (2.*eps) - l[i]) < 5.e-8,
+              "open P1 JVP matches the independently differenced Cartesian torque");
+    }
 }
 
 void mfem_linearized_operator_adds_preassembled_dmi_field()
@@ -18479,6 +18795,9 @@ int main()
     modal_basis_completeness_certificate_gates_modal_response_use();
     full_coupled_field_split_prototype_improves_residual_and_reuses_poisson_setup();
     production_cpu_matrix_free_solver_solves_diagonal_harmonic_response();
+    production_cpu_preflights_the_active_gmres_bases();
+    production_cpu_converts_allocation_failures_to_status();
+    production_cpu_reports_per_point_moment_norm_without_changing_gmres();
     production_cpu_matrix_free_solver_skips_zero_initial_residual_operator();
     production_cpu_matrix_free_solver_solves_complex_drive();
     production_cpu_matrix_free_solver_counts_complex_operator_path();
@@ -18592,6 +18911,7 @@ int main()
     mfem_dmi_element_tangent_operator_rejects_unknown_kind();
     mfem_dmi_element_tangent_operator_matches_interfacial_weak_action();
     mfem_linearized_operator_combines_exchange_zeeman_precession_and_mass();
+    mfem_open_p1_rows_match_cartesian_torque_derivative();
     mfem_linearized_operator_adds_preassembled_dmi_field();
     mfem_linearized_operator_adds_element_dmi_field();
     mfem_linearized_operator_adds_uniaxial_anisotropy_field();
@@ -18618,5 +18938,6 @@ int main()
     dynamic_field_drive_projection_accepts_zero_physical_drive_with_warning();
     dynamic_field_drive_projection_treats_missing_imaginary_buffers_as_zero();
     excitation_rejects_zero_tangent_drive();
+    std::puts("PASS: fem_frequency_domain_contract");
     return 0;
 }

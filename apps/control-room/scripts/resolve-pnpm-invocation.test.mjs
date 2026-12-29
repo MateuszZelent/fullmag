@@ -200,17 +200,9 @@ describe("control-room dependency readiness", () => {
 });
 
 describe("dev-server launcher contract", () => {
-  it("keeps pnpm resolution in the control-room launcher and delegates the web shim through Node", () => {
+  it("keeps pnpm resolution in the control-room launcher without hardcoding platform shell wrappers", () => {
     const controlRoomLauncher = readFileSync(
       resolve(scriptDir, "../dev-server.mjs"),
-      "utf8",
-    );
-    const webShim = readFileSync(
-      // The managed frontend shadow intentionally contains only Control Room.
-      // Read cross-app source contracts from the explicitly pinned readonly checkout.
-      process.env.FULLMAG_TEST_SOURCE_ROOT
-        ? resolve(process.env.FULLMAG_TEST_SOURCE_ROOT, "apps/web/dev-server.mjs")
-        : resolve(scriptDir, "../../web/dev-server.mjs"),
       "utf8",
     );
 
@@ -229,9 +221,6 @@ describe("dev-server launcher contract", () => {
       'process.platform === "win32" ? "pnpm.cmd" : "pnpm"',
     );
     expect(controlRoomLauncher).toContain("shell: pnpm.shell");
-    expect(webShim).toContain("process.execPath");
-    expect(webShim).toContain("apps/control-room/dev-server.mjs");
-    expect(webShim).not.toMatch(/\bpnpm(?:\.cmd)?\b/);
   });
 
   it("derives browser-facing URLs from the public host when WSL is opened by IP", () => {

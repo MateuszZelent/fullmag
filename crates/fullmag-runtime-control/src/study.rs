@@ -976,7 +976,7 @@ pub fn load_accepted_worker_step(
 
 /// Validate a scheduler-published Prepare against its already validated
 /// immutable study snapshot. Expensive plan/receipt validation and worker-step
-/// construction occur outside the writer; the mutable task and input bindings
+/// construction occur outside the read fence. The mutable task and input bindings
 /// are rechecked before the prepared value is returned.
 pub(crate) fn load_accepted_worker_step_from_snapshot(
     store: &SessionStore,
@@ -984,20 +984,18 @@ pub(crate) fn load_accepted_worker_step_from_snapshot(
     envelope: &WorkerCommandEnvelope,
 ) -> Result<AcceptedWorkerStep> {
     let prepared = prevalidate_accepted_worker_step(store, accepted, envelope)?;
-    let _writer = store.write_transaction()?;
-    require_current_accepted_study_intent(store, accepted)?;
-    let current_claim = crate::load_current_task_claim(
-        store,
-        &envelope.claim.run_id,
-        envelope.claim.task_id.as_str(),
-    )
-    .context("worker Prepare has no current durable task claim")?;
-    validate_accepted_worker_step_fenced(store, accepted, envelope, &prepared, &current_claim, None)?;
+    let current_claim = store.with_read_transaction(|read| {
+        require_current_accepted_study_intent(store, accepted)?;
+        let claim = current_worker_claim_fenced(store, envelope, read)
+            .context("worker Prepare has no current durable task claim")?;
+        validate_accepted_worker_step_fenced(store, accepted, envelope, &prepared, &claim, read)?;
+        Ok(claim)
+    })?;
     Ok(prepared.bind_claim(current_claim))
 }
 
 /// Rehydrate the accepted step when a worker receives its durable Start command.
-/// Recover the exact preceding Prepare under a short writer fence, validate its
+/// Recover the exact preceding Prepare under a short read fence, validate its
 /// immutable execution inputs outside the fence, then refence the Start and
 /// mutable task bindings before exposing the step.
 pub fn load_accepted_worker_step_for_start_from_snapshot(
@@ -1008,35 +1006,37 @@ pub fn load_accepted_worker_step_for_start_from_snapshot(
     rehydrate_worker_start(store, accepted, start_envelope, crate::WORKER_STORE_WRITER_WAIT)
 }
 
-fn rehydrate_worker_start(
+pub(super) fn rehydrate_worker_start(
     store: &SessionStore,
     accepted: &AcceptedStudySnapshot,
     start_envelope: &WorkerCommandEnvelope,
     writer_wait: std::time::Duration,
 ) -> Result<AcceptedWorkerStep> {
     validate_start_envelope(accepted, start_envelope)?;
-    let prepare = crate::retry_store_writer_busy_within(writer_wait, || {
-        let _writer = store.write_transaction()?;
-        require_current_accepted_study_intent(store, accepted)?;
-        let current_claim = current_claim_for_start(store, start_envelope)?;
-        preceding_prepare_for_start_locked(store, &current_claim, start_envelope)
+    // A retry after immutable validation gets only the remaining wait budget.
+    let deadline = std::time::Instant::now() + writer_wait;
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let prepare = crate::retry_store_writer_busy_within(remaining(), || {
+        store.with_read_transaction(|read| {
+            Ok(worker_start_binding_fenced(store, accepted, start_envelope, read)?.1)
+        })
     })?;
 
-    let prepared = crate::retry_store_writer_busy_within(writer_wait, || {
+    let prepared = crate::retry_store_writer_busy_within(remaining(), || {
         prevalidate_accepted_worker_step(store, accepted, &prepare)
     })?;
     // A transient error inside the mutable read releases the fence before
     // retrying. Keep the independently verified immutable preparation.
-    let current_claim = crate::retry_store_writer_busy_within(writer_wait, || {
-        let _writer = store.write_transaction()?;
-        require_current_accepted_study_intent(store, accepted)?;
-        let current_claim = current_claim_for_start(store, start_envelope)?;
-        let current_prepare = preceding_prepare_for_start_locked(store, &current_claim, start_envelope)?;
-        if current_prepare != prepare {
-            bail!("worker Start preceding Prepare changed during immutable validation");
-        }
-        validate_accepted_worker_step_fenced(store, accepted, &prepare, &prepared, &current_claim, None)?;
-        Ok(current_claim)
+    let current_claim = crate::retry_store_writer_busy_within(remaining(), || {
+        store.with_read_transaction(|read| {
+            let (claim, current_prepare) =
+                worker_start_binding_fenced(store, accepted, start_envelope, read)?;
+            if current_prepare != prepare {
+                bail!("worker Start preceding Prepare changed during immutable validation");
+            }
+            validate_accepted_worker_step_fenced(store, accepted, &prepare, &prepared, &claim, read)?;
+            Ok(claim)
+        })
     })?;
     Ok(prepared.bind_claim(current_claim))
 }
@@ -1156,9 +1156,9 @@ fn prevalidate_accepted_worker_step(
         .clone();
     // `accepted` is the canonical snapshot produced by
     // `load_accepted_study_snapshot`. Its preparation receipt is rebound to
-    // the ProblemIR below, outside the writer; a separate replan here would
+    // the ProblemIR below, outside the read fence. A separate replan here would
     // duplicate that full mesh validation. Keep using the matching plan from
-    // `accepted.lowered` and retain the other checks across the writer fence.
+    // `accepted.lowered` and retain the other checks across the read fence.
     let inspection = matches!(
         &execution_plan.backend_plan,
         fullmag_ir::BackendPlanIR::AntennaExternalLeadInspection(_)
@@ -1567,31 +1567,40 @@ fn validate_start_envelope(
     Ok(())
 }
 
-fn current_claim_for_start(
+fn current_worker_claim_fenced(
     store: &SessionStore,
-    start_envelope: &WorkerCommandEnvelope,
+    envelope: &WorkerCommandEnvelope,
+    read: Option<&fullmag_session::ReadTransaction>,
 ) -> Result<TaskClaim> {
-    let current_claim = crate::load_current_task_claim(
-        store,
-        &start_envelope.claim.run_id,
-        start_envelope.claim.task_id.as_str(),
-    )
-    .context("worker Start has no current durable task claim")?;
-    if !start_envelope.claim.matches_claim(&current_claim) {
-        bail!("worker Start command belongs to a stale task claim");
+    let run_id = &envelope.claim.run_id;
+    let task_id = envelope.claim.task_id.as_str();
+    match read {
+        Some(transaction) => store.retry_windows_folder_observation("load current task claim", || {
+            crate::load_current_task_claim_readonly(store, run_id, task_id, transaction)
+        }),
+        None => crate::load_current_task_claim(store, run_id, task_id),
     }
-
-    Ok(current_claim)
 }
 
-fn preceding_prepare_for_start_locked(
+fn worker_start_binding_fenced(
     store: &SessionStore,
-    current_claim: &TaskClaim,
+    accepted: &AcceptedStudySnapshot,
     start_envelope: &WorkerCommandEnvelope,
-) -> Result<WorkerCommandEnvelope> {
-    let recovered = crate::recover_coordinator_locked(store, current_claim)
-        .context("worker Start coordinator journal could not be recovered")?;
-    preceding_prepare_for_start(&recovered.commands, current_claim, start_envelope)
+    read: Option<&fullmag_session::ReadTransaction>,
+) -> Result<(TaskClaim, WorkerCommandEnvelope)> {
+    require_current_accepted_study_intent(store, accepted)?;
+    let claim = current_worker_claim_fenced(store, start_envelope, read)
+        .context("worker Start has no current durable task claim")?;
+    if !start_envelope.claim.matches_claim(&claim) {
+        bail!("worker Start command belongs to a stale task claim");
+    }
+    let recovered = match read {
+        Some(transaction) => crate::recover_coordinator_readonly(store, &claim, transaction),
+        None => crate::recover_coordinator_locked(store, &claim),
+    }
+    .context("worker Start coordinator journal could not be recovered")?;
+    let prepare = preceding_prepare_for_start(&recovered.commands, &claim, start_envelope)?;
+    Ok((claim, prepare))
 }
 
 fn preceding_prepare_for_start(
@@ -4125,27 +4134,24 @@ fn validate_accepted_study_inputs(
                 asset.asset_id
             );
         }
-        // Verify all bytes without retaining a discarded buffer, preserving the v4 cap.
-        let length = cas.verified_length(object_ref)?;
-        if study.schema_version == fullmag_authoring::STUDY_PLAN_SCHEMA_VERSION_V4
-            && length.is_some_and(|bytes| bytes > 32 * 1024 * 1024) {
-            bail!("accepted v4 run asset exceeds its metadata budget");
-        }
-        length.with_context(|| {
-            format!("accepted run asset `{}` object is missing", asset.asset_id)
-        })?;
     }
+    let mut verified_asset_lengths = BTreeMap::new();
     let mut authored_stage_ids = BTreeMap::new();
     let mut captured_source_bytes = None;
     if study.schema_version==fullmag_authoring::STUDY_PLAN_SCHEMA_VERSION_V4 {
         let asset=specification.immutable_assets.iter().find(|asset|asset.asset_id==fullmag_application::SCRIPT_PIPELINE_SOURCE_ASSET_ID)
             .context("accepted v4 requires captured compiled source asset")?;
         let bytes=cas.get_bounded(&asset.content_sha256,16*1024*1024)?.context("accepted v4 source asset missing")?;
+        verified_asset_lengths.insert(asset.content_sha256.clone(), bytes.len() as u64);
         let source=fullmag_application::validate_accepted_script_pipeline_source(&study,&catalog,&bytes)?;
         captured_source_bytes = Some(fullmag_application::validate_script_source_assets(
             specification,
             &source,
-            |hash, maximum| cas.get_bounded(hash, maximum)?.context("accepted source file missing"),
+            |hash, maximum| {
+                let bytes = cas.get_bounded(hash, maximum)?.context("accepted source file missing")?;
+                verified_asset_lengths.insert(hash.to_owned(), bytes.len() as u64);
+                Ok(bytes)
+            },
         )?);
         let executions = source["executions"]
             .as_array()
@@ -4158,6 +4164,19 @@ fn validate_accepted_study_inputs(
                 .as_str()
                 .context("validated authored ID is missing")?;
             authored_stage_ids.insert(step_id.to_owned(), authored_id.to_owned());
+        }
+    }
+    for asset in &specification.immutable_assets {
+        let hash = &asset.content_sha256;
+        let length = match verified_asset_lengths.get(hash) {
+            Some(length) => *length,
+            None => cas.verified_length(hash)?.with_context(|| {
+                format!("accepted run asset `{}` object is missing", asset.asset_id)
+            })?,
+        };
+        if study.schema_version == fullmag_authoring::STUDY_PLAN_SCHEMA_VERSION_V4
+            && length > 32 * 1024 * 1024 {
+            bail!("accepted v4 run asset exceeds its metadata budget");
         }
     }
     let lowered = lower_study_plan_with_catalog(&study, &catalog)
@@ -4625,6 +4644,7 @@ mod accepted_start_preparation_tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "preparation-strip".into(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],

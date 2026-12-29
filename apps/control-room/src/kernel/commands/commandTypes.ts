@@ -122,6 +122,11 @@ export function defaultCommandFeedbackOwner(
 export interface CommandResult {
   status: "completed" | "failed" | "cancelled" | "pending";
   commandId?: string;
+  /** Only the invoking import surface can recover this server-side session archive. */
+  sessionArchiveImport?: {
+    readonly serverPath: string | null;
+    readonly stagedImportToken: string | null;
+  };
   /** Stable API intent used to reconcile an ambiguous submission. */
   clientIntentId?: string;
   /** Backend command kind paired with clientIntentId for exact reconciliation. */

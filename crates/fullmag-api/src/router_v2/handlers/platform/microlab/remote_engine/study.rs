@@ -1,5 +1,5 @@
 //! Freeze the committed authoring scene. The browser never supplies code for
-//! local execution. Each segment goes through the normal canonical exporter.
+//! local execution. A shared runner accepts only a frozen, declarative segment.
 use super::*;
 use fullmag_authoring::{SceneDocument, StudyPipelineNode};
 
@@ -68,7 +68,20 @@ fn steps(scene: &SceneDocument, policy: &RemoteEnginePolicy) -> Result<Vec<Step>
                     append(&m.id, &m.label, kind.as_str().unwrap_or(""))?;
                 }
                 StudyPipelineNode::Group(g) if g.enabled => pending.extend(g.children.iter().rev()),
-                _ => {}
+                StudyPipelineNode::Sweep(sweep) if sweep.enabled => {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "remote_engine_study_sweep_requires_dag_orchestrator",
+                        format!(
+                            "Active parametric sweep loop '{}' requires the MicroLab Study Sweep DAG orchestrator (/v2/platform/microlab/study-sweeps/plan and /v2/platform/microlab/study-sweeps/runs).",
+                            sweep.id
+                        ),
+                    ));
+                }
+                StudyPipelineNode::Primitive(_)
+                | StudyPipelineNode::Macro(_)
+                | StudyPipelineNode::Group(_)
+                | StudyPipelineNode::Sweep(_) => {}
             }
         }
     } else {
@@ -166,6 +179,16 @@ fn segments(
         }
         if !segment.study.stages.is_empty() {
             segment.study.stages = segment.study.stages[start..end].to_vec();
+            if steps[start].target == EngineTarget::PcssRunner {
+                // A sliced flat study keeps the original scene indices even when
+                // the segment begins with a stage carrying an explicit ID.
+                for (stage, step) in segment.study.stages.iter_mut().zip(&steps[start..end]) {
+                    stage
+                        .extra
+                        .entry("stage_id".to_string())
+                        .or_insert_with(|| serde_json::Value::String(step.id.clone()));
+                }
+            }
         }
         let mut first = steps[start].clone();
         first.label = steps[start..end]
@@ -203,9 +226,23 @@ pub(super) async fn capture(
     }
     let repo = app.repo_root.clone();
     let workspace = app.current_workspace_root.clone();
-    let stages = tokio::task::spawn_blocking(move || export(&repo, &workspace, &scene, &policy))
-        .await
-        .map_err(|_| ApiError::internal("Study export was interrupted"))??;
+    let mesh_root = {
+        let current = bound.current_live_state.read().await;
+        let snapshot = current.as_ref().ok_or_else(stale)?;
+        let epoch = bound
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        crate::ensure_current_live_request_context(snapshot, &context, epoch)?;
+        let folder = crate::router_v2::handlers::fs::snapshot_session_dir(snapshot);
+        crate::imported_geometry_sources::script_asset_root(
+            &snapshot.session.script_path,
+            folder.as_deref().unwrap_or(&workspace),
+        )
+    };
+    let stages =
+        tokio::task::spawn_blocking(move || export(&repo, &workspace, &mesh_root, &scene, &policy))
+            .await
+            .map_err(|_| ApiError::internal("Study export was interrupted"))??;
     if !app
         .get_live_session(&study.session_id)
         .is_some_and(|live| Arc::ptr_eq(&live, &session))
@@ -222,20 +259,32 @@ pub(super) async fn capture(
 pub(super) fn export(
     repo: &Path,
     workspace: &Path,
+    mesh_root: &Path,
     scene: &SceneDocument,
     policy: &RemoteEnginePolicy,
 ) -> Result<Vec<HybridStageRunInput>, ApiError> {
+    let mut capture = shared::MeshCapture::default();
     segments(scene, policy)?
         .into_iter()
         .map(|(step, scene)| {
-            let generated =
-                crate::script::render_accepted_scene_source_bounded(repo, workspace, &scene)?;
-            let script_source = fs::read_to_string(&generated.path)
-                .map_err(|_| invalid("Cannot read the canonical study script."))?;
-            if sha256_hex(script_source.as_bytes()) != generated.source_sha256 {
-                return Err(invalid("The canonical study script changed during export."));
-            }
+            let (script_source, scene, mesh_bytes) = if step.target == EngineTarget::PcssRunner {
+                let value = serde_json::to_value(&scene)
+                    .map_err(|_| invalid("Cannot freeze the study for the shared runner."))?;
+                let (segment, bytes) = capture.freeze(mesh_root, value, &step.id)?;
+                (String::new(), Some(segment), bytes)
+            } else {
+                let generated =
+                    crate::script::render_accepted_scene_source_bounded(repo, workspace, &scene)?;
+                let source = fs::read_to_string(&generated.path)
+                    .map_err(|_| invalid("Cannot read the canonical study script."))?;
+                if sha256_hex(source.as_bytes()) != generated.source_sha256 {
+                    return Err(invalid("The canonical study script changed during export."));
+                }
+                (source, None, Vec::new())
+            };
             Ok(HybridStageRunInput {
+                scene,
+                mesh_bytes,
                 stage_id: step.id,
                 label: step.label,
                 stage_kind: step.kind,
@@ -247,4 +296,173 @@ pub(super) fn export(
             })
         })
         .collect::<Result<Vec<_>, ApiError>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fullmag_authoring::{
+        ModalFieldRetentionPolicy, PrimitiveStageNode, StudyPipelineDocument,
+        StudyPrimitiveStageKind, SweepAxisGenerator, SweepAxisSpec, SweepCombinator,
+        SweepInitialStateSeed, SweepLoopNode, SweepStatePolicy, STUDY_PIPELINE_VERSION_V3,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn active_sweep_loop_in_scene_fails_closed_to_study_dag_orchestrator() {
+        let mut scene: SceneDocument =
+            serde_json::from_value(serde_json::json!({"revision": 1})).unwrap();
+        let generator = SweepAxisGenerator::Linspace {
+            start_si: 0.0,
+            stop_si: 1000.0,
+            count: 3,
+        };
+        let values_si = generator.expand_values_si().unwrap();
+        let sweep = SweepLoopNode {
+            id: "sweep_bias".to_string(),
+            label: "Bias Sweep".to_string(),
+            enabled: true,
+            notes: None,
+            source: None,
+            axes: vec![SweepAxisSpec {
+                name: "B_ext_x".to_string(),
+                target_path: "interactions.zeeman.field_a_per_m[0]".to_string(),
+                expression: None,
+                generator,
+                si_unit: "A/m".to_string(),
+                display_unit: Some("T".to_string()),
+                values_si,
+            }],
+            combinator: SweepCombinator::Product,
+            state_policy: SweepStatePolicy::Independent {
+                seed: SweepInitialStateSeed::AuthoredInitialState,
+            },
+            invalidation_scope: None,
+            field_retention: ModalFieldRetentionPolicy::default(),
+            adaptive_bisection: None,
+            compute_routing: None,
+            children: vec![StudyPipelineNode::Primitive(PrimitiveStageNode {
+                id: "relax".to_string(),
+                label: "Relax".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                stage_kind: StudyPrimitiveStageKind::Relax,
+                payload: BTreeMap::new(),
+            })],
+        };
+        scene.study.study_pipeline = Some(StudyPipelineDocument {
+            version: STUDY_PIPELINE_VERSION_V3.to_string(),
+            nodes: vec![StudyPipelineNode::Sweep(sweep)],
+        });
+
+        let policy = RemoteEnginePolicy::default();
+        let err = steps(&scene, &policy)
+            .expect_err("enabled SweepLoopNode must not be silently ignored by remote_engine");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            err.code.as_deref(),
+            Some("remote_engine_study_sweep_requires_dag_orchestrator")
+        );
+    }
+
+    #[test]
+    fn group_containing_active_sweep_loop_fails_closed_while_disabled_sweep_is_skipped() {
+        use fullmag_authoring::StageGroupNode;
+
+        let generator = SweepAxisGenerator::Linspace {
+            start_si: 0.0,
+            stop_si: 1000.0,
+            count: 2,
+        };
+        let values_si = generator.expand_values_si().unwrap();
+        let make_sweep = |id: &str, enabled: bool| SweepLoopNode {
+            id: id.to_string(),
+            label: id.to_string(),
+            enabled,
+            notes: None,
+            source: None,
+            axes: vec![SweepAxisSpec {
+                name: "B_ext_x".to_string(),
+                target_path: "interactions.zeeman.field_a_per_m[0]".to_string(),
+                expression: None,
+                generator: generator.clone(),
+                si_unit: "A/m".to_string(),
+                display_unit: Some("T".to_string()),
+                values_si: values_si.clone(),
+            }],
+            combinator: SweepCombinator::Product,
+            state_policy: SweepStatePolicy::Independent {
+                seed: SweepInitialStateSeed::AuthoredInitialState,
+            },
+            invalidation_scope: None,
+            field_retention: ModalFieldRetentionPolicy::default(),
+            adaptive_bisection: None,
+            compute_routing: None,
+            children: vec![StudyPipelineNode::Primitive(PrimitiveStageNode {
+                id: "relax".to_string(),
+                label: "Relax".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                stage_kind: StudyPrimitiveStageKind::Relax,
+                payload: BTreeMap::new(),
+            })],
+        };
+
+        // 1. Enabled Group containing an enabled SweepLoopNode must fail closed.
+        let mut scene_grouped: SceneDocument =
+            serde_json::from_value(serde_json::json!({"revision": 1})).unwrap();
+        scene_grouped.study.study_pipeline = Some(StudyPipelineDocument {
+            version: STUDY_PIPELINE_VERSION_V3.to_string(),
+            nodes: vec![StudyPipelineNode::Group(StageGroupNode {
+                id: "grp_outer".to_string(),
+                label: "Outer Group".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                collapsed: false,
+                children: vec![StudyPipelineNode::Sweep(make_sweep("nested_sweep", true))],
+            })],
+        });
+        let policy = RemoteEnginePolicy::default();
+        let err = steps(&scene_grouped, &policy)
+            .expect_err("enabled Group wrapping enabled SweepLoopNode must fail closed");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            err.code.as_deref(),
+            Some("remote_engine_study_sweep_requires_dag_orchestrator")
+        );
+
+        // 2. Disabled SweepLoopNode inside a Group alongside an enabled Primitive stage is skipped.
+        let mut scene_disabled: SceneDocument =
+            serde_json::from_value(serde_json::json!({"revision": 1})).unwrap();
+        scene_disabled.study.study_pipeline = Some(StudyPipelineDocument {
+            version: STUDY_PIPELINE_VERSION_V3.to_string(),
+            nodes: vec![StudyPipelineNode::Group(StageGroupNode {
+                id: "grp_disabled_sweep".to_string(),
+                label: "Group with disabled sweep".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                collapsed: false,
+                children: vec![
+                    StudyPipelineNode::Sweep(make_sweep("disabled_sweep", false)),
+                    StudyPipelineNode::Primitive(PrimitiveStageNode {
+                        id: "relax_main".to_string(),
+                        label: "Relax".to_string(),
+                        enabled: true,
+                        notes: None,
+                        source: None,
+                        stage_kind: StudyPrimitiveStageKind::Relax,
+                        payload: BTreeMap::new(),
+                    }),
+                ],
+            })],
+        });
+        let resolved = steps(&scene_disabled, &policy)
+            .expect("disabled SweepLoopNode should be skipped cleanly");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, "relax_main");
+    }
 }

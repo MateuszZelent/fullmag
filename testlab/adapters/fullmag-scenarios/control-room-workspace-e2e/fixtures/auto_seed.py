@@ -17,7 +17,7 @@ study.mode("strict")
 
 study.universe(
     mode="manual",
-    size=(6.0e-8, 3.0e-8, 1.0e-8),
+    size=(1.0e-7, 7.0e-8, 5.0e-8),
     center=(0.0, 0.0, 0.0),
     padding=(0.0, 0.0, 0.0),
 )
@@ -31,18 +31,20 @@ waveguide.Ms = 800000.0
 waveguide.Aex = 1.3e-11
 waveguide.alpha = 1.0
 waveguide.m = fm.texture.uniform(1.0, 0.15, 0.0)
-waveguide.mesh(minimum_element_size=1.0e-8, maximum_element_size=1.5e-8)
+waveguide.mesh(minimum_element_size=5.0e-9, maximum_element_size=8.0e-9)
 
 study.exchange()
 study.disable_demag()
 study.solver(integrator="rk4", fix_dt=2.0e-14)
 study.tableautosave(
-    2.0e-14,
-    quantities=["step", "t", "mx", "my", "mz", "e_total", "e_exchange"],
+    every_steps=10,
+    quantities=["step", "t", "mx", "my", "mz", "e_total", "e_ex"],
 )
 study.stages.add_relax(
     stage_id="waveguide_relax",
     tolT=1.0e-3,
     max_steps=40,
     relax_alpha=1.0,
+    solver="rk4",
+    dt=2.0e-14,
 )

@@ -16,11 +16,19 @@ one of its terms.
 
 ## Shared physical contract
 
-Both backends lower a common `ProblemIR` with the same Gilbert LLG equation, the same variational
-effective-field definitions ($\mathbf{H}_{\mathrm{eff}} = -(\mu_0 M_s)^{-1} \delta E / \delta \mathbf{m}$),
-and the same SI material constants. A cross-backend comparison is physically meaningful only when
-the occupied magnetic geometry, material payload, boundary closure, and volume-weighted observables
-are matched and only the spatial discretization differs.
+Both backends use the same `ProblemIR`, Gilbert equation and SI material
+constants. The effective field follows from the variation of the total
+magnetic energy $E$ with the unit magnetization $\mathbf{m}$
+
+$$
+\mathbf{H}_{\mathrm{eff}}=-\frac{1}{\mu_0M_s}\frac{\delta E}{\delta\mathbf{m}}.
+$$
+
+Here $\delta E/\delta\mathbf{m}$ is the local change in energy per
+unit volume with respect to magnetization direction. The factor
+$\mu_0M_s$ converts it to a field in A/m. Match the magnetic volume,
+material, boundary treatment and volume-weighted observables when comparing
+the two spatial discretizations.
 
 ## Thin-film $300 \times 300 \times 5\;\mathrm{nm}$ cross-backend benchmark (November 2026)
 
@@ -107,9 +115,10 @@ FEM-side periodic consistency check rather than a full FDM $\leftrightarrow$ FEM
 
 ## State transfer and volume-preserving restriction between backends
 
-Backend continuation transfers Cartesian cell-centred FDM magnetization onto a FEM mesh, and FEM
-nodal fields back onto FDM cell centres, with trilinear/$P_1$ interpolation and explicit
-outside-domain semantics:
+Backend continuation currently supports evaluating FEM nodal magnetization on FDM cell centres,
+with explicit handling of target points outside the magnetic domain. The reverse route would
+sample the cell-centred FDM field at FEM nodes, but the CLI currently rejects that continuation.
+The two numerical descriptions explain the interpolation and its validity limits:
 
 - {doc}`../numerical-methods/interpolation-and-state-transfer/fdm-to-fem`
 - {doc}`../numerical-methods/interpolation-and-state-transfer/fem-to-fdm`

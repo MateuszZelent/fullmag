@@ -1,0 +1,14 @@
+{# FullMag's theme controller provides the label and current action. #}
+<div class="mode-select">
+  <button
+    class="btn btn-ghost btn-secondary"
+    type="button"
+    data-fullmag-theme-toggle
+    onclick="toggleMode()"
+    aria-label="Switch theme"
+    hidden
+  >
+    <span class="icon-[prime--sun] text-2xl" aria-hidden="true" data-theme-icon="light" hidden></span>
+    <span class="icon-[prime--moon] text-2xl" aria-hidden="true" data-theme-icon="dark" hidden></span>
+  </button>
+</div>

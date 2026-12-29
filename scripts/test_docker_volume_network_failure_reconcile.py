@@ -57,6 +57,28 @@ class RecreatedNetworkFailureTests(unittest.TestCase):
                     reconcile.reconcile(SimpleNamespace(**{**base, **overrides}))
                 identify.assert_not_called()
 
+    def test_container_recovery_requires_canonical_id_and_exclusive_mode(self):
+        base = dict(attempt=ATTEMPT, receipt_sha256="a" * 64, compose_sha256="b" * 64,
+                    engine_id="engine", source_root="/source",
+                    container_recovery_id="49f13636-f574-42fc-a5c3-af1f38d245f5")
+        for overrides in ({"container_recovery_id": "bad"}, {"recreation_attempt": "c" * 32,
+                           "recreation_sha256": "d" * 64}, {"recover_absent_helper": True},
+                          {"recovery_id": "e" * 32}, {"resume_prepared_sha256": "f" * 64}):
+            with self.subTest(overrides=overrides), patch.object(reconcile, "_identity_and_control") as identify:
+                with self.assertRaises(BuildControlError):
+                    reconcile.reconcile(SimpleNamespace(**{**base, **overrides}))
+                identify.assert_not_called()
+
+    def test_exact_compact_removal_then_pool_failure(self):
+        prefix = f"Network {NETWORK} Removing\nNetwork {NETWORK} Removed\n"
+        compact = (f"Network {NETWORK} Creating\nNetwork {NETWORK} failed to create network {NETWORK}: "
+                   f"Error response from daemon: {POOL_ERROR}\nfailed to create network {NETWORK}: "
+                   f"Error response from daemon: {POOL_ERROR}")
+        self.assertEqual(reconcile.validate_pool_failure(prefix + compact, NETWORK, PROJECT),
+                         f"failed to create network {NETWORK}: Error response from daemon: {POOL_ERROR}")
+        with self.assertRaises(BuildControlError):
+            reconcile.validate_pool_failure(prefix.replace(NETWORK, "foreign") + compact, NETWORK, PROJECT)
+
     def test_exact_owned_network_removal_then_pool_failure(self):
         prefix = f"Network {NETWORK} Removing\nNetwork {NETWORK} Removed\n"
         expected = reconcile.validate_pool_failure(COMPOSE_ERROR, NETWORK, PROJECT)

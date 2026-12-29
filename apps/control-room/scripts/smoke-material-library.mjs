@@ -86,7 +86,12 @@ async function waitForScene(predicate, name) {
 }
 
 async function menu(page, title, item) {
-  await page.getByRole("button", { name: title, exact: true }).click();
+  const menubar = page.getByRole("menubar", { name: "Application menu" });
+  await menubar
+    .getByRole("menuitem", { name: title, exact: true })
+    .or(page.getByRole("button", { name: title, exact: true }))
+    .first()
+    .click();
   await page.getByRole("menuitem", { name: item })
     .and(page.locator(':not([data-disabled]):not([aria-disabled="true"])')).click();
 }

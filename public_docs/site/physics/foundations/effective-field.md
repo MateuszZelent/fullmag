@@ -13,10 +13,7 @@ source_of_truth: backends/fem/cpu/mfem/interactions/effective_field.cpp and back
 (foundation-effective-field-problem-statement)=
 # Effective field
 
-Field-form interactions are composed into $\mathbf{H}_{\mathrm{eff}}$ in $\mathrm{A\,m^{-1}}$
-according to the active module graph (`fm.PhysicsGraph`, with per-module `PhysicsScope` and
-stage-level `PhysicsActivation`). The LLG RHS consumes that composed field; direct torque terms
-remain RHS quantities and are not reinterpreted as fields.
+The effective field $\mathbf{H}_{\mathrm{eff}}$ combines the field contributions active at a given stage. Its unit is $\mathrm{A\,m^{-1}}$. The physics graph records where each module applies and when it is active. The LLG equation also accepts direct torque rates, which retain their own units and enter the magnetization rate separately.
 
 (foundation-effective-field-governing-equations)=
 ## Governing equations
@@ -26,11 +23,15 @@ remain RHS quantities and are not reinterpreted as fields.
 \mathbf{H}_{\mathrm{eff}}=\sum_{k\in\mathcal{K}_{\mathrm{field}}}\mathbf{H}_k.
 ```
 
+Each enabled field contribution $\mathbf{H}_k$ adds to the effective field. The set $\mathcal{K}_{\mathrm{field}}$ identifies those contributions at the current stage.
+
 ```{math}
 :label: eq-foundation-effective-field-variation
 \delta E_k[\mathbf{m};\boldsymbol{\eta}]
 =-\mu_0\int_{\Omega_m}M_s\,\mathbf{H}_k\cdot\boldsymbol{\eta}\,\mathrm{d}V.
 ```
+
+The variation $\boldsymbol{\eta}$ is perpendicular to the local magnetization. For a conservative term, the field is defined by the energy change produced by that variation.
 
 ```{math}
 :label: eq-foundation-effective-field-direct-torque
@@ -38,6 +39,8 @@ remain RHS quantities and are not reinterpreted as fields.
 =\left.\frac{\mathrm{d}\mathbf{m}}{\mathrm{d}t}\right|_{\mathrm{LLG}(\mathbf{H}_{\mathrm{eff}})}
 +\boldsymbol{\tau}_{\mathrm{direct}}.
 ```
+
+The first term is the LLG rate due to the effective field. The second is the sum of direct torque rates after conversion to the explicit LLG form. Both terms change the direction of $\mathbf{m}$.
 
 ```{figure} /_static/diagrams/effective-field-and-direct-torque-composition.svg
 :alt: Three-panel diagram comparing (a) conservative variational derivation from micromagnetic energy functional E_k[m] to H_k and H_eff, (b) non-conservative direct spin torques T_G converted once into tau_direct without pseudo-field injection, and (c) geometric composition on the tangent plane T_m S^2 yielding the total explicit LLG right-hand side.

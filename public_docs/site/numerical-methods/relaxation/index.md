@@ -15,8 +15,7 @@ keeping each magnetization vector on the unit sphere. It is not a physical-time 
 FEM use the same energy and effective-field definitions; their algorithms and execution evidence
 differ.
 
-The stage API exposes three primary executable relaxation algorithms. They are not three names for
-one implementation: `llg_overdamped` advances a damping-only LLG equation, while the two direct
+The stage API exposes three primary executable relaxation algorithms. The algorithms have different update rules. `llg_overdamped` advances a damping-only LLG equation, while the two direct
 minimizers operate on the constrained energy landscape without a physical-time coordinate.
 
 | Algorithm | Numerical role | Time-step controls | Current realization and qualification boundary |
@@ -95,6 +94,8 @@ each active cell or finite-element node,
 \frac{\delta E}{\delta\mathbf m_i},\qquad
 \boldsymbol\tau_i=\mathbf m_i\times\mathbf H_{\mathrm{eff},i}.
 ```
+
+$\mathbf m_i$ is the magnetization normalized by the local saturation magnetization. The energy derivative gives the effective field, and its cross product with $\mathbf m_i$ measures the torque that remains at equilibrium.
 
 The accepted state is constrained by $\lVert\mathbf m_i\rVert_2=1$. The public default
 `tolT=1e-6` is a torque threshold in tesla; the runtime comparison is made against

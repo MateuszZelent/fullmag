@@ -7,6 +7,7 @@ import { startBrowserQaLoopbackProxy } from "./lib/browser-qa-loopback-proxy.mjs
 import { installInspectorCommitTrace } from "./lib/inspector-commit-trace.mjs";
 
 import {
+  countInspectorActionRequests,
   createInspectorRequestBudgetState,
   inspectorVisualizationMutationTarget,
   recordInspectorRequestBudget,
@@ -330,7 +331,11 @@ const browser = await playwright.chromium.launch({
     ? { channel: process.env.CONTROL_ROOM_INSPECTOR_BROWSER_CHANNEL }
     : {}),
 });
-const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+const preparationRecovery = process.env.CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY === "preparation";
+const page = await browser.newPage({
+  viewport: { width: 1600, height: 900 },
+  ...(preparationRecovery && { serviceWorkers: "block" }),
+});
 if (process.env.CONTROL_ROOM_INSPECTOR_COMMIT_TRACE === "1") {
   await installInspectorCommitTrace(page);
 }
@@ -450,10 +455,11 @@ await page.context().grantPermissions(["clipboard-read", "clipboard-write"], {
 });
 await installInspectorFixtureApi(page, fixture);
 
-if (process.env.CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY === "1") {
+if (preparationRecovery || process.env.CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY === "1") {
   try {
     const { qualifyStageRecovery } = await import("./lib/stage-recovery-browser.mjs");
     await qualifyStageRecovery({
+      preparationRecovery,
       page,
       workspaceUrl,
       outputDir,
@@ -1580,7 +1586,7 @@ async function qualifyRegionMaterialMetadataStability(page, inspector, fixture) 
         fixture.regionMutationBodies[0]?.object_id === "film" &&
         fixture.regionMutationBodies[0]?.region_id === regionId &&
         requests.filter((entry) => entry === "POST /v2/sessions/current/model/syncs").length === 1 &&
-        requests.length <= 14,
+        countInspectorActionRequests(requests) <= 14,
       "Region metadata request budget failed: " + JSON.stringify(requests),
     );
     const metadataPatch = fixture.regionMutationBodies[0]?.patch ?? {};
@@ -2639,6 +2645,7 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
   fixture.geometryMutationBodies.length = 0;
   fixture.requestCounts.clear();
   await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
+  await waitForPresentedWorkspace(page);
   await inspector.waitFor({ state: "visible", timeout: 30_000 });
   return proof;
 }
@@ -2902,9 +2909,11 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
       scrollTop: scroller?.scrollTop ?? 0,
     };
   });
+  const mutationRequests = fixture.requests.slice(requestStart);
+  const actionRequestCount = countInspectorActionRequests(mutationRequests);
   await writeFile(resolve(outputDir, "magnetic-texture-mutation-evidence.json"),
-    JSON.stringify({ baseline, duringMutation, evidence,
-      requests: fixture.requests.slice(requestStart, requestStart + 32) }, null, 2));
+    JSON.stringify({ baseline, duringMutation, evidence, actionRequestCount,
+      requests: mutationRequests.slice(0, 32) }, null, 2));
   assert(evidence.opacity === baseline.opacity && evidence.opacityAnimations === 0,
     "Magnetic Texture mutation changed Inspector opacity after ACK.");
   assert(Math.abs(evidence.scrollTop - baseline.scrollTop) <= 1,
@@ -2913,14 +2922,13 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
     "Magnetic Texture mutation lost control focus after ACK.");
   assert(evidence.renderCount <= 6,
     `Magnetic Texture render count exceeded budget: ${evidence.renderCount}.`);
-  const mutationRequests = fixture.requests.slice(requestStart);
   assert(
     fixture.manifest.source_scene_revision === fixtureSnapshot.manifest.source_scene_revision &&
       fixture.manifest.validated_for_scene_revision === fixture.revision,
     "Magnetic texture Apply must retain the mesh build and advance its scene validation.",
   );
-  assert(mutationRequests.length <= 14,
-    `Magnetic texture request budget exceeded: ${JSON.stringify(mutationRequests)}.`);
+  assert(actionRequestCount <= 14,
+    `Magnetic texture request budget exceeded (${actionRequestCount}): ${JSON.stringify(mutationRequests)}.`);
   assert(!mutationRequests.includes("GET /v2/sessions/current/workspace/limit-approvals"),
     "Editing Magnetic Texture refreshed budget approvals for the existing idle run.");
   assert(!mutationRequests.some((entry) => entry.includes("/data/fields/m/samples/vector")),
@@ -4855,17 +4863,27 @@ function inspectorRequestBudgetDiagnostics(fixture) {
   };
 }
 
+// The scene and its tree can mount underneath the startup dialog. Until it
+// leaves the top layer the browser keeps that tree inert, including for focus().
+async function waitForPresentedWorkspace(page) {
+  await page.locator("dialog.fm-assembly").waitFor({ state: "detached", timeout: 60_000 });
+}
+
 // Only explicit page.goto/page.reload calls reset the document GET budget.
 // Same-document history/hash navigation cannot mask request growth. The
 // cumulative counters and mutation caps remain scenario-scoped.
 async function gotoInspectorDocument(page, fixture, url, options, label) {
   resetInspectorDocumentBudget(fixture.requestBudget, label);
-  return page.goto(url, options);
+  const response = await page.goto(url, options);
+  await waitForPresentedWorkspace(page);
+  return response;
 }
 
 async function reloadInspectorDocument(page, fixture, options, label) {
   resetInspectorDocumentBudget(fixture.requestBudget, label);
-  return page.reload(options);
+  const response = await page.reload(options);
+  await waitForPresentedWorkspace(page);
+  return response;
 }
 
 async function assertHealthyViewportCanvas(page, label) {

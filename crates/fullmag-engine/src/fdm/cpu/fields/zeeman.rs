@@ -1,6 +1,6 @@
 //! External and regional field realizations for the FDM CPU reference lane.
 
-use super::{ExchangeLlgProblem, Vector3, VectorFieldSoA};
+use super::{ExchangeLlgProblem, FieldTime, Vector3, VectorFieldSoA};
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -134,14 +134,15 @@ impl ExchangeLlgProblem {
     pub(crate) fn regional_field_drives_add_into_at_time(
         &self,
         h_eff: &mut [Vector3],
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) {
+        let time_seconds = time_seconds.into();
         for drive in self
             .regional_field_drives
             .iter()
             .filter(|drive| drive.enabled)
         {
-            let multiplier = drive.multiplier_at(time_seconds);
+            let multiplier = drive.multiplier_at_field_time(time_seconds);
             for (index, basis) in drive.basis_field.iter().enumerate().take(h_eff.len()) {
                 if self.is_magnetic_cell(index) {
                     h_eff[index][0] += multiplier * basis[0];
@@ -183,14 +184,15 @@ impl ExchangeLlgProblem {
     pub(crate) fn regional_field_drives_add_into_soa_at_time(
         &self,
         h_eff: &mut VectorFieldSoA,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) {
+        let time_seconds = time_seconds.into();
         for drive in self
             .regional_field_drives
             .iter()
             .filter(|drive| drive.enabled)
         {
-            let multiplier = drive.multiplier_at(time_seconds);
+            let multiplier = drive.multiplier_at_field_time(time_seconds);
             for (index, basis) in drive.basis_field.iter().enumerate().take(h_eff.len()) {
                 if self.is_magnetic_cell(index) {
                     h_eff.x[index] += multiplier * basis[0];

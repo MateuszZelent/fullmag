@@ -137,4 +137,53 @@ describe("BDMM unfolded dispersion", () => {
     expect(data.points).toHaveLength(2);
     expect(parsed).toHaveLength(3);
   });
+
+  it("projects y-propagating BDMM spectra onto k_y, unfolds nonzero FEM reciprocal zones, and prioritizes strongest harmonics under limit", () => {
+    const kyHarmonics = parseBdmmHarmonics([
+      { order: -1, k_rad_per_m: [0, -15e6, 0], coherent_xyz: [0.01, 0.01, 0.01], incoherent_xyz: [0.01, 0.01, 0.01] },
+      { order: 0, k_rad_per_m: [0, 5e6, 0], coherent_xyz: [0, 0, 0.9], incoherent_xyz: [0, 0, 0.9] },
+      { order: 1, k_rad_per_m: [0, 25e6, 0], coherent_xyz: [0, 0, 0.4], incoherent_xyz: [0, 0, 0.4] },
+    ]);
+    const yData = buildBdmmPlotPoints([{ id: "m-y", frequencyGHz: 8.5, bdmmHarmonics: kyHarmonics }], "coherent", 2);
+    expect(yData.axisLabel).toBe("kᵧ (rad/μm)");
+    // Top-2 strongest harmonics (orders 0 and 1) must be kept in order, dropping weak order -1
+    expect(yData.points.map((p) => [p.order, p.kRadPerUm])).toEqual([
+      [0, 5],
+      [1, 25],
+    ]);
+
+    // Collinear 1D signed FEM BDMM path q in [-5, +5] rad/um with G = 20 rad/um
+    const femModes = [
+      {
+        id: "s0",
+        frequencyGHz: 4.0,
+        pathS: 0,
+        kVectorRadPerM: [-5e6, 0, 0] as const,
+        femBdmmHarmonics: [
+          { orders: [-1, 0, 0] as const, k_rad_per_m: [-25e6, 0, 0], kRadPerM: [-25e6, 0, 0] as const, weights: [0, 0, 0.2] as const },
+          { orders: [0, 0, 0] as const, k_rad_per_m: [-5e6, 0, 0], kRadPerM: [-5e6, 0, 0] as const, weights: [0, 0, 0.7] as const },
+          { orders: [1, 0, 0] as const, k_rad_per_m: [15e6, 0, 0], kRadPerM: [15e6, 0, 0] as const, weights: [0, 0, 0.1] as const },
+        ],
+      },
+      {
+        id: "s1",
+        frequencyGHz: 4.5,
+        pathS: 10e6,
+        kVectorRadPerM: [5e6, 0, 0] as const,
+        femBdmmHarmonics: [
+          { orders: [-1, 0, 0] as const, k_rad_per_m: [-15e6, 0, 0], kRadPerM: [-15e6, 0, 0] as const, weights: [0, 0, 0.8] as const },
+          { orders: [0, 0, 0] as const, k_rad_per_m: [5e6, 0, 0], kRadPerM: [5e6, 0, 0] as const, weights: [0, 0, 0.6] as const },
+          { orders: [1, 0, 0] as const, k_rad_per_m: [25e6, 0, 0], kRadPerM: [25e6, 0, 0] as const, weights: [0, 0, 0.3] as const },
+        ],
+      },
+    ];
+    const minusOne = buildFemBdmmPlotPoints(femModes, "-1,0,0");
+    const zeroZone = buildFemBdmmPlotPoints(femModes, "0,0,0");
+    const plusOne = buildFemBdmmPlotPoints(femModes, "1,0,0");
+    expect(minusOne.points.map((p) => p.pathRadPerUm)).toEqual([-20, -10]);
+    expect(zeroZone.points.map((p) => p.pathRadPerUm)).toEqual([0, 10]);
+    expect(plusOne.points.map((p) => p.pathRadPerUm)).toEqual([20, 30]);
+    // Under limit = 1, the stronger (-1,0,0) point (s1, weight 0.8 > 0.2) is kept
+    expect(buildFemBdmmPlotPoints(femModes, "-1,0,0", 1).points.map((p) => p.modeId)).toEqual(["s1"]);
+  });
 });

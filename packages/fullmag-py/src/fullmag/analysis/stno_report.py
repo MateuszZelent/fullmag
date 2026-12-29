@@ -5,11 +5,12 @@ This module turns real solver artifacts into a compact STNO summary:
 - averaged magnetization traces from ``scalars.csv``,
 - PSD / peak frequency / linewidth,
 - a simple steady-state score and detection window,
-- optional vortex-core trajectory metrics from ``fields/m`` snapshots.
+- optional vortex-core trajectory metrics from the saved ``m`` samples.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 import csv
 import json
@@ -22,6 +23,7 @@ from numpy.typing import NDArray
 from fullmag.analysis.fitting import fit_lorentzian_linewidth, linewidth_halfmax
 from fullmag.analysis.spectrum import peak_frequency, psd_from_trace
 from fullmag.analysis.vortex_fit import compute_orbit_metrics, track_vortex_core_subpixel
+from fullmag.init.zarr_layouts import attrs_to_dict, read_structured_zarr_state
 
 
 ArrayF64 = NDArray[np.float64]
@@ -177,7 +179,7 @@ def analyze_stno_artifacts(
                 steady_state_start_s=steady_state.start_time_s,
             )
         except FileNotFoundError:
-            notes.append("fields/m snapshots not found; orbit metrics skipped")
+            notes.append("saved m samples not found; orbit metrics skipped")
         except ValueError as error:
             notes.append(f"orbit metrics skipped: {error}")
 
@@ -368,27 +370,19 @@ def _analyze_vortex_orbit(
     *,
     steady_state_start_s: float,
 ) -> StnoOrbitSummary:
-    snapshot_paths = sorted(
-        (artifact_dir / "fields" / "m").glob("step_*.json"),
-        key=lambda path: path.name,
-    )
-    if not snapshot_paths:
-        raise FileNotFoundError("no fields/m snapshots were found")
-
     times: list[float] = []
     xc_track: list[float] = []
     yc_track: list[float] = []
     prev_pos: tuple[float, float] | None = None
-    for snapshot_path in snapshot_paths:
-        payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    for label, payload in _magnetization_frames(artifact_dir):
         values = np.asarray(payload.get("values"), dtype=np.float64)
         if values.ndim != 2 or values.shape[1] != 3:
-            raise ValueError(f"field snapshot is not a vector field: {snapshot_path}")
+            raise ValueError(f"field snapshot is not a vector field: {label}")
         x, y, _z = _snapshot_coordinates(payload)
         mz = values[:, 2]
         if len(mz) != len(x):
             raise ValueError(
-                f"field snapshot coordinate layout does not match values length: {snapshot_path}"
+                f"field snapshot coordinate layout does not match values length: {label}"
             )
         result = track_vortex_core_subpixel(
             mz,
@@ -402,6 +396,9 @@ def _analyze_vortex_orbit(
         times.append(float(payload.get("time", 0.0)))
         xc_track.append(result.x)
         yc_track.append(result.y)
+
+    if not times:
+        raise FileNotFoundError("no saved magnetization samples were found")
 
     time_s = np.asarray(times, dtype=np.float64)
     xc = np.asarray(xc_track, dtype=np.float64)
@@ -422,6 +419,61 @@ def _analyze_vortex_orbit(
         ),
         sample_count=len(time_s),
     )
+
+
+def _magnetization_frames(artifact_dir: Path) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Saved ``m`` samples: per-sample JSON files, else the stage store.
+
+    Stages follow each other in the order of their names.
+    """
+    snapshot_paths = sorted((artifact_dir / "fields" / "m").glob("step_*.json"))
+    for path in snapshot_paths:
+        yield str(path), json.loads(path.read_text(encoding="utf-8"))
+    if snapshot_paths:
+        return
+    for path in sorted(artifact_dir.glob("*.zarr/stages/*/fields/m")):
+        import zarr
+
+        array = zarr.open(str(path), mode="r")
+        attrs = attrs_to_dict(array.attrs)
+        yield from _store_frames(str(path), array, attrs, attrs.get("time_s"))
+    for path in sorted(artifact_dir.glob("*.h5")):
+        import h5py
+
+        with h5py.File(path, "r") as handle:
+            stages = handle.get("stages", {})
+            for name in sorted(stages):
+                array = stages[name].get("fields/m")
+                times = stages[name].get("field_times/m")
+                if array is not None:
+                    yield from _store_frames(
+                        f"{path}:{array.name}",
+                        array,
+                        attrs_to_dict(array.attrs),
+                        None if times is None else np.ravel(times[()]),
+                    )
+
+
+def _store_frames(
+    label: str, array: Any, attrs: dict[str, Any], times: Any
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Decode every row of one stage-store array into a snapshot payload."""
+    if times is None or len(times) != array.shape[0]:
+        raise ValueError(f"stored field has no physical time per sample: {label}")
+    for index, time_s in enumerate(times):
+        state = read_structured_zarr_state(
+            array, array_attrs=attrs, store_attrs={}, sample=index, label=label
+        )
+        if state.grid_shape is None or state.grid_spacing is None:
+            raise ValueError(f"vortex tracking needs an FDM grid: {label}")
+        layout: dict[str, Any] = {
+            "backend": "fdm",
+            "grid_cells": list(state.grid_shape),
+            "cell_size": list(state.grid_spacing),
+        }
+        if state.origin_explicit and state.grid_origin is not None:
+            layout["origin_m"] = list(state.grid_origin)
+        yield label, {"time": float(time_s), "values": state.values, "layout": layout}
 
 
 def _snapshot_coordinates(payload: dict[str, Any]) -> tuple[ArrayF64, ArrayF64, ArrayF64]:

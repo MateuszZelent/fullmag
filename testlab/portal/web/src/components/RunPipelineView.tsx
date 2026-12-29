@@ -10,8 +10,10 @@ import {
   Download,
   ExternalLink,
   Eye,
+  Film,
   Flag,
   GitBranch,
+  Image,
   Loader2,
   MonitorPlay,
   RotateCcw,
@@ -156,12 +158,15 @@ export function RunPipelineView(props: RunPipelineViewProps) {
   const [ghIssueError, setGhIssueError] = useState<string | null>(null);
 
   // Inline artifact viewer & telemetry charts state
+  const [monitorView, setMonitorView] = useState<"video" | "snapshot">("video");
+  const [videoLoadFailed, setVideoLoadFailed] = useState(false);
   const [previewArtifact, setPreviewArtifact] = useState<{
     path: string;
     contentType: string;
     text?: string;
     loading: boolean;
   } | null>(null);
+  const previewReqSeqRef = useRef(0);
   const [telemetryRows, setTelemetryRows] = useState<TelemetrySampleRow[]>([]);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
@@ -376,13 +381,33 @@ export function RunPipelineView(props: RunPipelineViewProps) {
       a.relative_path === "final-viewport.jpg" ||
       a.relative_path.startsWith("screenshots/"),
   );
+  const videoArtifact =
+    attempt?.artifacts.find((a) => a.relative_path === "recording.webm") ??
+    attempt?.artifacts.find(
+      (a) => a.relative_path.toLowerCase().endsWith(".webm") || a.content_type.startsWith("video/"),
+    );
   const traceArtifact = attempt?.artifacts.find((a) => a.relative_path === "trace.zip");
+
+  useEffect(() => {
+    setMonitorView("video");
+    setVideoLoadFailed(false);
+    previewReqSeqRef.current += 1;
+    setPreviewArtifact(null);
+  }, [attemptId]);
+
+  const finalViewportUrl =
+    finalViewportArtifact && attemptId
+      ? testlabApi.artifactDownloadUrl(attemptId, finalViewportArtifact.relative_path)
+      : null;
+  const videoSrc =
+    videoArtifact && attemptId
+      ? testlabApi.artifactDownloadUrl(attemptId, videoArtifact.relative_path)
+      : null;
+  const showVideoMonitor = !isActive && Boolean(videoSrc) && monitorView === "video";
 
   const previewImgSrc = liveFrame
     ? testlabApi.liveFrameUrl(liveFrame.attempt_id, liveFrame.seq)
-    : finalViewportArtifact && attemptId
-      ? testlabApi.artifactDownloadUrl(attemptId, finalViewportArtifact.relative_path)
-      : null;
+    : finalViewportUrl;
 
   const cpuSeries = useMemo(
     () =>
@@ -408,15 +433,18 @@ export function RunPipelineView(props: RunPipelineViewProps) {
 
   const handleOpenArtifactPreview = async (relativePath: string, contentType: string) => {
     if (!attemptId) return;
-    if (contentType.startsWith("image/")) {
+    const reqSeq = ++previewReqSeqRef.current;
+    if (contentType.startsWith("image/") || contentType.startsWith("video/")) {
       setPreviewArtifact({ path: relativePath, contentType, loading: false });
       return;
     }
     setPreviewArtifact({ path: relativePath, contentType, loading: true });
     try {
       const text = await testlabApi.readArtifactText(attemptId, relativePath);
+      if (previewReqSeqRef.current !== reqSeq) return;
       setPreviewArtifact({ path: relativePath, contentType, text, loading: false });
     } catch (err) {
+      if (previewReqSeqRef.current !== reqSeq) return;
       setPreviewArtifact({
         path: relativePath,
         contentType,
@@ -749,6 +777,34 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                   <span className="tl-live-dot" aria-hidden="true" />
                   <span>Na żywo</span>
                 </span>
+              ) : !isActive && videoSrc && previewImgSrc ? (
+                <div className="tl-browser-mode-toggle" role="group" aria-label="Tryb podglądu przeglądarki">
+                  <button
+                    type="button"
+                    className={`tl-browser-mode-toggle__btn ${monitorView === "video" ? "is-active" : ""}`}
+                    onClick={() => {
+                      setVideoLoadFailed(false);
+                      setMonitorView("video");
+                    }}
+                    aria-pressed={monitorView === "video"}
+                    data-testid="playwright-monitor-tab-video"
+                  >
+                    <Film size={11} aria-hidden="true" />
+                    <span>Nagranie</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`tl-browser-mode-toggle__btn ${monitorView === "snapshot" ? "is-active" : ""}`}
+                    onClick={() => setMonitorView("snapshot")}
+                    aria-pressed={monitorView === "snapshot"}
+                    data-testid="playwright-monitor-tab-snapshot"
+                  >
+                    <Image size={11} aria-hidden="true" />
+                    <span>Klatka</span>
+                  </button>
+                </div>
+              ) : !isActive && videoSrc ? (
+                <span className="tl-pill tl-pill--mono">Nagranie</span>
               ) : (
                 <span className="tl-pill tl-pill--mono">Playwright</span>
               )}
@@ -762,10 +818,36 @@ export function RunPipelineView(props: RunPipelineViewProps) {
             ) : null}
 
             <div className="tl-browser-screen">
-              {previewImgSrc ? (
+              {showVideoMonitor && videoSrc && !videoLoadFailed ? (
+                <video
+                  key={`${attemptId}:${videoArtifact?.relative_path ?? "recording.webm"}`}
+                  src={videoSrc}
+                  poster={finalViewportUrl ?? undefined}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  width={960}
+                  height={540}
+                  aria-label="Nagranie wideo przebiegu testu Playwright"
+                  onError={() => setVideoLoadFailed(true)}
+                  className="tl-browser-screen__video"
+                  data-testid="playwright-recording-video"
+                />
+              ) : showVideoMonitor && videoLoadFailed ? (
+                <div className="tl-browser-screen__empty">
+                  <Film size={28} aria-hidden="true" />
+                  <p>
+                    Nie udało się odtworzyć nagrania w przeglądarce — skorzystaj z przycisku pobierania poniżej.
+                  </p>
+                </div>
+              ) : previewImgSrc ? (
                 <img
                   src={previewImgSrc}
-                  alt="Podgląd przeglądarki Playwright na żywo"
+                  alt={
+                    isActive
+                      ? "Podgląd przeglądarki Playwright na żywo"
+                      : "Zapisana klatka widoku przeglądarki Playwright"
+                  }
                   className="tl-browser-screen__img"
                   data-testid="playwright-live-frame-img"
                 />
@@ -781,19 +863,37 @@ export function RunPipelineView(props: RunPipelineViewProps) {
               )}
             </div>
 
-            {traceArtifact && attemptId ? (
+            {(videoArtifact || traceArtifact) && attemptId ? (
               <div className="tl-browser-monitor__footer">
                 <span style={{ fontSize: 11, color: "var(--fm-text-muted)" }}>
-                  Pełny ślad interakcji i sieci Playwright:
+                  {videoArtifact
+                    ? "Nagranie wideo testu Playwright:"
+                    : "Pełny ślad interakcji i sieci Playwright:"}
                 </span>
-                <a
-                  href={testlabApi.artifactDownloadUrl(attemptId, traceArtifact.relative_path)}
-                  className="fm-button fm-button--secondary"
-                  style={{ minHeight: 26, paddingInline: 10, fontSize: 11, textDecoration: "none" }}
-                >
-                  <Download size={12} aria-hidden="true" />
-                  <span>Pobierz trace.zip ({formatBytes(traceArtifact.size_bytes)})</span>
-                </a>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  {videoArtifact ? (
+                    <a
+                      href={testlabApi.artifactDownloadUrl(attemptId, videoArtifact.relative_path)}
+                      download={videoArtifact.relative_path.split("/").pop() ?? "recording.webm"}
+                      className="fm-button fm-button--secondary"
+                      style={{ minHeight: 26, paddingInline: 10, fontSize: 11, textDecoration: "none" }}
+                      data-testid="playwright-recording-download"
+                    >
+                      <Film size={12} aria-hidden="true" />
+                      <span>Pobierz wideo ({formatBytes(videoArtifact.size_bytes)})</span>
+                    </a>
+                  ) : null}
+                  {traceArtifact ? (
+                    <a
+                      href={testlabApi.artifactDownloadUrl(attemptId, traceArtifact.relative_path)}
+                      className="fm-button fm-button--secondary"
+                      style={{ minHeight: 26, paddingInline: 10, fontSize: 11, textDecoration: "none" }}
+                    >
+                      <Download size={12} aria-hidden="true" />
+                      <span>Pobierz trace.zip ({formatBytes(traceArtifact.size_bytes)})</span>
+                    </a>
+                  ) : null}
+                </div>
               </div>
             ) : null}
           </div>
@@ -1013,7 +1113,8 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 const previewable =
                   art.content_type.startsWith("text/") ||
                   art.content_type.includes("json") ||
-                  art.content_type.startsWith("image/");
+                  art.content_type.startsWith("image/") ||
+                  art.content_type.startsWith("video/");
                 return (
                   <div key={art.artifact_id} style={{ display: "inline-flex", gap: 4 }}>
                     {previewable ? (
@@ -1030,6 +1131,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                     ) : null}
                     <a
                       href={testlabApi.artifactDownloadUrl(attempt.attempt_id, art.relative_path)}
+                      download={art.relative_path.split("/").pop() ?? "artifact"}
                       target="_blank"
                       rel="noreferrer"
                       className="fm-button fm-button--ghost"
@@ -1057,7 +1159,10 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                   type="button"
                   className="fm-button fm-button--ghost"
                   style={{ minHeight: 22, paddingInline: 8, fontSize: 11 }}
-                  onClick={() => setPreviewArtifact(null)}
+                  onClick={() => {
+                    previewReqSeqRef.current += 1;
+                    setPreviewArtifact(null);
+                  }}
                 >
                   Zamknij
                 </button>
@@ -1067,6 +1172,19 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                   src={testlabApi.artifactDownloadUrl(attemptId, previewArtifact.path)}
                   alt={previewArtifact.path}
                   style={{ maxWidth: "100%", borderRadius: 6 }}
+                />
+              ) : previewArtifact.contentType.startsWith("video/") ? (
+                <video
+                  key={`${attemptId}:${previewArtifact.path}`}
+                  src={testlabApi.artifactDownloadUrl(attemptId, previewArtifact.path)}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  width={960}
+                  height={540}
+                  aria-label={`Podgląd nagrania wideo ${previewArtifact.path}`}
+                  className="tl-artifact-preview__video"
+                  data-testid="inline-artifact-preview-video"
                 />
               ) : (
                 <pre className="tl-artifact-preview__code">

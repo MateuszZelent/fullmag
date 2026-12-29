@@ -5,19 +5,25 @@ import copy
 import hashlib
 import json
 import io
+import os
 import re
 import tarfile
 import uuid
 import time
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 import shlex
 import subprocess
 from docker_build_control import (MAX_LOG_BYTES, BuildControl, BuildControlError, bounded_capture,
                                   canonical, docker_capture, toolchain_configuration)
 from docker_volume_reconcile import SHA, TOKEN, digest, fingerprint, read_raw, require, write_immutable
-from docker_volume_activation_reconcile import _probe_helper_absence
-from docker_volume_toolchain_reconcile import host_clients
+from docker_volume_activation_reconcile import (
+    _probe_helper_absence,
+    _validate_helper,
+    _validate_helper_logged,
+)
+from docker_volume_toolchain_reconcile import host_clients, potential_build_client
 from docker_dev_host import docker_argv
 
 SCHEMA = "fullmag.docker-development-interrupted.v1"
@@ -42,6 +48,8 @@ PUBLICATION_CONTROL_FILES = {
 }
 STORAGE_FILES = (".fullmag-linux-native-owner.json", ".linux-native-sentinel", ".linux-native-restart", ".linux-native-probe.json")
 GATE_FAILURE_SCHEMA = "fullmag.docker-development-gate-failed.v1"
+GATE_ACTIVE_HELPER_SCHEMA = "fullmag.docker-development-gate-active-helper-interrupted.v1"
+GATE_FAILURE_SCHEMAS = {GATE_FAILURE_SCHEMA, GATE_ACTIVE_HELPER_SCHEMA}
 GATE_FAILURE_MESSAGE = "Linux native host admission did not become ready"
 GATE_RUNTIME_ABSENT_PATHS = (
     "runtime-control/runtime-services/OWNER.json",
@@ -53,6 +61,7 @@ GATE_RUNTIME_ABSENT_PATHS = (
 CONTROLLERS = ("docker_build_control.py", "docker_volume_dev.py", "docker_volume_reconcile.py",
                "docker_volume_activation_reconcile.py", "docker_volume_toolchain_reconcile.py",
                "docker_volume_prestart_recovery.py")
+GATE_ACTIVE_HELPER_CONTROLLERS = CONTROLLERS + ("docker_dev_up.py",)
 
 
 def _phase(r):
@@ -286,7 +295,7 @@ def _stopped_package_documents(backend, r=None):
         documents[name] = (raw, json.loads(raw))
     receipt_raw, receipt = documents["receipt"]
     provenance_raw, provenance = documents["provenance"]
-    if r is not None and r["schema"] == GATE_FAILURE_SCHEMA:
+    if r is not None and r["schema"] in GATE_FAILURE_SCHEMAS:
         return validate_gate_package_documents(receipt_raw, provenance_raw, r, backend["Image"])
     require(receipt.get("state") == provenance.get("state") == "succeeded"
             and provenance.get("build_receipt_sha256") == digest(receipt_raw)
@@ -528,23 +537,38 @@ def validate_publication_evidence(actual, r, state):
 def validate_request(r):
     resume = isinstance(r, dict) and r.get("schema") in RESUME_SCHEMAS
     gate_failure = isinstance(r, dict) and r.get("schema") == GATE_FAILURE_SCHEMA
+    active_helper_gate = isinstance(r, dict) and r.get("schema") == GATE_ACTIVE_HELPER_SCHEMA
     starting_services = isinstance(r, dict) and r.get("schema") == STARTING_SERVICES_SCHEMA
-    require(isinstance(r, dict) and set(r) == {"schema", "attempt", "source_root", "source_revision",
-        "compose_project", "engine_id", "observed_at", "receipt_sha256", "compose_sha256", "active_sha256",
-        "current_sha256", "verified_sha256", "helper_absence_sha256", "backend_log_sha256", "containers",
-        "controller_inputs", "controller_sha256", "attempt_documents", "storage_certificate_sha256"}
-        | ({"base_attempt", "host_boot_id", "failure", "storage_identity"} if resume else set())
-        | ({"gate_failure"} if gate_failure else set())
-        | ({"storage_identity"} if starting_services else set())
-        | ({"observation_failure"} if r.get("schema") == PUBLICATION_SCHEMA else set()), "Exact interrupted-operation request required")
-    require(r["schema"] in {SCHEMA, STARTING_SERVICES_SCHEMA, RESUME_SCHEMA, PUBLICATION_SCHEMA, GATE_FAILURE_SCHEMA}
+    fields = {"schema", "attempt", "source_root", "source_revision", "compose_project", "engine_id",
+        "observed_at", "receipt_sha256", "compose_sha256", "active_sha256", "current_sha256",
+        "verified_sha256", "backend_log_sha256", "containers", "controller_inputs", "controller_sha256",
+        "attempt_documents", "storage_certificate_sha256"}
+    if not active_helper_gate:
+        fields.add("helper_absence_sha256")
+    expected = fields
+    if resume:
+        expected |= {"base_attempt", "host_boot_id", "failure", "storage_identity"}
+    if gate_failure or active_helper_gate:
+        expected.add("gate_failure")
+    if starting_services:
+        expected.add("storage_identity")
+    if isinstance(r, dict) and r.get("schema") == PUBLICATION_SCHEMA:
+        expected.add("observation_failure")
+    if active_helper_gate:
+        expected |= {"lease_helper", "target", "service_started_at"}
+    require(isinstance(r, dict) and set(r) == expected, "Exact interrupted-operation request required")
+    require(r["schema"] in {SCHEMA, STARTING_SERVICES_SCHEMA, RESUME_SCHEMA, PUBLICATION_SCHEMA,
+                             GATE_FAILURE_SCHEMA, GATE_ACTIVE_HELPER_SCHEMA}
             and isinstance(r["attempt"], str) and TOKEN.fullmatch(r["attempt"]),
             "Invalid schema or attempt")
-    for k in ("receipt_sha256", "compose_sha256", "active_sha256", "helper_absence_sha256",
-              "backend_log_sha256", "controller_sha256"):
-        require(isinstance(r[k], str) and SHA.fullmatch(r[k]), "Invalid digest: " + k)
-    for k in ("current_sha256", "verified_sha256"):
-        require(r[k] is None or isinstance(r[k], str) and SHA.fullmatch(r[k]), "Invalid pointer: " + k)
+    digest_fields = {"receipt_sha256", "compose_sha256", "active_sha256", "backend_log_sha256",
+                     "controller_sha256", "storage_certificate_sha256"}
+    if not active_helper_gate:
+        digest_fields.add("helper_absence_sha256")
+    for key in digest_fields:
+        require(isinstance(r[key], str) and SHA.fullmatch(r[key]), "Invalid digest: " + key)
+    for key in ("current_sha256", "verified_sha256"):
+        require(r[key] is None or isinstance(r[key], str) and SHA.fullmatch(r[key]), "Invalid pointer: " + key)
     require(isinstance(r["observed_at"], (int, float)) and not isinstance(r["observed_at"], bool)
             and 0 < r["observed_at"] < 10**11, "Pinned observation time required")
     require(isinstance(r["containers"], dict) and set(r["containers"]) == {"backend", "frontend"},
@@ -552,19 +576,27 @@ def validate_request(r):
     for pin in r["containers"].values():
         require(isinstance(pin, dict) and set(pin) == {"id", "image", "fingerprint", "state_sha256"},
                 "Exact service pin required")
-        require(all(isinstance(pin[k], str) and SHA.fullmatch(pin[k]) for k in ("id", "fingerprint", "state_sha256"))
+        require(all(isinstance(pin[key], str) and SHA.fullmatch(pin[key])
+                    for key in ("id", "fingerprint", "state_sha256"))
                 and isinstance(pin["image"], str) and pin["image"].startswith("sha256:")
                 and SHA.fullmatch(pin["image"][7:]), "Invalid service pin")
-    require(r["containers"]["backend"]["id"] != r["containers"]["frontend"]["id"], "Distinct services required")
+    require(r["containers"]["backend"]["id"] != r["containers"]["frontend"]["id"],
+            "Distinct services required")
     require(isinstance(r["source_revision"], str) and len(r["source_revision"]) == 40
-        and all(x in "0123456789abcdef" for x in r["source_revision"])
-        and isinstance(r["engine_id"], str) and bool(r["engine_id"]), "Source/engine pins required")
-    require(isinstance(r["storage_certificate_sha256"], str) and SHA.fullmatch(r["storage_certificate_sha256"]), "Storage certificate pin required")
+            and all(value in "0123456789abcdef" for value in r["source_revision"])
+            and isinstance(r["engine_id"], str) and bool(r["engine_id"]), "Source/engine pins required")
+    require(isinstance(r["storage_certificate_sha256"], str)
+            and SHA.fullmatch(r["storage_certificate_sha256"]), "Storage certificate pin required")
     require(isinstance(r["attempt_documents"], dict) and set(r["attempt_documents"]) == {
         "backend-cache.json", "group-ledger.json", "frontend-seed.json", "cache-maintenance-compose.json"}
-        and all(isinstance(x, str) and SHA.fullmatch(x) for x in r["attempt_documents"].values()), "Attempt documents required")
-    require(isinstance(r["controller_inputs"], dict) and set(r["controller_inputs"]) == set(CONTROLLERS + (("docker_volume_development_interrupted.py", "docker_volume_frontend_frozen_recovery.py", "docker_development_inputs.py") if resume else ()))
-        and all(isinstance(x, str) and SHA.fullmatch(x) for x in r["controller_inputs"].values()), "Controller pin set differs")
+        and all(isinstance(value, str) and SHA.fullmatch(value) for value in r["attempt_documents"].values()),
+        "Attempt documents required")
+    controller_names = (GATE_ACTIVE_HELPER_CONTROLLERS if active_helper_gate else
+        CONTROLLERS + (("docker_volume_development_interrupted.py", "docker_volume_frontend_frozen_recovery.py",
+                        "docker_development_inputs.py") if resume else ()))
+    require(isinstance(r["controller_inputs"], dict) and set(r["controller_inputs"]) == set(controller_names)
+            and all(isinstance(value, str) and SHA.fullmatch(value) for value in r["controller_inputs"].values()),
+            "Controller pin set differs")
     if resume or starting_services:
         require(isinstance(r["storage_identity"], dict) and set(r["storage_identity"]) == {
             "root_inode", "retained_device", "observed_device"}
@@ -610,6 +642,171 @@ def validate_request(r):
             and all(type(value) is int and value > 0 for value in identity.values())
             and identity["retained_device"] == identity["observed_device"],
             "Exact initial Linux storage identity required")
+    if active_helper_gate:
+        failure = r["gate_failure"]
+        require(isinstance(failure, dict) and set(failure) == {
+            "backend_started_at", "backend_exit_code", "build_source_commit", "package_receipt_sha256",
+            "provenance_sha256", "owner_marker_sha256", "sentinel_sha256", "storage_identity"},
+            "Exact active-helper Linux gate-failure pins required")
+        require(isinstance(failure["backend_started_at"], str) and bool(failure["backend_started_at"])
+                and len(failure["backend_started_at"]) <= 64
+                and failure["backend_exit_code"] == 2 and type(failure["backend_exit_code"]) is int,
+                "Active-helper backend gate-failure exit/time pins differ")
+        require(isinstance(failure["build_source_commit"], str)
+                and re.fullmatch(r"[0-9a-f]{40}", failure["build_source_commit"])
+                and all(isinstance(failure[key], str) and SHA.fullmatch(failure[key]) for key in (
+                    "package_receipt_sha256", "provenance_sha256", "owner_marker_sha256", "sentinel_sha256")),
+                "Active-helper package/owner evidence pins are invalid")
+        require(failure["owner_marker_sha256"] == r["storage_certificate_sha256"],
+                "Active-helper owner marker must pin the host certificate")
+        identity = failure["storage_identity"]
+        require(isinstance(identity, dict) and set(identity) == {
+            "root_inode", "retained_device", "observed_device"}
+            and all(type(value) is int and value > 0 for value in identity.values())
+            and identity["retained_device"] == identity["observed_device"],
+            "Exact active-helper Linux storage identity required")
+        helper = r["lease_helper"]
+        require(isinstance(helper, dict) and set(helper) == {"id", "image", "fingerprint", "state_sha256"}
+                and all(isinstance(helper[key], str) and SHA.fullmatch(helper[key])
+                        for key in ("id", "fingerprint", "state_sha256"))
+                and isinstance(helper["image"], str) and helper["image"].startswith("sha256:")
+                and SHA.fullmatch(helper["image"][7:]), "Exact live lease-helper pin required")
+        validate_active_gate_target_shape(r["target"])
+        starts = r["service_started_at"]
+        require(isinstance(starts, dict) and set(starts) == {"backend", "frontend"}
+                and all(isinstance(value, str) and value and len(value) <= 64
+                        for value in starts.values()), "Exact service start-time pins required")
+
+
+def validate_active_gate_target_shape(target):
+    require(isinstance(target, dict) and set(target) == {"frontend_port", "network_subnet"}
+            and type(target["frontend_port"]) is int and 1 <= target["frontend_port"] <= 65535
+            and isinstance(target["network_subnet"], str), "Exact active-gate target pins required")
+    from docker_dev_network import parse_requested_subnet
+    require(parse_requested_subnet(target["network_subnet"]) == target["network_subnet"],
+            "Active-gate subnet must be canonical IPv4 CIDR")
+
+
+def validate_active_gate_target(document, target):
+    validate_active_gate_target_shape(target)
+    environment = document.get("services", {}).get("frontend", {}).get("environment", {})
+    require(isinstance(environment, dict)
+            and environment.get("FULLMAG_FRONTEND_HOST_PORT") == str(target["frontend_port"]),
+            "Retained frontend port differs from the requested recovery target")
+    from docker_dev_network import validate_retained_subnet
+    validate_retained_subnet(document, target["network_subnet"])
+
+
+def validate_active_gate_group_volume_subpaths(actual, service, document, control_volume):
+    """Authenticate every named-volume mount and role subpath from retained Compose."""
+    service_document = document.get("services", {}).get(service, {})
+    declared = service_document.get("volumes")
+    host_config = actual.get("HostConfig")
+    host_mounts = host_config.get("Mounts") if isinstance(host_config, dict) else None
+    require(isinstance(declared, list) and isinstance(host_mounts, list),
+            "Active-gate volume declarations are not explicit")
+    require(service in {"backend", "frontend"}, "Unexpected active-gate service")
+    declared_volumes = [mount for mount in declared
+                        if isinstance(mount, dict) and mount.get("type") == "volume"]
+    expected_role_subpaths = {
+        "backend": {
+            "/build": "private/backend",
+            "/host-ledger": "private/ledger",
+            "/opt/fullmag/control": "",
+            "/opt/fullmag/runtime-control": "runtime-control",
+            "/state/runs/docker-all/session-store/runtime-services": "runtime-control/runtime-services",
+        },
+        "frontend": {
+            "/state/development": "private/frontend",
+            "/opt/fullmag/control": "frontend",
+        },
+    }
+    for target, expected_subpath in expected_role_subpaths[service].items():
+        mount = next((item for item in declared_volumes if item.get("target") == target), None)
+        require(isinstance(mount, dict)
+                and mount.get("volume", {}).get("subpath", "") == expected_subpath,
+                "Active-gate private role subpath differs: " + service + target)
+    observed_volumes = [mount for mount in host_mounts
+                        if isinstance(mount, dict) and mount.get("Type") == "volume"]
+    expected_targets = {mount.get("target") for mount in declared_volumes}
+    observed_targets = {mount.get("Target") for mount in observed_volumes}
+    require(len(expected_targets) == len(declared_volumes)
+            and len(observed_targets) == len(observed_volumes)
+            and observed_targets == expected_targets,
+            "Active-gate named-volume target inventory differs")
+    volume_definitions = document.get("volumes", {})
+    for mount in declared_volumes:
+        target = mount["target"]
+        source = mount.get("source")
+        definition = volume_definitions.get(source) if isinstance(source, str) else None
+        name = definition.get("name") if isinstance(definition, dict) else None
+        subpath = mount.get("volume", {}).get("subpath", "")
+        expected_read_only = mount.get("read_only") is True
+        observed = next(item for item in observed_volumes if item.get("Target") == target)
+        options = observed.get("VolumeOptions")
+        require(isinstance(name, str) and isinstance(options, dict)
+                and options.get("NoCopy") is True and options.get("Subpath", "") == subpath
+                and observed.get("Source") == name,
+                "Active-gate volume subpath or identity differs: " + service + target)
+        actual_mount = next((item for item in actual.get("Mounts", [])
+                             if isinstance(item, dict) and item.get("Destination") == target), None)
+        require(isinstance(actual_mount, dict) and actual_mount.get("Type") == "volume"
+                and actual_mount.get("Name") == name
+                and actual_mount.get("RW") is (not expected_read_only),
+                "Active-gate effective volume mount differs: " + service + target)
+        if service == "frontend" and target in {"/state/development", "/opt/fullmag/control"}:
+            require(name == control_volume, "Frontend group volume identity differs: " + target)
+    if service == "frontend":
+        by_target = {mount["target"]: mount for mount in declared_volumes}
+        control = by_target.get("/opt/fullmag/control")
+        require(control is not None and control.get("volume", {}).get("subpath") == "frontend",
+                "Frontend must receive only the private/frontend control subpath")
+
+
+def active_gate_state_digest(actual, service):
+    """Digest stable service state while excluding Docker's rolling health log."""
+    state = actual.get("State")
+    require(isinstance(state, dict), "Active-gate service state is missing")
+    stable_state = copy.deepcopy(state)
+    if service == "frontend":
+        health = stable_state.get("Health")
+        require(isinstance(health, dict), "Active-gate frontend health state is missing")
+        health.pop("Log", None)
+    return digest(canonical(stable_state))
+
+
+def validate_active_gate_frontend(actual, pin, original, project):
+    state = actual.get("State", {})
+    health = state.get("Health") if isinstance(state, dict) else None
+    require(actual.get("Id") == pin["id"] and actual.get("Image") == pin["image"]
+            and fingerprint(actual) == pin["fingerprint"]
+            and active_gate_state_digest(actual, "frontend") == pin["state_sha256"],
+            "Frontend service incarnation changed")
+    require(actual.get("Config", {}).get("Labels", {}).get("com.docker.compose.project") == project
+            and actual["Config"]["Labels"].get("com.docker.compose.service") == "frontend",
+            "Frontend ownership differs")
+    require(state.get("Status") == "running" and state.get("Running") is True
+            and type(state.get("Pid")) is int and state["Pid"] > 0
+            and all(state.get(key) is False for key in ("Paused", "Restarting", "Dead", "OOMKilled"))
+            and not state.get("Error") and isinstance(health, dict) and health.get("Status") == "healthy"
+            and type(health.get("FailingStreak")) is int and health["FailingStreak"] == 0
+            and actual.get("Id") == original.get("frontend_container")
+            and state.get("StartedAt") == original.get("frontend_started_at"),
+            "Frontend is not the exact healthy running service from the starting-services checkpoint")
+
+
+def validate_active_helper_pin(actual, pin, project):
+    state = actual.get("State", {})
+    require(actual.get("Id") == pin["id"] and actual.get("Image") == pin["image"]
+            and fingerprint(actual) == pin["fingerprint"]
+            and digest(canonical(state)) == pin["state_sha256"],
+            "Live development lease-helper incarnation changed")
+    require(actual.get("Config", {}).get("Labels", {}).get("com.docker.compose.project") == project
+            and actual["Config"]["Labels"].get("com.docker.compose.service") == "build-control"
+            and state.get("Status") == "running" and state.get("Running") is True
+            and type(state.get("Pid")) is int and state["Pid"] > 0
+            and all(state.get(key) is False for key in ("Paused", "Restarting", "Dead", "OOMKilled"))
+            and not state.get("Error"), "Original development lease helper is not running exactly")
 
 
 def validate_original(original, document, r, control, source):
@@ -637,6 +834,52 @@ def validate_original(original, document, r, control, source):
                 and isinstance(worker.get("boot_id"), str) and worker["boot_id"] != r["host_boot_id"]
                 and isinstance(original.get("backend_started_at"), str),
                 "Historical worker namespace is absent or not from a previous boot")
+        return
+    if r["schema"] == GATE_ACTIVE_HELPER_SCHEMA:
+        require(original.get("schema") == "fullmag.docker-build-operation.v1"
+                and original.get("phase") == "development"
+                and original.get("state") == "starting-services"
+                and original.get("attempt") == r["attempt"]
+                and original.get("compose_project") == control.project == r["compose_project"]
+                and original.get("control_volume") == control.volume
+                and original.get("helper_container") == "fullmag-control-" + r["attempt"]
+                and original.get("error") in (None, ""),
+                "Original active-helper development operation differs")
+        require(original.get("inputs", {}).get("source_root") == str(source)
+                and r["source_root"] == str(source)
+                and original.get("inputs", {}).get("image_id") == r["containers"]["backend"]["image"]
+                and original.get("private_group_storage") == "group-volume-v1"
+                and original.get("config_sha256") is None
+                and original.get("worker_cgroup") is None
+                and original.get("worker_cgroup_helper") is None,
+                "Active-helper source, image, publication or runtime-admission state differs")
+        state_root = _compose_state_root(document)
+        require(original.get("state_root") == str(state_root), "Active-helper Linux state root differs")
+        volumes = {role: _compose_volume_name(document, "backend", target) for role, target in (
+            ("build", "/build"), ("package", "/opt/fullmag/package"), ("control", "/opt/fullmag/control"))}
+        frontend_volume = _compose_volume_name(document, "frontend", "/state/development")
+        require(volumes["build"] == volumes["control"] == control.volume
+                and frontend_volume == control.volume and volumes["package"] != control.volume
+                and original.get("backend_volumes") == volumes
+                and original.get("frontend_volume") == frontend_volume,
+                "Active-helper control/cache/session volume identity differs")
+        require(document.get("name") == control.project
+                and set(document.get("services", {})) == {"backend", "frontend"}
+                and document["services"]["backend"].get("environment", {}).get(
+                    "FULLMAG_SESSION_STORAGE_PROFILE") == "linux-native-v1"
+                and document["services"]["backend"].get("environment", {}).get(
+                    "FULLMAG_STARTUP_ENABLED") != "1",
+                "Active-helper Linux Compose storage/startup contract differs")
+        require(all(document["services"][service].get("image") == pin["image"]
+                    for service, pin in r["containers"].items()),
+                "Active-helper Linux runtime images differ")
+        validate_active_gate_target(document, r["target"])
+        for service in ("backend", "frontend"):
+            require(original.get(service + "_container") == r["containers"][service]["id"]
+                    and original.get(service + "_started_at") == r["service_started_at"][service],
+                    "Starting-services checkpoint identity differs: " + service)
+        require(r["service_started_at"]["backend"] == r["gate_failure"]["backend_started_at"],
+                "Active-helper backend gate timestamp differs")
         return
     if r["schema"] == GATE_FAILURE_SCHEMA:
         require(original.get("schema") == "fullmag.docker-build-operation.v1"
@@ -809,7 +1052,11 @@ def validate_container(actual, pin, service, project, *, interrupted_resume=Fals
 def failure_result(raw, document, r, request_sha):
     result = copy.deepcopy(json.loads(raw))
     result.pop("exit_code", None)
-    gate_failure = r["schema"] == GATE_FAILURE_SCHEMA
+    gate_failure = r["schema"] in GATE_FAILURE_SCHEMAS
+    active_helper_gate = r["schema"] == GATE_ACTIVE_HELPER_SCHEMA
+    service_exit_codes = ({"backend": 2} if active_helper_gate else
+                          {"backend": 2, "frontend": 255} if gate_failure else
+                          None if r["schema"] in RESUME_SCHEMAS else {"backend": 255, "frontend": 255})
     result.update(state="failed-confirmed", finished_at=r["observed_at"],
         config_sha256=digest(canonical(document)), build_data_qualification="NOT VERIFIED",
         backend_container=r["containers"]["backend"]["id"], frontend_container=r["containers"]["frontend"]["id"],
@@ -819,8 +1066,7 @@ def failure_result(raw, document, r, request_sha):
         reconciliation={"schema": r["schema"], "request_sha256": request_sha,
             "original_receipt_sha256": r["receipt_sha256"],
             "compose_binding": "retained-configuration-not-package-qualification",
-            "service_exit_codes": ({"backend": 2, "frontend": 255} if gate_failure else
-                                    None if r["schema"] in RESUME_SCHEMAS else {"backend": 255, "frontend": 255}),
+            "service_exit_codes": service_exit_codes,
             "producer_exit_code": None, "observation_time_not_build_completion": True,
             "containers": r["containers"]})
     if r["schema"] == PUBLICATION_SCHEMA:
@@ -833,7 +1079,7 @@ def failure_result(raw, document, r, request_sha):
         result["frontend_volume"] = document["volumes"]["frontend-build"]["name"]
         result["reconciliation"].update(
             seeded_frontend_volume=json.loads(raw)["frontend_volume"],
-            service_state_digests={k: v["state_sha256"] for k, v in r["containers"].items()},
+            service_state_digests={key: value["state_sha256"] for key, value in r["containers"].items()},
             retained_publication=r["failure"], native_runtime_recovery_required=True,
             native_state_changed=False, solve_replayed=False,
             storage_identity=r["storage_identity"], native_storage_readmission_required=True)
@@ -848,16 +1094,21 @@ def failure_result(raw, document, r, request_sha):
             frontend_volume=_compose_volume_name(document, "frontend", "/state/development"),
             backend_started_at=r["gate_failure"]["backend_started_at"])
         result["reconciliation"].update(
-            gate_failure=r["gate_failure"],
-            package_source_commit=r["gate_failure"]["build_source_commit"],
+            gate_failure=r["gate_failure"], package_source_commit=r["gate_failure"]["build_source_commit"],
             native_state_changed=False, session_state_changed=False, owner_changed=False,
             run_intent_created=False, services_started=False, solve_replayed=False,
             storage_identity=r["gate_failure"]["storage_identity"])
+        if active_helper_gate:
+            result["frontend_started_at"] = r["service_started_at"]["frontend"]
+            result["reconciliation"].update(
+                target=r["target"], lease_helper=r["lease_helper"],
+                service_started_at=r["service_started_at"],
+                recovery_started_services=False, frontend_retained_running=True,
+                original_helper_released_active=True)
     return canonical(result) + b"\n"
 
-
 def _protected_retained_mounts(original, document, r, volumes=None, *, state_root=None):
-    if r["schema"] == GATE_FAILURE_SCHEMA:
+    if r["schema"] in GATE_FAILURE_SCHEMAS:
         protected = {
             _compose_volume_name(document, "backend", "/build"),
             _compose_volume_name(document, "backend", "/opt/fullmag/control"),
@@ -919,17 +1170,98 @@ def _publication_shared_consumer(actual, profile, retained_volumes, state_root, 
         raise BuildControlError("Unsafe shared package consumer: " + str(error)) from error
 
 
-def _observe_host_clients(source, request, helper_name):
-    # Legacy recoveries retain their host-wide observer. Fail-only gate recovery
-    # changes this group's receipt under its operation.lock; unrelated DEV
-    # clients do not consume that authority. Its private consumers and package
-    # CAS are checked again while holding the lease.
-    if helper_name is None and request['schema'] not in {GATE_FAILURE_SCHEMA, STARTING_SERVICES_SCHEMA}:
+def source_scoped_build_clients(source, proc_root=Path("/proc")):
+    """Find only mutating Fullmag clients whose argv or cwd binds this checkout."""
+    source = Path(source).resolve(strict=True)
+    require(proc_root.is_dir(), "Linux process namespace is unavailable")
+    conflicts = []
+    scanned = 0
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        scanned += 1
+        require(scanned <= 32768, "Source-scoped process enumeration exceeded its bound")
+        try:
+            raw = (entry / "cmdline").read_bytes()
+            require(len(raw) <= 1024 * 1024, "Source-scoped command line exceeds its bound")
+            argv = [value.decode("utf-8", "strict") for value in raw.split(b"\0") if value]
+            if not argv:
+                continue
+            mentions_source = False
+            source_prefix = str(source).rstrip("/")
+            for value in argv:
+                normalized = value.replace("\\", "/")
+                if normalized == source_prefix or normalized.startswith(source_prefix + "/"):
+                    mentions_source = True
+                    break
+            opaque_python = ("python" in Path(argv[0].replace("\\", "/")).name.lower()
+                             and ("-" in argv[1:] or "-c" in argv[1:]))
+            potential = potential_build_client(argv)
+            if not potential and not opaque_python:
+                continue
+            explicit_root = None
+            for index, value in enumerate(argv):
+                for option in ("--source-root", "--repo-root"):
+                    if value == option and index + 1 < len(argv):
+                        if option == "--source-root" or explicit_root is None:
+                            explicit_root = argv[index + 1]
+                    elif value.startswith(option + "="):
+                        if option == "--source-root" or explicit_root is None:
+                            explicit_root = value.split("=", 1)[1]
+            command_index = next((index for index, value in enumerate(argv)
+                                  if Path(value.replace("\\", "/")).name in {
+                                      "docker-dev", "docker-dev-toolchain"}), None)
+            positional_root = None
+            if command_index is not None and command_index + 1 < len(argv):
+                candidate = argv[command_index + 1]
+                if not candidate.startswith("-"):
+                    positional_root = candidate
+            target_value = explicit_root if explicit_root is not None else positional_root
+            if target_value is not None:
+                target = Path(target_value)
+                if not target.is_absolute():
+                    cwd = (entry / "cwd").resolve(strict=True)
+                    target = cwd / target
+                if target.resolve(strict=False) == source:
+                    conflicts.append(int(entry.name))
+                continue
+            if mentions_source:
+                conflicts.append(int(entry.name))
+                continue
+            cwd = (entry / "cwd").resolve(strict=True)
+            if cwd == source or source in cwd.parents:
+                conflicts.append(int(entry.name))
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError) as error:
+            raise BuildControlError("Source-scoped host process absence cannot be established") from error
+    return tuple(conflicts)
+
+
+def _observe_host_clients(source, request, helper_name, lease_processes=()):
+    # Failure-only reconciliation changes only this group's failure receipt.
+    # Preserve fail-closed exclusion of a concurrent launcher for this checkout
+    # without blocking unrelated worktrees or their active build clients.
+    if helper_name is None and request["schema"] == GATE_ACTIVE_HELPER_SCHEMA:
+        clients = set(source_scoped_build_clients(source))
+        # During apply, our own open docker exec pipes appear as mutating
+        # clients. Only exempt live children we started in this pinned helper.
+        # Poll after the census so a reused process ID cannot qualify.
+        for child in lease_processes:
+            prefix = [*docker_argv("exec"), "--user", "65532:65532", "-i",
+                      request["lease_helper"]["id"], "/bin/bash", "-euo", "pipefail", "-c"]
+            require(child.args[:-1] == prefix and child.poll() is None,
+                    "Retained helper observer or transaction is no longer live")
+            clients.discard(child.pid)
+        require(not clients, "A mutating Fullmag client for this checkout is still running: " + repr(clients))
+    elif helper_name is None and request["schema"] not in {GATE_FAILURE_SCHEMA, STARTING_SERVICES_SCHEMA}:
         host_clients(source)
 
 
-def observe(control, source, r, result=None, helper_name=None):
+def observe(control, source, r, result=None, helper_name=None, *, lease_control=None, lease_processes=()):
     require(not control.namespace, "Namespaced control volumes need their dedicated recovery")
+    gate_failure = r["schema"] in GATE_FAILURE_SCHEMAS
+    active_helper_gate = r["schema"] == GATE_ACTIVE_HELPER_SCHEMA
     require(docker_capture("info", "--format", "{{.ID}}").stdout.decode().strip() == r["engine_id"], "Engine changed")
     revision = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], check=True, capture_output=True).stdout.decode().strip()
     require(revision == r["source_revision"], "Source revision changed")
@@ -956,8 +1288,7 @@ def observe(control, source, r, result=None, helper_name=None):
             validate_publication_base(control, original, document, r)
 
     import docker_volume_dev as dev
-    state = (_compose_state_root(document) if r["schema"] == GATE_FAILURE_SCHEMA
-             else Path(original["state_root"]))
+    state = (_compose_state_root(document) if gate_failure else Path(original["state_root"]))
     if r["schema"] in RESUME_SCHEMAS:
         _interrupted_resume_certificate(state, document, r)
     elif r["schema"] == STARTING_SERVICES_SCHEMA:
@@ -965,8 +1296,7 @@ def observe(control, source, r, result=None, helper_name=None):
     else:
         dev._retained_certificate(state, document)
     require(digest(dev._certificate_path(state).read_bytes()) == r["storage_certificate_sha256"], "Storage certificate changed")
-    gate_runtime_records = None
-    if r["schema"] == GATE_FAILURE_SCHEMA:
+    if gate_failure:
         host = dev._session_host()
         certificate_raw = host.read_owned_regular(dev._certificate_path(state))
         owner_raw = host.read_owned_regular(state / host.OWNER_NAME)
@@ -974,17 +1304,16 @@ def observe(control, source, r, result=None, helper_name=None):
         identity = r["gate_failure"]["storage_identity"]
         state_stat = state.stat()
         require(state_stat.st_ino == identity["root_inode"]
-                and state_stat.st_dev == identity["retained_device"]
-                == identity["observed_device"],
+                and state_stat.st_dev == identity["retained_device"] == identity["observed_device"],
                 "Initial Linux state root device/inode changed")
         validate_gate_host_documents(
             certificate_raw, owner_raw, sentinel_raw, r, r["containers"]["backend"]["image"],
             r["engine_id"], dev.local_volume(state),
         )
-        gate_runtime_records = {
-            path: read_raw(control, path, optional=True) for path in GATE_RUNTIME_ABSENT_PATHS
-        }
+        gate_runtime_records = {path: read_raw(control, path, optional=True)
+                                for path in GATE_RUNTIME_ABSENT_PATHS}
         validate_gate_runtime_absence(state, gate_runtime_records)
+
     result_sha = digest(result) if result is not None else None
     for path, expected in ((root + "/receipt.json", r["receipt_sha256"]),
                            (_phase(r) + "/current.json", r["current_sha256"]),
@@ -996,32 +1325,63 @@ def observe(control, source, r, result=None, helper_name=None):
     require(terminal is None or result is not None and terminal == result, "A different terminal exists")
     active = read_raw(control, "active")
     require(active == (r["attempt"] + "\n").encode() and digest(active) == r["active_sha256"], "Active owner changed")
-    require(_probe_helper_absence(original["helper_container"]) == r["helper_absence_sha256"], "Original helper is present")
-    group_ids = docker_capture("ps", "--all", "--no-trunc", "--filter", "label=com.docker.compose.project=" + control.project,
-                              "--format", "{{.ID}}").stdout.decode().split()
+    if active_helper_gate:
+        # The retained reader can only exec in the existing helper. Reconstruct
+        # its original docker run command with the launcher's unmodified control.
+        helper_document, helper_id = _validate_helper(
+            control if lease_control is None else lease_control,
+            original["helper_container"], r["attempt"], phase="development")
+        validate_active_helper_pin(helper_document, r["lease_helper"], control.project)
+        _validate_helper_logged(helper_id)
+    else:
+        require(_probe_helper_absence(original["helper_container"]) == r["helper_absence_sha256"],
+                "Original helper is present")
+    group_ids = docker_capture("ps", "--all", "--no-trunc", "--filter",
+                               "label=com.docker.compose.project=" + control.project,
+                               "--format", "{{.ID}}").stdout.decode().split()
+    if active_helper_gate:
+        require(len(group_ids) == 3 and len(set(group_ids)) == 3,
+                "Active-helper gate recovery requires exactly both services and the original helper")
     actuals = json.loads(docker_capture("inspect", *group_ids).stdout) if group_ids else []
     app_ids = set()
+    lease_helper_ids = set()
     publication_cache = None
     for actual in actuals:
         if helper_name and actual.get("Name") == "/" + helper_name:
             continue
         service = actual.get("Config", {}).get("Labels", {}).get("com.docker.compose.service")
+        if active_helper_gate and service == "build-control":
+            validate_active_helper_pin(actual, r["lease_helper"], control.project)
+            require(actual.get("Name") == "/" + original["helper_container"],
+                    "Active development helper name differs")
+            lease_helper_ids.add(actual["Id"])
+            continue
         require(service in r["containers"], "Unexpected group resource retained")
-        validate_container(actual, r["containers"][service], service, control.project,
-                           interrupted_resume=r["schema"] == RESUME_SCHEMA,
-                           gate_failure=r["schema"] == GATE_FAILURE_SCHEMA)
+        if active_helper_gate and service == "frontend":
+            validate_active_gate_frontend(actual, r["containers"][service], original, control.project)
+        else:
+            validate_container(actual, r["containers"][service], service, control.project,
+                               interrupted_resume=r["schema"] == RESUME_SCHEMA,
+                               gate_failure=gate_failure)
         if r["schema"] == SCHEMA:
             validate_service_started_at(actual, service, original)
-
         if r["schema"] == STARTING_SERVICES_SCHEMA:
             validate_starting_service(actual, service, original)
             config = json.loads(docker_capture("image", "inspect", actual["Image"]).stdout)[0]["Config"]
             dev._validate_retained_service(document, actual, service, config, allow_legacy_frontend=True)
             if service == "backend":
                 publication_cache = _publication_cache_profile(control, r, original, actual)
-        if r["schema"] in {GATE_FAILURE_SCHEMA, PUBLICATION_SCHEMA}:
+        if active_helper_gate:
+            config = json.loads(docker_capture("image", "inspect", actual["Image"]).stdout)[0]["Config"]
+            dev._validate_retained_service(
+                document, actual, service, config, allow_legacy_frontend=True)
             validate_gate_container_mounts(actual, service, document, state)
-        if r["schema"] == GATE_FAILURE_SCHEMA and service == "backend":
+            validate_active_gate_group_volume_subpaths(actual, service, document, control.volume)
+            if service == "backend":
+                publication_cache = _publication_cache_profile(control, r, original, actual)
+        elif gate_failure or r["schema"] == PUBLICATION_SCHEMA:
+            validate_gate_container_mounts(actual, service, document, state)
+        if gate_failure and service == "backend":
             require(actual["State"].get("StartedAt") == r["gate_failure"]["backend_started_at"],
                     "Backend initial-gate incarnation start time differs")
             package = _stopped_package_documents(actual, r)
@@ -1034,7 +1394,7 @@ def observe(control, source, r, result=None, helper_name=None):
                 validate_publication_evidence(actual, r, state)
                 publication_cache = _publication_cache_profile(control, r, original, actual)
         if volumes is not None:
-            mounts = {m.get("Destination"): m for m in actual.get("Mounts", [])}
+            mounts = {mount.get("Destination"): mount for mount in actual.get("Mounts", [])}
             if service == "backend":
                 require(actual["State"].get("StartedAt") == original["backend_started_at"], "Backend namespace start differs")
                 for destination, role in (("/build", "build"), ("/opt/fullmag/package", "package"), ("/opt/fullmag/control", "control")):
@@ -1042,48 +1402,56 @@ def observe(control, source, r, result=None, helper_name=None):
                     require(mount.get("Type") == "volume" and mount.get("RW") is True
                             and mount.get("Name") == original["backend_volumes"][role], "Backend volume differs: " + role)
                 publication = _stopped_package_documents(actual)
-                require(publication == {k: r["failure"][k] for k in publication}, "Retained publication CAS changed")
+                require(publication == {key: r["failure"][key] for key in publication}, "Retained publication CAS changed")
             else:
                 mount = mounts.get("/state/development", {})
                 require(mount.get("Type") == "volume" and mount.get("RW") is True
                         and mount.get("Name") == volumes["retained"], "Retained frontend mount differs")
-
         app_ids.add(actual["Id"])
     require(app_ids == {pin["id"] for pin in r["containers"].values()}, "Service inventory differs")
+    if active_helper_gate:
+        require(lease_helper_ids == {r["lease_helper"]["id"]}, "Original active helper inventory differs")
     if r["schema"] in {SCHEMA, STARTING_SERVICES_SCHEMA}:
         for filename in ("backend-build-receipt.json", "provenance.json", "handoff-log.json"):
             require(read_raw(control, root + "/" + filename, optional=True) is None, "Package handoff was observed")
-    if r["schema"] == GATE_FAILURE_SCHEMA:
+    if active_helper_gate:
+        for filename in ("backend-build-receipt.json", "provenance.json", "handoff-log.json",
+                         "storage-probe-log.json", "worker-cgroup-compose.json", "worker-cgroup-log.json"):
+            require(read_raw(control, root + "/" + filename, optional=True) is None,
+                    "Active-helper attempt crossed a runtime publication boundary")
+    if gate_failure:
         logs = bounded_capture(docker_argv("logs", r["containers"]["backend"]["id"]),
                                timeout=90, maximum=MAX_LOG_BYTES)
         require(logs.returncode == 0, "Pinned stopped backend log could not be read")
     else:
         logs = docker_capture("logs", r["containers"]["backend"]["id"])
     raw_logs = logs.stdout + logs.stderr
-    require(len(raw_logs) <= (MAX_LOG_BYTES if r["schema"] == GATE_FAILURE_SCHEMA else 33554432)
-        and digest(raw_logs) == r["backend_log_sha256"], "Backend log changed or exceeds its pin")
-    if r["schema"] == GATE_FAILURE_SCHEMA:
+    require(len(raw_logs) <= (MAX_LOG_BYTES if gate_failure else 33554432)
+            and digest(raw_logs) == r["backend_log_sha256"], "Backend log changed or exceeds its pin")
+    if gate_failure:
         validate_gate_log(raw_logs)
     elif r["schema"] not in RESUME_SCHEMAS:
         validate_no_handoff_or_api(raw_logs)
     running = docker_capture("ps", "--no-trunc", "--format", "{{.ID}}").stdout.decode().split()
     retained_volumes, retained_state_root = _protected_retained_mounts(
-        original, document, r, volumes, state_root=state if r["schema"] == GATE_FAILURE_SCHEMA else None)
-    state_alias = (document['services']['backend'].get('x-fullmag-daemon-binds', {}).get('/state')
-                   if r['schema'] in {GATE_FAILURE_SCHEMA, PUBLICATION_SCHEMA, STARTING_SERVICES_SCHEMA} else None)
+        original, document, r, volumes, state_root=state if gate_failure else None)
+    state_alias = (document["services"]["backend"].get("x-fullmag-daemon-binds", {}).get("/state")
+                   if r["schema"] in {GATE_FAILURE_SCHEMA, GATE_ACTIVE_HELPER_SCHEMA,
+                                       PUBLICATION_SCHEMA, STARTING_SERVICES_SCHEMA} else None)
+    known_live_ids = ({r["containers"]["frontend"]["id"], r["lease_helper"]["id"]}
+                      if active_helper_gate else set())
     for actual in (json.loads(docker_capture("inspect", *running).stdout) if running else []):
         if helper_name and actual.get("Name") == "/" + helper_name:
+            continue
+        if active_helper_gate and actual.get("Id") in known_live_ids:
             continue
         if _live_mount_consumes(actual, retained_volumes, retained_state_root, state_alias=state_alias):
             require(r["schema"] in {PUBLICATION_SCHEMA, STARTING_SERVICES_SCHEMA} and publication_cache is not None,
                     "A live container consumes retained volumes")
             _publication_shared_consumer(actual, publication_cache, retained_volumes, retained_state_root,
                                          state_alias=state_alias)
-    # This scanner identifies our held Docker helper as a mutating client.
-    # Scan before acquiring it; canonical admissions thereafter share its flock.
-    _observe_host_clients(source, r, helper_name)
+    _observe_host_clients(source, r, helper_name, lease_processes)
     return raw, document
-
 
 def transaction_script(control, r, request_path, request_sha, result_path, result_sha):
     phase = _phase(r)
@@ -1127,6 +1495,165 @@ flock -n 9
 """ + "\n".join("publish " + q(control.path(path)) + " " + q(control.path(result_path)) for path in
         (root + "/receipt.json", phase + "/current.json", root + "/terminal.json")) + "\n" + \
         "rm -- /control/active\nsync /control\nprintf 'COMMITTED\\n'\n"
+
+
+@contextmanager
+def retained_development_observer(control, r, original_raw):
+    """Use the pinned original helper as a read/write bridge while it owns the lease."""
+    import selectors
+    from docker_dev_host import docker_argv
+    original = json.loads(original_raw)
+    helper_name = original["helper_container"]
+    helper_document, helper_id = _validate_helper(
+        control, helper_name, r["attempt"], phase="development")
+    validate_active_helper_pin(helper_document, r["lease_helper"], control.project)
+    _validate_helper_logged(helper_id)
+    root = "development/attempts/" + r["attempt"]
+    if (read_raw(control, root + "/receipt.json") != original_raw
+            or read_raw(control, root + "/terminal.json", optional=True) is not None
+            or read_raw(control, "active") != (r["attempt"] + "\n").encode()):
+        raise BuildControlError("Original development receipt/terminal/active changed before retained observation")
+    prefix = [*docker_argv("exec"), "--user", "65532:65532", "-i", helper_id,
+              "/bin/bash", "-euo", "pipefail", "-c"]
+    script = control._namespace_guard(active_helper_observer_lock_script(r["attempt"]) +
+        "test -f /control/operation.lock; test ! -L /control/operation.lock; "
+        "exec 8</control/operation.lock; "
+        "if flock -n -E 51 8; then exit 52; else lock_status=$?; "
+        "test \"$lock_status\" -eq 51; fi; "
+        "printf 'OBSERVING\\n'; cat >/dev/null")
+    process = subprocess.Popen([*prefix, script], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            if not selector.select(30) or process.stdout.readline(32) != b"OBSERVING\n" or process.poll() is not None:
+                raise BuildControlError("Original development helper did not retain its lock")
+        retained = copy.copy(control)
+        def helper_args(command, **options):
+            if options:
+                raise BuildControlError("Retained development observer cannot create a new helper")
+            if process.poll() is not None:
+                raise BuildControlError("Original development helper observer exited")
+            return [*prefix, control._namespace_guard(command)]
+        retained.helper_args = helper_args
+
+        def check():
+            if process.poll() is not None:
+                raise BuildControlError("Original development helper observer exited")
+            current_document, current_id = _validate_helper(
+                control, helper_name, r["attempt"], phase="development")
+            validate_active_helper_pin(current_document, r["lease_helper"], control.project)
+            _validate_helper_logged(current_id)
+            if current_id != helper_id:
+                raise BuildControlError("Original development helper ID changed")
+            current_receipt = read_raw(retained, root + "/receipt.json")
+            unknown = read_raw(retained, root + "/unknown-receipt.json", optional=True)
+            active = read_raw(retained, "active")
+            if (current_receipt != original_raw or unknown not in (None, original_raw)
+                    or active != (r["attempt"] + "\n").encode()
+                    or read_raw(retained, root + "/terminal.json", optional=True) is not None):
+                raise BuildControlError("Original development receipt or active lease changed")
+        check()
+        yield retained, process, check
+    finally:
+        if process.stdin is not None:
+            process.stdin.close()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=10)
+
+
+def active_helper_observer_lock_script(attempt):
+    """Lock the existing attempt directory to serialize concurrent applies."""
+    require(isinstance(attempt, str) and TOKEN.fullmatch(attempt),
+            "Canonical attempt required for recovery serialization")
+    attempt_directory = shlex.quote("/control/development/attempts/" + attempt)
+    return (
+        f"test -d {attempt_directory}; test ! -L {attempt_directory}; "
+        f"exec 7<{attempt_directory}; "
+        f"test \"$(stat -Lc '%d:%i' /proc/$$/fd/7)\" = \"$(stat -Lc '%d:%i' {attempt_directory})\"; "
+        "flock -n -E 51 7; "
+    )
+
+
+def active_helper_transaction_script(control, r, request_path, request_sha, result_path, result_sha):
+    """Publish terminal last while the original exact helper retains operation.lock."""
+    script = transaction_script(control, r, request_path, request_sha, result_path, result_sha)
+    lock_acquisition = "exec 9<>/control/operation.lock\nflock -n 9"
+    lock_probe = ("exec 8</control/operation.lock\n"
+                  "if flock -n -E 51 8; then exit 52; else lock_status=$?; "
+                  "test \"$lock_status\" -eq 51; fi")
+    require(lock_acquisition in script, "Standard recovery transaction lost its operation lock gate")
+    require("rm -- /control/active\nsync /control\n" in script,
+            "Standard recovery transaction lost active-owner finalization")
+    script = script.replace(lock_acquisition, lock_probe, 1)
+    script = script.replace("rm -- /control/active\nsync /control\n", "sync /control\n", 1)
+    require("rm -- /control/active" not in script and "flock -n 9" not in script,
+            "Active-helper transaction must retain the original lease owner")
+    return script
+
+def _confirm_active_helper_release(control, r, result):
+    root = "development/attempts/" + r["attempt"]
+    helper_name = "fullmag-control-" + r["attempt"]
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        active = read_raw(control, "active", optional=True)
+        terminal = read_raw(control, root + "/terminal.json", optional=True)
+        receipt = read_raw(control, root + "/receipt.json", optional=True)
+        if active is None and terminal == result and receipt == result:
+            if _probe_helper_absence(helper_name) is not None:
+                return
+        require(active in ((r["attempt"] + "\n").encode(), None), "Active owner changed during helper release")
+        time.sleep(0.25)
+    raise BuildControlError("Original helper release was not confirmed; resources remain retained")
+
+
+def reconcile_active_helper(args, control, source, r, original_raw, result):
+    base = "development/attempts/" + r["attempt"]
+    request_sha = args.request_sha256
+    active = read_raw(control, "active", optional=True)
+    if active is None:
+        require(read_raw(control, base + "/terminal.json", optional=True) == result
+                and read_raw(control, base + "/receipt.json") == result,
+                "No matching completed active-helper recovery")
+        print(json.dumps({"state": "failed-confirmed", "replay": True,
+                          "services_started": False, "original_helper_released_active": True}))
+        return
+    observe(control, source, r, result)
+    result_path = "verification/development-interrupted/" + request_sha + "/result.json"
+    write_immutable(control, result_path, result)
+    with retained_development_observer(control, r, original_raw) as (retained, observer, check):
+        observe(retained, source, r, result, lease_control=control, lease_processes=(observer,))
+        check()
+        if args.preview:
+            print(json.dumps({"state": "validated-only", "result_sha256": digest(result),
+                              "native_state_changed": False, "active_lease_preserved": True,
+                              "services_started": False}))
+            return
+        write_immutable(retained, base + "/unknown-receipt.json", original_raw)
+        script = active_helper_transaction_script(
+            retained, r, args.request, request_sha, result_path, digest(result))
+        helper = subprocess.Popen(retained.helper_args(script), stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            require(control._line(helper) == "READY", "Original helper lease was not verified")
+            observe(retained, source, r, result, lease_control=control, lease_processes=(observer, helper))
+            check()
+            helper.stdin.write(b"APPLY\n"); helper.stdin.flush(); helper.stdin.close()
+            require(control._line(helper) == "COMMITTED", "Recovery outcome unknown; replay exact request")
+            require(helper.wait(timeout=30) == 0, "Active-helper recovery transaction failed")
+        finally:
+            if helper.stdin and not helper.stdin.closed:
+                helper.stdin.close()
+    _confirm_active_helper_release(control, r, result)
+    require(read_raw(control, "development/current.json") == result
+            and read_raw(control, base + "/terminal.json") == result
+            and read_raw(control, "active", optional=True) is None,
+            "Terminal failure was not confirmed after original helper release")
+    print(json.dumps({"state": "failed-confirmed", "result_sha256": digest(result),
+                      "services_started": False, "original_helper_released_active": True}))
 
 
 def build_publication_request(control, source, attempt, base_attempt):
@@ -1197,6 +1724,158 @@ def build_publication_request(control, source, attempt, base_attempt):
     write_immutable(control, path, payload)
     return {"state": "request-pinned", "request": path, "request_sha256": digest(payload),
             "opis": "Zapisano żądanie w wolumenie control; nie zmieniono receiptów operacji ani runtime"}
+
+
+def build_gate_active_helper_request(control, source, attempt, frontend_port, network_subnet):
+    """Pin a pre-admission gate failure while the original development helper is alive."""
+    import docker_volume_dev as dev
+    require(not control.namespace, "Namespaced control volumes need their dedicated recovery")
+    require(TOKEN.fullmatch(attempt), "Canonical active-helper development attempt pin required")
+    target = {"frontend_port": frontend_port, "network_subnet": network_subnet}
+    validate_active_gate_target_shape(target)
+    root = "development/attempts/" + attempt
+    original_raw = read_raw(control, root + "/unknown-receipt.json", optional=True)
+    if original_raw is None:
+        original_raw = read_raw(control, root + "/receipt.json")
+    original = json.loads(original_raw)
+    compose_raw = read_raw(control, root + "/compose.json")
+    document = json.loads(compose_raw)
+    validate_active_gate_target(document, target)
+
+    ids = docker_capture("ps", "--all", "--no-trunc", "--filter",
+                         "label=com.docker.compose.project=" + control.project,
+                         "--format", "{{.ID}}").stdout.decode().split()
+    require(len(ids) == 3 and len(set(ids)) == 3,
+            "Active-helper gate recovery requires both services and exactly one control helper")
+    actuals = json.loads(docker_capture("inspect", *ids).stdout)
+    actual = {}
+    helper_rows = []
+    for row in actuals:
+        service = row.get("Config", {}).get("Labels", {}).get("com.docker.compose.service")
+        if service == "build-control":
+            helper_rows.append(row)
+        else:
+            require(service in ("backend", "frontend") and service not in actual,
+                    "Unexpected or duplicate active-gate service")
+            actual[service] = row
+    require(set(actual) == {"backend", "frontend"} and len(helper_rows) == 1,
+            "Exact active-gate service/helper inventory is required")
+    helper_name = "fullmag-control-" + attempt
+    helper_document, helper_id = _validate_helper(control, helper_name, attempt, phase="development")
+    _validate_helper_logged(helper_id)
+    require(helper_rows[0].get("Id") == helper_id,
+            "Active development helper inspect ID differs from the group inventory")
+
+    state = _compose_state_root(document)
+    require(original.get("state_root") == str(state), "Original active-gate state root differs")
+    dev._retained_certificate(state, document)
+    host = dev._session_host()
+    certificate_raw = host.read_owned_regular(dev._certificate_path(state))
+    owner_raw = host.read_owned_regular(state / host.OWNER_NAME)
+    sentinel_raw = host.read_owned_regular(state / ".linux-native-sentinel")
+    local_identity = dev.local_volume(state)
+    storage_identity = {"root_inode": state.stat().st_ino,
+                        "retained_device": local_identity["host_device"],
+                        "observed_device": local_identity["host_device"]}
+    gate_host_request = {"gate_failure": {"storage_identity": storage_identity,
+        "owner_marker_sha256": digest(owner_raw), "sentinel_sha256": digest(sentinel_raw)},
+        "storage_certificate_sha256": digest(certificate_raw)}
+    certificate = validate_gate_host_documents(
+        certificate_raw, owner_raw, sentinel_raw, gate_host_request,
+        actual["backend"]["Image"], docker_capture("info", "--format", "{{.ID}}").stdout.decode().strip(),
+        local_identity,
+    )
+    storage_identity = {"root_inode": state.stat().st_ino,
+                        "retained_device": certificate["host_device"],
+                        "observed_device": local_identity["host_device"]}
+    require(storage_identity["retained_device"] == storage_identity["observed_device"],
+            "Initial Linux state device differs from its retained certificate")
+
+    backend_state = actual["backend"].get("State", {})
+    frontend_state = actual["frontend"].get("State", {})
+    require(backend_state.get("Status") == "exited" and backend_state.get("ExitCode") == 2,
+            "Backend did not stop at the pinned Linux native admission failure")
+    require(frontend_state.get("Status") == "running"
+            and frontend_state.get("Health", {}).get("Status") == "healthy",
+            "Frontend is not the healthy running service required by this recovery")
+    service_started_at = {service: original.get(service + "_started_at")
+                          for service in ("backend", "frontend")}
+
+    package_receipt_raw = stopped_file(
+        actual["backend"]["Id"], "/opt/fullmag/package/backend-build-receipt.json")
+    provenance_raw = stopped_file(
+        actual["backend"]["Id"], "/opt/fullmag/control/backend/runtime-provenance.json")
+    try:
+        package_receipt = json.loads(package_receipt_raw)
+        provenance = json.loads(provenance_raw)
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as error:
+        raise BuildControlError("Initial Linux gate package/provenance is not valid JSON") from error
+    source_metadata = package_receipt.get("source") if isinstance(package_receipt, dict) else None
+    source_commit = source_metadata.get("resolved_commit") if isinstance(source_metadata, dict) else None
+    gate_failure = {
+        "backend_started_at": backend_state.get("StartedAt"),
+        "backend_exit_code": backend_state.get("ExitCode"),
+        "build_source_commit": source_commit,
+        "package_receipt_sha256": digest(package_receipt_raw),
+        "provenance_sha256": digest(provenance_raw),
+        "owner_marker_sha256": digest(owner_raw),
+        "sentinel_sha256": digest(sentinel_raw),
+        "storage_identity": storage_identity,
+    }
+    r = {
+        "schema": GATE_ACTIVE_HELPER_SCHEMA,
+        "attempt": attempt,
+        "source_root": str(source),
+        "source_revision": subprocess.run(
+            ["git", "-C", str(source), "rev-parse", "HEAD"], check=True, capture_output=True
+        ).stdout.decode().strip(),
+        "compose_project": control.project,
+        "engine_id": docker_capture("info", "--format", "{{.ID}}").stdout.decode().strip(),
+        "observed_at": time.time(),
+        "receipt_sha256": digest(original_raw),
+        "compose_sha256": digest(compose_raw),
+        "active_sha256": digest(read_raw(control, "active")),
+        "current_sha256": (lambda raw: digest(raw) if raw is not None else None)(
+            read_raw(control, "development/current.json", optional=True)),
+        "verified_sha256": (lambda raw: digest(raw) if raw is not None else None)(
+            read_raw(control, "development/verified.json", optional=True)),
+        "backend_log_sha256": "",
+        "controller_sha256": digest(Path(__file__).read_bytes()),
+        "storage_certificate_sha256": digest(certificate_raw),
+        "containers": {
+            service: {"id": row["Id"], "image": row["Image"], "fingerprint": fingerprint(row),
+                      "state_sha256": (active_gate_state_digest(row, service) if service == "frontend"
+                                       else digest(canonical(row["State"]))) }
+            for service, row in actual.items()
+        },
+        "lease_helper": {"id": helper_id, "image": helper_document["Image"],
+                         "fingerprint": fingerprint(helper_document),
+                         "state_sha256": digest(canonical(helper_document["State"]))},
+        "service_started_at": service_started_at,
+        "target": target,
+        "gate_failure": gate_failure,
+        "controller_inputs": {
+            name: digest((source / "scripts" / name).read_bytes())
+            for name in GATE_ACTIVE_HELPER_CONTROLLERS
+        },
+        "attempt_documents": {
+            name: digest(read_raw(control, root + "/" + name)) for name in (
+                "backend-cache.json", "group-ledger.json", "frontend-seed.json", "cache-maintenance-compose.json"
+            )
+        },
+    }
+    logs = bounded_capture(docker_argv("logs", actual["backend"]["Id"]),
+                           timeout=90, maximum=MAX_LOG_BYTES)
+    require(logs.returncode == 0, "Pinned backend gate log could not be read")
+    r["backend_log_sha256"] = digest(logs.stdout + logs.stderr)
+    validate_request(r)
+    observe(control, source, r)
+
+    payload = canonical(r) + b"\n"
+    path = "verification/development-gate-active-helper-interrupted/" + attempt + "/" + digest(payload) + "/request.json"
+    write_immutable(control, path, payload)
+    return {"state": "request-pinned", "request": path, "request_sha256": digest(payload),
+            "original_helper_preserved": True, "runtime_unchanged": True}
 
 
 def build_interrupted_request(control, source, attempt):
@@ -1306,6 +1985,9 @@ def reconcile(args):
             and read_raw(control, base + "/receipt.json") == result, "No matching completed recovery")
         print(json.dumps({"state": "failed-confirmed", "replay": True, "services_started": False, "archived_receipt_confirmation_only": True}))
         return
+    if r["schema"] == GATE_ACTIVE_HELPER_SCHEMA:
+        reconcile_active_helper(args, control, source, r, original_raw, result)
+        return
     observe(control, source, r, result)
     result_path = "verification/" + _phase(r) + "-interrupted/" + args.request_sha256 + "/result.json"
     write_immutable(control, result_path, result)
@@ -1341,13 +2023,17 @@ def main():
     parser.add_argument("--request-sha256")
     mode.add_argument("--build-publication-request", action="store_true")
     mode.add_argument("--build-interrupted-request", action="store_true")
+    mode.add_argument("--build-gate-active-helper-request", action="store_true")
     parser.add_argument("--attempt")
     parser.add_argument("--base-attempt")
+    parser.add_argument("--expected-port", type=int)
+    parser.add_argument("--expected-network-subnet")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(); args.preview = not args.apply
     if args.build_publication_request:
         require(args.attempt is not None and args.base_attempt is not None
-                and not args.apply and args.request_sha256 is None,
+                and not args.apply and args.request_sha256 is None
+                and args.expected_port is None and args.expected_network_subnet is None,
                 "Request builder requires only source and two attempt pins")
         from docker_dev import _select_source, _compose_identity
         source, layout = _select_source(Path(args.source_root).resolve(strict=True), args.source_root)
@@ -1357,7 +2043,8 @@ def main():
         print(json.dumps(build_publication_request(control, source, args.attempt, args.base_attempt)))
     elif args.build_interrupted_request:
         require(args.attempt is not None and args.base_attempt is None
-                and not args.apply and args.request_sha256 is None,
+                and not args.apply and args.request_sha256 is None
+                and args.expected_port is None and args.expected_network_subnet is None,
                 "Initial development request builder requires only source and one attempt pin")
         from docker_dev import _select_source, _compose_identity
         source, layout = _select_source(Path(args.source_root).resolve(strict=True), args.source_root)
@@ -1365,9 +2052,23 @@ def main():
         cfg = toolchain_configuration(source, identity)
         control = BuildControl(identity, cfg["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"])
         print(json.dumps(build_interrupted_request(control, source, args.attempt)))
+    elif args.build_gate_active_helper_request:
+        require(args.attempt is not None and args.base_attempt is None
+                and not args.apply and args.request_sha256 is None
+                and args.expected_port is not None and args.expected_network_subnet is not None,
+                "Active-helper gate request builder requires attempt, expected port, and expected subnet")
+        from docker_dev import _select_source, _compose_identity
+        source, layout = _select_source(Path(args.source_root).resolve(strict=True), args.source_root)
+        identity = _compose_identity(layout)
+        cfg = toolchain_configuration(source, identity)
+        control = BuildControl(identity, cfg["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"])
+        print(json.dumps(build_gate_active_helper_request(
+            control, source, args.attempt, args.expected_port, args.expected_network_subnet)))
     else:
         require(args.request is not None and args.request_sha256 is not None
-                and args.attempt is None and args.base_attempt is None, "Pinned request and digest required")
+                and args.attempt is None and args.base_attempt is None
+                and args.expected_port is None and args.expected_network_subnet is None,
+                "Pinned request and digest required")
         reconcile(args)
 
 if __name__ == "__main__":

@@ -596,8 +596,24 @@ export function FrequencyResponseDiagnosticsInspectorPanel(
         <FieldRow label="Cancel state" value={summary.cancelState} />
         <FieldRow label="Response fields" value={summary.responseFields} />
         <FieldRow
+          label="Solver algorithm"
+          value={summary.solverAlgorithm}
+        />
+        <FieldRow
+          label="Fallback status"
+          value={summary.fallbackStatus}
+        />
+        <FieldRow
+          label="Convergence"
+          value={summary.convergenceStatus}
+        />
+        <FieldRow
           label="Krylov preconditioner"
           value={summary.krylovPreconditioner}
+        />
+        <FieldRow
+          label="Max relative residual"
+          value={summary.maxRelativeResidual}
         />
         <FieldRow label="Residual coverage" value={summary.residualCoverage} />
         <FieldRow label="Response artifact" value={summary.responseArtifact} />

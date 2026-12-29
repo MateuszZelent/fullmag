@@ -11,7 +11,7 @@ use fullmag_ir::{
         DEFAULT_MTJ_METAL_CONDUCTIVITY_SPM,
     },
     AxialCapSelectorIR, BackendTarget, BoxFaceSelectorIR, ChargeBoundaryIR, CouplingEndpointIR,
-    CouplingKindIR, CouplingParametersIR, CurrentModuleIR, DynamicsIR, EnergyTermIR,
+    CouplingKindIR, CurrentModuleIR, DynamicsIR, EnergyTermIR,
     ExchangeBiasAfModelIR, ExecutionPrecision, ExternalCircuitTopologyIR, FdmLayerPlanIR,
     FemFacetTypeIR,
     FemObjectSegmentIR, FemSharedDomainBuildReportIR, InterfaceMarkerV3IR,
@@ -63,7 +63,7 @@ pub fn has_mtj_m1_fdm_interfaces(problem: &ProblemIR) -> bool {
     problem.couplings.iter().any(|c| {
         c.enabled
             && (c.kind == CouplingKindIR::InterlayerExchange
-                || matches!(c.parameters, CouplingParametersIR::InterlayerExchange { .. }))
+                || c.parameters.is_iec())
     }) || problem.exchange_bias_interfaces.iter().any(|eb| eb.enabled)
         || problem
             .interfacial_anisotropies
@@ -536,30 +536,33 @@ pub(crate) fn resolve_v3_object_id<'a>(
         .map(|region| region.object_id.as_str())
 }
 
-fn is_explicit_interface_marker_selector(selector: &str) -> bool {
-    let trimmed = selector.trim();
-    if trimmed.is_empty() {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairSurfaceSelector<'a> {
+    Auto,
+    Face(BoxFaceSelectorIR),
+    Marker(&'a str),
+}
+
+fn parse_pair_surface_selector(selector: &str) -> Result<PairSurfaceSelector<'_>, String> {
+    let selector = selector.trim();
+    let lower = selector.to_ascii_lowercase();
+    match lower.as_str() {
+        "auto" | "auto_facing" => Ok(PairSurfaceSelector::Auto),
+        "top" | "axial_cap:top" => Ok(PairSurfaceSelector::Face(BoxFaceSelectorIR::Top)),
+        "bottom" | "axial_cap:bottom" => Ok(PairSurfaceSelector::Face(BoxFaceSelectorIR::Bottom)),
+        "" | "left" | "right" | "front" | "back" | "x+" | "x-" | "y+" | "y-" | "z+" | "z-" =>
+            Err(format!("unsupported interlayer surface selector '{selector}'")),
+        _ => {
+            if let Some((prefix, name)) = selector.split_once(':') {
+                if prefix.eq_ignore_ascii_case("marker") && !name.trim().is_empty() {
+                    return Ok(PairSurfaceSelector::Marker(name.trim()));
+                }
+                return Err(format!("unsupported interlayer surface selector '{selector}'"));
+            }
+            // Older callers pass a certificate marker name without the marker: prefix.
+            Ok(PairSurfaceSelector::Marker(selector))
+        }
     }
-    !matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "auto"
-            | "auto_facing"
-            | "top"
-            | "bottom"
-            | "left"
-            | "right"
-            | "front"
-            | "back"
-            | "x+"
-            | "x-"
-            | "y+"
-            | "y-"
-            | "z+"
-            | "z-"
-            | "axial_cap:top"
-            | "axial_cap:bottom"
-    )
 }
 
 pub(crate) fn resolve_v3_pair_interface<'a>(
@@ -570,31 +573,54 @@ pub(crate) fn resolve_v3_pair_interface<'a>(
     dst_sel: &str,
     coupling_id: &str,
 ) -> Result<(&'a InterfaceMarkerV3IR, bool), String> {
+    let invalid = |detail: String| format!(
+        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' {detail}"
+    );
+    let Some(contact) = cert.body_pair_contact(src_obj, dst_obj) else {
+        return Err(invalid(format!("has no certified body pair '{src_obj}'/'{dst_obj}'")));
+    };
+    if contact.contact_state == "touching_conformal" {
+        return Err(invalid(format!(
+            "forbids touching_conformal pair '{src_obj}'/'{dst_obj}'; use a spacer_coupled or touching_split_interface pair"
+        )));
+    }
+    if !matches!(contact.contact_state.as_str(), "spacer_coupled" | "touching_split_interface") {
+        return Err(invalid(format!("has unsupported contact state '{}'", contact.contact_state)));
+    }
+    let (marker, flipped) =
+        resolve_v3_paired_marker(cert, src_obj, dst_obj, src_sel, dst_sel, coupling_id)?;
+    if contact.interface_marker_name.as_deref() != Some(marker.marker_name.as_str()) {
+        return Err(invalid(format!("marker '{}' is not assigned to body pair '{src_obj}'/'{dst_obj}'", marker.marker_name)));
+    }
+    Ok((marker, flipped))
+}
+
+// A normal metal need not be a magnetic region. Its transport interface
+// has facet pairs but no magnetic body-pair record in that case.
+pub(crate) fn resolve_v3_paired_marker<'a>(
+    cert: &'a MixedLayerTopologyCertificateV3IR,
+    src_obj: &str,
+    dst_obj: &str,
+    src_sel: &str,
+    dst_sel: &str,
+    coupling_id: &str,
+) -> Result<(&'a InterfaceMarkerV3IR, bool), String> {
+    let invalid = |detail: String| format!(
+        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' {detail}"
+    );
     if src_obj == dst_obj {
-        return Err(format!(
-            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' cannot connect body '{src_obj}' to itself"
-        ));
+        return Err(invalid(format!("cannot connect body '{src_obj}' to itself")));
     }
-    if cert
-        .body_pair_contact(src_obj, dst_obj)
-        .is_some_and(|pair| pair.contact_state == "touching_conformal")
-    {
-        return Err(format!(
-            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' forbids touching_conformal pair '{src_obj}'/'{dst_obj}'; use a spacer_coupled or touching_split_interface pair"
-        ));
-    }
-    let explicit_name = if is_explicit_interface_marker_selector(src_sel) {
-        Some(src_sel.trim())
-    } else if is_explicit_interface_marker_selector(dst_sel) {
-        Some(dst_sel.trim())
-    } else {
-        None
+    let src = parse_pair_surface_selector(src_sel).map_err(&invalid)?;
+    let dst = parse_pair_surface_selector(dst_sel).map_err(&invalid)?;
+    let explicit_name = match (src, dst) {
+        (PairSurfaceSelector::Marker(a), PairSurfaceSelector::Marker(b)) if a != b =>
+            return Err(invalid(format!("selects different interface markers '{a}' and '{b}'"))),
+        (PairSurfaceSelector::Marker(a), _) | (_, PairSurfaceSelector::Marker(a)) => Some(a),
+        _ => None,
     };
     let matches_pair = |marker: &InterfaceMarkerV3IR| -> Option<bool> {
-        if !matches!(
-            marker.pairing_kind.as_str(),
-            "matched_facet_pair" | "split_coincident_pair"
-        ) {
+        if !matches!(marker.pairing_kind.as_str(), "matched_facet_pair" | "split_coincident_pair") {
             return None;
         }
         let plus = marker.plus_object_id.as_deref()?;
@@ -606,33 +632,42 @@ pub(crate) fn resolve_v3_pair_interface<'a>(
             None
         }
     };
-    if let Some(name) = explicit_name {
-        let Some(marker) = cert.interface_marker_by_name(name) else {
-            return Err(format!(
-                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' references missing v3 interface marker '{name}'"
-            ));
-        };
-        let Some(flipped) = matches_pair(marker) else {
-            return Err(format!(
-                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' marker '{name}' is not a paired interface connecting '{src_obj}' and '{dst_obj}'"
-            ));
-        };
-        return Ok((marker, flipped));
+    let (marker, flipped) = if let Some(name) = explicit_name {
+        let marker = cert.interface_marker_by_name(name)
+            .ok_or_else(|| invalid(format!("references missing v3 interface marker '{name}'")))?;
+        let flipped = matches_pair(marker)
+            .ok_or_else(|| invalid(format!("marker '{name}' is not a paired interface connecting '{src_obj}' and '{dst_obj}'")))?;
+        (marker, flipped)
+    } else {
+        let candidates = cert.interface_markers.iter()
+            .filter_map(|marker| matches_pair(marker).map(|flipped| (marker, flipped)))
+            .collect::<Vec<_>>();
+        match candidates.as_slice() {
+            [single] => *single,
+            [] => return Err(invalid(format!("found no paired v3 interface marker between '{src_obj}' and '{dst_obj}'"))),
+            _ => return Err(invalid(format!("is ambiguous across multiple v3 interface markers between '{src_obj}' and '{dst_obj}'; specify the interface marker name explicitly"))),
+        }
+    };
+    if !marker.area_m2.is_finite() || marker.area_m2 <= 0.0
+        || marker.facet_pairs.is_empty()
+        || marker.facet_pairs.iter().any(|pair| !pair.area_m2.is_finite() || pair.area_m2 <= 0.0)
+    {
+        return Err(invalid(format!("marker '{}' has zero or invalid paired area", marker.marker_name)));
     }
-    let candidates = cert
-        .interface_markers
-        .iter()
-        .filter_map(|marker| matches_pair(marker).map(|flipped| (marker, flipped)))
-        .collect::<Vec<_>>();
-    match candidates.as_slice() {
-        [single] => Ok(*single),
-        [] => Err(format!(
-            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' found no paired v3 interface marker between '{src_obj}' and '{dst_obj}'"
-        )),
-        _ => Err(format!(
-            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' is ambiguous across multiple v3 interface markers between '{src_obj}' and '{dst_obj}'; specify the interface marker name explicitly"
-        )),
+    let src_z = if flipped { -marker.unit_normal[2] } else { marker.unit_normal[2] };
+    for (selector, normal_z) in [(src, src_z), (dst, -src_z)] {
+        if let PairSurfaceSelector::Face(face) = selector {
+            let matches = match face {
+                BoxFaceSelectorIR::Top => normal_z > 1.0e-12,
+                BoxFaceSelectorIR::Bottom => normal_z < -1.0e-12,
+                _ => false,
+            };
+            if !matches {
+                return Err(invalid(format!("marker '{}' does not match the requested top/bottom faces", marker.marker_name)));
+            }
+        }
     }
+    Ok((marker, flipped))
 }
 
 fn selector_target_object(selector: &SurfaceSelectorIR) -> Vec<&str> {
@@ -1549,7 +1584,7 @@ pub fn validate_mtj_problem_legality(
         if !coupling.enabled || coupling.kind != CouplingKindIR::InterlayerExchange {
             continue;
         }
-        let CouplingParametersIR::InterlayerExchange { .. } = &coupling.parameters else {
+        if !coupling.parameters.is_iec() {
             errors.push(format!(
                 "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: couplings[{idx}] ('{}') must carry interlayer_exchange parameters",
                 coupling.coupling_id
@@ -1618,6 +1653,29 @@ pub fn validate_mtj_problem_legality(
     } else {
         Err(PlanError { reasons: errors })
     }
+}
+
+// A physical IEC spacer is a conductor. The tunnel-only charge solvers
+// currently omit its volume, so admitting a connected pair changes resistance.
+fn physical_iec_endpoints(c: &fullmag_ir::CouplingIR) -> Option<(&str, &str)> {
+    if !c.enabled || c.kind != CouplingKindIR::InterlayerExchange {
+        return None;
+    }
+    let binding = match &c.parameters {
+        fullmag_ir::CouplingParametersIR::InterlayerExchange { binding, .. } => binding.as_ref()?,
+        fullmag_ir::CouplingParametersIR::InterlayerExchangeTable { binding, .. } => binding,
+        _ => return None,
+    };
+    binding.spacer.as_ref()?;
+    match (&c.source, &c.target) {
+        (CouplingEndpointIR::Surface { object: a, .. }, CouplingEndpointIR::Surface { object: b, .. }) =>
+            Some((a, b)),
+        _ => None,
+    }
+}
+
+fn unsupported_transport_spacer(id: &str, coupling: &str) -> String {
+    format!("{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel barrier '{id}' and physical IEC spacer on coupling '{coupling}' require a conductive spacer in the charge domain; the tunnel-only solver does not support metallic_ohmic spacers")
 }
 
 fn find_layer_index(layers: &[FdmLayerPlanIR], target: &str) -> Result<usize, String> {
@@ -1922,14 +1980,6 @@ fn resolve_z_facing_pair_cells(
     Ok((lower_cells, upper_cells, face_areas))
 }
 
-fn explicit_z_face(selector: &str) -> Option<BoxFaceSelectorIR> {
-    match selector.trim().to_ascii_lowercase().as_str() {
-        "top" | "axial_cap:top" => Some(BoxFaceSelectorIR::Top),
-        "bottom" | "axial_cap:bottom" => Some(BoxFaceSelectorIR::Bottom),
-        _ => None,
-    }
-}
-
 /// Resolve enabled Slice M1.1 MTJ interfaces onto concrete multilayer FDM cell indices and face areas.
 pub fn resolve_fdm_multilayer_mtj_interfaces(
     problem: &ProblemIR,
@@ -1937,14 +1987,14 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
 ) -> Result<ResolvedFdmMultilayerMtjInterfaces, PlanError> {
     let mut errors = Vec::new();
     let mut resolved = ResolvedFdmMultilayerMtjInterfaces::default();
-    let mut seen_iec_pairs = BTreeSet::<(u32, u32, String)>::new();
+    let mut seen_iec_pairs = BTreeMap::<(usize, usize), String>::new();
     let mut seen_eb_layers = BTreeMap::<u32, String>::new();
 
     for coupling in &problem.couplings {
         if !coupling.enabled || coupling.kind != CouplingKindIR::InterlayerExchange {
             continue;
         }
-        let CouplingParametersIR::InterlayerExchange { j1, j2 } = coupling.parameters else {
+        if !coupling.parameters.is_iec() {
             continue;
         };
         let (
@@ -1992,8 +2042,29 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
             } else {
                 (dst_idx, src_idx, dst_sel, src_sel)
             };
-        let lower_face = explicit_z_face(lower_sel).unwrap_or(BoxFaceSelectorIR::Top);
-        let upper_face = explicit_z_face(upper_sel).unwrap_or(BoxFaceSelectorIR::Bottom);
+        let face = |selector: &str, expected: BoxFaceSelectorIR| -> Result<BoxFaceSelectorIR, String> {
+            match parse_pair_surface_selector(selector).map_err(|detail| format!(
+                "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: interlayer coupling '{}' {detail}",
+                coupling.coupling_id
+            ))? {
+                PairSurfaceSelector::Auto => Ok(expected),
+                PairSurfaceSelector::Face(actual) if actual == expected => Ok(actual),
+                _ => Err(format!(
+                    "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: interlayer coupling '{}' selector '{selector}' does not select the facing Z cap",
+                    coupling.coupling_id
+                )),
+            }
+        };
+        let (lower_face, upper_face) = match (
+            face(lower_sel, BoxFaceSelectorIR::Top),
+            face(upper_sel, BoxFaceSelectorIR::Bottom),
+        ) {
+            (Ok(lower), Ok(upper)) => (lower, upper),
+            (Err(err), _) | (_, Err(err)) => {
+                errors.push(err);
+                continue;
+            }
+        };
 
         match resolve_z_facing_pair_cells(
             &layers[lower_idx],
@@ -2002,15 +2073,27 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
             upper_face,
         ) {
             Ok((lower_cell_ids, upper_cell_ids, face_areas_m2)) => {
-                let pair_key = (
-                    lower_idx as u32,
-                    upper_idx as u32,
-                    MultilayerAxisIR::Z.as_str().to_string(),
-                );
-                let _ = seen_iec_pairs.insert(pair_key);
+                let pair_key = (lower_idx, upper_idx);
+                if let Some(previous) = seen_iec_pairs.get(&pair_key) {
+                    errors.push(format!(
+                        "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: duplicate interlayer coupling '{}' for layers '{}'/'{}' already coupled by '{previous}'",
+                        coupling.coupling_id, layers[lower_idx].object_id, layers[upper_idx].object_id
+                    ));
+                    continue;
+                }
+                seen_iec_pairs.insert(pair_key, coupling.coupling_id.clone());
+                let (j1, j2, spacer, local_samples) = crate::iec_spacer::coefficients(
+                    problem, coupling, &face_areas_m2, None,
+                    crate::iec_spatial::Interface::Fdm {
+                        layers: [&layers[lower_idx], &layers[upper_idx]],
+                        ids: [&lower_cell_ids, &upper_cell_ids],
+                    },
+                )?;
                 resolved
                     .interlayer_couplings
                     .push(ResolvedFdmInterlayerCouplingIR {
+                        local_samples,
+                        spacer,
                         coupling_id: coupling.coupling_id.clone(),
                         lower_layer_index: lower_idx as u32,
                         upper_layer_index: upper_idx as u32,
@@ -2018,7 +2101,7 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
                         upper_cell_ids,
                         face_areas_m2,
                         j1_j_per_m2: j1,
-                        j2_j_per_m2: j2.unwrap_or(0.0),
+                        j2_j_per_m2: j2,
                     });
             }
             Err(err) => errors.push(err),
@@ -2123,6 +2206,18 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
                 sigma_scalar_spm,
                 sigma_cell_spm: None,
             });
+        }
+
+        // The FDM charge stack connects adjacent magnetic layers. A physical
+        // spacer between such layers must not be silently collapsed.
+        for coupling in &problem.couplings {
+            let Some((a, b)) = physical_iec_endpoints(coupling) else { continue };
+            let (Ok(ai), Ok(bi)) = (find_layer_index(layers, a), find_layer_index(layers, b)) else { continue };
+            if mag_to_charge[ai].abs_diff(mag_to_charge[bi]) == 1 {
+                return Err(PlanError { reasons: vec![unsupported_transport_spacer(
+                    &enabled_barriers[0].id, &coupling.coupling_id,
+                )] });
+            }
         }
 
         let has_interface_cpp_module = problem.spin_torque_modules.iter().any(|module| {
@@ -2611,20 +2706,6 @@ fn resolve_layer_conductivity_spm(problem: &ProblemIR, object_id: &str, magnet_n
         }
     }
     fallback_scalar.unwrap_or(DEFAULT_MTJ_METAL_CONDUCTIVITY_SPM)
-}
-
-trait AxisAsStr {
-    fn as_str(&self) -> &'static str;
-}
-
-impl AxisAsStr for MultilayerAxisIR {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::X => "x",
-            Self::Y => "y",
-            Self::Z => "z",
-        }
-    }
 }
 
 struct ResolvedV3SingleSurface {
@@ -3163,11 +3244,12 @@ pub fn resolve_fem_mtj_interfaces(
             .map(|r| (r.object_id.as_str(), r.body_marker))
             .collect();
 
+        let mut seen_iec_markers = BTreeMap::<String, String>::new();
         for coupling in &problem.couplings {
             if !coupling.enabled || coupling.kind != CouplingKindIR::InterlayerExchange {
                 continue;
             }
-            let CouplingParametersIR::InterlayerExchange { j1, j2 } = coupling.parameters else {
+            if !coupling.parameters.is_iec() {
                 continue;
             };
             let (
@@ -3206,6 +3288,14 @@ pub fn resolve_fem_mtj_interfaces(
                 &coupling.coupling_id,
             ) {
                 Ok((marker, _flipped)) => {
+                    if let Some(previous) = seen_iec_markers.get(&marker.marker_name) {
+                        errors.push(format!(
+                            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: duplicate interlayer coupling '{}' on marker '{}' already coupled by '{previous}'",
+                            coupling.coupling_id, marker.marker_name
+                        ));
+                        continue;
+                    }
+                    seen_iec_markers.insert(marker.marker_name.clone(), coupling.coupling_id.clone());
                     let plus_obj = match marker.plus_object_id.as_deref() {
                         Some(id) => id,
                         None => {
@@ -3241,9 +3331,17 @@ pub fn resolve_fem_mtj_interfaces(
                         .iter()
                         .map(|p| p.area_m2)
                         .collect::<Vec<_>>();
+                    let (j1, j2, spacer, local_samples) = crate::iec_spacer::coefficients(
+                        problem, coupling, &facet_areas_m2, Some((cert, &marker.marker_name)),
+                        crate::iec_spatial::Interface::Fem {
+                            mesh, minus: &minus_facet_nodes, plus: &plus_facet_nodes,
+                        },
+                    )?;
                     resolved
                         .interlayer_couplings
                         .push(ResolvedFemInterlayerCouplingIR {
+                            local_samples,
+                            spacer,
                             coupling_id: coupling.coupling_id.clone(),
                             marker_name: marker.marker_name.clone(),
                             minus_object_id: marker.minus_object_id.clone(),
@@ -3255,7 +3353,7 @@ pub fn resolve_fem_mtj_interfaces(
                             plus_facet_nodes,
                             facet_areas_m2,
                             j1_j_per_m2: j1,
-                            j2_j_per_m2: j2.unwrap_or(0.0),
+                            j2_j_per_m2: j2,
                             interface_topology_digest: marker.interface_topology_digest.clone(),
                         });
                 }
@@ -3458,6 +3556,21 @@ pub fn resolve_fem_mtj_tunnel_transport(
             )],
         });
     };
+
+    // FEM tunnel transport currently assigns conductivity only to the two
+    // electrode markers. Ignore independent IEC objects outside that domain.
+    for coupling in &problem.couplings {
+        let Some((a, b)) = physical_iec_endpoints(coupling) else { continue };
+        let (Some(a), Some(b)) = (
+            resolve_v3_object_id(problem, cert, a),
+            resolve_v3_object_id(problem, cert, b),
+        ) else { continue };
+        if a == src_obj || a == dst_obj || b == src_obj || b == dst_obj {
+            return Err(PlanError { reasons: vec![unsupported_transport_spacer(
+                &tb.id, &coupling.coupling_id,
+            )] });
+        }
+    }
 
     let (marker, flipped) =
         resolve_v3_pair_interface(cert, src_obj, dst_obj, src_sel, "auto", &tb.id)
@@ -4057,7 +4170,7 @@ mod tests {
     use super::*;
     use crate::plan;
     use fullmag_ir::{
-        BackendTarget, CouplingCapabilityPolicyIR, CouplingIR, CurrentModuleIR,
+        BackendTarget, CouplingCapabilityPolicyIR, CouplingIR, CouplingParametersIR, CurrentModuleIR,
         CurrentTransportModelIR, DiscretizationHintsIR, DynamicsIR, EnergyTermIR,
         ExchangeBiasInterfaceIR, ExecutionMode, ExecutionPrecision, ExternalCircuitIR,
         ExternalCircuitTopologyIR, FdmGridHintsIR, FdmHintsIR, GeometryEntryIR, GeometryIR,
@@ -4068,7 +4181,7 @@ mod tests {
     };
     use std::collections::BTreeMap;
 
-    fn saf_two_layer_problem() -> ProblemIR {
+    pub(super) fn saf_two_layer_problem() -> ProblemIR {
         let mut ir = ProblemIR::bootstrap_example();
         ir.regions = vec![
             RegionIR {
@@ -4204,6 +4317,7 @@ mod tests {
             parameters: CouplingParametersIR::InterlayerExchange {
                 j1: -0.65e-3,
                 j2: Some(-0.05e-3),
+                binding: None,
             },
             capability_policy: CouplingCapabilityPolicyIR::RequireRuntime,
         }];
@@ -4356,7 +4470,7 @@ mod tests {
             .any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)));
     }
 
-    fn mtj_m12_three_layer_problem() -> ProblemIR {
+    pub(super) fn mtj_m12_three_layer_problem() -> ProblemIR {
         let mut ir = saf_two_layer_problem();
         ir.regions.push(RegionIR {
             name: "fl_reg".to_string(),
@@ -4664,6 +4778,7 @@ mod tests {
         assert_eq!(
             thermal_ml.thermal_seed_config,
             Some(fullmag_ir::ThermalSeedConfig {
+                runtime_stream: None,
                 policy: fullmag_ir::SeedPolicy::SystemEntropy,
                 seed: None,
             })
@@ -4860,11 +4975,15 @@ mod tests {
             field_schedule: None,
             schedule_refinements: None,
             adaptive_refinement: None,
+            auto_field_schedule: None,
             minor_loops: None,
             record_electrical: true,
             per_layer_magnetization: true,
             dc_bias_current: 1.0e-3,
             circuit_id: Some("circ".to_string()),
+            bias_field_mT: None,
+            dynamics: None,
+            supervisor: None,
             sampling: SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,
@@ -4984,7 +5103,7 @@ mod tests {
         values[lo] * (1.0 - w) + values[hi] * w
     }
 
-    fn fem_m21_v3_spacer_problem() -> ProblemIR {
+    pub(super) fn fem_m21_v3_spacer_problem() -> ProblemIR {
         let mut ir = saf_two_layer_problem();
         ir.backend_policy.requested_backend = BackendTarget::Fem;
         ir.backend_policy.execution_precision = ExecutionPrecision::Double;
@@ -5085,6 +5204,7 @@ mod tests {
             global_ordinals: (0..13).collect(),
         };
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "fem-m21-v3-tapered".to_string(),
             nodes,
             cells,
@@ -5536,7 +5656,7 @@ mod tests {
         );
     }
 
-    fn fem_m22a_split_pair_fixture() -> (ProblemIR, MeshIR, MixedLayerTopologyCertificateV3IR) {
+    pub(super) fn fem_m22a_split_pair_fixture() -> (ProblemIR, MeshIR, MixedLayerTopologyCertificateV3IR) {
         let mut ir = fem_m21_v3_spacer_problem();
         {
             let domain_asset = ir
@@ -5866,6 +5986,7 @@ mod tests {
             global_ordinals: (0..10).collect(),
         };
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "fem-m22c-split".to_string(),
             nodes,
             cells,
@@ -6263,6 +6384,7 @@ mod tests {
         assert_eq!(
             therm_fem_plan.thermal_seed_config,
             Some(fullmag_ir::ThermalSeedConfig {
+                runtime_stream: None,
                 policy: fullmag_ir::SeedPolicy::SystemEntropy,
                 seed: None,
             })
@@ -6874,11 +6996,15 @@ mod tests {
             field_schedule: None,
             schedule_refinements: None,
             adaptive_refinement: None,
+            auto_field_schedule: None,
             minor_loops: None,
             record_electrical: true,
             per_layer_magnetization: false,
             dc_bias_current: 0.0,
             circuit_id: None,
+            bias_field_mT: None,
+            dynamics: None,
+            supervisor: None,
             sampling: SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,
@@ -7066,5 +7192,43 @@ mod tests {
             "expected {ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}, got {:?}",
             err_thick.reasons
         );
+    }
+}
+
+#[cfg(test)]
+mod rkky_tests;
+
+#[cfg(test)]
+mod tunnel_spacer_tests {
+    use super::*;
+
+    #[test]
+    fn fem_rejects_connected_physical_spacer_but_accepts_disabled_coupling() {
+        let (mut p, mesh, cert) = tests::fem_m22a_split_pair_fixture();
+        let mut coupling = tests::saf_two_layer_problem().couplings.remove(0);
+        coupling.parameters = serde_json::from_value(serde_json::json!({
+            "kind": "interlayer_exchange", "j1": -0.0005, "j2": 0.0,
+            "binding": {"version": "constant_iec.v1", "requested_kind": "rkky",
+                "spacer": {"object_id": "ru", "material": "Ru", "thickness_m": 8.25e-10}}
+        })).unwrap();
+        p.couplings.push(coupling);
+        let err = resolve_fem_mtj_tunnel_transport(&p, &mesh, &cert).unwrap_err();
+        assert!(err.reasons.iter().any(|r| r.contains("metallic_ohmic")));
+        p.couplings.last_mut().unwrap().enabled = false;
+        assert!(resolve_fem_mtj_tunnel_transport(&p, &mesh, &cert).is_ok());
+    }
+
+    #[test]
+    fn only_enabled_physical_iec_spacers_require_transport_qualification() {
+        let mut p = tests::saf_two_layer_problem();
+        assert!(physical_iec_endpoints(&p.couplings[0]).is_none());
+        p.couplings[0].parameters = serde_json::from_value(serde_json::json!({
+            "kind": "interlayer_exchange", "j1": -0.0005, "j2": 0.0,
+            "binding": {"version": "constant_iec.v1", "requested_kind": "rkky",
+                "spacer": {"object_id": "ru", "material": "Ru", "thickness_m": 8.25e-10}}
+        })).unwrap();
+        assert!(physical_iec_endpoints(&p.couplings[0]).is_some());
+        p.couplings[0].enabled = false;
+        assert!(physical_iec_endpoints(&p.couplings[0]).is_none());
     }
 }

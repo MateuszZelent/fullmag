@@ -113,9 +113,20 @@ class NativeContractIntegrationTests(unittest.TestCase):
     def test_nonlinear_gpu_contract_publishes_only_the_selected_suite(self):
         self._assert_native_contract_publication("fem-gpu-nonlinear")
 
+    def test_llg_contract_is_explicit_and_survives_publication(self):
+        for parser, action in ((docker_dev._parser(), "up"), (backend._parser(), "start")):
+            args = parser.parse_args([action, "--native-contract", "llg-cpu-cuda"])
+            self.assertEqual(volume._native_contracts(args.native_contract), ("llg-cpu-cuda",))
+        self._assert_native_contract_publication("llg-cpu-cuda")
+
+    def test_distributed_demag_publishes_only_the_fdm_contract(self):
+        self._assert_native_contract_publication("fdm-distributed-demag-fft")
+
     def _assert_native_contract_publication(self, gate):
         gates = (gate,)
-        binary_path = Path("backends/fem") / native_contracts.CONTRACT_TARGETS[gate]
+        solver = "fdm" if gate == "fdm-distributed-demag-fft" else "fem"
+        binary_path = Path("backends") / solver / native_contracts.CONTRACT_TARGETS[gate]
+        library = f"libfullmag_{solver}.so"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             package = root / "package"
@@ -145,12 +156,12 @@ class NativeContractIntegrationTests(unittest.TestCase):
             native_root = root / "native-build"
             inherited_preparation_root = root / "spoofed-preparation"
             environment = {
-                "FULLMAG_FEM_NATIVE_BUILD_ROOT": str(native_root),
+                f"FULLMAG_{solver.upper()}_NATIVE_BUILD_ROOT": str(native_root),
                 "FULLMAG_INTERNAL_NATIVE_CONTRACTS": "spoofed-selector",
                 "FULLMAG_INTERNAL_NATIVE_CONTRACT_HELPER": "/spoofed/helper.py",
                 "FULLMAG_INTERNAL_NATIVE_CONTRACT_PREPARATION_ROOT": str(inherited_preparation_root),
             }
-            package_library = candidate / native_contracts.PACKAGE_LIBRARY_ARTIFACT_PATH
+            package_library = candidate / f"lib/{library}"
             make_log_bytes = b"mocked canonical Make success\n"
             reports = []
             make_environments = []
@@ -183,7 +194,8 @@ class NativeContractIntegrationTests(unittest.TestCase):
                         path.chmod(0o755)
                 library_root = install_root / "lib"
                 library_root.mkdir(parents=True, exist_ok=True)
-                (library_root / "libfullmag_fdm.so.1").write_bytes(b"FDM package library fixture")
+                (library_root / "libfullmag_fdm.so.0").write_bytes(b"FDM package library fixture")
+                (library_root / "libfullmag_fdm.so").symlink_to("libfullmag_fdm.so.0")
                 (library_root / "libfullmag_postprocess.so").write_bytes(b"postprocess package library fixture")
                 (library_root / "libfullmag_fem.so.0").write_bytes(b"FEM package library fixture")
                 (library_root / "libfullmag_fem.so").symlink_to("libfullmag_fem.so.0")
@@ -192,6 +204,7 @@ class NativeContractIntegrationTests(unittest.TestCase):
 
             def fake_run_contracts(**kwargs):
                 self.assertEqual(kwargs["requested"], gates)
+                self.assertEqual(kwargs["native_build_root"], native_root)
                 self.assertEqual(kwargs["package_root"], candidate)
                 self.assertEqual(
                     kwargs["preparation_root"],
@@ -240,11 +253,11 @@ class NativeContractIntegrationTests(unittest.TestCase):
                             },
                             "libraries": {
                                 "build": {
-                                    "path": native_contracts.BUILD_LIBRARY_RELATIVE_PATH.as_posix(),
+                                    "path": f"backends/{solver}/{library}",
                                     "sha256": library_sha256,
                                 },
                                 "package": {
-                                    "path": native_contracts.PACKAGE_LIBRARY_ARTIFACT_PATH,
+                                    "path": f"lib/{library}",
                                     "sha256": library_sha256,
                                 },
                             },

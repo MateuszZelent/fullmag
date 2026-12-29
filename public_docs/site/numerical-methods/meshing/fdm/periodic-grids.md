@@ -17,17 +17,20 @@ source_of_truth: "FdmPbc, runner resolution, half-spectrum D2Z/R2C cuFFT workspa
 (fdm-periodic-grids-problem-statement)=
 ## Physical problem
 
-`FdmPbc` records periodic local topology and a separate demagnetization policy. `truncated_images` is finite translated-image magnetostatics, not an infinite periodic Green function.
+`FdmPbc` records which axes repeat and how to compute demagnetization. With `truncated_images`, the field sum includes a finite set of translated copies of the unit cell. The number of copies must be checked for convergence.
 
 (fdm-periodic-grids-governing-equations)=
 ## Governing equations
 
 ```{math}
 :label: eq-fdm-periodic-images
-\mathbf H_d(\mathbf r_i)=\sum_{\mathbf n\in\mathcal I}\sum_j\mathcal N(\mathbf r_i-\mathbf r_j-\mathbf n\odot\mathbf L)\mathbf M_j .
+\mathbf H_d(\mathbf r_i)=-\sum_{\mathbf n\in\mathcal I}\sum_j\mathcal N(\mathbf r_i-\mathbf r_j-\mathbf n\odot\mathbf L)\mathbf M_j .
 ```
 
+For target cell $i$, the inner sum adds the field of each source cell $j$. The outer sum repeats that contribution for the image translations $\mathbf n\odot\mathbf L$. Here $\odot$ means componentwise multiplication and $\mathcal N$ is the demagnetizing tensor. The minus sign follows the runtime field convention.
+
 (fdm-periodic-grids-symbols-and-si-units)=
+
 ## Symbols and SI units
 
 | Symbol | Meaning | SI unit |
@@ -83,7 +86,7 @@ Requested intent preserves the coerced Boolean flags, normalized demagnetization
 N_{\mathrm{images}}=\prod_{\alpha\in\{x,y,z\}}(2n_\alpha+1),
 ```
 
-where resolved open-axis counts are zero. Resolution rejects more than 1,000,000 image terms. Validation errors cover non-iterable inputs, failed `bool()`/`int()` conversion, wrong post-coercion lengths, negative converted counts, invalid policy, image-budget overflow, or workspace-budget overflow. Unsupported combinations, including FDM `periodic_airbox_k0` and periodic demag without `truncated_images`, fail closed.
+Here $n_\alpha$ is the number of images on either side along axis $\alpha$. Open axes use zero, so they contribute a factor of one. The planner rejects more than 1,000,000 image terms. Validation errors cover non-iterable inputs, failed `bool()`/`int()` conversion, wrong post-coercion lengths, negative converted counts, invalid policy, image-budget overflow, or workspace-budget overflow. Unsupported combinations, including FDM `periodic_airbox_k0` and periodic demag without `truncated_images`, fail closed.
 
 (fdm-periodic-grids-discrete-realization)=
 ## Discrete realization

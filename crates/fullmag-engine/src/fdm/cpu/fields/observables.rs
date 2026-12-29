@@ -1,6 +1,7 @@
 //! FDM reference field and solver observables for `ExchangeLlgProblem`.
 
 use crate::fdm::cpu::fft::{combine_fields_4, zero_vectors};
+use crate::fdm::FieldTime;
 use crate::vector::{add, max_cross_norm, max_norm};
 use crate::{EffectiveFieldObservables, ExchangeLlgProblem, FftWorkspace, Vector3};
 
@@ -16,7 +17,7 @@ impl ExchangeLlgProblem {
         &self,
         magnetization: &[Vector3],
         ws: &mut FftWorkspace,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) -> EffectiveFieldObservables {
         self.observe_vectors_opt_ws_at_time(magnetization, Some(ws), time_seconds)
     }
@@ -25,8 +26,9 @@ impl ExchangeLlgProblem {
         &self,
         magnetization: &[Vector3],
         ws: Option<&mut FftWorkspace>,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) -> EffectiveFieldObservables {
+        let time_seconds = time_seconds.into();
         let exchange_field = if self.terms.exchange {
             self.exchange_field_from_vectors(magnetization)
         } else {

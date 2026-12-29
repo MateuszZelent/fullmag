@@ -69,14 +69,12 @@ pub fn validate_equilibrium_mechanics_metadata(
             ),
         });
     }
-    if !Path::new(raw_id).is_file() {
-        return Err(RunError {
-            message: format!(
-                "InvalidEquilibriumMechanicalState: coupled FEM magnetoelastic {context} could not \
-                 find equilibrium u0_tensor_id file at '{raw_id}'"
-            ),
-        });
-    }
+    crate::mechanical_equilibrium::validate_safe_artifact_file_path(raw_id, || {
+        format!(
+            "InvalidEquilibriumMechanicalState: coupled FEM magnetoelastic {context} could not \
+             find equilibrium u0_tensor_id file at '{raw_id}'"
+        )
+    })?;
     Ok(raw_id.to_string())
 }
 
@@ -136,11 +134,21 @@ pub(crate) fn load_and_validate_equilibrium_u0(
     context: &str,
 ) -> Result<(Vec<f64>, serde_json::Value), RunError> {
     let path_str = validate_equilibrium_mechanics_metadata(Some(eq), context)?;
-    let raw_bytes = std::fs::read(&path_str).map_err(|err| RunError {
-        message: format!(
-            "InvalidEquilibriumMechanicalState: failed to read equilibrium u0_tensor_id '{path_str}': {err}"
-        ),
-    })?;
+    let max_u0_json_bytes = (expected_parent_nodes as u64)
+        .saturating_mul(128)
+        .saturating_add(256 * 1024)
+        .max(1024 * 1024);
+    let raw_bytes = crate::mechanical_equilibrium::read_validated_artifact_file_bytes(
+        &path_str,
+        max_u0_json_bytes,
+        || {
+            format!(
+                "InvalidEquilibriumMechanicalState: coupled FEM magnetoelastic {context} could not \
+                 find equilibrium u0_tensor_id file at '{path_str}'"
+            )
+        },
+        "equilibrium u0_tensor_id",
+    )?;
     let provenance = crate::mechanical_equilibrium::verify_bytes(eq, &raw_bytes)?;
     let json_val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|err| RunError {
         message: format!(
@@ -939,6 +947,15 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
     if plan.frequencies_hz.values_hz.is_empty() {
         return Err(RunError {
             message: "Coupled FEM frequency_response requires at least one frequency point"
+                .to_string(),
+        });
+    }
+    if matches!(
+        plan.excitation.spatial_profile.as_ref(),
+        Some(profile) if !matches!(profile, fullmag_ir::SpatialRfProfileIR::Uniform)
+    ) {
+        return Err(RunError {
+            message: "Coupled FEM frequency_response currently supports only uniform RF excitation (excitation.spatial_profile must be omitted or uniform); fallback=none"
                 .to_string(),
         });
     }

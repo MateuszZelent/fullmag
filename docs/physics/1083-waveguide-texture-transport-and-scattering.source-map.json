@@ -1,0 +1,218 @@
+{
+  "document": {
+    "path": "docs/physics/1083-waveguide-texture-transport-and-scattering.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "implemented_partial",
+      "reason": "Istnieje referencyjna ewolucja FP64 z RegionalFieldDrive/MaskFieldDrive, strefami tlumiacego alpha oraz estymator GLS analyze_skyrmion_hall_angle_v1. Rzut krzywoliniowy (s, u), rozklad wieloplaszczyznowy T_ba/R_ba i protokol W0-W5 stanowia wdrazany kontrakt CPU FP64."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "implemented_partial",
+      "reason": "Natywna ewolucja CUDA FDM FP64 obsluguje proste i zakrzywione falowody (T0+ w 1060, MaskFieldDrive w 0922); analiza przekrojow sondowych, transportu i sprzezenia zwrotnego wykonuje sie na CPU FP64 bez cichego fallbacku solvera."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented_partial",
+      "reason": "Istnieje dokladny operator przekrojow build_p1_x_cross_section_operator na Tet4 P1 oraz estymator GLS analyze_skyrmion_hall_angle_v1. Rozszerzenie do wieloplaszczyznowego rozpraszania T_ba/R_ba i ukladu wspolporuszajacego W0-W5 stanowi wdrazany kontrakt CPU FP64."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "implemented_partial",
+      "reason": "Natywny solver MFEM/CUDA FP64 publikuje pola czasowe falowodow P1; ekstrakcja przekrojow sondowych, macierz rozpraszania i analiza W0-W5 dzialaja na CPU FP64 z pelnym provenance urzadzenia GPU."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-1083-curvilinear-frenet-coordinates",
+      "symbols": ["R_c", "t_time", "Gamma_wg", "s_arc", "u_off", "n_hat_wg", "v_par", "t_hat_wg", "kappa_wg", "v_perp", "d_edge", "x_bnd", "dOmega_wg", "r_eq"],
+      "sources": ["src-skyrmion", "src-py-transport"]
+    },
+    {
+      "id": "eq-1083-gls-hall-angle-and-depinning",
+      "symbols": ["beta_GLS", "H_lin", "Sigma_R", "Y_R", "theta_SkHE", "v_perp_GLS", "v_par_GLS", "chi2_nu", "nu_dof", "J_depin", "J_pin_max", "J_move_min"],
+      "sources": ["src-hall-gls", "src-py-transport"]
+    },
+    {
+      "id": "eq-1083-multiplane-directional-wave-decomposition",
+      "symbols": ["dm_vec", "r_vec", "t_time", "m_vec", "m_0", "y_tilde_a", "s_p", "omega_ang", "a_plus", "k_a", "s_ref", "a_minus", "P_sw_pm", "v_ga", "Z_a"],
+      "sources": ["src-p1-probe", "src-py-decomp-waves"]
+    },
+    {
+      "id": "eq-1083-scattering-matrix-and-power-balance",
+      "symbols": ["dphi_ba", "omega_ang", "S_ba", "S_ba_0", "tau_g_ba", "T_ba", "P_out_b", "P_in_a", "R_ba", "P_refl_b", "E_bal_a", "b_br", "N_br"],
+      "sources": ["src-p1-probe", "src-py-scattering", "src-api-submit-job"]
+    },
+    {
+      "id": "eq-1083-comoving-backaction-and-sidebands",
+      "symbols": ["xi_rel", "r_vec", "R_c", "t_time", "dm_def", "m_vec", "m_rigid", "dv_par", "v_par_W4", "v_par_W2", "omega_out_l", "omega_in", "l_sb", "Omega_mod"],
+      "sources": ["src-core-energy", "src-skyrmion", "src-py-w0w5", "src-py-comoving", "src-api-submit-job"]
+    }
+  ],
+  "symbols": [
+    {"id": "R_c", "latex": "$\\mathbf{R}_c$", "meaning": "Chwilowe położenie środka rdzenia tekstury w płaszczyźnie toru", "si_unit": "$\\mathrm{m}$"},
+    {"id": "t_time", "latex": "$t$", "meaning": "Czas fizyczny symulacji", "si_unit": "$\\mathrm{s}$"},
+    {"id": "Gamma_wg", "latex": "$\\boldsymbol{\\Gamma}_{\\mathrm{wg}}$", "meaning": "Krzywa gładkiej osi centralnej falowodu", "si_unit": "$\\mathrm{m}$"},
+    {"id": "s_arc", "latex": "$s$", "meaning": "Współrzędna długości łuku wzdłuż osi centralnej falowodu", "si_unit": "$\\mathrm{m}$"},
+    {"id": "u_off", "latex": "$u$", "meaning": "Podpisane odchylenie poprzeczne rdzenia od osi centralnej", "si_unit": "$\\mathrm{m}$"},
+    {"id": "n_hat_wg", "latex": "$\\hat{\\mathbf{n}}_{\\mathrm{wg}}$", "meaning": "Jednostkowy wektor normalny poprzeczny do osi falowodu", "si_unit": "$1$"},
+    {"id": "v_par", "latex": "$v_\\parallel$", "meaning": "Fizyczna składowa prędkości rdzenia styczna do osi falowodu", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "t_hat_wg", "latex": "$\\hat{\\mathbf{t}}_{\\mathrm{wg}}$", "meaning": "Jednostkowy wektor styczny wyznaczający dodatni zwrot falowodu", "si_unit": "$1$"},
+    {"id": "kappa_wg", "latex": "$\\kappa_{\\mathrm{wg}}$", "meaning": "Podpisana krzywizna osi centralnej falowodu", "si_unit": "$\\mathrm{m^{-1}}$"},
+    {"id": "v_perp", "latex": "$v_\\perp$", "meaning": "Fizyczna składowa prędkości rdzenia prostopadła do osi falowodu", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "d_edge", "latex": "$d_{\\mathrm{edge}}$", "meaning": "Prześwit od konturu tekstury do fizycznej krawędzi falowodu", "si_unit": "$\\mathrm{m}$"},
+    {"id": "x_bnd", "latex": "$\\mathbf{x}$", "meaning": "Punkt leżący na fizycznym brzegu domeny falowodu", "si_unit": "$\\mathrm{m}$"},
+    {"id": "dOmega_wg", "latex": "$\\partial\\Omega_{\\mathrm{wg}}$", "meaning": "Fizyczna granica boczna materiału magnetycznego falowodu", "si_unit": "$\\mathrm{m}$"},
+    {"id": "r_eq", "latex": "$r_{\\mathrm{eq}}$", "meaning": "Chwilowy promień równoważny konturu tekstury", "si_unit": "$\\mathrm{m}$"},
+    {"id": "beta_GLS", "latex": "$\\hat{\\boldsymbol{\\beta}}_{\\mathrm{GLS}}$", "meaning": "Wektor wyestymowanych parametrów ruchu liniowego GLS", "si_unit": "$\\mathrm{m}$"},
+    {"id": "H_lin", "latex": "$\\mathbf{H}_{\\mathrm{lin}}$", "meaning": "Macierz projektowa regresji liniowej trajektorii ustalonej", "si_unit": "$1$"},
+    {"id": "Sigma_R", "latex": "$\\boldsymbol{\\Sigma}_R$", "meaning": "Macierz kowariancji niepewności położeń próbkowanych rdzenia", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "Y_R", "latex": "$\\mathbf{Y}_R$", "meaning": "Wektor zaobserwowanych współrzędnych środka rdzenia w oknie GLS", "si_unit": "$\\mathrm{m}$"},
+    {"id": "theta_SkHE", "latex": "$\\theta_{\\mathrm{SkHE}}$", "meaning": "Kwalifikowany wewnętrzny kąt Halla skyrmionu", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "v_perp_GLS", "latex": "$v_{\\perp,\\mathrm{GLS}}$", "meaning": "Wyestymowana metodą GLS składowa prędkości poprzeczna do napędu", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "v_par_GLS", "latex": "$v_{\\parallel,\\mathrm{GLS}}$", "meaning": "Wyestymowana metodą GLS składowa prędkości równoległa do napędu", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "chi2_nu", "latex": "$\\chi^2_\\nu$", "meaning": "Zredukowana statystyka chi-kwadrat dobroci dopasowania GLS", "si_unit": "$1$"},
+    {"id": "nu_dof", "latex": "$\\nu_{\\mathrm{dof}}$", "meaning": "Liczba stopni swobody dopasowania liniowego trajektorii", "si_unit": "$1$"},
+    {"id": "J_depin", "latex": "$J_{\\mathrm{depin}}$", "meaning": "Przedziałowa gęstość prądu progowego odpięcia tekstury", "si_unit": "$\\mathrm{A\\,m^{-2}}$"},
+    {"id": "J_pin_max", "latex": "$J_{\\mathrm{pin},\\max}$", "meaning": "Najwyższa przebadana gęstość prądu bez trwałego odpięcia", "si_unit": "$\\mathrm{A\\,m^{-2}}$"},
+    {"id": "J_move_min", "latex": "$J_{\\mathrm{move},\\min}$", "meaning": "Najniższa przebadana gęstość prądu z potwierdzonym ruchem", "si_unit": "$\\mathrm{A\\,m^{-2}}$"},
+    {"id": "dm_vec", "latex": "$\\delta\\mathbf{m}$", "meaning": "Dynamiczne odchylenie pola magnetyzacji od stanu równowagi", "si_unit": "$1$"},
+    {"id": "r_vec", "latex": "$\\mathbf{r}$", "meaning": "Trójwymiarowy wektor położenia w falowodzie", "si_unit": "$\\mathrm{m}$"},
+    {"id": "m_vec", "latex": "$\\mathbf{m}$", "meaning": "Chwilowy znormalizowany wektor magnetyzacji", "si_unit": "$1$"},
+    {"id": "m_0", "latex": "$\\mathbf{m}_0$", "meaning": "Znormalizowany wektor magnetyzacji stanu odniesienia", "si_unit": "$1$"},
+    {"id": "y_tilde_a", "latex": "$\\tilde{y}_a$", "meaning": "Zespolona amplituda Fouriera $a$-tej gałęzi poprzecznej na sondzie", "si_unit": "$1$"},
+    {"id": "s_p", "latex": "$s_p$", "meaning": "Współrzędna łukowa $p$-tego przekroju pomiarowego sondy", "si_unit": "$\\mathrm{m}$"},
+    {"id": "omega_ang", "latex": "$\\omega$", "meaning": "Częstotliwość kątowa badanej fali spinowej", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "a_plus", "latex": "$a_a^+$", "meaning": "Zespolona amplituda fali biegnącej w kierunku dodatniego strumienia energii", "si_unit": "$1$"},
+    {"id": "k_a", "latex": "$k_a$", "meaning": "Liczba falowa $a$-tej prowadzonej gałęzi falowodowej", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "s_ref", "latex": "$s_{\\mathrm{ref}}$", "meaning": "Współrzędna łukowa płaszczyzny fazowej odniesienia", "si_unit": "$\\mathrm{m}$"},
+    {"id": "a_minus", "latex": "$a_a^-$", "meaning": "Zespolona amplituda fali biegnącej w kierunku ujemnego strumienia energii", "si_unit": "$1$"},
+    {"id": "P_sw_pm", "latex": "$P_{\\mathrm{sw},a}^\\pm$", "meaning": "Kierunkowy strumień mocy fali spinowej w gałęzi $a$", "si_unit": "$\\mathrm{W}$"},
+    {"id": "v_ga", "latex": "$v_{g,a}$", "meaning": "Prędkość grupowa $a$-tej gałęzi falowodowej", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "Z_a", "latex": "$\\mathcal{Z}_a$", "meaning": "Współczynnik gęstości energii na jednostkę długości gałęzi $a$", "si_unit": "$\\mathrm{J\\,m^{-1}}$"},
+    {"id": "dphi_ba", "latex": "$\\Delta\\phi_{ba}$", "meaning": "Wtrącone przesunięcie fazowe rozpraszania względem pustego toru `W1`", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "S_ba", "latex": "$S_{ba}$", "meaning": "Zespolony element macierzy rozpraszania z teksturą w torze", "si_unit": "$1$"},
+    {"id": "S_ba_0", "latex": "$S_{ba}^{(0)}$", "meaning": "Zespolony element transmisji referencyjnej pustego falowodu `W1`", "si_unit": "$1$"},
+    {"id": "tau_g_ba", "latex": "$\\tau_{g,ba}$", "meaning": "Wtrącone opóźnienie grupowe kanału rozpraszania $a \\to b$", "si_unit": "$\\mathrm{s}$"},
+    {"id": "T_ba", "latex": "$T_{ba}$", "meaning": "Współczynnik transmisji mocy z gałęzi $a$ do gałęzi $b$", "si_unit": "$1$"},
+    {"id": "P_out_b", "latex": "$P_{\\mathrm{out},b}^+$", "meaning": "Dodatni transmitowany strumień mocy za teksturą w gałęzi $b$", "si_unit": "$\\mathrm{W}$"},
+    {"id": "P_in_a", "latex": "$P_{\\mathrm{in},a}^+$", "meaning": "Padający strumień mocy przed teksturą w gałęzi $a$", "si_unit": "$\\mathrm{W}$"},
+    {"id": "R_ba", "latex": "$R_{ba}$", "meaning": "Współczynnik odbicia mocy z gałęzi $a$ do gałęzi $b$", "si_unit": "$1$"},
+    {"id": "P_refl_b", "latex": "$P_{\\mathrm{refl},b}^-$", "meaning": "Odbity strumień mocy przed teksturą w gałęzi $b$", "si_unit": "$\\mathrm{W}$"},
+    {"id": "E_bal_a", "latex": "$\\mathcal{E}_{\\mathrm{bal},a}$", "meaning": "Reszta bilansu mocy dla wejściowego kanału falowodowego $a$", "si_unit": "$1$"},
+    {"id": "b_br", "latex": "$b$", "meaning": "Indeks wyjściowej gałęzi poprzecznej falowodu", "si_unit": "$1$"},
+    {"id": "N_br", "latex": "$N_{\\mathrm{br}}$", "meaning": "Liczba uwzględnionych prowadzonych gałęzi poprzecznych", "si_unit": "$1$"},
+    {"id": "xi_rel", "latex": "$\\boldsymbol{\\xi}$", "meaning": "Wektor położenia względnego w układzie współporuszającym się z rdzeniem", "si_unit": "$\\mathrm{m}$"},
+    {"id": "dm_def", "latex": "$\\delta\\mathbf{m}_{\\mathrm{def}}$", "meaning": "Pole wewnętrznej deformacji dynamicznej tekstury po odjęciu translacji", "si_unit": "$1$"},
+    {"id": "m_rigid", "latex": "$\\mathbf{m}_{\\mathrm{rigid}}$", "meaning": "Profil tekstury przesuniętej sztywno bez zmiany kształtu", "si_unit": "$1$"},
+    {"id": "dv_par", "latex": "$\\Delta v_\\parallel$", "meaning": "Przyrost prędkości stycznej rdzenia wywołany oddziaływaniem z falą", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "v_par_W4", "latex": "$v_{\\parallel,\\mathrm{W4}}$", "meaning": "Prędkość styczna swobodnej tekstury z falą spinową w biegu `W4`", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "v_par_W2", "latex": "$v_{\\parallel,\\mathrm{W2}}$", "meaning": "Prędkość styczna kontrolna tekstury bez fali w biegu `W2`", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "omega_out_l", "latex": "$\\omega_{\\mathrm{out},l}$", "meaning": "Częstotliwość kątowa $l$-tego nieelastycznego pasma bocznego", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "omega_in", "latex": "$\\omega_{\\mathrm{in}}$", "meaning": "Częstotliwość kątowa fali padającej na ruchomą teksturę", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "l_sb", "latex": "$l$", "meaning": "Całkowity rząd harmoniczny pasma bocznego modulacji", "si_unit": "$1$"},
+    {"id": "Omega_mod", "latex": "$\\Omega_{\\mathrm{mod}}$", "meaning": "Częstotliwość kątowa wewnętrznej modulacji lub żyrotropii tekstury", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"}
+  ],
+  "sources": [
+    {"id": "src-hall-gls", "path": "crates/fullmag-api/src/analysis/skyrmion_trajectory.rs", "symbol": "analyze_skyrmion_hall_angle_v1", "responsibility": "Kwalifikowany estymator GLS kata Halla skyrmion_hall_angle.v1 z kontrola krawedzi i kowariancji."},
+    {"id": "src-p1-probe", "path": "crates/fullmag-runner/src/spin_wave_sampling.rs", "symbol": "build_p1_x_cross_section_operator", "responsibility": "Dokladny operator calkowania przekrojow poprzecznych x=const na siatce Tet4 P1."},
+    {"id": "src-core-energy", "path": "packages/fullmag-py/src/fullmag/analysis/spatial_fft.py", "symbol": "compute_core_local_energy", "responsibility": "Ruchoma apertura lokalnej energii rdzenia E_core(t)."},
+    {"id": "src-skyrmion", "path": "packages/fullmag-py/src/fullmag/analysis/skyrmion.py", "symbol": "track_skyrmion", "responsibility": "Referencyjne sledzenie polozenia skyrmionu na warstwie FDM.", "evidence_status": "implemented"},
+    {"id": "src-py-transport", "path": "packages/fullmag-py/src/fullmag/analysis/textures/transport.py", "symbol": "project_trajectory_to_waveguide", "responsibility": "Rzut krzywoliniowy Freneta (s, u), kinematyka lukowa (1 - kappa*u)*ds/dt i przeswit brzegowy.", "evidence_status": "implemented"},
+    {"id": "src-py-decomp-waves", "path": "packages/fullmag-py/src/fullmag/analysis/textures/scattering.py", "symbol": "decompose_directional_waves", "responsibility": "Wieloplaszczyznowy rozklad kierunkowy +-k_a ze znakiem strumienia energii i kontrola uwarunkowania.", "evidence_status": "implemented"},
+    {"id": "src-py-scattering", "path": "packages/fullmag-py/src/fullmag/analysis/textures/scattering.py", "symbol": "analyze_waveguide_scattering", "responsibility": "Macierz rozpraszania T_ba, R_ba, przesuniecie fazy, opoznienie grupowe i bilans mocy.", "evidence_status": "implemented"},
+    {"id": "src-py-w0w5", "path": "packages/fullmag-py/src/fullmag/analysis/textures/backaction.py", "symbol": "align_waveguide_control_protocol", "responsibility": "Wyrownanie przyczynowego protokolu W0-W5 wzgledem czasu dotarcia pakietu fali spinowej.", "evidence_status": "implemented"},
+    {"id": "src-py-comoving", "path": "packages/fullmag-py/src/fullmag/analysis/textures/backaction.py", "symbol": "decompose_comoving_core_field", "responsibility": "Dekompozycja deformacji w ukladzie wspolporuszajacym sie bez pozornego breathing.", "evidence_status": "implemented"},
+    {"id": "src-api-submit-job", "path": "crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs", "symbol": "submit_texture_analysis_job", "responsibility": "Endpoint OpenAPI v2 asynchronicznych zadan analizy falowodu i tekstur (/v2/analysis/textures/jobs).", "evidence_status": "implemented"}
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "`RegionalFieldDrive.amplitude_B_T`",
+        "type": "`float`",
+        "default": "`required`",
+        "si_unit": "$\\mathrm{T}$",
+        "validation": "Skończona wartość `amplitude_B_T >= 0.0`",
+        "meaning": "Amplituda indukcji lokalnego wymuszenia fali spinowej",
+        "backend_support": "FDM CPU (ref) / planowanie regionalne (`0920`)",
+        "problem_ir": "`study.field_drives[].amplitude_B_T`"
+      },
+      {
+        "python": "`WaveguideTransportConfig.centerline_points_m`",
+        "type": "`Sequence[tuple[float, float]]`",
+        "default": "`required`",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "Co najmniej 2 punkty o dodatniej długości łuku i $1 - \\kappa_{\\mathrm{wg}}u > 0$",
+        "meaning": "Węzły gładkiej osi centralnej falowodu $\\boldsymbol{\\Gamma}_{\\mathrm{wg}}(s)$",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.transport.centerline_points_m`"
+      },
+      {
+        "python": "`WaveguideTransportConfig.min_edge_clearance_m`",
+        "type": "`float`",
+        "default": "`16.0e-9`",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "`min_edge_clearance_m >= 0.0`",
+        "meaning": "Minimalny dystans od brzegu dla kwalifikacji kąta Halla GLS `skyrmion_hall_angle.v1`",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.transport.min_edge_clearance_m`"
+      },
+      {
+        "python": "`WaveguideScatteringConfig.upstream_probes_s_m`",
+        "type": "`Sequence[float]`",
+        "default": "`required`",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "Ściśle rosnąca lista co najmniej 2 przekrojów przed teksturą",
+        "meaning": "Położenia łukowe przekrojów sondowych po stronie źródła fali",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.scattering.upstream_probes_s_m`"
+      },
+      {
+        "python": "`WaveguideScatteringConfig.downstream_probes_s_m`",
+        "type": "`Sequence[float]`",
+        "default": "`required`",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "Ściśle rosnąca lista co najmniej 2 przekrojów za teksturą",
+        "meaning": "Położenia łukowe przekrojów sondowych po stronie transmisji",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.scattering.downstream_probes_s_m`"
+      },
+      {
+        "python": "`WaveguideScatteringConfig.max_vandermonde_cond`",
+        "type": "`float`",
+        "default": "`25.0`",
+        "si_unit": "$1$",
+        "validation": "`max_vandermonde_cond > 1.0`",
+        "meaning": "Maksymalny dopuszczalny wskaźnik uwarunkowania rozkładu kierunkowego $\\pm k_a$",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.scattering.max_vandermonde_cond`"
+      },
+      {
+        "python": "`WaveguideScatteringConfig.flux_normalized`",
+        "type": "`bool`",
+        "default": "`True`",
+        "si_unit": "$1$",
+        "validation": "Wartość logiczna `bool`",
+        "meaning": "Wymóg normalizacji $T_{ba}, R_{ba}$ dodatnim strumieniem mocy $P_{\\mathrm{sw},a}$",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.scattering.flux_normalized`"
+      },
+      {
+        "python": "`BackactionConfig.comoving_aperture_m`",
+        "type": "`float`",
+        "default": "`45.0e-9`",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "`comoving_aperture_m > 0.0`",
+        "meaning": "Promień okna układu współporuszającego się wokół $\\mathbf{R}_c(t)$",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.backaction.comoving_aperture_m`"
+      }
+    ]
+  }
+}

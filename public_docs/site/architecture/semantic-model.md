@@ -10,9 +10,10 @@ source_of_truth: docs/specs/problem-ir-v0.md
 (public-docs-architecture-semantic-model)=
 # Canonical semantic model
 
-`ProblemIR` describes the physical model and the calculation you requested.
-`ExecutionPlanIR` records how the planner intends to carry it out. The
-{doc}`run record <provenance>` identifies the implementation actually used.
+`ProblemIR` is FullMag's common intermediate representation of the physical
+model and requested calculation. `ExecutionPlanIR` records how the planner
+intends to run it. The {doc}`run record <provenance>` identifies the
+implementation actually used.
 
 ## Core semantic entities
 
@@ -41,8 +42,8 @@ document.
 | `add_floquet_stability` | `floquet_stability` | `orbit_stage_id` identifies a previous orbit |
 | `add_dispersive_nep` | `dispersive_nep` | Frequency range and provider for the elastic response |
 
-The same `kind` can describe different physical questions. For example, the
-two nonlinear orbit calls differ in `regime`, damping and excitation.
+The two nonlinear orbit calls share a `kind`. Check `regime`, damping and
+excitation to distinguish free precession from a driven periodic response.
 See {doc}`../tutorials/eigensolve` for examples.
 
 ## Compare meshes and materials

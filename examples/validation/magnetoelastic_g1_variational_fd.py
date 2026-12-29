@@ -47,6 +47,16 @@ from fullmag.runtime.script_builder import (  # noqa: E402
     render_scene_document_as_script,
 )
 
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
+if __package__:
+    from ._mechanical_run_evidence import require_single_coupled_step
+else:
+    from _mechanical_run_evidence import require_single_coupled_step
+
 GATE_ID = "G1"
 MU0 = 4.0 * math.pi * 1.0e-7
 
@@ -96,6 +106,7 @@ def extract_lane_and_receipt(
     *,
     expected_engine: str,
     expected_device: str,
+    expected_minimizer: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Bind each central-difference sample to its own archived execution."""
     meta_path = out_dir / "metadata.json"
@@ -124,9 +135,13 @@ def extract_lane_and_receipt(
         gpu = prov.get(f"{expected_engine}_gpu_execution_receipt")
         minimizer = prov.get("fem_gpu_minimizer_execution_receipt")
         use_minimizer = expected_engine == "fem" and gpu is None and isinstance(minimizer, dict)
+        if expected_engine == "fem" and expected_minimizer is not None and not use_minimizer:
+            raise AssertionError(f"{out_dir}: missing FEM minimizer receipt")
         if use_minimizer:
+            algorithm = "projected_gradient_bb" if expected_minimizer is None else expected_minimizer
             if (minimizer.get("schema_version") != "fullmag.fem.gpu.minimizer-execution-receipt.v1"
-                    or minimizer.get("algorithm") != "projected_gradient_bb"):
+                    or algorithm not in ("projected_gradient_bb", "nonlinear_cg")
+                    or minimizer.get("algorithm") != algorithm):
                 raise AssertionError(f"{out_dir}: unexpected FEM minimizer identity")
             gpu = minimizer.get("accounting")
         if not isinstance(gpu, dict):
@@ -155,16 +170,18 @@ def extract_lane_and_receipt(
             if gpu.get("requested") != "strict_device" or gpu.get("execution_class") != "device_resident":
                 raise AssertionError(f"{out_dir}: non-device FEM execution")
             if use_minimizer:
-                bb = 1 << 10
-                if (gpu.get("integrator") != "not_used" or not required & bb
-                        or required & ((1 << 11) | (7 << 5)) or not required & (1 << 8)
+                bb, ncg = 1 << 10, 1 << 11
+                minimizer_bit = bb if algorithm == "projected_gradient_bb" else ncg
+                if (gpu.get("integrator") != "not_used" or required & (bb | ncg) != minimizer_bit
+                        or required & (7 << 5) or not required & (1 << 8)
                         or gpu.get("failed_attempt_count") != 0):
                     raise AssertionError(f"{out_dir}: invalid FEM minimizer accounting")
-                if gpu.get("accepted_step_count") == 0:
-                    expected_execution = "cuda_fem_initial_equilibrium"
-                    expected_mask &= ~bb
-                elif not isinstance(gpu.get("accepted_step_count"), int) or gpu["accepted_step_count"] < 1:
+                accepted = gpu.get("accepted_step_count")
+                if type(accepted) is not int or accepted < 0:
                     raise AssertionError(f"{out_dir}: invalid FEM minimizer step count")
+                if accepted == 0:
+                    expected_execution = "cuda_fem_initial_equilibrium"
+                    expected_mask &= ~minimizer_bit
         if (gpu.get("executed") != expected_execution or executed != expected_mask
                 or not executed & coupling_bit or not executed & solve_bits):
             raise AssertionError(f"{out_dir}: missing or invalid executed GPU operator evidence for {lane}")
@@ -329,7 +346,7 @@ def load_field(out_dir: Path, name: str, *, index: int = 0) -> np.ndarray:
             idx = index if index >= 0 else n_frames + index
             default_cc = 6 if name in ("eps", "sigma") else 3
             cc = int(zattrs.get("component_count", default_cc))
-            arr = np.frombuffer((fdir / f"{idx}.0").read_bytes(), dtype="<f8")
+            arr = zarr_row(fdir, idx)
             mat = arr.reshape(-1) if cc == 1 else arr.reshape(-1, cc)
             node_idx = zattrs.get("explicit_node_indices")
             if node_idx is None and isinstance(zattrs.get("layout"), dict):
@@ -636,6 +653,7 @@ def _run_quasistatic_state(
     )
     out_dir = work_dir / f"g1_{tag}_{engine}_{device}.zarr"
     summary, out_dir = run_problem_direct(ir, until_s=dt, out_dir=out_dir)
+    require_single_coupled_step(out_dir, summary, dt)
     execution = extract_lane_and_receipt(out_dir, summary, expected_engine=engine, expected_device=device)
     return execution, out_dir, nodes_arr, tets_list
 

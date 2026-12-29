@@ -299,7 +299,7 @@ export function MicroLabJobs({
   const [sortCol, setSortCol] = useState<WorkloadSortColumn>("updated");
   const [sortDir, setSortDir] = useState<SortDirection>("desc");
   const [sortAnnouncement, setSortAnnouncement] = useState("");
-  const pageSize = compact ? 6 : 25;
+  const pageSize = compact ? 6 : 8;
   const [limit, setLimit] = useState(pageSize);
   const { pick, canCopy, pickerError } = useCopyFolder(queue);
 
@@ -502,7 +502,7 @@ export function MicroLabJobs({
                   setQuery("");
                 }
               }}
-              placeholder="Filter by name, project, Slurm ID, partition…"
+              placeholder="Search jobs, projects or IDs"
               ref={searchRef}
               spellCheck={false}
               type="text"
@@ -525,32 +525,25 @@ export function MicroLabJobs({
             )}
           </InputGroup>
 
-          <div aria-label="Filter by status" className="fm-ml-filters" role="group">
+          <select
+            aria-label="Filter by status"
+            className="fm-ml-status-select"
+            onChange={(event) => {
+              setStatusFilter(event.target.value as StatusFilterId);
+              setLimit(pageSize);
+            }}
+            value={statusFilter}
+          >
             {filterPills.map((pill) => {
-              const count = jobs.filter((row) =>
-                matchesStatusFilter(row, pill.id, transfers),
-              ).length;
+              const count = jobs.filter((row) => matchesStatusFilter(row, pill.id, transfers)).length;
               if (!count && !pill.alwaysShow && statusFilter !== pill.id) return null;
               return (
-                <Button
-                  aria-label={`${pill.label} (${count})`}
-                  aria-pressed={statusFilter === pill.id}
-                  className="fm-ml-filter-pill"
-                  key={pill.id}
-                  onClick={() => {
-                    setStatusFilter(pill.id);
-                    setLimit(pageSize);
-                  }}
-                  size="sm"
-                  type="button"
-                  variant="ghost"
-                >
-                  <span>{pill.label}</span>
-                  <span className="fm-ml-filter-pill__count">{count}</span>
-                </Button>
+                <option key={pill.id} value={pill.id}>
+                  {pill.id === "all" ? "All statuses" : pill.label} ({count})
+                </option>
               );
             })}
-          </div>
+          </select>
         </div>
 
         <div className="fm-ml-toolbar__secondary">
@@ -954,11 +947,12 @@ export function MicroLabJobs({
         </div>
       )}
 
-      {sorted.length > limit && (
+      {sorted.length > 0 && (
         <div className="fm-ml-pagination">
-          <Button onClick={() => setLimit(limit + pageSize)} size="sm" type="button">
-            Show more · {limit} of {sorted.length}
-          </Button>
+          <span role="status">Showing {Math.min(limit, sorted.length)} of {sorted.length} {sorted.length === 1 ? "job" : "jobs"}</span>
+          {sorted.length > limit && (
+            <Button onClick={() => setLimit(limit + pageSize)} size="sm" type="button">Show more</Button>
+          )}
         </div>
       )}
 

@@ -11,7 +11,7 @@ import type { Viewport3DResourceTracker } from "../viewport3dDiagnostics";
 import { sampleViewport3DWireframeEdges, updateViewport3DInteractionWireframe } from "../viewport3dInteractionWireframe";
 import { buildLineIndexGeometry } from "../viewport3dSurfaceEdges";
 
-import { Viewport3DWireframeGestureContext } from "./Viewport3DInteractionWireframe.model";
+import { Viewport3DMeshPreviewContext } from "./Viewport3DInteractionWireframe.model";
 
 export function Viewport3DInteractionWireframe({
   children,
@@ -26,14 +26,20 @@ export function Viewport3DInteractionWireframe({
   surfaceIndices?: Uint32Array | null;
   tracker: Viewport3DResourceTracker;
 }) {
-  const gesture = useContext(Viewport3DWireframeGestureContext);
+  const preview = useContext(Viewport3DMeshPreviewContext);
+  const previewEnabled = preview?.enabled === true;
   const line = useRef<LineSegments>(null);
   const invalidate = useBatchedInvalidate();
   const uploadManager = useMemo(() => createViewport3DGpuUploadManager({ policy: { targetFrameBudgetMs: 3 } }), []);
   useEffect(() => () => uploadManager.dispose(), [uploadManager]);
   const indices = useMemo(
-    () => sampleViewport3DWireframeEdges(surfaceIndices?.length ? surfaceIndices : geometry.getIndex()?.array),
-    [geometry, surfaceIndices],
+    () => {
+      if (!previewEnabled) return null;
+      const full = geometry.getIndex()?.array;
+      const sampled = sampleViewport3DWireframeEdges(surfaceIndices?.length ? surfaceIndices : full);
+      return sampled === full ? null : sampled;
+    },
+    [geometry, previewEnabled, surfaceIndices],
   );
   const createGeometry = useCallback(() => {
     const positions = geometry.getAttribute("position")?.array;
@@ -42,7 +48,7 @@ export function Viewport3DInteractionWireframe({
   const interactionGeometry = useViewport3DGeometryUpload({
     createGeometry,
     dirtyReason: "mesh-part-wireframe",
-    enabled: Boolean(gesture && indices?.length),
+    enabled: Boolean(indices?.length),
     estimatedBytes: indices?.byteLength ?? 0,
     invalidate,
     itemCount: indices?.length ?? 0,
@@ -51,7 +57,9 @@ export function Viewport3DInteractionWireframe({
     tracker,
     uploadManager,
   });
-  useFrame(() => updateViewport3DInteractionWireframe(line.current, geometry, interactionGeometry, gesture));
+  useFrame(() => updateViewport3DInteractionWireframe(
+    line.current, geometry, interactionGeometry, previewEnabled && preview.simplified.current,
+  ));
 
   return <lineSegments ref={line} geometry={geometry} renderOrder={renderOrder}
     userData={{ viewportInteractionWireframe: true, fullGeometry: geometry.uuid, interactionGeometry: interactionGeometry?.uuid ?? null }}>

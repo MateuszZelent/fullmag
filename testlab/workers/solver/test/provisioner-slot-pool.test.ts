@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -12,14 +13,21 @@ import { createPortalServer, dispatchFastRpcToProvisioner } from "@testlab/api";
 import { TestLabStore } from "@testlab/orchestration";
 import { RefcountedNetworkRegistry } from "../../../adapters/fullmag-provisioner/network-attachments.mjs";
 import {
+  confirmSolverResult,
+  createPortalClient,
   createProvisionerDispatcher,
+  resetSlotBackendSessions,
+  resolveSlotIdleTtlMs,
   runConcurrentProvisionerLoops,
 } from "../../../adapters/fullmag-provisioner/server.mjs";
 import {
+  DEFAULT_IDLE_TTL_MS,
   SlotPoolManager,
   defaultDiskProbe,
   defaultExecCommand,
   parseDfPkOutput,
+  sanitizeBuildLogLine,
+  startSlotContainerLogTailer,
 } from "../../../adapters/fullmag-provisioner/slot-pool.mjs";
 
 const slotDigest = "1234567890abcdef";
@@ -695,9 +703,9 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
       dockerExec: async (args: string[]) => {
         dockerNetCalls.push(args);
         if (args[0] === "network" && args[1] === "connect") {
-          attachedInDocker.add(`${args[3]}@${args[2]}`);
+          attachedInDocker.add(`${args[args.length - 1]}@${args[args.length - 2]}`);
         } else if (args[0] === "network" && args[1] === "disconnect") {
-          attachedInDocker.delete(`${args[3]}@${args[2]}`);
+          attachedInDocker.delete(`${args[args.length - 1]}@${args[args.length - 2]}`);
         } else if (args[0] === "network" && args[1] === "inspect") {
           const netName = args[2];
           const containers: Record<string, { Name: string }> = {};
@@ -1002,8 +1010,11 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
     try {
       const entry = "adapters/fullmag-provisioner/server.mjs";
       for (const file of [
-        entry, "adapters/fullmag-provisioner/network-attachments.mjs",
-        "adapters/fullmag-provisioner/slot-pool.mjs", "workers/common/src/gpu-visibility.mjs",
+        entry,
+        "adapters/fullmag-provisioner/build-inventory.mjs",
+        "adapters/fullmag-provisioner/network-attachments.mjs",
+        "adapters/fullmag-provisioner/slot-pool.mjs",
+        "workers/common/src/gpu-visibility.mjs",
       ]) {
         const destination = path.join(repo, "testlab", file);
         mkdirSync(path.dirname(destination), { recursive: true });
@@ -1248,6 +1259,807 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
       await new Promise<void>((resolve) => server.close(() => resolve()));
       store.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("executes LATE_UI_CHECKOUT cleanup preserving warm frontend slot and refuses to release recorder or concurrently leased slots", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-late-ui-cleanup-"));
+    const mainRepo = path.join(dir, "fullmag");
+    const dbPath = path.join(dir, "hub.sqlite");
+    const artifactsDir = path.join(dir, "artifacts");
+    const stateFile = path.join(dir, "network-attachments.json");
+    mkdirSync(mainRepo, { recursive: true });
+    mkdirSync(artifactsDir, { recursive: true });
+    writeFileSync(path.join(mainRepo, "README.md"), "repo\n");
+    execFileSync("git", ["init", "-b", "master"], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@fullmag.local"], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["add", "."], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: mainRepo, stdio: "ignore" });
+    const shaUi = execFileSync("git", ["rev-parse", "HEAD"], { cwd: mainRepo, encoding: "utf8" }).trim();
+
+    const store = new TestLabStore({ dbPath, artifactsDir });
+    const server = createPortalServer({ store, provisionerToken: "prov-tok" });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const abortController = new AbortController();
+    let loopsPromise: Promise<void> | undefined;
+
+    try {
+      const resetCalls: string[] = [];
+      const execStub = async (bin: string, args: string[]) => {
+        if (bin === "python3" && args.includes("scripts/fullmag_storage.py")) {
+          return { exitCode: 0, stdout: storageReply(args), stderr: "" };
+        }
+        if (bin === "python3" && args.includes("scripts/docker_dev.py")) {
+          return { exitCode: 0, stdout: "ok", stderr: "" };
+        }
+        if (bin === "docker") {
+          if (args[0] === "exec") return { exitCode: 0, stdout: "CLEAN", stderr: "" };
+          if (args[0] === "network") return { exitCode: 0, stdout: "", stderr: "" };
+          if (args[0] === "ps") return { exitCode: 0, stdout: "", stderr: "" };
+          return { exitCode: 0, stdout: "[]", stderr: "" };
+        }
+        if (bin === "git") return defaultExecCommand(bin, args);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      };
+
+      const pool = new SlotPoolManager({
+        mainRepo,
+        projectRoot: dir,
+        nodeId: "eos",
+        maxSlots: 2,
+        execCommand: execStub,
+        diskProbe: async () => ({ freeBytes: 200 * 1024 ** 3, usedPct: 10 }),
+        checkReadiness: async ({ composeProject }) => ({
+          cleanGit: true,
+          backendCommitSha: shaUi,
+          frontendHttpOk: true,
+          backendApiUrl: `http://${composeProject}-backend-1:8081`,
+          frontendUrl: `http://${composeProject}-frontend-1:8080`,
+        }),
+        resetSession: async ({ slotId }) => {
+          resetCalls.push(slotId);
+        },
+      });
+
+      const netReg = new RefcountedNetworkRegistry({
+        stateFile,
+        dockerExec: async (args: string[]) => {
+          if (args[0] === "network" && args[1] === "inspect") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                {
+                  Name: args[2],
+                  Containers: {
+                    c1: { Name: "/testlab-runner-ui-1" },
+                  },
+                },
+              ]),
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+
+      // Acquire slot 1 for a UI attempt that will later be abandoned and cleaned via LATE_UI_CHECKOUT.
+      const lease1 = await pool.acquireSlot({ attemptId: "att_late_ui_1", commitSha: shaUi, needsUi: true });
+      assert.equal(lease1.slotId, "valid-slot-1");
+      await netReg.attach("testlab-runner-ui-1", `${lease1.composeProject}_fullmag`, "att_late_ui_1");
+
+      // Acquire slot 2 for an active recorder session (no attemptId).
+      const leaseRec = await pool.acquireSlot({
+        attemptId: null,
+        recorderSessionId: "rec_active_1",
+        commitSha: shaUi,
+        needsUi: true,
+      });
+      assert.equal(leaseRec.slotId, "valid-slot-2");
+
+      // Direct SlotPoolManager guard: releaseSlot without matching recorderSessionId must throw SLOT_LEASE_MISMATCH.
+      await assert.rejects(
+        () => pool.releaseSlot({ slotId: "valid-slot-2", attemptId: "att_stale_ui", recorderSessionId: null }),
+        (err: any) => err?.code === "SLOT_LEASE_MISMATCH",
+      );
+      assert.equal(pool.getSlot("valid-slot-2")?.state, "leased");
+      assert.equal(pool.getSlot("valid-slot-2")?.leased_recorder_session_id, "rec_active_1");
+
+      loopsPromise = runConcurrentProvisionerLoops({
+        portalUrl: baseUrl,
+        token: "prov-tok",
+        nodeId: "eos",
+        mainRepo,
+        maxSlots: 2,
+        slotPool: pool,
+        networkRegistry: netReg,
+        execCommand: execStub,
+        runnerUiContainer: "testlab-runner-ui-1",
+        runnerSolverContainer: "testlab-runner-solver-1",
+        pollIdleMs: 25,
+        signal: abortController.signal,
+      });
+
+      const waitForJob = async (jobId: string) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const rec = store.getProvisionJob(jobId);
+          if (rec?.status === "completed" || rec?.status === "failed") return rec;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return store.getProvisionJob(jobId);
+      };
+
+      // 1. Late UI cleanup matching the abandoned attempt releases valid-slot-1 cleanly to warm_idle (frontend_ready=true).
+      const lateUiJob = store.enqueueProvisionJob({
+        node_id: "eos",
+        lane: "cleanup",
+        slot_id: "valid-slot-1",
+        requested_commit_sha: shaUi,
+        payload: {
+          mode: "cleanup",
+          reason: "LATE_UI_CHECKOUT",
+          ephemeral_attempt_id: "att_late_ui_1",
+          worker_id: "runner-ui-orion",
+          checkout_id: "valid-slot-1",
+          needs_frontend: true,
+          backend_container: `${lease1.composeProject}-backend-1`,
+          ephemeral_dir: "/tmp/testlab-ephemeral-att_late_ui_1",
+          attached_network: `${lease1.composeProject}_fullmag`,
+          attached_container: "testlab-runner-ui-1",
+        },
+      });
+      const lateDone = await waitForJob(lateUiJob.job_id);
+      assert.equal(lateDone?.status, "completed");
+      assert.equal(pool.getSlot("valid-slot-1")?.state, "warm_idle");
+      assert.equal(pool.getSlot("valid-slot-1")?.frontend_ready, true);
+      assert.equal(pool.getSlot("valid-slot-1")?.leased_attempt_id, null);
+      assert.deepEqual(resetCalls, ["valid-slot-1"]);
+
+      // 2. A stale LATE_UI_CHECKOUT referencing slot 2 (now leased to rec_active_1) must NOT release the recorder slot.
+      const staleRecorderJob = store.enqueueProvisionJob({
+        node_id: "eos",
+        lane: "cleanup",
+        slot_id: "valid-slot-2",
+        requested_commit_sha: shaUi,
+        payload: {
+          mode: "cleanup",
+          reason: "LATE_UI_CHECKOUT",
+          ephemeral_attempt_id: "att_stale_ui_2",
+          worker_id: "runner-ui-orion",
+          checkout_id: "valid-slot-2",
+          needs_frontend: true,
+          backend_container: `${leaseRec.composeProject}-backend-1`,
+          ephemeral_dir: "/tmp/testlab-ephemeral-att_stale_ui_2",
+          attached_network: `${leaseRec.composeProject}_fullmag`,
+          attached_container: "testlab-runner-ui-1",
+        },
+      });
+      const staleRecDone = await waitForJob(staleRecorderJob.job_id);
+      assert.equal(staleRecDone?.status, "completed");
+      assert.equal(pool.getSlot("valid-slot-2")?.state, "leased");
+      assert.equal(pool.getSlot("valid-slot-2")?.leased_recorder_session_id, "rec_active_1");
+
+      // 3. Re-acquire slot 1 for a newer attempt without calling attemptToSlot manually;
+      //    a stale LATE_UI_CHECKOUT for an older attempt must NOT release the newer attempt's lease.
+      const leaseNew = await pool.acquireSlot({ attemptId: "att_newer_ui_3", commitSha: shaUi, needsUi: true });
+      assert.equal(leaseNew.slotId, "valid-slot-1");
+      const staleNewJob = store.enqueueProvisionJob({
+        node_id: "eos",
+        lane: "cleanup",
+        slot_id: "valid-slot-1",
+        requested_commit_sha: shaUi,
+        payload: {
+          mode: "cleanup",
+          reason: "LATE_UI_CHECKOUT",
+          ephemeral_attempt_id: "att_stale_ui_old",
+          worker_id: "runner-ui-orion",
+          checkout_id: "valid-slot-1",
+          needs_frontend: true,
+          backend_container: `${lease1.composeProject}-backend-1`,
+          ephemeral_dir: "/tmp/testlab-ephemeral-att_stale_ui_old",
+          attached_network: `${lease1.composeProject}_fullmag`,
+          attached_container: "testlab-runner-ui-1",
+        },
+      });
+      const staleNewDone = await waitForJob(staleNewJob.job_id);
+      assert.equal(staleNewDone?.status, "completed");
+      assert.equal(pool.getSlot("valid-slot-1")?.state, "leased");
+      assert.equal(pool.getSlot("valid-slot-1")?.leased_attempt_id, "att_newer_ui_3");
+
+      abortController.abort();
+      await loopsPromise;
+    } finally {
+      abortController.abort();
+      await loopsPromise?.catch(() => {});
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("attaches runner containers with --gw-priority -1 to prevent default gateway hijacking and falls back on legacy Docker CLI", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-net-gwprio-"));
+    try {
+      const modernCalls: string[][] = [];
+      const modern = new RefcountedNetworkRegistry({
+        stateFile: path.join(dir, "modern.json"),
+        dockerExec: async (args: string[]) => {
+          modernCalls.push(args);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      const res = await modern.attach(
+        "fullmagvalid-remote-runner-runner-ui-1",
+        "fullmag-worktree-valid-slot-1_default",
+        "att_gw_1",
+      );
+      assert.equal(res.connectedNow, true);
+      assert.deepEqual(modernCalls, [
+        [
+          "network",
+          "connect",
+          "--gw-priority",
+          "-1",
+          "fullmag-worktree-valid-slot-1_default",
+          "fullmagvalid-remote-runner-runner-ui-1",
+        ],
+      ]);
+
+      const legacyCalls: string[][] = [];
+      const legacy = new RefcountedNetworkRegistry({
+        stateFile: path.join(dir, "legacy.json"),
+        dockerExec: async (args: string[]) => {
+          legacyCalls.push(args);
+          if (args.includes("--gw-priority")) {
+            return { exitCode: 125, stdout: "", stderr: "unknown flag: --gw-priority" };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      const legacyRes = await legacy.attach(
+        "fullmagvalid-remote-runner-runner-ui-1",
+        "fullmag-worktree-valid-slot-2_default",
+        "att_gw_2",
+      );
+      assert.equal(legacyRes.connectedNow, true);
+      assert.deepEqual(legacyCalls, [
+        [
+          "network",
+          "connect",
+          "--gw-priority",
+          "-1",
+          "fullmag-worktree-valid-slot-2_default",
+          "fullmagvalid-remote-runner-runner-ui-1",
+        ],
+        [
+          "network",
+          "connect",
+          "fullmag-worktree-valid-slot-2_default",
+          "fullmagvalid-remote-runner-runner-ui-1",
+        ],
+      ]);
+
+      const oldDaemonCalls: string[][] = [];
+      const oldDaemon = new RefcountedNetworkRegistry({
+        stateFile: path.join(dir, "old-daemon.json"),
+        dockerExec: async (args: string[]) => {
+          oldDaemonCalls.push(args);
+          if (args.includes("--gw-priority")) {
+            return {
+              exitCode: 1,
+              stdout: "",
+              stderr: '"--gw-priority" requires API version 1.48, but the Docker daemon API version is 1.47',
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      const oldDaemonRes = await oldDaemon.attach(
+        "fullmagvalid-remote-runner-runner-ui-1",
+        "fullmag-worktree-valid-slot-3_default",
+        "att_gw_3",
+      );
+      assert.equal(oldDaemonRes.connectedNow, true);
+      assert.equal(oldDaemonCalls.length, 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries transient post-attempt frontend readiness blips in releaseSlot without evicting healthy slots, but evicts dirty worktrees immediately", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-release-retry-"));
+    const mainRepo = path.join(dir, "fullmag");
+    const sha = "a".repeat(40);
+    let releasePhase = false;
+    let releaseProbes = 0;
+    let dirtyMode = false;
+    let mismatchMode = false;
+
+    const pool = new SlotPoolManager({
+      mainRepo,
+      projectRoot: dir,
+      nodeId: "eos",
+      maxSlots: 2,
+      releaseProbeRetries: 3,
+      releaseProbeRetryDelayMs: 0,
+      diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
+      execCommand: async (_bin: string, args: string[]) => ({
+        exitCode: 0,
+        stdout: storageReply(args),
+        stderr: "",
+      }),
+      checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => {
+        if (!releasePhase) {
+          return { cleanGit: true, backendCommitSha: commitSha, frontendHttpOk: needsUi };
+        }
+        releaseProbes += 1;
+        if (dirtyMode) {
+          return { cleanGit: false, backendCommitSha: commitSha, frontendHttpOk: false };
+        }
+        if (mismatchMode) {
+          return { cleanGit: true, backendCommitSha: "b".repeat(40), frontendHttpOk: true };
+        }
+        // Fail first 2 release probes transiently (simulating busy Next.js dev server), succeed on 3rd.
+        return {
+          cleanGit: true,
+          backendCommitSha: commitSha,
+          frontendHttpOk: releaseProbes >= 3,
+        };
+      },
+    });
+
+    try {
+      await pool.acquireSlot({ attemptId: "att-rel-1", commitSha: sha, needsUi: true });
+      releasePhase = true;
+      const released = await pool.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-rel-1" });
+      assert.equal(released.state, "warm_idle");
+      assert.equal(released.frontend_ready, true);
+      assert.equal(releaseProbes, 3);
+
+      // Re-acquire and verify a dirty git worktree fails fast on probe 1 without retrying.
+      releasePhase = false;
+      await pool.acquireSlot({ attemptId: "att-rel-2", commitSha: sha, needsUi: true });
+      releasePhase = true;
+      releaseProbes = 0;
+      dirtyMode = true;
+      const evicted = await pool.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-rel-2" });
+      assert.equal(evicted.state, "empty");
+      assert.equal(releaseProbes, 1);
+
+      // Re-acquire and verify a deterministic backend commit mismatch fails fast on probe 1 without retrying.
+      releasePhase = false;
+      dirtyMode = false;
+      await pool.acquireSlot({ attemptId: "att-rel-3", commitSha: sha, needsUi: true });
+      releasePhase = true;
+      releaseProbes = 0;
+      mismatchMode = true;
+      const mismatched = await pool.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-rel-3" });
+      assert.equal(mismatched.state, "empty");
+      assert.equal(releaseProbes, 1);
+
+      // Verify transient git status timeout (exitCode 124 -> cleanGit=false, dirtyGit=false) retries in default readiness probe
+      // and retains the healthy warm_idle slot instead of evicting on probe 1.
+      let gitStatusCalls = 0;
+      const poolGitTimeout = new SlotPoolManager({
+        mainRepo,
+        projectRoot: dir,
+        nodeId: "eos",
+        maxSlots: 2,
+        releaseProbeRetries: 3,
+        releaseProbeRetryDelayMs: 0,
+        diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
+        execCommand: async (bin: string, args: string[]) => {
+          if (bin === "git" && args.includes("status")) {
+            gitStatusCalls += 1;
+            if (gitStatusCalls === 2) {
+              // Simulate transient timeout during first releaseSlot probe (call 1 was acquireSlot)
+              return { exitCode: 124, stdout: "", stderr: "timed out" };
+            }
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          if (bin === "git" && args.includes("rev-parse")) {
+            return { exitCode: 0, stdout: `${sha}\n`, stderr: "" };
+          }
+          if (bin === "docker" && args[0] === "exec") {
+            if (args.some((a) => a.includes("openapi.json"))) {
+              return { exitCode: 0, stdout: `${sha}\n`, stderr: "" };
+            }
+            return { exitCode: 0, stdout: "307\n", stderr: "" };
+          }
+          return { exitCode: 0, stdout: storageReply(args), stderr: "" };
+        },
+      });
+      await poolGitTimeout.acquireSlot({ attemptId: "att-git-to", commitSha: sha, needsUi: true });
+      const recovered = await poolGitTimeout.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-git-to" });
+      assert.equal(recovered.state, "warm_idle");
+      assert.equal(recovered.frontend_ready, true);
+      assert.ok(gitStatusCalls >= 3, `Expected retry after transient git status timeout, got ${gitStatusCalls} calls`);
+
+      // Verify genuinely dirty git status (exitCode 0 + modified file output) via default readiness probe
+      // evicts immediately on probe 1 without retrying.
+      let dirtyGitStatusCalls = 0;
+      const poolGitDirty = new SlotPoolManager({
+        mainRepo,
+        projectRoot: dir,
+        nodeId: "eos",
+        maxSlots: 2,
+        releaseProbeRetries: 3,
+        releaseProbeRetryDelayMs: 0,
+        diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
+        execCommand: async (bin: string, args: string[]) => {
+          if (bin === "git" && args.includes("status")) {
+            dirtyGitStatusCalls += 1;
+            if (dirtyGitStatusCalls >= 2) {
+              return { exitCode: 0, stdout: " M crates/fullmag-fem/src/lib.rs\n", stderr: "" };
+            }
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          if (bin === "git" && args.includes("rev-parse")) {
+            return { exitCode: 0, stdout: `${sha}\n`, stderr: "" };
+          }
+          if (bin === "docker" && args[0] === "exec") {
+            if (args.some((a) => a.includes("openapi.json"))) {
+              return { exitCode: 0, stdout: `${sha}\n`, stderr: "" };
+            }
+            return { exitCode: 0, stdout: "307\n", stderr: "" };
+          }
+          return { exitCode: 0, stdout: storageReply(args), stderr: "" };
+        },
+      });
+      await poolGitDirty.acquireSlot({ attemptId: "att-git-dirty", commitSha: sha, needsUi: true });
+      const evictedDirty = await poolGitDirty.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-git-dirty" });
+      assert.equal(evictedDirty.state, "empty");
+      assert.equal(dirtyGitStatusCalls, 2, "Expected immediate eviction on probe 1 without extra git status retries");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("createPortalClient respects caller AbortSignal without cutting it short, and confirmSolverResult retries TimeoutError", async () => {
+    let fetchCalls = 0;
+    const portalRequest = createPortalClient({
+      portalUrl: "http://hub.invalid",
+      token: "tok",
+      defaultTimeoutMs: 40,
+      fetchImpl: async (_url: string, init?: RequestInit) => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          // Wait longer than defaultTimeoutMs (40ms): caller's 60s signal must NOT be aborted by defaultTimeoutMs!
+          await new Promise((r) => setTimeout(r, 80));
+          assert.equal(init?.signal?.aborted, false, "defaultTimeoutMs must not override caller-supplied signal");
+          throw new DOMException("transient timeout", "TimeoutError");
+        }
+        return new Response(
+          JSON.stringify({ ok: true, job: { job_id: "job-confirm-1", status: "completed" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    await confirmSolverResult(portalRequest, "job-confirm-1", { status: "ready" });
+    assert.equal(fetchCalls, 2);
+
+    // Without a caller signal, defaultTimeoutMs (40ms) DOES abort hung requests.
+    const hungClient = createPortalClient({
+      portalUrl: "http://hub.invalid",
+      token: "tok",
+      defaultTimeoutMs: 40,
+      fetchImpl: async (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        }),
+    });
+    await assert.rejects(
+      () => hungClient("/api/provisioner/slots/sync", {}),
+      (err: unknown) => err instanceof Error && err.name === "TimeoutError",
+    );
+  });
+
+  it("defaults warm slot idle TTL to 8 hours and parses bounded env overrides cleanly", () => {
+    assert.equal(DEFAULT_IDLE_TTL_MS, 8 * 60 * 60 * 1000);
+    assert.equal(resolveSlotIdleTtlMs({}), undefined);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "14400" }), 14_400_000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "10" }), 60_000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "9999999" }), 7 * 24 * 3600 * 1000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "not-a-number" }), undefined);
+    assert.equal(resolveSlotIdleTtlMs({ idleTtlMs: 90_000, envIdleTtlS: "3600" }), 90_000);
+  });
+
+  it("defaultExecCommand streams stdout and stderr lines incrementally via onLine without losing trailing partial lines", async () => {
+    const streamed: Array<{ stream: string; line: string }> = [];
+    const res = await defaultExecCommand(
+      process.execPath,
+      [
+        "-e",
+        [
+          "process.stdout.write('part1-');",
+          "setTimeout(() => {",
+          "  process.stdout.write('part2\\nline-two\\ntrailing-no-nl');",
+          "  process.stderr.write('err-line-1\\nerr-tail');",
+          "}, 15);",
+        ].join("\n"),
+      ],
+      {
+        onLine: (line: string, stream: "stdout" | "stderr") => {
+          streamed.push({ stream, line });
+        },
+      },
+    );
+    assert.equal(res.exitCode, 0);
+    assert.deepEqual(
+      streamed.filter((entry) => entry.stream === "stdout").map((entry) => entry.line),
+      ["part1-part2", "line-two", "trailing-no-nl"],
+    );
+    assert.deepEqual(
+      streamed.filter((entry) => entry.stream === "stderr").map((entry) => entry.line),
+      ["err-line-1", "err-tail"],
+    );
+  });
+
+  it("sanitizeBuildLogLine strips ANSI escapes, keeps latest carriage-return update, and caps overly long lines", () => {
+    assert.equal(sanitizeBuildLogLine("\x1b[32mCompiling\x1b[0m fullmag-core"), "Compiling fullmag-core");
+    assert.equal(sanitizeBuildLogLine("Progress 10%\rProgress 80%\r"), "Progress 80%");
+    assert.equal(sanitizeBuildLogLine("   \r\x1b[0m  "), "");
+    const capped = sanitizeBuildLogLine("x".repeat(1200));
+    assert.equal(capped.length, 1000);
+    assert.ok(capped.endsWith("…"));
+  });
+
+  it("startSlotContainerLogTailer tails backend/frontend containers, retries after No such container, throttles pnpm spam, emits heartbeats, and terminates children on stop()", async () => {
+    type FakeChild = EventEmitter & {
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+      killedSignals: string[];
+      kill: (sig?: string) => boolean;
+    };
+    const makeFakeChild = (): FakeChild => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        killedSignals: [] as string[],
+        kill(sig = "SIGTERM") {
+          child.killedSignals.push(sig);
+          child.emit("close", 0);
+          return true;
+        },
+      });
+      return child;
+    };
+
+    const spawned: Array<{ name: string; child: FakeChild }> = [];
+    const logs: Array<{ line: string; stream: string }> = [];
+    let fakeNow = Date.parse("2026-12-19T08:00:00.000Z");
+
+    const tailer = startSlotContainerLogTailer({
+      composeProject: "fullmag-worktree-valid-slot-2-abc",
+      needsUi: true,
+      sinceIso: "2026-12-19T08:00:00.000Z",
+      pollIntervalMs: 30,
+      heartbeatIntervalMs: 60,
+      pnpmThrottleMs: 10_000,
+      now: () => fakeNow,
+      onLog: (line: string, stream = "build") => {
+        logs.push({ line, stream });
+      },
+      spawnImpl: ((_bin: string, args: string[]) => {
+        const name = args[args.length - 1] ?? "";
+        const child = makeFakeChild();
+        spawned.push({ name, child });
+        return child;
+      }) as unknown as typeof import("node:child_process").spawn,
+    });
+
+    try {
+      assert.equal(spawned.length, 2);
+      const firstBackend = spawned.find((s) => s.name.endsWith("-backend-1"))!.child;
+      const firstFrontend = spawned.find((s) => s.name.endsWith("-frontend-1"))!.child;
+
+      // Backend container doesn't exist yet -> daemon error must be suppressed and retried on next poll.
+      firstBackend.stderr.emit(
+        "data",
+        Buffer.from("Error response from daemon: No such container: fullmag-worktree-valid-slot-2-abc-backend-1\n"),
+      );
+      firstBackend.emit("close", 1);
+
+      // Frontend prints noisy pnpm progress bars (including workspace-prefixed lines) -> second one within 10s must be throttled.
+      firstFrontend.stdout.emit("data", Buffer.from("../..                                    | Progress: resolved 749, reused 1, downloaded 0, added 0\n"));
+      fakeNow += 2_000;
+      firstFrontend.stdout.emit("data", Buffer.from("../..                                    | Progress: resolved 749, reused 2, downloaded 0, added 0\n"));
+      firstFrontend.stdout.emit("data", Buffer.from("\x1b[32m▲ Next.js 15.0\x1b[0m\n"));
+
+      // Wait for poll retry to re-attach backend container.
+      await new Promise((r) => setTimeout(r, 45));
+      const backendAttachments = spawned.filter((s) => s.name.endsWith("-backend-1"));
+      assert.ok(backendAttachments.length >= 2, "Expected tailer to retry attaching backend container");
+      const activeBackend = backendAttachments[backendAttachments.length - 1]!.child;
+      activeBackend.stderr.emit("data", Buffer.from("backend-dev: phase=sync state=start files=13961\n"));
+      activeBackend.stderr.emit("data", Buffer.from("   Compiling fullmag-core v0.1.0\n"));
+
+      // Advance fake clock past heartbeat threshold and let heartbeat interval fire.
+      fakeNow += 35_000;
+      await new Promise((r) => setTimeout(r, 80));
+
+      const lines = logs.map((l) => l.line);
+      assert.equal(lines.some((l) => l.includes("No such container")), false);
+      assert.ok(lines.includes("[FRONTEND] ../..                                    | Progress: resolved 749, reused 1, downloaded 0, added 0"));
+      assert.equal(lines.includes("[FRONTEND] ../..                                    | Progress: resolved 749, reused 2, downloaded 0, added 0"), false);
+      assert.ok(lines.includes("[FRONTEND] ▲ Next.js 15.0"));
+      assert.ok(lines.includes("[BACKEND] backend-dev: phase=sync state=start files=13961"));
+      assert.ok(lines.includes("[BACKEND]    Compiling fullmag-core v0.1.0"));
+      assert.ok(lines.some((l) => l.includes("Budowanie i start kontenerów fullmag-worktree-valid-slot-2-abc w toku")));
+
+      tailer.stop();
+      assert.ok(activeBackend.killedSignals.includes("SIGTERM"));
+      assert.ok(firstFrontend.killedSignals.includes("SIGTERM"));
+    } finally {
+      tailer.stop();
+    }
+  });
+
+  it("SlotPoolManager.acquireSlot forwards milestones, launcher onLine output, and container tailer lifecycle (including stop() on failure)", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "fmv-slot-logs-"));
+    const mainRepo = path.join(root, "fullmag");
+    const logs: Array<{ line: string; stream: string }> = [];
+    let tailerStarts = 0;
+    let tailerStops = 0;
+    let failUp = false;
+
+    const pool = new SlotPoolManager({
+      mainRepo,
+      projectRoot: root,
+      nodeId: "eos",
+      maxSlots: 2,
+      diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 30 }),
+      containerLogTailer: ({ composeProject, onLog }: { composeProject: string; onLog: (line: string, stream?: string) => void }) => {
+        tailerStarts += 1;
+        onLog(`[BACKEND] tailing ${composeProject}`, "build");
+        return {
+          markActivity() {},
+          stop() {
+            tailerStops += 1;
+          },
+        };
+      },
+      execCommand: async (_bin: string, args: string[], opts?: { onLine?: (line: string, stream: "stdout" | "stderr") => void }) => {
+        if (args.includes("scripts/docker_dev.py")) {
+          opts?.onLine?.("Container fullmag-backend Starting", "stderr");
+          if (failUp) {
+            opts?.onLine?.("Error: compose up failed", "stderr");
+            return { exitCode: 1, stdout: "", stderr: "compose up failed" };
+          }
+          opts?.onLine?.("{\"status\":\"ready\"}", "stdout");
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, stdout: storageReply(args), stderr: "" };
+      },
+      checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
+        cleanGit: true,
+        backendCommitSha: commitSha,
+        frontendHttpOk: needsUi,
+      }),
+    });
+
+    try {
+      const sha1 = "a".repeat(40);
+      await pool.acquireSlot({
+        attemptId: "att-log-1",
+        commitSha: sha1,
+        needsUi: true,
+        onLog: (line: string, stream = "build") => logs.push({ line, stream }),
+      });
+      assert.equal(tailerStarts, 1);
+      assert.equal(tailerStops, 1);
+      const lines = logs.map((entry) => entry.line);
+      assert.ok(lines.some((l) => l.includes("Przygotowywanie nowego slotu valid-slot-1")));
+      assert.ok(lines.some((l) => l.includes("Tworzenie worktree valid-slot-1")));
+      assert.ok(lines.some((l) => l.includes("Uruchamianie docker_dev.py up dla grupy")));
+      assert.ok(lines.some((l) => l.includes("[BACKEND] tailing fullmag-worktree-valid-slot-1")));
+      assert.ok(lines.some((l) => l.includes("[LAUNCHER] Container fullmag-backend Starting")));
+      assert.ok(lines.some((l) => l.includes("gotowy do uruchomienia testu")));
+
+      // Verify tailer.stop() is ALWAYS called even when docker_dev.py up fails.
+      failUp = true;
+      await assert.rejects(
+        () =>
+          pool.acquireSlot({
+            attemptId: "att-log-2",
+            commitSha: "b".repeat(40),
+            needsUi: false,
+            onLog: (line: string, stream = "build") => logs.push({ line, stream }),
+          }),
+        /DOCKER_DEV_UP_FAILED/,
+      );
+      assert.equal(tailerStarts, 2);
+      assert.equal(tailerStops, 2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("resetSlotBackendSessions closes stale sessions in authorized backend containers and SlotPoolManager preserves live tailing when passed defaultExecCommand", async () => {
+    const calls: Array<{ bin: string; args: string[] }> = [];
+    const res = await resetSlotBackendSessions({
+      slotId: "valid-slot-2",
+      composeProject: slotProject(2),
+      execCmd: async (bin: string, args: string[]) => {
+        calls.push({ bin, args });
+        return { exitCode: 0, stdout: JSON.stringify({ closed: ["session-old-1", "session-old-2"] }), stderr: "" };
+      },
+    });
+    assert.deepEqual(res, { closed: ["session-old-1", "session-old-2"] });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.bin, "docker");
+    assert.equal(calls[0]?.args[0], "exec");
+    assert.equal(calls[0]?.args[1], `${slotProject(2)}-backend-1`);
+    assert.ok(calls[0]?.args.some((a) => a.includes("/v2/sessions") && a.includes("purge_files=true")));
+
+    await assert.rejects(
+      () =>
+        resetSlotBackendSessions({
+          slotId: "valid-slot-2",
+          composeProject: "evil-container;rm -rf /",
+          execCmd: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+        }),
+      /nieautoryzowaną nazwę kontenera/i,
+    );
+
+    await assert.rejects(
+      () =>
+        resetSlotBackendSessions({
+          slotId: "valid-slot-2",
+          composeProject: slotProject(2),
+          execCmd: async () => ({ exitCode: 2, stdout: "", stderr: "DELETE /v2/sessions/s1 failed with HTTP 500" }),
+        }),
+      /HTTP 500/,
+    );
+
+    const root = mkdtempSync(path.join(os.tmpdir(), "fmv-slot-default-exec-"));
+    try {
+      const mainRepo = path.join(root, "fullmag");
+      const prodPool = new SlotPoolManager({
+        mainRepo,
+        projectRoot: root,
+        nodeId: "eos",
+        execCommand: defaultExecCommand,
+      });
+      assert.equal(prodPool.hasCustomExecCommand, false);
+
+      let resetAttempts = 0;
+      const fallbackPool = new SlotPoolManager({
+        mainRepo,
+        projectRoot: root,
+        nodeId: "eos",
+        maxSlots: 2,
+        diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 30 }),
+        execCommand: async (_bin: string, args: string[]) => ({ exitCode: 0, stdout: storageReply(args), stderr: "" }),
+        checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
+          cleanGit: true,
+          backendCommitSha: commitSha,
+          frontendHttpOk: needsUi,
+        }),
+        resetSession: async () => {
+          resetAttempts += 1;
+          if (resetAttempts === 2) {
+            throw new Error("stale session refused delete");
+          }
+        },
+      });
+      assert.equal(fallbackPool.hasCustomExecCommand, true);
+      const sha = "c".repeat(40);
+      await fallbackPool.acquireSlot({ attemptId: "att-r1", commitSha: sha, needsUi: true });
+      await fallbackPool.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-r1" });
+      assert.equal(resetAttempts, 1);
+
+      // Next warm reuse triggers resetAttempts === 2 (throws) -> evicts broken warm slot and prepares fresh slot cleanly!
+      const lease2 = await fallbackPool.acquireSlot({ attemptId: "att-r2", commitSha: sha, needsUi: true });
+      assert.equal(lease2.reusedWarmSlot, false);
+      assert.equal(resetAttempts, 2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

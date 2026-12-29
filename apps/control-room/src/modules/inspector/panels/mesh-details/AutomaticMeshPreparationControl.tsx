@@ -80,7 +80,6 @@ export function AutomaticMeshPreparationControl({
   const mutationCounterRef = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const report = useMeshSharedDomainReportResource({ enabled: true });
   const intent = asRecord(scene?.study?.automatic_mesh);
   const airbox = asRecord(intent?.airbox);
   const rawIds = intent?.body_object_ids;
@@ -88,6 +87,9 @@ export function AutomaticMeshPreparationControl({
     ? rawIds.filter((value): value is string => typeof value === "string")
     : [];
   const checked = bodyId ? bodyIds.includes(bodyId) : airbox !== null;
+  // The Airbox dialog also previews the previous bounds in manual mode.
+  // Manual bodies only need the scene to opt into automatic sizing.
+  const report = useMeshSharedDomainReportResource({ enabled: !bodyId || checked });
   const revision = scene?.scene_revision ?? scene?.revision ?? null;
   const prepared = resolveFreshAutomaticMeshSettings(report.data, revision);
   const previous = asRecord(asRecord(report.data?.report)?.automatic_mesh);

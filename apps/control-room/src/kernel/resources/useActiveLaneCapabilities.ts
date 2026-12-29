@@ -127,6 +127,18 @@ export function resolveFdmGridBuildOperation(
   return { enabled: false, reason: control?.reason ?? operation.reason };
 }
 
+export function resolveFemMeshBuildOperation(
+  snapshot: ActiveLaneCapabilitySnapshot | null,
+  queue: CommandQueueStatusResource | null | undefined,
+): Pick<ActiveLaneOperationResolution, "enabled" | "reason"> {
+  const operation = resolveActiveLaneOperation(snapshot, "shared_mesh_build");
+  if (operation.state !== "stale" || snapshot?.authored.discretization !== "fem") return operation;
+  if (snapshot.resolved && snapshot.resolved.discretization !== "fem") return operation;
+  const control = queue?.runtime_controls?.find(item => item.kind === "mesh_build");
+  if (queue?.can_accept_commands && control?.enabled) return { enabled: true, reason: "" };
+  return { enabled: false, reason: control?.reason ?? operation.reason };
+}
+
 export function selectActiveLaneCapabilitySnapshot(
   status: { data: Pick<LiveStatusResource, "capabilities"> | null },
 ): ActiveLaneCapabilitySnapshot | null {

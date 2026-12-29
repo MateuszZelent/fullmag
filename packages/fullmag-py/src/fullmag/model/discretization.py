@@ -172,6 +172,7 @@ class FemLinearSolverPolicy:
     max_iterations: int = 500
     print_level: int = 0
     gpu_strategy: Literal["auto", "cg_amg", "cudss", "cudss_fp32"] = "auto"
+    newton_workspace_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.solver not in _FEM_LINEAR_SOLVERS:
@@ -183,6 +184,11 @@ class FemLinearSolverPolicy:
                 "preconditioner must be one of "
                 f"{_FEM_PRECONDITIONERS!r}, got {self.preconditioner!r}"
             )
+        if self.newton_workspace_bytes is not None:
+            value = self.newton_workspace_bytes
+            if isinstance(value, bool) or not isinstance(value, Integral) or not 1 <= value <= 64 << 30:
+                raise ValueError("newton_workspace_bytes must be an integer in 1..68719476736")
+            object.__setattr__(self, "newton_workspace_bytes", int(value))
         if self.gpu_strategy not in _FEM_GPU_STRATEGIES:
             raise ValueError(
                 "gpu_strategy must be one of "
@@ -205,6 +211,8 @@ class FemLinearSolverPolicy:
             "print_level": self.print_level,
             "gpu_strategy": self.gpu_strategy,
         }
+        if self.newton_workspace_bytes is not None:
+            payload["newton_workspace_bytes"] = self.newton_workspace_bytes
         if self.atol is not None:
             payload["atol"] = self.atol
         return payload
@@ -480,13 +488,53 @@ class SweptMeshControls:
 # ---------------------------------------------------------------------------
 # FEM discretization hints
 # ---------------------------------------------------------------------------
+FemGeometryOrder = Literal["auto", "linear", "quadratic"]
+
+
+def validate_fem_geometry_order(order: object) -> FemGeometryOrder:
+    if not isinstance(order, str) or order not in ("auto", "linear", "quadratic"):
+        raise ValueError("fem_geometry_order must be 'auto', 'linear', or 'quadratic'")
+    return order
+
+
+FemP2Formulation = Literal["bernstein_lumped", "lagrange_consistent"]
+
+
+def validate_fem_p2_formulation(value: object) -> FemP2Formulation:
+    if isinstance(value, str) and value == "bernstein_lumped":
+        return "bernstein_lumped"
+    if isinstance(value, str) and value == "lagrange_consistent":
+        return "lagrange_consistent"
+    raise ValueError("fem_p2_formulation must be 'bernstein_lumped' or 'lagrange_consistent'")
+
+
+def validate_fem_magnetization_order(order: object) -> Literal[1, 2]:
+    if isinstance(order, bool) or not isinstance(order, Integral) or order not in (1, 2):
+        raise ValueError("fem_magnetization_order must be the integer 1 (P1) or 2 (P2)")
+    return 1 if order == 1 else 2
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class FEM:
+    """FEM mesh controls and an optional study-wide magnetization space.
+
+    The historical ``order`` input still describes the meshing request. An
+    explicit ``magnetization_order`` changes the solver space independently of geometry.
+
+    Attributes:
+        magnetization_order: Global P1 (1) or P2 (2) magnetization with Tet4 connectivity.
+        p2_formulation: Optional P2 basis, norm constraints and mass formulation.
+        geometry_order: Coordinate map for all FEM domains (auto, linear or quadratic).
+    """
+
     order: int
     maximum_element_size: float
     mesh: str | None = None
     demag_solver_policy: FemLinearSolverPolicy | None = None
     gpu_bb_preconditioner: str | None = None
+    magnetization_order: Literal[1, 2] | None = None
+    p2_formulation: FemP2Formulation | None = None
+    geometry_order: FemGeometryOrder | None = None
 
     def __init__(
         self,
@@ -497,6 +545,9 @@ class FEM:
         mesh: str | None = None,
         demag_solver_policy: FemLinearSolverPolicy | None = None,
         gpu_bb_preconditioner: str | None = None,
+        magnetization_order: Literal[1, 2] | None = None,
+        p2_formulation: FemP2Formulation | None = None,
+        geometry_order: FemGeometryOrder | None = None,
     ) -> None:
         resolved_maximum_element_size = (
             maximum_element_size if maximum_element_size is not None else hmax
@@ -515,6 +566,9 @@ class FEM:
         object.__setattr__(self, "mesh", mesh)
         object.__setattr__(self, "demag_solver_policy", demag_solver_policy)
         object.__setattr__(self, "gpu_bb_preconditioner", gpu_bb_preconditioner)
+        object.__setattr__(self, "magnetization_order", magnetization_order)
+        object.__setattr__(self, "p2_formulation", p2_formulation)
+        object.__setattr__(self, "geometry_order", geometry_order)
         self.__post_init__()
 
     @property
@@ -525,6 +579,24 @@ class FEM:
         if isinstance(self.order, bool) or not isinstance(self.order, Integral) or self.order < 1:
             raise ValueError("order must be an integer >= 1")
         object.__setattr__(self, "order", int(self.order))
+        if self.geometry_order is not None:
+            validate_fem_geometry_order(self.geometry_order)
+            if self.order != 1:
+                raise ValueError("fem_geometry_order requires Tet4 connectivity (order=1)")
+        if self.magnetization_order is not None:
+            if self.order != 1:
+                raise ValueError("fem_magnetization_order requires Tet4 connectivity (order=1)")
+            object.__setattr__(
+                self, "magnetization_order", validate_fem_magnetization_order(self.magnetization_order)
+            )
+        if (self.demag_solver_policy is not None
+                and self.demag_solver_policy.newton_workspace_bytes is not None
+                and self.p2_formulation != "lagrange_consistent"):
+            raise ValueError("newton_workspace_bytes requires lagrange_consistent")
+        if self.p2_formulation is not None:
+            validate_fem_p2_formulation(self.p2_formulation)
+            if self.magnetization_order != 2:
+                raise ValueError("fem_p2_formulation requires fem_magnetization_order(2)")
         require_positive(self.maximum_element_size, "maximum_element_size")
         if self.gpu_bb_preconditioner is not None and self.gpu_bb_preconditioner not in ("auto", "none", "exchange_mass"):
             raise ValueError("gpu_bb_preconditioner must be auto, none, or exchange_mass")
@@ -532,15 +604,31 @@ class FEM:
             raise ValueError("mesh must not be empty when provided")
 
     def to_ir(self) -> dict[str, object]:
+        """Serialize the solver's FE order independently of mesh generation."""
+        ir = self.to_mesh_ir()
+        if self.magnetization_order is not None:
+            ir["order"] = self.magnetization_order
+        if self.p2_formulation is not None:
+            ir["p2_formulation"] = self.p2_formulation
+        if self.demag_solver_policy is not None and self.demag_solver_policy.newton_workspace_bytes is not None:
+            ir["demag_solver_policy"] = self.demag_solver_policy.to_ir()
+        return ir
+
+    def to_mesh_ir(self) -> dict[str, object]:
+        """Mesh workflow and cache identity retain the requested cell order."""
         ir: dict[str, object] = {
             "order": self.order,
             "hmax": self.maximum_element_size,
             "mesh": self.mesh,
         }
+        if self.geometry_order is not None:
+            ir["geometry_order"] = self.geometry_order
         if self.gpu_bb_preconditioner is not None:
             ir["gpu_bb_preconditioner"] = self.gpu_bb_preconditioner
         if self.demag_solver_policy is not None:
-            ir["demag_solver_policy"] = self.demag_solver_policy.to_ir()
+            policy = self.demag_solver_policy.to_ir()
+            policy.pop("newton_workspace_bytes", None)
+            ir["demag_solver_policy"] = policy
         return ir
 
 

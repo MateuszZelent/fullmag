@@ -641,7 +641,7 @@ fn execute_projected_gradient_bb_soa_with_observer(
             break;
         }
         if crate::relaxation::direct_minimizer::direct_minimizer_gradient_degenerate(g_norm_sq) {
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            if torque_below_threshold {
                 converged = confirm_stationary_torque_soa(
                     problem,
                     &m,
@@ -707,7 +707,7 @@ fn execute_projected_gradient_bb_soa_with_observer(
         let Some(e_trial) = accepted_energy else {
             // Confirm only the accepted state at the energy precision floor;
             // rejected line-search candidates never become accepted steps.
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            if torque_below_threshold {
                 converged = confirm_stationary_torque_soa(
                     problem,
                     &m,
@@ -939,7 +939,7 @@ fn execute_projected_gradient_bb_aos_with_observer(
             break;
         }
         if crate::relaxation::direct_minimizer::direct_minimizer_gradient_degenerate(g_norm_sq) {
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            if torque_below_threshold {
                 converged = confirm_stationary_torque_aos(
                     problem,
                     &m,
@@ -1008,7 +1008,7 @@ fn execute_projected_gradient_bb_aos_with_observer(
         let Some((m_trial, e_trial)) = accepted_trial else {
             // Confirm only the accepted state at the energy precision floor;
             // rejected line-search candidates never become accepted steps.
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            if torque_below_threshold {
                 converged = confirm_stationary_torque_aos(
                     problem,
                     &m,
@@ -1259,7 +1259,7 @@ fn execute_nonlinear_cg_soa_with_observer(
             break;
         }
         if crate::relaxation::direct_minimizer::direct_minimizer_gradient_degenerate(g_norm_sq) {
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            if torque_below_threshold {
                 converged = confirm_stationary_torque_soa(
                     problem,
                     &m,
@@ -1331,7 +1331,7 @@ fn execute_nonlinear_cg_soa_with_observer(
         let Some(e_new) = accepted_energy else {
             // Confirm only the accepted state at the energy precision floor;
             // rejected line-search candidates never become accepted steps.
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            if torque_below_threshold {
                 converged = confirm_stationary_torque_soa(
                     problem,
                     &m,
@@ -1515,7 +1515,7 @@ fn execute_nonlinear_cg_aos_with_observer(
             break;
         }
         if crate::relaxation::direct_minimizer::direct_minimizer_gradient_degenerate(g_norm_sq) {
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            if torque_below_threshold {
                 converged = confirm_stationary_torque_aos(
                     problem,
                     &m,
@@ -1594,7 +1594,7 @@ fn execute_nonlinear_cg_aos_with_observer(
         let Some((m_new, e_new)) = accepted_trial else {
             // Confirm only the accepted state at the energy precision floor;
             // rejected line-search candidates never become accepted steps.
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            if torque_below_threshold {
                 converged = confirm_stationary_torque_aos(
                     problem,
                     &m,
@@ -2110,7 +2110,9 @@ mod tests {
                 for (threshold, energy_stop, expect_converged) in [
                     (1e-3, None, true),
                     (1e-9, None, false),
-                    (1e-3, Some(1e-60), false),
+                    // The energy criterion is independent and must not veto torque.
+                    (1e-3, Some(1e-60), true),
+                    (1e-9, Some(1e-60), false),
                 ] {
                     let mut control = control(Some(threshold), energy_stop);
                     control.algorithm = algorithm;
@@ -2220,29 +2222,31 @@ mod tests {
             RelaxationAlgorithmIR::ProjectedGradientBb,
             RelaxationAlgorithmIR::NonlinearCg,
         ] {
-            let mut control = control(Some(1.0e-6), None);
-            control.algorithm = algorithm;
-            control.stop.max_steps = Some(4);
-            let mut ws = problem.create_workspace();
+            for energy_stop in [None, Some(1.0e-28)] {
+                let mut control = control(Some(1.0e-6), energy_stop);
+                control.algorithm = algorithm;
+                control.stop.max_steps = Some(4);
+                let mut ws = problem.create_workspace();
 
-            let result = match algorithm {
-                RelaxationAlgorithmIR::ProjectedGradientBb => {
-                    execute_projected_gradient_bb(&problem, &initial, &mut ws, &control)
-                }
-                RelaxationAlgorithmIR::NonlinearCg => {
-                    execute_nonlinear_cg(&problem, &initial, &mut ws, &control)
-                }
-                _ => unreachable!(),
-            };
+                let result = match algorithm {
+                    RelaxationAlgorithmIR::ProjectedGradientBb => {
+                        execute_projected_gradient_bb(&problem, &initial, &mut ws, &control)
+                    }
+                    RelaxationAlgorithmIR::NonlinearCg => {
+                        execute_nonlinear_cg(&problem, &initial, &mut ws, &control)
+                    }
+                    _ => unreachable!(),
+                };
 
-            assert!(
-                result.converged,
-                "{algorithm:?} must confirm exact equilibrium"
-            );
-            assert!(!result.numerical_stagnation);
-            assert_eq!(result.steps_taken, 0);
-            assert_eq!(result.field_evaluations, 3);
-            assert!(result.final_max_torque <= 1.0e-6);
+                assert!(
+                    result.converged,
+                    "{algorithm:?} must confirm exact equilibrium with energy={energy_stop:?}"
+                );
+                assert!(!result.numerical_stagnation);
+                assert_eq!(result.steps_taken, 0);
+                assert_eq!(result.field_evaluations, 3);
+                assert!(result.final_max_torque <= 1.0e-6);
+            }
         }
     }
 
@@ -2287,7 +2291,12 @@ mod tests {
                 || (result.final_magnetization[0][2] - initial[0][2]).abs() > 1e-8,
             "macrospin magnetization should change after an accepted BB step"
         );
-        assert_eq!(result.field_evaluations, result.steps_taken + 1);
+        // The line search ends at the energy precision floor with the torque
+        // already below its tolerance: two fresh fields confirm convergence.
+        assert!(result.converged);
+        assert!(!result.numerical_stagnation);
+        assert!(result.final_max_torque <= 5e-4);
+        assert_eq!(result.field_evaluations, result.steps_taken + 3);
         assert_eq!(result.rhs_evaluations, 0);
         // An exhausted line search evaluates its final rejected trial after
         // the last permitted backtrack; that probe is an energy evaluation

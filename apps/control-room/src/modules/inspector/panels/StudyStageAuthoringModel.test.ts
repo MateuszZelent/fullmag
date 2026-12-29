@@ -4,11 +4,15 @@ import { toEigenmodesStudyStageDraft } from "../inspectors/study/stages/spectral
 import {
   buildEigenmodesStageNotices,
   buildHydratedEigenmodesBaseline,
+  createFallbackFrequencyResponseBaseline,
+  deriveFrequencyResponseFieldPatch,
+  toFrequencyResponseStudyStageDraft,
   createFallbackEigenmodesBaseline,
   deriveEigenmodesFieldPatch,
 } from "../inspectors/study/stages/spectralStageModels";
 
 import {
+  FREQUENCY_PRECONDITIONERS,
   buildStudyStagesMergePatch,
   createDefaultStudyStageDraft,
   createStudyStageDraft,
@@ -18,6 +22,138 @@ import {
   studyStageDraftToSceneStage,
   validateStudyStageDraft,
 } from "./StudyStageAuthoringModel";
+
+describe("frequency response preconditioner", () => {
+  const coupled = ["bernstein_poisson", "bernstein_poisson_ras", "bernstein_poisson_fp32"];
+  const bernstein = ["bernstein_two_level", ...coupled];
+
+  it.each(coupled)("round-trips an optional integer workspace budget for %s", (choice) => {
+    const loaded = createStudyStageDraft({
+      kind: "frequency_response", frequency_solver_method: "auto",
+      frequency_solver_preconditioner: choice, frequency_solver_preconditioner_workspace_bytes: 5368709120,
+      frequency_values_hz: [14.263e9],
+    }, 0);
+    expect(loaded.solverPreconditionerWorkspaceBytes).toBe("5368709120");
+    const editor = {
+      ...createFallbackFrequencyResponseBaseline(loaded.stageId),
+      solverPreconditioner: choice, solverPreconditionerWorkspaceBytes: "68719476736",
+    };
+    const edited = toFrequencyResponseStudyStageDraft(editor, loaded);
+    expect(studyStageDraftToSceneStage(edited)).toMatchObject({
+      frequency_solver_preconditioner_workspace_bytes: 68719476736,
+      solver_preconditioner_workspace_bytes: 68719476736,
+    });
+    const removed = studyStageDraftToSceneStage({ ...edited, solverPreconditionerWorkspaceBytes: "" });
+    expect(removed).not.toHaveProperty("frequency_solver_preconditioner_workspace_bytes");
+    expect(removed).not.toHaveProperty("solver_preconditioner_workspace_bytes");
+    expect(deriveFrequencyResponseFieldPatch("solverPreconditioner", "bernstein_poisson_fp32", editor)).toBeNull();
+    expect(deriveFrequencyResponseFieldPatch("solverPreconditioner", "auto", editor))
+      .toEqual({ solverPreconditionerWorkspaceBytes: "" });
+  });
+
+  it("keeps the CPU P2 choices and direct solve budget in an imported study on save", () => {
+    const relax = createStudyStageDraft({
+      kind: "relax", relax_algorithm: "tangent_newton", torque_tolerance: 1e-3, max_steps: "10",
+    }, 0);
+    expect(studyStageDraftToSceneStage(relax)).toMatchObject({
+      algorithm: "tangent_newton", torque_tolerance_apm: 1e-3,
+    });
+    const rf = createStudyStageDraft({
+      kind: "frequency_response", frequency_solver_method: "lagrange_direct_fp32",
+      frequency_solver_preconditioner_workspace_bytes: 5368709120,
+      frequency_values_hz: [14.263e9], frequency_equilibrium_source: "relax",
+    }, 1);
+    const saved = toFrequencyResponseStudyStageDraft({
+      ...createFallbackFrequencyResponseBaseline(rf.stageId),
+      explicitFrequenciesText: "14.263GHz", sweepMode: "explicit_list", equilibriumSource: "relax",
+    }, rf);
+    expect(studyStageDraftToSceneStage(saved)).toMatchObject({
+      frequency_solver_method: "lagrange_direct_fp32",
+      frequency_solver_preconditioner_workspace_bytes: 5368709120,
+      frequency_equilibrium_source: "relax",
+    });
+    expect(() => studyStageDraftToSceneStage({
+      ...saved, solverPreconditionerWorkspaceBytes: "-1",
+    })).toThrow(/workspace/);
+  });
+
+  it("rejects fractional, excessive or unrelated workspace limits before Apply", () => {
+    const draft = {
+      ...createDefaultStudyStageDraft("frequency_response", 0),
+      solverPreconditioner: "bernstein_poisson_fp32", frequenciesHz: "14.263GHz",
+      includeDemag: true, bc: "free", magnetostaticBc: "open", solverMethod: "auto",
+      solverPreconditionerWorkspaceBytes: "1",
+    };
+    const workspaceErrors = (value: typeof draft) =>
+      validateStudyStageDraft(value).filter(issue => issue.message.includes("workspace"));
+    expect(workspaceErrors(draft)).toHaveLength(0);
+    for (const raw of ["0", "-1", "1.5", "1e9", "NaN", "68719476737"]) {
+      const bad = { ...draft, solverPreconditionerWorkspaceBytes: raw };
+      expect(workspaceErrors(bad)).not.toHaveLength(0);
+      expect(() => studyStageDraftToSceneStage(bad)).toThrow(/workspace/);
+    }
+    for (const solverPreconditioner of ["", "auto", "block_jacobi", "none", "bernstein_two_level"]) {
+      const bad = { ...draft, solverPreconditioner };
+      expect(workspaceErrors(bad)).not.toHaveLength(0);
+      expect(() => studyStageDraftToSceneStage(bad)).toThrow(/workspace/);
+    }
+  });
+
+  it("offers the oneMKL correction only as an explicit choice", () => {
+    expect(FREQUENCY_PRECONDITIONERS).toContainEqual({
+      value: "bernstein_poisson_ras", label: "Bernstein + Poisson RAS (FEM CPU, oneMKL)",
+    });
+    const draft = createDefaultStudyStageDraft("frequency_response", 0);
+    expect(draft.solverPreconditioner).not.toBe("bernstein_poisson_ras");
+    expect(draft.solverPreconditioner).not.toBe("bernstein_poisson_fp32");
+    expect(FREQUENCY_PRECONDITIONERS.some(({ value }) => value === "bernstein_poisson_fp32")).toBe(true);
+    expect(studyStageDraftToSceneStage(draft)).not.toHaveProperty("frequency_solver_preconditioner_workspace_bytes");
+  });
+
+  it.each(["auto", "block_jacobi", "none", ...bernstein])(
+    "preserves and edits the %s request independently of the method and restart",
+    (choice) => {
+      const loaded = createStudyStageDraft({
+        kind: "frequency_response", entrypoint_kind: "pipeline_frequency_response",
+        frequency_solver_method: "auto", frequency_solver_preconditioner: choice,
+        frequency_solver_restart_iterations: 64, frequency_values_hz: [14.263e9],
+      }, 0);
+      expect(loaded.solverPreconditioner).toBe(choice);
+      const stage = studyStageDraftToSceneStage(loaded);
+      expect(stage).toMatchObject({
+        frequency_solver_method: "auto", frequency_solver_preconditioner: choice,
+        solver_preconditioner: choice, frequency_solver_restart_iterations: 64,
+      });
+      const edited = toFrequencyResponseStudyStageDraft({
+        ...createFallbackFrequencyResponseBaseline(loaded.stageId),
+        solverPreconditioner: "bernstein_two_level",
+      }, loaded);
+      expect(studyStageDraftToSceneStage(edited)).toMatchObject({
+        frequency_solver_preconditioner: "bernstein_two_level", frequency_solver_restart_iterations: 64,
+      });
+      const removed = studyStageDraftToSceneStage({ ...edited, solverPreconditioner: "" });
+      expect(removed).not.toHaveProperty("frequency_solver_preconditioner");
+      expect(removed).not.toHaveProperty("solver_preconditioner");
+    },
+  );
+
+  it.each(bernstein)("reports incompatible %s requests", (solverPreconditioner) => {
+    const draft = {
+      ...createDefaultStudyStageDraft("frequency_response", 0),
+      includeDemag: true, solverPreconditioner, frequenciesHz: "14.263GHz",
+      magnetostaticBc: "open", bc: "free", solverMethod: "auto",
+    };
+    const errors = (value: typeof draft, device = "cpu") =>
+      validateStudyStageDraft(value, { backend: "fem", device, mode: "strict", precision: "double" })
+        .filter(issue => issue.message.includes("Bernstein"));
+    expect(errors(draft)).toHaveLength(0);
+    expect(errors(draft, "gpu")).not.toHaveLength(0);
+    expect(errors({ ...draft, bc: "{" })).not.toHaveLength(0);
+    expect(errors({ ...draft, includeDemag: false })).not.toHaveLength(0);
+    expect(errors({ ...draft, solverMethod: "schur_reduced" })).not.toHaveLength(0);
+    expect(errors({ ...draft, frequenciesHz: "1GHz, 2GHz" })).not.toHaveLength(0);
+  });
+});
 
 function activeLaneSnapshot({
   device,
@@ -2034,6 +2170,28 @@ describe("StudyStageAuthoringModel", () => {
       frequency_calculation_mode: "response_map",
       kind: "frequency_response",
     });
+  });
+
+  it("defaults frequency-response dampingPolicy to include and validates cross-BC rules", () => {
+    const base = createDefaultStudyStageDraft("frequency_response", 0);
+    expect(base.dampingPolicy).toBe("include");
+
+    expect(
+      validateStudyStageDraft({
+        ...base,
+        bc: "free",
+        kVector: "5e6, 0, 0",
+      }).map((i) => i.message),
+    ).toContain("Non-zero k vector requires Floquet spin-wave BC.");
+
+    expect(
+      validateStudyStageDraft({
+        ...base,
+        bc: "periodic",
+        includeDemag: true,
+        magnetostaticBc: "floquet_airbox",
+      }).map((i) => i.message),
+    ).toContain("floquet_airbox requires Floquet spin-wave BC.");
   });
 
   it("validates required positive stage fields", () => {

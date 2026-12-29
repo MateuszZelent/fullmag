@@ -15,12 +15,10 @@ Use the study/object mesh facade for ordinary scripts:
 study.objects.mesh.defaults(cell_size=(dx, dy, dz))
 ```
 
-The tuple is the native cell size in metres. Object extents, integer shape, origin, active mask, and
-padding are resolved later. The lower-level equivalent is `FDM(default_cell=(dx, dy, dz))`; the
+The tuple gives the native cell spacing in metres. The planner derives the integer grid shape, origin, active-cell mask and padding from the geometry and execution policy. The lower-level equivalent is `FDM(default_cell=(dx, dy, dz))`; the
 legacy `cell=` alias is accepted only when `default_cell=` is absent.
 
-Choose cell size from physical length scales and verify convergence. The API does not round an
-invalid request into a silently different scientific model.
+Choose the spacing using the relevant physical length scales, then check convergence. Invalid spacings are rejected during authoring.
 
 (python-api-meshing-fdm-grid-symbols-and-si-units)=
 ## Symbols and SI units

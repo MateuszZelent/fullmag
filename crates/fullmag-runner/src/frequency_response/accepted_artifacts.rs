@@ -101,6 +101,10 @@ pub struct AcceptedFrequencyResponsePoint {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AcceptedFrequencyResponseResourceEstimate {
+    /// Minimum simultaneous iteration buffers, independent of publication.
+    pub bernstein_gmres_min_bytes: u64,
+    /// Iterations plus the simultaneous mixed correction allowance, if selected.
+    pub bernstein_solver_reserved_bytes: u64,
     pub native_output_bytes_upper_bound: u64,
     pub native_dense_json_peak_bytes_upper_bound: u64,
     pub publisher_output_bytes_upper_bound: u64,
@@ -117,12 +121,51 @@ pub struct AcceptedFrequencyResponseArtifacts {
     pub artifact_generation: GenerationCommit,
     pub published_generation_root: PathBuf,
     pub resource_estimate: AcceptedFrequencyResponseResourceEstimate,
+    pub resolved_execution_lane: String,
+    pub executed_realization: String,
+    pub native_execution_gpu_uuid: Option<String>,
+    pub equilibrium_verified: bool,
+}
+
+/// Whether the frequency-response plan carries an independently accepted
+/// relaxed equilibrium provenance certificate.
+pub fn frequency_response_equilibrium_verified(plan: &FemFrequencyResponsePlanIR) -> bool {
+    if plan.is_lagrange_consistent() {
+        return plan.supports_accepted_equilibrium() && plan.mapped_uniform_handoff_sha256.is_some()
+            && super::mapped_uniform_handoff_sha256(plan).ok() == plan.mapped_uniform_handoff_sha256;
+    }
+    matches!(
+        plan.equilibrium,
+        fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+    ) && plan
+        .equilibrium_provenance
+        .as_ref()
+        .is_some_and(|provenance| provenance.accepted)
+}
+
+impl AcceptedFrequencyResponseResourceEstimate {
+    /// Live admission only. A predecessor will replace the sizing state in
+    /// the frozen JSON plan. The worker sizes the materialized plan exactly.
+    pub fn for_pending_state_input(
+        plan: &FemFrequencyResponsePlanIR,
+        limits: AcceptedFrequencyResponseArtifactLimits,
+    ) -> Result<Self, RunError> {
+        estimate_artifact_resources(plan, limits, true)
+    }
 }
 
 /// Estimate the full native-writer and collection working sets before Solve.
 pub fn preflight_frequency_response_artifact_resources(
     plan: &FemFrequencyResponsePlanIR,
     limits: AcceptedFrequencyResponseArtifactLimits,
+) -> Result<AcceptedFrequencyResponseResourceEstimate, RunError> {
+    estimate_artifact_resources(plan, limits, false)
+}
+
+fn estimate_artifact_resources(
+    plan: &FemFrequencyResponsePlanIR,
+    limits: AcceptedFrequencyResponseArtifactLimits,
+    pending_state: bool,
 ) -> Result<AcceptedFrequencyResponseResourceEstimate, RunError> {
     validate_limits(limits)?;
     validate_plan_contract(plan, limits)?;
@@ -133,7 +176,15 @@ pub fn preflight_frequency_response_artifact_resources(
     let native_nodes = descriptor.native_node_count;
 
     let mesh_bytes = serialized_len(&plan.mesh)?;
-    let plan_bytes = serialized_len(plan)?;
+    let mut plan_bytes = serialized_len(plan)?;
+    if pending_state {
+        // Replace only the JSON vector list. Binary M0, mesh, map and
+        // descriptor already have final extents for this validated layout.
+        let current = serialized_len(&plan.equilibrium_magnetization)?;
+        let bound = pending_m0_json_bytes(full_nodes, native_nodes)?;
+        plan_bytes = checked_add(plan_bytes, bound.saturating_sub(current), "pending M0")?;
+        plan_bytes = checked_add(plan_bytes, pending_handoff_growth(plan)?, "pending M0 handoff")?;
+    }
     let source_mesh = planned_source_mesh_identity(plan)?;
     let descriptor_bytes = serialized_len(&InputDescriptorEnvelope {
         schema_version: "fullmag.fem.driven_response_input.v1",
@@ -262,7 +313,27 @@ pub fn preflight_frequency_response_artifact_resources(
     )?;
     let peak_working_bytes = native_dense_json_peak_bytes.max(publisher_peak);
 
+    let bernstein_gmres_min_bytes = if super::requests_bernstein_two_level(plan) {
+        let policy = plan.solver_policy.as_ref().ok_or_else(|| invalid("Missing P2 solver policy"))?;
+        crate::native_fem::bernstein_gmres_floor(native_nodes, policy).map_err(invalid)?
+    } else {
+        0
+    };
+    if let Some(policy) = &plan.solver_policy {
+        policy.validate_preconditioner_workspace().map_err(invalid)?;
+    }
+    let budget = if plan.is_lagrange_consistent() || super::requests_bernstein_poisson(plan) {
+        plan.solver_policy.as_ref().and_then(|p| p.preconditioner_workspace_bytes)
+            .unwrap_or(fullmag_ir::FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES)
+    } else {
+        0
+    };
+    let bernstein_solver_reserved_bytes = crate::native_fem::bernstein_reservation(
+        bernstein_gmres_min_bytes, budget,
+    ).map_err(invalid)?;
     let estimate = AcceptedFrequencyResponseResourceEstimate {
+        bernstein_gmres_min_bytes,
+        bernstein_solver_reserved_bytes,
         native_output_bytes_upper_bound: native_output_bytes,
         native_dense_json_peak_bytes_upper_bound: native_dense_json_peak_bytes,
         publisher_output_bytes_upper_bound: publisher_output_bytes,
@@ -296,7 +367,8 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
     let mut source_budget = SourceBudget::new(limits);
     let manifest_bytes = source_budget.read(&native_root, manifest_path, MAX_NATIVE_MANIFEST_BYTES, false)?;
     let mut manifest = parse_unique_json(&manifest_bytes, "native manifest")?;
-    validate_native_manifest(&manifest, identity, plan)?;
+    let native_exec = validate_native_manifest(&manifest, identity, plan)?;
+    let equilibrium_verified = frequency_response_equilibrium_verified(plan);
 
     let descriptor = frequency_response_input_descriptor(plan)?;
     let frequencies = &plan.frequencies_hz.values_hz;
@@ -364,6 +436,17 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             return Err(invalid("native periodic-pairs path is not a known writer path"));
         }
         source_paths.insert(periodic_path.to_string());
+    }
+    let mut optional_fmr_paths = Vec::new();
+    for (manifest_key, fmr_rel) in [
+        ("fmr_peaks_v1_path", "fmr/peaks.v1.json"),
+        ("fmr_resonance_fits_v1_path", "fmr/resonance_fits.v1.json"),
+        ("fmr_kittel_fit_v1_path", "fmr/kittel_fit.v1.json"),
+    ] {
+        if native_root.join(fmr_rel).is_file() {
+            source_paths.insert(fmr_rel.to_string());
+            optional_fmr_paths.push((manifest_key, fmr_rel));
+        }
     }
     validate_path_set(source_paths.iter().map(String::as_str))?;
 
@@ -464,7 +547,7 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
     let input_descriptor_bytes = serde_json::to_vec(&InputDescriptorEnvelope {
         schema_version: "fullmag.fem.driven_response_input.v1",
         descriptor: &descriptor,
-        equilibrium_verified: false,
+        equilibrium_verified,
         plan_sha256: &plan_sha256,
         mesh_sha256: &mesh_sha256,
         equilibrium_magnetization_path: "input/equilibrium_magnetization.f64le",
@@ -494,15 +577,44 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             push_output(&mut global_files, &mut output_paths, &mut global_total, &mut output_total, limits, relative, role, bytes, false)?;
         }
     }
+    let mut resolved_solver_method: Option<String> = None;
+    let mut direct_solver_package: Option<String> = None;
     for relative in &diagnostic_paths {
         let bytes = source_budget.read(&native_root, relative, MAX_NATIVE_SMALL_JSON_BYTES, false)?;
         validate_strict_json(&bytes, "native diagnostics")?;
+        if relative == "response/diagnostics/solver.v1.json" {
+            if let Ok(diag_val) = serde_json::from_slice::<Value>(&bytes) {
+                resolved_solver_method = diag_val
+                    .get("resolved_solver_method")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                direct_solver_package = diag_val
+                    .get("direct_solver_package")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+        }
         let role = if relative.contains("diagnostic") {
             AcceptedFrequencyResponseArtifactRole::Diagnostics
         } else {
             AcceptedFrequencyResponseArtifactRole::Diagnostics
         };
         push_output(&mut global_files, &mut output_paths, &mut global_total, &mut output_total, limits, relative, role, bytes, false)?;
+    }
+    for &(_manifest_key, fmr_rel) in &optional_fmr_paths {
+        let bytes = source_budget.read(&native_root, fmr_rel, MAX_NATIVE_SMALL_JSON_BYTES, false)?;
+        validate_strict_json(&bytes, "FMR analysis artifact")?;
+        push_output(
+            &mut global_files,
+            &mut output_paths,
+            &mut global_total,
+            &mut output_total,
+            limits,
+            fmr_rel,
+            AcceptedFrequencyResponseArtifactRole::Table,
+            bytes,
+            false,
+        )?;
     }
     let progress_bytes = source_budget.read(&native_root, progress_path, MAX_NATIVE_SMALL_JSON_BYTES, false)?;
     validate_progress(&progress_bytes, frequency_count)?;
@@ -544,7 +656,19 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         if !residual.is_finite() || residual < 0.0 || residual > solver_relative_tolerance {
             return Err(invalid(format!("native point relative residual gate failed at index {index}")));
         }
-        validate_native_observables(&native_point, index)?;
+        let moment = native_point.moment_residual.as_ref();
+        if moment.is_some_and(|m| !m.valid_for(plan, frequency_index, expected_frequency))
+            || sweep_v1.points[index].moment_residual.as_ref() != moment
+            || sweep_v2.points[index].moment_residual.as_ref() != moment
+        {
+            return Err(invalid(format!("native moment residual metadata mismatch at index {index}")));
+        }
+        validate_native_observables(&native_point, index, plan.is_lagrange_consistent())?;
+        if plan.is_lagrange_consistent() && (native_point.mean_dm != sweep_v1.points[index].mean_dm
+            || native_point.mean_dm != sweep_v2.points[index].mean_dm)
+        {
+            return Err(invalid("Lagrange P2 volume average differs between RF point and sweep"));
+        }
         if sweep_v1.points[index].susceptibility_tensor != native_point.susceptibility_tensor
             || sweep_v2.points[index].susceptibility_tensor != native_point.susceptibility_tensor
             || sweep_v1.points[index].susceptibility_tensor_provenance.as_ref()
@@ -576,6 +700,8 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             response_amplitude: native_point.response_amplitude,
             response_phase: native_point.response_phase,
             residual_l2_norm: native_point.residual_l2_norm,
+            moment_residual: moment,
+            mean_dm: native_point.mean_dm,
             susceptibility_tensor: native_point.susceptibility_tensor,
             susceptibility_tensor_provenance: native_point.susceptibility_tensor_provenance.as_ref(),
             absorbed_power_density: native_point.absorbed_power_density,
@@ -604,6 +730,7 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             equilibrium_sha256: &descriptor.equilibrium_sha256,
             magnetic_node_indices_sha256: &descriptor.magnetic_node_indices_sha256,
             source_mesh_topology_fingerprint: &source_mesh.topology_fingerprint,
+            p2_map_sha256: source_mesh.p2_map_sha256.as_deref(),
             field: field_spec.as_ref().map(|field| &field.compact),
         };
         let compact_point_bytes = serde_json::to_vec(&compact_metadata).map_err(json_error)?;
@@ -670,6 +797,7 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             equilibrium_sha256: &descriptor.equilibrium_sha256,
             magnetic_node_indices_sha256: &descriptor.magnetic_node_indices_sha256,
             source_mesh_topology_fingerprint: &source_mesh.topology_fingerprint,
+            p2_map_sha256: source_mesh.p2_map_sha256.as_deref(),
             source_point_sha256: source_point_sha256.clone(),
         };
         if serialized_len(&compact_sweep_point)? > MAX_COMPACT_SWEEP_POINT_BYTES {
@@ -688,6 +816,9 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         complete: true,
         point_count: frequency_count,
         response_input_descriptor_path: "input/descriptor.v1.json",
+        resolved_solver_method: resolved_solver_method.as_deref(),
+        direct_solver_package: direct_solver_package.as_deref(),
+        excitation_kind: Some(sweep_v1.excitation_kind.as_str()),
         source_native_sweeps: source_provenance,
         points: &compact_points,
     };
@@ -707,7 +838,16 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         compact_sweep_bytes,
         false,
     )?;
-    compact_manifest(&mut manifest, &sweep_v1_sha256, &sweep_v2_sha256, &descriptor)?;
+    compact_manifest(
+        &mut manifest,
+        &sweep_v1_sha256,
+        &sweep_v2_sha256,
+        &descriptor,
+        plan,
+        Some(sweep_v1.excitation_kind.as_str()),
+        &optional_fmr_paths,
+        equilibrium_verified,
+    )?;
     let compact_manifest_bytes = serde_json::to_vec(&manifest).map_err(json_error)?;
     if compact_manifest_bytes.len() as u64 > MAX_NATIVE_MANIFEST_BYTES {
         return Err(invalid("compact frequency-response manifest exceeds its bounded size"));
@@ -760,6 +900,10 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         artifact_generation,
         published_generation_root,
         resource_estimate,
+        resolved_execution_lane: native_exec.resolved_execution_lane,
+        executed_realization: native_exec.executed_realization,
+        native_execution_gpu_uuid: native_exec.gpu_uuid,
+        equilibrium_verified,
     })
 }
 
@@ -794,19 +938,21 @@ fn validate_plan_contract(
     limits: AcceptedFrequencyResponseArtifactLimits,
 ) -> Result<(), RunError> {
     super::validate_accepted_frequency_response_physics(plan)?;
-    if plan.fe_order != 1 {
-        return Err(invalid("accepted frequency-response artifacts require first-order FEM"));
+    if plan.fe_order == 2 {
+        if let Some(reason) = super::production_cpu_frequency_response_rejection_reason(plan) {
+            return Err(invalid(reason));
+        }
+    } else if plan.fe_order != 1 {
+        return Err(invalid("accepted frequency-response artifacts require P1 or Bernstein P2"));
     }
     if plan.precision != fullmag_ir::ExecutionPrecision::Double {
         return Err(invalid("accepted frequency-response artifacts require double precision"));
     }
-    if plan.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Free
-        || plan.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::Open
-    {
-        return Err(invalid("accepted frequency-response artifact collector supports free/Gamma boundary conditions only"));
-    }
-    if !matches!(plan.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided) {
-        return Err(invalid("accepted frequency-response artifact collector requires a provided equilibrium"));
+    validate_boundary_and_k_contract(plan)?;
+    if !plan.supports_accepted_equilibrium() {
+        return Err(invalid(
+            "FEM frequency-response P1 requires Provided or RelaxedInitialState. P2 requires Provided with vertex and edge coefficients.",
+        ));
     }
     if plan.frequencies_hz.values_hz.is_empty()
         || plan.frequencies_hz.values_hz.iter().any(|frequency| !frequency.is_finite() || *frequency <= 0.0)
@@ -827,6 +973,38 @@ fn checked_add(left: u64, right: u64, label: &str) -> Result<u64, RunError> {
 fn checked_mul(left: u64, right: u64, label: &str) -> Result<u64, RunError> {
     left.checked_mul(right)
         .ok_or_else(|| invalid(format!("{label} aggregate size overflow")))
+}
+
+fn pending_m0_json_bytes(full: u64, active: u64) -> Result<u64, RunError> {
+    // Compact serde_json emits up to 17 significant digits. Allow a sign,
+    // decimal point, signed exponent through e-324 and short fixed notation.
+    // Inactive coefficients must be zero, including the legal spelling -0.0.
+    const F64_BYTES: u64 = 25;
+    let air = full.checked_sub(active).ok_or_else(|| invalid("invalid pending M0 support"))?;
+    // Each [x,y,z] adds four punctuation bytes plus a list separator.
+    // The outer brackets replace the last separator in a nonempty array.
+    let magnetic = checked_mul(active, 3 * F64_BYTES + 5, "magnetic M0 JSON")?;
+    let inactive = checked_mul(air, 3 * 4 + 5, "inactive M0 JSON")?;
+    let values = checked_add(magnetic, inactive, "M0 JSON")?;
+    checked_add(values, if full == 0 { 2 } else { 1 }, "M0 JSON")
+}
+
+fn pending_handoff_growth(plan: &FemFrequencyResponsePlanIR) -> Result<u64, RunError> {
+    // Materialization adds exactly one digest in a nonempty object on
+    // mapped meshes. Account for the key, colon and comma only if absent.
+    let (key, previous) = if let Some(data) = &plan.dg0_material {
+        ("handoff_sha256", &data.handoff_sha256)
+    } else if plan.is_lagrange_consistent() || plan.mesh.quadratic_geometry.is_some() {
+        ("mapped_uniform_handoff_sha256", &plan.mapped_uniform_handoff_sha256)
+    } else {
+        return Ok(0);
+    };
+    let digest = serialized_len(&PLACEHOLDER_SHA256)?;
+    if let Some(previous) = previous {
+        return Ok(digest.saturating_sub(serialized_len(previous)?));
+    }
+    let member = checked_add(digest, serialized_len(&key)?, "M0 handoff key")?;
+    checked_add(member, 2, "M0 handoff punctuation")
 }
 
 fn native_dense_point_json_upper_bound(native_nodes: u64) -> Result<u64, RunError> {
@@ -930,6 +1108,21 @@ struct SourceMeshIdentity {
     topology_fingerprint: String,
     node_count: u64,
     indexing: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2_map_sha256: Option<String>,
+}
+
+fn source_indexing(plan: &FemFrequencyResponsePlanIR) -> Result<(&'static str, Option<String>), RunError> {
+    if plan.fe_order == 2 {
+        let map = crate::p2_magnetization_space(&plan.mesh)?;
+        let indexing = if plan.is_lagrange_consistent() {
+            "lagrange_p2_vertices_then_mfem_edges"
+        } else {
+            "bernstein_p2_vertices_then_mfem_edges"
+        };
+        return Ok((indexing, Some(map.map_sha256)));
+    }
+    Ok(("full_domain_node_order", None))
 }
 
 fn planned_source_mesh_identity(plan: &FemFrequencyResponsePlanIR) -> Result<SourceMeshIdentity, RunError> {
@@ -937,24 +1130,28 @@ fn planned_source_mesh_identity(plan: &FemFrequencyResponsePlanIR) -> Result<Sou
         .mesh
         .mixed_topology_fingerprint_v3()
         .map_err(|reason| invalid(format!("source mesh topology fingerprint failed: {reason}")))?;
+    let (indexing, p2_map_sha256) = source_indexing(plan)?;
     Ok(SourceMeshIdentity {
         mesh_generation_id: crate::types::fem_frequency_response_mesh_generation_id(plan),
         topology_fingerprint,
         node_count: u64::try_from(plan.mesh.nodes.len())
             .map_err(|_| invalid("source mesh node count exceeds u64"))?,
-        indexing: "full_domain_node_order",
+        indexing,
+        p2_map_sha256,
     })
 }
 
 fn published_source_mesh_identity(plan: &FemFrequencyResponsePlanIR) -> Result<SourceMeshIdentity, RunError> {
     let asset = crate::types::StageFemMeshAsset::build_from_fem_frequency_response_plan(plan);
     let topology_fingerprint = crate::types::fem_mesh_topology_fingerprint(&asset.payload);
+    let (indexing, p2_map_sha256) = source_indexing(plan)?;
     Ok(SourceMeshIdentity {
         mesh_generation_id: asset.identity.generation_id().to_string(),
         topology_fingerprint,
         node_count: u64::try_from(asset.payload.nodes.len())
             .map_err(|_| invalid("published source mesh node count exceeds u64"))?,
-        indexing: "full_domain_node_order",
+        indexing,
+        p2_map_sha256,
     })
 }
 
@@ -1163,6 +1360,47 @@ struct NativeSweepV2 {
     points: Vec<NativePoint>,
 }
 
+// Only compact per-point metadata owns this optional record. Duplicating
+// it into the v3 index would shrink the available 4 KiB row budget.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeMomentResidual {
+    schema_version: String,
+    frequency_index: u64,
+    frequency_hz: f64,
+    accepted: bool,
+    weight_source: String,
+    rhs_w_norm: f64,
+    residual_w_norm: f64,
+    relative_residual_w_norm: f64,
+    dynamic_demag_apply_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dynamic_poisson_apply_count: Option<u64>,
+}
+
+impl NativeMomentResidual {
+    fn valid_for(&self, plan: &FemFrequencyResponsePlanIR, index: u64, hz: f64) -> bool {
+        let valid_source = match self.weight_source.as_str() {
+            "control_moments_am2" => true,
+            "uniform_ms_times_volume" => plan.dg0_material.is_none() && plan.material.ms_field.is_none(),
+            _ => false,
+        };
+        let poisson = plan.mesh.quadratic_geometry.is_some() && plan.enable_demag
+            && plan.demag_realization.is_some_and(|d| d.is_poisson());
+        let ratio = self.residual_w_norm / self.rhs_w_norm;
+        self.schema_version == "fullmag.fem.frequency_response_moment_residual.v1"
+            && plan.requested_device != fullmag_ir::ExecutionDevice::Gpu
+            && self.frequency_index == index && self.frequency_hz == hz && self.accepted
+            && valid_source
+            && self.rhs_w_norm.is_finite() && self.rhs_w_norm > 0.
+            && self.residual_w_norm.is_finite() && self.residual_w_norm >= 0.
+            && self.relative_residual_w_norm.is_finite() && self.relative_residual_w_norm >= 0.
+            && ratio.is_finite()
+            && (ratio - self.relative_residual_w_norm).abs() <= 16. * f64::EPSILON * ratio
+            && self.dynamic_poisson_apply_count == poisson.then_some(self.dynamic_demag_apply_count)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct NativePoint {
     #[serde(default)]
@@ -1179,6 +1417,10 @@ struct NativePoint {
     response_phase: Option<f64>,
     #[serde(default)]
     residual_l2_norm: Option<f64>,
+    #[serde(default)]
+    moment_residual: Option<NativeMomentResidual>,
+    #[serde(default)]
+    mean_dm: Option<[[f64; 2]; 3]>,
     relative_residual_l2_norm: f64,
     #[serde(default)]
     susceptibility_tensor: Option<[[f64; 2]; 1]>,
@@ -1236,6 +1478,10 @@ struct NativeSusceptibilityTensorProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ms_source: Option<String>,
     normalization: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_weighted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spatial_reduction: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1246,7 +1492,14 @@ struct NativeAbsorbedPowerDensityProvenance {
     physical_power_density: bool,
     units: String,
     requires_mu0_ms_factor: bool,
-    mu0_ms_factor_applied: bool,
+    // Older uncalibrated writers use ms_factor_applied=false. Keep the
+    // spelling on round-trip and reject mixed or contradictory claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mu0_ms_factor_applied: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ms_factor_applied: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase_convention: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ms_source: Option<String>,
     normalization: String,
@@ -1305,6 +1558,10 @@ struct CompactPointMetadata<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     residual_l2_norm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    moment_residual: Option<&'a NativeMomentResidual>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean_dm: Option<[[f64; 2]; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     susceptibility_tensor: Option<[[f64; 2]; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     susceptibility_tensor_provenance: Option<&'a NativeSusceptibilityTensorProvenance>,
@@ -1344,6 +1601,8 @@ struct CompactPointMetadata<'a> {
     topology_fingerprint: &'a str,
     source_mesh_generation_id: &'a str,
     source_mesh_topology_fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2_map_sha256: Option<&'a str>,
     equilibrium_sha256: &'a str,
     magnetic_node_indices_sha256: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1381,6 +1640,8 @@ struct CompactSweepPoint<'a> {
     topology_fingerprint: &'a str,
     source_mesh_generation_id: &'a str,
     source_mesh_topology_fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2_map_sha256: Option<&'a str>,
     equilibrium_sha256: &'a str,
     magnetic_node_indices_sha256: &'a str,
     source_point_sha256: String,
@@ -1399,6 +1660,12 @@ struct CompactSweep<'a> {
     complete: bool,
     point_count: u64,
     response_input_descriptor_path: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_solver_method: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_solver_package: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    excitation_kind: Option<&'a str>,
     source_native_sweeps: NativeSweepProvenance<'a>,
     points: &'a [CompactSweepPoint<'a>],
 }
@@ -1459,7 +1726,10 @@ fn validate_sweeps(
     if v1.schema_version != "magnetic_response_sweep.v1"
         || v1.point_count != frequency_count
         || v1.backend_engine_id != "native_fem_mfem"
-        || v1.excitation_kind != "uniform_field"
+        || !matches!(
+            v1.excitation_kind.as_str(),
+            "uniform_field" | "spatial_rf_profile"
+        )
         || v1.solver_model.is_empty()
         || v1.damping_policy.is_empty()
         || v1.lane_classification.is_empty()
@@ -1518,7 +1788,24 @@ fn validate_sweeps(
     Ok(())
 }
 
-fn validate_native_observables(point: &NativePoint, index: usize) -> Result<(), RunError> {
+fn validate_native_observables(point: &NativePoint, index: usize, lagrange: bool) -> Result<(), RunError> {
+    let reduction = if lagrange {
+        let quadrature = "lagrange_p2_volume_quadrature";
+        if point.moment_residual.is_some()
+            || !point.mean_dm.is_some_and(|mean| mean.iter().flatten().all(|v| v.is_finite()))
+            || !point.susceptibility_tensor_provenance.as_ref().is_some_and(|p|
+                p.basis == "applied_field_a_per_m" && p.ms_source.as_deref() == Some("uniform")
+                && p.spatial_reduction.as_deref() == Some(quadrature))
+            || !point.absorbed_power_density_provenance.as_ref().is_some_and(|p|
+                p.basis == "applied_field_a_per_m" && p.ms_source.as_deref() == Some("uniform")
+                && p.spatial_reduction.as_deref() == Some(quadrature))
+        {
+            return Err(invalid("Lagrange P2 RF requires signed volume quadrature and the mixed-system residual"));
+        }
+        quadrature
+    } else {
+        "magnetic_lumped_mass"
+    };
     if point.susceptibility_tensor.is_some()
         != point.susceptibility_tensor_provenance.is_some()
     {
@@ -1530,7 +1817,7 @@ fn validate_native_observables(point: &NativePoint, index: usize) -> Result<(), 
         }
     }
     if let Some(provenance) = &point.susceptibility_tensor_provenance {
-        validate_susceptibility_tensor_provenance(provenance, index)?;
+        validate_susceptibility_tensor_provenance(provenance, index, reduction)?;
         if serialized_len(provenance)? > MAX_NATIVE_OBSERVABLE_PROVENANCE_BYTES {
             return Err(invalid(format!("native susceptibility provenance exceeds its bounded size at point {index}")));
         }
@@ -1538,23 +1825,32 @@ fn validate_native_observables(point: &NativePoint, index: usize) -> Result<(), 
     if point.absorbed_power_density.is_some()
         != point.absorbed_power_density_provenance.is_some()
     {
-        return Err(invalid(format!("native absorption proxy value/provenance pair is incomplete at point {index}")));
+        return Err(invalid(format!("native absorption value/provenance pair is incomplete at point {index}")));
     }
     if point.absorbed_power_density.is_some_and(|value| !value.is_finite()) {
-        return Err(invalid(format!("native absorption proxy is non-finite at point {index}")));
+        return Err(invalid(format!("native absorption is non-finite at point {index}")));
     }
     if let Some(provenance) = &point.absorbed_power_density_provenance {
-        validate_absorption_proxy_provenance(provenance, index)?;
+        validate_absorption_provenance(provenance, index, reduction)?;
         if serialized_len(provenance)? > MAX_NATIVE_OBSERVABLE_PROVENANCE_BYTES {
-            return Err(invalid(format!("native absorption proxy provenance exceeds its bounded size at point {index}")));
+            return Err(invalid(format!("native absorption provenance exceeds its bounded size at point {index}")));
         }
+    }
+    let physical_chi = point.susceptibility_tensor_provenance.as_ref()
+        .filter(|p| matches!(p.basis.as_str(), "applied_field_a_per_m" | "local_tangent_h_rf"));
+    let physical_power = point.absorbed_power_density_provenance.as_ref()
+        .filter(|p| p.physical_power_density);
+    if physical_chi.map(|p| (&p.basis, p.volume_weighted, &p.ms_source))
+        != physical_power.map(|p| (&p.basis, p.volume_weighted, &p.ms_source))
+    {
+        return Err(invalid(format!("native RF projection and power use different measures at point {index}")));
     }
     if let (Some(susceptibility), Some(absorption)) = (
         &point.susceptibility_tensor_provenance,
         &point.absorbed_power_density_provenance,
     ) {
         if (susceptibility.kind == "drive_projected_si_susceptibility")
-            != absorption.mu0_ms_factor_applied
+            != (absorption.mu0_ms_factor_applied == Some(true))
         {
             return Err(invalid(format!("native observable provenance disagrees about the Ms factor at point {index}")));
         }
@@ -1565,9 +1861,30 @@ fn validate_native_observables(point: &NativePoint, index: usize) -> Result<(), 
 fn validate_susceptibility_tensor_provenance(
     provenance: &NativeSusceptibilityTensorProvenance,
     index: usize,
+    reduction: &str,
 ) -> Result<(), RunError> {
     let has_ms = provenance.kind == "drive_projected_si_susceptibility";
-    let valid_common = provenance.basis == "local_tangent_drive"
+    let valid_physical_h_rf = has_ms
+        && provenance.basis == "local_tangent_h_rf"
+        && provenance.component_pair_count == 1
+        && !provenance.full_tensor
+        && provenance.response_quantity == "delta_M_over_h_rf"
+        && provenance.response_units == "dimensionless"
+        && provenance.dimensionless_si_susceptibility
+        && !provenance.requires_ms_for_chi_si
+        && provenance.ms_factor_applied
+        && provenance.volume_weighted.is_some()
+        && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
+        && provenance.normalization == "sum(w*Ms*q*conj(h_rf))/sum(w*abs(h_rf)^2)";
+    if valid_physical_h_rf {
+        return Ok(());
+    }
+    let weighted = provenance.basis == "applied_field_a_per_m"
+        && provenance.volume_weighted == Some(true)
+        && provenance.spatial_reduction.as_deref() == Some(reduction);
+    let legacy = provenance.basis == "local_tangent_drive"
+        && provenance.volume_weighted.is_none() && provenance.spatial_reduction.is_none();
+    let valid_common = (legacy || (weighted && has_ms))
         && provenance.component_pair_count == 1
         && !provenance.full_tensor;
     let valid_ms = provenance.response_quantity == "delta_M_over_h_drive"
@@ -1576,7 +1893,11 @@ fn validate_susceptibility_tensor_provenance(
         && !provenance.requires_ms_for_chi_si
         && provenance.ms_factor_applied
         && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
-        && provenance.normalization == "sum(Ms*response*conj(drive))/sum(abs(drive)^2)";
+        && provenance.normalization == if weighted {
+            "sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))"
+        } else {
+            "sum(Ms*response*conj(drive))/sum(abs(drive)^2)"
+        };
     let valid_scalar = provenance.kind == "drive_projected_scalar"
         && provenance.response_quantity == "delta_m_over_h_drive"
         && provenance.response_units == "m/A"
@@ -1594,10 +1915,51 @@ fn validate_susceptibility_tensor_provenance(
     Ok(())
 }
 
-fn validate_absorption_proxy_provenance(
+fn validate_absorption_provenance(
     provenance: &NativeAbsorbedPowerDensityProvenance,
     index: usize,
+    reduction: &str,
 ) -> Result<(), RunError> {
+    let applied = match (provenance.mu0_ms_factor_applied, provenance.ms_factor_applied) {
+        (Some(value), None) => value,
+        (None, Some(false)) => false,
+        _ => return Err(invalid(format!("native absorption factor is ambiguous at point {index}"))),
+    };
+    if provenance.kind == "volume_averaged_absorbed_power_density"
+        && provenance.basis == "applied_field_a_per_m"
+        && provenance.physical_power_density && provenance.full_power_density
+        && provenance.units == "W/m^3" && !provenance.absolute_value_applied
+        && !provenance.requires_mu0_ms_factor && applied
+        && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
+        && provenance.volume_weighted == Some(true)
+        && provenance.spatial_reduction.as_deref() == Some(reduction)
+        && provenance.normalization == "-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)"
+    {
+        return Ok(());
+    }
+    let valid_physical_power = provenance.kind == "physical_absorbed_power_density"
+        && provenance.basis == "local_tangent_h_rf"
+        && provenance.physical_power_density
+        && provenance.units == "W/m^3"
+        && !provenance.requires_mu0_ms_factor
+        && applied
+        && matches!(
+            provenance.phase_convention.as_deref(),
+            Some("exp_i_omega_t" | "exp_minus_i_omega_t")
+        )
+        && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
+        && provenance.normalization
+            == "-0.5*conv_sign*mu0*omega*imag(sum(w*Ms*q*conj(h_rf)))/sum(w)"
+        && provenance.volume_weighted.is_some()
+        && matches!(
+            provenance.spatial_reduction.as_deref(),
+            Some("volume_weighted_average" | "uniform_node_average")
+        )
+        && !provenance.absolute_value_applied
+        && provenance.full_power_density;
+    if valid_physical_power {
+        return Ok(());
+    }
     let with_ms = provenance.units == "drive_projected_proxy_not_W_per_m3";
     let valid_common = provenance.kind == "drive_projected_absorption_proxy"
         && provenance.basis == "local_tangent_drive"
@@ -1605,21 +1967,29 @@ fn validate_absorption_proxy_provenance(
         && !provenance.absolute_value_applied
         && !provenance.full_power_density;
     let valid_ms = provenance.requires_mu0_ms_factor == false
-        && provenance.mu0_ms_factor_applied
+        && applied
         && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
-        && provenance.normalization
-            == "0.5*mu0*omega*imag(sum(Ms*response*conj(drive)))/tangent_dof_count"
+        && matches!(
+            provenance.normalization.as_str(),
+            "0.5*mu0*omega*imag(sum(Ms*response*conj(drive)))/tangent_dof_count"
+                | "-0.5*conv_sign*mu0*omega*imag(sum(Ms*response*conj(drive)))/tangent_dof_count"
+        )
         && provenance.volume_weighted == Some(false)
         && provenance.spatial_reduction.as_deref()
             == Some("drive_projected_tangent_dof_average");
     let valid_without_ms = provenance.units == "proxy_not_W_per_m3"
         && provenance.requires_mu0_ms_factor
-        && !provenance.mu0_ms_factor_applied
+        && !applied
         && provenance.ms_source.is_none()
-        && provenance.normalization
-            == "0.5*omega*imag(sum(response*conj(drive)))/tangent_dof_count"
-        && provenance.volume_weighted.is_none()
-        && provenance.spatial_reduction.is_none();
+        && matches!(
+            provenance.normalization.as_str(),
+            "0.5*omega*imag(sum(response*conj(drive)))/tangent_dof_count"
+                | "-0.5*conv_sign*omega*imag(sum(response*conj(drive)))/tangent_dof_count"
+        )
+        && (provenance.volume_weighted.is_none() || provenance.volume_weighted == Some(false))
+        && (provenance.spatial_reduction.is_none()
+            || provenance.spatial_reduction.as_deref()
+                == Some("drive_projected_tangent_dof_average"));
     if !valid_common
         || (with_ms && !valid_ms)
         || (!with_ms && !valid_without_ms)
@@ -1866,6 +2236,13 @@ fn native_diagnostic_paths(artifacts: &serde_json::Map<String, Value>) -> Result
     if paths.is_empty() {
         return Err(invalid("native manifest does not explicitly reference response diagnostics"));
     }
+    if let Some(preflight) = artifacts.get("input_preflight_v1_path") {
+        let path = "response/diagnostics/input_preflight.v1.json";
+        if preflight.as_str() != Some(path) {
+            return Err(invalid("native RF preflight path is not a known writer path"));
+        }
+        paths.insert(path.to_string());
+    }
     Ok(paths.into_iter().collect())
 }
 
@@ -1923,11 +2300,122 @@ fn validate_path_set<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(),
     Ok(())
 }
 
+struct NativeManifestExecutionSummary {
+    resolved_execution_lane: String,
+    executed_realization: String,
+    gpu_uuid: Option<String>,
+}
+
+fn validate_boundary_and_k_contract(plan: &FemFrequencyResponsePlanIR) -> Result<(), RunError> {
+    let is_gamma = plan
+        .k_sampling
+        .as_ref()
+        .is_none_or(fullmag_ir::KSamplingIR::is_single_gamma);
+    match plan.spin_wave_bc.kind() {
+        fullmag_ir::SpinWaveBoundaryKindIR::Free => {
+            if !is_gamma {
+                return Err(invalid(
+                    "free spin-wave boundary condition requires Gamma (k=0) sampling",
+                ));
+            }
+            if plan.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::Open {
+                return Err(invalid(
+                    "free spin-wave boundary condition requires open magnetostatic boundary conditions",
+                ));
+            }
+            if !plan.mesh.periodic_node_pairs.is_empty()
+                || !plan.mesh.periodic_boundary_pairs.is_empty()
+                || !plan.periodic_constraint_sets.is_empty()
+            {
+                return Err(invalid(
+                    "free spin-wave boundary condition cannot carry periodic mesh constraints",
+                ));
+            }
+        }
+        fullmag_ir::SpinWaveBoundaryKindIR::Periodic => {
+            if !is_gamma {
+                return Err(invalid(
+                    "periodic spin-wave boundary condition requires Gamma (k=0) sampling",
+                ));
+            }
+            if !matches!(
+                plan.magnetostatic_bc,
+                fullmag_ir::MagnetostaticBoundaryConditionIR::Open
+                    | fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+            ) {
+                return Err(invalid(
+                    "periodic spin-wave boundary condition requires open or periodic_airbox_k0 magnetostatic boundary conditions",
+                ));
+            }
+            if plan.mesh.periodic_node_pairs.is_empty() {
+                return Err(invalid(
+                    "periodic frequency-response plan requires mesh.periodic_node_pairs metadata",
+                ));
+            }
+            if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+                && plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
+            {
+                return Err(invalid(
+                    "magnetostatic_bc=periodic_airbox_k0 requires a shared-domain airbox mesh",
+                ));
+            }
+        }
+        fullmag_ir::SpinWaveBoundaryKindIR::Floquet => {
+            if !matches!(
+                plan.magnetostatic_bc,
+                fullmag_ir::MagnetostaticBoundaryConditionIR::Open
+                    | fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+            ) {
+                return Err(invalid(
+                    "floquet spin-wave boundary condition requires open or floquet_airbox magnetostatic boundary conditions",
+                ));
+            }
+            if plan.mesh.periodic_node_pairs.is_empty()
+                || plan.mesh.periodic_boundary_pairs.is_empty()
+                || plan.mesh.periodic_boundary_pairs.iter().any(|pair| {
+                    pair.translation.is_none_or(|t| !t.iter().all(|v| v.is_finite()))
+                })
+            {
+                return Err(invalid(
+                    "floquet frequency-response plan requires finite periodic_boundary_pairs translations and periodic_node_pairs",
+                ));
+            }
+            if !matches!(
+                plan.k_sampling,
+                Some(fullmag_ir::KSamplingIR::Single { k_vector })
+                    if k_vector.iter().all(|v| v.is_finite())
+            ) {
+                return Err(invalid(
+                    "floquet frequency-response plan requires a finite single k-vector",
+                ));
+            }
+            if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox {
+                if is_gamma {
+                    return Err(invalid(
+                        "magnetostatic_bc=floquet_airbox requires a nonzero wavevector k",
+                    ));
+                }
+                if plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir {
+                    return Err(invalid(
+                        "magnetostatic_bc=floquet_airbox requires a shared-domain airbox mesh",
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "accepted frequency-response artifact collector supports free, periodic, or floquet spin-wave boundary conditions only",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_native_manifest(
     manifest: &Value,
     identity: &FrequencyDomainArtifactIdentity,
     plan: &FemFrequencyResponsePlanIR,
-) -> Result<(), RunError> {
+) -> Result<NativeManifestExecutionSummary, RunError> {
     if required_string(manifest.as_object().ok_or_else(|| invalid("native manifest root is not an object"))?, "schema_version", "native manifest")? != "frequency_domain_manifest.v1" {
         return Err(invalid("native frequency-domain manifest schema is unsupported"));
     }
@@ -1956,24 +2444,81 @@ fn validate_native_manifest(
         return Err(invalid("native manifest frequency count differs from the accepted plan"));
     }
     let resolved = object_field(manifest, "resolved_execution", "native manifest")?;
-    if resolved.get("native_backend").and_then(Value::as_str) != Some("native_mfem_matrix_free")
+    let backend = if plan.is_lagrange_consistent() {
+        if resolved.get("p2_formulation").and_then(Value::as_str) != Some("lagrange_consistent")
+            || resolved.get("solver_method").and_then(Value::as_str) != Some("lagrange_direct_fp32")
+            || resolved.get("resolved_execution_lane").and_then(Value::as_str) != Some("production_cpu")
+        {
+            return Err(invalid("Lagrange P2 RF requires its native CPU direct solver"));
+        }
+        "native_mfem_lagrange_p2"
+    } else {
+        "native_mfem_matrix_free"
+    };
+    if resolved.get("native_backend").and_then(Value::as_str) != Some(backend)
         || resolved.get("production_solver").and_then(Value::as_bool) != Some(true)
     {
         return Err(invalid("native response was not produced by the production MFEM solver"));
     }
-    let expected_lane = if plan.requested_device == fullmag_ir::ExecutionDevice::Gpu {
-        "production_gpu"
-    } else {
-        "production_cpu"
+    let resolved_lane = resolved
+        .get("resolved_execution_lane")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("native manifest omits resolved_execution_lane"))?;
+    let lane_valid = match plan.requested_device {
+        fullmag_ir::ExecutionDevice::Gpu => resolved_lane == "production_gpu",
+        fullmag_ir::ExecutionDevice::Cpu => resolved_lane == "production_cpu",
+        fullmag_ir::ExecutionDevice::Auto => {
+            matches!(resolved_lane, "production_gpu" | "production_cpu")
+        }
     };
-    if resolved.get("resolved_execution_lane").and_then(Value::as_str) != Some(expected_lane) {
+    if !lane_valid {
         return Err(invalid("native resolved lane differs from the requested device; fallback is forbidden"));
     }
     let diagnostics = object_field(manifest, "diagnostics", "native manifest")?;
     if diagnostics.get("validation_fallback_used").and_then(Value::as_bool) == Some(true) {
         return Err(invalid("native manifest reports a validation fallback"));
     }
-    Ok(())
+    let executed_realization = resolved
+        .get("solver_method")
+        .or_else(|| resolved.get("resolved_solver_method"))
+        .or_else(|| resolved.get("executed_realization"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if resolved_lane == "production_gpu" {
+                match plan.solver_policy.as_ref().and_then(|policy| policy.method) {
+                    Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect) => {
+                        "gpu_sparse_direct".to_string()
+                    }
+                    Some(fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced) => {
+                        "schur_reduced".to_string()
+                    }
+                    _ => "gpu_operator_host_krylov".to_string(),
+                }
+            } else if matches!(
+                plan.magnetostatic_bc,
+                fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+                    | fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+            ) {
+                "schur_reduced".to_string()
+            } else {
+                "production_cpu_host_gmres".to_string()
+            }
+        });
+    let gpu_uuid = resolved
+        .get("gpu_uuid")
+        .or_else(|| resolved.get("device_uuid"))
+        .or_else(|| diagnostics.get("gpu_uuid"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(NativeManifestExecutionSummary {
+        resolved_execution_lane: resolved_lane.to_string(),
+        executed_realization,
+        gpu_uuid,
+    })
 }
 
 fn validate_point_resource_list(
@@ -2202,6 +2747,10 @@ fn compact_manifest(
     v1_sha256: &str,
     v2_sha256: &str,
     descriptor: &FrequencyResponseInputDescriptor,
+    plan: &FemFrequencyResponsePlanIR,
+    excitation_kind: Option<&str>,
+    optional_fmr_paths: &[(&str, &str)],
+    equilibrium_verified: bool,
 ) -> Result<(), RunError> {
     let object = manifest
         .as_object_mut()
@@ -2220,12 +2769,32 @@ fn compact_manifest(
         "response_input_descriptor_v1_path".to_string(),
         Value::String("input/descriptor.v1.json".to_string()),
     );
-    object.insert("equilibrium_verified".to_string(), Value::Bool(false));
+    for &(manifest_key, fmr_rel) in optional_fmr_paths {
+        artifacts.insert(
+            manifest_key.to_string(),
+            Value::String(fmr_rel.to_string()),
+        );
+    }
+    let kind = excitation_kind.unwrap_or(if plan.excitation.spatial_profile.is_some() {
+        "spatial_rf_profile"
+    } else {
+        "uniform_field"
+    });
+    object.insert(
+        "excitation".to_string(),
+        serde_json::json!({
+            "kind": kind,
+            "field_au_per_m": plan.excitation.field_au_per_m,
+            "phase_rad": plan.excitation.phase_rad,
+            "has_spatial_profile": plan.excitation.spatial_profile.is_some(),
+        }),
+    );
+    object.insert("equilibrium_verified".to_string(), Value::Bool(equilibrium_verified));
     object.insert(
         "input_provenance".to_string(),
         serde_json::json!({
             "schema_version": "fullmag.fem.driven_response_input.v1",
-            "equilibrium_verified": false,
+            "equilibrium_verified": equilibrium_verified,
             "topology_fingerprint": descriptor.topology_fingerprint,
             "equilibrium_sha256": descriptor.equilibrium_sha256,
             "magnetic_node_indices_sha256": descriptor.magnetic_node_indices_sha256,
@@ -2346,6 +2915,18 @@ mod output_publication_tests {
     }
 
     #[test]
+    fn input_preflight_is_inventoried_with_solver_diagnostics_only_at_the_known_path() {
+        let path = "response/diagnostics/input_preflight.v1.json";
+        let mut refs = json!({"input_preflight_v1_path": path});
+        assert!(native_diagnostic_paths(refs.as_object().unwrap()).is_err());
+        let solver = "response/diagnostics/solver.v1.json";
+        refs["response_diagnostics_v1_path"] = json!(solver);
+        assert_eq!(native_diagnostic_paths(refs.as_object().unwrap()).unwrap(), [path, solver]);
+        refs["input_preflight_v1_path"] = json!("response/other.json");
+        assert!(native_diagnostic_paths(refs.as_object().unwrap()).is_err());
+    }
+
+    #[test]
     fn coupled_native_response_is_rejected_only_for_accepted_artifact_ownership() {
         let mut plan = fixture_plan();
         super::super::validate_accepted_frequency_response_physics(&plan).unwrap();
@@ -2407,6 +2988,78 @@ mod output_publication_tests {
             "residual_source": "matrix_free_gmres",
             "excitation_provenance": { "kind": "field", "phase_rad": 0.0 }
         })
+    }
+
+    #[test]
+    fn native_uncalibrated_power_keeps_its_original_factor_key() {
+        let mut v = point_json(0, 1e9);
+        v["susceptibility_tensor_provenance"] = json!({
+            "kind": "drive_projected_scalar", "basis": "local_tangent_drive",
+            "component_pair_count": 1, "full_tensor": false,
+            "response_quantity": "delta_m_over_h_drive", "response_units": "m/A",
+            "dimensionless_si_susceptibility": false, "requires_ms_for_chi_si": true,
+            "ms_factor_applied": false,
+            "normalization": "sum(response*conj(drive))/sum(abs(drive)^2)"
+        });
+        for key in ["ms_factor_applied", "mu0_ms_factor_applied"] {
+            let mut power = json!({
+                "kind": "drive_projected_absorption_proxy", "basis": "local_tangent_drive",
+                "physical_power_density": false, "units": "proxy_not_W_per_m3",
+                "requires_mu0_ms_factor": true,
+                "normalization": "0.5*omega*imag(sum(response*conj(drive)))/tangent_dof_count",
+                "absolute_value_applied": false, "full_power_density": false
+            });
+            power[key] = json!(false);
+            v["absorbed_power_density_provenance"] = power.clone();
+            let point = serde_json::from_value::<NativePoint>(v.clone()).unwrap();
+            validate_native_observables(&point, 0, false).unwrap();
+            assert_eq!(serde_json::to_value(point.absorbed_power_density_provenance).unwrap(), power);
+        }
+        v["absorbed_power_density_provenance"]["ms_factor_applied"] = json!(false);
+        let point = serde_json::from_value::<NativePoint>(v).unwrap();
+        assert!(validate_native_observables(&point, 0, false).is_err());
+    }
+
+    #[test]
+    fn native_rf_metadata_accepts_legacy_and_weighted_pairs_but_rejects_mixed_measures() {
+        let mut v = point_json(0, 1e9);
+        let validate = |v: &Value| {
+            let point = serde_json::from_value::<NativePoint>(v.clone()).unwrap();
+            validate_native_observables(&point, 0, false)
+        };
+        validate(&v).unwrap();
+        let chi = &mut v["susceptibility_tensor_provenance"];
+        chi["basis"] = json!("applied_field_a_per_m");
+        chi["volume_weighted"] = json!(true);
+        chi["spatial_reduction"] = json!("magnetic_lumped_mass");
+        chi["normalization"] = json!("sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))");
+        assert!(validate(&v).is_err());
+        let power = &mut v["absorbed_power_density_provenance"];
+        power["kind"] = json!("volume_averaged_absorbed_power_density");
+        power["basis"] = json!("applied_field_a_per_m");
+        power["normalization"] = json!("-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)");
+        power["physical_power_density"] = json!(true);
+        power["units"] = json!("W/m^3");
+        power["full_power_density"] = json!(true);
+        power["volume_weighted"] = json!(true);
+        power["spatial_reduction"] = json!("magnetic_lumped_mass");
+        validate(&v).unwrap();
+        let mut consistent = v.clone();
+        let validate_lagrange = |v: &Value| {
+            let point = serde_json::from_value::<NativePoint>(v.clone()).unwrap();
+            validate_native_observables(&point, 0, true)
+        };
+        consistent["mean_dm"] = json!([[0.0, 0.1], [0.2, 0.3], [0.4, 0.5]]);
+        assert!(validate_lagrange(&consistent).is_err());
+        for key in ["susceptibility_tensor_provenance", "absorbed_power_density_provenance"] {
+            consistent[key]["spatial_reduction"] = json!("lagrange_p2_volume_quadrature");
+        }
+        validate_lagrange(&consistent).unwrap();
+        assert!(validate(&consistent).is_err());
+        consistent["mean_dm"] = Value::Null;
+        assert!(validate_lagrange(&consistent).is_err());
+        v["absorbed_power_density_provenance"]["ms_source"] = json!("per_node_field");
+        assert!(validate(&v).is_err());
     }
 
     fn fixture_susceptibility_provenance() -> Value {
@@ -2593,6 +3246,77 @@ mod output_publication_tests {
     }
 
     #[test]
+    fn patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound() {
+        // Two complex tangent components per magnetic node, plus amplitude and phase.
+        // Pretty-printing these arrays exhausted the Ni-28 budget after a successful solve.
+        let root = tempfile::tempdir().unwrap();
+        let native = root.path().canonicalize().unwrap();
+        let nodes = 2048_usize;
+        let point = json!({
+            "frequency_point_artifact_path": POINT_PATHS[0],
+            "m_complex": vec![[2.8922903647093807e-5, -0.0006204737962794289]; 2 * nodes],
+            "component_response_amplitude": vec![0.0006211475398202791; 2 * nodes],
+            "component_response_phase": vec![-1.5242158227222187; 2 * nodes],
+            "demag_contribution": {"delta_phi_flux_validation_status": "pending"},
+        });
+        let bound = native_dense_point_json_upper_bound(nodes as u64).unwrap();
+        assert!(serde_json::to_vec_pretty(&point).unwrap().len() as u64 > bound);
+        write_json(&native, POINT_PATHS[0], &point);
+        let sweeps = ["response/magnetic_response_sweep.v1.json", "response/magnetic_response_sweep.v2.json"];
+        for path in sweeps {
+            write_json(&native, path, &json!({"points": [{"frequency_point_artifact_path": POINT_PATHS[0]}]}));
+        }
+        let verify = || {
+            let paths = vec![POINT_PATHS[0].to_owned()];
+            let mut budget = SourceBudget::new(default_limits());
+            for path in [POINT_PATHS[0], sweeps[0], sweeps[1]] {
+                let bytes = fs::read(native.join(path)).unwrap();
+                budget.register(path, bytes.len() as u64, true).unwrap();
+                let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                let updated = if path == POINT_PATHS[0] { &doc } else { &doc["points"][0] };
+                for key in ["m_complex", "component_response_amplitude", "component_response_phase"] {
+                    assert_eq!(updated[key], point[key]);
+                }
+            }
+            validate_native_dense_source_bounds(
+                &budget, &paths, sweeps[0], sweeps[1], nodes as u64, 1,
+            ).unwrap();
+        };
+        super::super::patch_frequency_response_solver_diagnostics(
+            &native, None, Some(&json!({"status": "ok"})), None, None,
+        ).unwrap();
+        verify();
+        super::super::patch_frequency_response_periodic_airbox_flux_diagnostics(
+            &native, super::super::PeriodicAirboxDynamicFluxDiagnostics { max_residual_t: 1.0e-12 },
+        ).unwrap();
+        verify();
+        let updated: Value = serde_json::from_slice(&fs::read(native.join(POINT_PATHS[0])).unwrap()).unwrap();
+        assert_eq!(updated["demag_contribution"]["input_preflight"]["status"], "ok");
+        assert_eq!(updated["demag_contribution"]["delta_phi_flux_validation_status"], "ok");
+
+        // A genuine overrun must still fail before parsing or publishing.
+        let (_temp, native, published) = temp_roots();
+        rewrite_json(&native.join(POINT_PATHS[0]), |point| {
+            point["unexpected"] = json!("x".repeat(JSON_OBJECT_SLOP_BYTES as usize + 2048));
+        });
+        expect_error_contains(&native, &published, "exceeds its estimated dense JSON bound", default_limits());
+
+        // Patching a complete writer fixture must preserve the compact accepted index.
+        let (_temp, native, published) = temp_roots();
+        super::super::patch_frequency_response_solver_diagnostics(
+            &native, None, Some(&json!({"status": "ok"})), None, None,
+        ).unwrap();
+        let artifacts = collect_publish_accepted_frequency_response_artifacts(
+            &fixture_plan(), &fixture_identity(), &native, &published, default_limits(),
+        ).unwrap();
+        let index = artifacts.global_files.iter()
+            .find(|file| file.relative_path.ends_with("magnetic_response_sweep.v3.json")).unwrap();
+        let v3: Value = serde_json::from_slice(&index.bytes).unwrap();
+        assert_eq!(v3["points"].as_array().unwrap().len(), 2);
+        assert!(v3["points"][0].get("m_complex").is_none());
+    }
+
+    #[test]
     fn collects_and_publishes_valid_two_frequency_native_fixture() {
         let (_temp, native, published) = temp_roots();
         write_bytes(&native, "response/field_payloads/frequency_9876/unreferenced.bin", b"ignore me");
@@ -2683,6 +3407,37 @@ mod output_publication_tests {
     }
 
     #[test]
+    fn optional_moment_residual_cannot_replace_the_l2_gate_or_claim_poisson() {
+        let metric = json!({
+            "schema_version": "fullmag.fem.frequency_response_moment_residual.v1",
+            "frequency_index": 0, "frequency_hz": 1.0e9, "accepted": true,
+            "weight_source": "uniform_ms_times_volume",
+            "rhs_w_norm": 2., "residual_w_norm": 0.02, "relative_residual_w_norm": 0.01,
+            "dynamic_demag_apply_count": 12,
+        });
+        let mut plan = fixture_plan();
+        plan.requested_device = fullmag_ir::ExecutionDevice::Cpu;
+        let check = |value: &Value| {
+            let item: NativeMomentResidual = serde_json::from_value(value.clone()).unwrap();
+            item.valid_for(&plan, 0, 1.0e9)
+        };
+        // Its magnitude is diagnostic, not another convergence tolerance.
+        assert!(check(&metric));
+        for (key, wrong) in [
+            ("frequency_index", json!(1)), ("accepted", json!(false)),
+            ("dynamic_poisson_apply_count", json!(12)), ("rhs_w_norm", json!(0.)),
+            ("relative_residual_w_norm", json!(1e-14)),
+        ] {
+            let mut bad = metric.clone();
+            bad[key] = wrong;
+            assert!(!check(&bad));
+        }
+        let (_temp, native, published) = temp_roots();
+        rewrite_json(&native.join(POINT_PATHS[0]), |point| point["moment_residual"] = metric);
+        expect_error_contains(&native, &published, "moment residual", default_limits());
+    }
+
+    #[test]
     fn rejects_frequency_order_and_residual_gate_failures() {
         let (_temp, native, published) = temp_roots();
         rewrite_json(&native.join(POINT_PATHS[0]), |point| point["frequency_hz"] = json!(2.0e9));
@@ -2721,6 +3476,40 @@ mod output_publication_tests {
     }
 
     #[test]
+    fn pending_m0_bound_covers_finite_exponents_signed_zero_and_overflow() {
+        let air = [-0.0_f64; 3];
+        for exponent in 0..0x7ff_u64 {
+            for mantissa in [1, (1 << 52) - 1] {
+                let x = f64::from_bits((exponent << 52) | mantissa);
+                let values = [[x, -x, -f64::MIN_POSITIVE], air];
+                assert!(serialized_len(&values).unwrap() <= pending_m0_json_bytes(2, 1).unwrap());
+                assert!(serialized_len(&[[-x; 3]]).unwrap() <= pending_m0_json_bytes(1, 1).unwrap());
+            }
+        }
+        assert_eq!(serialized_len(&[air]).unwrap(), pending_m0_json_bytes(1, 0).unwrap());
+        assert!(pending_m0_json_bytes(1, 2).is_err());
+        assert!(pending_m0_json_bytes(u64::MAX, u64::MAX).is_err());
+        assert!(pending_m0_json_bytes(u64::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn pending_m0_respects_output_and_peak_limits_before_materialization() {
+        let plan = fixture_plan();
+        let pending = AcceptedFrequencyResponseResourceEstimate::for_pending_state_input;
+        let reserve = pending(&plan, default_limits()).unwrap();
+        let actual = preflight_frequency_response_artifact_resources(&plan, default_limits()).unwrap();
+        assert!(reserve.publisher_output_bytes_upper_bound > actual.publisher_output_bytes_upper_bound);
+        let mut limits = default_limits();
+        limits.max_total_output_bytes = reserve.publisher_output_bytes_upper_bound - 1;
+        preflight_frequency_response_artifact_resources(&plan, limits).unwrap();
+        assert!(pending(&plan, limits).unwrap_err().message.contains("aggregate output"));
+        limits = default_limits();
+        limits.max_peak_working_bytes = reserve.peak_working_bytes_upper_bound - 1;
+        preflight_frequency_response_artifact_resources(&plan, limits).unwrap();
+        assert!(pending(&plan, limits).unwrap_err().message.contains("working set"));
+    }
+
+    #[test]
     fn preflight_rejects_aggregate_overflow_before_native_solve() {
         let mut limits = default_limits();
         limits.max_peak_working_bytes = 1;
@@ -2732,5 +3521,74 @@ mod output_publication_tests {
         let mut limits = default_limits();
         limits.max_total_output_bytes = 1;
         expect_error_contains(&native, &published, "aggregate", limits);
+    }
+
+    #[test]
+    fn accepts_gpu_cudss_auto_pbc_and_relaxed_equilibrium_while_rejecting_gpu_to_cpu_fallback() {
+        let (_temp, native, published) = temp_roots();
+        let mut plan = fixture_plan();
+        plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+            method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect),
+            preconditioner: None,
+            preconditioner_workspace_bytes: None,
+            rtol: Some(1.0e-8),
+            max_iterations: None,
+            restart_iterations: None,
+        });
+        plan.equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
+        plan.equilibrium_provenance = Some(fullmag_ir::FemFrequencyDomainEquilibriumProvenanceIR {
+            schema_version: "fem_frequency_domain_equilibrium_provenance.v1".to_string(),
+            acceptance_gate: "relax_converged".to_string(),
+            accepted: true,
+            source_kind: "relax".to_string(),
+            source_artifact_root: "stages/relax".to_string(),
+            equilibrium_field_path: "m0.bin".to_string(),
+            seam_diagnostics_path: "seam.json".to_string(),
+            z_padding_report_path: "zpad.json".to_string(),
+            supercell_report_path: "supercell.json".to_string(),
+            magnetostatic_bc: "open".to_string(),
+            pbc_axes: Vec::new(),
+        });
+        let artifacts = collect_publish_accepted_frequency_response_artifacts(
+            &plan,
+            &fixture_identity(),
+            &native,
+            &published,
+            default_limits(),
+        )
+        .expect("GPU cuDSS relaxed-equilibrium fixture should publish");
+        assert_eq!(artifacts.resolved_execution_lane, "production_gpu");
+        assert_eq!(artifacts.executed_realization, "gpu_sparse_direct");
+        assert!(artifacts.equilibrium_verified);
+
+        // Forced GPU must never accept a production_cpu manifest (no silent fallback)
+        let (_temp_fb, native_fb, published_fb) = temp_roots();
+        rewrite_json(&native_fb.join("frequency_domain/manifest.v1.json"), |manifest| {
+            manifest["resolved_execution"]["resolved_execution_lane"] = json!("production_cpu");
+        });
+        let err = collect_publish_accepted_frequency_response_artifacts(
+            &plan,
+            &fixture_identity(),
+            &native_fb,
+            &published_fb,
+            default_limits(),
+        )
+        .expect_err("forced GPU must reject production_cpu manifest");
+        assert!(err.message.contains("fallback is forbidden"));
+
+        // Auto device accepts production_cpu when resolved to CPU
+        let mut auto_plan = plan.clone();
+        auto_plan.requested_device = fullmag_ir::ExecutionDevice::Auto;
+        auto_plan.solver_policy = None;
+        let auto_artifacts = collect_publish_accepted_frequency_response_artifacts(
+            &auto_plan,
+            &fixture_identity(),
+            &native_fb,
+            &published_fb,
+            default_limits(),
+        )
+        .expect("Auto device should accept production_cpu lane");
+        assert_eq!(auto_artifacts.resolved_execution_lane, "production_cpu");
+        assert_eq!(auto_artifacts.executed_realization, "production_cpu_host_gmres");
     }
 }

@@ -192,6 +192,7 @@ from .geometry import (
     Transform,
     Translate,
     Union,
+    Woodpile,
     WrinkleShell,
     Xor,
 )
@@ -273,7 +274,7 @@ from .structure import (
     Thermodynamics,
     VoronoiParameterField,
 )
-from .study import AntennaFieldSolve, BiasCurrentSweep, FieldOnly, Eigenmodes, FemEigenSolverPolicy, FieldAutosave, FloquetBC, FrequencyResponse, FrequencyResponseSolverPolicy, GammaResponseAnalysis, IvSweep, MechanicalLayoutLiteral, NonlinearAutoOscillator, NonlinearDispersion, NonlinearFrequencyResponse, PalcContinuationPolicy, WaveguideOrbit, PeriodicBC, RelaxStop, Relaxation, RfFrequencySweep, SpatialRfProfile, StageAutosave, SUPPORTED_MECHANICAL_LAYOUTS, TableAutosave, TimeEvolution, FieldOrientation, MeasurementAxis, HysteresisAngularVariant, HysteresisAngularFamily, SaturationProbe, HysteresisStorage, MinorLoop, FieldSegment, PiecewiseFieldSchedule, FieldWindow, AdaptiveRefinement, SettleStep, RelaxStep, MinimizeStep, DynamicsSettleStep, SettleBranch, SettlePipeline, SettleTree, Hysteresis, lebedev
+from .study import AntennaFieldSolve, BiasCurrentSweep, FieldOnly, Eigenmodes, FemEigenSolverPolicy, FieldAutosave, FloquetBC, FrequencyResponse, FrequencyResponseSolverPolicy, GammaResponseAnalysis, IvSweep, MechanicalLayoutLiteral, NonlinearAutoOscillator, NonlinearDispersion, NonlinearFrequencyResponse, PalcContinuationPolicy, WaveguideOrbit, PeriodicBC, RelaxStop, Relaxation, RfFrequencySweep, SpatialRfProfile, StageAutosave, SUPPORTED_MECHANICAL_LAYOUTS, TableAutosave, TimeEvolution, FieldOrientation, MeasurementAxis, HysteresisAngularVariant, HysteresisAngularFamily, SaturationProbe, HysteresisStorage, MinorLoop, FieldSegment, PiecewiseFieldSchedule, FieldWindow, AdaptiveRefinement, AutoFieldSchedule, AdaptiveFieldStep, SaddleProbe, ThermalKickPolicy, IsothermalPolicy, GrainsPreset, NucleationSpot, SupervisorBudget, HysteresisSupervisor, SettleStep, RelaxStep, MinimizeStep, DynamicsSettleStep, SettleBranch, SettlePipeline, SettleTree, Hysteresis, lebedev
 from .study import DispersiveNep, FiniteKResponseAnalysis, FloquetStability
 from .eigen import (
     BiasFieldSweep,
@@ -285,6 +286,27 @@ from .eigen import (
     KPoint,
     ModeTracking,
     ThinFilmDEBVDispersionValidation,
+)
+from .sweep import (
+    AdaptiveBisectionPolicy,
+    ExplicitListGenerator,
+    FieldRetention,
+    LinspaceGenerator,
+    LogspaceGenerator,
+    ParametricModeTracking,
+    PortCarryRule,
+    SweepAxis,
+    SweepComputeRouting,
+    SweepGenerator,
+    SweepInitialStateSeed,
+    SweepLoopSpec,
+    SweepParamRef,
+    SweepScope,
+    SweepStatePolicy,
+    SymmetricLoopGenerator,
+    linspace,
+    logspace,
+    symmetric_loop,
 )
 
 __all__ = [
@@ -491,6 +513,7 @@ __all__ = [
     "SinWaveguide",
     "StrainThermodynamicLaw",
     "Thermodynamics",
+    "Woodpile",
     "WrinkleShell",
     "Sinusoidal",
     "StaticFieldMap",
@@ -560,6 +583,15 @@ __all__ = [
     "PiecewiseFieldSchedule",
     "FieldWindow",
     "AdaptiveRefinement",
+    "AutoFieldSchedule",
+    "AdaptiveFieldStep",
+    "SaddleProbe",
+    "ThermalKickPolicy",
+    "IsothermalPolicy",
+    "GrainsPreset",
+    "NucleationSpot",
+    "SupervisorBudget",
+    "HysteresisSupervisor",
     "SettleStep",
     "RelaxStep",
     "MinimizeStep",
@@ -608,4 +640,23 @@ __all__ = [
     "IvSweep",
     "BiasCurrentSweep",
     "RfFrequencySweep",
+    "AdaptiveBisectionPolicy",
+    "ExplicitListGenerator",
+    "FieldRetention",
+    "LinspaceGenerator",
+    "LogspaceGenerator",
+    "ParametricModeTracking",
+    "PortCarryRule",
+    "SweepAxis",
+    "SweepComputeRouting",
+    "SweepGenerator",
+    "SweepInitialStateSeed",
+    "SweepLoopSpec",
+    "SweepParamRef",
+    "SweepScope",
+    "SweepStatePolicy",
+    "SymmetricLoopGenerator",
+    "linspace",
+    "logspace",
+    "symmetric_loop",
 ]

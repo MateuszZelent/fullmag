@@ -104,3 +104,158 @@ for (const [fault, reason] of [
     assert.match(r.message ?? "", reason);
   });
 }
+
+test("cleanupFullmagEphemeralDir honors larger UI timeoutMs and WorkerRunnerLoop retries transient Hub timeouts", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), ms);
+    return controller.signal;
+  });
+
+  let eventCalls = 0;
+  let stageCalls = 0;
+  let completeCalls = 0;
+  let pollCount = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      return Response.json({ job: { job_id: "ui-clean-1", status: "pending" } });
+    }
+    pollCount += 1;
+    // Stay pending for 30s (> default 20s solver budget, < 60s UI override)
+    if (pollCount < 120) {
+      return Response.json({ job: { job_id: "ui-clean-1", status: "running", error: null } });
+    }
+    return Response.json({ job: { job_id: "ui-clean-1", status: "ready", error: null } });
+  });
+
+  const client = Object.assign(new WorkerProtocolClient({ baseUrl: "https://hub.invalid" }), {
+    claimNext: async () => ({
+      attempt_id: "probe-ui-retry",
+      mode: "ui",
+      timeout_s: 1200,
+      environment: { capabilities: [] },
+    }),
+    heartbeat: async () => ({ cancel_requested: false }),
+    fetchPackage: async () => ({ files: {} }),
+    appendLogs: async () => {},
+    postEvents: async () => {
+      eventCalls += 1;
+      if (eventCalls === 2) {
+        throw new DOMException("timeout", "TimeoutError");
+      }
+    },
+    updateStage: async () => {
+      stageCalls += 1;
+      if (stageCalls === 1) {
+        throw Object.assign(new Error("HTTP 503"), { status: 503 });
+      }
+    },
+    completeAttempt: async () => {
+      completeCalls += 1;
+      if (completeCalls === 1) {
+        throw new DOMException("timeout", "TimeoutError");
+      }
+    },
+  });
+
+  let cleanupError: string | null = null;
+  let done = false;
+  const runner = new WorkerRunnerLoop({
+    client,
+    workerId: "test-ui",
+    workerType: "runner-ui",
+    capabilities: [],
+    supportedModes: ["ui"],
+    logger: () => {},
+    executor: async (ctx) => {
+      await ctx.emitEvent({ event_type: "ui.playwright_started", message: "start" });
+      await ctx.updateStage("execution", "running");
+      try {
+        await ctx.cleanupFullmagEphemeralDir({
+          checkoutId: "valid-slot-1",
+          ephemeralDir: "/tmp/example",
+          timeoutMs: 60_000,
+        });
+      } catch (err) {
+        cleanupError = (err as Error).message;
+      }
+      return { status: "completed", verdict: "passed" };
+    },
+  });
+  const runPromise = runner.runOnce().finally(() => {
+    done = true;
+  });
+  for (let i = 0; i < 300 && !done; i += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(250);
+  }
+  assert.equal(await runPromise, true);
+  assert.equal(cleanupError, null);
+  assert.ok(pollCount >= 120);
+  assert.equal(eventCalls, 3); // 1 attempt.started + 1 timed-out ui.playwright_started + 1 retry
+  assert.equal(stageCalls, 2); // 1 HTTP 503 + 1 retry
+  assert.equal(completeCalls, 2); // 1 TimeoutError + 1 retry
+});
+
+test("WorkerRunnerLoop never overwrites a finished passed outcome with infra_error when completeAttempt exhausts retries", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const completions: Array<{ status?: string; verdict?: string }> = [];
+  const logs: Array<Record<string, unknown>> = [];
+  let uploadCalls = 0;
+
+  const client = Object.assign(new WorkerProtocolClient({ baseUrl: "https://hub.invalid" }), {
+    claimNext: async () => ({
+      attempt_id: "probe-no-overwrite",
+      mode: "ui",
+      timeout_s: 1200,
+      environment: { capabilities: [] },
+    }),
+    heartbeat: async () => ({ cancel_requested: false }),
+    fetchPackage: async () => ({ files: {} }),
+    appendLogs: async () => {},
+    postEvents: async () => {},
+    uploadArtifactStream: async () => {
+      uploadCalls += 1;
+      if (uploadCalls === 1) {
+        throw new Error("Artifact upload timed out.");
+      }
+      return { artifact_id: "art_1" } as never;
+    },
+    completeAttempt: async (_id: string, body: { status?: string; verdict?: string }) => {
+      completions.push({ status: body.status, verdict: body.verdict });
+      throw new DOMException("Hub frozen", "TimeoutError");
+    },
+  });
+
+  let done = false;
+  const runner = new WorkerRunnerLoop({
+    client,
+    workerId: "test-ui",
+    workerType: "runner-ui",
+    capabilities: [],
+    supportedModes: ["ui"],
+    logger: (entry) => logs.push(entry),
+    executor: async (ctx) => {
+      const artifactPath = `${ctx.outputDir}/probe.bin`;
+      const fs = await import("node:fs");
+      fs.writeFileSync(artifactPath, "ok");
+      await ctx.uploadFile("probe.bin", artifactPath, "application/octet-stream");
+      return { status: "completed", verdict: "passed", targetConfirmedStopped: true };
+    },
+  });
+
+  const runPromise = runner.runOnce().finally(() => {
+    done = true;
+  });
+  for (let i = 0; i < 200 && !done; i += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(500);
+  }
+  assert.equal(await runPromise, true);
+  assert.equal(uploadCalls, 2); // 1 Artifact upload timed out + 1 retry
+  assert.equal(completions.length, 4); // 4 attempts of passed completion, NEVER a 5th infra_error fallback
+  assert.ok(completions.every((c) => c.status === "completed" && c.verdict === "passed"));
+  assert.ok(logs.some((entry) => entry.event === "testlab.worker.complete_attempt_failed"));
+  assert.ok(!logs.some((entry) => entry.event === "testlab.worker.attempt_exception"));
+});

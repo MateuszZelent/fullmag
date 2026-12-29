@@ -190,6 +190,24 @@ export type Field3dInvarianceKind =
   | "zero_mean_gauge"
   | "u1_complex_phase";
 
+/** Looser or tighter limits for evidence produced by one discretization. */
+export interface AssertionLimitOverrides {
+  readonly fdm?: Readonly<Record<string, number>>;
+  readonly fem?: Readonly<Record<string, number>>;
+}
+
+export interface SweepPointConfig {
+  readonly label: string;
+  readonly value: number;
+}
+
+/** Refinement levels that belong to the test definition, ordered coarse to fine. */
+export interface ManifestSweep {
+  readonly param_name: string;
+  readonly param_unit?: string;
+  readonly points: readonly SweepPointConfig[];
+}
+
 export interface NumericCloseAssertion {
   readonly assertion_id: string;
   readonly step_id: string;
@@ -214,6 +232,7 @@ export interface NumericCloseAssertion {
   readonly unit: string;
   readonly atol: number;
   readonly rtol: number;
+  readonly discretization_limits?: AssertionLimitOverrides;
   readonly description?: string;
 }
 
@@ -237,6 +256,7 @@ export interface ParityCloseAssertion {
   readonly unit: string;
   readonly atol: number;
   readonly rtol: number;
+  readonly discretization_limits?: AssertionLimitOverrides;
   readonly description?: string;
 }
 
@@ -256,6 +276,7 @@ export interface SeriesCloseAssertion {
   readonly min_domain_coverage?: number | null;
   readonly tolerance_profile?: ToleranceProfileId;
   readonly apply_on_sweep?: SweepApplicationScope;
+  readonly discretization_limits?: AssertionLimitOverrides;
   readonly description?: string;
 }
 
@@ -281,6 +302,7 @@ export interface Field3dCloseAssertion {
   readonly retain_raw_field_archive?: "on_failure" | "always" | "never";
   readonly tolerance_profile?: ToleranceProfileId;
   readonly apply_on_sweep?: SweepApplicationScope;
+  readonly discretization_limits?: AssertionLimitOverrides;
   readonly description?: string;
 }
 
@@ -296,6 +318,7 @@ export interface ConvergenceOrderAssertion {
   readonly noise_floor?: number | null;
   readonly max_finest_error?: number | null;
   readonly max_gci_fine?: number | null;
+  readonly discretization_limits?: AssertionLimitOverrides;
   readonly description?: string;
 }
 
@@ -398,6 +421,7 @@ export interface ScenarioManifestV1 {
   readonly functional_verdict?: FunctionalVerdict;
   readonly visual_hygiene?: VisualHygieneVerdict;
   readonly inputs: readonly ScenarioInputRef[];
+  readonly default_sweep?: ManifestSweep;
   readonly steps: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
 }
@@ -439,6 +463,7 @@ export interface ScenarioDraftInput {
   readonly functional_verdict?: FunctionalVerdict | null;
   readonly visual_hygiene?: VisualHygieneVerdict | null;
   readonly inputs?: readonly ScenarioInputRef[];
+  readonly default_sweep?: ManifestSweep | null;
   readonly steps?: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
   readonly source_commit?: string | null;
@@ -1512,7 +1537,9 @@ export interface PortalStreamMessage {
     | "pipeline_run.updated"
     | "suite_run.updated"
     | "remote.updated"
-    | "campaign.updated";
+    | "campaign.updated"
+    | "provisioner.slots_updated"
+    | "provisioner.builds_updated";
   readonly lab_run_id?: string;
   readonly attempt_id?: string;
   readonly payload: unknown;
@@ -1826,6 +1853,7 @@ export interface CiIngestRunResponse {
 }
 
 export interface DeclarativeCatalogEntry {
+  readonly default_sweep?: ManifestSweep | null;
   readonly scenario_id: string;
   readonly title: string;
   readonly goal: string;
@@ -1845,6 +1873,7 @@ export interface DeclarativeCatalogEntry {
   readonly watch_paths?: readonly string[];
   readonly command?: readonly string[];
   readonly docker_image?: string;
+  readonly env?: Readonly<Record<string, string>>;
   readonly steps: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
   readonly entrypoint_source?: string;
@@ -2665,6 +2694,90 @@ export interface ProvisionSlotRecord {
   readonly free_disk_bytes: number | null;
   readonly block_reason: string | null;
   readonly updated_at: string;
+}
+
+export interface BuiltPackageRecord {
+  readonly node_id: string;
+  readonly package_key: string;
+  readonly commit_sha: string;
+  readonly commit_date: string | null;
+  readonly commit_title: string | null;
+  readonly runtime_source_digest: string | null;
+  readonly source_dirty: boolean;
+  readonly build_mode: string;
+  readonly cuda_architectures: string | null;
+  readonly compatible_with_node: boolean;
+  readonly size_bytes: number;
+  readonly built_at: string;
+}
+
+export interface SharedCacheVolumeStatus {
+  readonly role: "packages" | "cargo" | "pnpm";
+  readonly volume_name: string;
+  readonly present: boolean;
+  readonly retained_entries?: number | null;
+  readonly max_entries?: number | null;
+}
+
+export type PostBuildCleanupStatus = "succeeded" | "partial" | "deferred_busy" | "failed";
+
+export interface PostBuildCleanupReport {
+  readonly ran_at: string;
+  readonly trigger: "post_build" | "manual";
+  readonly status: PostBuildCleanupStatus;
+  readonly max_built_versions: number;
+  readonly kept_built_versions: number;
+  readonly evicted_package_keys: readonly string[];
+  readonly removed_dev_tags: readonly string[];
+  readonly removed_slot_images: readonly string[];
+  readonly buildkit_summary: string | null;
+  readonly free_disk_bytes_before: number | null;
+  readonly free_disk_bytes_after: number | null;
+  readonly errors: readonly string[];
+}
+
+export interface NodeBuildInventorySnapshot {
+  readonly node_id: string;
+  readonly active_cuda_architectures: string | null;
+  readonly max_built_versions: number;
+  readonly max_built_bytes: number;
+  readonly free_disk_bytes: number | null;
+  readonly disk_used_pct: number | null;
+  readonly packages: readonly BuiltPackageRecord[];
+  readonly shared_volumes: readonly SharedCacheVolumeStatus[];
+  readonly last_cleanup: PostBuildCleanupReport | null;
+  readonly updated_at: string;
+}
+
+export interface ProvisionerBuildsResponse {
+  readonly slots: readonly ProvisionSlotRecord[];
+  readonly inventories: readonly NodeBuildInventorySnapshot[];
+  readonly max_built_versions_default: number;
+}
+
+export interface BatchRunRequest {
+  readonly scenario_ids: readonly string[];
+  readonly environment_id?: string | null;
+  readonly target_checkout?: string | null;
+  readonly target_commit?: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_node_id?: string | null;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly target_dirty?: boolean;
+  readonly force_rerun?: boolean;
+  readonly provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+}
+
+export interface BatchRunSkippedItem {
+  readonly scenario_id: string;
+  readonly reason: string;
+}
+
+export interface BatchRunResponse {
+  readonly resolved_commit: string | null;
+  readonly runs: readonly LabRunRecord[];
+  readonly skipped: readonly BatchRunSkippedItem[];
 }
 
 export type ScientificReviewKind = "criteria_change_approval" | "exploratory_fidelity_waiver";

@@ -22,7 +22,8 @@ use crate::fdm::gpu::cuda::live_observations::{
 use crate::capabilities::GPU_M1_LIVE_PREVIEW_FIELDS;
 #[cfg(feature = "cuda")]
 use crate::fdm::gpu::cuda::native::{
-    single_grid_demag_operator_kind, NativeFdmBackend, NativeLlgCheckpointRecoveryV1,
+    adaptive_max_error, single_grid_demag_operator_kind,
+    NativeFdmBackend, NativeLlgCheckpointRecoveryV1,
     NativeStatsMode, NativeStatsPolicy,
 };
 #[cfg(feature = "cuda")]
@@ -46,11 +47,11 @@ use crate::relaxation::{
 };
 #[cfg(feature = "cuda")]
 use crate::scalar_metrics::{
-    apply_average_m_to_step_stats_with_active_mask, scalar_row_due, single_object_scalars,
+    apply_average_m_to_step_stats_with_active_mask, single_object_scalars,
 };
 #[cfg(feature = "cuda")]
 use crate::schedules::{
-    collect_field_schedules, collect_scalar_schedules, is_due, OutputSchedule,
+    collect_field_schedules, collect_scalar_schedules, is_due, FieldScheduleClock, OutputSchedule,
     OUTPUT_TIME_TOLERANCE,
 };
 #[cfg(feature = "cuda")]
@@ -195,7 +196,8 @@ fn save_cuda_llg_step_checkpoint(
 use crate::types::{
     ExecutionProvenance, FdmGpuEndpointCacheTelemetry, FdmGpuObservationPolicyProvenance,
     LiveFieldMaterializationState, LiveFieldMaterializationStatus, LivePreviewField,
-    LivePreviewRequest, RunResult, RunStatus, StepAction, StepStats, StepUpdate,
+    LivePreviewRequest, PersistentCudaFdmSessionStats, RunResult, RunStatus, StepAction, StepStats,
+    StepUpdate,
 };
 #[cfg(feature = "cuda")]
 use crate::{
@@ -1117,15 +1119,25 @@ fn append_solved_antenna_drive_events(
 }
 
 #[cfg(feature = "cuda")]
+fn cuda_drive_event_tolerance(plan: &FdmPlanIR) -> f64 {
+    if plan.slonczewski_time_expression.is_some()
+        || FieldScheduleClock::for_fdm(plan).is_mechanical()
+    {
+        0.0
+    } else {
+        OUTPUT_TIME_TOLERANCE
+    }
+}
+
+#[cfg(feature = "cuda")]
 fn cuda_drive_event_schedule(plan: &FdmPlanIR, until_seconds: f64) -> Vec<f64> {
     let stage_start_s = plan.time_stage.start_time_s;
     let stage_end_s = stage_start_s + until_seconds;
-    let tolerance_s = if plan.slonczewski_time_expression.is_some() {
-        0.0
-    } else {
-        crate::schedules::OUTPUT_TIME_TOLERANCE
-    };
+    let tolerance_s = cuda_drive_event_tolerance(plan);
     let mut events = vec![stage_start_s, stage_end_s];
+    if let Some(edges) = crate::time_events::mechanical_cylinder_pulse(plan) {
+        events.extend(edges.into_iter().filter(|&t| t > stage_start_s && t < stage_end_s));
+    }
     events.extend(crate::time_events::resolved_stage_drive_discontinuities_with_origin(
         &plan.field_drives,
         &plan.solved_antenna_drive_bases,
@@ -1173,11 +1185,7 @@ fn cap_cuda_target_to_drive_event(
         .iter()
         .copied()
         .find(|event_s| {
-            let tolerance_s = if plan.slonczewski_time_expression.is_some() {
-                0.0
-            } else {
-                crate::schedules::OUTPUT_TIME_TOLERANCE
-            };
+            let tolerance_s = cuda_drive_event_tolerance(plan);
             *event_s > current_absolute_s + tolerance_s
                 && *event_s < proposed_absolute_s - tolerance_s
         })
@@ -1193,11 +1201,20 @@ fn cap_cuda_step_to_drive_event(
     proposed_dt_s: f64,
     drive_events_s: &[f64],
 ) -> f64 {
-    let tolerance_s = if plan.slonczewski_time_expression.is_some() {
-        0.0
-    } else {
-        crate::schedules::OUTPUT_TIME_TOLERANCE
-    };
+    if FieldScheduleClock::for_fdm(plan).is_mechanical()
+        || plan.slonczewski_time_expression.is_some()
+    {
+        // The schedule contains both stage boundaries. The caller already
+        // clipped to the original duration, which can retain more precision
+        // than subtracting two rounded absolute times.
+        let start = plan.time_stage.start_time_s;
+        let i = drive_events_s.partition_point(|&t| t - start <= current_solver_time_s);
+        if i + 1 < drive_events_s.len() {
+            return proposed_dt_s.min((drive_events_s[i] - start) - current_solver_time_s);
+        }
+        return proposed_dt_s;
+    }
+    let tolerance_s = cuda_drive_event_tolerance(plan);
     crate::time_events::cap_timestep_to_next_event(
         super::canonical_fdm_time(plan, current_solver_time_s),
         proposed_dt_s,
@@ -1349,7 +1366,87 @@ fn resolve_observation_policy(
 }
 
 #[cfg(feature = "cuda")]
+fn adaptive_batch_limit(
+    clock: FieldScheduleClock,
+    policy: &fullmag_ir::AdaptiveTimeStepIR,
+    time: f64,
+    dt: f64,
+    sample: f64,
+    end: f64,
+    capacity: u32,
+) -> u32 {
+    // CUDA submits the whole sequence up front. A smaller accepted step can
+    // finish a batch early, but a growing proposal must never skip a sample
+    // or group a subminimum endpoint with previously accepted steps.
+    let mut latest = time;
+    let mut upper_dt = dt;
+    for count in 1..capacity {
+        let next = latest + upper_dt;
+        if !next.is_finite()
+            || next <= latest
+            // The actual deadline uses each schedule's period. Stop early
+            // for the largest possible rounding allowance across schedules.
+            || (if clock.is_mechanical() {
+                crate::schedules::elastic_due_through(next, f64::INFINITY)
+            } else {
+                next
+            }) >= sample
+            || end - next < policy.dt_min
+        {
+            return count;
+        }
+        latest = next;
+        upper_dt = (upper_dt * policy.growth_limit).min(policy.dt_max.unwrap_or(f64::INFINITY));
+        // A later graph proposal is unknown. If it could cross the target,
+        // re-enter with the actual accepted clock and an explicit first dt.
+        if upper_dt > end - latest {
+            return count;
+        }
+    }
+    capacity
+}
+
+#[cfg(feature = "cuda")]
+fn check_mechanical_publication_time(
+    plan: &FdmPlanIR,
+    previous: f64,
+    accepted: f64,
+) -> Result<(), RunError> {
+    let before = super::canonical_fdm_publication_time(plan, previous);
+    let after = super::canonical_fdm_publication_time(plan, accepted);
+    if !after.is_finite() || after <= before {
+        return Err(RunError {
+            message: format!(
+                "CUDA FDM mechanical step cannot advance the absolute clock from {before} s"
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn accepted_batch_clock<'a>(
+    clock: FieldScheduleClock,
+    previous: f64,
+    reported: f64,
+    accepted_dt: f64,
+    target: f64,
+    end: f64,
+    mut schedules: impl Iterator<Item = &'a OutputSchedule>,
+) -> Result<(f64, bool), RunError> {
+    if clock == FieldScheduleClock::Solver {
+        return Ok((reported, is_due(reported, target)));
+    }
+    let time = crate::schedules::accepted_mechanical_time(previous, reported, accepted_dt, end)?;
+    // An intermediate target is an observation deadline. The next batch
+    // starts at the native accepted time, even if it missed that target by one ulp.
+    let due = time == end || schedules.any(|s| clock.output_due(s, time));
+    Ok((time, due))
+}
+
+#[cfg(feature = "cuda")]
 fn adaptive_batch_target(
+    clock: FieldScheduleClock,
     current_time: f64,
     current_dt: f64,
     until_seconds: f64,
@@ -1359,7 +1456,7 @@ fn adaptive_batch_target(
     let mut due_now = false;
     let mut next_boundary = until_seconds;
     for schedule in scalar_schedules.iter().chain(field_schedules) {
-        if is_due(current_time, schedule.next_time) {
+        if clock.output_due(schedule, current_time) {
             due_now = true;
         } else if schedule.next_time < next_boundary {
             next_boundary = schedule.next_time;
@@ -1441,7 +1538,7 @@ fn execute_pure_elastic_fdm_gpu(
     };
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_field_schedules(outputs)?;
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::PureMechanics)?;
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::Mechanics(start_time_s))?;
     for sched in &mut field_schedules {
         sched.next_time = start_time_s;
     }
@@ -1515,7 +1612,7 @@ fn execute_pure_elastic_fdm_gpu(
         let all_names: Vec<String> = field_schedules.iter().map(|s| s.name.clone()).collect();
         record_gpu_mech_fields(&backend, &all_names, 1, start_time_s, 0.0, &mut artifacts)?;
     } else {
-        let end_time_s = start_time_s + until_seconds.max(0.0);
+        let end_time_s = crate::schedules::mechanical_stage_end(start_time_s, until_seconds, false)?;
         let default_dt = match elasto.mode {
             fullmag_ir::FdmMechanicalModeIR::ImexZHevi => elasto.dt_imex_z_cfl_s,
             _ => elasto.dt_explicit_cfl_s,
@@ -1523,8 +1620,7 @@ fn execute_pure_elastic_fdm_gpu(
         let dt_nominal = plan
             .fixed_timestep
             .or(elasto.mechanical_dt)
-            .unwrap_or(default_dt)
-            .max(1e-21);
+            .unwrap_or(default_dt);
 
         let stats0 = build_gpu_elastic_stats(
             &backend,
@@ -1537,15 +1633,12 @@ fn execute_pure_elastic_fdm_gpu(
         steps.push(stats0);
         let mut due_init = Vec::new();
         for (idx, sched) in field_schedules.iter_mut().enumerate() {
-            if is_due(start_time_s, sched.next_time) {
+            if crate::schedules::FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
+                &mut sched.next_time, sched.every_seconds, start_time_s,
+            ) {
                 due_init.push(sched.name.clone());
                 last_sampled_steps[idx] = Some(0);
                 sched.last_sampled_time = Some(start_time_s);
-                if sched.every_seconds > 0.0 {
-                    sched.next_time = start_time_s + sched.every_seconds;
-                } else {
-                    sched.next_time = f64::INFINITY;
-                }
             }
         }
         record_gpu_mech_fields(
@@ -1559,12 +1652,13 @@ fn execute_pure_elastic_fdm_gpu(
 
         let mut t = start_time_s;
         let mut step_count = 0u64;
+        let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
         let mut last_dt = dt_nominal;
         while let Some((dt_step, next_time)) =
             crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)?
         {
             backend.step_mech_only(t, dt_step)?;
-            t = next_time;
+            t = mechanical_grid.advance(t, dt_step, next_time, end_time_s);
             step_count += 1;
             last_dt = dt_step;
 
@@ -1580,18 +1674,12 @@ fn execute_pure_elastic_fdm_gpu(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                let through = crate::schedules::elastic_due_through(t, sched.every_seconds);
-                if through >= sched.next_time {
+                if crate::schedules::FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
+                    &mut sched.next_time, sched.every_seconds, t,
+                ) {
                     due_names.push(sched.name.clone());
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_time = Some(t);
-                    if sched.every_seconds > 0.0 {
-                        while sched.next_time <= through {
-                            sched.next_time += sched.every_seconds;
-                        }
-                    } else {
-                        sched.next_time = f64::INFINITY;
-                    }
                 }
             }
             record_gpu_mech_fields(
@@ -1659,15 +1747,6 @@ fn execute_pure_elastic_fdm_gpu(
 }
 
 #[cfg(feature = "cuda")]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PersistentCudaFdmSessionStats {
-    pub(crate) create_count: usize,
-    pub(crate) reuse_count: usize,
-    pub(crate) magnetization_upload_count: usize,
-    pub(crate) magnetization_upload_skipped_count: usize,
-}
-
-#[cfg(feature = "cuda")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CudaFdmSessionKey {
     requested_backend: fullmag_ir::BackendTarget,
@@ -1684,6 +1763,7 @@ struct CudaFdmSessionKey {
     ms_bits: u64,
     a_bits: u64,
     alpha_bits: u64,
+    has_alpha_field: bool,
     gamma_bits: u64,
     ku1_bits: Option<u64>,
     kc1_bits: Option<u64>,
@@ -1710,6 +1790,7 @@ impl CudaFdmSessionKey {
         cuda_device_index: Option<u32>,
         plan: &FdmPlanIR,
         use_adaptive_batch: bool,
+        normalize_integrator: bool,
     ) -> Self {
         Self {
             requested_backend,
@@ -1723,15 +1804,23 @@ impl CudaFdmSessionKey {
                 plan.cell_size[2].to_bits(),
             ],
             precision: plan.precision,
-            integrator: plan
-                .integrator
-                .unwrap_or(fullmag_ir::IntegratorChoice::Heun),
+            integrator: if normalize_integrator {
+                fullmag_ir::IntegratorChoice::Heun
+            } else {
+                plan.integrator
+                    .unwrap_or(fullmag_ir::IntegratorChoice::Heun)
+            },
             enable_exchange: plan.enable_exchange,
             enable_demag: plan.enable_demag,
             use_adaptive_batch,
             ms_bits: plan.material.saturation_magnetisation.to_bits(),
             a_bits: plan.material.exchange_stiffness.to_bits(),
-            alpha_bits: plan.material.damping.to_bits(),
+            alpha_bits: if plan.material.alpha_field.is_some() {
+                plan.material.damping.to_bits()
+            } else {
+                0
+            },
+            has_alpha_field: plan.material.alpha_field.is_some(),
             gamma_bits: plan.gyromagnetic_ratio.to_bits(),
             ku1_bits: plan.material.uniaxial_anisotropy_ku1.map(f64::to_bits),
             kc1_bits: plan.material.cubic_anisotropy_kc1.map(f64::to_bits),
@@ -1788,6 +1877,13 @@ pub(crate) struct PersistentCudaFdmSession {
     configured_vortex_key: Option<[u64; 4]>,
     resident_magnetization: Option<Vec<[f64; 3]>>,
     stats: PersistentCudaFdmSessionStats,
+    supervisor_ring_slot_count: u32,
+    supervisor_needs_thermal_prealloc: bool,
+    supervisor_ring_allocated: bool,
+    supervisor_thermal_prepared: bool,
+    current_integrator: fullmag_ir::IntegratorChoice,
+    current_thermal_k: f64,
+    current_thermal_seed: u64,
 }
 
 #[cfg(feature = "cuda")]
@@ -1799,7 +1895,111 @@ impl PersistentCudaFdmSession {
             configured_vortex_key: None,
             resident_magnetization: None,
             stats: PersistentCudaFdmSessionStats::default(),
+            supervisor_ring_slot_count: 0,
+            supervisor_needs_thermal_prealloc: false,
+            supervisor_ring_allocated: false,
+            supervisor_thermal_prepared: false,
+            current_integrator: fullmag_ir::IntegratorChoice::Heun,
+            current_thermal_k: 0.0,
+            current_thermal_seed: 0,
         }
+    }
+
+    pub(crate) fn configure_supervisor(
+        &mut self,
+        ring_slot_count: u32,
+        needs_thermal_prealloc: bool,
+    ) {
+        self.supervisor_ring_slot_count = ring_slot_count;
+        self.supervisor_needs_thermal_prealloc = needs_thermal_prealloc;
+    }
+
+    pub(crate) fn has_active_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    pub(crate) fn supervisor_save_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_save_slot called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.supervisor_save_slot(slot)
+    }
+
+    pub(crate) fn supervisor_restore_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_restore_slot called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.supervisor_restore_slot(slot)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_perturb(
+        &mut self,
+        angle_rad: f64,
+        mode_flags: u32,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_perturb called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.supervisor_perturb(angle_rad, mode_flags, seed)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    /// Replace the resident magnetization between settles.
+    pub(crate) fn supervisor_upload_magnetization(
+        &mut self,
+        magnetization: &[[f64; 3]],
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_upload_magnetization called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.upload_magnetization(magnetization)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    /// `H_eff` [A/m] of a trial state at the field of the last settle. Leaves the
+    /// trial state resident; the caller restores its ring slot afterwards.
+    pub(crate) fn supervisor_effective_field(
+        &mut self,
+        magnetization: &[[f64; 3]],
+    ) -> Result<Vec<[f64; 3]>, RunError> {
+        self.supervisor_upload_magnetization(magnetization)?;
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_effective_field called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.refresh_observables()?;
+        backend.copy_h_eff(magnetization.len())
+    }
+
+    pub(crate) fn supervisor_set_thermal(
+        &mut self,
+        temperature_k: f64,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_set_thermal called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.set_thermal(temperature_k, seed)?;
+        self.current_thermal_k = temperature_k;
+        self.current_thermal_seed = seed;
+        Ok(())
+    }
+
+    pub(crate) fn copy_resident_m(&self, cell_count: usize) -> Result<Vec<[f64; 3]>, RunError> {
+        let backend = self.backend.as_ref().ok_or_else(|| RunError {
+            message: "CUDA FDM copy_resident_m called without active persistent backend".to_string(),
+        })?;
+        backend.copy_m(cell_count)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -1807,6 +2007,10 @@ impl PersistentCudaFdmSession {
         self.key = None;
         self.configured_vortex_key = None;
         self.resident_magnetization = None;
+        self.supervisor_ring_allocated = false;
+        self.supervisor_thermal_prepared = false;
+        self.current_thermal_k = 0.0;
+        self.current_thermal_seed = 0;
     }
 
     #[cfg(test)]
@@ -1838,6 +2042,8 @@ impl PersistentCudaFdmSession {
             terminal,
             Some(self),
             None,
+            false,
+            false,
         )
     }
 
@@ -1866,6 +2072,36 @@ impl PersistentCudaFdmSession {
             terminal,
             Some(self),
             terminal_vortex,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_cuda_fdm_device_resident(
+        &mut self,
+        requested_backend: fullmag_ir::BackendTarget,
+        requested_device: &str,
+        execution_mode: fullmag_ir::ExecutionMode,
+        plan: &FdmPlanIR,
+        until_seconds: f64,
+        terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
+        use_device_state: bool,
+    ) -> Result<ExecutedRun, RunError> {
+        execute_cuda_fdm_impl(
+            requested_backend,
+            requested_device,
+            execution_mode,
+            plan,
+            until_seconds,
+            &[],
+            None,
+            None,
+            None,
+            Some(self),
+            terminal_vortex,
+            true,
+            use_device_state,
         )
     }
 }
@@ -1894,6 +2130,8 @@ pub(crate) fn execute_cuda_fdm(
         terminal,
         None,
         None,
+        false,
+        false,
     )
 }
 
@@ -1922,6 +2160,8 @@ pub(crate) fn execute_cuda_fdm_with_terminal_vortex(
         terminal,
         None,
         terminal_vortex,
+        false,
+        false,
     )
 }
 
@@ -1956,8 +2196,18 @@ fn execute_cuda_fdm_impl(
     mut terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
     mut persistent_session: Option<&mut PersistentCudaFdmSession>,
     terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
+    skip_m_download: bool,
+    use_device_state: bool,
 ) -> Result<ExecutedRun, RunError> {
     let static_probe = crate::static_field_probe::check_horizon(&plan.time_stage, until_seconds)?;
+    let output_clock = FieldScheduleClock::for_fdm(plan);
+    if output_clock.is_mechanical() {
+        crate::schedules::mechanical_stage_end(
+            super::canonical_fdm_publication_time(plan, 0.0),
+            until_seconds,
+            plan.relaxation.is_some(),
+        )?;
+    }
     if static_probe
         && (plan.is_elastic_only()
             || plan.elastodynamics.is_some()
@@ -2115,7 +2365,13 @@ fn execute_cuda_fdm_impl(
             message: "FDM CUDA step recovery cannot combine with persistent, terminal, autosave, or vortex state".to_string(),
         });
     }
-    let use_adaptive_batch = !static_probe && solver_recovery.is_none()
+    let supervisor_active = persistent_session.as_deref().is_some_and(|session| {
+        session.supervisor_ring_slot_count > 0 || session.supervisor_needs_thermal_prealloc
+    });
+    let allow_thermal = persistent_session
+        .as_deref()
+        .is_some_and(|session| session.supervisor_needs_thermal_prealloc);
+    let use_adaptive_batch = !static_probe && !supervisor_active && solver_recovery.is_none()
         && adaptive_batch_execution_eligible(
             plan,
             live.is_some(),
@@ -2128,8 +2384,8 @@ fn execute_cuda_fdm_impl(
         && plan.spin_transport_plans.is_empty()
         && plan.fdm_gpu_charge_transports.is_empty()
         && plan.frozen_spins.is_none()
-        && plan.temperature.unwrap_or(0.0) <= 0.0
-        && plan.thermal_seed_config.is_none()
+        && (allow_thermal
+            || (plan.temperature.unwrap_or(0.0) <= 0.0 && plan.thermal_seed_config.is_none()))
         && plan.slonczewski_time_expression.is_none()
         && plan.oersted_time_dep_kind == 0
         && plan.elastodynamics.is_none()
@@ -2139,7 +2395,7 @@ fn execute_cuda_fdm_impl(
     // Reused interactive contexts retain their preview capacity. A standalone
     // run with the explicitly disabled cadence and no display selector still
     // uses the same science-output pipeline and can publish progress.
-    let enable_async_preview_pool = persistent_eligible
+    let enable_async_preview_pool = (persistent_eligible && !skip_m_download)
         || !live.as_ref().is_some_and(|consumer| {
             consumer.display_selection.is_none()
                 && consumer.field_cadence.every_n() == u64::MAX
@@ -2168,10 +2424,20 @@ fn execute_cuda_fdm_impl(
             cuda_device_index,
             plan,
             use_adaptive_batch,
+            supervisor_active,
         )
     });
     let mut reused_without_upload = false;
     let mut configured_vortex_key = None;
+    let desired_integrator = plan
+        .integrator
+        .unwrap_or(fullmag_ir::IntegratorChoice::Heun);
+    let desired_temp_k = plan.temperature.unwrap_or(0.0);
+    let desired_thermal_seed = plan
+        .thermal_seed_config
+        .as_ref()
+        .and_then(|cfg| cfg.resolved_seed())
+        .unwrap_or(0);
     let mut backend = if let (Some(session), Some(key)) =
         (persistent_session.as_deref_mut(), persistent_key.as_ref())
     {
@@ -2182,12 +2448,30 @@ fn execute_cuda_fdm_impl(
             session.clear();
             None
         };
+        let setup_start = Instant::now();
         if let Some(mut backend) = existing_backend {
             let resident = session.resident_magnetization.take();
             session.key = None;
             session.configured_vortex_key = None;
+            if session.current_integrator != desired_integrator {
+                backend.set_integrator(desired_integrator)?;
+                session.current_integrator = desired_integrator;
+            }
             backend.reconfigure_hysteresis_stage(plan, observation_policy.native)?;
-            let needs_upload = resident.as_deref() != Some(plan.initial_magnetization.as_slice());
+            if plan.material.alpha_field.is_none() {
+                backend.set_uniform_damping(plan.material.damping)?;
+            }
+            if session.supervisor_thermal_prepared
+                && (desired_temp_k.to_bits() != session.current_thermal_k.to_bits()
+                    || (desired_temp_k > 0.0
+                        && desired_thermal_seed != session.current_thermal_seed))
+            {
+                backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                session.current_thermal_k = desired_temp_k;
+                session.current_thermal_seed = desired_thermal_seed;
+            }
+            let needs_upload =
+                !use_device_state && resident.as_deref() != Some(plan.initial_magnetization.as_slice());
             if needs_upload {
                 backend.upload_magnetization(&plan.initial_magnetization)?;
                 session.stats.magnetization_upload_count += 1;
@@ -2196,12 +2480,28 @@ fn execute_cuda_fdm_impl(
                 reused_without_upload = true;
             }
             session.stats.reuse_count += 1;
+            session.stats.reuse_wall_time_ns += setup_start.elapsed().as_nanos() as u64;
             backend
         } else {
             session.clear();
             configured_vortex_key = None;
-            let backend = create_backend()?;
+            let mut backend = create_backend()?;
+            if session.supervisor_ring_slot_count > 0 {
+                backend.supervisor_alloc_ring(session.supervisor_ring_slot_count)?;
+                session.supervisor_ring_allocated = true;
+            }
+            if session.supervisor_needs_thermal_prealloc {
+                backend.supervisor_prepare_thermal()?;
+                session.supervisor_thermal_prepared = true;
+                if desired_temp_k > 0.0 {
+                    backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                }
+            }
+            session.current_integrator = desired_integrator;
+            session.current_thermal_k = desired_temp_k;
+            session.current_thermal_seed = desired_thermal_seed;
             session.stats.create_count += 1;
+            session.stats.create_wall_time_ns += setup_start.elapsed().as_nanos() as u64;
             session.stats.magnetization_upload_count += 1;
             backend
         }
@@ -2333,7 +2633,9 @@ fn execute_cuda_fdm_impl(
             None => {}
         }
     }
-    let initial_magnetization = if reused_without_upload {
+    let initial_magnetization = if skip_m_download {
+        Vec::new()
+    } else if reused_without_upload {
         plan.initial_magnetization.clone()
     } else {
         backend.copy_m(cell_count)?
@@ -2398,6 +2700,7 @@ fn execute_cuda_fdm_impl(
             executed_stride: backend.stats_policy().stride,
         }),
         fdm_fft_execution,
+        random_seed: backend.resolved_thermal_seed(),
         timestep_policy,
         executed_physics_kinds: if direct_minimizer_control(plan.relaxation.as_ref()).is_none()
             && (plan.zhang_li_formula_version.is_some()
@@ -2461,6 +2764,12 @@ fn execute_cuda_fdm_impl(
     let mut last_policy_snapshot_step: Option<u64> = Some(current_stats.step);
     let mut last_full_snapshot_step: Option<u64> =
         initial_stats_full.then_some(current_stats.step);
+    if output_clock.is_mechanical() {
+        // Field jobs carry the CUDA solver clock separately from their published time.
+        artifacts.start_field_schedule(
+            current_time, output_clock.at_origin(super::canonical_fdm_publication_time(plan, current_time)),
+        )?;
+    }
     capture_initial_cuda_fields(
         &backend,
         plan,
@@ -2481,12 +2790,20 @@ fn execute_cuda_fdm_impl(
         } else {
             current_stats.clone()
         };
-    backend.apply_average_m_to_step_stats_from_values(
-        &mut initial_scalar_stats,
-        &initial_magnetization,
-    );
-    if has_active_regional_drive_energy {
-        apply_regional_drive_energy(plan, &mut initial_scalar_stats, &initial_magnetization);
+    if !initial_magnetization.is_empty() {
+        backend.apply_average_m_to_step_stats_from_values(
+            &mut initial_scalar_stats,
+            &initial_magnetization,
+        );
+        if has_active_regional_drive_energy {
+            apply_regional_drive_energy(plan, &mut initial_scalar_stats, &initial_magnetization);
+        }
+    } else {
+        let [mx, my, mz] = backend.average_magnetization()?;
+        initial_scalar_stats.mx = mx;
+        initial_scalar_stats.my = my;
+        initial_scalar_stats.mz = mz;
+        ensure_single_object_scalars(&mut initial_scalar_stats, "free");
     }
     if track_vortex_during_run {
         let vc = backend.snapshot_mtj_observables_v1(false, true)?.1;
@@ -2565,8 +2882,12 @@ fn execute_cuda_fdm_impl(
             direct_minimizer,
             current_stats.clone(),
             live.as_mut(),
-            &mut artifacts,
-            &mut steps,
+            &mut super::direct_minimizer::DirectMinimizerOutputs {
+                artifacts: &mut artifacts,
+                steps: &mut steps,
+                capture_ledger: &mut field_capture_ledger,
+                gpu_transport: gpu_transport.as_mut(),
+            },
             &mut energy_plateau,
             last_preview_revision,
             live_observations.as_mut(),
@@ -2587,11 +2908,19 @@ fn execute_cuda_fdm_impl(
         let mut last_live_stats_snapshot: Option<Instant> = None;
         let mut prev_fsal_saved = backend.fsal_rhs_evaluations_saved();
         while current_time < until_seconds {
+            let reached_end = match output_clock {
+                // Only an accepted step can round to a mechanical endpoint.
+                FieldScheduleClock::Mechanics(_) => false,
+                FieldScheduleClock::Solver if use_adaptive_batch => false,
+                FieldScheduleClock::Solver => current_time > 0.0 && until_seconds - current_time
+                    <= (until_seconds.abs() * 1.0e-12).min(OUTPUT_TIME_TOLERANCE),
+            };
+            if reached_end {
+                break;
+            }
             if use_adaptive_batch {
-                if current_time + OUTPUT_TIME_TOLERANCE >= until_seconds {
-                    break;
-                }
-                let (target_time, max_steps) = adaptive_batch_target(
+                let (target_time, requested_limit) = adaptive_batch_target(
+                    output_clock,
                     current_time,
                     dt,
                     until_seconds,
@@ -2604,23 +2933,65 @@ fn execute_cuda_fdm_impl(
                     target_time,
                     &drive_event_schedule,
                 );
-                let Some(batch) =
-                    backend.step_adaptive_batch_interruptible(dt, target_time, max_steps, None)?
-                else {
+                let policy = plan.adaptive_timestep.as_ref().expect("adaptive batch policy");
+                // Output deadlines limit batch size. Only the physical stage
+                // endpoint may shorten an RK45 attempt below dt_min.
+                let batch = if until_seconds - current_time < policy.dt_min {
+                    if plan.integrator != Some(fullmag_ir::IntegratorChoice::Rk45) {
+                        return Err(RunError {
+                            message: "FDM CUDA RK23 physical endpoint is below dt_min".into(),
+                        });
+                    }
+                    backend.step_rk45_stage_end(dt, until_seconds)?
+                } else {
+                    // A nearby output deadline cannot authorize a subminimum
+                    // integration step. Advance to a legal accepted state and
+                    // publish the due output there. Otherwise target the output
+                    // boundary directly, keeping the final-stage exception separate.
+                    let native_target = if target_time - current_time >= policy.dt_min {
+                        target_time
+                    } else {
+                        until_seconds
+                    };
+                    // Even a one-ULP overshoot must be clipped before submission.
+                    // Both target choices above leave at least dt_min.
+                    let dt = dt.min(native_target - current_time);
+                    let limit = adaptive_batch_limit(
+                        output_clock, policy, current_time, dt, target_time, native_target,
+                        requested_limit,
+                    );
+                    backend.step_adaptive_batch_interruptible(dt, native_target, limit, None)?
+                };
+                let Some(batch) = batch else {
                     continue;
                 };
                 let terminal = *batch
                     .last()
                     .expect("native batch is validated as non-empty");
-                current_time = terminal.time;
+                if output_clock.is_mechanical() && plan.time_stage.start_time_s != 0.0 {
+                    let mut previous = current_time;
+                    for step in &batch {
+                        check_mechanical_publication_time(plan, previous, step.time)?;
+                        previous = step.time;
+                    }
+                }
+                let (accepted_time, reached_target) = accepted_batch_clock(
+                    output_clock, current_time, terminal.time, terminal.dt, target_time, until_seconds,
+                    scalar_schedules.iter().chain(&field_schedules),
+                )?;
+                current_time = accepted_time;
                 dt = terminal.suggested_next_dt;
 
-                let observation_due = max_steps == 1 || is_due(current_time, target_time);
+                let observation_due = requested_limit == 1 || reached_target;
                 if !observation_due {
                     continue;
                 }
                 let mut stats = backend.snapshot_step_stats(plan.grid.cells)?;
-                stats.error_estimate = Some(terminal.normalized_error);
+                if output_clock.is_mechanical() {
+                    stats.time = current_time;
+                }
+                stats.max_error = adaptive_max_error(plan.adaptive_timestep.as_ref());
+                stats.error_estimate = Some(backend.reported_terminal_adaptive_error()?);
                 stats.rejected_attempts = terminal.rejected_attempts;
                 stats.dt_suggested = Some(terminal.suggested_next_dt);
                 ensure_single_object_scalars(&mut stats, "free");
@@ -2634,7 +3005,9 @@ fn execute_cuda_fdm_impl(
                 latest_stats = Some(stats.clone());
                 current_stats = stats.clone();
                 let mut sampled_stats = stats.clone();
-                let batch_scalar_due = scalar_row_due(&scalar_schedules, stats.time);
+                let batch_scalar_due = scalar_schedules
+                    .iter()
+                    .any(|schedule| output_clock.output_due(schedule, stats.time));
                 if batch_scalar_due || has_active_regional_drive_energy {
                     let magnetization = magnetization_cache
                         .get_or_load_for_step(stats.step, || backend.copy_m(cell_count))?;
@@ -2658,12 +3031,6 @@ fn execute_cuda_fdm_impl(
                     track_vortex_during_run,
                 )?;
                 continue;
-            }
-            if current_time > 0.0
-                && (until_seconds - current_time)
-                    <= (until_seconds.abs() * 1.0e-12).min(OUTPUT_TIME_TOLERANCE)
-            {
-                break;
             }
             if let Some(live) = live.as_mut() {
                 if let Some(display_selection) = live.display_selection.map(|get| get()) {
@@ -2732,10 +3099,27 @@ fn execute_cuda_fdm_impl(
                 dt.min(until_seconds - current_time),
                 &drive_event_schedule,
             );
+            if output_clock.is_mechanical() {
+                crate::schedules::check_mechanical_interval(
+                    plan, current_time, dt_step, dt_step == until_seconds - current_time,
+                )?;
+            }
             let interrupt_requested = live
                 .as_ref()
                 .and_then(|consumer| consumer.interrupt_requested);
-            let step = backend.step_interruptible(dt_step, interrupt_requested)?;
+            // Keep the original proposal and the physical endpoint separate.
+            // A drive can disable batching even for a prescribed-strain run.
+            let short_endpoint = plan.elastodynamics.as_ref().is_none_or(|elasto| {
+                    elasto.mode == fullmag_ir::FdmMechanicalModeIR::PrescribedStrain
+                })
+                && plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45)
+                && plan.adaptive_timestep.as_ref().is_some_and(|p| dt_step < p.dt_min)
+                && dt_step == until_seconds - current_time;
+            let step = if short_endpoint {
+                backend.step_single(dt, Some(until_seconds), interrupt_requested)?
+            } else {
+                backend.step_interruptible(dt_step, interrupt_requested)?
+            };
             let Some(mut stats) = resolve_interruptible_cuda_step(
                 step,
                 &mut latest_stats,
@@ -2763,7 +3147,15 @@ fn execute_cuda_fdm_impl(
             prev_fsal_saved = fsal_saved_now;
             any_fsal_reused |= step_fsal_reused;
             stats.fsal_reused = step_fsal_reused;
-            let due_scalar_row = scalar_row_due(&scalar_schedules, stats.time);
+            if output_clock.is_mechanical() {
+                stats.time = crate::schedules::accepted_mechanical_time(
+                    current_time, stats.time, stats.dt, until_seconds,
+                )?;
+                check_mechanical_publication_time(plan, current_time, stats.time)?;
+            }
+            let due_scalar_row = scalar_schedules
+                .iter()
+                .any(|schedule| output_clock.output_due(schedule, stats.time));
             let stage_table_due = artifacts.accepted_step_table_due(stats.step);
             let native_relaxation_control = plan.relaxation.is_some()
                 && observation_policy.native.mode == NativeStatsMode::Control;
@@ -2782,6 +3174,7 @@ fn execute_cuda_fdm_impl(
                 live.is_some(),
                 live_stats_interval_elapsed,
             );
+            let accepted_time = stats.time;
             let mut stats_snapshotted_this_step = false;
             let mut full_stats_snapshotted_this_step = false;
             match snapshot_plan {
@@ -2813,6 +3206,10 @@ fn execute_cuda_fdm_impl(
                     }
                 }
                 CudaStepStatsSnapshotPlan::None => {}
+            }
+            // A native snapshot must not undo mechanical stage-end rounding.
+            if output_clock.is_mechanical() {
+                stats.time = accepted_time;
             }
             let step_stats_observed = !matches!(
                 observation_policy.native.mode,
@@ -3129,7 +3526,7 @@ fn execute_cuda_fdm_impl(
                 gpu_transport.as_mut(),
                 track_vortex_during_run,
             )?;
-            if let Some(recovery) = solver_recovery.as_ref() {
+            if let Some(recovery) = solver_recovery.as_ref().filter(|recovery| recovery.due()) {
                 save_cuda_llg_step_checkpoint(
                     &backend,
                     recovery,
@@ -3187,13 +3584,17 @@ fn execute_cuda_fdm_impl(
             } else {
                 backend.snapshot_step_stats(plan.grid.cells)?
             };
+            if output_clock.is_mechanical() && !direct_minimizer_ran {
+                final_stats.time = current_time;
+            }
             ensure_single_object_scalars(&mut final_stats, "free");
             latest_stats = Some(final_stats.clone());
         }
     }
 
-    let final_magnetization = if let Some(cached) = magnetization_cache.take_for_step(terminal_step)
-    {
+    let final_magnetization = if skip_m_download {
+        Vec::new()
+    } else if let Some(cached) = magnetization_cache.take_for_step(terminal_step) {
         cached
     } else if terminal_step == 0 && !direct_minimizer_ran {
         initial_magnetization.clone()
@@ -3202,17 +3603,26 @@ fn execute_cuda_fdm_impl(
     };
     if let Some(final_stats) = latest_stats.as_mut() {
         final_stats.fsal_reused |= any_fsal_reused;
-        apply_average_m_to_step_stats_with_active_mask(
-            final_stats,
-            &final_magnetization,
-            plan.active_mask.as_deref(),
-            plan.material.ms_field.as_deref(),
-        );
-        if has_active_regional_drive_energy {
-            apply_regional_drive_energy(plan, final_stats, &final_magnetization);
+        if !final_magnetization.is_empty() {
+            apply_average_m_to_step_stats_with_active_mask(
+                final_stats,
+                &final_magnetization,
+                plan.active_mask.as_deref(),
+                plan.material.ms_field.as_deref(),
+            );
+            if has_active_regional_drive_energy {
+                apply_regional_drive_energy(plan, final_stats, &final_magnetization);
+            }
+        } else {
+            let [mx, my, mz] = backend.average_magnetization()?;
+            final_stats.mx = mx;
+            final_stats.my = my;
+            final_stats.mz = mz;
+            ensure_single_object_scalars(final_stats, "free");
         }
     }
-    let accepted_state_snapshot = if plan.spin_transport_plans.is_empty()
+    let accepted_state_snapshot = if !skip_m_download
+        && plan.spin_transport_plans.is_empty()
         && plan.fdm_gpu_charge_transports.is_empty()
         && (plan.frozen_spins.is_none() || terminal.is_some())
         && plan.temperature.unwrap_or(0.0) <= 0.0
@@ -3495,7 +3905,7 @@ fn execute_cuda_fdm_impl(
         Some(&mut artifacts),
         Ok(()),
     )?;
-    let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
+    let (field_snapshots, field_snapshot_count, mut provenance) = artifacts.finish();
     if let Some(context) = terminal.as_mut() {
         (context.drain_writer)()?;
     }
@@ -3559,10 +3969,17 @@ fn execute_cuda_fdm_impl(
     }
 
     if let (Some(session), Some(key)) = (persistent_session, persistent_key) {
+        if let Some(receipt) = provenance.fdm_gpu_execution_receipt.as_mut() {
+            receipt.persistent_session = Some(session.stats);
+        }
         session.backend = Some(backend);
         session.key = Some(key);
         session.configured_vortex_key = configured_vortex_key;
-        session.resident_magnetization = Some(final_magnetization.clone());
+        session.resident_magnetization = if skip_m_download {
+            None
+        } else {
+            Some(final_magnetization.clone())
+        };
     }
 
     Ok(ExecutedRun {
@@ -3625,7 +4042,8 @@ mod adaptive_batch_tests {
         adaptive_batch_execution_eligible, adaptive_batch_target, cap_cuda_step_to_drive_event,
         cap_cuda_target_to_drive_event, cuda_drive_event_schedule, execute_cuda_fdm,
         record_cuda_initial_scalar, supports_step_recovery,
-        resolve_observation_policy, should_refresh_cuda_terminal_stats, OutputSchedule,
+        resolve_observation_policy, should_refresh_cuda_terminal_stats, FieldScheduleClock,
+        OutputSchedule,
     };
     use crate::artifact_pipeline::ArtifactRecorder;
     use crate::fdm::gpu::cuda::native::NativeStatsMode;
@@ -3767,6 +4185,7 @@ mod adaptive_batch_tests {
         let mut thermal = plan.clone();
         thermal.temperature = Some(300.0);
         thermal.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(0x5a17),
         });
@@ -3932,7 +4351,7 @@ mod adaptive_batch_tests {
         ));
         assert!(source.contains("RunStatus::Cancelled"));
         assert!(
-            source.contains("step_adaptive_batch_interruptible(dt, target_time, max_steps, None)?")
+            source.contains("step_adaptive_batch_interruptible(dt, native_target, limit, None)?")
         );
         let batch_eligibility = source
             .split("fn adaptive_batch_execution_eligible(")
@@ -4053,7 +4472,7 @@ mod adaptive_batch_tests {
     #[test]
     fn due_output_forces_one_accepted_step_before_observation() {
         let (target, max_steps) =
-            adaptive_batch_target(0.0, 2.0e-15, 1.0e-11, &[schedule(0.0)], &[]);
+            adaptive_batch_target(FieldScheduleClock::Solver, 0.0, 2.0e-15, 1.0e-11, &[schedule(0.0)], &[]);
 
         assert_eq!(target, 2.0e-15);
         assert_eq!(max_steps, 1);
@@ -4092,7 +4511,7 @@ mod adaptive_batch_tests {
         assert_eq!(scalar[0].next_time, scalar[0].every_seconds);
 
         let (target, max_steps) =
-            adaptive_batch_target(0.0, 2.0e-15, 1.0e-11, &scalar, &[]);
+            adaptive_batch_target(FieldScheduleClock::Solver, 0.0, 2.0e-15, 1.0e-11, &scalar, &[]);
         assert_eq!(target, scalar[0].every_seconds);
         assert_eq!(max_steps, 64);
     }
@@ -4126,19 +4545,170 @@ mod adaptive_batch_tests {
     }
 
     #[test]
+    fn adaptive_batch_limits_work_before_output_and_short_physical_end() {
+        let policy = fullmag_ir::AdaptiveTimeStepIR {
+            tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::MaxError,
+            atol: 1e-6,
+            rtol: 0.0,
+            dt_initial: Some(1.0),
+            dt_min: 1.0,
+            dt_max: Some(2.0),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.2,
+            max_spin_rotation: None,
+            norm_tolerance: None,
+        };
+        let clock = FieldScheduleClock::Solver;
+        assert_eq!(super::adaptive_batch_limit(clock, &policy, 0.0, 1.0, 0.5, 10.0, 64), 1);
+        assert_eq!(super::adaptive_batch_limit(clock, &policy, 0.0, 1.0, 10.0, 1.5, 64), 1);
+        assert_eq!(super::adaptive_batch_limit(clock, &policy, 0.0, 1.0, 1000.0, 1000.0, 64), 64);
+    }
+
+    #[test]
     fn batch_stops_at_earliest_future_output_boundary() {
         let scalar = schedule(8.0e-12);
         let field = schedule(5.0e-12);
         let (target, max_steps) =
-            adaptive_batch_target(2.0e-12, 2.0e-15, 1.0e-11, &[scalar], &[field]);
+            adaptive_batch_target(FieldScheduleClock::Solver, 2.0e-12, 2.0e-15, 1.0e-11, &[scalar], &[field]);
 
         assert_eq!(target, 5.0e-12);
         assert_eq!(max_steps, 64);
     }
 
     #[test]
+    fn prescribed_adaptive_batch_respects_short_output_intervals() {
+        let clock = FieldScheduleClock::for_fdm(&FdmPlanIR {
+            mel_uniform_strain: Some([1.0e-6; 6]),
+            ..FdmPlanIR::default()
+        });
+        let field = OutputSchedule {
+            every_seconds: 2.0e-22,
+            ..schedule(2.0e-22)
+        };
+        let (target, max_steps) = adaptive_batch_target(clock, 0.0, 3.0e-22, 4.0e-22, &[], &[field]);
+        assert_eq!((target, max_steps), (2.0e-22, 64));
+    }
+
+    #[test]
+    fn mechanical_batch_keeps_the_native_clock_between_observations() {
+        let clock = FieldScheduleClock::Mechanics(0.0);
+        let target = 1.0e-22_f64;
+        let end = 2.0 * target;
+        let native = target.next_up();
+        let mut scalar = [OutputSchedule {
+            every_seconds: (native - target) * 0.25,
+            ..schedule(target)
+        }];
+        let (time, due) = super::accepted_batch_clock(
+            clock, 0.0, native, target, target, end, scalar.iter(),
+        ).unwrap();
+        assert!(due);
+        assert_eq!(time, native);
+        clock.advance_outputs(&mut scalar, time);
+        let (next, _) = adaptive_batch_target(clock, time, target, end, &scalar, &[]);
+        assert!(next > native);
+        let (time, due) = super::accepted_batch_clock(
+            clock, 0.0, target, target, native, native, std::iter::empty(),
+        ).unwrap();
+        assert!(due);
+        assert_eq!(time, native);
+        assert!(super::accepted_batch_clock(
+            clock, 0.0, 0.0, target, target, end, std::iter::empty(),
+        ).is_err());
+
+        let near = 1.0 - 1.0e-15;
+        let s = OutputSchedule { every_seconds: 1.0, ..schedule(1.0) };
+        let (actual, due) = super::accepted_batch_clock(
+            clock, near - 1.0e-15, near, 1.0e-15, 1.0, 2.0, std::iter::once(&s),
+        ).unwrap();
+        assert_eq!(actual, near);
+        assert!(due && clock.output_due(&s, actual));
+    }
+
+    #[test]
+    fn prescribed_strain_keeps_subattosecond_drive_edges() {
+        let plan = FdmPlanIR { mel_uniform_strain: Some([1.0e-6; 6]), ..FdmPlanIR::default() };
+        let dt = 1.0e-22;
+        let edges = [0.0, 0.25 * dt, 0.75 * dt, dt];
+        assert_eq!(super::cap_cuda_step_to_drive_event(&plan, 0.0, dt, &edges), edges[1]);
+        assert_eq!(super::cap_cuda_target_to_drive_event(&plan, edges[1], dt, &edges), edges[2]);
+    }
+
+    #[test]
+    fn mechanical_cuda_rejects_unrepresentable_time_and_retains_cylinder_edges() {
+        let h = 2.0_f64.powi(-73);
+        let mut plan = FdmPlanIR {
+            mel_uniform_strain: Some([1.0e-6; 6]),
+            mel_b1: Some(3.0e6),
+            fixed_timestep: Some(h),
+            integrator: Some(IntegratorChoice::Heun),
+            ..FdmPlanIR::default()
+        };
+        plan.time_stage.study_kind = StudyKindIR::TimeEvolution;
+        plan.time_stage.start_time_s = 1.0;
+        let err = execute_cuda_fdm(
+            BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan, h, &[], None, None, None,
+        ).err().expect("a short stage must advance its absolute clock");
+        assert!(err.message.contains("invalid mechanical duration"), "{err:?}");
+
+        plan.time_stage.start_time_s = 2.0 * h;
+        plan.has_oersted_cylinder = true;
+        plan.oersted_time_dep_kind = 2;
+        plan.oersted_time_dep_t_on = 2.25 * h;
+        plan.oersted_time_dep_t_off = 2.75 * h;
+        let events = cuda_drive_event_schedule(&plan, h);
+        assert_eq!(events, [2.0 * h, 2.25 * h, 2.75 * h, 3.0 * h]);
+        assert_eq!(cap_cuda_step_to_drive_event(&plan, 0.0, h, &events), 0.25 * h);
+        assert_eq!(cap_cuda_step_to_drive_event(&plan, 0.25 * h, h, &events), 0.50 * h);
+    }
+
+    #[test]
+    fn mechanical_batch_caps_launches_at_the_estimated_work_to_the_boundary() {
+        let h = 1.0e-22_f64;
+        let mut policy = AdaptiveTimeStepIR {
+            tolerance_mode: AdaptiveToleranceModeIR::MaxError,
+            atol: 1.0e-6,
+            rtol: 0.0,
+            dt_initial: Some(h),
+            dt_min: 0.02 * h,
+            dt_max: Some(h),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.25,
+            max_spin_rotation: None,
+            norm_tolerance: None,
+        };
+        for (start, target, limit) in [
+            (0.0, h, 1),
+            (0.0, h.next_up(), 1),
+            (0.0, h * (1.0 + 1.0e-10), 1),
+            (0.0, 2.0 * h, 2),
+            (2.0 * h, 2.5 * h, 1),
+            (0.0, 128.0 * h, 64),
+        ] {
+            assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, start, h, target, target, 64), limit);
+        }
+        let end = 5.0 * h;
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, end, end, 1), 1);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, 0.005 * h, end, 64), 1);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, 2.01 * h, end, 64), 3);
+        policy.dt_max = Some(8.0 * h);
+        // A proposal can double after the first step. Do not combine a short
+        // physical remainder with either of those accepted steps.
+        let short_end = 3.01 * h;
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, short_end, short_end, 64), 2);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, 2.5 * h, end, 64), 2);
+        let (time, due) = super::accepted_batch_clock(
+            FieldScheduleClock::Mechanics(0.0), 0.0, 0.5 * h, 0.5 * h, h, h, std::iter::empty(),
+        ).unwrap();
+        assert_eq!(time, 0.5 * h);
+        assert!(!due);
+    }
+
+    #[test]
     fn batch_without_outputs_targets_stage_end() {
-        let (target, max_steps) = adaptive_batch_target(2.0e-12, 2.0e-15, 1.0e-11, &[], &[]);
+        let (target, max_steps) = adaptive_batch_target(FieldScheduleClock::Solver, 2.0e-12, 2.0e-15, 1.0e-11, &[], &[]);
 
         assert_eq!(target, 1.0e-11);
         assert_eq!(max_steps, 64);
@@ -4626,12 +5196,7 @@ mod adaptive_batch_tests {
         );
     }
 
-    #[test]
-    fn headless_adaptive_runner_batches_between_output_boundaries() {
-        if !super::super::native::is_cuda_available() {
-            eprintln!("skipping CUDA adaptive runner batch contract: native CUDA unavailable");
-            return;
-        }
+    fn headless_adaptive_plan() -> FdmPlanIR {
         let mut plan = FdmPlanIR::default();
         plan.grid = GridDimensions { cells: [1, 1, 1] };
         plan.cell_size = [5.0e-9; 3];
@@ -4666,6 +5231,103 @@ mod adaptive_batch_tests {
         plan.enable_demag = false;
         plan.external_field = Some([0.0, 0.0, 8.0e5]);
         plan.relaxation = None;
+        plan
+    }
+
+    #[test]
+    fn llg_adaptive_batch_clips_legal_one_ulp_endpoint_without_crossing_dt_min() {
+        if !super::super::native::is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "native CUDA is required for adaptive endpoint clipping");
+            return;
+        }
+        let h = 1.0e-15_f64;
+        let target = h.next_down();
+        for integrator in [IntegratorChoice::Rk23, IntegratorChoice::Rk45] {
+            for precision in [ExecutionPrecision::Single, ExecutionPrecision::Double] {
+                let mut plan = headless_adaptive_plan();
+                plan.integrator = Some(integrator);
+                plan.precision = precision;
+                plan.precision_policy = fullmag_ir::FdmPrecisionPolicyIR::resolve(precision);
+                let policy = plan.adaptive_timestep.as_mut().unwrap();
+                policy.dt_min = h / 2.0;
+                policy.dt_max = Some(h);
+                // The second full step would miss this target by one ULP.
+                let second = (2.0 * h).next_down();
+                assert_eq!(super::adaptive_batch_limit(
+                    super::FieldScheduleClock::Solver, policy, 0.0, h, second, second, 64,
+                ), 1);
+                for end in [target, second] {
+                    let outputs = [OutputIR::Scalar {
+                        name: "E_total".to_string(),
+                        every_seconds: end,
+                    }];
+                    let executed = execute_cuda_fdm(
+                        BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan,
+                        end, &outputs, None, None, None,
+                    ).expect("CUDA must receive an admissible interval at the stage end");
+                    let receipt = executed.provenance.fdm_gpu_execution_receipt.as_ref().unwrap();
+                    assert_eq!(receipt.executed, "cuda_fdm");
+                    assert_eq!(receipt.fallback_count, 0);
+                    let step = executed.result.steps.last().unwrap();
+                    assert_eq!(step.time, end);
+                    assert_eq!(step.dt, if end == target { end } else { end - h });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn llg_adaptive_batches_avoid_empty_graph_launches_at_output_boundaries() {
+        if !super::super::native::is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "native CUDA is required for adaptive launch accounting");
+            return;
+        }
+        let mut plan = headless_adaptive_plan();
+        plan.integrator = Some(IntegratorChoice::Rk45);
+        // All deadlines are exactly representable. No output requires interpolation.
+        let h = 2.0_f64.powi(-49);
+        let policy = plan.adaptive_timestep.as_mut().unwrap();
+        policy.dt_initial = Some(h);
+        policy.dt_max = Some(h);
+        policy.dt_min = h / 8.0;
+        let run = |cadence: u64| {
+            let outputs = [OutputIR::Scalar {
+                name: "E_total".to_string(),
+                every_seconds: cadence as f64 * h,
+            }];
+            let executed = execute_cuda_fdm(
+                BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan,
+                32.0 * h, &outputs, None, None, None,
+            ).expect("bounded graph batches must reach the requested time");
+            let receipt = executed.provenance.fdm_gpu_execution_receipt.as_ref().unwrap();
+            assert_eq!(receipt.executed, "cuda_fdm");
+            assert_eq!(receipt.fallback_count, 0);
+            let controls = receipt.adaptive_execution.as_ref().unwrap();
+            assert_eq!(controls.realization, "cuda_conditional_graph_batched_v1");
+            assert!(controls.accounting_valid);
+            assert_eq!(controls.graph_launch_count, 32);
+            assert_eq!(executed.result.steps.last().unwrap().time, 32.0 * h);
+            eprintln!("LLG batches cadence={cadence} launches={} terminal_syncs={} control_d2h_bytes={}",
+                controls.graph_launch_count, controls.terminal_control_host_sync_count,
+                controls.terminal_control_d2h_bytes);
+            (executed.result.final_magnetization, controls.terminal_control_host_sync_count)
+        };
+        let (dense, dense_syncs) = run(1);
+        let (sparse, sparse_syncs) = run(16);
+        assert!(sparse_syncs < dense_syncs);
+        assert_eq!(dense.len(), 1);
+        assert_eq!(dense, sparse);
+    }
+
+    #[test]
+    fn headless_adaptive_runner_batches_between_output_boundaries() {
+        if !super::super::native::is_cuda_available() {
+            eprintln!("skipping CUDA adaptive runner batch contract: native CUDA unavailable");
+            return;
+        }
+        let plan = headless_adaptive_plan();
         let outputs = vec![
             OutputIR::Scalar {
                 name: "E_total".to_string(),
@@ -4733,5 +5395,69 @@ mod adaptive_batch_tests {
         assert!(endpoint.cache_identity_valid);
         assert!(endpoint.stats_snapshot_request_count > 0);
         assert_eq!(endpoint.demag_evaluation_count, 0);
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod thermal_replay_tests {
+    use super::execute_cuda_fdm;
+    use crate::fdm::gpu::cuda::native::is_cuda_available;
+    use fullmag_ir::{
+        BackendTarget, ExecutionMode, ExecutionPrecision, FdmMaterialIR, FdmPlanIR, GridDimensions,
+        IntegratorChoice, OutputIR, SeedPolicy, ThermalSeedConfig,
+    };
+
+    #[test]
+    fn cuda_thermal_entropy_replays_100_steps_independent_of_sampling() {
+        if !is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "CUDA is required for thermal replay qualification");
+            eprintln!("skipping thermal replay: native CUDA unavailable");
+            return;
+        }
+        let mut plan = FdmPlanIR {
+            grid: GridDimensions { cells: [1, 1, 1] },
+            cell_size: [5.0e-9; 3],
+            region_mask: vec![0],
+            initial_magnetization: vec![[0.8, 0.0, 0.6]],
+            material: FdmMaterialIR {
+                saturation_magnetisation: 8.0e5,
+                damping: 0.1,
+                ..Default::default()
+            },
+            gyromagnetic_ratio: 2.211e5,
+            precision: ExecutionPrecision::Double,
+            integrator: Some(IntegratorChoice::Heun),
+            fixed_timestep: Some(1.0e-14),
+            temperature: Some(300.0),
+            thermal_seed_config: Some(ThermalSeedConfig::default()),
+            enable_exchange: false,
+            enable_demag: false,
+            external_field: Some([0.0, 0.0, 8.0e5]),
+            ..Default::default()
+        };
+        let run = |plan: &FdmPlanIR, cadence: f64| {
+            let outputs = [OutputIR::Scalar { name: "E_total".into(), every_seconds: cadence }];
+            execute_cuda_fdm(BackendTarget::Fdm, "gpu", ExecutionMode::Strict, plan,
+                1.0e-12, &outputs, None, None, None).expect("strict thermal CUDA run")
+        };
+        let original = run(&plan, 5.0e-13);
+        let seed = original.provenance.random_seed.filter(|seed| *seed != 0)
+            .expect("entropy must resolve to a nonzero seed");
+        let original_telemetry = original.provenance.fdm_gpu_step_transaction_telemetry.as_ref()
+            .expect("original accepted interval telemetry");
+        assert!(original_telemetry.accounting_valid);
+        assert_eq!(original_telemetry.accepted_step_index, 100);
+        plan.thermal_seed_config = Some(ThermalSeedConfig {
+            policy: SeedPolicy::Fixed, seed: Some(seed), runtime_stream: None,
+        });
+        let replay = run(&plan, 1.0e-14);
+        let replay_telemetry = replay.provenance.fdm_gpu_step_transaction_telemetry.as_ref()
+            .expect("replayed accepted interval telemetry");
+        assert!(replay_telemetry.accounting_valid);
+        assert_eq!(replay_telemetry.accepted_step_index, 100);
+        assert_eq!(replay.provenance.random_seed, Some(seed));
+        assert_eq!(replay.result.final_magnetization, original.result.final_magnetization);
+        assert_ne!(replay.result.steps.len(), original.result.steps.len());
     }
 }

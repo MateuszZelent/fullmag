@@ -32,9 +32,7 @@ discretization; object previews are inputs and diagnostics only.
 
 ### Scientific invariants
 
-A finite-element mesh is not only a visualization asset. It defines the trial/test spaces used by
-exchange, anisotropy, DMI, magnetostatic and dynamic operators. The following conditions are therefore
-part of the numerical contract:
+A finite-element mesh defines the trial and test spaces used by exchange, anisotropy, DMI, magnetostatic and dynamic operators. Check the following properties before solving:
 
 1. Every magnetic volume has an unambiguous region marker and every exterior-air volume has the
    canonical air role.
@@ -55,11 +53,9 @@ For exchange-dominated variation, a useful *starting* scale is the magnetostatic
 \ell_{\mathrm{ex}}=\sqrt{\frac{2A}{\mu_0M_s^2}}.
 ```
 
-Using an element size below roughly one half of the smallest relevant magnetic length scale is a
-common initial choice, not a proof of convergence. Curved boundaries, surface charges, DMI, defects,
-interfaces and through-thickness modes can demand a smaller local size.
+The exchange length compares exchange stiffness $A$ with the magnetostatic scale set by $M_s$ and $\mu_0$. An element size below roughly half the smallest relevant magnetic length is a starting point. Check convergence, especially near curved boundaries, surface charges, defects and interfaces, or when modes vary through the thickness.
 
-Shared assembly is a deterministic lowering
+Shared assembly converts the current geometry and policies into a mesh and manifest
 
 ```text
 geometry revisions + object policies + universe policy + capabilities
@@ -67,8 +63,7 @@ geometry revisions + object policies + universe policy + capabilities
     -> realized topology + semantic manifest + quality + provenance
 ```
 
-Every arrow must be inspectable. The manifest should distinguish requested, normalized, applied,
-ignored, degraded and fallback fields.
+The manifest records how each request was normalized and applied, including any ignored settings, degradation or fallback.
 
 ## Selection guide
 
@@ -223,7 +218,7 @@ sampling fixed. Let $Q_h$ denote the observable for characteristic size $h$. Rep
 \qquad \rho>1,
 ```
 
-with a documented scale for observables that can cross zero. For dynamics, compare resonance
+Here $\rho$ is the refinement ratio. Choose a positive scale $Q_{\mathrm{scale}}$ for observables that can cross zero. For dynamics, compare resonance
 frequency, linewidth and mode profile; for relaxation, compare total energy and texture; for demag,
 compare field/energy and verify that moving the outer boundary does not change the result beyond the
 chosen tolerance.

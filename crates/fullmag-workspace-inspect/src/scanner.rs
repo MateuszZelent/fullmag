@@ -155,7 +155,7 @@ pub fn describe(path: &Path, kind: ItemKind) -> Described {
             Described {
                 kind,
                 path: path.to_path_buf(),
-                name: stem(path),
+                name: result_name(path),
                 project_id: None,
                 status: if detail.read_error.is_some() && !detail.has_manifest {
                     ItemStatus::Failed
@@ -177,6 +177,25 @@ fn stem(path: &Path) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or("untitled")
         .to_string()
+}
+
+/// An accepted run writes `<name>.zarr/<run id>/<step>-attempt-<n>`; its user
+/// facing name is `<name>`. Any other folder is named after itself.
+fn result_name(path: &Path) -> String {
+    let is_attempt = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once("-attempt-"))
+        .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    path.parent()
+        .and_then(Path::parent)
+        .filter(|container| {
+            is_attempt
+                && container
+                    .extension()
+                    .is_some_and(|ext| ext == "zarr" || ext == "results")
+        })
+        .map_or_else(|| stem(path), stem)
 }
 
 /// Upsert what a scan found, without counting a use. For scripts the content

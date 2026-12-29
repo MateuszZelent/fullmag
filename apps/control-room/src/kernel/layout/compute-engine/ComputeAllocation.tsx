@@ -4,7 +4,11 @@ import { Clock3, Cpu, Gpu, HardDrive, Repeat2, Zap } from "lucide-react";
 import { useId } from "react";
 
 import type { PcssEngineDefaults } from "@/kernel/api/apiTypes";
+import { describeRunnerPartition, runnerImageIdentity, type RunnerSummary } from "@/kernel/api/microLabRunners";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
+import { RunnerCapabilityGroups } from "@/shared/compute/RunnerCapabilityGroups";
+import { RunnerImageIdentity } from "@/shared/compute/RunnerImageIdentity";
+import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 import { Button } from "@/shared/ui/Button";
 
 import {
@@ -19,16 +23,54 @@ interface Props {
   catalog: Projects;
   target: RemoteTarget;
   change: (patch: Partial<PcssEngineDefaults>, target?: RemoteTarget) => void;
+  runners?: readonly RunnerSummary[];
+  selectedRunner?: RunnerSummary;
+  selectedRunnerId?: string;
+  selectRunner?: (runnerId: string) => void;
+  runnerLoading?: boolean;
+  loadOlderRunners?: () => void;
+  runnerError?: string | null;
+  refreshRunners?: () => void;
+  openMicroLab?: () => void;
+  hasMatchingReservation?: boolean;
 }
 
-export function ComputeAllocation({ data, catalog, target, change }: Props) {
+function runnerPartitionLabel(runner: RunnerSummary): string {
+  return describeRunnerPartition(runner.configuration.partition);
+}
+
+function runnerProgress(runner: RunnerSummary): string {
+  if (runner.busy) return "Processing queued work";
+  if (runner.state === "ready") return "Ready for work";
+  if (runner.state === "starting") return "Starting on PCSS";
+  return "Waiting for PCSS";
+}
+
+function runnerRemainingLabel(seconds: number | null | undefined): string | null {
+  if (seconds == null) return null;
+  const minutes = Math.max(0, Math.ceil(seconds / 60));
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return hours ? `${hours}h ${rest}m remaining` : `${rest}m remaining`;
+}
+
+export function ComputeAllocation({
+  data, catalog, target, change, runners = [], selectedRunner,
+  selectedRunnerId = "", selectRunner, runnerLoading = false,
+  runnerError, refreshRunners, openMicroLab, loadOlderRunners, hasMatchingReservation = false,
+}: Props) {
   const id = useId();
   const reserved = target === "pcss_reserved";
+  const shared = target === "pcss_runner";
+  const automatic = shared && !selectedRunnerId;
   const gpu = data.partition === "proxima";
   const options = RESERVED_DURATION_PRESETS;
+  const selectedImage = selectedRunner
+    ? runnerImageIdentity({ release: selectedRunner.release, sif_sha256: selectedRunner.sif_sha256 })
+    : null;
   return (
     <section className="fm-ce__allocation" aria-label="PCSS resources">
-      <div className="fm-ce__grid">
+      {!shared && <div className="fm-ce__grid">
         <div className="fm-ce__project">
           <MicroLabProjectPicker id={id} projects={catalog.projects}
             value={data.project_id ?? null} select={project_id => change({ project_id })} />
@@ -50,12 +92,12 @@ export function ComputeAllocation({ data, catalog, target, change }: Props) {
             </select>
           </span>
         </label>
-      </div>
+      </div>}
       <fieldset className="fm-ce__field">
         <legend>Allocation</legend>
-        <div className="fm-ce__toggle">
+        <div className="fm-ce__toggle fm-ce__allocation-toggle">
           <label>
-            <input type="radio" name={id + "-allocation"} checked={!reserved}
+            <input type="radio" name={id + "-allocation"} checked={!reserved && !shared}
               onChange={() => change({}, "pcss_per_compute")} />
             <Zap size={14} aria-hidden />On demand
           </label>
@@ -64,17 +106,96 @@ export function ComputeAllocation({ data, catalog, target, change }: Props) {
               onChange={() => change({}, "pcss_reserved")} />
             <Repeat2 size={14} aria-hidden />Keep reserved
           </label>
+          <label>
+            <input type="radio" name={id + "-allocation"} checked={shared}
+              onChange={() => change({}, "pcss_runner")} />
+            <Cpu size={14} aria-hidden />Shared runner
+          </label>
         </div>
-        <p>{reserved ? "Keep the allocation between runs. Idle time also uses your project budget."
-          : "Compute queues a task when needed. Fullmag releases it after copying results."}</p>
+        <p>{reserved
+          ? "Keep the allocation between runs. Idle time also uses your project budget."
+          : shared
+            ? "Queue this study on a runner you already reserved from HOME. No new Slurm allocation is created."
+            : "Compute queues a task when needed. Fullmag releases it after copying results."}</p>
       </fieldset>
-      <div className="fm-ce__grid fm-ce__resources">
+      {shared && (
+        <div className="fm-ce__runner-select">
+          <label className="fm-ce__field">
+            Existing PCSS runner
+            <select name="shared-runner" value={selectedRunnerId}
+              disabled={runnerLoading || runners.length === 0}
+              onChange={event => selectRunner?.(event.currentTarget.value)}>
+              <option value="">{runnerLoading ? "Loading runners…" : "Automatic · idle runner matching resources"}</option>
+              {runners.map(runner => (
+                <option key={runner.runner_id} value={runner.runner_id}>
+                  {runner.name} · task {runner.task_id} · {runnerPartitionLabel(runner)} · {runner.state}
+                </option>
+              ))}
+            </select>
+          </label>
+          {automatic && <div className="fm-ce__grid">
+            <label className="fm-ce__field">Runner project
+              <select value={data.project_id ?? ""} onChange={event => change({
+                project_id: event.target.value ? Number(event.target.value) : undefined,
+              })}>
+                <option value="">No project</option>
+                {[...new Set([data.project_id, ...runners.map(item => item.project_id)])]
+                  .filter((id): id is number => id != null)
+                  .map(id => <option key={id} value={id}>Project {id}</option>)}
+              </select>
+            </label>
+            <label className="fm-ce__field">Runner partition
+              <select value={data.partition} onChange={event => change({
+                partition: event.target.value as PcssEngineDefaults["partition"],
+                requested_device: "auto",
+              })}>
+                <option value="standard">CPU · standard</option>
+                <option value="proxima-cpu">CPU · proxima-cpu</option>
+                <option value="proxima">GPU · proxima (H100)</option>
+              </select>
+            </label>
+          </div>}
+          {selectedRunner ? (
+            <div className="fm-ce__runner-summary" role="status">
+              {!selectedRunnerId && <p>Automatic selection · Apply pins this study to the runner shown below.</p>}
+              <strong>{selectedRunner.name} · task {selectedRunner.task_id}</strong>
+              <p>{selectedRunner.project_id == null ? "No PCSS project · results sync locally" : `Project ${selectedRunner.project_id}`} · {runnerPartitionLabel(selectedRunner)} · {selectedRunner.configuration.num_cpus} CPU · {selectedRunner.configuration.memory_gb} GB · {selectedRunner.configuration.time_limit}</p>
+              <RunnerImageIdentity compact image={selectedImage} />
+              <p>{runnerProgress(selectedRunner)} · {selectedRunner.ready_count} waiting · {selectedRunner.staging_count} preparing · {selectedRunner.pending_deliveries} {selectedRunner.pending_deliveries === 1 ? "result" : "results"} to collect{runnerRemainingLabel(selectedRunner.remaining_seconds) ? ` · ${runnerRemainingLabel(selectedRunner.remaining_seconds)}` : ""}</p>
+              <RunnerCapabilityGroups
+                lanes={selectedRunner.lanes}
+                partition={selectedRunner.configuration.partition}
+              />
+              <p>Each simulation selects its solver, precision and device. Auto uses {selectedRunner.configuration.partition === "proxima" ? "GPU" : "CPU"}.</p>
+            </div>
+          ) : runnerError ? (
+            <div className="fm-ce__results fm-ce__runner-empty" role="alert">
+              <div><strong>Could not load shared runners</strong><p>{runnerError}</p></div>
+              <Button type="button" size="sm" variant="secondary" onClick={refreshRunners}>Retry</Button>
+            </div>
+          ) : !runnerLoading && runners.length === 0 ? (
+            <div className="fm-ce__results fm-ce__runner-empty">
+              <div><strong>No available shared runner</strong>
+                <p>Reserve a runner from HOME. It can accept work for this session and others.</p>
+              </div>
+              <Button type="button" size="sm" onClick={openMicroLab}>Open MicroLab HOME</Button>
+              <Button type="button" size="sm" variant="secondary" onClick={refreshRunners}>Refresh</Button>
+            </div>
+          ) : null}
+          {loadOlderRunners && (
+            <Button type="button" disabled={runnerLoading} size="sm" variant="secondary" onClick={loadOlderRunners}>
+              Look for older runners
+            </Button>
+          )}
+        </div>
+      )}
+      {(!shared || automatic) && <div className="fm-ce__grid fm-ce__resources">
         <label className="fm-ce__field">CPU cores
-          <input type="number" min={4} max={128} required value={data.num_cpus || ""}
+          <input type="number" min={hasMatchingReservation ? Math.min(data.num_cpus, PCSS_MINIMUM_NUM_CPUS) : PCSS_MINIMUM_NUM_CPUS} max={128} required value={data.num_cpus || ""}
             onChange={e => change({ num_cpus: e.currentTarget.valueAsNumber })} />
         </label>
         <label className="fm-ce__field">Memory (GB)
-          <input type="number" min={1} max={1024} required value={data.memory_gb || ""}
+          <input type="number" min={hasMatchingReservation ? Math.min(data.memory_gb, PCSS_MINIMUM_MEMORY_GB) : PCSS_MINIMUM_MEMORY_GB} max={1024} required value={data.memory_gb || ""}
             onChange={e => change({ memory_gb: e.currentTarget.valueAsNumber })} />
         </label>
         <label className="fm-ce__field">{reserved ? "Reservation" : "Time limit"}
@@ -97,7 +218,7 @@ export function ComputeAllocation({ data, catalog, target, change }: Props) {
             </span>
           )}
         </label>
-      </div>
+      </div>}
       <div className="fm-ce__results">
         <HardDrive size={17} aria-hidden />
         <div>

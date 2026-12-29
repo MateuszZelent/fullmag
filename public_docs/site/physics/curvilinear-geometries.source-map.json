@@ -349,6 +349,7 @@
     {"id": "H_fem_dmi", "latex": "$\\mathbf H_i^{\\mathrm{DMI}}$", "meaning": "nodal lumped-mass FEM DMI effective field", "si_unit": "$\\mathrm{A\\,m^{-1}}$"}
   ],
   "equations": [
+    {"id": "eq-pub-curv-nanotube-stiffness", "symbols": ["h_stiff", "M_s", "H_0z", "A_ex", "k_z", "m_az", "R_rad", "D_dmi", "K_u1"], "sources": ["test-fdm-bond-moriya"]},
     {
       "id": "eq-pub-curv-3d-exchange",
       "symbols": ["E_ex", "Omega_m", "A_ex", "r_vec", "m_a"],

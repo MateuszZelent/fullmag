@@ -314,6 +314,7 @@ impl NativeFdmBackend {
     /// Create a new backend from an FDM execution plan.
     pub fn create(plan: &fullmag_ir::FdmPlanIR) -> Result<Self, RunError> {
         validate_single_grid_budget(plan)?;
+        super::ensure_cuda_boundary_correction_supported(plan)?;
         let sot_formula = super::ffi_prescribed_sot_formula(plan)?;
         let resolved_demag_boundary = crate::fdm::resolve_fdm_demag_boundary(plan)?;
         let grid = ffi::fullmag_fdm_grid_desc {
@@ -389,19 +390,24 @@ impl NativeFdmBackend {
             if let fullmag_engine::FdmDemagBoundary::PeriodicTruncatedImages { image_counts } =
                 resolved_demag_boundary
             {
-                Some(fullmag_engine::compute_periodic_newell_kernel_spectra(
-                    plan.grid.cells[0] as usize,
-                    plan.grid.cells[1] as usize,
-                    plan.grid.cells[2] as usize,
-                    plan.cell_size[0],
-                    plan.cell_size[1],
-                    plan.cell_size[2],
-                    plan.periodicity
-                        .as_ref()
-                        .map(|pbc| [pbc.is_periodic(0), pbc.is_periodic(1), pbc.is_periodic(2)])
-                        .unwrap_or([false, false, false]),
-                    image_counts,
-                ))
+                Some(
+                    fullmag_engine::try_compute_periodic_newell_kernel_spectra(
+                        plan.grid.cells[0] as usize,
+                        plan.grid.cells[1] as usize,
+                        plan.grid.cells[2] as usize,
+                        plan.cell_size[0],
+                        plan.cell_size[1],
+                        plan.cell_size[2],
+                        plan.periodicity
+                            .as_ref()
+                            .map(|pbc| [pbc.is_periodic(0), pbc.is_periodic(1), pbc.is_periodic(2)])
+                            .unwrap_or([false, false, false]),
+                        image_counts,
+                    )
+                    .map_err(|reason| RunError {
+                        message: format!("FDM periodic FFT workspace rejected: {reason}"),
+                    })?,
+                )
             } else if plan.grid.cells[2] == 1 {
                 Some(fullmag_engine::compute_newell_kernel_spectra_thin_film_2d(
                     plan.grid.cells[0] as usize,
@@ -411,14 +417,19 @@ impl NativeFdmBackend {
                     plan.cell_size[2],
                 ))
             } else {
-                Some(fullmag_engine::compute_newell_kernel_spectra(
-                    plan.grid.cells[0] as usize,
-                    plan.grid.cells[1] as usize,
-                    plan.grid.cells[2] as usize,
-                    plan.cell_size[0],
-                    plan.cell_size[1],
-                    plan.cell_size[2],
-                ))
+                Some(
+                    fullmag_engine::try_compute_newell_kernel_spectra(
+                        plan.grid.cells[0] as usize,
+                        plan.grid.cells[1] as usize,
+                        plan.grid.cells[2] as usize,
+                        plan.cell_size[0],
+                        plan.cell_size[1],
+                        plan.cell_size[2],
+                    )
+                    .map_err(|reason| RunError {
+                        message: format!("FDM FFT workspace rejected: {reason}"),
+                    })?,
+                )
             }
         } else {
             None
@@ -708,33 +719,13 @@ impl NativeFdmBackend {
                 .boundary_geometry
                 .as_ref()
                 .map_or(std::ptr::null(), |bg| bg.delta_zm.as_ptr()),
-            has_demag_boundary_corr: plan.boundary_geometry.as_ref().map_or(0, |bg| {
-                if bg.demag_corr_target_idx.is_empty() {
-                    0
-                } else {
-                    1
-                }
-            }),
-            demag_corr_target_idx: plan
-                .boundary_geometry
-                .as_ref()
-                .map_or(std::ptr::null(), |bg| bg.demag_corr_target_idx.as_ptr()),
-            demag_corr_source_idx: plan
-                .boundary_geometry
-                .as_ref()
-                .map_or(std::ptr::null(), |bg| bg.demag_corr_source_idx.as_ptr()),
-            demag_corr_tensor: plan
-                .boundary_geometry
-                .as_ref()
-                .map_or(std::ptr::null(), |bg| bg.demag_corr_tensor.as_ptr()),
-            demag_corr_target_count: plan
-                .boundary_geometry
-                .as_ref()
-                .map_or(0, |bg| bg.demag_corr_target_idx.len() as u32),
-            demag_corr_stencil_size: plan
-                .boundary_geometry
-                .as_ref()
-                .map_or(0, |bg| bg.demag_corr_stencil_size),
+            // Reserved ABI slots. No qualified tier accepts sparse tensors.
+            has_demag_boundary_corr: 0,
+            demag_corr_target_idx: std::ptr::null(),
+            demag_corr_source_idx: std::ptr::null(),
+            demag_corr_tensor: std::ptr::null(),
+            demag_corr_target_count: 0,
+            demag_corr_stencil_size: 0,
             initial_magnetization_xyz: m_flat.as_ptr(),
             initial_magnetization_len: m_flat.len() as u64,
             periodic_x: plan

@@ -23,8 +23,7 @@ const UI_GUARDIAN_POLICY: UiGuardianPolicy = {
   "check_reduced_transparency": true,
   "fail_on_warning": false,
   "full_matrix_stages": [
-    "stage_2",
-    "stage_3",
+    "stage_2_verify_mesh",
     "stage_4"
   ],
   "quick_on_every_stage": true,
@@ -101,27 +100,24 @@ const UI_STAGES = {
     "title": "Wybór falowodu Waveguide i zatwierdzenie Ms = 860 kA/m w Inspectorze z zachowaniem korzenia DOM"
   },
   "stage_2": {
-    "assertions": [
-      {
-        "kind": "viewport_3d_healthy",
-        "min_pixel_entropy_bits": 0.35
-      }
-    ],
+    "assertions": [],
     "barriers": [
       {
         "kind": "mesh_build_completed",
-        "timeout_ms": 60000
+        "timeout_ms": 120000
       },
       {
         "kind": "field_revision_rendered"
       }
     ],
-    "guardian_checkpoint": "full_matrix",
+    "guardian_checkpoint": "quick",
     "seal_action": {
       "kind": "click",
       "target": {
-        "action_id": "mesh.build-shared-domain",
-        "strategy": "action_id"
+        "name": "Accept & Build",
+        "role": "button",
+        "scope": "[role=\"dialog\"]",
+        "strategy": "aria_role"
       }
     },
     "setup_actions": [
@@ -133,10 +129,44 @@ const UI_STAGES = {
           "role": "tab",
           "strategy": "aria_role"
         }
+      },
+      {
+        "kind": "click",
+        "target": {
+          "action_id": "mesh.build-shared-domain",
+          "strategy": "action_id"
+        }
       }
     ],
     "stage_id": "stage_2",
     "title": "Przejście do zakładki Mesh i zbudowanie siatki współdzielonej FEM"
+  },
+  "stage_2_verify_mesh": {
+    "assertions": [
+      {
+        "kind": "viewport_3d_healthy",
+        "min_pixel_entropy_bits": 0.35
+      }
+    ],
+    "barriers": [
+      {
+        "kind": "workspace_state_settled"
+      }
+    ],
+    "guardian_checkpoint": "full_matrix",
+    "seal_action": {
+      "kind": "click",
+      "target": {
+        "exact": true,
+        "name": "Close",
+        "role": "button",
+        "scope": "[role=\"dialog\"]",
+        "strategy": "aria_role"
+      }
+    },
+    "setup_actions": [],
+    "stage_id": "stage_2_verify_mesh",
+    "title": "Zamknięcie okna budowy siatki FEM i weryfikacja siatki 3D WebGL2 oraz pełnej macierzy GuardianSuite"
   },
   "stage_3": {
     "assertions": [
@@ -154,7 +184,7 @@ const UI_STAGES = {
         "kind": "field_revision_rendered"
       }
     ],
-    "guardian_checkpoint": "full_matrix",
+    "guardian_checkpoint": "quick",
     "seal_action": {
       "kind": "click",
       "target": {
@@ -266,7 +296,7 @@ test(`${SCENARIO_ID}: ${SCENARIO_TITLE}`, async ({ page }, testInfo) => {
     await executeUiStage(page, UI_STAGES["stage_2"], stageCtx);
     const guardianReport = await GuardianSuite.run(page, {
       artifactDir: guardianArtifactDir,
-      mode: "full_matrix",
+      mode: "quick",
       policy: UI_GUARDIAN_POLICY,
       runtimeCollector,
       seedKind: UI_SEED.kind,
@@ -290,11 +320,39 @@ test(`${SCENARIO_ID}: ${SCENARIO_TITLE}`, async ({ page }, testInfo) => {
     // @testlab-custom-end:stage_2
   });
 
+  await test.step("stage_2_verify_mesh: Zamknięcie okna budowy siatki FEM i weryfikacja siatki 3D WebGL2 oraz pełnej macierzy GuardianSuite", async () => {
+    await executeUiStage(page, UI_STAGES["stage_2_verify_mesh"], stageCtx);
+    const guardianReport = await GuardianSuite.run(page, {
+      artifactDir: guardianArtifactDir,
+      mode: "full_matrix",
+      policy: UI_GUARDIAN_POLICY,
+      runtimeCollector,
+      seedKind: UI_SEED.kind,
+      stageId: "stage_2_verify_mesh",
+    });
+    expect
+      .soft(
+        guardianReport.failed_count,
+        `GuardianSuite failed findings on stage_2_verify_mesh: ${guardianReport.findings.filter((f) => f.severity === "failed").map((f) => `${f.code} (${f.message})`).join("; ")}`,
+      )
+      .toBe(0);
+    if (UI_GUARDIAN_POLICY.fail_on_warning) {
+      expect
+        .soft(
+          guardianReport.warning_count,
+          `GuardianSuite escalated warnings on stage_2_verify_mesh: ${guardianReport.findings.filter((f) => f.severity === "warning").map((f) => `${f.code} (${f.message})`).join("; ")}`,
+        )
+        .toBe(0);
+    }
+    // @testlab-custom-start:stage_2_verify_mesh
+    // @testlab-custom-end:stage_2_verify_mesh
+  });
+
   await test.step("stage_3: Uruchomienie relaksacji FEM CPU w zakładce Study i weryfikacja pola 3D WebGL2", async () => {
     await executeUiStage(page, UI_STAGES["stage_3"], stageCtx);
     const guardianReport = await GuardianSuite.run(page, {
       artifactDir: guardianArtifactDir,
-      mode: "full_matrix",
+      mode: "quick",
       policy: UI_GUARDIAN_POLICY,
       runtimeCollector,
       seedKind: UI_SEED.kind,

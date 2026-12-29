@@ -27,14 +27,14 @@ results must record both requested intent and resolved execution provenance.
 (numerical-methods-demag-poisson-governing-equations)=
 ## Scientific and numerical model
 
-The magnetostatic scalar-potential field is recovered as
+The scalar potential $u$ gives the demagnetizing field by its negative gradient:
 
 ```{math}
 :label: eq-numerical-demag-poisson-field
 \mathbf H_{\mathrm d}=-\nabla u.
 ```
 
-In the magnetic domain, the strong equation is
+The potential is driven by the divergence of magnetization in the magnetic domain and is harmonic in air:
 
 ```{math}
 :label: eq-numerical-demag-poisson-strong
@@ -43,7 +43,7 @@ In the magnetic domain, the strong equation is
 \nabla^2u=0\quad\text{in }\Omega_a\setminus\Omega_m.
 ```
 
-For test function $v$, the Robin weak form is
+Multiplying by a test function $v$ and integrating by parts gives the Robin weak form. The boundary integral on $\Gamma_a$ represents the outer condition:
 
 ```{math}
 :label: eq-numerical-demag-poisson-robin-weak
@@ -52,7 +52,7 @@ For test function $v$, the Robin weak form is
 =\int_{\Omega_m}\mathbf M\cdot\nabla v\,\mathrm dV.
 ```
 
-The Robin boundary condition is
+The Robin condition relates the outward normal derivative of $u$ to the value of $u$. Its coefficient $\beta=c/R_\star$ has units of inverse length:
 
 ```{math}
 :label: eq-numerical-demag-poisson-robin
@@ -105,7 +105,7 @@ $\Delta t_n / \Delta t_{n-1} \le 2$ warm-start PCG using the two-step linear pot
 = \phi_n + \frac{t_{\mathrm{eval}} - t_n}{t_n - t_{n-1}}\bigl(\phi_n - \phi_{n-1}\bigr).
 ```
 
-The two direct solvers skip this predictor. Mixed precision requires independent
+The predictor extrapolates the two accepted potentials to the stage time. It provides an initial guess for the iterative solve. The two direct solvers skip it. Mixed precision requires independent
 certification for each candidate. The GPU uses the shared CUB `ScaledNormPair` residual
 check ([`certify_gpu_hypre_demag_residual`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/demag_poisson/hypre_residual_certification.cpp#L25)
 and [`fullmag_cuda_demag_validation_norm_pair`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/demag_poisson/demag_kernels.cu#L265)),

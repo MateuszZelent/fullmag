@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-current-and-excitations-current-transport-problem-statement)=
 ## Problem statement
 
-`fm.CurrentTransport` and `study.current_transport(...)` declare charge-current transport modules while keeping prescribed densities, steady Ohmic Poisson solves, reciprocal magnetoresistive Poisson solves, structured source-cut closures, and external-lead antenna current sources explicitly separated.
+Use `fm.CurrentTransport` or `study.current_transport(...)` to specify how charge current is obtained. A prescribed density gives the current directly. An Ohmic solve calculates it from electrodes and material conductivity. The reciprocal model also couples the charge and spin responses. Structured closures and external-lead sources have separate input contracts.
 
 Construction validates typed charge-transport inputs, boundary combinations, gauge compatibility, solver operator compatibility, and mutual-exclusivity rules in Python; calling `to_ir()` lowers the object into its canonical `ProblemIR` record for study capture and planner validation.
 
 (python-api-current-and-excitations-current-transport-governing-equations)=
 ## Governing equations
 
-`fm.CurrentTransport` either records a prescribed uniform current density $\mathbf{J}_c$ (`model="prescribed_density"`) or configures steady charge conservation $\nabla\cdot\mathbf{J}_c = 0$ with Ohmic constitutive relation $\mathbf{J}_c = -\sigma\nabla V$ (`model="ohmic_poisson"`). When `coupling="bidirectional"` (or `model="magnetoresistive_poisson"`), conductivity becomes magnetization-dependent via anisotropic magnetoresistance and anomalous Hall components ($\sigma_\parallel$, $\sigma_\perp$, $\sigma_{\mathrm{AHE}}$) and couples reciprocally with spin accumulation as formulated in {doc}`../../physics/interactions/drift-diffusion-spin-torque/index` and {doc}`../../physics/interactions/oersted-field/index`.
+For a prescribed current, `fm.CurrentTransport` records the uniform density $\mathbf J_c$. In the Ohmic model, $\mathbf J_c=-\sigma\nabla V$ and $\nabla\cdot\mathbf J_c=0$. Current flows down the electric potential, and the divergence equation states that charge does not accumulate in steady state. With `coupling="bidirectional"`, the conductivity depends on magnetization through its parallel, perpendicular and anomalous Hall components. The charge response then couples to spin accumulation. See {doc}`../../physics/interactions/drift-diffusion-spin-torque/index` and {doc}`../../physics/interactions/oersted-field/index`.
 
 (python-api-current-and-excitations-current-transport-symbols-and-si-units)=
 ## Symbols and SI units
@@ -141,7 +141,7 @@ canonical_ir = transport.to_ir()
 (python-api-current-and-excitations-current-transport-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` is preserved in `ProblemIR` independently of `resolved execution`. `Validation errors` reject invalid types, missing required fields, non-finite vectors, non-positive conductivities, mutually exclusive closure/lead combinations, mismatched solver operator versions, and inconsistent `model`/`coupling` options. `Unsupported combinations` fail closed at the planner or backend boundary.
+ProblemIR records the requested intent. The resolved execution is recorded separately. Validation errors identify invalid types, missing required fields, non-finite vectors, non-positive conductivities, mutually exclusive closure/lead combinations, mismatched solver operator versions, and inconsistent `model`/`coupling` options. The planner rejects unsupported combinations at the planner or backend boundary.
 
 (python-api-current-and-excitations-current-transport-discrete-realization)=
 ## Discrete realization

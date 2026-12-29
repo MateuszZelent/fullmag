@@ -14,7 +14,7 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-current-and-excitations-regional-field-drive-problem-statement)=
 ## Problem statement
 
-Fullmag provides two typed, region-aware field-drive authoring contracts that inject spatially and temporally modulated applied magnetic induction $\mathbf{B}_{\mathrm{drive}}(\mathbf{x}, t)$ into dynamic LLG stages:
+Fullmag provides two ways to apply a field that varies in space and time during an LLG stage:
 
 1. **Parametric regional drives (`fm.RegionalFieldDrive`, `fm.GaussianPlaneWaveAntenna`)**: combine a `fm.FieldTarget`, analytical `spatial_profile` (`fm.UniformFieldProfile`, `fm.SincFieldProfile`, `fm.GaussianPlaneWaveFieldProfile`, or `fm.GeometryMaskFieldProfile`), and `TimeDependence` waveform.
 2. **Arbitrary-mask field drives (`fm.MaskAntenna`, `fm.VectorMask`, `fm.mask`, `fm.time`, `fm.space_time`, `fullmag.antennas.gaussian_k_source`)**: sum up to `MAX_MASK_TERMS = 8` separable terms $\sum_k \mathbf{M}_k(\mathbf{x})\,g_k(t)$ built from AST-compiled Python mask/time functions or discrete 3D voxel grids (`study.new_vector_mask(...)`), with stage-level lifecycle controls (`study.stages.add_field_drive`, `update_field_drive`, `remove_field_drive`).
@@ -24,7 +24,7 @@ Construction validates targets, amplitudes, unit directions, profile parameters,
 (python-api-current-and-excitations-regional-field-drive-governing-equations)=
 ## Governing equations
 
-`fm.RegionalFieldDrive` adds a spatially and temporally modulated applied induction $\mathbf{B}_{\mathrm{drive}}(\mathbf{x}, t) = B_0\,s(\mathbf{x})\,w(t)\,\hat{\mathbf{d}}$ on the selected global, object, or region target, while `fm.MaskAntenna` evaluates $\mathbf{B}_{\mathrm{drive}}(\mathbf{x}, t) = \sum_{k=1}^{K} \mathbf{M}_k(\mathbf{x})\,g_k(t)$ ($K \le 8$) inside its support shape. Both convert to an effective Zeeman field contribution $\mathbf{H}_{\mathrm{drive}} = \mathbf{B}_{\mathrm{drive}} / \mu_0$ inside the Landau–Lifshitz–Gilbert effective field as documented in {doc}`../../physics/interactions/zeeman/index`.
+A regional drive applies $\mathbf B_{\mathrm{drive}}(\mathbf x,t)=B_0s(\mathbf x)w(t)\hat{\mathbf d}$ to the selected target. Here $B_0$ sets the amplitude, $s$ the spatial profile, $w$ the time waveform and $\hat{\mathbf d}$ the unit direction. A mask antenna instead sums $\mathbf B_{\mathrm{drive}}(\mathbf x,t)=\sum_{k=1}^{K}\mathbf M_k(\mathbf x)g_k(t)$, with $K\le8$. Each vector mask $\mathbf M_k$ has its own time function $g_k$. The field enters the LLG equation as the Zeeman contribution $\mathbf H_{\mathrm{drive}}=\mathbf B_{\mathrm{drive}}/\mu_0$. See {doc}`../../physics/interactions/zeeman/index`.
 
 (python-api-current-and-excitations-regional-field-drive-symbols-and-si-units)=
 ## Symbols and SI units
@@ -169,7 +169,7 @@ canonical_ir = regional.to_ir()
 (python-api-current-and-excitations-regional-field-drive-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves target scope, spatial envelopes, waveforms, mask-function ASTs, vector masks, stage activation windows, and parameter updates in `ProblemIR` independently of `resolved execution`. `Validation errors` reject invalid types, negative amplitudes, zero direction vectors, unsupported `time_origin` or `migration` values, exceeding `MAX_MASK_TERMS`, or mutating a `fm.MaskAntenna` after study registration. `Unsupported combinations` fail closed at the planner or backend boundary.
+ProblemIR records the requested intent, including target scope, spatial envelopes, waveforms, mask-function ASTs, vector masks, stage activation windows, and parameter updates in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify invalid types, negative amplitudes, zero direction vectors, unsupported `time_origin` or `migration` values, exceeding `MAX_MASK_TERMS`, or mutating a `fm.MaskAntenna` after study registration. The planner rejects unsupported combinations at the planner or backend boundary.
 
 (python-api-current-and-excitations-regional-field-drive-discrete-realization)=
 ## Discrete realization

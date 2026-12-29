@@ -189,7 +189,7 @@ export function resolveDefaultModuleForSource(
   if (has("fmr_field_map") || has("fmr_spectrum")) {
     return "analysis.resonance";
   }
-  if (has("eigen_spectrum")) {
+  if (has("eigen_spectrum") || has("parametric_cube")) {
     return "analysis.eigensolve";
   }
   if (has("hysteresis_loop")) {
@@ -354,6 +354,9 @@ export async function openAnalyzeForSource(
     moduleId,
     ...(input.derivedDatasetId !== undefined
       ? { derivedDatasetId: input.derivedDatasetId }
+      : {}),
+    ...(input.parametricCubeDatasetId !== undefined
+      ? { parametricCubeDatasetId: input.parametricCubeDatasetId }
       : {}),
     ...(input.focus !== undefined ? { focus: input.focus } : {}),
     ...(input.viewSurface !== undefined ? { viewSurface: input.viewSurface } : {}),

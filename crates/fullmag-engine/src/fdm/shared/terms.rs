@@ -11,6 +11,40 @@ pub(crate) enum TimeEvaluationSide {
     RightLimit,
 }
 
+/// Keep the physical stage time unchanged when an incoming RHS needs the
+/// value just before a pulse switches. Continuous waveforms ignore the side.
+#[derive(Clone, Copy)]
+pub struct FieldTime {
+    pub seconds: f64,
+    pub(crate) side: TimeEvaluationSide,
+}
+
+impl From<f64> for FieldTime {
+    fn from(seconds: f64) -> Self {
+        Self { seconds, side: TimeEvaluationSide::Exact }
+    }
+}
+
+impl FieldTime {
+    /// Select the incoming derivative without perturbing the physical time.
+    pub fn incoming(seconds: f64) -> Self {
+        Self { seconds, side: TimeEvaluationSide::LeftLimit }
+    }
+
+    /// Select the first derivative after a declared current event.
+    pub fn outgoing(seconds: f64) -> Self {
+        Self { seconds, side: TimeEvaluationSide::RightLimit }
+    }
+
+    pub(crate) fn pulse(self, on: f64, off: f64) -> f64 {
+        let active = match self.side {
+            TimeEvaluationSide::LeftLimit => self.seconds > on && self.seconds <= off,
+            _ => self.seconds >= on && self.seconds < off,
+        };
+        if active { 1.0 } else { 0.0 }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SlonczewskiTimeExpression {
     program: fullmag_expr::TimeProgram,
@@ -39,31 +73,26 @@ impl SlonczewskiTimeExpression {
                 "Slonczewski time expression received a non-finite physical time",
             ));
         }
-        let tolerance = 8.0 * f64::EPSILON * time_seconds.abs();
-        let lower = self.event_times_s.partition_point(|event| *event < time_seconds);
-        let before = lower
-            .checked_sub(1)
-            .and_then(|index| self.event_times_s.get(index));
-        let after = self.event_times_s.get(lower);
-        let event = match (before, after) {
-            (Some(before), Some(after)) => Some(if (time_seconds - *before).abs()
-                <= (time_seconds - *after).abs()
-            {
-                before
-            } else {
-                after
-            }),
-            (Some(before), None) => Some(before),
-            (None, Some(after)) => Some(after),
-            (None, None) => None,
-        }
-        .filter(|event| (**event - time_seconds).abs() <= tolerance);
-        let evaluation_time = match (event, side) {
-            (Some(event), TimeEvaluationSide::LeftLimit) => event.next_down(),
-            (Some(event), TimeEvaluationSide::RightLimit) => event.next_up(),
-            _ => time_seconds,
+        // Only a stage at the declared switch needs a one-sided value.
+        // A distinct time, even one representable number away, is physical.
+        let at_switch = |t: f64| {
+            let i = self.event_times_s.partition_point(|&event| event < t);
+            self.event_times_s.get(i) == Some(&t)
         };
-        let value = fullmag_expr::eval_time_program(&self.program.code, evaluation_time);
+        let evaluation_time = if side != TimeEvaluationSide::Exact && at_switch(time_seconds) {
+            match side {
+                TimeEvaluationSide::LeftLimit => time_seconds.next_down(),
+                TimeEvaluationSide::RightLimit => time_seconds.next_up(),
+                TimeEvaluationSide::Exact => time_seconds,
+            }
+        } else {
+            time_seconds
+        };
+        let value = if evaluation_time != time_seconds && at_switch(evaluation_time) {
+            fullmag_expr::eval_time_program_adjacent(&self.program.code, time_seconds, evaluation_time)
+        } else {
+            fullmag_expr::eval_time_program(&self.program.code, evaluation_time)
+        };
         if !value.is_finite() {
             return Err(crate::EngineError::with_code(
                 crate::EngineErrorCode::InvalidInput,
@@ -96,7 +125,11 @@ pub struct RegionalFieldDriveTerm {
 
 impl RegionalFieldDriveTerm {
     pub fn multiplier_at(&self, absolute_time_s: f64) -> f64 {
-        let time = absolute_time_s - self.time_offset_s;
+        self.multiplier_at_field_time(absolute_time_s.into())
+    }
+
+    pub(crate) fn multiplier_at_field_time(&self, at: FieldTime) -> f64 {
+        let time = at.seconds - self.time_offset_s;
         let waveform = match &self.time {
             DriveTimeFunction::Expression(program) => {
                 return fullmag_expr::eval_time_program(program, time);
@@ -111,11 +144,8 @@ impl RegionalFieldDriveTerm {
                 offset,
             } => (2.0 * std::f64::consts::PI * frequency_hz * time + phase_rad).sin() + offset,
             TimeDependenceIR::Pulse { t_on, t_off } => {
-                if time >= *t_on && time < *t_off {
-                    1.0
-                } else {
-                    0.0
-                }
+                // Construct each edge on the same absolute clock as the event scheduler.
+                at.pulse(t_on + self.time_offset_s, t_off + self.time_offset_s)
             }
             TimeDependenceIR::PiecewiseLinear { points } => {
                 let Some(first) = points.first() else {
@@ -398,6 +428,23 @@ mod time_expression_tests {
     }
 
     #[test]
+    fn current_limits_do_not_move_a_stage_across_a_nearby_event() {
+        let expression = SlonczewskiTimeExpression::compile(&pulse_expression()).unwrap();
+        for (edge, before, after) in [(70.0e-9_f64, 0.0, 1.0), (270.0e-9, 1.0, 0.0)] {
+            // k1 starts at a distinct instant before the switch. Conversely,
+            // k6 and k7 can end a distinct interval just after that switch.
+            assert_eq!(
+                expression.evaluate(edge.next_down(), TimeEvaluationSide::RightLimit).unwrap(),
+                before,
+            );
+            assert_eq!(
+                expression.evaluate(edge.next_up(), TimeEvaluationSide::LeftLimit).unwrap(),
+                after,
+            );
+        }
+    }
+
+    #[test]
     fn j_of_t_rejects_non_finite_stage_values() {
         let expression = SlonczewskiTimeExpression::compile(&fullmag_ir::TimeExpressionIR {
             source: "1 / (t - singular_time)".into(),
@@ -422,11 +469,36 @@ mod time_expression_tests {
         })
         .unwrap();
 
+        for (t, side, expected) in [
+            (first, TimeEvaluationSide::Exact, 0.5),
+            (second, TimeEvaluationSide::Exact, 2.0),
+            (first, TimeEvaluationSide::LeftLimit, 0.0),
+            (first, TimeEvaluationSide::RightLimit, 1.0),
+            (second, TimeEvaluationSide::LeftLimit, 1.0),
+        ] {
+            assert_eq!(expression.evaluate(t, side).unwrap(), expected, "{side:?} at {t:?}");
+        }
         assert_eq!(
             expression
                 .evaluate(second, TimeEvaluationSide::RightLimit)
                 .unwrap(),
             3.0,
         );
+
+        let with_events = |source: &str| {
+            SlonczewskiTimeExpression::compile(&fullmag_ir::TimeExpressionIR {
+                source: source.into(),
+                constants: [("a".into(), first), ("b".into(), second)].into_iter().collect(),
+                event_times_s: vec![first, second],
+            })
+            .unwrap()
+        };
+        let pulse = with_events("t * (heaviside(t - a) - heaviside(t - b))");
+        assert_eq!(pulse.evaluate(first, TimeEvaluationSide::RightLimit).unwrap(), first);
+        assert_eq!(pulse.evaluate(second, TimeEvaluationSide::LeftLimit).unwrap(), second);
+        let nested = with_events("heaviside(heaviside(t - b) + a - t)");
+        assert_eq!(nested.evaluate(first, TimeEvaluationSide::RightLimit).unwrap(), 0.0);
+        let ambiguous = with_events("heaviside((t - a) * (b - t))");
+        assert!(ambiguous.evaluate(first, TimeEvaluationSide::RightLimit).is_err());
     }
 }

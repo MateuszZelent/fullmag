@@ -16,6 +16,20 @@ pub(crate) mod spectral;
 use crate::types::FdmFftExecutionProvenance;
 use crate::types::RunError;
 
+/// The native topology splits interior faces itself. Restore the original
+/// integrated body force at the ABI boundary, leaving exterior half cells intact.
+#[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+fn native_face_body_forces(
+    grid: &fullmag_engine::fdm::cpu::elastodynamics::staggered_grid::StaggeredVirieuxGrid,
+) -> [Vec<f64>; 3] {
+    let mut loads = [&grid.faces_x, &grid.faces_y, &grid.faces_z]
+        .map(|faces| faces.iter().map(|f| f.static_body_force).collect::<Vec<_>>());
+    for split in &grid.v22.split_faces {
+        loads[split.axis][split.face_idx] += split.body_force_half;
+    }
+    loads
+}
+
 #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
 /// Native FDM currently samples the mass part of the mechanical heat bath.
 /// A local tensor/stiffness damping term requires the matching stochastic stress.
@@ -740,6 +754,43 @@ mod tests {
             .expect("test certificate should bind the multilayer topology"),
         );
         plan
+    }
+
+    #[test]
+    fn native_mechanical_multilayer_rejects_unwired_interfaces() {
+        use super::cpu::native_hpc::validate_native_multilayer_interfaces;
+        let mut plan = valid_multilayer_plan();
+        plan.enable_demag = false;
+        let mut mechanics = super::cpu::reference::coupled_clock_tests::coupled_test_elastodynamics();
+        mechanics.mode = fullmag_ir::FdmMechanicalModeIR::Quasistatic;
+        plan.elastodynamics = Some(mechanics);
+        assert!(validate_native_multilayer_interfaces(&plan).is_ok());
+        plan.interlayer_couplings.push(fullmag_ir::ResolvedFdmInterlayerCouplingIR {
+            coupling_id: "iec".into(), lower_layer_index: 0, upper_layer_index: 1,
+            lower_cell_ids: vec![0], upper_cell_ids: vec![0], face_areas_m2: vec![1e-18],
+            j1_j_per_m2: -5e-4, j2_j_per_m2: 0., local_samples: vec![], spacer: None,
+        });
+        assert!(validate_native_multilayer_interfaces(&plan).unwrap_err().message.contains("interlayer_couplings"));
+        #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+        {
+            let error = super::cpu::native_hpc::execute_native_hpc_fdm_multilayer(
+                &plan, 1e-13, &[], None, None,
+            ).unwrap_err();
+            assert!(error.message.contains("interlayer_couplings"));
+        }
+        plan.interlayer_couplings.clear();
+        plan.exchange_bias_interfaces.push(fullmag_ir::ResolvedFdmExchangeBiasIR {
+            id: "eb".into(), target_layer_index: 0, target_cell_ids: vec![0],
+            face_areas_m2: vec![1e-18], j_eb_j_per_m2: 1e-4, k_rot_j_per_m2: 0.,
+            direction_unit: [1., 0., 0.],
+        });
+        assert!(validate_native_multilayer_interfaces(&plan).unwrap_err().message.contains("exchange_bias_interfaces"));
+        plan.exchange_bias_interfaces.clear();
+        plan.interfacial_anisotropies.push(fullmag_ir::ResolvedFdmInterfacialAnisotropyIR {
+            id: "ipma".into(), target_layer_index: 0, target_cell_ids: vec![0],
+            face_areas_m2: vec![1e-18], k_s_j_per_m2: 1e-4, normal_unit: [0., 0., 1.],
+        });
+        assert!(validate_native_multilayer_interfaces(&plan).unwrap_err().message.contains("interfacial_anisotropies"));
     }
 
     #[test]

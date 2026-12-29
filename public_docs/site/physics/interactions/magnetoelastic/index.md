@@ -9,10 +9,7 @@ owner: fullmag-public-docs
 (public-docs-physics-interactions-magnetoelastic)=
 # Magnetoelastic interaction
 
-Magnetoelasticity couples magnetization to strain and lattice rotation. This page sets the tensor
-and sign conventions, gives the governing equations, and describes the solver support for magnetic
-films and elastic substrates. It also covers piezoelectric substrates, acoustic drives, and
-nonlinear mechanics where they couple to the same elastic model.
+Magnetoelasticity couples magnetization to strain and lattice rotation. This page gives the equations and sign conventions for magnetic films and elastic substrates. It also describes piezoelectric coupling, acoustic drives and nonlinear mechanics.
 
 ```{toctree}
 :maxdepth: 1
@@ -110,6 +107,8 @@ antisymmetric infinitesimal lattice rotation tensor $\boldsymbol{\omega}$:
 -\frac{1}{2}\epsilon_{ijk}\omega_{ij},
 ```
 
+The symmetric part $\boldsymbol{\varepsilon}$ changes lengths and angles. The antisymmetric part $\boldsymbol{\omega}$ describes the local infinitesimal rotation, whose axial vector is $\boldsymbol{\theta}$.
+
 so that $\omega_{ij} = -\epsilon_{ijk}\theta_k$ and, to first order in $\lvert\boldsymbol{\theta}\rvert \ll 1$,
 an infinitesimal rigid rotation maps any material vector $\mathbf{a}$ as
 $\delta \mathbf{a} = \boldsymbol{\theta} \times \mathbf{a} = \boldsymbol{\omega}\mathbf{a}$.
@@ -131,6 +130,8 @@ and **stress Voigt vector** are
 \gamma_{ij} = 2\varepsilon_{ij} \;\; (i \neq j),
 ```
 
+The engineering strain vector doubles the three shear strains. This convention makes its dot product with the stress vector equal to the tensor contraction for mechanical work.
+
 ```{math}
 :label: eq-mel-stress-voigt-and-kelvin-mandel
 \boldsymbol{\sigma}_V
@@ -143,13 +144,9 @@ and **stress Voigt vector** are
 \mathbf{W}_{\mathrm{KM}} = \operatorname{diag}(1, 1, 1, \sqrt{2}, \sqrt{2}, \sqrt{2}),
 ```
 
-where $\boldsymbol{\varepsilon}_{\mathrm{ten}} = (\varepsilon_{11},\varepsilon_{22},\varepsilon_{33},\varepsilon_{23},\varepsilon_{13},\varepsilon_{12})^\top$.
-While the dual pair $(\boldsymbol{\sigma}_V, \boldsymbol{\varepsilon}^{\mathrm{eng}})$ preserves
-virtual work via $\boldsymbol{\sigma}:\boldsymbol{\varepsilon} = \boldsymbol{\sigma}_V^\top \boldsymbol{\varepsilon}^{\mathrm{eng}}$,
-the engineering-Voigt basis is **not** orthonormal in the Frobenius inner product of symmetric
-second-order tensors. For spectral bounds, CFL acoustic-velocity estimates, and SVD/eigenvalue
-diagnostics, FullMag transforms stiffness and viscosity into the orthonormal **Kelvin–Mandel**
-representation:
+The two diagonal matrices convert tensor components to engineering and Kelvin–Mandel coordinates. Kelvin–Mandel coordinates scale both stress and strain shear components by $\sqrt{2}$, preserving their Euclidean inner product.
+
+For spectral bounds, acoustic-speed estimates and eigenvalue diagnostics, FullMag uses the following Kelvin–Mandel representation
 
 ```{math}
 :label: eq-mel-kelvin-mandel-stiffness
@@ -159,6 +156,8 @@ representation:
 \qquad
 \mathbf{C}_{\mathrm{KM}} = \mathbf{W}_{\mathrm{KM}} \mathbf{C}_V \mathbf{W}_{\mathrm{KM}}.
 ```
+
+The same scaling gives the Kelvin–Mandel stiffness matrix. Its Euclidean operator norm can be used to bound acoustic speeds.
 
 Because $\boldsymbol{\sigma}:\boldsymbol{\varepsilon} = \boldsymbol{\sigma}_{\mathrm{KM}}^\top \boldsymbol{\varepsilon}_{\mathrm{KM}}$
 and $\lVert\boldsymbol{\varepsilon}\rVert_F = \lVert\boldsymbol{\varepsilon}_{\mathrm{KM}}\rVert_2$,
@@ -178,6 +177,8 @@ c_{\max}
 \le
 \sqrt{\frac{\left\lVert \mathbf{C}_{\mathrm{KM}} \right\rVert_2}{\rho}}.
 ```
+
+The largest Christoffel eigenvalue divided by density gives the squared speed of the fastest mode for a chosen wave normal. The Kelvin–Mandel norm provides a bound over all normals.
 
 By contrast, the raw Voigt norm $\lVert\mathbf{C}_V\rVert_2$ is **not** a valid upper bound on
 $\lambda_{\max}(\boldsymbol{\Gamma}(\hat{\mathbf{n}}))$: for the SPD matrix
@@ -212,6 +213,8 @@ where $\mathbf{C}_V = \mathbf{C}_V^\top \in \mathbb{R}^{6\times 6}$ satisfies ma
 symmetries $C_{ijkl} = C_{jikl} = C_{ijlk} = C_{klij}$. In the crystal's principal frame, FullMag
 v2 supports all seven symmetry classes below.
 
+All three expressions give the same elastic energy per unit volume. The matrix form depends on the strain and stress conventions defined above.
+
 1. **`isotropic` (2 constants: Lamé $(\lambda, \mu)$ or $(E, \nu)$):**
    $C_{11} = \lambda + 2\mu$, $C_{12} = \lambda$, $C_{44} = \mu = \frac{C_{11}-C_{12}}{2}$, with
    $\lambda = \frac{E\nu}{(1+\nu)(1-2\nu)}$ and $\mu = \frac{E}{2(1+\nu)}$.
@@ -237,6 +240,8 @@ C_{14} & -C_{14} & 0 & C_{44} & 0 & 0 \\
 0 & 0 & 0 & 0 & C_{14} & \frac{1}{2}(C_{11}-C_{12})
 \end{pmatrix}.
 ```
+
+The trigonal symmetry permits the off-diagonal coupling $C_{14}$. Its signs depend on the stated crystal-axis and Voigt conventions.
 
 Note the exact symmetry signs: $C_{14} = -C_{24} = C_{56}$ in Voigt $(23, 13, 12)$ ordering.
 Setting $C_{14} = 0$ recovers `hexagonal`; setting $C_{14}=0$, $C_{33}=C_{11}$, $C_{13}=C_{12}$
@@ -287,14 +292,14 @@ $\mathbf{M}_\sigma(\mathbf{R})$ (Auld 1973):
 \qquad
 \mathbf{M}_\varepsilon(\mathbf{R})
 =
-\mathbf{W}_V \mathbf{W}_V^{-1}\text{-dual}
-=
 \mathbf{M}_\sigma^{-\top}(\mathbf{R})
 =
 \mathbf{M}_\sigma(\mathbf{R}^{-1})^\top,
 ```
 
-with explicit block structure in $(11, 22, 33, 23, 13, 12)$ Voigt ordering:
+The stress Bond matrix rotates the stiffness by congruence. The engineering-strain transformation is its inverse transpose so that stress times strain remains invariant.
+
+The stress transformation has the following block structure in $(11, 22, 33, 23, 13, 12)$ Voigt ordering
 
 ```{math}
 :label: eq-mel-bond-matrix-explicit
@@ -309,6 +314,8 @@ R_{31}R_{11} & R_{32}R_{12} & R_{33}R_{13} & R_{12}R_{33}+R_{13}R_{32} & R_{13}R
 R_{11}R_{21} & R_{12}R_{22} & R_{13}R_{23} & R_{12}R_{23}+R_{13}R_{22} & R_{13}R_{21}+R_{11}R_{23} & R_{11}R_{22}+R_{12}R_{21}
 \end{pmatrix}.
 ```
+
+This matrix maps crystal-frame stress components into laboratory-frame components. The factors of two in the normal rows account for the two equal tensor shear components.
 
 Because $\mathbf{M}_\sigma(\mathbf{R})$ is nonsingular for every $\mathbf{R}\in SO(3)$, Sylvester's
 law of inertia guarantees that $\mathbf{C}_V^{\mathrm{lab}} \succ 0$ if and only if
@@ -333,6 +340,8 @@ For a piezoelectric solid, the stress-charge form couples engineering strain to 
 \nabla\cdot\mathbf{D} = \rho_{\mathrm{free}}.
 ```
 
+The first relation gives stress at fixed electric field. The second gives electric displacement from strain and field. Gauss’s law connects it to free charge.
+
 Here $\boldsymbol{\varepsilon}_V=(\varepsilon_{11},\varepsilon_{22},\varepsilon_{33},\gamma_{23},\gamma_{13},\gamma_{12})$
 uses engineering shear. The piezoelectric tensor $\mathbf{e}_V$ has shape $3\times6$ and units
 $\mathrm{C\,m^{-2}}$; $\boldsymbol{\epsilon}^{S}$ is the symmetric, positive-definite permittivity
@@ -349,6 +358,8 @@ H(\boldsymbol{\varepsilon}_V,\mathbf{E})
 \quad
 -\frac{\partial H}{\partial\mathbf{E}}=\mathbf{D}.
 ```
+
+The mixed term couples the electric field to strain. Differentiating the enthalpy with respect to strain and the negative field derivative gives stress and electric displacement.
 
 FullMag exposes this model through `PiezoelectricMaterial` and `ElectricBoundary`; the Python API
 page lists material presets, boundary types, and stage support. The planner requires double
@@ -372,11 +383,11 @@ The total continuum free energy of a coupled magnetic–elastic system is
 \underbrace{\int_{\Omega_{\mathrm{mag}}} w_{\mathrm{rot}}(\mathbf{m}, \boldsymbol{\omega})\,dV}_{\mathcal{F}_{\mathrm{rot}}},
 ```
 
-where the micromagnetic energy density $w_{\mathrm{mag}}$ collects exchange, demagnetization,
-Zeeman, magnetocrystalline anisotropy, and DMI terms. By the variational principle at constant
-temperature, the magnetoelastic effective field $\mathbf{H}_{\mathrm{mel}}$ and symmetric
-magnetostrictive back-action stress $\boldsymbol{\sigma}^{\mathrm{mel}}$ follow from the exact
-partial derivatives
+The four integrals collect magnetic, elastic, magnetostrictive and rotational energy. The magnetic terms act within the magnetic domain, while elastic energy extends through the solid.
+
+The micromagnetic energy density $w_{\mathrm{mag}}$ includes exchange, demagnetization, Zeeman, magnetocrystalline anisotropy and DMI terms.
+
+At constant temperature, the magnetoelastic field $\mathbf{H}_{\mathrm{mel}}$ and symmetric back-action stress $\boldsymbol{\sigma}^{\mathrm{mel}}$ follow from the energy derivatives
 
 ```{math}
 :label: eq-public-magnetoelastic-mel-field
@@ -393,6 +404,8 @@ partial derivatives
 \frac{\partial w_{\mathrm{mel}}}{\partial \boldsymbol{\varepsilon}^{\mathrm{eng}}}.
 ```
 
+Both quantities come from the same energy density. The magnetic derivative gives the effective field, while the strain derivative gives the stress in the stated Voigt convention.
+
 #### Cubic magnetostriction: prescribed-strain vs. traceless bidirectional convention
 
 In the **prescribed-strain** realization (Mode 1), the cubic magnetoelastic
@@ -407,6 +420,8 @@ B_1(\varepsilon_{11}m_1^2 + \varepsilon_{22}m_2^2 + \varepsilon_{33}m_3^2)
 2B_2(\varepsilon_{12}m_1 m_2 + \varepsilon_{13}m_1 m_3 + \varepsilon_{23}m_2 m_3),
 ```
 
+The $B_1$ term couples normal strains to squared magnetization components. The $B_2$ term couples shear strains to products of different components.
+
 whose laboratory $x$-component effective field (with $\varepsilon_{ij} = \tfrac{1}{2}\gamma_{ij}$
 for $i \neq j$) is
 
@@ -418,6 +433,8 @@ H_{\mathrm{mel},1}
 ```
 
 and cyclically for $H_{\mathrm{mel},2}$ and $H_{\mathrm{mel},3}$.
+
+The $x$ component follows by differentiating the cubic energy with respect to $m_1$. The other components follow by cyclic permutation.
 
 For **bidirectional elastodynamics** (FullMag v2), the deviatoric (traceless) cubic energy density
 in crystal coordinates ($\tilde{\mathbf{m}} = \mathbf{R}^\top \mathbf{m}$,
@@ -433,6 +450,8 @@ B_1 \sum_{i=1}^{3} \tilde{\varepsilon}_{ii}\!\left(\tilde{m}_i^2 - \frac{1}{3}\r
 + \tilde{\varepsilon}_{13}\tilde{m}_1\tilde{m}_3
 + \tilde{\varepsilon}_{23}\tilde{m}_2\tilde{m}_3\right).
 ```
+
+Subtracting $1/3$ removes the isotropic part of the diagonal magnetostrictive stress for unit magnetization. The change to the energy is independent of magnetization at fixed strain.
 
 Because $\sum_i \tilde{m}_i^2 = 1$, Equation {eq}`eq-mel-cubic-traceless` differs from
 {eq}`eq-public-magnetoelastic-mel-density` solely by $-\frac{1}{3}B_1 \operatorname{tr}\boldsymbol{\varepsilon}$,
@@ -452,6 +471,8 @@ which is independent of $\mathbf{m}$. Consequently:
 \boldsymbol{\sigma}^{\mathrm{mel}} = \mathbf{R}\,\tilde{\boldsymbol{\sigma}}^{\mathrm{mel}}\,\mathbf{R}^\top,
 ```
 
+The normal stresses sum to zero. The last relation rotates the crystal-frame stress into the laboratory frame.
+
 removing the unphysical uniform volume dilation $\Delta V/V = -B_1/(C_{11}+2C_{12})$ that
 otherwise appears even in a demagnetized isotropic average $\langle m_i^2\rangle = \frac{1}{3}$.
 Equivalently, $\mathbf{H}_{\mathrm{mel}} = \mathbf{R}\tilde{\mathbf{H}}_{\mathrm{mel}}$.
@@ -465,6 +486,8 @@ B_1 = -\frac{3}{2}\lambda_{100}(C_{11} - C_{12}),
 B_2 = -3\lambda_{111} C_{44}.
 ```
 
+The saturation magnetostrictions along $[100]$ and $[111]$ determine $B_1$ and $B_2$ when the corresponding elastic constants are known.
+
 #### Isotropic magnetostriction
 
 For an elastically and magnetostrictively isotropic solid ($\lambda_{100} = \lambda_{111} = \lambda_s$,
@@ -476,6 +499,8 @@ B_1 = B_2 = -3\lambda_s \mu = -\frac{3\lambda_s E}{2(1+\nu)},
 \qquad
 \boldsymbol{\sigma}^{\mathrm{mel,iso}} = -3\lambda_s\mu\!\left(\mathbf{m}\otimes\mathbf{m} - \frac{1}{3}\mathbf{I}\right).
 ```
+
+For an isotropic solid the two cubic coefficients coincide. The stress is proportional to the traceless part of $\mathbf{m}\otimes\mathbf{m}$.
 
 FullMag never silently converts `lambda_s` to $(B_1, B_2)$ without a declared isotropic elastic
 model because an anisotropic cubic material with $A_Z \neq 1$ has two distinct shear moduli
@@ -509,6 +534,8 @@ B_1^{\mathrm{hex}}\!\left(\tilde{\varepsilon}_{11}\tilde{m}_1^2
 \end{aligned}
 ```
 
+The first three coefficients couple basal and axial strains to magnetization. The fourth controls shear involving the crystal’s $c$ axis.
+
 Differentiating with respect to $\tilde{\mathbf{m}}$ and $\tilde{\boldsymbol{\varepsilon}}$ yields
 the crystal-frame effective field and back-action stress:
 
@@ -528,6 +555,8 @@ the crystal-frame effective field and back-action stress:
 \end{aligned}
 ```
 
+These field components are derivatives of the hexagonal energy with respect to the crystal-frame magnetization. The factor $-1/(\mu_0 M_s)$ converts the energy derivative to field.
+
 ```{math}
 :label: eq-mel-hexagonal-stress
 \begin{aligned}
@@ -539,6 +568,8 @@ the crystal-frame effective field and back-action stress:
 \tilde{\sigma}_{12}^{\mathrm{mel,hex}} &= B_1^{\mathrm{hex}}\tilde{m}_1\tilde{m}_2.
 \end{aligned}
 ```
+
+The normal and shear components follow from differentiation with respect to strain. For shear, the factor of two in the tensor contraction is already accounted for.
 
 The $B_4^{\mathrm{hex}}$ shear-tilting coupling is essential for Rayleigh SAW excitation of
 out-of-plane or tilted hexagonal ferromagnets. Setting $B_1^{\mathrm{hex}} = B_3^{\mathrm{hex}} = B_4^{\mathrm{hex}} = B$
@@ -566,7 +597,9 @@ w_{\mathrm{el}}(\boldsymbol{\varepsilon}^{\mathrm{eq}}) + w_{\mathrm{mel}}(\math
 \mathrm{const.} - \Delta K_{c1}^{\mathrm{ms}}\!\left(m_1^2 m_2^2 + m_2^2 m_3^2 + m_3^2 m_1^2\right),
 ```
 
-where the cubic **magnetostrictive morphic shift** is
+Relaxing strain at fixed magnetization lowers the energy by the quadratic stress term. This is the magnetostrictive contribution to the measured anisotropy.
+
+For cubic crystals, the magnetostrictive shift is
 
 ```{math}
 :label: eq-mel-delta-kc1-ms
@@ -576,6 +609,8 @@ where the cubic **magnetostrictive morphic shift** is
 \qquad
 K_{c1}^{\mathrm{clamped}} = K_{c1}^{\mathrm{free}} + \Delta K_{c1}^{\mathrm{ms}}.
 ```
+
+The difference between clamped and stress-free cubic anisotropy depends on both magnetoelastic constants and the corresponding shear stiffnesses.
 
 In a **clamped** (high-frequency frozen-lattice) FMR measurement, the crystal retains its static
 equilibrium strain $\boldsymbol{\varepsilon}^{\mathrm{eq}}(\mathbf{m}_0)$ while $\mathbf{m}$
@@ -629,6 +664,8 @@ joint rotation $\delta\mathbf{m} = \boldsymbol{\omega}\mathbf{m}$, the first-ord
 leaves a spurious $\mathcal{O}(\omega^2)$ curvature that destroys the $SO(3)$ Goldstone zero
 mode and breaks positive semidefiniteness of the quasistatic tangent operator.
 
+The first term is linear in lattice rotation. The second retains the quadratic contribution needed for a consistent small-rotation expansion.
+
 Varying $w_{\mathrm{rot}} = w_{\mathrm{rot}}^{(1)} + w_{\mathrm{rot}}^{(2)}$ produces the
 rotational effective magnetic field $\mathbf{H}_{\mathrm{rot}}$ and the **antisymmetric
 rotational stress tensor** $\boldsymbol{\sigma}^{\mathrm{rot}}$:
@@ -648,6 +685,8 @@ rotational stress tensor** $\boldsymbol{\sigma}^{\mathrm{rot}}$:
 -\sigma_{ji}^{\mathrm{rot},(1)}.
 ```
 
+The magnetic derivative gives the rotational field. The first-order derivative with respect to the rotation tensor gives an antisymmetric stress.
+
 Because $\boldsymbol{\sigma}^{\mathrm{rot}}$ is skew-symmetric ($\sigma_{ij}^{\mathrm{rot}} = -\sigma_{ji}^{\mathrm{rot}}$),
 its contribution to the local mechanical torque density satisfies
 
@@ -663,6 +702,8 @@ its contribution to the local mechanical torque density satisfies
 \qquad
 \boldsymbol{\tau}_{\mathrm{mag}} + \boldsymbol{\tau}_{\mathrm{mech}} = \mathbf{0},
 ```
+
+The antisymmetric stress exerts a mechanical torque opposite to the magnetic torque. Their sum conserves angular momentum for the coupled system.
 
 restoring exact conservation of total (spin plus lattice) angular momentum. In ultra-thin films
 with perpendicular magnetic anisotropy such as $\mathrm{Ta}/\mathrm{CoFeB}(1.6\,\mathrm{nm})/\mathrm{MgO}$
@@ -702,6 +743,8 @@ Two additional rotational mechanisms are implemented and **validated across all 
 \end{aligned}
 ```
 
+The dissipation depends on the rate of magnetization relative to the rotating lattice. The torque and reciprocal stress describe the Barnett and Einstein–de Haas contributions.
+
   Both terms vanish identically in quasistatics ($\dot{\mathbf{u}} = \mathbf{0}$), contribute a
   Hermitian positive-semidefinite Rayleigh block $\mathcal{D}^{\mathrm{rot}} \succeq 0$ in
   $(k,\omega)$ frequency-domain solves, and expose `"omega_lat_dot"` ($\boldsymbol{\Omega}$) and
@@ -734,6 +777,8 @@ e_{\mathrm{shape}}^{\mathrm{def}}(\mathbf{m}, \mathbf{s})
 \end{aligned}
 ```
 
+The surface tilt changes the shape energy to second order. Differentiating it gives the magnetic field and the stress conjugate to the surface tilt.
+
   preserving central-FD adjoint consistency to $< 10^{-9}$, exact Goldstone zero-mode invariance
   under joint rigid tilt of $(\mathbf{m}, \hat{\mathbf{n}}_0)$, and Xu *et al.* chiral SAW
   nonreciprocity. On FDM grids with non-in-plane $\hat{\mathbf{n}}_0$ ($\lvert n_{0,z}\rvert > 10^{-12}$),
@@ -764,7 +809,9 @@ $\Omega_{\mathrm{mech}} \supseteq \Omega_{\mathrm{mag}}$ gives the complete bidi
 \end{aligned}
 ```
 
-where the total effective magnetic field and total Cauchy–Piola stress tensor are
+The first equation evolves magnetization in the magnetic solid. The second balances inertia and damping against stress divergence and body forces throughout the elastic solid.
+
+The total effective magnetic field and total stress are given by
 
 ```{math}
 :label: eq-mel-total-field-and-stress
@@ -794,6 +841,8 @@ using $\delta w_{\mathrm{rot}} = \sigma_{ij}^{\mathrm{rot}}\delta\omega_{ij} = \
 integrates by parts to $-\partial_j\sigma_{ij}^{\mathrm{rot}}\,\delta u_i$, matching
 $(\nabla\cdot\boldsymbol{\sigma}^{\mathrm{tot}})_i = \partial_j \sigma_{ij}^{\mathrm{tot}}$).
 
+The sums identify the field and stress contributions used in the coupled equations. The indicator restricts magnetic stresses to the magnetic domain.
+
 Taking the inner product of the LLG equation with $-\mu_0 M_s \mathbf{H}_{\mathrm{eff}}$ and the
 elastodynamic equation with $\dot{\mathbf{u}}$, and integrating over $\Omega_{\mathrm{mag}}$ and
 $\Omega_{\mathrm{mech}}$ respectively, yields the exact **continuous energy-dissipation balance**
@@ -812,8 +861,9 @@ for deterministic drives ($\mathbf{f}_{\mathrm{th}} = \mathbf{0}, \boldsymbol{\s
 -\oint_{\partial\Omega_{\mathrm{mech}}} \mathbf{S}_{\mathrm{mel}} \cdot \hat{\mathbf{n}}\,dS,
 ```
 
-with strictly non-negative dissipation rates and exact **magnetoelastic Poynting flux**
-$\mathbf{S}_{\mathrm{mel}}$:
+The change in free and kinetic energy equals external power minus dissipation and outward energy flux. This balance assumes deterministic driving.
+
+The nonnegative dissipation rates and the magnetoelastic energy flux $\mathbf{S}_{\mathrm{mel}}$ are
 
 ```{math}
 :label: eq-mel-dissipation-and-poynting
@@ -832,10 +882,26 @@ $\mathbf{S}_{\mathrm{mel}}$:
 \end{aligned}
 ```
 
-and external mechanical plus Zeeman power input (counting the interior drive stress power
-$-\int_{\Omega_{\mathrm{mech}}}\sigma^{\mathrm{drive}}_{ij}\,\partial_j v_i\,dV$ **exactly once**
-alongside the boundary traction flux in $\mathbf{S}_{\mathrm{mel}}$):
-$\mathcal{P}_{\mathrm{ext}} = \int_{\Omega_{\mathrm{mech}}} (\mathbf{f}_{\mathrm{ext}}\cdot\mathbf{v} - \boldsymbol{\sigma}^{\mathrm{drive}}:\nabla\mathbf{v})\,dV - \int_{\Omega_{\mathrm{mag}}}\mu_0 M_s \mathbf{m}\cdot\dot{\mathbf{H}}_{\mathrm{ext}}\,dV$.
+The two dissipation rates are nonnegative for nonnegative damping and viscosity. The flux vector includes mechanical traction work and exchange transport.
+
+The external power includes body forces, the work of the drive stress and changes in the
+applied magnetic field. The stress contribution is counted once, with the boundary flux included
+in $\mathbf{S}_{\mathrm{mel}}$.
+
+```{math}
+:label: eq-mel-external-power
+\begin{aligned}
+\mathcal{P}_{\mathrm{ext}} &=
+\int_{\Omega_{\mathrm{mech}}}
+\left(\mathbf{f}_{\mathrm{ext}}\cdot\mathbf{v}
+- \boldsymbol{\sigma}^{\mathrm{drive}}:\nabla\mathbf{v}\right)\,dV \\
+&\quad - \int_{\Omega_{\mathrm{mag}}}
+\mu_0 M_s\,\mathbf{m}\cdot\dot{\mathbf{H}}_{\mathrm{ext}}\,dV .
+\end{aligned}
+```
+
+The first integral gives mechanical power from body forces and drive stress. The second gives the Zeeman contribution from the time-varying applied field.
+
 In particular, the cross-coupling powers $\int \boldsymbol{\sigma}^{\mathrm{mel}}:\dot{\boldsymbol{\varepsilon}}\,dV$
 and $-\int \mu_0 M_s \mathbf{H}_{\mathrm{mel}}\cdot\dot{\mathbf{m}}\,dV$ sum identically to
 $\frac{d}{dt}\mathcal{F}_{\mathrm{mel}}$, proving lossless conservative magnon–phonon energy
@@ -874,6 +940,8 @@ d_L = \frac{1}{\sqrt{2\pi\,fQ_L}},
 d_T = \frac{1}{\sqrt{2\pi\,fQ_T}}.
 ```
 
+The diagonal matrix scales normal and shear entries by their target frequency–quality products. Congruence preserves positive definiteness when the original stiffness is positive definite.
+
    Because $\mathbf{D}$ is invertible and diagonal while $\mathbf{C}_V \succ 0$, Sylvester's law of
    inertia guarantees $\boldsymbol{\eta}_V \succ 0$ across **all seven crystal symmetry classes**
    (avoiding indefinite off-diagonal coupling matrices that break naive componentwise scaling)
@@ -890,6 +958,8 @@ d_T = \frac{1}{\sqrt{2\pi\,fQ_T}}.
 \qquad
 \beta_K = \frac{2(\zeta_2\omega_2 - \zeta_1\omega_1)}{\omega_2^2 - \omega_1^2},
 ```
+
+The two damping ratios determine the mass and stiffness coefficients at angular frequencies $\omega_1$ and $\omega_2$. Nonnegative coefficients give passive proportional damping.
 
    validated to ensure $\alpha_M \ge 0$ and $\beta_K \ge 0$.
 5. **`CombinedMechanicalDamping(eta_m_per_s, viscosity_voigt_pa_s)`:** explicit sum of
@@ -917,6 +987,8 @@ $\mathbf{f}_{\mathrm{th}}$ (paired with mass damping $\alpha_M\rho$):
 \end{aligned}
 ```
 
+The noise covariance is tied to viscosity or mass damping. The spatial and temporal delta functions describe white noise in the continuum.
+
 In discrete cells or quadrature points of volume $V_e$ and step $\Delta t$, the stochastic stress
 vector is sampled via the Cholesky factor $\mathbf{L}_\eta \mathbf{L}_\eta^\top = \boldsymbol{\eta}_V$
 as $\boldsymbol{\sigma}_{V,e}^{\mathrm{th},n} = \sqrt{\frac{2 k_B T}{V_e \Delta t}}\,\mathbf{L}_\eta \boldsymbol{\xi}_e^n$
@@ -933,6 +1005,8 @@ equilibrates to
 \qquad
 \left\langle E_{\mathrm{tot},n} \right\rangle = k_B T.
 ```
+
+Each nonzero harmonic mode has one quadratic kinetic and one quadratic potential contribution. Classical equipartition assigns $k_B T/2$ to each.
 
 Requesting $T > 0$ under `NoMechanicalDamping` violates the Fluctuation–Dissipation Theorem and
 fails closed at the planner boundary (`thermal_acoustic_bath_requires_damping`).
@@ -962,6 +1036,8 @@ FullMag v2 separates three typed mechanical excitation sources registered throug
 \frac{(1 - R_{\mathrm{opt}}) F_{\mathrm{abs}}}{C_v\,\zeta}\,e^{-z/\zeta}\,g(t),
 ```
 
+Optical absorption heats the material over depth $\zeta$. The thermal expansion tensor and elastic stiffness convert the temperature rise into a drive stress.
+
   where $\alpha_{kl}^{\mathrm{th}}$ is the linear thermal expansion tensor ($\mathrm{K}^{-1}$),
   $F_{\mathrm{abs}}$ is absorbed optical fluence ($\mathrm{J\,m^{-2}}$), $C_v$ is volumetric heat
   capacity ($\mathrm{J\,m^{-3}\,K^{-1}}$), and $g(t)$ is the temporal pulse envelope.
@@ -987,6 +1063,8 @@ phonon $u_+ = u_x + i u_y$ of phase speed $c_t = \sqrt{C_{44}/\rho}$ (Kittel 195
 0,
 ```
 
+The dispersion couples the magnetic mode to the transverse acoustic mode. The coupling term contains $B_2^2$ and vanishes at zero wave number.
+
 while the longitudinal acoustic mode ($u_z$) and opposite-helicity circular TA mode ($u_- = u_x - i u_y$)
 decouple at $\mathbf{k} \parallel \mathbf{m}_0$. At the nominal crossing
 $\omega_m(k_\times) = c_t k_\times = \omega_\times$, the exact coupled-mode frequency splitting
@@ -1002,6 +1080,8 @@ g_{\mathrm{1D}} = \frac{\lvert B_2\rvert}{2}\sqrt{\frac{\gamma}{\rho M_s c_t^2\,
 \qquad
 \Delta f_{\mathrm{3D}} = \sqrt{2}\,\Delta f_{\mathrm{1D}}.
 ```
+
+The coupling rate $g_{\mathrm{1D}}$ gives the splitting for one transverse polarization. Two degenerate transverse polarizations increase the bright-mode splitting by $\sqrt{2}$.
 
 Specifically, in full 3D elastodynamics at $\mathbf{k} \parallel \mathbf{m}_0$, the three-state
 basis $(m_+, u_x, u_y)$ yields eigenvalues $\{\omega_\times - \sqrt{2}\,g_{\mathrm{1D}},\, \omega_\times,\, \omega_\times + \sqrt{2}\,g_{\mathrm{1D}}\}$,
@@ -1034,6 +1114,11 @@ with the dark $\mathrm{TA}_-$ mode at exactly $5.000\,\mathrm{GHz}$.
 | $\rho_{\mathrm{free}}$ | free charge density | $\mathrm{C\,m^{-3}}$ |
 | $H$ | electric enthalpy density | $\mathrm{J\,m^{-3}}$ |
 | $\rho$ | mass density | $\mathrm{kg\,m^{-3}}$ |
+| $\mathcal{P}_{\mathrm{ext}}$ | external mechanical and magnetic power | $\mathrm{W}$ |
+| $\mathbf{v}$ | mechanical velocity | $\mathrm{m\,s^{-1}}$ |
+| $\mathbf{f}_{\mathrm{ext}}$ | external force per unit volume | $\mathrm{N\,m^{-3}}$ |
+| $\boldsymbol{\sigma}^{\mathrm{drive}}$ | applied drive stress | $\mathrm{Pa}$ |
+| $\mathbf{H}_{\mathrm{ext}}$ | applied magnetic field | $\mathrm{A\,m^{-1}}$ |
 | $\mathbf{R}$ | crystal-to-laboratory proper rotation matrix in $SO(3)$ | $1$ |
 | $\mathbf{M}_\sigma$ | $6\times 6$ Bond stress transformation matrix | $1$ |
 | $B_1, B_2$ | cubic magnetoelastic coupling constants | $\mathrm{Pa} = \mathrm{J\,m^{-3}}$ |

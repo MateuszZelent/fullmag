@@ -77,6 +77,50 @@ for non-uniform equilibria (vortices, skyrmions, domain walls).
 
 See `docs/physics/0600-fem-eigenmodes.md` for the block-matrix equations.
 
+## Reference solver admission
+
+The runner-assembled reference path solves $Ku=\lambda Mu$ and publishes
+$\omega=\gamma_0\lambda$. It has no gyrotropic coupling. For a uniform mode with
+nodal tangent stiffness $h$, the linearized LLG frequency is instead
+
+```{math}
+:label: eq-0600-reference-rotation-invariance
+\omega=\gamma_0\sqrt{h_{11}h_{22}-h_{12}^{2}},\qquad
+h=\begin{pmatrix}h_{11}&h_{12}\\h_{12}&h_{22}\end{pmatrix}.
+```
+
+The two agree only when $h$ is a multiple of the identity, that is, when it
+commutes with the 90 degree rotation of the tangent plane. For
+$h_{11}\ne h_{22}$ the reference path publishes $\gamma_0h_{11}$ and
+$\gamma_0h_{22}$ as two modes, and neither is a mode of the system. With
+$\delta_h=\sqrt{((h_{11}-h_{22})/2)^2+h_{12}^2}$ and
+$h_{\mathrm{r}}=(h_{11}+h_{22})/2$, the relative error is of order
+$\delta_h/h_{\mathrm{r}}$ for a published eigenvalue, while the mean differs from
+the exact value only in second order.
+
+The runner therefore refuses a request before publishing a spectrum when the
+resolved route cannot represent the requested physics:
+
+| Request | Route | Outcome |
+|---|---|---|
+| `include_demag=True` | any route without a dynamic demag operator | `fem_eigen_dynamic_demag_unavailable` |
+| interfacial or bulk DMI | reference | `fem_eigen_reference_operator_unsupported_physics` |
+| volume anisotropy with $\delta_h>10^{-3}\,\lvert h_{\mathrm{r}}\rvert$ at a magnetic node | reference | `fem_eigen_reference_operator_unsupported_physics` |
+| surface anisotropy with its axis across the equilibrium | reference | `fem_eigen_reference_operator_unsupported_physics` |
+| LOBPCG result that is not certified (used above 3000 reduced unknowns) | reference sparse | `fem_eigen_sparse_lobpcg_unreliable` |
+| $k=0$ without demag, `count` above one or a target other than the uniform mode | dense GPU | `fem_eigen_gpu_k0_uniform_mode_only`, `fem_eigen_gpu_k0_uniform_mode_not_requested_target` |
+
+The scalar operator omits the anisotropy Hessian entirely, so for it an
+isotropic nonzero Hessian is refused as well. Uniaxial anisotropy with its axis
+along the equilibrium stays admitted. LOBPCG is refused when its absolute drop
+tolerance would erase significant matrix entries, which happens for nanometre
+meshes in SI units, or when a relative residual exceeds $10^{-6}$.
+
+Not covered by this gate: a non-uniform equilibrium on the reference path.
+There the discrete exchange operator is not rotation invariant either, and the
+published frequencies carry an error that is not estimated. Use the native
+gyrotropic solver for textures.
+
 ## Discrete operator
 
 The current dense/reference solver assembles:
@@ -862,6 +906,10 @@ P_{00}(x)=1+\frac{\exp(-x)-1}{x}, \qquad x=|k|t,
 | $n_{\mathbb{R}}$ | number of scalar coordinates in the doubled real-split tangent basis | $1$ |
 | $N_{\mathrm{dense}}$ | scalar entry count of one square real-split $K$, $G$, $M$, or $K_{\mathrm{demag}}$ matrix | $1$ |
 | $t$ | film thickness | $\mathrm{m}$ |
+| $h$ | nodal tangent stiffness of the uniform mode, with components $h_{11}$, $h_{22}$, $h_{12}$ | $\mathrm{A\,m^{-1}}$ |
+| $\gamma_0$ | internal LLG constant $\mu_0\gamma$ | $\mathrm{m\,A^{-1}\,s^{-1}}$ |
+| $\delta_h$ | tangent-plane splitting of $h$ | $\mathrm{A\,m^{-1}}$ |
+| $h_{\mathrm{r}}$ | mean restoring field of $h$ | $\mathrm{A\,m^{-1}}$ |
 
 (assumptions-and-validity)=
 The Kittel/KS comparison assumes a uniform in-plane equilibrium, a matching
@@ -881,7 +929,16 @@ import fullmag as fm
 
 study = fm.study("fem_eigenmodes_contract")
 study.engine("fem")
-study.stages.add_eigenmodes(count=4, include_demag=True)
+study.stages.add_eigenmodes(
+    count=4,
+    target="nearest",
+    target_frequency=5.0e9,
+    operator="full_2x2",
+    include_demag=True,
+    damping_policy="ignore",
+    k_vector=(0.0, 0.0, 0.0),
+    magnetostatic_bc="open_airbox_k0",
+)
 ```
 
 (problem-ir)=
@@ -929,6 +986,8 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `crates/fullmag-plan/src/fem.rs` | `plan_fem_eigen` | Lower the FEM eigen study and enforce capability policy. |
 | `crates/fullmag-plan/src/fem.rs` | `fem_eigen_solver_policy_has_native_path` | Reject ignored controls on structurally selected reference families. |
 | `crates/fullmag-runner/src/fem/eigen_execution.rs` | `validate_modal_solver_policy_admission` | Gate controls before progress/handoff/artifacts while retaining no/all-null compatibility. |
+| `crates/fullmag-runner/src/fem/eigen_reference_gate.rs` | `reject_reference_anisotropic_stiffness` | Refuse anisotropy that the reference pencil cannot represent. |
+| `crates/fullmag-runner/src/fem/eigen_reference_gate.rs` | `reject_unassembled_dynamic_demag` | Refuse dynamic demag on a route that does not assemble it. |
 | `crates/fullmag-runner/src/fem/eigen_path.rs` | `execute_fem_eigen_path` | Execute k samples and publish postsolve comparisons. |
 | `crates/fullmag-plan/src/validate.rs` | `validate_eigen_outputs` | Admit branch selectors for a Gamma bias-field sweep while retaining ordinary single-Gamma rejection. |
 | `crates/fullmag-runner/src/fem/eigen_path.rs` | `track_bias_field_sweep_samples` | Track accepted publisher modes on the physical field axis and apply requested public selection. |

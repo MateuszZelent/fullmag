@@ -593,22 +593,12 @@ class DefaultPlanarViewDocumentationContractTests(unittest.TestCase):
         viewport_spec = (root / "docs/specs/frontend-v2/15-viewport-2d-module.md").read_text(
             encoding="utf-8"
         )
-        audit_plan = (
-            root
-            / "docs/plans/active/viewport-2d-refactor-2026-08-12/"
-            / "viewport-2d-refactor-audit-and-implementation-plan.md"
-        ).read_text(encoding="utf-8")
 
         stale_contracts = (
             (
                 "2D opening creates an editable monitor draft",
                 "opening 2D in a scene without monitors creates an editable monitor draft",
                 viewport_spec,
-            ),
-            (
-                "field-map uses an empty state without a monitor",
-                "`field-map` pokazuje pusty stan",
-                audit_plan,
             ),
         )
         violations = [

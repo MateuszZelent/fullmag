@@ -27,7 +27,13 @@ widać w oknie Compute Engine. W Home proces widnieje w Remote Tasks jako
 
 ## 2. Przydział w MicroLabie
 
-Wybierz procesor lub kartę, liczbę CPU, pamięć i czas. Dostępne partycje
+Każdy nowy przydział Fullmaga na PCSS wymaga co najmniej **10 CPU
+i 24 GB RAM**. Minimum dotyczy także zadań GPU. Wartości odnoszą się do
+jednego przydziału. Kolejne etapy na tym samym runnerze współdzielą jego
+zasoby. Wcześniejsze rezerwacje zachowują swoje parametry. Lokalne obliczenia
+korzystają z ustawień komputera.
+
+Wybierz urządzenie, liczbę CPU, pamięć i czas. Dostępne partycje
 zależą od odpowiedzi MicroLaba. Na `standard` i `proxima-cpu` pracuje obraz
 CPU, na `proxima` obraz GPU. Wymuszenie GPU wyklucza wykonanie na CPU.
 Przy `auto` manifest zachowuje preferencję i faktyczne urządzenie.
@@ -36,6 +42,128 @@ Przy `auto` manifest zachowuje preferencję i faktyczne urządzenie.
 |---|---|---|
 | **On demand** | Po Compute, gdy wykonanie dochodzi do części zdalnej | Po odbiorze i potwierdzeniu wyników Fullmag zwalnia przydział. |
 | **Keep reserved** | Po **Apply & reserve** | Użytkownik może zwolnić rezerwację, ustawić limit bezczynności lub poczekać na limit Slurma. |
+| **Shared runner** | Po **Reserve runner** w HOME. Wybór w symulacji używa tego samego przydziału. | Ręczne **Drain & release**, limit bezczynności lub czasu zadania. |
+
+### Wybór solvera na wspólnym węźle
+
+W HOME rezerwujesz zasoby węzła. W każdej symulacji wybierasz metodę
+(FDM lub FEM), precyzję i urządzenie. Przykładowo na jednym przydziale
+z H100 możesz uruchomić FEM na GPU, potem FDM na CPU, a następnie wrócić
+do FEM. W danej chwili runner wykonuje jedno obliczenie. Kolejne gotowe
+zadania czekają w jego kolejce, bez dodatkowych rezerwacji Slurma.
+
+- **CPU** wybiera CPU, również na węźle z H100, jeśli MicroLab potwierdził
+  daną metodę i precyzję na procesorze.
+- **GPU** wymaga karty w przydziale oraz potwierdzonego wykonania wybranego
+  solvera na GPU. Przydział `standard` lub `proxima-cpu` odrzuci takie zadanie.
+- **Auto** używa GPU na `proxima`, a CPU na `standard` i `proxima-cpu`.
+  Jeśli danej kombinacji brakuje, Fullmag wskaże problem przed zleceniem.
+  Zmianę urządzenia lub precyzji zatwierdza użytkownik w ustawieniach symulacji.
+
+**Check availability** pokazuje możliwości nowej rezerwacji. Przydział
+już istniejący zachowuje obraz i listę możliwości z chwili rezerwacji.
+Użyj listy przy wybranym runnerze, szczególnie po aktualizacji MicroLaba.
+Obsługa metody i precyzji nie gwarantuje obsługi każdej geometrii, fizyki
+lub sekwencji etapów. Obowiązuje również walidacja konkretnego modelu.
+
+### Jeden runner dla kilku lokalnych sesji
+
+1. Wejdź w **HOME → MicroLab → Shared runners**. Wybierz partycję, zasoby,
+   czas i limit bezczynności. Projekt PCSS jest opcjonalny. Wybierz projekt
+   z dostępnym scratch, aby wyniki sesji trafiły do niego, albo **No PCSS project**,
+   aby wyniki po zakończeniu zostały automatycznie zsynchronizowane z lokalnym
+   Fullmagiem. W obu przypadkach klient weryfikuje manifest i pliki, zapisuje
+   wyniki lokalnie i dopiero potem wysyła ACK. Naciśnij
+   **Check availability**. Przy pierwszym odczycie obrazu MicroLab sprawdza
+   jego sumę SHA-256. Fullmag odświeża wtedy dostępność co 10 sekund przez
+   maksymalnie 15 minut. Zmiana projektu lub partycji przerywa sprawdzanie
+   dla poprzedniego wyboru. Przy **Ready to reserve** porównaj identyfikator
+   wydania i SHA-256 pliku SIF z obrazem aktywowanym przez administratora.
+   **Reserve runner** przekazuje oba identyfikatory do MicroLaba. Jeśli obraz
+   zmienił się w międzyczasie, ponownie sprawdź dostępność i potwierdź wybór. Kolejka MicroLaba przyjmie jedno zgłoszenie.
+   Identyfikator Slurma pojawi się
+   po wysłaniu zadania na klaster. Po utracie odpowiedzi ponów zapisane
+   zgłoszenie z tym samym UUID.
+2. Otwórz lokalną symulację A. W **Simulation → Compute Engine** wybierz
+   **PCSS → Shared runner** i odpowiedni przydział. **Apply** przypisze go
+   tylko do A. Powtórz wybór w symulacji B. Obie sesje mają osobne identyfikatory
+   i własne katalogi wyników.
+3. Uruchom **Compute** w A i B. Gdy węzeł liczy A, gotowe wejście B czeka
+   w kolejce tego samego przydziału. W HOME wybierz **Queue & details**.
+   Pozycja dotyczy gotowych obliczeń. Osobno widać przygotowanie wejść
+   i wyniki oczekujące na odbiór.
+4. Wróć do A. Następne obliczenie domyślnie startuje z bieżącego modelu.
+   Aby kontynuować poprzednie obliczenie, wybierz jego wynik w
+   **Continue from a previous result**, zatwierdź i naciśnij **Compute**.
+   Wybór obowiązuje dla jednego zgłoszenia. Fullmag sprawdza właściciela,
+   sesję, runnera i sumę SHA-256 końcowej magnetyzacji. Wynik B nie pojawi
+   się jako punkt startowy A.
+5. **Stop** dotyczy obliczenia tej sesji. Zmiana na **Local** i **Apply**
+   odłącza sesję. Zamknięcie okna klienta zachowuje przydział. Aby zakończyć
+   pracę na węźle, wybierz w HOME **Drain & release** lub poczekaj na limit.
+
+Limit czasu oznacza maksymalną długość przydziału. Domyślna wartość
+**Release when idle (seconds)** to 1800, czyli 30 minut bezczynności.
+Wartość 0 wyłącza wcześniejsze zwolnienie z powodu bezczynności.
+Po wymuszonym zakończeniu zadania przez Slurm limit nie przedłuża przydziału.
+
+Link do HOME może zawierać ustawienia sprzętowe, np.
+`/home/microlab#shared-runner?partition=proxima&cpus=24&memory=128&hours=72`.
+Fullmag sprawdza je względem katalogu partycji i zakresów formularza.
+Projekt (lub jego brak), dostęp do konta i limit bezczynności pozostają pod kontrolą użytkownika.
+Otwarcie takiego linku nie wysyła rezerwacji.
+
+Wymagany jest lokalny backend linuksowy (również Docker w WSL) i MicroLab
+z obsługą protokołu runnera v2. Dostępne metody i precyzje zależą od
+kwalifikacji obrazu wskazanego przez MicroLab. Sama obecność partycji w
+katalogu nie wystarcza do rezerwacji. Gdy usługa runnerów jest wyłączona,
+Fullmag pokazuje przyczynę i nie zamawia zastępczego zadania.
+
+W trybie **Hybrid** pierwszy odcinek kontynuacji musi trafić na wybrany
+runner. Etapy zdalne korzystają z jednego przydziału. Wejście stanowi
+utrwalony opis sceny w trybie `strict` do 2 MiB. Całe badanie może obejmować
+różne rodzaje obliczeń, w tym mody własne, odpowiedź częstotliwościową,
+histerezę i analizę nieliniową. Grupy rozwijają się w kolejności wykonania.
+Wyłączone węzły są pomijane. Do identyfikatorów obliczeń nie wlicza się
+operacji konfigurujących pole, prąd ani próbkowanie. Dostępność konkretnej
+metody zależy od renderera sceny, solvera oraz kwalifikacji obrazu.
+
+Pliki siatki FEM zapisz obok modelu lub w jego podkatalogu. Fullmag kopiuje
+je przed wysłaniem i sprawdza SHA-256 przy wznowieniu. Obsługiwane formaty
+to .fullmag-mesh, .mesh.json, .npz, .msh i .mphtxt. Dwa ostatnie wymagają
+sąsiedniego pliku z przyrostkiem .fullmag.json. Geometria importowana może
+też zawierać powierzchnię .stl. Jeżeli projekt zapisał skrót powierzchni,
+Fullmag sprawdza go przed wysłaniem. Łączny limit wynosi 32 pliki
+i 128 MiB. Poprzedni stan magnetyzacji ma oddzielny limit 128 MiB.
+
+Dla archiwum .fullmag-mesh o potwierdzonej sumie SHA-256 zmiana lokalizacji
+źródła geometrii jest dozwolona, jeśli zgadza się też SHA-256 tego źródła.
+Pozostałe parametry modelu nadal muszą odpowiadać danym zapisanym w siatce.
+Archiwum trafia do wyników bez zmian i może zawierać pierwotne ścieżki
+w metadanych pochodzenia.
+
+Runner nie przyjmuje kodu użytkownika, dowolnych ścieżek, zmiany urządzenia
+w trakcie badania ani dyrektyw zapisu, odczytu stanu i eksportu.
+Makra wymagają rozwinięcia do etapów, a pętle parametryczne obsługuje
+osobny mechanizm Study Sweep DAG.
+
+Odpowiedź `GET /v2/platform/microlab/runners/readiness` z
+`can_reserve=true` zawiera `release` i `sif_sha256`. Dla nowego żądania
+`POST /v2/platform/microlab/runners` klient kopiuje je do
+`expected_release` i `expected_sif_sha256`. Błąd HTTP 409
+`RUNNER_RELEASE_CHANGED` oznacza, że trzeba odświeżyć wybór. Żądanie
+z poprzedniej wersji aplikacji bez obu pól może wyłącznie odczytać istniejące
+potwierdzenie pod tym samym UUID. Karta przydziału i okno Compute Engine
+pokazują wersję zarezerwowaną dla tego zadania, także po kolejnej aktywacji.
+
+W profilu Docker DEV `linux-native-v1` operator WSL ma dostęp do
+zweryfikowanego katalogu etapu, danych Zarr, skryptu, manifestu i dziennika
+wykonania. Maska ACL przywraca uprawnienia operatora na otwartych plikach
+i katalogach przed potwierdzeniem odbioru. Nie przyznaje dostępu grupie ani
+innym użytkownikom. Prywatny stan koordynatora i części pobieranych plików
+pozostają oddzielone od wyników.
+
+### Przydziały na żądanie i indywidualne rezerwacje
 
 Rezerwacja trwa od 30 minut do 7 dni. Licznik bezczynności pomija wykonywane
 obliczenie. Wartość 0 wyłącza ten licznik. Przyłączenie wymaga zgodności
@@ -133,6 +261,19 @@ Węzły konfiguracji, wejścia i wyjścia oraz zmiany urządzenia (`set_field`, 
 
 ## 4. Przechowywanie i zwalnianie danych
 
+### Odbiór wyników wspólnego runnera
+
+W osobnym katalogu `hybrid-<run_id>` Fullmag zapisuje dziennik
+`.fullmag-runner.json` z opisem wejścia i identyfikatorami żądania.
+Token i uchwyt logowania nie trafiają do dziennika. Po przerwaniu odbioru
+**Resume** wraca do tej samej próby z uwierzytelnionym kontem właściciela.
+Klient sprawdza sumy części, sumy plików oraz kompletność katalogu.
+Weryfikuje tożsamość obliczenia, urządzenie i magnetyzację. Publikuje
+wyniki w nowym katalogu bez nadpisywania zawartości. Dopiero wtedy
+potwierdza odbiór MicroLabowi, który może posprzątać dane tej próby.
+
+### Odbiór z bramy indywidualnego przydziału
+
 Weryfikacja projektu i działający scratch są wymagane. MicroLab tworzy
 pod scratch projektu osobny katalog
 `fullmag_temp/tasks/<task_id>/<attempt_id>.<slurm_job_id>/`.
@@ -176,7 +317,37 @@ takiego transferu po wygaśnięciu przydziału nie jest dostępne.
 
 ## 5. Zasoby API v2
 
-Wspólny prefiks to `/v2/platform/microlab/remote-engine`.
+Panel HOME używa lokalnego prefiksu `/v2/platform/microlab/runners`.
+
+| Metoda i ścieżka | Zastosowanie |
+|---|---|
+| `GET` | Przydziały zalogowanego użytkownika. |
+| `GET /readiness` | Sprawdzenie projektu, partycji i istniejącego przydziału. |
+| `POST` | Rezerwacja z UUID żądania. |
+| `GET /{runner_id}` | Sesje, licznik pracy i kolejka z podziałem na strony. |
+| `GET /{runner_id}/log` | Log skojarzonego zadania Slurm. |
+| `POST /{runner_id}/control` | Wznowienie wstrzymanego zgłoszenia lub zwolnienie węzła. |
+
+W protokole v2 wpisy `metoda:precyzja` w `lanes` dotyczą podstawowego
+urządzenia partycji. Na `proxima` tylko jawne wpisy `cpu:fdm:double`
+i `cpu:fem:double` rozszerzają tę listę o obliczenia na CPU. Starsze
+przydziały nie zyskują dodatkowych możliwości. Dla `pcss_runner` wartość
+`pcss_defaults.requested_device` jest zapisywana jako `auto`. Urządzenie
+dla obliczenia pochodzi z `scene.study.requested_device`. MicroLab
+sprawdza je względem przypiętych możliwości. Fullmag porównuje otrzymany
+wynik z żądaniem i urządzeniem ustalonym przy zapisie wejścia. Zachowuje
+również pierwotny wybór `auto`, jeśli podał go użytkownik.
+
+Ustawienia i wykonania mają prefiks `/v2/platform/microlab/remote-engine`.
+Tryb `pcss_runner` zapisuje w polityce `runner_id` oraz opcjonalne
+`continue_run_id`. Odpowiedź `/state` rozdziela polityki według identyfikatora
+sesji w `session_policies`. Po zmianie konta klient nie może użyć powiązania
+poprzedniego użytkownika. Wspólne konto Slurm nie identyfikuje użytkownika
+MicroLaba. Kontrolę właściciela po stronie usługi uzupełniają kontrole
+tożsamości przydziału, sesji i próby podczas wysyłania i odbierania danych.
+Ograniczenia tego rozwiązania wynikają m.in. z praw procesów działających
+na PCSS pod tym samym identyfikatorem systemowym. Użytkownicy mający
+bezpośredni dostęp do wspólnego konta muszą być zaufani.
 
 | Metoda i ścieżka | Zastosowanie |
 |---|---|
@@ -195,3 +366,31 @@ API i procesu kolejki MicroLaba, bramy oraz szablonu Slurma. Wykonaj
 próbę na oddzielnym przydziale CPU. Sprawdź scenariusz przerwy w
 pobieraniu, zgodność wyników lokalnych oraz zawartość katalogu próby
 po potwierdzeniu odbioru. Osobno sprawdź rzeczywiste wykonanie na GPU.
+
+### Przygotowanie samodzielnych operacji w kliencie Python
+
+Przed obliczeniem skrótu wejścia i wywołaniem `POST /steps` klient Python
+rozwija scenę przez `fullmag.live.prepare_shared_study(scene)`. Każdy zwrócony
+`SharedPoint` ma oddzielną scenę. Klient zapisuje operację, indeks i wartość
+parametru obok identyfikatora wykonania. Ponowienie tego samego punktu
+korzysta z zapisanego UUID żądania.
+
+- `mesh` inicjalizuje siatkę modelu magnetycznego wraz z pomiarem w chwili
+  początkowej. Przy eksporcie FEM sprawdź obecność topologii w wynikach.
+- `compute_fields` wykonuje pomiar bez kroku LLG. Dostępne są średnie
+  objętościowe `H_eff`, `H_ex`, `H_demag` i `H_ext` w A/m. Wyboru dokonuje
+  pole `quantity`. Pomiar nie zapewnia pełnej mapy przestrzennej.
+- `compute_energies` używa statystyk początkowych i dodaje energię całkowitą
+  do tabeli. Składowe energii znajdują się w wierszu zerowym `scalars.csv`.
+- `parameter_sweep` przyjmuje od 1 do 128 wartości `values` parametru
+  `alpha`, `Ms`, `Aex`, `Dind` albo `Dbulk`. Przy wielu materiałach podaj
+  `material_id`. Pole `stage` określa niezależną operację statyczną, Run lub
+  Relax. Domyślną operacją jest pomiar energii. Każdy punkt zaczyna od
+  oryginalnego stanu i dostaje osobny katalog wynikowy. Nie łącz punktów
+  przez `predecessor`.
+
+Po sprawdzeniu identyfikatorów klienta i dostawy pobierz pliki do prywatnego
+katalogu. Przed ACK wywołaj `fullmag.live.verify_shared_delivery(directory,
+snapshot=snapshot, step=step, manifest=manifest)`. Użyj własnej zapisanej
+kopii wejścia. Wyjątek wstrzymuje potwierdzenie. Funkcja weryfikuje transport
+i pochodzenie danych. Ocenę wyników fizycznych wykonuje odbiorca.

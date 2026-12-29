@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,11 +17,10 @@ if (!outDir) {
   process.exit(0);
 }
 const base = (process.env.START_SCREEN_URL ?? "http://localhost:3299").replace(/\/$/, "");
-const sketch = pathToFileURL(
-  path.resolve(
-    fileURLToPath(new URL("../../../docs/design/start-screen/mockups/reference-start-screen-2026-10-03.html", import.meta.url)),
-  ),
-).href;
+const sketchPath = path.resolve(
+  fileURLToPath(new URL("../../../docs/design/start-screen/mockups/reference-start-screen-2026-10-03.html", import.meta.url)),
+);
+const sketch = pathToFileURL(sketchPath).href;
 
 await mkdir(outDir, { recursive: true });
 const browserChannel = process.env.CONTROL_ROOM_BROWSER_CHANNEL ?? "chrome";
@@ -71,11 +71,15 @@ try {
   await page.waitForSelector(".fm-start-scan");
   await shot("settings-indexed-locations");
 
-  const sketchPage = await context.newPage();
-  await sketchPage.goto(sketch);
-  await sketchPage.waitForTimeout(500);
-  await sketchPage.screenshot({ path: path.join(outDir, "sketch.png") });
-  console.log("wrote sketch.png");
+  if (existsSync(sketchPath)) {
+    const sketchPage = await context.newPage();
+    await sketchPage.goto(sketch);
+    await sketchPage.waitForTimeout(500);
+    await sketchPage.screenshot({ path: path.join(outDir, "sketch.png") });
+    console.log("wrote sketch.png");
+  } else {
+    console.log("skipped sketch.png (local mockup not present)");
+  }
 } finally {
   await browser.close();
 }

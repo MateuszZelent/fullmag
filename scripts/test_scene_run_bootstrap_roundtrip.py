@@ -113,17 +113,17 @@ class SceneRunBootstrapRoundtrip(unittest.TestCase):
         self.assertEqual(stages[0].autosave.table.to_ir(), table.to_ir())
         self.assertEqual(stages[0].autosave.fields[0].to_ir(), fm.FieldAutosave("m", every=1e-12).to_ir())
 
-    def test_default_storage_autosave_survives_capture(self) -> None:
+    def test_storage_alone_saves_nothing_after_capture(self) -> None:
         self.scene["study"]["output_storage"] = fm.OutputStorage(output_dir=str(self.root / "results.zarr")).to_ir()
-        for stage, field in (
-            (self.run_stage("stored"), fm.FieldAutosave("m", every=1e-12)),
-            ({"kind": "relax", "stage_id": "stored", "max_steps": "2", "fixed_timestep": "1e-13"}, fm.FieldAutosave("m", every_steps=100)),
+        for stage in (
+            self.run_stage("stored"),
+            {"kind": "relax", "stage_id": "stored", "max_steps": "2", "fixed_timestep": "1e-13"},
         ):
             with self.subTest(kind=stage["kind"]):
                 self.scene["study"]["stages"] = [stage]
                 stages = self.capture(self.scene).stages
                 self.assertEqual(len(stages), 1)
-                self.assertEqual(stages[0].autosave.fields[0].to_ir(), field.to_ir())
+                self.assertIsNone(stages[0].autosave)
 
 
 if __name__ == "__main__":

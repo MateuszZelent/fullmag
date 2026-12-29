@@ -40,6 +40,8 @@ s_{\mathrm{prec}}\,\mathbf{m}_i \times \mathbf{H}_{\mathrm{eff},i}(\mathbf{m}, t
 \boldsymbol{\tau}_{\mathrm{direct},i}(\mathbf{m}, t).
 ```
 
+The precession term rotates magnetization around the effective field, while the damping term reduces energy for a static conservative field. $\boldsymbol\tau_{\mathrm{direct},i}$ contains any additional prescribed torque. The sign $s_{\mathrm{prec}}$ follows the selected precession policy.
+
 Given an accepted state $y_n$ at time $t_n$ and an attempted step size $\Delta t > 0$, an $S$-stage explicit Runge–Kutta method with Butcher tableau $(a_{j\ell}, b_j, \widetilde{b}_j, c_j)$ evaluates intermediate stage states $Y_j$ and stage derivatives $K_j$ for $j = 1, \dots, S$:
 
 ```{math}
@@ -49,6 +51,8 @@ Y_j = \mathcal{N}\!\left(y_n + \Delta t \sum_{\ell=1}^{j-1} a_{j\ell}\,K_\ell\ri
 K_j = F\!\left(t_n + c_j \Delta t,\, Y_j\right),
 ```
 
+Each stage uses only derivatives already computed in the step. The coefficient $c_j$ gives the stage time, and $a_{j\ell}$ weights the earlier derivatives.
+
 where $\mathcal{N}(\cdot)$ normalizes each active 3-vector $\mathbf{m}_i$ back onto the unit sphere $\mathbb{S}^2$ ($\|\mathbf{m}_i\|_2 = 1$) while keeping non-magnetic entries zero. The high-order candidate state at $t_n + \Delta t$ is formed and normalized as
 
 ```{math}
@@ -56,12 +60,16 @@ where $\mathcal{N}(\cdot)$ normalizes each active 3-vector $\mathbf{m}_i$ back o
 y_{n+1} = \mathcal{N}\!\left(y_n + \Delta t \sum_{j=1}^{S} b_j\,K_j\right).
 ```
 
+The coefficients $b_j$ combine the stage derivatives into the high-order candidate. The normalization $\mathcal N$ restores unit length at each active point.
+
 For embedded adaptive pairs (`rk23` Bogacki–Shampine 3(2) with aliases `bs23`/`rk32`, $S=4, p=2$, and `rk45` Dormand–Prince 5(4) with alias `dp54`, $S=7, p=4$), the unnormalized local truncation error vector at each active point is the difference between the high-order ($b_j$) and embedded low-order ($\widetilde{b}_j$) stage combinations:
 
 ```{math}
 :label: eq-rk-embedded-error
 e_{n+1} = \Delta t \sum_{j=1}^{S} \left(b_j - \widetilde{b}_j\right) K_j.
 ```
+
+The embedded pair shares the same stage derivatives. Their two weighted combinations give an error estimate used by adaptive step control.
 
 For fixed-step `abm3` (Adams–Bashforth–Moulton 3rd-order predictor–corrector on FDM CPU/GPU and FEM CPU reference), the first three steps are bootstrapped with `rk4`, after which each step advances from the accepted endpoint history $(F_n, F_{n-1}, F_{n-2})$ via the projected AB3 predictor and AM3 corrector with history refresh at the accepted endpoint state $y_{n+1}$.
 

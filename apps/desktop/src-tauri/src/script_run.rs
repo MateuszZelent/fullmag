@@ -176,6 +176,10 @@ impl ScriptRunHost {
             .count()
     }
 
+    pub(crate) fn has_active_run(&self, id: &str) -> bool {
+        self.run(id).is_some_and(|run| run.is_active())
+    }
+
     fn ticket(&self, token: &str) -> Option<Ticket> {
         self.lock().tickets.get(token).cloned()
     }
@@ -1039,8 +1043,23 @@ impl Supervisor {
         url: &str,
         bootstrap: Option<WindowBridgeSessionBootstrap>,
     ) -> Result<(), String> {
-        let parsed: url::Url = url.parse().map_err(|error| format!("invalid URL: {error}"))?;
+        let mut parsed: url::Url = url
+            .parse()
+            .map_err(|error| format!("invalid URL: {error}"))?;
+        // Serve the directory index directly so any redirect cannot drop the API pin.
+        if parsed.path() == "/workspace" {
+            parsed.set_path("/workspace/");
+        }
         let label = window_label(&self.shared.run_id);
+        self.app
+            .add_capability(crate::desktop_window::capability(&label, &parsed))
+            .map_err(|error| error.to_string())?;
+        let allowed = parsed.clone();
+        let allow_blank = bootstrap.is_some();
+        let navigation = move |target: &url::Url| {
+            (allow_blank && target.as_str() == "about:blank")
+                || crate::desktop_acl::is_workspace_navigation(&allowed, target)
+        };
         let window = if let Some(bootstrap) = bootstrap {
             bootstrap
                 .validate_for_url(parsed.as_str())
@@ -1048,25 +1067,21 @@ impl Supervisor {
             let cookie_str = bootstrap
                 .to_static_set_cookie_string()
                 .map_err(|error| format!("window bridge static cookie invalid: {error:#}"))?;
-            let cookie = tauri::webview::Cookie::parse(cookie_str).map_err(|error| {
-                format!("failed to parse window bridge static cookie: {error}")
-            })?;
+            let cookie = tauri::webview::Cookie::parse(cookie_str)
+                .map_err(|error| format!("failed to parse window bridge static cookie: {error}"))?;
             let blank_url: url::Url = "about:blank"
                 .parse()
                 .map_err(|error| format!("invalid about:blank URL: {error}"))?;
             self.app
                 .state::<LocalWindowBridgeRegistry>()
                 .register(label.clone(), bootstrap);
-            let build_res = WebviewWindowBuilder::new(
+            let build_res = crate::desktop_window::build(
+                WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(blank_url))
+                    .on_navigation(navigation)
+                    .title(format!("Fullmag - {}", self.shared.script.name)),
                 &self.app,
-                &label,
-                WebviewUrl::External(blank_url),
+                Some(&label),
             )
-            .title(format!("Fullmag - {}", self.shared.script.name))
-            .inner_size(1400.0, 900.0)
-            .min_inner_size(800.0, 600.0)
-            .center()
-            .build()
             .map_err(|error| error.to_string())
             .and_then(|window| {
                 if let Err(error) = window.set_cookie(cookie) {
@@ -1082,20 +1097,19 @@ impl Supervisor {
             match build_res {
                 Ok(window) => window,
                 Err(error) => {
-                    self.app
-                        .state::<LocalWindowBridgeRegistry>()
-                        .remove(&label);
+                    self.app.state::<LocalWindowBridgeRegistry>().remove(&label);
                     return Err(error);
                 }
             }
         } else {
-            WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
-                .title(format!("Fullmag - {}", self.shared.script.name))
-                .inner_size(1400.0, 900.0)
-                .min_inner_size(800.0, 600.0)
-                .center()
-                .build()
-                .map_err(|error| error.to_string())?
+            crate::desktop_window::build(
+                WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
+                    .on_navigation(navigation)
+                    .title(format!("Fullmag - {}", self.shared.script.name)),
+                &self.app,
+                Some(&label),
+            )
+            .map_err(|error| error.to_string())?
         };
         let shared = self.shared.clone();
         let app = self.app.clone();

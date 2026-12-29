@@ -115,9 +115,26 @@ fn compute_node_refresh_failure(
     }
 }
 
+const SAMPLE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const BACKGROUND_GPU_INTERVAL: Duration = Duration::from_secs(15);
+
+// GPU discovery starts nvidia-smi and may also require bounded NVML probes.
+// Give a healthy GPU inventory a slower cadence, never a fresher timestamp.
+// Slow publications, recoverable failures and owner changes keep the short delay.
+fn compute_node_sample_delay(gpu_host: bool, healthy: bool, elapsed: Duration) -> Duration {
+    if gpu_host && healthy {
+        BACKGROUND_GPU_INTERVAL
+            .saturating_sub(elapsed)
+            .max(SAMPLE_RETRY_INTERVAL)
+    } else {
+        SAMPLE_RETRY_INTERVAL
+    }
+}
+
 struct PublishedComputeNodeSample {
     owner: Arc<HostInventoryOwner>,
     refresh_failure: Option<String>,
+    next_delay: Duration,
 }
 
 type ComputeNodeSampleResult = Result<Option<PublishedComputeNodeSample>>;
@@ -218,18 +235,28 @@ async fn publish_compute_node_sample(
                     || !snapshot.cpu.os_constraints.allowed_logical_cpu_ids.is_available());
             let boot_clock =
                 fullmag_session::compute_node_snapshot::current_boot_clock_sample();
+            let gpu_observed = matches!(
+                &snapshot.gpus,
+                Reported::Available { value } if !value.is_empty()
+            );
+            let refresh_failure = compute_node_refresh_failure(
+                snapshot.freshness_at_with_boot_clock(
+                    chrono::Utc::now(),
+                    boot_clock.as_ref().map(|(boot_id, _)| boot_id.as_str()),
+                    boot_clock.as_ref().map(|(_, ns)| *ns),
+                ),
+                &snapshot.gpus,
+                !policy.gpu_vram_bytes_by_uuid.is_empty(),
+                cpu_pinning_blocked,
+            );
             Ok(Some(PublishedComputeNodeSample {
                 owner: inventory_owner,
-                refresh_failure: compute_node_refresh_failure(
-                    snapshot.freshness_at_with_boot_clock(
-                        chrono::Utc::now(),
-                        boot_clock.as_ref().map(|(boot_id, _)| boot_id.as_str()),
-                        boot_clock.as_ref().map(|(_, ns)| *ns),
-                    ),
-                    &snapshot.gpus,
-                    !policy.gpu_vram_bytes_by_uuid.is_empty(),
-                    cpu_pinning_blocked,
+                next_delay: compute_node_sample_delay(
+                    gpu_observed,
+                    refresh_failure.is_none(),
+                    started.elapsed(),
                 ),
+                refresh_failure,
             }))
         })();
 
@@ -3374,6 +3401,7 @@ fn run_service(path: PathBuf) -> Result<()> {
             )?;
             let mut heartbeat = Instant::now();
             let mut last_compute_node_sample = Instant::now();
+            let mut sample_delay = SAMPLE_RETRY_INTERVAL;
             let mut pending_compute_node_sample: Option<ComputeNodeSampleFuture> = None;
             let mut sample_refresh_failures = SampleRefreshFailures::default();
             let mut admission_deferral = HostAdmissionDeferral::default();
@@ -3386,7 +3414,7 @@ fn run_service(path: PathBuf) -> Result<()> {
             loop {
                 if pending_compute_node_sample.is_none() {
                     children.poll()?;
-                    if last_compute_node_sample.elapsed() >= Duration::from_secs(5) {
+                    if last_compute_node_sample.elapsed() >= sample_delay {
                         if let Some(ledger) = host_ledger.as_ref() {
                             pending_compute_node_sample = Some(Box::pin(
                                 publish_compute_node_sample(
@@ -3452,6 +3480,10 @@ fn run_service(path: PathBuf) -> Result<()> {
                         }
                     };
 
+                    sample_delay = match &sample_result {
+                        Ok(Some(sample)) => sample.next_delay,
+                        _ => SAMPLE_RETRY_INTERVAL,
+                    };
                     match sample_result {
                         Ok(Some(sample)) => {
                             inventory_owner = Some(sample.owner);
@@ -3774,6 +3806,27 @@ mod tests {
         assert_eq!(refresh.recovered(), 4);
         assert_eq!(refresh.recovered(), 0);
         assert_eq!(refresh.failed(), (1, false));
+    }
+
+    #[test]
+    fn background_gpu_refresh_leaves_time_for_recovery_before_expiry() {
+        use fullmag_session::compute_node_snapshot::COMPUTE_NODE_SAMPLE_STALE_AFTER_SECONDS;
+        let fresh = compute_node_sample_delay(true, true, Duration::ZERO);
+        assert_eq!(fresh, Duration::from_secs(15));
+        let expiry = Duration::from_secs(COMPUTE_NODE_SAMPLE_STALE_AFTER_SECONDS as u64);
+        // Keep room for a warm SMI scan (2 s), partition proof (5 s) and publication.
+        assert!(fresh + Duration::from_secs(7) < expiry);
+        assert_eq!(
+            compute_node_sample_delay(true, true, Duration::from_secs(4)),
+            Duration::from_secs(11),
+        );
+        for delay in [
+            compute_node_sample_delay(false, true, Duration::ZERO),
+            compute_node_sample_delay(true, false, Duration::ZERO),
+            compute_node_sample_delay(true, true, expiry),
+        ] {
+            assert_eq!(delay, Duration::from_secs(5));
+        }
     }
 
     #[test]

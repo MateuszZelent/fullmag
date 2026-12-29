@@ -37,9 +37,7 @@ have different revisions and topology.
 
 ### Scientific invariants
 
-A finite-element mesh is not only a visualization asset. It defines the trial/test spaces used by
-exchange, anisotropy, DMI, magnetostatic and dynamic operators. The following conditions are therefore
-part of the numerical contract:
+A finite-element mesh defines the trial and test spaces used by exchange, anisotropy, DMI, magnetostatic and dynamic operators. Check the following properties before solving:
 
 1. Every magnetic volume has an unambiguous region marker and every exterior-air volume has the
    canonical air role.
@@ -60,9 +58,7 @@ For exchange-dominated variation, a useful *starting* scale is the magnetostatic
 \ell_{\mathrm{ex}}=\sqrt{\frac{2A}{\mu_0M_s^2}}.
 ```
 
-Using an element size below roughly one half of the smallest relevant magnetic length scale is a
-common initial choice, not a proof of convergence. Curved boundaries, surface charges, DMI, defects,
-interfaces and through-thickness modes can demand a smaller local size.
+The exchange length compares exchange stiffness $A$ with the magnetostatic scale set by $M_s$ and $\mu_0$. An element size below roughly half the smallest relevant magnetic length is a starting point. Check convergence, especially near curved boundaries, surface charges, defects and interfaces, or when modes vary through the thickness.
 
 For open-boundary magnetostatics, Fullmag's FEM route introduces a scalar potential $u$ on a finite
 computational domain $\Omega=\Omega_m\cup\Omega_a$, where $\Omega_m$ is magnetic material and
@@ -74,10 +70,7 @@ $\Omega_a$ is the exterior airbox. In current-free regions,
 \qquad \mathbf H_d=-\nabla u.
 ```
 
-The infinite exterior is replaced by a finite outer boundary $\Gamma_{out}$ plus a separately
-selected boundary closure. The mesh and boundary condition are distinct: making the airbox larger
-does not itself impose an open boundary, and a Robin condition does not eliminate discretization
-error near the magnet.
+The potential gives the demagnetizing field $\mathbf H_d=-\nabla u$. In air, $\mathbf M=0$. The finite boundary $\Gamma_{out}$ requires a separately selected boundary condition. Increasing the airbox size does not remove discretization error near the magnet.
 
 The exterior mesh should be fine enough at magnetic interfaces to represent surface-charge-driven
 field variation and may grow toward $\Gamma_{out}$. If $h_0$ is the near-interface size and $r>1$ a
@@ -88,7 +81,7 @@ geometric grading ratio, a conceptual layer sequence is
 h_j=\min(h_{far},h_0 r^j).
 ```
 
-The outer-boundary distance and exterior mesh size require independent convergence studies.
+In this size sequence, $h_0$ is the target at the interface, $r$ is the growth factor, and $h_{far}$ caps the size. Check the outer distance and exterior mesh size independently.
 
 ## Selection guide
 
@@ -249,7 +242,7 @@ sampling fixed. Let $Q_h$ denote the observable for characteristic size $h$. Rep
 \qquad \rho>1,
 ```
 
-with a documented scale for observables that can cross zero. For dynamics, compare resonance
+Here $\rho$ is the refinement ratio. Choose a positive scale $Q_{\mathrm{scale}}$ for observables that can cross zero. For dynamics, compare resonance
 frequency, linewidth and mode profile; for relaxation, compare total energy and texture; for demag,
 compare field/energy and verify that moving the outer boundary does not change the result beyond the
 chosen tolerance.

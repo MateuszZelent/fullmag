@@ -42,6 +42,8 @@ request, a travelling-wave phase across a two-dimensional FEM cross-section.
 \qquad \mathbf m(\tau+2\pi)=\mathbf m(\tau).
 ```
 
+The phase $\tau=\omega t$ runs through $2\pi$ over one period. With zero damping, the effective field drives precession. The unit-length and periodicity conditions constrain the magnetization throughout the orbit.
+
 The amplitude is fixed by the spin action. If `action_target_j_s` is omitted, the stage takes the
 action of the projected seed orbit.
 
@@ -53,9 +55,9 @@ action of the projected seed orbit.
 \delta\bigl(\overline{\mathcal E}-\omega\mathcal I\bigr)=0.
 ```
 
-The solver represents the orbit with a finite Fourier series and reconstructs unit magnetization
-through a spherical chart. It checks the full LLG residual on an independent phase grid. A small
-projected residual alone does not certify an orbit.
+The chart coordinates $Q_{j1}$ and $Q_{j2}$ describe the orbit at node $j$. A prime denotes differentiation with respect to $\tau$. The spin weight $s_j$ converts the enclosed chart area to action. The variation of period-averaged energy minus $\omega$ times the action gives the stationary-orbit condition.
+
+The solver represents the orbit with a finite Fourier series and reconstructs unit magnetization in a spherical coordinate chart. It checks the full LLG residual on an independent phase grid because a small projected residual can conceal errors outside the retained harmonics.
 
 ### Driven periodic response
 
@@ -74,6 +76,8 @@ field phase fixes the response phase, so the amplitude is not constrained by a s
 \mathbf m(t+1/f)&=\mathbf m(t),\qquad |\mathbf m|=1.
 \end{aligned}
 ```
+
+The static field depends on the evolving magnetization. The cosine and sine amplitudes specify the applied RF field and $\phi$ fixes its phase. The period is $1/f$, so the solution repeats after each drive cycle.
 
 `add_nonlinear_frequency_response` follows the branch between `frequency_start_hz` and
 `frequency_stop_hz` with pseudo-arclength continuation. The endpoints may be given in either order;
@@ -97,6 +101,8 @@ angle and frequency initialize the iteration.
 \qquad \mathbf m(\tau+2\pi)=\mathbf m(\tau),\quad |\mathbf m|=1.
 ```
 
+The additional rate $\boldsymbol\tau_J$ represents the current-induced spin torque after Gilbert conversion. The angular frequency $\omega$ is unknown. A phase condition removes the freedom to shift the time origin.
+
 The spin torque $\boldsymbol\tau_J$ already includes the Gilbert conversion.
 The solver checks all three components of the
 Landau–Lifshitz–Gilbert–Slonczewski (LLGS) equation on a separate phase grid.
@@ -118,6 +124,8 @@ spin torque at the point's fixed current.
 \qquad
 \rho=e^{\mu T},\quad T=2\pi/\omega_p.
 ```
+
+The perturbation $\boldsymbol\eta$ evolves under the linearized, time-periodic operator $A(t)$. The truncated Fourier expansion describes its periodic part. The exponent $\mu$ gives growth and phase change per unit time, and the multiplier $\rho$ gives the change over one orbit period $T$.
 
 A resolved multiplier with $|\rho|>1$ indicates a linearly growing perturbation. `modulation_q_grid` selects
 spatial Bloch sectors. For a travelling-wave orbit, the carrier wave number and modulation wave

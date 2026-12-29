@@ -742,6 +742,16 @@ describe("control-room design styles", () => {
     expect(startCss).toMatch(/\.fm-start-status\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;/);
   });
 
+  it("keeps fm-instance-tabs directly adjacent to fm-instance-stage with zero top-shell banners above the app bar", () => {
+    const workspaceShellSource = readAppFile("src/kernel/layout/WorkspaceShell.tsx");
+    expect(workspaceShellSource).not.toContain("ScriptImportBanner");
+    expect(workspaceShellSource).toMatch(
+      /\{embedded \? null : <InstanceTabStrip \/>\}\s*<div className="fm-instance-stage">/,
+    );
+    const appMenuBarSource = readAppFile("src/kernel/layout/AppMenuBar.tsx");
+    expect(appMenuBarSource).toContain("<ScriptImportNoticeControl />");
+  });
+
   it("prevents MicroLab compute hub master overflow and inspector scroll body collapse", () => {
     const microlabCss = readAppFile("src/design/styles/microlab.css");
 

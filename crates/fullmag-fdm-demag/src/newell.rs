@@ -516,7 +516,7 @@ fn asymptotic_nxy(x: f64, y: f64, z: f64, vol: f64) -> f64 {
     -3.0 * x * y / (4.0 * PI * r5) * vol
 }
 
-/// Default asymptotic distance threshold in cell radii (matching Boris default).
+/// Near-field table extent in cells, also the 3D cutoff in maximum cell widths.
 const ASYMPTOTIC_DISTANCE: usize = 40;
 
 // ---------------------------------------------------------------------------
@@ -800,23 +800,16 @@ pub fn compute_newell_kernels_with_fft_shape(
     // Compute one first-octant tensor before placing it into the padded grid.
     let compute_tensor = |i: usize, j: usize, k: usize| {
         let (nxx, nyy, nzz, nxy, nxz, nyz);
-        let dist2 = i * i + j * j + k * k;
-        // The 2D multilayer lane is small enough to retain the exact
-        // double-volume Newell integral for every in-plane lag.  This keeps
-        // the published CPU reference compatible with an independent exact
-        // oracle even when a padded FFT grid extends beyond 40 cells.  The
-        // point-dipole shortcut remains available for genuinely 3D grids,
-        // where the full tensor volume can be materially larger.
-        let use_asymptotic = nz > 1
-            && (i >= ASYMPTOTIC_DISTANCE
-                || j >= ASYMPTOTIC_DISTANCE
-                || k >= ASYMPTOTIC_DISTANCE
-                || dist2 >= ASYMPTOTIC_DISTANCE * ASYMPTOTIC_DISTANCE);
+        let x = i as f64 * dx;
+        let y = j as f64 * dy;
+        let z = k as f64 * dz;
+        // Match the shifted kernel. The f/g table limits are index bounds,
+        // not a physical far-field criterion for anisotropic 3D cells.
+        let far_field_radius = ASYMPTOTIC_DISTANCE as f64 * dx.max(dy).max(dz);
+        let use_asymptotic = x * x + y * y + z * z >= far_field_radius * far_field_radius;
 
         if nz == 1 {
-            let x = i as f64 * dx;
-            let y = j as f64 * dy;
-            let z = k as f64 * dz;
+            // Retain the exact 2D integral even outside the f/g table.
             let cell = [dx, dy, dz];
             nxx = corner_sum_exact(x, y, z, cell, cell, newell_f);
             nyy = corner_sum_exact(x, y, z, cell, cell, |x, y, z| newell_f(y, x, z));
@@ -825,9 +818,6 @@ pub fn compute_newell_kernels_with_fft_shape(
             nxz = corner_sum_exact(x, y, z, cell, cell, |x, y, z| newell_g(x, z, y));
             nyz = corner_sum_exact(x, y, z, cell, cell, |x, y, z| newell_g(y, z, x));
         } else if use_asymptotic {
-            let x = i as f64 * dx;
-            let y = j as f64 * dy;
-            let z = k as f64 * dz;
             let vol = dx * dy * dz;
             nxx = asymptotic_nxx(x, y, z, vol);
             nyy = asymptotic_nxx(y, x, z, vol);
@@ -843,15 +833,12 @@ pub fn compute_newell_kernels_with_fft_shape(
             nxz = ldia(i, j, k, &g_vals_xz, fsx, fsy, dx, dz, dy);
             nyz = ldia(i, j, k, &g_vals_yz, fsx, fsy, dy, dz, dx);
         } else {
-            let x = i as f64 * dx;
-            let y = j as f64 * dy;
-            let z = k as f64 * dz;
             nxx = ldia_direct(x, y, z, dx, dy, dz, newell_f);
-            nyy = ldia_direct(x, y, z, dy, dx, dz, |x, y, z| newell_f(y, x, z));
-            nzz = ldia_direct(x, y, z, dz, dy, dx, |x, y, z| newell_f(z, y, x));
+            nyy = ldia_direct(x, y, z, dx, dy, dz, |x, y, z| newell_f(y, x, z));
+            nzz = ldia_direct(x, y, z, dx, dy, dz, |x, y, z| newell_f(z, y, x));
             nxy = ldia_direct(x, y, z, dx, dy, dz, newell_g);
-            nxz = ldia_direct(x, y, z, dx, dz, dy, |x, y, z| newell_g(x, z, y));
-            nyz = ldia_direct(x, y, z, dy, dz, dx, |x, y, z| newell_g(y, z, x));
+            nxz = ldia_direct(x, y, z, dx, dy, dz, |x, y, z| newell_g(x, z, y));
+            nyz = ldia_direct(x, y, z, dx, dy, dz, |x, y, z| newell_g(y, z, x));
         }
 
         [nxx, nyy, nzz, nxy, nxz, nyz]

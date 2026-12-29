@@ -38,6 +38,16 @@ sys.path.insert(0, str(REPO_ROOT / "packages" / "fullmag-py" / "src"))
 
 import fullmag as fm  # noqa: E402
 
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
+if __package__:
+    from ._mechanical_run_evidence import require_single_coupled_step
+else:
+    from _mechanical_run_evidence import require_single_coupled_step
+
 CLI_BIN = os.environ.get("FULLMAG_CLI_BIN", "/opt/fullmag/package/bin/fullmag-bin")
 GATE_ID = "G4"
 MU0 = 4.0 * math.pi * 1.0e-7
@@ -196,7 +206,7 @@ def load_field(out_dir: Path, name: str, *, index: int = -1) -> np.ndarray:
             idx = index if index >= 0 else n_frames + index
             default_cc = 6 if name in ("eps", "sigma") else 3
             cc = int(zattrs.get("component_count", default_cc))
-            arr = np.frombuffer((fdir / f"{idx}.0").read_bytes(), dtype="<f8")
+            arr = zarr_row(fdir, idx)
             return arr.reshape(-1) if cc == 1 else arr.reshape(-1, cc)
     raise AssertionError(f"Missing field {name!r} in {out_dir}")
 
@@ -403,6 +413,7 @@ def _eval_equilibrium_strain_and_frozen_gap(
     )
     out0 = work_dir / f"g4_eq_{tag}.zarr"
     sum0, out0 = run_problem_direct(ir0, until_s=dt, out_dir=out0)
+    require_single_coupled_step(out0, sum0, dt)
     lane0, receipt0 = extract_lane_and_receipt(out0, sum0)
     sha0 = zarr_tree_sha256(out0)
     eps0_arr = load_field(out0, "eps", index=-1)  # tensor components [xx, yy, zz, yz, xz, xy]
@@ -413,33 +424,10 @@ def _eval_equilibrium_strain_and_frozen_gap(
         dtype=np.float64,
     )
 
-    # Step 2: Frozen-lattice dynamic stiffness matrix N_ab = -d(H_eff . e_a)/d(theta_b) at frozen u0 (eps = eps0)
-    # Use small transverse perturbations m = normalize(m0 + eps_m * e_a) with prescribed_strain = eps0 AND same anisotropy_reference!
-    # Wait: include exact Kc1_eff = delta_Kc1_ms when anisotropy_reference="stress_free" via fullmag-bin's own stress_free handling!
-    # We run with mechanics="prescribed_strain" + exact eps0 from Step 1 — Wait: does prescribed_strain apply delta_Kc1_ms?
-    # Better: freeze u0 directly by prescribing u(boundary) = eps0 * x OR run quasistatic with frozen-u? Even cleaner:
-    # In elastodynamics with dt = 1e-22s, u(t=0) = u0 is frozen to 1e-22s (du ~ O(dt^2) ~ 1e-44)!
-    # Wait: even simpler & exact to 1e-12: prescribe u(x) = eps0 @ x via `mechanics="prescribed_strain"` (Wait: does
-    # prescribed_strain include anisotropy_reference="stress_free" delta_Kc1_ms? Let's test BOTH!).
-    # Actually, on FDM/FEM with `mechanics="quasistatic"` where ALL 6 faces are clamped to exact affine u0,
-    # Wait: prescribed_displacement is face-uniform. Instead, in `elastodynamics` at t=0, u starts at 0.
-    # For a uniform single-crystal block with uniform m = m0 + eps_m*e_a and uniform frozen strain eps0:
-    # We evaluate H_eff directly in fullmag-bin using `Magnetoelastic(B1, B2, strain=eps0_voigt)` (prescribed_strain!)
-    # PLUS the exact solver's `delta_Kc1_ms` from `anisotropy_reference="stress_free"`!
-    # WAIT: let's check if fullmag-bin `quasistatic` at m0 vs m0 + eps_m*e_a with `clamped` on ALL 6 faces freezes u=0!
-    # Even better: we can get H_eff(m0 + eps_m*e_a, eps0) directly from the solver's `run-problem-json-direct` with
-    # `anisotropy_reference=anisotropy_reference` AND `static_strain` (pre-strain) + clamped 6 faces!
+    # Hold the measured strain fixed across both tangent perturbations.
+    # Reuse the planned stress-free anisotropy correction exactly once.
     e1, e2 = _ortho_basis(m0)
     eps_m = 1.0e-5
-    # Verify whether prescribed_strain + cubic Kc1_eff matches stress_free/clamped directly via solver's own plan!
-    # Even better: evaluate H_eff via `study.magnetoelastic` + `static_strain` with ALL 6 faces clamped (u = 0 -> total strain = static_strain = eps0!)
-    # Let's use `study.mechanics` with `prescribed_strain` (or `static_strain` on `Elasticity` + 6-face clamped quasistatic -> u=0, eps_tot = eps0, AND exact stress_free delta_Kc1_ms applied by the solver itself!).
-    # Wait: check `Elasticity(..., prestrain=...)` or `MagnetoelasticCoupling` + `Kc1`! Let's check exact `delta_Kc1_ms`:
-    # In `0710 §2.4`, `stress_free` adds `delta_Kc1_ms = B1^2/(C11-C12) - B2^2/(2*C44)` to cubic anisotropy Kc1!
-    # Let's check using `anisotropy_reference` directly on `study.stages.add_run(dt, mechanics="prescribed_strain", ...)` or
-    # `study.magnetoelastic(B1=..., B2=..., strain=eps0_voigt)` + exact solver `delta_kc1_ms`!
-    # Better yet: on a uniform cube with `prescribed_strain = eps0_voigt`, we get H_mel(m, eps0) DIRECTLY from fullmag-bin,
-    # AND from Step 1's own `plan-problem-json` we read the solver's ACTUAL planned `delta_kc1_ms_j_m3`!
     ir0_path = work_dir / f"g4_eq_{tag}.plan_in.json"
     ir0_path.write_text(json.dumps(ir0), encoding="utf-8")
     plan_proc = subprocess.run(
@@ -488,7 +476,8 @@ def _eval_equilibrium_strain_and_frozen_gap(
             ir_f, stage_id=f"g4_frz_{tag}_{subtag}", fields=("H_eff",), scalars=("E_total",), every_s=dt
         )
         out_f = work_dir / f"g4_frz_{tag}_{subtag}.zarr"
-        run_problem_direct(ir_f, until_s=dt, out_dir=out_f)
+        summary_f, out_f = run_problem_direct(ir_f, until_s=dt, out_dir=out_f)
+        require_single_coupled_step(out_f, summary_f, dt)
         h_arr = load_field(out_f, "H_eff", index=-1)
         return np.mean(h_arr, axis=0)
 
@@ -587,7 +576,7 @@ def _verify_demag_disabled_uniform_cube_td_fmr(work_dir: Path) -> dict[str, Any]
         mx_t = np.zeros(n_fr)
         my_t = np.zeros(n_fr)
         for i in range(n_fr):
-            v = np.frombuffer((fdir / f"{i}.0").read_bytes(), dtype="<f8").reshape(-1, 3)
+            v = zarr_row(fdir, i).reshape(-1, 3)
             mx_t[i] = float(np.mean(v[:, 0]))
             my_t[i] = float(np.mean(v[:, 1]))
         ts = np.arange(n_fr) * save_dt
@@ -666,6 +655,7 @@ def _verify_live_bidirectional_delta_kc1_ms_5_lanes(work_dir: Path) -> list[dict
         )
         out = work_dir / f"g4_live_{label}_{ref_mode}.zarr"
         summary, out = run_problem_direct(ir, until_s=dt, out_dir=out, extra_env=extra_env)
+        require_single_coupled_step(out, summary, dt)
         lane, receipt = extract_lane_and_receipt(out, summary)
         sha = zarr_tree_sha256(out)
         h_mean = np.mean(load_field(out, "H_eff", index=-1), axis=0)

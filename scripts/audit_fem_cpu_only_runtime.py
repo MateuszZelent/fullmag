@@ -23,10 +23,6 @@ RECIPE_NAMES = (
     "verify-fem-oersted-oef2-cpu-contract",
 )
 
-PLAN_RELATIVE_PATH = Path(
-    "docs/superpowers/plans/2026-07-16-fem-oersted-conservative-current-direct-and-mixed.md"
-)
-
 
 class AuditViolation(ValueError):
     """Raised when evidence does not prove a CPU-only FEM runtime."""
@@ -143,17 +139,15 @@ def audit_repository_contract(root: Path) -> dict[str, object]:
     justfile_path = root / "justfile"
     compose_path = root / "compose.yaml"
     dockerfile_path = root / "docker/fem-cpu/Dockerfile"
-    plan_path = root / PLAN_RELATIVE_PATH
     runner_path = root / "scripts/run_fem_cpu_only_contract.sh"
     fem_cmake_path = root / "backends/fem/CMakeLists.txt"
-    for path in (justfile_path, compose_path, dockerfile_path, plan_path,
+    for path in (justfile_path, compose_path, dockerfile_path,
                  runner_path, fem_cmake_path):
         _require(path.is_file(), f"required CPU-only contract file is missing: {path}")
 
     justfile = justfile_path.read_text(encoding="utf-8")
     compose = compose_path.read_text(encoding="utf-8")
     dockerfile = dockerfile_path.read_text(encoding="utf-8")
-    plan = plan_path.read_text(encoding="utf-8")
     runner = runner_path.read_text(encoding="utf-8")
     fem_cmake = fem_cmake_path.read_text(encoding="utf-8")
 
@@ -248,16 +242,6 @@ def audit_repository_contract(root: Path) -> dict[str, object]:
         "OE-T0 exact-rank build requires the managed Boost.Multiprecision headers",
     )
 
-    forbidden_plan_patterns = (
-        r"verify-fem-(steady-transport|time-domain)-native-contract",
-        r"fem-gpu",
-        r"gpu[-_ ]profile",
-    )
-    _require(
-        not any(re.search(pattern, plan, flags=re.IGNORECASE) for pattern in forbidden_plan_patterns),
-        "Oersted implementation plan references a forbidden GPU-backed verification lane",
-    )
-
     for token in (
         "FULLMAG_OET0_DISABLE_MPI=1",
         "-fsanitize=thread",
@@ -291,7 +275,6 @@ def audit_repository_contract(root: Path) -> dict[str, object]:
             "justfile": _sha256(justfile_path),
             "compose": _sha256(compose_path),
             "dockerfile": _sha256(dockerfile_path),
-            "plan": _sha256(plan_path),
             "runner": _sha256(runner_path),
             "fem_cmake": _sha256(fem_cmake_path),
         },

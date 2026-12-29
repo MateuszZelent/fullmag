@@ -699,8 +699,55 @@ def test_study_stages_add_frequency_response_localized_rf_and_script_export() ->
         rendered = render_loaded_problem_as_script(loaded)
         assert "fm.SpatialRfProfile.gaussian_spot(" in rendered
         assert "sigma_m=" in rendered
+
+        # Verify full builder/SceneDocument -> script_builder & direct_problem round-trip.
+        from fullmag.runtime.scene_document import build_scene_document_from_builder
+        from fullmag.runtime.script_builder import (
+            export_builder_draft,
+            materialize_loaded_problem,
+            render_scene_document_as_script,
+        )
+
+        draft = export_builder_draft(loaded)
+        scene_doc = build_scene_document_from_builder(draft)
+        rendered_scene = render_scene_document_as_script(scene_doc)
+        assert "fm.SpatialRfProfile.gaussian_spot(" in rendered_scene
+        rebuilt = materialize_loaded_problem(scene_doc, lightweight_assets=True)
+        assert len(rebuilt.stages) == 1
+        rebuilt_ir = rebuilt.stages[0].problem.to_ir(include_geometry_assets=False)
+        assert rebuilt_ir["study"]["excitation"]["spatial_profile"] == spot.to_ir()
     finally:
         fm.reset()
+
+
+def test_frequency_response_rejects_zero_and_conflicting_excitations() -> None:
+    with pytest.raises(ValueError, match="non-zero"):
+        fm.FrequencyResponse(
+            outputs=(fm.SaveResponse("susceptibility_tensor"),),
+            frequencies_hz=(1.0e9,),
+            excitation_field_au_per_m=(0.0, 0.0, 0.0),
+        )
+    with pytest.raises(ValueError, match="non-zero"):
+        fm.FrequencyResponse(
+            outputs=(fm.SaveResponse("susceptibility_tensor"),),
+            frequencies_hz=(1.0e9,),
+            excitation_field_t=(0.0, 0.0, 0.0),
+        )
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        fm.FrequencyResponse(
+            outputs=(fm.SaveResponse("susceptibility_tensor"),),
+            frequencies_hz=(1.0e9,),
+            excitation_field_au_per_m=(0.0, 10.0, 0.0),
+            excitation_field_t=(1.0e-5, 0.0, 0.0),
+        )
+    # Elastic-only (include_mechanics=True) must still allow zero magnetic excitation.
+    elastic_fr = fm.FrequencyResponse(
+        outputs=(fm.SaveResponse("u_complex"),),
+        frequencies_hz=(1.0e9,),
+        excitation_field_au_per_m=(0.0, 0.0, 0.0),
+        include_mechanics=True,
+    )
+    assert elastic_fr.excitation_field_au_per_m == (0.0, 0.0, 0.0)
 
 
 def test_audit_oracles_macrospin_rf_and_400nm_exchange_strip_selection_rule() -> None:

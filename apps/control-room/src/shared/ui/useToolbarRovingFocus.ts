@@ -18,6 +18,8 @@ export interface ToolbarRovingFocusOptions {
   /** CSS selector for items that participate in the single tab stop. */
   itemSelector?: string;
   orientation?: "horizontal" | "vertical";
+  /** Mirror a horizontal focusgroup in RTL when providing its keyboard fallback. */
+  followTextDirection?: boolean;
   /** Values that change the rendered item set; re-normalizes tab stops. */
   deps?: DependencyList;
 }
@@ -42,6 +44,7 @@ export function useToolbarRovingFocus<T extends HTMLElement = HTMLDivElement>(
   {
     itemSelector = DEFAULT_TOOLBAR_ITEM_SELECTOR,
     orientation = "horizontal",
+    followTextDirection = false,
     deps = [],
   }: ToolbarRovingFocusOptions = {},
 ): (event: ReactKeyboardEvent<T>) => void {
@@ -74,8 +77,10 @@ export function useToolbarRovingFocus<T extends HTMLElement = HTMLDivElement>(
       const currentIndex = items.findIndex((item) => item === target || item.contains(target));
       if (currentIndex < 0) return;
 
-      const next = orientation === "vertical" ? "ArrowDown" : "ArrowRight";
-      const previous = orientation === "vertical" ? "ArrowUp" : "ArrowLeft";
+      const rtl = followTextDirection && orientation === "horizontal"
+        && window.getComputedStyle(event.currentTarget).direction === "rtl";
+      const next = orientation === "vertical" ? "ArrowDown" : rtl ? "ArrowLeft" : "ArrowRight";
+      const previous = orientation === "vertical" ? "ArrowUp" : rtl ? "ArrowRight" : "ArrowLeft";
       let nextIndex: number | undefined;
       if (event.key === next) nextIndex = (currentIndex + 1) % items.length;
       else if (event.key === previous) nextIndex = (currentIndex - 1 + items.length) % items.length;
@@ -89,7 +94,7 @@ export function useToolbarRovingFocus<T extends HTMLElement = HTMLDivElement>(
       });
       items[nextIndex]?.focus();
     },
-    [itemSelector, orientation],
+    [followTextDirection, itemSelector, orientation],
   );
 
   return onKeyDown;

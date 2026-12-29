@@ -56,6 +56,17 @@ zakończenia solvera.
   Zmiana samej wartości nie zmienia wybranego backendu, urządzenia ani
   fizyki `ProblemIR`.
 
+### Częstotliwość przeglądania kolejki przy zajętych slotach
+
+Harmonogram obliczeń przegląda rejestr i kolejkę raz na sekundę, gdy własne
+workery zajmują wszystkie skonfigurowane sloty, a poprzednie uzgodnienie
+stanu się powiodło. Zakończenie workera i rozpoczęcie wygaszania uruchamiają
+przegląd od razu. Przy wolnym slocie, odroczonym uzgodnieniu lub oczekiwaniu
+na rozliczenie workera harmonogram sprawdza kolejkę częściej. W pełnej puli
+cykliczny przegląd obejmuje też uzgodnienie anulowań i zwolnionych rezerwacji.
+Nadzorcy obsługują polecenia Stop i sygnały heartbeat działających workerów
+we własnym cyklu.
+
 ## Weryfikacja
 
 - Adapter migracyjny zachowuje legacy payload i wyprowadza dodatni horyzont.
@@ -382,6 +393,30 @@ częściowego Submit ani zwalniania niepotwierdzonego ownera. Ta zmiana budżetu
 operacyjnego nie pomija sprawdzeń, nie zwiększa limitów bajtów/plików i nie
 zmienia kwalifikacji naukowej ani istniejących manifestów. Rzeczywisty API
 musi zostać przebudowany i osobno zweryfikowany po zmianie źródeł.
+#### Bieg nie zapisuje środowiska Pythona
+
+Python wraz z pakietami jest wymaganiem instalacyjnym Fullmaga i pochodzi
+ze wspólnej instalacji systemowej (decyzja właściciela z 2026-12-23). Ścieżka
+`Solve` publikuje manifest `fullmag.script-source-capture.v3`. Zapisuje on
+skrypt wejściowy i faktycznie odczytane lokalne zależności jako osobne obiekty.
+Plików CPython, NumPy ani Fullmaga nie zapisuje.
+
+Pole `runtime` manifestu podaje wersję Pythona i NumPy, skrót pliku
+interpretera, skrót drzewa źródeł Fullmaga i łączny rozmiar środowiska.
+`inventory_sha256` nadal obejmuje pełny inwentarz z chwili przechwycenia.
+Czytnik odrzuca manifest `v3` z rekordem środowiska. Kontrole wykonywane
+w trakcie przechwycenia (audyt odczytów, post-inwentarz, rewalidacja)
+pozostają bez zmian.
+
+Konsekwencja: z samego biegu nie da się odtworzyć bajtów środowiska. Do
+powtórzenia potrzebna jest instalacja o zapisanych wersjach i skrótach.
+Kopie z wcześniejszych biegów nie były nigdy uruchamiane. Służyły tylko
+do ponownego sprawdzenia własnych skrótów.
+
+Czytnik nadal odczytuje manifesty `v1` (osobne obiekty) i `v2` (pakiety
+środowiska) wraz z pełną weryfikacją bajtów. Backend sprzed obsługi `v3`
+nie może odczytywać biegów zapisanych w nowym formacie.
+
 Limity: source 8 MiB, runtime 128 MiB, plik 32 MiB, 8192 rekordow;
 16 MiB dotyczy metadanych pipeline. Profil id/version jest wiazany raz,
 a materialized identity pozostaje w `study_problem_catalog.v3`.

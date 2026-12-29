@@ -1093,5 +1093,9 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
     assert.match(updatePs1, /Wait-Process\b/);
     assert.match(updatePs1, /run-server\.ps1/);
     assert.match(updatePs1, /Switch-HubBuild\s+-RootPath\s+\$DataRoot/);
+    assert.match(updatePs1, /function\s+Resolve-HubDepsRoot\b/);
+    assert.match(updatePs1, /function\s+Ensure-HubDependencies\b/);
+    assert.match(updatePs1, /function\s+Invoke-HubDepsAndStagingPrune\b/);
+    assert.match(updatePs1, /hub-deps-cache\.mjs/);
   });
 });

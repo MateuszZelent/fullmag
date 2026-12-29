@@ -9,15 +9,14 @@ owner: fullmag-public-docs
 (public-docs-physics-interactions-oersted-field-root)=
 # Oersted field
 
-Fullmag exposes two physically and numerically distinct Oersted-field families:
+Fullmag provides two Oersted-field models.
 
 1. `OerstedCylinder`: an analytic infinite cylindrical conductor with prescribed current.
 2. `OerstedField(source=...)`: a field derived from a named `CurrentTransport` source—either a
    prescribed current density lowered onto a conductor geometry or a solved steady/coupled charge
    transport field with an explicit circuit-closure contract.
 
-They are distinct physical models with distinct planner resolutions and capability boundaries and
-must not share one undifferentiated capability status.
+The planner resolves each model according to its current source and the selected solver.
 
 (physics-oersted-field-problem-statement)=
 ## Physical problem
@@ -62,6 +61,8 @@ current density inside radius $R$,
 \end{cases}
 ```
 
+Inside the wire the field grows linearly with distance from its axis. Outside, it decreases as $1/\rho$. The azimuthal direction follows the right-hand rule for the signed current.
+
 At $\rho=0$, the field is zero by continuity. The model assumes an infinitely long straight
 conductor and does not include end effects or a return path.
 
@@ -82,6 +83,8 @@ A direct Biot–Savart realization is
 \,\mathrm dV'.
 ```
 
+The integral sums the field from each current-carrying volume element. The cross product gives the direction at the observation point $\mathbf x$.
+
 There is no $\mu_0$ in this expression for $\mathbf H$;
 $\mathbf B_{\mathrm{oe}}=\mu_0\mathbf H_{\mathrm{oe}}$ in vacuum. On finite-difference grids,
 discrete general-conductor Biot–Savart midpoint summation regularizes self-cell contributions using
@@ -99,6 +102,8 @@ saddle-point vector-potential formulation (`OE-F2`):
 \qquad
 \mathbf H_{\mathrm{oe}} = \mu_0^{-1}\nabla\times\mathbf A .
 ```
+
+The vector potential $\mathbf A$ gives the field through its curl. The scalar multiplier $p$ enforces the Coulomb gauge in the weak formulation.
 
 Here $p\in H^1_0$ is the Coulomb-gauge Lagrange multiplier enforcing $\nabla\cdot\mathbf A=0$ in
 weak form. Because a local two-electrode current bar is not automatically a globally closed source

@@ -13,9 +13,11 @@ import {
   type InspectorPanelProps,
   type InspectorSpec,
 } from "@/modules/inspector/shared";
-import { resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
+import { currentQualityGeneration, resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
+import { MESHING_SHARED_DOMAIN_MANIFEST_PATH } from "@/kernel/api/apiPaths";
 import {
   normalizeMeshQualityStatistics,
+  normalizeMeshGeometryDiagnostics,
   type MeshQualityMetric,
   type MeshQualityStatistics,
   type MeshWorstElement,
@@ -23,11 +25,12 @@ import {
 
 import {
   MeshQualityStatisticsSpecView,
+  MeshGeometryDiagnosticsView,
   QualityGatesSpecView,
   sanitizeMeshDisplayText,
 } from "../../panels/mesh-details/MeshQualityAndHistorySpecViews";
-import { resolveMixedCertificateQualityPresentation } from "../../panels/mesh-details/MeshQualityGatesSection.model";
-import { resolveCurrentMixedCertificateQualityPresentation } from "../../panels/mesh-details/useMeshDetailsModel";
+import { quadraticQualityNotice, resolveMixedCertificateQualityPresentation } from "../../panels/mesh-details/MeshQualityGatesSection.model";
+import { resolveCurrentMixedCertificateQualityPresentation, useMeshDetailsRuntimeStatus } from "../../panels/mesh-details/useMeshDetailsModel";
 import type { MeshSizeDistributionHoverBin } from "../../panels/MeshQualityChart";
 import { emitMeshSizeHistogramHover } from "../../panels/meshSizeHistogramHover";
 import {
@@ -101,6 +104,7 @@ function adaptQualityGatesStatisticsFallback(
   if (metrics.length === 0) return normalized;
   const meanEdge = asNumber(statsRec.mean_edge_length_m);
   return {
+    generationId: normalized?.generationId ?? null,
     edgeLength:
       meanEdge !== null
         ? { max: null, mean: meanEdge, min: null, std: null }
@@ -126,9 +130,8 @@ export function MeshQualityInspectorSpecPanel({
   const kernel = useKernel();
   const sessionScopeKey =
     sessionRequestScopeKey(sessionStatusHooks.useSessionResourceIdentity()) ?? undefined;
-  const currentMeshRevision = sessionStatusHooks.useSessionStatusSelector(
-    (s) => s.data?.resources?.mesh_revision ?? null,
-  );
+  const runtimeStatus = useMeshDetailsRuntimeStatus();
+  const currentMeshRevision = runtimeStatus?.resources.mesh_revision ?? null;
 
   const qualityGatesRes =
     geometryLifecycleResources.useMeshSharedDomainQualityGatesResource();
@@ -141,6 +144,9 @@ export function MeshQualityInspectorSpecPanel({
   const baseline = useMemo<MeshQualityDraft>(() => ({ metric: "all" }), []);
 
   const rawData = asRecord(qualityGatesRes.data);
+  const quadraticNotice = quadraticQualityNotice(
+    rawData, currentMeshRevision, qualityGatesRes.status === "ready" && !qualityGatesRes.refreshError,
+  );
   const mixedCertificate = useMemo(() => {
     if (rawData && Object.hasOwn(rawData, "revision")) {
       return resolveCurrentMixedCertificateQualityPresentation({
@@ -155,7 +161,8 @@ export function MeshQualityInspectorSpecPanel({
   }, [currentMeshRevision, qualityGatesRes.data, qualityGatesRes.status, rawData]);
 
   const checks = useMemo(() => {
-    const gatesObj = asRecord(rawData?.gates);
+    const gates = asRecord(rawData?.gates);
+    const gatesObj = gates?.geometry_order === 2 ? asRecord(gates.corner_gates) : gates;
     const rawChecks = Array.isArray(gatesObj?.checks) ? gatesObj.checks : [];
     return rawChecks.map((entry, index) => {
       const c = asRecord(entry) ?? {};
@@ -174,25 +181,33 @@ export function MeshQualityInspectorSpecPanel({
     });
   }, [rawData?.gates]);
 
+  const currentManifest = manifestRes.status === "ready" && !manifestRes.refreshError ? manifestRes.data : null;
+  const currentGeneration = currentQualityGeneration(runtimeStatus, currentManifest);
+  const primarySource =
+    asRecord(asRecord(semanticsRes.data)?.mesh_build_diagnostics)?.mesh_statistics ??
+    asRecord(asRecord(sharedReportRes.data)?.report)?.mesh_statistics ??
+    asRecord(sharedQualityRes.data)?.quality ??
+    null;
+  const geometry = useMemo(
+    () => normalizeMeshGeometryDiagnostics(primarySource, currentGeneration),
+    [primarySource, currentGeneration],
+  );
+
   const qualityStatistics = useMemo<MeshQualityStatistics | null>(() => {
-    const primarySource =
-      asRecord(asRecord(semanticsRes.data)?.mesh_build_diagnostics)?.mesh_statistics ??
-      asRecord(asRecord(sharedReportRes.data)?.report)?.mesh_statistics ??
-      asRecord(sharedQualityRes.data)?.quality ??
-      null;
     const normalizedPrimary = normalizeMeshQualityStatistics(primarySource);
-    if (normalizedPrimary && normalizedPrimary.metrics.length > 0) {
+    if (normalizedPrimary && (normalizedPrimary.metrics.length > 0 ||
+        normalizedPrimary.sizeDistributions.length > 0)) {
       return normalizedPrimary;
     }
     return (
       adaptQualityGatesStatisticsFallback(asRecord(rawData?.statistics)) ??
       normalizedPrimary
     );
-  }, [rawData?.statistics, semanticsRes.data, sharedQualityRes.data, sharedReportRes.data]);
+  }, [rawData?.statistics, primarySource]);
 
   const refinementState = useMemo(
-    () => resolveMeshQualityRefinementState(qualityStatistics),
-    [qualityStatistics],
+    () => resolveMeshQualityRefinementState(qualityStatistics, currentGeneration),
+    [qualityStatistics, currentGeneration],
   );
 
   useEffect(() => {
@@ -245,7 +260,7 @@ export function MeshQualityInspectorSpecPanel({
             artifactId: manifestRes.data?.mesh_id ?? null,
             centroid: element.centroid,
             elementIndex: element.elementIndex,
-            generationId: manifestRes.data?.generation_id ?? null,
+            generationId: qualityStatistics?.generationId ?? null,
             kind: "mesh.quality.element",
             meshRevision: asNumber(summaryRes.data?.revision),
             metric: "gamma",
@@ -261,7 +276,7 @@ export function MeshQualityInspectorSpecPanel({
     [
       kernel.layout,
       kernel.selection,
-      manifestRes.data?.generation_id,
+      qualityStatistics?.generationId,
       manifestRes.data?.mesh_id,
       summaryRes.data?.revision,
     ],
@@ -274,13 +289,17 @@ export function MeshQualityInspectorSpecPanel({
       createCommandContext("inspector", kernel, {
         sessionScopeKey: sessionScopeKey ?? null,
         sourceDetail: "mesh.quality",
+        resourceData: {
+          [sessionStatusHooks.SESSION_STATUS_RESOURCE_KEY]: runtimeStatus,
+          [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: currentManifest,
+        },
       }),
       {
         elementIndex: refinementState.plan.elementIndex,
         meshOptions: refinementState.plan.meshOptions,
       },
     );
-  }, [kernel, refinementState.plan, sessionScopeKey]);
+  }, [currentManifest, kernel, refinementState.plan, runtimeStatus, sessionScopeKey]);
 
   const handleHoverSizeBin = useCallback(
     (bin: MeshSizeDistributionHoverBin | null) => {
@@ -341,25 +360,27 @@ export function MeshQualityInspectorSpecPanel({
         domain: "mesh",
         entityId: "model:mesh:quality",
         icon: Gauge,
-        kindLabel: "FEM quality certificate & distributions",
+        kindLabel: quadraticNotice ? "Quadratic geometry · mesh statistics" : "FEM quality certificate & distributions",
         statePill: () =>
           hasFailure
             ? { label: "Rejected", tone: "err" }
-            : mixedCertificate.status === "valid"
-              ? { label: "Qualified", tone: "ok" }
-              : { label: "Pending", tone: "neutral" },
+            : quadraticNotice
+              ? { label: "Unverified", tone: "neutral" }
+              : mixedCertificate.status === "valid"
+                ? { label: "Qualified", tone: "ok" }
+                : { label: "Pending", tone: "neutral" },
         title: () => "Mesh Quality & Qualification",
       },
       facts: () => [
         {
           id: "min-q",
-          label: "Min quality",
+          label: quadraticNotice ? "Corner min" : "Min quality",
           tone: minQuality !== null && minQuality <= 0 ? "err" : undefined,
           value: minQuality !== null ? minQuality.toFixed(3) : null,
         },
         {
           id: "p05-q",
-          label: "P05 quality",
+          label: quadraticNotice ? "Corner P05" : "P05 quality",
           value: p05Quality !== null ? p05Quality.toFixed(3) : null,
         },
         {
@@ -369,12 +390,19 @@ export function MeshQualityInspectorSpecPanel({
         },
         {
           id: "mean-edge",
-          label: "Mean edge",
+          label: quadraticNotice ? "Mean chord" : "Mean edge",
           value: formatLengthSmart(meanEdgeM),
         },
       ],
       notices: () =>
-        hasFailure
+        quadraticNotice
+          ? [{
+              id: "tet10-value-unavailable",
+              text: quadraticNotice,
+              title: hasFailure ? "Corner mesh checks failed" : "Curved cell quality unavailable",
+              tone: hasFailure ? "err" : "info",
+            }]
+          : hasFailure
           ? [
               {
                 id: "mixed-cert-rejected",
@@ -391,7 +419,13 @@ export function MeshQualityInspectorSpecPanel({
           id: "quality-gates",
           rows: [
             {
-              render: () => (
+              render: () => quadraticNotice ? (
+                <p>
+                  A negative corner Jacobian shows inversion. An inconclusive lower bound
+                  leaves orientation uncertain. A positive bound above the error margin
+                  certifies orientation throughout the element.
+                </p>
+              ) : (
                 <QualityGatesSpecView
                   checks={checks}
                   gates={mixedCertificate.familyGates}
@@ -403,10 +437,22 @@ export function MeshQualityInspectorSpecPanel({
             },
           ],
           summary: () =>
-            hasFailure
+            quadraticNotice ? "No Tet10 bounds" : hasFailure
               ? `${mixedCertificate.familyGates.filter((g) => g.status === "failed").length} failed`
               : "All gates passed",
-          title: "Quality gates & Mixed-P1 certificate",
+          title: quadraticNotice ? "Tet10 Jacobian" : "Quality gates & Mixed-P1 certificate",
+        },
+        {
+          defaultOpen: true,
+          icon: Gauge,
+          id: "mesh-geometry",
+          rows: [{
+            render: () => geometry && <MeshGeometryDiagnosticsView geometry={geometry} />,
+            type: "custom",
+            wide: true,
+          }],
+          showWhen: () => geometry !== null,
+          title: "Geometry mapping",
         },
         {
           defaultOpen: true,
@@ -441,7 +487,7 @@ export function MeshQualityInspectorSpecPanel({
               wide: true,
             },
           ],
-          title: "Quality distributions, size bins & worst elements",
+          title: quadraticNotice ? "Size distributions and corner quality" : "Quality distributions, size bins & worst elements",
         },
       ],
       details: () => [
@@ -464,12 +510,13 @@ export function MeshQualityInspectorSpecPanel({
       ],
       commitBar: {
         mode: "readOnly",
-        statusMessage: () => "Interactive FEM quality qualification & heatmap inspection",
+        statusMessage: () => quadraticNotice ?? "Interactive FEM quality qualification & heatmap inspection",
       },
     }),
     [
       checks,
       elementCount,
+      geometry,
       handleHoverSizeBin,
       handleRefineWorstElement,
       handleSelectMetric,
@@ -479,6 +526,7 @@ export function MeshQualityInspectorSpecPanel({
       minQuality,
       mixedCertificate,
       p05Quality,
+      quadraticNotice,
       qualityStatistics,
       refinementState,
     ],

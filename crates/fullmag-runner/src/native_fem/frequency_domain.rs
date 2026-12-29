@@ -54,7 +54,7 @@ pub(crate) type NativeFrequencyDomainProgressCallback<'a> =
     dyn Fn(NativeFrequencyDomainProgress) + 'a;
 pub(crate) type NativeFrequencyDomainCancelCallback<'a> = dyn Fn() -> bool + 'a;
 pub(crate) type NativeModalEigenProgressCallback<'a> = dyn Fn(&str) + 'a;
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 pub(crate) type NativeFrequencyDomainApplyCallback =
     unsafe extern "C" fn(
         user_data: *mut c_void,
@@ -62,7 +62,7 @@ pub(crate) type NativeFrequencyDomainApplyCallback =
         out: *mut f64,
         error_message: *mut c_char,
     ) -> ffi::fullmag_fem_frequency_domain_status;
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 pub(crate) type NativeFrequencyDomainComplexApplyCallback =
     unsafe extern "C" fn(
         user_data: *mut c_void,
@@ -72,7 +72,7 @@ pub(crate) type NativeFrequencyDomainComplexApplyCallback =
         out_imag: *mut f64,
         error_message: *mut c_char,
     ) -> ffi::fullmag_fem_frequency_domain_status;
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 pub(crate) type NativeFrequencyDomainApplyWithPotentialCallback =
     unsafe extern "C" fn(
         user_data: *mut c_void,
@@ -113,7 +113,7 @@ pub(crate) struct NativeDrivenFrequencyResponseRequest<'a> {
     pub tiny_validation_problem: Option<NativeDrivenFrequencyResponseTinyValidationProblem<'a>>,
     pub mfem_operator_problem: Option<NativeDrivenFrequencyResponseMfemOperatorProblem<'a>>,
     pub gpu_direct_policy: u32,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub demag_sparse_blocks: Option<&'a ffi::fullmag_fem_demag_poisson_sparse_blocks>,
     pub solver_relative_tolerance: Option<f64>,
     pub solver_absolute_tolerance: Option<f64>,
@@ -121,6 +121,7 @@ pub(crate) struct NativeDrivenFrequencyResponseRequest<'a> {
     pub solver_restart_iterations: Option<u64>,
     pub solver_progress_interval_iterations: Option<u64>,
     pub preconditioner_variant: Option<u32>,
+    pub preconditioner_workspace_bytes: Option<u64>,
     pub gpu_demag_mode: Option<u32>,
 }
 
@@ -131,15 +132,15 @@ pub(crate) struct NativeDrivenFrequencyResponsePeriodicAirboxCoupledBlockProblem
     pub delta_phi_dof_count: u64,
     pub stiffness_matrix_row_major: &'a [f64],
     pub mass_matrix_row_major: &'a [f64],
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_stiffness: Option<NativeFrequencyDomainApplyCallback>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_mass: Option<NativeFrequencyDomainApplyCallback>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_complex_stiffness: Option<NativeFrequencyDomainComplexApplyCallback>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_complex_mass: Option<NativeFrequencyDomainComplexApplyCallback>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub operator_user_data: *mut c_void,
     pub drive_real: &'a [f64],
     pub drive_imag: Option<&'a [f64]>,
@@ -168,6 +169,7 @@ pub(crate) struct NativeDrivenFrequencyResponseMfemOperatorProblem<'a> {
     pub drive_real: &'a [f64],
     pub drive_imag: Option<&'a [f64]>,
     pub exchange_edges: &'a [NativeDrivenFrequencyResponseExchangeEdge],
+    pub p1_cpu_rows: Option<crate::frequency_response::OpenCpuResponseRows<'a>>,
     pub dmi_elements: &'a [NativeDrivenFrequencyResponseDmiElement],
     pub dmi_lumped_mass: Option<&'a [f64]>,
     pub dmi_ms_field: Option<&'a [f64]>,
@@ -179,12 +181,18 @@ pub(crate) struct NativeDrivenFrequencyResponseMfemOperatorProblem<'a> {
     pub floquet_k_vector_rad_per_m: Option<[f64; 3]>,
     pub phase_convention: FrequencyDomainPhaseConvention,
     pub floquet_periodic_pairs: &'a [NativeDrivenFrequencyResponseFloquetPeriodicPair<'a>],
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_demag_tangent: Option<NativeFrequencyDomainApplyCallback>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_demag_tangent_with_potential: Option<NativeFrequencyDomainApplyWithPotentialCallback>,
     pub demag_tangent_user_data: *mut c_void,
     pub demag_tangent_matrix_row_major: Option<&'a [f64]>,
+    pub exchange_inv_mu0_ms_volume: Option<&'a [f64]>,
+    pub static_h_eff_parallel_a_per_m: Option<&'a [f64]>,
+    pub h_drive_tangent_real: Option<&'a [f64]>,
+    pub h_drive_tangent_imag: Option<&'a [f64]>,
+    pub observable_node_volumes_m3: Option<&'a [f64]>,
+    pub excitation_kind: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1134,7 +1142,7 @@ pub(crate) struct NativeFrequencyDomainContractResult {
 pub(crate) fn solve_native_driven_frequency_response(
     request: NativeDrivenFrequencyResponseRequest<'_>,
 ) -> Result<NativeDrivenFrequencyResponseResult, String> {
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     super::configure_managed_openmpi_environment();
     solve_native_driven_frequency_response_impl(request)
 }
@@ -1344,12 +1352,12 @@ pub(crate) fn validate_planned_modal_execution_attestation(
 pub(crate) fn solve_native_driven_response_contract(
     request: NativeDrivenResponseContractRequest<'_>,
 ) -> Result<NativeFrequencyDomainContractResult, String> {
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     super::configure_managed_openmpi_environment();
     solve_native_driven_response_contract_impl(request)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn positive_env_f64(primary: &str, alias: &str) -> f64 {
     std::env::var(primary)
         .ok()
@@ -1364,7 +1372,6 @@ fn positive_env_f64(primary: &str, alias: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-#[cfg(feature = "fem-gpu")]
 fn positive_env_u64(primary: &str, alias: &str) -> u64 {
     std::env::var(primary)
         .ok()
@@ -1379,7 +1386,130 @@ fn positive_env_u64(primary: &str, alias: &str) -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(feature = "fem-gpu")]
+fn gmres_iterations(max_iterations: Option<u64>, restart_iterations: Option<u64>) -> (u64, u64) {
+    let maximum = max_iterations.filter(|&value| value > 0).unwrap_or_else(|| {
+        positive_env_u64(
+            "FULLMAG_FEM_FREQUENCY_RESPONSE_MAX_ITERATIONS",
+            "FULLMAG_FMR_RESPONSE_MAX_ITERATIONS",
+        )
+    });
+    let restart = restart_iterations.filter(|&value| value > 0).unwrap_or_else(|| {
+        positive_env_u64(
+            "FULLMAG_FEM_FREQUENCY_RESPONSE_RESTART_ITERATIONS",
+            "FULLMAG_FMR_RESPONSE_RESTART_ITERATIONS",
+        )
+    });
+    (maximum, restart)
+}
+
+pub(crate) fn bernstein_gmres_floor(
+    active: u64,
+    policy: &fullmag_ir::FrequencyResponseSolverPolicyIR,
+) -> Result<u64, String> {
+    let (maximum, restart) = gmres_iterations(policy.max_iterations, policy.restart_iterations);
+    check_bernstein_gmres_workspace(active, maximum, restart, None)
+}
+
+const MAX_POISSON_WORKSPACE_BYTES: u64 = 64_u64 << 30;
+
+#[cfg(feature = "fem-native")]
+fn poisson_workspace_v6(variant: Option<u32>, requested: Option<u64>) -> Result<Option<u64>, String> {
+    use fullmag_fem_sys::{
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON as CYCLE,
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32 as FP32,
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS as RAS,
+    };
+    match variant {
+        Some(CYCLE | RAS | FP32) => {
+            let bytes = requested.unwrap_or(
+                fullmag_ir::FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES,
+            );
+            if !(1..=MAX_POISSON_WORKSPACE_BYTES).contains(&bytes) {
+                return Err("preconditioner_workspace_bytes must be in 1..68719476736. fallback=none".into());
+            }
+            Ok(Some(bytes))
+        }
+        // Reject unknown codes before packing into a four-bit field.
+        Some(code) if code > FP32 => Err("Invalid RF preconditioner code. fallback=none".into()),
+        _ if requested.is_some() => Err(
+            "preconditioner_workspace_bytes requires a Bernstein Poisson correction. fallback=none".into(),
+        ),
+        _ => Ok(None),
+    }
+}
+
+// The correction and both GMRES bases are live simultaneously. A zero
+// correction reserve here means no coupled method was selected.
+pub(crate) fn bernstein_reservation(iteration_bytes: u64, workspace_bytes: u64) -> Result<u64, String> {
+    if workspace_bytes > MAX_POISSON_WORKSPACE_BYTES {
+        return Err("Bernstein Poisson workspace exceeds 64 GiB. fallback=none".into());
+    }
+    iteration_bytes.checked_add(workspace_bytes)
+        .ok_or_else(|| "Bernstein CPU GMRES and correction reservation overflow".to_string())
+}
+
+#[cfg(any(feature = "fem-native", test))]
+fn admit_bernstein_iterations(
+    active: u64,
+    maximum: u64,
+    restart: u64,
+    workspace_bytes: u64,
+    headroom: Result<Option<u64>, String>,
+) -> Result<u64, String> {
+    let available = headroom.map_err(|error|
+        format!("Cannot verify CPU RAM before Bernstein GMRES: {error}. fallback=none"))?;
+    let iterations = check_bernstein_gmres_workspace(active, maximum, restart, available)?;
+    let required = bernstein_reservation(iterations, workspace_bytes)?;
+    if let Some(free) = available.filter(|&free| free < required) {
+        let (_, restart) = bernstein_iteration_limits(maximum, restart);
+        let correction = required - iterations;
+        return Err(format!(
+            "Insufficient RAM for Bernstein CPU GMRES N={active} restart={restart}. Reserve {required} bytes ({iterations} iteration + {correction} correction), {free} bytes available. Reduce solver_restart_iterations or increase available RAM. fallback=none"
+        ));
+    }
+    Ok(required)
+}
+
+fn bernstein_iteration_limits(maximum: u64, restart: u64) -> (u64, u64) {
+    let limit = if maximum == 0 { 8192 } else { maximum };
+    (limit, if restart == 0 { limit } else { restart.min(limit) })
+}
+
+// Mirror the real-block, right-preconditioned GMRES allocations in
+// production_cpu_driven_response.cpp. This is a lower bound while iterating,
+// excluding the physical operator, correction and publication buffers.
+fn check_bernstein_gmres_workspace(
+    active: u64,
+    max_iterations: u64,
+    restart_iterations: u64,
+    available: Option<u64>,
+) -> Result<u64, String> {
+    let (_, restart) = bernstein_iteration_limits(max_iterations, restart_iterations);
+    if active == 0 || restart > 8192 {
+        return Err(format!(
+            "Invalid Bernstein CPU GMRES dimensions N={active} restart={restart} (maximum 8192). fallback=none"
+        ));
+    }
+    // Widen before multiplying. The native limit applies to V and Z together.
+    let r = u128::from(restart);
+    let block = u128::from(active) * 32;
+    let bases = (2 * r + 1) * block;
+    if bases > (64u128 << 30) {
+        return Err(format!(
+            "Bernstein CPU GMRES bases for N={active} restart={restart} require {bases} bytes, exceeding 64 GiB. Reduce solver_restart_iterations. fallback=none"
+        ));
+    }
+    let bytes = bases + 10 * block + 8 * (r * (r + 1) + 4 * r + 65);
+    let required = u64::try_from(bytes).map_err(|_| "Bernstein GMRES workspace overflow")?;
+    if let Some(free) = available.filter(|&free| free < required) {
+        return Err(format!(
+            "Insufficient RAM for Bernstein CPU GMRES N={active} restart={restart}. Iteration buffers require at least {required} bytes, {free} bytes available before operator and correction setup. Reduce solver_restart_iterations or increase available RAM. fallback=none"
+        ));
+    }
+    Ok(required)
+}
+
+#[cfg(feature = "fem-native")]
 fn solve_native_driven_frequency_response_impl(
     request: NativeDrivenFrequencyResponseRequest<'_>,
 ) -> Result<NativeDrivenFrequencyResponseResult, String> {
@@ -1454,6 +1584,79 @@ fn solve_native_driven_frequency_response_impl(
     };
     let tiny_validation = request.tiny_validation_problem.as_ref();
     let mfem_operator = request.mfem_operator_problem.as_ref();
+    let p1_cpu_rows = mfem_operator.and_then(|problem| problem.p1_cpu_rows);
+    if let Some(rows) = p1_cpu_rows {
+        let (scales, longitudinal) = (rows.scales, rows.longitudinal);
+        // The ABI takes one count for both borrows. Check both lengths before
+        // either slice can be indexed by the native validator.
+        if scales.is_empty()
+            || scales.len() != longitudinal.len()
+            || scales.len() as u64 != request.node_count
+        {
+            return Err(
+                "P1 CPU response requires one exchange scale and longitudinal field per magnetic node".into(),
+            );
+        }
+    }
+    // Validate all borrows before the ABI reads any of the row_count entries.
+    let dg0_measures = if let Some(rows) = p1_cpu_rows.filter(|r| r.moments_am2.is_some()) {
+        let moments = rows.moments_am2.ok_or("Missing DG0 RF moments")?;
+        let volumes = mfem_operator.and_then(|p| p.observable_node_volumes_m3)
+            .ok_or("Missing DG0 RF volumes")?;
+        if moments.len() != rows.scales.len() || volumes.len() != rows.scales.len()
+            || rows.field_norm_sq_a2_m.is_none()
+            || mfem_operator.and_then(|p| p.observable_ms_field).map(|ms| ms.len()) != Some(moments.len())
+        {
+            return Err("Incomplete DG0 RF measures, normalization or observable Ms".into());
+        }
+        Some((volumes, moments))
+    } else {
+        None
+    };
+    let workspace_bytes = poisson_workspace_v6(
+        request.preconditioner_variant,
+        request.preconditioner_workspace_bytes,
+    )?;
+    let coupled = workspace_bytes.is_some();
+    let two_level = coupled || request.preconditioner_variant
+        == Some(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL);
+    if coupled != p1_cpu_rows.is_some_and(|r| r.poisson_backend.is_some()) {
+        return Err("Poisson backend and explicit P2 correction request must agree. fallback=none".into());
+    }
+    if two_level != p1_cpu_rows.is_some_and(|r| r.bernstein_edges.is_some()) {
+        return Err("The Bernstein correction requires its compact MFEM map and explicit selection. fallback=none".into());
+    }
+    // Keep uniform W owned here until the synchronous v4/v6 call returns. DG0
+    // borrows the actual quadrature moments, never W reconstructed from W/V.
+    let transfer = if two_level {
+        use std::borrow::Cow;
+        let problem = mfem_operator.ok_or("Missing P2 RF operator")?;
+        let rows = p1_cpu_rows.ok_or("Missing P2 RF rows")?;
+        let edges = rows.bernstein_edges.ok_or("Missing P2 RF edge map")?;
+        let volumes = problem.observable_node_volumes_m3.ok_or("Missing P2 RF volumes")?;
+        let norm_sq = rows.field_norm_sq_a2_m.ok_or("Missing P2 RF field normalization")?;
+        let n = rows.scales.len();
+        let nv = n.checked_sub(edges.len()).ok_or("Excess P2 RF edge count")?;
+        if volumes.len() != n || n > i32::MAX as usize || nv < 4 || edges.len() < 6
+            || edges.iter().any(|&[a, b]| a >= b || b as usize >= nv)
+            || !norm_sq.is_finite() || norm_sq <= 0.
+        {
+            return Err("Invalid P2 RF volumes, normalization or compact edge map. fallback=none".into());
+        }
+        let moments: Cow<'_, [f64]> = match dg0_measures {
+            Some((_, w)) => Cow::Borrowed(w),
+            None => {
+                let ms = problem.observable_uniform_ms;
+                if problem.observable_ms_field.is_some() || !ms.is_finite() || ms <= 0. {
+                    return Err("P2 RF requires uniform Ms or original DG0 moments. fallback=none".into());
+                }
+                Cow::Owned(volumes.iter().map(|&v| ms * v).collect())
+            }
+        };
+        Some((nv as u64, edges, volumes, moments, norm_sq))
+    } else {
+        None
+    };
     let periodic_airbox_coupled_block = request.periodic_airbox_coupled_block_problem.as_ref();
     let exchange_edges = mfem_operator
         .map(|problem| {
@@ -1556,6 +1759,16 @@ fn solve_native_driven_frequency_response_impl(
             problem.floquet_periodic_pairs,
         )?;
     }
+    let (solver_max_iterations, solver_restart_iterations) = gmres_iterations(
+        request.solver_max_iterations, request.solver_restart_iterations,
+    );
+    // Pass the checked dimensions explicitly so native code cannot parse
+    // environment aliases a second time with different integer rules.
+    let (solver_max_iterations, solver_restart_iterations) = if two_level {
+        bernstein_iteration_limits(solver_max_iterations, solver_restart_iterations)
+    } else {
+        (solver_max_iterations, solver_restart_iterations)
+    };
     let ffi_request = ffi::fullmag_fem_frequency_domain_driven_response_request {
         node_count: request.node_count,
         tangent_dof_count: request.tangent_dof_count,
@@ -1761,24 +1974,8 @@ fn solve_native_driven_frequency_response_impl(
                     "FULLMAG_FMR_RESPONSE_ATOL",
                 )
             }),
-        solver_max_iterations: request
-            .solver_max_iterations
-            .filter(|value| *value > 0)
-            .unwrap_or_else(|| {
-                positive_env_u64(
-                    "FULLMAG_FEM_FREQUENCY_RESPONSE_MAX_ITERATIONS",
-                    "FULLMAG_FMR_RESPONSE_MAX_ITERATIONS",
-                )
-            }),
-        solver_restart_iterations: request
-            .solver_restart_iterations
-            .filter(|value| *value > 0)
-            .unwrap_or_else(|| {
-                positive_env_u64(
-                    "FULLMAG_FEM_FREQUENCY_RESPONSE_RESTART_ITERATIONS",
-                    "FULLMAG_FMR_RESPONSE_RESTART_ITERATIONS",
-                )
-            }),
+        solver_max_iterations,
+        solver_restart_iterations,
         solver_progress_interval_iterations: request
             .solver_progress_interval_iterations
             .filter(|value| *value > 0)
@@ -1841,6 +2038,68 @@ fn solve_native_driven_frequency_response_impl(
     };
     let mfem_apply_demag_tangent_with_potential =
         mfem_operator.and_then(|problem| problem.apply_demag_tangent_with_potential);
+    let mfem_excitation_kind_c = mfem_operator
+        .and_then(|problem| problem.excitation_kind)
+        .map(|kind| {
+            CString::new(kind).map_err(|_| {
+                "native FEM frequency response excitation_kind contains NUL".to_string()
+            })
+        })
+        .transpose()?;
+    let has_linearization_physics = mfem_operator.is_some_and(|problem| {
+        problem.exchange_inv_mu0_ms_volume.is_some()
+            || problem.static_h_eff_parallel_a_per_m.is_some()
+            || problem.h_drive_tangent_real.is_some()
+            || problem.h_drive_tangent_imag.is_some()
+            || problem.observable_node_volumes_m3.is_some()
+            || problem.excitation_kind.is_some()
+    });
+    let linearization_physics = ffi::fullmag_fem_frequency_domain_linearization_physics_v1 {
+        abi_version: ffi::FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION,
+        struct_size: std::mem::size_of::<
+            ffi::fullmag_fem_frequency_domain_linearization_physics_v1,
+        >() as u32,
+        flags: 0,
+        reserved: 0,
+        exchange_inv_mu0_ms_volume: mfem_operator
+            .and_then(|problem| problem.exchange_inv_mu0_ms_volume)
+            .map_or(std::ptr::null(), slice_ptr_or_null),
+        exchange_inv_mu0_ms_volume_len: mfem_operator
+            .and_then(|problem| problem.exchange_inv_mu0_ms_volume)
+            .map_or(0, |values| values.len() as u64),
+        static_h_eff_parallel_a_per_m: mfem_operator
+            .and_then(|problem| problem.static_h_eff_parallel_a_per_m)
+            .map_or(std::ptr::null(), slice_ptr_or_null),
+        static_h_eff_parallel_a_per_m_len: mfem_operator
+            .and_then(|problem| problem.static_h_eff_parallel_a_per_m)
+            .map_or(0, |values| values.len() as u64),
+        h_drive_tangent_real: mfem_operator
+            .and_then(|problem| problem.h_drive_tangent_real)
+            .map_or(std::ptr::null(), slice_ptr_or_null),
+        h_drive_tangent_real_len: mfem_operator
+            .and_then(|problem| problem.h_drive_tangent_real)
+            .map_or(0, |values| values.len() as u64),
+        h_drive_tangent_imag: mfem_operator
+            .and_then(|problem| problem.h_drive_tangent_imag)
+            .map_or(std::ptr::null(), slice_ptr_or_null),
+        h_drive_tangent_imag_len: mfem_operator
+            .and_then(|problem| problem.h_drive_tangent_imag)
+            .map_or(0, |values| values.len() as u64),
+        observable_node_volumes_m3: mfem_operator
+            .and_then(|problem| problem.observable_node_volumes_m3)
+            .map_or(std::ptr::null(), slice_ptr_or_null),
+        observable_node_volumes_m3_len: mfem_operator
+            .and_then(|problem| problem.observable_node_volumes_m3)
+            .map_or(0, |values| values.len() as u64),
+        excitation_kind: mfem_excitation_kind_c
+            .as_ref()
+            .map_or(std::ptr::null(), |value| value.as_ptr()),
+    };
+    let linearization_physics_ptr = if has_linearization_physics {
+        &linearization_physics as *const _
+    } else {
+        std::ptr::null()
+    };
     let direct_options = ffi::fullmag_fem_frequency_domain_gpu_direct_options {
         abi_version: ffi::FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_OPTIONS_ABI_VERSION,
         struct_size: std::mem::size_of::<ffi::fullmag_fem_frequency_domain_gpu_direct_options>()
@@ -1853,17 +2112,83 @@ fn solve_native_driven_frequency_response_impl(
                 blocks as *const ffi::fullmag_fem_demag_poisson_sparse_blocks
             }),
     };
+    if two_level {
+        let active = p1_cpu_rows.ok_or("Missing P2 RF rows")?.scales.len() as u64;
+        #[cfg(target_os = "linux")]
+        let headroom = crate::adaptive_resources::available_memory_bytes().map(Some);
+        #[cfg(not(target_os = "linux"))]
+        let headroom = Ok(None);
+        admit_bernstein_iterations(
+            active,
+            ffi_request.solver_max_iterations,
+            ffi_request.solver_restart_iterations,
+            workspace_bytes.unwrap_or(0),
+            headroom,
+        )?;
+    }
     let mut ffi_result = NativeDrivenFrequencyResponseFfiResult::default();
+    let identity = ffi_identity.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let rc = unsafe {
-        ffi::fullmag_fem_frequency_domain_solve_driven_response_v14(
-            &ffi_request,
-            ffi_identity.as_ref().map_or(std::ptr::null(), |v| v),
-            mfem_apply_demag_tangent_with_potential,
-            &direct_options,
-            &mut ffi_result.inner,
-        )
+        if let Some(rows) = p1_cpu_rows {
+            if let Some((nv, edges, volumes, moments, norm_sq)) = transfer {
+                // [u32; 2] has no padding. The ABI counts u32 scalars.
+                if let Some((backend, indices)) = rows.poisson_backend {
+                    if backend.is_null() || indices.len() != rows.scales.len() ||
+                        indices.windows(2).any(|p| p[0] >= p[1]) || dg0_measures.is_some() {
+                        return Err("Invalid mapped RF Poisson backend or support. fallback=none".into());
+                    }
+                    ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v6(
+                        &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                        rows.scales.as_ptr(), rows.longitudinal.as_ptr(), volumes.as_ptr(), moments.as_ptr(),
+                        rows.scales.len() as u64, 2, 2, nv, edges.as_ptr().cast::<u32>(),
+                        2 * edges.len() as u64, backend, indices.as_ptr(), indices.len() as u64,
+                        norm_sq, rows.excitation_phase_rad,
+                        workspace_bytes.ok_or("Missing Poisson correction budget")?, &mut ffi_result.inner,
+                    )
+                } else {
+                    ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v4(
+                        &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                        rows.scales.as_ptr(), rows.longitudinal.as_ptr(), volumes.as_ptr(), moments.as_ptr(),
+                        rows.scales.len() as u64, 2, 2, nv, edges.as_ptr().cast::<u32>(),
+                        2 * edges.len() as u64, norm_sq, rows.excitation_phase_rad, &mut ffi_result.inner,
+                    )
+                }
+            } else if let (Some((volumes, moments)), Some(norm_sq)) = (dg0_measures, rows.field_norm_sq_a2_m) {
+                ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3(
+                    &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                    rows.scales.as_ptr(), rows.longitudinal.as_ptr(), volumes.as_ptr(), moments.as_ptr(),
+                    rows.scales.len() as u64, norm_sq, rows.excitation_phase_rad, &mut ffi_result.inner,
+                )
+            } else if let Some(norm_sq) = rows.field_norm_sq_a2_m {
+                ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v2(
+                    &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                    rows.scales.as_ptr(), rows.longitudinal.as_ptr(), rows.scales.len() as u64,
+                    norm_sq, rows.excitation_phase_rad, &mut ffi_result.inner,
+                )
+            } else {
+                ffi::fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+                    &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                    rows.scales.as_ptr(), rows.longitudinal.as_ptr(), rows.scales.len() as u64,
+                    &mut ffi_result.inner,
+                )
+            }
+        } else {
+            ffi::fullmag_fem_frequency_domain_solve_driven_response_v15(
+                &ffi_request,
+                identity,
+                mfem_apply_demag_tangent_with_potential,
+                &direct_options,
+                linearization_physics_ptr,
+                &mut ffi_result.inner,
+            )
+        }
     };
     if rc != ffi::FULLMAG_FEM_OK {
+        if two_level {
+            let reason = ffi_string(unsafe { ffi::fullmag_fem_backend_last_error(std::ptr::null_mut()) });
+            let abi = if coupled { "v5" } else { "v4" };
+            return Err(format!("Open CPU RF {abi} failed (rc={rc}): {reason}. fallback=none"));
+        }
         return Err(format!(
             "native FEM frequency response solve failed before result ownership transfer (rc={rc})"
         ));
@@ -1871,8 +2196,13 @@ fn solve_native_driven_frequency_response_impl(
     Ok(ffi_result.to_owned_result())
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 impl super::NativeFemBackend {
+    /// Borrowed for the current synchronous driven response call only.
+    pub(crate) fn borrowed_rf_poisson_handle(&mut self) -> *mut ffi::fullmag_fem_backend {
+        self.handle
+    }
+
     pub(crate) fn export_demag_poisson_sparse_blocks_raw(
         &mut self,
     ) -> Result<ffi::fullmag_fem_demag_poisson_sparse_blocks, crate::types::RunError> {
@@ -1986,12 +2316,12 @@ fn csr_matrix_view_or_zero(
     )
 }
 
-#[cfg(not(feature = "fem-gpu"))]
+#[cfg(not(feature = "fem-native"))]
 fn solve_native_driven_frequency_response_impl(
     request: NativeDrivenFrequencyResponseRequest<'_>,
 ) -> Result<NativeDrivenFrequencyResponseResult, String> {
     let _ = request;
-    Err("native FEM frequency response requires the fem-gpu feature".to_string())
+    Err("native FEM frequency response requires the fem-native feature".to_string())
 }
 
 /// Mint a scope for one admitted execution, bound to the actual manifest and
@@ -3097,7 +3427,7 @@ fn solve_native_modal_eigen_impl(
     Ok(owned)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn solve_native_driven_response_contract_impl(
     request: NativeDrivenResponseContractRequest<'_>,
 ) -> Result<NativeFrequencyDomainContractResult, String> {
@@ -3191,15 +3521,15 @@ fn solve_native_modal_eigen_impl(
     Err("native FEM modal eigen solve requires the fem-native feature".to_string())
 }
 
-#[cfg(not(feature = "fem-gpu"))]
+#[cfg(not(feature = "fem-native"))]
 fn solve_native_driven_response_contract_impl(
     request: NativeDrivenResponseContractRequest<'_>,
 ) -> Result<NativeFrequencyDomainContractResult, String> {
     let _ = request;
-    Err("native FEM driven response solve requires the fem-gpu feature".to_string())
+    Err("native FEM driven response solve requires the fem-native feature".to_string())
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn map_dmi_kind(
     kind: NativeDrivenFrequencyResponseDmiKind,
 ) -> ffi::fullmag_fem_frequency_domain_dmi_kind {
@@ -3218,7 +3548,7 @@ fn optional_str_ptr(value: Option<&CString>) -> *const std::os::raw::c_char {
     value.map_or(std::ptr::null(), |value| value.as_ptr())
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn map_execution_lane(
     execution_lane: NativeFrequencyDomainExecutionLane,
 ) -> ffi::fullmag_fem_frequency_domain_execution_lane {
@@ -3249,7 +3579,7 @@ fn map_phase_convention(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 unsafe extern "C" fn poll_atomic_interrupt_flag(user_data: *mut c_void) -> i32 {
     let flag = user_data.cast::<AtomicBool>();
     if flag.is_null() {
@@ -3276,7 +3606,7 @@ unsafe extern "C" fn dispatch_native_frequency_domain_cancel(user_data: *mut c_v
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 unsafe extern "C" fn dispatch_native_frequency_domain_progress(
     user_data: *mut c_void,
     progress: *const ffi::fullmag_fem_frequency_domain_progress,
@@ -3316,12 +3646,12 @@ unsafe extern "C" fn dispatch_native_modal_eigen_progress_json(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 struct NativeDrivenFrequencyResponseFfiResult {
     inner: ffi::fullmag_fem_frequency_domain_solve_result,
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 impl Default for NativeDrivenFrequencyResponseFfiResult {
     fn default() -> Self {
         Self {
@@ -3340,7 +3670,7 @@ impl Default for NativeDrivenFrequencyResponseFfiResult {
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 impl NativeDrivenFrequencyResponseFfiResult {
     fn to_owned_result(&self) -> NativeDrivenFrequencyResponseResult {
         NativeDrivenFrequencyResponseResult {
@@ -3356,7 +3686,7 @@ impl NativeDrivenFrequencyResponseFfiResult {
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 impl Drop for NativeDrivenFrequencyResponseFfiResult {
     fn drop(&mut self) {
         unsafe {
@@ -4359,7 +4689,7 @@ fn ffi_string(value: *const std::os::raw::c_char) -> String {
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn map_status(status: ffi::fullmag_fem_frequency_domain_status) -> NativeFrequencyDomainStatus {
     match status {
         ffi::fullmag_fem_frequency_domain_status::FULLMAG_FEM_FREQUENCY_DOMAIN_STATUS_OK => {
@@ -4416,6 +4746,75 @@ fn map_contract_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn poisson_workspace_v6_requires_explicit_coupled_policy() {
+        let max = 68_719_476_736_u64;
+        for code in [7, 8, 9] {
+            let resolve = |bytes| poisson_workspace_v6(Some(code), bytes);
+            assert_eq!(resolve(None), Ok(Some(5_u64 << 30)));
+            for valid in [1, 123_456_789, max] {
+                assert_eq!(resolve(Some(valid)), Ok(Some(valid)));
+            }
+            for invalid in [0, max + 1, u64::MAX] {
+                assert!(resolve(Some(invalid)).is_err());
+            }
+        }
+        for code in [None, Some(0), Some(1), Some(5), Some(6)] {
+            assert_eq!(poisson_workspace_v6(code, None), Ok(None));
+            assert!(poisson_workspace_v6(code, Some(1)).is_err());
+        }
+        for code in [10, 0x19, u32::MAX] {
+            assert!(poisson_workspace_v6(Some(code), None).is_err());
+        }
+    }
+
+    #[test]
+    fn bernstein_gmres_preflight_accounts_for_both_bases_and_restart() {
+        let n = 296_872;
+        assert_eq!(bernstein_iteration_limits(0, 0), (8192, 8192));
+        assert_eq!(bernstein_iteration_limits(64, 512), (64, 64));
+        assert_eq!(bernstein_iteration_limits(0, 512), (8192, 512));
+        let need = 9_834_518_792;
+        let exact = check_bernstein_gmres_workspace(n, 512, 512, Some(need));
+        assert_eq!(exact, Ok(need));
+        let reserve = need + (5_u64 << 30);
+        assert_eq!(reserve, 15_203_227_912);
+        assert_eq!(bernstein_reservation(need, 0).unwrap(), need);
+        assert_eq!(bernstein_reservation(need, 5 << 30).unwrap(), reserve);
+        assert!(bernstein_reservation(u64::MAX, 1).is_err());
+        assert!(bernstein_reservation(0, (64_u64 << 30) + 1).is_err());
+        let custom = 7_u64 << 30;
+        assert_eq!(
+            admit_bernstein_iterations(n, 512, 512, custom, Ok(Some(need + custom))),
+            Ok(need + custom)
+        );
+        assert!(admit_bernstein_iterations(n, 512, 512, custom, Ok(Some(need + custom - 1))).is_err());
+        let check = |available| admit_bernstein_iterations(n, 512, 512, 5 << 30, available);
+        assert_eq!(check(Ok(Some(reserve))), Ok(reserve));
+        assert!(check(Ok(Some(reserve - 1))).is_err());
+        // Ten GiB would admit the bases in isolation, but not the mixed solve.
+        let error = check(Ok(Some(10_u64 << 30))).unwrap_err();
+        for detail in ["N=296872", "restart=512", "15203227912", "5368709120", "fallback=none"] {
+            assert!(error.contains(detail), "{error}");
+        }
+        let error = check(Err("memory.current is missing".into())).unwrap_err();
+        assert!(error.contains("memory.current is missing") && error.contains("fallback=none"));
+        let short = check_bernstein_gmres_workspace(n, 512, 512, Some(need - 1)).unwrap_err();
+        for detail in ["N=296872", "restart=512", "9834518792", "9834518791", "fallback=none"] {
+            assert!(short.contains(detail), "{short}");
+        }
+        assert!(check_bernstein_gmres_workspace(n, 512, 512, Some(8 << 30)).is_err());
+        assert_eq!(check_bernstein_gmres_workspace(n, 512, 0, None), Ok(need));
+        assert_eq!(check_bernstein_gmres_workspace(n, 0, 512, None), Ok(need));
+        assert_eq!(check_bernstein_gmres_workspace(n, 64, 512, None), Ok(1320522504));
+        assert_eq!(check_bernstein_gmres_workspace(63, 512, 512, Some(1 << 30)), Ok(4204712));
+        assert!(check_bernstein_gmres_workspace(n, 0, 0, None).is_err());
+        assert!(check_bernstein_gmres_workspace(1, 8193, 0, None).is_err());
+        assert!(check_bernstein_gmres_workspace(u64::MAX, 1, 1, None).is_err());
+        assert!(check_bernstein_gmres_workspace(0, 1, 1, None).is_err());
+    }
 
     fn complete_measured_gpu_attestation_snapshot() -> NativeModalGpuAttestationSnapshot {
         NativeModalGpuAttestationSnapshot {
@@ -5072,6 +5471,7 @@ mod tests {
 
     fn shared_domain_mesh_with_air_only_node() -> fullmag_ir::MeshIR {
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "runner-ffi-film-airbox".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -5795,8 +6195,8 @@ mod tests {
     }
 
     #[test]
-    fn native_frequency_response_reports_unavailable_without_fem_gpu_feature() {
-        #[cfg(not(feature = "fem-gpu"))]
+    fn native_frequency_response_reports_unavailable_without_fem_native_feature() {
+        #[cfg(not(feature = "fem-native"))]
         {
             let frequencies_hz = [1.0e9];
             let err =
@@ -5831,11 +6231,12 @@ mod tests {
                     solver_max_iterations: None,
                     solver_restart_iterations: None,
                     solver_progress_interval_iterations: None,
+                    preconditioner_workspace_bytes: None,
                     preconditioner_variant: None,
                     gpu_demag_mode: None,
                 })
-                .expect_err("native solve should require fem-gpu feature");
-            assert!(err.contains("fem-gpu"));
+                .expect_err("native solve should require fem-native feature");
+            assert!(err.contains("fem-native"));
         }
     }
 
@@ -6653,6 +7054,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -6664,6 +7066,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &[],
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -6680,6 +7083,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect_err("invalid Floquet pair id should reject before C ABI call");
@@ -6734,6 +7143,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -6745,6 +7155,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &[],
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -6761,6 +7172,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response boundary should return a structured result");
@@ -6849,6 +7266,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -6860,6 +7278,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &[],
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -6876,6 +7295,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response boundary should return a structured result");
@@ -6982,6 +7407,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -6993,6 +7419,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: Some(&drive_imag),
                 exchange_edges: &exchange_edges,
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -7009,6 +7436,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response boundary should return a structured result");
@@ -7097,6 +7530,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
@@ -7169,6 +7603,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
@@ -7241,6 +7676,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
@@ -7301,6 +7737,7 @@ mod tests {
                 solver_max_iterations: None,
                 solver_restart_iterations: None,
                 solver_progress_interval_iterations: None,
+                preconditioner_workspace_bytes: None,
                 preconditioner_variant: None,
                 gpu_demag_mode: None,
                 tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
@@ -7494,6 +7931,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -7505,6 +7943,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &exchange_edges,
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -7521,6 +7960,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response boundary should return a structured result");
@@ -7614,6 +8059,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -7625,6 +8071,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &[],
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -7641,6 +8088,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: Some(&demag_tangent_matrix),
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect(
@@ -7725,6 +8178,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -7736,6 +8190,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &exchange_edges,
+                p1_cpu_rows: None,
                 dmi_elements: &dmi_elements,
                 dmi_lumped_mass: Some(&dmi_lumped_mass),
                 dmi_ms_field: None,
@@ -7752,6 +8207,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response DMI boundary should return a structured result");
@@ -7820,6 +8281,7 @@ mod tests {
             solver_max_iterations: Some(512),
             solver_restart_iterations: Some(64),
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: Some(
                 ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI,
             ),
@@ -7833,6 +8295,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &[],
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -7849,6 +8312,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response with explicit ABI solver options should succeed");

@@ -32,6 +32,8 @@ tangent energy gradient is
 \qquad \mathbf m_i\cdot\mathbf g_i=0.
 ```
 
+The bracket removes the component of the effective field parallel to $\mathbf m_i$. Its negative is the field-scaled energy gradient on the sphere.
+
 The normalized sphere retraction for a trial state is
 
 ```{math}
@@ -40,6 +42,8 @@ The normalized sphere retraction for a trial state is
 =\frac{\mathbf m_i+\lambda\mathbf p_i}
 {\left\lVert\mathbf m_i+\lambda\mathbf p_i\right\rVert_2}.
 ```
+
+The retraction normalizes the trial vector. The step parameter $\lambda$ sets the distance along the tangent search direction before normalization.
 
 After an accepted step, the previous gradient and direction are transported into the new tangent
 plane. With the discretization energy metric $\langle\cdot,\cdot\rangle_E$, the PR+ coefficient is
@@ -56,6 +60,8 @@ plane. With the discretization energy metric $\langle\cdot,\cdot\rangle_E$, the 
 \right).
 ```
 
+$P_{\mathbf m_k}$ projects the previous gradient into the current tangent plane. The PR+ coefficient uses the change in gradient and is set to zero when its unconstrained value is negative.
+
 The next search direction is
 
 ```{math}
@@ -65,6 +71,8 @@ P_{\mathbf m_k}\mathbf p_{k-1},
 \qquad
 \left\langle\mathbf p_k,\mathbf g_k\right\rangle_E<0.
 ```
+
+The first term points downhill. The second retains part of the previous direction after projection into the current tangent plane. The inner product must be negative for descent.
 
 If this is not a descent direction, the implementation restarts from $-\mathbf g_k$. The shared
 FDM/reference policy forces a restart every 50 accepted steps. The Armijo acceptance condition is
@@ -77,6 +85,8 @@ E\!\left(\mathbf m(\lambda)\right)
 \qquad c_1=10^{-4}.
 ```
 
+The right-hand side predicts a decrease from the directional derivative. Armijo backtracking accepts a trial when the actual energy decrease is sufficient relative to that prediction.
+
 The energy metric used by the FDM/shared implementation is
 
 ```{math}
@@ -87,6 +97,8 @@ The energy metric used by the FDM/shared implementation is
 [\langle a,b\rangle_E]
 =\mathrm{J\,A^{-1}}[a][b].
 ```
+
+The weight $\mu_0 M_{s,i}V_i$ converts the nodal field-based inner products to the energy metric. The volume $V_i$ represents the cell or nodal integration weight.
 
 The implementation starts with $\mathbf p_0=-\mathbf g_0$ and
 $\lambda_0=\min(10^{-6},1/\lVert\mathbf p_0\rVert)$, with $10^{-6}$ in $\mathrm{m\,A^{-1}}$.

@@ -134,7 +134,12 @@ class ModuleErrorBoundary extends Component<
     return (
       <Suspense
         key={this.state.retryKey}
-        fallback={this.props.loadingFallback ?? <div className="fm-slot__loading">Loading…</div>}
+        fallback={
+          <>
+            <span hidden data-fm-slot-loading="" />
+            {this.props.loadingFallback ?? <div className="fm-slot__loading">Loading…</div>}
+          </>
+        }
       >
         {this.props.children}
       </Suspense>

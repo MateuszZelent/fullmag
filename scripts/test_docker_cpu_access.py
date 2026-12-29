@@ -179,7 +179,7 @@ class DockerCpuAccessContract(unittest.TestCase):
             compose.write_text(
                 "services:\n  backend:\n    environment:\n"
                 "      FULLMAG_MIXED_P1_DEVICE: ${FULLMAG_MIXED_P1_DEVICE:-gpu}\n"
-                "      FULLMAG_ARTIFACT_FIELD_STORAGE: ${FULLMAG_ARTIFACT_FIELD_STORAGE:-json}\n"
+                "      FULLMAG_ARTIFACT_FIELD_STORAGE: ${FULLMAG_ARTIFACT_FIELD_STORAGE:-single}\n"
                 "  frontend:\n",
                 encoding="utf-8",
             )
@@ -221,7 +221,7 @@ class DockerCpuAccessContract(unittest.TestCase):
                 )
 
             self.assertEqual(observed["environment"]["FULLMAG_MIXED_P1_DEVICE"], "gpu")
-            self.assertEqual(observed["environment"]["FULLMAG_ARTIFACT_FIELD_STORAGE"], "json")
+            self.assertEqual(observed["environment"]["FULLMAG_ARTIFACT_FIELD_STORAGE"], "single")
             self.assertNotIn("FULLMAG_UNRELATED_SECRET", observed["environment"])
 
     def test_inputs_only_compose_ignores_invalid_ambient_probe_control(self):
@@ -231,7 +231,7 @@ class DockerCpuAccessContract(unittest.TestCase):
             compose.write_text(
                 "services:\n  backend:\n    environment:\n"
                 "      FULLMAG_MIXED_P1_DEVICE: ${FULLMAG_MIXED_P1_DEVICE:-gpu}\n"
-                "      FULLMAG_ARTIFACT_FIELD_STORAGE: ${FULLMAG_ARTIFACT_FIELD_STORAGE:-json}\n"
+                "      FULLMAG_ARTIFACT_FIELD_STORAGE: ${FULLMAG_ARTIFACT_FIELD_STORAGE:-single}\n"
                 "  frontend:\n",
                 encoding="utf-8",
             )
@@ -295,7 +295,7 @@ class DockerCpuAccessContract(unittest.TestCase):
             compose.write_text(
                 "services:\n  backend:\n    environment:\n"
                 "      FULLMAG_MIXED_P1_DEVICE: ${FULLMAG_MIXED_P1_DEVICE:-gpu}\n"
-                "      FULLMAG_ARTIFACT_FIELD_STORAGE: ${FULLMAG_ARTIFACT_FIELD_STORAGE:-json}\n"
+                "      FULLMAG_ARTIFACT_FIELD_STORAGE: ${FULLMAG_ARTIFACT_FIELD_STORAGE:-single}\n"
                 "  frontend:\n",
                 encoding="utf-8",
             )
@@ -328,7 +328,7 @@ class DockerCpuAccessContract(unittest.TestCase):
                 )
 
             self.assertEqual(observed["environment"]["FULLMAG_MIXED_P1_DEVICE"], "gpu")
-            self.assertEqual(observed["environment"]["FULLMAG_ARTIFACT_FIELD_STORAGE"], "json")
+            self.assertEqual(observed["environment"]["FULLMAG_ARTIFACT_FIELD_STORAGE"], "single")
 
     def test_cpu_profile_requires_v2_readiness_and_empty_gpu_identity(self):
         with tempfile.TemporaryDirectory() as directory:

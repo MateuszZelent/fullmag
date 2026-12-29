@@ -30,7 +30,7 @@ stage** as the equilibrium source for the eigenmodes.
 |---|---|
 | `relax` | Relaxation algorithm, torque/energy tolerance, stage initial state, convergence readout |
 | `run` | Integration duration, time step / solver scheme, wall-clock runtime |
-| `hysteresis` | Field sweep schedule, min/max $B$, step count, per-branch relaxation threshold, snapshot history |
+| `hysteresis` | Field sweep schedule, min/max $B$, step count, per-branch relaxation threshold, `Supervisor & Nucleation Control` mode (`Off` / `Auto` / `PBC Realistic` / `Custom`), snapshot history |
 | `eigenmodes` | Mode count, target, equilibrium, damping, boundary conditions and wave vectors |
 | `frequency_response` | Driven harmonic frequency sweep bounds, damping/excitation binding, FMR response curve |
 | `fft_response` | Sampling rate, window/detrending, excitation source reference |
@@ -49,10 +49,10 @@ A prescribed strain affects the magnetic system without solving for displacement
 Quasistatic elasticity solves force balance. To propagate waves, use a Run
 stage with elastodynamics and check the mechanical time step in seconds.
 
-For FEM generalized alpha, the high-frequency spectral radius controls numerical
-damping. The default is 0.8. A value of 1 removes high-frequency numerical
-damping. Use 0 for the strongest damping. This setting is independent of
-viscous material losses. For FDM, keep automatic grid selection unless the
+For FEM generalized alpha, the high-frequency spectral radius controls
+damping introduced by the time integrator. The default is 0.8. A value of 1
+removes high-frequency numerical damping, and 0 gives the strongest damping.
+Viscous material losses have separate settings. For FDM, keep automatic grid selection unless the
 model needs the four-grid Lebedev discretization on the reference CPU.
 
 For coupled eigenmodes or frequency response, turn on mechanics, choose the
@@ -82,8 +82,10 @@ Use **Recovery** to inspect available checkpoints. A stage imported from
 a Python script may have a fixed identifier or read-only settings. Edit
 the original script for options without a dedicated editor.
 
-See {doc}`/tutorials/eigensolve` for a periodic strip and
-{doc}`analysis-and-frequency-domain` for the resulting spectrum.
+See {doc}`/tutorials/control-room-pbc-hysteresis-supervisor` for a worked
+2D-PBC hysteresis and supervisor walkthrough, {doc}`/tutorials/eigensolve` for
+a periodic strip, and {doc}`analysis-and-frequency-domain` for the resulting
+spectrum.
 
 ## Source-code index
 

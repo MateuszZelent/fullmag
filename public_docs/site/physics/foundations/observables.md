@@ -15,11 +15,7 @@ source_of_truth: docs/physics/0870-active-observable-and-energy-availability.md
 (observables-problem-statement)=
 ## Problem statement
 
-An observable is a reproducible projection of the accepted solver state, not an arbitrary label
-attached to an output file. FullMag preserves the requested quantity, spatial support, sampling
-cadence, units, availability prerequisites, resolved backend, and provenance. A field observable
-retains its mesh/grid support (or planar-monitor slice); a scalar observable is a reduction over
-the active magnetic domain or an explicitly defined state metric.
+An observable is a quantity calculated from an accepted solver state. A field retains the locations where it was evaluated, or the plane sampled by a monitor. A scalar may sum values over the magnetic region or report a defined state metric. Fullmag records the quantity, units, sampling schedule and execution provenance.
 
 (observables-governing-equations)=
 ## Governing equations
@@ -32,12 +28,16 @@ E_{\mathrm{total}}(t_n)=\sum_{k\in\mathcal K}E_k(t_n),
 \qquad Q_n=Q[\mathbf m(t_n),\mathcal G,\mathcal M,\mathcal P],
 ```
 
+At an accepted time $t_n$, the total energy is the sum of the active energy terms. The notation $Q[\cdot]$ denotes a quantity evaluated from the magnetization, geometry, material and sampling policy.
+
 For a volume-weighted scalar reduction over active magnetic locations $i \in \Omega_m$,
 
 ```{math}
 :label: eq-observables-volume-reduction
 Q_{\mathrm{scalar}}=\sum_{i=1}^{N}w_i q_i.
 ```
+
+Each local contribution $q_i$ is multiplied by its integration weight $w_i$. For an energy density, the volume weights convert the sum to energy. Nonmagnetic airbox elements have zero weight.
 
 The reduction weights $w_i$ are resolved by the selected discretisation and exclude nonmagnetic
 airbox elements ($w_i = 0$ on $\Omega_a \setminus \Omega_m$). A request for a field that is

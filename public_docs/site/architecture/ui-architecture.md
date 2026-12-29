@@ -9,9 +9,9 @@ owner: fullmag-public-docs
 (public-docs-architecture-ui-architecture)=
 # Control Room Architecture
 
-Control Room shares a session with the Python client. Changing the camera
-affects only your view. Applying a change to the model updates the scene for
-every client using that session.
+Control Room and the Python client can share a session. A camera change
+affects your view. Applying a model change updates the scene for every client
+using that session.
 
 ## Follow an edit
 

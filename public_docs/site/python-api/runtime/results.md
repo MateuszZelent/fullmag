@@ -12,9 +12,7 @@ owner: fullmag-public-docs
 (python-api-runtime-results-problem-statement)=
 ## Contract
 
-Inspect `Result.status` and `Result.notes` first. A plan describes what
-would run. An executed calculation can also provide step data, a final
-magnetization and an output directory.
+Inspect `result.status` and `result.notes` first. A plan describes what would run. A completed calculation can also contain step data, final magnetization and an output directory.
 
 (python-api-runtime-results-governing-equations)=
 ## Governing equations

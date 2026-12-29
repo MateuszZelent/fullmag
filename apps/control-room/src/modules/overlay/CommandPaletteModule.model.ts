@@ -8,7 +8,9 @@ export function filterPaletteCommands(
   commands: readonly CommandContribution[],
   query: string,
 ): CommandContribution[] {
-  const paletteCommands = commands.filter((command) => !command.requiresInput);
+  const paletteCommands = commands.filter(
+    (command) => !command.requiresInput && command.group !== "workspace-placeholder",
+  );
   const terms = query
     .trim()
     .toLowerCase()

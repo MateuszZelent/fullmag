@@ -39,12 +39,11 @@ import {
 } from "@/shared/ui/AlertDialog";
 import { Button } from "@/shared/ui/Button";
 import { Switch } from "@/shared/ui/Switch";
+import { buildNewCoupling } from "../objects/physics/couplingAuthoring";
 import type { InspectorPanelProps } from "../../inspectorTypes";
 import type { InspectorFact, InspectorSpec } from "../../template";
 import { buildRootSelection, SpecInspectorHost } from "../../panels/model-roots/SpecInspectorHost";
 import {
-  isAirboxSceneObject,
-  type SceneCoupling,
   type SceneCouplingPatch,
   extractFieldDriveItems,
 } from "./modelScopeShared";
@@ -99,15 +98,19 @@ export function PhysicsCouplingsInspectorPanel({ selection }: InspectorPanelProp
             : typeof params.sigma === "number"
               ? params.sigma
               : null;
+      const requestedKind = (params.binding as { requested_kind?: string } | null)?.requested_kind;
+      const isRkky = kind === "rkky" || (kind === "interlayer_exchange" && requestedKind === "rkky");
       const strengthLabel =
-        j1 !== null && Number.isFinite(j1)
+        params.kind === "interlayer_exchange_table"
+          ? "Ru thickness table"
+          : j1 !== null && Number.isFinite(j1)
           ? `${Number((j1 * 1e3).toPrecision(3))} mJ/m\u00b2`
           : kind;
       return {
         id,
         name: String(rec.name ?? id),
         kindLabel:
-          kind === "interlayer_exchange"
+          isRkky ? "RKKY" : kind === "interlayer_exchange"
             ? "Interlayer (J1+J2)"
             : kind === "exchange"
               ? "Direct Exchange"
@@ -123,9 +126,7 @@ export function PhysicsCouplingsInspectorPanel({ selection }: InspectorPanelProp
 
   const magneticObjects = useMemo(
     () =>
-      (scene.data?.objects ?? []).filter(
-        (o) => !isAirboxSceneObject(o) && o.role !== "antenna" && o.role !== "auxiliary",
-      ),
+      (scene.data?.objects ?? []).filter((o) => o.role === "magnet"),
     [scene.data?.objects],
   );
 
@@ -135,28 +136,13 @@ export function PhysicsCouplingsInspectorPanel({ selection }: InspectorPanelProp
       selectNode: (next: Omit<Selection, "moduleSource">) => void,
     ) => {
       const id = `${kind.replace(/_/g, "-")}-${Date.now().toString(36)}`;
-      if (magneticObjects.length >= 2) {
-        const a = magneticObjects[0]!;
-        const b = magneticObjects[1]!;
-        const couplingPayload: SceneCoupling = {
-          coupling_id: id,
-          kind,
-          enabled: true,
-          source: { kind: "object", object: a.id },
-          target: { kind: "object", object: b.id },
-          parameters:
-            kind === "rkky"
-              ? { kind: "rkky", j1: -1e-3 }
-              : kind === "interlayer_exchange"
-                ? { kind: "interlayer_exchange", j1: -1e-3, j2: -0.2e-3 }
-                : { kind: "exchange", mode: "harmonic_mean" },
-        };
-        const tx = await kernel.api.model.createCoupling(couplingPayload, {
-          baseRevision: scene.data?.revision ?? undefined,
-        });
-        publishCommittedSceneResource(kernel.resources, tx.committed_scene, tx.scene_revision);
-        kernel.resources.invalidate(MODEL_COUPLINGS_PATH, tx.scene_revision);
-      }
+      if (magneticObjects.length < 2) return;
+      const couplingPayload = buildNewCoupling(id, kind, magneticObjects[0]!.id, magneticObjects[1]!.id);
+      const tx = await kernel.api.model.createCoupling(couplingPayload, {
+        baseRevision: scene.data?.revision ?? undefined,
+      });
+      publishCommittedSceneResource(kernel.resources, tx.committed_scene, tx.scene_revision);
+      kernel.resources.invalidate(MODEL_COUPLINGS_PATH, tx.scene_revision);
       const nodeId = `model:physics:couplings:${id}`;
       selectNode({
         kind: "physics.coupling",
@@ -248,6 +234,7 @@ export function PhysicsCouplingsInspectorPanel({ selection }: InspectorPanelProp
                     size="sm"
                     type="button"
                     variant="secondary"
+                    disabled={magneticObjects.length < 2}
                     onClick={() => void handleCreateCoupling("rkky", ctx.selectNode)}
                   >
                     <Plus aria-hidden="true" size={12} />
@@ -257,6 +244,7 @@ export function PhysicsCouplingsInspectorPanel({ selection }: InspectorPanelProp
                     size="sm"
                     type="button"
                     variant="secondary"
+                    disabled={magneticObjects.length < 2}
                     onClick={() => void handleCreateCoupling("interlayer_exchange", ctx.selectNode)}
                   >
                     <Plus aria-hidden="true" size={12} />
@@ -266,11 +254,15 @@ export function PhysicsCouplingsInspectorPanel({ selection }: InspectorPanelProp
                     size="sm"
                     type="button"
                     variant="secondary"
+                    disabled={magneticObjects.length < 2}
                     onClick={() => void handleCreateCoupling("exchange", ctx.selectNode)}
                   >
                     <Plus aria-hidden="true" size={12} />
                     <span>Add Direct Surface Exchange</span>
                   </Button>
+                  {magneticObjects.length < 2 && (
+                    <p className="text-sm text-muted-foreground">Two magnetic objects are required.</p>
+                  )}
                 </div>
               ),
             },
@@ -376,7 +368,7 @@ export function PhysicsCouplingsInspectorPanel({ selection }: InspectorPanelProp
         statusMessage: () => "Select a coupling to edit endpoints and J1 / J2 constants",
       },
     }),
-    [handleCreateCoupling, handleToggleCoupling],
+    [handleCreateCoupling, handleToggleCoupling, magneticObjects.length],
   );
 
   return (

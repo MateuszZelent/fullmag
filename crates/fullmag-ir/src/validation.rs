@@ -1165,6 +1165,11 @@ fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 
 pub(crate) fn validate_physics_object_problem(problem: &ProblemIRV04) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
+    for geometry in &problem.geometry.entries {
+        if geometry.contains_woodpile() {
+            crate::validate_geometry_for_backend(geometry, problem.backend_policy.requested_backend, &mut errors);
+        }
+    }
     validate_v04_magnetization_constraints(problem, &mut errors);
     crate::validate_antenna_composition(problem, &mut errors);
     if let Some(mesh_semantics) = &problem.mesh_semantics {
@@ -1761,6 +1766,162 @@ pub(crate) fn validate_planar_monitors(problem: &ProblemIR, errors: &mut Vec<Str
                     }
                 }
             },
+        }
+    }
+}
+
+pub(crate) fn validate_texture_monitors(problem: &ProblemIR, errors: &mut Vec<String>) {
+    let monitors: Vec<(usize, &crate::TextureMonitorIR)> = problem
+        .study
+        .sampling()
+        .outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, output)| match output {
+            crate::OutputIR::TextureMonitor(monitor) => Some((idx, monitor)),
+            _ => None,
+        })
+        .collect();
+    if monitors.is_empty() {
+        return;
+    }
+
+    if !matches!(problem.study, crate::StudyIR::TimeEvolution { .. }) {
+        for (_, monitor) in &monitors {
+            errors.push(format!(
+                "texture_monitor '{}' requires a time-evolution Run stage (StudyIR::TimeEvolution); study kind '{:?}' is incompatible with physical-time texture monitoring",
+                monitor.monitor_id,
+                problem.study.kind()
+            ));
+        }
+    }
+
+    let active_stage_id = problem
+        .problem_meta
+        .runtime_metadata
+        .get("active_stage_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let magnet_names: BTreeSet<&str> = problem
+        .magnets
+        .iter()
+        .map(|magnet| magnet.name.as_str())
+        .collect();
+    let magnet_regions: BTreeSet<&str> = problem
+        .magnets
+        .iter()
+        .map(|magnet| magnet.region.as_str())
+        .collect();
+    let magnet_geometries: BTreeSet<&str> = problem
+        .regions
+        .iter()
+        .filter(|region| magnet_regions.contains(region.name.as_str()))
+        .map(|region| region.geometry.as_str())
+        .collect();
+    let mut valid_magnetic_objects: BTreeSet<&str> = magnet_names.clone();
+    for obj in &problem.physics_objects {
+        let is_magnetic = magnet_names.contains(obj.name.as_str())
+            || magnet_names.contains(obj.object_id.as_str())
+            || magnet_geometries.contains(obj.geometry_id.as_str());
+        if is_magnetic {
+            valid_magnetic_objects.insert(obj.object_id.as_str());
+            valid_magnetic_objects.insert(obj.name.as_str());
+        }
+    }
+
+    let object_region_pairs: BTreeSet<(&str, &str)> = problem
+        .object_regions
+        .iter()
+        .map(|region| (region.owner_object.as_str(), region.region_id.as_str()))
+        .collect();
+    let all_region_ids: BTreeSet<&str> = problem
+        .object_regions
+        .iter()
+        .map(|region| region.region_id.as_str())
+        .chain(problem.regions.iter().map(|region| region.name.as_str()))
+        .collect();
+
+    let mut valid_mask_ids: BTreeSet<&str> = BTreeSet::new();
+    for sel in &problem.selections {
+        valid_mask_ids.insert(sel.id.as_str());
+        if let Some(name) = sel.name.as_deref() {
+            valid_mask_ids.insert(name);
+        }
+    }
+    for asset in &problem.material_field_assets {
+        valid_mask_ids.insert(asset.asset_id.as_str());
+    }
+    for drive in &problem.mask_field_drives {
+        valid_mask_ids.insert(drive.id.as_str());
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
+    for (idx, monitor) in monitors {
+        let label = format!("sampling.outputs[{idx}].texture_monitor");
+        if !monitor.monitor_id.trim().is_empty() && !seen_ids.insert(monitor.monitor_id.as_str()) {
+            errors.push(format!(
+                "{label} duplicate texture_monitor monitor_id '{}'",
+                monitor.monitor_id
+            ));
+        }
+        if !monitor.name.trim().is_empty() && !seen_names.insert(monitor.name.as_str()) {
+            errors.push(format!(
+                "{label} duplicate texture_monitor name '{}'",
+                monitor.name
+            ));
+        }
+        if let (Some(target_stage), Some(active_stage)) =
+            (monitor.stage_id.as_deref(), active_stage_id)
+        {
+            if target_stage.trim() != active_stage {
+                errors.push(format!(
+                    "{label} ('{}') targets stage_id '{}', which is incompatible with active stage '{}'",
+                    monitor.monitor_id, target_stage, active_stage
+                ));
+            }
+        }
+        if valid_magnetic_objects.is_empty() {
+            errors.push(format!(
+                "{label} ('{}') requires at least one magnetic object in the scene",
+                monitor.monitor_id
+            ));
+        } else if let Some(object_id) = monitor.object_id.as_deref() {
+            let trimmed = object_id.trim();
+            if !trimmed.is_empty() && !valid_magnetic_objects.contains(trimmed) {
+                errors.push(format!(
+                    "{label} ('{}') target object_id '{}' does not exist or is not a magnetic object",
+                    monitor.monitor_id, trimmed
+                ));
+            }
+        }
+        if let Some(region_id) = monitor.support.region_id.as_deref() {
+            let trimmed_reg = region_id.trim();
+            if !trimmed_reg.is_empty() {
+                let valid_region = match monitor.object_id.as_deref().map(str::trim) {
+                    Some(obj) if !obj.is_empty() && !problem.object_regions.is_empty() => {
+                        object_region_pairs.contains(&(obj, trimmed_reg))
+                    }
+                    _ => all_region_ids.contains(trimmed_reg),
+                };
+                if !valid_region {
+                    errors.push(format!(
+                        "{label} ('{}') support.region_id '{}' does not exist on target object",
+                        monitor.monitor_id, trimmed_reg
+                    ));
+                }
+            }
+        }
+        if let Some(mask_id) = monitor.support.mask_id.as_deref() {
+            let trimmed_mask = mask_id.trim();
+            if !trimmed_mask.is_empty() && !valid_mask_ids.contains(trimmed_mask) {
+                errors.push(format!(
+                    "{label} ('{}') support.mask_id '{}' does not reference an existing selection or mask asset",
+                    monitor.monitor_id, trimmed_mask
+                ));
+            }
         }
     }
 }

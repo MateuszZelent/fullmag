@@ -1,0 +1,49 @@
+{
+  "post": {
+    "tags": ["platform"],
+    "summary": "Compile and launch an autonomous PCSS MicroLab parallel worker pool from a committed Study Sweep DAG",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": { "$ref": "#/components/schemas/SubmitStudySweepDagRequest" }
+        }
+      }
+    },
+    "responses": {
+      "202": {
+        "description": "Accepted and launched Study Sweep DAG worker pool",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/StudySweepDagRunResponse" }
+          }
+        }
+      },
+      "400": {
+        "description": "Invalid sweep request, GPU partition mismatch, or causal continuation violation",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "401": {
+        "description": "Missing or rejected credentials",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "403": {
+        "description": "Local deployment required or unconfined storage path",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "409": {
+        "description": "Stale scene revision or session mismatch",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

@@ -350,6 +350,40 @@ def test_fullmag_field_series_loads_component_major_with_its_grid(tmp_path: Path
     assert field.origin_explicit is True
 
 
+@pytest.mark.parametrize("storage", ["soa_component_major", "aos_interleaved"])
+@pytest.mark.parametrize("suffix", [".zarr", ".h5"])
+def test_fullmag_stage_autosave_store_loads_its_last_state(
+    tmp_path: Path, storage: str, suffix: str
+) -> None:
+    expected = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.6, 0.8, 0.0]])
+    last = expected.T.ravel() if storage == "soa_component_major" else expected.ravel()
+    rows = np.stack([np.zeros(12), last])
+    name = "stages/stage_0001_run/fields/m"
+    attrs = {"quantity": "m", "component_count": 3, "component_order": "xyz", "storage_layout": storage}
+    path = tmp_path / f"results{suffix}"
+    if suffix == ".zarr":
+        root = _open_mumax3_group(path, mode="w")
+        array = _create_array(root, name, data=rows, chunks=(2, 12))
+        layout = {"backend": "fdm", "grid_cells": [2, 2, 1], "cell_size": [1e-9, 2e-9, 3e-9]}
+        array.attrs.update(
+            {**attrs, "dimension_order": ["sample", "value"], "provenance": {"layout": layout}}
+        )
+    else:
+        h5py = pytest.importorskip("h5py")
+        with h5py.File(path, "w") as handle:
+            array = handle.create_dataset(name, data=rows)
+            array.attrs.update(attrs)
+            array.attrs["grid_cells"] = np.array([2, 2, 1], dtype=np.uint64)
+            array.attrs["cell_size_m"] = np.array([1e-9, 2e-9, 3e-9])
+            handle.create_dataset("stages/stage_0001_run/field_times/m", data=[[0.0], [1e-12]])
+            handle.create_dataset("stages/stage_0001_run/manifest_json", data=np.zeros(9, dtype=np.uint8))
+    np.testing.assert_array_equal(np.asarray(load_magnetization(path).values), expected)
+    field = load_field_state(path)
+    np.testing.assert_array_equal(np.asarray(field.values), expected)
+    assert tuple(field.grid_shape) == (2, 2, 1)
+    assert tuple(field.grid_spacing) == (1e-9, 2e-9, 3e-9)
+
+
 def test_fullmag_stage_autosave_array_is_rejected_not_guessed(tmp_path: Path) -> None:
     root = zarr.open_group(str(tmp_path / "main.zarr"), mode="w")
     root.attrs.update({"schema_version": "fullmag.stage_autosave.v1", "target": "main"})

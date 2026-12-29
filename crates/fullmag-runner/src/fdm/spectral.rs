@@ -76,14 +76,12 @@ pub fn validate_fdm_equilibrium_mechanics_metadata(
             ),
         });
     }
-    if !Path::new(raw_id).is_file() {
-        return Err(RunError {
-            message: format!(
-                "InvalidEquilibriumMechanicalState: coupled FDM magnetoelastic {context} could not \
-                 find equilibrium u0_tensor_id file at '{raw_id}'"
-            ),
-        });
-    }
+    crate::mechanical_equilibrium::validate_safe_artifact_file_path(raw_id, || {
+        format!(
+            "InvalidEquilibriumMechanicalState: coupled FDM magnetoelastic {context} could not \
+             find equilibrium u0_tensor_id file at '{raw_id}'"
+        )
+    })?;
     Ok(raw_id.to_string())
 }
 
@@ -142,11 +140,21 @@ fn load_and_validate_fdm_equilibrium_u0(
     context: &str,
 ) -> Result<(Vec<f64>, serde_json::Value), RunError> {
     let path_str = validate_fdm_equilibrium_mechanics_metadata(Some(eq), context)?;
-    let raw_bytes = std::fs::read(&path_str).map_err(|err| RunError {
-        message: format!(
-            "InvalidEquilibriumMechanicalState: failed to read equilibrium u0_tensor_id '{path_str}': {err}"
-        ),
-    })?;
+    let max_u0_json_bytes = (expected_mech_cells as u64)
+        .saturating_mul(128)
+        .saturating_add(256 * 1024)
+        .max(1024 * 1024);
+    let raw_bytes = crate::mechanical_equilibrium::read_validated_artifact_file_bytes(
+        &path_str,
+        max_u0_json_bytes,
+        || {
+            format!(
+                "InvalidEquilibriumMechanicalState: coupled FDM magnetoelastic {context} could not \
+                 find equilibrium u0_tensor_id file at '{path_str}'"
+            )
+        },
+        "equilibrium u0_tensor_id",
+    )?;
     let provenance = crate::mechanical_equilibrium::verify_bytes(eq, &raw_bytes)?;
     let json_val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|err| RunError {
         message: format!(
@@ -1415,38 +1423,50 @@ fn execute_fdm_coupled_eigen(
                 }
             }
 
-            let ku1 = if is_fm {
-                plan.fdm_base.material.uniaxial_anisotropy_ku1.unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let ku2 = if is_fm {
-                plan.fdm_base.material.uniaxial_anisotropy_ku2.unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let anis_u = plan
+            let mut ku1 = 0.0;
+            let mut ku2 = 0.0;
+            let mut kc1 = 0.0;
+            let mut kc2 = 0.0;
+            let mut kc3 = 0.0;
+            let mut anis_u = plan
                 .fdm_base
                 .material
                 .anisotropy_axis
                 .unwrap_or([0.0, 0.0, 1.0]);
-            /* Note: planner (fdm.rs:5966) already added delta_kc1_ms into cubic_anisotropy_kc1
-             * for stress_free ferromagnets; pass delta_kc1_ms_j_m3 = 0.0 to avoid double-counting! */
-            let kc1 = if is_fm {
-                plan.fdm_base.material.cubic_anisotropy_kc1.unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let kc2 = if is_fm {
-                plan.fdm_base.material.cubic_anisotropy_kc2.unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let kc3 = if is_fm {
-                plan.fdm_base.material.cubic_anisotropy_kc3.unwrap_or(0.0)
-            } else {
-                0.0
-            };
+            if is_fm {
+                let iz_f = iz - oz;
+                let c_mag = ((iz_f * ny_f) * nx_f) as usize;
+                ku1 = plan
+                    .fdm_base
+                    .material
+                    .ku1_field
+                    .as_ref()
+                    .and_then(|f| f.get(c_mag).copied())
+                    .or(plan.fdm_base.material.uniaxial_anisotropy_ku1)
+                    .unwrap_or(0.0);
+                ku2 = plan
+                    .fdm_base
+                    .material
+                    .ku2_field
+                    .as_ref()
+                    .and_then(|f| f.get(c_mag).copied())
+                    .or(plan.fdm_base.material.uniaxial_anisotropy_ku2)
+                    .unwrap_or(0.0);
+                if let Some(axis_cell) = plan
+                    .fdm_base
+                    .material
+                    .anisotropy_axis_field
+                    .as_ref()
+                    .and_then(|f| f.get(c_mag).copied())
+                {
+                    anis_u = axis_cell;
+                }
+                /* Note: planner (fdm.rs:5966) already added delta_kc1_ms into cubic_anisotropy_kc1
+                 * for stress_free ferromagnets; pass delta_kc1_ms_j_m3 = 0.0 to avoid double-counting! */
+                kc1 = plan.fdm_base.material.cubic_anisotropy_kc1.unwrap_or(0.0);
+                kc2 = plan.fdm_base.material.cubic_anisotropy_kc2.unwrap_or(0.0);
+                kc3 = plan.fdm_base.material.cubic_anisotropy_kc3.unwrap_or(0.0);
+            }
 
             layers.push(ffi::fullmag_fdm_floquet_1d_layer_v1 {
                 m0,
@@ -2312,8 +2332,20 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                             dst[3 * c_m + 2] += dh[2];
                         }
                     }
-                    ku1_mech[c_m] = plan.fdm_base.material.uniaxial_anisotropy_ku1.unwrap_or(0.0);
-                    ku2_mech[c_m] = plan.fdm_base.material.uniaxial_anisotropy_ku2.unwrap_or(0.0);
+                    ku1_mech[c_m] = plan
+                        .fdm_base
+                        .material
+                        .ku1_field
+                        .as_ref()
+                        .and_then(|f| f.get(c_f).copied())
+                        .unwrap_or(plan.fdm_base.material.uniaxial_anisotropy_ku1.unwrap_or(0.0));
+                    ku2_mech[c_m] = plan
+                        .fdm_base
+                        .material
+                        .ku2_field
+                        .as_ref()
+                        .and_then(|f| f.get(c_f).copied())
+                        .unwrap_or(plan.fdm_base.material.uniaxial_anisotropy_ku2.unwrap_or(0.0));
                     kc1_mech[c_m] = plan.fdm_base.material.cubic_anisotropy_kc1.unwrap_or(0.0);
                     kc2_mech[c_m] = plan.fdm_base.material.cubic_anisotropy_kc2.unwrap_or(0.0);
                     kc3_mech[c_m] = plan.fdm_base.material.cubic_anisotropy_kc3.unwrap_or(0.0);
@@ -2322,6 +2354,15 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         }
         }
 
+        if matches!(
+            plan.excitation.spatial_profile.as_ref(),
+            Some(profile) if !matches!(profile, fullmag_ir::SpatialRfProfileIR::Uniform)
+        ) {
+            return Err(RunError {
+                message: "FDM 3D harmonic balance currently supports only uniform RF excitation (excitation.spatial_profile must be omitted or uniform); fallback=none"
+                    .to_string(),
+            });
+        }
         let phase_c = plan.excitation.phase_rad.cos();
         let phase_s = plan.excitation.phase_rad.sin();
         let h_rf_re = [

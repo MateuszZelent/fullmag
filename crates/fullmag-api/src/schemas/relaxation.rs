@@ -20,6 +20,7 @@ pub enum RelaxationAlgorithm {
     ProjectedGradientBb,
     NonlinearCg,
     TangentPlaneImplicit,
+    TangentNewton,
 }
 
 impl RelaxationAlgorithm {
@@ -29,6 +30,7 @@ impl RelaxationAlgorithm {
             Self::ProjectedGradientBb => "projected_gradient_bb",
             Self::NonlinearCg => "nonlinear_cg",
             Self::TangentPlaneImplicit => "tangent_plane_implicit",
+            Self::TangentNewton => "tangent_newton",
         }
     }
 
@@ -38,6 +40,7 @@ impl RelaxationAlgorithm {
             "projected_gradient_bb" => Some(Self::ProjectedGradientBb),
             "nonlinear_cg" => Some(Self::NonlinearCg),
             "tangent_plane_implicit" => Some(Self::TangentPlaneImplicit),
+            "tangent_newton" => Some(Self::TangentNewton),
             _ => None,
         }
     }

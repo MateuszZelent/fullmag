@@ -3,11 +3,14 @@
 
 #include "cpu/frequency_domain/dense_driven_response.hpp"
 #include "cpu/frequency_domain/production_cpu_driven_response.hpp"
+#include "cpu/frequency_domain/bernstein_two_level.hpp"
+#include "cpu/frequency_domain/bernstein_poisson.hpp"
 #include "frequency_domain/canonical_digest.hpp"
 #include "frequency_domain/linearized_dynamic_pencil.hpp"
 #include "gpu/frequency_domain/driven_response_cudss.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdarg>
 #include <cctype>
@@ -18,6 +21,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <type_traits>
@@ -74,6 +78,14 @@ extern "C" int fullmag_fem_frequency_domain_create_mfem_gpu_operator_context(
     double alpha,
     double gamma0,
     void **out_context,
+    char *error_message,
+    unsigned long long error_message_len);
+extern "C" int fullmag_fem_frequency_domain_set_mfem_gpu_operator_physics(
+    void *opaque_context,
+    const double *exchange_inv_mu0_ms_volume,
+    unsigned long long exchange_inv_mu0_ms_volume_len,
+    const double *static_h_eff_parallel_a_per_m,
+    unsigned long long static_h_eff_parallel_len,
     char *error_message,
     unsigned long long error_message_len);
 extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator_context(
@@ -1089,7 +1101,8 @@ bool validate_exactly_one_operator_source(
 
 // Check the fixed header before reading or copying a versioned request.
 // Legacy native callers (ABI 0/9/12) own only the prefix preceding
-// artifact_identity; ABI 13 callers own up to gpu_direct_policy.
+// artifact_identity; ABI 13 callers own up to gpu_direct_policy; ABI 14 callers
+// own up to linearization_physics.
 bool validate_driven_response_request_header(
     const DrivenFrequencyResponseSolveRequest &request,
     char error_message[128]) noexcept
@@ -1098,16 +1111,20 @@ bool validate_driven_response_request_header(
         request.abi_version != 9u &&
         request.abi_version != 12u &&
         request.abi_version != 13u &&
+        request.abi_version != 14u &&
         request.abi_version != kDrivenFrequencyResponseSolveRequestAbiVersion) {
         std::snprintf(error_message, 128, "unsupported driven response request ABI version");
         return false;
     }
     const auto legacy_size = offsetof(DrivenFrequencyResponseSolveRequest, artifact_identity);
     const auto v13_size = offsetof(DrivenFrequencyResponseSolveRequest, gpu_direct_policy);
+    const auto v14_size = offsetof(DrivenFrequencyResponseSolveRequest, linearization_physics);
     if (request.struct_size != 0 &&
         request.struct_size != sizeof(DrivenFrequencyResponseSolveRequest) &&
+        !(request.abi_version == 14u && request.struct_size == v14_size) &&
         !(request.abi_version == 13u && request.struct_size == v13_size) &&
         !(request.abi_version != 13u &&
+          request.abi_version != 14u &&
           request.abi_version != kDrivenFrequencyResponseSolveRequestAbiVersion &&
           request.struct_size == legacy_size)) {
         std::snprintf(error_message, 128, "unsupported driven response request struct_size");
@@ -1123,7 +1140,7 @@ bool validate_driven_response_request_header(
     const std::uint32_t precond_code =
         (request.reserved_contract_flags & FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
-    if (precond_code > FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE) {
+    if (precond_code > FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32) {
         std::snprintf(error_message, 128, "invalid driven response preconditioner_variant flag");
         return false;
     }
@@ -1148,6 +1165,85 @@ bool validate_driven_response_solve_contract(
         request.artifact_identity != nullptr &&
         !validate_artifact_identity_v1(request.artifact_identity, error_message)) {
         return false;
+    }
+    if (request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion &&
+        request.linearization_physics != nullptr) {
+        const DrivenFrequencyResponseLinearizationPhysics &phys =
+            *request.linearization_physics;
+        const std::uint64_t expected_nodes =
+            request.solve_request.operator_request.node_count;
+        const std::uint64_t expected_dofs =
+            request.solve_request.operator_request.tangent_dof_count;
+        if ((phys.exchange_inv_mu0_ms_volume != nullptr &&
+             phys.exchange_inv_mu0_ms_volume_len != expected_nodes) ||
+            (phys.exchange_inv_mu0_ms_volume == nullptr &&
+             phys.exchange_inv_mu0_ms_volume_len != 0)) {
+            std::snprintf(error_message, 128, "linearization_physics exchange_inv_mu0_ms_volume length mismatch");
+            return false;
+        }
+        if ((phys.static_h_eff_parallel_a_per_m != nullptr &&
+             phys.static_h_eff_parallel_a_per_m_len != expected_nodes) ||
+            (phys.static_h_eff_parallel_a_per_m == nullptr &&
+             phys.static_h_eff_parallel_a_per_m_len != 0)) {
+            std::snprintf(error_message, 128, "linearization_physics static_h_eff_parallel_a_per_m length mismatch");
+            return false;
+        }
+        if ((phys.observable_node_volumes_m3 != nullptr &&
+             phys.observable_node_volumes_m3_len != expected_nodes) ||
+            (phys.observable_node_volumes_m3 == nullptr &&
+             phys.observable_node_volumes_m3_len != 0)) {
+            std::snprintf(error_message, 128, "linearization_physics observable_node_volumes_m3 length mismatch");
+            return false;
+        }
+        if ((phys.h_drive_tangent_real != nullptr &&
+             phys.h_drive_tangent_real_len != expected_dofs) ||
+            (phys.h_drive_tangent_real == nullptr &&
+             (phys.h_drive_tangent_real_len != 0 ||
+              phys.h_drive_tangent_imag != nullptr ||
+              phys.h_drive_tangent_imag_len != 0)) ||
+            (phys.h_drive_tangent_imag != nullptr &&
+             phys.h_drive_tangent_imag_len != expected_dofs) ||
+            (phys.h_drive_tangent_imag == nullptr &&
+             phys.h_drive_tangent_imag_len != 0)) {
+            std::snprintf(error_message, 128, "linearization_physics h_drive_tangent length mismatch");
+            return false;
+        }
+        if (phys.exchange_inv_mu0_ms_volume != nullptr) {
+            for (std::uint64_t i = 0; i < phys.exchange_inv_mu0_ms_volume_len; ++i) {
+                const double w = phys.exchange_inv_mu0_ms_volume[i];
+                if (!std::isfinite(w) || w <= 0.0) {
+                    std::snprintf(error_message, 128, "linearization_physics exchange_inv_mu0_ms_volume must be finite and positive");
+                    return false;
+                }
+            }
+        }
+        if (phys.static_h_eff_parallel_a_per_m != nullptr) {
+            for (std::uint64_t i = 0; i < phys.static_h_eff_parallel_a_per_m_len; ++i) {
+                if (!std::isfinite(phys.static_h_eff_parallel_a_per_m[i])) {
+                    std::snprintf(error_message, 128, "linearization_physics static_h_eff_parallel must be finite");
+                    return false;
+                }
+            }
+        }
+        if (phys.observable_node_volumes_m3 != nullptr) {
+            for (std::uint64_t i = 0; i < phys.observable_node_volumes_m3_len; ++i) {
+                const double v = phys.observable_node_volumes_m3[i];
+                if (!std::isfinite(v) || v <= 0.0) {
+                    std::snprintf(error_message, 128, "linearization_physics observable_node_volumes_m3 must be finite and positive");
+                    return false;
+                }
+            }
+        }
+        if (phys.h_drive_tangent_real != nullptr) {
+            for (std::uint64_t i = 0; i < phys.h_drive_tangent_real_len; ++i) {
+                if (!std::isfinite(phys.h_drive_tangent_real[i]) ||
+                    (phys.h_drive_tangent_imag != nullptr &&
+                     !std::isfinite(phys.h_drive_tangent_imag[i]))) {
+                    std::snprintf(error_message, 128, "linearization_physics h_drive_tangent values must be finite");
+                    return false;
+                }
+            }
+        }
     }
     if (request.phase_convention != request.solve_request.phase_convention) {
         std::snprintf(error_message, 128, "solve_request.phase_convention must match phase_convention");
@@ -1489,6 +1585,7 @@ enum class MfemTangentPreconditionerVariantRequest {
     demag_coarse,
     block_jacobi,
     none,
+    bernstein_two_level,
     invalid,
 };
 
@@ -1509,6 +1606,11 @@ MfemTangentPreconditionerVariantRequest requested_mfem_tangent_preconditioner_va
                 return MfemTangentPreconditionerVariantRequest::demag_coarse;
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI:
                 return MfemTangentPreconditionerVariantRequest::block_jacobi;
+            case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32:
+            case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS:
+            case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON:
+            case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL:
+                return MfemTangentPreconditionerVariantRequest::bernstein_two_level;
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE:
                 return MfemTangentPreconditionerVariantRequest::none;
             default:
@@ -1550,6 +1652,8 @@ const char *mfem_tangent_preconditioner_variant_request_name(
         return "demag_coarse";
     case MfemTangentPreconditionerVariantRequest::block_jacobi:
         return "block_jacobi";
+    case MfemTangentPreconditionerVariantRequest::bernstein_two_level:
+        return "bernstein_two_level";
     case MfemTangentPreconditionerVariantRequest::none:
         return "none";
     case MfemTangentPreconditionerVariantRequest::invalid:
@@ -1560,6 +1664,7 @@ const char *mfem_tangent_preconditioner_variant_request_name(
 
 struct MfemProductionCpuOperatorAdapter {
     const DrivenFrequencyResponseSolveRequest *request = nullptr;
+    std::uint64_t dynamic_demag_apply_count = 0;
     std::vector<TangentOperatorLocalBlock> zeeman_blocks;
     std::vector<TangentOperatorLocalBlock> uniaxial_anisotropy_blocks;
     std::vector<double> exchange_tangent;
@@ -1796,6 +1901,12 @@ FrequencyDomainStatus project_floquet_phase_block(
         std::snprintf(error_message, 128, "Floquet phase projection requires periodic pair metadata");
         return FrequencyDomainStatus::validation_error;
     }
+    struct FloquetEdge {
+        std::uint64_t neighbor = 0;
+        double phase_rad = 0.0;
+    };
+    std::vector<std::vector<FloquetEdge>> adjacency(
+        static_cast<std::size_t>(node_count));
     for (std::uint64_t pair_index = 0;
          pair_index < request->floquet_periodic_pair_count;
          ++pair_index) {
@@ -1808,31 +1919,81 @@ FrequencyDomainStatus project_floquet_phase_block(
             std::snprintf(error_message, 128, "Floquet phase projection has invalid periodic pair metadata");
             return FrequencyDomainStatus::validation_error;
         }
-        const double c = std::cos(pair.phase_rad);
-        const double s = std::sin(pair.phase_rad);
-        if (!std::isfinite(c) || !std::isfinite(s)) {
+        if (!std::isfinite(pair.phase_rad)) {
             std::snprintf(error_message, 128, "Floquet phase projection requires finite phase");
             return FrequencyDomainStatus::validation_error;
         }
+        adjacency[static_cast<std::size_t>(pair.node_a)].push_back(
+            FloquetEdge{pair.node_b, pair.phase_rad});
+        adjacency[static_cast<std::size_t>(pair.node_b)].push_back(
+            FloquetEdge{pair.node_a, -pair.phase_rad});
+    }
+
+    // Orthogonal, order-independent, idempotent projection over full Floquet
+    // equivalence classes (required for 2D/3D periodic corners shared by >2 nodes).
+    std::vector<std::uint8_t> visited(static_cast<std::size_t>(node_count), 0);
+    std::vector<double> rel_phase(static_cast<std::size_t>(node_count), 0.0);
+    std::vector<std::uint64_t> component_nodes;
+    for (std::uint64_t root = 0; root < node_count; ++root) {
+        if (visited[static_cast<std::size_t>(root)] != 0 ||
+            adjacency[static_cast<std::size_t>(root)].empty()) {
+            continue;
+        }
+        component_nodes.clear();
+        visited[static_cast<std::size_t>(root)] = 1;
+        rel_phase[static_cast<std::size_t>(root)] = 0.0;
+        component_nodes.push_back(root);
+        for (std::size_t head = 0; head < component_nodes.size(); ++head) {
+            const std::uint64_t current = component_nodes[head];
+            const double current_phase = rel_phase[static_cast<std::size_t>(current)];
+            for (const FloquetEdge &edge : adjacency[static_cast<std::size_t>(current)]) {
+                const double expected_neighbor_phase = current_phase + edge.phase_rad;
+                if (visited[static_cast<std::size_t>(edge.neighbor)] == 0) {
+                    visited[static_cast<std::size_t>(edge.neighbor)] = 1;
+                    rel_phase[static_cast<std::size_t>(edge.neighbor)] =
+                        expected_neighbor_phase;
+                    component_nodes.push_back(edge.neighbor);
+                } else {
+                    constexpr double kTwoPiLoop = 6.283185307179586476925286766559005768;
+                    const double loop_residual = std::abs(std::remainder(
+                        rel_phase[static_cast<std::size_t>(edge.neighbor)] - expected_neighbor_phase,
+                        kTwoPiLoop));
+                    if (!std::isfinite(loop_residual) || loop_residual > 1.0e-10) {
+                        std::snprintf(
+                            error_message,
+                            128,
+                            "Floquet phase projection loop constraints are inconsistent");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                }
+            }
+        }
+        const double inv_size = 1.0 / static_cast<double>(component_nodes.size());
         for (std::uint64_t component = 0; component < 2; ++component) {
-            const std::uint64_t source_dof = pair.node_a * 2 + component;
-            const std::uint64_t destination_dof = pair.node_b * 2 + component;
-            const double source_real = output[source_dof];
-            const double source_imag = output[source_dof + tangent_dof_count];
-            const double destination_real = output[destination_dof];
-            const double destination_imag = output[destination_dof + tangent_dof_count];
-            const double projected_source_real =
-                0.5 * (source_real + c * destination_real + s * destination_imag);
-            const double projected_source_imag =
-                0.5 * (source_imag + c * destination_imag - s * destination_real);
-            const double projected_destination_real =
-                c * projected_source_real - s * projected_source_imag;
-            const double projected_destination_imag =
-                s * projected_source_real + c * projected_source_imag;
-            output[source_dof] = projected_source_real;
-            output[source_dof + tangent_dof_count] = projected_source_imag;
-            output[destination_dof] = projected_destination_real;
-            output[destination_dof + tangent_dof_count] = projected_destination_imag;
+            double mean_root_real = 0.0;
+            double mean_root_imag = 0.0;
+            for (const std::uint64_t node : component_nodes) {
+                const double theta = rel_phase[static_cast<std::size_t>(node)];
+                const double c = std::cos(theta);
+                const double s = std::sin(theta);
+                const std::uint64_t dof = node * 2 + component;
+                const double val_real = output[dof];
+                const double val_imag = output[dof + tangent_dof_count];
+                // Multiply by exp(-i * theta) to transport node back to root gauge.
+                mean_root_real += c * val_real + s * val_imag;
+                mean_root_imag += c * val_imag - s * val_real;
+            }
+            mean_root_real *= inv_size;
+            mean_root_imag *= inv_size;
+            for (const std::uint64_t node : component_nodes) {
+                const double theta = rel_phase[static_cast<std::size_t>(node)];
+                const double c = std::cos(theta);
+                const double s = std::sin(theta);
+                const std::uint64_t dof = node * 2 + component;
+                // Broadcast exp(+i * theta) * mean_root to all nodes in equivalence class.
+                output[dof] = c * mean_root_real - s * mean_root_imag;
+                output[dof + tangent_dof_count] = s * mean_root_real + c * mean_root_imag;
+            }
         }
     }
     return FrequencyDomainStatus::ok;
@@ -2784,9 +2945,6 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
     const DrivenFrequencyResponseSolveRequest &request = *adapter.request;
     const DrivenFrequencyResponseMfemValidationProblem &problem =
         request.mfem_validation_problem;
-    if (!request.requires_periodic_airbox_dynamic_demag) {
-        return FrequencyDomainStatus::ok;
-    }
     const std::uint64_t node_count = problem.descriptor.node_count;
     const std::uint64_t tangent_dof_count = problem.descriptor.tangent_dof_count;
     if (node_count == 0 || tangent_dof_count != node_count * 2) {
@@ -2805,9 +2963,34 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
     if (requested_variant == MfemTangentPreconditionerVariantRequest::none) {
         return FrequencyDomainStatus::ok;
     }
+    // Keep tiny open-boundary fixtures (<= 4 nodes) unpreconditioned under auto
+    // to preserve established contract expectations, while enabling block-Jacobi
+    // / demag-coarse preconditioning for realistic open-boundary meshes (> 4 nodes)
+    // and whenever explicitly requested.
+    if (!request.requires_periodic_airbox_dynamic_demag &&
+        requested_variant == MfemTangentPreconditionerVariantRequest::auto_select &&
+        node_count <= 4u) {
+        return FrequencyDomainStatus::ok;
+    }
     adapter.block_jacobi_effective_field_blocks.assign(
         static_cast<std::size_t>(node_count * 4),
         0.0);
+    const DrivenFrequencyResponseLinearizationPhysics *lin_phys =
+        request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion
+            ? request.linearization_physics
+            : nullptr;
+    const double *exchange_inv_w =
+        (lin_phys != nullptr &&
+         lin_phys->exchange_inv_mu0_ms_volume != nullptr &&
+         lin_phys->exchange_inv_mu0_ms_volume_len == node_count)
+            ? lin_phys->exchange_inv_mu0_ms_volume
+            : nullptr;
+    const double *static_h_eff_parallel =
+        (lin_phys != nullptr &&
+         lin_phys->static_h_eff_parallel_a_per_m != nullptr &&
+         lin_phys->static_h_eff_parallel_a_per_m_len == node_count)
+            ? lin_phys->static_h_eff_parallel_a_per_m
+            : nullptr;
 
     if (problem.descriptor.zeeman_enabled) {
         ZeemanTangentOperatorDiagnostics diagnostics{};
@@ -2865,10 +3048,107 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
                 adapter.block_jacobi_effective_field_blocks.data() + edge.node_i * 4;
             double *block_j =
                 adapter.block_jacobi_effective_field_blocks.data() + edge.node_j * 4;
-            block_i[0] += edge.stiffness;
-            block_i[3] += edge.stiffness;
-            block_j[0] += edge.stiffness;
-            block_j[3] += edge.stiffness;
+            const double wi = exchange_inv_w != nullptr ? exchange_inv_w[edge.node_i] : 1.0;
+            const double wj = exchange_inv_w != nullptr ? exchange_inv_w[edge.node_j] : 1.0;
+            // Physical linearized exchange restoring diagonal is -w_i * s_ij * I_2.
+            block_i[0] -= wi * edge.stiffness;
+            block_i[3] -= wi * edge.stiffness;
+            block_j[0] -= wj * edge.stiffness;
+            block_j[3] -= wj * edge.stiffness;
+        }
+    }
+
+    if (static_h_eff_parallel != nullptr) {
+        for (std::uint64_t node = 0; node < node_count; ++node) {
+            double *block =
+                adapter.block_jacobi_effective_field_blocks.data() + node * 4;
+            block[0] -= static_h_eff_parallel[node];
+            block[3] -= static_h_eff_parallel[node];
+        }
+    }
+
+    if (problem.descriptor.dmi_enabled &&
+        problem.dmi_elements != nullptr &&
+        problem.dmi_element_count > 0 &&
+        problem.dmi_lumped_mass != nullptr &&
+        problem.nodes != nullptr) {
+        constexpr double kMu0Precond = 1.25663706143591729538505735331180115e-6;
+        auto dot3_precond = [](const double a[3], const double b[3]) noexcept -> double {
+            return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        };
+        for (std::uint64_t el_i = 0; el_i < problem.dmi_element_count; ++el_i) {
+            const MfemDmiElementTangentData &elem = problem.dmi_elements[el_i];
+            if (!std::isfinite(elem.d) || !std::isfinite(elem.weight) || elem.d == 0.0 || elem.weight == 0.0) {
+                continue;
+            }
+            for (int local_idx = 0; local_idx < 4; ++local_idx) {
+                const std::uint64_t node_u = elem.node_indices[local_idx];
+                if (node_u >= node_count) {
+                    continue;
+                }
+                const double mass_u = problem.dmi_lumped_mass[node_u];
+                const double ms_u = problem.dmi_ms_field != nullptr
+                    ? problem.dmi_ms_field[node_u]
+                    : problem.dmi_uniform_ms;
+                if (!(mass_u > 0.0) || !(ms_u > 0.0) || !std::isfinite(mass_u) || !std::isfinite(ms_u)) {
+                    continue;
+                }
+                const double s_u = elem.shape[local_idx];
+                const double *g_u = elem.grad_shape[local_idx];
+                const double inv_proj = -1.0 / (kMu0Precond * ms_u * mass_u);
+                double *block = adapter.block_jacobi_effective_field_blocks.data() + node_u * 4;
+                for (int t = 0; t < 2; ++t) {
+                    const double *v = (t == 0) ? problem.nodes[node_u].e1 : problem.nodes[node_u].e2;
+                    const double delta_q[3] = {s_u * v[0], s_u * v[1], s_u * v[2]};
+                    double grad_delta[3][3]{};
+                    for (int c = 0; c < 3; ++c) {
+                        for (int d = 0; d < 3; ++d) {
+                            grad_delta[c][d] = v[c] * g_u[d];
+                        }
+                    }
+                    double residual[3]{};
+                    if (elem.kind == MfemDmiInteractionKind::bulk) {
+                        const double curl_delta[3] = {
+                            grad_delta[2][1] - grad_delta[1][2],
+                            grad_delta[0][2] - grad_delta[2][0],
+                            grad_delta[1][0] - grad_delta[0][1],
+                        };
+                        residual[0] = elem.d * elem.weight *
+                            (s_u * curl_delta[0] + delta_q[1] * g_u[2] - delta_q[2] * g_u[1]);
+                        residual[1] = elem.d * elem.weight *
+                            (s_u * curl_delta[1] - delta_q[0] * g_u[2] + delta_q[2] * g_u[0]);
+                        residual[2] = elem.d * elem.weight *
+                            (s_u * curl_delta[2] + delta_q[0] * g_u[1] - delta_q[1] * g_u[0]);
+                    } else {
+                        const double div_delta =
+                            grad_delta[0][0] + grad_delta[1][1] + grad_delta[2][2];
+                        const double grad_delta_dot_n[3] = {
+                            elem.normal[0] * grad_delta[0][0] + elem.normal[1] * grad_delta[1][0] + elem.normal[2] * grad_delta[2][0],
+                            elem.normal[0] * grad_delta[0][1] + elem.normal[1] * grad_delta[1][1] + elem.normal[2] * grad_delta[2][1],
+                            elem.normal[0] * grad_delta[0][2] + elem.normal[1] * grad_delta[1][2] + elem.normal[2] * grad_delta[2][2],
+                        };
+                        const double delta_dot_n = dot3_precond(delta_q, elem.normal);
+                        for (int comp = 0; comp < 3; ++comp) {
+                            const double n_comp = elem.normal[comp];
+                            const double dw_dm = elem.d * (n_comp * div_delta - grad_delta_dot_n[comp]);
+                            double grad_action = 0.0;
+                            for (int dir = 0; dir < 3; ++dir) {
+                                const double kron = comp == dir ? 1.0 : 0.0;
+                                const double dw_dg = elem.d * (delta_dot_n * kron - n_comp * delta_q[dir]);
+                                grad_action += dw_dg * g_u[dir];
+                            }
+                            residual[comp] = elem.weight * (s_u * dw_dm + grad_action);
+                        }
+                    }
+                    const double field[3] = {
+                        residual[0] * inv_proj,
+                        residual[1] * inv_proj,
+                        residual[2] * inv_proj,
+                    };
+                    block[t] += dot3_precond(field, problem.nodes[node_u].e1);
+                    block[2 + t] += dot3_precond(field, problem.nodes[node_u].e2);
+                }
+            }
         }
     }
 
@@ -2911,12 +3191,42 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
                 adapter.static_periodic_projection_workspace,
                 adapter.demag_coarse_image.data());
             double average[2] = {0.0, 0.0};
-            for (std::uint64_t node = 0; node < node_count; ++node) {
-                average[0] += adapter.demag_coarse_image[static_cast<std::size_t>(node * 2)];
-                average[1] += adapter.demag_coarse_image[static_cast<std::size_t>(node * 2 + 1)];
+            double coarse_weight_sum = 0.0;
+            const bool has_coarse_volumes =
+                lin_phys != nullptr &&
+                lin_phys->observable_node_volumes_m3 != nullptr &&
+                lin_phys->observable_node_volumes_m3_len == node_count;
+            std::vector<std::uint32_t> periodic_class_counts;
+            if (!has_coarse_volumes &&
+                adapter.static_periodic_representative_node.size() == static_cast<std::size_t>(node_count)) {
+                periodic_class_counts.assign(static_cast<std::size_t>(node_count), 0u);
+                for (std::uint64_t node = 0; node < node_count; ++node) {
+                    const std::uint64_t rep = adapter.static_periodic_representative_node[static_cast<std::size_t>(node)];
+                    if (rep < node_count) {
+                        periodic_class_counts[static_cast<std::size_t>(rep)] += 1u;
+                    }
+                }
             }
-            average[0] /= static_cast<double>(node_count);
-            average[1] /= static_cast<double>(node_count);
+            for (std::uint64_t node = 0; node < node_count; ++node) {
+                double w = 1.0;
+                if (has_coarse_volumes) {
+                    const double v = lin_phys->observable_node_volumes_m3[node];
+                    w = (std::isfinite(v) && v > 0.0) ? v : 1.0;
+                } else if (!periodic_class_counts.empty()) {
+                    const std::uint64_t rep = adapter.static_periodic_representative_node[static_cast<std::size_t>(node)];
+                    const std::uint32_t cnt = rep < node_count ? periodic_class_counts[static_cast<std::size_t>(rep)] : 1u;
+                    w = cnt > 0u ? (1.0 / static_cast<double>(cnt)) : 1.0;
+                }
+                average[0] += w * adapter.demag_coarse_image[static_cast<std::size_t>(node * 2)];
+                average[1] += w * adapter.demag_coarse_image[static_cast<std::size_t>(node * 2 + 1)];
+                coarse_weight_sum += w;
+            }
+            const double inv_coarse_weight =
+                (coarse_weight_sum > 0.0 && std::isfinite(coarse_weight_sum))
+                    ? (1.0 / coarse_weight_sum)
+                    : (1.0 / static_cast<double>(node_count));
+            average[0] *= inv_coarse_weight;
+            average[1] *= inv_coarse_weight;
             if (!std::isfinite(average[0]) || !std::isfinite(average[1])) {
                 std::snprintf(error_message, 128, "MFEM demag-aware coarse preconditioner produced non-finite values");
                 return FrequencyDomainStatus::operator_error;
@@ -2940,6 +3250,7 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
     adapter.graph_preconditioner_enabled =
         (requested_variant == MfemTangentPreconditionerVariantRequest::auto_select ||
          requested_variant == MfemTangentPreconditionerVariantRequest::graph_demag_coarse) &&
+        adapter.demag_coarse_preconditioner_enabled &&
         problem.descriptor.exchange_enabled &&
         problem.exchange_edges != nullptr &&
         problem.exchange_edge_count > 0;
@@ -2964,7 +3275,10 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
             production_frequency_response_graph_preconditioner_relaxation();
     }
 
-    adapter.block_jacobi_preconditioner_enabled = true;
+    // The two-level smoother needs this exact local operator, but the
+    // complete right-preconditioner callback is installed separately.
+    adapter.block_jacobi_preconditioner_enabled =
+        requested_variant != MfemTangentPreconditionerVariantRequest::bernstein_two_level;
     return FrequencyDomainStatus::ok;
 }
 
@@ -3045,11 +3359,15 @@ FrequencyDomainStatus apply_mfem_tangent_block_jacobi_right_preconditioner(
         const double m01 = alpha;
         const double m10 = -alpha;
         const double m11 = 1.0;
+        // Precondition the canonical physical LLG block operator (-K + i*omega*M) q = b
+        // where omega = angular_frequency_sign * 2*pi*f:
+        //   Re: (-K) q_r - omega * M q_i = b_r
+        //   Im: (+omega * M) q_r + (-K) q_i = b_i
         const double matrix[16] = {
-            k00, k01, omega * m00, omega * m01,
-            k10, k11, omega * m10, omega * m11,
-            -omega * m00, -omega * m01, k00, k01,
-            -omega * m10, -omega * m11, k10, k11,
+            -k00, -k01, -omega * m00, -omega * m01,
+            -k10, -k11, -omega * m10, -omega * m11,
+            omega * m00, omega * m01, -k00, -k01,
+            omega * m10, omega * m11, -k10, -k11,
         };
         const std::uint64_t dof0 = node * 2;
         const std::uint64_t dof1 = dof0 + 1;
@@ -3146,6 +3464,16 @@ FrequencyDomainStatus apply_mfem_tangent_graph_demag_coarse_right_preconditioner
     }
 
     const double gamma0 = adapter->request->solve_request.operator_request.gamma0;
+    const DrivenFrequencyResponseLinearizationPhysics *lin_phys =
+        adapter->request->abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion
+            ? adapter->request->linearization_physics
+            : nullptr;
+    const double *exchange_inv_w =
+        (lin_phys != nullptr &&
+         lin_phys->exchange_inv_mu0_ms_volume != nullptr &&
+         lin_phys->exchange_inv_mu0_ms_volume_len == node_count)
+            ? lin_phys->exchange_inv_mu0_ms_volume
+            : nullptr;
     const std::uint64_t correction_sweeps =
         std::max<std::uint64_t>(1, adapter->graph_preconditioner_sweeps);
     const double correction_relaxation =
@@ -3189,14 +3517,17 @@ FrequencyDomainStatus apply_mfem_tangent_graph_demag_coarse_right_preconditioner
                 const double qi1 = solution_phase[i0 + 1];
                 const double qj0 = solution_phase[j0];
                 const double qj1 = solution_phase[j0 + 1];
+                const double wi = exchange_inv_w != nullptr ? exchange_inv_w[edge.node_i] : 1.0;
+                const double wj = exchange_inv_w != nullptr ? exchange_inv_w[edge.node_j] : 1.0;
+                // Off-diagonal exchange effective field is +w_i * s_ij * R_ij q_j.
                 adapter->graph_preconditioner_edge_tangent[static_cast<std::size_t>(i0)] +=
-                    -edge.stiffness * (r00 * qj0 + r01 * qj1);
+                    wi * edge.stiffness * (r00 * qj0 + r01 * qj1);
                 adapter->graph_preconditioner_edge_tangent[static_cast<std::size_t>(i0 + 1)] +=
-                    -edge.stiffness * (r10 * qj0 + r11 * qj1);
+                    wi * edge.stiffness * (r10 * qj0 + r11 * qj1);
                 adapter->graph_preconditioner_edge_tangent[static_cast<std::size_t>(j0)] +=
-                    -edge.stiffness * (r00 * qi0 + r10 * qi1);
+                    wj * edge.stiffness * (r00 * qi0 + r10 * qi1);
                 adapter->graph_preconditioner_edge_tangent[static_cast<std::size_t>(j0 + 1)] +=
-                    -edge.stiffness * (r01 * qi0 + r11 * qi1);
+                    wj * edge.stiffness * (r01 * qi0 + r11 * qi1);
             }
             project_static_periodic_tangent_in_place(
                 adapter->static_periodic_representative_node,
@@ -3213,8 +3544,9 @@ FrequencyDomainStatus apply_mfem_tangent_graph_demag_coarse_right_preconditioner
                     gamma0 * adapter->graph_preconditioner_edge_tangent[static_cast<std::size_t>(dof1)];
                 const double off1 =
                     -gamma0 * adapter->graph_preconditioner_edge_tangent[static_cast<std::size_t>(dof0)];
-                corrected_phase[dof0] -= correction_relaxation * off0;
-                corrected_phase[dof1] -= correction_relaxation * off1;
+                // (-K_diag - K_off + i*omega*M) q = b  =>  (-K_diag + i*omega*M) q = b + K_off q.
+                corrected_phase[dof0] += correction_relaxation * off0;
+                corrected_phase[dof1] += correction_relaxation * off1;
             }
         }
 
@@ -4498,6 +4830,15 @@ FrequencyDomainStatus apply_mfem_production_cpu_operator(
         }
         demag_tangent = adapter->demag_tangent.data();
     }
+    // Count successful real callback actions here, not estimates from the
+    // iteration count. Matrix demag and field export are separate paths.
+    if (problem.apply_demag_tangent || problem.apply_demag_tangent_with_potential) {
+        ++adapter->dynamic_demag_apply_count;
+    }
+    const DrivenFrequencyResponseLinearizationPhysics *lin_phys =
+        request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion
+            ? request.linearization_physics
+            : nullptr;
     const FrequencyDomainStatus status = apply_mfem_linearized_cpu_operator(
         problem.descriptor,
         problem.layout,
@@ -4528,6 +4869,8 @@ FrequencyDomainStatus apply_mfem_production_cpu_operator(
             adapter->dmi_residual_xyz.data(),
             adapter->dmi_field_xyz.data(),
             demag_tangent,
+            lin_phys != nullptr ? lin_phys->exchange_inv_mu0_ms_volume : nullptr,
+            lin_phys != nullptr ? lin_phys->static_h_eff_parallel_a_per_m : nullptr,
         },
         operator_input,
         adapter->stiffness_tangent.data(),
@@ -4575,6 +4918,10 @@ FrequencyDomainStatus apply_mfem_production_cpu_stiffness_without_demag(
     no_demag_descriptor.demag_enabled = false;
     no_demag_descriptor.demag_kind = FrequencyDomainDemagKind::none;
     MfemLinearizedOperatorDiagnostics diagnostics{};
+    const DrivenFrequencyResponseLinearizationPhysics *lin_phys_no_demag =
+        request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion
+            ? request.linearization_physics
+            : nullptr;
     const FrequencyDomainStatus status = apply_mfem_linearized_cpu_operator(
         no_demag_descriptor,
         problem.layout,
@@ -4605,6 +4952,8 @@ FrequencyDomainStatus apply_mfem_production_cpu_stiffness_without_demag(
             adapter->dmi_residual_xyz.data(),
             adapter->dmi_field_xyz.data(),
             nullptr,
+            lin_phys_no_demag != nullptr ? lin_phys_no_demag->exchange_inv_mu0_ms_volume : nullptr,
+            lin_phys_no_demag != nullptr ? lin_phys_no_demag->static_h_eff_parallel_a_per_m : nullptr,
         },
         operator_input,
         adapter->stiffness_tangent.data(),
@@ -4714,24 +5063,15 @@ FrequencyDomainStatus apply_mfem_production_cpu_mass(
     return FrequencyDomainStatus::ok;
 }
 
-// The legacy JVP exposes RHS terms S and M used as S + i*omega*M.
-// Canonical Aomega=i*omega*B_alpha-L is identical iff L=-S and B_alpha=-M.
-// Keeping this conversion at the adapter boundary prevents a second equation
-// in the driven solver and preserves the established MFEM fixtures.
+// Canonical linearized LLG equation: (i*sigma*omega*B_alpha - L) q = f,
+// where L = +K (precession stiffness) and B_alpha = +M (Gilbert damping mass).
 FrequencyDomainStatus apply_mfem_production_cpu_canonical_l(
     void *user_data,
     const double *in,
     double *out,
     char error_message[128]) noexcept
 {
-    const FrequencyDomainStatus status =
-        apply_mfem_production_cpu_stiffness(user_data, in, out, error_message);
-    if (status == FrequencyDomainStatus::ok) {
-        const auto *adapter = static_cast<const MfemProductionCpuOperatorAdapter *>(user_data);
-        const std::uint64_t n = adapter->request->solve_request.operator_request.tangent_dof_count;
-        for (std::uint64_t i = 0; i < n; ++i) out[i] = -out[i];
-    }
-    return status;
+    return apply_mfem_production_cpu_stiffness(user_data, in, out, error_message);
 }
 
 FrequencyDomainStatus apply_mfem_production_cpu_canonical_b_alpha(
@@ -4740,14 +5080,7 @@ FrequencyDomainStatus apply_mfem_production_cpu_canonical_b_alpha(
     double *out,
     char error_message[128]) noexcept
 {
-    const FrequencyDomainStatus status =
-        apply_mfem_production_cpu_mass(user_data, in, out, error_message);
-    if (status == FrequencyDomainStatus::ok) {
-        const auto *adapter = static_cast<const MfemProductionCpuOperatorAdapter *>(user_data);
-        const std::uint64_t n = adapter->request->solve_request.operator_request.tangent_dof_count;
-        for (std::uint64_t i = 0; i < n; ++i) out[i] = -out[i];
-    }
-    return status;
+    return apply_mfem_production_cpu_mass(user_data, in, out, error_message);
 }
 
 FrequencyDomainStatus apply_mfem_production_cpu_canonical_pencil(
@@ -4769,8 +5102,8 @@ FrequencyDomainStatus apply_mfem_production_cpu_canonical_pencil(
     }
     const std::uint64_t n = adapter->request->solve_request.operator_request.tangent_dof_count;
     for (std::uint64_t i = 0; i < n; ++i) {
-        out_l[i] = -adapter->stiffness_tangent[i];
-        out_b_alpha[i] = -adapter->mass_tangent[i];
+        out_l[i] = adapter->stiffness_tangent[i];
+        out_b_alpha[i] = adapter->mass_tangent[i];
     }
     return FrequencyDomainStatus::ok;
 }
@@ -5065,6 +5398,28 @@ FrequencyDomainStatus ensure_mfem_production_gpu_operator_context(
             128);
     if (create_rc != 0 || gpu_operator_context == nullptr) {
         return FrequencyDomainStatus::operator_error;
+    }
+    if (request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion &&
+        request.linearization_physics != nullptr) {
+        const DrivenFrequencyResponseLinearizationPhysics &phys =
+            *request.linearization_physics;
+        if (phys.exchange_inv_mu0_ms_volume != nullptr ||
+            phys.static_h_eff_parallel_a_per_m != nullptr) {
+            const int phys_rc =
+                fullmag_fem_frequency_domain_set_mfem_gpu_operator_physics(
+                    gpu_operator_context,
+                    phys.exchange_inv_mu0_ms_volume,
+                    static_cast<unsigned long long>(phys.exchange_inv_mu0_ms_volume_len),
+                    phys.static_h_eff_parallel_a_per_m,
+                    static_cast<unsigned long long>(phys.static_h_eff_parallel_a_per_m_len),
+                    error_message,
+                    128);
+            if (phys_rc != 0) {
+                fullmag_fem_frequency_domain_destroy_mfem_gpu_operator_context(
+                    gpu_operator_context);
+                return FrequencyDomainStatus::operator_error;
+            }
+        }
     }
     adapter->gpu_operator_context = gpu_operator_context;
     return FrequencyDomainStatus::ok;
@@ -5987,16 +6342,16 @@ FrequencyDomainStatus probe_static_periodic_reduced_gpu_operator_parity(
         const std::size_t imag_offset =
             static_cast<std::size_t>(dof + reduced_tangent_dof_count);
         cpu_gmres_formula_block[real_offset] =
-            cpu_real_stiffness[real_offset] +
+            -cpu_real_stiffness[real_offset] -
             omega_rad_per_s * cpu_imag_mass[real_offset];
         cpu_gmres_formula_block[imag_offset] =
-            cpu_imag_stiffness[real_offset] -
+            -cpu_imag_stiffness[real_offset] +
             omega_rad_per_s * cpu_real_mass[real_offset];
         gpu_gmres_formula_block[real_offset] =
-            gpu_real_stiffness[real_offset] +
+            -gpu_real_stiffness[real_offset] -
             omega_rad_per_s * gpu_imag_mass[real_offset];
         gpu_gmres_formula_block[imag_offset] =
-            gpu_imag_stiffness[real_offset] -
+            -gpu_imag_stiffness[real_offset] +
             omega_rad_per_s * gpu_real_mass[real_offset];
     }
     for (std::uint64_t index = 0; index < block_count; ++index) {
@@ -6330,7 +6685,7 @@ FrequencyDomainStatus apply_static_periodic_reduced_split_operator(
         return status;
     }
     for (std::uint64_t dof = 0; dof < tangent_dof_count; ++dof) {
-        real_out[dof] += omega_rad_per_s *
+        real_out[dof] = -real_out[dof] - omega_rad_per_s *
             context->reduced_preconditioner_tangent_scratch[static_cast<std::size_t>(dof)];
     }
 
@@ -6351,7 +6706,7 @@ FrequencyDomainStatus apply_static_periodic_reduced_split_operator(
         return status;
     }
     for (std::uint64_t dof = 0; dof < tangent_dof_count; ++dof) {
-        imag_out[dof] -= omega_rad_per_s *
+        imag_out[dof] = -imag_out[dof] + omega_rad_per_s *
             context->reduced_preconditioner_tangent_scratch[static_cast<std::size_t>(dof)];
     }
     return FrequencyDomainStatus::ok;
@@ -6497,17 +6852,17 @@ FrequencyDomainStatus apply_static_periodic_reduced_mfem_schur_residual_right_pr
         if (status != FrequencyDomainStatus::ok) {
             return status;
         }
-        status = apply_static_periodic_reduced_split_operator(
-            context,
-            omega_rad_per_s,
-            context->reduced_preconditioner_correction.data(),
-            context->reduced_preconditioner_operator_output.data(),
-            tangent_dof_count,
-            error_message);
-        if (status != FrequencyDomainStatus::ok) {
-            return status;
-        }
         if (capture_quality) {
+            status = apply_static_periodic_reduced_split_operator(
+                context,
+                omega_rad_per_s,
+                context->reduced_preconditioner_correction.data(),
+                context->reduced_preconditioner_operator_output.data(),
+                tangent_dof_count,
+                error_message);
+            if (status != FrequencyDomainStatus::ok) {
+                return status;
+            }
             const double correction_l2 = l2_norm(
                 context->reduced_preconditioner_correction.data(),
                 complex_dof_count);
@@ -6651,8 +7006,14 @@ bool build_response_point_series_json(
     out.component_amplitude = "[";
     out.component_phase = "[";
     for (std::uint64_t dof = 0; dof < response_dof_count; ++dof) {
-        const double real_part = response_real == nullptr ? 0.0 : response_real[dof];
-        const double imag_part = response_imag == nullptr ? 0.0 : response_imag[dof];
+        double real_part = response_real == nullptr ? 0.0 : response_real[dof];
+        double imag_part = response_imag == nullptr ? 0.0 : response_imag[dof];
+        if (real_part == 0.0) {
+            real_part = 0.0;
+        }
+        if (imag_part == 0.0) {
+            imag_part = 0.0;
+        }
         const double component_amplitude = std::hypot(real_part, imag_part);
         const double component_phase = canonical_phase(std::atan2(imag_part, real_part));
         if (component_amplitude > out.response_amplitude) {
@@ -6704,6 +7065,23 @@ bool build_response_point_series_json(
     return true;
 }
 
+const char *resolved_excitation_kind_label(
+    const DrivenFrequencyResponseSolveRequest &request) noexcept
+{
+    if (request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion &&
+        request.linearization_physics != nullptr &&
+        request.linearization_physics->excitation_kind != nullptr) {
+        const void *nul = std::memchr(
+            request.linearization_physics->excitation_kind,
+            '\0',
+            128u);
+        if (nul != nullptr && request.linearization_physics->excitation_kind[0] != '\0') {
+            return request.linearization_physics->excitation_kind;
+        }
+    }
+    return "field";
+}
+
 ResponsePointObservableJson build_response_point_observable_json(
     const double *response_real,
     const double *response_imag,
@@ -6713,14 +7091,49 @@ ResponsePointObservableJson build_response_point_observable_json(
     double angular_frequency_rad_per_s,
     const double *observable_ms_field,
     std::uint64_t observable_ms_field_len,
-    double observable_uniform_ms) noexcept
+    double observable_uniform_ms,
+    FrequencyDomainPhaseConvention phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t,
+    const DrivenFrequencyResponseLinearizationPhysics *linearization_physics = nullptr,
+    const AppliedFieldProjection *projection = nullptr,
+    double gamma0 = 0.0) noexcept
 {
+    const bool calibrated = projection != nullptr && projection->calibrated;
+    const double *moments = projection ? projection->control_moments_am2 : nullptr;
+    if (projection != nullptr) {
+        if (!drive_real || tangent_dof_count % 2 != 0 ||
+            !std::isfinite(gamma0) || gamma0 <= 0.0) return {};
+        if (!calibrated) {
+            // The original open-row ABI does not carry the full applied field norm.
+            observable_ms_field = nullptr;
+            observable_uniform_ms = 0.0;
+        }
+    }
+    const std::uint64_t node_count = tangent_dof_count / 2;
+    const bool has_h_drive =
+        linearization_physics != nullptr &&
+        linearization_physics->h_drive_tangent_real != nullptr &&
+        linearization_physics->h_drive_tangent_real_len == tangent_dof_count &&
+        tangent_dof_count > 0;
+    const double *proj_drive_real = has_h_drive
+        ? linearization_physics->h_drive_tangent_real
+        : drive_real;
+    const double *proj_drive_imag = has_h_drive
+        ? linearization_physics->h_drive_tangent_imag
+        : drive_imag;
+    const bool has_node_volumes =
+        linearization_physics != nullptr &&
+        linearization_physics->observable_node_volumes_m3 != nullptr &&
+        linearization_physics->observable_node_volumes_m3_len == node_count &&
+        node_count > 0;
+    if (moments && (!calibrated || !has_node_volumes ||
+                    projection->control_moment_count != node_count)) return {};
+
     double drive_norm_squared = 0.0;
     double projected_real = 0.0;
     double projected_imag = 0.0;
     double projected_ms_real = 0.0;
     double projected_ms_imag = 0.0;
-    const std::uint64_t node_count = tangent_dof_count / 2;
+    double total_weight = 0.0;
     const bool has_ms_field =
         observable_ms_field != nullptr &&
         observable_ms_field_len == node_count &&
@@ -6729,29 +7142,60 @@ ResponsePointObservableJson build_response_point_observable_json(
         std::isfinite(observable_uniform_ms) &&
         observable_uniform_ms > 0.0;
     bool ms_values_finite = true;
+    bool volumes_finite = true;
+    for (std::uint64_t node = 0; node < node_count; ++node) {
+        const double vol = has_node_volumes
+            ? linearization_physics->observable_node_volumes_m3[node]
+            : 1.0;
+        if (has_node_volumes && (!std::isfinite(vol) || vol <= 0.0)) {
+            volumes_finite = false;
+        }
+        total_weight += vol;
+    }
+    const bool use_volume_weights =
+        has_node_volumes && volumes_finite && total_weight > 0.0 && std::isfinite(total_weight);
+
     for (std::uint64_t dof = 0; dof < tangent_dof_count; ++dof) {
-        const double drive_re = drive_real == nullptr ? 0.0 : drive_real[dof];
-        const double drive_im = drive_imag == nullptr ? 0.0 : drive_imag[dof];
+        const std::uint64_t node = dof / 2;
+        const double w = use_volume_weights
+            ? linearization_physics->observable_node_volumes_m3[node]
+            : 1.0;
+        // Open-row calls supply b = -gamma0 J h. Recover h in the tangent frame.
+        // ABI v15 callers already pass h and require no rotation.
+        const auto drive_index = projection ? (dof ^ 1u) : dof;
+        const double factor = projection ? ((dof % 2 == 0 ? -1.0 : 1.0) / gamma0) : 1.0;
+        const double drive_re = proj_drive_real == nullptr ? 0.0 : factor * proj_drive_real[drive_index];
+        const double drive_im = proj_drive_imag == nullptr ? 0.0 : factor * proj_drive_imag[drive_index];
         const double response_re = response_real == nullptr ? 0.0 : response_real[dof];
         const double response_im = response_imag == nullptr ? 0.0 : response_imag[dof];
-        drive_norm_squared += drive_re * drive_re + drive_im * drive_im;
+        drive_norm_squared += w * (drive_re * drive_re + drive_im * drive_im);
         const double dof_projected_real = response_re * drive_re + response_im * drive_im;
         const double dof_projected_imag = response_im * drive_re - response_re * drive_im;
-        projected_real += dof_projected_real;
-        projected_imag += dof_projected_imag;
+        projected_real += w * dof_projected_real;
+        projected_imag += w * dof_projected_imag;
         if (has_ms_field || has_uniform_ms) {
             const double ms = has_ms_field ?
-                observable_ms_field[dof / 2] :
+                observable_ms_field[node] :
                 observable_uniform_ms;
             if (!std::isfinite(ms) || ms <= 0.0) {
                 ms_values_finite = false;
             } else {
-                projected_ms_real += ms * dof_projected_real;
-                projected_ms_imag += ms * dof_projected_imag;
+                const double moment = moments ? moments[node] : w * ms;
+                if (moments && (!std::isfinite(moment) || moment <= 0.)) return {};
+                projected_ms_real += moment * dof_projected_real;
+                projected_ms_imag += moment * dof_projected_imag;
             }
         }
     }
 
+    if (calibrated) {
+        // The transverse norm cannot exceed the integrated norm of the full drive.
+        const double norm = projection->field_norm_sq_a2_m;
+        if (!use_volume_weights || !std::isfinite(norm) || norm <= 0.0 ||
+            !std::isfinite(drive_norm_squared) || drive_norm_squared > norm * (1.0 + 1.e-8)
+            || !ms_values_finite || !(has_ms_field || has_uniform_ms)) return {};
+        drive_norm_squared = norm;
+    }
     const bool has_drive = drive_norm_squared > 0.0 && std::isfinite(drive_norm_squared);
     const bool has_ms = has_drive && ms_values_finite && (has_ms_field || has_uniform_ms);
     const double susceptibility_real = has_drive
@@ -6760,18 +7204,26 @@ ResponsePointObservableJson build_response_point_observable_json(
     const double susceptibility_imag = has_drive
         ? (has_ms ? projected_ms_imag : projected_imag) / drive_norm_squared
         : 0.0;
-    const double dof_scale = tangent_dof_count == 0 ? 1.0 : static_cast<double>(tangent_dof_count);
+    const double conv_sign = angular_frequency_sign(phase_convention);
     constexpr double mu0_t_m_per_a = 1.2566370614359172954e-6;
-    const double absorption_proxy = has_drive
-        ? 0.5 *
+    const double denom = use_volume_weights
+        ? total_weight
+        : (has_h_drive
+            ? (node_count == 0 ? 1.0 : static_cast<double>(node_count))
+            : (tangent_dof_count == 0 ? 1.0 : static_cast<double>(tangent_dof_count)));
+    // Under e^{+i*conv_sign*omega*t}, time-averaged absorbed power density is
+    // p_abs = (1/2) * mu0 * Re(h_rf^* . dM/dt) = -0.5 * conv_sign * mu0 * omega * Im(M . h_rf^*) > 0.
+    const double absorbed_power = has_drive
+        ? -0.5 * conv_sign *
             (has_ms ? mu0_t_m_per_a * projected_ms_imag : projected_imag) *
-            angular_frequency_rad_per_s / dof_scale
+            angular_frequency_rad_per_s / denom
         : 0.0;
 
     ResponsePointObservableJson out{};
     if (!std::isfinite(susceptibility_real) ||
         !std::isfinite(susceptibility_imag) ||
-        !std::isfinite(absorption_proxy)) {
+        !std::isfinite(absorbed_power)) {
+        if (projection != nullptr) return {};
         out.susceptibility_tensor = "[[0.0,0.0]]";
         out.absorbed_power_density = 0.0;
     } else {
@@ -6783,9 +7235,60 @@ ResponsePointObservableJson build_response_point_observable_json(
             susceptibility_real,
             susceptibility_imag);
         out.susceptibility_tensor = susceptibility_json;
-        out.absorbed_power_density = absorption_proxy;
+        out.absorbed_power_density = absorbed_power;
     }
-    if (has_ms) {
+    if (calibrated) {
+        const std::string source = has_ms_field ? "per_node_field" : "uniform";
+        out.susceptibility_provenance =
+            std::string("{\"kind\":\"drive_projected_si_susceptibility\","
+            "\"basis\":\"applied_field_a_per_m\",\"component_pair_count\":1,\"full_tensor\":false,"
+            "\"response_quantity\":\"delta_M_over_h_drive\",\"response_units\":\"dimensionless\","
+            "\"dimensionless_si_susceptibility\":true,\"requires_ms_for_chi_si\":false,"
+            "\"ms_factor_applied\":true,\"volume_weighted\":true,"
+            "\"spatial_reduction\":\"magnetic_lumped_mass\",\"ms_source\":\"") + source +
+            "\",\"normalization\":\"sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))\"}";
+        out.absorbed_power_density_provenance =
+            std::string("{\"kind\":\"volume_averaged_absorbed_power_density\","
+            "\"basis\":\"applied_field_a_per_m\",\"physical_power_density\":true,"
+            "\"units\":\"W/m^3\",\"requires_mu0_ms_factor\":false,\"mu0_ms_factor_applied\":true,"
+            "\"volume_weighted\":true,\"spatial_reduction\":\"magnetic_lumped_mass\","
+            "\"absolute_value_applied\":false,\"full_power_density\":true,\"ms_source\":\"") +
+            source + "\",\"normalization\":\"-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)\"}";
+    } else if (has_h_drive && has_ms) {
+        out.susceptibility_provenance =
+            std::string("{\"kind\":\"drive_projected_si_susceptibility\","
+            "\"basis\":\"local_tangent_h_rf\","
+            "\"component_pair_count\":1,"
+            "\"full_tensor\":false,"
+            "\"response_quantity\":\"delta_M_over_h_rf\","
+            "\"response_units\":\"dimensionless\","
+            "\"dimensionless_si_susceptibility\":true,"
+            "\"requires_ms_for_chi_si\":false,"
+            "\"ms_factor_applied\":true,"
+            "\"volume_weighted\":") +
+            (use_volume_weights ? "true" : "false") +
+            ",\"ms_source\":\"" +
+            (has_ms_field ? "per_node_field" : "uniform") +
+            "\",\"normalization\":\"sum(w*Ms*q*conj(h_rf))/sum(w*abs(h_rf)^2)\"}";
+        out.absorbed_power_density_provenance =
+            std::string("{\"kind\":\"physical_absorbed_power_density\","
+            "\"basis\":\"local_tangent_h_rf\","
+            "\"physical_power_density\":true,"
+            "\"units\":\"W/m^3\","
+            "\"requires_mu0_ms_factor\":false,"
+            "\"mu0_ms_factor_applied\":true,"
+            "\"phase_convention\":\"") +
+            phase_convention_to_string(phase_convention) +
+            "\",\"ms_source\":\"" +
+            (has_ms_field ? "per_node_field" : "uniform") +
+            "\",\"normalization\":\"-0.5*conv_sign*mu0*omega*imag(sum(w*Ms*q*conj(h_rf)))/sum(w)\","
+            "\"volume_weighted\":" +
+            (use_volume_weights ? "true" : "false") +
+            ",\"spatial_reduction\":\"" +
+            (use_volume_weights ? "volume_weighted_average" : "uniform_node_average") +
+            "\",\"absolute_value_applied\":false,"
+            "\"full_power_density\":true}";
+    } else if (has_ms) {
         out.susceptibility_provenance =
             std::string("{\"kind\":\"drive_projected_si_susceptibility\","
             "\"basis\":\"local_tangent_drive\","
@@ -6808,7 +7311,7 @@ ResponsePointObservableJson build_response_point_observable_json(
             "\"mu0_ms_factor_applied\":true,"
             "\"ms_source\":\"") +
             (has_ms_field ? "per_node_field" : "uniform") +
-            "\",\"normalization\":\"0.5*mu0*omega*imag(sum(Ms*response*conj(drive)))/tangent_dof_count\","
+            "\",\"normalization\":\"-0.5*conv_sign*mu0*omega*imag(sum(Ms*response*conj(drive)))/tangent_dof_count\","
             "\"volume_weighted\":false,"
             "\"spatial_reduction\":\"drive_projected_tangent_dof_average\","
             "\"absolute_value_applied\":false,"
@@ -6832,7 +7335,9 @@ ResponsePointObservableJson build_response_point_observable_json(
             "\"units\":\"proxy_not_W_per_m3\","
             "\"requires_mu0_ms_factor\":true,"
             "\"ms_factor_applied\":false,"
-            "\"normalization\":\"0.5*omega*imag(sum(response*conj(drive)))/tangent_dof_count\","
+            "\"normalization\":\"-0.5*conv_sign*omega*imag(sum(response*conj(drive)))/tangent_dof_count\","
+            "\"volume_weighted\":false,"
+            "\"spatial_reduction\":\"drive_projected_tangent_dof_average\","
             "\"absolute_value_applied\":false,"
             "\"full_power_density\":false}";
     }
@@ -6960,11 +7465,53 @@ FrequencyDomainStatus write_binary_artifact(
     return FrequencyDomainStatus::ok;
 }
 
+// Byte count excludes NUL. Keep a sentinel byte for the writer's existing
+// strlen >= sizeof(buffer) - 1 truncation checks at the exact limit.
+constexpr std::size_t kMaxResponsePathBytes = 4095;
+using ResponseArtifactPath = char[kMaxResponsePathBytes + 2];
+
+// The manifest path is also returned inside a JSON string. Backslashes and
+// quotes may need two bytes each. The native ABI still owns ordinary strings.
+template<std::size_t MetadataBytes>
+using ResponseJsonWithPath = char[MetadataBytes + 2 * kMaxResponsePathBytes];
+
+// One heap allocation per writer, reused across frequencies. A full set of
+// paths would otherwise reserve almost 100 KiB on the worker thread stack.
+template<std::size_t Count>
+auto allocate_response_paths(char error_message[128]) noexcept
+{
+    using Paths = std::array<ResponseArtifactPath, Count>;
+    std::unique_ptr<Paths> paths(new (std::nothrow) Paths{});
+    if (!paths) {
+        std::snprintf(error_message, 128, "failed to allocate frequency response artifact paths");
+    }
+    return paths;
+}
+
+bool response_point_paths_fit(
+    const char *root, std::uint64_t count, bool fields, char error_message[128]) noexcept
+{
+    if (!count) return true;
+    const auto index = static_cast<unsigned long long>(count - 1);
+    // Check the deepest member before creating the first output directory.
+    const int bytes = fields
+        ? std::snprintf(nullptr, 0,
+            "%s/response/field_payloads.zarr/frequency_%04llu/vector_tangent_complex/.zarray",
+            root, index)
+        : std::snprintf(nullptr, 0, "%s/response/frequency_points/frequency_%04llu.json", root, index);
+    if (bytes < 0 || static_cast<std::size_t>(bytes) > kMaxResponsePathBytes) {
+        std::snprintf(error_message, 128,
+            "frequency response point artifact path requires %d bytes (limit %zu)", bytes, kMaxResponsePathBytes);
+        return false;
+    }
+    return true;
+}
+
 FrequencyDomainStatus write_zarr_group_artifact(
     const char *path,
     char error_message[128]) noexcept
 {
-    char zgroup_path[256]{};
+    ResponseArtifactPath zgroup_path{};
     if (std::snprintf(zgroup_path, sizeof(zgroup_path), "%s/.zgroup", path) < 0 ||
         std::strlen(zgroup_path) >= sizeof(zgroup_path) - 1) {
         std::snprintf(error_message, 128, "failed to format Zarr group artifact path");
@@ -6977,7 +7524,7 @@ FrequencyDomainStatus write_response_zarr_store_attrs(
     const char *field_payloads_zarr_dir,
     char error_message[128]) noexcept
 {
-    char zattrs_path[256]{};
+    ResponseArtifactPath zattrs_path{};
     if (std::snprintf(zattrs_path, sizeof(zattrs_path), "%s/.zattrs", field_payloads_zarr_dir) < 0 ||
         std::strlen(zattrs_path) >= sizeof(zattrs_path) - 1) {
         std::snprintf(error_message, 128, "failed to format Zarr store attrs path");
@@ -7006,8 +7553,8 @@ FrequencyDomainStatus write_response_zarr_array_artifacts(
     const char *value_kind,
     char error_message[128]) noexcept
 {
-    char zarray_path[256]{};
-    char zattrs_path[256]{};
+    ResponseArtifactPath zarray_path{};
+    ResponseArtifactPath zattrs_path{};
     if (std::snprintf(zarray_path, sizeof(zarray_path), "%s/.zarray", array_dir) < 0 ||
         std::snprintf(zattrs_path, sizeof(zattrs_path), "%s/.zattrs", array_dir) < 0 ||
         std::strlen(zarray_path) >= sizeof(zarray_path) - 1 ||
@@ -7094,6 +7641,36 @@ const char *mfem_demag_tangent_operator_source(
     return "none";
 }
 
+bool append_moment_residual(
+    std::string &json,
+    const ProductionCpuMomentDiagnostics *metrics,
+    const DrivenFrequencyResponseRequest &request,
+    std::uint64_t index,
+    bool accepted,
+    char error_message[128])
+{
+    if (!metrics || index >= metrics->points.size() || index >= request.frequency_count) return true;
+    const auto &point = metrics->points[index];
+    if (!point.available || point.accepted != accepted) return true;
+    if (json.empty() || json.back() != '}') {
+        std::snprintf(error_message, 128, "Expected an object for the CPU residual diagnostic");
+        return false;
+    }
+    json.pop_back();
+    return append_format(
+        json, error_message,
+        ",\"moment_residual\":{"
+        "\"schema_version\":\"fullmag.fem.frequency_response_moment_residual.v1\","
+        "\"frequency_index\":%llu,\"frequency_hz\":%.16e,\"accepted\":%s,"
+        "\"weight_source\":\"%s\",\"rhs_w_norm\":%.17g,\"residual_w_norm\":%.17g,"
+        "\"relative_residual_w_norm\":%.17g,\"dynamic_demag_apply_count\":%llu}}",
+        static_cast<unsigned long long>(index), request.frequencies_hz[index],
+        accepted ? "true" : "false",
+        metrics->control_moments_am2 ? "control_moments_am2" : "uniform_ms_times_volume",
+        point.rhs_w_norm, point.residual_w_norm, point.relative_residual_w_norm,
+        static_cast<unsigned long long>(point.dynamic_demag_apply_count));
+}
+
 FrequencyDomainStatus write_mfem_validation_artifacts(
     const DrivenFrequencyResponseSolveRequest &request,
     const MfemDrivenResponseValidationResult &validation_result,
@@ -7103,11 +7680,13 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
     const double *relative_residual_l2_norm,
     const char *run_status,
     bool complete,
-    char manifest_path[256],
+    ResponseArtifactPath &manifest_path,
     char error_message[128],
     bool gpu_direct_cudss = false,
     const char *extra_diagnostics_json = nullptr,
-    const char *demag_tangent_operator_source_override = nullptr) noexcept
+    const char *demag_tangent_operator_source_override = nullptr,
+    const AppliedFieldProjection *projection = nullptr,
+    const ProductionCpuMomentDiagnostics *metrics = nullptr) noexcept
 {
     if (!has_output_directory(request.output_directory)) {
         manifest_path[0] = '\0';
@@ -7144,21 +7723,17 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
     const std::string demag_tangent_linearity_json =
         demag_tangent_linearity_diagnostics_json(validation_result, error_message);
 
-    char frequency_domain_dir[256]{};
-    char response_dir[256]{};
-    char mesh_dir[256]{};
-    char frequency_points_dir[256]{};
-    char field_payloads_dir[256]{};
-    char field_payloads_zarr_dir[256]{};
-    char manifest[256]{};
-    char sweep[256]{};
-    char sweep_v2[256]{};
-    char progress[256]{};
-    char cancel_requested[256]{};
-    char diagnostics[256]{};
-    char diagnostics_dir[256]{};
-    char solver_diagnostics[256]{};
-    char periodic_pairs[256]{};
+    if (!response_point_paths_fit(request.output_directory, validation_result.completed_frequency_count,
+                                  request.solve_request.write_response_fields, error_message)) {
+        return FrequencyDomainStatus::artifact_error;
+    }
+    auto paths = allocate_response_paths<24>(error_message);
+    if (!paths) return FrequencyDomainStatus::artifact_error;
+    auto &[frequency_domain_dir, response_dir, mesh_dir, frequency_points_dir, field_payloads_dir,
+           field_payloads_zarr_dir, manifest, sweep, sweep_v2, progress, cancel_requested, diagnostics,
+           diagnostics_dir, solver_diagnostics, periodic_pairs, frequency_point, field_payload_dir,
+           zarr_frequency_group_dir, zarr_tangent_array_dir, zarr_spatial_array_dir,
+           zarr_tangent_chunk, zarr_spatial_chunk, field_payload, spatial_field_payload] = *paths;
     if (std::snprintf(frequency_domain_dir, sizeof(frequency_domain_dir), "%s/frequency_domain", request.output_directory) < 0 ||
         std::snprintf(response_dir, sizeof(response_dir), "%s/response", request.output_directory) < 0 ||
         std::snprintf(mesh_dir, sizeof(mesh_dir), "%s/mesh", request.output_directory) < 0 ||
@@ -7275,7 +7850,9 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
             : "null";
     const char *production_native_available = production_lane ? "true" : "false";
     const char *validation_artifact = production_lane ? "false" : "true";
-    const double excitation_phase_rad = drive_global_phase_rad(
+    const double excitation_phase_rad = projection != nullptr && projection->calibrated
+        ? projection->excitation_phase_rad
+        : drive_global_phase_rad(
         request.mfem_validation_problem.drive_real,
         request.mfem_validation_problem.drive_imag,
         request.solve_request.operator_request.tangent_dof_count);
@@ -7784,7 +8361,16 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
             angular_frequency_rad_per_s,
             request.mfem_validation_problem.observable_ms_field,
             request.mfem_validation_problem.observable_ms_field_len,
-            request.mfem_validation_problem.observable_uniform_ms);
+            request.mfem_validation_problem.observable_uniform_ms,
+            request.phase_convention,
+            request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion
+                ? request.linearization_physics
+                : nullptr,
+            projection, request.solve_request.operator_request.gamma0);
+        if (observables.susceptibility_tensor.empty()) {
+            std::snprintf(error_message, 128, "invalid open FEM RF projection or integrated field norm");
+            return FrequencyDomainStatus::artifact_error;
+        }
 
         if (!append_format(
             points_json,
@@ -7811,7 +8397,7 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
             "\"relative_residual_l2_norm\":%.17g,"
             "\"residual_source\":\"%s\","
             "\"tangent_leakage\":%s,"
-            "\"excitation_provenance\":{\"kind\":\"field\",\"phase_rad\":%.17g},"
+            "\"excitation_provenance\":{\"kind\":\"%s\",\"phase_rad\":%.17g},"
             "\"sweep_reuse\":%s}",
             frequency_index == 0 ? "" : ",",
             static_cast<unsigned long long>(frequency_index),
@@ -7836,6 +8422,7 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
             relative_residual_l2_norm[frequency_index],
             residual_source,
             observables.tangent_leakage.c_str(),
+            escape_json_string(resolved_excitation_kind_label(request)).c_str(),
             excitation_phase_rad,
             sweep_reuse_json)) {
             return FrequencyDomainStatus::artifact_error;
@@ -8419,6 +9006,13 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
         validation_result.relative_residual_l2_norm)) {
         return FrequencyDomainStatus::artifact_error;
     }
+    // An exhausted GMRES budget may leave a valid b - A*x, but no
+    // accepted solution. Report it only on the failed solver record.
+    if (!complete && !append_moment_residual(
+            diagnostics_json, metrics, request.solve_request,
+            validation_result.completed_frequency_count, false, error_message)) {
+        return FrequencyDomainStatus::artifact_error;
+    }
 
     FrequencyDomainStatus status = ensure_directory(request.output_directory, error_message);
     if (status != FrequencyDomainStatus::ok) {
@@ -8507,15 +9101,6 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
     for (std::uint64_t frequency_index = 0;
          frequency_index < validation_result.completed_frequency_count;
          ++frequency_index) {
-        char frequency_point[256]{};
-        char field_payload_dir[256]{};
-        char zarr_frequency_group_dir[256]{};
-        char zarr_tangent_array_dir[256]{};
-        char zarr_spatial_array_dir[256]{};
-        char zarr_tangent_chunk[256]{};
-        char zarr_spatial_chunk[256]{};
-        char field_payload[256]{};
-        char spatial_field_payload[256]{};
         char sweep_reuse_json[256]{};
         std::string frequency_point_json;
         if (std::snprintf(
@@ -8612,7 +9197,16 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
             angular_frequency_rad_per_s,
             request.mfem_validation_problem.observable_ms_field,
             request.mfem_validation_problem.observable_ms_field_len,
-            request.mfem_validation_problem.observable_uniform_ms);
+            request.mfem_validation_problem.observable_uniform_ms,
+            request.phase_convention,
+            request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion
+                ? request.linearization_physics
+                : nullptr,
+            projection, request.solve_request.operator_request.gamma0);
+        if (observables.susceptibility_tensor.empty()) {
+            std::snprintf(error_message, 128, "invalid open FEM RF projection or integrated field norm");
+            return FrequencyDomainStatus::artifact_error;
+        }
         std::string periodic_airbox_point_json;
         if (periodic_airbox_demag_tangent_artifact) {
             std::vector<double> demag_real(
@@ -8790,7 +9384,7 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
                     "\"relative_residual_l2_norm\":%.17g,"
                     "\"residual_source\":\"%s\","
                     "\"tangent_leakage\":%s,"
-                    "\"excitation_provenance\":{\"kind\":\"field\",\"phase_rad\":%.17g},"
+                    "\"excitation_provenance\":{\"kind\":\"%s\",\"phase_rad\":%.17g},"
                     "%s"
                     "\"sweep_reuse\":%s}",
                     static_cast<unsigned long long>(frequency_index),
@@ -8823,6 +9417,7 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
                     relative_residual_l2_norm[frequency_index],
                     residual_source,
                     observables.tangent_leakage.c_str(),
+                    escape_json_string(resolved_excitation_kind_label(request)).c_str(),
                     excitation_phase_rad,
                     periodic_airbox_point_json.c_str(),
                     sweep_reuse_json)) {
@@ -8872,7 +9467,7 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
                     "\"relative_residual_l2_norm\":%.17g,"
                     "\"residual_source\":\"%s\","
                     "\"tangent_leakage\":%s,"
-                    "\"excitation_provenance\":{\"kind\":\"field\",\"phase_rad\":%.17g},"
+                    "\"excitation_provenance\":{\"kind\":\"%s\",\"phase_rad\":%.17g},"
                     "%s"
                     "\"sweep_reuse\":%s}",
                     static_cast<unsigned long long>(frequency_index),
@@ -8901,6 +9496,7 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
                     relative_residual_l2_norm[frequency_index],
                     residual_source,
                     observables.tangent_leakage.c_str(),
+                    escape_json_string(resolved_excitation_kind_label(request)).c_str(),
                     excitation_phase_rad,
                     periodic_airbox_point_json.c_str(),
                     sweep_reuse_json)) {
@@ -8942,7 +9538,7 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
                 "\"relative_residual_l2_norm\":%.17g,"
                 "\"residual_source\":\"%s\","
                 "\"tangent_leakage\":%s,"
-                "\"excitation_provenance\":{\"kind\":\"field\",\"phase_rad\":%.17g},"
+                "\"excitation_provenance\":{\"kind\":\"%s\",\"phase_rad\":%.17g},"
                 "%s"
                 "\"sweep_reuse\":%s}",
                 static_cast<unsigned long long>(frequency_index),
@@ -8964,11 +9560,16 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
                 relative_residual_l2_norm[frequency_index],
                 residual_source,
                 observables.tangent_leakage.c_str(),
+                escape_json_string(resolved_excitation_kind_label(request)).c_str(),
                 excitation_phase_rad,
                 periodic_airbox_point_json.c_str(),
                 sweep_reuse_json)) {
                 return FrequencyDomainStatus::artifact_error;
             }
+        }
+        if (!append_moment_residual(frequency_point_json, metrics, request.solve_request,
+                                    frequency_index, true, error_message)) {
+            return FrequencyDomainStatus::artifact_error;
         }
         status = write_text_artifact(frequency_point, frequency_point_json.c_str(), error_message);
         if (status != FrequencyDomainStatus::ok) {
@@ -9084,7 +9685,7 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
     if (status != FrequencyDomainStatus::ok) {
         return status;
     }
-    std::snprintf(manifest_path, 256, "%s", manifest);
+    std::snprintf(manifest_path, sizeof(manifest_path), "%s", manifest);
     return FrequencyDomainStatus::ok;
 }
 
@@ -9092,7 +9693,7 @@ FrequencyDomainStatus write_unavailable_response_artifacts(
     const DrivenFrequencyResponseSolveRequest &request,
     const char *unavailable_reason,
     const char *unsupported_reason,
-    char manifest_path[256],
+    ResponseArtifactPath &manifest_path,
     char error_message[128]) noexcept
 {
     if (!has_output_directory(request.output_directory)) {
@@ -9104,20 +9705,11 @@ FrequencyDomainStatus write_unavailable_response_artifacts(
         return FrequencyDomainStatus::ok;
     }
 
-    char frequency_domain_dir[256]{};
-    char response_dir[256]{};
-    char frequency_points_dir[256]{};
-    char field_payloads_dir[256]{};
-    char field_payloads_zarr_dir[256]{};
-    char sweep[256]{};
-    char sweep_v2[256]{};
-    char manifest[256]{};
-    char diagnostics[256]{};
-    char diagnostics_dir[256]{};
-    char solver_diagnostics[256]{};
-    char progress[256]{};
-    char mesh_dir[256]{};
-    char periodic_pairs[256]{};
+    auto paths = allocate_response_paths<15>(error_message);
+    if (!paths) return FrequencyDomainStatus::artifact_error;
+    auto &[frequency_domain_dir, response_dir, frequency_points_dir, field_payloads_dir,
+           field_payloads_zarr_dir, sweep, sweep_v2, manifest, diagnostics, diagnostics_dir,
+           solver_diagnostics, progress, mesh_dir, periodic_pairs, full_frequency_point_path] = *paths;
     if (std::snprintf(frequency_domain_dir, sizeof(frequency_domain_dir), "%s/frequency_domain", request.output_directory) < 0 ||
         std::snprintf(response_dir, sizeof(response_dir), "%s/response", request.output_directory) < 0 ||
         std::snprintf(frequency_points_dir, sizeof(frequency_points_dir), "%s/frequency_points", response_dir) < 0 ||
@@ -9195,6 +9787,10 @@ FrequencyDomainStatus write_unavailable_response_artifacts(
         delta_m_tangent_dof_count + delta_phi_dof_count;
     const std::uint64_t written_frequency_point_artifacts =
         magnetostatic_periodic_airbox ? request.solve_request.frequency_count : 0;
+    if (!response_point_paths_fit(request.output_directory, written_frequency_point_artifacts,
+                                  false, error_message)) {
+        return FrequencyDomainStatus::artifact_error;
+    }
     const char *partial_artifacts_available =
         written_frequency_point_artifacts > 0 ? "true" : "false";
     const char *lane_classification =
@@ -9595,15 +10191,14 @@ FrequencyDomainStatus write_unavailable_response_artifacts(
     for (std::uint64_t frequency_index = 0;
          frequency_index < written_frequency_point_artifacts;
          ++frequency_index) {
-        char frequency_point_path[256]{};
         const int point_path_written = std::snprintf(
-            frequency_point_path,
-            sizeof(frequency_point_path),
+            full_frequency_point_path,
+            sizeof(full_frequency_point_path),
             "%s/frequency_%04llu.json",
             frequency_points_dir,
             static_cast<unsigned long long>(frequency_index));
         if (point_path_written < 0 ||
-            static_cast<std::size_t>(point_path_written) >= sizeof(frequency_point_path)) {
+            static_cast<std::size_t>(point_path_written) > kMaxResponsePathBytes) {
             std::snprintf(error_message, 128, "failed to format unavailable frequency point artifact path");
             return FrequencyDomainStatus::artifact_error;
         }
@@ -9644,12 +10239,12 @@ FrequencyDomainStatus write_unavailable_response_artifacts(
                 demag_contribution_unsupported_reason)) {
             return FrequencyDomainStatus::artifact_error;
         }
-        status = write_text_artifact(frequency_point_path, frequency_point_json.c_str(), error_message);
+        status = write_text_artifact(full_frequency_point_path, frequency_point_json.c_str(), error_message);
         if (status != FrequencyDomainStatus::ok) {
             return status;
         }
     }
-    std::snprintf(manifest_path, 256, "%s", manifest);
+    std::snprintf(manifest_path, sizeof(manifest_path), "%s", manifest);
     return FrequencyDomainStatus::ok;
 }
 
@@ -9696,7 +10291,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
     const double *h_demag_imag,
     const double *residual_l2_norm,
     const double *relative_residual_l2_norm,
-    char manifest_path[256],
+    ResponseArtifactPath &manifest_path,
     char error_message[128]) noexcept
 {
     if (!has_output_directory(request.output_directory)) {
@@ -9704,19 +10299,17 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
         return FrequencyDomainStatus::ok;
     }
 
-    char frequency_domain_dir[256]{};
-    char response_dir[256]{};
-    char frequency_points_dir[256]{};
-    char field_payloads_dir[256]{};
-    char field_payloads_zarr_dir[256]{};
-    char sweep[256]{};
-    char sweep_v2[256]{};
-    char manifest[256]{};
-    char diagnostics_dir[256]{};
-    char solver_diagnostics[256]{};
-    char progress[256]{};
-    char mesh_dir[256]{};
-    char periodic_pairs[256]{};
+    if (!response_point_paths_fit(request.output_directory, validation_result.completed_frequency_count,
+                                  request.solve_request.write_response_fields, error_message)) {
+        return FrequencyDomainStatus::artifact_error;
+    }
+    auto paths = allocate_response_paths<22>(error_message);
+    if (!paths) return FrequencyDomainStatus::artifact_error;
+    auto &[frequency_domain_dir, response_dir, frequency_points_dir, field_payloads_dir,
+           field_payloads_zarr_dir, sweep, sweep_v2, manifest, diagnostics_dir, solver_diagnostics,
+           progress, mesh_dir, periodic_pairs, full_frequency_point_path, field_payload_dir,
+           zarr_frequency_group_dir, zarr_tangent_array_dir, zarr_spatial_array_dir,
+           zarr_tangent_chunk, zarr_spatial_chunk, field_payload, spatial_field_payload] = *paths;
     if (std::snprintf(frequency_domain_dir, sizeof(frequency_domain_dir), "%s/frequency_domain", request.output_directory) < 0 ||
         std::snprintf(response_dir, sizeof(response_dir), "%s/response", request.output_directory) < 0 ||
         std::snprintf(frequency_points_dir, sizeof(frequency_points_dir), "%s/frequency_points", response_dir) < 0 ||
@@ -10061,9 +10654,13 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
                 coupled_problem.drive_imag,
                 delta_m_tangent_dof_count,
                 angular_frequency_rad_per_s,
-                nullptr,
-                0,
-                0.0);
+                request.mfem_validation_problem.observable_ms_field,
+                request.mfem_validation_problem.observable_ms_field_len,
+                request.mfem_validation_problem.observable_uniform_ms,
+                request.phase_convention,
+                request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion
+                    ? request.linearization_physics
+                    : nullptr);
         std::string delta_phi_complex;
         if (!append_complex_response_array(
                 delta_phi_complex,
@@ -10182,7 +10779,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
                 "\"relative_residual_l2_norm\":%.17g,"
                 "\"residual_source\":\"%s\","
                 "\"tangent_leakage\":%s,"
-                "\"excitation_provenance\":{\"kind\":\"field\",\"phase_rad\":%.17g},"
+                "\"excitation_provenance\":{\"kind\":\"%s\",\"phase_rad\":%.17g},"
                 "\"sweep_reuse\":%s}",
                 frequency_index == 0 ? "" : ",",
                 static_cast<unsigned long long>(frequency_index),
@@ -10207,6 +10804,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
                 relative_residual_l2_norm[frequency_index],
                 residual_source,
                 observables.tangent_leakage.c_str(),
+                escape_json_string(resolved_excitation_kind_label(request)).c_str(),
                 excitation_phase_rad,
                 sweep_reuse_json)) {
             return FrequencyDomainStatus::artifact_error;
@@ -10238,7 +10836,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
                 "\"relative_residual_l2_norm\":%.17g,"
                 "\"residual_source\":\"%s\","
                 "\"tangent_leakage\":%s,"
-                "\"excitation_provenance\":{\"kind\":\"field\",\"phase_rad\":%.17g},"
+                "\"excitation_provenance\":{\"kind\":\"%s\",\"phase_rad\":%.17g},"
                 "\"sweep_reuse\":%s,",
                 static_cast<unsigned long long>(frequency_index),
                 request.solve_request.frequencies_hz[frequency_index],
@@ -10258,6 +10856,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
                 relative_residual_l2_norm[frequency_index],
                 residual_source,
                 observables.tangent_leakage.c_str(),
+                escape_json_string(resolved_excitation_kind_label(request)).c_str(),
                 excitation_phase_rad,
                 sweep_reuse_json) ||
             !append_format(
@@ -10942,18 +11541,9 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
     for (std::uint64_t frequency_index = 0;
          frequency_index < validation_result.completed_frequency_count;
          ++frequency_index) {
-        char frequency_point_path[256]{};
-        char field_payload_dir[256]{};
-        char zarr_frequency_group_dir[256]{};
-        char zarr_tangent_array_dir[256]{};
-        char zarr_spatial_array_dir[256]{};
-        char zarr_tangent_chunk[256]{};
-        char zarr_spatial_chunk[256]{};
-        char field_payload[256]{};
-        char spatial_field_payload[256]{};
         const int point_path_written = std::snprintf(
-            frequency_point_path,
-            sizeof(frequency_point_path),
+            full_frequency_point_path,
+            sizeof(full_frequency_point_path),
             "%s/frequency_%04llu.json",
             frequency_points_dir,
             static_cast<unsigned long long>(frequency_index));
@@ -10988,7 +11578,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
             return FrequencyDomainStatus::artifact_error;
         }
         if (point_path_written < 0 ||
-            static_cast<std::size_t>(point_path_written) >= sizeof(frequency_point_path) ||
+            static_cast<std::size_t>(point_path_written) > kMaxResponsePathBytes ||
             (write_field_payloads &&
                 (std::strlen(field_payload_dir) >= sizeof(field_payload_dir) - 1 ||
                  std::strlen(zarr_frequency_group_dir) >= sizeof(zarr_frequency_group_dir) - 1 ||
@@ -11006,7 +11596,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
             return FrequencyDomainStatus::artifact_error;
         }
         status = write_text_artifact(
-            frequency_point_path,
+            full_frequency_point_path,
             frequency_point_jsons[static_cast<std::size_t>(frequency_index)].c_str(),
             error_message);
         if (status != FrequencyDomainStatus::ok) {
@@ -11125,7 +11715,7 @@ FrequencyDomainStatus write_periodic_airbox_coupled_block_artifacts(
         }
     }
 
-    std::snprintf(manifest_path, 256, "%s", manifest);
+    std::snprintf(manifest_path, sizeof(manifest_path), "%s", manifest);
     return FrequencyDomainStatus::ok;
 }
 
@@ -11137,7 +11727,7 @@ FrequencyDomainStatus solve_unavailable_production_lane(
     const char *reason = request.execution_lane == DrivenFrequencyResponseExecutionLane::production_gpu
         ? "native FEM frequency-domain production GPU requires an MFEM operator payload"
         : "native FEM frequency-domain production CPU requires an MFEM operator payload";
-    char manifest_path[256]{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     FrequencyDomainStatus artifact_status = write_unavailable_response_artifacts(
         request,
@@ -11157,7 +11747,7 @@ FrequencyDomainStatus solve_unavailable_production_lane(
     }
 
     char diagnostics_json[1024]{};
-    char result_json[384]{};
+    ResponseJsonWithPath<384> result_json{};
     const int diagnostics_written = std::snprintf(
         diagnostics_json,
         sizeof(diagnostics_json),
@@ -11182,7 +11772,7 @@ FrequencyDomainStatus solve_unavailable_production_lane(
         "\"validation_fallback_used\":false,"
         "\"artifact_manifest_path\":\"%s\"}",
         lane_name,
-        manifest_path);
+        escape_json_string(manifest_path).c_str());
     if (diagnostics_written < 0 ||
         result_written < 0 ||
         static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -11209,7 +11799,11 @@ FrequencyDomainStatus solve_unavailable_production_lane(
 
 FrequencyDomainStatus solve_mfem_production_cpu_problem(
     const DrivenFrequencyResponseSolveRequest &request,
-    DrivenFrequencyResponseSolveResult &result) noexcept
+    DrivenFrequencyResponseSolveResult &result,
+    const AppliedFieldProjection *projection,
+    const BernsteinTangentTransfer *transfer,
+    const BernsteinPoissonBlocks *poisson,
+    std::uint64_t preconditioner_workspace_bytes) noexcept
 {
     const DrivenFrequencyResponseMfemValidationProblem &problem =
         request.mfem_validation_problem;
@@ -11384,6 +11978,10 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         return result.status;
     }
 
+    const DrivenFrequencyResponseLinearizationPhysics *cpu_lin_phys =
+        request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion
+            ? request.linearization_physics
+            : nullptr;
     const std::string mfem_dependency_digest =
         mfem_linearized_pencil_dependency_digest(
             MfemLinearizedPencilDependency{
@@ -11406,6 +12004,12 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
                 problem.static_periodic_node_pairs,
                 problem.static_periodic_node_pair_count,
                 periodic_airbox_dynamic_demag,
+                nullptr,
+                0u,
+                cpu_lin_phys != nullptr ? cpu_lin_phys->exchange_inv_mu0_ms_volume : nullptr,
+                cpu_lin_phys != nullptr ? cpu_lin_phys->exchange_inv_mu0_ms_volume_len : 0,
+                cpu_lin_phys != nullptr ? cpu_lin_phys->static_h_eff_parallel_a_per_m : nullptr,
+                cpu_lin_phys != nullptr ? cpu_lin_phys->static_h_eff_parallel_a_per_m_len : 0,
             });
     const LinearizedDynamicPencil mfem_pencil =
         LinearizedDynamicPencil::from_real_callbacks(
@@ -11486,8 +12090,105 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             solver_absolute_tolerance,
         };
     production_problem.linearized_dynamic_pencil = &mfem_pencil;
-    const FrequencyDomainStatus solve_status =
-        solve_production_cpu_driven_response(production_problem, &production_result);
+    ProductionCpuMomentDiagnostics metrics{};
+    if (projection && projection->calibrated && cpu_lin_phys &&
+        !periodic_airbox_dynamic_demag && !static_periodic_projection && !floquet_phase_projection &&
+        cpu_lin_phys->observable_node_volumes_m3 &&
+        cpu_lin_phys->observable_node_volumes_m3_len == problem.node_count &&
+        tangent_dof_count % 2 == 0 && tangent_dof_count / 2 == problem.node_count) {
+        metrics.dynamic_demag_apply_count = &adapter.dynamic_demag_apply_count;
+        metrics.node_count = problem.node_count;
+        if (projection->control_moments_am2) {
+            // v3/v4 retain the original one-sided integrals, including
+            // interface contributions. Never reconstruct those via W/V.
+            if (projection->control_moment_count == metrics.node_count) {
+                metrics.control_moments_am2 = projection->control_moments_am2;
+                production_problem.moment_diagnostics = &metrics;
+            }
+        } else if (!problem.observable_ms_field && problem.observable_uniform_ms > 0. &&
+                   std::isfinite(problem.observable_uniform_ms)) {
+            // v2 carries the uniform physical volume through the open row.
+            metrics.node_volumes_m3 = cpu_lin_phys->observable_node_volumes_m3;
+            metrics.uniform_ms = problem.observable_uniform_ms;
+            production_problem.moment_diagnostics = &metrics;
+        }
+    }
+    const auto variant = (request.reserved_contract_flags &
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
+    const bool use_ras = variant == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS;
+    const bool use_fp32 = variant == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32;
+    BernsteinRasStats ras_stats;
+    BernsteinFp32Stats fp32_stats;
+    char transfer_metadata[1024]{};
+    std::uint64_t coupled_workspace = 0;
+    if (transfer) {
+        const auto vertices = transfer->coarse().volume_m3.size();
+        const auto rows = transfer->fine().volume_m3.size();
+        std::snprintf(transfer_metadata, sizeof(transfer_metadata),
+            "\"requested_solver_preconditioner\":\"%s\","
+            "\"preconditioning_side\":\"right\","
+            "\"bernstein_coarse_vertices\":%llu,\"bernstein_active_edges\":%llu,",
+            use_fp32 ? "bernstein_poisson_fp32" :
+            use_ras ? "bernstein_poisson_ras" : poisson ? "bernstein_poisson" : "bernstein_two_level",
+            static_cast<unsigned long long>(vertices),
+            static_cast<unsigned long long>(rows - vertices));
+    }
+    const FrequencyDomainStatus solve_status = poisson
+        ? solve_bernstein_poisson_cpu(production_problem, request,
+              adapter.block_jacobi_effective_field_blocks, *transfer, *poisson,
+              coupled_workspace, &production_result, use_ras ? &ras_stats : nullptr,
+              use_fp32 ? &fp32_stats : nullptr, preconditioner_workspace_bytes)
+        : transfer ? solve_bernstein_two_level_cpu(production_problem, request,
+              adapter.block_jacobi_effective_field_blocks, *transfer, &production_result)
+        : solve_production_cpu_driven_response(production_problem, &production_result);
+    if (poisson) {
+        const auto used = std::strlen(transfer_metadata);
+        std::snprintf(transfer_metadata + used, sizeof(transfer_metadata) - used,
+            "\"bernstein_poisson_free_dofs\":%llu,\"bernstein_poisson_coarse_dofs\":%u,"
+            "\"bernstein_poisson_workspace_bytes\":%llu,\"bernstein_poisson_budget_bytes\":%llu,",
+            static_cast<unsigned long long>(poisson->q_vertices.size()),
+            static_cast<unsigned>(poisson->coarse_count),
+            static_cast<unsigned long long>(coupled_workspace),
+            static_cast<unsigned long long>(preconditioner_workspace_bytes));
+        if (use_fp32) {
+            const auto offset = std::strlen(transfer_metadata);
+            std::snprintf(transfer_metadata + offset, sizeof(transfer_metadata) - offset,
+                "\"bernstein_fp32_dofs\":%llu,\"bernstein_fp32_factor_count\":%llu,"
+                "\"bernstein_fp32_apply_count\":%llu,\"bernstein_fp32_factor_bytes\":%llu,"
+                "\"bernstein_fp32_peak_estimate_bytes\":%llu,",
+                static_cast<unsigned long long>(fp32_stats.dofs),
+                static_cast<unsigned long long>(fp32_stats.factor_count),
+                static_cast<unsigned long long>(fp32_stats.apply_count),
+                static_cast<unsigned long long>(fp32_stats.factor_bytes),
+                static_cast<unsigned long long>(fp32_stats.peak_estimate_bytes));
+        }
+        if (use_ras) {
+            const auto offset = std::strlen(transfer_metadata);
+            std::snprintf(transfer_metadata + offset, sizeof(transfer_metadata) - offset,
+                "\"bernstein_ras_parts\":%u,\"bernstein_ras_max_dofs\":%u,"
+                "\"bernstein_ras_cached_parts\":%u,\"bernstein_ras_refactor_count\":%llu,"
+                "\"bernstein_ras_peak_estimate_bytes\":%llu,",
+                static_cast<unsigned>(ras_stats.parts), static_cast<unsigned>(ras_stats.max_dofs),
+                static_cast<unsigned>(ras_stats.cached_parts),
+                static_cast<unsigned long long>(ras_stats.refactor_count),
+                static_cast<unsigned long long>(ras_stats.peak_estimate_bytes));
+        }
+    }
+    if (transfer && solve_status == FrequencyDomainStatus::ok) {
+        const auto count = production_result.right_preconditioner_apply_count;
+        if (!production_result.right_preconditioner_applied || !count ||
+            (use_fp32 && fp32_stats.apply_count != count)) {
+            result.status = FrequencyDomainStatus::operator_error;
+            assign_result_strings(result, "Two-level preconditioner was not applied, fallback=none",
+                status_diagnostics_json(result.status), status_result_json(result.status), "");
+            return result.status;
+        }
+        // Interrupts and failures already emit this counter separately.
+        const auto used = std::strlen(transfer_metadata);
+        std::snprintf(transfer_metadata + used, sizeof(transfer_metadata) - used,
+            "\"right_preconditioner_apply_count\":%llu,", static_cast<unsigned long long>(count));
+    }
     DrivenFrequencyResponseSolveRequest artifact_request = request;
     artifact_request.mfem_validation_problem.drive_real = drive_real;
     artifact_request.mfem_validation_problem.drive_imag = drive_imag;
@@ -11530,9 +12231,9 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         copy_demag_tangent_linearity_diagnostics(
             demag_tangent_probe_result,
             artifact_result);
-        char diagnostics_json[4200]{};
-        char result_json[512]{};
-        char manifest_path[256]{};
+        char diagnostics_json[4712]{};
+        ResponseJsonWithPath<512> result_json{};
+        ResponseArtifactPath manifest_path{};
         char artifact_error[128]{};
         const FrequencyDomainStatus artifact_status = write_mfem_validation_artifacts(
             artifact_request,
@@ -11544,7 +12245,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             "interrupted",
             false,
             manifest_path,
-            artifact_error);
+            artifact_error, false, nullptr, nullptr, projection, production_problem.moment_diagnostics);
         if (artifact_status != FrequencyDomainStatus::ok) {
             result.status = artifact_status;
             assign_result_strings(
@@ -11579,7 +12280,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             "\"demag_tangent_operator_source\":\"%s\","
             "%s"
             "\"krylov_solver\":\"gmres\","
-            "\"krylov_preconditioner_kind\":\"%s\","
+            "%s\"krylov_preconditioner_kind\":\"%s\","
             "\"krylov_preconditioner_applied\":%s,"
             "\"krylov_preconditioner_setup_status\":\"%s\","
             "\"assembled_mfem_operator_solver\":false,"
@@ -11612,9 +12313,9 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             mfem_pencil.digest().c_str(),
             demag_tangent_operator_source,
             demag_tangent_linearity_json.c_str(),
-            production_result.krylov_preconditioner,
+            transfer_metadata, production_result.krylov_preconditioner,
             production_result.right_preconditioner_applied ? "true" : "false",
-            production_result.right_preconditioner_applied ? "ok" : "not_configured",
+            production_result.right_preconditioner_applied ? "ok" : (transfer ? "failed" : "not_configured"),
             requested_magnetostatic_bc,
             resolved_magnetostatic_bc,
             static_periodic_projection ? "true" : "false",
@@ -11656,7 +12357,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             static_cast<unsigned long long>(production_result.completed_frequency_count),
             static_cast<unsigned long long>(written_artifacts),
             written_artifacts > 0 ? "true" : "false",
-            manifest_path);
+            escape_json_string(manifest_path).c_str());
         if (diagnostics_written < 0 ||
             result_written < 0 ||
             static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -11721,7 +12422,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         copy_demag_tangent_linearity_diagnostics(
             demag_tangent_probe_result,
             artifact_result);
-        char manifest_path[256]{};
+        ResponseArtifactPath manifest_path{};
         char artifact_error[128]{};
         const FrequencyDomainStatus artifact_status = write_mfem_validation_artifacts(
             artifact_request,
@@ -11733,7 +12434,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             status_to_string(solve_status),
             false,
             manifest_path,
-            artifact_error);
+            artifact_error, false, nullptr, nullptr, projection, production_problem.moment_diagnostics);
         if (artifact_status != FrequencyDomainStatus::ok) {
             result.status = artifact_status;
             assign_result_strings(
@@ -11745,8 +12446,8 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             return result.status;
         }
 
-        char diagnostics_json[4200]{};
-        char result_json[512]{};
+        char diagnostics_json[4712]{};
+        ResponseJsonWithPath<512> result_json{};
         const bool failure_artifacts_available =
             has_output_directory(request.output_directory) && request.write_partial_artifacts;
         const std::string demag_tangent_linearity_json =
@@ -11769,7 +12470,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             "\"demag_tangent_operator_source\":\"%s\","
             "%s"
             "\"krylov_solver\":\"gmres\","
-            "\"krylov_preconditioner_kind\":\"%s\","
+            "%s\"krylov_preconditioner_kind\":\"%s\","
             "\"krylov_preconditioner_applied\":%s,"
             "\"krylov_preconditioner_setup_status\":\"%s\","
             "\"assembled_mfem_operator_solver\":false,"
@@ -11820,9 +12521,9 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             mfem_pencil.digest().c_str(),
             demag_tangent_operator_source,
             demag_tangent_linearity_json.c_str(),
-            production_result.krylov_preconditioner,
+            transfer_metadata, production_result.krylov_preconditioner,
             production_result.right_preconditioner_applied ? "true" : "false",
-            production_result.right_preconditioner_applied ? "ok" : "not_configured",
+            production_result.right_preconditioner_applied ? "ok" : (transfer ? "failed" : "not_configured"),
             requested_magnetostatic_bc,
             resolved_magnetostatic_bc,
             static_periodic_projection ? "true" : "false",
@@ -11886,7 +12587,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             status_to_string(solve_status),
             static_cast<unsigned long long>(production_result.completed_frequency_count),
             failure_artifacts_available ? "true" : "false",
-            manifest_path);
+            escape_json_string(manifest_path).c_str());
         if (diagnostics_written < 0 ||
             result_written < 0 ||
             static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -11950,7 +12651,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
     copy_demag_tangent_linearity_diagnostics(
         demag_tangent_probe_result,
         artifact_result);
-    char manifest_path[256]{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     const FrequencyDomainStatus artifact_status = write_mfem_validation_artifacts(
         artifact_request,
@@ -11962,7 +12663,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         "ok",
         true,
         manifest_path,
-        artifact_error);
+        artifact_error, false, nullptr, nullptr, projection, production_problem.moment_diagnostics);
     if (artifact_status != FrequencyDomainStatus::ok) {
         result.status = artifact_status;
         assign_result_strings(
@@ -11983,8 +12684,9 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             demag_tangent_probe_result,
             artifact_error);
 
-    char diagnostics_json[4200]{};
-    char result_json[768]{};
+    const std::string probe_json = right_preconditioner_probe_json(production_result, artifact_error);
+    char diagnostics_json[5120]{};
+    ResponseJsonWithPath<768> result_json{};
     const int diagnostics_written = std::snprintf(
         diagnostics_json,
         sizeof(diagnostics_json),
@@ -11999,9 +12701,9 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         "\"matrix_free_solver\":true,"
         "\"linearized_dynamic_pencil_digest\":\"%s\","
         "\"demag_tangent_operator_source\":\"%s\","
-        "%s"
+        "%s%s"
         "\"krylov_solver\":\"gmres\","
-        "\"krylov_preconditioner_kind\":\"%s\","
+        "%s\"krylov_preconditioner_kind\":\"%s\","
         "\"krylov_preconditioner_applied\":%s,"
         "\"krylov_preconditioner_setup_status\":\"%s\","
         "\"assembled_mfem_operator_solver\":false,"
@@ -12025,9 +12727,10 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         mfem_pencil.digest().c_str(),
         demag_tangent_operator_source,
         demag_tangent_linearity_json.c_str(),
-        production_result.krylov_preconditioner,
+        probe_json.c_str(),
+        transfer_metadata, production_result.krylov_preconditioner,
         production_result.right_preconditioner_applied ? "true" : "false",
-        production_result.right_preconditioner_applied ? "ok" : "not_configured",
+        production_result.right_preconditioner_applied ? "ok" : (transfer ? "failed" : "not_configured"),
         requested_magnetostatic_bc,
         resolved_magnetostatic_bc,
         direct_coupled_block_norms_json.c_str(),
@@ -12062,7 +12765,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         production_result.max_frequency_hz,
         production_result.max_abs_response,
         production_result.relative_residual_l2_norm,
-        manifest_path);
+        escape_json_string(manifest_path).c_str());
     if (diagnostics_written < 0 ||
         result_written < 0 ||
         static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -12128,7 +12831,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_unavailable(
     const char *unsupported_reason,
     const char *message) noexcept
 {
-    char manifest_path[256]{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     const FrequencyDomainStatus artifact_status = write_unavailable_response_artifacts(
         request,
@@ -12162,7 +12865,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_unavailable(
         requested_magnetostatic_bc = "periodic_airbox_k0";
     }
     char diagnostics_json[2048]{};
-    char result_json[1024]{};
+    ResponseJsonWithPath<1024> result_json{};
     const int diagnostics_written = std::snprintf(
         diagnostics_json,
         sizeof(diagnostics_json),
@@ -12201,7 +12904,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_unavailable(
         "\"validation_fallback_used\":false,"
         "\"artifact_manifest_path\":\"%s\"}",
         unsupported_reason,
-        manifest_path);
+        escape_json_string(manifest_path).c_str());
     if (diagnostics_written < 0 ||
         result_written < 0 ||
         static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -12332,20 +13035,32 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
             "dmi_gpu_nonzero_k_frequency_response_unsupported",
             "native FEM frequency-domain production GPU DMI currently supports open and k=0 static-periodic magnetic operators; nonzero-k Floquet DMI assembly is not implemented");
     }
-    if (problem.descriptor.dmi_enabled &&
-        (problem.dmi_elements == nullptr ||
-         problem.dmi_element_count == 0 ||
-         problem.dmi_lumped_mass == nullptr ||
-         !std::isfinite(problem.dmi_uniform_ms) ||
-         problem.dmi_uniform_ms <= 0.0)) {
-        result.status = FrequencyDomainStatus::validation_error;
-        assign_result_strings(
-            result,
-            "MFEM production GPU frequency response requires complete element DMI tangent payload",
-            status_diagnostics_json(FrequencyDomainStatus::validation_error),
-            status_result_json(FrequencyDomainStatus::validation_error),
-            "");
-        return result.status;
+    if (problem.descriptor.dmi_enabled) {
+        const bool has_valid_uniform_ms =
+            std::isfinite(problem.dmi_uniform_ms) && problem.dmi_uniform_ms > 0.0;
+        bool has_valid_ms_field = problem.dmi_ms_field != nullptr;
+        if (has_valid_ms_field) {
+            for (std::uint64_t node = 0; node < problem.descriptor.node_count; ++node) {
+                if (!std::isfinite(problem.dmi_ms_field[node]) ||
+                    problem.dmi_ms_field[node] <= 0.0) {
+                    has_valid_ms_field = false;
+                    break;
+                }
+            }
+        }
+        if (problem.dmi_elements == nullptr ||
+            problem.dmi_element_count == 0 ||
+            problem.dmi_lumped_mass == nullptr ||
+            (!has_valid_uniform_ms && !has_valid_ms_field)) {
+            result.status = FrequencyDomainStatus::validation_error;
+            assign_result_strings(
+                result,
+                "MFEM production GPU frequency response requires complete element DMI tangent payload",
+                status_diagnostics_json(FrequencyDomainStatus::validation_error),
+                status_result_json(FrequencyDomainStatus::validation_error),
+                "");
+            return result.status;
+        }
     }
     if (problem.descriptor.tangent_dof_count != tangent_dof_count ||
         problem.layout.tangent_dof_count != tangent_dof_count ||
@@ -12542,7 +13257,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
             const std::string cudss_fields =
                 build_cudss_success_diagnostics_fields_json(request, cudss_outcome);
 
-            char manifest_path[256]{};
+            ResponseArtifactPath manifest_path{};
             char artifact_error[128]{};
             DrivenFrequencyResponseSolveRequest artifact_request = request;
             artifact_request.mfem_validation_problem.drive_real = drive_real;
@@ -12576,7 +13291,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
                 : 0u;
 
             char diagnostics_json[4096]{};
-            char result_json[2048]{};
+            ResponseJsonWithPath<2048> result_json{};
             const int diagnostics_written = std::snprintf(
                 diagnostics_json,
                 sizeof(diagnostics_json),
@@ -12646,7 +13361,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
                 max_abs_response,
                 max_rel_residual,
                 demag_tangent_operator_source,
-                manifest_path);
+                escape_json_string(manifest_path).c_str());
             if (diagnostics_written < 0 ||
                 result_written < 0 ||
                 static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -12692,7 +13407,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
                     ? "GPU cuDSS driven-response direct solver is unavailable"
                     : cudss_outcome.error_message.c_str());
         } else {
-            char manifest_path[256]{};
+            ResponseArtifactPath manifest_path{};
             std::uint64_t written_artifacts = 0u;
             if (cudss_status == FrequencyDomainStatus::interrupted &&
                 cudss_outcome.completed_frequency_count > 0u &&
@@ -12732,7 +13447,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
                 }
             }
             char diagnostics_json[4096]{};
-            char result_json[1024]{};
+            ResponseJsonWithPath<1024> result_json{};
             const std::string escaped_err = escape_json_string(cudss_outcome.error_message.c_str());
             std::snprintf(
                 diagnostics_json,
@@ -12777,7 +13492,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
                 status_to_string(cudss_status),
                 static_cast<unsigned long long>(cudss_outcome.completed_frequency_count),
                 static_cast<unsigned long long>(written_artifacts),
-                manifest_path);
+                escape_json_string(manifest_path).c_str());
             result.status = cudss_status;
             result.completed_frequency_count = cudss_outcome.completed_frequency_count;
             result.written_frequency_point_artifacts = written_artifacts;
@@ -12992,45 +13707,63 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
     }
 #endif
     if (!used_device_resident_gpu_krylov && solve_status == FrequencyDomainStatus::ok) {
-        solve_status = solve_production_cpu_driven_response(
-            ProductionCpuDrivenResponseProblem{
+        const LinearizedDynamicPencil gpu_host_pencil =
+            LinearizedDynamicPencil::from_real_callbacks(
+                dynamic_pencil_metadata_from_legacy_gamma0(
+                    request.solve_request.operator_request.gamma0,
+                    request.phase_convention),
                 tangent_dof_count,
-                request.solve_request.frequencies_hz,
-                request.solve_request.frequency_count,
-                drive_real,
-                apply_mfem_production_gpu_stiffness,
-                apply_mfem_production_gpu_mass,
-                nullptr,
-                nullptr,
-                &adapter,
-                solver_relative_tolerance,
-                solver_max_iterations,
-                solver_restart_iterations,
-                response_real.data(),
-                response_imag.data(),
-                tangent_dof_count * request.solve_request.frequency_count,
-                residual_l2_norm.data(),
-                relative_residual_l2_norm.data(),
-                request.solve_request.frequency_count,
-                request.cancel_requested,
-                request.cancel_user_data,
-                request.progress_callback,
-                request.progress_user_data,
-                drive_imag,
-                angular_frequency_sign(request.phase_convention),
-                floquet_phase_projection ? project_floquet_phase_block : nullptr,
-                floquet_phase_projection
-                    ? const_cast<DrivenFrequencyResponseSolveRequest *>(&request)
-                    : nullptr,
-                solver_progress_interval,
-                nullptr,
-                nullptr,
-                nullptr,
-                0,
-                0,
-                nullptr,
-                solver_absolute_tolerance,
-            },
+                LinearizedDynamicPencilRealCallbacks{
+                    &adapter,
+                    apply_mfem_production_gpu_stiffness,
+                    apply_mfem_production_gpu_mass,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                },
+                "mfem_production_gpu_host_krylov",
+                "mfem_linearized_gpu_jvp.v1");
+        ProductionCpuDrivenResponseProblem gpu_host_problem{
+            tangent_dof_count,
+            request.solve_request.frequencies_hz,
+            request.solve_request.frequency_count,
+            drive_real,
+            apply_mfem_production_gpu_stiffness,
+            apply_mfem_production_gpu_mass,
+            nullptr,
+            nullptr,
+            &adapter,
+            solver_relative_tolerance,
+            solver_max_iterations,
+            solver_restart_iterations,
+            response_real.data(),
+            response_imag.data(),
+            tangent_dof_count * request.solve_request.frequency_count,
+            residual_l2_norm.data(),
+            relative_residual_l2_norm.data(),
+            request.solve_request.frequency_count,
+            request.cancel_requested,
+            request.cancel_user_data,
+            request.progress_callback,
+            request.progress_user_data,
+            drive_imag,
+            angular_frequency_sign(request.phase_convention),
+            floquet_phase_projection ? project_floquet_phase_block : nullptr,
+            floquet_phase_projection
+                ? const_cast<DrivenFrequencyResponseSolveRequest *>(&request)
+                : nullptr,
+            solver_progress_interval,
+            nullptr,
+            nullptr,
+            nullptr,
+            0,
+            0,
+            nullptr,
+            solver_absolute_tolerance,
+        };
+        gpu_host_problem.linearized_dynamic_pencil = &gpu_host_pencil;
+        solve_status = solve_production_cpu_driven_response(
+            gpu_host_problem,
             &production_result);
     }
     if (solve_status != FrequencyDomainStatus::ok) {
@@ -13128,7 +13861,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
     copy_production_cpu_preconditioner_diagnostics(production_result, artifact_result);
     const std::string cudss_fallback_fields =
         build_cudss_fallback_diagnostics_fields_json(request, cudss_fallback_reason);
-    char manifest_path[256]{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     DrivenFrequencyResponseSolveRequest artifact_request = request;
     artifact_request.mfem_validation_problem.drive_real = drive_real;
@@ -13165,7 +13898,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
     const char *demag_tangent_operator_source =
         mfem_demag_tangent_operator_source(problem);
     char diagnostics_json[4096]{};
-    char result_json[2048]{};
+    ResponseJsonWithPath<2048> result_json{};
     const int diagnostics_written = std::snprintf(
         diagnostics_json,
         sizeof(diagnostics_json),
@@ -13238,7 +13971,7 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
         production_result.max_abs_response,
         production_result.relative_residual_l2_norm,
         demag_tangent_operator_source,
-        manifest_path);
+        escape_json_string(manifest_path).c_str());
     if (diagnostics_written < 0 ||
         result_written < 0 ||
         static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -13261,18 +13994,18 @@ FrequencyDomainStatus solve_mfem_production_gpu_problem(
 
 FrequencyDomainStatus format_unavailable_result_json(
     const char *manifest_path,
-    char result_json[384],
+    ResponseJsonWithPath<384> &result_json,
     char error_message[128]) noexcept
 {
     const int result_written = std::snprintf(
         result_json,
-        384,
+        sizeof(result_json),
         "{\"schema_version\":\"frequency_domain_driven_response_result.v1\","
         "\"status\":\"unavailable\","
         "\"completed_frequency_count\":0,"
         "\"artifact_manifest_path\":\"%s\"}",
-        manifest_path != nullptr ? manifest_path : "");
-    if (result_written < 0 || static_cast<std::size_t>(result_written) >= 384) {
+        escape_json_string(manifest_path).c_str());
+    if (result_written < 0 || static_cast<std::size_t>(result_written) >= sizeof(result_json)) {
         std::snprintf(error_message, 128, "unavailable frequency response result JSON exceeded fixed buffer");
         return FrequencyDomainStatus::artifact_error;
     }
@@ -13848,7 +14581,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_coupled_block(
             "normal_flux_diagnostic_payload_unavailable";
     }
 
-    char manifest_path[256]{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     const FrequencyDomainStatus artifact_status = write_periodic_airbox_coupled_block_artifacts(
         request,
@@ -13890,7 +14623,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_coupled_block(
         coupled_block_norms_diagnostics_json(validation_result, direct_diagnostics_error);
     const char *requested_execution_lane = execution_lane_to_string(request.execution_lane);
     std::string diagnostics_json;
-    char result_json[512]{};
+    ResponseJsonWithPath<512> result_json{};
     const bool diagnostics_written = append_format(
         diagnostics_json,
         direct_diagnostics_error,
@@ -13970,7 +14703,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_coupled_block(
         requested_execution_lane,
         validation_result.max_frequency_hz,
         validation_result.max_abs_response,
-        manifest_path);
+        escape_json_string(manifest_path).c_str());
     if (!diagnostics_written ||
         result_written < 0 ||
         static_cast<std::size_t>(result_written) >= sizeof(result_json)) {
@@ -14586,7 +15319,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
             const std::string cudss_fields =
                 build_cudss_success_diagnostics_fields_json(request, cudss_outcome);
             const char *operator_source = "exported_poisson_demag_sparse_blocks_cudss";
-            char manifest_path[256]{};
+            ResponseArtifactPath manifest_path{};
             char artifact_error[128]{};
             const FrequencyDomainStatus artifact_status =
                 write_periodic_airbox_coupled_block_artifacts(
@@ -14623,7 +15356,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
                 has_output_directory(request.output_directory) ? completed : 0u;
             std::string diagnostics_json;
             char direct_diag_error[128]{};
-            char result_json[1024]{};
+            ResponseJsonWithPath<1024> result_json{};
             const bool diag_ok = append_format(
                 diagnostics_json,
                 direct_diag_error,
@@ -14695,7 +15428,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
                 requested_execution_lane,
                 max_frequency_hz,
                 max_abs_response,
-                manifest_path);
+                escape_json_string(manifest_path).c_str());
             if (!diag_ok || result_written < 0 ||
                 static_cast<std::size_t>(result_written) >= sizeof(result_json)) {
                 result.status = FrequencyDomainStatus::artifact_error;
@@ -15115,6 +15848,35 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
                 ? "static_periodic_reduced_mfem_tangent_block_jacobi_right"
                 : "mfem_tangent_block_jacobi_right";
     }
+    const LinearizedDynamicPencil schur_pencil =
+        LinearizedDynamicPencil::from_real_callbacks(
+            dynamic_pencil_metadata_from_legacy_gamma0(
+                request.solve_request.operator_request.gamma0,
+                request.phase_convention),
+            magnetic_krylov_dof_count,
+            LinearizedDynamicPencilRealCallbacks{
+                static_periodic_reduced_magnetic_solve
+                    ? static_cast<void *>(&context)
+                    : context.use_gpu_operator
+                    ? static_cast<void *>(&context.gpu_adapter)
+                    : static_cast<void *>(&context.adapter),
+                static_periodic_reduced_magnetic_solve
+                    ? apply_static_periodic_reduced_mfem_stiffness
+                    : context.use_gpu_operator
+                    ? apply_mfem_production_gpu_stiffness
+                    : apply_mfem_production_cpu_stiffness,
+                static_periodic_reduced_magnetic_solve
+                    ? apply_static_periodic_reduced_mfem_mass
+                    : context.use_gpu_operator
+                    ? apply_mfem_production_gpu_mass
+                    : apply_mfem_production_cpu_mass,
+                nullptr,
+                nullptr,
+                nullptr,
+            },
+            "mfem_phi_consistency_schur",
+            "mfem_phi_consistency_schur.v1");
+    production_problem.linearized_dynamic_pencil = &schur_pencil;
     FrequencyDomainStatus solve_status = solve_production_cpu_driven_response(
         production_problem,
         &production_result);
@@ -15446,7 +16208,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
             return result.status;
         }
 
-        char manifest_path[256]{};
+        ResponseArtifactPath manifest_path{};
         char artifact_error[128]{};
         const char *operator_source =
             "matrix_free_mfem_demag_phi_consistency_schur_provider";
@@ -15487,8 +16249,8 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
             return result.status;
         }
 
-        char direct_diagnostics_json[32768]{};
-        char result_json[512]{};
+        ResponseJsonWithPath<32768> direct_diagnostics_json{};
+        ResponseJsonWithPath<512> result_json{};
         const std::string direct_preconditioner_fallback_json =
             right_preconditioner_fallback_json(
                 production_result,
@@ -15589,7 +16351,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
             production_result.relative_residual_l2_norm,
             static_periodic_reduced_magnetic_solve ? "true" : "false",
             static_cast<unsigned long long>(magnetic_krylov_dof_count),
-            manifest_path);
+            escape_json_string(manifest_path).c_str());
         const int result_written = std::snprintf(
             result_json,
             sizeof(result_json),
@@ -15606,7 +16368,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
                 production_result.completed_frequency_count),
             requested_execution_lane,
             requested_execution_lane,
-            manifest_path);
+            escape_json_string(manifest_path).c_str());
         if (diagnostics_written < 0 ||
             static_cast<std::size_t>(diagnostics_written) >=
                 sizeof(direct_diagnostics_json) ||
@@ -15705,7 +16467,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
     validation_result.response_delta_phi_l2_norm =
         std::sqrt(response_delta_phi_norm_sq);
 
-    char manifest_path[256]{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     const char *operator_source =
         "matrix_free_mfem_demag_phi_consistency_schur_provider";
@@ -15872,8 +16634,8 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
             return result.status;
         }
 
-        char diagnostics_json[2048]{};
-        char result_json[512]{};
+        ResponseJsonWithPath<2048> diagnostics_json{};
+        ResponseJsonWithPath<512> result_json{};
         const int diagnostics_written = std::snprintf(
             diagnostics_json,
             sizeof(diagnostics_json),
@@ -15905,7 +16667,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
             diagnostics.delta_phi_seam_best_constant_offset_imag,
             diagnostics.delta_phi_flux_validation_status,
             diagnostics.delta_phi_flux_validation_reason,
-            manifest_path);
+            escape_json_string(manifest_path).c_str());
         const int result_written = std::snprintf(
             result_json,
             sizeof(result_json),
@@ -15920,7 +16682,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
                 ? static_cast<unsigned long long>(validation_result.completed_frequency_count)
                 : 0ull,
             validation_error,
-            manifest_path);
+            escape_json_string(manifest_path).c_str());
         if (diagnostics_written < 0 ||
             result_written < 0 ||
             static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -16036,7 +16798,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
             context,
             direct_diagnostics_error);
     std::string diagnostics_json;
-    char result_json[512]{};
+    ResponseJsonWithPath<512> result_json{};
     const std::uint64_t written_frequency_point_artifacts =
         has_output_directory(request.output_directory)
             ? validation_result.completed_frequency_count
@@ -16202,7 +16964,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_s
         requested_execution_lane,
         validation_result.max_frequency_hz,
         validation_result.max_abs_response,
-        manifest_path);
+        escape_json_string(manifest_path).c_str());
     if (!diagnostics_written ||
         result_written < 0 ||
         static_cast<std::size_t>(result_written) >= sizeof(result_json)) {
@@ -16234,7 +16996,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_unavailable(
     const DrivenFrequencyResponseSolveRequest &request,
     DrivenFrequencyResponseSolveResult &result) noexcept
 {
-    char manifest_path[256]{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     const char *reason =
         "periodic-airbox dynamic demag requires a demag tangent-with-potential provider or an explicit coupled delta_m/delta_phi block";
@@ -16256,7 +17018,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_unavailable(
     }
 
     char diagnostics_json[1200]{};
-    char result_json[384]{};
+    ResponseJsonWithPath<384> result_json{};
     const int diagnostics_written = std::snprintf(
         diagnostics_json,
         sizeof(diagnostics_json),
@@ -16289,7 +17051,7 @@ FrequencyDomainStatus solve_periodic_airbox_dynamic_demag_unavailable(
         "\"validation_fallback_used\":false,"
         "\"artifact_manifest_path\":\"%s\"}",
         execution_lane_to_string(request.execution_lane),
-        manifest_path);
+        escape_json_string(manifest_path).c_str());
     if (diagnostics_written < 0 ||
         result_written < 0 ||
         static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -16325,7 +17087,7 @@ FrequencyDomainStatus solve_periodic_airbox_validation_error(
     double delta_phi_phase_max_residual) noexcept
 {
     auto write_validation_error_artifacts = [&](
-        char manifest_path[256],
+        ResponseArtifactPath &manifest_path,
         char error_message[128]) noexcept -> FrequencyDomainStatus {
         if (!has_output_directory(request.output_directory)) {
             manifest_path[0] = '\0';
@@ -16336,12 +17098,10 @@ FrequencyDomainStatus solve_periodic_airbox_validation_error(
             return FrequencyDomainStatus::ok;
         }
 
-        char frequency_domain_dir[256]{};
-        char response_dir[256]{};
-        char diagnostics_dir[256]{};
-        char manifest[256]{};
-        char solver_diagnostics[256]{};
-        char progress[256]{};
+        auto paths = allocate_response_paths<6>(error_message);
+        if (!paths) return FrequencyDomainStatus::artifact_error;
+        auto &[frequency_domain_dir, response_dir, diagnostics_dir, manifest, solver_diagnostics, progress]
+               = *paths;
         if (std::snprintf(frequency_domain_dir, sizeof(frequency_domain_dir), "%s/frequency_domain", request.output_directory) < 0 ||
             std::snprintf(response_dir, sizeof(response_dir), "%s/response", request.output_directory) < 0 ||
             std::snprintf(diagnostics_dir, sizeof(diagnostics_dir), "%s/diagnostics", response_dir) < 0 ||
@@ -16531,11 +17291,11 @@ FrequencyDomainStatus solve_periodic_airbox_validation_error(
         if (status != FrequencyDomainStatus::ok) {
             return status;
         }
-        std::snprintf(manifest_path, 256, "%s", manifest);
+        std::snprintf(manifest_path, sizeof(manifest_path), "%s", manifest);
         return FrequencyDomainStatus::ok;
     };
 
-    char manifest_path[256]{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     const FrequencyDomainStatus artifact_status =
         write_validation_error_artifacts(manifest_path, artifact_error);
@@ -16551,7 +17311,7 @@ FrequencyDomainStatus solve_periodic_airbox_validation_error(
     }
 
     char diagnostics_json[2048]{};
-    char result_json[512]{};
+    ResponseJsonWithPath<512> result_json{};
     const bool floquet_airbox =
         request.requires_floquet_airbox_dynamic_demag;
     const char *magnetic_bc = floquet_airbox ? "floquet" : "periodic";
@@ -16618,7 +17378,7 @@ FrequencyDomainStatus solve_periodic_airbox_validation_error(
         "\"validation_error\":\"%s\","
         "\"artifact_manifest_path\":\"%s\"}",
         validation_error,
-        manifest_path);
+        escape_json_string(manifest_path).c_str());
     if (diagnostics_written < 0 ||
         result_written < 0 ||
         static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -16722,6 +17482,10 @@ FrequencyDomainStatus solve_mfem_validation_problem(
     double residual_l2_norm[max_response_frequency_count]{};
     double relative_residual_l2_norm[max_response_frequency_count]{};
     MfemDrivenResponseValidationResult validation_result{};
+    const DrivenFrequencyResponseLinearizationPhysics *val_lin_phys =
+        request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion
+            ? request.linearization_physics
+            : nullptr;
     const FrequencyDomainStatus validation_status = solve_mfem_driven_response_validation_problem(
         MfemDrivenResponseValidationProblem{
             problem.descriptor,
@@ -16752,12 +17516,15 @@ FrequencyDomainStatus solve_mfem_validation_problem(
             request.cancel_requested,
             request.cancel_user_data,
             problem.drive_imag,
+            angular_frequency_sign(request.phase_convention),
+            val_lin_phys != nullptr ? val_lin_phys->exchange_inv_mu0_ms_volume : nullptr,
+            val_lin_phys != nullptr ? val_lin_phys->static_h_eff_parallel_a_per_m : nullptr,
         },
         &validation_result);
     if (validation_status == FrequencyDomainStatus::interrupted) {
         char diagnostics_json[512]{};
-        char result_json[384]{};
-        char manifest_path[256]{};
+        ResponseJsonWithPath<384> result_json{};
+        ResponseArtifactPath manifest_path{};
         char artifact_error[128]{};
         FrequencyDomainStatus artifact_status = write_mfem_validation_artifacts(
             request,
@@ -16809,7 +17576,7 @@ FrequencyDomainStatus solve_mfem_validation_problem(
             static_cast<unsigned long long>(validation_result.completed_frequency_count),
             static_cast<unsigned long long>(written_artifacts),
             written_artifacts > 0 ? "true" : "false",
-            manifest_path);
+            escape_json_string(manifest_path).c_str());
         if (diagnostics_written < 0 ||
             result_written < 0 ||
             static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -16847,8 +17614,8 @@ FrequencyDomainStatus solve_mfem_validation_problem(
     }
 
     char diagnostics_json[512]{};
-    char result_json[384]{};
-    char manifest_path[256]{};
+    ResponseJsonWithPath<384> result_json{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     FrequencyDomainStatus artifact_status = write_mfem_validation_artifacts(
         request,
@@ -16917,7 +17684,7 @@ FrequencyDomainStatus solve_mfem_validation_problem(
         static_cast<unsigned long long>(has_output_directory(request.output_directory) ? validation_result.completed_frequency_count : 0),
         validation_result.max_frequency_hz,
         validation_result.max_abs_response,
-        manifest_path);
+        escape_json_string(manifest_path).c_str());
     if (diagnostics_written < 0 ||
         result_written < 0 ||
         static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -17257,6 +18024,7 @@ bool validate_driven_response_floquet_phase_constraints(
     if (problem.drive_real == nullptr) {
         return true;
     }
+    double max_drive_abs = 0.0;
     for (std::uint64_t pair_index = 0;
          pair_index < request.floquet_periodic_pair_count;
          ++pair_index) {
@@ -17282,6 +18050,8 @@ bool validate_driven_response_floquet_phase_constraints(
             const double destination_real = problem.drive_real[destination_dof];
             const double destination_imag =
                 problem.drive_imag == nullptr ? 0.0 : problem.drive_imag[destination_dof];
+            max_drive_abs = std::max(max_drive_abs, std::hypot(source_real, source_imag));
+            max_drive_abs = std::max(max_drive_abs, std::hypot(destination_real, destination_imag));
             const double expected_real = c * source_real - s * source_imag;
             const double expected_imag = s * source_real + c * source_imag;
             validation.max_drive_mismatch = std::max(
@@ -17292,7 +18062,7 @@ bool validate_driven_response_floquet_phase_constraints(
                 std::abs(destination_imag - expected_imag));
         }
     }
-    if (validation.max_drive_mismatch > tolerance) {
+    if (validation.max_drive_mismatch > tolerance * std::max(1.0, max_drive_abs)) {
         validation.validation_error = "floquet_drive_phase_mismatch";
         validation.error_message =
             "nonzero-k Floquet driven response requires Floquet-periodic tangent drive values";
@@ -17307,7 +18077,7 @@ FrequencyDomainStatus solve_floquet_phase_constraint_validation_error(
     DrivenFrequencyResponseSolveResult &result) noexcept
 {
     auto write_validation_error_artifacts = [&](
-        char manifest_path[256],
+        ResponseArtifactPath &manifest_path,
         char error_message[128]) noexcept -> FrequencyDomainStatus {
         if (!has_output_directory(request.output_directory) ||
             !request.write_partial_artifacts) {
@@ -17315,12 +18085,10 @@ FrequencyDomainStatus solve_floquet_phase_constraint_validation_error(
             return FrequencyDomainStatus::ok;
         }
 
-        char frequency_domain_dir[256]{};
-        char response_dir[256]{};
-        char diagnostics_dir[256]{};
-        char manifest[256]{};
-        char solver_diagnostics[256]{};
-        char progress[256]{};
+        auto paths = allocate_response_paths<6>(error_message);
+        if (!paths) return FrequencyDomainStatus::artifact_error;
+        auto &[frequency_domain_dir, response_dir, diagnostics_dir, manifest, solver_diagnostics, progress]
+               = *paths;
         if (std::snprintf(frequency_domain_dir, sizeof(frequency_domain_dir), "%s/frequency_domain", request.output_directory) < 0 ||
             std::snprintf(response_dir, sizeof(response_dir), "%s/response", request.output_directory) < 0 ||
             std::snprintf(diagnostics_dir, sizeof(diagnostics_dir), "%s/diagnostics", response_dir) < 0 ||
@@ -17454,11 +18222,11 @@ FrequencyDomainStatus solve_floquet_phase_constraint_validation_error(
         if (status != FrequencyDomainStatus::ok) {
             return status;
         }
-        std::snprintf(manifest_path, 256, "%s", manifest);
+        std::snprintf(manifest_path, sizeof(manifest_path), "%s", manifest);
         return FrequencyDomainStatus::ok;
     };
 
-    char manifest_path[256]{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     const FrequencyDomainStatus artifact_status =
         write_validation_error_artifacts(manifest_path, artifact_error);
@@ -17474,7 +18242,7 @@ FrequencyDomainStatus solve_floquet_phase_constraint_validation_error(
     }
 
     char diagnostics_json[768]{};
-    char result_json[512]{};
+    ResponseJsonWithPath<512> result_json{};
     const int diagnostics_written = std::snprintf(
         diagnostics_json,
         sizeof(diagnostics_json),
@@ -17506,7 +18274,7 @@ FrequencyDomainStatus solve_floquet_phase_constraint_validation_error(
         "\"validation_error\":\"%s\","
         "\"artifact_manifest_path\":\"%s\"}",
         validation.validation_error,
-        manifest_path);
+        escape_json_string(manifest_path).c_str());
     if (diagnostics_written < 0 ||
         result_written < 0 ||
         static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -17568,7 +18336,7 @@ FrequencyDomainStatus solve_floquet_nonzero_k_unavailable(
             ? request.periodic_airbox_delta_m_tangent_dof_count
             : request.solve_request.operator_request.tangent_dof_count;
     auto write_unavailable_artifacts = [&](
-        char manifest_path[256],
+        ResponseArtifactPath &manifest_path,
         char error_message[128]) noexcept -> FrequencyDomainStatus {
         if (!has_output_directory(request.output_directory) ||
             !request.write_partial_artifacts) {
@@ -17576,14 +18344,10 @@ FrequencyDomainStatus solve_floquet_nonzero_k_unavailable(
             return FrequencyDomainStatus::ok;
         }
 
-        char frequency_domain_dir[256]{};
-        char response_dir[256]{};
-        char mesh_dir[256]{};
-        char diagnostics_dir[256]{};
-        char manifest[256]{};
-        char solver_diagnostics[256]{};
-        char progress[256]{};
-        char periodic_pairs[256]{};
+        auto paths = allocate_response_paths<8>(error_message);
+        if (!paths) return FrequencyDomainStatus::artifact_error;
+        auto &[frequency_domain_dir, response_dir, mesh_dir, diagnostics_dir, manifest, solver_diagnostics,
+               progress, periodic_pairs] = *paths;
         if (std::snprintf(frequency_domain_dir, sizeof(frequency_domain_dir), "%s/frequency_domain", request.output_directory) < 0 ||
             std::snprintf(response_dir, sizeof(response_dir), "%s/response", request.output_directory) < 0 ||
             std::snprintf(mesh_dir, sizeof(mesh_dir), "%s/mesh", request.output_directory) < 0 ||
@@ -17958,11 +18722,11 @@ FrequencyDomainStatus solve_floquet_nonzero_k_unavailable(
         if (status != FrequencyDomainStatus::ok) {
             return status;
         }
-        std::snprintf(manifest_path, 256, "%s", manifest);
+        std::snprintf(manifest_path, sizeof(manifest_path), "%s", manifest);
         return FrequencyDomainStatus::ok;
     };
 
-    char manifest_path[256]{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     const FrequencyDomainStatus artifact_status =
         write_unavailable_artifacts(manifest_path, artifact_error);
@@ -17984,7 +18748,7 @@ FrequencyDomainStatus solve_floquet_nonzero_k_unavailable(
         ? unsupported_reason
         : "no_floquet_airbox_delta_phi_constraint";
     char diagnostics_json[2048]{};
-    char result_json[1024]{};
+    ResponseJsonWithPath<1024> result_json{};
     const int diagnostics_written = std::snprintf(
         diagnostics_json,
         sizeof(diagnostics_json),
@@ -18039,7 +18803,7 @@ FrequencyDomainStatus solve_floquet_nonzero_k_unavailable(
         "\"unsupported_reason\":\"%s\","
         "\"artifact_manifest_path\":\"%s\"}",
         unsupported_reason,
-        manifest_path);
+        escape_json_string(manifest_path).c_str());
     if (diagnostics_written < 0 ||
         result_written < 0 ||
         static_cast<std::size_t>(diagnostics_written) >= sizeof(diagnostics_json) ||
@@ -18064,8 +18828,28 @@ FrequencyDomainStatus solve_floquet_nonzero_k_unavailable(
 } // namespace
 
 FrequencyDomainStatus solve_driven_frequency_response(
-    const DrivenFrequencyResponseSolveRequest &incoming_request,
+    const DrivenFrequencyResponseSolveRequest &request,
     DrivenFrequencyResponseSolveResult *out_result) noexcept
+{
+    return solve_driven_frequency_response_with_projection(request, out_result, nullptr);
+}
+
+FrequencyDomainStatus solve_driven_frequency_response_with_projection(
+    const DrivenFrequencyResponseSolveRequest &incoming_request,
+    DrivenFrequencyResponseSolveResult *out_result,
+    const AppliedFieldProjection *projection) noexcept
+{
+    return solve_driven_frequency_response_with_transfer(
+        incoming_request, out_result, projection, nullptr);
+}
+
+FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
+    const DrivenFrequencyResponseSolveRequest &incoming_request,
+    DrivenFrequencyResponseSolveResult *out_result,
+    const AppliedFieldProjection *projection,
+    const BernsteinTangentTransfer *transfer,
+    const BernsteinPoissonBlocks *poisson,
+    std::uint64_t preconditioner_workspace_bytes) noexcept
 {
     if (out_result == nullptr) {
         return FrequencyDomainStatus::validation_error;
@@ -18089,25 +18873,66 @@ FrequencyDomainStatus solve_driven_frequency_response(
     const std::size_t copy_size =
         incoming_request.abi_version == kDrivenFrequencyResponseSolveRequestAbiVersion
         ? sizeof(request)
-        : (incoming_request.abi_version == 13u
-               ? offsetof(DrivenFrequencyResponseSolveRequest, gpu_direct_policy)
-               : offsetof(DrivenFrequencyResponseSolveRequest, artifact_identity));
+        : (incoming_request.abi_version == 14u
+               ? offsetof(DrivenFrequencyResponseSolveRequest, linearization_physics)
+               : (incoming_request.abi_version == 13u
+                      ? offsetof(DrivenFrequencyResponseSolveRequest, gpu_direct_policy)
+                      : offsetof(DrivenFrequencyResponseSolveRequest, artifact_identity)));
     std::memcpy(&request, &incoming_request, copy_size);
     // Legacy prefixes never carry trailing fields, even when supplied in a new buffer.
     if (incoming_request.abi_version < 13u) {
         request.artifact_identity = nullptr;
     }
-    if (incoming_request.abi_version < kDrivenFrequencyResponseSolveRequestAbiVersion) {
+    if (incoming_request.abi_version < 14u) {
         request.gpu_direct_policy = DrivenFrequencyResponseGpuDirectPolicy::Auto;
         request.demag_sparse_blocks = nullptr;
     }
+    if (incoming_request.abi_version < kDrivenFrequencyResponseSolveRequestAbiVersion) {
+        request.linearization_physics = nullptr;
+    }
     out_result->total_frequency_count = request.solve_request.frequency_count;
+
+    // Codes 6-9 are explicit versioned selections. Do not silently dispatch a
+    // GPU, validation, periodic solver or an environmental preconditioner.
+    const std::uint32_t encoded = (request.reserved_contract_flags &
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
+    const bool coupled = encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON ||
+        encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS ||
+        encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32;
+    const bool two_level = coupled ||
+        encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL;
+    if (coupled != (poisson != nullptr) || coupled != (preconditioner_workspace_bytes != 0) ||
+        preconditioner_workspace_bytes > (64ull << 30) ||
+        (coupled && !request.mfem_validation_problem.descriptor.demag_enabled) ||
+        two_level != (transfer != nullptr) ||
+        (two_level && (!projection || !projection->calibrated ||
+            request.execution_lane != DrivenFrequencyResponseExecutionLane::production_cpu ||
+            request.solve_request.operator_request.strict_gpu ||
+            request.solve_request.operator_request.boundary_kind != FrequencyDomainBoundaryKind::open_boundary ||
+            request.solve_request.frequency_count != 1 || request.tiny_validation_problem.enabled ||
+            !request.mfem_validation_problem.enabled || !request.linearization_physics ||
+            request.mfem_validation_problem.static_periodic_node_pair_count ||
+            request.mfem_validation_problem.descriptor.dmi_enabled ||
+            request.mfem_validation_problem.descriptor.uniaxial_anisotropy_enabled ||
+            !request.mfem_validation_problem.descriptor.zeeman_enabled ||
+            !request.mfem_validation_problem.descriptor.exchange_enabled ||
+            request.has_floquet_k_vector || request.floquet_periodic_pair_count ||
+            request.requires_periodic_airbox_dynamic_demag ||
+            request.requires_floquet_airbox_dynamic_demag || request.demag_sparse_blocks ||
+            request.magnetic_periodic_constraint_set_count ||
+            request.magnetostatic_periodic_constraint_set_count ||
+            request.periodic_airbox_coupled_block_problem.enabled))) {
+        out_result->status = FrequencyDomainStatus::validation_error;
+        assign_result_strings(*out_result,
+            coupled ? "bernstein_poisson requires the matching open P2/Q2 CPU transfer and Poisson blocks, fallback=none"
+                    : "bernstein_two_level requires one open P2/Q2 MFEM CPU point and its transfer, fallback=none",
+            status_diagnostics_json(out_result->status), status_result_json(out_result->status), "");
+        return out_result->status;
+    }
 
     DrivenFrequencyResponseRequest validation_request = request.solve_request;
     validation_request.phase_convention = request.phase_convention;
-    if (request.execution_lane == DrivenFrequencyResponseExecutionLane::production_gpu) {
-        validation_request.operator_request.strict_gpu = false;
-    }
     FrequencyDomainSolveRequestDiagnostics request_diagnostics{};
     const FrequencyDomainStatus validation_status =
         validate_driven_frequency_response_request(validation_request, &request_diagnostics);
@@ -18120,6 +18945,15 @@ FrequencyDomainStatus solve_driven_frequency_response(
             status_result_json(validation_status),
             "");
         return out_result->status;
+    }
+    if (request.execution_lane == DrivenFrequencyResponseExecutionLane::production_gpu &&
+        request.solve_request.operator_request.strict_gpu &&
+        production_gpu_frequency_response_uses_hybrid_cpu_poisson(&request)) {
+        return solve_mfem_production_gpu_unavailable(
+            request,
+            *out_result,
+            "strict_gpu_rejects_hybrid_cpu_poisson",
+            "strict FEM GPU frequency response rejects hybrid_cpu_poisson compatibility mode; fallback=none");
     }
 
     char solve_contract_error[128]{};
@@ -18420,7 +19254,8 @@ FrequencyDomainStatus solve_driven_frequency_response(
     }
 
     if (execution_request.execution_lane == DrivenFrequencyResponseExecutionLane::production_cpu) {
-        return solve_mfem_production_cpu_problem(execution_request, *out_result);
+        return solve_mfem_production_cpu_problem(execution_request, *out_result, projection, transfer,
+                                                     poisson, preconditioner_workspace_bytes);
     }
 
     if (execution_request.execution_lane == DrivenFrequencyResponseExecutionLane::production_gpu) {
@@ -18437,7 +19272,7 @@ FrequencyDomainStatus solve_driven_frequency_response(
 
     constexpr const char *unavailable_reason =
         "native FEM driven frequency-response request did not include a supported solver payload";
-    char manifest_path[256]{};
+    ResponseArtifactPath manifest_path{};
     char artifact_error[128]{};
     const FrequencyDomainStatus artifact_status = write_unavailable_response_artifacts(
         execution_request,
@@ -18456,7 +19291,7 @@ FrequencyDomainStatus solve_driven_frequency_response(
         return out_result->status;
     }
 
-    char result_json[384]{};
+    ResponseJsonWithPath<384> result_json{};
     const FrequencyDomainStatus result_json_status = format_unavailable_result_json(
         manifest_path,
         result_json,

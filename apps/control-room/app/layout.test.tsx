@@ -38,3 +38,10 @@ describe("RootLayout theme bootstrap", () => {
     expect(existsSync(join(appRoot, "instrumentation-client.ts"))).toBe(true);
   });
 });
+
+it("serves the fallback favicon as a static icon without compiling a Next route", () => {
+  expect(existsSync(join(appRoot, "app", "favicon.ico", "route.ts"))).toBe(false);
+  const icon = readFileSync(join(appRoot, "public", "favicon.ico"));
+  expect(icon.subarray(0, 4).toString("hex")).toBe("00000100");
+  expect(icon.readUInt16LE(4)).toBeGreaterThan(0);
+});

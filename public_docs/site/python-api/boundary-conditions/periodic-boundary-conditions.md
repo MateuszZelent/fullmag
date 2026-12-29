@@ -21,7 +21,7 @@ Unlike `fm.FloquetBC`, `fm.PeriodicBC` enforces direct equality of boundary degr
 (python-api-boundary-conditions-periodic-boundary-conditions-governing-equations)=
 ## 2. Governing equations
 
-Across each paired master/slave boundary $(\partial\Omega_-, \partial\Omega_+)$ separated by lattice translation vector $\Delta\mathbf{r} = \mathbf{r}_+ - \mathbf{r}_-$, zero-phase translational periodicity enforces:
+For paired faces $(\partial\Omega_-,\partial\Omega_+)$, the translation is $\Delta\mathbf r=\mathbf r_+-\mathbf r_-$. Zero-phase periodicity equates the magnetization and scalar potential at corresponding points:
 
 ```{math}
 :label: eq-periodic-continuity
@@ -29,7 +29,7 @@ Across each paired master/slave boundary $(\partial\Omega_-, \partial\Omega_+)$ 
 \mathbf{m}(\mathbf{r}_- + \Delta\mathbf{r}, t) = \mathbf{m}(\mathbf{r}_-, t), \qquad \phi(\mathbf{r}_- + \Delta\mathbf{r}, t) = \phi(\mathbf{r}_-, t)
 ```
 
-For linearized tangent-plane perturbations $\delta\mathbf{m}(\mathbf{r})$ and dynamic magnetostatic scalar potential $\delta\phi(\mathbf{r})$, the real and imaginary parts remain uncoupled across the periodic seam:
+The same equality applies to the linearized magnetic perturbation $\delta\mathbf m$ and dynamic potential $\delta\phi$. The real and imaginary parts can be constrained separately:
 
 ```{math}
 :label: eq-periodic-linearized
@@ -103,7 +103,9 @@ study.stages.add_eigenmodes(
     stage_id="gamma_modes",
     equilibrium_source="relax",
     count=4,
-    operator="linearized_llg",
+    target="nearest",
+    target_frequency=5.0e9,
+    operator="full_2x2",
     damping_policy="ignore",
     k_vector=(0.0, 0.0, 0.0),
     bc=periodic_bc,
@@ -211,6 +213,7 @@ FDM GPU executes periodic exchange stencils and periodic FFT demagnetization ker
 - Non-conformal opposite boundary meshes that lack paired vertex correspondence cannot form direct periodic master/slave constraints without conformal periodic meshing.
 - Nonzero wave-vector dispersion ($\mathbf{k}\neq\mathbf{0}$) requires `fm.FloquetBC` rather than `fm.PeriodicBC`.
 - `magnetostatic_bc="open_airbox_k0"` applies only to isolated-body `Eigenmodes` (`spin_wave_bc="free"`, $\mathbf{k}=\mathbf{0}$, `damping_policy="ignore"`) and is rejected on `FrequencyResponse`.
+- On ideal uniform 2D-PBC films swept exactly along a uniaxial easy or hard axis without edges or disorder, zero-torque saddle lock-in prevents reversal unless `HysteresisSupervisor` (`supervisor="auto"` or `"pbc_realistic"`) or an explicit transverse bias is enabled; see {doc}`/tutorials/control-room-pbc-hysteresis-supervisor`.
 
 (python-api-boundary-conditions-periodic-boundary-conditions-scientific-bibliography)=
 ## 12. Scientific bibliography

@@ -282,16 +282,9 @@ pub(crate) fn append_requested_spin_wave_artifacts(
             "Gamma analysis does not resolve the spatial source of a solved antenna; finite-k analysis requires a supported FEM plan and recorded m and H_drive snapshots",
         ));
     }
-    let component = match request
+    let requested_component = request
         .get("response_component")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("my")
-    {
-        "my" => 1,
-        "mz" => 2,
-        value => return Err(run_error(format!("unsupported Γ response_component '{value}'; expected my or mz so S_Gamma uses both transverse components"))),
-    };
-    let secondary_component = if component == 1 { 2 } else { 1 };
+        .and_then(serde_json::Value::as_str);
     let (drives, time_stage, reference_state, weights) = match &plan.backend_plan {
         BackendPlanIR::Fem(fem) => (
             fem.field_drives.as_slice(),
@@ -309,6 +302,47 @@ pub(crate) fn append_requested_spin_wave_artifacts(
             return Err(run_error(
                 "Γ time-domain analysis requires an FDM or FEM time-evolution plan",
             ))
+        }
+    };
+    let mean_m0 = [
+        moment_weighted_component(reference_state, &weights, 0).map_err(run_error)?,
+        moment_weighted_component(reference_state, &weights, 1).map_err(run_error)?,
+        moment_weighted_component(reference_state, &weights, 2).map_err(run_error)?,
+    ];
+    let (component, secondary_component) = match requested_component {
+        Some("mx") => {
+            let sec = if mean_m0[1].abs() <= mean_m0[2].abs() { 1 } else { 2 };
+            (0usize, sec)
+        }
+        Some("my") => {
+            // Preserve legacy (my, mz) for m0 || x while picking mx when m0 || z.
+            let sec = if mean_m0[2].abs() > 0.8 && mean_m0[0].abs() < 0.5 { 0 } else { 2 };
+            (1usize, sec)
+        }
+        Some("mz") => {
+            let sec = if mean_m0[0].abs() < mean_m0[1].abs() && mean_m0[1].abs() > 0.8 { 0 } else { 1 };
+            (2usize, sec)
+        }
+        None | Some("auto") => {
+            // Default to the two axes most transverse to mean_m0; when m0 || x, this yields (my, mz).
+            let mut axes = [0usize, 1, 2];
+            axes.sort_by(|&a, &b| {
+                mean_m0[a]
+                    .abs()
+                    .partial_cmp(&mean_m0[b].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            // Keep historic ("my", "mz") order when x is the longitudinal axis.
+            if axes[2] == 0 {
+                (1, 2)
+            } else {
+                (axes[0], axes[1])
+            }
+        }
+        Some(value) => {
+            return Err(run_error(format!(
+                "unsupported Γ response_component '{value}'; expected mx, my, mz, or auto so S_Gamma uses both transverse components"
+            )))
         }
     };
     let active_drives = drives
@@ -334,31 +368,32 @@ pub(crate) fn append_requested_spin_wave_artifacts(
     let mut time_s = Vec::new();
     let mut response = Vec::new();
     let mut secondary_response = Vec::new();
-    let mut observe = |time, my, mz| {
-        let moments = [my, mz];
+    let mut observe = |time, mx, my, mz| {
+        let moments = [mx, my, mz];
         time_s.push(time);
-        response.push(moments[component - 1] - reference_m0);
-        secondary_response.push(moments[secondary_component - 1] - reference_m0_secondary);
+        response.push(moments[component] - reference_m0);
+        secondary_response.push(moments[secondary_component] - reference_m0_secondary);
     };
     if let Some(period_s) = crate::physical_table_sample_period_s(problem) {
         let start_s = time_stage.start_time_s;
         let observed_rows = gamma_table_rows(steps, start_s, duration_s, period_s)?;
         let first = steps.iter().find(|row| row.is_physical_observation());
         if let Some(origin) = first.filter(|row| row.time == start_s) {
-            observe(origin.time, origin.my, origin.mz);
+            observe(origin.time, origin.mx, origin.my, origin.mz);
         } else {
             // Native FEM keeps the initialized field separately from its first accepted RK step.
             let initial = &executed.initial_magnetization;
+            let mx = moment_weighted_component(initial, &weights, 0).map_err(run_error)?;
             let my = moment_weighted_component(initial, &weights, 1).map_err(run_error)?;
             let mz = moment_weighted_component(initial, &weights, 2).map_err(run_error)?;
-            observe(start_s, my, mz);
+            observe(start_s, mx, my, mz);
         }
         for row in observed_rows {
-            observe(row.time, row.my, row.mz);
+            observe(row.time, row.mx, row.my, row.mz);
         }
     } else {
         for row in steps {
-            observe(row.time, row.my, row.mz);
+            observe(row.time, row.mx, row.my, row.mz);
         }
     }
     if time_s.len() < 4 {
@@ -366,25 +401,18 @@ pub(crate) fn append_requested_spin_wave_artifacts(
             "Γ analysis requires at least four accepted time samples",
         ));
     }
-    let source = time_s
-        .iter()
-        .map(|time| {
-            active_drives
-                .iter()
-                .map(|drive| {
-                    let evaluation_time = match drive.time_origin {
-                        FieldTimeOriginIR::StageLocal => *time - time_stage.waveform_origin_time_s(),
-                        FieldTimeOriginIR::Absolute => *time,
-                    };
-                    drive.amplitude_b_t / crate::MU0
-                        * crate::time_dependence::evaluate_time_dependence(
-                            &drive.waveform,
-                            evaluation_time,
-                        )
-                })
-                .sum::<f64>()
-        })
-        .collect::<Vec<_>>();
+    let source = build_gamma_projected_source_trace(
+        &time_s,
+        &active_drives,
+        time_stage,
+        component,
+    )?;
+    let source_max = source.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !source_max.is_finite() || source_max <= 1.0e-30 {
+        return Err(run_error(
+            "Γ analysis projected source trace vanishes across all sampled times; cannot normalize susceptibility",
+        ));
+    }
     let floor = request
         .get("susceptibility_floor_fraction")
         .and_then(serde_json::Value::as_f64)
@@ -402,14 +430,18 @@ pub(crate) fn append_requested_spin_wave_artifacts(
         detrend,
     )
     .map_err(|message| run_error(format!("Γ response analysis failed: {message}")))?;
+    let axis_name = |idx: usize| match idx {
+        0 => "mx",
+        1 => "my",
+        _ => "mz",
+    };
     artifact.reference_m0 = reference_m0;
     artifact.reference_m0_secondary = reference_m0_secondary;
-    artifact.response_component = if component == 1 { "my" } else { "mz" }.into();
-    artifact.transverse_components = if component == 1 {
-        ["my".into(), "mz".into()]
-    } else {
-        ["mz".into(), "my".into()]
-    };
+    artifact.response_component = axis_name(component).into();
+    artifact.transverse_components = [
+        axis_name(component).into(),
+        axis_name(secondary_component).into(),
+    ];
     let mut bytes = serde_json::to_vec_pretty(&artifact)
         .map_err(|error| run_error(format!("failed to serialize Γ response artifact: {error}")))?;
     bytes.push(b'\n');
@@ -418,6 +450,65 @@ pub(crate) fn append_requested_spin_wave_artifacts(
         bytes,
     });
     Ok(())
+}
+
+fn build_gamma_projected_source_trace(
+    time_s: &[f64],
+    active_drives: &[&fullmag_ir::RegionalFieldDriveIR],
+    time_stage: &fullmag_ir::TimeStageContextIR,
+    response_component: usize,
+) -> Result<Vec<f64>, RunError> {
+    let mut unit_directions = Vec::with_capacity(active_drives.len());
+    for drive in active_drives {
+        let dir = drive.direction;
+        let norm = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if !norm.is_finite() || norm <= 1.0e-30 {
+            return Err(run_error(format!(
+                "Γ analysis drive '{}' has zero or non-finite direction",
+                drive.name
+            )));
+        }
+        unit_directions.push([dir[0] / norm, dir[1] / norm, dir[2] / norm]);
+    }
+    let vector_field: Vec<[f64; 3]> = time_s
+        .iter()
+        .map(|time| {
+            let mut h = [0.0_f64; 3];
+            for (drive, unit) in active_drives.iter().zip(unit_directions.iter()) {
+                let evaluation_time = match drive.time_origin {
+                    FieldTimeOriginIR::StageLocal => *time - time_stage.waveform_origin_time_s(),
+                    FieldTimeOriginIR::Absolute => *time,
+                };
+                let scalar = drive.amplitude_b_t / crate::MU0
+                    * crate::time_dependence::evaluate_time_dependence(
+                        &drive.waveform,
+                        evaluation_time,
+                    );
+                h[0] += scalar * unit[0];
+                h[1] += scalar * unit[1];
+                h[2] += scalar * unit[2];
+            }
+            h
+        })
+        .collect();
+    let aligned_max = vector_field
+        .iter()
+        .map(|h| h[response_component].abs())
+        .fold(0.0_f64, f64::max);
+    if aligned_max > 1.0e-30 {
+        return Ok(vector_field
+            .into_iter()
+            .map(|h| h[response_component])
+            .collect());
+    }
+    // Cross-susceptibility fallback: when every drive is orthogonal to the
+    // observed magnetization axis, project the summed vector field onto the
+    // primary active drive unit vector so opposing drives still cancel.
+    let axis = unit_directions.first().copied().unwrap_or([0.0, 1.0, 0.0]);
+    Ok(vector_field
+        .into_iter()
+        .map(|h| h[0] * axis[0] + h[1] * axis[1] + h[2] * axis[2])
+        .collect())
 }
 
 /// Select recorded states for t_start + n * period inside the half-open Run.
@@ -686,6 +777,7 @@ mod tests {
     #[test]
     fn p1_lumped_volume_excludes_air_elements() {
         let mut mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "two-tetra".into(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -842,5 +934,49 @@ mod tests {
             .iter()
             .all(|value| value.abs() < 1e-15));
         assert!(condition_trace(&time, &values, "mystery").is_err());
+    }
+
+    #[test]
+    fn gamma_source_trace_respects_vector_drive_directions_for_circular_and_opposing_drives() {
+        use fullmag_ir::{
+            DriveActivationIR, FieldDriveKindIR, FieldSpatialProfileIR, FieldTargetIR,
+            FieldTimeOriginIR, RegionalFieldDriveIR, TimeDependenceIR, TimeStageContextIR,
+        };
+        let make_drive = |name: &str, direction: [f64; 3], phase_rad: f64| RegionalFieldDriveIR {
+            id: name.to_string(),
+            name: name.to_string(),
+            kind: FieldDriveKindIR::Regional,
+            enabled: true,
+            target: FieldTargetIR::Global {},
+            amplitude_b_t: crate::MU0,
+            direction,
+            spatial_profile: FieldSpatialProfileIR::Uniform {},
+            waveform: TimeDependenceIR::Sinusoidal {
+                frequency_hz: 1.0e9,
+                phase_rad,
+                offset: 0.0,
+            },
+            time_origin: FieldTimeOriginIR::Absolute,
+            activation: DriveActivationIR::AllTimeEvolution {},
+            migration: None,
+        };
+        let time = [0.0, 1.25e-10, 2.5e-10, 3.75e-10];
+        let stage = TimeStageContextIR::default();
+        // Orthogonal circular drive (y + z): observing my (component=1) must see only the y drive!
+        let dy = make_drive("y", [0.0, 1.0, 0.0], 0.0);
+        let dz = make_drive("z", [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2);
+        let trace_y = build_gamma_projected_source_trace(&time, &[&dy, &dz], &stage, 1).unwrap();
+        let expected_y: Vec<f64> = time
+            .iter()
+            .map(|&t| (2.0 * std::f64::consts::PI * 1.0e9 * t).sin())
+            .collect();
+        for (got, exp) in trace_y.iter().zip(expected_y.iter()) {
+            assert!((got - exp).abs() < 1e-12, "got={got}, exp={exp}");
+        }
+        // Opposing drives along +y and -y must cancel to zero (not double!).
+        let d_neg_y = make_drive("neg_y", [0.0, -1.0, 0.0], 0.0);
+        let cancelled =
+            build_gamma_projected_source_trace(&time, &[&dy, &d_neg_y], &stage, 1).unwrap();
+        assert!(cancelled.iter().all(|v| v.abs() < 1e-12));
     }
 }

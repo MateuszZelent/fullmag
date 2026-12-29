@@ -6,8 +6,15 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { STUDY_TEMPLATES, estimateFor, templateScript, templateScriptFileName } from "./templates";
-import { TEMPLATE_SCRIPTS } from "./templateScripts";
+import {
+  STUDY_TEMPLATES,
+  SUPPORTED_TEMPLATE_SOLVERS,
+  estimateFor,
+  templateScript,
+  templateScriptFileName,
+  templateVariant,
+} from "./templates";
+import { TEMPLATE_SCRIPTS, TEMPLATE_SCRIPTS_BY_SOLVER } from "./templateScripts";
 import type { ComputeEnvironment } from "./types";
 
 const template = (id: string) => {
@@ -111,28 +118,52 @@ describe("estimateFor", () => {
     expect(label.text).toBe("~1 min · 0.3 GB VRAM");
     expect(estimateFor(template("umag-sp4"), undefined).basis).toBe("reference");
   });
+  it("calibrates estimates independently when switching a template between FDM and FEM", () => {
+    const sp4 = template("umag-sp4");
+    const fdmEstimate = estimateFor(sp4, gpuHost(24), "FDM");
+    const femEstimate = estimateFor(sp4, gpuHost(24), "FEM");
+    expect(fdmEstimate.basis).toBe("gpu");
+    expect(femEstimate.basis).toBe("reference");
+    expect(femEstimate.note).toContain("FEM GPU runtime lane");
+    expect(templateVariant(sp4, "FDM").estimate.gpuMinutes).not.toBe(
+      templateVariant(sp4, "FEM").estimate.gpuMinutes,
+    );
+  });
 });
 
 describe("template scripts", () => {
-  it("ship one script per template and none for an unknown id", () => {
+  it("ship validated FDM and FEM scripts for every template and none for an unknown id", () => {
     expect(Object.keys(TEMPLATE_SCRIPTS).sort()).toEqual(STUDY_TEMPLATES.map((t) => t.id).sort());
+    expect(Object.keys(TEMPLATE_SCRIPTS_BY_SOLVER).sort()).toEqual(
+      STUDY_TEMPLATES.map((t) => t.id).sort(),
+    );
     for (const t of STUDY_TEMPLATES) {
+      expect(t.supportedSolvers).toEqual(["FDM", "FEM"]);
       expect(templateScript(t), t.id).toBe(TEMPLATE_SCRIPTS[t.id]);
       expect(templateScriptFileName(t)).toBe(`${t.id}.py`);
+      for (const solver of SUPPORTED_TEMPLATE_SOLVERS) {
+        expect(templateScript(t, solver), `${t.id}:${solver}`).toBe(
+          TEMPLATE_SCRIPTS_BY_SOLVER[t.id][solver],
+        );
+        const expectedFile = solver === t.solver ? `${t.id}.py` : `${t.id}-${solver.toLowerCase()}.py`;
+        expect(templateScriptFileName(t, solver)).toBe(expectedFile);
+      }
     }
     expect(templateScript({ ...STUDY_TEMPLATES[0], id: "constructor" })).toBeNull();
   });
 
-  it("use the stage-first study API with a declared engine and no retired builder", () => {
+  it("use the stage-first study API with declared FDM and FEM engines and no retired builder", () => {
     for (const t of STUDY_TEMPLATES) {
-      const script = templateScript(t) ?? "";
-      expect(script, t.id).toContain("import fullmag as fm");
-      expect(script, t.id).toContain("fm.study(");
-      expect(script, t.id).toContain(`study.engine("${t.solver.toLowerCase()}")`);
-      expect(script, t.id).not.toContain("fm.Problem");
-      // Requested intent stays visible; the resolved device is recorded at run time.
-      expect(script, t.id).toContain('study.device("auto", precision="double")');
-      expect(script, t.id).toMatch(/study\.stages\.add_/);
+      for (const solver of SUPPORTED_TEMPLATE_SOLVERS) {
+        const script = templateScript(t, solver) ?? "";
+        expect(script, `${t.id}:${solver}`).toContain("import fullmag as fm");
+        expect(script, `${t.id}:${solver}`).toContain("fm.study(");
+        expect(script, `${t.id}:${solver}`).toContain(`study.engine("${solver.toLowerCase()}")`);
+        expect(script, `${t.id}:${solver}`).not.toContain("fm.Problem");
+        // Requested intent stays visible; the resolved device is recorded at run time.
+        expect(script, `${t.id}:${solver}`).toContain('study.device("auto", precision="double")');
+        expect(script, `${t.id}:${solver}`).toMatch(/study\.stages\.add_/);
+      }
     }
   });
 });
@@ -142,24 +173,26 @@ describe("template scripts", () => {
 const python = process.env.FULLMAG_PYTHON;
 describe.runIf(Boolean(python))("template scripts against the Python package", () => {
   for (const t of STUDY_TEMPLATES) {
-    it(`${t.id} compiles and lowers to ProblemIR`, () => {
-      const dir = mkdtempSync(join(tmpdir(), "fullmag-template-"));
-      try {
-        const path = join(dir, templateScriptFileName(t));
-        writeFileSync(path, templateScript(t) ?? "", "utf8");
-        const env = {
-          ...process.env,
-          PYTHONPATH: fileURLToPath(new URL("../../../../../../packages/fullmag-py/src", import.meta.url)),
-        };
-        const load = spawnSync(
-          python as string,
-          ["-m", "fullmag.runtime.helper", "export-run-config", "--skip-geometry-assets", "--script", path],
-          { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
-        );
-        expect(load.status, load.stderr.slice(-800)).toBe(0);
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }, 60_000);
+    for (const solver of SUPPORTED_TEMPLATE_SOLVERS) {
+      it(`${t.id} (${solver}) compiles and lowers to ProblemIR`, () => {
+        const dir = mkdtempSync(join(tmpdir(), "fullmag-template-"));
+        try {
+          const path = join(dir, templateScriptFileName(t, solver));
+          writeFileSync(path, templateScript(t, solver) ?? "", "utf8");
+          const env = {
+            ...process.env,
+            PYTHONPATH: fileURLToPath(new URL("../../../../../../packages/fullmag-py/src", import.meta.url)),
+          };
+          const load = spawnSync(
+            python as string,
+            ["-m", "fullmag.runtime.helper", "export-run-config", "--skip-geometry-assets", "--script", path],
+            { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+          );
+          expect(load.status, load.stderr.slice(-800)).toBe(0);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }, 60_000);
+    }
   }
 });

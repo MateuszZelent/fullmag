@@ -5,10 +5,10 @@ Ten katalog zawiera komplet skryptów do uruchomienia **FullMagValid** bezpośre
 ## Architektura
 
 ```text
-Przeglądarka / zdalne stacje (150.254.0.0/16)
+Przeglądarka / zdalne stacje (<CAMPUS_CIDR>)
         │  HTTPS :8443 (TLS 1.3, Let's Encrypt DNS-01)
         ▼
-  Windows Defender Firewall (tylko 150.254.0.0/16 + lokalny WSL)
+  Windows Defender Firewall (tylko <CAMPUS_CIDR> + lokalny WSL)
         │
         ▼
   Caddy (F:\FullMagValid\bin\caddy.exe, auto_https disable_redirects)
@@ -21,7 +21,7 @@ Przeglądarka / zdalne stacje (150.254.0.0/16)
 
 1. **Node.js 24 LTS** na Windows (`winget install OpenJS.NodeJS.24`).
 2. Wypełniony plik `F:\FullMagValid\fullmagvalid.env` na bazie `fullmagvalid.env.example` (nigdy nie commitować sekretów).
-3. Rekord DNS w Cloudflare (chmurka szara / DNS-only): `A valid.fullmag.mzelent.pl -> 150.254.111.19`.
+3. Rekord DNS w Cloudflare (chmurka szara / DNS-only): `A valid.fullmag.mzelent.pl -> <HUB_IP>`.
 4. PowerShell uruchomiony **jako Administrator**.
 
 ## 1. Migracja danych ze starszego Dockera (opcjonalna, jednorazowa)
@@ -29,7 +29,7 @@ Przeglądarka / zdalne stacje (150.254.0.0/16)
 Jeśli działa lokalny kontener `testlab-portal-1` ze scenariuszami i historią uruchomień:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File \\wsl.localhost\Ubuntu-22.04\home\kkingstoun\git\fullmag\testlab\deploy\windows\migrate-from-docker.ps1
+powershell -ExecutionPolicy Bypass -File \\wsl.localhost\<DISTRO>\home\<user>\git\fullmag\testlab\deploy\windows\migrate-from-docker.ps1
 ```
 
 Skrypt wykonuje bezpieczną migawkę online (`VACUUM INTO`), kopiuje bazę i artefakty do `F:\FullMagValid\`, sprawdza `PRAGMA integrity_check` i zatrzymuje `testlab-portal-1` (nie kasując wolumenów Dockera).
@@ -41,7 +41,7 @@ Do zwykłej aktualizacji użyj panelu Hubu albo włącz automat z warunkiem pust
 Instalator i aktualizator współdzielą blokadę `data\update.lock`. Gdy aktualizacja już działa lub czeka na uruchomienie, instalator przerywa pracę przed zmianą katalogu aplikacji i przed zatrzymaniem usług. Poczekaj na zakończenie operacji i sprawdź wersję przez `/api/health`. Windows zwalnia blokadę po zamknięciu procesu. Nie usuwaj jej ręcznie.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File \\wsl.localhost\Ubuntu-22.04\home\kkingstoun\git\fullmag\testlab\deploy\windows\install-hub.ps1
+powershell -ExecutionPolicy Bypass -File \\wsl.localhost\<DISTRO>\home\<user>\git\fullmag\testlab\deploy\windows\install-hub.ps1
 ```
 
 ### Zakres pełnej instalacji

@@ -117,6 +117,19 @@ fn main() {
     if let Some(cuda_compiler) = cuda_compiler {
         configure.arg(format!("-DCMAKE_CUDA_COMPILER={cuda_compiler}"));
     }
+    println!("cargo:rerun-if-env-changed=FULLMAG_SOURCE_SNAPSHOT_SHA256");
+    let snapshot = std::env::var("FULLMAG_SOURCE_SNAPSHOT_SHA256").unwrap_or_default();
+    if !snapshot.is_empty()
+        && (snapshot.len() != 64
+            || !snapshot
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    {
+        panic!("FULLMAG_SOURCE_SNAPSHOT_SHA256 must be a lowercase SHA-256 digest");
+    }
+    configure.arg(format!(
+        "-DFULLMAG_FDM_SOURCE_SNAPSHOT_SHA256:STRING={snapshot}"
+    ));
     // Always pass the list so a cached DEV narrowing never outlives its
     // variable; an empty value selects the portable default in CMake.
     let fdm_cuda_architectures =

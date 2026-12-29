@@ -5,6 +5,7 @@ import { useState } from "react";
 
 import { Button } from "@/shared/ui/Button";
 import { DisabledReason } from "@/shared/ui/DisabledReason";
+import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import {
   Tooltip,
   TooltipContent,
@@ -19,8 +20,14 @@ import {
 } from "../model/scriptOpen";
 import { buildTemplateProjectSource, type ProjectCreator } from "../model/scriptProject";
 import { startScreenStore } from "../model/startScreenState";
-import { estimateFor, templateScript, templateScriptFileName, type StudyTemplate } from "../model/templates";
-import type { ComputeProbeState } from "../model/types";
+import {
+  estimateFor,
+  templateScript,
+  templateScriptFileName,
+  templateVariant,
+  type StudyTemplate,
+} from "../model/templates";
+import type { ComputeProbeState, SolverKind } from "../model/types";
 import { TemplateArtwork } from "../sections/TemplateArtwork";
 import { CreateProjectAction } from "../ui/CreateProjectAction";
 import { SolverBadge } from "../ui/SolverBadge";
@@ -39,10 +46,12 @@ export function TemplateDetails({
   /** Creates a project from the template script after consent; null without a project document service. */
   readonly projectCreator?: ProjectCreator | null;
 }) {
-  const estimate = estimateFor(template, compute);
-  const create = templateCreateState(template, scriptSaver);
-  const script = templateScript(template);
-  const fileName = templateScriptFileName(template);
+  const [solver, setSolver] = useState<SolverKind>(template.solver);
+  const variant = templateVariant(template, solver);
+  const estimate = estimateFor(template, compute, solver);
+  const create = templateCreateState(template, scriptSaver, solver);
+  const script = templateScript(template, solver);
+  const fileName = templateScriptFileName(template, solver);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
@@ -50,7 +59,7 @@ export function TemplateDetails({
     setBusy(true);
     setMessage(null);
     try {
-      setMessage(await createScriptFromTemplate(template, scriptSaver));
+      setMessage(await createScriptFromTemplate(template, scriptSaver, solver));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error));
     } finally {
@@ -86,7 +95,7 @@ export function TemplateDetails({
         <div className="fm-start-inspector__head">
           <h2 className="fm-start-inspector__name">{template.name}</h2>
           <div className="fm-start-chips">
-            <SolverBadge solver={template.solver} />
+            <SolverBadge solver={solver} />
             <Tooltip>
               <TooltipTrigger asChild>
                 <span className="fm-start-chip">{estimate.text}</span>
@@ -114,7 +123,7 @@ export function TemplateDetails({
       }
       preview={
         <TemplateArtwork
-          solver={template.solver}
+          solver={solver}
           templateId={template.id}
           variant="preview"
         />
@@ -126,9 +135,22 @@ export function TemplateDetails({
       <div className="fm-start-inspector__body">
         <p className="fm-start-inspector__note">{template.description}</p>
         <section className="fm-start-kv">
+          <h3 className="fm-start-kv__title">Discretization</h3>
+          <SegmentedControl
+            aria-label="Template discretization"
+            onValueChange={setSolver}
+            options={[
+              { label: "FDM", value: "FDM" },
+              { label: "FEM", value: "FEM" },
+            ]}
+            value={solver}
+          />
+          <p className="fm-start-inspector__note">{variant.note}</p>
+        </section>
+        <section className="fm-start-kv">
           <h3 className="fm-start-kv__title">Model</h3>
           <dl className="fm-start-kv__grid">
-            {template.model.map((row) => (
+            {variant.model.map((row) => (
               <div className="fm-start-kv__row" key={row.label}>
                 <dt>{row.label}</dt>
                 <dd>{row.value}</dd>
@@ -158,8 +180,8 @@ export function TemplateDetails({
               it yourself with <code>{`fullmag ${fileName}`}</code>.
             </p>
             <p className="fm-start-inspector__note">
-              Create project runs the script once, after you confirm, to read its model into a
-              project that keeps the original script. It also works in the browser.
+              Create project lets you configure project paths and runs the script once, after you
+              confirm, to read its model into a project that keeps the original script.
             </p>
             <div className="fm-start-report__actions">
               <Button onClick={save} size="sm" type="button" variant="secondary">
@@ -169,9 +191,12 @@ export function TemplateDetails({
                 <Copy aria-hidden="true" size={12} /> Copy script
               </Button>
               <CreateProjectAction
+                compute={compute}
                 creator={projectCreator}
+                initialSolver={solver}
                 size="sm"
-                source={buildTemplateProjectSource(template)}
+                source={buildTemplateProjectSource(template, solver)}
+                template={template}
                 variant="secondary"
               />
             </div>

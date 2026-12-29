@@ -16,14 +16,12 @@ from fullmag._validation import (
 _SUPPORTED_RESPONSE_OBSERVABLES = {
     "m_complex",
     "u_complex",
-    "phi_e_complex",
     "strain_complex",
     "stress_complex",
     "susceptibility_tensor",
     "absorbed_power_density",
     "response_amplitude",
     "response_phase",
-    "mode_hybridization_index",
 }
 
 _KNOWN_SCALARS = {
@@ -952,3 +950,11 @@ class SaveQuantity:
         if self.component is not None:
             d["component"] = self.component
         return d
+
+
+from fullmag.model.texture_monitor import (  # noqa: E402
+    TextureMonitor,
+    TextureMonitorConfig,
+    TextureSupportSpec,
+)
+

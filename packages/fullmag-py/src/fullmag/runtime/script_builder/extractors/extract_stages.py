@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import copy
+import math
 from typing import cast
 
 from fullmag.model.antenna import RegionalFieldDrive
-from fullmag.model.dynamics import AdaptiveTimestep
+from fullmag.model.dynamics import AdaptiveTimestep, DEFAULT_GAMMA
 from fullmag.model.eigen import KPath, serialize_k_sampling
 from fullmag.model.outputs import SaveDispersion
 from fullmag.model.study import (
@@ -198,6 +199,8 @@ def export_study_pipeline_document(loaded: LoadedProblem) -> dict[str, object] |
     authored = loaded.problem.runtime_metadata.get("study_pipeline")
     if isinstance(authored, dict):
         return copy.deepcopy(authored)
+    if isinstance(loaded.study_pipeline, dict):
+        return copy.deepcopy(loaded.study_pipeline)
     stages = _builder_stage_sequence(loaded)
     if not stages:
         return None
@@ -292,6 +295,7 @@ def _infer_pipeline_stage_kind(stage_draft: dict[str, object]) -> str:
         "nonlinear_dispersion",
         "save_state",
         "load_state",
+        "set_field",
         "set_transport_current",
         "set_spin_torque_enabled",
         "export",
@@ -306,6 +310,9 @@ def _infer_pipeline_stage_kind(stage_draft: dict[str, object]) -> str:
         "table_autosave",
         "autosave",
         "fft_response",
+        "iv_sweep",
+        "bias_current_sweep",
+        "rf_frequency_sweep",
     }:
         return kind
     entrypoint = str(stage_draft.get("entrypoint_kind") or "").strip().lower()
@@ -363,6 +370,7 @@ def _study_pipeline_stage_label(
         "rf_frequency_sweep": "RF Frequency Sweep",
         "run": "Run",
         "save_state": "Save State",
+        "set_field": "Set External Field",
         "set_spin_torque_enabled": "Set Spin Torque",
         "set_transport_current": "Set Transport Current",
         "table_autosave": "Table Autosave",
@@ -534,7 +542,31 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
     study = stage.problem.study
     if study is None:
         return {"kind": "unknown", "entrypoint_kind": stage.entrypoint_kind}
-    if isinstance(study, (Hysteresis, IvSweep, BiasCurrentSweep, RfFrequencySweep)):
+    if isinstance(study, Hysteresis):
+        payload = {
+            **study.to_ir(),
+            "entrypoint_kind": stage.entrypoint_kind,
+        }
+        payload.pop("dynamics", None)
+        if study.dynamics is not None:
+            payload.update(
+                {
+                    "integrator": study.dynamics.integrator,
+                    "fixed_timestep": _text_number(study.dynamics.fixed_timestep),
+                    "adaptive_timestep": _stage_adaptive_timestep_draft(
+                        study.dynamics.adaptive_timestep
+                    ),
+                    "demag_interval_s": _text_number(
+                        study.dynamics.field_refresh.demag_interval_s
+                        if study.dynamics.field_refresh is not None
+                        else None
+                    ),
+                }
+            )
+            if not math.isclose(study.dynamics.gamma, DEFAULT_GAMMA):
+                payload["gamma"] = _text_number(study.dynamics.gamma)
+        return payload
+    if isinstance(study, (IvSweep, BiasCurrentSweep, RfFrequencySweep)):
         return {
             **study.to_ir(),
             "entrypoint_kind": stage.entrypoint_kind,
@@ -807,6 +839,8 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
                 else {}
             ),
         }
+        if study.mode_tracking is not None:
+            payload["mode_tracking"] = study.mode_tracking.to_ir()
         if _has_dispersion_path(study):
             # The pipeline materializer uses this existing authoring field to
             # restore the canonical dispersion output when the workspace IR
@@ -814,6 +848,23 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
             payload["eigen_calculation_mode"] = "dispersion_modal"
         return payload
     if isinstance(study, FrequencyResponse):
+        from fullmag.model.outputs import SaveResponse
+
+        extracted_observable = next(
+            (out.observable for out in study.outputs if isinstance(out, SaveResponse)),
+            "",
+        )
+        extracted_k_vec = study.k_vector
+        if extracted_k_vec is None and study.k_sampling is not None:
+            ks_ir = (
+                study.k_sampling.to_ir()
+                if hasattr(study.k_sampling, "to_ir")
+                else study.k_sampling
+            )
+            if isinstance(ks_ir, Mapping) and ks_ir.get("kind") == "single":
+                kv = ks_ir.get("k_vector")
+                if isinstance(kv, Sequence) and len(kv) == 3:
+                    extracted_k_vec = (float(kv[0]), float(kv[1]), float(kv[2]))
         return {
             "kind": "frequency_response",
             "entrypoint_kind": stage.entrypoint_kind,
@@ -827,12 +878,22 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
             "frequency_values_hz": ",".join(str(freq) for freq in study.frequencies_hz),
             "frequency_excitation_field_au_per_m": ",".join(str(component) for component in study.excitation_field_au_per_m),
             "frequency_excitation_phase_rad": _text_number(study.excitation_phase_rad),
+            **(
+                {"frequency_excitation_spatial_profile": study.excitation_spatial_profile.to_ir()}
+                if study.excitation_spatial_profile is not None
+                else {}
+            ),
+            **(
+                {"frequency_observable": extracted_observable}
+                if extracted_observable
+                else {}
+            ),
             "frequency_include_demag": study.include_demag,
             "frequency_equilibrium_source": study.equilibrium_source,
             "frequency_equilibrium_artifact": _text_value(study.equilibrium_artifact),
             "frequency_normalization": study.normalization,
             "frequency_damping_policy": study.damping_policy,
-            "frequency_k_vector": ",".join(str(component) for component in study.k_vector) if study.k_vector is not None else "",
+            "frequency_k_vector": ",".join(str(component) for component in extracted_k_vec) if extracted_k_vec is not None else "",
             "frequency_spin_wave_bc": _spin_wave_bc_kind(study.spin_wave_bc),
             "frequency_spin_wave_bc_config": _spin_wave_bc_config(study.spin_wave_bc),
             "frequency_magnetostatic_bc": study.magnetostatic_bc,
@@ -847,6 +908,11 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
                 if study.solver_policy is not None
                 and study.solver_policy.preconditioner is not None
                 else ""
+            ),
+            **(
+                {"frequency_solver_preconditioner_workspace_bytes": study.solver_policy.preconditioner_workspace_bytes}
+                if study.solver_policy is not None and study.solver_policy.preconditioner_workspace_bytes is not None
+                else {}
             ),
             "frequency_solver_rtol": _text_number(
                 study.solver_policy.rtol if study.solver_policy is not None else None

@@ -22,10 +22,14 @@ source_of_truth: "pbc, PeriodicBoundaryPair, OCC pairing, 2D-periodic pure-Neuma
 (airbox-periodic-airbox-governing-equations)=
 ## Governing equations
 
+The two paired surfaces differ by the translation $\mathbf t$. Matching points satisfy
+
 ```{math}
 :label: eq-airbox-periodic-translation
 \mathbf{x}_{\mathrm{slave}}=\mathbf{x}_{\mathrm{master}}+\mathbf{t}.
 ```
+
+The static periodic policy uses the zero wave vector
 
 ```{math}
 :label: eq-airbox-periodic-k0

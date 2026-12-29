@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  resolveAssertionLimits,
   parseScenarioManifestYaml,
   type NumericCloseAssertion,
   type ParityCloseAssertion,
@@ -424,15 +425,17 @@ test("loads all Release Gate v1 4-lane physics scenarios from disk with valid sh
   });
 });
 
-test("all Release Gate v1 numeric.close and parity.close assertions match scenario.yaml and accept realistic 0.5% deviations", () => {
+test("all Release Gate v1 numeric.close and parity.close assertions match scenario.yaml and separate a small deviation from a physics error", () => {
   const catalog = loadAndVerifyRepoSuitesCatalog();
   assert.ok(catalog.scenarios_dir);
 
   const sampleBaselines: Record<string, number | readonly number[]> = {
-    e_demag_final: 1.08e-16,
+    e_demag_final: 3.257e-18,
     e_demag_j: 7.018385351885765e-17,
-    e_total_final: 1.15e-16,
-    mz_final: 0.871,
+    e_total_final: 3.422e-18,
+    e_ex_final: 1.649e-19,
+    mz_final: 0.98965,
+    n_demag_rel_err: 0,
     mx_final: -0.958,
     h_demag_vec_apm: [0.0, 0.0, -266666.6666666666],
     t_mx_zero_s: 1.3841947434177254e-10,
@@ -467,12 +470,16 @@ test("all Release Gate v1 numeric.close and parity.close assertions match scenar
       const baseVal = sampleBaselines[refField];
       assert.notEqual(baseVal, undefined, `Missing sample baseline for ${id}:${refField}`);
 
-      // Realistic 0.5% deviation (or +5 ps on switching time) MUST pass with positive allowedTolerance
+      // Half of the strict budget passes.
       const realisticActual = Array.isArray(baseVal)
-        ? baseVal.map((v, idx) => (idx === 2 ? v * 1.005 : 250.0))
+        ? baseVal.map((v, idx) => (idx === 2 ? v * 1.002 : 100.0))
         : refField === "t_mx_zero_s"
-          ? (baseVal as number) + 5.0e-12
-          : (baseVal as number) * 1.005;
+          ? (baseVal as number) + 0.7e-12
+          : refField === "n_demag_rel_err"
+            ? 5e-4
+            : refField === "mz_final"
+              ? (baseVal as number) + 2.5e-4
+              : (baseVal as number) * 1.0015;
 
       const scaleFloor = a.unit === "J" ? 4.211031211131459e-16 : null;
       const passRes = evaluateNumericClose({
@@ -490,26 +497,32 @@ test("all Release Gate v1 numeric.close and parity.close assertions match scenar
       assert.equal(
         passRes.passed,
         true,
-        `Expected realistic 0.5% deviation to pass ${id}:${a.assertion_id}, got ${JSON.stringify(passRes)}`,
+        `Expected a small deviation to pass ${id}:${a.assertion_id}, got ${JSON.stringify(passRes)}`,
       );
       assert.ok(
         typeof passRes.allowedTolerance === "number" && passRes.allowedTolerance > 0,
         `Expected positive allowedTolerance for ${id}:${a.assertion_id}`,
       );
 
-      // Out-of-tolerance deviation (25% of effective scale or +80 ps on switching time) MUST fail
+      // An 8% error relative to the value itself (5 ps, or 0.01 in <mz>) fails even with the FEM
+      // limits. A tolerance scaled by mu0 Ms^2 V would accept it for the small energies.
       const badActual = Array.isArray(baseVal)
-        ? baseVal.map((v, idx) => (idx === 2 ? v * 1.25 : 0.0))
+        ? baseVal.map((v, idx) => (idx === 2 ? v * 1.08 : 0.0))
         : refField === "t_mx_zero_s"
-          ? (baseVal as number) + 8.0e-11
-          : (baseVal as number) + 0.25 * Math.max(Math.abs(baseVal as number), scaleFloor ?? 0);
+          ? (baseVal as number) + 5.0e-12
+          : refField === "n_demag_rel_err"
+            ? 0.08
+            : refField === "mz_final"
+              ? (baseVal as number) - 0.01
+              : (baseVal as number) * 1.08;
+      const fem = resolveAssertionLimits(a, "fem");
 
       const failRes = evaluateNumericClose({
         actual: badActual,
         reference: baseVal,
-        norm: a.norm,
-        atol: a.atol,
-        rtol: a.rtol,
+        norm: fem.norm,
+        atol: fem.atol,
+        rtol: fem.rtol,
         toleranceProfile: a.tolerance_profile ?? null,
         scaleFloor,
         actualUnit: a.unit,
@@ -765,6 +778,7 @@ test("demag-sphere-analytic scales body-only fem-cpu-fk across s_k and excises F
     ],
   });
   assert.equal(rendered.blocked_simulations, 0);
+  assert.deepEqual(sphere.default_sweep?.points.map((point) => point.value), [1, 1.2, 1.5, 2]);
 
   for (const femVariantId of ["fem-cpu-robin", "fem-cpu-fk", "fem-gpu-robin"]) {
     const scripts = rendered.jobs.filter((sim) => sim.variant_id === femVariantId);

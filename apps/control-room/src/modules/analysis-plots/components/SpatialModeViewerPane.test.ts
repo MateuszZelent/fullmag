@@ -6,9 +6,16 @@ import {
   createAnalysisContextStore,
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
 } from "@/kernel/analysis/analysisContextStore";
-import type { DecodedComplexFieldVector, DecodedTopology } from "@/kernel/api/codecs/types";
+import type {
+  DecodedComplexFieldVector,
+  DecodedFieldVector,
+  DecodedTopology,
+} from "@/kernel/api/codecs/types";
 import { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
-import { sliceComplexMode2D } from "@/shared/domain/analysis/modeDiagnostics";
+import {
+  computeModeScalarField,
+  sliceComplexMode2D,
+} from "@/shared/domain/analysis/modeDiagnostics";
 
 import {
   buildSpatialSliceAndChord,
@@ -28,6 +35,7 @@ import {
   resolveSpatialModeViewerRangeProps,
   sampleModeColorRgb,
   rotateModeVectorPhase,
+  spatialFemSurfaceFromTopology,
   spatialFieldFromDecodedComplex,
   spatialRegularGridFromModeSlice2D,
   spatialRegularGridFromModeVolume3D,
@@ -36,6 +44,116 @@ import {
   type SpatialFemSurfaceFieldData,
   type SpatialRegularGridFieldData,
 } from "./spatialModeViewerModel";
+
+describe("FMMT v3 spatial modes", () => {
+  it("uses the evaluated complex P2 sample on the curved edge and refuses mismatched support", () => {
+    const cells = Uint32Array.of(0,1,2,3, 0,2,1,4);
+    const markers = Uint32Array.of(1,0);
+    const topology: DecodedTopology = {
+      nodeCount: 5, formatVersion: 3, topologyFingerprint: "a".repeat(64), domainGenerationId: "domain-A",
+      positions: Float64Array.of(0,0,0, 1,0,0, 0,1,0, 0,0,1, 0,0,-1),
+      indices: cells, cellNodes: cells, cellOffsets: Uint32Array.of(0,4,8),
+      cellTypes: Uint32Array.of(1,1), cellMarkers: markers, cellCount: 2,
+      elementCount: 2, elementMarkers: markers, boundaryFaceCount: 0,
+      boundaryFaces: new Uint32Array(), boundaryMarkers: new Uint32Array(),
+      quadraticGeometry: {
+        edges: Uint32Array.of(0,1, 0,2, 0,3, 0,4, 1,2, 1,3, 1,4, 2,3, 2,4),
+        pointsM: Float64Array.of(
+          0.5,-0.125,0, 0,0.5,0, 0,0,0.5, 0,0,-0.5,
+          0.5,0.5,0, 0.5,0,0.5, 0.5,0,-0.5, 0,0.5,0.5, 0,0.5,-0.5,
+        ),
+      },
+    };
+    const field: DecodedComplexFieldVector = {
+      componentCount: 3, dtype: "complex128", grid: [10, 1, 1], formatVersion: 5,
+      meshTopologyHash: "sha256:" + "a".repeat(64), domainGenerationId: "domain-A",
+      pointCount: 10, quantityId: "analysis:frequency-response:frequency-0000",
+      valueCount: 60, values: new Float64Array(60), indexing: "explicit_node_indices",
+      scopeKind: "bernstein_p2_midpoints_v1", scopeId: "sha256:" + "b".repeat(64),
+      nodeIndices: Uint32Array.of(0,1,2,3, 5,6,7,9,10,12),
+    };
+    // Zero corner samples and 2i on the MFEM edge give i in the response.
+    field.values[6 * 4 + 1] = 1;
+    const sampled = spatialFieldFromDecodedComplex(field, topology);
+    if (sampled.kind !== "fem-surface") throw new Error("Missing FEM surface");
+    expect(sampled.positions[3 * 4 + 1]).toBe(-0.125);
+    expect(sampled.vector.reX[4]).toBe(0);
+    expect(sampled.vector.imX[4]).toBe(1);
+    expect(sampled.midpointMapSha256).toBe(field.scopeId);
+    expect(sampled.quadraticExport?.volumeCells?.cellCount).toBe(1);
+    expect(sampled.triangles).toHaveLength(48);
+    expect(() => spatialFieldFromDecodedComplex(field, null)).toThrow(/matching FMMT/);
+    expect(() => spatialFieldFromDecodedComplex(field, { ...topology, domainGenerationId: "domain-B" }))
+      .toThrow(/matching FMMT/);
+    expect(() => spatialFieldFromDecodedComplex({ ...field, scopeKind: "magnetic_only" }, topology))
+      .toThrow(/vertex/);
+    expect(() => spatialFieldFromDecodedComplex({
+      ...field, nodeIndices: Uint32Array.of(0,1,2,3, 5,6,7,8,10,12),
+    }, topology)).toThrow(/complete magnetic element/);
+  });
+
+  it("keeps the active curved interface when compacting an airbox and interpolates across ±π", () => {
+    const topology: DecodedTopology = {
+      nodeCount: 5, formatVersion: 3,
+      positions: Float64Array.of(0,0,0, 1,0,0, 0,1,0, 0,0,1, 0,0,-1),
+      indices: Uint32Array.of(0,1,2,3, 0,2,1,4),
+      elementCount: 2, elementMarkers: Uint32Array.of(1,0),
+      boundaryFaceCount: 1, boundaryFaces: Uint32Array.of(0,1,2),
+      boundaryMarkers: Uint32Array.of(23),
+      quadraticGeometry: {
+        edges: Uint32Array.of(0,1, 0,2, 0,3, 0,4, 1,2, 1,3, 1,4, 2,3, 2,4),
+        pointsM: Float64Array.of(
+          0.5,-0.125,0, 0,0.5,0, 0,0,0.5, 0,0,-0.5,
+          0.5,0.5,0, 0.5,0,0.5, 0.5,0,-0.5, 0,0.5,0.5, 0,0.5,-0.5,
+        ),
+      },
+    };
+    const vector = {
+      reX: [-1, -1, 1, 1, 0], imX: [0.1, -0.1, 0, 0, 0],
+      reY: [0, 2, 3, 4, 0], imY: [0, 4, 6, 8, 0],
+      reZ: [0, 0, 0, 0, 0], imZ: [0, 0, 0, 0, 0],
+    };
+    const decoded: DecodedComplexFieldVector = {
+      componentCount: 3, dtype: "complex128", grid: [5, 1, 1], meshTopologyHash: "old",
+      pointCount: 5, quantityId: "mode", valueCount: 30, values: new Float64Array(30),
+    };
+    expect(() => spatialFieldFromDecodedComplex(decoded, { ...topology, topologyFingerprint: "new" }))
+      .toThrow(/different topology fingerprints/);
+    const field = spatialFemSurfaceFromTopology(topology, vector, { activeNodeIndices: [0, 1, 2, 3] });
+    expect(field.triangles).toHaveLength(48);
+    expect(field.quadraticExport?.volumeCells?.cellNodes)
+      .toEqual(Uint32Array.of(0, 1, 2, 3, 4, 7, 5, 6, 8, 9));
+    expect(field.quadraticExport?.volumeCells?.cellMarkers).toEqual(Uint32Array.of(1));
+    expect(field.tetIndices).toHaveLength(32);
+    expect(field.tetIndices).toBe(field.tetIndices);
+    expect(field.positions).toHaveLength(30);
+    const middle = Array.from(field.positions).indexOf(-0.125);
+    expect(middle % 3).toBe(1);
+    const sample = (middle - 1) / 3;
+    expect(field.vector.reX[sample]).toBe(-1);
+    expect(field.vector.imX[sample]).toBe(0);
+    expect(field.vector.reY[sample]).toBe(1);
+    expect(field.vector.imY[sample]).toBe(2);
+    expect(field.triangles.includes(sample)).toBe(true);
+    expect(field.tetIndices!.includes(sample)).toBe(true);
+    expect(Math.abs(Math.atan2(field.vector.imX[sample], field.vector.reX[sample]))).toBe(Math.PI);
+    const full = spatialFemSurfaceFromTopology(topology, { ...vector, reX: [-1, -1, 1, 1, 2] });
+    expect(full.positions).toHaveLength(42);
+    expect(full.quadraticExport?.volumeCells?.cellCount).toBe(2);
+    expect(full.quadraticExport?.volumeCells?.cellNodes).toHaveLength(20);
+    expect(full.tetIndices).toHaveLength(64);
+    expect(full.triangles).toHaveLength(12);
+    expect(full.positions[16]).toBe(-0.125);
+    expect(() => spatialFemSurfaceFromTopology(topology, vector, { activeNodeIndices: [0, 1, 2, 3, 3] }))
+      .toThrow(/unique in-range/);
+    expect(() => spatialFemSurfaceFromTopology(topology, vector, { activeNodeIndices: [0, 1, 2, 8] }))
+      .toThrow(/unique in-range/);
+    expect(() => spatialFemSurfaceFromTopology(topology, vector, { activeNodeIndices: [0, 1] }))
+      .toThrow(/complete magnetic Tet4/i);
+    expect(() => spatialFemSurfaceFromTopology(topology, { ...vector, reX: [1, 2, 3] }))
+      .toThrow(/vertex samples/i);
+  });
+});
 
 it("rotates the complex eigenmode to the Fourier phase reference without mutating the field", () => {
   const re = Float64Array.of(0, 3);
@@ -278,7 +396,7 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
     expect(paneSrc).toContain("<StandalonePlanarFieldViewer");
     expect(paneSrc).toContain("<StandaloneFieldViewport3D");
     expect(paneSrc.match(/rangeOverride=\{viewerRangeProps\.rangeOverride\}/g)).toHaveLength(2);
-    expect(paneSrc).toContain("selectedMode: spatialViz.rangeMode");
+    expect(paneSrc).toContain("mode: spatialViz.rangeMode");
   });
 
   it("Review Focus #4: analyticOnlyNotice state clears activeResultFieldRef with exact non-blocking message", () => {
@@ -722,14 +840,13 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
       ]),
     };
 
-    const result = spatialFieldFromDecodedComplex(
-      complex as unknown as Parameters<typeof spatialFieldFromDecodedComplex>[0],
-      topology as unknown as Parameters<typeof spatialFieldFromDecodedComplex>[1],
-      { label: "CoFeB Mode 3" },
+    const result = resolveSpatialFieldDataFromPayload(
+      { field: complex, topology },
+      null,
     );
-
-    expect(result.kind).toBe("fem-surface");
-    if (result.kind === "fem-surface") {
+    expect(result).not.toBeNull();
+    expect(result?.kind).toBe("fem-surface");
+    if (result?.kind === "fem-surface") {
       // Compacted strictly to the 4 magnetic nodes (excludes airbox node 4 at z = -2e-6)
       expect(result.positions.length).toBe(4 * 3);
       // Magnetic tet has 4 triangular faces -> 12 triangle indices
@@ -780,5 +897,137 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
     expect(sharedRange).not.toBeNull();
     expect(sharedRange![0]).toBe(0);
     expect(sharedRange![1]).toBeCloseTo(3.0, 6);
+  });
+
+  it("preserves continuous eigenmode phase angles (pi/4, -3pi/4) for BOTH paired real/imag slices and pre-projected view='phase' slices without collapsing to {0, pi}", () => {
+    const angles = [Math.PI / 4, (-3 * Math.PI) / 4, -Math.PI / 2, (2 * Math.PI) / 3];
+    const amplitudes = [1.0, 2.0, 0.5, 1.5];
+
+    // 1. Paired (realField, imagField) complex payload -> exact atan2(im, re) & true amplitude mask
+    const reValues = new Float32Array(angles.length * 3);
+    const imValues = new Float32Array(angles.length * 3);
+    for (let i = 0; i < angles.length; i += 1) {
+      reValues[i * 3] = amplitudes[i]! * Math.cos(angles[i]!);
+      imValues[i * 3] = amplitudes[i]! * Math.sin(angles[i]!);
+    }
+    const realField: DecodedFieldVector = {
+      formatVersion: 2,
+      dtype: "float32",
+      nComp: 3,
+      pointCount: 4,
+      valueCount: 12,
+      grid: [2, 2, 1],
+      quantityId: "eigenmode_dm",
+      values: reValues,
+    };
+    const imagField: DecodedFieldVector = {
+      ...realField,
+      values: imValues,
+    };
+
+    const complexResolved = resolveSpatialFieldDataFromPayload(
+      { realField, imagField, topology: null },
+      null,
+    );
+    expect(complexResolved).not.toBeNull();
+    expect(complexResolved?.kind).toBe("fdm-grid");
+    const complexPhase = computeModeScalarField(complexResolved!.vector, "phase", 0, [0, 0, 1]);
+    for (let i = 0; i < angles.length; i += 1) {
+      expect(complexPhase.values[i]).toBeCloseTo(angles[i]!, 5);
+    }
+    // Amplitude mask reflects true relative amplitudes (node 1 amp=2.0 > node 2 amp=0.5)
+    expect(complexPhase.amplitudeMask[1]).toBeCloseTo(1.0, 5);
+    expect(complexPhase.amplitudeMask[2]!).toBeLessThan(complexPhase.amplitudeMask[1]!);
+
+    // 2. Single-slice pre-projected fieldView="phase" -> unit phasor (cos theta, sin theta)
+    // preserves continuous angles on [-pi, pi] with uniform unit amplitude mask (never {0, pi}!)
+    const phaseValues = new Float32Array(angles.length * 3);
+    for (let i = 0; i < angles.length; i += 1) {
+      phaseValues[i * 3] = angles[i]!;
+      phaseValues[i * 3 + 1] = -angles[i]!;
+      phaseValues[i * 3 + 2] = 0;
+    }
+    const phaseSlice: DecodedFieldVector = {
+      formatVersion: 2,
+      dtype: "float32",
+      nComp: 3,
+      pointCount: 4,
+      valueCount: 12,
+      grid: [2, 2, 1],
+      quantityId: "eigenmode_dm",
+      values: phaseValues,
+    };
+    const preProjectedResolved = resolveSpatialFieldDataFromPayload(
+      { field: phaseSlice, fieldView: "phase", topology: null },
+      null,
+    );
+    expect(preProjectedResolved).not.toBeNull();
+    const preProjectedPhase = computeModeScalarField(
+      preProjectedResolved!.vector,
+      "phase",
+      0,
+      [0, 0, 1],
+    );
+    for (let i = 0; i < angles.length; i += 1) {
+      expect(preProjectedPhase.values[i]).toBeCloseTo(angles[i]!, 5);
+      expect(preProjectedPhase.amplitudeMask[i]).toBeCloseTo(1.0, 5);
+    }
+  });
+
+  it("blocks bogus 1D FDM voxel fallback for FEM refs when topology is missing or nodeCount mismatches", () => {
+    const { topology } = makeFemCubeMesh();
+    const femRealSlice: DecodedFieldVector = {
+      formatVersion: 2,
+      dtype: "float32",
+      nComp: 3,
+      pointCount: 8,
+      valueCount: 24,
+      grid: [8, 1, 1],
+      quantityId: "eigenmode_dm",
+      values: new Float32Array(24).fill(0.5),
+    };
+    const femRef = {
+      id: "fem-mode-ref",
+      sourceId: "active-study:s1:r1",
+      sourceKind: "eigen-mode" as const,
+      discretization: "fem" as const,
+      label: "FEM Mode 0",
+      representation: "phasor" as const,
+      showNodes: true,
+      showArrows: false,
+      plane: "xy" as const,
+      sliceFraction: 0.5,
+    };
+
+    // Missing topology on bare or nested FEM payload MUST return null (never 1D [8,1,1] fdm-grid!)
+    expect(resolveSpatialFieldDataFromPayload(femRealSlice, femRef)).toBeNull();
+    expect(
+      resolveSpatialFieldDataFromPayload({ field: femRealSlice, topology: null }, femRef),
+    ).toBeNull();
+    expect(
+      resolveSpatialFieldDataFromPayload(
+        { realField: femRealSlice, imagField: femRealSlice, topology: null },
+        femRef,
+      ),
+    ).toBeNull();
+
+    // Mismatched FEM topology nodeCount (12 vs 8 without nodeIndices) MUST also return null
+    const mismatchedTopology: DecodedTopology = {
+      ...topology,
+      nodeCount: 12,
+    };
+    expect(
+      resolveSpatialFieldDataFromPayload(
+        { field: femRealSlice, topology: mismatchedTopology },
+        femRef,
+      ),
+    ).toBeNull();
+
+    // Matching FEM topology nodeCount === 8 resolves cleanly as fem-surface!
+    const validFem = resolveSpatialFieldDataFromPayload(
+      { realField: femRealSlice, imagField: femRealSlice, topology },
+      femRef,
+    );
+    expect(validFem?.kind).toBe("fem-surface");
   });
 });

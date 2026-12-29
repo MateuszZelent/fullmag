@@ -28,14 +28,21 @@ magnet. FDM uses a regular grid and only shows the domain geometry.
 | Narrow-region resolution | `airbox_narrow_region_resolution` (alias `narrow_region_resolution`) | 1 |
 | Advanced JSON | complete universe policy | mixed |
 
-Curvature factor and narrow-region resolution refine only the air (next to curved magnet
-surfaces and across narrow air gaps) and require the maximum element size. They are
+Curvature factor refines the air near curved magnet surfaces.
+Narrow-region resolution refines the air across small gaps. Both settings
+require a maximum element size. They are
 exported to Python as `study.universe.mesh(curvature_factor=..., narrow_region_resolution=...)`.
 Exact-layer, swept and mixed air routes reject them.
 
-**Apply Airbox Policy** saves the settings and marks the existing mesh
-as out of date. **Apply & Build Shared-Domain Mesh** also starts a
-rebuild. Read `effective_config` for the settings used by the backend.
+In **Airbox Mesh Parameters**, choose **Apply Policy** to save edits.
+**Build Shared-Domain Mesh** applies pending edits and rebuilds the
+participating bodies and air. Read `effective_config` for the resolved
+settings.
+
+For a single Woodpile gap, use **Zone → Air** on a
+{doc}`crossing rule <woodpile>`. Check the **Air** count in
+{doc}`Local measurements <quality-and-reports>` and run a line probe
+across the gap to verify the resulting cell distribution.
 
 ```{image} /_static/images/ui/inspector-fem-mesh-and-airbox.png
 :alt: Airbox Mesh Overview inspector showing policy and manifest revision 4 match, carrier part_airbox, element size limits, and build growth rate

@@ -9,10 +9,7 @@ owner: fullmag-public-docs
 (public-docs-python-api-meshing-root)=
 # Meshing
 
-For {doc}`FDM <fdm/index>`, choose the cell spacing and layer layout.
-For {doc}`FEM <fem/index>`, set study defaults, then refine individual
-objects, regions or the surrounding air. Check the generated grid or
-mesh before running the study.
+For {doc}`FDM <fdm/index>`, choose the cell spacing and layer layout. For {doc}`FEM <fem/index>`, set study defaults, then refine objects, regions or the surrounding air. Inspect the generated grid or mesh before running the study.
 
 See {doc}`../../numerical-methods/meshing/index` for the algorithms and
 {doc}`../../frontend/meshing/index` for the equivalent browser controls.

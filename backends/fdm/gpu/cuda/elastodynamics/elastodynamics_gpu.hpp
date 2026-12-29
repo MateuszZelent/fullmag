@@ -636,6 +636,7 @@ struct DeviceSchoenbergEdgeSlip {
     double h_axis;
     double k_slip;
     double d_slip;
+    double bulk_drag;  // Kelvin-Voigt shear viscosity divided by the normal spacing.
 };
 
 struct DeviceV22State {
@@ -643,7 +644,8 @@ struct DeviceV22State {
     bool has_schoenberg = false;
     bool has_green_lagrange = false;
     bool has_offdiag_interface = false;
-    bool has_viscous_interface = false;
+    bool has_normal_dashpot = false;
+    bool has_viscous_slip = false;
     uint32_t kinematics = FULLMAG_FDM_KINEMATICS_SMALL_STRAIN;
     uint32_t newton_max_iterations = 25u;
     uint32_t load_steps = 1u;
@@ -803,6 +805,7 @@ struct DevicePiezoCellData {
 struct DevicePiezoWorkspace {
     bool active = false;
     bool has_any_shear_coupling = false;
+    bool has_prescribed_charge = false;
     bool use_cudss = false;
     uint32_t n_pcell = 0;
     uint32_t n_float = 0;
@@ -1095,7 +1098,13 @@ struct ElastodynamicsDeviceWorkspace {
     DevicePiezoWorkspace piezo{};
 
     /* Reduction scratch & latest scalar observables (host-cached) */
-    double *d_energy_reduce = nullptr; /* 8 doubles: [e_el, e_kin, e_mel, max_u, max_eps, eta_u, res_num, res_den] */
+    // Entries 0..4 are energy and extrema. The quasistatic scalar pass
+    // uses scratch 6 for load potential and 7 for electric enthalpy.
+    double *d_energy_reduce = nullptr; /* 8 doubles */
+    bool has_static_face_forces = false;
+    bool has_static_tangential_loads = false;
+    bool has_load_potential_sample = false;
+    double last_load_potential_j = 0.0;
     double last_e_el = 0.0;
     double last_e_kin_el = 0.0;
     double last_e_mel = 0.0;
@@ -1310,6 +1319,7 @@ bool elasto_reconstruct_and_copy_field_f64(
     uint32_t field_id,
     double *host_out,
     uint64_t host_len);
+bool elasto_last_load_potential(const Context &ctx, double &potential_j);
 bool elasto_get_scalars(
     Context &ctx,
     double &e_el,

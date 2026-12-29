@@ -14,19 +14,36 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-interactions-thermal-noise-problem-statement)=
 ## Problem statement
 
-`fm.ThermalNoise` and the stage-first helper `study.thermal_noise(temperature, *, seed=None)` author explicit stochastic Brown-field fluctuations with a strictly positive bath temperature and optional reproducibility seed.
+Thermal noise represents fluctuations in the magnetic field due to the temperature of the surrounding bath. Enable it with `study.thermal_noise(temperature, seed=...)` or construct `fm.ThermalNoise` directly. The optional seed controls the pseudorandom stream used for reproducible runs.
 
 This page covers the Python authoring contract: construction validates bath temperature and optional PRNG seed in Python, while `to_ir()` emits the canonical `ProblemIR` record before stochastic integration.
 
 (python-api-interactions-thermal-noise-governing-equations)=
 ## Governing equations
 
-Stochastic Langevin micromagnetics adds a Gaussian-distributed thermal fluctuation field $\mathbf{H}_{\mathrm{th}}(\mathbf{x}, t)$ whose variance satisfies the fluctuation-dissipation theorem proportional to bath temperature $T$ and cell/nodal volume: $\langle H_{\mathrm{th},i}(\mathbf{x}, t) H_{\mathrm{th},j}(\mathbf{x}', t')\rangle = \frac{2\alpha k_{\mathrm{B}} T}{\gamma_0 \mu_0 M_s V}\,\delta_{ij}\delta(\mathbf{x}-\mathbf{x}')\delta(t-t')$. Continuum equations and stochastic solver contracts are documented in {doc}`../../physics/interactions/thermal-noise/index`.
+For magnetic degree of freedom $i$ and stochastic interval $n$, Fullmag samples
+
+```{math}
+:label: eq-python-api-thermal-field
+\mathbf{H}_{\mathrm{th},i}^{\,n}=\sigma_i^n\boldsymbol{\xi}_i^n,
+\qquad \boldsymbol{\xi}_i^n\sim\mathcal N(\mathbf{0},\mathbf I_3).
+```
+
+The vector $\boldsymbol{\xi}_i^n$ has three independent standard normal components. The field amplitude is
+
+```{math}
+:label: eq-python-api-thermal-amplitude
+\sigma_i^n=
+\sqrt{\frac{2\alpha_i k_{\mathrm B}T}
+{\gamma_{\mu0}\mu_0 M_{s,i}V_i\Delta t_n}}.
+```
+
+Here $\alpha_i$ is Gilbert damping, $k_{\mathrm B}$ is Boltzmann's constant, $T$ is bath temperature, $\gamma_{\mu0}$ is the bare gyromagnetic input, $M_{s,i}$ is saturation magnetization, $V_i$ is the cell or lumped nodal volume, and $\Delta t_n$ is the interval length. The field has units of $\mathrm{A\,m^{-1}}$. Smaller volumes and shorter intervals give larger sample amplitudes. The LLG update applies the Gilbert factor separately. See {doc}`../../physics/interactions/thermal-noise/index` for the covariance and the treatment of rejected steps.
 
 (python-api-interactions-thermal-noise-symbols-and-si-units)=
 ## Symbols and SI units
 
-Bath `temperature` ($T$) is authored in kelvin ($\mathrm{K}$). The stochastic PRNG `seed` is a dimensionless positive integer ($1$); physical noise variance scales with $\mathrm{A^2\,m^{-2}\,s^{-1}}$ via Boltzmann's constant $k_{\mathrm{B}}$ in $\mathrm{J\,K^{-1}}$.
+Bath `temperature` $T$ is in kelvin ($\mathrm{K}$). Boltzmann's constant $k_{\mathrm B}$ is in $\mathrm{J\,K^{-1}}$. The optional `seed` is a dimensionless positive integer ($1$). The equations above use the local saturation magnetization in $\mathrm{A\,m^{-1}}$, volume in $\mathrm{m^3}$, and interval length in $\mathrm{s}$. The remaining constants and damping follow the conventions in the physics reference.
 
 (python-api-interactions-thermal-noise-assumptions-and-validity)=
 ## Assumptions and validity
@@ -84,7 +101,7 @@ assert noise_ir == {"kind": "thermal_noise", "temperature": 300.0, "seed": 7}
 (python-api-interactions-thermal-noise-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves bath temperature and reproducibility seed in `ProblemIR` independently of `resolved execution`. `Validation errors` reject non-positive or non-finite temperatures and non-positive seeds at Python construction, while `unsupported combinations` (such as incompatible integrators or stochastic stepping modes lacking backend qualification) fail closed at planning.
+ProblemIR records the requested intent, including bath temperature and reproducibility seed in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify non-positive or non-finite temperatures and non-positive seeds at Python construction, while `unsupported combinations` (such as incompatible integrators or stochastic stepping modes lacking backend qualification) fail closed at planning.
 
 (python-api-interactions-thermal-noise-discrete-realization)=
 ## Discrete realization
@@ -103,6 +120,7 @@ The Python contract supplies temperature and PRNG seed in `ProblemIR` only; disc
 
 - Typed interaction class: `packages/fullmag-py/src/fullmag/model/energy.py` (`class ThermalNoise`).
 - Stage-first study helper: `packages/fullmag-py/src/fullmag/world.py` (`class StudyBuilder` method `thermal_noise`).
+- The amplitude is evaluated by `thermal_brown_sigma` in `backends/fem/cpu/mfem/interactions/thermal_brown_sigma.cpp`. Its inputs use the bare gyromagnetic ratio and the local magnetic volume.
 
 (python-api-interactions-thermal-noise-validation)=
 ## Validation

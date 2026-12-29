@@ -64,8 +64,14 @@ inline Decision failed(DecisionReason reason, const Input &input) {
     return {DecisionKind::failed, reason, retained, 1.0};
 }
 
+enum class AttemptInterval { ordinary, bounded_rk45_stage_end };
+
 // Canonical backend-neutral LLG-TD-ATTEMPT-V1 scalar decision.
-inline Decision decide(const Policy &policy, const Input &input) {
+inline Decision decide(
+    const Policy &policy,
+    const Input &input,
+    AttemptInterval interval = AttemptInterval::ordinary)
+{
     if (policy.order_est <= 0 || policy.order_est > 16) {
         return failed(DecisionReason::invalid_order, input);
     }
@@ -79,8 +85,11 @@ inline Decision decide(const Policy &policy, const Input &input) {
         policy.shrink_limit <= 0.0 || policy.shrink_limit >= 1.0) {
         return failed(DecisionReason::invalid_controller_limits, input);
     }
+    const bool bounded = interval == AttemptInterval::bounded_rk45_stage_end;
     if (!std::isfinite(input.dt_attempt) || input.dt_attempt <= 0.0 ||
-        input.dt_attempt < policy.dt_min || input.dt_attempt > policy.dt_max) {
+        input.dt_attempt > policy.dt_max ||
+        (bounded && (policy.order_est != 4 || input.dt_attempt >= policy.dt_min)) ||
+        (!bounded && input.dt_attempt < policy.dt_min)) {
         return failed(DecisionReason::invalid_timestep, input);
     }
     if (!std::isfinite(input.error_current) || input.error_current < 0.0) {

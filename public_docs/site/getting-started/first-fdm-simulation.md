@@ -13,7 +13,8 @@ Relax an $80 \times 120 \times 8\ \mathrm{nm}$ magnetic film with no applied
 field. The magnetization starts along $x$. Exchange and demagnetization
 determine how it changes.
 
-The $160 \times 160 \times 24\ \mathrm{nm}$ domain contains $40 \times 40 \times 6$ cells, each $4\ \mathrm{nm}$ across. The film is two cells thick.
+The $160 \times 160 \times 24\ \mathrm{nm}$ domain contains $40 \times 40 \times 6$ cells, each $4\ \mathrm{nm}$ across. The film is two cells thick. Check the effect of this limited thickness
+resolution before interpreting a small change in energy.
 
 ## Author the study
 

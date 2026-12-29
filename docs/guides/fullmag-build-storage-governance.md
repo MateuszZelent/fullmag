@@ -463,6 +463,9 @@ Aby zapobiegać zapychaniu dysku WSL2 i Docker Desktop:
    się przed wyłączeniem pierwszej usługi. Sprawdź operację w wolumenie
    grupy. Aktywną blokadę zwalnia jej właściciel po potwierdzeniu wyniku.
    Nie zatrzymuj tego kontenera przez Dockera.
+   Polecenie zatrzymuje się także wtedy, gdy w wolumenie pozostał marker
+   `/control/active` bez helpera. Komunikat podaje próbę, fazę i naprawę;
+   procedurę opisuje [cykl życia storage](docker-build-storage-lifecycle.md#osierocony-marker-active-przy-zamykaniu-worktree).
    Dla worktree czysto źródłowych (bez żadnych kontenerów, wolumenów ani obrazów
    w Dockerze) `docker_worktree_finish.py` korzysta z szybkiej ścieżki
    `no-docker-state` bez zakładania nowego wolumenu `fullmag-build-control-*`.
@@ -480,6 +483,10 @@ Aby zapobiegać zapychaniu dysku WSL2 i Docker Desktop:
    `fullmag/development-*:inputs-*` i nadmiaru cache BuildKit — wyłącznie w granicach
    zasobów Fullmaga, bez globalnego `docker system prune` i bez dotykania obcych
    kontenerów lub dirty/niezmergowanych worktree.
+   `worktree-gc` zachowuje całą grupę, jeżeli jej marker `/control/active` istnieje,
+   jest nieczytelny albo checkout grupy zniknął. Pole `retained` podaje przyczynę
+   i następny krok; szczegóły opisuje
+   [cykl życia storage](docker-build-storage-lifecycle.md#marker-active-w-just-worktree-gc).
 3. `scripts/docker_cache_retirement.py` klasyfikuje jawne montowania WSL2 UNC
    (`\\wsl.localhost\<distro>\<path>` oraz `\\wsl$\<distro>\<path>`) z obcych
    dystrybucji użytkownika (np. `Ubuntu2`) poprzez normalizację do ścieżki POSIX
@@ -523,13 +530,26 @@ sprawdza też tożsamość wolumenu i przestrzeni kontrolnej. Brak pliku lub
 niezgodność sum podczas pierwszego sprawdzenia zatrzymuje operację przed utworzeniem
 `group-intents`. Niepewny wynik po rozpoczęciu operacji pozostawia blokadę do wyjaśnienia.
 
-Starszy proces montował pliki z hosta. Gdy nie mógł ich odczytać, sprawdź
-`cache-retirement/attempts/<attempt>/receipt.json` w wolumenie tej grupy.
-Oblicz SHA-256 z oryginalnych bajtów pliku. Zapis musi wskazywać błąd uprawnień
-przy **pierwszym** obliczaniu sum w Pythonie 3.10, przed importem. Ten sam błąd
-podczas sprawdzania końcowego nie pozwala wznowić operacji. Po potwierdzeniu
-właściciela, planu i braku konsumentów uruchom w tym samym worktree kolejno
-dwa polecenia. Drugie wykonaj dopiero po powodzeniu pierwszego.
+#### Wznowienie przed wycofaniem pakietów
+
+Zachowaj pierwotny proces kontrolny i wolumen. Sprawdź zapis
+`cache-retirement/attempts/<attempt>/receipt.json` w tej grupie i oblicz
+SHA-256 z oryginalnych bajtów. Po udanym czyszczeniu prywatnego cache
+mechanizm rozpoznaje dwa przypadki.
+
+- Starszy proces montował pliki z hosta. Dopuszczalny jest błąd uprawnień
+  przy **pierwszym** obliczaniu sum w Pythonie 3.10, przed importem.
+  Katalog `group-intents` musi być nieobecny.
+- Proces z modułami w obrazie tworzy `group-intents` przed wejściem do
+  `retire()`. Pełny ślad błędu musi wskazywać `BlockingIOError` z kodem 11
+  i `StoreBusy` przy próbie pobrania współdzielonej blokady `.gc.lock`
+  w Pythonie 3.10, przed pętlą po pakietach. Katalog musi być rzeczywisty,
+  pusty, na tym samym urządzeniu i należeć do użytkownika procesu.
+  Nawet ukryty plik tymczasowy wyklucza wznowienie. Zaczekaj, aż operacja
+  trzymająca blokadę zakończy się sama.
+
+Po potwierdzeniu właściciela, planu i braku konsumentów uruchom w worktree
+zadania kolejno dwa polecenia. Drugie wykonaj dopiero po powodzeniu pierwszego.
 
 ```bash
 just worktree-finish "$task" "$owner" "$purpose" completed "$attempt@$receipt_sha256" false
@@ -538,11 +558,18 @@ just worktree-close "$task" "$owner" "$purpose"
 
 Pierwsze polecenie sprawdza zakończone czyszczenie prywatnego cache, brak procesu
 wycofującego pakiety oraz zgodność blokady i zapisów grupy. Pierwotny proces
-kontrolny sprawdza też brak `group-intents` i wyników późniejszych kroków.
-Po zapisaniu `failed-confirmed` sam zwalnia blokadę. Nowa próba porównuje
-bajty potwierdzenia czyszczenia prywatnego cache i przechodzi do pakietów bez
-powtarzania tego czyszczenia. Argument `false` pozostawia porządki w katalogach
-hosta drugiemu poleceniu. Przy odmowie zachowaj zapisy i blokadę.
+kontrolny sprawdza `group-intents` i brak wyników późniejszych kroków.
+Po zapisaniu `failed-confirmed` sam zwalnia blokadę. Dla `StoreBusy` dowód
+`group_store_busy_recovery` wiąże tożsamości procesów i sumy obu potwierdzeń.
+Nowa próba porównuje bajty potwierdzenia czyszczenia prywatnego cache i pomija
+zakończone czyszczenie. Po `StoreBusy` ponownie sprawdza pusty katalog pod
+nową blokadą przed przekazaniem pakietów, także po przerwaniu klienta.
+
+Argument `false` pozostawia porządki na hoście drugiemu poleceniu. Przy odmowie
+zachowaj zapisy i blokadę. Nie usuwaj katalogu, pliku blokady ani kontenera
+kontrolnego. Sam komunikat `StoreBusy`, inny ślad lub błąd po rozpoczęciu
+wycofywania nie uprawniają do ponowienia. Jeżeli kolejna próba ponownie trafi
+na zajętą blokadę, sprawdź jej własny identyfikator i sumę nowego zapisu.
 
 Zakończenie jednej grupy sprawdza innych konsumentów współdzielonych pakietów
 na podstawie zapisanej kanonicznej ścieżki, hashy identity, etykiet, environment

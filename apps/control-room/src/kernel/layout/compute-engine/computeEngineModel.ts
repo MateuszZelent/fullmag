@@ -8,7 +8,31 @@ import type {
   MicroLabRequestedDevice,
   RemoteEnginePolicy,
   StageFamilyId,
+  StudySweepDagPlanPreview,
+  SubmitStudySweepDagRequest,
+  SweepStatePolicyKind,
 } from "@/kernel/api/apiTypes";
+import {
+  primaryRunnerDevice,
+  runnerSupportsCapability,
+  type RunnerConfiguration,
+} from "@/kernel/api/microLabRunners";
+import {
+  readStudyStageSource,
+  type StudyPipelineSweepNodeSnapshot,
+  type StudyPipelineTreeNode,
+} from "@/shared/domain/study/studyStageSource";
+import {
+  PCSS_DEFAULT_MEMORY_GB,
+  PCSS_DEFAULT_NUM_CPUS,
+} from "@/shared/compute/pcssResourceLimits";
+import {
+  computeEffectiveSweepParallelism,
+  computeSweepAxisCaseCount,
+  inferSweepInvalidationScope,
+  MAX_SWEEP_WORKERS,
+  type ResolvedSweepInvalidationScope,
+} from "@/shared/domain/study/sweepLoopModel";
 
 export interface ReservedDurationPreset {
   readonly minutes: number;
@@ -113,8 +137,8 @@ export function createDefaultRemoteEnginePolicy(
     pcss_defaults: {
       partition: "proxima",
       requested_device: "gpu",
-      num_cpus: 8,
-      memory_gb: 32,
+      num_cpus: PCSS_DEFAULT_NUM_CPUS,
+      memory_gb: PCSS_DEFAULT_MEMORY_GB,
       reserved_duration_minutes: 240,
       idle_auto_release_minutes: 60,
       pool_max_workers: 4,
@@ -206,11 +230,13 @@ export interface StudyDagStageItem {
   readonly stage_kind: string;
   readonly enabled: boolean;
   readonly grouped: boolean;
+  readonly macro: boolean;
 }
 
 const PIPELINE_CONFIG_KIND_SET = new Set(
   FALLBACK_STAGE_CATALOG.pipeline_input_nodes.map((n) => n.stage_kind),
 );
+const RUNNER_UNSUPPORTED_CONTROL_KINDS = new Set(["change_device", "save_state", "load_state", "export"]);
 
 function normalizeStageKindForUi(raw: string): string {
   const lower = raw.trim().toLowerCase();
@@ -244,6 +270,23 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
 }
 
+function unsupportedRunnerNodeReason(node: unknown): "macro" | "control" | null {
+  const stage = record(node);
+  if (stage.enabled === false) return null;
+  if (stage.node_kind === "macro" || typeof stage.macro_kind === "string") return "macro";
+  const rawKind = typeof stage.kind === "string" ? stage.kind : stage.stage_kind;
+  if (typeof rawKind === "string" && RUNNER_UNSUPPORTED_CONTROL_KINDS.has(normalizeStageKindForUi(rawKind))) {
+    return "control";
+  }
+  if (Array.isArray(stage.children)) {
+    for (const child of stage.children) {
+      const reason = unsupportedRunnerNodeReason(child);
+      if (reason) return reason;
+    }
+  }
+  return null;
+}
+
 /** Match the committed SceneDocument, including legacy flat studies. */
 export function extractStudyDagStages(scene: unknown): readonly StudyDagStageItem[] {
   const root = record(scene);
@@ -271,6 +314,7 @@ export function extractStudyDagStages(scene: unknown): readonly StudyDagStageIte
         stage_kind: kind,
         enabled: true,
         grouped,
+        macro: (!flat && stage.node_kind === "macro") || typeof stage.macro_kind === "string",
       });
     });
   };
@@ -279,12 +323,95 @@ export function extractStudyDagStages(scene: unknown): readonly StudyDagStageIte
   return extracted;
 }
 
+/** Informative preflight. The coordinator rechecks the frozen study and the image pin. */
+export function runnerStudyProblem(
+  scene: unknown,
+  runner: { configuration: Pick<RunnerConfiguration, "partition">; lanes: readonly string[] },
+): string | null {
+  const root = record(scene);
+  const study = record(root.study ?? record(root.scene).study ?? root);
+  const method = typeof study.requested_backend === "string"
+    ? study.requested_backend.toLowerCase()
+    : null;
+  const precision = typeof study.requested_precision === "string"
+    ? study.requested_precision.toLowerCase()
+    : null;
+  const requested = study.requested_device;
+  const primaryDevice = primaryRunnerDevice(runner.configuration.partition);
+  if (!primaryDevice) {
+    return "The runner's primary device is not recognized. Choose a runner with a reported CPU or GPU allocation.";
+  }
+  if (requested != null && requested !== "auto" && requested !== "cpu" && requested !== "gpu") {
+    return "This simulation's device request is not recognized. Choose Auto, CPU or GPU in its execution settings.";
+  }
+  const device = requested === "cpu" || requested === "gpu" ? requested : primaryDevice;
+  if (device === "gpu" && primaryDevice === "cpu") {
+    return "This reservation is CPU-only. Choose a node with a GPU or set this simulation's device to Auto or CPU.";
+  }
+  if (method !== "fdm" && method !== "fem") {
+    return "This simulation's solver is not recognized. Select FDM or FEM in its execution settings before using a shared runner.";
+  }
+  if (precision !== "single" && precision !== "double") {
+    return "This simulation's precision is not recognized. Select Single or Double in its execution settings before using a shared runner.";
+  }
+  if (!runnerSupportsCapability(runner.lanes, runner.configuration.partition, device, method, precision)) {
+    const solverLabel = method.toUpperCase();
+    const precisionLabel = precision === "single" ? "Single" : "Double";
+    const deviceLabel = device.toUpperCase();
+    const deviceNote = requested === "cpu" || requested === "gpu"
+      ? ` The requested ${deviceLabel} device will not be replaced automatically.`
+      : " Auto uses the allocation's primary device and does not fall back.";
+    return `This runner has no reported ${deviceLabel} ${solverLabel} ${precisionLabel} capability. Choose a runner with that capability or change this simulation's execution settings.${deviceNote}`;
+  }
+  if (study.requested_mode != null && study.requested_mode !== "strict") {
+    return "Shared runners require strict execution mode.";
+  }
+  const pipeline = record(study.study_pipeline);
+  const nodes = Array.isArray(pipeline.nodes)
+    ? pipeline.nodes
+    : Array.isArray(study.stages) ? study.stages : [];
+  for (const node of nodes) {
+    const reason = unsupportedRunnerNodeReason(node);
+    if (reason === "macro") {
+      return "Shared runners do not support study macro stages yet. Expand the macro into supported primitive stages first.";
+    }
+    if (reason === "control") {
+      return "Shared runners do not support runtime device changes, state I/O or artifact export directives yet.";
+    }
+  }
+  return null;
+}
+
 export type ComputeMode = "local" | "pcss" | "hybrid";
 export type RemoteTarget = Exclude<EngineTarget, "local">;
 
+function withoutSharedRunner(policy: RemoteEnginePolicy): RemoteEnginePolicy {
+  const next = { ...policy };
+  delete next.runner_id;
+  delete next.continue_run_id;
+  return next;
+}
+
+function localSessionPolicy(policy: RemoteEnginePolicy): RemoteEnginePolicy {
+  const stage_kind_routes: Record<string, EngineTarget> = Object.fromEntries(
+    Object.keys(policy.stage_kind_routes).map(kind => [kind, "local" as const]),
+  );
+  return {
+    ...withoutSharedRunner(policy),
+    default_target: "local",
+    stage_kind_routes,
+    stage_override_session_id: undefined,
+    stage_overrides: {},
+  };
+}
+
 export function forSession(policy: RemoteEnginePolicy, sessionId?: string): RemoteEnginePolicy {
-  if (!policy.stage_override_session_id || policy.stage_override_session_id === sessionId) return policy;
-  return { ...policy, stage_override_session_id: undefined, stage_overrides: {} };
+  const sessionScoped = Boolean(policy.stage_override_session_id);
+  if (sessionScoped && policy.stage_override_session_id !== sessionId) return localSessionPolicy(policy);
+  if ((policy.runner_id || policy.continue_run_id) && !policy.stage_override_session_id) {
+    return localSessionPolicy(policy);
+  }
+  return policy;
 }
 
 export function studyTargets(policy: RemoteEnginePolicy, stages: readonly StudyDagStageItem[]): EngineTarget[] {
@@ -299,7 +426,7 @@ export function studyMode(policy: RemoteEnginePolicy, stages: readonly StudyDagS
 }
 
 export function canSplitStudy(stages: readonly StudyDagStageItem[]): boolean {
-  return stages.length >= 2 && stages.every((s) => !s.grouped && ["relax", "run"].includes(s.stage_kind));
+  return stages.length >= 2 && stages.every((s) => !s.grouped && !s.macro && ["relax", "run"].includes(s.stage_kind));
 }
 
 export function setStudyRouting(
@@ -311,18 +438,22 @@ export function setStudyRouting(
   localStages?: ReadonlySet<string>,
 ): RemoteEnginePolicy {
   const target = mode === "pcss" ? remote : "local";
+  const usesSharedRunner = mode !== "local" && remote === "pcss_runner";
   const hybrid = mode === "hybrid";
   const local = localStages ?? new Set(stages.slice(0, 1).map((s) => s.stage_id));
-  return {
+  const next: RemoteEnginePolicy = {
     ...policy,
     default_target: target,
     stage_kind_routes: Object.fromEntries(Object.keys(policy.stage_kind_routes).map((kind) => [kind, target])),
-    stage_override_session_id: hybrid ? sessionId : undefined,
+    // Every workspace write is scoped. The backend uses this identity to
+    // attach or detach the shared runner for this one study only.
+    stage_override_session_id: sessionId,
     stage_overrides: hybrid ? Object.fromEntries(
       stages.map((s) => [s.stage_id, local.has(s.stage_id) ? "local" : remote]),
     ) : {},
     transfer_mode: "full_mirror",
   };
+  return usesSharedRunner ? next : withoutSharedRunner(next);
 }
 
 export function resolveEffectiveTarget(
@@ -400,6 +531,8 @@ export function formatEngineTargetShort(target: EngineTarget): string {
       return "PCSS Reserved";
     case "pcss_per_compute":
       return "PCSS Queue";
+    case "pcss_runner":
+      return "Shared PCSS runner";
   }
 }
 
@@ -418,6 +551,7 @@ export function summarizeActiveComputeChip(
   const targets = [...Object.values(policy.stage_kind_routes), ...Object.values(policy.stage_overrides)];
   const remoteCount = targets.filter((t) => t !== "local").length;
   const localCount = targets.filter((t) => t === "local").length;
+  const usesSharedRunner = targets.includes("pcss_runner");
   if (remoteCount === 0) {
     return {
       label: `Local · ${formatLocalLaneLabel(policy.local_lane)}`,
@@ -429,12 +563,14 @@ export function summarizeActiveComputeChip(
   }
   if (localCount > 0) {
     return {
-      label: activeReservationLabel ? `Hybrid · ${activeReservationLabel}` : "Hybrid · PCSS",
+      label: activeReservationLabel ? `Hybrid · ${activeReservationLabel}`
+        : usesSharedRunner ? "Hybrid · Shared runner" : "Hybrid · PCSS",
       tone: "hybrid",
     };
   }
   return {
-    label: activeReservationLabel ? `PCSS · ${activeReservationLabel}` : "PCSS Queue",
+    label: activeReservationLabel ? `PCSS · ${activeReservationLabel}`
+      : usesSharedRunner ? "PCSS · Shared runner" : "PCSS Queue",
     tone: "remote",
   };
 }
@@ -459,4 +595,285 @@ export function groupCatalogStages(
       );
     }),
   }));
+}
+
+export interface ActiveStudySweepSummary {
+  readonly sweepNodeId: string;
+  readonly label: string;
+  readonly totalCases: number;
+  readonly statePolicyKind: SweepStatePolicyKind;
+  readonly invalidationScope: ResolvedSweepInvalidationScope;
+  readonly defaultMaxWorkers: number;
+  readonly hasStatelessDownstreamStage: boolean;
+  readonly sequentialPrefixUntilStageId: string | null;
+  readonly stageCount: number;
+  readonly axesSummary: string;
+  readonly sceneRevision: number | null;
+}
+
+export interface StudySweepPoolPreviewSummary {
+  readonly totalCases: number;
+  readonly requestedMaxWorkers: number;
+  readonly effectiveMaxWorkers: number;
+  readonly statePolicy: SweepStatePolicyKind;
+  readonly invalidationScope: ResolvedSweepInvalidationScope;
+  readonly sharedMeshPinned: boolean;
+  readonly clampingReason: string | null;
+  readonly isSequentialContinuation: boolean;
+  readonly headline: string;
+  readonly clampingExplanation: string | null;
+  readonly stagesPerCase: number;
+  readonly totalDagShards: number;
+}
+
+export function extractSceneRevision(scene: unknown): number | null {
+  const root = record(scene);
+  const candidate = root.revision ?? root.scene_revision ?? record(root.scene).revision;
+  return typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 0
+    ? candidate
+    : null;
+}
+
+function findFirstEnabledSweepNode(
+  nodes: readonly StudyPipelineTreeNode[],
+): StudyPipelineSweepNodeSnapshot | null {
+  for (const node of nodes) {
+    if (node.nodeKind === "sweep") {
+      if (node.sweep.enabled) return node.sweep;
+      continue;
+    }
+    if (node.nodeKind === "group" && node.enabled) {
+      const nested = findFirstEnabledSweepNode(node.children);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function flattenEnabledComputeStages(
+  nodes: readonly StudyPipelineTreeNode[],
+): Array<{ readonly stageId: string; readonly stageKind: string }> {
+  const out: Array<{ readonly stageId: string; readonly stageKind: string }> = [];
+  for (const node of nodes) {
+    if (node.nodeKind === "stage") {
+      if (!node.entry.enabled) continue;
+      const rawKind = node.entry.stageKind ?? "";
+      const normalized = normalizeStageKindForUi(rawKind);
+      if (!normalized || PIPELINE_CONFIG_KIND_SET.has(normalized)) continue;
+      const rawId =
+        typeof node.entry.payload.id === "string"
+          ? node.entry.payload.id
+          : typeof node.entry.queueId === "string"
+            ? node.entry.queueId
+            : `stage-${node.entryIndex}`;
+      out.push({ stageId: rawId, stageKind: normalized });
+    } else if (node.nodeKind === "group" && node.enabled) {
+      out.push(...flattenEnabledComputeStages(node.children));
+    }
+  }
+  return out;
+}
+
+export function extractActiveSweepLoopFromScene(scene: unknown): ActiveStudySweepSummary | null {
+  const root = record(scene);
+  const study = root.study ?? record(root.scene).study ?? root;
+  const source = readStudyStageSource(study);
+  if (source.kind !== "pipeline" || !source.treeNodes?.length) return null;
+  const sweep = findFirstEnabledSweepNode(source.treeNodes);
+  if (!sweep) return null;
+
+  const caseCountResult = computeSweepAxisCaseCount(sweep.axes, sweep.combinator);
+  const totalCases = Math.max(1, caseCountResult.count || 1);
+  const computeStages = flattenEnabledComputeStages(sweep.children);
+  const sequentialPrefixUntilStageId =
+    sweep.state_policy.kind === "pipelined_continuation"
+      ? sweep.state_policy.sequential_prefix_until_stage_id
+      : null;
+
+  let hasStatelessDownstreamStage = false;
+  if (sweep.state_policy.kind === "pipelined_continuation") {
+    const prefixIdx = computeStages.findIndex((s) => s.stageId === sequentialPrefixUntilStageId);
+    hasStatelessDownstreamStage =
+      prefixIdx >= 0
+        ? prefixIdx < computeStages.length - 1
+        : computeStages.length > 1;
+  } else if (sweep.state_policy.kind === "independent") {
+    hasStatelessDownstreamStage = computeStages.length > 0;
+  }
+
+  const rawMaxWorkers = sweep.compute_routing?.max_workers;
+  const defaultMaxWorkers =
+    typeof rawMaxWorkers === "number" && Number.isFinite(rawMaxWorkers) && rawMaxWorkers >= 1
+      ? Math.min(MAX_SWEEP_WORKERS, Math.round(rawMaxWorkers))
+      : 4;
+
+  const axesSummary = sweep.axes
+    .map((axis) => `${axis.name || "axis"} (${axis.values_si.length || 0})`)
+    .join(" × ");
+
+  return {
+    sweepNodeId: sweep.id,
+    label: sweep.label || sweep.id,
+    totalCases,
+    statePolicyKind: sweep.state_policy.kind,
+    invalidationScope: inferSweepInvalidationScope(sweep.axes, sweep.invalidation_scope),
+    defaultMaxWorkers,
+    hasStatelessDownstreamStage,
+    sequentialPrefixUntilStageId,
+    stageCount: Math.max(1, computeStages.length),
+    axesSummary: axesSummary || "1 axis",
+    sceneRevision: extractSceneRevision(scene),
+  };
+}
+
+function formatRequestedDeviceTag(device: MicroLabRequestedDevice): string {
+  switch (device) {
+    case "gpu":
+      return "GPU";
+    case "cpu":
+      return "CPU";
+    case "auto":
+      return "Auto";
+  }
+}
+
+const SLURM_TIME_LIMIT_RE = /^(?:(\d{1,3})-)?(\d{1,2}):([0-5]\d):([0-5]\d)$/;
+
+/**
+ * Matches backend `pools::is_valid_slurm_time_limit` (`HH:MM:SS` with 1-2 digit
+ * hours or `D-HH:MM:SS`) bounded to `1..=604_800` seconds (up to 7 days).
+ */
+export function isValidSlurmTimeLimit(raw: string): boolean {
+  const match = SLURM_TIME_LIMIT_RE.exec(raw.trim());
+  if (!match) return false;
+  const days = match[1] !== undefined ? Number(match[1]) : 0;
+  const hours = Number(match[2]);
+  const minutes = Number(match[3]);
+  const seconds = Number(match[4]);
+  if (match[1] !== undefined && hours > 23) return false;
+  const totalSeconds = days * 86_400 + hours * 3_600 + minutes * 60 + seconds;
+  return totalSeconds >= 1 && totalSeconds <= 604_800;
+}
+
+export function computeStudySweepPoolPreview(input: {
+  readonly sweep: ActiveStudySweepSummary;
+  readonly requestedMaxWorkers: number;
+  readonly partition: MicroLabPoolPartition;
+  readonly requestedDevice: MicroLabRequestedDevice;
+  readonly serverPlan?: StudySweepDagPlanPreview | null;
+}): StudySweepPoolPreviewSummary {
+  const { sweep, partition, requestedDevice, serverPlan } = input;
+  const clampedRequested = Math.max(
+    1,
+    Math.min(MAX_SWEEP_WORKERS, Math.round(input.requestedMaxWorkers || 1)),
+  );
+  const matchingServerPlan =
+    serverPlan &&
+    !serverPlan.pilot_only &&
+    serverPlan.sweep_node_id === sweep.sweepNodeId &&
+    serverPlan.requested_max_workers === clampedRequested &&
+    serverPlan.partition === partition &&
+    serverPlan.requested_device === requestedDevice
+      ? serverPlan
+      : null;
+  const localPolicy =
+    sweep.statePolicyKind === "pipelined_continuation"
+      ? {
+          kind: "pipelined_continuation" as const,
+          sequential_prefix_until_stage_id: sweep.sequentialPrefixUntilStageId ?? "",
+        }
+      : { kind: sweep.statePolicyKind };
+
+  const localEstimate = computeEffectiveSweepParallelism(
+    localPolicy,
+    sweep.totalCases,
+    clampedRequested,
+    sweep.hasStatelessDownstreamStage,
+  );
+
+  const totalCases = matchingServerPlan?.total_cases ?? sweep.totalCases;
+  const statePolicy = matchingServerPlan?.state_policy ?? sweep.statePolicyKind;
+  const effectiveMaxWorkers =
+    matchingServerPlan?.effective_max_workers ?? localEstimate.effectiveWorkers;
+  const clampingReason = matchingServerPlan
+    ? (matchingServerPlan.clamping_reason ?? null)
+    : localEstimate.clampedReason;
+  const invalidationScope: ResolvedSweepInvalidationScope =
+    matchingServerPlan?.invalidation_scope ?? sweep.invalidationScope;
+  const sharedMeshPinned =
+    matchingServerPlan?.shared_mesh_pinned ??
+    (invalidationScope === "spectral_only" || invalidationScope === "equilibrium_fixed_mesh");
+
+  const isSequentialContinuation =
+    statePolicy === "continuation" ||
+    (effectiveMaxWorkers === 1 && clampingReason === "no_stateless_downstream_stage");
+
+  const deviceTag = formatRequestedDeviceTag(requestedDevice);
+  const headline = isSequentialContinuation
+    ? "1 worker (sequential continuation)"
+    : `${totalCases} ${totalCases === 1 ? "case" : "cases"} · effective ${effectiveMaxWorkers} parallel ${effectiveMaxWorkers === 1 ? "worker" : "workers"} on ${partition} ${deviceTag}`;
+
+  const clampingExplanation =
+    statePolicy === "continuation"
+      ? "Pure Continuation hysteresis sweeps carry magnetization causally from case i−1 to case i, so the pool is clamped to 1 serial worker to preserve physical branch causality."
+      : clampingReason === "no_stateless_downstream_stage"
+        ? "Pipelined Continuation requires at least one stateless downstream stage (such as Eigenmodes or Frequency Response) after the sequential prefix; clamped to 1 serial worker."
+        : null;
+
+  const stagesPerCase = matchingServerPlan?.stages_per_case ?? sweep.stageCount;
+  const totalDagShards = matchingServerPlan?.total_dag_shards ?? totalCases * stagesPerCase;
+
+  return {
+    totalCases,
+    requestedMaxWorkers: clampedRequested,
+    effectiveMaxWorkers,
+    statePolicy,
+    invalidationScope,
+    sharedMeshPinned,
+    clampingReason,
+    isSequentialContinuation,
+    headline,
+    clampingExplanation,
+    stagesPerCase,
+    totalDagShards,
+  };
+}
+
+export function buildSubmitStudySweepDagRequest(input: {
+  readonly sessionId: string;
+  readonly sceneRevision: number;
+  readonly projectId: number;
+  readonly partition: MicroLabPoolPartition;
+  readonly requestedDevice: MicroLabRequestedDevice;
+  readonly maxWorkers: number;
+  readonly numCpus: number;
+  readonly memoryGb: number;
+  readonly timeLimit: string;
+  readonly pilotOnly: boolean;
+  readonly sweepNodeId: string;
+  readonly outputDirectory?: string;
+  readonly requestId?: string;
+}): SubmitStudySweepDagRequest {
+  const clampedWorkers = Math.max(
+    1,
+    Math.min(MAX_SWEEP_WORKERS, Math.round(input.maxWorkers || 1)),
+  );
+  const req: SubmitStudySweepDagRequest = {
+    session_id: input.sessionId,
+    scene_revision: input.sceneRevision,
+    request_id: input.requestId ?? crypto.randomUUID(),
+    project_id: input.projectId,
+    partition: input.partition,
+    requested_device: input.requestedDevice,
+    max_workers: clampedWorkers,
+    num_cpus: Math.max(1, Math.round(input.numCpus || 1)),
+    memory_gb: Math.max(1, Math.round(input.memoryGb || 1)),
+    time_limit: input.timeLimit.trim(),
+    pilot_only: input.pilotOnly,
+    sweep_node_id: input.sweepNodeId,
+    ...(input.outputDirectory?.trim()
+      ? { output_directory: input.outputDirectory.trim() }
+      : {}),
+  };
+  return req;
 }

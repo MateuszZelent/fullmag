@@ -4,7 +4,7 @@
 
 **Decyzja dla symulacji produkcyjnej — potrzebna dalsza adaptacja.** Pozostało 39 przekrojów przekraczających limit krzywizny. Najgęstszy wariant wymagał 1 589 821 stopni swobody potencjału P2 przy budżecie 480 000. Pełny automat v8 w publicznym Python DSL nadal wymaga geometrii obsługiwanej przez OpenCASCADE. Eksperyment uruchomiono osobno, z użyciem funkcji numerycznych Fullmaga. Przebiegi natywne FEM CPU i FEM GPU z wcześniejszego raportu obejmują paski, otwór i zakrzywione powłoki. Dla gyroidu zakończyliśmy etap estymacji i budowy siatek.
 
-[Prezentacja, slajdy 36–40](../../../docs/guides/assets/fem-airbox-auto/Fullmag-Automatyczna-siatka-FEM.pdf) · [PowerPoint](../../../docs/guides/assets/fem-airbox-auto/Fullmag-Automatyczna-siatka-FEM.pptx) · [Wykres zbieżności](airbox-convergence.png) · [Wyniki pomiarów siatki](evidence.json)
+[Wykres zbieżności](airbox-convergence.png) · [Wyniki pomiarów siatki](evidence.json) *(prezentacja PDF/PowerPoint znajduje się w archiwum wyników poza Git)*
 
 ## Co wynika z samego STL
 

@@ -12,9 +12,7 @@ owner: fullmag-public-docs
 (python-api-runtime-simulation-problem-statement)=
 ## Contract
 
-Use `Simulation.to_ir(...)` to inspect the problem, `plan()` to check
-how it would run and `run(until=...)` to execute a supported case.
-Omitting `until` returns a plan.
+Use `Simulation.to_ir(...)` to inspect the problem and `plan()` to check how it would run. Call `run(until=...)` with a positive stop time in seconds to execute a supported case. Without `until`, the call returns a plan.
 
 (python-api-runtime-simulation-governing-equations)=
 ## Governing equations

@@ -24,11 +24,14 @@ use crate::types::{AppState, EigenModeQuery};
 
 pub fn build_v2_router() -> Router<Arc<AppState>> {
     let mut router = Router::new();
-    router = router.merge(build_microlab_routes());
+    let microlab = handlers::platform::microlab::routes::<Arc<AppState>>();
+    let cleanup = microlab.cleanup.clone();
+    router = router.merge(build_microlab_routes(microlab));
     router = router.merge(build_platform_and_fs_routes());
-    router = router.merge(build_session_and_model_core_routes());
+    router = router.merge(build_session_and_model_core_routes(cleanup));
     router = router.merge(build_analysis_postprocessing_routes());
     router = router.merge(build_sessionless_analysis_routes());
+    router = router.merge(build_magnetic_textures_routes());
     router = router.merge(build_model_physics_and_transport_routes());
     router = router.merge(build_model_geometry_and_object_routes());
     router = router.merge(build_model_script_and_drive_routes());
@@ -40,6 +43,7 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
     router = router.merge(build_visualization_and_workspace_routes());
     router = router.merge(build_session_analysis_frequency_routes());
     router = router.merge(build_session_analysis_result_routes());
+    router = router.merge(build_parametric_cube_routes());
     router = router.merge(build_persistence_core_routes());
     router = router.merge(build_persistence_solution_and_diagnostic_routes());
 
@@ -56,9 +60,11 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
 }
 
 #[inline(never)]
-fn build_microlab_routes() -> Router<Arc<AppState>> {
-    let microlab = handlers::platform::microlab::routes::<Arc<AppState>>();
+fn build_microlab_routes(
+    microlab: handlers::platform::microlab::MicroLabRoutes<Arc<AppState>>,
+) -> Router<Arc<AppState>> {
     Router::new()
+        .merge(microlab.runners)
         .route("/v2/platform/microlab/session", microlab.session)
         .route("/v2/platform/microlab/device", microlab.device)
         .route("/v2/platform/microlab/workspace", microlab.workspace)
@@ -206,7 +212,9 @@ fn build_platform_and_fs_routes() -> Router<Arc<AppState>> {
         )
 }
 
-fn build_session_and_model_core_routes() -> Router<Arc<AppState>> {
+fn build_session_and_model_core_routes(
+    cleanup: handlers::platform::microlab::SessionCleanup,
+) -> Router<Arc<AppState>> {
     Router::new()
         .route(
             "/v2/sessions",
@@ -214,7 +222,9 @@ fn build_session_and_model_core_routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/v2/sessions/:session_id",
-            delete(handlers::sessions::delete_session),
+            delete(handlers::sessions::delete_session).route_layer(axum::middleware::from_fn_with_state(
+                cleanup, handlers::platform::microlab::detach_after_delete,
+            )),
         )
         .route(
             "/v2/sessions/previews",
@@ -238,6 +248,12 @@ fn build_session_and_model_core_routes() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/status",
             get(handlers::sessions::get_status),
+        )
+        .route(
+            "/v2/sessions/current/thumbnail",
+            get(handlers::sessions::thumbnail::get_thumbnail)
+                .put(handlers::sessions::thumbnail::put_thumbnail)
+                .layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
         )
         .route(
             "/v2/sessions/current/files",
@@ -387,6 +403,10 @@ fn build_analysis_postprocessing_routes() -> Router<Arc<AppState>> {
             post(handlers::analysis::scan_postprocessing_folder),
         )
         .route(
+            "/v2/analysis/postprocessing/trajectories/fem-mode",
+            post(handlers::analysis::get_postprocessing_trajectory_fem_mode),
+        )
+        .route(
             "/v2/analysis/postprocessing/trajectories/frame",
             post(handlers::analysis::get_postprocessing_trajectory_frame),
         )
@@ -511,9 +531,108 @@ fn build_sessionless_analysis_routes() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_sessionless_hysteresis_point_by_id),
         )
         .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/supervisor-log",
+            get(handlers::analysis::get_sessionless_hysteresis_supervisor_log),
+        )
+        .route(
             "/v2/analysis/persistence/sidecar",
             get(handlers::analysis::get_analysis_sidecar)
                 .put(handlers::analysis::put_analysis_sidecar),
+        )
+}
+
+#[inline(never)]
+fn build_magnetic_textures_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/v2/sessions/current/analysis/textures",
+            get(handlers::analysis::get_live_textures_analysis),
+        )
+        .route(
+            "/v2/sessions/current/analysis/textures/subscriptions",
+            post(handlers::analysis::create_live_texture_subscription),
+        )
+        .route(
+            "/v2/sessions/current/analysis/textures/subscriptions/:subscription_id",
+            delete(handlers::analysis::delete_live_texture_subscription),
+        )
+        .route(
+            "/v2/sessions/current/analysis/textures/:monitor_id/frames/:frame_id",
+            get(handlers::analysis::get_live_texture_frame),
+        )
+        .route(
+            "/v2/analysis/textures/jobs",
+            post(handlers::analysis::submit_texture_analysis_job),
+        )
+        .route(
+            "/v2/sessions/current/analysis/textures/jobs",
+            post(handlers::analysis::submit_texture_analysis_job),
+        )
+        .route(
+            "/v2/analysis/textures/jobs/:job_id",
+            get(handlers::analysis::get_texture_analysis_job),
+        )
+        .route(
+            "/v2/sessions/current/analysis/textures/jobs/:job_id",
+            get(handlers::analysis::get_texture_analysis_job),
+        )
+        .route(
+            "/v2/analysis/textures/jobs/:job_id/cancel",
+            post(handlers::analysis::cancel_texture_analysis_job),
+        )
+        .route(
+            "/v2/sessions/current/analysis/textures/jobs/:job_id/cancel",
+            post(handlers::analysis::cancel_texture_analysis_job),
+        )
+        .route(
+            "/v2/analysis/textures/results/:result_id",
+            get(handlers::analysis::get_texture_analysis_result),
+        )
+        .route(
+            "/v2/sessions/current/analysis/textures/results/:result_id",
+            get(handlers::analysis::get_texture_analysis_result),
+        )
+        .route(
+            "/v2/analysis/textures/results/:result_id/tracks",
+            get(handlers::analysis::get_texture_analysis_result_tracks),
+        )
+        .route(
+            "/v2/sessions/current/analysis/textures/results/:result_id/tracks",
+            get(handlers::analysis::get_texture_analysis_result_tracks),
+        )
+        .route(
+            "/v2/analysis/textures/results/:result_id/events",
+            get(handlers::analysis::get_texture_analysis_result_events),
+        )
+        .route(
+            "/v2/sessions/current/analysis/textures/results/:result_id/events",
+            get(handlers::analysis::get_texture_analysis_result_events),
+        )
+        .route(
+            "/v2/analysis/textures/results/:result_id/blocks/:block_id",
+            get(handlers::analysis::get_texture_analysis_result_block),
+        )
+        .route(
+            "/v2/sessions/current/analysis/textures/results/:result_id/blocks/:block_id",
+            get(handlers::analysis::get_texture_analysis_result_block),
+        )
+        .route(
+            "/v2/analysis/reports/pptx",
+            post(handlers::analysis::export_topological_pptx_report)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/v2/sessions/current/analysis/reports/pptx",
+            post(handlers::analysis::export_topological_pptx_report)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/v2/analysis/reports/pptx/:report_id",
+            get(handlers::analysis::download_topological_pptx_report),
+        )
+        .route(
+            "/v2/sessions/current/analysis/reports/pptx/:report_id",
+            get(handlers::analysis::download_topological_pptx_report),
         )
 }
 
@@ -908,6 +1027,10 @@ fn build_meshing_routes() -> Router<Arc<AppState>> {
             "/v2/sessions/current/meshing/policies/interfaces/:interface_id",
             get(handlers::meshing::get_mesh_interface_config)
                 .put(handlers::meshing::replace_mesh_interface_config),
+        )
+        .route(
+            "/v2/sessions/current/meshing/cad-entities.bin",
+            get(handlers::meshing::cad_entities::get_cad_entities_binary),
         )
         .route(
             "/v2/sessions/current/meshing/builds",
@@ -1481,6 +1604,18 @@ fn build_visualization_and_workspace_routes() -> Router<Arc<AppState>> {
             post(handlers::workspace_archived_results::restore_archived_result),
         )
         .route(
+            "/v2/workspace/drafts",
+            get(handlers::workspace_drafts::list_drafts),
+        )
+        .route(
+            "/v2/workspace/drafts/:id",
+            delete(handlers::workspace_drafts::discard_draft),
+        )
+        .route(
+            "/v2/workspace/drafts/:id/restore",
+            post(handlers::workspace_drafts::restore_draft),
+        )
+        .route(
             "/v2/workspace/items",
             get(handlers::workspace_items::list_items).post(handlers::workspace_items::post_item),
         )
@@ -1829,6 +1964,43 @@ fn build_session_analysis_result_routes() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/analysis/hysteresis/:stage_id/steps/:point_id/settle-trace",
             get(handlers::analysis::get_settle_trace),
+        )
+        .route(
+            "/v2/sessions/current/analysis/hysteresis/:stage_id/supervisor-log",
+            get(handlers::analysis::get_supervisor_log),
+        )
+        .route(
+            "/v2/sessions/current/analysis/hysteresis/:stage_id/supervisor-comparison-variant",
+            post(handlers::analysis::launch_supervisor_comparison_variant),
+        )
+}
+
+#[inline(never)]
+fn build_parametric_cube_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/v2/sessions/current/analysis/parametric-cubes/:dataset_id",
+            get(handlers::analysis::get_parametric_cube_manifest),
+        )
+        .route(
+            "/v2/sessions/current/analysis/parametric-cubes/:dataset_id/tensor.bin",
+            get(handlers::analysis::get_parametric_cube_tensor),
+        )
+        .route(
+            "/v2/sessions/current/analysis/parametric-cubes/:dataset_id/mode-field",
+            get(handlers::analysis::get_parametric_cube_mode_field),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/parametric-cubes/:dataset_id",
+            get(handlers::analysis::get_saved_run_parametric_cube_manifest),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/parametric-cubes/:dataset_id/tensor.bin",
+            get(handlers::analysis::get_saved_run_parametric_cube_tensor),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/parametric-cubes/:dataset_id/mode-field",
+            get(handlers::analysis::get_saved_run_parametric_cube_mode_field),
         )
 }
 
@@ -2187,6 +2359,8 @@ async fn list_sessions(
                 session_scope_for_live_snapshot(&state.request_scope_instance_id, epoch, snapshot);
             let is_current = current_id.as_deref() == Some(session_id.as_str())
                 || (current_id.is_none() && Arc::ptr_eq(&ctx, &state.bound_session));
+            let (has_thumbnail, thumbnail_revision) =
+                handlers::sessions::thumbnail::summarize_session_thumbnail(&ctx, snapshot).await;
             seen_ids.insert(snapshot.session.session_id.clone());
             sessions.push(crate::schemas::sessions::SessionSummaryResource {
                 session_id: snapshot.session.session_id.clone(),
@@ -2195,6 +2369,8 @@ async fn list_sessions(
                 current: is_current,
                 session_epoch: Some(epoch),
                 session_scope: Some(session_scope),
+                has_thumbnail,
+                thumbnail_revision,
             });
         }
     }
@@ -2213,6 +2389,12 @@ async fn list_sessions(
                 );
                 let is_current = current_id.is_none()
                     || current_id.as_deref() == Some(snapshot.session.session_id.as_str());
+                let (has_thumbnail, thumbnail_revision) =
+                    handlers::sessions::thumbnail::summarize_session_thumbnail(
+                        &state.bound_session,
+                        snapshot,
+                    )
+                    .await;
                 sessions.push(crate::schemas::sessions::SessionSummaryResource {
                     session_id: snapshot.session.session_id.clone(),
                     name: snapshot.session.problem_name.clone(),
@@ -2220,6 +2402,8 @@ async fn list_sessions(
                     current: is_current,
                     session_epoch: Some(epoch),
                     session_scope: Some(session_scope),
+                    has_thumbnail,
+                    thumbnail_revision,
                 });
             }
         }

@@ -18,7 +18,10 @@ pub fn scene_document_to_study_plan(
     validate_execution_profile_binding(scene, defaults)?;
 
     if let Some(pipeline) = scene.study.study_pipeline.as_ref() {
-        if !matches!(pipeline.version.as_str(), "study_pipeline.v1" | "study_pipeline.v2") {
+        if !matches!(
+            pipeline.version.as_str(),
+            "study_pipeline.v1" | "study_pipeline.v2" | crate::STUDY_PIPELINE_VERSION_V3
+        ) {
             return Err(StudyContractError::Invalid(format!(
                 "unsupported study pipeline version '{}'",
                 pipeline.version

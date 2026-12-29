@@ -179,6 +179,8 @@ export interface ResolvedResonanceBundle {
   readonly spectrum: ComplexSusceptibilitySpectrum;
   readonly isAnalyticSpectrum: boolean;
   readonly spectrumBadge: "ANALYTIC MODEL" | "SIMULATED" | "ANTENNA RE-WEIGHTED";
+  /** True only when the active simulated response sweep provenance confirms cuDSS / gpu_sparse_direct. */
+  readonly isCudssProvenance: boolean;
   readonly antennaResult: AntennaCouplingResult;
   readonly peakFit: ResonancePeakFitResult;
   readonly activeFitChannel: "chi_imag" | "power_abs";
@@ -808,9 +810,45 @@ export interface ResolveResonanceBundleInput {
   readonly cursorWindowGHz: readonly [number, number] | null;
   readonly simulatedModes?: readonly AntennaCouplingModeInput[];
   readonly nativeResponseSweepPayload?: unknown | null;
+  readonly nativeSolverDiagnosticsPayload?: unknown | null;
   readonly api?: ControlRoomApiTargetLike | null;
   readonly sessionScopeKey?: string | null;
   readonly ownerKey?: string | null;
+}
+
+function hasCudssSolverProvenance(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const rec = payload as Record<string, unknown>;
+  const diagnostics =
+    rec.diagnostics && typeof rec.diagnostics === "object"
+      ? (rec.diagnostics as Record<string, unknown>)
+      : null;
+  const provenance =
+    rec.provenance && typeof rec.provenance === "object"
+      ? (rec.provenance as Record<string, unknown>)
+      : null;
+  const candidates = [
+    rec.solver_method,
+    rec.resolved_solver_method,
+    rec.direct_solver_package,
+    rec.solver_algorithm,
+    rec.linear_solver,
+    rec.solver_backend,
+    diagnostics?.solver_method,
+    diagnostics?.resolved_solver_method,
+    diagnostics?.direct_solver_package,
+    diagnostics?.solver_algorithm,
+    diagnostics?.linear_solver,
+    provenance?.solver_method,
+    provenance?.resolved_solver_method,
+    provenance?.direct_solver_package,
+    provenance?.solver_algorithm,
+  ];
+  return candidates.some((val) => {
+    if (typeof val !== "string") return false;
+    const lower = val.trim().toLowerCase();
+    return lower.includes("cudss") || lower === "gpu_sparse_direct";
+  });
 }
 
 function isSyntheticResonancePayload(payload: unknown): boolean {
@@ -1187,16 +1225,19 @@ export function resolveResonanceBundle(
 
   // 3. Parse simulated FMR complex susceptibility spectrum (if available)
   let simulatedSpectrum: ComplexSusceptibilitySpectrum | null = null;
+  let simulatedPayloadForProvenance: unknown = null;
   if (fmrSpectrumDataset) {
     const rawSpec = input.registry.getPayload(fmrSpectrumDataset.payloadLeaseId);
     const parsed = extractComplexSusceptibility(rawSpec);
     if (parsed.freqsHz.length > 0) {
       simulatedSpectrum = parsed;
+      simulatedPayloadForProvenance = rawSpec;
     }
   } else if (input.nativeResponseSweepPayload != null) {
     const parsed = extractComplexSusceptibility(input.nativeResponseSweepPayload);
     if (parsed.freqsHz.length > 0) {
       simulatedSpectrum = parsed;
+      simulatedPayloadForProvenance = input.nativeResponseSweepPayload;
     }
   } else if (overlaySeries.length > 0) {
     const first = overlaySeries[0]!;
@@ -1253,12 +1294,16 @@ export function resolveResonanceBundle(
     ? effectiveSimulatedModes
     : buildAnalyticResonanceModes(input.material, input.antennaConfig);
 
+  const resolvedTimeConvention =
+    simulatedSpectrum?.timeConvention ?? input.antennaConfig.timeConvention;
+
   const antennaResult = computeAntennaCouplingWeights(
     antennaModes,
     input.antennaPreset,
     {
       ...input.antennaConfig,
       fallbackAlpha: input.material.alpha,
+      ...(resolvedTimeConvention ? { timeConvention: resolvedTimeConvention } : {}),
     },
   );
 
@@ -1286,14 +1331,20 @@ export function resolveResonanceBundle(
       phaseRad,
       powerAbs: antennaResult.powerAbs,
       sourceKind: "complex_arrays",
-      isCalibratedSusceptibility: true,
+      isCalibratedSusceptibility: false,
       quantityLabel: "χ′, χ″ (rel.)",
       powerAbsKind: "relative_omega_chi_imag",
       powerAbsUnit: "arb.",
+      ...(resolvedTimeConvention ? { timeConvention: resolvedTimeConvention } : {}),
     };
     isAnalyticSpectrum = !hasSimulatedModes;
     spectrumBadge = isAnalyticSpectrum ? "ANALYTIC MODEL" : "ANTENNA RE-WEIGHTED";
   }
+  const isCudssProvenance =
+    !useAntennaCurve &&
+    simulatedSpectrum !== null &&
+    (hasCudssSolverProvenance(simulatedPayloadForProvenance) ||
+      hasCudssSolverProvenance(input.nativeSolverDiagnosticsPayload));
 
   // 5. Inline non-modal A/B cursor resonance peak fit (Lorentzian or Dyson)
   const fExtrema = minMaxFinite(spectrum.freqsGHz);
@@ -1394,9 +1445,9 @@ export function resolveResonanceBundle(
     }
   } else if (hasSimulatedModes && effectiveSimulatedModes.length >= 2) {
     for (const m of effectiveSimulatedModes) {
-      const fwhm =
-        m.fwhmGHz ?? 2 * (m.alphaEff ?? input.material.alpha) * m.frequencyGHz;
-      if (!Number.isFinite(m.frequencyGHz) || !Number.isFinite(fwhm) || fwhm <= 0) continue;
+      // Never fabricate linewidth points from user material.alpha when the solver did not publish FWHM.
+      const fwhm = m.fwhmGHz;
+      if (fwhm == null || !Number.isFinite(m.frequencyGHz) || !Number.isFinite(fwhm) || fwhm <= 0) continue;
       const eps = activeEllipticity;
       gilbertPointEllipticities.push(eps);
       const deltaHmT = (fwhm / Math.max(1e-6, gammaGHzPerT * eps)) * 1e3;
@@ -1454,6 +1505,7 @@ export function resolveResonanceBundle(
     spectrum,
     isAnalyticSpectrum,
     spectrumBadge,
+    isCudssProvenance,
     antennaResult,
     peakFit,
     activeFitChannel: input.fitChannel,

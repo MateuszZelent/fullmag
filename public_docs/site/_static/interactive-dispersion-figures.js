@@ -1,6 +1,6 @@
 /**
  * Self-contained interactive 2D & 3D micromagnetic spin-wave figures for FullMag public docs.
- * Zero external CDN dependencies; automatically tracks Sphinx Catppuccin Latte/Mocha theme.
+ * Zero external CDN dependencies; tracks the shared FullMag documentation theme.
  *
  * Mounts onto elements with `[data-fm-interactive]`:
  *   - `waveguide-dynamics`: Real py_sw_de.h5 2D spin-wave animation, static B_int(y), and sinc antenna.
@@ -16,58 +16,8 @@
 
   const dataCache = new Map();
 
-  function isDarkTheme() {
-    const attr = document.documentElement.dataset.theme;
-    if (attr === "dark") return true;
-    if (attr === "light") return false;
-    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  }
-
   function themePalette() {
-    const dark = isDarkTheme();
-    return dark
-      ? {
-          dark: true,
-          bg: "#11111b",
-          cardBg: "rgba(24, 24, 37, 0.90)",
-          border: "#45475a",
-          grid: "rgba(205, 214, 244, 0.14)",
-          text: "#cdd6f4",
-          textSec: "#bac2de",
-          muted: "#a6adc8",
-          mauve: "#cba6f7",
-          teal: "#94e2d5",
-          sky: "#89dceb",
-          peach: "#fab387",
-          red: "#f38ba8",
-          blue: "#89b4fa",
-          green: "#a6e3a1",
-          halo: "rgba(17, 17, 27, 0.86)",
-          font: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
-          mono: "ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace",
-          serif: "Georgia, 'Times New Roman', serif",
-        }
-      : {
-          dark: false,
-          bg: "#f4f6fb",
-          cardBg: "rgba(255, 255, 255, 0.92)",
-          border: "#bcc0cc",
-          grid: "rgba(76, 79, 105, 0.14)",
-          text: "#1e2030",
-          textSec: "#4c4f69",
-          muted: "#5c5f77",
-          mauve: "#8839ef",
-          teal: "#179299",
-          sky: "#04a5e5",
-          peach: "#fe640b",
-          red: "#d20f39",
-          blue: "#1e66f5",
-          green: "#40a02b",
-          halo: "rgba(255, 255, 255, 0.90)",
-          font: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
-          mono: "ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace",
-          serif: "Georgia, 'Times New Roman', serif",
-        };
+    return window.fullmagFigurePalette();
   }
 
   function fmtNum(v, decimals = 1, unit = "") {
@@ -273,7 +223,7 @@
     header.innerHTML = `
       <div class="fm-doc-fig__title-group">
         <span class="fm-doc-fig__title">Interactive 2D Waveguide Dynamics &amp; Excitation</span>
-        <span class="fm-doc-fig__badge">Live py_sw_de.h5 Data</span>
+        <span class="fm-doc-fig__badge">Recorded py_sw_de.h5 data</span>
       </div>
       <div class="fm-doc-fig__tabs" role="tablist" aria-label="Waveguide figure views">
         <button type="button" class="fm-doc-fig__btn is-active" data-tab="wave">2D m_z(x, y, t)</button>
@@ -319,8 +269,8 @@
     const caption = document.createElement("p");
     caption.className = "fm-doc-fig__caption";
     caption.innerHTML =
-      "<strong>Interactive Figure 1:</strong> Real simulated dynamics from <code>py_sw_de.h5</code>. " +
-      "Scrub or animate the <em>m<sub>z</sub>(x, y, t)</em> wave packet launching from the central <code>sinc</code> antenna and decaying smoothly inside the 200 nm quadratic ABL absorbers, inspect the transverse static internal field <em>B</em><sub>int</sub>(<em>y</em>) (84.1 mT center vs &minus;155 mT edge wells), or verify the 30 GHz rectangular excitation bandwidth.";
+      "<strong>Interactive Figure 1.</strong> The recorded out-of-plane magnetization component <em>m<sub>z</sub>(x, y, t)</em> comes from <code>py_sw_de.h5</code>. " +
+      "Move the time slider to see waves leave the sinc antenna at the centre and decay inside the 200 nm absorbing boundary layers. The field tab shows the static internal field <em>B</em><sub>int</sub>(<em>y</em>), from 84.1 mT at the centre to &minus;155 mT near the edges. The antenna tab shows the 30 GHz excitation band.";
 
     root.append(header, controls, stage, footer, caption);
 
@@ -332,8 +282,8 @@
 
     // Pre-build offscreen snapshot textures on demand
     const offscreenCache = new Map();
-    function getWaveFrameCanvas(idx, dark) {
-      const key = `${idx}:${dark ? "d" : "l"}`;
+    function getWaveFrameCanvas(idx, pal) {
+      const key = `${idx}:${pal.waveNeutral}`;
       if (offscreenCache.has(key)) return offscreenCache.get(key);
       const off = document.createElement("canvas");
       off.width = nx;
@@ -342,9 +292,9 @@
       const img = octx.createImageData(nx, ny);
       const bytes = frames[idx];
       const dst = img.data;
-      const bgR = dark ? 24 : 244;
-      const bgG = dark ? 26 : 246;
-      const bgB = dark ? 40 : 251;
+      octx.fillStyle = pal.waveNeutral;
+      octx.fillRect(0, 0, 1, 1);
+      const [bgR, bgG, bgB] = octx.getImageData(0, 0, 1, 1).data;
       for (let iy = 0; iy < ny; iy += 1) {
         const py = ny - 1 - iy;
         for (let ix = 0; ix < nx; ix += 1) {
@@ -376,8 +326,11 @@
 
     function draw() {
       const pal = themePalette();
-      const cssW = Math.max(320, Math.round(stage.clientWidth || 720));
+      const minWidth = state.tab === "sinc" ? 600 : 260;
+      const cssW = Math.max(minWidth, Math.round(stage.clientWidth || 720));
       const cssH = 290;
+      canvas.style.width = `${cssW}px`;
+      canvas.style.touchAction = "pan-x pan-y";
       const ctx = setupHiDpiCanvas(canvas, cssW, cssH);
       ctx.fillStyle = pal.bg;
       ctx.fillRect(0, 0, cssW, cssH);
@@ -388,13 +341,13 @@
         const ph = cssH - pad.top - pad.bottom;
 
         // Draw wave texture inside strip box (scaled vertically so 200 nm strip is legible)
-        const off = getWaveFrameCanvas(state.frameIdx, pal.dark);
+        const off = getWaveFrameCanvas(state.frameIdx, pal);
         ctx.imageSmoothingEnabled = false;
         ctx.drawImage(off, pad.left, pad.top, pw, ph);
 
         // Shade ABL absorber regions ([-1000, -800] and [800, 1000] nm -> 10% left & right)
         const ablW = pw * 0.1;
-        ctx.fillStyle = pal.dark ? "rgba(250, 179, 135, 0.16)" : "rgba(254, 100, 11, 0.14)";
+        ctx.fillStyle = pal.warmSoft;
         ctx.fillRect(pad.left, pad.top, ablW, ph);
         ctx.fillRect(pad.left + pw - ablW, pad.top, ablW, ph);
 
@@ -426,7 +379,12 @@
         ctx.fillText("ABL X−", pad.left + ablW * 0.5, pad.top - 5);
         ctx.fillText("ABL X+", pad.left + pw - ablW * 0.5, pad.top - 5);
         ctx.fillStyle = pal.mauve;
-        ctx.fillText("sinc Antenna (x = 0, f_c = 30 GHz)", x0, pad.top - 5);
+        if (cssW < 480) {
+          ctx.fillText("sinc antenna", x0, pad.top - 17);
+          ctx.fillText("f_c = 30 GHz", x0, pad.top - 5);
+        } else {
+          ctx.fillText("sinc Antenna (x = 0, f_c = 30 GHz)", x0, pad.top - 5);
+        }
 
         // B_ext arrow (+Y) & propagation arrows (±k_x)
         const bx = pad.left + ablW + 22;
@@ -457,7 +415,9 @@
         ctx.font = `10px ${pal.mono}`;
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
-        for (const xv of [-1000, -800, -400, 0, 400, 800, 1000]) {
+        const xTicks = cssW < 480 ? [-1000, -500, 0, 500, 1000] :
+          [-1000, -800, -400, 0, 400, 800, 1000];
+        for (const xv of xTicks) {
           const px = pad.left + ((xv - xMin) / (xMax - xMin)) * pw;
           ctx.beginPath();
           ctx.moveTo(px, pad.top + ph);
@@ -467,7 +427,8 @@
         }
         ctx.fillStyle = pal.textSec;
         ctx.font = `italic 11px ${pal.serif}`;
-        ctx.fillText("x (nm) — propagation axis k ⊥ B_ext (Damon–Eshbach)", pad.left + pw * 0.5, pad.top + ph + 22);
+        ctx.fillText(cssW < 480 ? "x (nm) — k ⊥ B_ext" :
+          "x (nm) — propagation axis k ⊥ B_ext (Damon–Eshbach)", pad.left + pw * 0.5, pad.top + ph + 22);
 
         ctx.textAlign = "right";
         ctx.textBaseline = "middle";
@@ -509,7 +470,7 @@
 
         // Shade negative internal field edge wells (B_int < 0)
         const y0Px = mapY(0);
-        ctx.fillStyle = pal.dark ? "rgba(243, 139, 168, 0.12)" : "rgba(210, 15, 57, 0.08)";
+        ctx.fillStyle = pal.redSoft;
         ctx.fillRect(pad.left, y0Px, pw, pad.top + ph - y0Px);
 
         // External applied field B_ext = 100 mT reference
@@ -631,7 +592,7 @@
         const rx0 = lx0 + halfW + gap;
         const mapF = (f) => rx0 + (f / 45) * halfW;
         const mapA = (a) => pad.top + (1 - a / 1.15) * ph;
-        ctx.fillStyle = pal.dark ? "rgba(148, 226, 213, 0.18)" : "rgba(23, 146, 153, 0.16)";
+        ctx.fillStyle = pal.tealSoft;
         ctx.fillRect(rx0, mapA(1), mapF(30) - rx0, mapA(0) - mapA(1));
 
         ctx.strokeStyle = pal.teal;
@@ -686,6 +647,7 @@
     header.querySelectorAll("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.tab = btn.dataset.tab;
+        stage.scrollLeft = 0;
         header.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("is-active", b === btn));
         waveControls.style.display = state.tab === "wave" ? "flex" : "none";
         if (state.tab !== "wave") stopPlay();
@@ -849,8 +811,8 @@
     const caption = document.createElement("p");
     caption.className = "fm-doc-fig__caption";
     caption.innerHTML =
-      "<strong>Interactive Figure 2:</strong> GPU-computed <em>S</em>(<em>k<sub>x</sub></em>, <em>f</em>) spectrum from <code>py_sw_de.h5</code> (log dB scale) overlaid with live analytical dispersion curves. " +
-      "Toggle between the <strong>1D infinite-film</strong> model and the <strong>2D finite-width waveguide</strong> model (with Guslienko dipolar pinning, strip-center demagnetizing field, and 5 nm FDM discrete exchange), or drag the width <em>w</em> and field &mu;<sub>0</sub><em>H</em><sub>0</sub> sliders to explore finite-size confinement.";
+      "<strong>Interactive Figure 2.</strong> The GPU Fourier transform of <code>py_sw_de.h5</code> gives the spectral intensity <em>S</em>(<em>k<sub>x</sub></em>, <em>f</em>) in decibels, where <em>k<sub>x</sub></em> is the wave number along the guide and <em>f</em> is frequency. " +
+      "The curves compare an infinite film with a finite-width waveguide, including dipolar pinning, the strip-centre demagnetizing field and exchange on a 5 nm finite-difference grid. Changing width <em>w</em> or bias field &mu;<sub>0</sub><em>H</em><sub>0</sub> updates the analytical curves over the same recorded simulation spectrum.";
 
     root.append(header, controls, stage, footer, caption);
 
@@ -925,7 +887,7 @@
 
     function draw() {
       const pal = themePalette();
-      const cssW = Math.max(320, Math.round(stage.clientWidth || 720));
+      const cssW = Math.max(260, Math.round(stage.clientWidth || 720));
       const cssH = 360;
       const ctx = setupHiDpiCanvas(canvas, cssW, cssH);
       const pad = { left: 54, right: 16, top: 14, bottom: 38 };
@@ -950,6 +912,11 @@
       });
       wgSummary.textContent = `B_demag = ${fmtNum(wg.demag_mT, 1, "mT")} · B_int = ${fmtNum(wg.Hint_mT, 1, "mT")} · w_eff = ${fmtNum(wg.wEffNm, 1, "nm")} · f_c(0) = ${fmtNum(fWg0, 2, "GHz")}`;
 
+      const overlay = {
+        mauve: "#c5a3ff", teal: "#5ee0cc", sky: "#89dceb",
+        red: "#f38388", warm: "#f0b86e", neutral: "#e2e8f0",
+        halo: "rgba(10, 15, 27, 0.88)",
+      };
       // Clip inside plot area
       ctx.save();
       ctx.beginPath();
@@ -967,7 +934,7 @@
       ctx.drawImage(off, sx, sy, sw, sh, pad.left, pad.top, pw, ph);
 
       // Grid
-      const kTicks = niceTicks(kMin, kMax, 7);
+      const kTicks = niceTicks(kMin, kMax, cssW < 480 ? 5 : 7);
       const fTicks = niceTicks(fMin, fMax, 6);
       ctx.strokeStyle = "rgba(255,255,255,0.12)";
       ctx.lineWidth = 1;
@@ -991,13 +958,13 @@
       // Kittel FMR line
       if (state.showKittel && fKittel >= fMin && fKittel <= fMax) {
         const yK = mapY(fKittel);
-        ctx.strokeStyle = pal.halo;
+        ctx.strokeStyle = overlay.halo;
         ctx.lineWidth = 3;
         ctx.beginPath();
         ctx.moveTo(pad.left, yK);
         ctx.lineTo(pad.left + pw, yK);
         ctx.stroke();
-        ctx.strokeStyle = pal.peach;
+        ctx.strokeStyle = overlay.warm;
         ctx.lineWidth = 1.5;
         ctx.setLineDash([6, 4]);
         ctx.beginPath();
@@ -1052,18 +1019,18 @@
         }
       }
 
-      if (state.showBv) strokeCurve(ctx, ptsBv, mapX, mapY, pal.teal, pal.halo, 1.6, [5, 4]);
-      if (state.showInfFilm) strokeCurve(ctx, ptsInf, mapX, mapY, "#e2e8f0", pal.halo, 1.6, [4, 3]);
+      if (state.showBv) strokeCurve(ctx, ptsBv, mapX, mapY, overlay.teal, overlay.halo, 1.6, [5, 4]);
+      if (state.showInfFilm) strokeCurve(ctx, ptsInf, mapX, mapY, overlay.neutral, overlay.halo, 1.6, [4, 3]);
       if (state.showSubbands) {
-        strokeCurve(ctx, ptsN2, mapX, mapY, pal.sky, pal.halo, 1.5, [5, 3]);
-        strokeCurve(ctx, ptsN4, mapX, mapY, pal.red, pal.halo, 1.4, [2, 3]);
+        strokeCurve(ctx, ptsN2, mapX, mapY, overlay.sky, overlay.halo, 1.5, [5, 3]);
+        strokeCurve(ctx, ptsN4, mapX, mapY, overlay.red, overlay.halo, 1.4, [2, 3]);
       }
-      if (state.showWaveguide) strokeCurve(ctx, ptsWg, mapX, mapY, pal.mauve, pal.halo, 2.3, []);
+      if (state.showWaveguide) strokeCurve(ctx, ptsWg, mapX, mapY, overlay.mauve, overlay.halo, 2.3, []);
 
       // Optional SNR-filtered Sim Ridge dots
       if (state.showRidge && Array.isArray(data.ridge_points)) {
-        ctx.fillStyle = pal.peach;
-        ctx.strokeStyle = pal.halo;
+        ctx.fillStyle = overlay.warm;
+        ctx.strokeStyle = overlay.halo;
         ctx.lineWidth = 0.8;
         for (const pt of data.ridge_points) {
           if (pt[0] < kMin || pt[0] > kMax || pt[1] < fMin || pt[1] > fMax) continue;
@@ -1076,14 +1043,14 @@
 
       // Legend overlay
       const leg = [];
-      if (state.showWaveguide) leg.push({ label: `2D Waveguide KS (w=${state.widthNm} nm, n_y=0)`, color: pal.mauve, dash: [] });
-      if (state.showInfFilm) leg.push({ label: `1D ∞ Film KS (DE ⊥ H, ${state.H0mT} mT)`, color: "#e2e8f0", dash: [4, 3] });
+      if (state.showWaveguide) leg.push({ label: cssW < 440 ? "2D waveguide KS (n_y=0)" : `2D Waveguide KS (w=${state.widthNm} nm, n_y=0)`, color: overlay.mauve, dash: [] });
+      if (state.showInfFilm) leg.push({ label: cssW < 440 ? "1D film KS (DE ⊥ H)" : `1D ∞ Film KS (DE ⊥ H, ${state.H0mT} mT)`, color: overlay.neutral, dash: [4, 3] });
       if (state.showSubbands) {
-        leg.push({ label: "Waveguide n_y=2 (m=3)", color: pal.sky, dash: [5, 3] });
-        leg.push({ label: "Waveguide n_y=4 (m=5)", color: pal.red, dash: [2, 3] });
+        leg.push({ label: "Waveguide n_y=2 (m=3)", color: overlay.sky, dash: [5, 3] });
+        leg.push({ label: "Waveguide n_y=4 (m=5)", color: overlay.red, dash: [2, 3] });
       }
-      if (state.showBv) leg.push({ label: "1D ∞ Film BV ∥ H", color: pal.teal, dash: [5, 4] });
-      if (state.showKittel) leg.push({ label: `Kittel f₀ = ${fmtNum(fKittel, 2, "GHz")}`, color: pal.peach, dash: [5, 3] });
+      if (state.showBv) leg.push({ label: "1D ∞ Film BV ∥ H", color: overlay.teal, dash: [5, 4] });
+      if (state.showKittel) leg.push({ label: `Kittel f₀ = ${fmtNum(fKittel, 2, "GHz")}`, color: overlay.warm, dash: [5, 3] });
 
       if (leg.length > 0) {
         ctx.font = `10px ${pal.font}`;
@@ -1104,8 +1071,8 @@
           ctx.lineTo(pad.left + 30, ly);
           ctx.stroke();
           ctx.setLineDash([]);
-          ctx.fillStyle = "#e2e8f0";
-          ctx.fillText(leg[i].label, pad.left + 35, ly);
+          ctx.fillStyle = overlay.neutral;
+          ctx.fillText(leg[i].label, pad.left + 35, ly, Math.max(10, bw - 30));
         }
       }
 
@@ -1306,7 +1273,7 @@
     header.innerHTML = `
       <div class="fm-doc-fig__title-group">
         <span class="fm-doc-fig__title">Interactive 3D Dispersion Surface f(k_z, k_y)</span>
-        <span class="fm-doc-fig__badge">Rotatable 3D + 1D Sim Ridge</span>
+        <span class="fm-doc-fig__badge">Analytical surface + simulated ridge</span>
       </div>
       <div class="fm-doc-fig__tabs">
         <button type="button" class="fm-doc-fig__btn" data-regime="dipolar">Dipolar DE/BV</button>
@@ -1357,7 +1324,8 @@
     const caption = document.createElement("p");
     caption.className = "fm-doc-fig__caption";
     caption.innerHTML =
-      "<strong>Interactive Figure 3:</strong> Interactive 3D Kalinikos–Slavin dispersion surface <em>f</em>(<em>k<sub>z</sub></em>, <em>k<sub>y</sub></em>) for Permalloy (<em>d</em> = 5 nm, &mu;<sub>0</sub><em>H</em><sub>0</sub> = 100 mT) with full scientific 3D axes, back-wall grid, orientation triad, frequency colorbar, and the live overlaid 1D Damon–Eshbach ridge from <code>py_sw_de.h5</code> (orange markers). Switch to <strong>Dipolar DE/BV</strong> to inspect the anisotropic dipolar saddle and hyperbolic caustics.";
+      "<strong>Interactive Figure 3.</strong> The Kalinikos–Slavin surface gives the spin-wave frequency <em>f</em> as a function of the two in-plane wave-vector components <em>k<sub>z</sub></em> and <em>k<sub>y</sub></em> for a 5 nm Permalloy film. " +
+      "The in-plane presets use a 100 mT bias field. Rotate the plot or choose an iso-frequency contour to examine the dependence on direction. Orange markers indicate the Damon–Eshbach dispersion ridge extracted from the recorded <code>py_sw_de.h5</code> simulation.";
 
     root.append(header, controls, stage, footer, caption);
 
@@ -1467,7 +1435,7 @@
 
     function draw() {
       const pal = themePalette();
-      const cssW = Math.max(320, Math.round(stage.clientWidth || 720));
+      const cssW = Math.max(260, Math.round(stage.clientWidth || 720));
       const cssH = 420;
       const ctx = setupHiDpiCanvas(canvas, cssW, cssH);
       const surf = getSurface();
@@ -1707,7 +1675,7 @@
           // Draw evenly spaced bead markers so individual points stay luminous without occluding neighbors
           const stride = Math.max(1, Math.round(ridgeProjected.length / 26));
           ctx.fillStyle = pal.peach;
-          ctx.strokeStyle = pal.dark ? "#11111b" : "#ffffff";
+          ctx.strokeStyle = pal.bg;
           ctx.lineWidth = 1.0;
           for (let i = 0; i < ridgeProjected.length; i += stride) {
             const p = ridgeProjected[i];
@@ -1838,8 +1806,10 @@
         );
 
         // Top-left Telemetry Card (measure each line in its exact font so nothing overflows!)
-        const t1 = `Kalinikos–Slavin · Py d=5 nm · μ₀H₀=${H0mT} mT`;
-        const t2 = `Az ${Math.round(state.az)}° · El ${Math.round(state.el)}° · k_z ∈ [${fmtNum(-kzMax, 0)}, ${fmtNum(kzMax, 0)}] rad/μm`;
+        const t1 = cssW < 480 ? `Py 5 nm · μ₀H₀=${H0mT} mT` :
+          `Kalinikos–Slavin · Py d=5 nm · μ₀H₀=${H0mT} mT`;
+        const t2 = cssW < 480 ? `Az ${Math.round(state.az)}° · El ${Math.round(state.el)}°` :
+          `Az ${Math.round(state.az)}° · El ${Math.round(state.el)}° · k_z ∈ [${fmtNum(-kzMax, 0)}, ${fmtNum(kzMax, 0)}] rad/μm`;
         ctx.font = `600 10px ${pal.font}`;
         const w1 = ctx.measureText(t1).width;
         ctx.font = `10px ${pal.mono}`;
@@ -1850,10 +1820,10 @@
         ctx.textBaseline = "top";
         ctx.font = `600 10px ${pal.font}`;
         ctx.fillStyle = pal.text;
-        ctx.fillText(t1, 18, 15);
+        ctx.fillText(t1, 18, 15, tw - 16);
         ctx.fillStyle = pal.muted;
         ctx.font = `10px ${pal.mono}`;
-        ctx.fillText(t2, 18, 30);
+        ctx.fillText(t2, 18, 30, tw - 16);
 
         // Top-right H_0 slab gizmo
         const gs = 66;
@@ -2059,7 +2029,13 @@
     });
     mo.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-theme", "class"],
+      attributeFilter: ["data-theme", "data-fullmag-embedded"],
+    });
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+      for (const fn of redrawers) fn();
+    });
+    document.fonts?.ready.then(() => {
+      for (const fn of redrawers) fn();
     });
   }
 

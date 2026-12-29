@@ -109,6 +109,37 @@ pub(crate) fn validate_fem_bdmm_spectrum(
             orders.push((n, g.map(|v| v * f64::from(sign))));
         }
     }
+    let required_order_len = orders.len();
+    let rank = reciprocal.len();
+    let range = |axis: usize| -> std::ops::RangeInclusive<i32> {
+        if axis < rank {
+            -2..=2
+        } else {
+            0..=0
+        }
+    };
+    for n0 in range(0) {
+        for n1 in range(1) {
+            for n2 in range(2) {
+                let n = [n0, n1, n2];
+                let l1 = n0.abs() + n1.abs() + n2.abs();
+                if l1 <= 1 || l1 > 2 {
+                    continue;
+                }
+                let mut g_vec = [0.0; 3];
+                for (axis, &order) in n.iter().enumerate().take(rank) {
+                    if order != 0 {
+                        let basis = reciprocal[axis];
+                        for comp in 0..3 {
+                            g_vec[comp] += f64::from(order) * basis[comp];
+                        }
+                    }
+                }
+                orders.push((n, g_vec));
+            }
+        }
+    }
+    let full_order_len = orders.len();
     let published = payload["samples"].as_array().ok_or_else(invalid)?;
     if published.len() != samples.len() || published.is_empty() {
         return Err(invalid());
@@ -130,10 +161,10 @@ pub(crate) fn validate_fem_bdmm_spectrum(
                 return Err(invalid());
             }
             let harmonics = mode["bloch_harmonics"].as_array().ok_or_else(invalid)?;
-            if harmonics.len() != orders.len() {
+            if harmonics.len() != required_order_len && harmonics.len() != full_order_len {
                 return Err(invalid());
             }
-            for (harmonic, (n, g)) in harmonics.iter().zip(&orders) {
+            for (harmonic, (n, g)) in harmonics.iter().zip(&orders[..harmonics.len()]) {
                 let actual_n: [i32; 3] = serde_json::from_value(harmonic["orders"].clone())?;
                 let actual_k: [f64; 3] = serde_json::from_value(harmonic["k_rad_per_m"].clone())?;
                 let weights: [f64; 3] = serde_json::from_value(harmonic["weights_xyz"].clone())?;
@@ -291,6 +322,13 @@ mod tests {
             "solver_id": "slepc_multi_shift_invert_production_cpu_dense",
             "bdmm": header, "samples": [sample]});
         validate_fem_bdmm_spectrum(&spectrum, &header, &[q], true).unwrap();
+        let mut expanded = spectrum.clone();
+        let expanded_harmonics = expanded["samples"][0]["modes"][0]["bloch_harmonics"]
+            .as_array_mut()
+            .unwrap();
+        expanded_harmonics.push(json!({"orders": [-2,0,0], "k_rad_per_m": [q[0]-2.0*g,0.0,0.0], "weights_xyz": [0.0,0.05,0.0]}));
+        expanded_harmonics.push(json!({"orders": [2,0,0], "k_rad_per_m": [q[0]+2.0*g,0.0,0.0], "weights_xyz": [0.0,0.05,0.0]}));
+        validate_fem_bdmm_spectrum(&expanded, &header, &[q], true).unwrap();
         let mut wrong = spectrum.clone();
         wrong["bdmm"]["translations_m"][0][0] = json!(3e-7);
         assert!(validate_fem_bdmm_spectrum(&wrong, &header, &[q], true).is_err());

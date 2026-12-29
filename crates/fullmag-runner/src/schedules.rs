@@ -191,6 +191,57 @@ pub(crate) fn autosave_time_tolerance(period_s: f64) -> f64 {
     (period_s.abs() * 1e-9).max(OUTPUT_TIME_TOLERANCE)
 }
 
+/// The duration may be positive but too small to increment a resumed clock.
+pub(crate) fn mechanical_stage_end(
+    start: f64,
+    duration: f64,
+    relaxation: bool,
+) -> Result<f64, RunError> {
+    // Existing relaxation plans may stop on convergence or a maximum step count.
+    if relaxation && duration == f64::INFINITY && start.is_finite() {
+        return Ok(duration);
+    }
+    let end = start + duration;
+    if !end.is_finite() || duration < 0.0 || (duration > 0.0 && end <= start) {
+        return Err(RunError {
+            message: format!("invalid mechanical duration {duration} s at {start} s"),
+        });
+    }
+    Ok(end)
+}
+
+/// The integer counter is local to one uninterrupted run of equal accepted
+/// steps. An event or a restored time starts a new segment, independent of
+/// the execution counter and of the periodic output cursor.
+#[derive(Default)]
+pub(crate) struct MechanicalGrid {
+    origin: f64,
+    dt: f64,
+    steps: u64,
+}
+
+impl MechanicalGrid {
+    pub(crate) fn advance(&mut self, time: f64, dt: f64, reported: f64, end: f64) -> f64 {
+        if reported == end || reported != time + dt {
+            *self = Self::default();
+            return reported;
+        }
+        if self.dt != dt || time != (self.steps as f64).mul_add(dt, self.origin) {
+            self.origin = time;
+            self.dt = dt;
+            self.steps = 0;
+        }
+        self.steps += 1;
+        let anchored = (self.steps as f64).mul_add(dt, self.origin);
+        if anchored > time && anchored.is_finite() {
+            anchored.min(end)
+        } else {
+            *self = Self::default();
+            reported
+        }
+    }
+}
+
 /// A femtosecond can be a complete elastic stage. Never use an output
 /// scheduling tolerance to decide whether to integrate the final interval.
 pub(crate) fn next_elastic_step(
@@ -202,7 +253,7 @@ pub(crate) fn next_elastic_step(
     if remaining <= 0.0 {
         return Ok(None);
     }
-    let rounding = (64.0 * f64::EPSILON * end.abs().max(time.abs())).min(1e-9 * nominal);
+    let rounding = mechanical_roundoff(time, end, nominal);
     // Keep an exact nominal step below the subcycling cap even when subtracting
     // two timestamps yields an interval one ulp larger than the cap.
     let dt = remaining.min(nominal);
@@ -215,46 +266,210 @@ pub(crate) fn next_elastic_step(
     Ok(Some((dt, next_time)))
 }
 
+fn mechanical_roundoff(time: f64, end: f64, interval: f64) -> f64 {
+    (64.0 * f64::EPSILON * time.abs().max(end.abs())).min(1e-9 * interval)
+}
+
+/// An integrator can return its own accepted timestamp. Check for progress
+/// before rounding its endpoint, even for durations far below the initial dt.
+pub(crate) fn accepted_mechanical_time(
+    previous: f64,
+    reported: f64,
+    accepted_dt: f64,
+    end: f64,
+) -> Result<f64, RunError> {
+    if !previous.is_finite() || !reported.is_finite() || reported <= previous
+        || !accepted_dt.is_finite() || accepted_dt <= 0.0 || end.is_nan() || end <= previous
+    {
+        return Err(RunError {
+            message: format!(
+                "invalid accepted mechanical clock {previous} -> {reported} s (dt {accepted_dt} s, end {end} s)"
+            ),
+        });
+    }
+    if (reported - end).abs() <= mechanical_roundoff(reported, end, accepted_dt) {
+        return Ok(end);
+    }
+    if reported > end {
+        return Err(RunError {
+            message: format!("accepted mechanical time {reported} s exceeds the requested end {end} s"),
+        });
+    }
+    Ok(reported)
+}
+
 pub(crate) fn elastic_due_through(time: f64, period: f64) -> f64 {
-    time + (64.0 * f64::EPSILON * time.abs()).min(1e-9 * period)
+    time + mechanical_roundoff(time, time, period)
 }
 
-pub(crate) fn mechanical_due_through(time_s: f64) -> f64 {
-    time_s + 1e-15 * time_s.abs().max(1.0)
+/// Only RK45 may attempt a positive subminimum interval at a physical
+/// stage end. An interior forcing event must never be crossed by rounding
+/// a clipped step back up to the controller minimum.
+pub(crate) fn check_mechanical_interval(
+    plan: &fullmag_ir::FdmPlanIR,
+    time: f64,
+    dt: f64,
+    at_stage_end: bool,
+) -> Result<(), RunError> {
+    let Some(policy) = &plan.adaptive_timestep else { return Ok(()) };
+    let rk45 = plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45);
+    if dt < policy.dt_min && !(rk45 && at_stage_end) {
+        let method = if rk45 { "RK45" } else { "RK23" };
+        return Err(RunError {
+            message: format!(
+                "mechanical {method} interval {dt} s is below dt_min {} s at {time} s",
+                policy.dt_min,
+            ),
+        });
+    }
+    Ok(())
 }
 
-/// Clock used by a field producer to admit a sample and advance its next deadline.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Finite coupled stages use the same clipping as pure mechanics. An unbounded
+/// relaxation still needs a finite, strictly advancing trial at every iteration.
+pub(crate) fn next_coupled_step(
+    time: f64,
+    end: f64,
+    nominal: f64,
+) -> Result<Option<(f64, f64)>, RunError> {
+    if end == f64::INFINITY {
+        let next = mechanical_stage_end(time, nominal, false)?;
+        if nominal <= 0.0 {
+            return Err(RunError { message: "non-positive coupled relaxation step".into() });
+        }
+        Ok(Some((nominal, next)))
+    } else {
+        next_elastic_step(time, end, nominal)
+    }
+}
+
+/// A rejected partial endpoint must never expand to dt_min on retry.
+pub(crate) fn reduced_mechanical_step(
+    time: f64,
+    rejected_dt: f64,
+    retry_dt: f64,
+) -> Result<(f64, f64), RunError> {
+    let next_time = time + retry_dt;
+    if !next_time.is_finite() || next_time <= time || retry_dt >= rejected_dt {
+        return Err(RunError {
+            message: format!(
+                "rejected coupled step {rejected_dt} s cannot be reduced to {retry_dt} s at {time} s"
+            ),
+        });
+    }
+    Ok((retry_dt, next_time))
+}
+
+/// Return the first future deadline without walking through skipped periods.
+/// At a large resumed time one period may be smaller than the clock resolution.
+pub(crate) fn deadline_after(next: f64, period: f64, through: f64) -> f64 {
+    if period <= 0.0 {
+        return f64::INFINITY;
+    }
+    let intervals = ((through - next) / period).floor();
+    let candidate = (intervals + 1.0).mul_add(period, next);
+    if candidate.is_finite() && candidate > through {
+        return candidate;
+    }
+    // A quotient just below an integral number of periods can round down by one.
+    if candidate.is_finite() && candidate + period > through {
+        return candidate + period;
+    }
+    through.next_up()
+}
+
+/// Producers and stage autosave must admit the same accepted states.
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum FieldScheduleClock {
     Solver,
-    CpuMechanics,
-    PureMechanics,
+    Mechanics(f64),
 }
 
 impl FieldScheduleClock {
+    pub(crate) fn for_mechanics(active: bool) -> Self {
+        if active { Self::Mechanics(0.0) } else { Self::Solver }
+    }
+
+    pub(crate) fn at_origin(self, origin_s: f64) -> Self {
+        match self {
+            Self::Solver => Self::Solver,
+            Self::Mechanics(_) => Self::Mechanics(origin_s),
+        }
+    }
+
+    pub(crate) fn is_mechanical(self) -> bool {
+        matches!(self, Self::Mechanics(_))
+    }
+
+    pub(crate) fn for_fdm(plan: &fullmag_ir::FdmPlanIR) -> Self {
+        // Both the legacy uniform and the material-resolved prescribed loads
+        // change magnetic observables even without evolving the displacement.
+        Self::for_mechanics(plan.elastodynamics.is_some() || plan.mel_uniform_strain.is_some())
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    pub(crate) fn for_fem(plan: &fullmag_ir::FemPlanIR) -> Self {
+        Self::for_mechanics(
+            plan.relaxation.is_none() && (plan.mechanics.is_some() || plan.magnetoelastic.is_some()),
+        ).at_origin(plan.time_stage.start_time_s)
+    }
+
+    pub(crate) fn output_due(self, schedule: &OutputSchedule, time_s: f64) -> bool {
+        match self {
+            Self::Solver => is_due(time_s, schedule.next_time),
+            Self::Mechanics(_) => elastic_due_through(time_s, schedule.every_seconds) >= schedule.next_time,
+        }
+    }
+
+    pub(crate) fn advance_outputs(self, schedules: &mut [OutputSchedule], time_s: f64) {
+        if self == Self::Solver {
+            advance_due_schedules(schedules, time_s);
+            return;
+        }
+        for schedule in schedules {
+            if self.advance_autosave_if_due(&mut schedule.next_time, schedule.every_seconds, time_s) {
+                schedule.last_sampled_time = Some(time_s);
+            }
+        }
+    }
+
+    pub(crate) fn due_through(self, time_s: f64, period_s: f64) -> f64 {
+        match self {
+            Self::Solver => time_s + autosave_time_tolerance(period_s),
+            Self::Mechanics(_) => elastic_due_through(time_s, period_s),
+        }
+    }
+
+    pub(crate) fn next_deadline(self, cursor: f64, period: f64, through: f64) -> f64 {
+        let Self::Mechanics(origin) = self else {
+            return deadline_after(cursor, period, through);
+        };
+        if period <= 0.0 {
+            return f64::INFINITY;
+        }
+        let intervals = ((through - origin) / period).floor();
+        // Division can round across an integral quotient in either direction.
+        // Each candidate is relative to the original grid, even after coalescing.
+        for n in [intervals, intervals + 1.0, intervals + 2.0] {
+            let at = n.mul_add(period, origin);
+            if at.is_finite() && at > through {
+                return at;
+            }
+        }
+        through.next_up()
+    }
+
     pub(crate) fn advance_autosave_if_due(
         self,
         next: &mut f64,
         period_s: f64,
         time_s: f64,
-        first_sample: bool,
     ) -> bool {
-        let through = match self {
-            Self::Solver => time_s + autosave_time_tolerance(period_s),
-            Self::CpuMechanics => mechanical_due_through(time_s),
-            Self::PureMechanics => elastic_due_through(time_s, period_s),
-        };
+        let through = self.due_through(time_s, period_s);
         if through < *next {
             return false;
         }
-        // Mechanical producers anchor the first periodic deadline to the initialized state.
-        let initial_mechanical = self != Self::Solver && first_sample && time_s == *next;
-        *next += period_s;
-        if !initial_mechanical {
-            while *next <= through {
-                *next += period_s;
-            }
-        }
+        *next = self.next_deadline(*next, period_s, through);
         true
     }
 }
@@ -269,12 +484,19 @@ pub(crate) fn same_time(lhs: f64, rhs: f64) -> bool {
 
 pub(crate) fn advance_due_schedules(schedules: &mut [OutputSchedule], current_time: f64) {
     for schedule in schedules {
-        let mut advanced = false;
-        while is_due(current_time, schedule.next_time) {
-            schedule.next_time += schedule.every_seconds;
-            advanced = true;
-        }
-        if advanced {
+        if is_due(current_time, schedule.next_time) {
+            // A resumed cursor can lag the stage by trillions of periods.
+            // Retain the ordinary single addition on an uninterrupted grid.
+            let next = schedule.next_time + schedule.every_seconds;
+            schedule.next_time = if is_due(current_time, next) {
+                deadline_after(
+                    schedule.next_time,
+                    schedule.every_seconds,
+                    current_time + OUTPUT_TIME_TOLERANCE,
+                )
+            } else {
+                next
+            };
             schedule.last_sampled_time = Some(current_time);
         }
     }
@@ -328,30 +550,179 @@ mod tests {
     }
 
     #[test]
-    fn mechanical_field_clocks_preserve_initial_and_distinct_catch_up_rules() {
+    fn mechanical_field_clock_rejects_early_samples_on_resumed_runs() {
         let origin = 5e-12;
         let period = 10e-12;
-        let early = origin + period - 0.5e-15;
-        let mut cpu = origin;
-        let mut native = origin;
-        for (next, clock) in [
-            (&mut cpu, FieldScheduleClock::CpuMechanics),
-            (&mut native, FieldScheduleClock::PureMechanics),
-        ] {
-            assert!(clock.advance_autosave_if_due(next, period, origin, true));
-            assert_eq!(*next, origin + period);
-        }
-        assert!(FieldScheduleClock::CpuMechanics.advance_autosave_if_due(&mut cpu, period, early, false));
-        assert!(!FieldScheduleClock::PureMechanics.advance_autosave_if_due(&mut native, period, early, false));
-        assert!(FieldScheduleClock::PureMechanics.advance_autosave_if_due(&mut native, period, origin + period, false));
-        assert_eq!(cpu, native);
+        let mut next = origin;
+        let clock = FieldScheduleClock::Mechanics(origin);
+        assert!(clock.advance_autosave_if_due(&mut next, period, origin));
+        assert_eq!(next, origin + period);
+        assert!(!clock.advance_autosave_if_due(&mut next, period, origin + period - 0.5e-15));
+        assert!(clock.advance_autosave_if_due(&mut next, period, origin + period));
+        assert_eq!(next, 2.0_f64.mul_add(period, origin));
+    }
 
-        let sub_fs = 0.25e-15;
-        let mut next = 0.0;
-        assert!(FieldScheduleClock::PureMechanics.advance_autosave_if_due(&mut next, sub_fs, 0.0, true));
-        assert_eq!(next, sub_fs);
-        assert!(FieldScheduleClock::PureMechanics.advance_autosave_if_due(&mut next, sub_fs, sub_fs, false));
-        assert_eq!(next, 2.0 * sub_fs);
+    #[test]
+    fn coupled_fdm_segment_preserves_clipped_steps_and_the_restored_cursor() {
+        for (dt, steps) in [(1.2e-12_f64, 850_u64), (0.6e-12, 2_900), (3.75e-14, 2_900)] {
+            let origin = 2.25 * dt;
+            let period = 4.0 * dt;
+            let clock = FieldScheduleClock::Mechanics(origin);
+            let mut grid = MechanicalGrid::default();
+            let mut time = 2.0 * dt;
+            let end = (steps as f64).mul_add(dt, origin);
+            let clipped = origin - time;
+            time = grid.advance(time, clipped, time + clipped, end);
+            assert_eq!(time, origin);
+            let mut next = origin;
+            for step in 0..=steps {
+                let due = clock.advance_autosave_if_due(&mut next, period, time);
+                assert_eq!(due, step % 4 == 0, "sample at {step} of {steps}");
+                if step == steps {
+                    break;
+                }
+                if step == 601 {
+                    // Simulate restoring an older clock just outside the original lattice.
+                    time = time.next_down();
+                    grid = MechanicalGrid::default();
+                    assert!(next > time);
+                }
+                let (h, target) = next_elastic_step(time, end, dt).unwrap().unwrap();
+                assert!(h > 0.0);
+                time = grid.advance(time, h, target, end);
+            }
+            assert_eq!(time, end);
+            assert!(next_elastic_step(time, end, dt).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn coupled_fdm_long_fixed_grid_ends_on_the_requested_update() {
+        for (dt, end, steps) in [
+            (1.2e-12, 1.02e-9, 850_u64),
+            (0.6e-12, 1.74e-9, 2_900),
+            (1.0e-14, 1.0e-9, 100_000),
+        ] {
+            let mut t = 0.0;
+            let mut grid = MechanicalGrid::default();
+            for step in 0..steps {
+                let (h, next) = next_elastic_step(t, end, dt).unwrap().unwrap();
+                assert!(h > 0.0 && h <= dt && next > t, "step {step}");
+                t = grid.advance(t, h, next, end);
+            }
+            assert_eq!(t, end, "unexpected final interval after {steps} steps");
+            assert!(next_elastic_step(t, end, dt).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn coupled_fdm_long_periodic_grid_keeps_the_stage_origin() {
+        let period = 4.8e-12_f64;
+        let edge = 3.0 * period;
+        // The quotient of the preceding float and the period rounds to 3.
+        let before = edge.next_down();
+        assert_eq!(FieldScheduleClock::Mechanics(0.0).next_deadline(0.0, period, before), edge);
+        assert_eq!(FieldScheduleClock::Solver.next_deadline(0.0, period, before), 4.0 * period);
+        for (origin, period) in [(0.0, 4.8e-12), (1.0e-9, 6.0e-12), (0.0, 6e-22)] {
+            let clock = FieldScheduleClock::Mechanics(origin);
+            let mut next = origin;
+            for n in 0..20_000 {
+                let time = (n as f64).mul_add(period, origin);
+                assert!(clock.advance_autosave_if_due(&mut next, period, time), "missed {n}");
+                assert!(!clock.advance_autosave_if_due(&mut next, period, time));
+                assert_eq!(next, ((n + 1) as f64).mul_add(period, origin), "deadline {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn coupled_fdm_clock_retains_short_deadlines_and_rejects_early_fields() {
+        let clock = FieldScheduleClock::Mechanics(0.0);
+        for period in [2.0e-22, 1.0e-15, 1.0e-11] {
+            let mut next = 0.0;
+            assert!(clock.advance_autosave_if_due(&mut next, period, 0.0));
+            assert_eq!(next, period);
+            assert!(!clock.advance_autosave_if_due(&mut next, period, 0.75 * period));
+            assert!(clock.advance_autosave_if_due(&mut next, period, period));
+            assert_eq!(next, 2.0 * period);
+            assert!(!clock.advance_autosave_if_due(&mut next, period, period));
+            assert!(clock.advance_autosave_if_due(&mut next, period, 3.5 * period));
+            assert_eq!(next, 4.0 * period);
+        }
+        // A restart time can exceed the period by more than 2^53.
+        assert!(deadline_after(1.0, 1e-22, 1.0) > 1.0);
+    }
+
+    #[test]
+    fn coupled_fdm_outputs_follow_their_own_periods_after_coalescing() {
+        let dt = 1e-22;
+        let clock = FieldScheduleClock::Mechanics(0.0);
+        let mut schedules = [2.0 * dt, 3.0 * dt].map(|period| OutputSchedule {
+            name: "m".into(),
+            every_seconds: period,
+            next_time: 0.0,
+            last_sampled_time: None,
+        });
+        for (i, expected) in [(0, [true, true]), (1, [false, false]), (2, [true, false]),
+                              (3, [false, true]), (10, [true, true]), (11, [false, false]),
+                              (12, [true, true])] {
+            let time = i as f64 * dt;
+            assert_eq!(schedules.each_ref().map(|s| clock.output_due(s, time)), expected);
+            clock.advance_outputs(&mut schedules, time);
+            assert!(schedules.iter().all(|s| !clock.output_due(s, time)));
+        }
+        // This would require 10^15 iterations with a period-at-a-time catch-up loop.
+        let through = 1.0e-7;
+        let next = deadline_after(0.0, dt, through);
+        assert!(next > through && next - through <= 1.25 * dt);
+
+        let start = 1.0e-9_f64;
+        let period = start.next_up() - start;
+        let mut resumed = [OutputSchedule {
+            name: "m".into(),
+            every_seconds: period,
+            next_time: 0.0,
+            last_sampled_time: None,
+        }];
+        advance_due_schedules(&mut resumed, start);
+        assert_eq!(resumed[0].last_sampled_time, Some(start));
+        assert_eq!(resumed[0].next_time, (start + OUTPUT_TIME_TOLERANCE).next_up());
+        advance_due_schedules(&mut resumed, start);
+        assert_eq!(resumed[0].next_time, (start + OUTPUT_TIME_TOLERANCE).next_up());
+    }
+
+    #[test]
+    fn coupled_fdm_roundoff_applies_only_to_an_accepted_advance() {
+        let dt = 1.0e-22_f64;
+        assert_eq!(accepted_mechanical_time(0.0, dt, dt, dt.next_up()).unwrap(), dt.next_up());
+        assert_eq!(accepted_mechanical_time(0.0, dt, dt, dt.next_down()).unwrap(), dt.next_down());
+        assert!(accepted_mechanical_time(0.0, 0.0, dt, dt).is_err());
+        assert!(accepted_mechanical_time(0.0, dt, 0.0, dt).is_err());
+        assert!(accepted_mechanical_time(0.0, 2.0 * dt, dt, dt).is_err());
+        assert_eq!(accepted_mechanical_time(0.0, dt, dt, f64::INFINITY).unwrap(), dt);
+        // Being just one ulp shy of the end is significant on a large clock.
+        let t = 1.0_f64;
+        let h = t.next_up() - t;
+        assert_eq!(accepted_mechanical_time(t, t + h, h, t + 2.0 * h).unwrap(), t + h);
+    }
+
+    #[test]
+    fn coupled_fdm_step_never_grows_or_skips_a_short_interval_on_retry() {
+        let dt = 1.0e-22;
+        assert_eq!(mechanical_stage_end(0.0, dt, false).unwrap(), dt);
+        assert_eq!(mechanical_stage_end(1.0, 0.0, false).unwrap(), 1.0);
+        assert!(mechanical_stage_end(1.0, dt, false).is_err());
+        assert!(mechanical_stage_end(0.0, f64::INFINITY, false).is_err());
+        let unbounded = mechanical_stage_end(0.0, f64::INFINITY, true).unwrap();
+        assert_eq!(next_coupled_step(0.0, unbounded, dt).unwrap(), Some((dt, dt)));
+        assert!(next_coupled_step(1.0, unbounded, dt).is_err());
+        assert_eq!(next_elastic_step(0.0, dt, dt).unwrap(), Some((dt, dt)));
+        let (smaller, endpoint) = reduced_mechanical_step(0.0, dt, 0.5 * dt).unwrap();
+        assert_eq!((smaller, endpoint), (0.5 * dt, 0.5 * dt));
+        assert_eq!(next_elastic_step(endpoint, dt, dt).unwrap(), Some((smaller, dt)));
+        assert!(reduced_mechanical_step(endpoint, smaller, dt).is_err());
+        assert!(reduced_mechanical_step(endpoint, smaller, smaller).is_err());
+        assert!(reduced_mechanical_step(1.0, 1e-15, dt).is_err());
     }
 
     #[test]
@@ -373,8 +744,8 @@ mod tests {
         let mut next = 0.0;
         for i in 0..=4 {
             let time = i as f64 * short;
-            assert!(FieldScheduleClock::PureMechanics.advance_autosave_if_due(
-                &mut next, short, time, i == 0,
+            assert!(FieldScheduleClock::Mechanics(0.0).advance_autosave_if_due(
+                &mut next, short, time,
             ));
             assert!(next > time && next <= time + 1.01 * short);
         }

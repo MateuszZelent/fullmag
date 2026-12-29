@@ -1,11 +1,11 @@
 # FEM GPU. Direct sparse frequency-domain driven response (cuDSS)
 
-Status `implemented / VRAM-guarded / qualified on RTX 4080 SUPER` (see [2026-11-26-fem-pgbb-kernels-dr-ab.md](../audits/2026-11-26-fem-pgbb-kernels-dr-ab.md)). Branch
-`codex/fem-pgbb-kernels-dr-20261126`. The realization is governed by the public solver method policy
+Status `implemented / VRAM-guarded / qualified on RTX 4080 SUPER` (see [2026-11-26-fem-pgbb-kernels-dr-ab.md](../audits/2026-11-26-fem-pgbb-kernels-dr-ab.md) and [2026-12-20-frequency-driven-solver-audit.md](../audits/2026-12-20-frequency-driven-solver-audit.md)). The realization is governed by the public solver method policy
 `FrequencyResponseSolverPolicy.method` (`"auto"`, `"gpu_sparse_direct"`, `"gpu_operator_host_krylov"`, default `"auto"`),
-delivered to the native frequency-domain solver via `fullmag_fem_frequency_domain_gpu_direct_options` and
-`fullmag_fem_frequency_domain_solve_driven_response_v14`, paired with one-time CSR demag operator export through
-`fullmag_fem_backend_export_demag_poisson_sparse_blocks`.
+delivered to the native frequency-domain solver via `fullmag_fem_frequency_domain_gpu_direct_options`,
+`fullmag_fem_frequency_domain_linearization_physics_v1`, and
+`fullmag_fem_frequency_domain_solve_driven_response_v15` (with ABI v14 retained for backward compatibility), paired with
+one-time CSR demag operator export through `fullmag_fem_backend_export_demag_poisson_sparse_blocks`.
 
 (problem-statement)=
 ## Scope
@@ -48,13 +48,19 @@ K_{qq} + \sigma_{\mathrm{conv}}\,\mathrm{i}\omega_k M_{qq} & K_{q\phi} \\
 \begin{bmatrix} f \\ 0 \end{bmatrix}
 ```
 
-Here $K_{qq}$ assembles the real linearized exchange, Zeeman, uniaxial anisotropy, and interfacial/bulk DMI stiffness
-blocks, $M_{qq}$ is the $2 \times 2$-block-diagonal precession and Gilbert damping mass matrix (with $M_{00} = M_{11} = \alpha$,
-$M_{01} = -1$, $M_{10} = +1$ at each magnetic node), $P$ is the boundary-conditioned (or periodic-reduced) FEM
+Here $K_{qq} = -A_{qq}$ assembles the negated linearized tangent LLG torque operator (exact P1 FEM exchange scaled by
+$1/(\mu_0 M_s V)$, Zeeman, static equilibrium restoring field $-\mathbf{m}_0\cdot\mathbf{H}_{\mathrm{eff},0}$,
+uniaxial anisotropy including $-H_k(\mathbf{u}\cdot\mathbf{m}_0)^2 I$, and interfacial/bulk DMI), $M_{qq}$ is the
+$2 \times 2$-block-diagonal implicit LLG precession and Gilbert damping mass matrix (with $M_{00} = M_{11} = 1$,
+$M_{01} = +\alpha$, $M_{10} = -\alpha$ in the local $(e_1, e_2)$ basis so
+$(K_{qq} + \sigma_{\mathrm{conv}}\,\mathrm{i}\omega_k M_{qq})q + K_{q\phi}\delta\phi = f$ matches the causal implicit
+LLG equation $\mathrm{i}\sigma_{\mathrm{conv}}\omega_k(1 + \alpha\mathbf{m}_0\times)\delta\mathbf{m} + \gamma_0\mathbf{m}_0\times\delta\mathbf{H}_{\mathrm{eff}} = -\gamma_0\mathbf{m}_0\times\mathbf{h}_{\mathrm{rf}}$),
+$P$ is the boundary-conditioned (or periodic-reduced) FEM
 Poisson stiffness matrix, $R_{\phi q} = R_{\phi m} E_{\mathrm{lift}}$ maps tangent magnetization perturbations to the
-Poisson right-hand side with all essential Dirichlet rows (`ess_tdofs`) explicitly zeroed, and
-$K_{q\phi} = R_{\gamma_0} E_{\mathrm{lift}}^{\mathsf T} G_{\mathrm{rec}}$ maps $\delta\phi$ to the demagnetizing
-contribution in the tangent LLG residual using the exact recovery matrices $G_{\mathrm{rec}}$ and per-node LLG rotation
+Poisson right-hand side with all essential Dirichlet rows (`ess_tdofs`, supporting both P1 and P2 potential spaces)
+explicitly zeroed, and
+$K_{q\phi} = -A_{q\phi} = R_{\gamma_0} E_{\mathrm{lift}}^{\mathsf T} G_{\mathrm{rec}}$ maps $\delta\phi$ to the
+negated demagnetizing torque contribution using the exact recovery matrices $G_{\mathrm{rec}}$ and per-node LLG rotation
 $R_{\gamma_0}$ (`2x2` blocks scaling $\delta h_{\mathrm{demag}}$ by $\gamma_0$). For no-demag problems, the
 $\delta\phi$ block is omitted and $Z_{\mathrm{aug}}(\omega_k) = K_{qq} + \sigma_{\mathrm{conv}}\,\mathrm{i}\omega_k M_{qq}$.
 
@@ -304,12 +310,17 @@ When `solver_method` is omitted or `"auto"`, the runner maps `requested_device =
    release all `cuDSS` and device allocations before `CUDSS_PHASE_FACTORIZATION` starts.
 5. **Per-frequency sweep loop:** For each $\omega_k$: checks cancellation, runs `launch_driven_response_update_omega_entries`
    to update only the $4 N_{m,\mathrm{eff}}$ scaled diagonal entries in place on GPU, binds values via
-   `cudssMatrixSetValues`, runs `CUDSS_PHASE_FACTORIZATION` (checking `CUDSS_DATA_INFO == 0`) and `CUDSS_PHASE_SOLVE`,
+   `cudssMatrixSetValues`, runs `CUDSS_PHASE_FACTORIZATION` (checking `CUDSS_DATA_INFO == 0`) and `CUDSS_PHASE_SOLVE`
+   with `CUDSS_CONFIG_IR_N_STEPS = 4`,
    runs `launch_driven_response_unscaled_residual_cert` (Blue/LAPACK scaled-norm multi-block `cub::BlockReduce`
    recovering $x = D_c y$ and certifying {eq}`eq-driven-residual-certification` with a single scalar D2H readback),
+   retries once with adaptive per-frequency Ruiz re-equilibration at the exact current $\omega_k$ if the first
+   uncertified residual exceeds tolerance on a wide-band sweep (still failing closed if the retry fails certification),
    lifts static-periodic $q_{\mathrm{red}} \to q$ and $\delta\phi_{\mathrm{red}} \to \delta\phi$, recovers tangent
    demag field $\delta h_{\mathrm{demag}} = E_{\mathrm{lift}}^{\mathsf T} G_{\mathrm{rec}} \delta\phi$ when requested,
    and emits progress telemetry.
+6. **32-bit CSR index guard:** Before uploading CSR arrays to `cuDSS` (`CUDA_R_32I` indices), assembly enforces
+   $\mathrm{nnz} \le \mathrm{INT32\_MAX}$ fail-closed rather than silently truncating 64-bit offsets.
 
 (implementation-mapping)=
 ## Implementation mapping
@@ -326,10 +337,13 @@ When `solver_method` is omitted or `"auto"`, the runner maps `requested_device =
 - `backends/fem/src/frequency_domain/driven_response_solver.cpp::solve_mfem_production_gpu_problem` and
   `solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_schur` dispatch GPU open, no-demag, and
   `periodic_airbox_k0` sweeps through `cuDSS` before Krylov fallback and publish full JSON diagnostics.
-- `backends/fem/src/api.cpp::fullmag_fem_frequency_domain_solve_driven_response_v14` and
+- `backends/fem/src/api.cpp::fullmag_fem_frequency_domain_solve_driven_response_v15` (and v14 backward-compatible entry
+  point `fullmag_fem_frequency_domain_solve_driven_response_v14`) plus
   `fullmag_fem_backend_export_demag_poisson_sparse_blocks` (declared in `native/include/fullmag_fem.h` via
-  `fullmag_fem_frequency_domain_solve_driven_response_v14`, mirrored in `crates/fullmag-fem-sys/src/lib.rs` via
-  `fullmag_fem_demag_poisson_sparse_blocks`) provide the frozen C/Rust ABI seams.
+  `fullmag_fem_frequency_domain_solve_driven_response_v15` and `fullmag_fem_frequency_domain_linearization_physics_v1`,
+  mirrored in `crates/fullmag-fem-sys/src/lib.rs` via
+  `fullmag_fem_demag_poisson_sparse_blocks` and `fullmag_fem_frequency_domain_linearization_physics_v1`) provide the
+  frozen C/Rust ABI seams.
 - `crates/fullmag-ir/src/study.rs::FrequencyResponseSolverMethodIR`,
   `crates/fullmag-runner/src/native_fem/frequency_domain.rs::export_demag_poisson_sparse_blocks_raw`,
   `crates/fullmag-runner/src/frequency_response.rs::frequency_response_solver_method_rejection_reason`,
@@ -381,9 +395,10 @@ When `solver_method` is omitted or `"auto"`, the runner maps `requested_device =
   `gpu_sparse_direct` fails hard).
 - Symbolic analysis (`CUDSS_PHASE_ANALYSIS`) executes before `cuDSS` reports `CUDSS_DATA_MEMORY_ESTIMATES`, so an
   extremely large mesh could still exhaust device memory during analysis prior to the factorization budget check.
-- Equilibration scaling $(D_r, D_c)$ is computed once at a single reference frequency $\omega_{\mathrm{ref}}$; sweeps
-  spanning extreme frequency ratios rely on independent unscaled residual certification {eq}`eq-driven-residual-certification`
-  to fail closed if conditioning degrades.
+- Equilibration scaling $(D_r, D_c)$ is computed once at a single reference frequency $\omega_{\mathrm{ref}}$ for
+  amortized sweeps; if conditioning degrades on a wide-band sweep, the solver performs one adaptive Ruiz re-equilibration
+  retry at the current $\omega_k$ and relies on independent unscaled residual certification
+  {eq}`eq-driven-residual-certification` to fail closed if accuracy still cannot be certified.
 
 (scientific-bibliography)=
 ## Bibliography
@@ -411,10 +426,11 @@ When `solver_method` is omitted or `"auto"`, the runner maps `requested_device =
 | `backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu` | `launch_driven_response_unscaled_residual_cert` | Fused multi-block GPU unscaling $x = D_c y$ and Blue-norm residual certification for magnetic and Poisson blocks | FEM GPU; contract test |
 | `backends/fem/src/frequency_domain/driven_response_solver.cpp` | `solve_mfem_production_gpu_problem` | Routes open and no-demag production GPU sweeps through cuDSS before Krylov fallback with explicit diagnostics | FEM GPU; contract test |
 | `backends/fem/src/frequency_domain/driven_response_solver.cpp` | `solve_periodic_airbox_dynamic_demag_mfem_phi_consistency_schur` | Routes `periodic_airbox_k0` GPU sweeps through cuDSS with periodic lifting and `G_rec` demag recovery | FEM GPU; contract test |
-| `backends/fem/src/api.cpp` | `fullmag_fem_frequency_domain_solve_driven_response_v14` | C ABI entry point delivering `gpu_direct_policy` and optional exported Poisson sparse blocks | FEM GPU; ABI |
+| `backends/fem/src/api.cpp` | `fullmag_fem_frequency_domain_solve_driven_response_v15` | C ABI v15 entry point delivering `gpu_direct_policy`, exported Poisson sparse blocks, and `linearization_physics` (P1 exchange weights, static $H_{\mathrm{eff},0}$, physical drive/volumes) | FEM GPU; ABI |
+| `backends/fem/src/api.cpp` | `fullmag_fem_frequency_domain_solve_driven_response_v14` | Backward-compatible C ABI v14 entry point delivering `gpu_direct_policy` and optional exported Poisson sparse blocks | FEM GPU; ABI |
 | `backends/fem/src/api.cpp` | `fullmag_fem_backend_export_demag_poisson_sparse_blocks` | C ABI entry point exporting sparse Poisson CSR blocks from an initialized FEM backend | FEM GPU; ABI |
-| `native/include/fullmag_fem.h` | `fullmag_fem_frequency_domain_solve_driven_response_v14` | Public C ABI declaration of v14 driven response solve, direct options, and sparse Poisson block export | FEM GPU; ABI |
-| `crates/fullmag-fem-sys/src/lib.rs` | `fullmag_fem_demag_poisson_sparse_blocks` | Rust FFI layout-verified mirror of exported Poisson CSR blocks and v14 direct options | FEM GPU; mirror test |
+| `native/include/fullmag_fem.h` | `fullmag_fem_frequency_domain_solve_driven_response_v15` | Public C ABI declaration of v15 driven response solve, linearization physics payload, direct options, and sparse Poisson block export | FEM GPU; ABI |
+| `crates/fullmag-fem-sys/src/lib.rs` | `fullmag_fem_demag_poisson_sparse_blocks` | Rust FFI layout-verified mirror of exported Poisson CSR blocks, v14 direct options, and v15 linearization physics | FEM GPU; mirror test |
 | `crates/fullmag-ir/src/study.rs` | `FrequencyResponseSolverMethodIR` | Canonical `ProblemIR` solver method enum including `GpuSparseDirect` | FEM; unit test |
 | `crates/fullmag-runner/src/native_fem/frequency_domain.rs` | `export_demag_poisson_sparse_blocks_raw` | Invokes C ABI Poisson sparse-block export on `NativeFemBackend` and wires v14 solve dispatch | FEM GPU; unit test |
 | `crates/fullmag-runner/src/frequency_response.rs` | `frequency_response_solver_method_rejection_reason` | Validates `gpu_sparse_direct` GPU-only and non-Floquet requirements fail-closed | FEM; unit test |

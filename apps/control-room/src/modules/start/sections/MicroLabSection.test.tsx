@@ -56,6 +56,10 @@ function client() {
     createPool: vi.fn(),
     getPool: vi.fn(),
     controlPool: vi.fn(),
+    planStudySweep: vi.fn(),
+    launchStudySweep: vi.fn(),
+    getStudySweepRun: vi.fn(),
+    retryStudySweepCases: vi.fn(),
   } satisfies ControlRoomApi["microLab"];
 }
 
@@ -122,8 +126,21 @@ it("renders inline onboarding when enabled & signed out, and gates everything be
   await act(async () => findButton("Enable MicroLab").click());
   expect(microLabModule.getSnapshot()).toBe(true);
   expect(host.querySelector('input[type="password"]')).not.toBeNull();
-  expect(host.textContent).toContain("Connect Fullmag to MicroLab Compute");
+  expect(host.textContent).toContain("Sign in to MicroLab");
   expect(api.workspace).not.toHaveBeenCalled();
+});
+
+it("reviews the real connection without revealing the handle or ending remote work", async () => {
+  await signIn();
+  await show();
+  expect(host.querySelector("h1")?.textContent).toBe("MicroLab");
+  await act(async () => findButton("MicroLab connection").click());
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("test-user");
+  expect(dialog.textContent).toContain("Last sync");
+  expect(dialog.textContent).not.toContain(handle);
+  await act(async () => dialog.querySelector<HTMLButtonElement>("button")!.click());
+  expect(api.signOut).not.toHaveBeenCalled();
 });
 
 it("splits Interactive Sessions, Headless & Sweeps, and History while preserving a zero progress reading", async () => {
@@ -270,12 +287,19 @@ it("supports Pause sync, accessible sortable table headers, 8-slot exception ins
   expect(host.querySelectorAll("[data-workload]")).toHaveLength(4);
 
   // Filter queued jobs without double-counting remote worker #17
-  const queued = host.querySelector<HTMLButtonElement>('[aria-label="Queued (2)"]')!;
-  await act(async () => queued.click());
+  const status = host.querySelector<HTMLSelectElement>('select[aria-label="Filter by status"]')!;
+  expect(status.textContent).toContain("Queued (2)");
+  const changeStatus = (value: string) => act(async () => {
+    status.value = value;
+    status.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await changeStatus("Queued");
   expect(host.querySelectorAll("[data-workload]")).toHaveLength(2);
   expect(host.textContent).toContain("Sweep");
   expect(host.textContent).toContain("Pending session");
-  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="All (4)"]')!.click());
+  expect(host.textContent).toContain("Showing 2 of 2");
+  await changeStatus("all");
+  expect(host.querySelectorAll("[data-workload]")).toHaveLength(4);
 
   // Accessible sortable column header sets aria-sort only on active column
   const nameSortBtn = Array.from(host.querySelectorAll<HTMLButtonElement>(".fm-ml-sort-btn")).find(
@@ -344,6 +368,75 @@ it("polls once per interval across Home and the dialog and pauses while hidden",
   }
 });
 
+const launchCatalog = {
+  operation: "catalog", enabled: true, workers: [], partitions: ["proxima"],
+  projects: [{ id: 4, name: "Thin films" }],
+};
+
+it("blocks switching or closing while submitting and retries an unconfirmed enqueue with the original ID after reopening", async () => {
+  await signIn();
+  const response = Promise.withResolvers<never>();
+  const commands: unknown[] = [];
+  api.queue.mockImplementation(async (_handle, command) => {
+    if (command.operation !== "enqueue") return launchCatalog;
+    commands.push(command);
+    if (commands.length === 1) return response.promise;
+    return { operation: "enqueue", ids: [42] };
+  });
+  await show();
+  const opener = findButton("New Session");
+  await act(async () => { opener.focus(); opener.click(); });
+  const dialog = () => document.querySelector<HTMLElement>('[role="dialog"].fm-ml-launch-sheet')!;
+  const closeButton = () => dialog().querySelector<HTMLButtonElement>(".fm-ml-launch-close")!;
+  await act(async () => dialog().querySelector("form")!.requestSubmit());
+  expect(commands).toHaveLength(1);
+  expect(closeButton().disabled).toBe(true);
+  expect([...dialog().querySelectorAll<HTMLButtonElement>(".fm-ml-sheet-modes button")].every((button) => button.disabled)).toBe(true);
+  await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  expect(dialog()).not.toBeNull();
+  await act(async () => { response.reject(new Error("Lost response")); });
+  expect(dialog().textContent).toContain("Submission not confirmed");
+  expect(dialog().textContent).not.toContain("Lost response");
+  await act(async () => closeButton().click());
+  expect(dialog()).toBeNull();
+  await vi.waitFor(() => expect(document.activeElement).toBe(opener));
+  await act(async () => findButton("New Session").click());
+  const retry = Array.from(dialog().querySelectorAll("button")).find((button) => button.textContent === "Retry same request")!;
+  expect(commands).toHaveLength(1);
+  await act(async () => retry.click());
+  expect(commands).toHaveLength(2);
+  expect(commands[0]).toMatchObject({ request_id: expect.any(String), project_id: 4, partition: "proxima" });
+  expect(commands[1]).toEqual(commands[0]);
+});
+
+it.each(["FAILED", "TIMEOUT"])("shows %s when a queued session ends before connecting and waits for an explicit new request", async (status) => {
+  await signIn();
+  let submitted = false;
+  api.queue.mockImplementation(async (_handle, command) => {
+    if (command.operation === "enqueue") {
+      submitted = true;
+      return { operation: "enqueue", ids: [42] };
+    }
+    return {
+      ...launchCatalog,
+      workers: submitted ? [{ id: 42, name: "Thin films", project_id: 4, status }] : [],
+    };
+  });
+  await show();
+  await act(async () => findButton("New Session").click());
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"].fm-ml-launch-sheet')!;
+  await act(async () => dialog.querySelector("form")!.requestSubmit());
+  expect(dialog.textContent).toContain("#42");
+  expect(dialog.textContent).toContain(status);
+  expect(dialog.textContent).not.toContain("Provisioning Remote Session");
+  expect(dialog.querySelector("form")).toBeNull();
+  const again = Array.from(dialog.querySelectorAll("button")).find((button) => button.textContent?.includes("New request"))!;
+  await act(async () => again.click());
+  expect(dialog.querySelector("form")).not.toBeNull();
+  expect(dialog.querySelector('[aria-label="Launch mode"]')).not.toBeNull();
+  expect(api.queue.mock.calls.filter(([, request]) => request.operation === "enqueue")).toHaveLength(1);
+});
+
 it("offers both ways to queue work only after a supported catalog reply", async () => {
   await signIn();
   api.queue.mockResolvedValue({
@@ -351,6 +444,10 @@ it("offers both ways to queue work only after a supported catalog reply", async 
   });
   await launch();
   expect(host.textContent).toContain("Queue Remote session");
+  const cpu = host.querySelector<HTMLInputElement>('input[name="num_cpus"]')!;
+  const ram = host.querySelector<HTMLInputElement>('input[name="memory_gb"]')!;
+  expect(cpu).toMatchObject({ value: "10", min: "10" });
+  expect(ram).toMatchObject({ value: "24", min: "24" });
   expect(host.querySelector<HTMLAnchorElement>("a[target=_blank]")?.href).toBe(
     "https://amucontainers.orion.zfns.eu.org/dashboard/jobs/create?template=fullmag.template&project=8",
   );
@@ -360,6 +457,28 @@ it("offers both ways to queue work only after a supported catalog reply", async 
   expect(host.querySelector("textarea")).not.toBeNull();
   expect(host.textContent).toContain("workspace/scratch/fullmag_scratch");
   expect(host.textContent).not.toContain("PCSS only");
+});
+
+it("keeps the original script and asks for a new selection when a cloned task's project or GPU queue disappeared", async () => {
+  await signIn();
+  api.workspace.mockResolvedValueOnce({
+    ...workspace,
+    history_tasks: [{ ...workspace.history_tasks![0]!, partition: "proxima", script_path: "sweep/bias.py" }],
+  });
+  api.queue.mockResolvedValue({
+    operation: "catalog", enabled: true, workers: [], partitions: ["proxima-cpu"],
+    projects: [{ id: 8, name: "Another project" }],
+  });
+  await show();
+  await tab("History");
+  const clone = host.querySelector<HTMLButtonElement>('[aria-label="Retry or clone Eigenmode B_ext pool #90"]')!;
+  await act(async () => clone.click());
+  const form = document.querySelector<HTMLFormElement>('[role="dialog"] form.fm-queue-form')!;
+  expect(form.querySelector("textarea")?.value).toBe("sweep/bias.py");
+  expect(form.querySelector('[aria-label="PCSS partition"] [aria-checked="true"]')).toBeNull();
+  await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+  expect(form.textContent).toContain("Choose a project");
+  expect(api.queue.mock.calls.some(([, request]) => request?.operation === "enqueue")).toBe(false);
 });
 
 it("keeps Proxima CPU in the WebUI link and the Remote submission", async () => {
@@ -403,7 +522,7 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
   expect(host.textContent).not.toContain("Parallel Sweep Pool");
   expect(api.listPools).not.toHaveBeenCalled();
 
-  // 2. Enable + sign in, open Parallel Pool launcher in Sheet
+  // 2. Enable + sign in, open Parallel Pool launcher in the dialog
   await act(async () => microLabModule.setEnabled(true));
   await signIn();
   api.queue.mockResolvedValue({
@@ -423,8 +542,8 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
     requested_device: "gpu" as const,
     failure_policy: "continue_independent" as const,
     max_workers: 3,
-    num_cpus: 8,
-    memory_gb: 32,
+    num_cpus: 10,
+    memory_gb: 24,
     time_limit: "02:00:00",
     total_tasks: 3,
     completed_tasks: 1,
@@ -455,9 +574,18 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
   await show();
   await act(async () => findButton("Parallel Pool").click());
 
-  // Sheet renders in body portal: verify GPU (forced) locks out CPU-only partitions with DisabledReason
+  // The launch dialog renders in the body portal. Study Sweep DAG is promoted first while the
+  // legacy {{B_EXT_T}} template lives under a collapsed <details>; verify GPU (forced) locks out CPU-only partitions.
   const sheet = document.body.querySelector(".fm-ml-launch-sheet")!;
   expect(sheet).not.toBeNull();
+  expect(sheet.textContent).toContain("Study Sweep DAG");
+  expect(sheet.textContent).toContain("Simulation → Compute Engine");
+  const legacyDetails = sheet.querySelector<HTMLDetailsElement>("details.fm-ml-legacy-pool-details")!;
+  expect(legacyDetails).not.toBeNull();
+  expect(legacyDetails.open).toBe(false);
+  expect(legacyDetails.querySelector("summary")?.textContent).toContain(
+    "Advanced manual script template (legacy)",
+  );
   const cpuTiles = Array.from(sheet.querySelectorAll<HTMLButtonElement>(".fm-ml-partition-tile")).filter(
     (b) => b.textContent?.includes("CPU only"),
   );
@@ -472,6 +600,12 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
     setter?.call(pointsInput, "3");
     pointsInput.dispatchEvent(new Event("input", { bubbles: true }));
   });
+  const close = sheet.querySelector<HTMLButtonElement>(".fm-ml-launch-close")!;
+  await act(async () => close.click());
+  const keepDraft = document.querySelector<HTMLButtonElement>('[role="alertdialog"] [data-slot="alert-dialog-cancel"]')!;
+  await act(async () => keepDraft.click());
+  expect(pointsInput.value).toBe("3");
+  expect(api.createPool).not.toHaveBeenCalled();
   await act(async () => {
     sheet.querySelector("form.fm-ml-pool-form")!.dispatchEvent(
       new Event("submit", { bubbles: true, cancelable: true }),
@@ -486,6 +620,8 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
     partition: "proxima",
     requested_device: "gpu",
     max_workers: 3,
+    num_cpus: 10,
+    memory_gb: 24,
   });
   expect(submittedReq.tasks).toHaveLength(3);
   expect(submittedReq.tasks[1]?.script_source).toContain("0.275");
@@ -597,4 +733,64 @@ it("shows a WebUI join action and failed PCSS submissions with distinct dates, d
   expect(api.queue.mock.calls.some(([, cmd]) => cmd.operation === "log")).toBe(false);
   await act(async () => inspectRunB.click());
   expect(host.textContent).toContain("No PCSS log is available.");
+});
+
+it("explains that Retry failed shards requires a Study Sweep DAG pool when backend returns microlab_study_sweep_run_not_found", async () => {
+  await signIn();
+  const legacyFailedPool = {
+    pool_id: "pool-legacy-manual-1",
+    name: "Legacy Manual Template Pool",
+    status: "failed" as const,
+    project_id: 4,
+    partition: "proxima" as const,
+    requested_device: "gpu" as const,
+    failure_policy: "continue_independent" as const,
+    max_workers: 2,
+    num_cpus: 8,
+    memory_gb: 32,
+    time_limit: "02:00:00",
+    total_tasks: 3,
+    completed_tasks: 2,
+    running_tasks: 0,
+    failed_tasks: 1,
+    queued_tasks: 0,
+    output_directory: "/user-data/pools/pool-legacy-manual-1",
+    workers: [],
+    shards: [
+      {
+        shard_id: "shard_002",
+        label: "B_ext = 0.5000 T",
+        status: "failed" as const,
+        attempts: 1,
+        output_files: [],
+        error_summary: "SolverFailed",
+      },
+    ],
+    created_at_ms: 1_700_000_000_000,
+    updated_at_ms: 1_700_000_010_000,
+  };
+  api.listPools.mockResolvedValue({ pools: [legacyFailedPool] });
+  api.getPool.mockResolvedValue(legacyFailedPool);
+  api.retryStudySweepCases.mockRejectedValueOnce(
+    new ControlRoomApiError(
+      "Study sweep run not found",
+      404,
+      null,
+      "microlab_study_sweep_run_not_found",
+    ),
+  );
+
+  await show();
+  const historyTab = await tab("History");
+  const retryBtn = Array.from(historyTab.querySelectorAll<HTMLButtonElement>("button")).find(
+    (b) => b.textContent?.includes("Retry failed shards"),
+  )!;
+  expect(retryBtn).toBeDefined();
+  expect(retryBtn.disabled).toBe(false);
+
+  await act(async () => retryBtn.click());
+  expect(api.retryStudySweepCases).toHaveBeenCalledWith(handle, "pool-legacy-manual-1", {});
+  expect(host.textContent).toContain(
+    "Selective shard retry is available for pools launched from a Study Sweep DAG (Simulation → Compute Engine)",
+  );
 });

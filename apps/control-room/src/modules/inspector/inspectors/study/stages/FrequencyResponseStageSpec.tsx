@@ -31,6 +31,10 @@ import {
 } from "../../../panels/frequencyDomainInspectorModel";
 import type { StudyStageModel } from "../../../panels/StudyInspectorPanelModel";
 import {
+  FREQUENCY_PRECONDITIONERS,
+  frequencyWorkspaceError,
+  usesCoupledPoissonWorkspace,
+  isFloquetSpinWaveBc,
   isPeriodicSpinWaveBc,
   readStageTextureAssignments,
   validateStudyStageDraft,
@@ -456,7 +460,6 @@ function FrequencyResponseStageInspectorPanelView({
               structural: true,
               options: [
                 { value: "fmr_response", label: "Driven FMR Sweep" },
-                { value: "response_map", label: "Driven k-Space Map" },
               ],
             },
             {
@@ -672,8 +675,8 @@ function FrequencyResponseStageInspectorPanelView({
               options: [
                 { value: "free", label: "Open / Free spins" },
                 { value: "pinned", label: "Pinned boundary (∂Ω = 0)" },
-                { value: "periodic_1d", label: "1D Periodic (waveguide)" },
-                { value: "periodic_2d", label: "2D Bloch-Periodic film" },
+                { value: "periodic", label: "Periodic (k = 0)" },
+                { value: "floquet", label: "Bloch–Floquet (k ≠ 0)" },
                 { value: "custom", label: "Custom / JSON BC" },
               ],
             },
@@ -705,49 +708,14 @@ function FrequencyResponseStageInspectorPanelView({
             },
             {
               key: "kVectorRadPerM",
-              label: "Reference wavevector k",
+              label: "Bloch wavevector k",
               symbol: "k",
               type: "vector3",
               units: WAVEVECTOR_UNITS_SI,
               defaultDisplayUnit: "rad/µm",
-              showWhen: (d) => d.calculationMode === "response_map",
-            },
-            {
-              key: "kGridCountX",
-              label: "Wavevector grid points",
-              symbol: (
-                <>
-                  N<sub>kx</sub>
-                </>
-              ),
-              type: "number",
-              integer: true,
-              min: 2,
-              max: 4096,
-              showWhen: (d) => d.calculationMode === "response_map",
-            },
-            {
-              key: "kGridMaxRadPerM",
-              label: "Max wavevector k_max",
-              symbol: (
-                <>
-                  k<sub>max</sub>
-                </>
-              ),
-              type: "quantity",
-              units: WAVEVECTOR_UNITS_SI,
-              defaultDisplayUnit: "rad/µm",
-              min: 0,
-              minExclusive: true,
-              showWhen: (d) => d.calculationMode === "response_map",
-            },
-            {
-              key: "kSamplingJson",
-              label: "k-sampling grid JSON",
-              type: "expression",
-              multiline: true,
-              placeholder: '{"kind":"grid","nx":64,"k_max_rad_per_m":25000000}',
-              showWhen: (d) => d.calculationMode === "response_map",
+              showWhen: (d) =>
+                d.lateralBc === "floquet" ||
+                (d.lateralBc === "custom" && isFloquetSpinWaveBc(d.customBcText)),
             },
           ],
         },
@@ -764,14 +732,30 @@ function FrequencyResponseStageInspectorPanelView({
               type: "select",
               options: [
                 { value: "auto", label: "Auto (capability-resolved)" },
-                { value: "dense_reference", label: "Dense direct reference (CPU)" },
-                { value: "cpu_sparse_direct", label: "CPU Sparse LU direct" },
-                { value: "full_coupled_field_split", label: "Field-split block preconditioner" },
+                { value: "gpu_sparse_direct", label: "GPU Sparse Direct (cuDSS)" },
                 { value: "schur_reduced", label: "Schur-complement reduced" },
-                { value: "modal_reduced", label: "Modal subspace projection" },
                 { value: "gpu_operator_host_krylov", label: "GPU operator + host GMRES" },
-                { value: "gpu_device_krylov", label: "Full GPU device GMRES" },
+                { value: "dense_reference", label: "Dense reference (unavailable)" },
               ],
+            },
+            {
+              key: "solverPreconditioner",
+              label: "Preconditioner",
+              type: "select",
+              structural: true,
+              options: [{ value: "", label: "Solver default" }, ...FREQUENCY_PRECONDITIONERS],
+              hint: "Bernstein requires FEM CPU double, quadratic geometry, P2 magnetization, an open Poisson airbox and one frequency. Choose Auto as solver method. FP32 applies only to the factorization and its solves. GMRES and residuals stay in FP64.",
+            },
+            {
+              key: "solverPreconditionerWorkspaceBytes",
+              label: "Workspace limit (bytes)",
+              type: "text",
+              mono: true,
+              placeholder: "Default 5368709120 (5 GiB)",
+              hint: "Optional budget for the coupled preconditioner, up to 64 GiB. Krylov storage is separate. This does not raise the process memory limit.",
+              showWhen: (d) => usesCoupledPoissonWorkspace(d.solverPreconditioner) ||
+                Boolean(d.solverPreconditionerWorkspaceBytes?.trim()),
+              validate: (value, d) => frequencyWorkspaceError(d.solverPreconditioner, value),
             },
             {
               key: "includeDemag",
@@ -802,10 +786,11 @@ function FrequencyResponseStageInspectorPanelView({
               type: "select",
               structural: true,
               options: [
-                { value: "spatial_average_m", label: "Volume-averaged ⟨δm⟩" },
-                { value: "absorbed_power", label: "Absorbed RF power P_abs" },
                 { value: "susceptibility_tensor", label: "Susceptibility tensor χ(f)" },
-                { value: "port_impedance", label: "Antenna port ΔZ(f)" },
+                { value: "m_complex", label: "Complex magnetization δm(r, ω)" },
+                { value: "absorbed_power_density", label: "Absorbed power density P_abs(ω)" },
+                { value: "response_amplitude", label: "Response amplitude |δm(ω)|" },
+                { value: "response_phase", label: "Response phase arg(δm(ω))" },
                 { value: "custom", label: "Custom observable key" },
               ],
             },

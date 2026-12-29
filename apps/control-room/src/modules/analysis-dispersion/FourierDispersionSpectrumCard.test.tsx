@@ -6,11 +6,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AnalysisContextStore, analysisRunCatalogStore } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
 
+import { BlochDispersionBandCard } from "./components/BlochDispersionBandCard";
 import { DISPERSION_RIGHT_TOOL_PANELS } from "./components/DispersionRightToolPanels";
 import { FourierDispersionSpectrumCard } from "./components/FourierDispersionSpectrumCard";
 import {
   buildFourierDispersionHeatmap,
   DEFAULT_DISPERSION_MATERIAL,
+  formatScientificNumber,
   parseNativeFourierSpectrumPayload,
   pickNearestFourierMode,
   rankFourierModesAtK,
@@ -781,5 +783,184 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
     expect(asymGrid.modePeaks[0]?.mirrorKCoordRadPerUm).toBeCloseTo(-5, 6);
     expect(asymGrid.modePeaks[1]?.kCoordRadPerUm).toBeCloseTo(20, 6);
     expect(asymGrid.modePeaks[1]?.mirrorKCoordRadPerUm).toBeNull();
+  });
+
+  it("surfaces mode-count truncation warnings on Fourier spectrum cards and auto-selects ks_matrix for thicker synced films", async () => {
+    const truncatedParsed = parseNativeFourierSpectrumPayload({
+      schema_version: "eigen_fourier_spectrum.v2",
+      weighting: "fem_volume",
+      normalization: "v2_volume_weighted_mean",
+      solved_mode_count: 160,
+      requested_mode_count: 160,
+      window_frequency_max_hz: 3.8e9,
+      highest_mode_frequency_hz: 2.45e9,
+      spectrum_truncated_by_mode_count: true,
+      components: ["z"],
+      k_vectors_rad_per_m: [[-10e6, 0, 0], [0, 0, 0], [10e6, 0, 0]],
+      modes: [
+        {
+          mode_index: 0,
+          frequency_hz: 2.45e9,
+          intensity_total: [0.2, 1.0, 0.2],
+          intensity_by_component: { z: [0.2, 1.0, 0.2] },
+        },
+      ],
+    });
+    expect(truncatedParsed).toMatchObject({
+      solvedModeCount: 160,
+      requestedModeCount: 160,
+      windowFrequencyMaxHz: 3.8e9,
+      highestModeFrequencyHz: 2.45e9,
+      spectrumTruncatedByModeCount: true,
+    });
+
+    const contextStore = new AnalysisContextStore();
+    const host = mount(
+      <KernelContext.Provider value={{ analysisContext: contextStore } as never}>
+        <FourierDispersionSpectrumCard
+          material={{ ...DEFAULT_DISPERSION_MATERIAL, waveguideWidthNm: 700, referenceAzimuthDeg: 90 }}
+          payload={truncatedParsed!}
+          physicsRegime="dipolar_saddle"
+        />
+      </KernelContext.Provider>,
+    );
+    const warning = host.querySelector('[data-testid="fourier-mode-truncation-warning"]');
+    expect(warning).toBeTruthy();
+    expect(warning?.textContent).toContain("160 / 160 modes solved");
+    expect(warning?.textContent).toContain("2.45 GHz");
+    expect(warning?.textContent).toContain("3.80 GHz");
+
+    // Verify useDispersionSessionSync selects ks_matrix for d >= 15 nm and ks_diagonal for d < 15 nm
+    function SessionSync() {
+      useDispersionSessionSync();
+      return null;
+    }
+    let filmThicknessM = 30e-9;
+    const syncContext = new AnalysisContextStore({
+      activeSource: {
+        kind: "active-study",
+        id: "study-thick",
+        sessionId: "sess",
+        runId: "run-thick",
+        status: "running",
+        label: "Thick",
+      },
+    });
+    const api = {
+      getSessionScopeKey: () => null,
+      model: {
+        scene: async () => ({
+          scene_document: {
+            materials: [{ id: "cofeb", name: "CoFeB", properties: { Ms: 1.2e6, Aex: 15e-12 } }],
+            objects: [{ id: "strip", name: "Strip", geometry: { kind: "box", size: [2.3e-6, 0.7e-6, filmThicknessM] } }],
+            study: { external_field: [0, 0.05, 0] },
+          },
+        }),
+      },
+      analysis: { frequencyDomain: { eigenFourierSpectrumV2: () => new Promise(() => {}) } },
+    };
+    dispersionModuleStore.reset();
+    mount(
+      <KernelContext.Provider value={{ analysisContext: syncContext, api } as never}>
+        <SessionSync />
+      </KernelContext.Provider>,
+    );
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(dispersionModuleStore.get().material.d_nm).toBe(30);
+    expect(dispersionModuleStore.get().material.model).toBe("ks_matrix");
+
+    filmThicknessM = 5e-9;
+    await act(async () => {
+      syncContext.setActiveSource({
+        kind: "active-study",
+        id: "study-thin",
+        sessionId: "sess",
+        runId: "run-thin",
+        status: "running",
+        label: "Thin",
+      });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(dispersionModuleStore.get().material.d_nm).toBe(5);
+    expect(dispersionModuleStore.get().material.model).toBe("ks_diagonal");
+  });
+
+  it("renders BlochDispersionBandCard on non-collinear BZ paths with physical arc-length coordinates and analytical overlay", () => {
+    const diagCoord = 10 + 10 + 10 * Math.SQRT2;
+    const blochPayload = {
+      samples: [
+        { sampleIndex: 0, sampleId: "s0", label: "Γ", kVectorRadPerM: [0, 0, 0] as const, kCoordRadPerUm: 0 },
+        { sampleIndex: 1, sampleId: "s1", label: "X", kVectorRadPerM: [10e6, 0, 0] as const, kCoordRadPerUm: 10 },
+        { sampleIndex: 2, sampleId: "s2", label: "M", kVectorRadPerM: [10e6, 10e6, 0] as const, kCoordRadPerUm: 20 },
+        { sampleIndex: 3, sampleId: "s3", label: "Γ", kVectorRadPerM: [0, 0, 0] as const, kCoordRadPerUm: diagCoord },
+      ],
+      modes: [
+        {
+          id: "s0:m0",
+          sampleIndex: 0,
+          sampleId: "s0",
+          sampleLabel: "Γ",
+          modeIndex: 0,
+          branchId: "0",
+          label: "Mode 1",
+          frequencyGHz: 8.5,
+          kVectorRadPerM: [0, 0, 0] as const,
+          kCoordRadPerUm: 0,
+          hasSpatialVector: true,
+          discretization: "fem" as const,
+        },
+        {
+          id: "s2:m0",
+          sampleIndex: 2,
+          sampleId: "s2",
+          sampleLabel: "M",
+          modeIndex: 0,
+          branchId: "0",
+          label: "Mode 1",
+          frequencyGHz: 14.2,
+          kVectorRadPerM: [10e6, 10e6, 0] as const,
+          kCoordRadPerUm: 20,
+          hasSpatialVector: true,
+          discretization: "fem" as const,
+        },
+        {
+          id: "s3:m0",
+          sampleIndex: 3,
+          sampleId: "s3",
+          sampleLabel: "Γ",
+          modeIndex: 0,
+          branchId: "0",
+          label: "Mode 1",
+          frequencyGHz: 8.5,
+          kVectorRadPerM: [0, 0, 0] as const,
+          kCoordRadPerUm: diagCoord,
+          hasSpatialVector: true,
+          discretization: "fem" as const,
+        },
+      ],
+      axisLabel: "Path s (rad/μm)",
+      isCollinear: false,
+      kMinRadPerUm: 0,
+      kMaxRadPerUm: diagCoord,
+      fMinGHz: 8.5,
+      fMaxGHz: 14.2,
+      branchCount: 1,
+      branchTracking: "tracked" as const,
+    };
+    const contextStore = new AnalysisContextStore();
+    const host = mount(
+      <KernelContext.Provider value={{ analysisContext: contextStore } as never}>
+        <BlochDispersionBandCard
+          payload={blochPayload}
+          material={{ ...DEFAULT_DISPERSION_MATERIAL, referenceAzimuthDeg: 90 }}
+          physicsRegime="dipolar_saddle"
+        />
+      </KernelContext.Provider>,
+    );
+    expect(host.querySelector('[data-slot="bloch-dispersion-band-card"]')).toBeTruthy();
+    expect(host.textContent).toContain("Bloch / Floquet KPath — 4 k-points");
+    expect(host.textContent).toContain(formatScientificNumber(diagCoord, 1));
   });
 });

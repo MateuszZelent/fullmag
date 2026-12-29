@@ -777,6 +777,22 @@ impl Workspace {
         self.set_kv(WORKSPACE_ROOTS_KEY, &serde_json::to_value(roots)?)
     }
 
+    /// Every setting whose key starts with `prefix`, in key order.
+    pub fn kv_with_prefix(&self, prefix: &str) -> Result<Vec<(String, Value)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT key, value FROM kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key",
+        )?;
+        let rows = statement.query_map([prefix], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (key, text) = row?;
+            entries.push((key, serde_json::from_str(&text)?));
+        }
+        Ok(entries)
+    }
+
     pub fn remove_kv(&self, key: &str) -> Result<()> {
         self.with_write_txn(|c| {
             c.execute("DELETE FROM kv WHERE key = ?1", [key])?;

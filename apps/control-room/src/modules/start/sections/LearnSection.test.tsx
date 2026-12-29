@@ -14,9 +14,10 @@ import { startScreenStore } from "../model/startScreenState";
 import {
   LearnSection,
   docsDeepLinkHref,
-  filterKeyGroups,
-  tokenizeShortcutKeys,
 } from "./LearnSection";
+import { filterKeyGroups, tokenizeShortcutKeys } from "./LearnSection.shortcuts";
+import { LESSONS, resolveLessonStep } from "./LearnSection.lessons";
+import { STUDY_TEMPLATES, SUPPORTED_TEMPLATE_SOLVERS } from "../model/templates";
 import { KEY_GROUPS, LEARN_RESOURCES } from "./LearnSection.model";
 
 afterEach(() => {
@@ -46,7 +47,7 @@ describe("LearnSection", () => {
     });
   });
 
-  it("renders progressive /home/docs?page= links, domain badges, search filter, and collapsible key groups", () => {
+  it("renders progressive links, domain badges, four lessons and the shortcuts action", () => {
     const html = renderToStaticMarkup(createElement(LearnSection));
     expect(html).toContain("Resources");
     for (const resource of LEARN_RESOURCES) {
@@ -68,11 +69,21 @@ describe("LearnSection", () => {
       "changelog/index.html",
     ]);
 
-    expect(html).toContain("<search");
-    expect(html).toContain('aria-label="Filter shortcuts or actions"');
-    expect(html).toContain("<details");
-    expect(html).toContain('class="fm-start-kbd"');
-    expect(html).toContain("MicroLab compute hub");
+    expect(html).toContain("Shortcuts");
+    expect(LESSONS).toHaveLength(4);
+    for (const lesson of LESSONS) {
+      expect(html).toContain(lesson.title);
+      expect(STUDY_TEMPLATES.some((study) => study.id === lesson.studyId)).toBe(true);
+      for (const step of lesson.steps) {
+        expect(step.choices).toContain(step.correct);
+        for (const solver of SUPPORTED_TEMPLATE_SOLVERS) {
+          const resolved = resolveLessonStep(step, solver);
+          expect(resolved.choices).toContain(resolved.correct);
+        }
+      }
+      expect(lesson.solverNotes.FDM.length).toBeGreaterThan(0);
+      expect(lesson.solverNotes.FEM.length).toBeGreaterThan(0);
+    }
   });
 
   it("filters keyboard groups by action, keycap, or group title and tokenizes key clusters", () => {
@@ -106,6 +117,7 @@ describe("LearnSection", () => {
 
   it("intercepts unmodified left-clicks on doc cards while preserving modified new-tab clicks", async () => {
     const dom = installSimulationPreparationTestDom();
+    Object.assign(window, { location: new URL("http://localhost:3241/home/learn") });
     const host = dom.document.createElement("div");
     dom.document.body.appendChild(host);
     const root = createRoot(host as unknown as HTMLElement);
@@ -143,6 +155,64 @@ describe("LearnSection", () => {
         seq: 1,
         page: "python-api/index.html",
       });
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      dom.restore();
+    }
+  });
+
+  it("lets every lesson switch between FDM and FEM and passes the selected solver to Templates", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const root = createRoot(host as unknown as HTMLElement);
+    try {
+      await act(async () => {
+        root.render(createElement(LearnSection));
+      });
+
+      const startButton = findElement(
+        host,
+        (el) => el.getAttribute("id") === "fm-library-lesson-first-study",
+        "First study lesson trigger",
+      );
+      await act(async () => {
+        startButton.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+
+      expect(host.textContent).toContain("FDM mode:");
+      expect(host.textContent).toContain("umag-sp4.py");
+
+      const femButton = findElement(
+        host,
+        (el) =>
+          el.tagName === "BUTTON" &&
+          el.getAttribute("data-value") === "FEM" &&
+          el.parentElement?.getAttribute("aria-label") === "Lesson discretization",
+        "Lesson FEM switcher",
+      );
+      await act(async () => {
+        femButton.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+
+      expect(host.textContent).toContain("FEM mode:");
+      expect(host.textContent).toContain("umag-sp4-fem.py");
+      expect(host.textContent).toContain("tetrahedral mesh");
+
+      const templateButton = findElement(
+        host,
+        (el) => el.tagName === "BUTTON" && el.textContent?.includes("Study template"),
+        "Study template button",
+      );
+      await act(async () => {
+        templateButton.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+
+      expect(startScreenStore.getSnapshot().section).toBe("templates");
+      expect(startScreenStore.getSnapshot().selectedTemplateId).toBe("umag-sp4");
+      expect(startScreenStore.getSnapshot().selectedTemplateSolver).toBe("FEM");
     } finally {
       await act(async () => {
         root.unmount();

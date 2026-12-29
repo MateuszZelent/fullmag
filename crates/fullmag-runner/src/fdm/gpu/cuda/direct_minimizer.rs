@@ -6,12 +6,14 @@
 //!
 //! Single-layer `projected_gradient_bb` runs fully device-resident (both FP64
 //! and FP32): only compact control scalar reductions cross D2H inside the hot
-//! loop, and magnetization is downloaded only on demanded live snapshots or
+//! loop. Field transfers serve requested autosaves, live snapshots and
 //! terminal finalization.
 
 use fullmag_ir::{ExecutionPrecision, FdmPlanIR, RelaxationControlIR};
 
 use crate::artifact_pipeline::ArtifactRecorder;
+use crate::fdm::gpu::cuda::artifacts::{record_cuda_due_fields, CudaFieldCaptureLedger};
+use crate::fdm::gpu::cuda::spin_transport::{GpuM1TransportSession, NativeGpuM1TransportAbi};
 use crate::fdm::gpu::cuda::live_observations::FdmLiveObservationScheduler;
 use crate::fdm::gpu::cuda::native::{
     NativeFdmBackend, SINGLE_LAYER_BB_OP_CAPTURE, SINGLE_LAYER_BB_OP_EVALUATE,
@@ -30,18 +32,54 @@ use crate::relaxation::direct_minimizer::{
     nonlinear_cg_next_direction, projected_gradient_armijo_accepts_with_tolerance,
     projected_gradient_step_size_from_products, snapshot_trial_evaluation_counts,
     DirectMinimizerAlgorithm, DirectMinimizerControl, DirectMinimizerLineSearchFailure,
-    DirectMinimizerState, DirectMinimizerTrialEvaluation, DEFAULT_STEP_SIZE, MAX_STEP_SIZE,
-    MIN_STEP_SIZE, NONLINEAR_CG_MAX_BACKTRACK, NONLINEAR_CG_RESTART_INTERVAL,
+    DirectMinimizerState, DirectMinimizerTrialEvaluation, ARMIJO_COEFFICIENT, DEFAULT_STEP_SIZE,
+    MAX_STEP_SIZE, MIN_STEP_SIZE, NONLINEAR_CG_MAX_BACKTRACK, NONLINEAR_CG_RESTART_INTERVAL,
     PROJECTED_GRADIENT_MAX_BACKTRACK,
 };
 use crate::relaxation::vector_math::tangent_gradient_from_field;
-use crate::relaxation::{RelaxationEnergyPlateauWindow, RelaxationTorqueConfirmation};
+use crate::relaxation::{
+    EnergyPlateauRangeJ, RelaxationEnergyPlateauWindow, RelaxationTorqueConfirmation,
+};
 use crate::scalar_metrics::single_object_scalars;
 use crate::types::{LiveStepConsumer, RunError, StepAction, StepStats, StepUpdate};
 use std::time::Instant;
 
 const EVAL_SCALAR_D2H_BYTES: u64 = (SINGLE_LAYER_BB_SCALAR_COUNT * std::mem::size_of::<f64>()) as u64;
 const TRIAL_SCALAR_D2H_BYTES: u64 = (2 * std::mem::size_of::<f64>()) as u64;
+
+pub(crate) struct DirectMinimizerOutputs<'a> {
+    pub(super) artifacts: &'a mut ArtifactRecorder,
+    pub(super) steps: &'a mut Vec<StepStats>,
+    pub(super) capture_ledger: &'a mut CudaFieldCaptureLedger,
+    pub(super) gpu_transport: Option<&'a mut GpuM1TransportSession<NativeGpuM1TransportAbi>>,
+}
+
+impl DirectMinimizerOutputs<'_> {
+    fn record_accepted_state(
+        &mut self,
+        backend: &NativeFdmBackend,
+        plan: &FdmPlanIR,
+        cell_count: usize,
+        stats: &StepStats,
+    ) -> Result<(), RunError> {
+        self.artifacts.observe_energy_evaluation();
+        self.artifacts.record_scalar(stats)?;
+        // The accepted evaluation still owns the matching quasistatic state.
+        // Capture it before another trial overwrites the device workspace.
+        record_cuda_due_fields(
+            backend,
+            plan,
+            cell_count,
+            stats,
+            Vec::new(),
+            self.capture_ledger,
+            self.artifacts,
+            self.gpu_transport.as_deref_mut(),
+        )?;
+        self.steps.push(stats.clone());
+        Ok(())
+    }
+}
 
 pub(crate) struct CudaDirectMinimizerOutcome {
     pub(crate) latest_stats: Option<StepStats>,
@@ -59,6 +97,7 @@ struct ResidentSingleLayerBbEval {
     e_ani_cubic: f64,
     e_dmi_aggregate: f64,
     e_total: f64,
+    objective_j: f64,
     max_torque_apm: f64,
     max_h_eff: f64,
     max_h_demag: f64,
@@ -190,8 +229,9 @@ fn evaluate_resident_bb(
     let e_ani_uniaxial = packed[3];
     let e_ani_cubic = packed[4];
     let e_dmi_aggregate = packed[5];
-    let e_mel = packed[6];
-    let e_total = e_ex + e_demag + e_ext + e_ani_uniaxial + e_ani_cubic + e_dmi_aggregate + e_mel;
+    let coupled_energy = packed[6];
+    let e_total =
+        e_ex + e_demag + e_ext + e_ani_uniaxial + e_ani_cubic + e_dmi_aggregate + coupled_energy;
     let weight_sum = packed[14];
     let (mx, my, mz) = if weight_sum.is_finite() && weight_sum > 0.0 {
         (
@@ -210,6 +250,7 @@ fn evaluate_resident_bb(
         e_ani_cubic,
         e_dmi_aggregate,
         e_total,
+        objective_j: backend.quasistatic_objective(e_total)?,
         max_torque_apm: packed[7],
         max_h_eff: packed[8],
         max_h_demag: packed[9],
@@ -260,7 +301,7 @@ fn build_resident_step_stats(
     energy_evaluations: u32,
     scalar_d2h_bytes: u64,
     scalar_host_syncs: u64,
-) -> StepStats {
+) -> Result<StepStats, RunError> {
     let (e_dmi, e_rotated_dmi) = backend.split_dmi_energy_components(eval.e_dmi_aggregate);
     let mut stats = StepStats {
         step: accepted_step,
@@ -293,19 +334,7 @@ fn build_resident_step_stats(
         ..StepStats::default()
     };
     if backend.has_elastodynamics() {
-        if let Ok((e_el, e_kin_el, e_mel, res, _, _)) = backend.get_mech_scalars() {
-            stats.e_el = e_el;
-            stats.e_kin_el = e_kin_el;
-            stats.e_mel = e_mel;
-            stats.elastic_residual_norm = res;
-        }
-        if let Ok(pz) = backend.get_piezo_scalars() {
-            if pz.piezo_active != 0 {
-                stats.e_elec = pz.e_elec_j;
-                stats.h_piezo = pz.h_piezo_j;
-                stats.gauss_residual_norm = pz.gauss_residual_norm;
-            }
-        }
+        backend.set_coupled_energy_stats(&mut stats)?;
     }
     ensure_single_object_scalars(&mut stats, "free");
     let evaluation_counts = snapshot_trial_evaluation_counts(energy_evaluations);
@@ -331,7 +360,39 @@ fn build_resident_step_stats(
         f64::from(evaluation_counts.rhs),
     );
     scalar_metrics.insert("accepted_steps".to_string(), accepted_step as f64);
-    stats
+    Ok(stats)
+}
+
+fn resident_bb_initial_step(precision: ExecutionPrecision, step: f64, max_grad: f64) -> f64 {
+    // A tiny component can change even when all order-one components round back.
+    if precision == ExecutionPrecision::Single
+        && max_grad > 0.0
+        && step * max_grad < f32::EPSILON as f64
+    {
+        (5.0e-7 / max_grad).clamp(MIN_STEP_SIZE, MAX_STEP_SIZE)
+    } else {
+        step
+    }
+}
+
+fn resident_bb_trial_accepted(
+    previous_j: f64,
+    trial_j: f64,
+    chord_j: f64,
+    s_dot_y: f64,
+    tolerance_j: f64,
+) -> bool {
+    if !projected_gradient_armijo_accepts_with_tolerance(
+        previous_j, trial_j, chord_j, tolerance_j,
+    ) {
+        return false;
+    }
+    // Within FP32 roundoff the energy ordering is unreliable. Integrate the
+    // tangent slope along the stored step using the existing BB secant.
+    if tolerance_j > 0.0 && (trial_j - previous_j).abs() <= tolerance_j {
+        return s_dot_y.is_finite() && chord_j + 0.5 * s_dot_y <= ARMIJO_COEFFICIENT * chord_j;
+    }
+    true
 }
 
 fn execute_resident_projected_gradient_bb(
@@ -341,8 +402,7 @@ fn execute_resident_projected_gradient_bb(
     control: &RelaxationControlIR,
     mut current_stats: StepStats,
     mut live: Option<&mut LiveStepConsumer<'_>>,
-    artifacts: &mut ArtifactRecorder,
-    steps: &mut Vec<StepStats>,
+    outputs: &mut DirectMinimizerOutputs<'_>,
     energy_plateau: &mut RelaxationEnergyPlateauWindow,
     mut last_preview_revision: Option<u64>,
     mut live_observations: Option<&mut FdmLiveObservationScheduler>,
@@ -509,15 +569,13 @@ fn execute_resident_projected_gradient_bb(
         if direct_minimizer_gradient_degenerate(weighted_gradient_norm_sq) {
             if control.stop.torque_tolerance_apm.is_some_and(|threshold| {
                 current_torque_apm.is_finite() && current_torque_apm <= threshold
-            }) && control.stop.energy_tolerance_j.is_none()
-            {
+            }) {
                 for _ in 0..2 {
                     let fresh = evaluate_resident_bb(backend, &mut packed)?;
-                    if torque_confirmation.observe(
-                        control,
-                        energy_plateau.range(),
-                        fresh.max_torque_apm,
-                    ) {
+                    let range = energy_plateau
+                        .record(fresh.objective_j)
+                        .or(Some(EnergyPlateauRangeJ { value: 0.0 }));
+                    if torque_confirmation.observe(control, range, fresh.max_torque_apm) {
                         torque_confirmed = true;
                         break;
                     }
@@ -533,9 +591,10 @@ fn execute_resident_projected_gradient_bb(
 
         let step_started = Instant::now();
         let direction_dot_gradient_j_per_step = -weighted_gradient_norm_sq;
-        let initial_trial_step_size = step_size;
+        let initial_trial_step_size =
+            resident_bb_initial_step(plan.precision, step_size, current_eval.max_grad_apm);
         let energy_tolerance_j =
-            direct_minimizer_energy_tolerance_j(plan.precision, current_eval.e_total);
+            direct_minimizer_energy_tolerance_j(plan.precision, current_eval.objective_j);
         let mut trial_lambda = initial_trial_step_size;
         let mut backtracks = 0u32;
         let mut trial_evaluations = 0u32;
@@ -546,7 +605,8 @@ fn execute_resident_projected_gradient_bb(
         let mut fp32_step_bumped = false;
         let mut unrepresentable = false;
         let mut accepted_trial: Option<ResidentSingleLayerBbEval> = None;
-        let mut best_soft_trial: Option<(f64, u32, f64)> = None;
+        let mut last_changed_count: f64;
+        let mut last_chord_j = f64::NAN;
 
         loop {
             if let Err(primary) =
@@ -562,6 +622,7 @@ fn execute_resident_projected_gradient_bb(
             step_scalar_syncs = step_scalar_syncs.saturating_add(1);
 
             let changed_count = packed[20];
+            last_changed_count = changed_count;
             let invalid_count = packed[21];
             if invalid_count != 0.0 {
                 if direct_minimizer_backtrack_exhausted(
@@ -605,7 +666,7 @@ fn execute_resident_projected_gradient_bb(
             step_scalar_bytes = step_scalar_bytes.saturating_add(EVAL_SCALAR_D2H_BYTES);
             step_scalar_syncs = step_scalar_syncs.saturating_add(1);
             trial_evaluations = trial_evaluations.saturating_add(1);
-            last_trial_energy_j = trial_eval.e_total;
+            last_trial_energy_j = trial_eval.objective_j;
             last_trial_step_size = trial_lambda;
 
             if trial_eval.changed_count == 0.0 {
@@ -613,32 +674,19 @@ fn execute_resident_projected_gradient_bb(
                 break;
             }
 
+            last_chord_j = trial_eval.chord_increment_j;
             if direction_dot_gradient_j_per_step.is_finite()
                 && direction_dot_gradient_j_per_step < 0.0
-            {
-                let strict_accepts = projected_gradient_armijo_accepts_with_tolerance(
-                    current_eval.e_total,
-                    trial_eval.e_total,
+                && resident_bb_trial_accepted(
+                    current_eval.objective_j,
+                    trial_eval.objective_j,
                     trial_eval.chord_increment_j,
-                    0.0,
-                );
-                let soft_accepts = energy_tolerance_j > 0.0
-                    && projected_gradient_armijo_accepts_with_tolerance(
-                        current_eval.e_total,
-                        trial_eval.e_total,
-                        trial_eval.chord_increment_j,
-                        energy_tolerance_j,
-                    );
-                if strict_accepts || (soft_accepts && trial_eval.e_total == current_eval.e_total) {
-                    accepted_trial = Some(trial_eval);
-                    break;
-                }
-                if soft_accepts
-                    && best_soft_trial
-                        .is_none_or(|(_, _, best_energy)| trial_eval.e_total < best_energy)
-                {
-                    best_soft_trial = Some((trial_lambda, backtracks, trial_eval.e_total));
-                }
+                    trial_eval.s_dot_y,
+                    energy_tolerance_j,
+                )
+            {
+                accepted_trial = Some(trial_eval);
+                break;
             }
             if direct_minimizer_backtrack_exhausted(
                 DirectMinimizerAlgorithm::ProjectedGradientBb,
@@ -650,38 +698,6 @@ fn execute_resident_projected_gradient_bb(
             backtracks = backtracks.saturating_add(1);
         }
 
-        if accepted_trial.is_none() {
-            if let Some((soft_lambda, soft_backtracks, _)) = best_soft_trial {
-                if let Err(primary) =
-                    backend.single_layer_bb_op(SINGLE_LAYER_BB_OP_TRIAL, soft_lambda, &mut packed)
-                {
-                    return Err(restore_resident_state_on_error(
-                        primary,
-                        backend,
-                        &mut packed,
-                    ));
-                }
-                step_scalar_bytes = step_scalar_bytes.saturating_add(TRIAL_SCALAR_D2H_BYTES);
-                step_scalar_syncs = step_scalar_syncs.saturating_add(1);
-                let soft_eval = match evaluate_resident_bb(backend, &mut packed) {
-                    Ok(eval) => eval,
-                    Err(primary) => {
-                        return Err(restore_resident_state_on_error(
-                            primary,
-                            backend,
-                            &mut packed,
-                        ));
-                    }
-                };
-                step_scalar_bytes = step_scalar_bytes.saturating_add(EVAL_SCALAR_D2H_BYTES);
-                step_scalar_syncs = step_scalar_syncs.saturating_add(1);
-                trial_evaluations = trial_evaluations.saturating_add(1);
-                trial_lambda = soft_lambda;
-                backtracks = soft_backtracks;
-                accepted_trial = Some(soft_eval);
-            }
-        }
-
         let Some(trial_eval) = accepted_trial else {
             current_eval = restore_resident_state(backend, &mut packed)?;
             let torque_below_threshold = control.stop.torque_tolerance_apm.is_some_and(|threshold| {
@@ -690,17 +706,33 @@ fn execute_resident_projected_gradient_bb(
             });
             // Match CPU direct-minimizer energy-precision-floor behavior: if the
             // restored accepted state already satisfies the torque threshold and
-            // no energy-decrease tolerance is required, confirm stationary torque
-            // rather than failing Armijo at FP64 ULP floor (e.g. 1e-12 A/m).
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            // energy plateau tolerance (including zero ULP delta at the FP64
+            // precision floor), confirm stationary torque rather than failing
+            // Armijo at the floating-point floor.
+            let trial_delta_e_j = if last_trial_energy_j.is_finite()
+                && current_eval.objective_j.is_finite()
+            {
+                Some((last_trial_energy_j - current_eval.objective_j).abs())
+            } else {
+                None
+            };
+            let energy_plateau_satisfied = match control.stop.energy_tolerance_j {
+                None => true,
+                Some(e_tol) => {
+                    energy_plateau
+                        .range()
+                        .is_some_and(|range| range.value.is_finite() && range.value <= e_tol)
+                        || trial_delta_e_j.is_some_and(|delta| delta <= e_tol)
+                }
+            };
+            if torque_below_threshold && energy_plateau_satisfied {
                 for _ in 0..2 {
                     let fresh = evaluate_resident_bb(backend, &mut packed)?;
                     current_eval = fresh;
-                    if torque_confirmation.observe(
-                        control,
-                        energy_plateau.range(),
-                        fresh.max_torque_apm,
-                    ) {
+                    let range = energy_plateau
+                        .record(fresh.objective_j)
+                        .or_else(|| trial_delta_e_j.map(|value| EnergyPlateauRangeJ { value }));
+                    if torque_confirmation.observe(control, range, fresh.max_torque_apm) {
                         torque_confirmed = true;
                         break;
                     }
@@ -718,12 +750,12 @@ fn execute_resident_projected_gradient_bb(
                 plan_domain_diagnostics(plan, cell_count);
             return Err(RunError {
                 message: format!(
-                    "{}; previous magnetization was restored",
+                    "{}; changed_cells={last_changed_count}; chord_increment={last_chord_j:.15e} J; previous magnetization was restored",
                     format_line_search_failure_message(
                         "projected-gradient BB",
                         PROJECTED_GRADIENT_MAX_BACKTRACK,
                         DirectMinimizerLineSearchFailure {
-                            previous_energy_j: current_eval.e_total,
+                            previous_energy_j: current_eval.objective_j,
                             last_trial_energy_j,
                             initial_step_size_m_per_a: initial_trial_step_size,
                             last_trial_step_size_m_per_a: last_trial_step_size,
@@ -767,18 +799,16 @@ fn execute_resident_projected_gradient_bb(
             backtracks.saturating_add(1),
             step_scalar_bytes,
             step_scalar_syncs,
-        );
+        )?;
         if track_vortex {
             accepted_stats.vortex_core = backend.snapshot_mtj_observables_v1(false, true)?.1;
         }
 
-        artifacts.observe_energy_evaluation();
-        artifacts.record_scalar(&accepted_stats)?;
-        steps.push(accepted_stats.clone());
+        outputs.record_accepted_state(backend, plan, cell_count, &accepted_stats)?;
         latest_stats = Some(accepted_stats.clone());
         current_stats = accepted_stats;
 
-        let energy_plateau_range = energy_plateau.record(current_eval.e_total);
+        let energy_plateau_range = energy_plateau.record(current_eval.objective_j);
         if torque_confirmation.observe_at_accepted_step(
             control,
             energy_plateau_range,
@@ -805,8 +835,7 @@ fn execute_resident_nonlinear_cg(
     control: &RelaxationControlIR,
     mut current_stats: StepStats,
     mut live: Option<&mut LiveStepConsumer<'_>>,
-    artifacts: &mut ArtifactRecorder,
-    steps: &mut Vec<StepStats>,
+    outputs: &mut DirectMinimizerOutputs<'_>,
     energy_plateau: &mut RelaxationEnergyPlateauWindow,
     mut last_preview_revision: Option<u64>,
     mut live_observations: Option<&mut FdmLiveObservationScheduler>,
@@ -972,15 +1001,13 @@ fn execute_resident_nonlinear_cg(
         if direct_minimizer_gradient_degenerate(weighted_gradient_norm_sq) {
             if control.stop.torque_tolerance_apm.is_some_and(|threshold| {
                 current_torque_apm.is_finite() && current_torque_apm <= threshold
-            }) && control.stop.energy_tolerance_j.is_none()
-            {
+            }) {
                 for _ in 0..2 {
                     let fresh = evaluate_resident_bb(backend, &mut packed)?;
-                    if torque_confirmation.observe(
-                        control,
-                        energy_plateau.range(),
-                        fresh.max_torque_apm,
-                    ) {
+                    let range = energy_plateau
+                        .record(fresh.objective_j)
+                        .or(Some(EnergyPlateauRangeJ { value: 0.0 }));
+                    if torque_confirmation.observe(control, range, fresh.max_torque_apm) {
                         torque_confirmed = true;
                         break;
                     }
@@ -1011,7 +1038,7 @@ fn execute_resident_nonlinear_cg(
             DEFAULT_STEP_SIZE
         };
         let energy_tolerance_j =
-            direct_minimizer_energy_tolerance_j(plan.precision, current_eval.e_total);
+            direct_minimizer_energy_tolerance_j(plan.precision, current_eval.objective_j);
         let mut trial_lambda = initial_trial_step_size;
         let mut backtracks = 0u32;
         let mut trial_evaluations = 0u32;
@@ -1083,7 +1110,7 @@ fn execute_resident_nonlinear_cg(
             step_scalar_bytes = step_scalar_bytes.saturating_add(EVAL_SCALAR_D2H_BYTES);
             step_scalar_syncs = step_scalar_syncs.saturating_add(1);
             trial_evaluations = trial_evaluations.saturating_add(1);
-            last_trial_energy_j = trial_eval.e_total;
+            last_trial_energy_j = trial_eval.objective_j;
             last_trial_step_size = trial_lambda;
 
             if trial_eval.changed_count == 0.0 {
@@ -1095,27 +1122,27 @@ fn execute_resident_nonlinear_cg(
                 && direction_dot_gradient_j_per_step < 0.0
             {
                 let strict_accepts = nonlinear_cg_armijo_accepts_with_tolerance(
-                    current_eval.e_total,
-                    trial_eval.e_total,
+                    current_eval.objective_j,
+                    trial_eval.objective_j,
                     trial_eval.chord_increment_j,
                     0.0,
                 );
                 let soft_accepts = energy_tolerance_j > 0.0
                     && nonlinear_cg_armijo_accepts_with_tolerance(
-                        current_eval.e_total,
-                        trial_eval.e_total,
+                        current_eval.objective_j,
+                        trial_eval.objective_j,
                         trial_eval.chord_increment_j,
                         energy_tolerance_j,
                     );
-                if strict_accepts || (soft_accepts && trial_eval.e_total == current_eval.e_total) {
+                if strict_accepts || (soft_accepts && trial_eval.objective_j == current_eval.objective_j) {
                     accepted_trial = Some(trial_eval);
                     break;
                 }
                 if soft_accepts
                     && best_soft_trial
-                        .is_none_or(|(_, _, best_energy)| trial_eval.e_total < best_energy)
+                        .is_none_or(|(_, _, best_energy)| trial_eval.objective_j < best_energy)
                 {
-                    best_soft_trial = Some((trial_lambda, backtracks, trial_eval.e_total));
+                    best_soft_trial = Some((trial_lambda, backtracks, trial_eval.objective_j));
                 }
             }
             if direct_minimizer_backtrack_exhausted(
@@ -1168,15 +1195,30 @@ fn execute_resident_nonlinear_cg(
                 current_eval.max_torque_apm.is_finite()
                     && current_eval.max_torque_apm <= threshold
             });
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            let trial_delta_e_j = if last_trial_energy_j.is_finite()
+                && current_eval.objective_j.is_finite()
+            {
+                Some((last_trial_energy_j - current_eval.objective_j).abs())
+            } else {
+                None
+            };
+            let energy_plateau_satisfied = match control.stop.energy_tolerance_j {
+                None => true,
+                Some(e_tol) => {
+                    energy_plateau
+                        .range()
+                        .is_some_and(|range| range.value.is_finite() && range.value <= e_tol)
+                        || trial_delta_e_j.is_some_and(|delta| delta <= e_tol)
+                }
+            };
+            if torque_below_threshold && energy_plateau_satisfied {
                 for _ in 0..2 {
                     let fresh = evaluate_resident_bb(backend, &mut packed)?;
                     current_eval = fresh;
-                    if torque_confirmation.observe(
-                        control,
-                        energy_plateau.range(),
-                        fresh.max_torque_apm,
-                    ) {
+                    let range = energy_plateau
+                        .record(fresh.objective_j)
+                        .or_else(|| trial_delta_e_j.map(|value| EnergyPlateauRangeJ { value }));
+                    if torque_confirmation.observe(control, range, fresh.max_torque_apm) {
                         torque_confirmed = true;
                         break;
                     }
@@ -1199,7 +1241,7 @@ fn execute_resident_nonlinear_cg(
                         "nonlinear-CG",
                         NONLINEAR_CG_MAX_BACKTRACK,
                         DirectMinimizerLineSearchFailure {
-                            previous_energy_j: current_eval.e_total,
+                            previous_energy_j: current_eval.objective_j,
                             last_trial_energy_j,
                             initial_step_size_m_per_a: initial_trial_step_size,
                             last_trial_step_size_m_per_a: last_trial_step_size,
@@ -1242,15 +1284,13 @@ fn execute_resident_nonlinear_cg(
             backtracks.saturating_add(1),
             step_scalar_bytes,
             step_scalar_syncs,
-        );
+        )?;
 
-        artifacts.observe_energy_evaluation();
-        artifacts.record_scalar(&accepted_stats)?;
-        steps.push(accepted_stats.clone());
+        outputs.record_accepted_state(backend, plan, cell_count, &accepted_stats)?;
         latest_stats = Some(accepted_stats.clone());
         current_stats = accepted_stats;
 
-        let energy_plateau_range = energy_plateau.record(current_eval.e_total);
+        let energy_plateau_range = energy_plateau.record(current_eval.objective_j);
         if torque_confirmation.observe_at_accepted_step(
             control,
             energy_plateau_range,
@@ -1277,8 +1317,7 @@ pub(crate) fn execute_direct_minimizer(
     direct_minimizer: DirectMinimizerControl<'_>,
     mut current_stats: StepStats,
     mut live: Option<&mut LiveStepConsumer<'_>>,
-    artifacts: &mut ArtifactRecorder,
-    steps: &mut Vec<StepStats>,
+    outputs: &mut DirectMinimizerOutputs<'_>,
     energy_plateau: &mut RelaxationEnergyPlateauWindow,
     mut last_preview_revision: Option<u64>,
     mut live_observations: Option<&mut FdmLiveObservationScheduler>,
@@ -1292,8 +1331,7 @@ pub(crate) fn execute_direct_minimizer(
             direct_minimizer.control,
             current_stats,
             live,
-            artifacts,
-            steps,
+            outputs,
             energy_plateau,
             last_preview_revision,
             live_observations,
@@ -1308,8 +1346,7 @@ pub(crate) fn execute_direct_minimizer(
             direct_minimizer.control,
             current_stats,
             live,
-            artifacts,
-            steps,
+            outputs,
             energy_plateau,
             last_preview_revision,
             live_observations,
@@ -1575,12 +1612,26 @@ pub(crate) fn execute_direct_minimizer(
             let torque_below_threshold = control.stop.torque_tolerance_apm.is_some_and(|threshold| {
                 current_torque_apm.is_finite() && current_torque_apm <= threshold
             });
+            let trial_delta_e_j = if last_trial_energy_j.is_finite() && state.energy_j.is_finite() {
+                Some((last_trial_energy_j - state.energy_j).abs())
+            } else {
+                None
+            };
+            let energy_plateau_satisfied = match control.stop.energy_tolerance_j {
+                None => true,
+                Some(e_tol) => {
+                    energy_plateau
+                        .range()
+                        .is_some_and(|range| range.value.is_finite() && range.value <= e_tol)
+                        || trial_delta_e_j.is_some_and(|delta| delta <= e_tol)
+                }
+            };
             // Match resident CUDA PG-BB and CPU reference direct-minimizer
             // energy-precision-floor behavior: if the accepted state already
-            // satisfies the torque threshold and no energy-decrease tolerance
-            // is required, restore the accepted state and confirm stationary
-            // torque rather than failing Armijo at the floating-point floor.
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            // satisfies the torque threshold and energy plateau tolerance,
+            // restore the accepted state and confirm stationary torque rather
+            // than failing Armijo at the floating-point floor.
+            if torque_below_threshold && energy_plateau_satisfied {
                 backend.upload_magnetization(&state.magnetization)?;
                 for _ in 0..2 {
                     backend.refresh_observables()?;
@@ -1591,11 +1642,10 @@ pub(crate) fn execute_direct_minimizer(
                         &fresh_h_eff,
                     );
                     state.h_eff = fresh_h_eff;
-                    if torque_confirmation.observe(
-                        control,
-                        energy_plateau.range(),
-                        fresh_torque_apm,
-                    ) {
+                    let range = energy_plateau
+                        .record(state.energy_j)
+                        .or_else(|| trial_delta_e_j.map(|value| EnergyPlateauRangeJ { value }));
+                    if torque_confirmation.observe(control, range, fresh_torque_apm) {
                         torque_confirmed = true;
                         break;
                     }
@@ -1695,9 +1745,7 @@ pub(crate) fn execute_direct_minimizer(
             accepted_stats.vortex_core = backend.snapshot_mtj_observables_v1(false, true)?.1;
         }
 
-        artifacts.observe_energy_evaluation();
-        artifacts.record_scalar(&accepted_stats)?;
-        steps.push(accepted_stats.clone());
+        outputs.record_accepted_state(backend, plan, cell_count, &accepted_stats)?;
         latest_stats = Some(accepted_stats.clone());
         current_stats = accepted_stats;
 
@@ -1724,6 +1772,34 @@ pub(crate) fn execute_direct_minimizer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_bb_resolves_roundoff_with_the_gradient_secant() {
+        let energy = -1.5e-16;
+        let tolerance = direct_minimizer_energy_tolerance_j(ExecutionPrecision::Single, energy);
+        let accepts = |delta, chord, curvature| {
+            resident_bb_trial_accepted(energy, energy + delta, chord, curvature, tolerance)
+        };
+        assert!(accepts(9.4e-27, -2e-26, 1e-26));
+        assert!(!accepts(0.0, -2e-26, 5e-26));
+        assert!(!accepts(-1e-27, -2e-26, 5e-26));
+        assert!(!accepts(0.0, 0.0, -1e-26));
+        assert!(!accepts(2.0 * tolerance, -2e-26, 1e-26));
+        assert!(!resident_bb_trial_accepted(energy, energy, -2e-26, 1e-26, 0.0));
+        assert!(resident_bb_trial_accepted(energy, energy - 1e-25, -2e-26, 5e-26, 0.0));
+    }
+
+    #[test]
+    fn resident_bb_scales_only_underresolved_single_precision_proposals() {
+        let tiny = 9.146071783331799e-13;
+        let gradient = 11.95071045360659;
+        assert_eq!(
+            resident_bb_initial_step(ExecutionPrecision::Single, tiny, gradient),
+            5e-7 / gradient
+        );
+        assert_eq!(resident_bb_initial_step(ExecutionPrecision::Double, tiny, gradient), tiny);
+        assert_eq!(resident_bb_initial_step(ExecutionPrecision::Single, 1e-6, gradient), 1e-6);
+    }
 
     #[test]
     fn nonlinear_cg_hot_loop_avoids_copy_m_on_trials_and_gates_live_magnetization() {

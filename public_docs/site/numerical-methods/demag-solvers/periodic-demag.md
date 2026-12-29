@@ -26,8 +26,7 @@ for the other or for the open kernel.
 (numerical-methods-periodic-demag-governing-equations)=
 ## Scientific and numerical model
 
-For FEM, let $P$ lift one value per periodic representative to all equivalent mesh degrees of
-freedom. The reduced stiffness system is
+For FEM, $P$ copies each representative value to its equivalent mesh degrees of freedom. Multiplying the full matrix and right-hand side by $P^{\mathsf T}$ gives the reduced system:
 
 ```{math}
 :label: eq-numerical-periodic-demag-reduction
@@ -60,8 +59,7 @@ E_{\mathrm d}=-\frac{\mu_0}{2}\int_{\Omega_m}
 \mathbf M\cdot\mathbf H_{\mathrm d}\,\mathrm dV.
 ```
 
-For FDM, the open Newell tensor is replaced by a periodic finite-image tensor. With translation
-vectors $\mathbf t_{\boldsymbol\ell}$ and image set $\mathcal I$, the discrete convolution is
+For FDM, the finite-image sum adds the Newell tensor contribution from each source cell and each translated copy. The set $\mathcal I$ contains image indices and $\mathbf t_{\boldsymbol\ell}$ is the translation for image $\boldsymbol\ell$:
 
 ```{math}
 :label: eq-numerical-periodic-demag-fdm-sum

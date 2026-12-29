@@ -14,10 +14,7 @@ source_of_truth: FEM, FemLinearSolverPolicy, PerObjectMeshRecipe, StudyBuilder m
 :::{admonition} Requested mesh policy is not the realized mesh
 :class: important
 
-Python and Control Room author **mesh intent**. Gmsh produces a concrete shared-domain asset, and
-MFEM/native extraction turns that asset into the solver mesh. Scientific provenance must preserve
-both layers: requested values, resolved values, build mode, fallbacks, region markers, element
-families, quality statistics, and the final mesh digest.
+Python and Control Room record the requested mesh policy. Gmsh generates the shared-domain asset, which native extraction converts to the MFEM solver mesh. Keep the requested and resolved values, build mode, fallbacks, markers, element families, quality statistics and mesh digest in the study record.
 :::
 
 (python-api-discretization-fem-problem-statement)=
@@ -25,7 +22,7 @@ families, quality statistics, and the final mesh digest.
 
 Fullmag FEM meshing has four policy levels:
 
-1. `FEM(...)` supplies the study-level finite-element order, default maximum element size, optional
+1. `FEM(...)` supplies separate connectivity, geometry and magnetization orders, default maximum element size, optional
    imported mesh reference, optional demagnetization linear-solver policy (`FemLinearSolverPolicy`),
    and optional FEM GPU Barzilai–Borwein preconditioning policy (`gpu_bb_preconditioner`).
 2. `study.universe.mesh(...)` controls the nonmagnetic exterior/airbox size field and the global
@@ -42,25 +39,48 @@ The precedence for an object maximum-size target is, from highest to lowest:
 3. mesh-workflow object default;
 4. study-level `FEM.maximum_element_size` or `hmax`.
 
-The realized mesh report derives provenance from the field that supplied the effective maximum-size
-target, not merely from the presence of an object recipe. It reports `recipe_override`,
+The mesh report identifies the field that supplied the effective maximum-size target. An object recipe can exist while the target still comes from a study or workflow default. It reports `recipe_override`,
 `local_override`, `workflow_default`, or `study_default` for the four levels above. An inherited
 value in the UI is therefore not equivalent to a numeric zero or to deleting the mesh policy.
 
 (python-api-discretization-fem-governing-equations)=
 ## Numerical meaning
 
-This API page introduces no new physical interaction. It selects the finite-element trial/test
-space used by all enabled operators. For standard `tet4` and mixed prism–pyramid–tetrahedron
-meshes, both magnetization components and the scalar magnetic potential $\phi$ use nodal linear P1
-bases (`order=1`). On certified pure-prism thin-film meshes authored with
+Before adding stages, set `study.fem_magnetization_order(1)` for linear P1 or
+`study.fem_magnetization_order(2)` for quadratic P2. The choice applies to every
+magnetic element. With linear Tet4 geometry, P1 is the default. Changing the
+magnetic order leaves the vertex coordinates, mesh connectivity and scalar
+potential order unchanged. Mixed prism–pyramid–tetrahedron meshes use P1
+magnetization. On certified pure-prism thin-film meshes authored with
 `transition="pure_prism"` (`pure_prism_p2`), magnetization remains P1 nodal while the native FEM
 backend automatically elevates the magnetostatic scalar potential $\phi$ to quadratic
 `H1_WedgeElement(2)` (P2) elements on both CPU and GPU to eliminate the P1 prism aspect-ratio
-demagnetization bias. User-authored `FEM.order` remains `1` in current production planners; higher
-user-authored magnetization orders are planned capability and are rejected before execution.
-Geometry order, field order, quadrature, material attributes, and airbox closure remain separate
-numerical choices.
+demagnetization bias.
+
+The default P1 and Bernstein P2 interpolants on a reference tetrahedron are
+
+```{math}
+:label: eq-python-fem-bernstein-magnetization
+\mathbf m_h =
+\begin{cases}
+\displaystyle\sum_{i=1}^{4}\lambda_i\mathbf c_i, & \mathrm{P1},\\[4pt]
+\displaystyle\sum_{i=1}^{4}\lambda_i^2\mathbf c_i+
+\sum_{1\leq i<j\leq4}2\lambda_i\lambda_j\mathbf c_{ij}, & \mathrm{P2}.
+\end{cases}
+```
+
+The positive quadratic Bernstein basis adds six shared edge coefficients per
+tetrahedron. At an edge midpoint the field is
+$(\mathbf c_i+2\mathbf c_{ij}+\mathbf c_j)/4$. Use this interpolation when
+sampling the field. A P2 restart needs both vertex and edge coefficients in
+the recorded mesh order. The vertex trace alone loses the edge information.
+
+With `lagrange_consistent`, the edge value is the magnetization at the
+mapped midpoint. Each of the ten nodal vectors has unit length. The
+interpolated vector inside an element can have a different length.
+The solver uses that vector in the multiplier at each quadrature point.
+It integrates the mass, gyroscopic and damping terms with the same basis.
+A stored state identifies both the formulation and the edge ordering.
 
 Changing the mesh changes the discrete exchange, DMI, anisotropy, demagnetization, mass, tangent,
 and response operators. Results from two meshes are not the same discrete problem even when their
@@ -74,6 +94,17 @@ preconditioning and short-range kernel acceleration see
 
 | Quantity | Meaning | SI unit |
 |---|---|---|
+| $\mathbf m_h$ | Reduced magnetization interpolated on one tetrahedron | $1$ |
+| $\lambda_i$ | Barycentric coordinate of vertex $i$ | $1$ |
+| $\mathbf c_i$ | Magnetization coefficient at vertex $i$ | $1$ |
+| $\mathbf c_{ij}$ | Bernstein control vector shared by the cells incident on edge $(i,j)$ | $1$ |
+| $i,j$ | Local vertex indices from 1 to 4 | $1$ |
+| $\phi$ | Magnetic scalar potential | $\mathrm{A}$ |
+| $M_s$ | Saturation magnetization, set by `body.Ms` | $\mathrm{A\,m^{-1}}$ |
+| $A$ | Exchange stiffness, set by `body.Aex` | $\mathrm{J\,m^{-1}}$ |
+| $\alpha$ | Gilbert damping, set by `body.alpha` | $1$ |
+| $f$ | Drive frequency in `frequencies_hz` | $\mathrm{Hz}$ |
+| $\mathbf B$ | Static bias or harmonic excitation amplitude | $\mathrm T$ |
 | `maximum_element_size`, `hmax` | requested upper element-size target | $\mathrm{m}$ |
 | `minimum_element_size`, `hmin` | requested lower element-size target | $\mathrm{m}$ |
 | airbox `padding`, `size`, `center` | exterior-domain geometry | $\mathrm{m}$ |
@@ -89,10 +120,18 @@ apply an implicit nanometre conversion when writing the backend resource.
 ## Assumptions and validity
 
 - `FEM.order` is an integer greater than or equal to one.
-- Current production FEM CPU/GPU planners require `FEM.order == 1` for magnetization; on certified
-  pure-prism thin-film meshes (`transition="pure_prism"`), the scalar potential automatically uses
-  `pure_prism_p2` (`H1_WedgeElement(2)`), while `tet4` and mixed meshes use P1 for both fields.
-  Higher user-authored magnetization orders fail planner capability validation.
+- Keep mesh `order=1` for the global magnetic selector. For a legacy mesh
+  with `order=2`, change the mesh defaults and any object overrides to `1`
+  before selecting the magnetic order. The old `study.fem_order(...)` raises
+  a migration error.
+- P2 is restricted to FEM CPU double precision, a single uniform magnetic
+  material on Tet4, natural exchange boundaries, constant Zeeman bias and
+  Poisson demagnetization with air. Use projected-gradient BB relaxation
+  for Bernstein P2 and tangent Newton for consistent Lagrange P2.
+  The driven linear response uses a spatially uniform drive at zero wave vector.
+  Periodic boundaries, eigenmodes, GPU execution and other energy terms
+  are outside this P2 path. Numerical qualification is separate from the
+  authoring and serialization tests.
 - `FEM.maximum_element_size` is required and strictly positive; `hmax` is a compatibility spelling
   for the same value.
 - When both `maximum_element_size` and `hmax` are supplied, their floating-point values must be
@@ -138,11 +177,125 @@ actually ran. They must not be collapsed into one field.
 (python-api-discretization-fem-python-api)=
 ## Python API
 
+### Choose the coordinate map independently
+
+Set `study.fem_geometry_order("auto")` before the first stage. Choose FEM
+explicitly and keep `order=1` for Tet4 and Tri3 connectivity in the study and
+object mesh settings. The coordinate map applies to every material and the air.
+At a shared edge both regions use the same point in metres.
+
+| Geometry order | What to expect at Build |
+|---|---|
+| **Auto** | Inspect the final CAD after the Boolean operations. A curved edge or face selects quadratic geometry throughout the conforming mesh. A planar box with straight edges stays linear. |
+| **Linear** | Connect vertices with chords. Use this as a reference when measuring sensitivity to geometric approximation. |
+| **Quadratic** | Require a quadratic coordinate map, including the edge points of straight elements. Use an eligible CAD source or a mesh with stored geometry. |
+
+A triangle file alone cannot recover the original curved surface. Keep
+the CAD if you plan to refine it. Leaving the option unset preserves the
+legacy recipe. Reopening a saved mesh preserves its coordinates.
+
+A quadratic edge point locates the physical midpoint of the reference
+edge. A P2 magnetic coefficient controls the field there. Evaluate the
+magnetic basis at the reference midpoint to get the field value. The
+two choices allow a P1 calculation on curved geometry and a P2 calculation
+on straight elements. Solver eligibility is checked separately for the
+device, material layout, stages and interactions. A successful **Build**
+does not certify those combinations for **Solve**.
+
+### Change only the magnetic order
+
+This example requests a nickel film with a uniform bias and a transverse
+1 mT drive. Change the selector to `1` for the P1 comparison. Keep the
+same geometry and compare the mesh digests before interpreting a change
+in the response.
+
+```python
+# %% Choose the magnetic basis for the whole study
+import fullmag as fm
+
+study = fm.study("nickel_tet4")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.fem_geometry_order("auto")
+study.fem_magnetization_order(2)
+
+# %% Size the linear tetrahedra independently
+study.universe(mode="manual", size=(400e-9, 300e-9, 250e-9))
+study.universe.mesh(maximum_element_size=30e-9)
+body = study.geometry(fm.Box(80e-9, 40e-9, 10e-9), name="Ni")
+body.Ms = 490e3
+body.Aex = 9e-12
+body.alpha = 0.02
+body.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
+body.mesh(maximum_element_size=5e-9, order=1)
+study.exchange()
+study.b_ext(0.1, 0.0, 0.0)
+study.demag(realization="poisson_robin")
+study.build_domain_mesh()
+
+# %% Relax and request the driven response at 14.26 GHz
+study.stages.add_relax(
+    stage_id="relax", algorithm="projected_gradient_bb", tolT=1e-6, max_steps=5000,
+)
+study.save_response("susceptibility_tensor")
+study.stages.add_frequency_response(
+    frequencies_hz=[14.26e9], excitation_field_t=(0.0, 0.0, 1e-3),
+    equilibrium_source="provided", include_demag=True, damping_policy="include",
+    bc="free", magnetostatic_bc="open",
+)
+```
+
+A P1 response in Control Room uses the explicitly provided equilibrium.
+Use the scripted CLI with `equilibrium_source="relax"` to require a
+converged preceding Relax step for a P1 response.
+For a two-stage Bernstein P2 Relax and Frequency Response study, use
+`equilibrium_source="provided"` with an explicit CPU request,
+double precision, free spin-wave boundaries, open magnetostatics and
+zero wave vector (Γ). The driven stage needs the preceding vertex and
+edge coefficients in the same order. Check the relaxation stop reason
+and torque before treating this state as an equilibrium. The provided
+input alone does not establish convergence.
+
+The scripted CLI also accepts `equilibrium_source="relax"` for Bernstein P2. It
+requires a converged relaxation and checks that the preceding state uses
+the same mesh and Bernstein coefficient layout. Keep both stages in the
+same study. A vertex-only snapshot cannot supply the edge coefficients.
+The flat functions `fm.fem_magnetization_order(order)`, `fm.fem_p2_formulation(formulation)`
+and `fm.fem_geometry_order(order)` accept the same arguments as their study methods.
+
+### Use consistent P2 for both stages
+
+In the nickel example, insert `study.fem_p2_formulation("lagrange_consistent")`
+after the magnetic order. In `add_relax`, omit the algorithm and replace
+`tolT=1e-6` with `tolA=1e-3`. Set `equilibrium_source="relax"` in
+`add_frequency_response`. Request `study.save_response("m_complex")` for
+the complex magnetization. The selector chooses `tangent_newton` and
+`lagrange_direct_fp32` together. The latter uses a single-precision
+factorization for corrections and checks the full residual in double precision.
+
+For large problems, set `study.fem_demag_solver(rtol=1e-12, newton_workspace_bytes=budget)`
+before adding stages and pass `solver_preconditioner_workspace_bytes=budget` to
+`add_frequency_response`. Each stage defaults to 5 GiB. Leave room for the mesh,
+the saved fields and the rest of the process when choosing the two limits.
+
+Use a single positive frequency with a constant bias and damping, a real
+uniform RF field at zero phase and either Dirichlet or Robin conditions on the
+outer air boundary. The driven solver recomputes the projected equilibrium
+field and rejects a maximum above 0.003 A/m. Check the equilibrium residual
+and torque as well as the complex response residual when comparing meshes.
+
 ### `FEM` constructor
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---:|---:|---|---|---|---|
-| `FEM.order` | `int` | required | $1$ | integer >= 1; production planners require 1 (`pure_prism_p2` automatically uses P2 `H1_WedgeElement(2)` scalar potential on certified pure-prism meshes) | study-level finite-element field order | FEM CPU/GPU production: P1 magnetization (`pure_prism_p2` potential on pure-prism meshes); higher user-authored order planned | `backend_policy.discretization_hints.fem.order` |
+| `FEM.order` | `int` | required | $1$ | Positive integer. Use `1` with an explicit magnetization order. | Mesh order, also used as the legacy field order if no separate order is set. | FEM CPU and GPU | `problem_meta.runtime_metadata.mesh_workflow.fem.order` |
+| `FEM.magnetization_order` | `Literal[1, 2] \| None` | `None` | $1$ | `1` or `2` with Tet4 connectivity. Omit for legacy settings. | Polynomial order of reduced magnetization. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
+| `StudyBuilder.fem_magnetization_order.order` | `Literal[1, 2]` | required when called | $1$ | Integer `1` or `2`. Boolean, float and string values fail. | Global magnetization order across the study. Omission retains P1 on linear meshes. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
+| `FEM.p2_formulation` | `FemP2Formulation \| None` | `None` | $1$ | Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`. | Omission preserves lumped Bernstein P2. Consistent P2 uses Lagrange nodal values, full mass and a quadrature multiplier. | FEM CPU double on Tet4 with air. | `backend_policy.discretization_hints.fem.p2_formulation` |
+| `StudyBuilder.fem_p2_formulation.formulation` | `FemP2Formulation` | required when called | $1$ | Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`. Set it before any stage. | Select the formulation for relaxation and driven response across the study. | FEM CPU double on Tet4 with air. | `backend_policy.discretization_hints.fem.p2_formulation` |
+| `FEM.geometry_order` | `Literal["auto", "linear", "quadratic"] \| None` | `None` | $1$ | Exact lowercase value. Select FEM before the first stage. Use connectivity order 1. | Coordinate map for materials and air. Omission preserves the previous recipe. | FEM Build. Curved Solve requires explicit operator and device support. | `backend_policy.discretization_hints.fem.geometry_order` |
+| `StudyBuilder.fem_geometry_order.order` | `Literal["auto", "linear", "quadratic"]` | required when called | $1$ | Exact lowercase value. Select FEM before the first stage. Use connectivity order 1. | Coordinate map for materials and air. Omission preserves the previous recipe. | FEM Build. Curved Solve requires explicit operator and device support. | `backend_policy.discretization_hints.fem.geometry_order` |
 | `FEM.maximum_element_size` | `float` | required unless `hmax` is supplied | $\mathrm{m}$ | finite and > 0 | canonical study-level maximum-size target | FEM | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.hmax` | `float \| None` | `None` | $\mathrm{m}$ | alias; must equal `maximum_element_size` when both are present | compatibility spelling of the same target | FEM | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.mesh` | `str \| None` | `None` | $1$ | nonempty when present | imported/prebuilt mesh reference | FEM import/extraction path | `backend_policy.discretization_hints.fem.mesh` |
@@ -164,6 +317,7 @@ Configure algebraic FEM Poisson demagnetization and GPU BB preconditioning throu
 | `FemLinearSolverPolicy.atol` | `float \| None` | `None` | $1$ | finite and > 0 when supplied | optional absolute residual floor | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.atol` |
 | `FemLinearSolverPolicy.max_iterations` | `int` | `500` | $1$ | integer >= 1 | Maximum Krylov iterations or FP32 corrections. | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.max_iterations` |
 | `FemLinearSolverPolicy.print_level` | `int` | `0` | $1$ | integer >= 0 | native linear-solver diagnostic verbosity level | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.print_level` |
+| `FemLinearSolverPolicy.newton_workspace_bytes` | `int \| None` | `None` | B | Integer from 1 to 68719476736 for `lagrange_consistent` only. | Workspace limit for the coupled Newton and Poisson solve. The default is 5 GiB. The RF stage has a separate limit. | FEM CPU double, tangent Newton. | `backend_policy.discretization_hints.fem.demag_solver_policy.newton_workspace_bytes` |
 | `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto", "cg_amg", "cudss", "cudss_fp32"]` | `"auto"` | $1$ | One of `"auto"`, `"cg_amg"`, `"cudss"`, or `"cudss_fp32"`. | GPU Poisson solver. `"auto"` selects FP64 cuDSS within budget or hypre. `"cudss_fp32"` requires an FP32 factor and FP64 refinement. | FEM GPU demag. `"cudss_fp32"` is experimental for strict Poisson runs and relaxation with `precision="double"`. | `backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy` |
 
 Both `fm.fem_demag_solver(*, solver="CG", preconditioner="AMG", rtol=1e-8, atol=None, max_iterations=500, print_level=0, gpu_strategy="auto")` and `study.fem_demag_solver(...)` accept the exact same keyword arguments and construct a validated `FemLinearSolverPolicy`. Likewise, `fm.fem_bb_preconditioner(policy)` and `study.fem_bb_preconditioner(policy)` validate `policy in ("auto", "none", "exchange_mass")` and lower it to `backend_policy.discretization_hints.fem.gpu_bb_preconditioner`.
@@ -259,6 +413,8 @@ The active FEM mesh controls are split by semantic owner:
 
 | UI selection/panel | What it edits | Backend resource/command |
 |---|---|---|
+| Study → Execution → Hardware & Lane → Geometry order | Auto, Linear or Quadratic for the shared domain | Apply writes `study.fem_geometry_order`. Run Mesh → Build to regenerate the coordinates. |
+| Study → Execution → Hardware & Lane → Magnetization order | Linear P1 or quadratic P2 for the entire FEM study | Apply writes `study.fem_magnetization_order` in the scene transaction |
 | `Mesh` root (`MeshRootSpec.tsx`) | study discretization summary and mesh root controls | study mesh root resource |
 | selected magnetic object -> `Object Mesh Policy` (`ObjectMeshSpecPanel.tsx`) | one object override and local refinement | object mesh policy replace resource |
 | selected universe/airbox -> `UniverseAndAirboxSpec.tsx`, `AirboxMeshOverviewSpec.tsx`, `AirboxMeshSizingSpecs.tsx` | shared exterior geometry and FEM air size policy | universe mesh policy replace resource |
@@ -274,6 +430,27 @@ as authored JSON, but only source-backed keys are guaranteed to affect meshing.
 
 (python-api-discretization-fem-problem-ir)=
 ## ProblemIR and resolved execution
+
+The nickel example emits the following two objects at
+`backend_policy.discretization_hints.fem` and
+`problem_meta.runtime_metadata.mesh_workflow.fem`, respectively.
+
+```json
+{"order": 2, "hmax": 5e-09, "mesh": null, "geometry_order": "auto"}
+```
+
+```json
+{"order": 1, "hmax": 5e-09, "mesh": null, "geometry_order": "auto"}
+```
+
+The planner uses the first order as `fe_order`. The mesh workflow uses
+the second for connectivity. Both retain the requested `geometry_order`.
+This planar example resolves to straight elements. On a curved build,
+`mesh.quadratic_geometry.edges` pairs the endpoint indices and
+`mesh.quadratic_geometry.points_m` holds one corresponding position per edge.
+Changing a position invalidates the mesh identity. Recompute the equilibrium
+before running the response. A saved `.fms` project preserves both order
+choices in the scene and in the editable Python export. An omitted selector stays omitted.
 
 The canonical request contains study-level discretization hints plus derived mesh-workflow metadata.
 The object and universe resources preserve their own revision numbers. Resolved execution adds:
@@ -321,9 +498,10 @@ Strict mode forbids hidden substitution. In particular:
 
 | Solver | Device | Mesh contract |
 |---|---|---|
-| FEM | CPU | generated/imported shared-domain mesh extracted into native/MFEM host structures (P1 on `tet4`/mixed meshes; automatic `pure_prism_p2` scalar potential on certified pure-prism meshes) |
-| FEM | GPU | the identical content-addressed mesh is consumed by supported device operators (including qualified `exchange_mass` BB preconditioning, `cg_amg`/`cudss` Poisson strategies, and `pure_prism_p2`); element-family and order coverage remain capability-gated |
-| FDM | CPU/GPU | not applicable to this page; FDM uses object-owned Cartesian grids and masks |
+| FEM | CPU | P1 remains the default. Experimental P2 supports lumped Bernstein and consistent Lagrange on straight and curved Tet4 in double precision. |
+| FEM | GPU | P1 magnetization only. Certified pure prisms can independently use the `pure_prism_p2` scalar potential. |
+| FDM | CPU | Cartesian cells have no FEM basis order. |
+| FDM | GPU | The device grid uses Cartesian cells and rejects the FEM selector. |
 
 Meshing itself is generally a host/Gmsh operation. A final FEM GPU simulation does not imply that
 CAD construction, Gmsh generation, selector resolution, or quality analysis ran on the GPU.
@@ -399,6 +577,15 @@ A production mesh study should include:
 
 | Claim | Lane | Path | Stable symbol | Responsibility | Evidence | Evidence status | Immutable revision |
 |---|---|---|---|---|---|---|---|
+| Magnetic order | FEM authoring | `packages/fullmag-py/src/fullmag/world.py` | `_resolve_flat_fem_hint` | Validate the study-wide choice independently of the coordinate map. | Source inspection | runtime qualification pending | Source map |
+| Study Inspector | FEM authoring | `apps/control-room/src/modules/inspector/panels/StudyGlobalAuthoringModel.ts` | `buildStudyGlobalMergePatch` | Write the global order to the scene when the user applies the draft. | Source inspection | runtime qualification pending | Source map |
+| P2 restrictions | FEM CPU | `crates/fullmag-plan/src/fem/p2.rs` | `validate_request` | Restrict quadratic magnetization to the supported CPU double problem. | Source inspection | runtime qualification pending | Source map |
+| API equilibrium | FEM CPU | `crates/fullmag-api/src/accepted_fem_frequency_response_worker.rs` | `validate_plan_scope` | Verify the equilibrium source for the selected order and formulation. | Source inspection | runtime qualification pending | Source map |
+| CLI equilibrium | FEM CPU | `crates/fullmag-cli/src/orchestrator.rs` | `qualify_scripted_frequency_response_input` | Check the relaxed predecessor and require the P2 coefficient map. | Source inspection | runtime qualification pending | Source map |
+| Round trip | FEM CPU | `packages/fullmag-py/tests/test_fem_magnetization_order.py` | `class FemMagnetizationOrderTest` | Exercise script, scene, stage and mesh identity round trips. | Python unit tests | authoring checked | Source map |
+| Consistent P2 | FEM CPU | `crates/fullmag-plan/src/fem/p2.rs` | `validate_lagrange_request` | Require one CPU material, tangent Newton and the matching driven solver for consistent P2. | Source inspection | runtime qualification pending | Source map |
+| Bernstein basis | FEM CPU | `backends/fem/cpu/mfem/runtime/mfem_context.cpp` | `prepare_quadratic_magnetization` | Construct the positive quadratic MFEM basis and its magnetic support on Tet4. | Source inspection | runtime qualification pending | Source map |
+| Coefficient layout | FEM CPU | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `verify_mfem_magnetization_ordering` | Check the vertex and edge layout and the Bernstein shape values at the tetrahedron centroid. | Source inspection | runtime qualification pending | Source map |
 | constructor and aliases | FEM CPU/GPU authoring | `packages/fullmag-py/src/fullmag/model/discretization.py` | `class FEM` (`FEM.__init__`, `FEM.to_ir`) | Study-level FEM constructor, validation, aliases, GPU BB policy, and IR lowering | signature/round-trip tests | source-backed | [reviewed source](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/discretization.py#L484) |
 | Poisson linear-solver policy | FEM CPU/GPU demag | `packages/fullmag-py/src/fullmag/model/discretization.py` | `class FemLinearSolverPolicy` | Krylov/preconditioner tolerances, verbosity, and `gpu_strategy` validation and lowering | API and GPU Poisson contract tests | source-backed | [reviewed source](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/discretization.py#L161) |
 | complete object recipe | FEM CPU/GPU authoring | `packages/fullmag-py/src/fullmag/model/discretization.py` | `class PerObjectMeshRecipe` (`PerObjectMeshRecipe.__post_init__`, `PerObjectMeshRecipe.to_ir`) | Complete object-owned mesh recipe and topology legality | unit and meshing tests | source-backed | [reviewed source](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/discretization.py#L694) |
@@ -409,3 +596,7 @@ A production mesh study should include:
 | realized report | FEM CPU/GPU shared mesh | `packages/fullmag-py/src/fullmag/meshing/mesh_build_report.py` | `_build_shared_domain_build_report` | requested/resolved provenance | meshing fallback and report tests | source-backed | [reviewed source](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/mesh_build_report.py#L32) |
 | Control Room canonicalization | Control Room, FEM | `apps/control-room/src/modules/inspector/panels/ObjectMeshPolicyPanelModel.ts` | `buildObjectMeshPolicyReplaceRequest` | typed draft to canonical JSON | model/DOM tests | source-backed | [reviewed source](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/apps/control-room/src/modules/inspector/panels/ObjectMeshPolicyPanelModel.ts#L504) |
 | airbox transaction | Control Room, FEM | `apps/control-room/src/modules/inspector/panels/airbox/airboxMeshPolicyDraft.ts` | `buildAirboxMeshPolicyReplaceRequest` | universe policy and FEM-only filtering | panel/model tests | source-backed | [reviewed source](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/apps/control-room/src/modules/inspector/panels/airbox/airboxMeshPolicyDraft.ts#L291) |
+| Geometry order | FEM authoring | `packages/fullmag-py/src/fullmag/model/discretization.py` | `validate_fem_geometry_order` | Validate the three coordinate map choices. | Source inspection | runtime qualification pending | Source map |
+| Geometry order | FEM authoring | `packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py` | `curved_occ_entities` | Identify curved CAD entities across the final volumes. | Source inspection | runtime qualification pending | Source map |
+| Geometry order | FEM authoring | `apps/control-room/src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx` | `buildExecutionDeviceRows` | Author the coordinate map separately from the magnetic order. | Source inspection | runtime qualification pending | Source map |
+| Geometry order | FEM authoring | `packages/fullmag-py/tests/test_fem_geometry_order.py` | `class FemGeometryOrderTest` | Check the scene, script, cache key and ProblemIR for both magnetic orders. | Source inspection | runtime qualification pending | Source map |

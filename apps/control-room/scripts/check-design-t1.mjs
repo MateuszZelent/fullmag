@@ -163,7 +163,20 @@ for (const className of ["fm-button--primary", "fm-button--secondary", "fm-butto
 ensure(primitives.includes('.fm-button[aria-disabled="true"]') && primitives.includes("opacity: var(--fm-disabled-opacity);"), "disabled and aria-disabled Button states use explicit tokens without whole-control opacity");
 ensure(primitives.includes("color: var(--fm-text-disabled);") && primitives.includes("background: var(--fm-bg-disabled);"), "disabled Button uses independent disabled roles");
 ensure(primitives.includes("background: var(--fm-accent);") && primitives.includes("color: var(--fm-text-on-accent);"), "primary Button keeps accessible text on the accent in hover and default state");
-ensure(primitives.includes("min-height: var(--fm-control-height-sm);") && primitives.includes("min-height: var(--fm-control-height-md);"), "Button size classes consume semantic control-height tokens");
+function cssRuleBlock(css, selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`${escaped}\\s*\\{([^}]*)\\}`, "m").exec(css);
+  ensure(match, `primitives.css defines ${selector} rule block`);
+  return match[1];
+}
+
+ensure(
+  cssRuleBlock(primitives, ".fm-button").includes("min-height: var(--fm-control-height-") &&
+    cssRuleBlock(primitives, ".fm-button--sm").includes("min-height: var(--fm-control-height-") &&
+    /min-height\s*:\s*[^;]*var\(--fm-control-height-[\w-]+\)/.test(cssRuleBlock(primitives, ".fm-button--md")) &&
+    cssRuleBlock(primitives, ".fm-button--icon").includes("min-height: var(--fm-control-height-"),
+  "Button size classes consume semantic control-height tokens",
+);
 ensure(!telemetry.includes("data-fm-theme"), "telemetry does not use the stale data-fm-theme selector");
 ensure(telemetry.includes("var(--fm-bg-panel-raised) 92%, var(--fm-metric-color)"), "telemetry hover tint is bounded to 8% category color");
 ensure(telemetry.includes("var(--fm-bg-panel-raised) 97%, var(--fm-metric-color)"), "telemetry hover tint fades to 3% category color");

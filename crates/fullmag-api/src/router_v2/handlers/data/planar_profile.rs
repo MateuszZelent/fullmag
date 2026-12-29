@@ -201,7 +201,7 @@ pub(super) async fn planar_profile_response(
     }
 
     Ok(Json(PlanarFieldProfileResource {
-        source: source_resource(&built.source),
+        source: source_resource(&built.source)?,
         quantity_id: quantity_id.to_string(),
         component: built.component.clone(),
         sample_token: built.sample_token.clone(),

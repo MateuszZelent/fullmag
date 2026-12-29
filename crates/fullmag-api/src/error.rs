@@ -7,13 +7,13 @@ use serde::Serialize;
 use std::fmt;
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ApiDiagnostic {
+pub struct ApiDiagnostic {
     pub code: String,
     pub message: String,
 }
 
 #[derive(Debug)]
-pub(crate) struct ApiError {
+pub struct ApiError {
     pub status: StatusCode,
     pub code: Option<String>,
     pub message: String,

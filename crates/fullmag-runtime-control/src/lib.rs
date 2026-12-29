@@ -296,9 +296,13 @@ fn commit_transition_with_catalog_revision_and_snapshot(
     {
         entry.created_at = prior.created_at;
     }
-    let disposition = store.commit_coordinator_journal_entry(&entry)?;
-    let (catalog, projected_task) =
-        reconcile_coordinator_catalog_locked(store, &transition.checkpoint.claim)?;
+    let (disposition, history) = store.commit_coordinator_journal_entry_with_history(&entry)?;
+    let claim = &transition.checkpoint.claim;
+    let recovered = match history {
+        Some(entries) => recover_coordinator_with_journal(store, claim, || Ok(entries))?,
+        None => recover_coordinator_locked(store, claim)?,
+    };
+    let (catalog, projected_task) = project_coordinator_catalog_locked(store, claim, recovered)?;
     drop(_writer);
     solution_set::reconcile_study_solution(store, &transition.checkpoint.claim, &projected_task)?;
     Ok((disposition, catalog.revision))
@@ -416,7 +420,8 @@ pub fn reconcile_coordinator_catalog(
 ) -> Result<fullmag_session::FmsRunCatalog> {
     let (catalog, projected_task) = {
         let _transaction = store.write_transaction()?;
-        reconcile_coordinator_catalog_locked(store, claim)?
+        let recovered = recover_coordinator_locked(store, claim)?;
+        project_coordinator_catalog_locked(store, claim, recovered)?
     };
     solution_set::reconcile_study_solution(store, claim, &projected_task)?;
     Ok(catalog)
@@ -425,15 +430,15 @@ pub fn reconcile_coordinator_catalog(
 /// Project only the mutable coordinator/catalog state under the caller's
 /// writer. Portable result reconciliation must run after the outer writer
 /// has been released, including when this follows a journal publication.
-fn reconcile_coordinator_catalog_locked(
+fn project_coordinator_catalog_locked(
     store: &SessionStore,
     claim: &fullmag_application::TaskClaim,
+    recovered: RecoveredCoordinator,
 ) -> Result<(fullmag_session::FmsRunCatalog, fullmag_application::TaskRecord)> {
     use fullmag_application::{ObservationState as Observation, TaskLifecycle as Lifecycle};
     use fullmag_session::{
         FmsObservationState as StoredObservation, FmsTaskLifecycle as StoredLifecycle,
     };
-    let recovered = recover_coordinator_locked(store, claim)?;
     let recovered_task = recovered.coordinator.task().clone();
     if recovered_task.lifecycle == fullmag_application::TaskLifecycle::Succeeded {
         study::validate_study_task_completion(store, claim)?;
@@ -507,8 +512,12 @@ pub fn recover_coordinator(
     store: &SessionStore,
     claim: &fullmag_application::TaskClaim,
 ) -> Result<RecoveredCoordinator> {
-    let _transaction = store.write_transaction()?;
-    recover_coordinator_locked(store, claim)
+    // Read the catalog and its validated journal under the same fence.
+    // Repairs and new events still require their own writer transactions.
+    store.with_read_transaction(|read| match read {
+        Some(transaction) => recover_coordinator_readonly(store, claim, transaction),
+        None => recover_coordinator_locked(store, claim),
+    })
 }
 
 /// Replay an exact coordinator under an existing shared store fence without repairs.
@@ -1027,6 +1036,30 @@ mod tests {
         let replay=recover_coordinator(&store,&claim).unwrap();
         assert_eq!(replay.commands.len(),1);
         assert!(matches!(replay.commands[0].command,WorkerCommand::Stop{..}));
+
+        // A replay, including the final heartbeat after child exit, is a
+        // consistent observation. It must not publish writer ownership.
+        let peer = SessionStore::open_existing(store.root()).unwrap();
+        let owner = store.root().join("WRITER.owner.json");
+        let check_replay = || {
+            let before = std::fs::read(&owner).unwrap();
+            let observed = recover_coordinator(&store, &claim).unwrap();
+            assert_eq!(observed.commands, replay.commands);
+            assert_eq!(observed.events, replay.events);
+            assert_eq!(observed.catalog_revision, replay.catalog_revision);
+            assert!(recover_coordinator(&store, &stale).is_err());
+            assert_eq!(std::fs::read(&owner).unwrap(), before);
+        };
+        let shared = peer.read_transaction().unwrap();
+        check_replay();
+        drop(shared);
+        let writer = store.write_transaction().unwrap();
+        check_replay();
+        assert!(peer.read_transaction().is_err());
+        drop(writer);
+        let _foreign = peer.write_transaction().unwrap();
+        let busy = recover_coordinator(&store, &claim).err().unwrap();
+        assert!(busy.is::<fullmag_session::StoreWriterBusy>(), "{busy:#}");
     }
 
     #[test]
@@ -1273,17 +1306,29 @@ mod tests {
             .unwrap();
         assert_eq!(catalog.tasks[0].lifecycle, FmsTaskLifecycle::Cancelled);
         store.release_resource_lease(&durable_lease).unwrap();
-        let owner_before = std::fs::read(store.root().join("WRITER.owner.json")).unwrap();
-        let catalog_before = std::fs::read(store.root().join(format!("runs/{}/run_catalog.json", claim.run_id.as_str()))).unwrap();
+
+        let peer = SessionStore::open_existing(store.root()).unwrap();
+        let run_id = claim.run_id.as_str();
+        let owner = store.root().join("WRITER.owner.json");
+        let catalog_path = store.root().join(format!("runs/{run_id}/run_catalog.json"));
+        let owner_before = std::fs::read(&owner).unwrap();
+        let catalog_before = std::fs::read(&catalog_path).unwrap();
         let transaction = store.read_transaction().unwrap();
-        // The writer getter conflicts with this shared snapshot: cold replay must use the guarded reader.
-        assert!(store.read_coordinator_journal(claim.run_id.as_str()).is_err());
-        let shared = recover_coordinator_with_journal(&store, &current_claim, ||
-            store.read_coordinator_journal_readonly(claim.run_id.as_str(), &transaction)).unwrap();
+        // An independent reader must see the same terminal journal without upgrading SH.
+        let guarded = store.read_coordinator_journal_readonly(run_id, &transaction).unwrap();
+        assert_eq!(peer.read_coordinator_journal(run_id).unwrap(), guarded);
+        let shared = recover_coordinator_readonly(&store, &current_claim, &transaction).unwrap();
         assert_eq!(shared.coordinator.task().lifecycle, TaskLifecycle::Cancelled);
         assert_eq!(shared.coordinator.checkpoint(), stopping.checkpoint());
-        assert_eq!(std::fs::read(store.root().join("WRITER.owner.json")).unwrap(), owner_before);
-        assert_eq!(std::fs::read(store.root().join(format!("runs/{}/run_catalog.json", claim.run_id.as_str()))).unwrap(), catalog_before);
+        let busy = peer.write_transaction().err().unwrap();
+        assert!(busy.is::<fullmag_session::StoreWriterBusy>(), "{busy:#}");
+        assert_eq!(std::fs::read(&owner).unwrap(), owner_before);
+        assert_eq!(std::fs::read(&catalog_path).unwrap(), catalog_before);
+        drop(transaction);
+
+        let _writer = peer.write_transaction().unwrap();
+        let busy = store.read_coordinator_journal(run_id).unwrap_err();
+        assert!(busy.is::<fullmag_session::StoreWriterBusy>(), "{busy:#}");
     }
 }
 

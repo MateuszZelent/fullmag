@@ -25,13 +25,10 @@ import { MU0_SI } from "../../../panels/study/ConnectedInspectorSpec";
 import { serializeStageEnabled } from "../../../panels/stages/StageSharedControls";
 export const SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS = [
   "auto",
-  "dense_reference",
-  "cpu_sparse_direct",
-  "full_coupled_field_split",
+  "gpu_sparse_direct",
   "schur_reduced",
-  "modal_reduced",
   "gpu_operator_host_krylov",
-  "gpu_device_krylov",
+  "dense_reference",
 ] as const;
 
 export type FrequencyResponseSolverMethod =

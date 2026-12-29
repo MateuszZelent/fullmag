@@ -14,12 +14,7 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-geometry-transforms-problem-statement)=
 ## Problem statement
 
-Geometry transforms are explicit nested IR operations: `Translate` applies a pure translation
-without discarding existing centers, `Transform` applies general affine placement (translation,
-unit-quaternion rotation, component-wise scale, and pivot), and `RigidTransform` (aliased as
-`AntennaRigidTransform`) encodes orthonormal rigid frames for 3D conductor antenna layouts. Every
-geometry node also exposes fluent `.translate(...)`, `.rotate(...)`, `.scale(...)`, and
-`.transform(...)` methods, mirrored by `fm.shapes.rotate`, `fm.shapes.scale`, and `fm.shapes.affine`.
+Geometry placement is part of the serialized shape. `fm.Translate` moves a shape relative to its existing position. `fm.Transform` combines translation, rotation and scaling about a pivot. `fm.RigidTransform` describes a rotation and translation for conductor layouts. The fluent methods `.translate(...)`, `.rotate(...)`, `.scale(...)` and `.transform(...)` compose these operations with an existing shape.
 
 (python-api-geometry-transforms-governing-equations)=
 ## Governing equations
@@ -29,8 +24,7 @@ geometry node also exposes fluent `.translate(...)`, `.rotate(...)`, `.scale(...
   $$\mathbf{x}' = \mathbf{t} + \mathbf{p} + \mathbf{R}_q \mathbf{S} (\mathbf{x} - \mathbf{p}).$$
 - `RigidTransform` (`AntennaRigidTransform`): $\mathbf{x}' = \mathbf{R} \mathbf{x} + \mathbf{t}$ with $3 \times 3$ proper orthogonal rotation matrix $\mathbf{R}$ and translation vector $\mathbf{t}$.
 
-Domain conventions and mesh realization semantics are documented in
-{doc}`../../physics/geometry-and-materials` and {doc}`../../numerical-methods/meshing/index`.
+The transform first scales the displacement from the pivot, then rotates it and adds the pivot and translation. A rigid transform preserves lengths and angles. See {doc}`../../physics/geometry-and-materials` and {doc}`../../numerical-methods/meshing/index` for mesh conventions.
 
 (python-api-geometry-transforms-symbols-and-si-units)=
 ## Symbols and SI units
@@ -123,10 +117,10 @@ study.stages.add_relax(stage_id="api-example", dt=5e-13, max_steps=1)
 (python-api-geometry-transforms-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves nested translation, affine transform, and rigid-frame composition in
-`ProblemIR` independently of `resolved execution`. `Validation errors` reject untyped child
+ProblemIR records the requested intent, including nested translation, affine transform, and rigid-frame composition in
+`ProblemIR`. The resolved execution is recorded separately. Validation errors identify untyped child
 geometries, non-finite vectors, zero quaternions, non-positive scales, and non-orthonormal
-`RigidTransform` matrices, while `unsupported combinations` fail closed downstream.
+`RigidTransform` matrices, while unsupported combinations are rejected downstream.
 
 (python-api-geometry-transforms-discrete-realization)=
 ## Discrete realization

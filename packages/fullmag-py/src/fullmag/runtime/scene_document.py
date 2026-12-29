@@ -16,6 +16,11 @@ from fullmag.runtime.material_assets import (
 from fullmag.runtime.thermal_noise_authoring import canonical_thermal_noise
 from fullmag.runtime.imported_geometry_assets import imported_geometry_source_asset_fields
 from fullmag.model.geometry import RigidTransform
+from fullmag.model.discretization import (
+    validate_fem_geometry_order,
+    validate_fem_magnetization_order,
+    validate_fem_p2_formulation,
+)
 from fullmag.model.study import _MAX_FEM_EIGEN_SOLVER_ITERATIONS
 from fullmag.model.compute_resources import ComputeResources
 from fullmag.model.output_storage import OutputStorage
@@ -95,6 +100,7 @@ from fullmag.runtime.script_builder.authoring_doc import (
     decode_external_lead_preparation as _decode_external_lead_preparation,
     default_interaction_params as _default_interaction_params,
     ensure_physics_stack as _ensure_physics_stack,
+    frequency_workspace_bytes,
     normalize_axis3 as _normalize_axis3,
     normalize_interaction_entry as _normalize_interaction_entry,
     normalize_unit_axis3 as _normalize_unit_axis3,
@@ -146,6 +152,17 @@ _CURRENT_TRANSPORT_FIELDS = frozenset(
         "structured_current_closure",
     }
 )
+
+
+def _fem_order_fields(source: Mapping[str, object]) -> dict[str, int | str]:
+    result: dict[str, int | str] = {}
+    if (value := source.get("fem_magnetization_order")) is not None:
+        result["fem_magnetization_order"] = validate_fem_magnetization_order(value)
+    if (value := source.get("fem_p2_formulation")) is not None:
+        result["fem_p2_formulation"] = validate_fem_p2_formulation(value)
+    if (geometry := source.get("fem_geometry_order")) is not None:
+        result["fem_geometry_order"] = validate_fem_geometry_order(geometry)
+    return result
 
 
 def _material_id(name: str) -> str:
@@ -1561,6 +1578,7 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
             "requested_cpu_threads": builder.get("cpu_threads"),
             "parallel_execution": copy.deepcopy(parallel_execution),
             "fem_demag_solver_policy": builder.get("fem_demag_solver_policy"),
+            **_fem_order_fields(builder),
             "fem_bb_preconditioner": builder.get("fem_bb_preconditioner"),
             "fem_demag_accuracy_contract": validate_fem_demag_accuracy_contract(
                 builder.get("fem_demag_accuracy_contract"),
@@ -1717,7 +1735,7 @@ def _fdm_default_cell_from_grid_shape(
         counts.append(count)
 
     from fullmag.model.domain_frame import geometry_bounds
-    from fullmag.runtime.script_builder.direct_problem import _build_shape
+    from fullmag.runtime.script_builder.authoring_doc import build_shape_from_scene_object
 
     root = Path(source_root).resolve() if source_root is not None else Path.cwd().resolve()
 
@@ -1749,7 +1767,7 @@ def _fdm_default_cell_from_grid_shape(
             magnetic_bounds.append((bounds_min, bounds_max))
             continue
         try:
-            shape = _build_shape(entry, source_root=root)
+            shape = build_shape_from_scene_object(entry, source_root=root)
             shape_bounds = geometry_bounds(shape, source_root=root)
         except Exception as exc:
             raise ValueError(
@@ -1935,6 +1953,15 @@ def build_builder_from_scene_document(
         geometries.append(entry)
 
     study = dict(scene.get("study") or {})
+    if study.get("mesh_interfaces"):
+        from fullmag.meshing._local_rules import with_interface_fields
+        policies = with_interface_fields(
+            {g["object_id"]: g.get("mesh") for g in geometries if g["role"] == "magnet"},
+            study["mesh_interfaces"],
+        )
+        for geometry in geometries:
+            if geometry["object_id"] in policies:
+                geometry["mesh"] = policies[geometry["object_id"]]
     execution_intent = validate_execution_intent_fields(study, context="SceneDocument.study")
     _validate_stage_execution_intent(study.get("stages"), study.get("study_pipeline"))
     output_storage = study.get("output_storage")
@@ -2072,6 +2099,7 @@ def build_builder_from_scene_document(
         **_execution_profile_fields(study, "SceneDocument.study"),
         **_compute_resources_fields(study, "SceneDocument.study"),
         "fem_demag_solver_policy": study.get("fem_demag_solver_policy"),
+        **_fem_order_fields(study),
         "fem_bb_preconditioner": study.get("fem_bb_preconditioner"),
         "fem_demag_accuracy_contract": validate_fem_demag_accuracy_contract(
             study.get("fem_demag_accuracy_contract"),
@@ -2116,6 +2144,11 @@ def build_builder_from_scene_document(
         "excitation_analysis": excitation_analysis,
     }
     builder.update(execution_intent)
+    defaults = study.get("mesh_defaults")
+    mesh = builder["mesh"]
+    if isinstance(defaults, Mapping) and isinstance(mesh, Mapping):
+        if not mesh.get("periodic_pair_ids") and defaults.get("periodic_pair_ids"):
+            builder["mesh"] = {**mesh, "periodic_pair_ids": defaults["periodic_pair_ids"]}
     if "shared_domain_mesh_source" in study:
         from fullmag.runtime.domain_mesh_source import validate_scene_domain_marker_owners
         source = validate_scene_domain_marker_owners(study["shared_domain_mesh_source"], scene.get("objects") or [])
@@ -2411,6 +2444,7 @@ def builder_overrides_from_scene_document(
             "precision": builder.get("requested_precision", "double"),
             "parallel_execution": parallel_execution,
         },
+        **_fem_order_fields(builder),
         "fem_bb_preconditioner": builder.get("fem_bb_preconditioner"),
         "fem_demag_solver_policy": (
             dict(builder.get("fem_demag_solver_policy"))
@@ -2519,6 +2553,99 @@ def builder_overrides_from_scene_document(
                 "eigen_equilibrium_artifact": stage.get("eigen_equilibrium_artifact") or stage.get("equilibrium_artifact") or None,
                 "frequency_equilibrium_source": stage.get("frequency_equilibrium_source") or stage.get("equilibrium_source") or None,
                 "frequency_equilibrium_artifact": stage.get("frequency_equilibrium_artifact") or stage.get("equilibrium_artifact") or None,
+                "frequency_values_hz": (
+                    copy.deepcopy(stage.get("frequency_values_hz"))
+                    if stage.get("frequency_values_hz") not in (None, "")
+                    else copy.deepcopy(stage.get("frequencies_hz"))
+                ),
+                "frequency_excitation_field_au_per_m": (
+                    copy.deepcopy(stage.get("frequency_excitation_field_au_per_m"))
+                    if stage.get("frequency_excitation_field_au_per_m") not in (None, "")
+                    else copy.deepcopy(stage.get("excitation_field_au_per_m"))
+                ),
+                "frequency_excitation_phase_rad": _number_or_none(
+                    stage.get("frequency_excitation_phase_rad")
+                    if stage.get("frequency_excitation_phase_rad") not in (None, "")
+                    else stage.get("excitation_phase_rad")
+                ),
+                "frequency_excitation_spatial_profile": (
+                    copy.deepcopy(stage.get("frequency_excitation_spatial_profile"))
+                    if isinstance(stage.get("frequency_excitation_spatial_profile"), dict)
+                    else (
+                        copy.deepcopy(stage.get("excitation_spatial_profile"))
+                        if isinstance(stage.get("excitation_spatial_profile"), dict)
+                        else None
+                    )
+                ),
+                "frequency_include_demag": (
+                    bool(stage.get("frequency_include_demag"))
+                    if isinstance(stage.get("frequency_include_demag"), bool)
+                    else (
+                        bool(stage.get("include_demag"))
+                        if isinstance(stage.get("include_demag"), bool)
+                        else None
+                    )
+                ),
+                "frequency_observable": stage.get("frequency_observable") or stage.get("observable") or None,
+                "frequency_normalization": stage.get("frequency_normalization") or stage.get("normalization") or None,
+                "frequency_magnetostatic_bc": stage.get("frequency_magnetostatic_bc") or stage.get("magnetostatic_bc") or None,
+                "frequency_solver_method": stage.get("frequency_solver_method") or stage.get("solver_method") or None,
+                "frequency_solver_preconditioner": stage.get("frequency_solver_preconditioner") or stage.get("solver_preconditioner") or None,
+                **(
+                    {"frequency_solver_preconditioner_workspace_bytes": budget}
+                    if (budget := frequency_workspace_bytes(stage)) is not None
+                    else {}
+                ),
+                "frequency_solver_rtol": _number_or_none(
+                    stage.get("frequency_solver_rtol")
+                    if stage.get("frequency_solver_rtol") not in (None, "")
+                    else stage.get("solver_rtol")
+                ),
+                "frequency_solver_max_iterations": _int_or_none(
+                    stage.get("frequency_solver_max_iterations")
+                    if stage.get("frequency_solver_max_iterations") not in (None, "")
+                    else stage.get("solver_max_iterations")
+                ),
+                "frequency_solver_restart_iterations": _int_or_none(
+                    stage.get("frequency_solver_restart_iterations")
+                    if stage.get("frequency_solver_restart_iterations") not in (None, "")
+                    else stage.get("solver_restart_iterations")
+                ),
+                "frequency_k_vector": (
+                    copy.deepcopy(stage.get("frequency_k_vector"))
+                    if stage.get("frequency_k_vector") not in (None, "")
+                    else copy.deepcopy(stage.get("k_vector"))
+                ),
+                "frequency_k_sampling": (
+                    copy.deepcopy(stage.get("frequency_k_sampling"))
+                    if isinstance(stage.get("frequency_k_sampling"), dict)
+                    else (
+                        copy.deepcopy(stage.get("k_sampling"))
+                        if isinstance(stage.get("k_sampling"), dict)
+                        else None
+                    )
+                ),
+                "frequency_k_path": stage.get("frequency_k_path") or stage.get("k_path") or None,
+                "frequency_spin_wave_bc": (
+                    stage.get("frequency_spin_wave_bc")
+                    or stage.get("spin_wave_bc")
+                    or (stage.get("bc") if isinstance(stage.get("bc"), str) else None)
+                    or None
+                ),
+                "frequency_spin_wave_bc_config": (
+                    copy.deepcopy(stage.get("frequency_spin_wave_bc_config"))
+                    if isinstance(stage.get("frequency_spin_wave_bc_config"), dict)
+                    else (
+                        copy.deepcopy(stage.get("spin_wave_bc_config"))
+                        if isinstance(stage.get("spin_wave_bc_config"), dict)
+                        else (
+                            copy.deepcopy(stage.get("bc"))
+                            if isinstance(stage.get("bc"), dict)
+                            else None
+                        )
+                    )
+                ),
+                "frequency_calculation_mode": stage.get("frequency_calculation_mode") or stage.get("calculation_mode") or None,
                 "eigen_normalization": stage.get("eigen_normalization") or None,
                 "eigen_target_frequency": _number_or_none(stage.get("eigen_target_frequency")),
                 "eigen_frequency_min": _number_or_none(stage.get("eigen_frequency_min")),
@@ -2558,6 +2685,18 @@ def builder_overrides_from_scene_document(
                         "eigen_equilibrium_mechanics", "eigen_mechanical_damping_policy",
                         "frequency_include_mechanics", "frequency_equilibrium_mechanics",
                         "frequency_mechanical_damping_policy", "frequency_damping_policy",
+                        "damping_policy",
+                        "stage_id", "enabled",
+                        "field_min_mT", "field_max_mT", "field_step_mT", "field_values_mT",
+                        "field_unit_provenance", "direction", "orientation",
+                        "measurement_axis", "angular_family", "initial_protocol",
+                        "initial_state_ref", "saturation", "branch_mode",
+                        "settle_pipeline", "storage", "field_schedule",
+                        "schedule_refinements", "adaptive_refinement",
+                        "auto_field_schedule", "minor_loops", "record_electrical",
+                        "per_layer_magnetization", "dc_bias_current", "circuit_id",
+                        "bias_field_mT", "supervisor", "hysteresis_torque_tolerance",
+                        "mode_tracking",
                     )
                     if key in stage
                 },

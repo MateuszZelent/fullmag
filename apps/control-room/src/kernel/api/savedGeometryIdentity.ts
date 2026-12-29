@@ -62,7 +62,8 @@ export function validateSavedGeometry(
     (value.geometry_schema_version !== "fullmag.fem_p1_field_geometry.v1" && !isSavedOwnedSampleGeometry(value)) ||
     value.geometry_payload.schema_id !== value.geometry_schema_version ||
     value.geometry_manifest.schema_id !== "fullmag.solution_field_geometry.v1" ||
-    value.topology_binary_schema !== "fullmag.binary.fem_mesh_topology.v2" ||
+    (value.topology_binary_schema !== "fullmag.binary.fem_mesh_topology.v2" &&
+      value.topology_binary_schema !== "fullmag.binary.fem_mesh_topology.v3") ||
     value.support_binary_schema !== "fullmag.binary.saved_field_support.v1" ||
     value.representation_evidence !== "not_verified" ||
     value.project_id !== dataset.project_id ||

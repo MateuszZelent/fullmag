@@ -2222,6 +2222,36 @@ describe("frequencyDomainChartModels", () => {
     );
   });
 
+  it("routes fmr_response and fmr_modal_driven when only response_sweep_v3_path is published", () => {
+    const fmrRoute = routeFrequencyDomainCalculationMode({
+      artifacts: {
+        response_sweep_v3_path: "response/magnetic_response_sweep.v3.json",
+      },
+      requested_execution: { calculation_mode: "fmr_response" },
+      stage_kind: "frequency_response",
+    });
+    expect(fmrRoute).toMatchObject({
+      mode: "fmr_response",
+      primaryChart: "response-sweep",
+      status: "available",
+      unavailableReason: null,
+    });
+
+    const comparisonRoute = routeFrequencyDomainCalculationMode({
+      artifacts: {
+        spectrum_v3_path: "eigen/spectrum.v3.json",
+        response_sweep_v3_path: "response/magnetic_response_sweep.v3.json",
+      },
+      requested_execution: { calculation_mode: "fmr_modal_driven" },
+    });
+    expect(comparisonRoute).toMatchObject({
+      mode: "fmr_modal_driven",
+      primaryChart: "comparison",
+      status: "available",
+      unavailableReason: null,
+    });
+  });
+
   it("routes fmr_modal_driven as available when spectrum_v3 and driven sweep artifacts both exist", () => {
     const route = routeFrequencyDomainCalculationMode({
       artifacts: {
@@ -2289,6 +2319,44 @@ describe("frequencyDomainChartModels", () => {
     expect(chiAbs?.points[0]?.y).toBeCloseTo(5, 6);
     expect(chiRe?.unit).toBe("m/A");
     expect(chiIm?.unit).toBe("m/A");
+  });
+
+  it("holds one fixed dominant susceptibility tensor component across the entire sweep without jumping indices per frequency", () => {
+    const resource = jsonResource({
+      points: [
+        {
+          frequency_hz: 9.0e9,
+          observable_id: "susceptibility_tensor",
+          // At f0: index 0 has larger |chi| (5.1) than index 1 (0.22)
+          susceptibility_tensor: [
+            [1.0, 5.0],
+            [0.1, 0.2],
+          ],
+        },
+        {
+          frequency_hz: 10.0e9,
+          observable_id: "susceptibility_tensor",
+          // At f1: index 1 has much larger |chi| (9.01) so total spectral energy favors index 1 across the sweep
+          susceptibility_tensor: [
+            [0.4, 1.0],
+            [0.5, 9.0],
+          ],
+        },
+      ],
+      schema_version: "magnetic_response_sweep.v2",
+    });
+    const manifest = {
+      observables: [{ identity: "susceptibility_tensor", kind: "susceptibility", unit: "1" }],
+    };
+
+    const model = buildFrequencyResponseChartModel(resource, manifest, {
+      includeComplexSusceptibilitySeries: true,
+    });
+    const chiRe = model.series.find((s) => s.quantity === "susceptibility-real");
+    const chiIm = model.series.find((s) => s.quantity === "susceptibility-imag");
+    // Both frequencies MUST stay on component index 1 (never [1.0, 0.5] / [5.0, 9.0]!).
+    expect(chiRe?.points.map((p) => p.y)).toEqual([0.1, 0.5]);
+    expect(chiIm?.points.map((p) => p.y)).toEqual([0.2, 9.0]);
   });
 
   it("routes dispersion_modal manifests to path_s dispersion charts", () => {

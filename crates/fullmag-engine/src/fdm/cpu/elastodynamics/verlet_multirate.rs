@@ -94,6 +94,7 @@ pub fn compute_imex_z_cfl_s(grid: &StaggeredVirieuxGrid, cfl_safety: f64) -> f64
 /// Reusable scratch buffers for force evaluation on `StaggeredVirieuxGrid`.
 #[derive(Debug, Clone, Default)]
 pub struct ForceEvalScratch {
+    pub static_load_potential_j: f64,
     pub edge_eps: [Vec<f64>; 3],
     pub edge_omega: [Vec<f64>; 3],
     pub edge_edot: [Vec<f64>; 3],

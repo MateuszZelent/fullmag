@@ -1,5 +1,7 @@
 //! Authoring resource endpoints.
 
+mod iec;
+
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -2536,10 +2538,12 @@ fn authored_coupling_resources(
                 .as_str()
                 .unwrap()
                 .to_string();
-            let source_resolution =
-                coupling_endpoint_resolution(&coupling.source, execution_plan, fem_mesh);
-            let target_resolution =
-                coupling_endpoint_resolution(&coupling.target, execution_plan, fem_mesh);
+            let paired_iec = iec::planner_managed_pair(scene, coupling);
+            let resolve = |endpoint| {
+                coupling_endpoint_resolution(endpoint, execution_plan, fem_mesh, paired_iec)
+            };
+            let source_resolution = resolve(&coupling.source);
+            let target_resolution = resolve(&coupling.target);
             CouplingResource {
                 coupling_id: coupling.coupling_id.clone(),
                 coupling_kind: kind.to_string(),
@@ -2550,12 +2554,16 @@ fn authored_coupling_resources(
                 target_resolution: target_resolution.clone(),
                 params: coupling.parameters.clone(),
                 capability_policy: Some(capability_policy),
-                realization_status: Some(coupling_realization_status(kind).to_string()),
-                blocker_reason: coupling_blocker_reason(
-                    coupling,
-                    &source_resolution,
-                    &target_resolution,
-                ),
+                realization_status: Some(if paired_iec {
+                    "planner_managed".to_string()
+                } else {
+                    coupling_realization_status(kind).to_string()
+                }),
+                blocker_reason: if paired_iec {
+                    None
+                } else {
+                    coupling_blocker_reason(coupling, &source_resolution, &target_resolution)
+                },
             }
         })
         .collect()
@@ -2565,6 +2573,7 @@ fn coupling_endpoint_resolution(
     endpoint: &fullmag_authoring::SceneCouplingEndpoint,
     execution_plan: Option<&fullmag_ir::ExecutionPlanIR>,
     fem_mesh: Option<&fullmag_runner::FemMeshPayload>,
+    paired_iec: bool,
 ) -> CouplingEndpointResolutionResource {
     match endpoint {
         fullmag_authoring::SceneCouplingEndpoint::Object { object } => {
@@ -2596,6 +2605,22 @@ fn coupling_endpoint_resolution(
             }
         }
         fullmag_authoring::SceneCouplingEndpoint::Surface { object, selector } => {
+            if paired_iec {
+                // Both faces are resolved together by the FDM layer or FEM certificate
+                // planner. A standalone FEM surface preview cannot establish this pair.
+                return CouplingEndpointResolutionResource {
+                    status: "planner_managed".to_string(),
+                    object_id: object.clone(),
+                    region_id: None,
+                    selector: Some(selector.clone()),
+                    tolerance: None,
+                    resolved_face_count: None,
+                    boundary_face_indices: None,
+                    boundary_marker_ids: None,
+                    area: None,
+                    reason: None,
+                };
+            }
             let resolved = match execution_plan {
                 Some(fullmag_ir::ExecutionPlanIR {
                     backend_plan: fullmag_ir::BackendPlanIR::Fem(plan),
@@ -2703,6 +2728,7 @@ fn coupling_resolution_mesh(
     mesh: &fullmag_runner::FemMeshPayload,
 ) -> (fullmag_ir::MeshIR, Vec<fullmag_ir::FemMeshPartIR>) {
     let mesh_ir = fullmag_ir::MeshIR {
+        quadratic_geometry: mesh.quadratic_geometry.clone(),
         mesh_name: mesh.mesh_name.clone(),
         nodes: mesh.nodes.clone(),
         cells: mesh.cells.clone(),
@@ -2776,7 +2802,7 @@ fn coupling_blocker_reason(
                 .to_string(),
         ),
         fullmag_authoring::SceneCouplingKind::InterlayerExchange => Some(
-            "Interlayer exchange runtime operator is not available for the selected backend; solver start remains blocked."
+            "Interlayer exchange requires a valid binding and two supported facing surfaces."
                 .to_string(),
         ),
         fullmag_authoring::SceneCouplingKind::Exchange
@@ -3098,7 +3124,13 @@ pub async fn patch_authoring_study_runtime(
         scene.study.requested_backend = value;
     }
     if let Some(value) = req.requested_device {
+        let switched_to_cpu = value.trim().eq_ignore_ascii_case("cpu");
         scene.study.requested_device = value;
+        if switched_to_cpu && req.gpu_selection.is_none() {
+            if let Some(resources) = scene.study.compute_resources.as_mut() {
+                resources.gpu = None;
+            }
+        }
     }
     if let Some(value) = req.requested_precision {
         scene.study.requested_precision = value;
@@ -3515,6 +3547,10 @@ pub async fn commit_authoring_transaction(
                 scene_document,
             )
             .await?;
+            // Opening a project fills a new, empty session this way.
+            if committed.revision == 1 {
+                crate::scene_draft::mark_saved(&state, &committed).await;
+            }
             ("replace_scene", committed)
         }
         transaction => {
@@ -4111,6 +4147,20 @@ fn apply_scene_merge_patch(
     merge_patch_value(&mut scene_value, merge_patch);
     let mut patched: SceneDocument = serde_json::from_value(scene_value)
         .map_err(|error| ApiError::bad_request(format!("invalid scene patch payload: {error}")))?;
+    let patch_sets_cpu = patch_study
+        .and_then(|study| study.get("requested_device"))
+        .and_then(Value::as_str)
+        .is_some_and(|device| device.trim().eq_ignore_ascii_case("cpu"));
+    let patch_requests_gpu_resource = patch_study
+        .and_then(|study| study.get("compute_resources"))
+        .and_then(Value::as_object)
+        .and_then(|resources| resources.get("gpu"))
+        .is_some_and(|gpu| !gpu.is_null());
+    if patch_sets_cpu && !patch_requests_gpu_resource {
+        if let Some(resources) = patched.study.compute_resources.as_mut() {
+            resources.gpu = None;
+        }
+    }
     if !inheriting_run_stage_indices.is_empty() {
         for idx in inheriting_run_stage_indices {
             if let Some(stage) = patched.study.stages.get_mut(idx) {
@@ -5634,6 +5684,11 @@ fn apply_patch_coupling_transaction(
         ApiError::internal(format!("failed to serialize coupling patch: {error}"))
     })?;
     merge_patch_value(&mut coupling_val, &patch);
+    // Parameters are a complete tagged union. Replace them atomically so fields
+    // from the previous variant cannot survive a change of Hamiltonian.
+    if let Some(parameters) = patch.get("parameters") {
+        coupling_val["parameters"] = parameters.clone();
+    }
     let patched: fullmag_authoring::SceneCoupling =
         serde_json::from_value(coupling_val).map_err(|error| {
             ApiError::bad_request(format!("invalid patch payload for coupling: {error}"))
@@ -5875,6 +5930,10 @@ fn object_region_owner_bounds(object: &SceneObject) -> Option<ObjectRegionOwnerB
     let params = object.geometry.geometry_params.as_object()?;
     let center = value_vec3(params.get("center")).unwrap_or([0.0, 0.0, 0.0]);
     let size = match object.geometry.geometry_kind.as_str() {
+        "Woodpile" | "woodpile" => {
+            let (min, max) = fullmag_authoring::derive_scene_geometry_bounds(&object.geometry)?;
+            return owner_bounds_from_min_max(Some(min), Some(max));
+        }
         "Box" => value_vec3(params.get("size")),
         "Cylinder" => {
             let radius = value_f64(params.get("radius"))?;
@@ -6655,6 +6714,16 @@ fn cleanup_pipeline_nodes_for_deleted_target(
         fullmag_authoring::StudyPipelineNode::Group(group) => {
             cleanup_pipeline_nodes_for_deleted_target(
                 &mut group.children,
+                object_id,
+                object_name,
+                region_id,
+                removed_antenna_stage_ids,
+            );
+            true
+        }
+        fullmag_authoring::StudyPipelineNode::Sweep(sweep) => {
+            cleanup_pipeline_nodes_for_deleted_target(
+                &mut sweep.children,
                 object_id,
                 object_name,
                 region_id,
@@ -9584,5 +9653,59 @@ mod boolean_operand_identity_tests {
         let operands = extract_boolean_operands(&geometry, "Target").expect("legacy array");
         let ids: Vec<_> = operands.iter().map(|entry| entry.operand_id.as_str()).collect();
         assert_eq!(ids, vec!["op:1", "op:2"]);
+    }
+}
+
+#[cfg(test)]
+mod coupling_patch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn changing_coupling_kind_replaces_the_complete_parameter_variant() {
+        let mut scene = SceneDocument::default();
+        scene.couplings = serde_json::from_value(json!([{
+            "coupling_id": "c", "kind": "exchange", "enabled": true,
+            "source": {"kind": "surface", "object": "a", "selector": "auto_facing"},
+            "target": {"kind": "surface", "object": "b", "selector": "auto_facing"},
+            "parameters": {"kind": "exchange", "mode": "explicit", "inter_exchange": 8e-12, "scale": 0.75}
+        }])).unwrap();
+        let patch = serde_json::from_value(json!({
+            "kind": "interlayer_exchange",
+            "parameters": {"kind": "interlayer_exchange", "j1": -0.0005, "j2": 0.0,
+                "binding": {"version": "constant_iec.v1", "requested_kind": "rkky"}}
+        })).unwrap();
+        apply_patch_coupling_transaction(&mut scene, None, "c", patch).unwrap();
+        let coupling = serde_json::to_value(&scene.couplings[0]).unwrap();
+        assert_eq!(coupling["kind"], "interlayer_exchange");
+        assert_eq!(coupling["parameters"]["binding"]["requested_kind"], "rkky");
+        assert!(coupling["parameters"].get("mode").is_none());
+        assert!(coupling["parameters"].get("scale").is_none());
+        assert!(coupling["parameters"].get("inter_exchange").is_none());
+
+        let patch = serde_json::from_value(json!({
+            "kind": "exchange", "parameters": {"kind": "exchange", "mode": "harmonic_mean"}
+        })).unwrap();
+        apply_patch_coupling_transaction(&mut scene, None, "c", patch).unwrap();
+        let coupling = serde_json::to_value(&scene.couplings[0]).unwrap();
+        assert_eq!(coupling["parameters"], json!({"kind": "exchange", "mode": "harmonic_mean"}));
+        assert_eq!(coupling["source"]["selector"], "auto_facing");
+    }
+
+    #[test]
+    fn replacing_same_variant_removes_unset_optional_parameters() {
+        let mut scene = SceneDocument::default();
+        scene.couplings = serde_json::from_value(json!([{
+            "coupling_id": "c", "kind": "exchange",
+            "source": {"kind": "object", "object": "a"},
+            "target": {"kind": "object", "object": "b"},
+            "parameters": {"kind": "exchange", "mode": "explicit", "inter_exchange": 8e-12, "scale": 0.75}
+        }])).unwrap();
+        let patch = serde_json::from_value(json!({
+            "parameters": {"kind": "exchange", "mode": "harmonic_mean"}
+        })).unwrap();
+        apply_patch_coupling_transaction(&mut scene, None, "c", patch).unwrap();
+        assert_eq!(serde_json::to_value(&scene.couplings[0].parameters).unwrap(),
+            json!({"kind": "exchange", "mode": "harmonic_mean"}));
     }
 }

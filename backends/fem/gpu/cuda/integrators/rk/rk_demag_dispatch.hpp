@@ -30,7 +30,8 @@ bool gpu_rk_compute_demag_for_device_stage(
     cudaStream_t stream,
     double stage_time_s,
     double step_dt_s,
-    std::string &reason);
+    std::string &reason,
+    bool accept_converged_initial_guess = false);
 
 bool gpu_rk_compute_demag_for_device_stage_fresh(
     Context &ctx,

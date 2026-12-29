@@ -14,14 +14,14 @@ reviewed_revision: ba7168104e292d17d91440e9896fcb6349f6f4d9
 (python-api-interactions-mtj-interfaces-problem-statement)=
 ## Problem statement
 
-The MTJ Python classes `fm.SurfaceSelector`, `fm.ExchangeBiasInterface`, `fm.InterfacialAnisotropy`, `fm.TunnelBarrierInterface`, and `fm.ExternalCircuit` define multilayer pinning, interfacial anisotropy/VCMA, bias-dependent tunnel transport and interfacial spin torques, and lumped external electrical networks in a unified stage-first `fm.study(...)` script via `study.add(...)`.
+The MTJ models describe a magnetic tunnel junction and its external circuit. `fm.ExchangeBiasInterface` sets pinning, `fm.InterfacialAnisotropy` sets surface anisotropy and voltage dependence, `fm.TunnelBarrierInterface` defines tunnelling and torque, and `fm.ExternalCircuit` connects the junction to a network. Select surfaces with `fm.SurfaceSelector` and register the records with `study.add(...)`.
 
 Every constructor validates physical bounds, unit directions, mutually exclusive conductance or bias specifications, and topology constraints in Python before emitting versioned `ProblemIR` JSON (`mtj_exchange_bias.v1`, `mtj_interfacial_anisotropy.v1`, `mtj_tunnel_barrier.v1`, and `mtj_external_circuit.v1`).
 
 (python-api-interactions-mtj-interfaces-governing-equations)=
 ## Governing equations
 
-For static exchange bias, both the unidirectional and the uniaxial terms use the normalized `direction` of the pinned layer.
+The pinned layer direction sets both the unidirectional and uniaxial exchange-bias terms. For the barrier voltage $V_b=\phi_{\mathrm{ref}}-\phi_{\mathrm{free}}$, positive $\xi_{\mathrm{VCMA}}$ increases perpendicular anisotropy. At fixed voltage the surface energy follows this convention. When the voltage depends on magnetization, the solver treats the field as nonconservative.
 
 ```{math}
 :label: eq-mtj-exchange-bias
@@ -37,7 +37,7 @@ w_{\mathrm{PMA}} = -\left(K_s+\xi_{\mathrm{VCMA}}\frac{V_b}{t_{\mathrm{ox}}}\rig
                         (\mathbf m\cdot\hat{\mathbf n})^2 .
 ```
 
-The Brinkman–Dynes–Rowell coefficients describe the chord conductance of each magnetic state. The local angle satisfies $\cos\theta=\mathbf m_{\mathrm{free}}\cdot\mathbf m_{\mathrm{ref}}$. With a resistance–area input, $g_{\mathrm P,0}=1/(R A_{\mathrm{P}})$ and $g_{\mathrm{AP},0}=g_{\mathrm P,0}/(1+\mathrm{TMR}_0)$. The current density is $J_n=g V_b$.
+The Brinkman–Dynes–Rowell coefficients describe how chord conductance changes with voltage. The angle between the free and reference magnetizations obeys $\cos\theta=\mathbf m_{\mathrm{free}}\cdot\mathbf m_{\mathrm{ref}}$. For resistance–area input, $g_{\mathrm P,0}=1/(R A_{\mathrm P})$ and $g_{\mathrm{AP},0}=g_{\mathrm P,0}/(1+\mathrm{TMR}_0)$. These are the zero-bias conductances per area in the parallel and antiparallel states. The normal current density $J_n=gV_b$ follows from the local conductance per area $g$ and barrier drop $V_b$.
 
 ```{math}
 :label: eq-mtj-bdr-conductance

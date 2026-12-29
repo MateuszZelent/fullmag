@@ -2078,6 +2078,7 @@ describe("buildModelTree", () => {
         "study.add-eigenmodes-stage",
         "study.add-frequency-response-stage",
         "study.add-save-state-stage",
+        "study.add-sweep-loop-stage",
       ]),
     );
     expect(flattened.map((node) => node.id)).toEqual(

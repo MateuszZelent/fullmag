@@ -1,5 +1,15 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { createWriteStream, existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync,
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { PassThrough, Transform } from "node:stream";
@@ -11,12 +21,14 @@ import {
   isTargetRefKind,
   type ActorRole,
   type AuthoringClientId,
+  type BatchRunRequest,
   type CiIngestRunRequest,
   type CreateCampaignInput,
   type DeclarativeCatalogEntry,
   type DraftCriteriaEvalRequest,
   type ExecutionLane,
   type Mx3ValidBridgeOutput,
+  type NodeBuildInventorySnapshot,
   type PortalStreamMessage,
   type ProvisionerCheckoutInfo,
   type ProvisionJobLane,
@@ -52,6 +64,7 @@ import {
   type WorkerLogBatchRequest,
   type WorkerRegisterInput,
   type WorkerStageUpdateRequest,
+  resolveCampaignSweep,
 } from "@testlab/contracts";
 import {
   analyzeMx3Source,
@@ -159,6 +172,17 @@ const ALL_PROVISION_JOB_LANES: readonly ProvisionJobLane[] = [
   "reconcile",
   "build_up",
 ];
+
+function isClientDisconnected(req: IncomingMessage, res: ServerResponse): boolean {
+  return Boolean(
+    (req.destroyed && !req.complete) ||
+      req.socket?.destroyed ||
+      res.socket?.destroyed ||
+      res.destroyed ||
+      res.writableEnded ||
+      (req as IncomingMessage & { aborted?: boolean }).aborted,
+  );
+}
 const VALID_PROVISION_JOB_LANE_SET: ReadonlySet<string> = new Set(ALL_PROVISION_JOB_LANES);
 const VALID_PROVISION_SLOT_STATE_SET: ReadonlySet<string> = new Set<ProvisionSlotState>([
   "empty",
@@ -180,6 +204,8 @@ const LEGACY_PROVISION_PAYLOAD_KEYS = [
   "repo_suite_key",
   "repo_suite_command",
   "repo_suite_image",
+  "repo_suite_env",
+  "repo_suite_timeout_s",
   "exec_payload",
   "ephemeral_dir",
   "backend_container",
@@ -367,6 +393,8 @@ const SAFE_INLINE_ARTIFACT_TYPES = new Set<string>([
   "image/jpeg",
   "image/webp",
   "image/gif",
+  "video/webm",
+  "video/mp4",
   "text/plain",
   "application/json",
   "application/x-ndjson",
@@ -375,6 +403,75 @@ const SAFE_INLINE_ARTIFACT_TYPES = new Set<string>([
   "application/yaml",
   "text/yaml",
 ]);
+
+export type ParsedByteRange =
+  | { readonly kind: "ignore" }
+  | { readonly kind: "unsatisfiable" }
+  | { readonly kind: "range"; readonly start: number; readonly end: number };
+
+export function parseSingleByteRange(rangeHeader: string, totalSize: number): ParsedByteRange {
+  const trimmed = rangeHeader.trim();
+  if (!/^bytes=/i.test(trimmed)) {
+    return { kind: "ignore" };
+  }
+  const spec = trimmed.slice("bytes=".length).trim();
+  // RFC 9110: multi-range requests may be answered with a full 200 OK representation.
+  if (!spec || spec.includes(",")) {
+    return spec.includes(",") ? { kind: "ignore" } : { kind: "unsatisfiable" };
+  }
+  if (!Number.isInteger(totalSize) || totalSize <= 0) {
+    return { kind: "unsatisfiable" };
+  }
+  const match = /^(\d*)-(\d*)$/.exec(spec);
+  if (!match) {
+    return { kind: "unsatisfiable" };
+  }
+  const startStr = match[1] ?? "";
+  const endStr = match[2] ?? "";
+  if (!startStr && !endStr) {
+    return { kind: "unsatisfiable" };
+  }
+  if (!startStr) {
+    // Suffix byte range: bytes=-N (RFC 9110: suffix longer than totalSize serves entire file)
+    let suffixBig: bigint;
+    try {
+      suffixBig = BigInt(endStr);
+    } catch {
+      return { kind: "unsatisfiable" };
+    }
+    if (suffixBig <= 0n) {
+      return { kind: "unsatisfiable" };
+    }
+    const totalBig = BigInt(totalSize);
+    const start = suffixBig >= totalBig ? 0 : Number(totalBig - suffixBig);
+    return { kind: "range", start, end: totalSize - 1 };
+  }
+  let startBig: bigint;
+  try {
+    startBig = BigInt(startStr);
+  } catch {
+    return { kind: "unsatisfiable" };
+  }
+  const totalBig = BigInt(totalSize);
+  if (startBig < 0n || startBig >= totalBig) {
+    return { kind: "unsatisfiable" };
+  }
+  const start = Number(startBig);
+  if (!endStr) {
+    return { kind: "range", start, end: totalSize - 1 };
+  }
+  let rawEndBig: bigint;
+  try {
+    rawEndBig = BigInt(endStr);
+  } catch {
+    return { kind: "unsatisfiable" };
+  }
+  if (rawEndBig < startBig) {
+    return { kind: "unsatisfiable" };
+  }
+  const clampedEnd = rawEndBig >= totalBig ? totalSize - 1 : Number(rawEndBig);
+  return { kind: "range", start, end: clampedEnd };
+}
 
 function safeSecretEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -937,6 +1034,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
   }
   const EXEC_SOLVER_SAFE_ENV_RE =
     /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
+  const REPO_SUITE_SAFE_ENV_RE = /^[A-Z_][A-Z0-9_]*$/;
   const isSafeExecRelPath = (rel: string): boolean => {
     if (!rel || rel.length > 260 || rel.includes("\0") || rel.includes("\\") || rel.startsWith("/")) {
       return false;
@@ -1298,6 +1396,33 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               return;
             }
 
+            if (method === "POST" && pathname === "/api/admin/maintenance/reset-history") {
+              const body = await readJsonBody<{ confirm?: unknown }>(req);
+              if (body.confirm !== "RESET_EXECUTION_HISTORY") {
+                throw new ValidationError(
+                  "Wymagane jawne potwierdzenie: { confirm: 'RESET_EXECUTION_HISTORY' }.",
+                );
+              }
+              const report = store.resetExecutionHistory();
+              const auditCtx = toSecurityAuditContext(adminPrincipal, req, trustProxy);
+              store.appendSecurityAuditLog({
+                actor_kind: auditCtx.actor_kind ?? "user",
+                actor_id: auditCtx.actor_id ?? adminPrincipal.actorLogin,
+                action: "admin.maintenance.reset_history",
+                target_type: "database",
+                target_id: "execution_history",
+                ip_address: auditCtx.ip_address ?? null,
+                metadata: {
+                  db_size_before_bytes: report.db_size_before_bytes,
+                  db_size_after_bytes: report.db_size_after_bytes,
+                  removed_artifact_entries: report.removed_artifact_entries,
+                  deleted_counts: report.deleted_counts,
+                },
+              });
+              replyJson(200, { ok: true, report });
+              return;
+            }
+
             replyJson(404, { error: "Nieznany endpoint administracyjny Hubu.", code: "NOT_FOUND" });
             return;
           }
@@ -1332,11 +1457,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             pathname === "/api/provisioner/remote-snapshot" ||
             pathname === "/api/provisioner/slots" ||
             pathname === "/api/provisioner/slots/sync" ||
+            pathname === "/api/provisioner/builds/sync" ||
+            (method === "GET" && pathname === "/api/provisioner/builds") ||
             /^\/api\/provisioner\/reconcile\/[^/]+\/confirm-clean$/.test(pathname) ||
             /^\/api\/provisioner\/jobs\/[^/]+\/(?:heartbeat|logs|complete)$/.test(pathname);
           const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
           const isWorkerReadOnlyReferenceRoute =
-            method === "GET" &&
+            (method === "GET" || method === "HEAD") &&
             (/^\/api\/studies\/[^/]+\/oracle-reference$/.test(pathname) ||
               pathname === "/api/runs" ||
               /^\/api\/runs\/[^/]+$/.test(pathname) ||
@@ -1354,6 +1481,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           const isUiRecorderRoute = pathname.startsWith("/api/ui-recorder/");
           const isViewerReadRoute =
             method === "GET" ||
+            method === "HEAD" ||
             (method === "POST" &&
               (pathname === "/api/runs/check-cache" ||
                 pathname === "/api/remote/resolve" ||
@@ -1602,14 +1730,22 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               }));
             const batchRes = store.upsertRemoteRefsBatch(validRefs, { emitEvent: false });
             const refsUpserted = batchRes.upserted;
-            let diffsUpserted = 0;
             const allowedDiffStatuses = new Set(["ahead", "behind", "diverged", "identical", "unknown"]);
+            const validDiffs: Array<{
+              readonly base_sha: string;
+              readonly head_sha: string;
+              readonly status: "ahead" | "behind" | "diverged" | "identical" | "unknown";
+              readonly ahead_by: number;
+              readonly behind_by: number;
+              readonly changed_files: readonly string[];
+              readonly source: "provisioner_git";
+            }> = [];
             for (const diff of body.diffs ?? []) {
               if (!diff?.base_sha || !diff?.head_sha) continue;
               const diffStatus = allowedDiffStatuses.has(String(diff.status ?? ""))
                 ? (diff.status as "ahead" | "behind" | "diverged" | "identical" | "unknown")
                 : "unknown";
-              store.upsertCommitDiff({
+              validDiffs.push({
                 base_sha: diff.base_sha,
                 head_sha: diff.head_sha,
                 status: diffStatus,
@@ -1618,8 +1754,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 changed_files: Array.isArray(diff.changed_files) ? diff.changed_files : [],
                 source: "provisioner_git",
               });
-              diffsUpserted += 1;
             }
+            const diffsUpserted = store.upsertCommitDiffsBatch(validDiffs);
             if (batchRes.changed > 0 || diffsUpserted > 0) {
               store.notifyRemoteUpdated({
                 refs_changed: batchRes.changed,
@@ -1720,6 +1856,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               leaseTtlS = Math.max(1, Math.trunc(rawTtl));
             }
 
+            if (isClientDisconnected(req, res)) {
+              return;
+            }
             store.expireStaleProvisionLeases();
             const tryClaim = (): ProvisionJobRecord | null =>
               store.claimNextProvisionJob({
@@ -1982,7 +2121,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                       throw new ValidationError("Wymagane pole slots (tablica) lub obiekt slot.");
                     })();
             const now = new Date().toISOString();
-            const upserted: ProvisionSlotRecord[] = [];
+            const normalizedSlots: ProvisionSlotRecord[] = [];
             for (let i = 0; i < rawSlots.length; i += 1) {
               const raw = rawSlots[i];
               if (!isPlainRecord(raw)) {
@@ -2003,30 +2142,29 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               if (!VALID_PROVISION_SLOT_STATE_SET.has(stateStr)) {
                 throw new ValidationError(`Nieprawidłowy stan slotu slots[${i}].state: '${stateStr}'.`);
               }
-              upserted.push(
-                store.upsertProvisionSlot({
-                  node_id: slotNodeId,
-                  slot_id: slotId,
-                  compose_project: composeProject,
-                  state: stateStr as ProvisionSlotState,
-                  current_commit_sha:
-                    typeof raw.current_commit_sha === "string" ? raw.current_commit_sha : null,
-                  frontend_ready: raw.frontend_ready === true || raw.frontend_ready === 1,
-                  leased_attempt_id:
-                    typeof raw.leased_attempt_id === "string" ? raw.leased_attempt_id : null,
-                  leased_recorder_session_id:
-                    typeof raw.leased_recorder_session_id === "string"
-                      ? raw.leased_recorder_session_id
-                      : null,
-                  free_disk_bytes:
-                    typeof raw.free_disk_bytes === "number" && Number.isFinite(raw.free_disk_bytes)
-                      ? raw.free_disk_bytes
-                      : null,
-                  block_reason: typeof raw.block_reason === "string" ? raw.block_reason : null,
-                  updated_at: typeof raw.updated_at === "string" && raw.updated_at.trim() ? raw.updated_at : now,
-                }),
-              );
+              normalizedSlots.push({
+                node_id: slotNodeId,
+                slot_id: slotId,
+                compose_project: composeProject,
+                state: stateStr as ProvisionSlotState,
+                current_commit_sha:
+                  typeof raw.current_commit_sha === "string" ? raw.current_commit_sha : null,
+                frontend_ready: raw.frontend_ready === true || raw.frontend_ready === 1,
+                leased_attempt_id:
+                  typeof raw.leased_attempt_id === "string" ? raw.leased_attempt_id : null,
+                leased_recorder_session_id:
+                  typeof raw.leased_recorder_session_id === "string"
+                    ? raw.leased_recorder_session_id
+                    : null,
+                free_disk_bytes:
+                  typeof raw.free_disk_bytes === "number" && Number.isFinite(raw.free_disk_bytes)
+                    ? raw.free_disk_bytes
+                    : null,
+                block_reason: typeof raw.block_reason === "string" ? raw.block_reason : null,
+                updated_at: typeof raw.updated_at === "string" && raw.updated_at.trim() ? raw.updated_at : now,
+              });
             }
+            const upserted = store.upsertProvisionSlotsBatch(normalizedSlots);
             sendJson(res, 200, { ok: true, slots: upserted });
             return;
           }
@@ -2055,6 +2193,188 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             }
             const nodeIdParam = url.searchParams.get("node_id")?.trim() || undefined;
             sendJson(res, 200, { slots: store.listProvisionSlots(nodeIdParam) });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/builds/sync") {
+            authenticateProvisioner(req);
+            const body = await readJsonBody<NodeBuildInventorySnapshot>(req);
+            const saved = store.upsertNodeBuildInventory(body);
+            sendJson(res, 200, { ok: true, inventory: saved });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/provisioner/builds") {
+            const authHeader = readHeaderString(req, "authorization");
+            if (authHeader) {
+              let authorizedByProvisioner = false;
+              try {
+                authenticateProvisioner(req);
+                authorizedByProvisioner = true;
+              } catch (provErr) {
+                const rawBearer = authHeader.startsWith("Bearer ")
+                  ? authHeader.slice("Bearer ".length).trim()
+                  : "";
+                if (rawBearer && store.resolveApiToken(rawBearer)) {
+                  auth.requireAuthenticatedPrincipal(req);
+                  authorizedByProvisioner = true;
+                }
+                if (!authorizedByProvisioner) {
+                  throw provErr;
+                }
+              }
+            } else {
+              auth.requireAuthenticatedPrincipal(req);
+            }
+            const nodeIdParam = url.searchParams.get("node_id")?.trim() || undefined;
+            sendJson(res, 200, {
+              slots: store.listProvisionSlots(nodeIdParam),
+              inventories: store.listNodeBuildInventories(nodeIdParam),
+              max_built_versions_default: 3,
+            });
+            return;
+          }
+
+          const evictSlotMatch = pathname.match(/^\/api\/provisioner\/slots\/([^/]+)\/evict$/);
+          if (method === "POST" && evictSlotMatch) {
+            const adminPrincipal = auth.requireAdminSession(req);
+            const slotId = decodeURIComponent(evictSlotMatch[1]!).trim();
+            if (!/^valid-slot-[1-9][0-9]*$/.test(slotId)) {
+              throw new ValidationError(`Nieprawidłowy identyfikator slotu: '${slotId}'.`);
+            }
+            const body = await readJsonBody<{ node_id?: string | null; reason?: string | null }>(req);
+            const allSlots = store.listProvisionSlots(body.node_id?.trim() || undefined);
+            const matchedSlots = allSlots.filter((s) => s.slot_id === slotId);
+            const requestedNodeId = body.node_id?.trim() || (matchedSlots.length === 1 ? matchedSlots[0]!.node_id : "");
+            if (!requestedNodeId) {
+              throw new ValidationError("Podaj pole node_id stacji dla zwalnianego slotu.");
+            }
+            if (!store.nodeExistsForAdminAction(requestedNodeId)) {
+              throw new NotFoundError(`Nie znaleziono zarejestrowanej stacji '${requestedNodeId}'.`);
+            }
+            const slotRecord = matchedSlots.find((s) => s.node_id === requestedNodeId);
+            if (
+              slotRecord &&
+              (slotRecord.state === "leased" ||
+                slotRecord.state === "preparing" ||
+                slotRecord.state === "promoting_frontend" ||
+                slotRecord.state === "resetting" ||
+                slotRecord.state === "evicting")
+            ) {
+              throw new ConflictError(
+                `Slot '${slotId}' na stacji '${requestedNodeId}' jest obecnie zajęty (${slotRecord.state}).`,
+              );
+            }
+            const existingEvict = store.findActiveAdminCleanupProvisionJob(
+              requestedNodeId,
+              "evict_slot",
+              slotId,
+            );
+            if (existingEvict) {
+              sendJson(res, 202, {
+                ok: true,
+                deduplicated: true,
+                job: formatProvisionerJobResponse(existingEvict),
+              });
+              return;
+            }
+            const evictReason = body.reason?.trim() || "manual_ui_evict";
+            const job = store.enqueueProvisionJob({
+              node_id: requestedNodeId,
+              lane: "cleanup",
+              priority: 90,
+              slot_id: slotId,
+              payload: {
+                mode: "cleanup",
+                action: "evict_slot",
+                slot_id: slotId,
+                reason: evictReason,
+                requested_by: adminPrincipal.actorLogin,
+              },
+            });
+            const auditCtx = toSecurityAuditContext(adminPrincipal, req, trustProxy);
+            store.appendSecurityAuditLog({
+              actor_kind: auditCtx.actor_kind ?? "user",
+              actor_id: auditCtx.actor_id ?? adminPrincipal.actorLogin,
+              action: "provisioner.slot.evict_requested",
+              target_type: "provision_slot",
+              target_id: `${requestedNodeId}:${slotId}`,
+              ip_address: auditCtx.ip_address ?? null,
+              metadata: {
+                node_id: requestedNodeId,
+                slot_id: slotId,
+                job_id: job.job_id,
+                reason: evictReason,
+              },
+            });
+            sendJson(res, 202, { ok: true, job: formatProvisionerJobResponse(job) });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/builds/cleanup") {
+            const adminPrincipal = auth.requireAdminSession(req);
+            const body = await readJsonBody<{
+              node_id?: string | null;
+              max_built_versions?: number | null;
+            }>(req);
+            const onlineNodes = store.listRunnerNodes().filter((n) => n.status === "online");
+            const requestedNodeId = body.node_id?.trim() || onlineNodes[0]?.node_id || "";
+            if (!requestedNodeId) {
+              throw new ValidationError("Brak dostępnej stacji online do wykonania sprzątania pamięci podręcznej.");
+            }
+            if (!store.nodeExistsForAdminAction(requestedNodeId)) {
+              throw new NotFoundError(`Nie znaleziono zarejestrowanej stacji '${requestedNodeId}'.`);
+            }
+            let maxBuiltVersions: number | undefined;
+            if (body.max_built_versions !== undefined && body.max_built_versions !== null) {
+              if (
+                typeof body.max_built_versions !== "number" ||
+                !Number.isFinite(body.max_built_versions) ||
+                body.max_built_versions < 1 ||
+                body.max_built_versions > 8
+              ) {
+                throw new ValidationError("Pole max_built_versions musi być liczbą całkowitą z zakresu 1..8.");
+              }
+              maxBuiltVersions = Math.trunc(body.max_built_versions);
+            }
+            const existingCleanup = store.findActiveAdminCleanupProvisionJob(
+              requestedNodeId,
+              "cleanup_build_cache",
+            );
+            if (existingCleanup) {
+              sendJson(res, 202, {
+                ok: true,
+                deduplicated: true,
+                job: formatProvisionerJobResponse(existingCleanup),
+              });
+              return;
+            }
+            const job = store.enqueueProvisionJob({
+              node_id: requestedNodeId,
+              lane: "cleanup",
+              priority: 80,
+              payload: {
+                mode: "cleanup",
+                action: "cleanup_build_cache",
+                ...(maxBuiltVersions !== undefined ? { max_built_versions: maxBuiltVersions } : {}),
+                requested_by: adminPrincipal.actorLogin,
+              },
+            });
+            const auditCtx = toSecurityAuditContext(adminPrincipal, req, trustProxy);
+            store.appendSecurityAuditLog({
+              actor_kind: auditCtx.actor_kind ?? "user",
+              actor_id: auditCtx.actor_id ?? adminPrincipal.actorLogin,
+              action: "provisioner.build_cache.cleanup_requested",
+              target_type: "node_build_inventory",
+              target_id: requestedNodeId,
+              ip_address: auditCtx.ip_address ?? null,
+              metadata: {
+                node_id: requestedNodeId,
+                job_id: job.job_id,
+                max_built_versions: maxBuiltVersions ?? 3,
+              },
+            });
+            sendJson(res, 202, { ok: true, job: formatProvisionerJobResponse(job) });
             return;
           }
 
@@ -2687,11 +3007,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 include_mumax3_oracle: Boolean(rawBody.include_mumax3_oracle),
                 mumax3_include_sweep: Boolean(rawBody.mumax3_include_sweep),
                 mumax3_force_rerun: Boolean(rawBody.mumax3_force_rerun),
-                sweep_param_name:
-                  typeof rawBody.sweep_param_name === "string" ? rawBody.sweep_param_name : null,
-                sweep_param_unit:
-                  typeof rawBody.sweep_param_unit === "string" ? rawBody.sweep_param_unit : null,
-                sweep_points: validatedSweepPoints,
+                ...resolveCampaignSweep(targetVersion.manifest, {
+                  sweep_param_name:
+                    typeof rawBody.sweep_param_name === "string" ? rawBody.sweep_param_name : null,
+                  sweep_param_unit:
+                    typeof rawBody.sweep_param_unit === "string" ? rawBody.sweep_param_unit : null,
+                  sweep_points: validatedSweepPoints,
+                }),
               },
               store.listRunnerNodes(),
             );
@@ -3128,32 +3450,123 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           const attemptArtifactFileMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/artifacts\/(.+)$/);
-          if (method === "GET" && attemptArtifactFileMatch) {
-            const file = store.readAttemptArtifactFile(
+          if ((method === "GET" || method === "HEAD") && attemptArtifactFileMatch) {
+            const file = store.resolveAttemptArtifactFilePath(
               attemptArtifactFileMatch[1]!,
               attemptArtifactFileMatch[2]!,
             );
+            const sendArtifactNotFound = () => {
+              if (method === "HEAD") {
+                res.writeHead(404, {
+                  ...buildSecurityHeaders({ isHttps }),
+                  "Cache-Control": "no-store",
+                });
+                res.end();
+              } else {
+                sendJson(res, 404, { error: "Nie znaleziono artefaktu próby.", code: "NOT_FOUND" });
+              }
+            };
             if (!file) {
-              sendJson(res, 404, { error: "Nie znaleziono artefaktu próby.", code: "NOT_FOUND" });
+              sendArtifactNotFound();
               return;
             }
-            const rawCt = file.record.content_type.replace(/[\r\n]/g, "").trim();
-            const baseMime = (rawCt.split(";")[0] ?? "").trim().toLowerCase();
-            const isSafeInline = SAFE_INLINE_ARTIFACT_TYPES.has(baseMime);
-            const downloadName = sanitizeDownloadFilename(file.record.relative_path);
-            res.writeHead(200, {
-              ...buildSecurityHeaders({ isHttps }),
-              "Content-Security-Policy": "sandbox; default-src 'none'",
-              "Content-Type": isSafeInline ? rawCt : "application/octet-stream",
-              ...(isSafeInline
-                ? {}
-                : { "Content-Disposition": `attachment; filename="${downloadName}"` }),
-              "Content-Length": file.content.length,
-              "Cache-Control": "no-store",
-              ETag: `"${file.record.sha256}"`,
-            });
-            res.end(file.content);
-            return;
+            // Open the file descriptor BEFORE sending response headers so sizeBytes matches the
+            // exact opened inode and ENOENT/EACCES races return clean 404/500 instead of broken headers.
+            let fd: number | null = null;
+            try {
+              let openedSizeBytes: number;
+              try {
+                fd = openSync(file.fullPath, "r");
+                const fdStat = fstatSync(fd);
+                if (!fdStat.isFile()) {
+                  sendArtifactNotFound();
+                  return;
+                }
+                openedSizeBytes = fdStat.size;
+              } catch (openErr) {
+                const errCode = (openErr as NodeJS.ErrnoException | null)?.code;
+                if (errCode === "ENOENT" || errCode === "ENOTDIR") {
+                  sendArtifactNotFound();
+                  return;
+                }
+                throw openErr;
+              }
+
+              const rawCt = file.record.content_type.replace(/[\r\n]/g, "").trim();
+              const baseMime = (rawCt.split(";")[0] ?? "").trim().toLowerCase();
+              const isSafeInline = SAFE_INLINE_ARTIFACT_TYPES.has(baseMime);
+              const downloadName = sanitizeDownloadFilename(file.record.relative_path);
+              const commonHeaders: Record<string, string | number> = {
+                ...buildSecurityHeaders({ isHttps }),
+                "Content-Security-Policy": "sandbox; default-src 'none'",
+                "Content-Type": isSafeInline ? rawCt : "application/octet-stream",
+                ...(isSafeInline
+                  ? {}
+                  : { "Content-Disposition": `attachment; filename="${downloadName}"` }),
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-store",
+                ETag: `"${file.record.sha256}"`,
+              };
+
+              const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+              let statusCode = 200;
+              let start = 0;
+              let end = Math.max(0, openedSizeBytes - 1);
+              let contentLength = openedSizeBytes;
+              if (rangeHeader) {
+                const parsedRange = parseSingleByteRange(rangeHeader, openedSizeBytes);
+                if (parsedRange.kind === "unsatisfiable") {
+                  res.writeHead(416, {
+                    ...buildSecurityHeaders({ isHttps }),
+                    "Content-Security-Policy": "sandbox; default-src 'none'",
+                    "Content-Range": `bytes */${openedSizeBytes}`,
+                    "Content-Length": 0,
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": "no-store",
+                  });
+                  res.end();
+                  return;
+                }
+                if (parsedRange.kind === "range") {
+                  statusCode = 206;
+                  start = parsedRange.start;
+                  end = parsedRange.end;
+                  contentLength = end - start + 1;
+                  commonHeaders["Content-Range"] = `bytes ${start}-${end}/${openedSizeBytes}`;
+                }
+              }
+              commonHeaders["Content-Length"] = contentLength;
+              res.writeHead(statusCode, commonHeaders);
+              if (method === "HEAD" || contentLength === 0) {
+                res.end();
+                return;
+              }
+              const streamFd = fd;
+              const stream = createReadStream(
+                "",
+                statusCode === 206
+                  ? { fd: streamFd, autoClose: true, start, end }
+                  : { fd: streamFd, autoClose: true },
+              );
+              // Ownership of streamFd has transferred to ReadStream (autoClose: true).
+              fd = null;
+              stream.on("error", () => {
+                res.destroy();
+              });
+              res.on("close", () => {
+                stream.destroy();
+              });
+              stream.pipe(res);
+              return;
+            } finally {
+              if (fd !== null) {
+                try {
+                  closeSync(fd);
+                } catch {
+                  // Ignore close error on cleanup.
+                }
+              }
+            }
           }
 
           // Queue & runs
@@ -3206,6 +3619,78 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          if (method === "POST" && pathname === "/api/runs/batch") {
+            const body = await readJsonBody<
+              BatchRunRequest & {
+                requested_by?: string;
+                triggered_by_user_id?: string | null;
+                idempotency_key?: string | null;
+              }
+            >(req);
+            if (!Array.isArray(body.scenario_ids) || body.scenario_ids.length === 0) {
+              throw new ValidationError("Pole scenario_ids musi zawierać co najmniej jeden scenariusz.");
+            }
+            const idemKey = readHeaderString(req, "idempotency-key") ?? body.idempotency_key ?? null;
+            const effectiveRequestedBy =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
+            const effectiveUserId =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.user?.user_id ?? null
+                : body.triggered_by_user_id ?? operatorPrincipal?.user?.user_id ?? null;
+
+            const replayedBatch = store.findExistingBatchByIdempotencyKey(idemKey, {
+              scenario_ids: body.scenario_ids,
+              environment_id: body.environment_id ?? null,
+              target_checkout: body.target_checkout ?? null,
+              target_commit: body.target_commit ?? null,
+              target_ref_kind: body.target_ref_kind ?? null,
+              target_ref: body.target_ref ?? null,
+              target_node_id: body.target_node_id ?? null,
+              requested_lane: body.requested_lane ?? null,
+              target_dirty: Boolean(body.target_dirty),
+              force_rerun: Boolean(body.force_rerun),
+              provision_mode: body.provision_mode ?? "reuse_or_build",
+              requested_by: effectiveRequestedBy,
+            });
+            if (replayedBatch) {
+              replyJson(200, replayedBatch);
+              return;
+            }
+
+            const resolved = body.target_ref_kind
+              ? await githubRemoteSync.resolveTargetRevision({
+                  target_ref_kind: body.target_ref_kind,
+                  target_ref: body.target_ref ?? null,
+                  target_commit: body.target_commit ?? null,
+                  target_checkout: body.target_checkout ?? null,
+                  target_node_id: body.target_node_id ?? null,
+                  target_dirty: body.target_dirty,
+                })
+              : null;
+
+            const batchOut = store.enqueueBatchRuns({
+              scenario_ids: body.scenario_ids,
+              environment_id: body.environment_id ?? null,
+              target_checkout: resolved ? resolved.target_checkout : (body.target_checkout ?? null),
+              target_commit: resolved ? resolved.target_commit : (body.target_commit ?? null),
+              target_ref_kind: resolved ? resolved.target_ref_kind : (body.target_ref_kind ?? null),
+              target_ref: resolved ? resolved.requested_ref : (body.target_ref ?? null),
+              target_node_id: resolved ? resolved.requested_node_id : (body.target_node_id ?? null),
+              requested_lane: body.requested_lane ?? null,
+              target_dirty: resolved ? resolved.target_dirty : Boolean(body.target_dirty),
+              force_rerun: Boolean(body.force_rerun),
+              provision_mode: body.provision_mode ?? "reuse_or_build",
+              trigger_source: "portal",
+              requested_by: effectiveRequestedBy,
+              triggered_by_user_id: effectiveUserId,
+              idempotency_key: idemKey,
+            });
+            replyJson(202, batchOut);
+            return;
+          }
+
           if (method === "POST" && pathname === "/api/runs") {
             const body = await readJsonBody<
               EnqueueRunInput & {
@@ -3247,6 +3732,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
             const { run, reused, dedup_status } = store.enqueueRun({
               ...body,
+              requested_node_id: body.requested_node_id ?? body.target_node_id,
               ...resolvedFields,
               requested_by: effectiveRequestedBy,
               triggered_by_user_id: effectiveUserId,
@@ -4166,6 +4652,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 body.environment_ids,
               );
             }
+            if (isClientDisconnected(req, res)) {
+              return;
+            }
             const claimed = store.claimNextUiRecorderSession({
               worker_id: binding.worker_id,
               node_id: body.node_id ?? null,
@@ -4229,6 +4718,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               body.worker_type,
               body.environment_ids,
             );
+            if (isClientDisconnected(req, res)) {
+              return;
+            }
             const assignment = store.claimNextAttempt({
               ...body,
               worker_id: binding.worker_id,
@@ -4239,6 +4731,27 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               sendNoContent(res);
               return;
             }
+            if (isClientDisconnected(req, res)) {
+              store.releaseUndeliveredClaim(
+                assignment.attempt_id,
+                binding.worker_id,
+                assignment.lease_generation,
+              );
+              return;
+            }
+            res.once("close", () => {
+              if (!res.writableFinished) {
+                try {
+                  store.releaseUndeliveredClaim(
+                    assignment.attempt_id,
+                    binding.worker_id,
+                    assignment.lease_generation,
+                  );
+                } catch {
+                  // Ignore rollback errors if store is already closing during shutdown.
+                }
+              }
+            });
             sendJson(res, 200, { assignment });
             return;
           }
@@ -4323,6 +4836,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               needs_frontend?: boolean;
               mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite" | "exec_solver";
               repo_suite_key?: string | null;
+              timeout_s?: number;
               exec_payload?: {
                 script_rel_path?: string;
                 files?: Array<{ path?: string; content_base64?: string }>;
@@ -4361,6 +4875,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             let repoSuiteKey: string | null = null;
             let repoSuiteCommand: readonly string[] | null = null;
             let repoSuiteImage: string | null = null;
+            let repoSuiteEnv: Record<string, string> | null = null;
+            let repoSuiteTimeoutS: number | null = null;
             if (provMode === "repo_suite") {
               repoSuiteKey = body.repo_suite_key?.trim() || null;
               const catalogEntry = repoSuiteKey ? catalogByRepoSuiteKey.get(repoSuiteKey) : undefined;
@@ -4371,6 +4887,36 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               }
               repoSuiteCommand = catalogEntry.command;
               repoSuiteImage = catalogEntry.docker_image ?? "python:3.12-slim";
+              if (catalogEntry.env && typeof catalogEntry.env === "object" && !Array.isArray(catalogEntry.env)) {
+                const validatedEnv: Record<string, string> = {};
+                for (const [k, v] of Object.entries(catalogEntry.env)) {
+                  if (!REPO_SUITE_SAFE_ENV_RE.test(k)) {
+                    throw new ValidationError(`Nieprawidłowa nazwa zmiennej środowiskowej repo_suite: '${k}'.`);
+                  }
+                  if (typeof v !== "string" || v.length > 4096 || v.includes("\0")) {
+                    throw new ValidationError(`Nieprawidłowa wartość zmiennej środowiskowej repo_suite '${k}'.`);
+                  }
+                  validatedEnv[k] = v;
+                }
+                if (Object.keys(validatedEnv).length > 0) {
+                  repoSuiteEnv = validatedEnv;
+                }
+              }
+              const explicitSuiteTimeout =
+                typeof body.timeout_s === "number" && Number.isFinite(body.timeout_s) && body.timeout_s > 0
+                  ? body.timeout_s
+                  : null;
+              const catalogSuiteTimeout =
+                typeof catalogEntry.timeout_s === "number" &&
+                Number.isFinite(catalogEntry.timeout_s) &&
+                catalogEntry.timeout_s > 0
+                  ? catalogEntry.timeout_s
+                  : null;
+              const effectiveSuiteTimeout = explicitSuiteTimeout ?? catalogSuiteTimeout ?? 1800;
+              repoSuiteTimeoutS = Math.min(
+                MAX_SCENARIO_TIMEOUT_S,
+                Math.max(1, Math.round(effectiveSuiteTimeout)),
+              );
             }
             // Server-owned container/workspace enforcement: never trust worker-supplied container/network/path targets.
             // Both cleanup and exec_solver are bound strictly to exact resources recorded in SQLite for this attempt.
@@ -4447,6 +4993,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                   repo_suite_key: null,
                   repo_suite_command: null,
                   repo_suite_image: null,
+                  repo_suite_env: null,
+                  repo_suite_timeout_s: null,
                   exec_payload: null,
                   ephemeral_dir: null,
                   backend_container: null,
@@ -4489,6 +5037,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 repo_suite_key: repoSuiteKey,
                 repo_suite_command: repoSuiteCommand,
                 repo_suite_image: repoSuiteImage,
+                repo_suite_env: repoSuiteEnv,
+                repo_suite_timeout_s: repoSuiteTimeoutS,
                 exec_payload: execPayload,
                 ephemeral_dir: usesRecordedTarget ? (recordedProvision?.ephemeral_dir ?? null) : null,
                 backend_container: usesRecordedTarget ? (recordedProvision?.backend_container ?? null) : null,

@@ -1,5 +1,6 @@
 import type { Mx3Translation } from "./mx3Import";
 import { templateScript, templateScriptFileName, type StudyTemplate } from "./templates";
+import type { SolverKind } from "./types";
 import { workspaceHostAvailable } from "./workspaceHost";
 import type { WorkspaceItem } from "./workspaceItems";
 
@@ -56,11 +57,14 @@ const baseName = (fileName: string): string => {
   return (dot > 0 ? leaf.slice(0, dot) : leaf).trim();
 };
 
-export function buildTemplateSaveRequest(template: StudyTemplate): ScriptSaveRequest | null {
-  const text = templateScript(template);
+export function buildTemplateSaveRequest(
+  template: StudyTemplate,
+  solver: SolverKind = template.solver,
+): ScriptSaveRequest | null {
+  const text = templateScript(template, solver);
   if (text === null) return null;
   return {
-    suggestedName: templateScriptFileName(template),
+    suggestedName: templateScriptFileName(template, solver),
     text,
     origin: "template",
     originId: template.id,
@@ -84,8 +88,9 @@ export function buildImportSaveRequest(
 export function templateCreateState(
   template: StudyTemplate,
   saver: ScriptSaver | null,
+  solver: SolverKind = template.solver,
 ): ScriptActionState {
-  if (templateScript(template) === null) return { available: false, reason: TEMPLATE_WITHOUT_SCRIPT };
+  if (templateScript(template, solver) === null) return { available: false, reason: TEMPLATE_WITHOUT_SCRIPT };
   if (!saver) return { available: false, reason: SCRIPT_SAVE_NEEDS_DESKTOP };
   return { available: true, reason: null };
 }
@@ -104,9 +109,10 @@ export function importSaveState(saver: ScriptSaver | null): ScriptActionState {
 export async function createScriptFromTemplate(
   template: StudyTemplate,
   saver: ScriptSaver | null,
+  solver: SolverKind = template.solver,
 ): Promise<string | null> {
-  const state = templateCreateState(template, saver);
-  const request = buildTemplateSaveRequest(template);
+  const state = templateCreateState(template, saver, solver);
+  const request = buildTemplateSaveRequest(template, solver);
   if (!state.available || !request || !saver) return state.reason ?? TEMPLATE_WITHOUT_SCRIPT;
   const outcome = await saver(request);
   return outcome.kind === "failed" ? outcome.message : null;

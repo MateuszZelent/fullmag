@@ -2363,6 +2363,12 @@ export function generateDispersionPythonSnippet(
     `ky = np.linspace(${(-cfg.kyMaxRadPerUm).toFixed(1)}, ${cfg.kyMaxRadPerUm.toFixed(1)}, 41) * 1e6`,
     "KZ, KY = np.meshgrid(kz, ky)",
     "K = np.hypot(KZ, KY)",
+    `fdm_dx_nm = ${material.fdmCellSizeNm && Number.isFinite(material.fdmCellSizeNm) && material.fdmCellSizeNm > 0 ? material.fdmCellSizeNm : "None"}`,
+    "def eval_ex_k2(kz_m, ky_m):",
+    "    if fdm_dx_nm is None:",
+    "        return kz_m**2 + ky_m**2",
+    "    dx = fdm_dx_nm * 1e-9",
+    "    return (2.0 / dx * np.sin(0.5 * kz_m * dx))**2 + (2.0 / dx * np.sin(0.5 * ky_m * dx))**2",
   ];
 
   const rwHelper = [
@@ -2440,7 +2446,7 @@ export function generateDispersionPythonSnippet(
   if (material.model === "herring_kittel") {
     return [
       ...header,
-      "Om = gamma_GHz_T * max(0.0, h_phi_T) + wM * alpha_ex * K**2",
+      "Om = gamma_GHz_T * max(0.0, h_phi_T) + wM * alpha_ex * eval_ex_k2(KZ, KY)",
       "sin2_tk = np.where(K > 0, 1.0 - (KZ * cos_M / np.maximum(K, 1e-12))**2, 1.0)",
       "f_GHz = np.sqrt(np.maximum(0.0, Om * (Om + wM * sin2_tk)))",
       "f_GHz = np.maximum(0.0, f_GHz + (gamma_GHz_T * 2.0 / Ms) * ((D_int_mJpm2 * 1e-3) * KY + (D_bulk_mJpm2 * 1e-3) * KZ) * cos_M)",
@@ -2455,7 +2461,7 @@ export function generateDispersionPythonSnippet(
       "f0 = gamma_GHz_T * np.sqrt(max(0.0, h_theta_T * h_phi_T))",
       "kap_sq, _ = rado_weertman_mode(0.0, subband_n)",
       "Dex = gamma_GHz_T * (2.0 * Aex / Ms)",
-      "f_GHz = f0 + Dex * (K**2 + kap_sq)",
+      "f_GHz = f0 + Dex * (eval_ex_k2(KZ, KY) + kap_sq)",
       "f_GHz = np.maximum(0.0, f_GHz + (gamma_GHz_T * 2.0 / Ms) * ((D_int_mJpm2 * 1e-3) * KY + (D_bulk_mJpm2 * 1e-3) * KZ) * cos_M)",
       'print(f"Exchange-only f(0) = {f_GHz[20, 20]:.4f} GHz, max = {f_GHz.max():.4f} GHz")',
     ].join("\n");
@@ -2534,9 +2540,11 @@ export function generateDispersionPythonSnippet(
       "",
       "def eval_ks_matrix_branches(kz_m, ky_m, N=matrix_modes):",
       "    k2 = kz_m**2 + ky_m**2",
+      "    k2_ex = eval_ex_k2(kz_m, ky_m)",
       "    k = np.sqrt(k2)",
       "    kd = k * d_m",
-      "    kappa = np.arange(N) * np.pi / d_m",
+      "    is_pinned = (pinning == 'pinned')",
+      "    kappa = (np.arange(1, N + 1) if is_pinned else np.arange(N)) * np.pi / d_m",
       "    dmi = (gamma_GHz_T * 2.0 / Ms) * ((D_int_mJpm2 * 1e-3) * ky_m + (D_bulk_mJpm2 * 1e-3) * kz_m) * cos_M",
       "    if k < 1e-12:",
       "        ex = wM * alpha_ex * kappa**2",
@@ -2545,23 +2553,37 @@ export function generateDispersionPythonSnippet(
       "    cos_p, sin_p = kz_m / k, ky_m / k",
       "    P = np.zeros((N, N))",
       "    Q = np.zeros((N, N))",
-      "    for n in range(N):",
-      "        cn = 1.0 if n == 0 else np.sqrt(2.0)",
-      "        kn, sgn = kappa[n], (1.0 if n % 2 == 0 else -1.0)",
-      "        for m in range(N):",
-      "            cm, km = (1.0 if m == 0 else np.sqrt(2.0)), kappa[m]",
-      "            if n == m:",
-      "                if n == 0: P[n, m] = 0.5 * kd if kd < 1e-5 else 1.0 - (1.0 - np.exp(-kd)) / kd",
-      "                else:",
-      "                    fr = k2 / (k2 + kn**2)",
-      "                    P[n, m] = fr * (1.0 - (0.0 if kd < 1e-5 else (2.0 * fr / kd) * (1.0 - sgn * np.exp(-kd))))",
-      "            elif (n + m) % 2 == 0 and kd >= 1e-5:",
-      "                P[n, m] = -(k2/(k2+kn**2)) * (k2/(k2+km**2)) * (cn * cm / kd) * (1.0 - sgn * np.exp(-kd))",
-      "            elif (n + m) % 2 == 1 and kd >= 1e-7:",
-      "                t1 = 2.0 * k * kn**2 / (d_m * (k2 + kn**2) * (kn**2 - km**2))",
-      "                t2 = k * k2 * (1.0 + sgn * np.exp(-kd)) / (d_m * (k2 + kn**2) * (k2 + km**2))",
-      "                Q[n, m] = cn * cm * (t1 - t2)",
-      "    ex = wM * alpha_ex * (k2 + kappa**2)",
+      "    if is_pinned:",
+      "        for n in range(N):",
+      "            p = n + 1",
+      "            kn, kn2, sgn_p = kappa[n], kappa[n]**2, (1.0 if p % 2 == 0 else -1.0)",
+      "            for m in range(N):",
+      "                km, km2 = kappa[m], kappa[m]**2",
+      "                den = d_m * (k2 + kn2) * (k2 + km2)",
+      "                if (n + m) % 2 == 0:",
+      "                    diag = (k2 / (k2 + kn2)) if n == m else 0.0",
+      "                    surf = 0.0 if kd < 1e-9 else (2.0 * k * kn * km / den) * (1.0 - sgn_p * np.exp(-kd))",
+      "                    P[n, m] = np.clip(diag + surf, 0.0, 1.0) if n == m else surf",
+      "                elif kd >= 1e-9:",
+      "                    Q[n, m] = (2.0 * k * kn * km / den) * ((2.0 * k2 + kn2 + km2) / (kn2 - km2) + sgn_p * np.exp(-kd))",
+      "    else:",
+      "        for n in range(N):",
+      "            cn = 1.0 if n == 0 else np.sqrt(2.0)",
+      "            kn, sgn = kappa[n], (1.0 if n % 2 == 0 else -1.0)",
+      "            for m in range(N):",
+      "                cm, km = (1.0 if m == 0 else np.sqrt(2.0)), kappa[m]",
+      "                if n == m:",
+      "                    if n == 0: P[n, m] = 0.5 * kd if kd < 1e-5 else 1.0 - (1.0 - np.exp(-kd)) / kd",
+      "                    else:",
+      "                        fr = k2 / (k2 + kn**2)",
+      "                        P[n, m] = fr * (1.0 - (0.0 if kd < 1e-5 else (2.0 * fr / kd) * (1.0 - sgn * np.exp(-kd))))",
+      "                elif (n + m) % 2 == 0 and kd >= 1e-5:",
+      "                    P[n, m] = -(k2/(k2+kn**2)) * (k2/(k2+km**2)) * (cn * cm / kd) * (1.0 - sgn * np.exp(-kd))",
+      "                elif (n + m) % 2 == 1 and kd >= 1e-7:",
+      "                    t1 = 2.0 * k * kn**2 / (d_m * (k2 + kn**2) * (kn**2 - km**2))",
+      "                    t2 = k * k2 * (1.0 + sgn * np.exp(-kd)) / (d_m * (k2 + kn**2) * (k2 + km**2))",
+      "                    Q[n, m] = cn * cm * (t1 - t2)",
+      "    ex = wM * alpha_ex * (k2_ex + kappa**2)",
       "    A = np.diag(gamma_GHz_T * h_theta_T + ex) + wM * P * (sin_M**2 * cos_p**2 - cos_M**2) - 1j * wM * np.sin(2*np.deg2rad(theta_M_deg)) * cos_p * Q",
       "    B = np.diag(gamma_GHz_T * h_phi_T + ex) + wM * P * sin_p**2",
       "    C = -wM * P * sin_M * sin_p * cos_p + 1j * wM * cos_M * sin_p * Q",
@@ -2619,7 +2641,7 @@ export function generateDispersionPythonSnippet(
       "",
       "def eval_saf_point(kz_m, ky_m):",
       "    k = np.hypot(kz_m, ky_m)",
-      "    k2 = k**2",
+      "    k2_ex = eval_ex_k2(kz_m, ky_m)",
       "    phiK = np.arctan2(ky_m, kz_m)",
       "    sin1 = np.sin(phiK - phi1) if k > 1e-12 else 0.0",
       "    sin2 = np.sin(phiK - phi2) if k > 1e-12 else 0.0",
@@ -2627,10 +2649,10 @@ export function generateDispersionPythonSnippet(
       "    P2 = 0.5*k*d2 if k*d2 < 1e-5 else 1.0 - (1.0 - np.exp(-k*d2)) / (k*d2)",
       "    g = (((1.0 - np.exp(-k*d1)) * (1.0 - np.exp(-k*d2))) / (2.0 * k)) * np.exp(-k * ts) if k > 1e-12 else 0.0",
       "    wDip12 = gamma_GHz_T * mu0 * (Ms * Ms2 * g) / sNorm",
-      "    Om1x = gamma_GHz_T * (H0_T * np.cos(phi1) + Bk1 * np.cos(phi1)**2 + BiecX1 + (2.0 * Aex / Ms) * k2)",
-      "    Om2x = gamma_GHz_T * (H0_T * np.cos(phi2) + Bk2 * np.cos(phi2)**2 + BiecX2 + (2.0 * Aex2 / Ms2) * k2)",
-      "    Om1y = gamma_GHz_T * (H0_T * np.cos(phi1) + Bk1 * np.cos(2.0 * phi1) + BiecY1 + (2.0 * Aex / Ms) * k2)",
-      "    Om2y = gamma_GHz_T * (H0_T * np.cos(phi2) + Bk2 * np.cos(2.0 * phi2) + BiecY2 + (2.0 * Aex2 / Ms2) * k2)",
+      "    Om1x = gamma_GHz_T * (H0_T * np.cos(phi1) + Bk1 * np.cos(phi1)**2 + BiecX1 + (2.0 * Aex / Ms) * k2_ex)",
+      "    Om2x = gamma_GHz_T * (H0_T * np.cos(phi2) + Bk2 * np.cos(phi2)**2 + BiecX2 + (2.0 * Aex2 / Ms2) * k2_ex)",
+      "    Om1y = gamma_GHz_T * (H0_T * np.cos(phi1) + Bk1 * np.cos(2.0 * phi1) + BiecY1 + (2.0 * Aex / Ms) * k2_ex)",
+      "    Om2y = gamma_GHz_T * (H0_T * np.cos(phi2) + Bk2 * np.cos(2.0 * phi2) + BiecY2 + (2.0 * Aex2 / Ms2) * k2_ex)",
       "    H = np.array([",
       "        [Om1x + wEff1 - wM1 * P1, wExXX - wDip12, 0.0, -wDip12 * sin2],",
       "        [wExXX - wDip12, Om2x + wEff2 - wM2 * P2, wDip12 * sin1, 0.0],",
@@ -2655,9 +2677,10 @@ export function generateDispersionPythonSnippet(
     "",
     "def eval_ks_diagonal_point(kz_m, ky_m, n=subband_n):",
     "    k2 = kz_m**2 + ky_m**2",
+    "    k2_ex = eval_ex_k2(kz_m, ky_m)",
     "    k = np.sqrt(k2)",
     "    kap_sq, pnn = rado_weertman_mode(k, n)",
-    "    ex = wM * alpha_ex * (k2 + kap_sq)",
+    "    ex = wM * alpha_ex * (k2_ex + kap_sq)",
     "    cos_p = kz_m / k if k > 1e-12 else 1.0",
     "    sin_p = ky_m / k if k > 1e-12 else 0.0",
     "    Ftt = gamma_GHz_T * h_theta_T + ex + wM * pnn * (sin_M**2 * cos_p**2 - cos_M**2)",
@@ -2705,6 +2728,11 @@ export interface NativeEigenFourierSpectrumPayload {
   readonly generationId?: string;
   readonly artifactRevision?: string;
   readonly stageId?: string;
+  readonly solvedModeCount?: number;
+  readonly requestedModeCount?: number;
+  readonly windowFrequencyMaxHz?: number;
+  readonly highestModeFrequencyHz?: number;
+  readonly spectrumTruncatedByModeCount?: boolean;
   readonly components: readonly string[];
   readonly kVectorsRadPerM: readonly (readonly [number, number, number])[];
   readonly modes: readonly NativeEigenFourierSpectrumMode[];
@@ -2922,6 +2950,10 @@ export function parseNativeFourierSpectrumPayload(
   const projectionNodes = obj.projection_nodes && typeof obj.projection_nodes === "object" && !Array.isArray(obj.projection_nodes)
     ? obj.projection_nodes as Record<string, unknown>
     : undefined;
+  const solvedModeCount = Number(obj.solved_mode_count);
+  const requestedModeCount = Number(obj.requested_mode_count);
+  const windowFrequencyMaxHz = Number(obj.window_frequency_max_hz);
+  const highestModeFrequencyHz = Number(obj.highest_mode_frequency_hz);
   return {
     schemaVersion,
     weighting: typeof obj.weighting === "string" ? obj.weighting : "fem_volume",
@@ -2939,6 +2971,17 @@ export function parseNativeFourierSpectrumPayload(
     ...(resolvedGenerationId ? { generationId: resolvedGenerationId } : {}),
     ...(context?.artifactRevision ? { artifactRevision: context.artifactRevision } : {}),
     ...(context?.stageId ? { stageId: context.stageId } : {}),
+    ...(Number.isInteger(solvedModeCount) && solvedModeCount >= 0 ? { solvedModeCount } : {}),
+    ...(Number.isInteger(requestedModeCount) && requestedModeCount > 0 ? { requestedModeCount } : {}),
+    ...(Number.isFinite(windowFrequencyMaxHz) && windowFrequencyMaxHz > 0
+      ? { windowFrequencyMaxHz }
+      : {}),
+    ...(Number.isFinite(highestModeFrequencyHz) && highestModeFrequencyHz >= 0
+      ? { highestModeFrequencyHz }
+      : {}),
+    ...(typeof obj.spectrum_truncated_by_mode_count === "boolean"
+      ? { spectrumTruncatedByModeCount: obj.spectrum_truncated_by_mode_count }
+      : {}),
     components,
     kVectorsRadPerM: kVectors,
     modes,
@@ -2956,7 +2999,10 @@ export function getDefaultFourierDispersionHeatmap(
   const cached = defaultFourierGrids.get(payload);
   if (cached) return cached;
 
-  const grid = buildFourierDispersionHeatmap(payload);
+  const grid = buildFourierDispersionHeatmap(payload, {
+    kernel: "gaussian",
+    broadeningGHz: 0.015,
+  });
   defaultFourierGrids.set(payload, grid);
   return grid;
 }

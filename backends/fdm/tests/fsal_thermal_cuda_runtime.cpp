@@ -458,8 +458,18 @@ void verify_workspace_dependency_identity_matrix() {
           "FFT padding is absent from the dependency key");
     fft_variant = demag_plan;
     fft_variant.demag_kernel_xx_spectrum = spectra_b.data();
-    check(demag_differs(identity_for(fft_variant)),
+    const auto changed = identity_for(fft_variant);
+    check(demag_differs(changed),
           "FFT spectra content is absent from the dependency key");
+    // SHA-256 of the v1 little-endian stream for this 4 x 2 x 1 fixture.
+    constexpr uint8_t expected[32] = {
+        0xaa, 0x25, 0x93, 0x00, 0x31, 0x45, 0x6a, 0x03,
+        0x10, 0x0d, 0x7c, 0x1b, 0x92, 0x9e, 0x8e, 0x97,
+        0xe2, 0x37, 0xe5, 0x63, 0x86, 0x44, 0x27, 0x20,
+        0x39, 0x9c, 0x25, 0xa1, 0x11, 0xfc, 0x44, 0x96,
+    };
+    check(std::memcmp(changed.spectra_sha256, expected, sizeof(expected)) == 0,
+          "FFT spectra digest changed the checkpoint v1 byte order or framing");
 }
 
 std::array<double, 3> copy_m(

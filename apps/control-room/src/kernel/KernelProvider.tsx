@@ -141,6 +141,8 @@ import { AuthoringHistoryController } from "./authoring/AuthoringHistoryControll
 import { ObjectEditSessionController } from "./authoring/object-edit/ObjectEditSessionController";
 import type { GeometryObjectDraft } from "./authoring/object-edit/objectEditTypes";
 import { PendingFormRegistry } from "./authoring/PendingFormRegistry";
+import { exportControlRoomUiState } from "./persistence/controlRoomUiState";
+import { exportReport } from "./persistence/skyrmionWorkspace";
 import { ProjectDocumentController } from "./persistence/ProjectDocumentController";
 import {
   DEFAULT_SERVER_RUNTIME_CONTEXT,
@@ -152,6 +154,7 @@ import { RemoteAuthGate } from "./runtime/RemoteAuthGate";
 import { createServerFileBrowserBridge } from "./runtime/serverFileBrowserBridge";
 import { ServerFileBrowserHost } from "@/shared/files/ServerFileBrowserHost";
 import { RunOutcomeConnector } from "./persistence/RunOutcomeConnector";
+import { SessionThumbnailConnector } from "./persistence/SessionThumbnailConnector";
 import {
   extractSceneRevisionFromResources,
   installFullmagTestHooksIfEnabled,
@@ -227,6 +230,10 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
   const savedResultsPlayback = new SavedResultsPlaybackController();
   const savedRun = new SavedRunController();
   const projectDocument = new ProjectDocumentController(api, {
+    captureWorkspace: () => ({
+      ...exportControlRoomUiState({ layout }),
+      ...exportReport(api.getActiveSessionId(), true),
+    }),
     canUseLocalDesktopFs: () =>
       canUseLocalDesktopFs(runtimeContext.getSnapshot()),
   });
@@ -784,6 +791,7 @@ function AvailableSessionRuntimeConnectors({ kernel, collection }: {
       <VisualizationRegistrySyncConnector kernel={kernel} />
       <CameraRegistrySyncConnector kernel={kernel} sessionScopeKey={scopeKey!} />
       <RunOutcomeConnector kernel={kernel} sessionIdentity={confirmedIdentity} />
+      <SessionThumbnailConnector kernel={kernel} sessionIdentity={confirmedIdentity} />
     </>
   );
 }

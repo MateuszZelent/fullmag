@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import http from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -23,8 +23,14 @@ import {
 import { FullmagV2UiTargetObserverAdapter } from "../dist/fullmag-v2-observer.js";
 import {
   buildPlaywrightConfigSource,
+  collectPlaywrightOutputArtifactsAndGuardianVerdict,
+  compressPlaywrightVideo,
+  findPlaywrightFfmpegBinary,
   NeutralMockUiTargetObserverAdapter,
+  PlaywrightUiExecutor,
+  resolveUiVideoMode,
   selectUiTargetObserverAdapter,
+  warmUpFrontendRoute,
 } from "../dist/index.js";
 
 function readRequestBody(req: http.IncomingMessage): Promise<string> {
@@ -1324,5 +1330,641 @@ test("Fix Round 1: FullmagV2UiTargetObserverAdapter ignores pre-existing Stage 0
     srv.close();
   }
 });
+
+test("warmUpFrontendRoute warms slow /workspace compiles with progress, falls back on 404, retries transient 503, and fails fast on 403", async () => {
+  let mode: "slow_workspace" | "fallback_home" | "transient_503" | "forbidden_403" = "slow_workspace";
+  let workspaceHits = 0;
+  let homeHits = 0;
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/workspace") {
+      workspaceHits += 1;
+      if (mode === "slow_workspace") {
+        setTimeout(() => {
+          res.writeHead(200, { "content-type": "text/html" });
+          res.end("<html><body>Control Room Workspace</body></html>");
+        }, 70);
+        return;
+      }
+      if (mode === "fallback_home") {
+        res.writeHead(404).end("not found");
+        return;
+      }
+      if (mode === "transient_503") {
+        if (workspaceHits === 1) {
+          res.writeHead(503).end("booting");
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html" }).end("<html>ok</html>");
+        return;
+      }
+      if (mode === "forbidden_403") {
+        res.writeHead(403).end("forbidden");
+        return;
+      }
+    }
+    if (req.url === "/home") {
+      homeHits += 1;
+      res.writeHead(200, { "content-type": "text/html" }).end("<html>home</html>");
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const addr = srv.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+  try {
+    // 1. Slow /workspace compile invokes onProgress and completes cleanly
+    const progressCalls: Array<{ elapsedMs: number; route: string }> = [];
+    const slowRes = await warmUpFrontendRoute(baseUrl, {
+      timeoutMs: 2_000,
+      progressIntervalMs: 25,
+      onProgress: (elapsedMs, route) => progressCalls.push({ elapsedMs, route }),
+    });
+    assert.equal(slowRes.route, "/workspace");
+    assert.equal(slowRes.status, 200);
+    assert.equal(slowRes.attempts, 1);
+    assert.ok(progressCalls.length >= 1 && progressCalls[0]?.route === "/workspace");
+
+    // 2. 404 on /workspace falls back to /home
+    mode = "fallback_home";
+    workspaceHits = 0;
+    homeHits = 0;
+    const fallbackRes = await warmUpFrontendRoute(baseUrl, { timeoutMs: 2_000, progressIntervalMs: 0 });
+    assert.equal(fallbackRes.route, "/home");
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(workspaceHits, 1);
+    assert.equal(homeHits, 1);
+
+    // 3. Transient 503 retries and recovers
+    mode = "transient_503";
+    workspaceHits = 0;
+    const retryRes = await warmUpFrontendRoute(baseUrl, {
+      timeoutMs: 2_000,
+      retryDelayMs: 20,
+      progressIntervalMs: 0,
+    });
+    assert.equal(retryRes.route, "/workspace");
+    assert.equal(retryRes.status, 200);
+    assert.equal(workspaceHits, 2);
+
+    // 4. Non-retryable 403 fails immediately in 1 attempt
+    mode = "forbidden_403";
+    workspaceHits = 0;
+    await assert.rejects(
+      () => warmUpFrontendRoute(baseUrl, { timeoutMs: 2_000, retryDelayMs: 20, progressIntervalMs: 0 }),
+      /HTTP 403/,
+    );
+    assert.equal(workspaceHits, 1);
+
+    // 5. Invalid or credentialed URL fails immediately without retrying
+    const tBad = Date.now();
+    await assert.rejects(
+      () => warmUpFrontendRoute("http://user:pass@127.0.0.1:8080", { timeoutMs: 5_000, retryDelayMs: 200 }),
+      /poświadczeń/,
+    );
+    await assert.rejects(
+      () => warmUpFrontendRoute("ftp://127.0.0.1:8080", { timeoutMs: 5_000, retryDelayMs: 200 }),
+      /HTTP\(S\)/,
+    );
+    assert.ok(Date.now() - tBad < 500);
+
+    // 6. Slow trickling SSR response hits wall-clock TimeoutError / FRONTEND_WARMUP_TIMED_OUT
+    const slowSrv = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.write("<html>");
+      const trickle = setInterval(() => {
+        if (!res.destroyed) res.write(" ");
+      }, 15);
+      res.once("close", () => clearInterval(trickle));
+    });
+    await new Promise<void>((resolve) => slowSrv.listen(0, "127.0.0.1", resolve));
+    const slowAddr = slowSrv.address();
+    const slowUrl = `http://127.0.0.1:${typeof slowAddr === "object" && slowAddr ? slowAddr.port : 0}`;
+    try {
+      await assert.rejects(
+        () => warmUpFrontendRoute(slowUrl, { timeoutMs: 90, retryDelayMs: 20, progressIntervalMs: 0 }),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.name === "TimeoutError" &&
+          (err as { code?: unknown }).code === "FRONTEND_WARMUP_TIMED_OUT",
+      );
+    } finally {
+      slowSrv.closeAllConnections();
+      slowSrv.close();
+    }
+  } finally {
+    srv.close();
+  }
+});
+
+test("buildPlaywrightConfigSource enables compressed 960x540 video recording by default and honors TESTLAB_UI_VIDEO_MODE", () => {
+  assert.equal(resolveUiVideoMode({}), "on");
+  assert.equal(resolveUiVideoMode({ TESTLAB_UI_VIDEO_MODE: "retain-on-failure" }), "retain-on-failure");
+  assert.equal(resolveUiVideoMode({ TESTLAB_UI_VIDEO_MODE: "off" }), "off");
+  assert.equal(resolveUiVideoMode({ TESTLAB_UI_VIDEO_MODE: "false" }), "off");
+
+  const defaultCfg = buildPlaywrightConfigSource({
+    packageDir: "/tmp/pkg",
+    timeoutMs: 60_000,
+    pwOutputDir: "/tmp/pw-out",
+    pwReportPath: "/tmp/pw-report.json",
+    liveReporterPath: "/tmp/live-reporter.mjs",
+    browserBaseUrl: "http://127.0.0.1:8080",
+    videoMode: "on",
+  });
+  assert.match(defaultCfg, /video:\s*\{\s*mode:\s*"on",\s*size:\s*\{\s*width:\s*960,\s*height:\s*540\s*\}\s*\}/);
+
+  const offCfg = buildPlaywrightConfigSource({
+    packageDir: "/tmp/pkg",
+    timeoutMs: 60_000,
+    pwOutputDir: "/tmp/pw-out",
+    pwReportPath: "/tmp/pw-report.json",
+    liveReporterPath: "/tmp/live-reporter.mjs",
+    browserBaseUrl: "http://127.0.0.1:8080",
+    videoMode: "off",
+  });
+  assert.match(offCfg, /video:\s*"off"/);
+});
+
+test("findPlaywrightFfmpegBinary locates newest ffmpeg-N binary across platforms and collectPlaywrightOutputArtifacts compresses and uploads recording.webm", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "testlab-video-compress-"));
+  const browsersDir = path.join(dir, "ms-playwright");
+  const winAppDataDir = path.join(dir, "win-localappdata");
+  const pwOutputDir = path.join(dir, "pw-out");
+  const testRunDir = path.join(pwOutputDir, "scenario-chromium");
+  mkdirSync(path.join(browsersDir, "ffmpeg-1010"), { recursive: true });
+  mkdirSync(path.join(browsersDir, "ffmpeg-1013"), { recursive: true });
+  mkdirSync(path.join(winAppDataDir, "ms-playwright", "ffmpeg-1013"), { recursive: true });
+  mkdirSync(testRunDir, { recursive: true });
+
+  const oldBin = path.join(browsersDir, "ffmpeg-1010", "ffmpeg-linux");
+  const newBin = path.join(browsersDir, "ffmpeg-1013", "ffmpeg-linux");
+  const winBin = path.join(winAppDataDir, "ms-playwright", "ffmpeg-1013", "ffmpeg-win64.exe");
+  writeFileSync(winBin, "stub", "utf8");
+  writeFileSync(oldBin, "#!/bin/sh\nexit 1\n", "utf8");
+  // Fake ffmpeg script: verifies VP9 screen flags + default -r 8 even with blank env, writes compact payload
+  const fakeFfmpegScript = [
+    "#!/bin/sh",
+    'case "$*" in',
+    '  *"-r 8"*"-c:v libvpx-vp9"*"-tune-content screen"*) ;;',
+    '  *) echo "missing vp9 screen or default fps flags: $*" >&2; exit 2 ;;',
+    "esac",
+    'out=""',
+    'for arg in "$@"; do out="$arg"; done',
+    'printf "VP9_COMPACT_WEBM_DATA" > "$out"',
+    "exit 0",
+  ].join("\n");
+  writeFileSync(newBin, fakeFfmpegScript, "utf8");
+  const slowBin = path.join(dir, "slow-ffmpeg.sh");
+  writeFileSync(slowBin, "#!/bin/sh\nsleep 10\n", "utf8");
+  if (process.platform !== "win32") {
+    chmodSync(oldBin, 0o755);
+    chmodSync(newBin, 0o755);
+    chmodSync(slowBin, 0o755);
+  }
+
+  const rawVideoPath = path.join(testRunDir, "video.webm");
+  writeFileSync(rawVideoPath, Buffer.alloc(64 * 1024, 0x41));
+  const rawSecondPath = path.join(testRunDir, "video-2.webm");
+  writeFileSync(rawSecondPath, Buffer.alloc(48 * 1024, 0x42));
+
+  try {
+    const foundLinux = findPlaywrightFfmpegBinary({ PLAYWRIGHT_BROWSERS_PATH: browsersDir }, [], "linux");
+    assert.equal(foundLinux, newBin);
+    const foundWin = findPlaywrightFfmpegBinary({ LOCALAPPDATA: winAppDataDir }, [], "win32");
+    assert.equal(foundWin, winBin);
+
+    const uploads: Array<{ relPath: string; contentType?: string; bytes: number; body: string }> = [];
+    const logs: string[] = [];
+
+    const prevMaxBytesEnv = process.env.TESTLAB_UI_VIDEO_MAX_BYTES;
+    const prevFpsEnv = process.env.TESTLAB_UI_VIDEO_FPS;
+    // Empty/whitespace env vars must NOT clamp to minimum (e.g. fps=2 or max=1 MiB)
+    process.env.TESTLAB_UI_VIDEO_MAX_BYTES = "   ";
+    process.env.TESTLAB_UI_VIDEO_FPS = "   ";
+    try {
+      const outcome = await collectPlaywrightOutputArtifactsAndGuardianVerdict({
+        pwOutputDir,
+        pwReportPath: path.join(dir, "missing-report.json"),
+        exitCode: 0,
+        ffmpegBin: process.platform === "win32" ? null : newBin,
+        minBytesToCompress: 1024,
+        uploadFile: async (relPath, filePath, contentType) => {
+          const buf = readFileSync(filePath);
+          uploads.push({ relPath, contentType, bytes: buf.length, body: buf.toString("utf8") });
+          return {
+            artifact_id: `art_${uploads.length}`,
+            attempt_id: "att_vid",
+            relative_path: relPath,
+            producer: "observer",
+            content_type: contentType ?? "application/octet-stream",
+            size_bytes: buf.length,
+            sha256: "a".repeat(64),
+            created_at: new Date().toISOString(),
+          };
+        },
+        uploadArtifact: async () => ({}) as never,
+        appendLog: (_stage, line) => logs.push(line),
+      });
+
+      assert.equal(outcome.videoArtifactPath, "recording.webm");
+      assert.equal(uploads.length, 2);
+      assert.equal(uploads[0]?.relPath, "recording.webm");
+      assert.equal(uploads[0]?.contentType, "video/webm");
+      assert.equal(uploads[1]?.relPath, "recordings/recording-2.webm");
+      assert.equal(uploads[1]?.contentType, "video/webm");
+      if (process.platform !== "win32") {
+        assert.equal(uploads[0]?.body, "VP9_COMPACT_WEBM_DATA");
+        assert.ok(logs.some((l) => l.includes("VP9 screen") && l.includes("recording.webm")));
+      }
+    } finally {
+      if (prevMaxBytesEnv === undefined) delete process.env.TESTLAB_UI_VIDEO_MAX_BYTES;
+      else process.env.TESTLAB_UI_VIDEO_MAX_BYTES = prevMaxBytesEnv;
+      if (prevFpsEnv === undefined) delete process.env.TESTLAB_UI_VIDEO_FPS;
+      else process.env.TESTLAB_UI_VIDEO_FPS = prevFpsEnv;
+    }
+
+    if (process.platform !== "win32") {
+      // Fallback: when ffmpeg fails, compressPlaywrightVideo returns the original input path cleanly
+      const fallbackRes = await compressPlaywrightVideo({
+        inputPath: rawVideoPath,
+        outputPath: path.join(dir, "fail-out.webm"),
+        ffmpegBin: oldBin,
+        minBytesToCompress: 1024,
+      });
+      assert.equal(fallbackRes.compressed, false);
+      assert.equal(fallbackRes.filePath, rawVideoPath);
+      assert.equal(fallbackRes.finalBytes, 64 * 1024);
+
+      // Timeout / abort terminates ffmpeg cleanly and waits for exit before returning fallback
+      const abortOut = path.join(dir, "abort-out.webm");
+      const abortRes = await compressPlaywrightVideo({
+        inputPath: rawVideoPath,
+        outputPath: abortOut,
+        ffmpegBin: slowBin,
+        timeoutMs: 250,
+        minBytesToCompress: 1024,
+      });
+      assert.equal(abortRes.compressed, false);
+      assert.equal(abortRes.reason, "timeout");
+      assert.equal(existsSync(abortOut), false);
+    }
+
+    // Oversized guard + skipVideoCompression logging
+    uploads.length = 0;
+    logs.length = 0;
+    const skipped = await collectPlaywrightOutputArtifactsAndGuardianVerdict({
+      pwOutputDir,
+      pwReportPath: path.join(dir, "missing-report.json"),
+      exitCode: 0,
+      ffmpegBin: null,
+      maxVideoUploadBytes: 1024,
+      skipVideoCompression: true,
+      uploadFile: async (relPath, filePath, contentType) => {
+        uploads.push({ relPath, contentType, bytes: readFileSync(filePath).length, body: "" });
+        return {} as never;
+      },
+      uploadArtifact: async () => ({}) as never,
+      appendLog: (_stage, line) => logs.push(line),
+    });
+    assert.equal(skipped.videoArtifactPath, null);
+    assert.equal(uploads.length, 0);
+    assert.ok(logs.some((l) => l.includes("przekracza limit")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PlaywrightUiExecutor releases provisioned slot in outer finally when Stage 2 throws unexpectedly", async () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), "testlab-ui-outer-cleanup-"));
+  const packageDir = path.join(workDir, "pkg");
+  mkdirSync(packageDir, { recursive: true });
+  writeFileSync(path.join(packageDir, "scenario.spec.ts"), "export {};\n", "utf8");
+
+  const cleanupCalls: Array<Record<string, unknown>> = [];
+  const executor = new PlaywrightUiExecutor({});
+  try {
+    const fakeCtx = {
+      assignment: {
+        attempt_id: "att_outer_cleanup",
+        run_id: "run_outer_cleanup",
+        scenario_id: "fem-test",
+        version_id: "fem-test@v2",
+        mode: "ui",
+        ui_scope: "interface_only",
+        timeout_s: 60,
+        target_checkout: "master",
+        provision_mode: "reuse_or_build",
+        requested_commit_sha: "7".repeat(40),
+        environment: {
+          environment_id: "env-fullmag-ui",
+          target_key: "fullmag-control-room",
+          target_url: "http://127.0.0.1:8080",
+          capabilities: ["fullmag-checkout-provision"],
+        },
+        manifest: { target: "fullmag-control-room" },
+      },
+      workDir,
+      packageDir,
+      outputDir: path.join(workDir, "out"),
+      signal: new AbortController().signal,
+      isCancelled: () => false,
+      isTimedOut: () => false,
+      setTargetExecutionId: async () => {},
+      emitEvent: async () => {},
+      updateStage: async (stageKey: string) => {
+        if (stageKey === "readiness") {
+          throw new Error("Simulated Stage 2 Hub failure");
+        }
+      },
+      appendLog: () => {},
+      appendLogs: async () => {},
+      flushLogs: async () => {},
+      pushLiveFrame: async () => {},
+      provisionFullmagCheckout: async () => ({
+        targetUrl: "http://192.168.96.3:8080",
+        backendApiUrl: "http://192.168.96.2:8081",
+        hostUrl: null,
+        checkoutId: "valid-slot-1",
+        branch: "master",
+        commitSha: "7".repeat(40),
+        commitDate: null,
+        dirty: false,
+        sourceSnapshotSha256: null,
+        composeProject: "fullmag-worktree-valid-slot-1-abc",
+        reusedRunningGroup: true,
+        backendContainer: "fullmag-worktree-valid-slot-1-abc-backend-1",
+        ephemeralDir: "/tmp/testlab-ephemeral-att_outer_cleanup",
+        resultsDir: "/tmp/testlab-ephemeral-att_outer_cleanup/results",
+        tempDir: "/tmp/testlab-ephemeral-att_outer_cleanup/temp",
+        attachedNetwork: "fullmag-worktree-valid-slot-1-abc_fullmag",
+        attachedContainer: "fullmagvalid-remote-runner-runner-ui-1",
+      }),
+      fetchFullmagBuildIdentity: async () => null,
+      cleanupFullmagEphemeralDir: async (opts: Record<string, unknown>) => {
+        cleanupCalls.push(opts);
+      },
+      uploadArtifact: async () => ({}) as never,
+      uploadFile: async () => ({}) as never,
+    } as unknown as Parameters<PlaywrightUiExecutor["executeAttempt"]>[0];
+
+    await assert.rejects(() => executor.executeAttempt(fakeCtx), /Simulated Stage 2 Hub failure/);
+    assert.equal(cleanupCalls.length, 1);
+    assert.equal(cleanupCalls[0]?.checkoutId, "valid-slot-1");
+    assert.equal(cleanupCalls[0]?.attachedNetwork, "fullmag-worktree-valid-slot-1-abc_fullmag");
+    assert.equal(cleanupCalls[0]?.timeoutMs, 120_000);
+
+    // Also verify a Stage 1 post-provision updateStage("checkout_build", "completed") failure
+    // still triggers outer finally cleanup instead of leaking the newly acquired slot.
+    cleanupCalls.length = 0;
+    const stage1FailCtx = {
+      ...fakeCtx,
+      updateStage: async (stageKey: string, status: string) => {
+        if (stageKey === "checkout_build" && status === "completed") {
+          throw new Error("Simulated Stage 1 completed updateStage failure");
+        }
+      },
+    } as unknown as Parameters<PlaywrightUiExecutor["executeAttempt"]>[0];
+
+    const stage1Result = await executor.executeAttempt(stage1FailCtx);
+    assert.equal(stage1Result.status, "failed");
+    assert.equal(stage1Result.verdict, "infra_error");
+    assert.equal(cleanupCalls.length, 1);
+    assert.equal(cleanupCalls[0]?.checkoutId, "valid-slot-1");
+    assert.equal(cleanupCalls[0]?.timeoutMs, 120_000);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("seedControlRoomSession infers backend='fem' from Python study.engine('fem') seed when laneSpec is unset", async () => {
+  let createdPayload: Record<string, unknown> | null = null;
+  let sessionCreated = false;
+  const srv = http.createServer(async (req, res) => {
+    if (req.method === "GET" && req.url === "/v2/sessions/current") {
+      if (!sessionCreated) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session_id: "sess_fem_seed",
+          name: "fmv-att_fem_seed",
+          current: true,
+          script: {
+            script_binding_id: "bind_fem_1",
+            binding_revision: 1,
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v2/sessions") {
+      createdPayload = JSON.parse(await readRequestBody(req)) as Record<string, unknown>;
+      sessionCreated = true;
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session_id: "sess_fem_seed",
+          name: "fmv-att_fem_seed",
+          backend: createdPayload.backend,
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session: {
+            session_id: "sess_fem_seed",
+            session_epoch: "1",
+            request_scope_epoch: "inst:1",
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v2/sessions/current/model/script/apply") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ scene_revision: 2, script_revision: 1 }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current/model/readiness") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ready" }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  const apiBaseUrl = `http://127.0.0.1:${port}`;
+  const pkg = mkdtempSync(path.join(tmpdir(), "fmv-fem-seed-"));
+  try {
+    const src = '"""Example: study.engine("fdm")"""\nimport fullmag as fm\n# study.engine("fdm")\nstudy = fm.study("fem_seed")\nstudy.engine(backend="fem")\n';
+    const expectedSha = createHash("sha256").update(src, "utf8").digest("hex");
+    writeFileSync(path.join(pkg, "seed.py"), src, "utf8");
+    const tracker = await seedControlRoomSession({
+      apiBaseUrl,
+      attemptId: "att_fem_seed",
+      seed: { kind: "python_script", script_path: "seed.py", expected_sha256: expectedSha },
+      packageDir: pkg,
+      isActiveUserWorktree: false,
+    });
+    assert.equal(tracker.current()?.session_id, "sess_fem_seed");
+    assert.equal(createdPayload?.backend, "fem");
+
+    // Commented-out study.engine("fem") before active study.engine("fdm") must resolve to "fdm".
+    const fdmSrc = '# study.engine("fem")\nimport fullmag as fm\nstudy = fm.study("fdm_seed")\nstudy.engine("fdm")\n';
+    const fdmSha = createHash("sha256").update(fdmSrc, "utf8").digest("hex");
+    writeFileSync(path.join(pkg, "seed_fdm.py"), fdmSrc, "utf8");
+    createdPayload = null;
+    sessionCreated = false;
+    await seedControlRoomSession({
+      apiBaseUrl,
+      attemptId: "att_fdm_seed",
+      seed: { kind: "python_script", script_path: "seed_fdm.py", expected_sha256: fdmSha },
+      packageDir: pkg,
+      isActiveUserWorktree: false,
+    });
+    assert.equal(createdPayload?.backend, "fdm");
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    rmSync(pkg, { recursive: true, force: true });
+  }
+});
+
+test("PlaywrightUiExecutor keeps slot network attached until after interface_and_solver observer queries complete", async () => {
+  const callOrder: string[] = [];
+  const workDir = mkdtempSync(path.join(tmpdir(), "fmv-observer-order-"));
+  const packageDir = path.join(workDir, "pkg");
+  const fakeBinDir = path.join(workDir, "bin");
+  mkdirSync(packageDir, { recursive: true });
+  mkdirSync(fakeBinDir, { recursive: true });
+  const fakePlaywright = path.join(fakeBinDir, "playwright");
+  writeFileSync(fakePlaywright, "#!/bin/sh\nexit 0\n", "utf8");
+  chmodSync(fakePlaywright, 0o755);
+  writeFileSync(path.join(packageDir, "scenario.spec.ts"), "export {};\n", "utf8");
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/v2/health" || req.url === "/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end("<html><body>ok</body></html>");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  const targetUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const fakeObserver = {
+      readApplicationVersion: async () => "fullmag-test",
+      resolveSolverExecutionLink: async () => {
+        callOrder.push("observer.resolveSolverExecutionLink");
+        return {
+          targetExecutionId: "exec_ordered_1",
+          status: "completed" as const,
+          solverDurationMs: 42,
+          resolvedProfile: "cpu_double",
+          resolvedLane: null,
+          resolvedSolverSpec: null,
+          confirmedGpuUuid: null,
+          confirmedGpuModel: null,
+          femGpuReceipt: null,
+          fdmGpuReceipt: null,
+          resultSummary: { ok: true },
+          telemetryJsonl: null,
+          telemetrySummary: null,
+        };
+      },
+    };
+    const executor = new PlaywrightUiExecutor({
+      observer: fakeObserver as any,
+      playwrightCommandOverride: {
+        command: fakePlaywright,
+        args: [],
+      },
+    });
+    const fakeCtx = {
+      assignment: {
+        attempt_id: "att_obs_order",
+        lab_run_id: "run_obs_order",
+        scenario_id: "control-room-workspace-e2e",
+        version_id: "control-room-workspace-e2e@v3",
+        ui_scope: "interface_and_solver",
+        requested_profile: "cpu_double",
+        timeout_s: 30,
+        requested_commit_sha: "8".repeat(40),
+        environment: {
+          environment_id: "env-fullmag-ui",
+          target_key: "fullmag-control-room",
+          target_url: targetUrl,
+          capabilities: ["fullmag-checkout-provision"],
+        },
+        manifest: {
+          target: "fullmag-control-room",
+          readiness: { skip_dom_probe: true },
+        },
+      },
+      workDir,
+      packageDir,
+      outputDir: path.join(workDir, "out"),
+      signal: new AbortController().signal,
+      isCancelled: () => false,
+      isTimedOut: () => false,
+      setTargetExecutionId: async () => {},
+      emitEvent: async () => {},
+      updateStage: async () => {},
+      appendLog: () => {},
+      appendLogs: async () => {},
+      flushLogs: async () => {},
+      pushLiveFrame: async () => {},
+      provisionFullmagCheckout: async () => ({
+        targetUrl,
+        backendApiUrl: targetUrl,
+        hostUrl: null,
+        checkoutId: "valid-slot-1",
+        branch: "master",
+        commitSha: "8".repeat(40),
+        commitDate: null,
+        dirty: false,
+        sourceSnapshotSha256: null,
+        composeProject: "fullmag-worktree-valid-slot-1-abc",
+        reusedRunningGroup: true,
+        backendContainer: "fullmag-worktree-valid-slot-1-abc-backend-1",
+        ephemeralDir: "/tmp/testlab-ephemeral-att_obs_order",
+        resultsDir: "/tmp/testlab-ephemeral-att_obs_order/results",
+        tempDir: "/tmp/testlab-ephemeral-att_obs_order/temp",
+        attachedNetwork: "fullmag-worktree-valid-slot-1-abc_fullmag",
+        attachedContainer: "fullmagvalid-remote-runner-runner-ui-1",
+      }),
+      fetchFullmagBuildIdentity: async () => null,
+      cleanupFullmagEphemeralDir: async () => {
+        callOrder.push("cleanupFullmagEphemeralDir");
+      },
+      uploadArtifact: async () => ({}) as never,
+      uploadFile: async () => ({}) as never,
+    } as unknown as Parameters<PlaywrightUiExecutor["executeAttempt"]>[0];
+
+    await executor.executeAttempt(fakeCtx);
+    assert.deepEqual(callOrder, [
+      "observer.resolveSolverExecutionLink",
+      "cleanupFullmagEphemeralDir",
+    ]);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
 
 

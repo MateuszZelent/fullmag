@@ -16,7 +16,12 @@ import {
   quantityDisplayName,
   resolveCanonicalQuantityId,
 } from "@/kernel/api/quantityIds";
+import {
+  liveTextureTracksStore,
+  useActiveLiveTextureOverlay,
+} from "@/kernel/resources/textureResources";
 import { useQuantityCatalogResource } from "@/kernel/resources/studyRuntimeResources";
+import { hitTestTextureMarker2D } from "@/shared/domain/analysis/textureOverlay";
 import type {
   PlanarFieldSource,
   VisualizationStateResource,
@@ -77,6 +82,7 @@ import {
   type PlanarColorRangeUpdate,
 } from "./components/PlanarColorLegend";
 import { PlanarCompositionSurface } from "./components/PlanarCompositionSurface";
+import { PlanarTextureOverlay } from "./components/PlanarTextureOverlay";
 import { registerFieldMapCapture } from "./fieldMapCaptureRegistry";
 import { captureVisibleFieldMapPng } from "./fieldMapPngCapture";
 import { PlanarMultisliceGrid } from "./components/PlanarMultisliceGrid";
@@ -1367,6 +1373,15 @@ function LiveFieldMapModule() {
     });
   }, [active, sessionScopeKey]);
   const toolbar = PLANAR_TOOLBAR;
+  const activePlane = sectionDefaultSlice?.plane ?? null;
+  const activeCropBounds = crop
+    ? ([crop.u_min_m, crop.u_max_m, crop.v_min_m, crop.v_max_m] as const)
+    : null;
+  const { overlayModel: liveTextureOverlayModel } = useActiveLiveTextureOverlay({
+    active,
+    planeFilter: activePlane,
+    cropBoundsUvM: activeCropBounds,
+  });
   const statusBar = presentationPlanar ? (
     <PlanarStatusBar
       crop={crop}
@@ -1460,12 +1475,40 @@ function LiveFieldMapModule() {
       onClosePinned={() => setPinned(null)}
     />
   ) : null;
+  const textureOverlayNode =
+    liveTextureOverlayModel && renderModel ? (
+      <PlanarTextureOverlay
+        model={liveTextureOverlayModel}
+        viewportBoundsUvM={renderModel.viewport}
+      />
+    ) : null;
+
   const toolProps = {
     cropFullBounds: (sampleMeta?.frame.full_bounds_uv_m ?? sampleMeta?.frame.bounds_uv_m ?? renderModel.bounds) as
       readonly [number, number, number, number],
     onClosePinned: () => setPinned(null),
     onCropCommit,
-    onPin: (u: number, v: number) => setPinned({ u_m: u, v_m: v }),
+    onPin: (u: number, v: number) => {
+      if (liveTextureOverlayModel) {
+        const rect = captureRootRef.current?.querySelector(".fm-field-map__canvas")?.getBoundingClientRect();
+        const sizePx =
+          rect && rect.width > 1 && rect.height > 1
+            ? { width: rect.width, height: rect.height }
+            : { width: 640, height: 480 };
+        const hit = hitTestTextureMarker2D(
+          [u, v],
+          renderModel.viewport,
+          sizePx,
+          liveTextureOverlayModel.markers,
+          { cropBoundsUvM: activeCropBounds },
+        );
+        if (hit) {
+          liveTextureTracksStore.selectTrack(hit.trackId);
+          return;
+        }
+      }
+      setPinned({ u_m: u, v_m: v });
+    },
     pinnedOpen: activePinned !== null,
   };
 
@@ -1602,6 +1645,7 @@ function LiveFieldMapModule() {
             (!usingAuthoredFallback && presentationPlanar.field_overlays?.length && sampleMeta ? (
               <PlanarCompositionSurface
                 {...toolProps}
+                extraFieldOverlayContent={textureOverlayNode}
                 model={renderModel}
                 active={active}
                 baseMeta={sampleMeta}
@@ -1639,6 +1683,7 @@ function LiveFieldMapModule() {
             ) : (
               <PlanarSurface
                 {...toolProps}
+                fieldOverlayContent={textureOverlayNode}
                 model={renderModel}
                 onInteraction={onInteraction}
                 onProfileSegment={onProfileSegment}

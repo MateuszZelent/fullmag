@@ -157,7 +157,10 @@ pub(crate) fn compute_cfl_safe_heun_dt(plan: &FdmMultilayerPlanIR, dt_cap_s: f64
         omega_max = omega_max.max(gamma * (1.0 + alpha) * h_tot);
     }
     for iec in &plan.interlayer_couplings {
-        let j_eff = iec.j1_j_per_m2.abs() + 2.0 * iec.j2_j_per_m2.abs();
+        let j_eff = iec.local_samples.iter().fold(
+            iec.j1_j_per_m2.abs() + 2.0 * iec.j2_j_per_m2.abs(),
+            |bound, s| bound.max(s.j1_j_per_m2.abs() + 2.0 * s.j2_j_per_m2.abs()),
+        );
         for &li in &[iec.lower_layer_index as usize, iec.upper_layer_index as usize] {
             if let Some(layer) = plan.layers.get(li) {
                 let ms = layer.material.saturation_magnetisation.abs().max(1.0);

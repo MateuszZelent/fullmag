@@ -36,10 +36,9 @@ where $\mathbf{n}_s$ is the outward surface normal and $\hat{\mathbf{n}}$ is the
 interface-symmetry normal. For $\hat{\mathbf{n}}=\hat{\mathbf{z}}$ this reduces to the
 Rohart–Thiaville condition.
 
-This boundary condition is physically significant: it modifies the equilibrium magnetization
-at the sample edges and determines the boundary twist of chiral domain walls and skyrmions.
-For strong DMI ($\lvert D\rvert/(2A)$ comparable to the inverse sample width), the boundary condition
-lifts the edge magnetization toward the interface normal.
+The exchange derivative normal to the surface balances the chiral term. The two normals describe the interface symmetry and the sample surface, respectively.
+
+This condition can tilt the magnetization at a sample edge. The direction and size of the tilt depend on the DMI sign, exchange stiffness and edge orientation. The tilt affects the shape of nearby domain walls and skyrmions.
 
 (dmi-boundary-problem-statement)=
 ## Physical domain and scope
@@ -62,8 +61,9 @@ and `mixed` meshes without explicit boundary penalties or double-counted surface
 In the FDM stencil, open or inactive boundary neighbours use the centre magnetization as
 the ghost value for pure exchange, and apply the coupled exchange-plus-DMI ghost correction
 at open faces (`dmi_boundary.cuh` and `crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs`) to
-encode the natural chiral boundary condition for interfacial and rotated interfacial DMI.
-Bulk DMI in FDM requires all three axes periodic, removing exterior free-surface terms.
+encode the natural chiral boundary condition for all three variants. Bulk DMI
+requires FP64, positive uniform isotropic exchange, a fully magnetic single
+grid and no subcell correction when faces are open.
 
 ## Bulk DMI boundary condition
 
@@ -76,6 +76,8 @@ The combined exchange-plus-bulk-DMI natural boundary term is
 = \mathbf{0}
 \qquad\text{on }\partial\Omega_m.
 ```
+
+For isotropic bulk DMI, the surface correction is proportional to $\mathbf m\times\mathbf n_s$. It balances the exchange derivative at a free boundary.
 
 This is the isotropic analogue: the DMI surface correction is a tangential rotation
 proportional to the DMI constant and the surface normal.
@@ -97,6 +99,8 @@ $\mathbf{n}_s = (n_{s,x}, n_{s,y}, n_{s,z})^{\mathsf T}$ yields the third natura
 \qquad\text{on }\partial\Omega_m.
 ```
 
+The rotated term depends on the $x$ and $y$ components of the surface normal. It vanishes on faces normal to $z$.
+
 Because $w_{\mathrm{rot}}$ differentiates only in $x$ and $y$, top and bottom faces with
 $\mathbf{n}_s = \pm\hat{\mathbf{z}}$ reduce to homogeneous Neumann ($\partial_z\mathbf{m}=\mathbf{0}$),
 while lateral open faces with $n_{s,x}\neq 0$ or $n_{s,y}\neq 0$ carry the chiral bimeron
@@ -111,6 +115,8 @@ The DMI boundary condition introduces a characteristic length
 :label: eq-dmi-bc-length
 \ell_{\mathrm{DMI}} = \frac{2A}{\lvert D\rvert}
 ```
+
+The ratio $2A/|D|$ gives a characteristic length for the boundary rotation when $D\ne0$. The actual tilt also depends on the surface orientation and the magnetic state.
 
 that sets the inverse boundary rotation slope ($\lvert\partial_\nu\theta\rvert^{-1}$), while the inward edge-canting
 tail in an exchange–anisotropy film decays over the exchange recovery length
@@ -233,7 +239,7 @@ study.stages.add_relax(
 |---|---|---|---|---|---|---|---|
 | `InterfacialDMI.D` | `float` | required | $\mathrm{J\,m^{-2}}$ | finite | interfacial DMI coefficient and sign | FDM/FEM subject to normal policy | `energy_terms[].D` |
 | `InterfacialDMI.interface_normal` | `Sequence[float] \| MaterialParameterField \| None` | `None` | $1$ | three finite non-zero values or 3-component vector field; FDM GPU FP32 canonical $+\hat{\mathbf z}$ only | interface-symmetry normal or curvilinear normal field | FEM/FDM CPU & GPU (FP64) arbitrary/curvilinear; FDM GPU FP32 $+\hat{\mathbf z}$ | `energy_terms[].interface_normal` / `interface_normal_field` |
-| `BulkDMI.D` | `float` | required | $\mathrm{J\,m^{-2}}$ | finite | bulk DMI coefficient and sign | FDM 3D PBC / FEM CPU/GPU | `energy_terms[].D` for `bulk_dmi` |
+| `BulkDMI.D` | `float` | required | $\mathrm{J\,m^{-2}}$ | finite | bulk DMI coefficient and sign | FDM qualified FP64 open faces or PBC / FEM CPU/GPU | `energy_terms[].D` for `bulk_dmi` |
 | `RotatedInterfacialDMI.D` | `float` | required | $\mathrm{J\,m^{-2}}$ | finite; requires positive exchange on open faces when non-zero | rotated interfacial DMI coefficient and sign | FDM/FEM CPU/GPU | `energy_terms[].D` for `rotated_interfacial_dmi` |
 
 (dmi-boundary-problem-ir)=
@@ -275,7 +281,9 @@ over the magnetic domain on CPU (`dmi_weak_residual.cpp`) and in the unified pre
 operator on GPU (`dmi_csr_operator.cpp` / `dmi_csr_kernels.cu`, supporting `tet4`, `prism6`,
 `mixed`, and 2D periodic meshes). FDM represents open boundaries through exchange-plus-DMI
 ghost corrections (`dmi_boundary.cuh` and `crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs`)
-for interfacial and rotated interfacial DMI, while rejecting non-periodic bulk DMI. These are
+for all three DMI variants. Bulk DMI's open-face FDM scope requires FP64,
+positive uniform isotropic exchange, a fully magnetic single grid and no
+subcell correction. These are
 separate realizations and require separate convergence evidence; the shared continuum equation
 does not prove discrete parity. See {ref}`numerical-methods-performance-fem-gpu-demag` for CSR
 GPU DMI validation across `tet4`, `prism6`, and `mixed` meshes.
@@ -292,7 +300,8 @@ the source-code index below for the corresponding modules and symbols.
 (dmi-boundary-validation)=
 ## Validation
 
-Validate uniform-state zero field, sign reversal under $D\to-D$, analytic linear gradients,
+Validate uniform-state zero field on periodic grids and the expected open-face
+correction, sign reversal under $D\to-D$, analytic linear gradients,
 boundary-layer convergence against $\ell_{\mathrm{DMI}}$, FEM energy finite differences,
 FDM boundary-stencil symmetry for both interfacial and rotated interfacial DMI, tilted-normal
 rejection on FDM, and matched precision/device evidence (including FEM GPU CSR parity across
@@ -301,8 +310,9 @@ rejection on FDM, and matched precision/device evidence (including FEM GPU CSR p
 (dmi-boundary-limitations)=
 ## Limitations
 
-The public contract does not yet expose a spatial normal field, curved-surface DMI operator,
-non-periodic FDM bulk DMI boundary closure, or an arbitrary FDM interface orientation. The
+The public contract does not yet expose an arbitrary curved-surface DMI operator.
+The FDM bulk-DMI open-face closure is limited to the FP64 single-grid scope
+above. The
 boundary equations describe the current physical target; lane status must be read from the
 canonical DMI realization pages.
 

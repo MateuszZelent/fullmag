@@ -13,6 +13,7 @@ source_of_truth: docs/specs/provenance-contract.md
 When two runs give different results, first check whether they solved the
 same problem. Keep the script and version, the mesh or grid, the initial
 state, the solver settings, the device and the reason each stage stopped.
+For an automatic choice, keep both the request and the resolved settings.
 
 For eigenmodes, also check the equilibrium source, wave vector, boundary
 conditions and requested frequency range. Compare the mode profiles and

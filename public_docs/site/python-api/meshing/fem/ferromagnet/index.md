@@ -28,15 +28,13 @@ conforming mesh.
 ## 2. Choose a size for the magnetic elements
 
 A domain wall or interface may need finer elements than the bulk.
-Use the exchange length as a starting point and check convergence
-by reducing the size.
+The exchange length gives an initial size scale. Reduce the size and compare the observable to check convergence.
 
 $$
 l_{\mathrm{ex}} = \sqrt{\frac{2A}{\mu_0 M_s^2}},
 $$
 
-where $A$ — exchange stiffness ($\mathrm{J\,m^{-1}}$), $M_s$ — saturation
-magnetization ($\mathrm{A\,m^{-1}}$).
+Here $A$ is the exchange stiffness, $M_s$ is the saturation magnetization and $\mu_0$ is the vacuum permeability. The length compares exchange and magnetostatic energy scales.
 
 | Symbol | Meaning | SI unit |
 |---|---|---|

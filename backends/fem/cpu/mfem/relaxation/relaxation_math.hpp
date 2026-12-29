@@ -91,6 +91,13 @@ bool transported_bb_secant(
     std::vector<double> &transported_step,
     std::vector<double> &transported_gradient_difference);
 
+// One scalar per CPU PG-BB direction, before the first Armijo trial.
+double pgbb_angle_limited_step(
+    const Context &ctx,
+    const std::vector<double> &accepted_m,
+    const std::vector<double> &direction,
+    double proposal);
+
 std::vector<double> negative_field(const std::vector<double> &field_xyz);
 
 bool exchange_mass_preconditioned_gradient(
@@ -102,7 +109,8 @@ bool exchange_mass_preconditioned_gradient(
     std::string &error,
     uint64_t *preconditioner_wall_time_ns,
     uint32_t *preconditioner_cache_hits,
-    uint32_t *preconditioner_cache_misses);
+    uint32_t *preconditioner_cache_misses,
+    bool *used_exchange_preconditioner = nullptr);
 
 void destroy_exchange_mass_preconditioner_cache(Context &ctx);
 
@@ -136,14 +144,16 @@ std::vector<double> retracted_step(
     const Context &ctx,
     const std::vector<double> &m_xyz,
     const std::vector<double> &direction_xyz,
-    double step_size);
+    double step_size,
+    bool preserve_rounded_base = false);
 
 void retracted_step_into(
     const Context &ctx,
     const std::vector<double> &m_xyz,
     const std::vector<double> &direction_xyz,
     double step_size,
-    std::vector<double> &trial_xyz);
+    std::vector<double> &trial_xyz,
+    bool preserve_rounded_base = false);
 
 int ensure_cpu_mfem_relaxation_lane(
     Context &ctx,

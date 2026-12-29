@@ -26,7 +26,15 @@ table. Check the sample window before exporting the visible values to CSV.
 Select a field step on the ascending or descending branch of $M(B)$.
 If a snapshot was saved at that step, inspect the magnetization in 2D
 or 3D. At the same applied field, the two branches can show different
-domain patterns.
+domain patterns. When the online `HysteresisSupervisor` is enabled, the chart
+overlays decision-log markers (`saddle_escaped`, `saddle_not_escaped`,
+`rollback_and_shrink`, `minimum_certified`) synchronized with the right-hand
+**Hysteresis Supervisor** panel (including non-conservative STT/SOT preflight
+advisories) and multi-run **Pinned Compare Matrix** overlays; see
+{doc}`/tutorials/control-room-pbc-hysteresis-supervisor` for a 2D-PBC thin-film
+walkthrough and {doc}`/tutorials/control-room-pyramid-hysteresis` for a 3D FEM
+GPU multi-axis, Voronoi-grain, `NucleationSpot`, and `SlonczewskiSTT`
+comparison.
 
 ```{image} /_static/images/ui/charts-hysteresis-loop-playback.png
 :alt: Hysteresis loop chart linked with snapshot selection for synchronized 2D/3D spatial replay
@@ -65,8 +73,9 @@ These previews list compatible data and link to the tools that prepare it.
 ## Read a spectrum
 
 For a time trace, check the sampling interval and duration. They set the
-Nyquist frequency and frequency spacing. Compare $S(k,f)$ with the source
-spectrum $H(k,f)$ to see which wave vectors the excitation reached.
+Nyquist frequency and frequency spacing. In $S(k,f)$, $k$ is wavevector
+and $f$ is frequency. Compare the response with the source spectrum
+$H(k,f)$ to see which wavevectors the drive reached.
 
 For a linear eigensolve, start with the frequencies and residuals. You need
 a saved mode vector to see the spatial profile. An external trajectory

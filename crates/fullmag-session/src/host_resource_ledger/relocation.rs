@@ -315,8 +315,14 @@ mod tests {
         drop(owner);
         let fence = LedgerRelocationFence::open(&ledger.root, &ledger.policy.host_id).unwrap();
         assert!(ledger.writer.acquire().is_err());
+        // A shared liveness probe can coexist with relocation. Test the
+        // publisher's exclusive lock directly, independently of the writer.
         assert!(matches!(
             open_inventory_owner_lock(&ledger.root, false).unwrap(),
+            InventoryOwnerLockAttempt::Acquired { created: false, .. }
+        ));
+        assert!(matches!(
+            open_inventory_owner_lock(&ledger.root, true).unwrap(),
             InventoryOwnerLockAttempt::Busy
         ));
         drop(fence);

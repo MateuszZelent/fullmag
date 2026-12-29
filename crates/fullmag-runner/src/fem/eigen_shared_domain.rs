@@ -21,6 +21,7 @@ pub(crate) const MODAL_LINEARIZATION_TERM_EXCHANGE_BIAS: u32 = 1 << 6;
 pub(crate) const MODAL_LINEARIZATION_TERM_INTERFACIAL_ANISOTROPY: u32 = 1 << 7;
 pub(crate) const MODAL_LINEARIZATION_TERM_LINEARIZED_STT: u32 = 1 << 8;
 pub(crate) const MODAL_MTJ_FLAG_LUMPED_MASS: u32 = 1 << 6;
+pub(crate) const MODAL_MTJ_FLAG_IEC_QUADRATURE: u32 = 1 << 7;
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 const _: () = {
@@ -41,6 +42,7 @@ const _: () = {
             == ffi::mtj_eigen::FULLMAG_FEM_MODAL_LINEARIZATION_TERM_LINEARIZED_STT
     );
     assert!(MODAL_MTJ_FLAG_LUMPED_MASS == ffi::mtj_eigen::FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS);
+    assert!(MODAL_MTJ_FLAG_IEC_QUADRATURE == ffi::mtj_eigen::FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE);
     assert!(
         MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE
             == ffi::FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE
@@ -240,6 +242,15 @@ pub(crate) fn validate_shared_domain_mtj_interfaces(
                 ),
             });
         }
+        fullmag_ir::validate_iec_samples(
+            &iec.local_samples,
+            iec.spacer.as_ref(),
+            iec.facet_areas_m2.len(),
+            6,
+        )
+        .map_err(|why| RunError {
+            message: format!("MTJ RKKY coupling '{}' has invalid local samples: {why}", iec.coupling_id),
+        })?;
         if !iec.j1_j_per_m2.is_finite() || !iec.j2_j_per_m2.is_finite() {
             return Err(RunError {
                 message: format!(
@@ -456,6 +467,9 @@ pub(crate) fn validate_modal_mtj_extension_inputs(
     }
     if config.use_lumped_mass {
         mtj_flags |= FLAG_LUMPED_MASS;
+    }
+    if mtj.is_some_and(|m| m.interlayer_couplings.iter().any(|iec| !iec.local_samples.is_empty())) {
+        mtj_flags |= MODAL_MTJ_FLAG_IEC_QUADRATURE;
     }
 
     let term_mask = mtj_term_presence_mask(mtj, !config.stt_facets.is_empty());
@@ -2574,140 +2588,6 @@ mod mtj_ffi_bridge {
         }
     }
 
-    struct PackedSharedDomainMeshFfi {
-        nodes_xyz: Vec<f64>,
-        cell_types: Vec<u32>,
-        cell_offsets: Vec<u32>,
-        cell_nodes: Vec<u32>,
-        cell_global_ordinals: Vec<u64>,
-        cell_markers: Vec<u32>,
-        facet_types: Vec<u32>,
-        facet_roles: Vec<u32>,
-        facet_offsets: Vec<u32>,
-        facet_nodes: Vec<u32>,
-        facet_global_ordinals: Vec<u64>,
-        facet_markers: Vec<u32>,
-        periodic_node_pairs: Vec<u32>,
-        periodic_boundary_pair_markers: Vec<u32>,
-    }
-
-    impl PackedSharedDomainMeshFfi {
-        fn new(mesh: &fullmag_ir::MeshIR, cell_markers: Vec<u32>) -> Result<Self, RunError> {
-            if cell_markers.len() != mesh.cells.types.len() {
-                return Err(RunError {
-                    message: format!(
-                        "MTJ FFI mesh cell_markers length {} does not match cell count {}",
-                        cell_markers.len(),
-                        mesh.cells.types.len()
-                    ),
-                });
-            }
-            let mut nodes_xyz = Vec::with_capacity(mesh.nodes.len() * 3);
-            for &[x, y, z] in &mesh.nodes {
-                nodes_xyz.extend_from_slice(&[x, y, z]);
-            }
-            let cell_types = mesh
-                .cells
-                .types
-                .iter()
-                .map(|kind| match kind {
-                    fullmag_ir::FemCellTypeIR::Tet4 => ffi::FULLMAG_FEM_CELL_TET4,
-                    fullmag_ir::FemCellTypeIR::Prism6 => ffi::FULLMAG_FEM_CELL_PRISM6,
-                    fullmag_ir::FemCellTypeIR::Pyramid5 => ffi::FULLMAG_FEM_CELL_PYRAMID5,
-                    fullmag_ir::FemCellTypeIR::Hex8 => ffi::FULLMAG_FEM_CELL_HEX8,
-                })
-                .collect();
-            let facet_types = mesh
-                .facets
-                .types
-                .iter()
-                .map(|kind| match kind {
-                    fullmag_ir::FemFacetTypeIR::Tri3 => ffi::FULLMAG_FEM_FACET_TRI3,
-                    fullmag_ir::FemFacetTypeIR::Quad4 => ffi::FULLMAG_FEM_FACET_QUAD4,
-                })
-                .collect();
-            let facet_roles = mesh
-                .facets
-                .roles
-                .iter()
-                .map(|role| match role {
-                    fullmag_ir::FemFacetRoleIR::Exterior => ffi::FULLMAG_FEM_FACET_ROLE_EXTERIOR,
-                    fullmag_ir::FemFacetRoleIR::MaterialInterface => {
-                        ffi::FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE
-                    }
-                    fullmag_ir::FemFacetRoleIR::PeriodicSeam => {
-                        ffi::FULLMAG_FEM_FACET_ROLE_PERIODIC_SEAM
-                    }
-                })
-                .collect();
-            let mut periodic_node_pairs = Vec::with_capacity(mesh.periodic_node_pairs.len() * 2);
-            for pair in &mesh.periodic_node_pairs {
-                periodic_node_pairs.push(pair.node_a);
-                periodic_node_pairs.push(pair.node_b);
-            }
-            let mut periodic_boundary_pair_markers =
-                Vec::with_capacity(mesh.periodic_boundary_pairs.len() * 2);
-            for pair in &mesh.periodic_boundary_pairs {
-                periodic_boundary_pair_markers.push(pair.marker_a);
-                periodic_boundary_pair_markers.push(pair.marker_b);
-            }
-            Ok(Self {
-                nodes_xyz,
-                cell_types,
-                cell_offsets: mesh.cells.offsets.clone(),
-                cell_nodes: mesh.cells.nodes.clone(),
-                cell_global_ordinals: mesh.cells.global_ordinals.clone(),
-                cell_markers,
-                facet_types,
-                facet_roles,
-                facet_offsets: mesh.facets.offsets.clone(),
-                facet_nodes: mesh.facets.nodes.clone(),
-                facet_global_ordinals: mesh.facets.global_ordinals.clone(),
-                facet_markers: mesh.boundary_markers.clone(),
-                periodic_node_pairs,
-                periodic_boundary_pair_markers,
-            })
-        }
-
-        fn descriptor(&self) -> ffi::fullmag_fem_mesh_desc {
-            ffi::fullmag_fem_mesh_desc {
-                abi_version: ffi::FULLMAG_FEM_MESH_DESC_ABI_VERSION,
-                struct_size: std::mem::size_of::<ffi::fullmag_fem_mesh_desc>() as u32,
-                nodes_xyz: slice_ptr_or_null(&self.nodes_xyz),
-                nodes_xyz_len: self.nodes_xyz.len() as u64,
-                cell_types: slice_ptr_or_null(&self.cell_types),
-                cell_types_len: self.cell_types.len() as u64,
-                cell_offsets: slice_ptr_or_null(&self.cell_offsets),
-                cell_offsets_len: self.cell_offsets.len() as u64,
-                cell_nodes: slice_ptr_or_null(&self.cell_nodes),
-                cell_nodes_len: self.cell_nodes.len() as u64,
-                cell_global_ordinals: slice_ptr_or_null(&self.cell_global_ordinals),
-                cell_global_ordinals_len: self.cell_global_ordinals.len() as u64,
-                cell_markers: slice_ptr_or_null(&self.cell_markers),
-                cell_markers_len: self.cell_markers.len() as u64,
-                facet_types: slice_ptr_or_null(&self.facet_types),
-                facet_types_len: self.facet_types.len() as u64,
-                facet_roles: slice_ptr_or_null(&self.facet_roles),
-                facet_roles_len: self.facet_roles.len() as u64,
-                facet_offsets: slice_ptr_or_null(&self.facet_offsets),
-                facet_offsets_len: self.facet_offsets.len() as u64,
-                facet_nodes: slice_ptr_or_null(&self.facet_nodes),
-                facet_nodes_len: self.facet_nodes.len() as u64,
-                facet_global_ordinals: slice_ptr_or_null(&self.facet_global_ordinals),
-                facet_global_ordinals_len: self.facet_global_ordinals.len() as u64,
-                facet_markers: slice_ptr_or_null(&self.facet_markers),
-                facet_markers_len: self.facet_markers.len() as u64,
-                periodic_node_pairs: slice_ptr_or_null(&self.periodic_node_pairs),
-                periodic_node_pairs_len: self.periodic_node_pairs.len() as u64,
-                periodic_boundary_pair_markers: slice_ptr_or_null(
-                    &self.periodic_boundary_pair_markers,
-                ),
-                periodic_boundary_pair_markers_len: self.periodic_boundary_pair_markers.len()
-                    as u64,
-            }
-        }
-    }
-
     struct OwnedCertV6ViewFfi {
         view_kind: u32,
         part_role: u32,
@@ -2898,19 +2778,33 @@ mod mtj_ffi_bridge {
             let mut ipma_facets = Vec::new();
             if let Some(mtj) = mtj {
                 for iec in &mtj.interlayer_couplings {
-                    for ((&m_nodes, &p_nodes), &area) in iec
+                    for (facet, ((&m_nodes, &p_nodes), &area)) in iec
                         .minus_facet_nodes
                         .iter()
                         .zip(&iec.plus_facet_nodes)
                         .zip(&iec.facet_areas_m2)
+                        .enumerate()
                     {
-                        rkky_pairs.push(ffi::mtj_eigen::FullmagFemModalRkkyFacetPairV1 {
-                            minus_nodes: m_nodes,
-                            plus_nodes: p_nodes,
-                            area_m2: area,
-                            j1_j_per_m2: iec.j1_j_per_m2,
-                            j2_j_per_m2: iec.j2_j_per_m2,
-                        });
+                        let count = if mtj_flags & ffi::mtj_eigen::FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE != 0 {
+                            ffi::mtj_eigen::FULLMAG_FEM_MODAL_MTJ_IEC_QUADRATURE_COUNT
+                        } else {
+                            1
+                        };
+                        for q in 0..count {
+                            let (j1, j2) = if iec.local_samples.is_empty() {
+                                (iec.j1_j_per_m2, iec.j2_j_per_m2)
+                            } else {
+                                let sample = iec.local_samples[facet * count + q];
+                                (sample.j1_j_per_m2, sample.j2_j_per_m2)
+                            };
+                            rkky_pairs.push(ffi::mtj_eigen::FullmagFemModalRkkyFacetPairV1 {
+                                minus_nodes: m_nodes,
+                                plus_nodes: p_nodes,
+                                area_m2: area,
+                                j1_j_per_m2: j1,
+                                j2_j_per_m2: j2,
+                            });
+                        }
                     }
                 }
                 for eb in &mtj.exchange_bias_interfaces {
@@ -3068,11 +2962,19 @@ mod mtj_ffi_bridge {
             });
         }
 
-        let packed_mesh = PackedSharedDomainMeshFfi::new(
-            problem.mesh,
-            problem.certificate_binding_v6.cell_markers().to_vec(),
-        )?;
-        let mesh_desc = packed_mesh.descriptor();
+        let markers = problem.certificate_binding_v6.cell_markers();
+        if markers.len() != problem.mesh.cells.types.len() {
+            return Err(RunError {
+                message: format!(
+                    "MTJ FFI mesh cell_markers length {} does not match cell count {}",
+                    markers.len(),
+                    problem.mesh.cells.types.len()
+                ),
+            });
+        }
+        let mut packed_mesh = crate::native_fem::PackedNativeMesh::new(problem.mesh);
+        packed_mesh.replace_cell_markers(markers);
+        let mesh_desc = packed_mesh.descriptor(problem.mesh);
 
         let make_cstr = |label: &str, value: &str| -> Result<CString, RunError> {
             CString::new(value.as_bytes()).map_err(|_| RunError {
@@ -3479,6 +3381,8 @@ mod mtj_eigen_extension_tests {
             .collect();
         fullmag_ir::ResolvedFemMtjInterfacesIR {
             interlayer_couplings: vec![fullmag_ir::ResolvedFemInterlayerCouplingIR {
+                local_samples: Vec::new(),
+                spacer: None,
                 coupling_id: "rkky_ru".to_string(),
                 marker_name: "rkky_marker".to_string(),
                 minus_object_id: "pl".to_string(),
@@ -3557,6 +3461,82 @@ mod mtj_eigen_extension_tests {
             .unwrap()
             .expect("updated MTJ signature should be populated");
         assert_ne!(sig_a, sig_b);
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn mtj_iec_quadrature_carrier_preserves_local_and_scalar_facets() {
+        let mut plan = crate::fem::eigen_tests::minimal_native_modal_plan();
+        let topology = MeshTopology::from_ir(&plan.mesh).expect("fixture topology is valid");
+        let mut mtj = sample_mtj_interfaces(&topology);
+        let scalar = mtj.interlayer_couplings[0].clone();
+        let mapped = &mut mtj.interlayer_couplings[0];
+        mapped.local_samples = (0..6)
+            .map(|q| fullmag_ir::IecSampleIR {
+                thickness_m: 0.8e-9 + q as f64 * 0.01e-9,
+                j1_j_per_m2: -1.0e-3 - q as f64 * 1.0e-4,
+                j2_j_per_m2: q as f64 * 1.0e-5,
+            })
+            .collect();
+        mapped.spacer = Some(fullmag_ir::ResolvedIecSpacerIR {
+            spatial: Some(fullmag_ir::ResolvedIecMapIR {
+                version: "ru_thickness_map.v1".into(),
+                interpolation: "bilinear".into(),
+                shape_yx: [2, 2],
+                series_id: "series".into(),
+                stack: "stack".into(),
+                source: "source".into(),
+                conditions: "conditions".into(),
+                temperature_k: None,
+                law_sha256: "law".into(),
+                map_sha256: "map".into(),
+                samples_sha256: "samples".into(),
+                sampling: "dunavant6".into(),
+                sample_count: 6,
+                thickness_range_m: [0.8e-9, 0.85e-9],
+                j1_range_j_per_m2: [-1.5e-3, -1.0e-3],
+                j2_range_j_per_m2: [0.0, 5.0e-5],
+                thickness_uncertainty_m: None,
+                j1_bounds_j_per_m2: None,
+                j2_bounds_j_per_m2: None,
+                clipped_at_domain_boundary: false,
+            }),
+            table: None,
+            object_id: "ru".into(),
+            geometry_id: "ru".into(),
+            material: "Ru".into(),
+            lower_object_id: "pl".into(),
+            upper_object_id: "rl".into(),
+            z_bounds_m: [0.0, 0.8e-9],
+            thickness_m: 0.8e-9,
+            active_area_m2: 1.0e-18,
+            pair_count: 1,
+            prism_count: 1,
+        });
+        mtj.interlayer_couplings.push(scalar);
+        plan.mtj_interfaces = Some(mtj);
+        let h_eff0 = vec![0.0; topology.n_nodes * 3];
+        let config = ModalMtjEigenExtensionConfig {
+            h_eff0_excludes_surface: true,
+            use_lumped_mass: true,
+            ..Default::default()
+        };
+        let owned = mtj_ffi_bridge::OwnedModalMtjExtensionV1::from_inputs(
+            &plan, &topology, &h_eff0, &config,
+        ).expect("valid mapped and scalar IEC");
+        let ext = owned.as_ffi();
+        assert_ne!(ext.mtj_flags & MODAL_MTJ_FLAG_IEC_QUADRATURE, 0);
+        assert_eq!(ext.rkky_facet_pair_count, 12);
+        // The owned extension keeps the backing records alive.
+        let pairs = unsafe { std::slice::from_raw_parts(ext.rkky_facet_pairs, 12) };
+        for q in 0..6 {
+            assert_eq!(pairs[q].j1_j_per_m2, -1.0e-3 - q as f64 * 1.0e-4);
+            assert_eq!(pairs[q].j2_j_per_m2, q as f64 * 1.0e-5);
+            assert_eq!(pairs[6 + q].j1_j_per_m2, -7.0e-4);
+            assert_eq!(pairs[6 + q].j2_j_per_m2, 0.0);
+        }
+        plan.mtj_interfaces.as_mut().unwrap().interlayer_couplings[0].local_samples.pop();
+        assert!(validate_shared_domain_mtj_interfaces(&plan, &topology).is_err());
     }
 
     #[test]

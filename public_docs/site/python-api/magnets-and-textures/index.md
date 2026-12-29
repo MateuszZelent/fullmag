@@ -9,9 +9,7 @@ owner: fullmag-public-docs
 (public-docs-python-api-magnets-and-textures-root)=
 # Magnets and Textures
 
-Set the material and initial magnetization on the
-{doc}`ferromagnet`. Start with `fm.texture.uniform(1, 0, 0)` for a
-state along $+x$. To reproduce a random state, use a fixed seed.
+Set the material and initial magnetization on the {doc}`ferromagnet`. Use `fm.texture.uniform(1, 0, 0)` for a state along $+x$. For a reproducible random texture, supply a fixed seed.
 
 The {doc}`preset catalogue <preset-textures>` includes vortices,
 skyrmions, domain walls, spirals and three-dimensional textures.

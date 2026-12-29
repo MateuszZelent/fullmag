@@ -180,7 +180,7 @@ fn execute_fdm_in_mode_with_terminal_context_and_vortex<'a>(
         }
     }
     if matches!(engine, FdmEngine::CpuReference | FdmEngine::CpuNativeHpc) {
-        let unsupported = unsupported_cpu_fdm_terms(plan, outputs);
+        let unsupported = unsupported_cpu_fdm_terms(engine, plan, outputs);
         if !unsupported.is_empty() {
             let label = match engine {
                 FdmEngine::CpuReference => "CPU reference FDM",

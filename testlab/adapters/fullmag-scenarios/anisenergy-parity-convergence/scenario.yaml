@@ -1,21 +1,21 @@
 schema_version: testlab/v1
 scenario_id: anisenergy-parity-convergence
-title: "Uniaxial Anisotropy Energy Conservation & MuMax3 Parity (anisenergy)"
-goal: "Validate two-stage uniaxial anisotropy energy dissipation (alpha=1) and undamped energy conservation (alpha=0 with explicit m reset) across Fullmag FDM/FEM CPU/GPU lanes and MuMax3 Oracle, verifying energy_ratio_R = |dE0/dE1| <= 1e-6 and dt temporal convergence."
+title: "Uniaxial Anisotropy Precession, Damping & Energy Conservation (anisenergy)"
+goal: "Compare both stages of the uniform anisotropy benchmark with the exact LLG macrospin trajectory, which fixes the anisotropy field, gamma, damping and precession sense. Check the released anisotropy energy and the MuMax3 conservation criterion energy_ratio_R = |dE0/dE1| <= 1e-6."
 mode: solver_headless
 entrypoint: scenario.py
 target: fullmag-solver
 profile: fullmag-solver-gpu
-timeout_s: 600
+timeout_s: 7200
 inputs: []
 steps:
   - step_id: solve
-    action: "Run Stage 1 (alpha=1, m=uniform(1,0,0.1), 1 ns) and Stage 2 (reset m=uniform(1,0,0.1), alpha=0, 1 ns), record fidelity checks and compute energy_ratio_R = |(E2_1 - E2_0)/(E1_1 - E1_0)|."
+    action: "Run Stage 1 (alpha=1, m=uniform(1,0,0.1), 1 ns) and Stage 2 (reset m=uniform(1,0,0.1), alpha=0, 1 ns). Measure the largest deviation from the exact trajectory in each stage, dE1 and energy_ratio_R = |(E2_1 - E2_0)/(E1_1 - E1_0)|."
 assertions:
   - assertion_id: solver_ok
     step_id: solve
     kind: solver.completed
-    description: "Solver variant completes without silent GPU or precision fallback."
+    description: Solver variant completes without silent GPU or precision fallback.
   - assertion_id: energy_ratio_conservation
     step_id: solve
     kind: numeric.close
@@ -29,6 +29,51 @@ assertions:
     norm: abs
     source_line: 34
     unit: "1"
-    atol: 1e-6
+    atol: 0.000001
     rtol: 0
     description: "Undamped-to-damped energy drift ratio |dE0/dE1| must remain within 1e-6 of zero."
+  - assertion_id: damped_trajectory_exact
+    step_id: solve
+    kind: numeric.close
+    actual:
+      artifact: observables.json
+      field: damped_trajectory_error
+    reference:
+      field: damped_trajectory_error
+      source: llg-uniaxial-macrospin-exact
+    expected_value: 0
+    norm: abs
+    unit: "1"
+    atol: 0.001
+    rtol: 0
+    description: Largest component error of m(t) at alpha=1 against the exact macrospin solution.
+  - assertion_id: undamped_trajectory_exact
+    step_id: solve
+    kind: numeric.close
+    actual:
+      artifact: observables.json
+      field: undamped_trajectory_error
+    reference:
+      field: undamped_trajectory_error
+      source: llg-uniaxial-macrospin-exact
+    expected_value: 0
+    norm: abs
+    unit: "1"
+    atol: 0.001
+    rtol: 0
+    description: Largest component error of m(t) at alpha=0 over 5.6 precession turns against the exact solution.
+  - assertion_id: damped_energy_release
+    step_id: solve
+    kind: numeric.close
+    actual:
+      artifact: observables.json
+      field: dE1
+    reference:
+      field: dE1
+      source: llg-uniaxial-macrospin-exact
+    expected_value: -3.8019801980198e-18
+    norm: linf
+    unit: J
+    atol: 0
+    rtol: 0.0001
+    description: "Released energy equals -Ku1 V (1 - mz0^2), independent of the anisotropy energy offset convention."

@@ -28,7 +28,7 @@ use crate::relaxation::llg_overdamped_uses_pure_damping;
 #[cfg(feature = "fem-native")]
 use crate::relaxation::{RelaxationEnergyPlateauWindow, RelaxationTorqueConfirmation};
 #[cfg(feature = "fem-native")]
-use crate::schedules::{advance_due_schedules, is_due, OutputSchedule};
+use crate::schedules::{FieldScheduleClock, OutputSchedule};
 #[cfg(feature = "fem-native")]
 use crate::solver_profile::{current_thread_cpu_time_ns, elapsed_current_thread_cpu_ns};
 #[cfg(feature = "fem-native")]
@@ -155,6 +155,32 @@ fn fem_llg_recovery_metadata(
             .map(f64::to_bits),
         field_schedules,
     })
+}
+
+/// Check the requested interval without accepting arbitrary overshoots.
+/// A clipped pulse endpoint can be one ULP beyond the re-added clock.
+#[cfg(any(feature = "fem-native", test))]
+fn valid_accepted_fem_step_time(
+    current_time: f64,
+    requested_dt: f64,
+    accepted_time: f64,
+    scheduled_events: &[f64],
+) -> bool {
+    let nominal_endpoint = current_time + requested_dt;
+    if !current_time.is_finite()
+        || !requested_dt.is_finite()
+        || requested_dt <= 0.0
+        || !nominal_endpoint.is_finite()
+        || !accepted_time.is_finite()
+        || accepted_time <= current_time
+    {
+        return false;
+    }
+    accepted_time <= nominal_endpoint
+        || (crate::time_events::same_physical_time(accepted_time, nominal_endpoint)
+            && scheduled_events.iter().any(|&event| {
+                event == accepted_time && requested_dt == event - current_time
+            }))
 }
 
 #[cfg(feature = "fem-native")]
@@ -518,6 +544,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
     mut thermal_spectrum: Option<&mut crate::spin_wave_sampling::ThermalSpectrumCapture>,
     require_gpu_step_receipt: bool,
 ) -> Result<LlgOverdampedExecution, RunError> {
+    let output_clock = FieldScheduleClock::for_fem(plan);
     let separate_field_schedules = artifacts.separates_fem_llg_field_schedules(plan);
     let mut current_time = plan.time_stage.start_time_s;
     let recovery = artifacts.solver_recovery();
@@ -599,7 +626,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
 
         let due_fields = field_schedules
             .iter()
-            .filter(|schedule| is_due(current_time, schedule.next_time))
+            .filter(|schedule| output_clock.output_due(schedule, current_time))
             .map(|schedule| schedule.name.clone())
             .collect::<Vec<_>>();
         let due = super::snapshots::field_sample_targets(
@@ -620,7 +647,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             )?;
             apply_artifact_enqueue_metrics(&mut current_stats, metrics);
         }
-        advance_due_schedules(field_schedules, current_time);
+        output_clock.advance_outputs(field_schedules, current_time);
         // Publish the verified source state into the new attempt before any new
         // native step, so another worker failure still has a local recovery point.
         save_fem_llg_checkpoint(
@@ -885,11 +912,12 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         }
         let proposed_dt = dt.min(until_seconds - current_time);
         let dt_step = if has_physical_events {
-            crate::time_events::native_fem_physical_event_dt(
+            crate::time_events::native_fem_physical_event_dt_with_terminal(
                 current_time,
                 proposed_dt,
                 time_event_schedule_s,
                 adaptive_bounds,
+                (plan.integrator == Some(IntegratorChoice::Rk45)).then_some(until_seconds),
             )
             .map_err(|message| RunError { message })?
         } else {
@@ -898,7 +926,12 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         let interrupt_requested = live
             .as_ref()
             .and_then(|consumer| consumer.interrupt_requested);
-        let Some(mut stats) = backend.step_interruptible(dt_step, interrupt_requested)? else {
+        let bounded_rk45_stage_end = plan.integrator == Some(IntegratorChoice::Rk45)
+            && adaptive_bounds.is_some_and(|(dt_min, _)| dt_step < dt_min)
+            && crate::time_events::same_physical_time(current_time + dt_step, until_seconds);
+        let Some(mut stats) = backend.step_interruptible_with_terminal_bound(
+            dt_step, interrupt_requested, bounded_rk45_stage_end,
+        )? else {
             if interrupt_requested
                 .is_some_and(|signal| signal.load(std::sync::atomic::Ordering::Relaxed))
             {
@@ -935,9 +968,9 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             )?;
         }
         if has_physical_events
-            && (!stats.time.is_finite()
-                || stats.time <= current_time
-                || stats.time > current_time + dt_step)
+            && !valid_accepted_fem_step_time(
+                current_time, dt_step, stats.time, time_event_schedule_s,
+            )
         {
             return Err(RunError {
                 message: format!(
@@ -964,9 +997,10 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         // Strict GPU publication needs a real device step in the new attempt.
         // Leave the previous generation selected when no further step can run.
         // Admitted relaxation plans have no Rust torque/energy stop criteria.
-        if let Some(recovery) = recovery.as_ref().filter(|_| {
-            !require_gpu_step_receipt
-                || has_gpu_continuation(stats.step, stats.time, checkpoint_completion.is_some())
+        if let Some(recovery) = recovery.as_ref().filter(|recovery| {
+            recovery.due()
+                && (!require_gpu_step_receipt
+                    || has_gpu_continuation(stats.step, stats.time, checkpoint_completion.is_some()))
         }) {
             save_fem_llg_checkpoint(
                 recovery, backend, plan, engine, node_count, until_seconds, field_schedules, &stats,
@@ -1158,7 +1192,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             capture.observe(backend, &stats)?;
         }
         let regular = field_schedules.iter()
-            .filter(|schedule| is_due(stats.time, schedule.next_time))
+            .filter(|schedule| output_clock.output_due(schedule, stats.time))
             .map(|schedule| schedule.name.as_str());
         let due = if separate_field_schedules {
             let accepted = artifacts.due_accepted_step_fields(stats.step, false);
@@ -1172,7 +1206,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             )?;
             apply_artifact_enqueue_metrics(&mut stats, metrics);
         }
-        advance_due_schedules(field_schedules, stats.time);
+        output_clock.advance_outputs(field_schedules, stats.time);
         if let Some(tracker) = vortex_during_run {
             stats.vortex_core = backend.evaluate_vortex_core(plan, tracker)?;
         }
@@ -1270,6 +1304,26 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
 mod tests {
     use super::convergence_controller_policy;
 
+    #[test]
+    fn llg_accepted_fem_time_allows_only_a_clipped_scheduled_endpoint() {
+        use super::valid_accepted_fem_step_time;
+
+        let start = 9.871339904055696e-13_f64;
+        let edge = 1.1319593980420615e-11_f64;
+        let dt = edge - start;
+        assert!(start + dt < edge);
+        assert!(valid_accepted_fem_step_time(start, dt, edge, &[edge]));
+        assert!(!valid_accepted_fem_step_time(start, dt, edge, &[]));
+        assert!(!valid_accepted_fem_step_time(start, dt, edge.next_up(), &[edge]));
+        assert!(!valid_accepted_fem_step_time(start, dt * 0.5, edge, &[edge]));
+        assert!(!valid_accepted_fem_step_time(start, dt, start, &[edge]));
+        assert!(!valid_accepted_fem_step_time(start, dt, f64::NAN, &[edge]));
+        assert!(!valid_accepted_fem_step_time(start, f64::NAN, edge, &[edge]));
+        assert!(!valid_accepted_fem_step_time(f64::NAN, dt, edge, &[edge]));
+        assert!(valid_accepted_fem_step_time(1.0, 0.25, 1.125, &[]));
+        assert!(!valid_accepted_fem_step_time(1.0, 0.25, 1.25_f64.next_up(), &[]));
+    }
+
     #[cfg(feature = "fem-native")]
     mod recovery {
         use super::super::{
@@ -1353,7 +1407,28 @@ mod tests {
                     assert_eq!(accepted.snapshot_solver_dt_s, horizon - DT);
                 }
                 let resumed = run(engine, &plan, horizon, checkpoint.resume_for_test());
-                assert_eq!(receipt(&resumed), accepted);
+                let restored = receipt(&resumed);
+                // A terminal checkpoint requires no new integration. Copy and
+                // gather/scatter counters belong to each native handle, while
+                // the accepted state and mesh identities must be identical.
+                for (report, run) in [(&accepted, &baseline), (&restored, &resumed)] {
+                    report.validate_snapshot(
+                        accepted.snapshot_step,
+                        accepted.snapshot_time_s,
+                        accepted.snapshot_solver_dt_s,
+                        &run.result.final_magnetization,
+                    ).unwrap();
+                }
+                assert_eq!(restored.native_node_map_sha256, accepted.native_node_map_sha256);
+                assert_eq!(restored.native_indexed_geometry_sha256, accepted.native_indexed_geometry_sha256);
+                let actual = &restored.representation;
+                let expected = &accepted.representation;
+                assert_eq!(actual.true_node_count, expected.true_node_count);
+                assert_eq!(actual.periodic_map_revision, expected.periodic_map_revision);
+                assert_eq!(actual.ms_location, expected.ms_location);
+                assert_eq!(actual.a_location, expected.a_location);
+                assert_eq!(actual.hot_loop_representation_copy_count, 0);
+                assert_eq!(actual.hot_loop_gather_scatter_bytes, 0);
                 assert_eq!(resumed.result.final_magnetization, baseline.result.final_magnetization);
                 assert_eq!(resumed.result.completion, baseline.result.completion);
             }

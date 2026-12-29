@@ -630,6 +630,8 @@ pub struct PiezoEvalState {
     pub e_elec_j: f64,
     /// Coupling energy term `-int (E . e : eps) dV` [J] so `h_piezo = e_el + e_coup - e_elec`.
     pub e_coup_j: f64,
+    /// Work of prescribed volume and electrode charges on free electric DOFs.
+    pub charge_work_j: f64,
     pub gauss_residual_norm: f64,
     pub max_abs_phi_e_v: f64,
     pub valid: bool,
@@ -1441,8 +1443,12 @@ impl PiezoSystem {
         for &v in &out.phi_dofs {
             max_abs_phi = max_abs_phi.max(v.abs());
         }
+        out.charge_work_j = 0.0;
         for e in 0..self.n_float {
             out.floating_voltages[e] = out.phi_dofs[self.n_pcell + e];
+            if !homogeneous {
+                out.charge_work_j += self.floating_charges[e] * out.floating_voltages[e];
+            }
         }
 
         for cd in &self.cells {
@@ -1451,6 +1457,9 @@ impl PiezoSystem {
             let pz = grid.materials[cd.mat_idx].piezoelectric.as_ref().unwrap();
             let phi_c = out.phi_dofs[cd.phi_dof];
             out.phi_e[c] = phi_c;
+            if !homogeneous && pz.free_charge_density != 0.0 {
+                out.charge_work_j += vc * pz.free_charge_density * phi_c;
+            }
 
             let mut g6 = [0.0_f64; 6];
             let mut g_k = [0.0_f64; 6];

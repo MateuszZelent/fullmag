@@ -9,7 +9,6 @@ import {
   type CSSProperties,
 } from "react";
 
-import { ConnectRemoteBackendDialog } from "./ConnectRemoteBackendDialog";
 import { KernelContext } from "../KernelContext";
 import { useSetLocalActivitySuspended } from "../KernelProvider";
 import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";
@@ -19,7 +18,6 @@ import { InstanceTabFrames } from "./InstanceTabFrames";
 import { InstanceTabStrip } from "./InstanceTabStrip";
 import { useEmbeddedInstanceTab, useInstanceTabs } from "./instanceTabs";
 import { RemoteBackendWorkspaceHost } from "./RemoteBackendWorkspaceHost";
-import { ScriptImportBanner } from "./ScriptImportBanner";
 import { useSessionPreviewSelection } from "./sessionPreviewSelection";
 import { TabRouteSync } from "./TabRouteSync";
 import { WorkspaceFullscreenButton } from "./WorkspaceFullscreenButton";
@@ -28,6 +26,11 @@ import { WorkspaceShellClient } from "./WorkspaceShellClient";
 import { workspaceSurfaceForViewportModule } from "./workspaceSessionMode";
 
 const SessionPreviewShell = lazy(() => import("./SessionPreviewShell"));
+const ConnectRemoteBackendDialog = lazy(() =>
+  import("./ConnectRemoteBackendDialog").then((mod) => ({
+    default: mod.ConnectRemoteBackendDialog,
+  })),
+);
 
 const subscribeNever = () => () => undefined;
 
@@ -82,7 +85,6 @@ export function WorkspaceShell() {
     >
       {embedded ? null : <TabRouteSync />}
       {embedded ? null : <InstanceTabStrip />}
-      <ScriptImportBanner />
       <div className="fm-instance-stage">
         {remoteInFront ? (
           <RemoteBackendWorkspaceHost key={activeRemote.id} connection={activeRemote} />
@@ -126,13 +128,15 @@ export function WorkspaceShell() {
         ) : null}
         {embedded || remoteInFront ? null : <InstanceTabFrames />}
       </div>
-      {embedded ? null : (
-        <ConnectRemoteBackendDialog
-          microLab={microLab}
-          open={remoteState.dialogOpen}
-          onOpenChange={remoteBackends.setDialogOpen}
-        />
-      )}
+      {!embedded && remoteState.dialogOpen ? (
+        <Suspense fallback={null}>
+          <ConnectRemoteBackendDialog
+            microLab={microLab}
+            open={remoteState.dialogOpen}
+            onOpenChange={remoteBackends.setDialogOpen}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

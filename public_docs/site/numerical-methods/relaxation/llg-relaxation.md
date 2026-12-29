@@ -34,6 +34,8 @@ $\mathbf H_{\mathrm{eff}}$, the implemented pure-damping equation is
 \qquad \lVert\mathbf m\rVert_2=1.
 ```
 
+This update retains the damping torque and omits precession. The cross product is perpendicular to $\mathbf m$, so the continuous equation preserves its length.
+
 The effective field is assembled from all active energy terms:
 
 ```{math}
@@ -44,6 +46,8 @@ The effective field is assembled from all active energy terms:
 \boldsymbol\tau_i=\mathbf m_i\times\mathbf H_{\mathrm{eff},i}.
 ```
 
+The functional derivative gives the effective field from the energy. The torque vanishes when the field is parallel or antiparallel to the local magnetization.
+
 The stopping metric is the maximum accepted-state torque,
 
 ```{math}
@@ -51,6 +55,8 @@ The stopping metric is the maximum accepted-state torque,
 \tau_{\max}=\max_i\lVert\boldsymbol\tau_i\rVert_2,
 \qquad \tau_{\max}\leq\varepsilon_\tau.
 ```
+
+The maximum is taken over the active magnetic points. A small value requires the torque to be small everywhere in that set.
 
 The time integrator can be fixed-step, adaptive embedded `rk23`/`rk45`, or fixed-step `abm3` on
 FDM/FEM-reference paths. Adaptive local error control governs step acceptance, whereas $\tau_{\max}$
@@ -92,6 +98,8 @@ ratio are
 =\max_{i\in\mathcal A}\frac{\lVert\mathbf e_i\rVert_2}{\sigma_i}.
 ```
 
+The difference of the two embedded RK estimates gives $\mathbf e_i$. The scale $\sigma_i$ combines absolute and relative tolerances, and $\rho$ selects the largest normalized error over active points.
+
 $\mathcal A$ is the active magnetic-node/cell mask. A trial is accepted when $\rho\leq 1$ (and any
 configured `norm_tolerance` / `max_spin_rotation` guards pass). With previous accepted non-zero
 error ratio $\rho_{k-1}$ and embedded error order $p$, the shared history-aware PI controller sets
@@ -113,6 +121,8 @@ s\,\rho_k^{-0.7/(p+1)}\rho_{k-1}^{0.4/(p+1)},
 \left(\Delta t_k\widehat q_k\right).
 \end{aligned}
 ```
+
+The controller uses the current error alone for a rejected trial or when history is unavailable. An accepted trial can use the previous accepted error to smooth changes in step size. The two clipping operations bound the change factor and the next step.
 
 A rejected trial is restored atomically without advancing accepted-step or previous-error history.
 If $\rho > 1$ at `dt_min`, the attempt fails closed with `dt_min_exhausted`.

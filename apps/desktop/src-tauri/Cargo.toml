@@ -13,12 +13,15 @@ fullmag-application = { path = "../../../crates/fullmag-application" }
 fullmag-runtime-control = { path = "../../../crates/fullmag-runtime-control" }
 fullmag-workspace = { path = "../../../crates/fullmag-workspace" }
 fullmag-workspace-inspect = { path = "../../../crates/fullmag-workspace-inspect" }
+open = { version = "5", features = ["shellexecute-on-windows"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tauri.workspace = true
 tauri-plugin-dialog.workspace = true
 tauri-plugin-shell.workspace = true
+tokio.workspace = true
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 

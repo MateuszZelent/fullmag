@@ -65,6 +65,32 @@ describe("spectroscopyFitting", () => {
     expect(spec.powerAbs).toEqual([12.5, 25.0]);
   });
 
+  it("keeps an unwrapped phase supplied with a polar-only response", () => {
+    const spec = extractComplexSusceptibility({
+      points: [{ frequency_hz: 1e9, response_amplitude: 1, response_phase: 7 }],
+    });
+    expect(spec.phaseRad).toEqual([7]);
+  });
+
+  it("uses the phase of the selected complex susceptibility and the applied-field sign", () => {
+    const spec = extractComplexSusceptibility({
+      susceptibility_tensor_provenance: {
+        kind: "drive_projected_si_susceptibility",
+        basis: "applied_field_a_per_m",
+        volume_weighted: true,
+      },
+      points: [
+        { frequency_hz: 2e9, susceptibility_tensor: [[0, -3]], response_phase: 1.25 },
+        { frequency_hz: 3e9, susceptibility_tensor: [[-1, 1]], response_phase: 0 },
+      ],
+    });
+    expect(spec.phaseRad[0]).toBeCloseTo(-Math.PI / 2);
+    expect(spec.phaseRad[1]).toBeCloseTo(3 * Math.PI / 4);
+    expect(spec.powerAbsKind).toBe("relative_omega_chi_imag");
+    expect(spec.powerAbs[0]).toBeCloseTo(12 * Math.PI);
+    expect(spec.powerAbs[1]).toBeCloseTo(-6 * Math.PI);
+  });
+
   it("keeps the signed dominant component of a full Cartesian SI tensor", () => {
     const spec = extractComplexSusceptibility({
       points: [{ frequency_hz: 4e9, susceptibility_tensor: [
@@ -487,5 +513,53 @@ describe("spectroscopyFitting", () => {
     // Exact onset threshold: points at f <= onsetGHz have zero TMS lift above combined linear baseline
     expect(fit.tmsCurveGHz[0]).toBeCloseTo(trueDf0 + 2 * trueAlpha * freqs[0]!, 8);
     expect(fit.tmsCurveGHz[2]).toBeCloseTo(trueDf0 + 2 * trueAlpha * freqs[2]!, 8);
+  });
+
+  it("computes positive absorbed power for exp(+i*omega*t) negative-Im susceptibility sweeps and antenna curves", () => {
+    const expPlusSweep = {
+      phase_convention: "exp_plus_i_omega_t",
+      points: [
+        { frequency_hz: 8e9, chi_real: 1.0, chi_imag: -0.5 },
+        { frequency_hz: 10e9, chi_real: 0.0, chi_imag: -4.0 },
+        { frequency_hz: 12e9, chi_real: -1.0, chi_imag: -0.5 },
+      ],
+    };
+    const spec = extractComplexSusceptibility(expPlusSweep);
+    expect(spec.timeConvention).toBe("exp_plus_i_omega_t");
+    expect(spec.powerAbs[0]).toBeGreaterThan(0);
+    expect(spec.powerAbs[1]).toBeCloseTo(2 * Math.PI * 10 * 4.0, 6);
+    expect(spec.powerAbs[1]).toBeGreaterThan(spec.powerAbs[0]!);
+
+    // Even when phase_convention is omitted, predominantly negative Im(chi) infers exp(+i*omega*t) cleanly.
+    const unmarkedExpPlus = extractComplexSusceptibility({
+      freqsHz: [8e9, 10e9, 12e9],
+      chiReal: [1.0, 0.0, -1.0],
+      chiImag: [-0.4, -3.5, -0.4],
+    });
+    expect(unmarkedExpPlus.timeConvention).toBe("exp_plus_i_omega_t");
+    expect(unmarkedExpPlus.powerAbs[1]).toBeCloseTo(2 * Math.PI * 10 * 3.5, 6);
+
+    // Virtual antenna coupling honors explicit exp_plus_i_omega_t convention cleanly.
+    const ant = computeAntennaCouplingWeights(
+      [{ id: "kittel", frequencyGHz: 10, fwhmGHz: 0.4, wavevectorRadPerUm: 0 }],
+      "uniform",
+      { freqsGHz: [10], timeConvention: "exp_plus_i_omega_t" },
+    );
+    expect(ant.chiImag[0]).toBeLessThan(0);
+    expect(ant.powerAbs[0]).toBeGreaterThan(0);
+
+    // Symmetric negative-going exp(+i*omega*t) absorption peak yields canonical |q| -> Infinity (not q = 0).
+    const fTrue = 10.0e9;
+    const gTrue = 0.25e9;
+    const freqsHz = Array.from({ length: 101 }, (_, i) => (8.0 + i * 0.04) * 1e9);
+    const negChiImag = freqsHz.map((f) => {
+      const df = f - fTrue;
+      return (-3.2 * gTrue * gTrue) / (df * df + gTrue * gTrue);
+    });
+    const negFit = fitResonancePeak(freqsHz, negChiImag, [8.5e9, 11.5e9], "fano");
+    expect(negFit.converged).toBe(true);
+    expect(negFit.fResHz).toBeCloseTo(fTrue, -5);
+    expect(negFit.fwhmHz).toBeCloseTo(2 * gTrue, -5);
+    expect(negFit.fanoQ).toBe(Number.POSITIVE_INFINITY);
   });
 });

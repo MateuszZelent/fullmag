@@ -281,7 +281,7 @@ class RetirementTests(unittest.TestCase):
         receipt_sha = retirement.hashlib.sha256(read_bytes(f"cache-retirement/attempts/{attempt}/receipt.json")).hexdigest()
         return identity, plan, closing, inputs, f"{attempt}@{receipt_sha}"
 
-    def _interrupted_group_preflight(self):
+    def _interrupted_group_preflight(self, *, store_busy=False):
         identity, plan, closing, inputs, pin = self._interrupted_retirement()
         attempt = pin.split("@")[0]
         self.docker.volumes = {name: self.docker.volumes[name]
@@ -314,10 +314,38 @@ class RetirementTests(unittest.TestCase):
             "    return self._accessor.open(self, mode, buffering, encoding, errors,\n"
             "PermissionError: [Errno 13] Permission denied: '/opt/fullmag/retirement-helpers/backend_shared_store.py'\n"
         )
+        if store_busy:
+            self.control.records[path]["error"] = (
+                "Group retirement did not confirm completion; preserve plan and retry after inspecting helper "
+                f"{failed_helper}: Traceback (most recent call last):\n"
+                '  File "/opt/fullmag/backend_shared_store.py", line 84, in locked\n'
+                '    fcntl.flock(descriptor, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)\n'
+                'BlockingIOError: [Errno 11] Resource temporarily unavailable\n\n'
+                'During handling of the above exception, another exception occurred:\n\n'
+                'Traceback (most recent call last):\n'
+                '  File "<string>", line 14, in <module>\n'
+                '  File "/opt/fullmag/backend_group_retirement.py", line 36, in retire\n'
+                "    with locked(root / '.gc.lock', exclusive=False, timeout=0):\n"
+                '  File "/usr/local/lib/python3.10/contextlib.py", line 135, in __enter__\n'
+                '    return next(self.gen)\n'
+                '  File "/opt/fullmag/backend_shared_store.py", line 88, in locked\n'
+                '    raise StoreBusy("shared cache is busy; lock wait expired")\n'
+                'backend_shared_store.StoreBusy: shared cache is busy; lock wait expired\n'
+            )
         return identity, plan, closing, inputs, attempt, path, failed_helper
 
     def test_group_preflight_resumes_exact_lease_once_without_replaying_private_cleanup(self):
-        identity, plan, closing, inputs, attempt, path, failed_helper = self._interrupted_group_preflight()
+        self._assert_group_failure_resumes_without_replaying_private_cleanup(store_busy=False)
+
+    def test_group_store_busy_resumes_exact_lease_once_without_replaying_private_cleanup(self):
+        self._assert_group_failure_resumes_without_replaying_private_cleanup(store_busy=True)
+
+    def _assert_group_failure_resumes_without_replaying_private_cleanup(self, *, store_busy):
+        identity, plan, closing, inputs, attempt, path, failed_helper = self._interrupted_group_preflight(
+            store_busy=store_busy)
+        recovery_key = "group_store_busy_recovery" if store_busy else "group_preflight_recovery"
+        recovery_schema = ("fullmag.interrupted-group-retirement-store-busy.v1" if store_busy
+                           else "fullmag.interrupted-group-retirement-preflight.v1")
         records = self.control.records
         pin = attempt + "@" + retirement.hashlib.sha256(self.control.read_bytes(path)).hexdigest()
         private_raw = self.control.read_bytes(retirement.PRIVATE_GROUP_RESULT_PATH)
@@ -327,7 +355,8 @@ class RetirementTests(unittest.TestCase):
             self.assertEqual(pins[retirement.PRIVATE_GROUP_RESULT_PATH], private_raw)
             self.assertEqual(pins[path], control.read_bytes(path))
             self.assertEqual(terminal["state"], "failed-confirmed")
-            proof = terminal["group_preflight_recovery"]
+            proof = terminal[recovery_key]
+            self.assertEqual(proof["schema"], recovery_schema)
             self.assertEqual(proof["failed_group_helper"], failed_helper)
             self.assertEqual(proof["original_receipt_sha256"], pin.split("@")[1])
             control.write(terminal_path, terminal)
@@ -339,39 +368,69 @@ class RetirementTests(unittest.TestCase):
         with mock.patch.object(retirement, "_run", side_effect=lambda args, docker: (
                 "READY\nLOGGED\n" if args == ("logs", HELPER_ID) else original_run(args, docker)
         )), mock.patch.object(retirement, "_publish_interrupted_terminal", side_effect=publish) as write, \
-                mock.patch.object(retirement, "bounded_capture") as private_launch:
+                mock.patch.object(retirement, "bounded_capture") as private_launch, \
+                mock.patch.object(retirement, "_recheck_empty_group_intents") as recheck:
             # Simulate the client exiting between recovery and the new operation.
             observed = retirement._reconcile_private_cleanup(
                 self.control, identity, plan, closing, inputs, pin, self.docker)
-            self.assertEqual(observed, private_raw)
+            self.assertEqual(observed, (private_raw, recovery_key))
             terminal = records[f"cache-retirement/attempts/{attempt}/terminal.json"]
-            with mock.patch.dict(terminal["group_preflight_recovery"], completed_private_receipt_sha256="b" * 64):
+            with mock.patch.dict(terminal[recovery_key], completed_private_receipt_sha256="b" * 64):
                 with self.assertRaisesRegex(retirement.CacheRetirementError, "Existing retirement terminal"):
                     retirement._reconcile_private_cleanup(
                         self.control, identity, plan, closing, inputs, pin, self.docker)
                 callback.assert_not_called()
+            if store_busy:
+                recheck.side_effect = retirement.CacheRetirementError("archive changed")
+                with self.assertRaisesRegex(retirement.CacheRetirementError, "archive changed"):
+                    retirement.retire(self.control, self.layout, "task-1", "owner-1",
+                                      retire_namespaces=callback, docker=self.docker, resume=pin)
+                callback.assert_not_called()
+                recheck.assert_called_once()
+                recheck.reset_mock(side_effect=True)
             for _ in range(2):
                 result = retirement.retire(self.control, self.layout, "task-1", "owner-1",
                                            retire_namespaces=callback, docker=self.docker, resume=pin)
                 self.assertEqual(result["state"], "succeeded")
             callback.assert_called_once()
             write.assert_called_once()
+            self.assertEqual(recheck.call_count, int(store_busy))
             private_launch.assert_not_called()
             self.assertEqual(self.control.read_bytes(retirement.PRIVATE_GROUP_RESULT_PATH), private_raw)
 
     def test_group_preflight_refuses_late_uncertain_or_unbound_failures(self):
-        identity, plan, closing, inputs, attempt, path, helper = self._interrupted_group_preflight()
+        self._assert_group_failure_refuses_late_uncertain_or_unbound_failures(store_busy=False)
+
+    def test_group_store_busy_refuses_late_uncertain_or_unbound_failures(self):
+        self._assert_group_failure_refuses_late_uncertain_or_unbound_failures(store_busy=True)
+
+    def _assert_group_failure_refuses_late_uncertain_or_unbound_failures(self, *, store_busy):
+        identity, plan, closing, inputs, attempt, path, helper = self._interrupted_group_preflight(
+            store_busy=store_busy)
         baseline = copy.deepcopy(self.control.records)
         message = baseline[path]["error"]
+        late = message.replace("line 14,", "line 24,") if store_busy else message.replace("line 5,", "line 11,")
         cases = {
-            "late": message.replace("line 5,", "line 11,"),
-            "late-private": message.replace("line 5,", "line 11,"),
+            "late": late, "late-private": late,
             "nested": message + "RuntimeError: another failure\n",
             "other": message.replace("backend_shared_store.py", "other.py"),
             "wrong-helper": message.replace(helper, helper + "a"),
             "ambiguous": "timeout", "wrong-phase": message, "malformed-private": message,
             "still-present": message, "logged-result": message, "wrong-pin": message,
         }
+        if store_busy:
+            cases.update({
+                "wrong-lock": message.replace(".gc.lock", ".other.lock"),
+                "exclusive": message.replace("exclusive=False", "exclusive=True"),
+                "wrong-exception": message.replace("backend_shared_store.StoreBusy:", "RuntimeError:"),
+                "wrong-lock-site": message.replace("line 36, in retire", "line 37, in retire"),
+                "wrong-source": message.replace("/opt/fullmag/backend_group_retirement.py",
+                                                "/opt/fullmag/other.py"),
+                "wrong-errno": message.replace("Errno 11", "Errno 12"),
+                "truncated": message.split("During handling")[0],
+                "wrong-plan": message, "wrong-private-state": message, "injected-proof": message,
+                "later-overall-result": message,
+            })
         original_run = retirement._run
         with mock.patch.object(retirement, "_run", side_effect=lambda args, docker: (
                 "READY\nLOGGED\n" if args == ("logs", HELPER_ID) else original_run(args, docker)
@@ -397,6 +456,14 @@ class RetirementTests(unittest.TestCase):
                             "Id": "e" * 64, "Name": "/" + helper, "Mounts": [], "Config": {"Labels": {}}}
                     elif case == "logged-result":
                         records[retirement.NAMESPACE_RESULT_PATH] = {"state": "succeeded"}
+                    elif case == "later-overall-result":
+                        records[retirement.RESULT_PATH] = {"state": "succeeded"}
+                    elif case == "wrong-plan":
+                        records[retirement.PRIVATE_GROUP_RESULT_PATH]["plan_sha256"] = "0" * 64
+                    elif case == "wrong-private-state":
+                        records[retirement.PRIVATE_GROUP_RESULT_PATH]["state"] = "outcome-unknown"
+                    elif case == "injected-proof":
+                        records[path]["group_store_busy_recovery"] = {"schema": "untrusted"}
                     digest = retirement.hashlib.sha256(self.control.read_bytes(path)).hexdigest()
                     pin = attempt + "@" + ("0" * 64 if case == "wrong-pin" else digest)
                     with self.assertRaises(retirement.CacheRetirementError):
@@ -435,7 +502,8 @@ class RetirementTests(unittest.TestCase):
                     result = retirement._reconcile_private_cleanup(
                         self.control, identity, plan, closing, inputs, pin, self.docker
                     )
-                    self.assertEqual(result, self.control.read_bytes(retirement.PRIVATE_GROUP_RESULT_PATH))
+                    self.assertEqual(result, (self.control.read_bytes(retirement.PRIVATE_GROUP_RESULT_PATH),
+                                              "private_cleanup_recovery"))
                 write.assert_called_once()
 
     def test_interrupted_private_retirement_refuses_drift_and_other_helper(self):
@@ -471,10 +539,7 @@ class RetirementTests(unittest.TestCase):
                 )
         launch.assert_not_called()
 
-    @unittest.skipUnless(os.name == "posix", "terminal CAS uses the Linux control helper shell")
-    def test_terminal_publication_checks_pinned_bytes_and_held_lock(self):
-        import fcntl
-
+    def _terminal_publication_fixture(self, proof):
         self.control.path = lambda relative: str(self.root / relative)
         self.control._namespace_guard = lambda script: script
         attempt = "1" * 32
@@ -485,7 +550,6 @@ class RetirementTests(unittest.TestCase):
         (self.root / "active").write_bytes(active)
         (self.root / retirement.PLAN_PATH).write_bytes(b"exact plan")
         pins = {"active": active, retirement.PLAN_PATH: b"exact plan"}
-        proof = {"state": "failed-confirmed"}
 
         def docker(*args):
             self.assertEqual(args[:4], ("exec", "--user", "65532:65532", HELPER_ID))
@@ -496,6 +560,14 @@ class RetirementTests(unittest.TestCase):
                 self.control, HELPER_ID, attempt, terminal, proof, pins, docker
             )
 
+        return publish, terminal_file, pins, docker
+
+    @unittest.skipUnless(os.name == "posix", "terminal CAS uses the Linux control helper shell")
+    def test_terminal_publication_checks_pinned_bytes_and_held_lock(self):
+        import fcntl
+
+        proof = {"state": "failed-confirmed"}
+        publish, terminal_file, pins, _ = self._terminal_publication_fixture(proof)
         with (self.root / "operation.lock").open("wb") as lock:
             with self.assertRaisesRegex(retirement.CacheRetirementError, r"failed \(72\)"):
                 publish()
@@ -514,7 +586,50 @@ class RetirementTests(unittest.TestCase):
             intents.rmdir()
             publish()
         self.assertEqual(json.loads(terminal_file.read_bytes()), proof)
-        self.assertEqual((self.root / "active").read_bytes(), active)
+        self.assertEqual((self.root / "active").read_bytes(), pins["active"])
+
+    @unittest.skipUnless(os.name == "posix", "terminal CAS uses the Linux control helper shell")
+    def test_store_busy_terminal_requires_empty_real_group_intents_directory(self):
+        import fcntl
+
+        proof = {"state": "failed-confirmed", "group_store_busy_recovery": {
+            "schema": "fullmag.interrupted-group-retirement-store-busy.v1",
+        }}
+
+        publish, terminal_file, pins, docker = self._terminal_publication_fixture(proof)
+        intents = self.root / "cache-retirement/group-intents"
+        with (self.root / "operation.lock").open("wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+            def refused():
+                with self.assertRaises(retirement.CacheRetirementError):
+                    publish()
+                self.assertFalse(terminal_file.exists())
+
+            refused()  # A missing directory cannot prove that no intent was written.
+            elsewhere = self.root / "elsewhere"
+            elsewhere.mkdir()
+            intents.symlink_to(elsewhere, target_is_directory=True)
+            refused()
+            intents.unlink()
+            intents.mkdir()
+            hidden = intents / ".pending"
+            hidden.write_text("intent")
+            refused()
+            hidden.unlink()
+            link = intents / ".dangling"
+            link.symlink_to(elsewhere / "missing")
+            refused()
+            link.unlink()
+            publish()
+        self.assertEqual(json.loads(terminal_file.read_bytes()), proof)
+        self.assertEqual((self.root / "active").read_bytes(), pins["active"])
+
+        self.control._assert_live_operation_helper = mock.Mock(return_value=HELPER_ID)
+        retirement._recheck_empty_group_intents(self.control, {}, docker)
+        (intents / "late.json").write_text("intent")
+        with self.assertRaises(retirement.CacheRetirementError):
+            retirement._recheck_empty_group_intents(self.control, {}, docker)
 
     def _group_cache_profile(self, *, source_root=None, worktree_id=WORKTREE_ID,
                              compose_project=None, control=None):

@@ -194,6 +194,7 @@ fn attach_split_two_layer_prism_v3_mesh(ir: &mut ProblemIR, l1: f64, l2: f64) {
     };
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fem-m22c-split-two-layer".to_string(),
         nodes,
         cells,
@@ -900,7 +901,7 @@ fn mtj_m2_2c_gate1_zero_bias_b0_equals_iec_and_reaction_on_reference() {
             selector: "auto_facing".to_string(),
         },
         enabled: true,
-        parameters: CouplingParametersIR::InterlayerExchange { j1, j2: None },
+        parameters: CouplingParametersIR::InterlayerExchange { j1, j2: None, binding: None },
         capability_policy: CouplingCapabilityPolicyIR::RequireRuntime,
     }];
 

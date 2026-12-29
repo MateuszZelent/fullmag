@@ -8,6 +8,7 @@ import {
   GripVertical,
   Layers,
   Plus,
+  Repeat,
   Sigma,
   Trash2,
   Workflow,
@@ -456,11 +457,35 @@ function StudyStagesInspectorPanelView({
                               Change Execution Device
                             </DropdownMenuItem>
                           </DropdownMenuGroup>
+                          {onRunCommand ? (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuLabel>Parametric Sweeps</DropdownMenuLabel>
+                              <DropdownMenuGroup>
+                                <DropdownMenuItem
+                                  onSelect={() =>
+                                    onRunCommand("study.add-sweep-loop-stage")
+                                  }
+                                >
+                                  Parametric Sweep Loop (study_pipeline.v3)
+                                </DropdownMenuItem>
+                              </DropdownMenuGroup>
+                            </>
+                          ) : null}
                         </DropdownMenuContent>
                       </DropdownMenu>
 
                       {onRunCommand ? (
                         <>
+                          <Button
+                            size="sm"
+                            type="button"
+                            variant="secondary"
+                            onClick={() => onRunCommand("study.add-sweep-loop-stage")}
+                          >
+                            <Repeat aria-hidden="true" size={13} />
+                            <span>Add Sweep Loop</span>
+                          </Button>
                           <Button
                             size="sm"
                             type="button"

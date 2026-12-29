@@ -96,6 +96,9 @@ pub struct TrajectoryInspectResponse {
     pub selected_array: String,
     pub arrays: Vec<TrajectoryArrayInfo>,
     pub dt_s: f64,
+    /// Source of the Zarr time scale. `assumed_1ps` indicates an unverified physical axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_sampling_method: Option<String>,
     pub uniform_sampling: bool,
     pub nyquist_hz: f64,
     pub k_max_rad_per_m: f64,
@@ -473,6 +476,9 @@ pub struct TrajectoryPostprocessResult {
     pub mode_slice_2d: Option<TrajectoryModeSlice2D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_volumes_3d: Option<Vec<TrajectoryModeVolume3D>>,
+    /// The spatial carrier is canonical FEM nodes. Use the binary FEM mode resource at a selected peak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_nodal: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folded_k_axis_rad_per_m: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

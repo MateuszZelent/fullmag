@@ -134,7 +134,8 @@ bool dmi_project_lumped_field(
         error = "DMI weak-residual projection received null output buffer";
         return false;
     }
-    if (!std::isfinite(uniform_ms) || (allow_zero_ms ? uniform_ms < 0.0 : uniform_ms <= 0.0)) {
+    if (ms_field == nullptr &&
+        (!std::isfinite(uniform_ms) || (allow_zero_ms ? uniform_ms < 0.0 : uniform_ms <= 0.0))) {
         error = allow_zero_ms
             ? "DMI weak-residual projection requires non-negative uniform Ms"
             : "DMI weak-residual projection requires positive uniform Ms";

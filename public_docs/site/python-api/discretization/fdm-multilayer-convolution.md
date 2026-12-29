@@ -12,15 +12,9 @@ owner: fullmag-public-docs
 (python-api-fdm-multilayer-convolution-problem-statement)=
 ## What this guide configures
 
-This page is the authoring guide for Fullmag's FDM multilayer demagnetization path. It shows how
-to give every named magnet its own Cartesian native grid, request a shared convolution layout,
-preserve that request in `ProblemIR`, and inspect the planner/runtime result in the Control Room.
-The magnetostatic equations and their derivation are owned by
-{doc}`../../physics/interactions/demagnetization/multilayer-convolution`; this page owns the
-Python, `ProblemIR`, UI, and failure contracts. For CPU and CUDA FDM FFT acceleration details, see
-{ref}`numerical-methods-performance-fdm-core`.
+Give each named magnet a Cartesian grid, then request the common layout used for demagnetization. This guide follows the request through `ProblemIR`, the planner and Control Room. The magnetostatic equations are derived in {doc}`../../physics/interactions/demagnetization/multilayer-convolution`. For CPU and CUDA FFT implementation details, see {ref}`numerical-methods-performance-fdm-core`.
 
-Three layouts must not be confused:
+The planner uses three distinct layouts.
 
 1. a **native layer grid** carries the layer's physical magnetization and field samples;
 2. the **common convolution grid** is FFT scratch used for transfers and pair convolutions, not a
@@ -101,10 +95,7 @@ energy equations on the physics page.
 (python-api-fdm-multilayer-convolution-assumptions-and-validity)=
 ## Assumptions and validity
 
-The planner forms a computational common-scratch envelope from the union of every native XY
-rectangle. Therefore multilayer bodies may have different XY extents and centers; their native
-origins, masks, and physical meshes remain separate, and a non-coincident layer is marked
-`push_pull`. An explicit `common_cells` or `common_cells_xy` must contain that union with a
+The planner encloses all native XY rectangles in a common scratch grid. Layers may have different XY extents and centres. Each retains its physical mesh, origin and mask. The planner marks a non-coincident layer `push_pull`. An explicit `common_cells` or `common_cells_xy` must contain that union with a
 compatible pitch. A runtime lane that cannot consume the resulting insertion/crop or transfer
 descriptor fails closed. This transfer path is not a claim that Appendix-A irregular Newell
 supports arbitrary different XY cells: the irregular kernel itself requires common XY cell
@@ -220,8 +211,7 @@ native grid and world-space Z origin.
 
 ### Optional CPU FP64 target-only Airbox observation
 
-The current target-only carrier is an explicit post-run observation contract, not part of
-`FDMDemag` and not a CUDA promise. Add this before the stage when a CPU FP64 run must publish
+The target-only grid publishes an observation after the run. It is separate from `FDMDemag` and currently requires CPU FP64 execution. Add this before the stage when a CPU FP64 run must publish
 `H_demag` on a separate Airbox grid:
 
 ```python

@@ -46,6 +46,16 @@ for _p in (
 
 import fullmag as fm  # noqa: E402
 
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
+if __package__:
+    from ._mechanical_run_evidence import require_single_coupled_step
+else:
+    from _mechanical_run_evidence import require_single_coupled_step
+
 CLI_BIN = os.environ.get("FULLMAG_CLI_BIN", "/opt/fullmag/package/bin/fullmag-bin")
 GATE_ID = "G8"
 KB = 1.380649e-23
@@ -429,7 +439,7 @@ def _load_zarr_field_last(out_dir: Path, name: str) -> np.ndarray:
     n_fr = int(zarray["shape"][0])
     default_cc = 6 if name in ("eps", "sigma") else 3
     cc = int(zattrs.get("component_count", default_cc))
-    raw = np.frombuffer((fdir / f"{n_fr - 1}.0").read_bytes(), dtype="<f8")
+    raw = zarr_row(fdir, n_fr - 1)
     if cc == 1:
         return raw.reshape(-1)
     aos = raw.reshape(-1, cc)
@@ -959,7 +969,8 @@ def _run_part_b_four_lane_and_mpi_parity(work_dir: Path) -> tuple[list[dict[str,
             )
         ir = _attach_zarr_stage_autosave(ir, stage_id=f"g8_conv_{engine}", fields=("m", "u"), scalars=("E_el", "E_mel"), every_s=dt_qs)
         out = work_dir / f"g8_conv_{engine}.zarr"
-        run_problem_direct(ir, until_s=dt_qs, out_dir=out)
+        summary, out = run_problem_direct(ir, until_s=dt_qs, out_dir=out)
+        require_single_coupled_step(out, summary, dt_qs)
         sha = zarr_tree_sha256(out)
         u_arr = _load_zarr_field_last(out, "u")
         m_arr = _load_zarr_field_last(out, "m")

@@ -196,6 +196,7 @@
 
 button.fm-inspector__breadcrumb {
   cursor: pointer;
+  min-block-size: 24px;
 }
 
 button.fm-inspector__breadcrumb:hover {
@@ -302,7 +303,7 @@ button.fm-inspector__breadcrumb:hover {
   flex: none;
   inline-size: 100%;
   block-size: auto;
-  min-block-size: 22px;
+  min-block-size: 24px;
   margin-inline-start: calc(var(--fm-space-1) * -1);
   padding: 1px var(--fm-space-1);
   border: 1px solid transparent;

@@ -29,6 +29,7 @@
 #include "cpu/mfem/interactions/thermal_brown_sampler.hpp"
 #include "cpu/mfem/interactions/zeeman.hpp"
 #include "cpu/mfem/runtime/cpu_threads.hpp"
+#include "cpu/mfem/runtime/hysteresis_supervisor.hpp"
 #include "cpu/mfem/runtime/aos_field.hpp"
 #include "cpu/mfem/relaxation/relaxation_step.hpp"
 #include "gpu/cuda/runtime/gpu_state_runtime.hpp"
@@ -131,6 +132,8 @@ struct Context {
     RkStepperRuntimeState stepper{};
 
     FemRelaxationRuntimeState relaxation{};
+
+    FemSupervisorCpuState supervisor{};
 
     InterruptRuntimeState interrupt{};
 };

@@ -1,0 +1,90 @@
+{
+  "type": "object",
+  "required": [
+    "default_target",
+    "local_lane",
+    "transfer_mode",
+    "stage_kind_routes",
+    "stage_overrides",
+    "pcss_defaults"
+  ],
+  "properties": {
+    "default_target": {
+      "type": "string",
+      "enum": ["local", "pcss_reserved", "pcss_per_compute", "pcss_runner"]
+    },
+    "local_lane": {
+      "type": "string",
+      "enum": ["auto", "fdm_cpu", "fdm_gpu", "fem_cpu", "fem_gpu"]
+    },
+    "transfer_mode": {
+      "type": "string",
+      "enum": ["smart_sync", "full_mirror", "metadata_only"]
+    },
+    "stage_kind_routes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "enum": ["local", "pcss_reserved", "pcss_per_compute", "pcss_runner"]
+      }
+    },
+    "runner_id": { "type": "string", "format": "uuid" },
+    "continue_run_id": { "type": "string", "format": "uuid" },
+    "stage_override_session_id": { "type": "string", "maxLength": 128 },
+    "stage_overrides": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "enum": ["local", "pcss_reserved", "pcss_per_compute", "pcss_runner"]
+      }
+    },
+    "pcss_defaults": {
+      "type": "object",
+      "required": [
+        "partition",
+        "requested_device",
+        "num_cpus",
+        "memory_gb",
+        "reserved_duration_minutes",
+        "idle_auto_release_minutes",
+        "pool_max_workers",
+        "per_compute_time_limit",
+        "failure_policy",
+        "share_reservation_across_projects",
+        "non_blocking_per_compute"
+      ],
+      "properties": {
+        "project_id": { "type": "integer", "minimum": 1 },
+        "partition": {
+          "type": "string",
+          "enum": ["proxima", "proxima-cpu", "standard"]
+        },
+        "requested_device": {
+          "type": "string",
+          "enum": ["auto", "gpu", "cpu"]
+        },
+        "num_cpus": { "type": "integer", "minimum": 4, "maximum": 128 },
+        "memory_gb": { "type": "integer", "minimum": 1, "maximum": 1024 },
+        "reserved_duration_minutes": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 10080
+        },
+        "idle_auto_release_minutes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10080
+        },
+        "pool_max_workers": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "per_compute_time_limit": { "type": "string" },
+        "failure_policy": {
+          "type": "string",
+          "enum": ["continue_independent", "stop_on_first_error"]
+        },
+        "share_reservation_across_projects": { "type": "boolean" },
+        "non_blocking_per_compute": { "type": "boolean" },
+        "output_directory": { "type": "string" }
+      }
+    }
+  }
+}

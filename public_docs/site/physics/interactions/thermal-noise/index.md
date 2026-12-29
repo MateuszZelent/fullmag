@@ -16,9 +16,7 @@ rather than by trajectory equality alone.
 (physics-thermal-noise-problem-statement)=
 ## Physical problem
 
-Thermal Brown fluctuations enter as an uncorrelated Gaussian effective field calibrated by the
-fluctuation–dissipation theorem so that equilibrium spin ensembles converge to the Boltzmann
-distribution at temperature $T$.
+Thermal fluctuations are represented by a Gaussian magnetic field. Its amplitude follows the fluctuation–dissipation relation. Equilibrium ensembles can then be checked against the Boltzmann distribution at temperature $T$.
 
 ```{figure} /_static/diagrams/thermal-brown-stochastic-llg.svg
 :alt: Two-panel diagram of Brown thermal noise in Fullmag: Panel (a) shows the discrete stochastic field formula with bare gamma_{mu0}, accepted-interval raw-draw reuse across rejected adaptive RK retries, FSAL invalidation, and lane constraints; Panel (b) plots the exact Boltzmann equilibrium density P(theta) proportional to sin(theta) exp(xi cos(theta)) against ensemble 95% confidence intervals and contrasts statistical validation against invalid bitwise CPU/GPU comparison.
@@ -51,7 +49,9 @@ For magnetic degree of freedom $i$ and accepted stochastic interval $n$,
 \boldsymbol\xi_i^n\sim\mathcal N(\mathbf 0,\mathbf I_3),
 ```
 
-with the implemented one-step amplitude
+Each magnetic degree of freedom receives a Gaussian field sample for the stochastic interval. The three components of $\boldsymbol\xi_i^n$ have zero mean and unit variance.
+
+The amplitude for one step is
 
 ```{math}
 :label: eq-public-thermal-noise-thermal-amplitude
@@ -62,6 +62,8 @@ with the implemented one-step amplitude
 {\gamma_{\mu0}\mu_0M_{s,i}V_i\Delta t_n}
 }.
 ```
+
+The amplitude grows with temperature and damping. It decreases with magnetic moment and with the square root of the interval length. The resulting field variance scales as $1/\Delta t_n$.
 
 The bare gyromagnetic input $\gamma_{\mu0}$ belongs in this denominator. The surrounding LLG
 implementation applies its Gilbert convention once; the thermal module must not apply an
@@ -75,6 +77,8 @@ H_{\mathrm{th},i,a}^{\,n}H_{\mathrm{th},j,b}^{\,m}
 =
 (\sigma_i^n)^2\delta_{ij}\delta_{ab}\delta_{nm}.
 ```
+
+The Kronecker deltas express independence between different cells or nodes, components and intervals. For the same sample and component, the covariance equals its variance $\sigma_i^2$.
 
 For single-grid FDM and variable-$\Delta z_l$ multilayer FDM stacks,
 $V_i=\Delta x\Delta y\Delta z_l$ with per-cell $M_{s,i}$ and $\alpha_i$. For FEM P1, $V_i$ is the
@@ -106,7 +110,8 @@ bitwise identity, while omitted seeds (`seed=None`) request `system_entropy` and
   `(seed, step, cell, stream)` (`thermal_field_add_into_step`, `thermal_field_add_into_soa`),
   supporting single-grid and variable-$\Delta z_l$ multilayer FP64 fixed-step Heun regardless of
   thread count.
-- **FDM GPU** uses cuRAND `Philox4x32-10` in both single-grid (`combine_effective_field_fp64_kernel`
+- **FDM GPU** uses cuRAND `Philox4x32-10` with a separate SplitMix64 key for every accepted
+  interval (`thermal_interval_key`), in both single-grid (`generate_thermal_noise_fp64_kernel`
   / `fp32`) and variable-$\Delta z_l$ multilayer FP64 Stratonovich Heun
   (`generate_multilayer_thermal_noise_fp64_kernel`) with SplitMix64 per-layer/step seed keys,
   per-cell `ms_field`/`alpha_field`, and zero warm-step H2D/D2H transfers.
@@ -236,6 +241,10 @@ configured in Python.
 
 (physics-thermal-noise-limitations)=
 ## Limitations
+
+Single-grid FDM GPU results at $T>0$ computed before 2026-12-22 used overlapping random words in
+consecutive intervals. They violate the covariance above, contain a spurious drift of the
+magnetization, and must be recomputed.
 
 Formal managed release qualification receipts remain pending (`validation_state = "unvalidated"`),
 and FEM GPU thermal support excludes `FP32`, adaptive stepping, and `Relaxation`/`Eigenmodes`. The

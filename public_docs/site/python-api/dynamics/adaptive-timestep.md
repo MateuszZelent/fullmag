@@ -12,12 +12,12 @@ owner: fullmag-public-docs
 (python-api-dynamics-adaptive-timestep-problem-statement)=
 ## 1. Physical problem and overview
 
-`fm.AdaptiveTimestep` configures the embedded Runge–Kutta error tolerances, step-size bounds, proportional–integral (PI) controller gains/limits, and optional spin-rotation and norm-drift guards used by `rk23`, `rk45`, `coupled_imex_ark2` (step-doubling ARS(2,3,2) with error scale `1 / 3`), and `auto` time integration across FEM and FDM CPU/GPU realizations (`LLG-TD-POLICY-V1` through `LLG-TD-ATOMIC-V1`).
+`fm.AdaptiveTimestep` sets the error tolerances and step-size bounds for adaptive integration. It also controls the proportional–integral (PI) step-size update and optional checks on spin rotation and norm drift. The embedded `rk23` and `rk45` schemes estimate error from two orders of the same step. The coupled `coupled_imex_ark2` scheme uses step doubling with error scale `1 / 3`. The planner resolves `auto` for the selected backend.
 
 (python-api-dynamics-adaptive-timestep-governing-equations)=
 ## 2. Governing equations
 
-For an attempted step $\Delta t_k$ on an embedded Runge–Kutta pair of error order $p$ ($p=2$ for `rk23`, $p=4$ for `rk45`), the active-node normalized error metric (`LLG-TD-MAX-ERR-V1`) is
+For an attempted step $\Delta t_k$, the embedded Runge–Kutta pair estimates an error vector at each active magnetic node. The error order is $p=2$ for `rk23` and $p=4$ for `rk45`. The controller uses the largest normalized error ratio:
 
 ```{math}
 :label: eq-python-adaptive-error
@@ -27,7 +27,9 @@ For an attempted step $\Delta t_k$ on an embedded Runge–Kutta pair of error or
 \frac{\|\mathbf{e}_i\|_2}{\mathrm{atol} + \mathrm{rtol}\,\max\!\left(\|\mathbf{m}_i^{\mathrm{old}}\|_2,\;\|\mathbf{m}_i^{\mathrm{high}}\|_2\right)},
 ```
 
-and the history-aware PI step-size update (`LLG-TD-POLICY-V1`) is
+The numerator is the difference between the high- and low-order candidates. The denominator combines absolute and relative tolerances. The maximum makes the least accurate active node control acceptance.
+
+The PI controller proposes the next step from the current ratio and, after an accepted step, the previous accepted ratio:
 
 ```{math}
 :label: eq-python-adaptive-pi
@@ -43,6 +45,8 @@ s\,\rho_k^{-1/(p+1)}, & \text{rejected attempt or no prior accepted }\rho_{k-1} 
 s\,\rho_k^{-0.7/(p+1)}\,\rho_{k-1}^{0.4/(p+1)}, & \text{accepted step with prior accepted }\rho_{k-1} > 0.
 \end{cases}
 ```
+
+The safety factor $s$ reduces the proposed step. The inner clip limits the change by $q_{\min}$ and $q_{\max}$, and the outer clip enforces the time-step bounds. A rejected attempt uses the current error alone. When the error is zero, the controller uses the maximum growth factor.
 
 (python-api-dynamics-adaptive-timestep-symbols-and-si-units)=
 ## 3. Symbols and SI units

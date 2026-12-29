@@ -233,6 +233,7 @@ pub struct Lebedev4Grid {
     pub material_id_mask: Vec<u16>,
     pub include_lattice_rotation: bool,
     pub prescribed_stress_load: [f64; 6],
+    has_body_force: bool,
     pub has_any_viscosity: bool,
 }
 
@@ -1021,6 +1022,7 @@ impl Lebedev4Grid {
             material_id_mask: virieux.material_id_mask.clone(),
             include_lattice_rotation: virieux.include_lattice_rotation,
             prescribed_stress_load: virieux.prescribed_stress_load,
+            has_body_force: body_force.iter().any(|&v| v != 0.0),
             has_any_viscosity,
         })
     }
@@ -1230,9 +1232,30 @@ impl Lebedev4Grid {
         ani_mech: Option<&[CellMagneticAnisotropy]>,
         cell_drive_stress: Option<&[[f64; 6]]>,
         include_static_loads: bool,
+        f_out: Option<&mut [Vec<[f64; 3]>; 4]>,
+        h_mel_out: Option<&mut Vec<[f64; 3]>>,
+    ) -> (f64, f64) {
+        let (elastic, mel, _) = self.evaluate_with_load_potential(
+            u, v, m_mech, ani_mech, cell_drive_stress, include_static_loads, f_out, h_mel_out, false,
+        );
+        (elastic, mel)
+    }
+
+    /// The last value is the signed load potential on the same quadrature
+    /// as the elastic energy, optionally evaluated during static relaxation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate_with_load_potential(
+        &self,
+        u: &[Vec<[f64; 3]>; 4],
+        v: Option<&[Vec<[f64; 3]>; 4]>,
+        m_mech: Option<&[[f64; 3]]>,
+        ani_mech: Option<&[CellMagneticAnisotropy]>,
+        cell_drive_stress: Option<&[[f64; 6]]>,
+        include_static_loads: bool,
         mut f_out: Option<&mut [Vec<[f64; 3]>; 4]>,
         mut h_mel_out: Option<&mut Vec<[f64; 3]>>,
-    ) -> (f64, f64) {
+        compute_work: bool,
+    ) -> (f64, f64, f64) {
         if let Some(ref mut f) = f_out {
             for s in 0..4 {
                 f[s].resize(self.disp_nodes[s].len(), [0.0; 3]);
@@ -1258,10 +1281,26 @@ impl Lebedev4Grid {
             [0.0; 6]
         };
 
+        let mut potential = 0.0;
+        let stress_work = compute_work && include_static_loads
+            && (cell_drive_stress.is_some() || load.iter().any(|&s| s != 0.0));
+        if compute_work && include_static_loads && self.has_body_force {
+            for (nodes, values) in self.disp_nodes.iter().zip(u) {
+                for (node, displacement) in nodes.iter().zip(values).filter(|(n, _)| n.active) {
+                    for a in 0..3 {
+                        if !node.dirichlet_mask[a] {
+                            potential -= node.static_force[a] * displacement[a];
+                        }
+                    }
+                }
+            }
+        }
+
         for q in &self.stress_nodes {
             // Compute mean eigenstress across incident cells (consistent with energy sharing `volume / n_cells`).
             let inv_n = 1.0 / (q.n_cells as f64);
             let mut p_in = [-load[0], -load[1], -load[2], -load[3], -load[4], -load[5]];
+            let mut applied = p_in;
             let mut s_rot_q = [0.0_f64; 3];
             let has_m = m_mech.is_some() && ani_mech.is_some();
 
@@ -1271,7 +1310,11 @@ impl Lebedev4Grid {
                     let c = q.cells[k];
                     if let Some(drv) = cell_drive_stress {
                         for a in 0..6 {
-                            p_in[a] += inv_n * drv[c][a];
+                            let drive = inv_n * drv[c][a];
+                            p_in[a] += drive;
+                            if stress_work {
+                                applied[a] += drive;
+                            }
                         }
                     }
                     if let (Some(m_arr), Some(ani_arr)) = (m_mech, ani_mech) {
@@ -1332,6 +1375,9 @@ impl Lebedev4Grid {
                 qe += e_q[i] * ce_i;
             }
             e_el_total += 0.5 * q.volume * qe;
+            if stress_work {
+                potential += q.volume * applied.iter().zip(&e_q).map(|(p, e)| p * e).sum::<f64>();
+            }
 
             // Symmetric mel energy and H_mel accumulation (exact derivative of U_mel!)
             if let (Some(m_arr), Some(ani_arr)) = (m_mech, ani_mech) {
@@ -1425,7 +1471,7 @@ impl Lebedev4Grid {
             }
         }
 
-        (e_el_total, e_mel_total)
+        (e_el_total, e_mel_total, potential)
     }
 
     pub fn kinetic_energy(&self, v: &[Vec<[f64; 3]>; 4]) -> f64 {

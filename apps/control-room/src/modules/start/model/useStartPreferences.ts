@@ -3,6 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useKernel } from "@/kernel/KernelContext";
+import { sharedResourceRuntimeStore } from "@/kernel/resources/ResourceRuntimeStore";
+import { resourceRuntimeKeyForClientScope } from "@/kernel/resources/resourceClientScope";
+import { useResource } from "@/kernel/resources/useResource";
 
 import {
   TELEMETRY_SETTING_KEY,
@@ -11,79 +14,106 @@ import {
   telemetryEnabledOf,
   updateNoticeOf,
   type PreferencesState,
+  type SettingAnswer,
+  type UpdateNotice,
 } from "./startPreferences";
-import { isRouteMissing } from "./useWorkspaceItems";
+import { isRouteMissing, nextWorkspaceRevision } from "./useWorkspaceItems";
 
 export interface StartPreferencesController {
   readonly state: PreferencesState;
+  readonly update?: UpdateNotice;
   /** Saves the telemetry choice; resolves to a failure message, or null. */
   readonly setTelemetry: (enabled: boolean) => Promise<string | null>;
   readonly saving: boolean;
 }
 
-const WORKSPACE_SETTINGS_UNAVAILABLE = "This backend does not store settings yet.";
+const settingResourceKey = (key: string) => `workspace-setting:${key}`;
+const unavailable = "This backend does not store settings yet.";
 
-/** Reads both allow-listed settings once on mount; local backend only, no timer. */
-export function useStartPreferences(): StartPreferencesController {
+function useSetting(key: string) {
   const { api } = useKernel();
-  const [state, setState] = useState<PreferencesState>({ kind: "loading" });
-  const [saving, setSaving] = useState(false);
-  const alive = useRef(true);
+  return useResource<SettingAnswer>({
+    resourceKey: settingResourceKey(key),
+    abortStaleInflight: true,
+    notifyOnError: false,
+    retryPolicy: null,
+    load: async ({ signal }) => {
+      const answer = parseSettingAnswer(await api.workspace.setting(key, { signal }));
+      if (answer?.key !== key) throw new Error("Unexpected workspace setting.");
+      return answer;
+    },
+  });
+}
 
-  useEffect(() => {
-    alive.current = true;
-    const controller = new AbortController();
-    const { signal } = controller;
-    void Promise.resolve().then(() => {
-      signal.throwIfAborted();
-      return Promise.all([
-        api.workspace.setting(TELEMETRY_SETTING_KEY, { signal }),
-        api.workspace.setting(UPDATE_SETTING_KEY, { signal }),
-      ]);
-    }).then(([telemetry, update]) => {
-      if (controller.signal.aborted) return;
-      setState({
-        kind: "ready",
-        telemetryEnabled: telemetryEnabledOf(parseSettingAnswer(telemetry)),
-        update: updateNoticeOf(parseSettingAnswer(update)),
-      });
-    }).catch((error: unknown) => {
-      if (controller.signal.aborted) return;
-      setState({
-        kind: "unavailable",
-        reason: isRouteMissing(error)
-          ? WORKSPACE_SETTINGS_UNAVAILABLE
-          : `Could not read the settings: ${error instanceof Error ? error.message : String(error)}`,
-      });
-    });
-    return () => {
-      alive.current = false;
-      controller.abort();
-    };
+function telemetryState(resource: ReturnType<typeof useSetting>): PreferencesState {
+  const { data, error } = resource;
+  if (error) {
+    return { kind: "unavailable", reason: isRouteMissing(error) ? unavailable : "Could not read the preference." };
+  }
+  if (!data) return { kind: "loading" };
+  if (typeof data.value !== "boolean" || !data.writable) {
+    return { kind: "unavailable", reason: "This workspace has no writable telemetry preference." };
+  }
+  return { kind: "ready", telemetryEnabled: telemetryEnabledOf(data) };
+}
+
+export function useStartPreferences(): StartPreferencesController {
+  const { api, resources } = useKernel();
+  const telemetry = useSetting(TELEMETRY_SETTING_KEY);
+  const notice = useSetting(UPDATE_SETTING_KEY);
+  const state = telemetryState(telemetry);
+  const pending = useRef<AbortController | null>(null);
+  const [savingFor, setSavingFor] = useState<string | null>(null);
+
+  useEffect(() => () => {
+    if (pending.current) {
+      pending.current.abort();
+      pending.current = null;
+      setSavingFor(null);
+    }
   }, [api]);
 
+  const ready = state.kind === "ready" && telemetry.status === "ready";
   const setTelemetry = useCallback(
     async (enabled: boolean): Promise<string | null> => {
-      setSaving(true);
+      if (!ready || pending.current) return null;
+      const request = new AbortController();
+      pending.current = request;
+      setSavingFor(api.resourceCacheScope);
       try {
-        const saved = parseSettingAnswer(await api.workspace.saveSetting(TELEMETRY_SETTING_KEY, enabled));
-        if (alive.current) {
-          // Shown value is the stored one, not the one that was asked for.
-          setState((current) =>
-            current.kind === "ready"
-              ? { ...current, telemetryEnabled: telemetryEnabledOf(saved) }
-              : current,
-          );
+        const saved = parseSettingAnswer(
+          await api.workspace.saveSetting(TELEMETRY_SETTING_KEY, enabled, { signal: request.signal }),
+        );
+        if (request.signal.aborted) return null;
+        if (saved?.key !== TELEMETRY_SETTING_KEY || !saved.writable || saved.value !== enabled) {
+          return "Could not save this choice. Try again.";
         }
+        // PUT returns the complete stored value. A second GET could fail after a successful save.
+        const key = settingResourceKey(TELEMETRY_SETTING_KEY);
+        const revision = nextWorkspaceRevision();
+        sharedResourceRuntimeStore.updateObservedData(
+          resourceRuntimeKeyForClientScope(key, api.resourceCacheScope),
+          saved,
+          revision,
+        );
+        resources.invalidate(key, revision);
         return null;
-      } catch (error) {
-        return `Could not save the telemetry choice: ${error instanceof Error ? error.message : String(error)}`;
+      } catch {
+        return request.signal.aborted ? null : "Could not save this choice. Try again.";
       } finally {
-        if (alive.current) setSaving(false);
+        if (pending.current === request) {
+          pending.current = null;
+          setSavingFor(null);
+        }
       }
     },
-    [api],
+    [api, ready, resources],
   );
 
-  return { state, setTelemetry, saving };
+  return {
+    state,
+    update: updateNoticeOf(notice.data ?? undefined),
+    setTelemetry,
+    saving: savingFor === api.resourceCacheScope || telemetry.status === "stale",
+  };
 }

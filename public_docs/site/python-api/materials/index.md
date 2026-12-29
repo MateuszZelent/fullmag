@@ -9,9 +9,7 @@ owner: fullmag-public-docs
 (public-docs-python-api-materials-root)=
 # Materials
 
-Choose the material by the role of the body. For example, a magnetic
-YIG film on a nonmagnetic GGG substrate needs a magnetoelastic material
-for the film and an elastic material for the substrate.
+Choose the material by the role of the body. A YIG film on a nonmagnetic GGG substrate can use a magnetoelastic material for the film and an elastic material for the substrate. Use a magnetic material alone when the model does not include elastic coupling.
 
 ```{versionchanged} development
 The material library now distinguishes `ferromagnet`, `magnetoelastic`

@@ -12,7 +12,7 @@ source_of_truth: docs/specs/fullmag-application-architecture-v2.md
 
 Consider a film that you relax before calculating its resonances. The
 relaxation produces the magnetic state for the next stage. The eigenmode
-calculation uses that state and its own settings to produce a spectrum.
+calculation uses that state to find the frequencies and spatial patterns of small oscillations.
 
 ## From model to result
 

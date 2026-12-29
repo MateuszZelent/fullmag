@@ -35,6 +35,8 @@ from .remote_engine import (
     StageRoutingPolicy,
     remote_engine,
 )
+from .shared_delivery import verify_shared_delivery
+from .shared_study import SharedPoint, prepare_shared_study
 from .sweep import ArtifactIntegrityError, SweepError, SweepResult, SweepTarget
 
 __all__ = [
@@ -52,6 +54,9 @@ __all__ = [
     "MicroLabWorkerTerminatedError",
     "PIPELINE_INPUT_NODE_KINDS",
     "StageRoutingPolicy",
+    "SharedPoint",
+    "prepare_shared_study",
+    "verify_shared_delivery",
     "SweepError",
     "SweepResult",
     "SweepTarget",

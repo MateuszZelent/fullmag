@@ -1851,6 +1851,10 @@ void solve_v22_linear_pcg_cpu(
     project_rbm_cpu(rbm, sol);
 }
 
+bool has_viscous_memory(const CpuSchoenbergEdgeSlip &edge) {
+    return edge.d_slip > 0.0 || edge.eta_harm > 0.0;
+}
+
 bool solve_v22_auxiliary_closure_cpu(
     const CpuHpcWorkspace &ws,
     const std::vector<double> &ux,
@@ -1866,7 +1870,7 @@ bool solve_v22_auxiliary_closure_cpu(
     const double *m_mech,
     double load_scale,
     bool include_external_loads,
-    bool solve_slip,
+    bool solve_all_slip,
     std::vector<double> &edge_slip_w,
     std::vector<double> &gl_ghost_g,
     V22CellCacheCpu &cache,
@@ -1874,7 +1878,19 @@ bool solve_v22_auxiliary_closure_cpu(
     std::string &err_out)
 {
     const size_t ng = ws.n_ghost;
-    const size_t nw = solve_slip ? ws.v22.slip_edges.size() : 0u;
+    const auto &slips = ws.v22.slip_edges;
+    const size_t nw = solve_all_slip ? slips.size() :
+        static_cast<size_t>(std::count_if(slips.begin(), slips.end(),
+            [](const CpuSchoenbergEdgeSlip &edge) { return !has_viscous_memory(edge); }));
+    const bool solve_slip = nw > 0u;
+    // Freeze only viscous corrections. Their jumps still enter the full residual.
+    const auto project_slip = [&](std::vector<double> &vec) {
+        if (!solve_all_slip) {
+            for (size_t i = 0; i < slips.size(); ++i) {
+                if (has_viscous_memory(slips[i])) vec[i] = 0.0;
+            }
+        }
+    };
 
     /* Seed uninitialized Green-Lagrange ghost variables from adjacent interior edges
      * so arbitrary finite 3D rotations start inside J > 0! */
@@ -1941,6 +1957,7 @@ bool solve_v22_auxiliary_closure_cpu(
     V22PackedCpu ap; ap.init_zeros(ws);
 
     for (int nit = 0; nit < max_nl; ++nit) {
+        project_slip(res.w);
         double max_aux_err = 0.0;
         for (size_t i = 0; i < ng; ++i) {
             max_aux_err = std::max(max_aux_err, std::fabs(res.g[i]) / std::max(diag.g[i], 1.0e-300));
@@ -1981,7 +1998,7 @@ bool solve_v22_auxiliary_closure_cpu(
             zero_p.g = p_g;
             zero_p.w = p_w;
             apply_v22_tangent_matvec_cpu(ws, cache, zero_p, 0.0, ap);
-            if (!solve_slip) std::fill(ap.w.begin(), ap.w.end(), 0.0);
+            project_slip(ap.w);
             double pap = 0.0;
             for (size_t i = 0; i < ng; ++i) pap += p_g[i] * ap.g[i];
             if (solve_slip) for (size_t i = 0; i < r_w.size(); ++i) pap += p_w[i] * ap.w[i];
@@ -2062,7 +2079,7 @@ void update_viscous_edge_slips_cpu(
     std::vector<double> &edge_slip_w,
     std::vector<double> &edge_slip_w_dot)
 {
-    if (!ws.v22.has_schoenberg || ws.v22.slip_edges.empty()) return;
+    if (dt <= 0.0 || !ws.v22.has_schoenberg || ws.v22.slip_edges.empty()) return;
     std::vector<double> g1[3], g2[3], g1_dot[3], g2_dot[3];
     std::vector<double> zero_w(ws.v22.slip_edges.size(), 0.0);
     std::vector<double> zero_g(ws.n_ghost, 0.0);
@@ -2075,17 +2092,11 @@ void update_viscous_edge_slips_cpu(
         const double gamma_dot = g1_dot[se.family][se.edge_idx] + g2_dot[se.family][se.edge_idx];
         const double k_tot = se.k_slip + se.c_harm / se.h_axis;
         const double d_tot = se.d_slip + se.eta_harm / se.h_axis;
-        const double w_old = edge_slip_w[se_idx];
-        if (d_tot <= 0.0 || dt <= 0.0) {
-            const double w_new = (k_tot > 0.0) ? ((se.c_harm * gamma_tot) / k_tot) : 0.0;
-            edge_slip_w_dot[se_idx] = (dt > 0.0) ? ((w_new - w_old) / dt) : 0.0;
-            edge_slip_w[se_idx] = w_new;
-        } else {
-            const double rhs = se.c_harm * gamma_tot + se.eta_harm * gamma_dot + (d_tot / dt) * w_old;
-            const double w_new = rhs / (k_tot + d_tot / dt);
-            edge_slip_w_dot[se_idx] = (w_new - w_old) / dt;
-            edge_slip_w[se_idx] = w_new;
-        }
+        if (d_tot <= 0.0) continue;
+        const double traction = se.c_harm * gamma_tot + se.eta_harm * gamma_dot;
+        const double rate = (traction - k_tot * edge_slip_w[se_idx]) / (d_tot + dt * k_tot);
+        edge_slip_w[se_idx] += dt * rate;
+        edge_slip_w_dot[se_idx] = rate;
     }
 }
 
@@ -2106,8 +2117,7 @@ void apply_schoenberg_normal_dashpot_kick_cpu(
         const double vp = v_split_plus[sp];
         const double dv = vp - vm;
         const double inv_m_red = (1.0 / sf.mass_minus) + (1.0 / sf.mass_plus);
-        const double factor = 1.0 / (1.0 + dt_kick * sf.area * sf.d_nn * inv_m_red);
-        const double delta_dv = dv * (1.0 - factor);
+        const double delta_dv = -dv * std::expm1(-dt_kick * sf.area * sf.d_nn * inv_m_red);
         const double m_tot = sf.mass_minus + sf.mass_plus;
         const double vm_new = vm + (sf.mass_plus / m_tot) * delta_dv;
         const double vp_new = vp - (sf.mass_minus / m_tot) * delta_dv;
@@ -2766,7 +2776,7 @@ bool cpu_hpc_v22_verlet_substep(
 
     bool has_visc_slip = false;
     for (const auto &se : ws.v22.slip_edges) {
-        if (se.d_slip > 0.0) { has_visc_slip = true; break; }
+        if (has_viscous_memory(se)) { has_visc_slip = true; break; }
     }
 
     auto eval_dyn = [&](const double *m_ptr, double t_s, double dt_sl) -> bool {
@@ -2803,12 +2813,14 @@ bool cpu_hpc_v22_verlet_substep(
         return true;
     };
 
-    if (!ws.forces_valid) {
+    // Strang split about the full Verlet update. Re-evaluate velocity-dependent forces.
+    const double half_dt = 0.5 * dt_sub;
+    apply_schoenberg_normal_dashpot_kick_cpu(ws, half_dt, vx, vy, vz, ws.v22.v_split_plus);
+    if (!ws.forces_valid || (ws.has_any_kv && ws.v22.has_schoenberg)) {
         if (!eval_dyn(m_start, t_start, 0.0)) return false;
         ws.forces_valid = true;
     }
 
-    const double half_dt = 0.5 * dt_sub;
     auto kick_axis = [&](const std::vector<CpuFaceInfo> &faces, const std::vector<double> &f_arr, std::vector<double> &v_arr) {
         for (size_t i = 0; i < faces.size(); ++i) {
             const auto &fi = faces[i];
@@ -2828,7 +2840,6 @@ bool cpu_hpc_v22_verlet_substep(
         const double damp = sf.rayleigh_plus + sf.abl_plus;
         ws.v22.v_split_plus[sp] = (ws.v22.v_split_plus[sp] + half_dt * (ws.v22.f_split_plus[sp] / sf.mass_plus)) / (1.0 + half_dt * damp);
     }
-    apply_schoenberg_normal_dashpot_kick_cpu(ws, half_dt, vx, vy, vz, ws.v22.v_split_plus);
 
     /* Drift */
     for (uint64_t f = 0; f < ws.n_fx; ++f) if (ws.faces_x[f].active && !ws.faces_x[f].is_dirichlet) ux[f] += dt_sub * vx[f];
@@ -2893,7 +2904,7 @@ bool cpu_hpc_v22_implicit_hht_substep(
     V22EvalSummaryCpu ev0{};
     if (!ws.v22.hht_initialized) {
         bool has_d_slip = false;
-        for (const auto &se : ws.v22.slip_edges) if (se.d_slip > 0.0) { has_d_slip = true; break; }
+        for (const auto &se : ws.v22.slip_edges) if (has_viscous_memory(se)) { has_d_slip = true; break; }
         if (!solve_v22_auxiliary_closure_cpu(
                 ws, ux, uy, uz, ws.v22.u_split_plus,
                 &vx_n, &vy_n, &vz_n, &vsp_n, &w_dot_n, &g_dot_n,
@@ -3191,7 +3202,7 @@ bool cpu_hpc_v22_eval_h_mel_and_energies(
     pack_face_field_cpu(ws, ws.v, vx, vy, vz);
 
     bool has_d_slip = false;
-    for (const auto &se : ws.v22.slip_edges) if (se.d_slip > 0.0) { has_d_slip = true; break; }
+    for (const auto &se : ws.v22.slip_edges) if (has_viscous_memory(se)) { has_d_slip = true; break; }
 
     V22CellCacheCpu cache;
     V22EvalSummaryCpu ev{};

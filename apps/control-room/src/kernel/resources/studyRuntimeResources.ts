@@ -35,6 +35,7 @@ import {
   ANALYSIS_HYSTERESIS_REVERSAL_FIELDS_PATH,
   ANALYSIS_HYSTERESIS_STAGE_SETTLE_TRACE_PATH,
   ANALYSIS_HYSTERESIS_SETTLE_TRACE_PATH,
+  ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH,
   ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH,
   DATA_FIELD_META_PATH,
   DATA_ARTIFACTS_PATH,
@@ -146,6 +147,7 @@ import type {
   HysteresisSettlePipelineSchema,
   HysteresisSettleTraceEntrySchema,
   HysteresisSettleTraceResource,
+  HysteresisSupervisorLogResource,
   HysteresisStagePlanSchema,
   HysteresisStageSaturationSchema,
   TopologicalChargeQuery,
@@ -1049,6 +1051,14 @@ function stageExecutionIdentityRefreshRevision(
   ])}`;
 }
 
+class StageIdentityPending extends Error {
+  readonly code = "not_ready";
+}
+
+function notifyStageFailure(error: unknown): boolean {
+  return !(error instanceof StageIdentityPending);
+}
+
 export function useStageExecutionResource({
   enabled = true,
 }: RuntimeResourceOptions = {}): ResourceResult<StageExecutionResource | null> {
@@ -1076,10 +1086,7 @@ export function useStageExecutionResource({
             // A successful GET can race the server's run transition. Do not
             // settle this external revision with another run's snapshot;
             // the shared runtime applies its bounded materialization retry.
-            throw Object.assign(
-              new Error("Stage execution has not reached the current run identity"),
-              { code: "not_ready" },
-            );
+            throw new StageIdentityPending("Stage execution has not reached the current run identity");
           }
           return data;
         }),
@@ -1088,6 +1095,7 @@ export function useStageExecutionResource({
 
   const stageExecutionResource = useResource<StageExecutionResource | null>({
     enabled: enabled && resourceSessionIdentity !== null && sessionIdentity !== null,
+    notifyOnError: notifyStageFailure,
     load,
     resolveRevision: (data) => data?.revision ?? null,
     resourceKey,
@@ -1246,12 +1254,14 @@ export function useHysteresisStagePlanResource(
     : `${SIMULATION_STAGE_HYSTERESIS_PLAN_PATH}:none`;
 
   const load = useCallback(
-    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
-      stageId
-        ? api.simulation.stages.hysteresis
-            .plan(stageId, { sessionScopeKey, signal })
-            .catch(ignoreMissingResource<HysteresisStagePlanSchema>)
-        : Promise.resolve(null),
+    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) => {
+      const plan = api.simulation?.stages?.hysteresis?.plan;
+      return stageId && plan
+        ? plan(stageId, { sessionScopeKey, signal }).catch(
+            ignoreMissingResource<HysteresisStagePlanSchema>,
+          )
+        : Promise.resolve(null);
+    },
     [api, stageId],
   );
 
@@ -2417,6 +2427,33 @@ export function useHysteresisReversalFieldsResource(
   });
 }
 
+export function useHysteresisSupervisorLogResource(
+  stageId: string | null | undefined,
+  { enabled = true }: RuntimeResourceOptions = {},
+) {
+  const { api } = useKernel();
+  const resourceKey = stageId
+    ? ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH.replace("{stage_id}", stageId)
+    : `${ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH}:none`;
+
+  const load = useCallback(
+    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
+      stageId
+        ? api.analysis.hysteresis
+            .supervisorLog(stageId, { sessionScopeKey, signal })
+            .catch(ignoreMissingResource<HysteresisSupervisorLogResource>)
+        : Promise.resolve(null),
+    [api, stageId],
+  );
+
+  return useSessionScopedResource<HysteresisSupervisorLogResource | null>({
+    enabled: enabled && Boolean(stageId),
+    load,
+    resolveRevision: (data) => data?.revision ?? data?.events.length ?? null,
+    resourceKey,
+  });
+}
+
 export function useFieldCatalogResource({
   enabled = true,
   stageId,
@@ -3436,3 +3473,23 @@ export function tableRowsBinaryResourceKey(
     ? baseResourceKey
     : `${baseResourceKey}#series:${encodeURIComponent(seriesScope)}`;
 }
+
+export {
+  DEFAULT_MODE_FIELD_LRU_CAPACITY,
+  ParametricCubeTensorStore,
+  ParametricModeFieldLruCache,
+  sharedParametricCubeTensorStore,
+  sharedParametricModeFieldLruCache,
+  useParametricCubeManifestResource,
+  useParametricCubeModeFieldResource,
+  useParametricCubeTensorResource,
+  type ParametricCubeResourceOptions,
+  type ParametricCubeTensorResourceResult,
+  type ParametricCubeTensorSnapshot,
+  type ParametricCubeTensorStatus,
+  type ParametricModeFieldConflict,
+  type ParametricModeFieldResourceResult,
+  type ParametricModeFieldSlice,
+  type ParametricModeFieldSnapshot,
+  type ParametricModeFieldStatus,
+} from "./parametricCubeResources";

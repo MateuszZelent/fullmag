@@ -77,6 +77,7 @@ struct RegionalFieldDriveHostMultipliers {
     double value[FULLMAG_FDM_MAX_HOST_MULTIPLIER_DRIVES] = {};
     double precomputed[kMaxPrecomputedRegionalDriveMultipliers] = {};
     uint32_t precomputed_count = 0;
+    uint32_t pulse_left_limit = 0;
 };
 
 // Fixed-size CUDA transfer pool for observable snapshots.  The solver never
@@ -127,6 +128,7 @@ struct ElastodynamicsDeviceWorkspace;
 } // namespace elastodynamics
 
 struct Context;
+struct DistributedFFT2D;
 
 enum class GpuTransportStageRole { Rhs, EndpointCandidate };
 
@@ -223,6 +225,7 @@ struct DeviceMultilayerLayer {
     DeviceVectorField k3;
     DeviceVectorField k4;
     DeviceVectorField thermal_noise;
+    std::vector<DeviceVectorField> supervisor_ring_slots;
     uint8_t *active_mask = nullptr;
     bool has_active_mask = false;
     bool periodic_x = false;
@@ -280,6 +283,9 @@ struct DeviceMultilayerLayer {
 };
 
 struct DeviceMultilayerMtjIecInterface {
+    // Optional resident per-overlap coefficients for the energy reduction.
+    double *pair_j1 = nullptr;
+    double *pair_j2 = nullptr;
     uint32_t lower_layer_index = 0;
     uint32_t upper_layer_index = 0;
     uint64_t pair_count = 0;
@@ -396,7 +402,8 @@ struct AdaptiveDeviceControl {
     double decision_input_previous_error = 0.0;
     double max_attempt_error = 0.0;
     uint32_t decision_input_has_previous_error = 0;
-    uint32_t reserved1 = 0;
+    // Set only by the single-attempt, physical RK45 stage-end entry point.
+    uint32_t bounded_rk45_endpoint = 0;
 };
 
 static_assert(sizeof(AdaptiveDeviceControl) == 128);
@@ -565,6 +572,10 @@ struct Context {
     bool has_region_mask = false;
     bool has_demag_tensor_kernel = false;
     bool thin_film_2d_demag = false;
+    // Private fixed-step Heun opt-in. Released before any primary FFT storage.
+    DistributedFFT2D *distributed_fft_2d = nullptr;
+    uint64_t distributed_fft_evaluations = 0;
+    int distributed_fft_peer_pairs = 0;
     // Active magnetic Z-slab [demag_z_min, demag_z_min + demag_z_span) when
     // all nonzero magnetic moments reside in a strict contiguous Z subset.
     bool demag_z_slab_active = false;
@@ -657,6 +668,7 @@ struct Context {
     double current_dt = 1e-13;   // Current timestep for thermal sigma computation
     double trial_dt = 0.0;       // Internal attempt dt; never authoritative/public
     uint64_t thermal_seed = 0;   // Resolved counter-based Brown-noise seed
+    uint64_t thermal_interval_offset = 0;
 
     // Zhang-Li STT (CIP)
     bool has_zhang_li_stt = false;
@@ -741,6 +753,8 @@ struct Context {
     bool regional_field_drive_time_dependent = false;
     // True when any uploaded drive can jump discontinuously (PULSE or HOST_MULTIPLIER).
     bool regional_field_drive_has_discontinuity = false;
+    bool regional_pulse_left_limit = false;
+    std::vector<double> regional_pulse_edges_s;
     uint64_t regional_field_drive_point_count = 0;
     // Host copies of drive parameters/knots for once-per-stage host multiplier precomputation.
     std::vector<RegionalFieldDriveParams> regional_field_drive_params_host;
@@ -904,7 +918,13 @@ struct Context {
     DeviceVectorField gpu_transport_pre_step_abm_f_n;
     DeviceVectorField gpu_transport_pre_step_abm_f_n1;
     DeviceVectorField gpu_transport_pre_step_abm_f_n2;
+    // ABM history rotates field handles after a successful trial. Retain the
+    // original handles for rollback; the history data remains untouched.
+    DeviceVectorField gpu_transport_pre_step_abm_handles[4]{};
     bool gpu_transport_pre_step_m_valid = false;
+    // The nonlinear/Verlet integrator owns this snapshot. Only the matching
+    // transaction may restore it after a late failure.
+    bool elasto_pre_step_valid = false;
     bool gpu_transport_pre_step_abm_valid = false;
     bool multilayer_pre_step_m_valid = false;
     uint64_t gpu_transport_pre_step_step_count = 0;
@@ -919,6 +939,11 @@ struct Context {
     DeviceVectorField work;   // effective field / scratch
     // Per-step cached stochastic thermal field H_th (allocated only when temperature > 0).
     DeviceVectorField thermal_noise;
+    // Hysteresis supervisor pre-allocated VRAM ring buffer slots (single-grid).
+    std::vector<DeviceVectorField> supervisor_ring_slots;
+    uint32_t supervisor_ring_slot_count = 0;
+    bool supervisor_has_saved_adaptive_enabled = false;
+    bool supervisor_saved_adaptive_enabled = false;
     bool thermal_noise_cache_valid = false;
     uint64_t thermal_noise_cached_step_index = 0;
     uint64_t thermal_noise_cached_dt_bits = 0;
@@ -950,6 +975,11 @@ struct Context {
     uint64_t pending_fsal_projection_policy_identity = 0;
     uint32_t pending_fsal_integrator_identity = 0;
     uint32_t pending_fsal_precision_identity = 0;
+    struct MechanicalGrid {
+        double origin = 0.0;
+        double dt = 0.0;
+        uint64_t steps = 0;
+    } mechanical_grid, pending_mechanical_grid, gpu_transport_pre_step_mechanical_grid;
     bool accepted_step_pending = false;
     uint64_t pending_step_count = 0;
     double pending_time = 0.0;
@@ -985,6 +1015,8 @@ struct Context {
     fullmag_fdm_adaptive_tolerance_mode adaptive_tolerance_mode = FULLMAG_FDM_ADAPTIVE_MAX_ERROR;
     double adaptive_atol = 0.0;
     double adaptive_rtol = 0.0;
+    // Nonzero only inside a validated, single-step RK45 endpoint transaction.
+    double single_rk45_stage_end_s = 0.0;
     double adaptive_dt_min    = 1e-18;
     double adaptive_dt_max    = 1e-10;
     double adaptive_safety = 0.8;
@@ -1838,14 +1870,8 @@ inline bool context_step_transaction_payload_bytes(
             cell_count, scalar_bytes, payload_bytes)) {
         return false;
     }
-    if (include_abm_history) {
-        constexpr uint64_t captured_vector_fields = 4;
-        if (payload_bytes >
-            std::numeric_limits<uint64_t>::max() / captured_vector_fields) {
-            return false;
-        }
-        payload_bytes *= captured_vector_fields;
-    }
+    // ABM3 history is retained by handle rotation and requires no D2D copy.
+    (void)include_abm_history;
     out_bytes = payload_bytes;
     return true;
 }
@@ -2043,11 +2069,10 @@ inline bool context_get_adaptive_execution_telemetry_v1(
     result.struct_size = sizeof(result);
     if (!ctx.adaptive_enabled) {
         result.realization = FULLMAG_FDM_ADAPTIVE_CONTROL_NOT_APPLICABLE;
-    } else if (ctx.adaptive_public_batch_call_count != 0) {
+    } else if (ctx.adaptive_public_batch_call_count != 0 && ctx.adaptive_graph_launch_count != 0) {
         result.realization =
             FULLMAG_FDM_ADAPTIVE_CONTROL_CUDA_CONDITIONAL_GRAPH_BATCHED;
-    } else if (ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
-               ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45) {
+    } else if (ctx.adaptive_graph_launch_count != 0) {
         result.realization =
             FULLMAG_FDM_ADAPTIVE_CONTROL_CUDA_CONDITIONAL_GRAPH;
     } else {
@@ -2085,7 +2110,8 @@ inline bool context_record_adaptive_execution_counter(
 void context_record_adaptive_numerics_terminal(
     Context &ctx,
     const AdaptiveDeviceControl &control,
-    int order_estimate);
+    int order_estimate,
+    bool bounded_rk45_endpoint = false);
 bool context_capture_pre_step_state(Context &ctx);
 bool context_rollback_pre_step_state(Context &ctx);
 void context_discard_pre_step_state(Context &ctx);
@@ -2340,6 +2366,8 @@ inline void context_reset_integrator_history(Context &ctx) {
     ctx.abm_last_dt = 0.0;
     ctx.single_layer_bb_history_valid = false;
     ctx.single_layer_bb_evaluation_valid = false;
+    ctx.multilayer_bb_history_valid = false;
+    ctx.multilayer_bb_evaluation_valid = false;
     ctx.thermal_noise_cache_valid = false;
 }
 
@@ -2803,6 +2831,17 @@ enum class SlonczewskiEventLimit {
     LeftLimit,
 };
 
+// Compare against the same stage-local projection used by the scheduler.
+// Adding the origin back can round a distinct substep onto a switch.
+inline double next_local_current_event(const Context &ctx, double start) {
+    const auto &events = ctx.slonczewski_time_events_s;
+    const double origin = ctx.slonczewski_time_origin_s;
+    const auto next = std::upper_bound(
+        events.begin(), events.end(), start,
+        [origin](double t, double event) { return t < event - origin; });
+    return next != events.end() ? *next - origin : INFINITY;
+}
+
 inline double context_slonczewski_time_factor(
     const Context &ctx,
     double evaluation_time,
@@ -2810,29 +2849,32 @@ inline double context_slonczewski_time_factor(
 {
     if (ctx.slonczewski_time_program.empty()) return 1.0;
     double physical_time = ctx.slonczewski_time_origin_s + evaluation_time;
-    if (event_limit != SlonczewskiEventLimit::None &&
-        !ctx.slonczewski_time_events_s.empty()) {
-        const double tolerance =
-            8.0 * std::numeric_limits<double>::epsilon() * std::abs(physical_time);
-        const auto upper = std::lower_bound(
-            ctx.slonczewski_time_events_s.begin(),
-            ctx.slonczewski_time_events_s.end(),
-            physical_time);
-        auto event = upper;
-        if (upper != ctx.slonczewski_time_events_s.begin()) {
-            const auto previous = upper - 1;
-            if (upper == ctx.slonczewski_time_events_s.end() ||
-                std::abs(*previous - physical_time) <= std::abs(*upper - physical_time)) {
-                event = previous;
-            }
-        }
-        if (event != ctx.slonczewski_time_events_s.end() &&
-            std::abs(*event - physical_time) <= tolerance) {
+    const auto &events = ctx.slonczewski_time_events_s;
+    if (!events.empty()) {
+        const double origin = ctx.slonczewski_time_origin_s;
+        const auto next = std::lower_bound(
+            events.begin(), events.end(), evaluation_time,
+            [origin](double event, double t) { return event - origin < t; });
+        const bool at_event = next != events.end() && *next - origin == evaluation_time;
+        const double boundary = at_event ? *next : physical_time;
+        if (at_event) {
+            physical_time = boundary;
             if (event_limit == SlonczewskiEventLimit::RightLimit) {
-                physical_time = std::nextafter(*event, INFINITY);
+                physical_time = std::nextafter(*next, INFINITY);
             } else if (event_limit == SlonczewskiEventLimit::LeftLimit) {
-                physical_time = std::nextafter(*event, -INFINITY);
+                physical_time = std::nextafter(*next, -INFINITY);
             }
+        } else if (next != events.end() && *next == physical_time) {
+            physical_time = std::nextafter(physical_time, -INFINITY);
+        } else if (next != events.begin() && *(next - 1) == physical_time) {
+            physical_time = std::nextafter(physical_time, INFINITY);
+        }
+        if (physical_time != boundary &&
+            std::binary_search(events.begin(), events.end(), physical_time)) {
+            return fullmag_time_expression_eval_adjacent(
+                ctx.slonczewski_time_program.data(),
+                ctx.slonczewski_time_program.size(),
+                boundary, physical_time);
         }
     }
     return fullmag_time_expression_eval(
@@ -2849,8 +2891,7 @@ inline bool context_stt_params_at_stage_time(
 {
     out_stt = stt_params_from_ctx(ctx);
     if (!ctx.slonczewski_time_program.empty()) {
-        out_stt.stt_cpp_pf *=
-            context_slonczewski_time_factor(ctx, evaluation_time, event_limit);
+        out_stt.stt_cpp_pf *= context_slonczewski_time_factor(ctx, evaluation_time, event_limit);
         if (!std::isfinite(out_stt.stt_cpp_pf)) {
             ctx.last_error =
                 "Slonczewski time expression produced a non-finite current at an RK stage";
@@ -3360,9 +3401,12 @@ inline void restore_m_from_tmp(Context &ctx) {
     const size_t bytes =
         static_cast<size_t>(ctx.cell_count) *
         (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE ? sizeof(double) : sizeof(float));
-    cudaMemcpy(ctx.m.x, ctx.tmp.x, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.m.y, ctx.tmp.y, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.m.z, ctx.tmp.z, bytes, cudaMemcpyDeviceToDevice);
+    const DeviceVectorField &original =
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3 && ctx.gpu_transport_pre_step_m_valid
+            ? ctx.gpu_transport_pre_step_m : ctx.tmp;
+    cudaMemcpy(ctx.m.x, original.x, bytes, cudaMemcpyDeviceToDevice);
+    cudaMemcpy(ctx.m.y, original.y, bytes, cudaMemcpyDeviceToDevice);
+    cudaMemcpy(ctx.m.z, original.z, bytes, cudaMemcpyDeviceToDevice);
 }
 
 namespace elastodynamics {
@@ -3554,6 +3598,25 @@ bool context_configure_multilayer_thermal(
     double temperature,
     uint64_t thermal_seed);
 
+/// Pre-allocate VRAM ring buffer slots for the Hysteresis Supervisor (single-grid & multilayer).
+bool context_supervisor_alloc_ring(Context &ctx, uint32_t slot_count);
+
+/// Async D2D copy of current d_m into supervisor ring[slot] (single-grid & multilayer).
+bool context_supervisor_save_slot(Context &ctx, uint32_t slot);
+
+/// Async D2D copy of supervisor ring[slot] into d_m + invalidate caches (single-grid & multilayer).
+bool context_supervisor_restore_slot(Context &ctx, uint32_t slot);
+
+/// Pre-allocate thermal_noise device buffer(s) during setup while keeping temperature == 0.
+bool context_supervisor_prepare_thermal(Context &ctx);
+
+/// Launch deterministic Philox-4x32-10 + low-k periodic transverse perturbation on d_m.
+bool launch_supervisor_perturb(
+    Context &ctx,
+    double angle_rad,
+    uint32_t mode_flags,
+    uint64_t seed);
+
 /// Upload spatially varying cubic anisotropy constants (host f64 -> device f64).
 bool context_upload_cubic_anisotropy_fields(
     Context &ctx,
@@ -3708,7 +3771,9 @@ bool context_configure_multilayer_mtj_v1(
     uint32_t eb_count,
     const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
     uint32_t ipma_count,
-    bool &out_abi_error);
+    bool &out_abi_error,
+    const double *pair_j1 = nullptr,
+    const double *pair_j2 = nullptr);
 
 /// Slice M1.2A+B multilayer MTJ transport, circuit, STT, VCMA, and Oersted entrypoints.
 bool context_configure_multilayer_mtj_transport_v1(

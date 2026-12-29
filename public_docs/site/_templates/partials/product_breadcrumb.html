@@ -1,0 +1,12 @@
+{% if pagename != "index" %}
+<nav class="fm-doc-breadcrumb" aria-label="Breadcrumb">
+  <a href="{{ pathto(root_doc)|e }}">Documentation</a>
+  {%- for parent in parents %}
+    <span aria-hidden="true">›</span>
+    <a href="{{ parent.link|e }}">{{ parent.title }}</a>
+  {%- endfor %}
+  <span aria-hidden="true">›</span>
+  <span aria-current="page">{{ title|striptags }}</span>
+</nav>
+{% endif %}
+<div class="fm-doc-embedded-breadcrumb">{% include "partials/breadcrumb.html" %}</div>

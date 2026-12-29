@@ -477,7 +477,8 @@ bool build_v22_schoenberg_topology_gpu_host(
     ws.v22.h_split_faces.clear();
     ws.v22.h_slip_edges.clear();
     ws.v22.has_offdiag_interface = false;
-    ws.v22.has_viscous_interface = false;
+    ws.v22.has_normal_dashpot = false;
+    ws.v22.has_viscous_slip = false;
     h_face_to_split[0].assign(ws.n_fx, UINT32_MAX);
     h_face_to_split[1].assign(ws.n_fy, UINT32_MAX);
     h_face_to_split[2].assign(ws.n_fz, UINT32_MAX);
@@ -554,7 +555,7 @@ bool build_v22_schoenberg_topology_gpu_host(
             h_face_to_split[ax][f_idx] = sp_id;
             ws.v22.h_split_faces.push_back(sf);
             if (iface.has_offdiag_k || iface.has_offdiag_d) ws.v22.has_offdiag_interface = true;
-            if (sf.d_nn > 0.0) ws.v22.has_viscous_interface = true;
+            if (sf.d_nn > 0.0) ws.v22.has_normal_dashpot = true;
         }
     }
 
@@ -607,11 +608,12 @@ bool build_v22_schoenberg_topology_gpu_host(
             se.area_e = e.volume / se.h_axis;
             se.k_slip = iface.k_lab[slip_comp][slip_comp];
             se.d_slip = iface.d_lab[slip_comp][slip_comp];
+            se.bulk_drag = e.eta_eff / se.h_axis;
 
             const uint32_t se_id = static_cast<uint32_t>(ws.v22.h_slip_edges.size());
             h_edge_to_slip[fam][ei] = se_id;
             ws.v22.h_slip_edges.push_back(se);
-            if (se.d_slip > 0.0) ws.v22.has_viscous_interface = true;
+            if (se.d_slip > 0.0 || se.bulk_drag > 0.0) ws.v22.has_viscous_slip = true;
 
             /* Link slip edge to adjacent split faces for off-diagonal K_lab/D_lab */
             const int32_t f_adj[2] = {
@@ -846,6 +848,11 @@ bool elasto_set_v22_c(
         h_ifaces.push_back(dst);
     }
 
+    if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC && ws->piezo.active &&
+        (any_gl || !h_ifaces.empty())) {
+        ctx.last_error = "fdm_gpu_quasistatic_piezo_v22_unsupported: CUDA quasistatic piezoelectricity requires small strain without slip interfaces";
+        return false;
+    }
     if (!any_gl && h_ifaces.empty()) {
         elasto_v22_free(ctx);
         return true;
@@ -2024,42 +2031,35 @@ __global__ void k_v22_eval_schoenberg_edges(
 __global__ void k_v22_apply_external_and_mask_faces(
     V22PackView pv,
     const DeviceFaceInfo *fx, const DeviceFaceInfo *fy, const DeviceFaceInfo *fz,
+    const uint32_t *f2s_x, const uint32_t *f2s_y, const uint32_t *f2s_z,
     const double *dyn_fx, const double *dyn_fy, const double *dyn_fz,
     bool has_dyn_face, double load_scale, bool include_external_loads,
     double *pack_res)
 {
     const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (tid >= pv.off_usp) return;
-    if (tid < pv.off_uy) {
-        const auto &fi = fx[tid];
-        if (fi.active && !fi.is_dirichlet) {
-            if (include_external_loads) {
-                pack_res[tid] += load_scale * (fi.static_force_n + (has_dyn_face ? dyn_fx[tid] : 0.0));
-            }
-        } else {
-            pack_res[tid] = 0.0;
-        }
-    } else if (tid < pv.off_uz) {
-        const uint32_t f = static_cast<uint32_t>(tid - pv.off_uy);
-        const auto &fi = fy[f];
-        if (fi.active && !fi.is_dirichlet) {
-            if (include_external_loads) {
-                pack_res[tid] += load_scale * (fi.static_force_n + (has_dyn_face ? dyn_fy[f] : 0.0));
-            }
-        } else {
-            pack_res[tid] = 0.0;
-        }
-    } else {
-        const uint32_t f = static_cast<uint32_t>(tid - pv.off_uz);
-        const auto &fi = fz[f];
-        if (!pv.plane_stress_2d && fi.active && !fi.is_dirichlet) {
-            if (include_external_loads) {
-                pack_res[tid] += load_scale * (fi.static_force_n + (has_dyn_face ? dyn_fz[f] : 0.0));
-            }
-        } else {
-            pack_res[tid] = 0.0;
+    const bool x = tid < pv.off_uy;
+    const bool z = tid >= pv.off_uz;
+    const uint64_t f = x ? tid : tid - (z ? pv.off_uz : pv.off_uy);
+    const auto &face = (x ? fx : (z ? fz : fy))[f];
+    if (!face.active || face.is_dirichlet || (z && pv.plane_stress_2d)) {
+        pack_res[tid] = 0.0;
+        return;
+    }
+    if (!include_external_loads) return;
+
+    double force = face.static_force_n;
+    if (pv.has_schoenberg && force != 0.0) {
+        const auto *map = x ? f2s_x : (z ? f2s_z : f2s_y);
+        const uint32_t split = map ? map[f] : UINT32_MAX;
+        if (split != UINT32_MAX) {
+            // One thread owns this interior face and its unique plus-side slot.
+            force *= 0.5;
+            pack_res[pv.off_usp + split] += load_scale * force;
         }
     }
+    if (has_dyn_face) force += (x ? dyn_fx : (z ? dyn_fz : dyn_fy))[f];
+    pack_res[tid] += load_scale * force;
 }
 
 __global__ void k_v22_reduce_cell_summary(
@@ -2814,6 +2814,7 @@ bool eval_v22_forces_and_residuals_gpu(
     }
     k_v22_apply_external_and_mask_faces<<<blocks_for(v.off_usp), kThreads, 0, stream>>>(
         pv, ws->d_faces_x, ws->d_faces_y, ws->d_faces_z,
+        v.d_face_to_split[0], v.d_face_to_split[1], v.d_face_to_split[2],
         ws->d_fx, ws->d_fy, ws->d_fz, has_dyn_face,
         load_scale, include_external_loads, d_pack_res);
 
@@ -2957,7 +2958,8 @@ __global__ void k_v22_mask_aux_only(
     } else {
         if (!solve_all_w) {
             const uint32_t se = static_cast<uint32_t>(tid - pv.off_w);
-            if (slip_edges == nullptr || slip_edges[se].d_slip > 0.0) vec[tid] = 0.0;
+            if (slip_edges == nullptr || slip_edges[se].d_slip > 0.0 ||
+                slip_edges[se].bulk_drag > 0.0) vec[tid] = 0.0;
         }
     }
 }
@@ -3041,12 +3043,11 @@ __global__ void k_v22_verlet_normal_dashpot_kick(
     const uint64_t off_m = pack_face_off_dev(pv, sf.axis) + sf.face_idx;
     const double vm = pack_v[off_m];
     const double vp = pack_v[pv.off_usp + sp];
-    const double c_if = sf.area * sf.d_nn;
     const double inv_m_red = (1.0 / sf.mass_minus) + (1.0 / sf.mass_plus);
-    const double dv_rel = vp - vm;
-    const double impulse = (half_dt * c_if * dv_rel) / (1.0 + half_dt * c_if * inv_m_red);
-    pack_v[off_m] = vm + impulse / sf.mass_minus;
-    pack_v[pv.off_usp + sp] = vp - impulse / sf.mass_plus;
+    const double delta_dv = -(vp - vm) * expm1(-half_dt * sf.area * sf.d_nn * inv_m_red);
+    const double mass = sf.mass_minus + sf.mass_plus;
+    pack_v[off_m] = vm + (sf.mass_plus / mass) * delta_dv;
+    pack_v[pv.off_usp + sp] = vp - (sf.mass_minus / mass) * delta_dv;
 }
 
 __global__ void k_v22_verlet_viscous_edge_slip(
@@ -3056,21 +3057,22 @@ __global__ void k_v22_verlet_viscous_edge_slip(
     const double *pack_res_no_dash, double dt,
     double *pack_u, double *pack_v)
 {
-    /* Exact Backward-Euler viscous edge slip update matching step_v22_verlet_cpu:
-     *   d_slip * A_e * (w^{n+1} - w^n)/dt + k_tot * (w^{n+1} - w^n) = -res_w(w^n) */
+    /* The input residual includes bulk viscous stress at the previous slip rate.
+     * Remove that term before solving the implicit equation for the new rate. */
     const uint32_t se_idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (se_idx >= n_slip) return;
     const auto &se = slip_edges[se_idx];
-    if (!(se.d_slip > 0.0)) return;
+    const double drag = se.d_slip + se.bulk_drag;
+    if (!(drag > 0.0) || !(dt > 0.0)) return;
     const DeviceEdgeInfo *edges = (se.family == 0u) ? edges_yz : ((se.family == 1u) ? edges_xz : edges_xy);
     const auto &e = edges[se.edge_idx];
     const double k_bulk = e.volume * e.c_eff / (se.h_axis * se.h_axis);
     const double k_tot = k_bulk + se.area_e * se.k_slip;
-    const double c_if = se.area_e * se.d_slip;
-    const double res_w = pack_res_no_dash[pv.off_w + se_idx];
-    const double dw = (-dt * res_w) / (c_if + dt * k_tot);
-    pack_u[pv.off_w + se_idx] += dw;
-    pack_v[pv.off_w + se_idx] = (dt > 0.0) ? (dw / dt) : 0.0;
+    const auto offset = pv.off_w + se_idx;
+    const double rhs = se.area_e * se.bulk_drag * pack_v[offset] - pack_res_no_dash[offset];
+    const double rate = rhs / (se.area_e * drag + dt * k_tot);
+    pack_u[offset] += dt * rate;
+    pack_v[offset] = rate;
 }
 
 __global__ void k_v22_hht_init_accel(
@@ -3714,7 +3716,12 @@ bool elasto_v22_verlet_substep_gpu(
         dims, pv, ws->v.x, ws->v.y, ws->v.z,
         v.d_v_split_plus, v.d_gl_ghost_g_dot, v.d_edge_slip_w_dot, v.d_pack_v);
 
-    /* Force at t_start (without interface dashpot; dashpot applied implicitly via momentum-conserving kick) */
+    /* Apply the exact normal damping before evaluating any velocity-dependent force. */
+    if (v.has_schoenberg && v.has_normal_dashpot && v.n_split > 0u) {
+        k_v22_verlet_normal_dashpot_kick<<<blocks_for(v.n_split), kThreads, 0, stream>>>(
+            pv, v.d_split_faces, v.n_split, 0.5 * dt_sub, v.d_pack_v);
+    }
+
     if (ws->drives.has_any) {
         if (!elasto_eval_drives_at_time(ctx, t_start, stream)) return false;
         if (ws->drives.has_cell_stresses &&
@@ -3724,21 +3731,17 @@ bool elasto_v22_verlet_substep_gpu(
     }
     if (!solve_v22_auxiliary_closure_gpu(
             ctx, v.d_pack_u, v.d_pack_v, d_m_start, 1.0, true,
-            !v.has_viscous_interface, false, v.d_pack_res, nullptr, stream)) {
+            !v.has_viscous_slip, false, v.d_pack_res, nullptr, stream)) {
         return false;
     }
 
-    /* Half-kick 1 + implicit normal dashpot kick 1 + drift */
-    if (v.has_schoenberg && v.has_viscous_interface && v.n_split > 0u) {
-        k_v22_verlet_normal_dashpot_kick<<<blocks_for(v.n_split), kThreads, 0, stream>>>(
-            pv, v.d_split_faces, v.n_split, 0.5 * dt_sub, v.d_pack_v);
-    }
+    /* First mechanical half-kick and full displacement drift. */
     k_v22_verlet_kick_and_drift<<<nb_vel, kThreads, 0, stream>>>(
         pv, ws->d_faces_x, ws->d_faces_y, ws->d_faces_z,
         v.d_split_faces, v.n_split, v.d_pack_res, dt_sub, true, v.d_pack_u, v.d_pack_v);
 
     /* Advance viscous edge slip via L-stable Backward-Euler ODE */
-    if (v.has_schoenberg && v.has_viscous_interface && v.n_slip > 0u) {
+    if (v.has_schoenberg && v.has_viscous_slip && v.n_slip > 0u) {
         if (!eval_v22_forces_and_residuals_gpu(
                 ctx, v.d_pack_u, v.d_pack_v, d_m_end, 1.0, true, false, false,
                 v.d_pack_res, nullptr, stream)) {
@@ -3761,15 +3764,15 @@ bool elasto_v22_verlet_substep_gpu(
     GpuV22EvalScalars end_sc{};
     if (!solve_v22_auxiliary_closure_gpu(
             ctx, v.d_pack_u, v.d_pack_v, d_m_end, 1.0, true,
-            !v.has_viscous_interface, false, v.d_pack_res, &end_sc, stream)) {
+            !v.has_viscous_slip, false, v.d_pack_res, &end_sc, stream)) {
         return false;
     }
 
-    /* Half-kick 2 + implicit normal dashpot kick 2 */
+    /* Second mechanical half-kick, followed by the other half of the viscous flow. */
     k_v22_verlet_kick_and_drift<<<nb_vel, kThreads, 0, stream>>>(
         pv, ws->d_faces_x, ws->d_faces_y, ws->d_faces_z,
         v.d_split_faces, v.n_split, v.d_pack_res, dt_sub, false, v.d_pack_u, v.d_pack_v);
-    if (v.has_schoenberg && v.has_viscous_interface && v.n_split > 0u) {
+    if (v.has_schoenberg && v.has_normal_dashpot && v.n_split > 0u) {
         k_v22_verlet_normal_dashpot_kick<<<blocks_for(v.n_split), kThreads, 0, stream>>>(
             pv, v.d_split_faces, v.n_split, 0.5 * dt_sub, v.d_pack_v);
     }
@@ -3991,7 +3994,7 @@ bool elasto_v22_eval_h_mel_and_energies_gpu(
     GpuV22EvalScalars sc{};
     if (!solve_v22_auxiliary_closure_gpu(
             ctx, v.d_pack_u, v.d_pack_v, has_m ? ws->d_cell_m_mech : nullptr,
-            1.0, true, !v.has_viscous_interface, write_mag_h_mel && has_m,
+            1.0, true, !v.has_viscous_slip, write_mag_h_mel && has_m,
             v.d_pack_res, &sc, stream)) {
         return false;
     }
@@ -3999,7 +4002,7 @@ bool elasto_v22_eval_h_mel_and_energies_gpu(
     if (ws->n_ghost > 0u) {
         if (!ws_d2d_async(ctx, v.d_gl_ghost_g, v.d_pack_u + v.off_g, ws->n_ghost, stream, "v22.obs.g")) return false;
     }
-    if (v.n_slip > 0u && !v.has_viscous_interface) {
+    if (v.n_slip > 0u && !v.has_viscous_slip) {
         if (!ws_d2d_async(ctx, v.d_edge_slip_w, v.d_pack_u + v.off_w, v.n_slip, stream, "v22.obs.w")) return false;
     }
 

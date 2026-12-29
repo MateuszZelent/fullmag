@@ -45,6 +45,7 @@ meshing = [
     "manifold3d>=3,<4",
     "meshio>=5.3,<6",
     "scipy>=1.10,<2",
+    "threadpoolctl>=3.6,<4",
     "trimesh>=4.2,<5",
 ]
 figures = [
@@ -54,6 +55,14 @@ jupyter = [
     "ipython>=8,<10",
     "matplotlib>=3.7,<4",
 ]
+textures = [
+    "scipy>=1.10,<2",
+]
+reports = [
+    "python-pptx>=1.0,<2",
+    "Pillow>=10,<13",
+    "matplotlib>=3.7,<4",
+]
 
 [dependency-groups]
 dev = [
@@ -61,8 +70,8 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/MateuszZelent/fullmag"
-Documentation = "https://fullmag.mzelent.pl"
+Homepage = "https://fullmag.mzelent.pl"
+Documentation = "https://docs.fullmag.mzelent.pl"
 Source = "https://github.com/MateuszZelent/fullmag/tree/master/packages/fullmag-py"
 Issues = "https://github.com/MateuszZelent/fullmag/issues"
 

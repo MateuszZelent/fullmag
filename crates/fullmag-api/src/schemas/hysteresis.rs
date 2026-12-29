@@ -238,6 +238,8 @@ pub struct HysteresisMetricsSchema {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub convergence_quality_summary: Option<HysteresisConvergenceQualitySummarySchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_field_resolution: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -440,6 +442,50 @@ pub struct HysteresisFieldUnitProvenanceSchema {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[allow(non_snake_case)]
+pub struct HysteresisAutoFieldEstimateSchema {
+    pub field_axis: [f64; 3],
+    pub demag_enabled: bool,
+    pub demag_factors: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounding_extents_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_length_m: Option<f64>,
+    pub vortex_regime_weight: f64,
+    #[serde(rename = "macrospin_field_mT")]
+    pub macrospin_field_m_t: f64,
+    #[serde(rename = "closure_field_mT")]
+    pub closure_field_m_t: f64,
+    #[serde(rename = "anisotropy_field_mT")]
+    pub anisotropy_field_m_t: f64,
+    #[serde(rename = "dmi_field_mT")]
+    pub dmi_field_m_t: f64,
+    #[serde(rename = "rkky_field_mT")]
+    pub rkky_field_m_t: f64,
+    #[serde(rename = "exchange_bias_field_mT")]
+    pub exchange_bias_field_m_t: f64,
+    #[serde(rename = "bias_parallel_offset_mT")]
+    pub bias_parallel_offset_m_t: f64,
+    #[serde(rename = "characteristic_field_mT")]
+    pub characteristic_field_m_t: f64,
+    #[serde(rename = "softest_layer_field_mT")]
+    pub softest_layer_field_m_t: f64,
+    #[serde(rename = "estimated_field_min_mT")]
+    pub estimated_field_min_m_t: f64,
+    #[serde(rename = "estimated_field_max_mT")]
+    pub estimated_field_max_m_t: f64,
+    #[serde(rename = "estimated_field_step_mT")]
+    pub estimated_field_step_m_t: f64,
+    #[serde(rename = "estimated_adaptive_min_step_mT")]
+    pub estimated_adaptive_min_step_m_t: f64,
+    #[serde(rename = "recommended_max_probe_field_mT")]
+    pub recommended_max_probe_field_m_t: f64,
+    pub dominant_mechanism: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct HysteresisStagePlanSchema {
     pub revision: u64,
     pub stage_id: String,
@@ -462,6 +508,10 @@ pub struct HysteresisStagePlanSchema {
     pub angular_family: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adaptive_refinement: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_field_schedule: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_field_estimate: Option<HysteresisAutoFieldEstimateSchema>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minor_loops: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -605,4 +655,196 @@ pub struct HysteresisExecutionTreeNode {
     #[schema(no_recursion)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<HysteresisExecutionTreeNode>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct HysteresisSupervisorEventMetricsSchema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_ex_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_demag_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_ani_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_dmi_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_zeeman_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_tot_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_base_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_probe_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e_tot_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e_ex_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e_demag_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e_ani_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e_dmi_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e_zeeman_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e_struct_rel: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_torque: Option<f64>,
+    /// Smallest eigenvalue of the tangent-space energy Hessian, in field units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_min_apm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_residual_apm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_tolerance_apm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hessian_applications: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability_verdict: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HysteresisSupervisorEventSchema {
+    #[serde(default = "default_supervisor_log_schema_version")]
+    pub schema_version: String,
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minor_loop_index: Option<u32>,
+    #[serde(rename = "field_mT")]
+    pub field_m_t: f64,
+    #[serde(rename = "step_mT_before", default, skip_serializing_if = "Option::is_none")]
+    pub step_m_t_before: Option<f64>,
+    #[serde(rename = "step_mT_after", default, skip_serializing_if = "Option::is_none")]
+    pub step_m_t_after: Option<f64>,
+    pub detector: String,
+    pub action: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub metrics: HysteresisSupervisorEventMetricsSchema,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory_payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HysteresisSupervisorSummarySchema {
+    #[serde(default = "default_supervisor_summary_schema_version")]
+    pub schema_version: String,
+    pub mode: String,
+    pub regime: String,
+    #[serde(default)]
+    pub energy_lyapunov_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_lyapunov_disabled_reason: Option<String>,
+    #[serde(default)]
+    pub thermal_kick_qualified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_kick_unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub stability_test_qualified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability_test_unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub preflight_symmetry_risk: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preflight_realism_applied: Vec<String>,
+    #[serde(default)]
+    pub rollbacks: u64,
+    #[serde(default)]
+    pub step_shrinks: u64,
+    #[serde(default)]
+    pub step_grows: u64,
+    #[serde(default)]
+    pub solver_escalations: u64,
+    #[serde(default)]
+    pub saddle_probes: u64,
+    #[serde(default)]
+    pub saddle_escapes: u64,
+    #[serde(default)]
+    pub minima_certified: u64,
+    #[serde(default)]
+    pub stability_tests: u64,
+    #[serde(default)]
+    pub saddles_detected: u64,
+    #[serde(default)]
+    pub stability_undetermined: u64,
+    #[serde(default)]
+    pub thermal_kicks: u64,
+    #[serde(default)]
+    pub advisories: u64,
+    #[serde(default)]
+    pub estimated_points_saved: i64,
+    #[serde(default)]
+    pub restarts: u32,
+    #[serde(default)]
+    pub accepted_points: u64,
+    #[serde(default)]
+    pub rejected_candidates: u64,
+    #[serde(default)]
+    pub budget_caps_hit: u64,
+    #[serde(default)]
+    pub ring_buffer_slot_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_sidecar_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HysteresisSupervisorLogResource {
+    pub schema_version: String,
+    pub revision: u64,
+    pub stage_id: String,
+    pub stage_index: u32,
+    pub live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<HysteresisSupervisorSummarySchema>,
+    pub events: Vec<HysteresisSupervisorEventSchema>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HysteresisSupervisorComparisonVariantRequest {
+    pub recommended_tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grains_preset: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nucleation_spot: Option<Value>,
+    #[serde(rename = "bias_field_mT", default, skip_serializing_if = "Option::is_none")]
+    pub bias_field_m_t: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HysteresisSupervisorComparisonVariantResponse {
+    pub schema_version: String,
+    pub variant_run_id: String,
+    pub stage_id: String,
+    pub label: String,
+    pub recommended_tool: String,
+    pub folder_path: String,
+    pub status: String,
+    pub baseline_mutated: bool,
+    pub message: String,
+}
+
+fn default_supervisor_log_schema_version() -> String {
+    "fullmag.hysteresis_supervisor_log.v1".to_owned()
+}
+
+fn default_supervisor_summary_schema_version() -> String {
+    "fullmag.hysteresis_supervisor_summary.v1".to_owned()
 }

@@ -1,4 +1,5 @@
 import type { PrimitiveDraft } from "@/kernel/authoring/geometryLifecycleCommands";
+import { validateWoodpile, woodpileMetrics } from "@/shared/domain/geometry/woodpile";
 
 import {
   formatSpanAuto,
@@ -66,7 +67,7 @@ export function resolvePreviewOverlayDraft(
     return typeof fallback === "number" && Number.isFinite(fallback) ? fallback : null;
   };
 
-  const kind: PrimitiveDraft["kind"] =
+  const kind: PrimitiveDraft["kind"] = draft.primitiveKind === "Woodpile" ? "Woodpile" :
     draft.primitiveKind === "Cylinder" ||
     draft.primitiveKind === "Tube" ||
     draft.primitiveKind === "Cone"
@@ -77,6 +78,7 @@ export function resolvePreviewOverlayDraft(
 
   let dims: [number, number, number] | null = null;
   let cylinderDraft: PrimitiveDraft["cylinder"] | undefined;
+  let woodpile: PrimitiveDraft["woodpile"];
   if (draft.primitiveKind === "Cylinder") {
     const r = positiveValue(draft.radius, lastValid?.radius, "radius", "Radius");
     const h = positiveValue(draft.height, lastValid?.height, "height", "Height");
@@ -169,6 +171,12 @@ export function resolvePreviewOverlayDraft(
       len !== null && wid !== null && h !== null && archH !== null
         ? [len, wid, h + archH]
         : null;
+  } else if (draft.primitiveKind === "Woodpile") {
+    const error = validateWoodpile(draft.woodpile);
+    if (error) errors.woodpile = error;
+    woodpile = error ? lastValid?.woodpile : draft.woodpile;
+    if (woodpile && !validateWoodpile(woodpile)) dims = woodpileMetrics(woodpile).size;
+    else woodpile = undefined;
   } else if (draft.primitiveKind === "WrinkleShell") {
     const wid = positiveValue(draft.width, lastValid?.width, "width", "Wrinkle width");
     const py = positiveValue(
@@ -213,6 +221,7 @@ export function resolvePreviewOverlayDraft(
   const tz = finiteValue(draft.translation[2], fbTrans?.[2], "translation.2", "Position Z");
 
   return {
+    ...(woodpile ? { woodpile } : {}),
     ...(cylinderDraft ? { cylinder: cylinderDraft } : {}),
     kind,
     dimensions: dims,
@@ -238,6 +247,8 @@ export function updateLastValidDraftSnapshot(
 
   return {
     ...current,
+    woodpile: current.primitiveKind === "Woodpile" && validateWoodpile(current.woodpile)
+      ? prev.woodpile : current.woodpile,
     sizeX: pos(current.sizeX, prev.sizeX),
     sizeY: pos(current.sizeY, prev.sizeY),
     sizeZ: pos(current.sizeZ, prev.sizeZ),
@@ -379,6 +390,8 @@ export function computeDraftSummaryMetrics(draft: ObjectGeometrySpecDraft): {
         volumeText: formatVolumeAuto(draft.length * draft.width * draft.height),
       };
     }
+    case "Woodpile":
+      return { spanText: formatSpanAuto(woodpileMetrics(draft.woodpile).size), volumeText: null };
     case "WrinkleShell":
       return {
         spanText: formatSpanAuto([draft.width, draft.wrinklePeriodY, draft.wrinkleThickness]),

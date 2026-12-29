@@ -302,6 +302,7 @@ fn build_positive_tet_slab_mesh(
     let elem_count = tets.len();
     let facet_count = boundary_tris.len();
     MeshIR {
+        quadratic_geometry: None,
         mesh_name: name.to_string(),
         nodes,
         cells: FemConnectivityIR::from_tet4(tets),
@@ -707,11 +708,15 @@ fn b5_t0_voronoi_vortex_hysteresis_4lane_landscape_and_zarr() {
             field_schedule: None,
             schedule_refinements: None,
             adaptive_refinement: None,
+            auto_field_schedule: None,
             minor_loops: None,
             record_electrical: false,
             per_layer_magnetization: false,
             dc_bias_current: 0.0,
             circuit_id: None,
+            bias_field_mT: None,
+            dynamics: None,
+            supervisor: None,
             sampling: SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,
@@ -1033,6 +1038,7 @@ fn attach_vortex_disk_split_two_layer_v3_mesh(
 
     let facet_count = facet_types.len();
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "b5-vortex-mtj-disk".to_string(),
         nodes,
         cells: FemConnectivityIR {

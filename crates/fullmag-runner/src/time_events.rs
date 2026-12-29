@@ -37,6 +37,45 @@ pub(crate) struct TimeEventSchedule {
     pub times_s: Vec<f64>,
 }
 
+impl TimeEventSchedule {
+    pub(crate) fn next_after(&self, time: f64) -> Option<f64> {
+        self.times_s.get(self.times_s.partition_point(|&t| t <= time)).copied()
+    }
+
+    /// Keep a physical drive boundary separate from the step proposal.
+    /// A retry may end before the boundary, in which case FSAL stays valid.
+    pub(crate) fn next_coupled_interval(
+        &self,
+        plan: &fullmag_ir::FdmPlanIR,
+        time: f64,
+        stage_end: f64,
+        nominal: f64,
+    ) -> Result<Option<(f64, f64, f64)>, crate::types::RunError> {
+        let boundary = self.next_after(time).unwrap_or(stage_end).min(stage_end);
+        let Some((dt, next)) = crate::schedules::next_coupled_step(time, boundary, nominal)? else {
+            return Ok(None);
+        };
+        crate::schedules::check_mechanical_interval(
+            plan, time, dt, next == stage_end,
+        )?;
+        Ok(Some((dt, next, boundary)))
+    }
+}
+
+/// A multirate integrator evaluates the last stage at start + dt, which
+/// need not round back to the authored boundary. Keep interior stages exact.
+pub(crate) fn coupled_trial_field_time(
+    evaluation: f64, start: f64, dt: f64, end: f64,
+) -> fullmag_engine::fdm::FieldTime {
+    if evaluation == start + dt && evaluation > start {
+        fullmag_engine::fdm::FieldTime::incoming(end)
+    } else if evaluation == start {
+        fullmag_engine::fdm::FieldTime::outgoing(start)
+    } else {
+        evaluation.into()
+    }
+}
+
 fn waveform_event_offsets(waveform: &TimeDependenceIR) -> Vec<f64> {
     match waveform {
         TimeDependenceIR::Pulse { t_on, t_off } => vec![*t_on, *t_off],
@@ -166,6 +205,15 @@ pub(crate) fn build_resolved_stage_event_schedule_with_origin(
     TimeEventSchedule { times_s: times }
 }
 
+/// The cylinder envelope is evaluated on the absolute FDM clock on CPU.
+/// Device time starts at zero, so translate these same two edges on upload.
+pub(crate) fn mechanical_cylinder_pulse(plan: &fullmag_ir::FdmPlanIR) -> Option<[f64; 2]> {
+    (plan.has_oersted_cylinder
+        && plan.oersted_time_dep_kind == 2
+        && crate::schedules::FieldScheduleClock::for_fdm(plan).is_mechanical())
+        .then_some([plan.oersted_time_dep_t_on, plan.oersted_time_dep_t_off])
+}
+
 pub(crate) fn extend_absolute_time_expression_events(
     schedule: &mut TimeEventSchedule,
     expression: Option<&fullmag_ir::TimeExpressionIR>,
@@ -238,6 +286,21 @@ pub(crate) fn native_fem_physical_event_dt(
     events: &[f64],
     adaptive_bounds: Option<(f64, f64)>,
 ) -> Result<f64, String> {
+    native_fem_physical_event_dt_with_terminal(
+        current_s, proposed_dt_s, events, adaptive_bounds, None,
+    )
+}
+
+/// Allow a subminimum final RK45 attempt only at the actual stage end.
+/// Interior events continue to obey the ordinary adaptive bounds.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
+pub(crate) fn native_fem_physical_event_dt_with_terminal(
+    current_s: f64,
+    proposed_dt_s: f64,
+    events: &[f64],
+    adaptive_bounds: Option<(f64, f64)>,
+    terminal_rk45_s: Option<f64>,
+) -> Result<f64, String> {
     let next_index =
         events.partition_point(|&time| time <= current_s || same_physical_time(time, current_s));
     let Some(&next_s) = events.get(next_index) else {
@@ -251,23 +314,32 @@ pub(crate) fn native_fem_physical_event_dt(
         proposed_dt_s
     };
     if let Some((dt_min, dt_max)) = adaptive_bounds {
-        let candidate_end = current_s + dt;
-        if candidate_end < next_s
-            && !same_physical_time(candidate_end, next_s)
-            && next_s - candidate_end < dt_min
-        {
-            // Avoid leaving a remainder that the controller cannot integrate.
-            // If two legal steps do not fit, attempt the event in one step.
-            let half = 0.5 * remaining_s;
-            dt = if half >= dt_min { half } else { remaining_s };
+        let terminal_interval = terminal_rk45_s
+            .is_some_and(|end| same_physical_time(next_s, end));
+        let reaches_terminal = same_physical_time(current_s + dt, next_s);
+        if terminal_interval && (dt >= dt_min || reaches_terminal) {
+            // Keep the ordinary maximum and let the bounded RK45 ABI assess
+            // any final subminimum remainder under the same error tests.
+            dt = dt.min(dt_max);
+        } else {
+            let candidate_end = current_s + dt;
+            if candidate_end < next_s
+                && !same_physical_time(candidate_end, next_s)
+                && next_s - candidate_end < dt_min
+            {
+                // Avoid leaving a remainder that the controller cannot integrate.
+                // If two legal steps do not fit, attempt the event in one step.
+                let half = 0.5 * remaining_s;
+                dt = if half >= dt_min { half } else { remaining_s };
+            }
+            let bounded = dt.clamp(dt_min, dt_max);
+            if bounded != dt && !same_physical_time(current_s + bounded, next_s) {
+                return Err(format!(
+                    "native FEM cannot reach physical event {next_s:e} s from {current_s:e} s within adaptive timestep bounds [{dt_min:e}, {dt_max:e}] s"
+                ));
+            }
+            dt = bounded;
         }
-        let bounded = dt.clamp(dt_min, dt_max);
-        if bounded != dt && !same_physical_time(current_s + bounded, next_s) {
-            return Err(format!(
-                "native FEM cannot reach physical event {next_s:e} s from {current_s:e} s within adaptive timestep bounds [{dt_min:e}, {dt_max:e}] s"
-            ));
-        }
-        dt = bounded;
     }
     let end_s = current_s + dt;
     if end_s <= current_s || (end_s > next_s && !same_physical_time(end_s, next_s)) {
@@ -427,6 +499,37 @@ mod tests {
         DriveActivationIR, FieldDriveKindIR, FieldSpatialProfileIR, FieldTargetIR,
         FieldTimeOriginIR, RegionalFieldDriveIR, StudyKindIR, TimeDependenceIR,
     };
+
+    #[test]
+    fn terminal_rk45_may_finish_with_a_subminimum_step() {
+        let bounds = Some((1.0e-15, 1.0e-15));
+        let end = 1.5e-15;
+        let events = [end];
+        let first = native_fem_physical_event_dt_with_terminal(
+            0.0, 1.0e-15, &events, bounds, Some(end),
+        ).unwrap();
+        assert_eq!(first, 1.0e-15);
+        let last = native_fem_physical_event_dt_with_terminal(
+            first, 1.0e-15, &events, bounds, Some(end),
+        ).unwrap();
+        assert!((first + last - end).abs() < 1.0e-30);
+        assert!(last < 1.0e-15);
+    }
+
+    #[test]
+    fn nonterminal_events_keep_adaptive_bounds() {
+        let bounds = Some((1.0e-15, 1.0e-15));
+        let events = [1.5e-15, 3.0e-15];
+        assert!(native_fem_physical_event_dt_with_terminal(
+            0.0, 1.0e-15, &events, bounds, Some(3.0e-15),
+        ).is_err());
+        assert!(native_fem_physical_event_dt_with_terminal(
+            1.0e-15, 0.5e-15, &events, bounds, Some(3.0e-15),
+        ).is_err());
+        assert!(native_fem_physical_event_dt(
+            1.0e-15, 0.5e-15, &[1.5e-15], bounds,
+        ).is_err());
+    }
 
     fn pulse(origin: FieldTimeOriginIR, activation: DriveActivationIR) -> RegionalFieldDriveIR {
         RegionalFieldDriveIR {

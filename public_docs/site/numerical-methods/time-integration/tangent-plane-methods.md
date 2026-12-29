@@ -30,7 +30,9 @@ At each active magnetic node $i \in \mathcal{A}$ with unit magnetization $\mu_i 
 P_i = I - \mu_i \mu_i^{\mathsf{T}}.
 ```
 
-Projecting the local effective magnetic field $H_{\mathrm{eff},i}$ onto $T_{\mu_i}\mathbb{S}^2$ isolates the negative tangent energy gradient $\mathbf{g}_i = -H_i^{\perp}$ on the sphere:
+$P_i$ removes the component of any vector parallel to $\mu_i$. The remaining vector lies in the two-dimensional tangent plane.
+
+Projecting the local effective magnetic field $H_{\mathrm{eff},i}$ onto $T_{\mu_i}\mathbb{S}^2$ gives the tangent component of the field $\mathbf{g}_i = -H_i^{\perp}$ on the sphere:
 
 ```{math}
 :label: eq-tangent-field
@@ -43,6 +45,8 @@ H_{\mathrm{eff},i} - \left(\mu_i \cdot H_{\mathrm{eff},i}\right)\mu_i
 -\mu_i \times \left(\mu_i \times H_{\mathrm{eff},i}\right).
 ```
 
+The negative double cross product is the same projection for a unit vector $\mu_i$. The negative of this projected field is the field-scaled energy gradient.
+
 In `run_tangent_plane_implicit_step` (`backends/fem/cpu/mfem/relaxation/tangent_plane_implicit.cpp`), each active node $i$ is equipped with an orthonormal tangent frame $(\mathbf{e}_{1,i}, \mathbf{e}_{2,i})$ spanning $T_{\mu_i}\mathbb{S}^2$. Writing the field-valued tangent search direction as $\mathbf{w}_i = w_{1,i}\mathbf{e}_{1,i} + w_{2,i}\mathbf{e}_{2,i}$ treats the stiff exchange stiffness $K_{\mathrm{ex},ij} = \int_{\Omega_m} A_{\mathrm{ex}}\nabla\phi_i\cdot\nabla\phi_j\,\mathrm{d}V$ implicitly against the $M_s$-weighted mass matrix $M_{ij} = \int_{\Omega_m} M_s\phi_i\phi_j\,\mathrm{d}V$ with dimensional exchange scaling $2\tau/\mu_0$ (`exchange_hessian_scale_from_step_m_per_a` in `backends/fem/src/relaxation_operator_units.hpp`):
 
 ```{math}
@@ -53,6 +57,8 @@ In `run_tangent_plane_implicit_step` (`backends/fem/cpu/mfem/relaxation/tangent_
 =
 \frac{\mu_i + \tau\,\mathbf{w}_i(\tau)}{\|\mu_i + \tau\,\mathbf{w}_i(\tau)\|_2},
 ```
+
+The mass and exchange operators couple the tangent unknowns across the mesh. The solve gives $\mathbf w_i$ at each node, and the second expression retracts the trial update to unit length.
 
 where the tangent-projected right-hand side is $r_{\perp} = -E_{\perp}^{\mathsf{T}} M \mathbf{g}$ (equivalently $+E_{\perp}^{\mathsf{T}} M H^{\perp}$). When local anisotropy, Zeeman, or other non-exchange operators are active, their tangent curvature contributions are assembled or applied matrix-free alongside $M_{\perp} + (2\tau/\mu_0) K_{\mathrm{ex},\perp}$. The retracted trial state $\mu^{\mathrm{trial}}(\tau)$ is accepted only when the certified direct-energy upper bound satisfies the Armijo descent condition; otherwise $\tau$ is halved and the pre-trial state is restored via `restore_previous_relaxation_state`.
 

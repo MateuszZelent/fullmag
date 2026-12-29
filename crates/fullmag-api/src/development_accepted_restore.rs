@@ -3239,7 +3239,7 @@ fn validate_bounded_text(value: &str, field: &str) -> Result<()> {
 
 /// Project only a validated terminal process observation. This does not infer
 /// an internal meshing/solver stage, create a success receipt, or release Start.
-fn restored_preparation_failure_snapshot(
+pub(crate) fn restored_preparation_failure_snapshot(
     failure: &Value,
 ) -> Result<crate::types::SimulationPreparationSnapshot> {
     use crate::types::{
@@ -3563,7 +3563,7 @@ pub(crate) fn build_accepted_snapshot(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use fullmag_application::{
         ProjectSnapshot, RequestedExecution, RequestedResourceBudget, StudyId, StudyReference,
@@ -3692,6 +3692,23 @@ mod tests {
                 }],
             })
             .unwrap();
+        commit_failed_preparation(&store, run_id, task_id);
+        (dir, store)
+    }
+
+    pub(crate) fn commit_failed_preparation(
+        store: &fullmag_session::SessionStore, run_id: &str, task_id: &str,
+    ) {
+        fail_preparation_attempt(store, run_id, task_id, 0);
+    }
+
+    pub(crate) fn fail_preparation_attempt(
+        store: &fullmag_session::SessionStore, run_id: &str, task_id: &str, sequence: u32,
+    ) {
+        let suffix = if sequence == 0 { "first" } else { "second" };
+        use chrono::Utc;
+        use fullmag_session::*;
+
         let budget = FmsResourceBudget {
             cpu_millis: 100,
             memory_bytes: 1024,
@@ -3707,17 +3724,19 @@ mod tests {
                 budget: budget.clone(),
             }],
         };
-        store.commit_preparation_resource_pool(0, &pool).unwrap();
+        if sequence == 0 {
+            store.commit_preparation_resource_pool(0, &pool).unwrap();
+        }
 
         let now = Utc::now();
-        let first_lease = FmsPreparationResourceLease {
+        let lease = FmsPreparationResourceLease {
             schema_version: FMS_PREPARATION_RESOURCE_LEASE_SCHEMA.into(),
             resource_id: "cpu-preparation-retry".into(),
             budget: budget.clone(),
             run_id: run_id.into(),
             task_id: task_id.into(),
-            preparation_attempt_id: "prep-attempt-r0-first".into(),
-            lease_token: "prep-lease-first".into(),
+            preparation_attempt_id: format!("prep-attempt-r{sequence}-{suffix}"),
+            lease_token: format!("prep-lease-{suffix}"),
             state: FmsResourceLeaseState::Active,
             acquired_at: now,
             heartbeat_at: now,
@@ -3730,37 +3749,37 @@ mod tests {
                 .try_commit_preparation_resource_lease_from_pool(
                     &pool.pool_id,
                     pool.generation,
-                    0,
-                    &first_lease,
+                    sequence,
+                    &lease,
                 )
                 .unwrap(),
             Some(PreparationResourceLeaseCommitDisposition::Acquired)
         );
         let launch = FmsPreparationProcessLaunch {
             schema_version: FMS_PREPARATION_PROCESS_LAUNCH_SCHEMA.into(),
-            launch_id: "prep-launch-first".into(),
+            launch_id: format!("prep-launch-{suffix}"),
             run_id: run_id.into(),
             task_id: task_id.into(),
-            preparation_attempt_id: first_lease.preparation_attempt_id.clone(),
-            resource_id: first_lease.resource_id.clone(),
-            lease_token: first_lease.lease_token.clone(),
+            preparation_attempt_id: lease.preparation_attempt_id.clone(),
+            resource_id: lease.resource_id.clone(),
+            lease_token: lease.lease_token.clone(),
             lease_heartbeat_sequence: 0,
             supervisor_process_id: 41,
-            supervisor_start_token: Some("supervisor-first".into()),
+            supervisor_start_token: Some(format!("supervisor-{suffix}")),
             created_at: now,
         };
         store.commit_preparation_process_launch(&launch).unwrap();
         let failed_exit = FmsPreparationProcessExitReceipt {
             schema_version: FMS_PREPARATION_PROCESS_EXIT_RECEIPT_SCHEMA.into(),
-            receipt_id: "prep-exit-first".into(),
+            receipt_id: format!("prep-exit-{suffix}"),
             run_id: run_id.into(),
             task_id: task_id.into(),
-            preparation_attempt_id: first_lease.preparation_attempt_id.clone(),
-            resource_id: first_lease.resource_id.clone(),
-            lease_token: first_lease.lease_token.clone(),
+            preparation_attempt_id: lease.preparation_attempt_id.clone(),
+            resource_id: lease.resource_id.clone(),
+            lease_token: lease.lease_token.clone(),
             lease_heartbeat_sequence: 0,
             process_id: 42,
-            process_start_token: Some("preparer-first".into()),
+            process_start_token: Some(format!("preparer-{suffix}")),
             status_success: false,
             exit_code: Some(1),
             timed_out: false,
@@ -3782,8 +3801,6 @@ mod tests {
                 .unwrap(),
             None
         );
-
-        (dir, store)
     }
 
     fn failure_inputs() -> std::collections::BTreeMap<String, (String, String)> {

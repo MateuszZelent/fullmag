@@ -1,9 +1,9 @@
 """FEM eigenmodes example with demag airbox.
 
-Computes the normal-mode spectrum of a small Permalloy box from a uniform
-equilibrium under a 50 mT applied field along x using the CPU FEM eigen
-baseline solver. Demag is enabled through a shared-domain Poisson-Robin airbox
-mesh, which is required by the FEM demag contract.
+Computes the normal modes of a small Permalloy box nearest a target frequency
+under a 50 mT applied field along x. The equilibrium is relaxed first, then the
+native CPU gyrotropic solver assembles static and dynamic demag on a
+shared-domain Poisson-Robin airbox mesh.
 
 Usage:
     fullmag examples/fem_eigenmodes.py --headless
@@ -16,11 +16,13 @@ import fullmag as fm
 
 N_MODES = 10
 APPLIED_B_T = (0.05, 0.0, 0.0)
+TARGET_FREQUENCY_HZ = 5.0e9
 
 
 study = fm.study("fem_eigenmodes")
 study.engine("fem")
 study.device("cpu", precision="double")
+study.mode("strict")
 study.universe(
     mode="auto",
     size=(180e-9, 120e-9, 80e-9),
@@ -43,12 +45,17 @@ study.b_ext(*APPLIED_B_T)
 study.save("spectrum")
 study.save("mode", indices=tuple(range(N_MODES)))
 
+study.stages.add_relax(algorithm="projected_gradient_bb", max_steps=20_000, tolT=1e-6)
 study.stages.add_eigenmodes(
     count=N_MODES,
-    target="lowest",
+    target="nearest",
+    target_frequency=TARGET_FREQUENCY_HZ,
+    operator="full_2x2",
     include_demag=True,
-    equilibrium_source="provided",
+    equilibrium_source="relax",
     normalization="unit_l2",
     damping_policy="ignore",
+    k_vector=(0.0, 0.0, 0.0),
     bc="free",
+    magnetostatic_bc="open_airbox_k0",
 )

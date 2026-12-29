@@ -17,10 +17,12 @@ source_of_truth: "current public authoring, ProblemIR lowering, mesh realization
 (thin-film-tetrahedral-problem-statement)=
 ## Problem statement
 
-The public `object.mesh.thin_film(...)` contract for thickness-aware tetrahedral meshing and its explicit strict-prism branch.
+`object.mesh.thin_film(...)` requests thickness-aware tetrahedral meshing. Its explicit prismatic option requests a separate strict-layer route.
 
 (thin-film-tetrahedral-governing-equations)=
 ## Governing equations
+
+Dividing film thickness $t$ by the requested count $N_t$ gives the nominal tetrahedral spacing through the thickness. The mesh need not contain exact planes at that spacing.
 
 ```{math}
 :label: eq-thin-film-tetrahedral-contract

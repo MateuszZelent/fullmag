@@ -37,21 +37,32 @@ class StopProfile(Enum):
         self.receipt_key = slug.replace("-", "_")
         self.owner_state = owner_state
 
-    def observe(self, control, backend, *, stopped=False):
+    def observe(self, control, backend, *, stopped=False, initial_writer=False):
         if self is StopProfile.SCHEDULER_TIMEOUT:
             from docker_volume_scheduler_timeout_probe import probe
+            if initial_writer:
+                return probe(control, backend, stopped=stopped, initial_writer=True)
             return probe(control, backend, stopped=stopped)
         return _probe(control, backend, stopped=stopped)
 
-    def verify_transition(self, before, after, image):
+    def verify_transition(self, before, after, image, *, initial_writer=False):
         if self is StopProfile.SCHEDULER_TIMEOUT:
             from docker_volume_scheduler_timeout_probe import validate_transition as verify
+            if initial_writer:
+                return verify(before, after, image, initial_writer=True)
         else:
             verify = validate_transition
         verify(before, after, image)
 
 
 def stop_profile(args):
+    resume = getattr(args, "initial_sample_writer_resume", None)
+    if resume is not None:
+        require(isinstance(resume, str) and TOKEN.fullmatch(resume)
+                and (getattr(args, "action", None) == "stop-scheduler-timeout-volume"
+                     or (getattr(args, "scheduler_timeout_stop", None) is not None
+                         and getattr(args, "scheduler_timeout_stop_sha256", None) is not None)),
+                "initial ledger writer variant requires an exact resume and pre-Ready stop")
     if (getattr(args, "action", None) == "stop-scheduler-timeout-volume"
             or getattr(args, "scheduler_timeout_stop", None) is not None
             or getattr(args, "scheduler_timeout_stop_sha256", None) is not None):
@@ -288,10 +299,13 @@ def _read(control, relative, *, optional=False):
 
 
 def _scope(control, args, selected):
-    return {"compose_project": control.project, "control_volume": control.volume,
+    scope = {"compose_project": control.project, "control_volume": control.volume,
             "control_namespace": control.namespace, "namespace_registry_sha256": control.namespace_registry_sha256,
             "source_root": str(selected), "development_attempt": args.attempt, "config_sha256": args.config_sha256,
             "frontend_port": args.port}
+    if getattr(args, "initial_sample_writer_resume", None) is not None:
+        scope["initial_sample_writer_resume"] = args.initial_sample_writer_resume
+    return scope
 
 
 def _development(control, args, selected):
@@ -322,6 +336,12 @@ def _development(control, args, selected):
     if stop_profile(args) is StopProfile.SCHEDULER_TIMEOUT:
         from docker_volume_scheduler_timeout_stop import development_records
         records = development_records(control, selected, root, previous, document, process)
+        resume = getattr(args, "initial_sample_writer_resume", None)
+        if resume is not None:
+            from docker_volume_scheduler_timeout_stop import frontend_resume
+            records["initial_writer_resume"] = frontend_resume(
+                control, resume, previous, sidecar, records["readiness_failure_sha256"])
+            previous = dict(previous, frontend_started_at=records["initial_writer_resume"]["frontend_started_at"])
     else:
         process_contract(process)
     for role in ("backend", "frontend"):
@@ -401,7 +421,7 @@ def _plan(control, args, selected, operation):
                 and all(row.get("RestartCount") == 0 and row["State"].get("Status") == "running"
                         and not any(row["State"].get(flag) for flag in ("Dead", "Paused", "Restarting"))
                         for row in actual.values()), "service restarted, is paused, or enables startup activation")
-    guest = profile.observe(control, actual["backend"])
+    guest = profile.observe(control, actual["backend"], initial_writer="initial_writer_resume" in records)
     require(guest["process_sha256"] == records["process_failure_sha256"], "live failure differs from development sidecar")
     if profile is StopProfile.SCHEDULER_TIMEOUT:
         import docker_volume_scheduler_timeout_probe as probe_module
@@ -490,8 +510,9 @@ def stop(args):
                 require(service_pin(row) == plan["services"][role] and state.get("Running") is False
                         and state.get("Pid") == 0 and state.get("OOMKilled") is False and type(state.get("ExitCode")) is int
                         and state["ExitCode"] == (1 if role == "backend" else 0), "stopped incarnation/exit differs")
-            after = profile.observe(control, stopped["backend"], stopped=True)
-            profile.verify_transition(plan["guest"], after, plan["image_id"])
+            initial_writer = getattr(args, "initial_sample_writer_resume", None) is not None
+            after = profile.observe(control, stopped["backend"], stopped=True, initial_writer=initial_writer)
+            profile.verify_transition(plan["guest"], after, plan["image_id"], initial_writer=initial_writer)
             control.write(operation["root"] + "/after.json", after)
             control.write(operation["root"] + "/stopped-services.json", stopped)
             operation["receipt"][profile.receipt_key + "_stopped"] = True
@@ -610,7 +631,8 @@ def _validate_stopped_evidence(control, root, stop, plan, actual, profile):
     require(sha(after_raw) == stop.get("after_sha256") and sha(stopped_raw) == stop.get("stopped_services_sha256"),
             "post-stop proof CAS differs")
     after, stopped = decode(after_raw), decode(stopped_raw)
-    profile.verify_transition(plan["guest"], after, plan["image_id"])
+    initial_writer = "initial_sample_writer_resume" in plan["scope"]
+    profile.verify_transition(plan["guest"], after, plan["image_id"], initial_writer=initial_writer)
     require(set(stopped) == set(actual) == {"backend", "frontend"}, "fresh service set differs")
     for role, now in actual.items():
         require(service_pin(now) == service_pin(stopped[role]) == plan["services"][role]
@@ -623,4 +645,5 @@ def _validate_stopped_evidence(control, root, stop, plan, actual, profile):
                     and state.get("FinishedAt") == stopped[role]["State"].get("FinishedAt")
                     and not any(state.get(flag) for flag in ("Dead", "Paused", "Restarting")),
                     "stopped scheduler service was restarted or changed")
-    require(profile.observe(control, actual["backend"], stopped=True) == after, "current namespace differs from stop")
+    require(profile.observe(control, actual["backend"], stopped=True, initial_writer=initial_writer) == after,
+            "current namespace differs from stop")

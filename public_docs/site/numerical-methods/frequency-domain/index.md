@@ -11,7 +11,7 @@ source_of_truth: response-solver, floquet-response, nonlinear-frequency-response
 (numerical-methods-frequency-domain-index)=
 # Frequency-domain methods
 
-Frequency-domain methods solve for oscillations at selected frequencies. The right method depends on whether the response is small, nonlinear and driven, or coupled to elastic motion.
+Frequency-domain methods solve for oscillations at selected frequencies. The choice depends on the amplitude of the response, whether an external field drives it, and whether elastic motion couples to it.
 
 | Method | Use it to |
 | --- | --- |
@@ -28,7 +28,7 @@ The linear solver evaluates a complex response around an equilibrium. The FEM CP
 
 ## Nonlinear and coupled eigenproblems
 
-The nonlinear response solver evaluates the full LLG equation with damping and an RF field. The magnetoelastic NEP couples magnetic perturbations to elastic displacement. Both currently resolve to FEM CPU in FP64 and reject unsupported devices without fallback.
+The nonlinear response solver evaluates the full LLG equation with damping and an RF field. The magnetoelastic NEP couples magnetic perturbations to elastic displacement. The dispersive eigenproblem uses FEM CPU in FP64. Selected nonlinear driven cases also support FEM GPU in FP64. The individual pages describe the supported scopes.
 
 ## Related pages
 

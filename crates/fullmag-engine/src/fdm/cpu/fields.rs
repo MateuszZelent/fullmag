@@ -6,7 +6,7 @@
 use crate::fdm::cpu::fft::{combine_fields_4, zero_vectors};
 use crate::fdm::cpu::fft_backend::FdmFftBackend;
 use crate::fdm::cpu::soa_par::soa_fill;
-use crate::fdm::shared::terms::TimeEvaluationSide;
+use crate::fdm::shared::terms::{FieldTime, TimeEvaluationSide};
 #[cfg(test)]
 use crate::fdm::shared::types::AxisBoundary;
 use crate::telemetry::{sections, StepTelemetry};
@@ -406,7 +406,8 @@ mod spatial_ms_anisotropy_tests {
     }
 }
 
-fn oersted_envelope_at_time(cfg: &OerstedCylinderConfig, time_seconds: f64) -> f64 {
+fn oersted_envelope_at_time(cfg: &OerstedCylinderConfig, at: FieldTime) -> f64 {
+    let time_seconds = at.seconds;
     match cfg.time_dep_kind {
         0 => 1.0,
         1 => {
@@ -414,13 +415,7 @@ fn oersted_envelope_at_time(cfg: &OerstedCylinderConfig, time_seconds: f64) -> f
                 .sin()
                 + cfg.time_dep_offset
         }
-        2 => {
-            if time_seconds >= cfg.time_dep_t_on && time_seconds < cfg.time_dep_t_off {
-                1.0
-            } else {
-                0.0
-            }
-        }
+        2 => at.pulse(cfg.time_dep_t_on, cfg.time_dep_t_off),
         _ => 0.0,
     }
 }
@@ -488,9 +483,6 @@ impl ExchangeLlgProblem {
         }
         if self.a_field.is_some() {
             return Some("spatial_exchange_stiffness");
-        }
-        if self.alpha_field.is_some() {
-            return Some("spatial_damping");
         }
         if self.exchange_faces.is_some() {
             return Some("exchange_faces");
@@ -573,14 +565,14 @@ impl ExchangeLlgProblem {
     pub(crate) fn oersted_field_add_into_soa_at_time(
         &self,
         h_eff: &mut VectorFieldSoA,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) {
         let oe = match self.terms.oersted_cylinder {
             Some(ref cfg) => cfg,
             None => return,
         };
 
-        let envelope = oersted_envelope_at_time(oe, time_seconds);
+        let envelope = oersted_envelope_at_time(oe, time_seconds.into());
 
         let current = oe.current * envelope;
         if current == 0.0 {
@@ -684,7 +676,7 @@ impl ExchangeLlgProblem {
         magnetization: &VectorFieldSoA,
         ws: &mut FftWorkspace,
         h_eff: &mut VectorFieldSoA,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) {
         self.effective_field_into_soa_fft_backend_at_time(magnetization, ws, h_eff, time_seconds);
     }
@@ -704,8 +696,9 @@ impl ExchangeLlgProblem {
         magnetization: &VectorFieldSoA,
         fft_backend: &mut dyn FdmFftBackend,
         h_eff: &mut VectorFieldSoA,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) {
+        let time_seconds = time_seconds.into();
         h_eff.fill_zero();
 
         if self.terms.exchange {
@@ -1152,13 +1145,13 @@ impl ExchangeLlgProblem {
         field
     }
 
-    pub(crate) fn oersted_field_add_into_at_time(&self, h_eff: &mut [Vector3], time_seconds: f64) {
+    pub(crate) fn oersted_field_add_into_at_time(&self, h_eff: &mut [Vector3], time_seconds: impl Into<FieldTime>) {
         let oe = match self.terms.oersted_cylinder {
             Some(ref cfg) => cfg,
             None => return,
         };
 
-        let envelope = oersted_envelope_at_time(oe, time_seconds);
+        let envelope = oersted_envelope_at_time(oe, time_seconds.into());
 
         let current = oe.current * envelope;
         if current == 0.0 {
@@ -1262,8 +1255,9 @@ impl ExchangeLlgProblem {
         magnetization: &[Vector3],
         ws: &mut FftWorkspace,
         h_eff: &mut [Vector3],
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) {
+        let time_seconds = time_seconds.into();
         for h in h_eff.iter_mut() {
             *h = [0.0, 0.0, 0.0];
         }
@@ -2314,6 +2308,73 @@ mod stt_tests {
         let measured_ratio = strong_field[0][0] / weak_field[0][0];
         let expected_ratio = (0.5_f64 / 0.2_f64).sqrt();
         check_close(measured_ratio, expected_ratio, expected_ratio * 1e-12);
+    }
+
+    #[test]
+    fn spatial_damping_only_keeps_soa_and_matches_aos_fields_and_rhs() {
+        let mut problem = ExchangeLlgProblem::with_terms_and_mask(
+            GridShape::new(3, 1, 1).unwrap(),
+            CellSize::new(1.0e-9, 1.0e-9, 1.0e-9).unwrap(),
+            MaterialParameters::new(800.0e3, 13.0e-12, 0.2).unwrap(),
+            LlgConfig::default(),
+            EffectiveFieldTerms {
+                exchange: false, demag: false, external_field: Some([0.0, 0.0, 2.0e5]),
+                ..Default::default()
+            },
+            Some(vec![true, true, false]),
+        ).unwrap().with_spatial_fields(None, None, Some(vec![0.05, 0.8, 0.4])).unwrap();
+        assert!(problem.soa_fast_path_supported());
+        problem.terms.slonczewski_stt = Some(crate::SlonczewskiSttConfig {
+            formula: crate::SlonczewskiFormula::FullmagV2,
+            current_density_magnitude: 7.0e11,
+            spin_polarization_axis: [0.0, 0.0, 1.0],
+            lambda: 1.7,
+            epsilon_prime: 0.13,
+            degree: 0.6,
+            thickness: 1.5e-9,
+            current_sign: 1.0,
+            active_mask: Some(vec![true, true, false]),
+        });
+        problem.terms.sot = Some(crate::SotConfig {
+            formula: crate::SotFormula::FullmagV1,
+            current_density: -4.0e11,
+            xi_dl: 0.1,
+            xi_fl: 0.02,
+            sigma: [0.0, 1.0, 0.0],
+            thickness: 1.5e-9,
+            active_mask: Some(vec![true, false, false]),
+            envelope: None,
+        });
+        problem.temperature = 300.0;
+        problem.thermal_dt = 2.5e-13;
+        problem.thermal_seed = 91;
+        problem.restore_thermal_step(7);
+        let m = vec![[0.6, 0.8, 0.0], [0.0, 0.6, 0.8], [1.0, 0.0, 0.0]];
+        let mut ws = problem.create_workspace();
+        let mut h_aos = vec![[0.0; 3]; 3];
+        problem.effective_field_into_ws(&m, &mut ws, &mut h_aos);
+        let mut h_soa = VectorFieldSoA::zeros(3);
+        let m_soa = VectorFieldSoA::from_aos(&m);
+        problem.effective_field_into_soa_ws(&m_soa, &mut ws, &mut h_soa);
+        let mut rhs_aos = vec![[0.0; 3]; 3];
+        let mut rhs_soa = VectorFieldSoA::zeros(3);
+        problem.llg_rhs_from_fields_with_direct_torques_into(&m, &h_aos, &mut rhs_aos);
+        problem.llg_rhs_soa_into(&m_soa, &h_soa, &mut rhs_soa);
+        for (label, a, b) in [
+            ("field", h_aos, h_soa.gather_to_aos()),
+            ("rhs", rhs_aos, rhs_soa.gather_to_aos()),
+        ] {
+            for i in 0..3 {
+                for c in 0..3 {
+                    let tol = 1.0e-12 * a[i][c].abs().max(1.0);
+                    assert!((a[i][c] - b[i][c]).abs() <= tol, "{label} {i}/{c}");
+                }
+            }
+        }
+        let mut excluded = problem.with_spatial_fields(Some(vec![800.0e3; 3]), None, None).unwrap();
+        assert_eq!(excluded.soa_fast_path_rejection_reason(), Some("spatial_saturation_magnetisation"));
+        excluded = excluded.with_spatial_fields(None, Some(vec![13.0e-12; 3]), None).unwrap();
+        assert_eq!(excluded.soa_fast_path_rejection_reason(), Some("spatial_exchange_stiffness"));
     }
 
     #[test]

@@ -505,6 +505,16 @@ at accepted steps divisible by $k$ (including step zero of a fresh run) and at t
 example, an autosave interval of two steps ending at step five records
 $0,2,4,5$. Both streams use the same compact mechanical node map for displacement.
 
+For magnetoelastic time evolution the period is measured on the accepted
+physical clock. This includes prescribed deformation and quasistatic mechanics.
+The absolute tolerance for output cannot exceed one billionth of the period
+and is further limited to 64 times the FP64 machine epsilon times the clock
+scale, as in {eq}`eq-fdm-coupled-clock`. A partial final step records the
+terminal field without advancing an unreached periodic deadline. The regular
+field series and periodic stage autosave can therefore have different lengths.
+When a frame mixes native Zarr arrays with JSON snapshots, publish the sample
+index and Zarr shapes before making the frame visible.
+
 - **Requested intent and resolved execution:** Explicit `mechanical_solver = "direct"` fails closed
   when `cuDSS` VRAM preflight exceeds $B = \min(M_{\text{free}} - \max(512\,\text{MiB}, M_{\text{total}}/20), B_{\text{cap}})$,
   whereas `mechanical_solver = "auto"` resolves either `cudss_direct` or `ceed_hypre_pcg_amg` and
@@ -587,6 +597,11 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 (fem-mel-validation)=
 ## 10. Validation
 
+- **Short-step sampling check.** Use a fixed Heun step of $10^{-22}$ s
+  and a sampling period twice as long. At $2.5$ steps the accepted count
+  is three. The regular field series contains the initial, second and final
+  samples. The periodic table and stage field arrays end at step two.
+  Read the field array shape and timestamps as well as the payload.
 - **Prism6 rank & quadrature check:** Single affine `Prism6` with `MITC6/ANS + EAS-1` has exact
   stiffness rank `12` (nullity `6`) and torsion energy `1/36`; `6 × 2 = 12`-point quadrature
   integrates $L_1^3$ to `0.05` within $10^{-15}$ (eliminating the $11/216$ error).
@@ -644,6 +659,9 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
+| `crates/fullmag-runner/src/dispatch.rs` | `record_native_fem_initial_field_snapshots` | Consume only the initial field deadline at stage start. | `implemented` |
+| `crates/fullmag-runner/src/fem/relax/llg_overdamped.rs` | `execute_llg_overdamped_with_vortex` | Sample magnetoelastic LLG fields at accepted times. | `implemented` |
+| `crates/fullmag-runner/src/artifact_pipeline.rs` | `flush_if_due` | Publish native array metadata before the frame index. | `implemented` |
 | `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp` | `compute_magnetoelastic_field` | Mode 1 FEM CPU prescribed-strain evaluator with Voigt engineering-shear conversion. | `implemented` |
 | `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu` | `fullmag_cuda_magnetoelastic_field_energy_blocks` | Mode 1 FEM GPU prescribed-strain CUDA kernel launcher. | `implemented` |
 | `backends/fem/core/fem_mesh.cpp` | `validate_supported_physics_topology` | Distinguishes elastic material markers from magnetic body ownership when the magnetic subdomain is empty. | `implemented` |

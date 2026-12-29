@@ -25,7 +25,7 @@ forced linearized LLG problem determines the complex steady-state response ampli
 $\widehat{\mathbf m}(\mathbf x, \omega) \in T_{\mathbf m_0(\mathbf x)}S^2$ at each angular frequency
 $\omega = 2\pi f > 0$, together with derived dynamic susceptibility and power-absorption spectra.
 Accepted native FEM frequency-response sweeps run end-to-end with bounded artifact publication
-([`collect_publish_accepted_frequency_response_artifacts`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs#L279)).
+([`collect_publish_accepted_frequency_response_artifacts`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs#L346)).
 
 (response-solver-governing-equations)=
 ## 2. Governing equations
@@ -42,6 +42,8 @@ external drive field are represented in the $\mathrm e^{-\mathrm i\omega t}$ pha
 \mathbf h_{\mathrm{ext}}(\mathbf x, t) = \operatorname{Re}\!\left\{\widehat{\mathbf h}_{\mathrm{ext}}(\mathbf x)\,\mathrm e^{-\mathrm i\omega t}\right\}.
 ```
 
+The hat denotes a complex amplitude and the real part gives the physical time-dependent field. The chosen phase convention makes a time derivative multiply the amplitude by $-\mathrm i\omega$.
+
 Projecting onto the local orthonormal tangent basis $(\mathbf e_1(\mathbf x), \mathbf e_2(\mathbf x))$
 yields the shifted complex linear system at each frequency sample $\omega$:
 
@@ -56,11 +58,16 @@ yields the shifted complex linear system at each frequency sample $\omega$:
 \widehat{\mathbf b}(\omega) = \mathsf C\,\widehat{\mathbf h}_{\mathrm{ext}}.
 ```
 
-In the canonical rate-operator normalization (`LinearizedDynamicPencil`), $\mathsf K = L = \gamma_0 J A_{\mathrm{tot}}$
-(in $\mathrm{s^{-1}}$), $\mathsf G = B_\alpha = I - \alpha_{\mathrm{eff}}J$ (dimensionless, $1$),
-$\mathsf A(\omega)$ has unit $\mathrm{s^{-1}}$, and the drive coupling operator $\mathsf C = \gamma_0 J T^\top$
-(in $\mathrm{m\,A^{-1}\,s^{-1}}$) maps $\widehat{\mathbf h}_{\mathrm{ext}}$ (in $\mathrm{A\,m^{-1}}$)
-to $\widehat{\mathbf b}$ (in $\mathrm{s^{-1}}$). Once $\widehat{\mathbf q} = [\widehat q_1, \widehat q_2]^\top$
+Each frequency gives a linear solve for the tangent amplitudes $\widehat{\mathbf q}$. The shifted operator combines the stiffness and the time-derivative term, while $\widehat{\mathbf b}$ contains the projected drive.
+
+In the canonical rate normalization (`LinearizedDynamicPencil`),
+$\mathsf K=-L$ and $\mathsf G=B_\alpha$ for the time convention shown here. The native
+pencil evaluates the phase-dependent term minus $L$, so the sign of the stiffness
+in $\mathsf A(\omega)$ follows this definition. The operators $L$ and $B_\alpha$ are
+defined in {doc}`../eigensolvers/linearized-llg`. The drive operator $\mathsf C$
+maps the applied field in $\mathrm{A\,m^{-1}}$ to the right-hand side in
+$\mathrm{s^{-1}}$. The rate operator $\mathsf A(\omega)$ has unit $\mathrm{s^{-1}}$.
+Once $\widehat{\mathbf q} = [\widehat q_1, \widehat q_2]^\top$
 is obtained, the three-component Cartesian perturbation is reconstructed via:
 
 ```{math}
@@ -72,12 +79,14 @@ is obtained, the three-component Cartesian perturbation is reconstructed via:
 \mathbf m_0(\mathbf x)\cdot\widehat{\mathbf m}(\mathbf x) = 0.
 ```
 
+The two tangent amplitudes reconstruct a Cartesian vector perpendicular to the equilibrium magnetization at each point.
+
 ### 2.2 Coupled augmented system and GPU `cuDSS` direct sparse solver
 
-On FEM GPU (`solver_method="auto"` or `"gpu_sparse_direct"`), [`solve_driven_response_gpu_cudss`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/driven_response_cudss.cpp#L1301)
+On FEM GPU (`solver_method="auto"` or `"gpu_sparse_direct"`), [`solve_driven_response_gpu_cudss`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/gpu/frequency_domain/driven_response_cudss.cpp#L1622)
 avoids nested Krylov iterations by assembling the coupled magnetic-tangent and magnetostatic
 scalar-potential CSR system $Z_{\mathrm{aug}}(\omega)$ once from one-time exported Poisson sparse
-blocks ([`export_demag_poisson_sparse_blocks`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/demag_poisson_sparse_export.cpp#L294)):
+blocks ([`export_demag_poisson_sparse_blocks`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/cpu/mfem/interactions/demag_poisson_sparse_export.cpp#L294)):
 
 - **Exact 2×2 geometric block pre-scaling + 6-pass Ruiz equilibration:** Off-diagonal blocks in
   open-airbox P2 meshes span up to $10^{25}$ in magnitude ($O(10^{13})$ vs $O(10^{-12})$) alongside
@@ -91,9 +100,9 @@ blocks ([`export_demag_poisson_sparse_blocks`](https://github.com/MateuszZelent/
   `CUDSS_PHASE_ANALYSIS` executes strictly once per sweep (`symbolic_analysis_count == 1`). After
   post-analysis VRAM budget preflight (`FULLMAG_FEM_DRIVEN_CUDSS_BUDGET_BYTES` /
   `FULLMAG_FEM_DRIVEN_CUDSS_MAX_VRAM_MIB`), each frequency point updates only those
-  $4 N_{m,\mathrm{eff}}$ entries in place on GPU via [`launch_driven_response_update_omega_entries`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L289)
+  $4 N_{m,\mathrm{eff}}$ entries in place on GPU via [`launch_driven_response_update_omega_entries`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L289)
   (zero CSR H2D recopy), runs general complex FP64 LU (`CUDA_C_64F`), and certifies both unscaled
-  magnetic and Poisson residuals on GPU via [`launch_driven_response_unscaled_residual_cert`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L321).
+  magnetic and Poisson residuals on GPU via [`launch_driven_response_unscaled_residual_cert`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L321).
 
 ### 2.3 Dynamic susceptibility and cycle-averaged absorbed power
 
@@ -118,6 +127,8 @@ M_s\,\widehat{\mathbf m}(\omega)
 \widehat{\boldsymbol\chi}_m(\omega)\,\widehat{\mathbf h}_{\mathrm{ext}}(\omega).
 ```
 
+The reduced susceptibility relates the dimensionless magnetization change to the applied field. Multiplication by $M_s$ gives the physical magnetization response.
+
 In the current v1 dense sweep writer (`field_driven_response_point`), the scalar drive-projected
 reduced susceptibility is evaluated as:
 
@@ -128,7 +139,10 @@ reduced susceptibility is evaluated as:
 \frac{\widehat{\mathbf h}_{\mathrm{ext}}^H\widehat{\mathbf m}(\omega)}{\widehat{\mathbf h}_{\mathrm{ext}}^H\widehat{\mathbf h}_{\mathrm{ext}}}.
 ```
 
-The cycle-averaged absorbed magnetic power density (in $\mathrm{W\,m^{-3}}$) is:
+This scalar projects the response onto the drive direction. It is defined for a nonzero drive. The superscript $H$ denotes the conjugate transpose.
+
+For a local physical magnetization and field, the cycle-averaged absorbed magnetic power density
+(in $\mathrm{W\,m^{-3}}$) under the stated $e^{-\mathrm i\omega t}$ convention is:
 
 ```{math}
 :label: eq-numerical-frequency-response-absorbed-power
@@ -136,6 +150,12 @@ p_{\mathrm{abs}}(\omega)
 =
 \frac{1}{2}\mu_0\omega\,\operatorname{Im}\!\left\{\widehat{\mathbf h}_{\mathrm{ext}}^H\widehat{\mathbf M}(\omega)\right\}.
 ```
+
+The imaginary part measures the out-of-phase response. Reversing the time convention changes the sign in the power formula. Check `absorbed_power_density_provenance` for every point before comparing spectra.
+
+- For `volume_averaged_absorbed_power_density`, the native solver uses the applied field in A/m, the saturation magnetization and magnetic lumped-mass weights. The result is a volume average in $\mathrm{W\,m^{-3}}$.
+- For `physical_absorbed_power_density`, the solver uses the local tangent RF field and the recorded phase convention. Check `spatial_reduction` and `volume_weighted`. A uniform average over nodes can bias a comparison between meshes with different local refinement.
+- For `drive_projected_absorption_proxy`, `physical_power_density=false`. The reduction averages tangent degrees of freedom. Keep the recorded proxy units even if the saturation magnetization was included.
 
 ### 2.4 Unpreconditioned true residual gate
 
@@ -154,6 +174,8 @@ unpreconditioned unscaled residual of the original shifted operator $\mathsf A(\
 \frac{\lVert\mathbf r(\omega)\rVert_2}{\max\!\bigl(\lVert\widehat{\mathbf b}(\omega)\rVert_2,\, b_{\mathrm{scale}}\bigr)}.
 ```
 
+The denominator uses the drive norm unless it is smaller than the absolute scale $b_{\mathrm{scale}}$. This floor prevents division by a vanishing right-hand side.
+
 On GPU `cuDSS`, `launch_driven_response_unscaled_residual_cert` independently evaluates both the
 magnetic residual $\rho_q$ and the Poisson residual $\rho_\phi$ (using a scale-aware roundoff floor
 for divergence-free modes) via Blue/LAPACK scaled multi-block reductions in one scalar D2H readback.
@@ -170,13 +192,13 @@ for divergence-free modes) via Blue/LAPACK scaled multi-block reductions in one 
 | $M_s$ | saturation magnetization | $\mathrm{A\,m^{-1}}$ |
 | $\widehat{\mathbf h}_{\mathrm{ext}}$ | complex harmonic excitation-field amplitude | $\mathrm{A\,m^{-1}}$ |
 | $\mathsf A(\omega)$ | shifted complex tangent response operator $\mathsf K - \mathrm i\omega\mathsf G$ (rate normalization) | $\mathrm{s^{-1}}$ |
-| $\mathsf K$ | tangent rate-stiffness dynamic matrix (or $\mathrm{J}$ in energy-Hessian form) | $\mathrm{s^{-1}}$ |
+| $\mathsf K$ | negative of the canonical rate operator $L$ for the stated time convention (or $\mathrm{J}$ in energy-Hessian form) | $\mathrm{s^{-1}}$ |
 | $\mathsf G$ | damping-modified tangent metric $I - \alpha_{\mathrm{eff}}J$ (or $\mathrm{J\,s}$ in energy-Hessian form) | $1$ |
 | $\omega$ | angular drive frequency $2\pi f$ | $\mathrm{rad\,s^{-1}}$ |
 | $t$ | time | $\mathrm{s}$ |
 | $\widehat{\mathbf q}$ | complex tangent-coordinate response vector | $1$ |
 | $\widehat{\mathbf b}$ | assembled harmonic drive right-hand side vector (rate normalization) | $\mathrm{s^{-1}}$ |
-| $\mathsf C$ | gyromagnetic tangent drive-coupling operator $\gamma_0 J T^\top$ | $\mathrm{m\,A^{-1}\,s^{-1}}$ |
+| $\mathsf C$ | assembled tangent drive-coupling operator | $\mathrm{m\,A^{-1}\,s^{-1}}$ |
 | $\mathbf e_1$ | first local orthonormal tangent basis vector | $1$ |
 | $\mathbf e_2$ | second local orthonormal tangent basis vector | $1$ |
 | $\widehat{\boldsymbol\chi}_M$ | physical Polder susceptibility tensor ($\widehat{\mathbf M}$ per $\widehat{\mathbf h}_{\mathrm{ext}}$) | $1$ |
@@ -204,7 +226,9 @@ for divergence-free modes) via Blue/LAPACK scaled multi-block reductions in one 
     `periodic_airbox_k0` sweeps; it fails closed on CPU, on nonzero-$\mathbf k$ Floquet boundaries,
     on Fredkin–Koehler FEM/BEM demag, or when the post-analysis VRAM estimate exceeds budget.
   - `"gpu_operator_host_krylov"` requires GPU; `"schur_reduced"` requires `periodic_airbox_k0` or
-    `floquet_airbox`; `"dense_reference"` requires non-periodic CPU validation.
+    `floquet_airbox`.
+  - Explicit selection of `"dense_reference"` is always rejected: the runner has no dense assembly
+    of the linearized LLG operator.
   - Explicit selection of `"cpu_sparse_direct"`, `"full_coupled_field_split"`, `"modal_reduced"`, or
     `"gpu_device_krylov"` fails closed until runtime qualification for those routes is enabled.
 
@@ -278,11 +302,143 @@ study.stages.add_frequency_response(
 | `bc` | `str \| dict[str, object]` | `free` | $1$ | raw string allow-list; PeriodicBC/FloquetBC require nonempty pair_ids; raw dict checks only accepted kind and does not validate required fields | dynamic-magnetization boundary | FEM; malformed raw dict may survive authoring and fail later | `raw free/pinned/periodic/floquet/surface_anisotropy string unchanged; PeriodicBC -> {"kind":"periodic","pair_ids":[...]}; FloquetBC -> {"kind":"floquet","pair_ids":[...],"phase_convention": value}; raw dict -> unchanged after kind-only check` |
 | `magnetostatic_bc` | `str` | `open` | $1$ | one of open, periodic_airbox_k0, floquet_airbox | dynamic magnetostatic closure | FEM | `magnetostatic_bc` |
 | `solver_method` | `str \| None` | `None` | $1$ | one of auto, dense_reference, cpu_sparse_direct, full_coupled_field_split, schur_reduced, modal_reduced, gpu_operator_host_krylov, gpu_device_krylov, gpu_sparse_direct | requested algebraic route (`gpu_sparse_direct` selects GPU cuDSS; omission/auto resolves automatically) | FEM CPU/GPU (`gpu_sparse_direct` GPU non-Floquet only) | `solver_policy.method` |
-| `solver_preconditioner` | `str \| None` | `None` | $1$ | one of auto, graph_demag_coarse, demag_coarse, block_jacobi, none | requested Krylov preconditioner (unused under `gpu_sparse_direct_cudss`) | FEM bounded | `solver_policy.preconditioner` |
+| `solver_preconditioner` | `str \| None` | `None` | $1$ | one of auto, graph_demag_coarse, demag_coarse, block_jacobi, none, bernstein_two_level, bernstein_poisson, bernstein_poisson_ras, bernstein_poisson_fp32 (FEM CPU for Bernstein, oneMKL for RAS and FP32 factors) | requested Krylov preconditioner (unused under `gpu_sparse_direct_cudss`) | FEM bounded | `solver_policy.preconditioner` |
+| `solver_preconditioner_workspace_bytes` | `int \| None` | `None` | B | Integer 1 to 68719476736 bytes for a coupled Poisson correction | Additional correction memory limit, default 5 GiB | FEM CPU double | `solver_policy.preconditioner_workspace_bytes` |
 | `solver_rtol` | `float \| None` | `None` | $1$ | finite and positive | relative algebraic tolerance (defaults to $10^{-10}$ for `cuDSS` certification) | FEM | `solver_policy.rtol` |
 | `solver_max_iterations` | `int \| None` | `None` | $1$ | positive integer; Boolean rejected | iteration ceiling | FEM iterative lanes | `solver_policy.max_iterations` |
 | `solver_restart_iterations` | `int \| None` | `None` | $1$ | positive integer; at most solver_max_iterations when both are supplied | restarted-GMRES subspace length | FEM iterative lanes | `solver_policy.restart_iterations` |
 | `MAX_ITERATIONS` | `int \| None` | `None` | $1$ | compatibility alias; conflicts with a different solver_max_iterations value | legacy spelling of the iteration ceiling | FEM iterative lanes | `solver_policy.max_iterations` |
+
+### Choose a correction for a P2 response
+
+Choose **Study → Execution → Geometry order → Quadratic** and
+**Magnetization order → P2**. Build a conforming magnetic mesh and
+airbox. Relax the state on that same geometry. In **Frequency Response**
+select **Preconditioner → Bernstein P2/P1 (FEM CPU)**. The equivalent
+Python stage keyword is `solver_preconditioner="bernstein_two_level"`.
+The request is stored in `solver_policy.preconditioner`. Omitting the
+keyword preserves the existing policy.
+
+This experimental option applies to a single positive frequency with
+solver method **Auto**, CPU double precision, free exchange boundaries,
+a constant bias field, uniform excitation and an open Poisson demagnetizing
+field. Use one magnetic material. Periodicity, anisotropy, DMI, mechanical
+coupling and GPU execution are outside this scope. Unsupported requests
+stop before accepting a solution.
+
+The right preconditioner combines a local correction with a correction
+on the P1 tangent space. GMRES checks the residual of the full P2
+operator. Keep the original residual target when comparing runs.
+To include the dynamic scalar potential in the correction, select
+**Bernstein P2/P1 + Poisson (FEM CPU)** or set
+`solver_preconditioner="bernstein_poisson"` on the same stage.
+This experimental variant solves overlapping local systems on each
+magnetic vertex and its incident edges. The coarse correction also
+includes the potential in air. The two options use the same physical
+operator. The coupled variant needs additional memory for the sparse
+matrices and local factors. It rejects a missing or inconsistent
+Poisson operator and does not change the solver on failure.
+
+### Use restricted additive Schwarz (RAS)
+
+For the same single-frequency problem, choose
+**Bernstein + Poisson RAS (FEM CPU, oneMKL)** or set
+`solver_preconditioner="bernstein_poisson_ras"`. Keep the **solver method**
+on **Auto**. Automatic preconditioner selection never enables RAS.
+Use a single uniform magnetic body on the shared quadratic mesh.
+
+The experimental correction uses the same coupled P2 magnetic and
+Poisson operator as `bernstein_poisson`. Recursive median splits along
+the widest coordinate produce disjoint cores of up to 400 magnetic
+coefficients. One layer of adjacent magnetic elements adds overlap.
+Adjacency includes a shared P2 edge midpoint. Each local system includes
+both tangent components and the free potential coefficients on adjacent
+elements in the magnet and air. Fixed potential nodes still determine
+adjacency. One pass of local solves returns only the magnetic components
+of each core, so every pair contributes once. GMRES recomputes the
+residual with the full physical operator.
+
+The default 5 GiB correction budget includes the mixed matrix, working arrays
+and oneMKL factor estimates. Half of the remaining space after the arrays
+is reserved for one local solve. The other half holds reusable LU factors.
+If some factors do not fit, each application reconstructs them one at a
+time in RAM from the same matrix. This can take substantial CPU time.
+A missing library or an oversized local solve stops preparation. The
+solver never moves these factors to disk or switches the requested method.
+
+Compare `bernstein_ras_cached_parts` with `bernstein_ras_parts`.
+For a successful solve, `bernstein_ras_refactor_count` equals the number
+of uncached subdomains times `right_preconditioner_apply_count`, including
+probes. `bernstein_poisson_workspace_bytes` reports retained storage.
+`bernstein_ras_peak_estimate_bytes` includes temporary storage. The
+physical operator, GMRES bases and allocator overhead need additional
+RAM. Measure process memory separately. Full-structure performance
+remains unqualified.
+
+### Factor the coupled system once
+
+Select `solver_preconditioner="bernstein_poisson_fp32"` for one open
+P2/Q2 point on FEM CPU double with one material and air. The stage must
+use the automatic solver method. The right preconditioner factors the
+entire scaled complex magnetic and potential system once in single
+precision using oneMKL. The outer GMRES iteration, demagnetizing field
+and final residual checks use double precision. This is an explicit
+selection. Failure to factor the matrix stops the solve.
+
+Set `solver_preconditioner_workspace_bytes` on
+`study.stages.add_frequency_response` to change the additional memory
+allowance for any of the three coupled Poisson corrections. For example,
+`solver_preconditioner_workspace_bytes=8 * (1 << 30)` reserves 8 GiB
+for the correction. Omitting it retains 5 GiB. Host and job limits
+still apply. Account for the physical operator and GMRES separately.
+An insufficient budget stops preparation. The solver checks the
+oneMKL estimate after symbolic analysis and before numeric factorization.
+
+Check `bernstein_poisson_budget_bytes` against the requested allowance.
+The global method reports `bernstein_fp32_factor_count` equal to one,
+`bernstein_fp32_apply_count` equal to the number of right corrections,
+and `bernstein_fp32_dofs` equal to twice the active magnetic count
+plus the free potential count. The factor and peak estimates are
+`bernstein_fp32_factor_bytes` and `bernstein_fp32_peak_estimate_bytes`.
+Measure the resident memory of the process separately.
+
+### Plan memory for the outer iteration
+
+For the four explicit Bernstein corrections, admission also checks a
+lower bound on GMRES iteration memory. With $N$ active magnetic
+coefficients and restart dimension $r$, the two bases alone use
+$32N(2r+1)$ bytes. For example, 296,872 coefficients and a restart of
+512 require 9.07 GiB for these bases. The estimated minimum including
+the other iteration buffers is 9.16 GiB. All three Poisson corrections
+reserve a further 5 GiB by default because their data coexist with these buffers.
+The combined reservation for this example is 14.16 GiB. The same
+correction allowance applies to small cases even if they use less RAM.
+An accepted run reserves the larger of the combined amount and the
+publication budget. Before solving, the worker checks its lease. The
+Linux runner checks host, cgroup and applicable Slurm headroom. It
+stops if it cannot verify the relevant limits. The physical operator and
+allocator overhead require additional RAM. If admission fails, inspect
+the required and available bytes. A smaller `solver_restart_iterations`
+reduces memory use but may require more iterations. The solver preserves
+your requested restart.
+
+### Verify the selected correction
+
+| Requested `solver_preconditioner` | Expected `resolved_solver_preconditioner` |
+| --- | --- |
+| `bernstein_two_level` | `bernstein_p2_p1_gs_right` |
+| `bernstein_poisson` | `bernstein_poisson_right` |
+| `bernstein_poisson_ras` | `bernstein_poisson_ras_right` |
+| `bernstein_poisson_fp32` | `bernstein_poisson_fp32_right` |
+
+Require a positive `right_preconditioner_apply_count` and a converged
+residual. For mapped CPU solves inspect `moment_residual` in the
+frequency point. Its `relative_residual_w_norm` weights each pair of
+tangent components by the nodal magnetic moment. Its
+`dynamic_poisson_apply_count` counts real operator calls, including
+the final residual check. A rejected point provides diagnostics only.
+Measure run time, memory and phase at the same frequency on the same
+mesh before drawing conclusions about performance or accuracy.
 
 (response-solver-problem-ir)=
 ## 6. ProblemIR, normalization, and provenance
@@ -318,7 +474,7 @@ frequency grid, excitation vector/phase, operator flags, and `solver_policy`:
 }
 ```
 
-When `gpu_sparse_direct_cudss` executes, [`resolve_native_frequency_response_solver_provenance`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response.rs#L1466)
+When `gpu_sparse_direct_cudss` executes, [`resolve_native_frequency_response_solver_provenance`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response.rs#L2038)
 propagates `requested_solver_method`, `resolved_solver_method="gpu_sparse_direct_cudss"`,
 `direct_solver_package="nvidia_cudss"`, `matrix_type="general_complex_f64"`,
 `symbolic_analysis_count`, `numeric_factorization_count`, `estimated_peak_device_bytes`,
@@ -382,7 +538,7 @@ the response diagnostics and manifest artifacts.
 |---|---|---|
 | Stage authoring and IR lowering | `FrequencyResponseStageSpec`, `FrequencyResponse`, and `FrequencyResponseSolverPolicy` | `frequency_response_solver_method_rejection_reason`, `resolved_frequency_response_solver_method_name`, and `resolve_native_frequency_response_solver_provenance` |
 | Native planner and request validation | `plan_fem_frequency_response` and `schur_certification_passes` | `validate_driven_frequency_response_request` |
-| GPU `cuDSS` direct sparse pipeline | `fullmag_fem_frequency_domain_solve_driven_response_v14` | `export_demag_poisson_sparse_blocks`, `solve_driven_response_gpu_cudss`, `launch_driven_response_update_omega_entries`, and `launch_driven_response_unscaled_residual_cert` |
+| GPU `cuDSS` direct sparse pipeline | `fullmag_fem_frequency_domain_solve_driven_response_v15` | `export_demag_poisson_sparse_blocks`, `solve_driven_response_gpu_cudss`, `launch_driven_response_update_omega_entries`, and `launch_driven_response_unscaled_residual_cert` |
 | Shifted Krylov & dense validation solves | `solve_driven_frequency_response` ABI | `solve_driven_frequency_response` and `solve_block_real_harmonic_response` |
 | Accepted sweep publication & artifacts | `SaveResponse` | `collect_publish_accepted_frequency_response_artifacts`, `solve_field_driven_block_real_sweep_with_interrupt`, `field_driven_response_point`, and `build_field_driven_response_sweep_artifact` |
 
@@ -436,34 +592,42 @@ See {ref}`numerical-methods-performance-fem-spectral-multiphysics` for complete 
 
 | Repository path | Stable symbol | Responsibility |
 |---|---|---|
-| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L3103) | [`class FrequencyResponseStageSpec`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L3103) | Public frequency-response stage schema. |
-| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L3571) | [`frequency_response_stage`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L3571) | Public stage and solver-policy construction. |
-| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5122) | [`add_frequency_response`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5122) | Public StudyStagesBuilder frequency-response entry point. |
-| [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L117) | [`class FrequencyResponseSolverPolicy`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L117) | Solver-policy names (including `gpu_sparse_direct`) and validation. |
-| [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L1335) | [`class FrequencyResponse`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L1335) | Frequency-response validation and exact ProblemIR lowering. |
-| [`packages/fullmag-py/src/fullmag/model/outputs.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/outputs.py#L217) | [`class SaveResponse`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/outputs.py#L217) | Supported response-output vocabulary and lowering. |
-| [`packages/fullmag-py/src/fullmag/model/eigen.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/eigen.py#L458) | [`coerce_k_sampling`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/eigen.py#L458) | Exact single-point/path wave-vector lowering and mutual exclusion. |
-| [`packages/fullmag-py/src/fullmag/model/eigen.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/eigen.py#L165) | [`class KPoint`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/eigen.py#L165) | Exact nested K-point label and vector lowering. |
-| [`packages/fullmag-py/src/fullmag/model/eigen.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/eigen.py#L182) | [`class KPath`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/eigen.py#L182) | Exact ordered K-path points, segment counts, and closed-flag lowering. |
-| [`backends/fem/src/frequency_domain/operator_contract.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/operator_contract.cpp#L107) | [`validate_driven_frequency_response_request`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/operator_contract.cpp#L107) | Native operator and boundary legality checks. |
-| [`backends/fem/include/frequency_domain/driven_response_solver.hpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/driven_response_solver.hpp#L215) | [`solve_driven_frequency_response`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/driven_response_solver.hpp#L215) | Production driven-response ABI declaration. |
-| [`backends/fem/src/frequency_domain/driven_response_solver.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/driven_response_solver.cpp#L17743) | [`solve_driven_frequency_response`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/driven_response_solver.cpp#L17743) | Production validation, lane dispatch, solve, residual, and artifact entry point. |
-| [`backends/fem/gpu/frequency_domain/driven_response_cudss.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/driven_response_cudss.cpp#L1301) | [`solve_driven_response_gpu_cudss`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/driven_response_cudss.cpp#L1301) | GPU `cuDSS` coupled CSR assembly, 2×2 pre-scaling + 6× Ruiz, 1× analysis, VRAM preflight, and LU sweep. |
-| [`backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L289) | [`launch_driven_response_update_omega_entries`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L289) | In-place GPU update of the $4 N_{m,\mathrm{eff}}$ diagonal mass/damping entries per frequency. |
-| [`backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L321) | [`launch_driven_response_unscaled_residual_cert`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L321) | Fused multi-block GPU unscaling and unscaled Blue-norm residual certification. |
-| [`backends/fem/cpu/mfem/interactions/demag_poisson_sparse_export.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/demag_poisson_sparse_export.cpp#L294) | [`export_demag_poisson_sparse_blocks`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/demag_poisson_sparse_export.cpp#L294) | One-time sorted CSR export of Poisson $P$, `ess_tdofs`-zeroed RHS, and recovery blocks. |
-| [`backends/fem/src/api.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/api.cpp#L3168) | [`fullmag_fem_frequency_domain_solve_driven_response_v14`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/api.cpp#L3168) | C ABI v14 entry point delivering GPU direct options and sparse Poisson blocks. |
-| [`crates/fullmag-plan/src/fem.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-plan/src/fem.rs#L7087) | [`plan_fem_frequency_response`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-plan/src/fem.rs#L7087) | Resolves driven frequency-response lane, periodic constraint sets, and planner policy. |
-| [`backends/fem/include/frequency_domain/planner/frequency_solve_plan.hpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/planner/frequency_solve_plan.hpp#L96) | [`schur_certification_passes`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/planner/frequency_solve_plan.hpp#L96) | Checks Schur complement residual and breakdown gates in `FrequencySolvePlan`. |
-| [`crates/fullmag-runner/src/frequency_response.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response.rs#L223) | [`frequency_response_solver_method_rejection_reason`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response.rs#L223) | Runtime availability gate (including GPU-only and non-Floquet rules for `gpu_sparse_direct`). |
-| [`crates/fullmag-runner/src/frequency_response.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response.rs#L210) | [`resolved_frequency_response_solver_method_name`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response.rs#L210) | Resolved runtime method identity. |
-| [`crates/fullmag-runner/src/frequency_response.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response.rs#L1466) | [`resolve_native_frequency_response_solver_provenance`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response.rs#L1466) | Extracts `gpu_sparse_direct_cudss` telemetry and `auto` fallback reasons for artifact patching. |
-| [`crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs#L279) | [`collect_publish_accepted_frequency_response_artifacts`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs#L279) | Bounded publication of accepted native FEM frequency-response artifacts. |
-| [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L226) | [`solve_block_real_harmonic_response`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L226) | Dense block-real validation solve. |
-| [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L134) | [`solve_field_driven_block_real_sweep_with_interrupt`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L134) | Per-frequency sweep, reuse, and interruption semantics. |
-| [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L199) | [`build_field_driven_response_sweep_artifact`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L199) | Dense response artifact assembly. |
-| [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L305) | [`response_sweep_si_units`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L305) | Current v1 serialized unit metadata. |
-| [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L328) | [`field_driven_response_point`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L328) | Current v1 derived response observables. |
+| [`crates/fullmag-ir/src/study.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-ir/src/study.rs#L2106) | [`FrequencyResponsePreconditionerIR`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-ir/src/study.rs#L2106) | Preserve the explicit RAS choice independently of the solver method. |
+| [`crates/fullmag-plan/src/tests.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-plan/src/tests.rs#L21174) | [`mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-plan/src/tests.rs#L21174) | Check the requested correction on a shared P2 airbox. |
+| [`backends/fem/cpu/frequency_domain/operators/bernstein_poisson_ras.cpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/cpu/frequency_domain/operators/bernstein_poisson_ras.cpp#L234) | [`BernsteinPoissonRas::prepare`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/cpu/frequency_domain/operators/bernstein_poisson_ras.cpp#L234) | Define local subdomains, in-memory factorization and correction limits. |
+| [`backends/fem/tests/frequency_domain/bernstein_poisson_ras_contract.cpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/tests/frequency_domain/bernstein_poisson_ras_contract.cpp#L28) | [`void verify_restricted_correction`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/tests/frequency_domain/bernstein_poisson_ras_contract.cpp#L28) | Check the restricted local correction and resource limits. |
+| [`backends/fem/cpu/frequency_domain/operators/bernstein_poisson_fp32.cpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/cpu/frequency_domain/operators/bernstein_poisson_fp32.cpp#L232) | [`BernsteinPoissonFp32::prepare`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/cpu/frequency_domain/operators/bernstein_poisson_fp32.cpp#L232) | Scale the mixed matrix, check memory and factor it once in single precision. |
+| [`backends/fem/tests/frequency_domain/bernstein_poisson_fp32_contract.cpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/tests/frequency_domain/bernstein_poisson_fp32_contract.cpp#L38) | [`void verify_mixed_inverse`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/tests/frequency_domain/bernstein_poisson_fp32_contract.cpp#L38) | Check mixed precision solves and resource limits against a double precision reference. |
+| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/world.py#L5090) | [`class FrequencyResponseStageSpec`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/world.py#L5090) | Public frequency-response stage schema. |
+| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/world.py#L5634) | [`frequency_response_stage`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/world.py#L5634) | Public stage and solver-policy construction. |
+| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/world.py#L8217) | [`add_frequency_response`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/world.py#L8217) | Public StudyStagesBuilder frequency-response entry point. |
+| [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/study.py#L277) | [`class FrequencyResponseSolverPolicy`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/study.py#L277) | Solver-policy names (including `gpu_sparse_direct`) and validation. |
+| [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/study.py#L3108) | [`class FrequencyResponse`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/study.py#L3108) | Frequency-response validation and exact ProblemIR lowering. |
+| [`packages/fullmag-py/src/fullmag/model/outputs.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/outputs.py#L252) | [`class SaveResponse`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/outputs.py#L252) | Supported response-output vocabulary and lowering. |
+| [`packages/fullmag-py/src/fullmag/model/eigen.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/eigen.py#L486) | [`coerce_k_sampling`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/eigen.py#L486) | Exact single-point/path wave-vector lowering and mutual exclusion. |
+| [`packages/fullmag-py/src/fullmag/model/eigen.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/eigen.py#L193) | [`class KPoint`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/eigen.py#L193) | Exact nested K-point label and vector lowering. |
+| [`packages/fullmag-py/src/fullmag/model/eigen.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/eigen.py#L210) | [`class KPath`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/eigen.py#L210) | Exact ordered K-path points, segment counts, and closed-flag lowering. |
+| [`backends/fem/src/frequency_domain/operator_contract.cpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/src/frequency_domain/operator_contract.cpp#L107) | [`validate_driven_frequency_response_request`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/src/frequency_domain/operator_contract.cpp#L107) | Native operator and boundary legality checks. |
+| [`backends/fem/include/frequency_domain/driven_response_solver.hpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/include/frequency_domain/driven_response_solver.hpp#L258) | [`solve_driven_frequency_response`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/include/frequency_domain/driven_response_solver.hpp#L258) | Production driven-response ABI declaration. |
+| [`backends/fem/src/frequency_domain/driven_response_solver.cpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/src/frequency_domain/driven_response_solver.cpp#L18830) | [`solve_driven_frequency_response`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/src/frequency_domain/driven_response_solver.cpp#L18830) | Production validation, lane dispatch, solve, residual, and artifact entry point. |
+| [`backends/fem/gpu/frequency_domain/driven_response_cudss.cpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/gpu/frequency_domain/driven_response_cudss.cpp#L1622) | [`solve_driven_response_gpu_cudss`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/gpu/frequency_domain/driven_response_cudss.cpp#L1622) | GPU `cuDSS` coupled CSR assembly, 2×2 pre-scaling + 6× Ruiz, 1× analysis, VRAM preflight, and LU sweep. |
+| [`backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L289) | [`launch_driven_response_update_omega_entries`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L289) | In-place GPU update of the $4 N_{m,\mathrm{eff}}$ diagonal mass/damping entries per frequency. |
+| [`backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L321) | [`launch_driven_response_unscaled_residual_cert`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu#L321) | Fused multi-block GPU unscaling and unscaled Blue-norm residual certification. |
+| [`backends/fem/cpu/mfem/interactions/demag_poisson_sparse_export.cpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/cpu/mfem/interactions/demag_poisson_sparse_export.cpp#L294) | [`export_demag_poisson_sparse_blocks`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/cpu/mfem/interactions/demag_poisson_sparse_export.cpp#L294) | One-time sorted CSR export of Poisson $P$, `ess_tdofs`-zeroed RHS, and recovery blocks. |
+| [`backends/fem/src/api.cpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/src/api.cpp#L3680) | [`fullmag_fem_frequency_domain_solve_driven_response_v15`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/src/api.cpp#L3680) | C ABI v15 entry point for the linearization physics, direct options and sparse Poisson blocks. |
+| [`crates/fullmag-plan/src/fem.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-plan/src/fem.rs#L9403) | [`plan_fem_frequency_response`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-plan/src/fem.rs#L9403) | Resolves driven frequency-response lane, periodic constraint sets, and planner policy. |
+| [`backends/fem/include/frequency_domain/planner/frequency_solve_plan.hpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/include/frequency_domain/planner/frequency_solve_plan.hpp#L96) | [`schur_certification_passes`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/include/frequency_domain/planner/frequency_solve_plan.hpp#L96) | Checks Schur complement residual and breakdown gates in `FrequencySolvePlan`. |
+| [`crates/fullmag-runner/src/frequency_response.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response.rs#L376) | [`frequency_response_solver_method_rejection_reason`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response.rs#L376) | Runtime availability gate (including GPU-only and non-Floquet rules for `gpu_sparse_direct`). |
+| [`crates/fullmag-runner/src/frequency_response.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response.rs#L298) | [`resolved_frequency_response_solver_method_name`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response.rs#L298) | Resolved runtime method identity. |
+| [`crates/fullmag-runner/src/frequency_response.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response.rs#L2038) | [`resolve_native_frequency_response_solver_provenance`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response.rs#L2038) | Extracts `gpu_sparse_direct_cudss` telemetry and `auto` fallback reasons for artifact patching. |
+| [`crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs#L346) | [`collect_publish_accepted_frequency_response_artifacts`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs#L346) | Bounded publication of accepted native FEM frequency-response artifacts. |
+| [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/eigen/response_block_real.rs#L226) | [`solve_block_real_harmonic_response`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/eigen/response_block_real.rs#L226) | Dense block-real validation solve. |
+| [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/eigen/response_block_real.rs#L134) | [`solve_field_driven_block_real_sweep_with_interrupt`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/eigen/response_block_real.rs#L134) | Per-frequency sweep, reuse, and interruption semantics. |
+| [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/eigen/response_block_real.rs#L199) | [`build_field_driven_response_sweep_artifact`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/eigen/response_block_real.rs#L199) | Dense response artifact assembly. |
+| [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/eigen/response_block_real.rs#L305) | [`response_sweep_si_units`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/eigen/response_block_real.rs#L305) | Current v1 serialized unit metadata. |
+| [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/eigen/response_block_real.rs#L328) | [`field_driven_response_point`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/eigen/response_block_real.rs#L328) | Current v1 derived response observables. |
+| [`backends/fem/src/frequency_domain/linearized_dynamic_pencil.cpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/src/frequency_domain/linearized_dynamic_pencil.cpp#L18) | [`LinearizedDynamicPencil::apply_Aomega`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/src/frequency_domain/linearized_dynamic_pencil.cpp#L18) | Phase-dependent canonical rate operator. |
+| [`crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs#L1881) | [`validate_absorption_provenance`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs#L1881) | Validates the absorption convention, units and spatial reduction. |
 
 ## Cross-links
 

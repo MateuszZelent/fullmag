@@ -1827,7 +1827,7 @@ def _operator_probe_record_from_fields(fields, *, label):
 def _operator_probe_record_from_retained(previous, document):
     """Recover the exact controls from the retained Compose record and verify mounts."""
 
-    from docker_dev import RUN_PERFORMANCE_STEP_CSV_ENV
+    from docker_dev import OPTIONAL_OPERATOR_ENVIRONMENT
 
     record = _operator_probe_record_from_fields(previous, label="retained operation")
     backend = document.get("services", {}).get("backend", {})
@@ -1836,7 +1836,8 @@ def _operator_probe_record_from_retained(previous, document):
         raise BuildControlError("retained backend environment is malformed")
     values = record["operator_probe_environment"]
     if (any(environment.get(name) != value for name, value in values.items())
-            or environment.get(RUN_PERFORMANCE_STEP_CSV_ENV) != values.get(RUN_PERFORMANCE_STEP_CSV_ENV)):
+            or any(environment.get(name) != values.get(name)
+                   for name in OPTIONAL_OPERATOR_ENVIRONMENT)):
         raise BuildControlError("retained backend operator probe environment differs from its receipt")
     if environment.get("FULLMAG_OPERATOR_PROBE_ENVIRONMENT_SHA256") != record["operator_probe_environment_sha256"]:
         raise BuildControlError("retained backend operator probe digest differs from its receipt")
@@ -1868,13 +1869,14 @@ def _operator_probe_record_from_retained(previous, document):
 def _reassert_operator_probe_environment(document, record):
     """Reapply the frozen controls after every Compose/cache environment overlay."""
 
-    from docker_dev import RUN_PERFORMANCE_STEP_CSV_ENV
+    from docker_dev import OPTIONAL_OPERATOR_ENVIRONMENT
 
     backend = document["services"]["backend"]
     backend_environment = backend["environment"]
     if not isinstance(backend_environment, dict):
         raise BuildControlError("DEV backend environment is malformed")
-    backend_environment.pop(RUN_PERFORMANCE_STEP_CSV_ENV, None)
+    for name in OPTIONAL_OPERATOR_ENVIRONMENT:
+        backend_environment.pop(name, None)
     backend_environment.update(record["operator_probe_environment"])
     backend_environment["FULLMAG_OPERATOR_PROBE_ENVIRONMENT_SHA256"] = record[
         "operator_probe_environment_sha256"
@@ -2200,9 +2202,9 @@ def _native_contracts(values):
                    or value not in {"fem-demag-poisson", "fem-cuda-activity-trace",
                                     "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                     "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
-                                    "fem-cpu-nonlinear", "fem-gpu-nonlinear",
-                                    "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                                    "fem-cudss-poisson-budget"}
+                                    "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
+                                    "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
+                                    "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"}
                    for value in values)
             or len(values) > 1
             or len(set(values)) != len(values)):
@@ -2513,6 +2515,8 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
         device_access = _probe_retained_device_access(
             retained_device_access, image, control.project, **gpu_probe_options,
         )
+    if native_contracts == ("fem-cuda-mapped-exchange",) and device_access != "gpu":
+        raise BuildControlError("fem-cuda-mapped-exchange requires a verified GPU. fallback=none")
     _assert_no_running_fullmag(control.project, identity, **admission_context)
     if recreation_resume_proof is not None:
         if args.script is not None or getattr(args, "fresh_state", False):
@@ -3480,7 +3484,8 @@ def _finish(control, operation, document, backend_id, frontend_id, selected, sta
 
 
 def _validate_retained_service(document, actual, service, image_config, *,
-                               expected_started_at=None, allow_legacy_frontend=False):
+                               expected_started_at=None, allow_legacy_frontend=False,
+                               verify_unpublished_binds=False):
     """Reject configuration/mount drift and a replaced observed incarnation."""
     if service == "backend":
         from docker_readonly_result_archive import validate_container as validate_readonly_archive
@@ -3554,6 +3559,10 @@ def _validate_retained_service(document, actual, service, image_config, *,
         # A retained compose document from before this migration may be read
         # only during a controlled recreation that renders the current document;
         # a normal resume must never restart it without the new owner boundary.
+    daemon_binds = expected.get("x-fullmag-daemon-binds", {})
+    if verify_unpublished_binds:
+        from docker_volume_publication_timeout import prestart_aliases
+        daemon_binds = prestart_aliases(expected, actual)
     for mount in expected["volumes"]:
         observed = mounts[mount["target"]]
         if observed.get("Type") != mount["type"] or bool(observed.get("RW")) == bool(mount.get("read_only", False)):
@@ -3563,7 +3572,7 @@ def _validate_retained_service(document, actual, service, image_config, *,
             if observed.get("Name") != name:
                 raise BuildControlError("Retained named-volume identity differs: " + mount["target"])
         elif mount["type"] == "bind":
-            pinned = expected.get("x-fullmag-daemon-binds", {}).get(mount["target"])
+            pinned = daemon_binds.get(mount["target"])
             matches = (observed["Source"] == pinned if pinned is not None else
                        host_path(observed["Source"]) == Path(mount["source"]).resolve())
             if not matches:
@@ -8680,6 +8689,12 @@ def _retained_operation(
     ids = {service: compose_capture(document, "ps", "--all", "--quiet", service).decode().strip()
            for service in ("backend", "frontend")}
     actual = {}
+    from docker_volume_network_failure_reconcile import RECREATED_WRITE_SCHEMA
+    verify_unpublished_binds = (
+        recreate_services and bool(getattr(args, "fresh_state", False))
+        and previous.get("state") == "failed-confirmed" and not getattr(args, "script", None)
+        and previous.get("reconciliation", {}).get("schema") == RECREATED_WRITE_SCHEMA
+    )
     oom_resume = (previous.get('state') == 'succeeded' and not recreate_services
                   and not restart_idle_service and not refresh_frontend_service
                   and not getattr(args, 'restart_backend', False))
@@ -8714,6 +8729,8 @@ def _retained_operation(
             service,
             image_config,
             allow_legacy_frontend=recreate_services or (service == 'frontend' and legacy_oom_recreation),
+            **({"verify_unpublished_binds": True, "expected_started_at": previous[service + "_started_at"]}
+               if verify_unpublished_binds else {}),
         )
     # Stop/retirement must be available even for a legacy mount we would no
     # longer admit on start.
@@ -9589,8 +9606,11 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                         != before.get("State", {}).get("StartedAt")
                     ):
                         raise BuildControlError("Service restarted before fresh session: " + service)
-                    _validate_retained_service(document, observed, service, image_config,
-                                               allow_legacy_frontend=True)
+                    _validate_retained_service(
+                        document, observed, service, image_config, allow_legacy_frontend=True,
+                        **({"verify_unpublished_binds": True, "expected_started_at": previous[service + "_started_at"]}
+                           if verify_unpublished_binds else {}),
+                    )
                     if service == "backend" and observed.get("State", {}).get("Running"):
                         raise BuildControlError("Fresh session requires the backend stopped")
                     actual[service] = observed

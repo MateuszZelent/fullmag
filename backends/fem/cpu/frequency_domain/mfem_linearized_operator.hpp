@@ -34,6 +34,8 @@ struct MfemLinearizedOperatorWorkspace {
     double *dmi_residual_xyz = nullptr;
     double *dmi_field_xyz = nullptr;
     const double *demag_tangent = nullptr;
+    const double *exchange_inv_mu0_ms_volume = nullptr;
+    const double *static_h_eff_parallel_a_per_m = nullptr;
 };
 
 struct MfemLinearizedOperatorDiagnostics {
@@ -86,6 +88,10 @@ struct MfemLinearizedPencilDependency {
     bool periodic_airbox = false;
     const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr;
     std::uint32_t mtj_term_presence_mask = 0;
+    const double *exchange_inv_mu0_ms_volume = nullptr;
+    std::uint64_t exchange_inv_mu0_ms_volume_len = 0;
+    const double *static_h_eff_parallel_a_per_m = nullptr;
+    std::uint64_t static_h_eff_parallel_a_per_m_len = 0;
 };
 
 FrequencyDomainStatus validate_modal_mtj_extension_v1(

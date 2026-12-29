@@ -20,8 +20,9 @@ class P1TetrahedralMaterialRealization;
  *   sigma = m1^2 m2^2 + m2^2 m3^2 + m1^2 m3^2,
  *
  * where mi = m.ci. The field is H_cub = -(1/(mu0 Ms)) de_cub/dm, returned in
- * A/m. The global energy is integrated with nodal lumped mass. The module does
- * not assemble MFEM operators, apply gamma_mu0, or handle uniaxial anisotropy.
+ * A/m. Mapped P1 elements with DG0 Ms use cell quadrature for energy and
+ * its first variation, then a lumped Ms-weighted projection. The nodal
+ * branch uses lumped energy weights. Neither branch applies gamma_mu0.
  * It also does not validate plan axes or compute uniaxial H_eff.
  */
 void compute_cubic_anisotropy_field(

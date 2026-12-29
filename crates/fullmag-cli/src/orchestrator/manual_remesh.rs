@@ -856,6 +856,7 @@ fn prepare_manual_interactive_remesh(
             }) as PythonProgressCallback
         });
 
+        let (connectivity_order, geometry_order) = remesh_geometry_request(&remesh_problem_source, plan);
         let remesh_attempt = if shared_domain_remesh {
             let declared_universe = declared_universe.ok_or_else(|| {
                 anyhow!(
@@ -875,18 +876,23 @@ fn prepare_manual_interactive_remesh(
                 &body_material_fields,
                 &geometry_object_ids,
                 hmax,
-                plan.fe_order,
+                connectivity_order,
+                geometry_order,
                 &opts,
                 remesh_progress_callback,
             )
         } else {
             let geom = single_body_remesh_geometry(&remesh_problem_source)?;
-            invoke_remesh_full(geom, hmax, plan.fe_order, &opts, remesh_progress_callback)
+            invoke_remesh_full(
+                geom, hmax, connectivity_order, geometry_order, &opts, remesh_progress_callback,
+            )
         };
 
         match remesh_attempt {
             Ok(remesh_result) => {
                 let new_mesh = remesh_result.clone().into_mesh_ir();
+                let shared_domain =
+                    shared_domain_remesh.then(|| SharedDomainRemeshEvidence::from(&remesh_result));
                 if let Some(previous_mesh) = previous_periodic_mesh.as_ref() {
                     validate_periodic_remesh_candidate(previous_mesh, &new_mesh)?;
                 }
@@ -906,27 +912,8 @@ fn prepare_manual_interactive_remesh(
                         Some(hmax),
                         current_adaptive_runtime_state.as_ref(),
                     );
-                    if shared_domain_remesh {
-                        let region_markers = if remesh_result.region_markers.is_empty() {
-                            default_domain_region_markers(&remeshed_problem.geometry.entries)
-                        } else {
-                            remesh_result.region_markers.clone()
-                        };
-                        let object_region_markers = resolved_shared_domain_object_region_markers(
-                            &remeshed_problem,
-                            &remesh_result.object_region_markers,
-                        )?;
-                        let domain_asset = remeshed_problem
-                            .geometry_assets
-                            .as_mut()
-                            .and_then(|assets| assets.fem_domain_mesh_asset.as_mut())
-                            .ok_or_else(|| {
-                                anyhow!(
-                                    "shared-domain remesh produced a domain mesh but no fem_domain_mesh_asset is attached"
-                                )
-                            })?;
-                        domain_asset.region_markers = region_markers;
-                        domain_asset.object_region_markers = object_region_markers;
+                    if let Some(evidence) = &shared_domain {
+                        evidence.apply(&mut remeshed_problem)?;
                     }
                     let remeshed_plan = fullmag_plan::plan(&remeshed_problem)
                         .map_err(|error| anyhow!(error.to_string()))?;
@@ -943,9 +930,7 @@ fn prepare_manual_interactive_remesh(
                     scene_problem_patch.as_ref(),
                     &new_mesh,
                     hmax,
-                    shared_domain_remesh,
-                    &remesh_result.region_markers,
-                    &remesh_result.object_region_markers,
+                    shared_domain.as_ref(),
                     current_adaptive_runtime_state.as_ref(),
                     Some(remeshed_plan.clone()),
                     mesh_source_scene_revision(&opts),

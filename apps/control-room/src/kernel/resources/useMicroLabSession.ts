@@ -18,6 +18,10 @@ import type {
   MicroLabWorkspaceResource,
   MicroLabWorkspaceSession,
   MicroLabWorkspaceTask,
+  RetryStudySweepCasesRequest,
+  StudySweepDagPlanPreview,
+  StudySweepDagRunResponse,
+  SubmitStudySweepDagRequest,
 } from "../api/apiTypes";
 import { MicroLabResume, type RemoteTab } from "./microLabResume";
 import { MicroLabQueue, type MicroLabQueueEvent } from "./microLabQueue";
@@ -37,6 +41,10 @@ export type MicroLabClient = Omit<
   | "createPool"
   | "getPool"
   | "controlPool"
+  | "planStudySweep"
+  | "launchStudySweep"
+  | "getStudySweepRun"
+  | "retryStudySweepCases"
   | "remoteEngine"
 > & {
   device?: (signal?: AbortSignal) => Promise<MicroLabDeviceStatusResource>;
@@ -75,6 +83,27 @@ export type MicroLabClient = Omit<
     action: MicroLabPoolControlAction,
     signal?: AbortSignal,
   ) => Promise<MicroLabPoolDetail>;
+  planStudySweep?: (
+    handle: string,
+    body: SubmitStudySweepDagRequest,
+    signal?: AbortSignal,
+  ) => Promise<StudySweepDagPlanPreview>;
+  launchStudySweep?: (
+    handle: string,
+    body: SubmitStudySweepDagRequest,
+    signal?: AbortSignal,
+  ) => Promise<StudySweepDagRunResponse>;
+  getStudySweepRun?: (
+    handle: string,
+    poolId: string,
+    signal?: AbortSignal,
+  ) => Promise<StudySweepDagRunResponse>;
+  retryStudySweepCases?: (
+    handle: string,
+    poolId: string,
+    body: RetryStudySweepCasesRequest,
+    signal?: AbortSignal,
+  ) => Promise<StudySweepDagRunResponse>;
 };
 
 export type MicroLabConnectionHealth = "healthy" | "degraded" | "paused";
@@ -1080,6 +1109,67 @@ class AccountSession {
     }
   };
 
+  retryPool = async (
+    poolId: string,
+    body: RetryStudySweepCasesRequest = {},
+  ): Promise<StudySweepDagRunResponse | null> => {
+    const handle = this.#handle;
+    if (
+      !microLabModule.getSnapshot() ||
+      !handle ||
+      typeof this.client.retryStudySweepCases !== "function"
+    ) {
+      return null;
+    }
+    const revision = this.#revision;
+    this.#publish({ ...this.#state, poolError: null });
+    try {
+      const response = await this.client.retryStudySweepCases(handle, poolId, body);
+      if (revision !== this.#revision) return null;
+      const detail = response.pool;
+      this.#hasBaselinePools = true;
+      this.#knownPools.set(detail.pool_id, {
+        status: detail.status,
+        failed: detail.failed_tasks,
+      });
+      const nextPools = [
+        detail,
+        ...this.#state.pools.filter((p) => p.pool_id !== detail.pool_id),
+      ];
+      const nextDetails = { ...this.#state.poolDetails, [detail.pool_id]: detail };
+      this.#publish({
+        ...this.#state,
+        poolError: null,
+        pools: nextPools,
+        poolDetails: nextDetails,
+      });
+      this.#schedulePoolPoll(nextPools);
+      toast.success(
+        `Retrying failed shards in "${detail.name}"`,
+        `Launched selective retry pool (${detail.total_tasks} shards, up to ${detail.max_workers} workers).`,
+        {
+          dedupeKey: `ml-pool-retry:${detail.pool_id}`,
+          source: "resource",
+          durationMs: 6_000,
+        },
+      );
+      return response;
+    } catch (error) {
+      if (revision === this.#revision) {
+        const msg =
+          error instanceof ControlRoomApiError &&
+          error.code === "microlab_study_sweep_run_not_found"
+            ? "Selective shard retry is available for pools launched from a Study Sweep DAG (Simulation → Compute Engine), not legacy manual script template pools."
+            : error instanceof ControlRoomApiError
+              ? error.message
+              : "Could not retry failed sweep shards.";
+        this.#publish({ ...this.#state, poolError: msg });
+        toast.error("Failed shard retry rejected", msg);
+      }
+      return null;
+    }
+  };
+
   check = () => this.#read("check");
 
   activate = () => {
@@ -1371,6 +1461,7 @@ export function useMicroLabWorkspace(client: MicroLabClient) {
     clearInspectTarget: session.clearInspectTarget,
     createPool: session.createPool,
     controlPool: session.controlPool,
+    retryPool: session.retryPool,
     refreshPools: session.refreshPools,
     queue: session.queue,
   };

@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
 import { CommandRegistry } from "@/kernel/commands/CommandRegistry";
+import { SHELL_COMMANDS } from "@/kernel/layout/shellCommands";
 import { fieldMapCommands } from "@/modules/field-map/fieldMapCommands";
 
 import { commandPaletteStore } from "./commandPaletteStore";
@@ -160,6 +161,34 @@ describe("CommandPaletteModule", () => {
     expect(html).toContain("Safe command");
     expect(html).not.toContain(selectMonitor.title);
     expect(onExecute).not.toHaveBeenCalled();
+  });
+
+  it("omits unimplemented workspace-placeholder shell commands from the palette", () => {
+    const placeholders = SHELL_COMMANDS.filter(
+      (command) => command.group === "workspace-placeholder",
+    );
+    expect(placeholders.length).toBeGreaterThan(0);
+
+    const visibleIds = new Set(
+      filterPaletteCommands(SHELL_COMMANDS, "").map((command) => command.id),
+    );
+    for (const placeholder of placeholders) {
+      expect(visibleIds.has(placeholder.id)).toBe(false);
+    }
+
+    const html = renderToStaticMarkup(
+      <CommandPaletteView
+        commands={SHELL_COMMANDS}
+        isOpen
+        query=""
+        onClose={() => undefined}
+        onExecute={() => undefined}
+        onQueryChange={() => undefined}
+      />,
+    );
+    expect(html).not.toContain("2D Slice Workspace");
+    expect(html).not.toContain("API Console");
+    expect(html).toContain("3D Workspace");
   });
 
   it("resolves disabled command state for palette parity with other renderers", () => {

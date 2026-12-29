@@ -1,6 +1,8 @@
 //! ExchangeLlgProblem struct definition, constructors, and public API dispatch.
 
 use crate::fdm::cpu::state::FdmCpuStateLayout;
+#[cfg(feature = "parallel")]
+use crate::fdm::cpu::soa_par::SOA_PAR_CHUNK;
 use crate::{
     CellSize, EffectiveFieldObservables, EffectiveFieldTerms, EngineError, EngineErrorCode,
     EvaluationRequest, ExchangeLlgState, ExchangeLlgStateSoA, FdmBoundaryPolicy, FdmDemagBoundary,
@@ -8,7 +10,7 @@ use crate::{
     RegionalFieldDriveTerm, ResolvedFdmPeriodicWorkspace, Result, StepReport, TimeIntegrator,
     Vector3,
 };
-use crate::fdm::shared::terms::{SlonczewskiTimeExpression, TimeEvaluationSide};
+use crate::fdm::shared::terms::{FieldTime, SlonczewskiTimeExpression, TimeEvaluationSide};
 use crate::fdm::shared::types::{
     LlbConfig, ProjectionPolicy, VdwExchangeConfig, VdwExchangeMonotonicity,
 };
@@ -22,8 +24,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// 31 injections).
 #[cfg(feature = "parallel")]
 #[inline]
-fn run_in_rayon_worker<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    if rayon::current_thread_index().is_some() || rayon::current_num_threads() <= 1 {
+fn run_in_rayon_worker<R: Send>(cell_count: usize, f: impl FnOnce() -> R + Send) -> R {
+    if cell_count <= SOA_PAR_CHUNK
+        || rayon::current_thread_index().is_some()
+        || rayon::current_num_threads() <= 1
+    {
         f()
     } else {
         rayon::join(f, || ()).0
@@ -32,7 +37,7 @@ fn run_in_rayon_worker<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 #[cfg(not(feature = "parallel"))]
 #[inline]
-fn run_in_rayon_worker<R>(f: impl FnOnce() -> R) -> R {
+fn run_in_rayon_worker<R>(_: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
@@ -105,6 +110,9 @@ pub struct ExchangeLlgProblem {
     pub exchange_faces: Option<std::sync::Arc<crate::ExchangeFaces>>,
     /// Canonical regional field drives, separate from legacy per-node fields.
     pub regional_field_drives: Vec<RegionalFieldDriveTerm>,
+    // Execution-local. The runner refreshes the next physical event for
+    // every attempt. It is not part of the authored model or checkpoint.
+    next_mechanical_event_s: Option<f64>,
     /// Optional scalar multiplier for the canonical Slonczewski current,
     /// evaluated at every physical RK stage time.
     slonczewski_time_expression: Option<SlonczewskiTimeExpression>,
@@ -229,12 +237,26 @@ impl ExchangeLlgProblem {
             dmi_cut_cell: None,
             exchange_faces: None,
             regional_field_drives: Vec::new(),
+            next_mechanical_event_s: None,
             slonczewski_time_expression: None,
             static_external_field: None,
             allow_zero_ms: false,
             vdw_exchange: None,
             llb: None,
         })
+    }
+
+    /// Carry the scheduler's absolute event through the derivative and the
+    /// accepted-state calculation. A shorter adaptive retry keeps its own end.
+    pub fn set_next_mechanical_event(&mut self, time_s: Option<f64>) {
+        self.next_mechanical_event_s = time_s;
+    }
+
+    pub(crate) fn step_end_time(&self, start: f64, dt: f64) -> f64 {
+        match self.next_mechanical_event_s {
+            Some(edge) if edge > start && edge - start == dt => edge,
+            _ => start + dt,
+        }
     }
 
     /// Attach a compiled dimensionless multiplier to the canonical CPP STT.
@@ -263,6 +285,34 @@ impl ExchangeLlgProblem {
             Some(expression) => expression.evaluate(time_seconds, side),
             None => Ok(1.0),
         }
+    }
+
+    /// Add spin torques to a coupled solver's field-derived LLG rate in 1/s.
+    /// Return the updated maximum only when the rate has changed.
+    pub fn add_coupled_direct_torques(
+        &self,
+        magnetization: &[Vector3],
+        time: FieldTime,
+        rhs: &mut [Vector3],
+    ) -> Result<Option<f64>> {
+        if self.terms.zhang_li_stt.is_none()
+            && self.terms.slonczewski_stt.is_none()
+            && self.terms.sot.is_none()
+        {
+            return Ok(None);
+        }
+        if magnetization.len() != self.grid.cell_count() || rhs.len() != magnetization.len() {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "coupled spin torques require one magnetization and rate per cell",
+            ));
+        }
+        let multiplier = self.slonczewski_current_multiplier_at_time(time.seconds, time.side)?;
+        self.direct_torques_add_into_with_slonczewski_multiplier(magnetization, rhs, multiplier);
+        if let Some(frozen) = self.frozen_spins() {
+            frozen.mask_final_rhs(rhs);
+        }
+        Ok(Some(crate::vector::max_norm(rhs)))
     }
 
     pub(crate) fn has_slonczewski_time_expression(&self) -> bool {
@@ -420,13 +470,19 @@ impl ExchangeLlgProblem {
             && !self.boundary_policy.has_any_periodic()
             && self.demag_boundary == FdmDemagBoundary::Open
         {
-            return Ok(FftWorkspace::new_open_single_layer(
+            return FftWorkspace::try_new_open_single_layer(
                 self.grid.nx,
                 self.grid.ny,
                 self.cell_size.dx,
                 self.cell_size.dy,
                 self.cell_size.dz,
-            ));
+            )
+            .map_err(|reason| {
+                EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    format!("FDM FFT workspace rejected: {reason}"),
+                )
+            });
         }
 
         match self.demag_boundary {
@@ -464,14 +520,20 @@ impl ExchangeLlgProblem {
                     )
                 })
             }
-            _ => Ok(FftWorkspace::new(
+            _ => FftWorkspace::try_new(
                 self.grid.nx,
                 self.grid.ny,
                 self.grid.nz,
                 self.cell_size.dx,
                 self.cell_size.dy,
                 self.cell_size.dz,
-            )),
+            )
+            .map_err(|reason| {
+                EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    format!("FDM FFT workspace rejected: {reason}"),
+                )
+            }),
         }
     }
 
@@ -704,7 +766,7 @@ impl ExchangeLlgProblem {
         &self,
         magnetization: &[Vector3],
         ws: &mut FftWorkspace,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) -> EffectiveFieldObservables {
         self.observe_vectors_ws_at_time(magnetization, ws, time_seconds)
     }
@@ -810,7 +872,7 @@ impl ExchangeLlgProblem {
             || !dt.is_finite()
             || dt <= 0.0
             || dt >= self.dynamics.adaptive.dt_min
-            || current_time_s + dt != endpoint_time_s
+            || self.step_end_time(current_time_s, dt) != endpoint_time_s
         {
             return Err(EngineError::with_code(
                 EngineErrorCode::InvalidTimestep,
@@ -818,6 +880,40 @@ impl ExchangeLlgProblem {
             ));
         }
         Ok(dt)
+    }
+
+    /// There is no representable intermediate time between adjacent floats.
+    /// A shorter retry cannot commit the full event's timestamp.
+    pub(crate) fn check_event_clock(&self, start: f64, dt: f64) -> Result<()> {
+        if let Some(edge) = self.next_mechanical_event_s {
+            if edge.is_finite() && start.next_up() == edge && dt < edge - start {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InvalidTimestep,
+                    "attempt shorter than the last representable interval to a physical event",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_step_bounds(&self, dt: f64, policy: StepEndpointPolicy) -> Result<()> {
+        if self.temperature > 0.0 && self.thermal_step() == u64::MAX {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "thermal_interval_exhausted",
+            ));
+        }
+        if policy == StepEndpointPolicy::Ordinary
+            && self.dynamics.integrator == TimeIntegrator::RK23
+            && self.dynamics.adaptive_enabled
+            && dt < self.dynamics.adaptive.dt_min
+        {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidTimestep,
+                "adaptive RK23 interval is shorter than dt_min; cannot reach the requested boundary without exceeding it",
+            ));
+        }
+        Ok(())
     }
 
     fn step_with_buffers_evaluation_policy(
@@ -836,6 +932,8 @@ impl ExchangeLlgProblem {
                 "dt must be finite and positive",
             ));
         }
+        self.check_step_bounds(dt, endpoint_policy)?;
+        self.check_event_clock(state.time_seconds, dt)?;
         bufs.select_layout(if self.soa_fast_path_supported() {
             FdmCpuStateLayout::Soa
         } else {
@@ -844,7 +942,7 @@ impl ExchangeLlgProblem {
         bufs.begin_adaptive_step();
         self.set_thermal_dt_for_attempt(dt);
 
-        let result = run_in_rayon_worker(|| {
+        let result = run_in_rayon_worker(self.grid.cell_count(), || {
             if self.llb.is_some() {
                 if endpoint_policy != StepEndpointPolicy::Ordinary {
                     return Err(EngineError::with_code(
@@ -967,6 +1065,8 @@ impl ExchangeLlgProblem {
                 "dt must be finite and positive",
             ));
         }
+        self.check_step_bounds(dt, endpoint_policy)?;
+        self.check_event_clock(state.time_seconds, dt)?;
         if !self.soa_fast_path_supported() {
             let reason = self
                 .soa_fast_path_rejection_reason()
@@ -980,7 +1080,7 @@ impl ExchangeLlgProblem {
         bufs.begin_adaptive_step();
         self.set_thermal_dt_for_attempt(dt);
 
-        let result = run_in_rayon_worker(|| match endpoint_policy {
+        let result = run_in_rayon_worker(self.grid.cell_count(), || match endpoint_policy {
             StepEndpointPolicy::HardPhysicalEndpoint => match self.dynamics.integrator {
                 TimeIntegrator::RK45 => {
                     self.rk45_step_soa_state_buf_at_hard_endpoint(state, dt, ws, bufs, evaluation)
@@ -1833,6 +1933,7 @@ impl Clone for ExchangeLlgProblem {
             dmi_cut_cell: self.dmi_cut_cell.clone(),
             exchange_faces: self.exchange_faces.clone(),
             regional_field_drives: self.regional_field_drives.clone(),
+            next_mechanical_event_s: self.next_mechanical_event_s,
             slonczewski_time_expression: self.slonczewski_time_expression.clone(),
             static_external_field: self.static_external_field.clone(),
             allow_zero_ms: self.allow_zero_ms,

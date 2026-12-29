@@ -10,6 +10,10 @@ import type {
   RemoteEngineStateResource,
   ReservationControlRequest,
   ReservedEngineLease,
+  RetryStudySweepCasesRequest,
+  StudySweepDagPlanPreview,
+  StudySweepDagRunResponse,
+  SubmitStudySweepDagRequest,
 } from "@/kernel/api/apiTypes";
 import { useKernel } from "@/kernel/KernelContext";
 import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
@@ -269,6 +273,84 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     [remoteEngineApi, sessionHandle, refresh],
   );
 
+  const planStudySweep = useCallback(
+    async (
+      req: SubmitStudySweepDagRequest,
+      signal?: AbortSignal,
+    ): Promise<StudySweepDagPlanPreview | null> => {
+      if (!microLabApi?.planStudySweep || !sessionHandle) return null;
+      return microLabApi.planStudySweep(sessionHandle, req, signal);
+    },
+    [microLabApi, sessionHandle],
+  );
+
+  const launchStudySweep = useCallback(
+    async (req: SubmitStudySweepDagRequest): Promise<StudySweepDagRunResponse | null> => {
+      if (!microLabApi?.launchStudySweep || !sessionHandle) {
+        setError("Sign in to MicroLab before launching a study sweep pool.");
+        return null;
+      }
+      setBusyAction(req.pilot_only ? "sweep-pilot" : "sweep-launch");
+      setError(null);
+      try {
+        const run = await microLabApi.launchStudySweep(sessionHandle, req);
+        toast.success(
+          req.pilot_only
+            ? "Pilot (#0) sizing run launched"
+            : `Study sweep pool launched (${run.plan.total_cases} cases)`,
+          `${run.plan.effective_max_workers} worker${run.plan.effective_max_workers === 1 ? "" : "s"} on ${run.plan.partition} (${run.plan.requested_device.toUpperCase()}).`,
+        );
+        return run;
+      } catch (cause) {
+        const msg = cause instanceof Error ? cause.message : "Failed to launch study sweep pool.";
+        setError(msg);
+        toast.error("Study sweep launch rejected", msg);
+        return null;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [microLabApi, sessionHandle],
+  );
+
+  const getStudySweepRun = useCallback(
+    async (poolId: string, signal?: AbortSignal): Promise<StudySweepDagRunResponse | null> => {
+      if (!microLabApi?.getStudySweepRun || !sessionHandle) return null;
+      return microLabApi.getStudySweepRun(sessionHandle, poolId, signal);
+    },
+    [microLabApi, sessionHandle],
+  );
+
+  const retryStudySweepCases = useCallback(
+    async (
+      poolId: string,
+      req: RetryStudySweepCasesRequest,
+    ): Promise<StudySweepDagRunResponse | null> => {
+      if (!microLabApi?.retryStudySweepCases || !sessionHandle) {
+        setError("Sign in to MicroLab before retrying failed sweep cases.");
+        return null;
+      }
+      setBusyAction(`sweep-retry:${poolId}`);
+      setError(null);
+      try {
+        const run = await microLabApi.retryStudySweepCases(sessionHandle, poolId, req);
+        toast.success(
+          "Retrying failed sweep cases",
+          `Queued selective retry pool ${run.pool_id} (${run.pool.total_tasks} shards).`,
+        );
+        return run;
+      } catch (cause) {
+        const msg = cause instanceof Error ? cause.message : "Failed to retry sweep cases.";
+        setError(msg);
+        toast.error("Study sweep retry rejected", msg);
+        return null;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [microLabApi, sessionHandle],
+  );
+
   const effectivePolicy = state?.policy ?? createDefaultRemoteEnginePolicy(catalog);
 
   return {
@@ -294,5 +376,9 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     createReservation,
     controlReservation,
     controlRun,
+    planStudySweep,
+    launchStudySweep,
+    getStudySweepRun,
+    retryStudySweepCases,
   };
 }

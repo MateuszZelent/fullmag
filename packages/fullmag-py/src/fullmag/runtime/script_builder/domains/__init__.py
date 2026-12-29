@@ -288,6 +288,7 @@ from fullmag.runtime.script_builder.domains.stages import (
     _render_hysteresis_settle_step,
     _render_hysteresis_stage_args,
     _render_hysteresis_storage,
+    _render_hysteresis_supervisor,
     _reject_unrendered_scene_stage_fields,
     _render_k_sampling_expr,
     _render_relax_adaptive_policy_args,

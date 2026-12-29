@@ -12,8 +12,7 @@ owner: fullmag-public-docs
 (python-api-problem-problem-ir-problem-statement)=
 ## Contract
 
-`ProblemIR` is the JSON representation of a study that the planner reads.
-Python converts the model to SI units and writes `ir_version` as `"0.3.0"`.
+`ProblemIR` is the JSON representation that the planner reads. It records the study in canonical SI units and includes an `ir_version` field, currently `"0.3.0"`.
 
 (python-api-problem-problem-ir-governing-equations)=
 ## Governing equations

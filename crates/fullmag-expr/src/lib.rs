@@ -12,8 +12,8 @@ mod lexer;
 mod parser;
 
 pub use bytecode::{
-    eval_time_program, TimeProgram, MAX_TIME_PROGRAM_STACK, MAX_TIME_PROGRAM_WORDS,
-    TIME_PROGRAM_VERSION,
+    eval_time_program, eval_time_program_adjacent, TimeProgram, MAX_TIME_PROGRAM_STACK,
+    MAX_TIME_PROGRAM_WORDS, TIME_PROGRAM_VERSION,
 };
 pub use function::{
     compile_function, validate_name, CompiledFunction, MAX_FUNCTION_LOCALS, MAX_FUNCTION_PARAMETERS,

@@ -1,0 +1,608 @@
+{
+  "document": {
+    "path": "docs/physics/0870-oersted-field.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "Native FEM CPU cylinder evaluation has its own nodal realization."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "documented",
+      "reason": "Native FEM GPU cylinder accumulation has its own device realization."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "Public cylinder dispatch is limited to the certified fixed-step prescribed-strain CpuReference route."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "documented",
+      "reason": "FDM CUDA cylinder dispatch is restricted to canonical +z and Constant."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-oersted-perpendicular-vector",
+      "symbols": [
+        "s11",
+        "s09",
+        "s07",
+        "s08",
+        "s12"
+      ],
+      "sources": [
+        "source-01",
+        "source-16",
+        "source-20",
+        "source-21"
+      ]
+    },
+    {
+      "id": "eq-oersted-cylinder-magnitude",
+      "symbols": [
+        "s13",
+        "s03",
+        "s12",
+        "s06"
+      ],
+      "sources": [
+        "source-01",
+        "source-16",
+        "source-20",
+        "source-21"
+      ]
+    },
+    {
+      "id": "eq-oersted-cylinder-vector",
+      "symbols": [
+        "s01",
+        "s13",
+        "s08",
+        "s11",
+        "s12"
+      ],
+      "sources": [
+        "source-16",
+        "source-20",
+        "source-21",
+        "source-22"
+      ]
+    },
+    {
+      "id": "eq-oersted-current-envelope",
+      "symbols": [
+        "s03",
+        "s04",
+        "s05"
+      ],
+      "sources": [
+        "source-01",
+        "source-15",
+        "source-10"
+      ]
+    },
+    {
+      "id": "eq-oersted-time-envelopes",
+      "symbols": [
+        "s05",
+        "s26",
+        "s27",
+        "s28",
+        "s29",
+        "s30"
+      ],
+      "sources": [
+        "source-03",
+        "source-04",
+        "source-10",
+        "source-15",
+        "source-17",
+        "source-18"
+      ]
+    },
+    {
+      "id": "eq-oersted-biot-savart",
+      "symbols": [
+        "s01",
+        "s14",
+        "s09",
+        "s10",
+        "s16",
+        "s21",
+        "s23"
+      ],
+      "sources": [
+        "source-09",
+        "source-11",
+        "source-12"
+      ]
+    },
+    {
+      "id": "eq-oersted-midpoint",
+      "symbols": [
+        "s01",
+        "s18",
+        "s19",
+        "s17",
+        "s25",
+        "s20",
+        "s22",
+        "s23"
+      ],
+      "sources": [
+        "source-11",
+        "source-12"
+      ]
+    },
+    {
+      "id": "eq-oersted-current-reduction",
+      "symbols": [
+        "s24",
+        "s15",
+        "s08",
+        "s06",
+        "s23"
+      ],
+      "sources": [
+        "source-05",
+        "source-09"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "s01",
+      "latex": "$\\mathbf H_{\\mathrm{oe}}$",
+      "meaning": "Oersted effective field added to $\\mathbf H_{\\mathrm{eff}}$",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "s02",
+      "latex": "$\\mathbf H_{\\mathrm{eff}}$",
+      "meaning": "total effective field passed to LLG",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "s03",
+      "latex": "$I(t)$",
+      "meaning": "time-dependent total conductor current",
+      "si_unit": "$\\mathrm{A}$"
+    },
+    {
+      "id": "s04",
+      "latex": "$I_0$",
+      "meaning": "current amplitude in `OerstedCylinder.current`",
+      "si_unit": "$\\mathrm{A}$"
+    },
+    {
+      "id": "s05",
+      "latex": "$g(t)$",
+      "meaning": "dimensionless current envelope",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "s06",
+      "latex": "$R$",
+      "meaning": "cylinder radius",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "s07",
+      "latex": "$\\mathbf c$",
+      "meaning": "world-space point defining the cylinder axis and cross-section centre",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "s08",
+      "latex": "$\\hat{\\mathbf a}$",
+      "meaning": "normalized current-flow axis",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "s09",
+      "latex": "$\\mathbf x$",
+      "meaning": "destination position",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "s10",
+      "latex": "$\\mathbf x'$",
+      "meaning": "integration/source position",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "s11",
+      "latex": "$\\mathbf r_\\perp$",
+      "meaning": "displacement perpendicular to the cylinder axis",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "s12",
+      "latex": "$r$",
+      "meaning": "perpendicular distance to the axis",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "s13",
+      "latex": "$H_\\varphi$",
+      "meaning": "azimuthal field magnitude",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "s14",
+      "latex": "$\\mathbf J$",
+      "meaning": "prescribed charge-current density",
+      "si_unit": "$\\mathrm{A\\,m^{-2}}$"
+    },
+    {
+      "id": "s15",
+      "latex": "$\\mathbf J_0$",
+      "meaning": "uniform prescribed current density",
+      "si_unit": "$\\mathrm{A\\,m^{-2}}$"
+    },
+    {
+      "id": "s16",
+      "latex": "$\\Omega_J$",
+      "meaning": "current-source volume",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "s17",
+      "latex": "$\\mathbf x_s$",
+      "meaning": "source-cell or source-element midpoint",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "s18",
+      "latex": "$\\mathbf x_i$",
+      "meaning": "destination-cell centre",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "s19",
+      "latex": "$\\mathbf J_s$",
+      "meaning": "prescribed current density in source cell or element $s$",
+      "si_unit": "$\\mathrm{A\\,m^{-2}}$"
+    },
+    {
+      "id": "s20",
+      "latex": "$V_s$",
+      "meaning": "source-cell or source-element volume",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "s21",
+      "latex": "$\\mathrm dV$",
+      "meaning": "physical volume measure",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "s22",
+      "latex": "$i$, $s$",
+      "meaning": "destination and source-cell/element indices",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "s23",
+      "latex": "$\\pi$",
+      "meaning": "circular constant",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "s24",
+      "latex": "$I$",
+      "meaning": "total current in the analytic reduction",
+      "si_unit": "$\\mathrm{A}$"
+    },
+    {
+      "id": "s25",
+      "latex": "$a_s$",
+      "meaning": "equivalent-sphere regularization radius",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "s26",
+      "latex": "$f$",
+      "meaning": "sinusoidal frequency",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "s27",
+      "latex": "$\\phi$",
+      "meaning": "sinusoidal phase",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "s28",
+      "latex": "$o$",
+      "meaning": "sinusoidal envelope offset",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "s29",
+      "latex": "$t_{\\mathrm{on}}$",
+      "meaning": "pulse activation time",
+      "si_unit": "$\\mathrm{s}$"
+    },
+    {
+      "id": "s30",
+      "latex": "$t_{\\mathrm{off}}$",
+      "meaning": "pulse deactivation time",
+      "si_unit": "$\\mathrm{s}$"
+    },
+    {
+      "id": "s31",
+      "latex": "$E_{\\mathrm{oe}}$",
+      "meaning": "standalone Oersted energy, deliberately not defined by the current contract",
+      "si_unit": "$\\mathrm{J}$"
+    }
+  ],
+  "sources": [
+    {
+      "id": "source-01",
+      "path": "packages/fullmag-py/src/fullmag/model/energy.py",
+      "symbol": "class OerstedCylinder",
+      "responsibility": "Validates cylinder inputs and lowers the authored cylinder to ProblemIR."
+    },
+    {
+      "id": "source-02",
+      "path": "packages/fullmag-py/src/fullmag/model/energy.py",
+      "symbol": "class OerstedField",
+      "responsibility": "Defines the current-transport-bound Oersted form."
+    },
+    {
+      "id": "source-03",
+      "path": "packages/fullmag-py/src/fullmag/model/energy.py",
+      "symbol": "class Sinusoidal",
+      "responsibility": "Defines sinusoidal envelope parameters and IR."
+    },
+    {
+      "id": "source-04",
+      "path": "packages/fullmag-py/src/fullmag/model/energy.py",
+      "symbol": "class Pulse",
+      "responsibility": "Defines finite pulse edge times and IR."
+    },
+    {
+      "id": "source-05",
+      "path": "packages/fullmag-py/src/fullmag/model/current_transport.py",
+      "symbol": "class CurrentTransport",
+      "responsibility": "Defines prescribed-density source-region inputs."
+    },
+    {
+      "id": "source-06",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class MechanicalLoad",
+      "responsibility": "Validates and lowers uniform prescribed strain."
+    },
+    {
+      "id": "source-07",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class StudyBuilder",
+      "responsibility": "Provides public study registration, solver, and output APIs."
+    },
+    {
+      "id": "source-08",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class StudyStagesBuilder",
+      "responsibility": "Captures authoring state when a run stage is added."
+    },
+    {
+      "id": "source-09",
+      "path": "crates/fullmag-plan/src/oersted.rs",
+      "symbol": "resolve_oersted_term",
+      "responsibility": "Resolves analytic cylinders and current-source terms."
+    },
+    {
+      "id": "source-10",
+      "path": "crates/fullmag-plan/src/oersted.rs",
+      "symbol": "resolve_fdm_oersted_term",
+      "responsibility": "Maps FDM cylinder envelope variants and rejects unsupported variants."
+    },
+    {
+      "id": "source-11",
+      "path": "crates/fullmag-plan/src/oersted.rs",
+      "symbol": "midpoint_biot_savart_field",
+      "responsibility": "Lowers source elements to regularized Tet4 midpoint fields."
+    },
+    {
+      "id": "source-12",
+      "path": "crates/fullmag-plan/src/oersted.rs",
+      "symbol": "midpoint_biot_savart_grid_field",
+      "responsibility": "Lowers source cells to regularized grid midpoint fields."
+    },
+    {
+      "id": "source-13",
+      "path": "crates/fullmag-runner/src/solvers/fdm/interactions/capabilities.rs",
+      "symbol": "supports_prescribed_strain_cylinder",
+      "responsibility": "Admits only the certified fixed-step reference-CPU coupled cylinder route."
+    },
+    {
+      "id": "source-14",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "build_oersted",
+      "responsibility": "Converts the authored world-space center to coordinates relative to the grid origin."
+    },
+    {
+      "id": "source-15",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fields.rs",
+      "symbol": "oersted_envelope_at_time",
+      "responsibility": "Evaluates constant, sinusoidal, and pulse cylinder envelopes."
+    },
+    {
+      "id": "source-16",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fields.rs",
+      "symbol": "oersted_field_add_into_at_time",
+      "responsibility": "Adds the analytic cylinder field to the CPU effective field."
+    },
+    {
+      "id": "source-17",
+      "path": "crates/fullmag-engine/src/fdm/shared/terms.rs",
+      "symbol": "FieldTime",
+      "responsibility": "Carries physical time and endpoint evaluation side."
+    },
+    {
+      "id": "source-18",
+      "path": "crates/fullmag-engine/src/fdm/cpu/integrators.rs",
+      "symbol": "endpoint_field_time",
+      "responsibility": "Selects the incoming left-limit field evaluation at a coupled endpoint."
+    },
+    {
+      "id": "source-19",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs",
+      "symbol": "coupled_fdm_prescribed_strain_observes_cylinder_pulse_edges",
+      "responsibility": "Checks pulse edges and grid translation under prescribed strain."
+    },
+    {
+      "id": "source-20",
+      "path": "backends/fdm/gpu/cuda/runtime/context.cu",
+      "symbol": "context_precompute_oersted_field",
+      "responsibility": "Precomputes the CUDA static unit-current cylinder field."
+    },
+    {
+      "id": "source-21",
+      "path": "backends/fem/cpu/mfem/interactions/oersted_cylinder.cpp",
+      "symbol": "initialize_oersted_cylinder_field",
+      "responsibility": "Initializes the FEM CPU nodal unit-current cylinder field."
+    },
+    {
+      "id": "source-22",
+      "path": "backends/fem/cpu/mfem/interactions/oersted.cpp",
+      "symbol": "add_oersted_field",
+      "responsibility": "Adds the realized Oersted field in the FEM CPU dispatcher."
+    },
+    {
+      "id": "source-23",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_oersted_field.cu",
+      "symbol": "gpu_rk_accumulate_oersted_field",
+      "responsibility": "Scales and accumulates the FEM CUDA field during RK integration."
+    },
+    {
+      "id": "source-24",
+      "path": "crates/fullmag-plan/src/validate.rs",
+      "symbol": "validate_conservative_relaxation",
+      "responsibility": "Rejects Oersted relaxation when field-energy parity is not available."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "fm.OerstedCylinder.current",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{A}$",
+        "validation": "finite at planner validation, either sign allowed",
+        "meaning": "total current whose sign sets field chirality",
+        "backend_support": "FDM CPU prescribed-strain reference route with separate gates on other lanes",
+        "problem_ir": "energy_terms[].current"
+      },
+      {
+        "python": "fm.OerstedCylinder.radius",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "finite and strictly positive",
+        "meaning": "conductor radius",
+        "backend_support": "FDM CPU prescribed-strain reference route with separate gates on other lanes",
+        "problem_ir": "energy_terms[].radius"
+      },
+      {
+        "python": "fm.OerstedCylinder.center",
+        "type": "Sequence[float]",
+        "default": "(0.0, 0.0, 0.0)",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "length 3, finite at planner validation",
+        "meaning": "world-space point on the axis and centre of the cross-section",
+        "backend_support": "FDM CPU subtracts the grid lower corner. FDM CUDA requires its separate +z/constant gate",
+        "problem_ir": "energy_terms[].center"
+      },
+      {
+        "python": "fm.OerstedCylinder.axis",
+        "type": "Sequence[float]",
+        "default": "(0.0, 0.0, 1.0)",
+        "si_unit": "$1$",
+        "validation": "length 3, finite and non-zero at planner validation",
+        "meaning": "current-flow direction normalized by the field path",
+        "backend_support": "FDM CPU prescribed-strain reference route accepts a non-zero axis. FDM CUDA requires +z",
+        "problem_ir": "energy_terms[].axis"
+      },
+      {
+        "python": "fm.OerstedCylinder.time_dependence",
+        "type": "Optional[TimeDependence]",
+        "default": "None (constant)",
+        "si_unit": "$1$",
+        "validation": "None, Constant, Sinusoidal, or Pulse on the coupled FDM CPU route",
+        "meaning": "dimensionless envelope multiplying current",
+        "backend_support": "FDM CPU reference route. FDM CUDA cylinder route requires Constant",
+        "problem_ir": "energy_terms[].time_dependence"
+      },
+      {
+        "python": "fm.OerstedCylinder.id",
+        "type": "str",
+        "default": "\"oersted:cylinder\"",
+        "si_unit": "$1$",
+        "validation": "non-empty string",
+        "meaning": "stable interaction identifier",
+        "backend_support": "FDM/FEM CPU/GPU IR with lane-specific execution",
+        "problem_ir": "energy_terms[].id"
+      },
+      {
+        "python": "fm.Pulse.t_on",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "finite and less than t_off",
+        "meaning": "pulse turn-on time on the stage's absolute clock",
+        "backend_support": "FDM CPU prescribed-strain reference route",
+        "problem_ir": "energy_terms[].time_dependence.t_on"
+      },
+      {
+        "python": "fm.Pulse.t_off",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "finite and greater than t_on",
+        "meaning": "pulse turn-off time on the stage's absolute clock",
+        "backend_support": "FDM CPU prescribed-strain reference route",
+        "problem_ir": "energy_terms[].time_dependence.t_off"
+      },
+      {
+        "python": "fm.MechanicalLoad.strain",
+        "type": "Sequence[float]",
+        "default": "required with kind=\"prescribed_strain\"",
+        "si_unit": "$1$",
+        "validation": "six finite engineering-Voigt components in xx, yy, zz, yz, xz, xy order",
+        "meaning": "uniform imposed strain with doubled engineering shear components",
+        "backend_support": "FDM CPU reference cylinder route",
+        "problem_ir": "mechanical_loads[].strain"
+      },
+      {
+        "python": "study.solver.fix_dt",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "a finite positive value is required for this fixed-step route",
+        "meaning": "magnetic macro time step",
+        "backend_support": "FDM CPU reference cylinder route",
+        "problem_ir": "study.dynamics.fixed_timestep"
+      },
+      {
+        "python": "study.stages.add_run.mechanics",
+        "type": "Optional[str]",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "use prescribed_strain for this route",
+        "meaning": "selects the prescribed-strain stage policy",
+        "backend_support": "FDM CPU reference cylinder route",
+        "problem_ir": "study.mechanics.kind"
+      }
+    ]
+  }
+}

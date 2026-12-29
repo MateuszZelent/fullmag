@@ -1480,6 +1480,28 @@ pub(crate) fn dir_has_direct_result_artifacts(dir: &Path) -> bool {
             }
         }
     }
+    if dir.join("fullmag-study-manifest.v1.json").is_file() {
+        return true;
+    }
+    for cube_root in [
+        dir.to_path_buf(),
+        dir.join("parametric_cubes"),
+        dir.join("results"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&cube_root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zarr"))
+                    && path.join("fullmag-study-manifest.v1.json").is_file()
+                {
+                    return true;
+                }
+            }
+        }
+    }
     false
 }
 
@@ -8684,6 +8706,7 @@ mod generation_snapshot_tests {
         let artifact_root = temporary.0.clone();
         let state = crate::router_v2::tests::test_app_state_with_live_session().await;
         let mesh = fullmag_runner::FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "generation-bound-mode".to_string(),
             mesh_id: "generation-bound-mode:1".to_string(),
             nodes: vec![

@@ -12,15 +12,12 @@ owner: fullmag-public-docs
 (python-api-discretization-hybrid-problem-statement)=
 ## Contract
 
-`fm.Hybrid` describes a request that combines FDM and FEM domains in
-`DiscretizationHints`. Check the support table before planning a run.
+`fm.Hybrid` requests a study with both FDM and FEM domains. Check the planner's support table before relying on a coupled run.
 
 (python-api-discretization-hybrid-governing-equations)=
 ## Governing equations
 
-The two domains use different spatial representations. A coupled solve
-also needs a way to transfer fields between them. The hybrid setting
-alone does not specify such a transfer.
+FDM samples fields on a Cartesian grid. FEM represents them on elements. Coupling the domains also requires a field-transfer rule, which the hybrid setting alone does not specify.
 
 (python-api-discretization-hybrid-symbols-and-si-units)=
 ## Symbols and SI units
@@ -28,7 +25,7 @@ All fields are policy identifiers.
 
 (python-api-discretization-hybrid-assumptions-and-validity)=
 ## Assumptions and validity
-The hybrid demag selector must be non-empty; hybrid backend and mode must be selected together.
+The hybrid demagnetization selector must be nonempty. Select the hybrid backend and mode together.
 
 (python-api-discretization-hybrid-python-api)=
 ## Python API

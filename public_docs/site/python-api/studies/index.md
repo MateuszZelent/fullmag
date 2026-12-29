@@ -9,8 +9,7 @@ owner: fullmag-public-docs
 (public-docs-python-api-studies-root)=
 # Studies
 
-Add stages with `study.stages`. For example, call `add_relax(...)` to
-find an equilibrium, then `add_eigenmodes(...)` to find its resonances.
+Add stages with `study.stages`. For example, use `add_relax(...)` to find an equilibrium, then `add_eigenmodes(...)` to calculate its resonances.
 
 | Question | Stage | Reference |
 |---|---|---|

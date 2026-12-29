@@ -116,7 +116,10 @@ export function EigenmodeSpectrumCard({
   const [bdmmZones, setBdmmZones] = useState<BdmmZones>("three");
   const [femBdmmOrder, setFemBdmmOrder] = useState("0,0,0");
   const bdmmData = useMemo(
-    () => hasBdmm ? buildBdmmPlotPoints(modes, bdmmWeight, 20000, bdmmZones) : { points: [], total: 0 },
+    () =>
+      hasBdmm
+        ? buildBdmmPlotPoints(modes, bdmmWeight, 20000, bdmmZones)
+        : { points: [], total: 0, axisLabel: "kₓ (rad/μm)" as const },
     [hasBdmm, modes, bdmmWeight, bdmmZones],
   );
   const femBdmmData = useMemo(() => {
@@ -300,7 +303,7 @@ export function EigenmodeSpectrumCard({
             },
           },
           xAxis: {
-            type: "value", name: "kₓ (rad/μm)", nameLocation: "middle", nameGap: 25,
+            type: "value", name: bdmmData.axisLabel, nameLocation: "middle", nameGap: 25,
             axisLabel: { color: palette.textMuted },
             axisLine: { lineStyle: { color: palette.borderControl } },
             splitLine: { lineStyle: { color: palette.borderSubtle, type: "dashed" } },

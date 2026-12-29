@@ -11,6 +11,7 @@ fn make_test_plan(enable_demag: bool) -> FemPlanIR {
         mesh_name: "unit_tet".to_string(),
         mesh_source: Some("meshes/unit_tet.msh".to_string()),
         mesh: MeshIR {
+            quadratic_geometry: None,
             mesh_name: "unit_tet".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -176,6 +177,7 @@ fn make_box_demag_plan() -> FemPlanIR {
         mesh_name: "box_40x20x10_coarse".to_string(),
         mesh_source: Some("examples/assets/box_40x20x10_coarse.mesh.json".to_string()),
         mesh: MeshIR {
+            quadratic_geometry: None,
             mesh_name: "box_40x20x10_coarse".to_string(),
             nodes: vec![
                 [-20e-9, -10e-9, -5e-9],
@@ -391,6 +393,7 @@ fn build_structured_shared_domain_airbox_mesh() -> MeshIR {
     let boundary_faces = collect_boundary_faces(&elements);
     let boundary_markers = vec![99u32; boundary_faces.len()];
     MeshIR {
+        quadratic_geometry: None,
         mesh_name: "shared_domain_airbox_structured".to_string(),
         nodes,
         elements,

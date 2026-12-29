@@ -12,10 +12,7 @@ owner: fullmag-public-docs
 (python-api-problem-problem-problem-statement)=
 ## Contract
 
-When you load a study, `Problem` collects the objects, interactions,
-constraints, mesh and solver settings for a calculation. Inspect the
-resulting `PhysicsGraph` to see which parts of the model depend on
-one another.
+When you load a study, `Problem` collects its objects, interactions, constraints, mesh and solver settings. Inspect `PhysicsGraph` to see the dependencies between model components. `ParameterDefinition`, `ParameterExpression` and `ParameterValue` describe parameters and units. `ComponentDefinition` and `ModelDefinition` describe how the components fit together.
 
 `ParameterDefinition`, `ParameterExpression` and `ParameterValue` describe
 parameters and their units. `ComponentDefinition` and `ModelDefinition`

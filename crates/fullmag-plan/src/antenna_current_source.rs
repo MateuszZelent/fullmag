@@ -421,6 +421,7 @@ fn append_mesh(device: &MeshIR, lead: &MeshIR) -> Result<MeshIR, PlanError> {
         faces.push(mapped);
     }
     Ok(MeshIR {
+        quadratic_geometry: MeshIR::concatenated_quadratic_geometry([device, lead]).map_err(fail)?,
         mesh_name: "antenna-current-source-combined".into(),
         nodes: device.nodes.iter().chain(&lead.nodes).copied().collect(),
         cells: FemConnectivityIR::from_tet4(cells),

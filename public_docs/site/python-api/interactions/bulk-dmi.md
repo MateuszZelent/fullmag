@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-interactions-bulk-dmi-problem-statement)=
 ## Problem statement
 
-`fm.BulkDMI` records the signed bulk Dzyaloshinskii–Moriya interaction constant $D$ for canonical `ProblemIR` lowering, while stage-first study scripts configure per-magnet bulk DMI directly through `MagnetHandle.Dbulk` (alias `dbulk`) or `fm.Material(..., Dbulk=...)`.
+Bulk Dzyaloshinskii–Moriya interaction (DMI) favors twists of the magnetization with a handedness set by the sign of `D`. Set the coefficient on a magnet with `film.Dbulk` or in `fm.Material(..., Dbulk=...)`. The standalone `fm.BulkDMI(D)` object serializes the same signed coefficient to `ProblemIR` before meshing.
 
 This page covers the Python authoring contract: construction validates the signed bulk DMI constant in Python, while `to_ir()` emits the canonical `ProblemIR` record before mesh discretization.
 
 (python-api-interactions-bulk-dmi-governing-equations)=
 ## Governing equations
 
-Bulk Dzyaloshinskii–Moriya interaction contributes the chiral energy density $w_{\mathrm{Dbulk}} = D\,\mathbf{m}\cdot(\nabla\times\mathbf{m})$ over the magnetic domain $\Omega_m$ with signed constant $D$. The continuum formulation, sign convention, and discrete operators are documented in {doc}`../../physics/interactions/dmi/bulk` and {doc}`../../physics/interactions/dmi/index`.
+The bulk DMI energy density is $w_{\mathrm{Dbulk}}=D\,\mathbf{m}\cdot(\nabla\times\mathbf{m})$. Here $\mathbf{m}$ is the unit magnetization direction. Its curl measures the local rotation of the direction in space. The dot product selects the rotation along $\mathbf{m}$, and the sign of $D$ selects the preferred handedness. The sign convention and boundary terms are described in {doc}`../../physics/interactions/dmi/bulk`.
 
 (python-api-interactions-bulk-dmi-symbols-and-si-units)=
 ## Symbols and SI units
@@ -46,7 +46,9 @@ Bulk Dzyaloshinskii–Moriya interaction contributes the chiral energy density $
 | Python name | Type | Default | SI unit | Validation | Meaning | FEM/FDM CPU/GPU support | ProblemIR destination |
 |---|---|---|---|---|---|---|---|
 | `fm.BulkDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite scalar via `require_finite`; sign preserved | bulk DMI constant | FEM/FDM CPU/GPU: IR and chiral exchange/DMI kernels | `D` |
-| `MagnetHandle.Dbulk` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | finite scalar when set; `None` deactivates material bulk DMI | per-magnet bulk DMI constant in stage-first scripts | FEM/FDM CPU/GPU: lowers onto `materials[].dmi_bulk` | `materials[].dmi_bulk` |
+| `MagnetHandle.Dbulk` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | finite scalar when set; `None` deactivates material bulk DMI | per-magnet bulk DMI constant in stage-first scripts | FEM/FDM CPU/GPU: lowers onto `materials[].bulk_dmi` | `materials[].bulk_dmi` |
+
+The explicit interaction stores `D` in the `bulk_dmi` entry of `energy_terms[]`.
 
 ### Stage-first example
 
@@ -84,7 +86,7 @@ canonical_ir = term.to_ir()
 (python-api-interactions-bulk-dmi-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves the exact signed `D` constant in `ProblemIR` independently of `resolved execution`. `Validation errors` reject non-finite or missing inputs at Python construction, while `unsupported combinations` fail closed if a selected solver path or boundary mode lacks bulk-DMI support.
+ProblemIR records the requested intent, including the exact signed `D` constant in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify non-finite or missing inputs at Python construction, while unsupported combinations are rejected if a selected solver path or boundary mode lacks bulk-DMI support.
 
 (python-api-interactions-bulk-dmi-discrete-realization)=
 ## Discrete realization
@@ -93,8 +95,8 @@ The Python contract supplies the signed bulk-DMI constant and canonical `Problem
 
 | Solver | Device | Bulk DMI realization | Performance reference |
 |---|---|---|---|
-| `FDM` | `CPU` | Chiral finite-difference bulk-DMI stencil + open boundary condition | {ref}`numerical-methods-performance-fdm-core` |
-| `FDM` | `GPU` | CUDA chiral finite-difference bulk-DMI kernel | {ref}`numerical-methods-performance-fdm-core` |
+| `FDM` | `CPU` | Centered bulk-DMI curl with exchange-coupled open-face correction; open faces require FP64, positive uniform isotropic exchange, a fully magnetic single grid and no subcell correction | {ref}`numerical-methods-performance-fdm-core` |
+| `FDM` | `GPU` | CUDA bulk curl and open-face correction; the same FP64 single-grid restrictions apply. Device parity requires separate evidence | {ref}`numerical-methods-performance-fdm-core` |
 | `FEM` | `CPU` | Nodal/weak-form CSR assembly with chiral boundary variation | {doc}`../../physics/interactions/dmi/bulk` |
 | `FEM` | `GPU` | Unified preassembled CSR GPU DMI kernel (PR `#577`) | {ref}`numerical-methods-performance-fem-gpu-kernels` |
 

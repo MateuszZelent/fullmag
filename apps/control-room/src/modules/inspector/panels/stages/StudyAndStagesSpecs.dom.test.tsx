@@ -584,16 +584,13 @@ describe("Task 22 — Study branches, spectral consolidation (24 -> 2), and 0 s 
     expect(parsed.error).toBeNull();
     expect(parsed.frequenciesHz).toEqual([2.5e9, 1e10]);
 
-    expect(SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS).toHaveLength(8);
+    expect(SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS).toHaveLength(5);
     expect(SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS).toEqual([
       "auto",
-      "dense_reference",
-      "cpu_sparse_direct",
-      "full_coupled_field_split",
+      "gpu_sparse_direct",
       "schur_reduced",
-      "modal_reduced",
       "gpu_operator_host_krylov",
-      "gpu_device_krylov",
+      "dense_reference",
     ]);
 
     const dom = installSimulationPreparationTestDom();
@@ -618,7 +615,7 @@ describe("Task 22 — Study branches, spectral consolidation (24 -> 2), and 0 s 
     expect(container.textContent ?? "").toContain("Auto → GPU");
     expect(container.textContent ?? "").not.toContain("StudyIR::");
 
-    // Switch to Solver & Outputs tab and verify all 8 solver methods are rendered as options
+    // Switch to Solver & Outputs tab and verify all 9 solver methods and canonical ResponseObservableIR options are rendered
     const solverTab = tabs.find((tab) => (tab.textContent ?? "").includes("Solver"));
     await act(async () => {
       solverTab?.dispatchEvent(new TestEvent("click", { bubbles: true }));
@@ -630,6 +627,42 @@ describe("Task 22 — Study branches, spectral consolidation (24 -> 2), and 0 s 
         (el) => el.getAttribute("data-select-value") === method,
       );
       expect(opt, `Expected solver method option ${method}`).not.toBeNull();
+    }
+    for (const obs of [
+      "susceptibility_tensor",
+      "m_complex",
+      "absorbed_power_density",
+      "response_amplitude",
+      "response_phase",
+    ]) {
+      expect(
+        findElement(container, (el) => el.getAttribute("data-select-value") === obs),
+        `Expected canonical observable option ${obs}`,
+      ).not.toBeNull();
+    }
+    for (const legacyObs of ["spatial_average_m", "absorbed_power", "port_impedance"]) {
+      expect(
+        findElements(container, (el) => el.getAttribute("data-select-value") === legacyObs),
+        `Illegal observable option ${legacyObs} must not be exposed`,
+      ).toHaveLength(0);
+    }
+
+    // Switch to Excitation & Sweep tab and verify canonical lateralBc options (periodic, floquet)
+    const excitationTab = tabs.find((tab) => (tab.textContent ?? "").includes("Excitation"));
+    await act(async () => {
+      excitationTab?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    for (const bc of ["free", "pinned", "periodic", "floquet", "custom"]) {
+      expect(
+        findElement(container, (el) => el.getAttribute("data-select-value") === bc),
+        `Expected canonical lateralBc option ${bc}`,
+      ).not.toBeNull();
+    }
+    for (const legacyBc of ["periodic_1d", "periodic_2d"]) {
+      expect(
+        findElements(container, (el) => el.getAttribute("data-select-value") === legacyBc),
+        `Illegal lateralBc option ${legacyBc} must not be exposed`,
+      ).toHaveLength(0);
     }
 
     await act(async () => {
@@ -895,13 +928,14 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
           {
             kind: "frequency_response",
             stage_id: "freq_1",
-            calculation_mode: "response_map",
+            calculation_mode: "fmr_response",
             equilibrium: { kind: "relax" },
-            bc: "periodic_1d",
+            bc: "floquet",
+            include_demag: false,
+            magnetostatic_bc: "open",
             excitation_field_au_per_m: [0, 0, 0],
             frequencies_hz: logSpacedFrequencies,
             k_vector: [1.2e7, 0, 0],
-            k_sampling: { kind: "grid", nx: 48, k_max_rad_per_m: 3e7 },
             solver_method: "auto",
           },
         ],
@@ -1067,11 +1101,8 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     ]);
     expect(committedFreqStage?.frequencies_hz).toEqual(logSpacedFrequencies);
     expect(committedFreqStage?.k_vector).toEqual([1.2e7, 0, 0]);
-    expect(committedFreqStage?.k_sampling).toMatchObject({
-      kind: "grid",
-      nx: 48,
-      k_max_rad_per_m: 3e7,
-    });
+    expect(committedFreqStage?.bc).toBe("floquet");
+    expect(committedFreqStage?.include_demag).toBe(false);
 
     await act(async () => {
       root.unmount();

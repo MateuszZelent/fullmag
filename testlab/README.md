@@ -1,43 +1,64 @@
 # FullMagValid (dawniej TestLab)
 
 Samodzielna, centralna platforma walidacji zespołu Fullmag do zarządzania testami solverów bez UI (`solver_headless`) oraz testami UI / UI z solverem (`ui`), z logowaniem GitHub OAuth, odwoływalnymi tokenami stacji roboczych (`fmv_...`), międzyzespołową deduplikacją commitów oraz automatycznym zgłaszaniem regresji do GitHub Issues.
+[Zlecanie prób solvera w MicroLabie na PCSS](deploy/remote-runner/microlab.md)
 
-Każda wersja badania ma własny limit `timeout_s` od 1 do 86 400 sekund
+
+Każda wersja badania ma własny limit `timeout_s` od 1 do 259 200 sekund (72 godziny)
 na uruchomienie pojedynczego wariantu. Dla testu trwającego do 12 godzin
 ustaw `timeout_s: 43200` w manifeście albo wpisz 43 200 w polu „Limit czasu (s)”
 w formularzu szkicu. Hub i provisioner przekazują ten sam limit do wykonania
-skryptu w backendzie. MuMax3 korzysta z czasu swojej próby od jej rozpoczęcia,
-również gdy kampania wskazuje konkretny commit Fullmaga. Przypisanie commita
-do kampanii nie dodaje MuMax3 czasu na przygotowanie backendu.
+skryptu w backendzie (w tym zestawów `repo_suite`) oraz barier obliczeniowych
+Playwrighta (`mesh_build_completed`, `simulation_run_completed`). MuMax3 korzysta
+z czasu swojej próby od jej rozpoczęcia, również gdy kampania wskazuje konkretny
+commit Fullmaga. Przypisanie commita do kampanii nie dodaje MuMax3 czasu na
+przygotowanie backendu. Ciepłe sloty provisionera (`valid-slot-*`) pozostają
+aktywne domyślnie przez 8 godzin bezczynności (konfigurowalne przez
+`FULLMAG_PROVISIONER_SLOT_IDLE_TTL_S`), a zimna kompilacja frontendu UI ma
+wydzielony budżet do 15 minut przed startem właściwego `timeout_s`.
 
-W trybie `solver_headless` dla konkretnego commita Fullmaga wykonawca czeka
+W trybach `solver_headless` oraz `ui` dla konkretnego commita Fullmaga wykonawca czeka
 do 8 godzin na podjęcie pierwszego zlecenia przygotowania środowiska przez
 provisioner. Po podjęciu zlecenia obowiązuje limit 20 godzin liczony od
 złożenia tego samego zlecenia. Obejmuje on czas w kolejce, budowanie
-zależności CUDA od zera, synchronizację źródeł i kompilację backendu.
+zależności CUDA od zera, synchronizację źródeł, kompilację backendu oraz
+uruchomienie frontendu (dla trybu `ui`).
 Przy uruchamianiu bez interfejsu na synchronizację źródeł i publikację
 backendu przypada łącznie do 8 godzin. Jeżeli kompilacja rozpocznie się
 w ciągu pierwszych 4 godzin, może wykorzystać całą pozostałą część tych
 8 godzin. Przykładowo po godzinie synchronizacji zostaje do 7 godzin
 na kompilację i publikację.
-Odczyt postępu i kolejne zlecenia nie odnawiają limitu. Czas na obliczenia
-`timeout_s` zaczyna biec po uzyskaniu gotowego backendu. Operator może
+Odczyt postępu i kolejne zlecenia nie odnawiają limitu. Czas wykonania
+`timeout_s` zaczyna biec po uzyskaniu gotowego środowiska. Operator może
 anulować próbę również podczas przygotowania.
 
-Wykonawca solvera domyślnie odnawia dzierżawę próby co 15 sekund,
+Wykonawcy solvera i UI domyślnie odnawiają dzierżawę próby co 15 sekund,
 a provisioner odnawia zlecenie przygotowania lub wykonania co 25 sekund.
 Obie dzierżawy trwają 30 minut od ostatniego potwierdzenia przez Hub.
 Po awarii wykonawcy uzgodnienie stanu zasobu może więc zacząć się później.
 Przy przejściowym błędzie łączności wykonawca ponawia tylko odczyt stanu
 istniejącego zadania przygotowania przypiętej wersji lub obliczeń, przez
 najwyżej połowę czasu dzierżawy i do 15 minut. Nie zleca drugi raz
-obliczeń i nie przedłuża limitu przygotowania ani czasu solvera.
+obliczeń i nie przedłuża limitu przygotowania ani czasu wykonania.
 Odrzucenie dzierżawy kończy ponawianie.
 
+Jeśli Hub zwróci HTTP 503 z kodem `PROVISIONER_OFFLINE` przed utworzeniem
+pierwszego zadania przygotowania przypiętego środowiska, wykonawca może
+ponowić zgłoszenie co 5 sekund przez maksymalnie minutę, do połowy czasu
+dzierżawy. Utrata odpowiedzi lub inny błąd HTTP wyklucza ponowienie.
+Ta reguła dotyczy wyłącznie przygotowania środowiska.
+
+Po zakończeniu obliczeń Fullmaga provisioner czeka na potwierdzenie odbioru
+przez Hub. Przy przejściowej awarii łączności ponawia przez maksymalnie
+30 minut wysyłkę tego samego wyniku dla tego samego zlecenia. Nie uruchamia
+ponownie solvera. Odrzucenie dzierżawy zatrzymuje wysyłkę. Jeśli odpowiedź
+zaginie po zapisaniu wyniku, provisioner nie zgłasza sprzecznego błędu
+wykonania. Do oceny badania służy wynik zapisany przez Hub.
+
 Jeśli przygotowanie zakończy się po anulowaniu lub błędzie etapu budowania,
-Hub sprawdzi właściciela środowiska, commit i stan wykonania. Gdy obliczenia
-nie ruszyły i zwolniono rezerwacje, Hub zleci provisionerowi sprzątanie
-tej próby. Status i historia próby pozostaną bez zmian.
+Hub sprawdzi właściciela środowiska, commit i stan wykonania. Gdy gotowość
+(dla UI) oraz wykonanie nie ruszyły i zwolniono rezerwacje, Hub zleci
+provisionerowi sprzątanie tej próby. Status i historia próby pozostaną bez zmian.
 
 Przed podłączeniem wykonawcy do środowiska provisioner ponownie potwierdza
 dzierżawę w Hubie. Jeżeli Hub odrzuci przekazanie, provisioner zwalnia
@@ -109,7 +130,7 @@ Portal dostępny jest pod jednym wewnętrznym adresem:
 
 Automatyczna translacja tego przypadku wymaga jednorodnego materiału w prostopadłościanie bez warunków okresowych, stałej siatki i jawnie ustawianych jednorodnych stanów magnetyzacji. Używaj różnych etykiet `expect` dla składowych `B_demag.Average()[0]`, `[1]` i `[2]`.
 
-Katalog Git ma osobny test relaksacji sześcianu 20³ o identyfikatorze `mx3-demagcube-flower-state`. Przy pierwszym przejęciu importowanego badania przez katalog Hub sprawdza pakiet i porównuje źródło MuMax3 z ostatnią zapisaną wersją. Przy błędzie `CATALOG_IMPORT_CONFLICT` nadaj innemu badaniu odrębny identyfikator albo wyeksportuj do Git aktualną wersję właściwego badania.
+Katalog Git ma osobny test relaksacji sześcianu 20³ o krawędzi 30 nm i identyfikatorze `mx3-demagcube-flower-state`. Przy tej krawędzi stan kwiatowy jest jedynym stanem równowagi. Przy dawnych 100 nm wynik zależał od stanu początkowego. Przy pierwszym przejęciu importowanego badania przez katalog Hub sprawdza pakiet i porównuje źródło MuMax3 z ostatnią zapisaną wersją. Przy błędzie `CATALOG_IMPORT_CONFLICT` nadaj innemu badaniu odrębny identyfikator albo wyeksportuj do Git aktualną wersję właściwego badania.
 
 Jeśli wcześniejszy katalog przypisał test 20³ do szkicu `mx3-demagcube` 2³, synchronizacja przywraca szkic po sprawdzeniu obu opublikowanych pakietów, źródła importu i planu siedmiu wariantów testu 20³. Zachowuje wszystkie wersje i zapisuje zdarzenie `scenario.catalog_import_restored` w tej samej transakcji. W razie wcześniejszej decyzji operatora, harmonogramu lub wykonania przypisanej wersji katalogowej Hub pozostawia przypisanie bez zmian. Aby wrócić do własnego skryptu, otwórz wersję sprzed wpisu katalogowego i zapisz jej tłumaczenie jako nową wersję.
 
@@ -122,12 +143,6 @@ docker build --build-context ci-scripts=./scripts/ci --target test --progress=pl
 
 # Realne testy wykonawcy solvera (Python + telemetry.jsonl multi-GPU + weryfikator portalu)
 docker build --target test --progress=plain -f testlab/deploy/Dockerfile.solver testlab
-
-# Odbiór E2E Etapu 2 przeciwko uruchomionemu stosowi Compose
-node testlab/deploy/verify-stage2-e2e.mjs
-
-# Odbiór E2E Etapu 3 (CLI validate/publish/draft/session dla Codex i Gemini, 3x kwalifikacja, diff, aktywacja, rollback)
-docker exec -i testlab-portal-1 env TESTLAB_URL=http://127.0.0.1:8080 TESTLAB_CLI_PATH=/app/authoring/cli/dist/cli.js node --input-type=module - < testlab/deploy/verify-stage3-e2e.mjs
 ```
 
 Test przesyłania artefaktów w etapie `test` portalu wysyła plik 128 MiB
@@ -185,8 +200,40 @@ oraz funkcja `Relax` w `external_solvers/3/engine/relax.go`.
 Fullmag zachowuje własne `add_relax(tolT=1e-6)` i limit 100 000 kroków.
 Porównanie obejmuje stan S, przebiegi średnich składowych magnetyzacji
 w czasie 1 ns po włączeniu pola oraz pierwsze przejście średniej składowej
-x przez zero. Tolerancja czasu przełączenia wynosi 25 ps. Wydłużenie
+x przez zero. Czas przełączenia może różnić się o 1,5 ps na FDM i 2,5 ps na FEM.
+Dawna granica 25 ps przyjmowała błąd $\gamma$ o 5%. Wydłużenie
 limitu wykonania nie zmienia tych kryteriów ani czasu fizycznego.
+
+## Granice zaliczenia badań fizycznych
+
+Granice, seria zagęszczeń i dopuszczalne różnice między metodami są częścią `scenario.yaml`.
+
+- `discretization_limits` podaje osobne wartości dla `fdm` albo `fem`. Wartości podstawowe są
+  najostrzejsze i obowiązują zawsze, gdy metoda nie jest znana. Pole dopuszcza tylko te
+  granice, które asercja już ma.
+- `default_sweep` określa punkty zagęszczenia od najrzadszego do najgęstszego. Kampania bez
+  podanej serii wykonuje te punkty. Seria podana przez operatora ma pierwszeństwo.
+  Bramka wydania wymaga zaliczenia najgęstszego zadeklarowanego punktu.
+- Katalog musi mieć te same granice co `scenario.yaml`. Rozbieżność zatrzymuje wczytanie katalogu
+  z kodem `CATALOG_MANIFEST_ASSERTION_DRIFT`.
+- Dla energii w dżulach używaj `norm: linf`. Norma `rel` porównuje błąd z większą z wartości:
+  energii odniesienia i skali $\mu_0M_s^2V$. Dla małych energii 2% oznaczało przez to kilkanaście procent.
+
+- Sześcian porównuje tylko stan równowagi. Warianty FEM i FDM CPU minimalizują w nim energię metodą
+  `projected_gradient_bb`, a warianty FDM GPU używają tłumionego LLG. Minimalizacja w FP32 zatrzymuje się na zaokrągleniach energii.
+- W wariancie FEM z ręcznym airboxem `hmin_nm` ogranicza element w magnesie, a `hmax_nm` w powietrzu.
+  Element magnesu powinien być krótszy od długości wymiany. Tryb `auto` nie używa `padding_factor`.
+  Automatyczne powietrze było w sześcianie za małe i zaniżało energię rozmagnesowania o 12%.
+  Wymiar w osi z to `padding_factor` razy większa z wartości: grubość i mniejszy wymiar boczny.
+  W SP4 zbyt niski airbox opóźniał przełączenie o 6,5 ps.
+
+[Testy mutacyjne](../scripts/test_fullmagvalid_mutations.py) rozwiązują każdy przypadek niezależnym
+kodem NumPy: raz poprawnie i kilka razy z celowym błędem fizycznym. Granice z katalogu muszą przyjąć
+rozwiązanie poprawne i odrzucić każde błędne. Przy zmianie granicy uruchom:
+
+```bash
+PYTHONPATH=packages/fullmag-py/src python -B -m unittest discover -s scripts -p test_fullmagvalid_mutations.py -v
+```
 
 ## Odbiór przypadku anisenergy
 
@@ -226,7 +273,7 @@ Test `scripts/test_fullmagvalid_anisenergy.py` sprawdza `study.to_ir` dla obu et
 | Wejście skalarne lub wektorowe DSL | Wartość w SI | ProblemIR |
 |---|---|---|
 | film.Ms | $10^6\,\mathrm{A\,m^{-1}}$ | materials[].saturation_magnetisation |
-| film.Aex | $10^{-11}\,\mathrm{J\,m^{-1}}$ | materials[].exchange_stiffness |
+| film.Aex | $10^{-20}\,\mathrm{J\,m^{-1}}$, praktycznie zero | materials[].exchange_stiffness |
 | film.Ku1, film.anisU | $10^6\,\mathrm{J\,m^{-3}}$, $(0,0,1)$, jednostka $1$ | materials[].uniaxial_anisotropy, anisotropy_axis |
 | film.alpha | kolejno $1$ i $0$, jednostka $1$ | materials[].damping |
 | film.m | oba przypisania przez fm.texture.uniform, kierunek $(1,0,0.1)$ normalizowany do długości $1$ przed integracją | magnets[].initial_magnetization |
@@ -268,8 +315,18 @@ Przyjęty margines wynosi 64 odstępy od jedności do następnej liczby w danej 
 pomnożone przez większą z energii bezwzględnych pierwszego etapu i skalę anizotropii
 $3.84\times10^{-18}\,\mathrm{J}$ (stała anizotropii razy objętość).
 Margines chroni przed dzieleniem przez resztę numeryczną przy niemal stałej energii.
-O zaliczeniu decyduje osobna asercja `abs(dE0/dE1) <= 1e-6` (jednostka $1$).
-Wierność wejść, błąd fazy i zbieżność czasowa to odrębne wyniki.
+Asercja `abs(dE0/dE1) <= 1e-6` (jednostka $1$) sprawdza samo zachowanie energii. Spełnia ją
+także solver ze złym polem anizotropii, złą $\gamma$ albo odwróconą precesją. Dlatego oba etapy
+porównujemy dodatkowo z rozwiązaniem ścisłym jednorodnego LLG
+([observables.py](adapters/fullmag-scenarios/anisenergy-parity-convergence/observables.py)):
+największy błąd składowej magnetyzacji nie może przekroczyć $10^{-3}$, a `dE1` musi równać się
+$-K_{u1}V(1-m_{z0}^2)$ z dokładnością $10^{-4}$.
+Zbieżność czasowa to odrębny wynik.
+
+Sztywność wymiany jest celowo znikoma. Stan jednorodny nie ma energii wymiany, więc rozwiązanie
+ścisłe od niej nie zależy. Przy $10\,\mathrm{pJ/m}$ jednorodna precesja wokół osi łatwej jest
+jednak niestabilna dla fal o $Ak^2<K_{u1}$. W filmie o długości 32 nm taka fala się mieści, a szum
+zaokrągleń na nieregularnej siatce FEM narastał do pełnej amplitudy w około 200 ps.
 
 Kandydatami są FDM CPU FP64, FDM GPU FP64 i FP32 oraz FEM CPU i GPU FP64.
 Każdy wariant wymaga potwierdzenia przez planner i własnego wyniku z urządzeniem,
@@ -329,4 +386,4 @@ usunięcie konkretnego kontenera. Brak potwierdzenia pozostawia rezerwację w st
 - `workers/solver/` — wykonawca `runner-solver` (`ProcessSolverTargetAdapter`, izolowane `scenario.py`, bez przekazywania poświadczeń)
 - `workers/ui/` — wykonawca `runner-ui` (`PlaywrightUiExecutor` + `HttpUiTargetObserverAdapter`, Chromium bez retry, `trace.zip`, wiązanie `target_execution_id`)
 - `targets/neutral-app/` — neutralna aplikacja testowa (`target-app.internal`) dla odbioru `interface_only` i `interface_and_solver`
-- `deploy/` — `compose.yaml`, `Dockerfile.portal`, `Dockerfile.solver`, `Dockerfile.runner-ui`, `Dockerfile.target-app`, `verify-live-portal.mjs`, `verify-stage2-e2e.mjs`, `verify-stage3-e2e.mjs`
+- `deploy/` — `compose.yaml`, `Dockerfile.portal`, `Dockerfile.solver`, `Dockerfile.runner-ui`, `Dockerfile.target-app`, `verify-portal-browser.mjs`

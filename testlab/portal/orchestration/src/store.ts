@@ -21,6 +21,8 @@ import {
   expectedEntrypointForMode,
   hasEnergyRatioAssertion,
   hasOracleParityAssertions,
+  resolveAssertionLimits,
+  resolveCampaignSweep,
   isEvidenceTier,
   isExecutionAdapter,
   isExecutionLane,
@@ -87,6 +89,8 @@ import {
   type FrozenScenarioPin,
   type FunctionalVerdict,
   type GitHubIssueLinkRecord,
+  type BatchRunSkippedItem,
+  type BuiltPackageRecord,
   type GpuDeviceDescriptor,
   type GpuDeviceTelemetrySummary,
   type HubUserRole,
@@ -94,6 +98,7 @@ import {
   type ImporterDiagnosticItem,
   type LabRunRecord,
   type LiveFrameRecord,
+  type NodeBuildInventorySnapshot,
   type NumericCloseAssertion,
   type OracleReferenceResponse,
   type OvfSummaryRecord,
@@ -108,6 +113,8 @@ import {
   type PipelineStageExecutionState,
   type PortalStatusSnapshot,
   type PortalStreamMessage,
+  type PostBuildCleanupReport,
+  type PostBuildCleanupStatus,
   type ProductArea,
   type ProvenanceCompleteness,
   type ProvisionerCheckoutInfo,
@@ -143,6 +150,7 @@ import {
   type ScenarioMode,
   type ScenarioRecord,
   type ScenarioRegressionSummary,
+  type SharedCacheVolumeStatus,
   type ScenarioVersionDiffRecord,
   type ScenarioVersionRecord,
   type ScheduleInput,
@@ -1484,17 +1492,24 @@ function mapProvisionJobRow(row: Record<string, unknown>): ProvisionJobRecord {
 // A checkout may finish after the worker stopped polling. Trust only the exact
 // slot, network and workspace recorded by its provisioner, never an arbitrary
 // target from a different owner. The provisioner rechecks live references.
-function lateSolverCleanupPayload(row: Record<string, unknown>): Record<string, unknown> | null {
+function lateCheckoutCleanupPayload(row: Record<string, unknown>): Record<string, unknown> | null {
   const slot = mapProvisionSlotRow(row);
   const id = slot.leased_attempt_id;
   const sha = slot.current_commit_sha;
   const project = slot.compose_project;
+  const attemptMode = typeof row.attempt_mode === "string" ? row.attempt_mode : "";
+  const isUi = attemptMode === "ui";
+  const isSolver = attemptMode === "solver_headless";
+  if (!isUi && !isSolver) return null;
   const req = parsePlainJsonObject(row.payload_json);
   const res = parsePlainJsonObjectOrNull(row.result_json);
   if (!id || !/^att_[a-zA-Z0-9_-]{1,44}$/.test(id) || !sha || !/^[a-f0-9]{40}$/.test(sha)) return null;
   if (!/^valid-slot-[1-6]$/.test(slot.slot_id) ||
       !new RegExp(`^fullmag-worktree-${slot.slot_id}-[a-f0-9]{16}$`).test(project)) return null;
-  if ((req.mode !== "reuse_or_build" && req.mode !== "rebuild") || req.needs_frontend !== false ||
+  const expectedNeedsFrontend = isUi;
+  const reqNeedsFrontend = req.needs_frontend !== false;
+  if ((req.mode !== "reuse_or_build" && req.mode !== "rebuild") ||
+      reqNeedsFrontend !== expectedNeedsFrontend ||
       req.recorder_session_id != null || req.target_commit !== sha ||
       !row.claimed_by_worker_id || req.worker_id !== row.claimed_by_worker_id) return null;
   if (!res || res.slot_id !== slot.slot_id || res.compose_project !== project || res.commit_sha !== sha ||
@@ -1505,10 +1520,10 @@ function lateSolverCleanupPayload(row: Record<string, unknown>): Record<string, 
   }
   return {
     mode: "cleanup",
-    reason: "LATE_SOLVER_CHECKOUT",
+    reason: isUi ? "LATE_UI_CHECKOUT" : "LATE_SOLVER_CHECKOUT",
     worker_id: req.worker_id,
     checkout_id: slot.slot_id,
-    needs_frontend: false,
+    needs_frontend: expectedNeedsFrontend,
     backend_container: res.backend_container,
     ephemeral_dir: res.ephemeral_dir,
     attached_network: res.attached_network,
@@ -1565,9 +1580,17 @@ export class TestLabStore {
   private readonly evaluatedGpuHardwareFaultAttempts = new Set<string>();
   private readonly gpuStreakResetRowIdByKey = new Map<string, number>();
   private readonly gpuStreakResetAtByKey = new Map<string, string>();
+  private static readonly MAX_ATTEMPT_LOG_LINES = 2000;
+  private static readonly KEEP_HEAD_LOG_LINES = 50;
+  private static readonly KEEP_TAIL_LOG_LINES = 1950;
+  private static readonly MAX_ATTEMPT_LOG_LINE_CHARS = 4096;
+
   private liveFrameSeq = 0;
   private transactionDepth = 0;
   private deferredStreamMessages: PortalStreamMessage[] = [];
+  // Defer automatic remote-sync commit_diffs pruning for one throttle window after startup so
+  // initial boot/healthcheck verification never contends with bulk SQLite deletes on slow disks.
+  private lastCommitDiffPruneAtMs = Date.now();
 
   constructor(options: TestLabStoreOptions) {
     this.dbPath = options.dbPath;
@@ -3825,22 +3848,43 @@ export class TestLabStore {
     return rows.map((row) => this.mapAttemptArtifact(row));
   }
 
-  readAttemptArtifactFile(
+  resolveAttemptArtifactFilePath(
     attemptId: string,
     relativePath: string,
-  ): { record: AttemptArtifactRecord; content: Buffer } | null {
+  ): { record: AttemptArtifactRecord; fullPath: string; sizeBytes: number } | null {
     const safeRel = sanitizeRelativePath(relativePath, "relative_path");
     const row = this.db
       .prepare("SELECT * FROM attempt_artifacts WHERE attempt_id = ? AND relative_path = ?")
       .get(attemptId, safeRel) as Record<string, unknown> | undefined;
     if (!row) return null;
     const record = this.mapAttemptArtifact(row);
-    const attemptDir = path.resolve(this.artifactsDir, "attempts", attemptId);
-    const fullPath = path.resolve(attemptDir, record.relative_path);
-    if (!fullPath.startsWith(`${attemptDir}${path.sep}`) || !existsSync(fullPath)) {
+    const attemptsRoot = path.resolve(this.artifactsDir, "attempts");
+    const attemptDir = path.resolve(attemptsRoot, attemptId);
+    if (!attemptDir.startsWith(`${attemptsRoot}${path.sep}`)) {
       return null;
     }
-    return { record, content: readFileSync(fullPath) };
+    const fullPath = path.resolve(attemptDir, record.relative_path);
+    if (!fullPath.startsWith(`${attemptDir}${path.sep}`)) {
+      return null;
+    }
+    try {
+      const st = lstatSync(fullPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return null;
+      }
+      return { record, fullPath, sizeBytes: st.size };
+    } catch {
+      return null;
+    }
+  }
+
+  readAttemptArtifactFile(
+    attemptId: string,
+    relativePath: string,
+  ): { record: AttemptArtifactRecord; content: Buffer } | null {
+    const resolved = this.resolveAttemptArtifactFilePath(attemptId, relativePath);
+    if (!resolved) return null;
+    return { record: resolved.record, content: readFileSync(resolved.fullPath) };
   }
 
   getAttemptResult(attemptId: string): CertifiedAttemptResult | null {
@@ -4987,6 +5031,13 @@ export class TestLabStore {
               ? `Oczekuje na dostępnego wykonawcę z obsługą GPU (${requestedProfile})`
               : "Oczekuje na dostępnego wykonawcę";
 
+      if (requestedNodeId?.startsWith("microlab-") &&
+          (isMumaxOracle || version.mode !== "solver_headless" || targetDirty ||
+           rawProvisionMode === "rebuild" ||
+           !["env-fullmag-solver", "env-fullmag-solver-gpu"].includes(resolvedEnv.environment_id))) {
+        throw new ValidationError("MicroLab obsługuje tylko solver Fullmaga z gotowego obrazu PCSS.");
+      }
+
       // Independent MuMax3 Oracle cache lookup (independent of Fullmag commit SHA)
       if (
         isMumaxOracle &&
@@ -5032,7 +5083,8 @@ export class TestLabStore {
         ? canonicalSolverSpecHash(requestedSolverSpec)
         : null;
 
-      const validationKey = isMumaxOracle
+      // A local result cannot satisfy an explicit PCSS dispatch or vice versa.
+      const validationKey = isMumaxOracle || requestedNodeId?.startsWith("microlab-")
         ? null
         : computeValidationKey({
             commitSha: rawTargetCommit,
@@ -6035,6 +6087,10 @@ export class TestLabStore {
           typeof candidate.requested_node_id === "string" && candidate.requested_node_id.trim()
             ? candidate.requested_node_id.trim()
             : null;
+        // PCSS consumes a project allocation. Unpinned work must stay local.
+        if (Boolean(candidateNodeId?.startsWith("microlab-")) !== effectiveCapabilities.includes("microlab")) {
+          continue;
+        }
         if (candidateNodeId && effectiveNodeId !== candidateNodeId) {
           continue;
         }
@@ -6650,6 +6706,184 @@ export class TestLabStore {
     return assignment;
   }
 
+  /**
+   * Atomically reverts a freshly claimed attempt back to `queued` when the HTTP response
+   * carrying the claim assignment could not be delivered to the worker (e.g. client timeout
+   * or socket disconnect). Guards strictly on `(status = 'claimed', claimed_by_worker_id,
+   * lease_generation)` and preserves monotonic `lease_generation` fencing.
+   */
+  releaseUndeliveredClaim(
+    attemptId: string,
+    workerId: string,
+    leaseGeneration: number,
+  ): boolean {
+    const cleanAttemptId = attemptId.trim();
+    const cleanWorkerId = workerId.trim();
+    if (!cleanAttemptId || !cleanWorkerId || !Number.isInteger(leaseGeneration) || leaseGeneration < 1) {
+      return false;
+    }
+
+    const outcome = this.runInTransaction<{ labRunId: string; cancelled: boolean } | null>(() => {
+      const row = this.db
+        .prepare(
+          `SELECT a.lab_run_id, a.status, a.claimed_by_worker_id, a.lease_generation,
+                  r.cancel_requested_at
+             FROM run_attempts a
+             JOIN lab_runs r ON r.lab_run_id = a.lab_run_id
+            WHERE a.attempt_id = ?`,
+        )
+        .get(cleanAttemptId) as
+        | {
+            lab_run_id: string;
+            status: string;
+            claimed_by_worker_id: string | null;
+            lease_generation: number;
+            cancel_requested_at: string | null;
+          }
+        | undefined;
+      if (
+        !row ||
+        row.status !== "claimed" ||
+        row.claimed_by_worker_id !== cleanWorkerId ||
+        Number(row.lease_generation) !== leaseGeneration
+      ) {
+        return null;
+      }
+
+      const now = nowIso();
+      const wasCancelRequested = row.cancel_requested_at !== null;
+      if (wasCancelRequested) {
+        this.db
+          .prepare(
+            `UPDATE run_attempts
+                SET status = 'cancelled',
+                    verdict = 'cancelled',
+                    execution_status = 'cancelled',
+                    physics_verdict = 'not_evaluated',
+                    wait_reason = NULL,
+                    lease_token = NULL,
+                    lease_expires_at = NULL,
+                    finished_at = ?,
+                    updated_at = ?
+              WHERE attempt_id = ?
+                AND status = 'claimed'
+                AND claimed_by_worker_id = ?
+                AND lease_generation = ?`,
+          )
+          .run(now, now, cleanAttemptId, cleanWorkerId, leaseGeneration);
+
+        this.db
+          .prepare(
+            `UPDATE lab_runs
+                SET status = 'cancelled',
+                    verdict = 'cancelled',
+                    execution_status = 'cancelled',
+                    physics_verdict = 'not_evaluated',
+                    updated_at = ?
+              WHERE lab_run_id = ?
+                AND status = 'running'`,
+          )
+          .run(now, row.lab_run_id);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE run_attempts
+                SET status = 'queued',
+                    wait_reason = NULL,
+                    claimed_by_worker_id = NULL,
+                    allocated_node_id = NULL,
+                    allocated_gpu_uuid = NULL,
+                    allocated_gpu_model = NULL,
+                    lease_token = NULL,
+                    lease_expires_at = NULL,
+                    started_at = NULL,
+                    updated_at = ?
+              WHERE attempt_id = ?
+                AND status = 'claimed'
+                AND claimed_by_worker_id = ?
+                AND lease_generation = ?`,
+          )
+          .run(now, cleanAttemptId, cleanWorkerId, leaseGeneration);
+
+        this.db
+          .prepare(
+            `UPDATE lab_runs
+                SET status = 'queued',
+                    allocated_node_id = NULL,
+                    allocated_gpu_uuid = NULL,
+                    allocated_gpu_model = NULL,
+                    updated_at = ?
+              WHERE lab_run_id = ?
+                AND status = 'running'`,
+          )
+          .run(now, row.lab_run_id);
+      }
+
+      this.db
+        .prepare(
+          `UPDATE resource_reservations
+              SET status = 'released',
+                  released_at = ?
+            WHERE attempt_id = ?
+              AND lease_generation = ?
+              AND status = 'active'`,
+        )
+        .run(now, cleanAttemptId, leaseGeneration);
+
+      const stillBusy = this.db
+        .prepare(
+          `SELECT 1 FROM run_attempts
+            WHERE claimed_by_worker_id = ?
+              AND status IN ('claimed', 'running')
+            LIMIT 1`,
+        )
+        .get(cleanWorkerId);
+      if (!stillBusy) {
+        this.db
+          .prepare("UPDATE workers SET status = 'online', last_heartbeat_at = ? WHERE worker_id = ?")
+          .run(now, cleanWorkerId);
+      }
+
+      this.appendEventInternal({
+        lab_run_id: row.lab_run_id,
+        attempt_id: cleanAttemptId,
+        level: "warn",
+        source: "portal",
+        event_type: wasCancelRequested ? "run.cancelled" : "attempt.claim_undelivered",
+        message: wasCancelRequested
+          ? `Zakończono anulowanie próby ${cleanAttemptId} (wykonawca ${cleanWorkerId}, gen ${leaseGeneration}) — połączenie HTTP przerwano przed doręczeniem.`
+          : `Cofnięto przydział próby ${cleanAttemptId} (wykonawca ${cleanWorkerId}, gen ${leaseGeneration}) — rozłączone połączenie HTTP przed doręczeniem odpowiedzi.`,
+        payload: {
+          worker_id: cleanWorkerId,
+          lease_generation: leaseGeneration,
+          cancelled: wasCancelRequested,
+        },
+      });
+
+      if (wasCancelRequested) {
+        this.reevaluatePendingParityForCampaignsInternal(row.lab_run_id, now, false);
+      }
+
+      return { labRunId: row.lab_run_id, cancelled: wasCancelRequested };
+    });
+
+    if (!outcome) return false;
+    if (outcome.cancelled) {
+      this.advancePipelineRunsForRun(outcome.labRunId);
+      this.advanceSuiteRunsForRun(outcome.labRunId);
+    }
+    this.refreshCampaignForRun(outcome.labRunId);
+    const updatedRun = this.getRun(outcome.labRunId);
+    if (updatedRun) {
+      this.emitStream(
+        "run.updated",
+        { run: updatedRun },
+        { lab_run_id: outcome.labRunId, attempt_id: cleanAttemptId },
+      );
+    }
+    return true;
+  }
+
   private assertValidLease(
     attemptId: string,
     workerId: string,
@@ -7078,7 +7312,7 @@ export class TestLabStore {
         const stageKey = typeof item.stage_key === "string" && item.stage_key.trim() ? item.stage_key.trim() : "execution";
         const stream: AttemptLogStream =
           item.stream && VALID_LOG_STREAMS.has(item.stream) ? item.stream : "stdout";
-        const line = String(item.line ?? "").slice(0, 8192);
+        const line = String(item.line ?? "").slice(0, TestLabStore.MAX_ATTEMPT_LOG_LINE_CHARS);
         const createdAt = typeof item.created_at === "string" && item.created_at ? item.created_at : now;
         const info = stmt.run(attemptId, stageKey, stream, line, createdAt);
         entries.push({
@@ -7090,6 +7324,7 @@ export class TestLabStore {
           created_at: createdAt,
         });
       }
+      this.trimAttemptLogsUnlocked(attemptId);
       return { labRunId, entries };
     });
 
@@ -7099,6 +7334,47 @@ export class TestLabStore {
       { lab_run_id: result.labRunId, attempt_id: attemptId },
     );
     return result.entries;
+  }
+
+  private trimAttemptLogsUnlocked(attemptId: string): number {
+    const countRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM attempt_logs WHERE attempt_id = ?")
+      .get(attemptId) as { cnt?: number } | undefined;
+    if (Number(countRow?.cnt ?? 0) <= TestLabStore.MAX_ATTEMPT_LOG_LINES) {
+      return 0;
+    }
+    const headCutoff = this.db
+      .prepare(
+        `SELECT log_id FROM attempt_logs
+          WHERE attempt_id = ?
+          ORDER BY log_id ASC
+          LIMIT 1 OFFSET ?`,
+      )
+      .get(attemptId, TestLabStore.KEEP_HEAD_LOG_LINES - 1) as { log_id?: number } | undefined;
+    const tailCutoff = this.db
+      .prepare(
+        `SELECT log_id FROM attempt_logs
+          WHERE attempt_id = ?
+          ORDER BY log_id DESC
+          LIMIT 1 OFFSET ?`,
+      )
+      .get(attemptId, TestLabStore.KEEP_TAIL_LOG_LINES - 1) as { log_id?: number } | undefined;
+    if (
+      headCutoff?.log_id === undefined ||
+      tailCutoff?.log_id === undefined ||
+      tailCutoff.log_id <= headCutoff.log_id
+    ) {
+      return 0;
+    }
+    const del = this.db
+      .prepare(
+        `DELETE FROM attempt_logs
+          WHERE attempt_id = ?
+            AND log_id > ?
+            AND log_id < ?`,
+      )
+      .run(attemptId, headCutoff.log_id, tailCutoff.log_id);
+    return Number(del.changes ?? 0);
   }
 
   appendProvisionerLogs(
@@ -7122,7 +7398,7 @@ export class TestLabStore {
         const stageKey = (item.stage_key?.trim() || "checkout_build") as AttemptStageKey;
         const stream: AttemptLogStream =
           item.stream && VALID_LOG_STREAMS.has(item.stream) ? item.stream : "build";
-        const line = String(item.line ?? "").slice(0, 8192);
+        const line = String(item.line ?? "").slice(0, TestLabStore.MAX_ATTEMPT_LOG_LINE_CHARS);
         const createdAt = item.created_at || now;
         const info = stmt.run(attemptId, stageKey, stream, line, createdAt);
         entries.push({
@@ -7134,6 +7410,7 @@ export class TestLabStore {
           created_at: createdAt,
         });
       }
+      this.trimAttemptLogsUnlocked(attemptId);
     });
     this.emitStream("log.appended", { entries }, { lab_run_id: labRunId, attempt_id: attemptId });
     return entries;
@@ -7841,7 +8118,10 @@ export class TestLabStore {
 
       if (version) {
         const handledIds = new Set<string>();
-        for (const assertion of version.manifest.assertions) {
+        const evidenceDiscretization =
+          req.resolved_solver_spec?.discretization ?? attemptReqSpecForAssertions?.discretization;
+        for (const declared of version.manifest.assertions) {
+          const assertion = resolveAssertionLimits(declared, evidenceDiscretization);
           if (assertion.kind === "numeric.close") {
             if (req.status === "completed") {
               handledIds.add(assertion.assertion_id);
@@ -10797,9 +11077,9 @@ export class TestLabStore {
         ? input.max_actions
         : 25;
     const timeoutS =
-      typeof input.timeout_s === "number" && Number.isInteger(input.timeout_s) && input.timeout_s >= 10 && input.timeout_s <= 3600
+      typeof input.timeout_s === "number" && Number.isInteger(input.timeout_s) && input.timeout_s >= 10 && input.timeout_s <= 14_400
         ? input.timeout_s
-        : 600;
+        : 1800;
     const author =
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()
@@ -14175,6 +14455,9 @@ export class TestLabStore {
       }
       return { upserted, changed };
     });
+    if (result.changed > 0) {
+      this.pruneObsoleteCommitDiffs();
+    }
     if (options?.emitEvent !== false && result.changed > 0) {
       this.emitStream("remote.updated", {
         refs_upserted: result.upserted,
@@ -14263,6 +14546,445 @@ export class TestLabStore {
     return this.getCommitDiff(base, head)!;
   }
 
+  upsertCommitDiffsBatch(
+    inputs: ReadonlyArray<{
+      readonly base_sha: string;
+      readonly head_sha: string;
+      readonly status: CommitDiffRecord["status"];
+      readonly ahead_by: number;
+      readonly behind_by: number;
+      readonly changed_files: readonly string[];
+      readonly source: "github_api" | "provisioner_git";
+    }>,
+  ): number {
+    if (inputs.length === 0) return 0;
+    const now = nowIso();
+    return this.runInTransaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO commit_diffs (
+          base_sha, head_sha, status, ahead_by, behind_by, changed_files_json, source, synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(base_sha, head_sha) DO UPDATE SET
+          status = excluded.status,
+          ahead_by = excluded.ahead_by,
+          behind_by = excluded.behind_by,
+          changed_files_json = excluded.changed_files_json,
+          source = excluded.source,
+          synced_at = excluded.synced_at`,
+      );
+      let count = 0;
+      for (const input of inputs) {
+        const base = input.base_sha.trim().toLowerCase();
+        const head = input.head_sha.trim().toLowerCase();
+        if (!COMMIT_SHA_RE.test(base) || !COMMIT_SHA_RE.test(head)) {
+          throw new ValidationError("base_sha oraz head_sha muszą być pełnymi 40-znakowymi skrótami SHA.");
+        }
+        const files = Array.from(new Set(input.changed_files.map((f) => f.trim()).filter(Boolean)));
+        stmt.run(
+          base,
+          head,
+          input.status,
+          Math.max(0, Math.floor(input.ahead_by)),
+          Math.max(0, Math.floor(input.behind_by)),
+          encodeGitJson(JSON.stringify(files)),
+          input.source,
+          now,
+        );
+        count += 1;
+      }
+      return count;
+    });
+  }
+
+  /**
+   * Prunes historical `commit_diffs` rows whose `head_sha` is no longer referenced by any
+   * tracked `remote_refs` entry and whose `synced_at` is older than `maxAgeHours` (default 24 h).
+   * Throttled to once per 30 minutes and bounded to 500 rows per batch unless `force: true`.
+   */
+  pruneObsoleteCommitDiffs(options?: {
+    readonly maxAgeHours?: number;
+    readonly force?: boolean;
+    readonly nowMs?: number;
+    readonly maxRows?: number;
+  }): number {
+    const nowMs = options?.nowMs ?? Date.now();
+    const minIntervalMs = 30 * 60 * 1000;
+    if (!options?.force && this.lastCommitDiffPruneAtMs > 0 && nowMs - this.lastCommitDiffPruneAtMs < minIntervalMs) {
+      return 0;
+    }
+    this.lastCommitDiffPruneAtMs = nowMs;
+    const maxAgeHours =
+      typeof options?.maxAgeHours === "number" && Number.isFinite(options.maxAgeHours) && options.maxAgeHours >= 0
+        ? options.maxAgeHours
+        : 24;
+    const cutoffIso = new Date(nowMs - maxAgeHours * 3600 * 1000).toISOString();
+    const effectiveLimit =
+      typeof options?.maxRows === "number" && Number.isFinite(options.maxRows) && options.maxRows > 0
+        ? Math.trunc(options.maxRows)
+        : options?.force
+          ? null
+          : 500;
+    const res =
+      effectiveLimit !== null
+        ? this.db
+            .prepare(
+              `DELETE FROM commit_diffs
+                WHERE rowid IN (
+                  SELECT rowid
+                    FROM commit_diffs
+                   WHERE synced_at < ?
+                     AND head_sha NOT IN (
+                       SELECT lower(trim(commit_sha))
+                         FROM remote_refs
+                        WHERE commit_sha IS NOT NULL
+                     )
+                   LIMIT ?
+                )`,
+            )
+            .run(cutoffIso, effectiveLimit)
+        : this.db
+            .prepare(
+              `DELETE FROM commit_diffs
+                WHERE synced_at < ?
+                  AND head_sha NOT IN (
+                    SELECT lower(trim(commit_sha))
+                      FROM remote_refs
+                     WHERE commit_sha IS NOT NULL
+                  )`,
+            )
+            .run(cutoffIso);
+    return Number(res.changes ?? 0);
+  }
+
+  /**
+   * Periodic database housekeeping: prunes obsolete `commit_diffs`, old terminal `provision_jobs`,
+   * excess `attempt_events`, old exploratory `attempt_logs` (preserving pinned, gate, and open-issue
+   * logs), and old passed CI `attempt_test_cases` beyond the newest N runs per scenario (preserving
+   * all failed/error cases and `attempt_numeric_metrics`).
+   */
+  pruneDatabaseBloat(options?: {
+    readonly nowMs?: number;
+    readonly commitDiffMaxAgeHours?: number;
+    readonly provisionJobMaxAgeDays?: number;
+    readonly keepRecentProvisionJobs?: number;
+    readonly eventMaxAgeDays?: number;
+    readonly keepRecentEvents?: number;
+    readonly exploratoryLogMaxAgeDays?: number;
+    readonly ciPassedCasesMaxAgeDays?: number;
+    readonly keepRecentCiRunsPerScenario?: number;
+  }): {
+    readonly commit_diffs_deleted: number;
+    readonly provision_jobs_deleted: number;
+    readonly attempt_events_deleted: number;
+    readonly attempt_logs_deleted: number;
+    readonly ci_passed_cases_deleted: number;
+  } {
+    const nowMs = options?.nowMs ?? Date.now();
+    const DAY_MS = 86_400_000;
+    const commitDiffsDeleted = this.pruneObsoleteCommitDiffs({
+      force: true,
+      nowMs,
+      maxAgeHours: options?.commitDiffMaxAgeHours ?? 24,
+    });
+
+    const jobCutoffIso = new Date(nowMs - (options?.provisionJobMaxAgeDays ?? 7) * DAY_MS).toISOString();
+    const keepJobs = Math.max(0, Math.trunc(options?.keepRecentProvisionJobs ?? 200));
+    const eventCutoffIso = new Date(nowMs - (options?.eventMaxAgeDays ?? 30) * DAY_MS).toISOString();
+    const keepEvents = Math.max(0, Math.trunc(options?.keepRecentEvents ?? 5000));
+    const logCutoffIso = new Date(nowMs - (options?.exploratoryLogMaxAgeDays ?? 14) * DAY_MS).toISOString();
+    const ciCasesCutoffIso = new Date(nowMs - (options?.ciPassedCasesMaxAgeDays ?? 14) * DAY_MS).toISOString();
+    const keepCiRuns = Math.max(1, Math.trunc(options?.keepRecentCiRunsPerScenario ?? 10));
+
+    return this.runInTransaction(() => {
+      const jobRes = this.db
+        .prepare(
+          `DELETE FROM provision_jobs
+            WHERE status IN ('completed', 'failed', 'cancelled')
+              AND COALESCE(finished_at, updated_at, created_at) < ?
+              AND job_id NOT IN (
+                SELECT job_id
+                  FROM provision_jobs
+                 WHERE status IN ('completed', 'failed', 'cancelled')
+                 ORDER BY COALESCE(finished_at, updated_at, created_at) DESC
+                 LIMIT ?
+              )`,
+        )
+        .run(jobCutoffIso, keepJobs);
+
+      const eventRes = this.db
+        .prepare(
+          `DELETE FROM attempt_events
+            WHERE created_at < ?
+              AND rowid NOT IN (
+                SELECT rowid
+                  FROM attempt_events
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?
+              )`,
+        )
+        .run(eventCutoffIso, keepEvents);
+
+      const hasAttemptPinned = this.hasTableColumn("run_attempts", "pinned");
+      const hasRunPinned = this.hasTableColumn("lab_runs", "pinned");
+      const notPinnedClause = [
+        hasAttemptPinned ? "COALESCE(a.pinned, 0) = 0" : null,
+        hasRunPinned ? "COALESCE(r.pinned, 0) = 0" : null,
+      ]
+        .filter((clause): clause is string => clause !== null)
+        .join(" AND ");
+      const pinnedSql = notPinnedClause ? `AND ${notPinnedClause}` : "";
+
+      const logRes = this.db
+        .prepare(
+          `DELETE FROM attempt_logs
+            WHERE attempt_id IN (
+              SELECT a.attempt_id
+                FROM run_attempts a
+                JOIN lab_runs r ON r.lab_run_id = a.lab_run_id
+                LEFT JOIN scenarios s ON s.scenario_id = a.scenario_id
+               WHERE a.status IN ('completed', 'failed', 'cancelled')
+                 AND COALESCE(a.finished_at, a.updated_at, a.created_at) < ?
+                 ${pinnedSql}
+                 AND COALESCE(s.catalog_tier, 'exploratory') = 'exploratory'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM github_issue_links g
+                    WHERE g.scenario_id = a.scenario_id
+                      AND g.state = 'open'
+                 )
+            )`,
+        )
+        .run(logCutoffIso);
+
+      const ciCaseRes = this.db
+        .prepare(
+          `DELETE FROM attempt_test_cases
+            WHERE status = 'passed'
+              AND attempt_id IN (
+                SELECT a.attempt_id
+                  FROM run_attempts a
+                 WHERE a.external_source IS NOT NULL
+                   AND COALESCE(a.finished_at, a.updated_at, a.created_at) < ?
+                   AND a.attempt_id NOT IN (
+                     SELECT ranked.attempt_id
+                       FROM (
+                         SELECT attempt_id,
+                                ROW_NUMBER() OVER (PARTITION BY scenario_id ORDER BY created_at DESC) AS rn
+                           FROM run_attempts
+                          WHERE external_source IS NOT NULL
+                       ) ranked
+                      WHERE ranked.rn <= ?
+                   )
+              )`,
+        )
+        .run(ciCasesCutoffIso, keepCiRuns);
+
+      return {
+        commit_diffs_deleted: commitDiffsDeleted,
+        provision_jobs_deleted: Number(jobRes.changes ?? 0),
+        attempt_events_deleted: Number(eventRes.changes ?? 0),
+        attempt_logs_deleted: Number(logRes.changes ?? 0),
+        ci_passed_cases_deleted: Number(ciCaseRes.changes ?? 0),
+      };
+    });
+  }
+
+  /**
+   * Resets all execution history, logs, events, test cases, cached commit diffs, provision jobs,
+   * and attempt artifact files while preserving users, sessions, API tokens, security audit log,
+   * scenarios, scenario versions, reference artifacts, environments, workers, runner nodes,
+   * provision slots, build inventories, schedules, and remote refs.
+   *
+   * Fails closed with `ConflictError` if any run or UI recorder session is currently active.
+   */
+  resetExecutionHistory(): {
+    readonly deleted_counts: Record<string, number>;
+    readonly removed_artifact_entries: number;
+    readonly db_size_before_bytes: number | null;
+    readonly db_size_after_bytes: number | null;
+  } {
+    this.activityTouchBuffer.flushNow();
+
+    const measureDbBytes = (): number | null => {
+      if (this.dbPath === ":memory:" || !existsSync(this.dbPath)) return null;
+      let bytes = statSync(this.dbPath).size;
+      const walPath = `${this.dbPath}-wal`;
+      if (existsSync(walPath)) {
+        try {
+          bytes += statSync(walPath).size;
+        } catch {
+          // Ignore transient WAL truncation race
+        }
+      }
+      return bytes;
+    };
+
+    const dbSizeBefore = measureDbBytes();
+
+    const tablesToClear = [
+      "attempt_logs",
+      "attempt_events",
+      "attempt_stages",
+      "attempt_evidence",
+      "attempt_artifacts",
+      "attempt_telemetry_summary",
+      "attempt_test_cases",
+      "attempt_numeric_metrics",
+      "resource_reservations",
+      "provision_jobs",
+      "oracle_result_cache",
+      "run_attempts",
+      "lab_runs",
+      "comparison_campaigns",
+      "suite_runs",
+      "pipeline_runs",
+      "schedule_occurrences",
+      "commit_diffs",
+      "ui_recorder_sessions",
+      "github_issue_links",
+      "authoring_session_actions",
+      "authoring_sessions",
+    ] as const;
+
+    const deletedCounts: Record<string, number> = {};
+    this.runInTransaction(() => {
+      const activeRunRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM lab_runs
+            WHERE status IN ('queued', 'running', 'reconciling')`,
+        )
+        .get() as { cnt?: number } | undefined;
+      if (Number(activeRunRow?.cnt ?? 0) > 0) {
+        throw new ConflictError(
+          "Nie można zresetować historii podczas trwających lub zakolejkowanych uruchomień. Anuluj je lub poczekaj na zakończenie.",
+          "ACTIVE_RUNS_EXIST",
+        );
+      }
+      const activeRecorderRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM ui_recorder_sessions
+            WHERE status NOT IN ('closed', 'failed')`,
+        )
+        .get() as { cnt?: number } | undefined;
+      if (Number(activeRecorderRow?.cnt ?? 0) > 0) {
+        throw new ConflictError(
+          "Nie można zresetować historii podczas aktywnej sesji nagrywania UI.",
+          "ACTIVE_RECORDER_SESSIONS_EXIST",
+        );
+      }
+      const activeSlotRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM provision_slots
+            WHERE state IN ('leased', 'preparing', 'promoting_frontend', 'resetting', 'evicting')`,
+        )
+        .get() as { cnt?: number } | undefined;
+      if (Number(activeSlotRow?.cnt ?? 0) > 0) {
+        throw new ConflictError(
+          "Nie można zresetować historii, gdy slot wykonawczy jest aktywnie budowany, zajęty lub zwalniany.",
+          "ACTIVE_SLOTS_EXIST",
+        );
+      }
+      const activeProvJobRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM provision_jobs
+            WHERE status IN ('queued', 'claimed')`,
+        )
+        .get() as { cnt?: number } | undefined;
+      if (Number(activeProvJobRow?.cnt ?? 0) > 0) {
+        throw new ConflictError(
+          "Nie można zresetować historii podczas aktywnych zadań provisionera.",
+          "ACTIVE_PROVISION_JOBS_EXIST",
+        );
+      }
+      const activeResRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM resource_reservations
+            WHERE status IN ('active', 'held_reconciling')`,
+        )
+        .get() as { cnt?: number } | undefined;
+      if (Number(activeResRow?.cnt ?? 0) > 0) {
+        throw new ConflictError(
+          "Nie można zresetować historii podczas aktywnych rezerwacji zasobów.",
+          "ACTIVE_RESERVATIONS_EXIST",
+        );
+      }
+      const activeAuthoringRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM authoring_sessions
+            WHERE status = 'active'`,
+        )
+        .get() as { cnt?: number } | undefined;
+      if (Number(activeAuthoringRow?.cnt ?? 0) > 0) {
+        throw new ConflictError(
+          "Nie można zresetować historii podczas aktywnej sesji edycji scenariusza.",
+          "ACTIVE_AUTHORING_SESSIONS_EXIST",
+        );
+      }
+
+      for (const table of tablesToClear) {
+        const res = this.db.prepare(`DELETE FROM "${table}"`).run();
+        deletedCounts[table] = Number(res.changes ?? 0);
+      }
+      this.db
+        .prepare("UPDATE workers SET status = 'online' WHERE status = 'busy'")
+        .run();
+      this.db
+        .prepare(
+          `UPDATE provision_slots
+              SET leased_attempt_id = NULL,
+                  leased_recorder_session_id = NULL
+            WHERE state NOT IN ('leased', 'preparing', 'promoting_frontend', 'resetting', 'evicting')`,
+        )
+        .run();
+    });
+
+    this.liveFrames.clear();
+    this.evaluatedGpuHardwareFaultAttempts.clear();
+    this.gpuHardwareFailureStreaks.clear();
+    this.gpuStreakResetRowIdByKey.clear();
+    this.gpuStreakResetAtByKey.clear();
+
+    let removedArtifactEntries = 0;
+    for (const sub of ["attempts", "oracle-cache", "recorder-sessions"] as const) {
+      const targetRoot = path.resolve(this.artifactsDir, sub);
+      if (!targetRoot.startsWith(`${path.resolve(this.artifactsDir)}${path.sep}`)) continue;
+      if (!existsSync(targetRoot)) continue;
+      for (const entry of readdirSync(targetRoot)) {
+        const child = path.resolve(targetRoot, entry);
+        if (!child.startsWith(`${targetRoot}${path.sep}`)) continue;
+        try {
+          rmSync(child, { recursive: true, force: true });
+          removedArtifactEntries += 1;
+        } catch {
+          // Best-effort cleanup of stale attempt artifact directories
+        }
+      }
+    }
+
+    if (this.dbPath !== ":memory:") {
+      try {
+        this.db.exec("VACUUM;");
+        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } catch {
+        // Best-effort compaction; all rows are already committed cleanly.
+      }
+    }
+
+    const dbSizeAfter = measureDbBytes();
+
+    this.emitStream("remote.updated", {
+      source: "admin_reset_history",
+      refs_changed: 0,
+      diffs_changed: 0,
+    });
+
+    return {
+      deleted_counts: deletedCounts,
+      removed_artifact_entries: removedArtifactEntries,
+      db_size_before_bytes: dbSizeBefore,
+      db_size_after_bytes: dbSizeAfter,
+    };
+  }
+
   getCommitDiff(baseSha: string, headSha: string): CommitDiffRecord | null {
     const base = baseSha.trim().toLowerCase();
     const head = headSha.trim().toLowerCase();
@@ -14295,35 +15017,65 @@ export class TestLabStore {
   }
 
   /**
-   * Lists (base_sha, head_sha) pairs needed to compute freshness/impact for all scenarios
+   * Lists (base_sha, head_sha) pairs needed to compute freshness/impact for active scenarios
    * against the given remote ref (default: 'master') that are not yet cached in commit_diffs.
+   * Tracks only each scenario's latest verified commit (matching `computeScenarioFreshness`)
+   * so `commit_diffs` stays O(scenarios) instead of O(all_historical_runs * master_commits).
    */
   getMissingDiffPairs(refName = "master"): Array<{ base_sha: string; head_sha: string }> {
     const remoteRef = this.getRemoteRef(refName);
     if (!remoteRef) return [];
     const headSha = remoteRef.commit_sha.toLowerCase();
-    // Only the primary key is needed here. A cached comparison may hold thousands of file paths.
+    // Only the latest clean verified commit per scenario is needed for freshness evaluation
+    // (mirrors computeScenarioFreshness: excludes MuMax3 oracle runs for non-oracle scenarios
+    // and prefers runs matching requested_ref or target_checkout).
     const rows = this.db
       .prepare(
-        `WITH bases AS (
-           SELECT DISTINCT lower(trim(executed_commit_sha)) AS base_sha
-             FROM lab_runs
-            WHERE status = 'completed'
-              AND verdict IN ('passed', 'failed')
-              AND target_dirty = 0
-              AND commit_mismatch = 0
-              AND executed_commit_sha IS NOT NULL
-         )
-         SELECT base_sha FROM bases
-          WHERE base_sha <> ?
-            AND NOT EXISTS (
-              SELECT 1 FROM commit_diffs d WHERE d.base_sha = bases.base_sha AND d.head_sha = ?
-            )`,
+        `SELECT lower(trim(COALESCE(
+           (SELECT r.executed_commit_sha
+              FROM lab_runs r
+             WHERE r.scenario_id = s.scenario_id
+               AND (r.requested_ref = ? OR r.target_checkout = ?)
+               AND r.status = 'completed'
+               AND r.verdict IN ('passed', 'failed')
+               AND (r.solver_engine IS NOT 'mumax3' OR s.execution_adapter = 'mumax3_oracle')
+               AND r.target_dirty = 0
+               AND r.commit_mismatch = 0
+               AND r.executed_commit_sha IS NOT NULL
+             ORDER BY r.created_at DESC
+             LIMIT 1),
+           (SELECT r.executed_commit_sha
+              FROM lab_runs r
+             WHERE r.scenario_id = s.scenario_id
+               AND r.status = 'completed'
+               AND r.verdict IN ('passed', 'failed')
+               AND (r.solver_engine IS NOT 'mumax3' OR s.execution_adapter = 'mumax3_oracle')
+               AND r.target_dirty = 0
+               AND r.commit_mismatch = 0
+               AND r.executed_commit_sha IS NOT NULL
+             ORDER BY r.created_at DESC
+             LIMIT 1)
+         ))) AS base_sha
+           FROM scenarios s`,
       )
-      .all(headSha, headSha) as Array<{ base_sha: string }>;
-    return rows
-      .filter(row => COMMIT_SHA_RE.test(row.base_sha))
-      .map(row => ({ base_sha: row.base_sha, head_sha: headSha }));
+      .all(refName, refName) as Array<{ base_sha: string | null }>;
+
+    const uniqueBases = Array.from(
+      new Set(
+        rows
+          .map((row) => (typeof row.base_sha === "string" ? row.base_sha : ""))
+          .filter((sha) => sha !== headSha && COMMIT_SHA_RE.test(sha)),
+      ),
+    );
+    if (uniqueBases.length === 0) return [];
+
+    // Exact primary-key point lookups only; never loads or decompresses changed_files_json.
+    const existsStmt = this.db.prepare(
+      "SELECT 1 FROM commit_diffs WHERE base_sha = ? AND head_sha = ? LIMIT 1",
+    );
+    return uniqueBases
+      .filter((base_sha) => !existsStmt.get(base_sha, headSha))
+      .map((base_sha) => ({ base_sha, head_sha: headSha }));
   }
 
   private computeScenarioFreshness(
@@ -18092,14 +18844,18 @@ export class TestLabStore {
           const version = this.getVersion(String(attempt.version_id));
           if (!version) continue;
 
-          const assertionsById = new Map<string, ScenarioAssertion>(
-            version.manifest.assertions.map((a) => [a.assertion_id, a]),
-          );
           const sibReqSpec = parseJsonObjectSafe<SolverExecutionSpec>(
             attempt.requested_solver_spec_json,
           );
           const sibResolvedSpec = parseJsonObjectSafe<ResolvedSolverSpec>(
             attempt.resolved_solver_spec_json,
+          );
+          const sibDiscretization = sibResolvedSpec?.discretization ?? sibReqSpec?.discretization;
+          const assertionsById = new Map<string, ScenarioAssertion>(
+            version.manifest.assertions.map((a) => [
+              a.assertion_id,
+              resolveAssertionLimits(a, sibDiscretization),
+            ]),
           );
           const sibSweepValue =
             typeof attempt.sweep_param_value === "string" && attempt.sweep_param_value.trim()
@@ -18436,7 +19192,14 @@ export class TestLabStore {
         const convAssertionsById = new Map<string, ConvergenceOrderAssertion>();
         for (const a of version.manifest.assertions) {
           if (a.kind === "convergence.order") {
-            convAssertionsById.set(a.assertion_id, a);
+            convAssertionsById.set(
+              a.assertion_id,
+              resolveAssertionLimits(
+                a,
+                sibResolvedSpec?.discretization ??
+                  parseJsonObjectSafe<SolverExecutionSpec>(attempt.requested_solver_spec_json)?.discretization,
+              ),
+            );
           }
         }
         if (convAssertionsById.size === 0) continue;
@@ -18992,6 +19755,7 @@ export class TestLabStore {
       ? (input.include_mumax3_oracle ?? true)
       : Boolean(input.include_mumax3_oracle);
 
+    input = { ...input, ...resolveCampaignSweep(version.manifest, input) };
     const plan = renderVariantPlan(
       {
         study_py: studyPyFile?.content ?? "",
@@ -20591,6 +21355,7 @@ export class TestLabStore {
         profile: entry.profile,
         timeout_s: entry.timeout_s ?? 300,
         steps: entry.steps,
+        default_sweep: entry.default_sweep,
         assertions: entry.assertions,
         entrypoint_source: resolvedEntrypointSource,
         package_files: entry.package_files,
@@ -20727,7 +21492,7 @@ export class TestLabStore {
         v.package_sha256 === digest;
     };
     if (!isFlowerGate(original, "c5724cc588cb1e2a8692e1d614efd8e2a56306d0d34e08f729fce4435703b85b") ||
-        !isFlowerGate(replacement, "831d9423beb205e2df5d4d124af4d2ba1b791b751fa44d0353717e8f0c190238")) return;
+        !isFlowerGate(replacement, "66906b114de7447677180e527eed24aa57e5bd0602aa1a5c3dd397f9f0f72cf5")) return;
 
     const [gate, imported] = original.versions;
     if (!gate || !imported || imported.source_kind !== "mx3" ||
@@ -20750,7 +21515,8 @@ export class TestLabStore {
     const next = replacement.latest_version;
     const files = this.verifiedSnapshotFiles(next);
     if (!files || !this.verifiedSnapshotFiles(gate) ||
-        JSON.stringify(gate.default_variants) !== JSON.stringify(next.default_variants)) return;
+        gate.default_variants?.map((v) => v.variant_id).join() !==
+          next.default_variants?.map((v) => v.variant_id).join()) return;
     const plan = renderVariantPlan({
       study_py: files[next.entrypoint] ?? "",
       reference_mx3: files["reference.mx3"],
@@ -21391,12 +22157,12 @@ export class TestLabStore {
       // Checking all three durable records on each tick handles any arrival order
       // (including Hub restarts). Any other job fences execution or prior cleanup.
       const rows = this.db.prepare(
-        `SELECT s.*, a.claimed_by_worker_id, j.payload_json, j.result_json
+        `SELECT s.*, a.mode AS attempt_mode, a.claimed_by_worker_id, j.payload_json, j.result_json
            FROM provision_slots s
           CROSS JOIN run_attempts a ON a.attempt_id = s.leased_attempt_id
           CROSS JOIN provision_jobs j INDEXED BY idx_provision_jobs_attempt ON j.attempt_id = a.attempt_id
           WHERE s.state = 'leased' AND s.leased_recorder_session_id IS NULL
-            AND a.mode = 'solver_headless' AND a.status IN ('failed', 'cancelled')
+            AND a.mode IN ('solver_headless', 'ui') AND a.status IN ('failed', 'cancelled')
             AND a.allocated_node_id = s.node_id AND a.requested_commit_sha = s.current_commit_sha
             AND a.target_execution_id IS NULL AND a.lease_token IS NULL
             AND j.node_id = s.node_id AND j.requested_commit_sha = s.current_commit_sha
@@ -21404,15 +22170,20 @@ export class TestLabStore {
             AND (j.slot_id IS NULL OR j.slot_id = s.slot_id)
             AND EXISTS (SELECT 1 FROM attempt_stages b WHERE b.attempt_id = a.attempt_id
                          AND b.stage_key = 'checkout_build' AND b.status IN ('failed', 'cancelled'))
+            AND (a.mode <> 'ui' OR EXISTS (SELECT 1 FROM attempt_stages rd WHERE rd.attempt_id = a.attempt_id
+                         AND rd.stage_key = 'readiness' AND rd.status = 'skipped'))
             AND EXISTS (SELECT 1 FROM attempt_stages e WHERE e.attempt_id = a.attempt_id
                          AND e.stage_key = 'execution' AND e.status = 'skipped')
             AND NOT EXISTS (SELECT 1 FROM resource_reservations r
                              WHERE r.attempt_id = a.attempt_id AND r.status <> 'released')
             AND NOT EXISTS (SELECT 1 FROM provision_jobs p
-                             WHERE p.attempt_id = a.attempt_id AND p.job_id <> j.job_id)`,
+                             WHERE p.attempt_id = a.attempt_id AND p.job_id <> j.job_id)
+            AND NOT EXISTS (SELECT 1 FROM ui_recorder_sessions urs
+                             WHERE urs.node_id = s.node_id AND urs.slot_id = s.slot_id
+                               AND urs.status IN ('provisioning', 'dirty_prep', 'recording'))`,
       ).all() as Array<Record<string, unknown>>;
       for (const row of rows) {
-        const payload = lateSolverCleanupPayload(row);
+        const payload = lateCheckoutCleanupPayload(row);
         if (!payload) continue;
         this.enqueueProvisionJob({
           attempt_id: String(row.leased_attempt_id),
@@ -21484,7 +22255,15 @@ export class TestLabStore {
           expiredRecord.attempt_id ? { attempt_id: expiredRecord.attempt_id } : undefined,
         );
 
+        const prevAction =
+          typeof prev.payload?.action === "string" ? prev.payload.action.trim() : "";
+        const isAttemptlessAdminCleanup =
+          prev.lane === "cleanup" &&
+          prev.attempt_id === null &&
+          (prevAction === "evict_slot" || prevAction === "cleanup_build_cache");
+
         if (
+          !isAttemptlessAdminCleanup &&
           prev.lane !== "fast_rpc" &&
           prev.lane !== "reconcile" &&
           (prev.slot_id !== null || prev.attempt_id !== null || prev.lane === "build_up")
@@ -21612,6 +22391,540 @@ export class TestLabStore {
       .prepare("SELECT * FROM provision_slots ORDER BY node_id ASC, slot_id ASC")
       .all() as Array<Record<string, unknown>>;
     return rows.map(mapProvisionSlotRow);
+  }
+
+  notifyProvisionSlotsUpdated(nodeId: string, slots: readonly ProvisionSlotRecord[]): void {
+    const cleanNodeId = typeof nodeId === "string" ? nodeId.trim() : "";
+    this.emitStream("provisioner.slots_updated", {
+      node_id: cleanNodeId || null,
+      slots,
+    });
+  }
+
+  upsertProvisionSlotsBatch(slots: readonly ProvisionSlotRecord[]): ProvisionSlotRecord[] {
+    return this.runInTransaction(() => {
+      const upserted: ProvisionSlotRecord[] = [];
+      for (const slot of slots) {
+        upserted.push(this.upsertProvisionSlot(slot));
+      }
+      if (upserted.length > 0) {
+        const slotsByNode = new Map<string, ProvisionSlotRecord[]>();
+        for (const slot of upserted) {
+          const list = slotsByNode.get(slot.node_id) ?? [];
+          list.push(slot);
+          slotsByNode.set(slot.node_id, list);
+        }
+        for (const [nodeIdKey, nodeSlots] of slotsByNode.entries()) {
+          this.notifyProvisionSlotsUpdated(nodeIdKey, nodeSlots);
+        }
+      }
+      return upserted;
+    });
+  }
+
+  nodeExistsForAdminAction(nodeId: string): boolean {
+    const clean = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!clean) return false;
+    const nodeRow = this.db
+      .prepare("SELECT 1 FROM runner_nodes WHERE node_id = ? LIMIT 1")
+      .get(clean);
+    if (nodeRow) return true;
+    const slotRow = this.db
+      .prepare("SELECT 1 FROM provision_slots WHERE node_id = ? LIMIT 1")
+      .get(clean);
+    if (slotRow) return true;
+    const invRow = this.db
+      .prepare("SELECT 1 FROM node_build_inventories WHERE node_id = ? LIMIT 1")
+      .get(clean);
+    return Boolean(invRow);
+  }
+
+  findActiveAdminCleanupProvisionJob(
+    nodeId: string,
+    action: "evict_slot" | "cleanup_build_cache",
+    slotId?: string | null,
+  ): ProvisionJobRecord | null {
+    const cleanNodeId = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!cleanNodeId) return null;
+    const rows = this.db
+      .prepare(
+        `SELECT *
+           FROM provision_jobs
+          WHERE node_id = ?
+            AND lane = 'cleanup'
+            AND attempt_id IS NULL
+            AND status IN ('queued', 'claimed')
+          ORDER BY created_at DESC, rowid DESC`,
+      )
+      .all(cleanNodeId) as Array<Record<string, unknown>>;
+    const cleanSlotId = typeof slotId === "string" && slotId.trim().length > 0 ? slotId.trim() : null;
+    for (const row of rows) {
+      const job = mapProvisionJobRow(row);
+      const jobAction = typeof job.payload?.action === "string" ? job.payload.action.trim() : "";
+      if (jobAction !== action) continue;
+      if (action === "evict_slot") {
+        const payloadSlotId =
+          typeof job.payload?.slot_id === "string" && job.payload.slot_id.trim().length > 0
+            ? job.payload.slot_id.trim()
+            : null;
+        if (job.slot_id === cleanSlotId || payloadSlotId === cleanSlotId) {
+          return job;
+        }
+      } else {
+        return job;
+      }
+    }
+    return null;
+  }
+
+  upsertNodeBuildInventory(raw: NodeBuildInventorySnapshot): NodeBuildInventorySnapshot {
+    const nodeId = typeof raw.node_id === "string" ? raw.node_id.trim() : "";
+    if (!nodeId) {
+      throw new ValidationError("Pole node_id inwentarza buildów jest wymagane.");
+    }
+    const activeCuda =
+      typeof raw.active_cuda_architectures === "string" && raw.active_cuda_architectures.trim().length > 0
+        ? raw.active_cuda_architectures.trim()
+        : null;
+    const maxBuiltVersions =
+      typeof raw.max_built_versions === "number" && Number.isFinite(raw.max_built_versions)
+        ? Math.max(1, Math.min(32, Math.trunc(raw.max_built_versions)))
+        : 3;
+    const maxBuiltBytes =
+      typeof raw.max_built_bytes === "number" && Number.isFinite(raw.max_built_bytes) && raw.max_built_bytes >= 0
+        ? Math.trunc(raw.max_built_bytes)
+        : 24 * 1024 ** 3;
+    const freeDiskBytes =
+      typeof raw.free_disk_bytes === "number" && Number.isFinite(raw.free_disk_bytes) && raw.free_disk_bytes >= 0
+        ? Math.trunc(raw.free_disk_bytes)
+        : null;
+    const diskUsedPct =
+      typeof raw.disk_used_pct === "number" && Number.isFinite(raw.disk_used_pct)
+        ? Math.max(0, Math.min(100, Number(raw.disk_used_pct)))
+        : null;
+
+    let updatedAt = nowIso();
+    if (typeof raw.updated_at === "string" && raw.updated_at.trim().length > 0) {
+      const parsed = Date.parse(raw.updated_at);
+      if (Number.isNaN(parsed)) {
+        throw new ValidationError("Pole updated_at inwentarza buildów musi być znacznikiem ISO-8601.");
+      }
+      updatedAt = new Date(parsed).toISOString();
+    }
+
+    const packages: BuiltPackageRecord[] = [];
+    if (Array.isArray(raw.packages)) {
+      for (const item of raw.packages) {
+        if (!item || typeof item !== "object") continue;
+        const pkgKey = typeof item.package_key === "string" ? item.package_key.trim().toLowerCase() : "";
+        const commitSha = typeof item.commit_sha === "string" ? item.commit_sha.trim().toLowerCase() : "";
+        if (!/^[0-9a-f]{64}$/.test(pkgKey) || !/^[0-9a-f]{40}$/.test(commitSha)) continue;
+        const builtAtRaw = typeof item.built_at === "string" ? Date.parse(item.built_at) : Number.NaN;
+        const builtAt = Number.isNaN(builtAtRaw) ? updatedAt : new Date(builtAtRaw).toISOString();
+        const commitDateRaw = typeof item.commit_date === "string" ? Date.parse(item.commit_date) : Number.NaN;
+        packages.push({
+          node_id: nodeId,
+          package_key: pkgKey,
+          commit_sha: commitSha,
+          commit_date: Number.isNaN(commitDateRaw) ? null : new Date(commitDateRaw).toISOString(),
+          commit_title:
+            typeof item.commit_title === "string" && item.commit_title.trim().length > 0
+              ? item.commit_title.trim().slice(0, 240)
+              : null,
+          runtime_source_digest:
+            typeof item.runtime_source_digest === "string" && item.runtime_source_digest.trim().length > 0
+              ? item.runtime_source_digest.trim().toLowerCase()
+              : null,
+          source_dirty: Boolean(item.source_dirty),
+          build_mode:
+            typeof item.build_mode === "string" && item.build_mode.trim().length > 0
+              ? item.build_mode.trim()
+              : "cuda-fem-gpu",
+          cuda_architectures:
+            typeof item.cuda_architectures === "string" && item.cuda_architectures.trim().length > 0
+              ? item.cuda_architectures.trim()
+              : null,
+          compatible_with_node: Boolean(item.compatible_with_node) && !item.source_dirty,
+          size_bytes:
+            typeof item.size_bytes === "number" && Number.isFinite(item.size_bytes) && item.size_bytes >= 0
+              ? Math.trunc(item.size_bytes)
+              : 0,
+          built_at: builtAt,
+        });
+      }
+    }
+    packages.sort((a, b) => Date.parse(b.built_at) - Date.parse(a.built_at));
+    if (packages.length > 64) {
+      packages.length = 64;
+    }
+
+    const validRoles = new Set(["packages", "cargo", "pnpm"]);
+    const sharedVolumes: SharedCacheVolumeStatus[] = [];
+    if (Array.isArray(raw.shared_volumes)) {
+      for (const vol of raw.shared_volumes) {
+        if (!vol || typeof vol !== "object") continue;
+        if (typeof vol.role !== "string" || !validRoles.has(vol.role)) continue;
+        const volumeName = typeof vol.volume_name === "string" ? vol.volume_name.trim() : "";
+        if (!volumeName) continue;
+        sharedVolumes.push({
+          role: vol.role as "packages" | "cargo" | "pnpm",
+          volume_name: volumeName,
+          present: Boolean(vol.present),
+          ...(typeof vol.retained_entries === "number" && Number.isFinite(vol.retained_entries)
+            ? { retained_entries: Math.max(0, Math.trunc(vol.retained_entries)) }
+            : {}),
+          ...(typeof vol.max_entries === "number" && Number.isFinite(vol.max_entries)
+            ? { max_entries: Math.max(0, Math.trunc(vol.max_entries)) }
+            : {}),
+        });
+      }
+    }
+
+    const validCleanupStatuses = new Set<PostBuildCleanupStatus>([
+      "succeeded",
+      "partial",
+      "deferred_busy",
+      "failed",
+    ]);
+    let lastCleanup: PostBuildCleanupReport | null = null;
+    if (raw.last_cleanup && typeof raw.last_cleanup === "object") {
+      const lc = raw.last_cleanup;
+      const ranAtParsed = typeof lc.ran_at === "string" ? Date.parse(lc.ran_at) : Number.NaN;
+      const status =
+        typeof lc.status === "string" && validCleanupStatuses.has(lc.status as PostBuildCleanupStatus)
+          ? (lc.status as PostBuildCleanupStatus)
+          : "failed";
+      const toStrArr = (value: unknown): string[] =>
+        Array.isArray(value)
+          ? value
+              .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+              .map((v) => v.trim())
+              .slice(0, 64)
+          : [];
+      lastCleanup = {
+        ran_at: Number.isNaN(ranAtParsed) ? updatedAt : new Date(ranAtParsed).toISOString(),
+        trigger: lc.trigger === "manual" ? "manual" : "post_build",
+        status,
+        max_built_versions:
+          typeof lc.max_built_versions === "number" && Number.isFinite(lc.max_built_versions)
+            ? Math.max(1, Math.trunc(lc.max_built_versions))
+            : maxBuiltVersions,
+        kept_built_versions:
+          typeof lc.kept_built_versions === "number" && Number.isFinite(lc.kept_built_versions)
+            ? Math.max(0, Math.trunc(lc.kept_built_versions))
+            : packages.length,
+        evicted_package_keys: toStrArr(lc.evicted_package_keys),
+        removed_dev_tags: toStrArr(lc.removed_dev_tags),
+        removed_slot_images: toStrArr(lc.removed_slot_images),
+        buildkit_summary:
+          typeof lc.buildkit_summary === "string" && lc.buildkit_summary.trim().length > 0
+            ? lc.buildkit_summary.trim().slice(0, 1000)
+            : null,
+        free_disk_bytes_before:
+          typeof lc.free_disk_bytes_before === "number" && Number.isFinite(lc.free_disk_bytes_before)
+            ? Math.trunc(lc.free_disk_bytes_before)
+            : null,
+        free_disk_bytes_after:
+          typeof lc.free_disk_bytes_after === "number" && Number.isFinite(lc.free_disk_bytes_after)
+            ? Math.trunc(lc.free_disk_bytes_after)
+            : null,
+        errors: toStrArr(lc.errors),
+      };
+    }
+
+    const normalized: NodeBuildInventorySnapshot = {
+      node_id: nodeId,
+      active_cuda_architectures: activeCuda,
+      max_built_versions: maxBuiltVersions,
+      max_built_bytes: maxBuiltBytes,
+      free_disk_bytes: freeDiskBytes,
+      disk_used_pct: diskUsedPct,
+      packages,
+      shared_volumes: sharedVolumes,
+      last_cleanup: lastCleanup,
+      updated_at: updatedAt,
+    };
+
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO node_build_inventories (node_id, snapshot_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(node_id) DO UPDATE SET
+             snapshot_json = excluded.snapshot_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(nodeId, JSON.stringify(normalized), updatedAt);
+
+      this.emitStream("provisioner.builds_updated", {
+        node_id: nodeId,
+        inventory: normalized,
+      });
+      return normalized;
+    });
+  }
+
+  listNodeBuildInventories(nodeId?: string): NodeBuildInventorySnapshot[] {
+    const rows =
+      typeof nodeId === "string" && nodeId.trim().length > 0
+        ? (this.db
+            .prepare("SELECT snapshot_json FROM node_build_inventories WHERE node_id = ?")
+            .all(nodeId.trim()) as Array<{ snapshot_json: string }>)
+        : (this.db
+            .prepare("SELECT snapshot_json FROM node_build_inventories ORDER BY node_id ASC")
+            .all() as Array<{ snapshot_json: string }>);
+    const out: NodeBuildInventorySnapshot[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.snapshot_json) as NodeBuildInventorySnapshot;
+        if (parsed && typeof parsed === "object" && typeof parsed.node_id === "string") {
+          out.push(parsed);
+        }
+      } catch {
+        // Ignore malformed legacy rows.
+      }
+    }
+    return out;
+  }
+
+  findExistingBatchByIdempotencyKey(
+    idempotencyKey: string | null | undefined,
+    options: {
+      scenario_ids: readonly string[];
+      environment_id?: string | null;
+      target_checkout?: string | null;
+      target_commit?: string | null;
+      target_ref_kind?: TargetRefKind | null;
+      target_ref?: string | null;
+      target_node_id?: string | null;
+      requested_lane?: ExecutionLane | null;
+      target_dirty?: boolean;
+      force_rerun?: boolean;
+      provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+      requested_by?: string;
+    },
+  ): { resolved_commit: string | null; runs: LabRunRecord[]; skipped: BatchRunSkippedItem[] } | null {
+    const key = typeof idempotencyKey === "string" ? idempotencyKey.trim() : "";
+    if (!key) return null;
+    const prefixStart = `batch:${key}:`;
+    const prefixEnd = `batch:${key};`;
+    const rows = this.db
+      .prepare(
+        `SELECT *
+           FROM lab_runs
+          WHERE idempotency_key >= ?
+            AND idempotency_key < ?
+          ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(prefixStart, prefixEnd) as Array<Record<string, unknown>>;
+    if (rows.length === 0) return null;
+
+    const existingRuns = this.hydrateRunsBatch(rows, "full");
+    const uniqueIds = Array.from(
+      new Set(
+        (options.scenario_ids ?? [])
+          .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          .map((id) => id.trim()),
+      ),
+    );
+    const frozenItems = this.freezeScenarioIds(uniqueIds);
+    const expectedRunnableIds: string[] = [];
+    const skipped: BatchRunSkippedItem[] = [];
+    for (const pin of frozenItems) {
+      if (pin.missing || !pin.version_id || !this.getScenario(pin.scenario_id)) {
+        skipped.push({ scenario_id: pin.scenario_id, reason: "Scenariusz nie istnieje lub brak wersji." });
+      } else {
+        expectedRunnableIds.push(pin.scenario_id);
+      }
+    }
+
+    const existingScenarioIds = existingRuns.map((r) => r.scenario_id).sort();
+    const expectedSorted = [...expectedRunnableIds].sort();
+    const sameScenarios =
+      existingScenarioIds.length === expectedSorted.length &&
+      existingScenarioIds.every((id, idx) => id === expectedSorted[idx]);
+
+    const first = existingRuns[0]!;
+    const reqKind = isTargetRefKind(options.target_ref_kind) ? options.target_ref_kind : null;
+    const reqRef =
+      typeof options.target_ref === "string" && options.target_ref.trim().length > 0
+        ? options.target_ref.trim()
+        : null;
+    const reqCommit =
+      typeof options.target_commit === "string" && options.target_commit.trim().length > 0
+        ? options.target_commit.trim().toLowerCase()
+        : null;
+    const reqNodeId =
+      typeof options.target_node_id === "string" && options.target_node_id.trim().length > 0
+        ? options.target_node_id.trim()
+        : null;
+    const reqLane = isExecutionLane(options.requested_lane) ? options.requested_lane : null;
+    const reqEnv =
+      typeof options.environment_id === "string" && options.environment_id.trim().length > 0
+        ? options.environment_id.trim()
+        : null;
+    const reqProvisionMode = options.provision_mode ?? "reuse_or_build";
+    const reqBy =
+      typeof options.requested_by === "string" && options.requested_by.trim().length > 0
+        ? options.requested_by.trim()
+        : "operator";
+
+    const commitMatches = reqCommit === null || (first.target_commit ?? null) === reqCommit;
+    const envMatches = reqEnv === null || existingRuns.every((r) => r.environment_id === reqEnv);
+    const kindMatches = (first.requested_target_kind ?? null) === reqKind;
+    const expectedRef =
+      reqRef ??
+      (reqKind === "latest_remote_master"
+        ? "master"
+        : reqKind === "commit_sha" && reqCommit
+          ? reqCommit.slice(0, 8)
+          : null);
+    const refMatches =
+      reqKind === "worktree"
+        ? !options.target_checkout || first.target_checkout === options.target_checkout.trim()
+        : (first.requested_ref ?? null) === expectedRef ||
+          (reqKind === "latest_remote_master" && reqRef === null && first.requested_ref === null);
+    const nodeMatches = reqNodeId === null || (first.requested_node_id ?? null) === reqNodeId;
+    const laneMatches = reqLane === null || existingRuns.every((r) => (r.requested_lane ?? null) === reqLane);
+    const dirtyMatches =
+      reqKind === "worktree" ? true : Boolean(first.target_dirty) === Boolean(options.target_dirty);
+    const provisionMatches = (first.provision_mode ?? "reuse_or_build") === reqProvisionMode;
+    const actorMatches = first.requested_by === reqBy;
+
+    if (
+      !sameScenarios ||
+      !commitMatches ||
+      !envMatches ||
+      !kindMatches ||
+      !refMatches ||
+      !nodeMatches ||
+      !laneMatches ||
+      !dirtyMatches ||
+      !provisionMatches ||
+      !actorMatches
+    ) {
+      throw new ConflictError(
+        "Powtórzony klucz idempotencji z inną treścią żądania zbiorczego.",
+        "IDEMPOTENCY_CONFLICT",
+      );
+    }
+
+    return {
+      resolved_commit: first.target_commit ?? null,
+      runs: existingRuns,
+      skipped,
+    };
+  }
+
+  enqueueBatchRuns(options: {
+    scenario_ids: readonly string[];
+    environment_id?: string | null;
+    target_checkout?: string | null;
+    target_commit?: string | null;
+    target_ref_kind?: TargetRefKind | null;
+    target_ref?: string | null;
+    target_node_id?: string | null;
+    requested_lane?: ExecutionLane | null;
+    target_dirty?: boolean;
+    force_rerun?: boolean;
+    machine_id?: string | null;
+    provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+    trigger_source?: RunTriggerSource;
+    requested_by?: string;
+    triggered_by_user_id?: string | null;
+    idempotency_key?: string | null;
+  }): { resolved_commit: string | null; runs: LabRunRecord[]; skipped: BatchRunSkippedItem[] } {
+    const uniqueIds = Array.from(
+      new Set(
+        (options.scenario_ids ?? [])
+          .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          .map((id) => id.trim()),
+      ),
+    );
+    if (uniqueIds.length === 0) {
+      throw new ValidationError("Wybierz co najmniej jeden scenariusz do uruchomienia zbiorczego.");
+    }
+    if (uniqueIds.length > 200) {
+      throw new ValidationError("Jedno zlecenie zbiorcze może obejmować maksymalnie 200 scenariuszy.");
+    }
+
+    const explicitEnvId =
+      typeof options.environment_id === "string" && options.environment_id.trim().length > 0
+        ? options.environment_id.trim()
+        : null;
+    if (explicitEnvId && !this.getEnvironment(explicitEnvId)) {
+      throw new ValidationError(`Środowisko '${explicitEnvId}' nie istnieje.`, [
+        {
+          field: "environment_id",
+          code: "ENVIRONMENT_NOT_FOUND",
+          message: `Środowisko '${explicitEnvId}' nie istnieje.`,
+        },
+      ]);
+    }
+
+    const targetCommit =
+      typeof options.target_commit === "string" && options.target_commit.trim().length > 0
+        ? options.target_commit.trim().toLowerCase()
+        : null;
+    const targetRefKind: TargetRefKind | null = isTargetRefKind(options.target_ref_kind)
+      ? options.target_ref_kind
+      : null;
+    const targetRef =
+      typeof options.target_ref === "string" && options.target_ref.trim().length > 0
+        ? options.target_ref.trim()
+        : null;
+    const targetNodeId =
+      typeof options.target_node_id === "string" && options.target_node_id.trim().length > 0
+        ? options.target_node_id.trim()
+        : null;
+    const targetDirty = Boolean(options.target_dirty);
+    const forceRerun = Boolean(options.force_rerun);
+    const firstProvisionMode = options.provision_mode ?? "reuse_or_build";
+    const subsequentProvisionMode =
+      firstProvisionMode === "none" ? "none" : "reuse_or_build";
+
+    this.reconcileExpiredLeases();
+    return this.runInTransaction(() => {
+      const frozenItems = this.freezeScenarioIds(uniqueIds);
+      const runs: LabRunRecord[] = [];
+      const skipped: BatchRunSkippedItem[] = [];
+      let enqueuedIndex = 0;
+
+      for (const pin of frozenItems) {
+        if (pin.missing || !pin.version_id) {
+          skipped.push({ scenario_id: pin.scenario_id, reason: "Scenariusz nie istnieje lub brak wersji." });
+          continue;
+        }
+        const scenario = this.getScenario(pin.scenario_id);
+        if (!scenario) {
+          skipped.push({ scenario_id: pin.scenario_id, reason: "Nie znaleziono scenariusza." });
+          continue;
+        }
+        const { run } = this.enqueueRun({
+          scenario_id: pin.scenario_id,
+          version_id: pin.version_id,
+          environment_id: explicitEnvId,
+          target_checkout: options.target_checkout ?? null,
+          target_commit: targetCommit,
+          requested_target_kind: targetRefKind,
+          requested_ref: targetRef,
+          requested_node_id: targetNodeId,
+          requested_lane: options.requested_lane ?? null,
+          target_dirty: targetDirty,
+          force_rerun: forceRerun,
+          machine_id: options.machine_id ?? targetNodeId,
+          provision_mode: enqueuedIndex === 0 ? firstProvisionMode : subsequentProvisionMode,
+          trigger_source: options.trigger_source ?? "portal",
+          requested_by: options.requested_by ?? "operator",
+          triggered_by_user_id: options.triggered_by_user_id ?? null,
+          idempotency_key: options.idempotency_key ? `batch:${options.idempotency_key}:${pin.scenario_id}` : null,
+        });
+        runs.push(run);
+        enqueuedIndex += 1;
+      }
+
+      return { resolved_commit: targetCommit, runs, skipped };
+    });
   }
 
   private hasTableColumn(tableName: "lab_runs" | "run_attempts", columnName: string): boolean {
@@ -21758,6 +23071,7 @@ export class TestLabStore {
         `SELECT action, target_id, metadata_json, created_at
            FROM security_audit_log
           WHERE target_type = 'gpu_device'
+             OR action = 'admin.maintenance.reset_history'
           ORDER BY audit_id ASC`,
       )
       .all() as Array<{
@@ -21768,6 +23082,15 @@ export class TestLabStore {
     }>;
 
     for (const row of rows) {
+      if (row.action === "admin.maintenance.reset_history") {
+        // Execution history reset + VACUUM resets run_attempts rowids back to 1;
+        // clear prior rowid reset markers so post-reset GPU faults are never blinded.
+        this.gpuHardwareFailureStreaks.clear();
+        this.evaluatedGpuHardwareFaultAttempts.clear();
+        this.gpuStreakResetRowIdByKey.clear();
+        this.gpuStreakResetAtByKey.clear();
+        continue;
+      }
       const meta = parsePlainJsonObject(row.metadata_json);
       const rawUuid =
         (typeof meta.gpu_uuid === "string" && meta.gpu_uuid.trim()) ||

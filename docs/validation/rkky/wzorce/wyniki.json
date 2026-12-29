@@ -1,0 +1,25 @@
+{
+  "angular": {
+    "rows": 54,
+    "max_abs_derivative_error_Jm2": 1.5579985218616699e-15
+  },
+  "thin": {
+    "B_sat_T": 0.5,
+    "H_sat_Am": 397887.35772973835
+  },
+  "thick": {
+    "h_ref": 5.0,
+    "H_ref_Am": 1000000.0,
+    "B_ref_T": 1.2566370614359172
+  },
+  "spacer": {
+    "artificial_zero_nm": 0.9,
+    "rows": 36
+  },
+  "quantum": {
+    "chain_cases": 16,
+    "sites": 168,
+    "max_abs_torque_error_eV": 5.44860168268102e-11,
+    "meaning": "synthetic 1D chain, not a material fit"
+  }
+}

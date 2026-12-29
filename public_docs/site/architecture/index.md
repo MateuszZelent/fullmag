@@ -10,9 +10,9 @@ source_of_truth: docs/specs/fullmag-application-architecture-v2.md
 (public-docs-architecture-root)=
 # FullMag architecture
 
-A study passes through three steps. Python or Control Room describes the
-physical problem, the planner selects an implementation, and the runtime
-executes the stages and saves the results.
+A study starts with a physical model in Python or Control Room. The planner
+checks the requested solver and device against the model. The runtime
+then executes the stages and saves the requested results.
 
 | Question | Guide |
 |---|---|

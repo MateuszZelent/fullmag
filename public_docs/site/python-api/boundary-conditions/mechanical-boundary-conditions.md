@@ -23,8 +23,9 @@ body forces and uniform strain or stress loads use `study.add(fm.MechanicalLoad(
 (python-api-boundary-conditions-mechanical-boundary-conditions-governing-equations)=
 ## Governing equations
 
-All eight mechanical boundary condition kinds operate on the **total** stress tensor
-$\boldsymbol{\sigma}^{\mathrm{tot}} = \boldsymbol{\sigma}^{\mathrm{el}} + \boldsymbol{\sigma}^{\mathrm{visc}} + \mathbf{1}_{\Omega_{\mathrm{mag}}}(\boldsymbol{\sigma}^{\mathrm{mel}} + \boldsymbol{\sigma}^{\mathrm{rot}}) + \boldsymbol{\sigma}^{\mathrm{drive}}$:
+Each boundary condition acts on the total stress
+$\boldsymbol{\sigma}^{\mathrm{tot}}=\boldsymbol{\sigma}^{\mathrm{el}}+\boldsymbol{\sigma}^{\mathrm{visc}}+\mathbf{1}_{\Omega_{\mathrm{mag}}}(\boldsymbol{\sigma}^{\mathrm{mel}}+\boldsymbol{\sigma}^{\mathrm{rot}})+\boldsymbol{\sigma}^{\mathrm{drive}}$.
+The indicator restricts magnetic contributions to the magnetic domain. The surface traction is the total stress acting on the outward normal $\mathbf n$. The eight boundary conditions are listed below.
 
 - `traction_free`: $\boldsymbol{\sigma}^{\mathrm{tot}}\mathbf{n} = \mathbf{0}$ (default on
   unspecified surfaces).

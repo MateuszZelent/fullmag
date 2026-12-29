@@ -7,6 +7,8 @@ import { createSmokeMutationGuard } from "./lib/smoke-session-isolation.mjs";
 import {
   assertScenarioHashesUnchanged,
   captureScenarioHashes,
+  isTargetVisualizationResponse,
+  takeTargetVisualizationAck,
 } from "./smoke-viewport-3d-explorer-inspector-targets-isolation.mjs";
 
 test("refuses CONTROL_ROOM_URL without a disposable fixture proof before any network preflight", async () => {
@@ -196,4 +198,20 @@ test("target smoke waits for the Airbox geometry mutation before changing quanti
     source,
     /async function setAirboxGeometryOff\(page\)[\s\S]*?waitForVisualizationMutationSettled\(page, page\.locator\("\.fm-inspector-panel"\)\.last\(\)\)/,
   );
+});
+
+test("camera persistence cannot claim an Inspector mutation or satisfy its response waiter", () => {
+  const ack = {};
+  const fixture = { nextVisualizationAck: ack };
+  const response = (patch) => ({
+    url: () => "http://fullmag-target-smoke.fixture.invalid/v2/sessions/current/visualization/state",
+    request: () => ({ method: () => "PATCH", postDataJSON: () => patch }),
+  });
+  const camera = { camera: { zoom: 2 } };
+  const quantity = { overrides: [{ scope: "airbox", quantity: { active_quantity_id: "H_eff" } }] };
+  assert.equal(takeTargetVisualizationAck(fixture, camera), null);
+  assert.equal(isTargetVisualizationResponse(response(camera)), false);
+  assert.equal(takeTargetVisualizationAck(fixture, quantity), ack);
+  assert.equal(isTargetVisualizationResponse(response(quantity)), true);
+  assert.equal(takeTargetVisualizationAck(fixture, quantity), null);
 });

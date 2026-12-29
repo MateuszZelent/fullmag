@@ -195,17 +195,17 @@ __global__ void rk23_error_kernel(
         const double ey = dt * (E1*k1y[idx] + E2*k2y[idx] + E3*k3y[idx] + E4*k4y[idx]);
         const double ez = dt * (E1*k1z[idx] + E2*k2z[idx] + E3*k3z[idx] + E4*k4z[idx]);
 
-        const double m0_norm = sqrt(m0x[idx] * m0x[idx] +
-                                    m0y[idx] * m0y[idx] +
-                                    m0z[idx] * m0z[idx]);
-        const double m1_norm = sqrt(m1x[idx] * m1x[idx] +
-                                    m1y[idx] * m1y[idx] +
-                                    m1z[idx] * m1z[idx]);
+        const double candidate_dt = static_cast<double>(dt);
+        const double raw_x = adaptive_rk23_raw_component(m0x[idx], k1x[idx], k2x[idx], k3x[idx], candidate_dt);
+        const double raw_y = adaptive_rk23_raw_component(m0y[idx], k1y[idx], k2y[idx], k3y[idx], candidate_dt);
+        const double raw_z = adaptive_rk23_raw_component(m0z[idx], k1z[idx], k2z[idx], k3z[idx], candidate_dt);
+        const double m0_norm = adaptive_candidate_norm(m0x[idx], m0y[idx], m0z[idx]);
+        const double m1_norm = adaptive_candidate_norm(raw_x, raw_y, raw_z);
         const double scale = atol + rtol * fmax(m0_norm, m1_norm);
         local_error_sq = (ex*ex + ey*ey + ez*ez) / (scale * scale);
         const auto metrics = adaptive_local_metrics(
             m0x[idx], m0y[idx], m0z[idx],
-            m1x[idx], m1y[idx], m1z[idx]);
+            m1x[idx], m1y[idx], m1z[idx], m1_norm);
         local_norm_defect = metrics.norm_defect;
         local_spin_rotation = metrics.spin_rotation_radians;
     }
@@ -857,7 +857,7 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         if (has_elasto) {
             if (is_elasto_qs) {
-                if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, stream)) {
+                if (!elastodynamics::elasto_solve_quasistatic(ctx, context_step_end_time(ctx, step_start_time, dt), false, stream)) {
                     restore_elasto_on_abort();
                     return;
                 }
@@ -873,7 +873,7 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
                 if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, stream) ||
                     !elastodynamics::elasto_advance_stage_subcycled(ctx, step_start_time + A32 * dt, (1.0 - A32) * dt, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, stream) ||
                     !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream) ||
-                    !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, stream)) {
+                    !elastodynamics::elasto_compute_h_mel_and_energies(ctx, context_step_end_time(ctx, step_start_time, dt), true, stream)) {
                     restore_elasto_on_abort();
                     return;
                 }
@@ -883,7 +883,7 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         if (!ctx.adaptive_enabled) {
             if (context_can_stage_fsal(ctx) || ctx.gpu_transport_rhs.active) {
                 if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
-                                      step_start_time + dt, 4)) {
+                                      context_step_end_time(ctx, step_start_time, dt), 4)) {
                     restore_elasto_on_abort();
                     return;
                 }
@@ -909,13 +909,16 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             return;
         }
 
-        // Stage 4 (FSAL): k4 = RHS(y3) — this becomes k1 for next step
-        if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
-                              step_start_time + dt, 4)) {
-            restore_elasto_on_abort();
-            return;
+        // The embedded estimate uses the incoming derivative at a pulse.
+        const double endpoint_time = context_step_end_time(ctx, step_start_time, dt);
+        const auto evaluate_endpoint = [&]() {
+            return compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
+                endpoint_time, 4) && !abort_step_from_tmp(ctx);
+        };
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!evaluate_endpoint()) { restore_elasto_on_abort(); return; }
         }
-        if (abort_step_from_tmp(ctx)) { restore_elasto_on_abort(); return; }
 
         // Error estimate: |y3 - y2|
         rk23_error_kernel<<<grid, 256>>>(
@@ -952,6 +955,8 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         // Accept or reject
         if (policy.accepted) {
+            if (context_is_mechanical_pulse_edge(ctx, endpoint_time) &&
+                !evaluate_endpoint()) { restore_elasto_on_abort(); return; }
             finish_rk23_accepted_step_fp64(
                 ctx, dt, policy.dt_candidate, stats);
             return;

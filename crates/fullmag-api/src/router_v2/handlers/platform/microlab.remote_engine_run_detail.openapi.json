@@ -37,6 +37,7 @@
               ],
               "properties": {
                 "run_id": { "type": "string", "format": "uuid" },
+                "runner_id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
                 "workspace_project_id": { "type": "string" },
                 "project_id": { "type": "integer" },
@@ -75,7 +76,7 @@
                       "stage_kind": { "type": "string" },
                       "resolved_target": {
                         "type": "string",
-                        "enum": ["local", "pcss_reserved", "pcss_per_compute"]
+                        "enum": ["local", "pcss_reserved", "pcss_per_compute", "pcss_runner"]
                       },
                       "status": {
                         "type": "string",

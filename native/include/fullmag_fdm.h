@@ -870,7 +870,8 @@ typedef struct {
     const double              *delta_zp;
     const double              *delta_zm;
 
-    /* Sparse demag boundary correction (precomputed correction tensors) */
+    /* Reserved for a future qualified T1 near-field operator. T0 uses
+     * only volume-weighted FFT sources. Leave these fields zero/null. */
     int                        has_demag_boundary_corr;
     const int32_t             *demag_corr_target_idx; /* int32[target_count] */
     const int32_t             *demag_corr_source_idx; /* int32[target_count × stencil_size] */
@@ -1415,6 +1416,7 @@ typedef enum {
 
 typedef enum {
     FULLMAG_FDM_NORM_DEFECT_POST_PROJECTION_ABS_UNIT = 1,
+    FULLMAG_FDM_NORM_DEFECT_PRE_PROJECTION_ABS_UNIT = 2,
 } fullmag_fdm_norm_defect_semantics_v1;
 
 typedef enum {
@@ -1783,6 +1785,22 @@ int fullmag_fdm_backend_set_multilayer_mtj_v1(
     const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
     uint32_t ipma_count);
 
+/** Per-overlap IEC in descriptor-major, pair-major order. Both host arrays
+ * contain exactly sum(iecs[i].base.pair_count) finite entries. The scalar
+ * coefficients are replaced on every pair. Non-IEC terms retain v1 semantics.
+ */
+int fullmag_fdm_backend_set_multilayer_mtj_v2(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count,
+    uint64_t iec_pair_count,
+    const double *iec_j1_j_per_m2,
+    const double *iec_j2_j_per_m2);
+
 /**
  * Configure multilayer MTJ FVM charge transport, MgO Robin tunnel barrier(s),
  * live VCMA bindings, InterfaceCppSTT, and dynamic multilayer Oersted kernels
@@ -1914,14 +1932,102 @@ int fullmag_fdm_backend_set_static_external_field_f64(
     uint64_t field_len);
 
 /* Reconfigure uniform H_ext, precession, and stage/adaptive timestep controls
- * on a persistent single-grid handle between hysteresis field points / settle
- * steps without tearing down CUDA allocations, cuFFT plans, or demag kernels.
- * Invalidates FSAL, BB, integrator, and observable caches while keeping the
- * resident device magnetization `m` intact.
+ * on a persistent single-grid or non-circuit multilayer v2 handle between
+ * hysteresis field points / settle steps without tearing down CUDA allocations,
+ * cuFFT plans, or demag kernels. Invalidates FSAL, BB, integrator, and
+ * observable caches while keeping the resident device magnetization `m` intact.
  */
 int fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_hysteresis_stage_config_v1 *config);
+
+/* Update uniform Gilbert damping `alpha` in-place on a persistent single-grid
+ * handle without tearing down CUDA allocations or cuFFT plans. Rejects handles
+ * configured with a per-cell `alpha_field`. No-op when `alpha` is unchanged.
+ */
+int fullmag_fdm_backend_set_uniform_damping_v1(
+    fullmag_fdm_backend *handle,
+    double alpha);
+
+/* Update per-layer uniform Gilbert damping `alphas[0..layer_count]` in-place on
+ * a persistent multilayer v2 handle without tearing down CUDA allocations or
+ * cuFFT plans. Rejects layers configured with a per-cell `alpha_field`.
+ */
+int fullmag_fdm_backend_set_multilayer_layer_damping_v1(
+    fullmag_fdm_backend *handle,
+    const double *alphas,
+    uint32_t layer_count);
+
+/* ── Hysteresis Supervisor (Zero-Rebuild GPU Ring Buffer, Perturbation & Thermal Toggle) ── */
+
+#define FULLMAG_FDM_SUPERVISOR_MAX_RING_SLOTS 5u
+#define FULLMAG_FDM_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE (1u << 0)
+#define FULLMAG_FDM_SUPERVISOR_PERTURB_LOW_K_PERIODIC    (1u << 1)
+
+/* Pre-allocate `slot_count` device ring-buffer slots ONCE during session setup
+ * (0..=FULLMAG_FDM_SUPERVISOR_MAX_RING_SLOTS; 0 is a clean no-op). Supports
+ * both single-grid (FP32/FP64) and multilayer v2 handles. Counts allocated
+ * VRAM under setup allocations so step_device_allocation_count stays 0.
+ */
+int fullmag_fdm_backend_supervisor_alloc_ring_v1(
+    fullmag_fdm_backend *handle,
+    uint32_t slot_count);
+
+/* Async D2D copy of current device magnetization `d_m` into `ring[slot]`
+ * (single-grid or all layers of a multilayer v2 handle). Zero host transfers.
+ */
+int fullmag_fdm_backend_supervisor_save_slot_v1(
+    fullmag_fdm_backend *handle,
+    uint32_t slot);
+
+/* Async D2D copy of `ring[slot]` back into `d_m`, resetting BB/FSAL/ABM/adaptive
+ * integrator history and invalidating cached endpoint/observable state.
+ */
+int fullmag_fdm_backend_supervisor_restore_slot_v1(
+    fullmag_fdm_backend *handle,
+    uint32_t slot);
+
+/* Fused in-place CUDA kernel applying deterministic Philox-4x32-10 transverse
+ * perturbation `(e1, e2) ⊥ m` (mode_flags & 1) and/or low-k PBC-compatible
+ * spatial modes (mode_flags & 2) directly on `d_m`. Strictly skips inactive
+ * (`active_mask == 0`), zero-Ms, and frozen (`frozen_mask != 0`) cells, then
+ * re-normalizes `m` in matching storage precision and invalidates caches.
+ */
+int fullmag_fdm_backend_supervisor_perturb_v1(
+    fullmag_fdm_backend *handle,
+    double angle_rad,
+    uint32_t mode_flags,
+    uint64_t seed);
+
+/* Pre-allocate `thermal_noise` device buffer(s) ONCE during setup while keeping
+ * `temperature == 0.0`, so subsequent runtime `set_thermal_v1` toggles perform
+ * zero device allocations inside the hysteresis sweep.
+ */
+int fullmag_fdm_backend_supervisor_prepare_thermal_v1(
+    fullmag_fdm_backend *handle);
+
+/* In-place runtime thermal bath toggle (single-grid FP32/FP64 & multilayer FP64).
+ * `temperature_k == 0.0` disables thermal kernel launches with 0 runtime cost
+ * while retaining pre-allocated buffers. `temperature_k > 0.0` activates Brown
+ * noise on the pre-allocated buffer(s) with `thermal_seed` (zero allocations).
+ */
+int fullmag_fdm_backend_set_thermal_v1(
+    fullmag_fdm_backend *handle,
+    double temperature_k,
+    uint64_t thermal_seed);
+
+/* Bind the first thermal interval before stepping, independently of local time. */
+int fullmag_fdm_backend_set_thermal_interval_offset_v1(
+    fullmag_fdm_backend *handle, uint64_t interval_offset);
+
+/* In-place integrator switch without reallocating stage buffers or cuFFT plans.
+ * Always permits switching to FULLMAG_FDM_INTEGRATOR_HEUN (for fixed-step sLLG
+ * thermal kicks) or to any integrator whose stage buffers were pre-allocated
+ * during session creation. Resets integrator/FSAL/BB history and caches.
+ */
+int fullmag_fdm_backend_set_integrator_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_fdm_integrator integrator);
 
 /* Upload resolved cell-wise regional H-field bases and their time envelopes.
  * The operation is valid before the first solver step and owns device copies
@@ -1956,6 +2062,18 @@ int fullmag_fdm_backend_step(
     fullmag_fdm_step_stats *out_stats);
 
 /*
+ * Interruptible single-step RK45 for a prescribed-strain stage end below
+ * dt_min. Accepts a normal controller proposal and a stage-local end, never
+ * an output time or an interior drive event. The stats remain untouched on
+ * failure. Time-dependent drives retain ordinary per-stage evaluation.
+ */
+int fullmag_fdm_backend_step_rk45_single_stage_end_v1(
+    fullmag_fdm_backend *handle,
+    double proposed_dt_seconds,
+    double stage_end_time_seconds,
+    fullmag_fdm_step_stats *out_stats);
+
+/*
  * Execute a bounded, atomic batch of adaptive CUDA steps through one terminal
  * D2H/synchronization boundary. This API is valid only for stats-none,
  * single-grid RK23/RK45 configurations accepted by device-loop preflight.
@@ -1969,6 +2087,19 @@ int fullmag_fdm_backend_step_adaptive_batch_v1(
     fullmag_fdm_adaptive_batch_step_v1 *out_steps,
     uint32_t capacity,
     uint32_t *out_count);
+
+/*
+ * One physical RK45 endpoint, for static prescribed strain on a single CUDA
+ * grid. The proposal must satisfy the original policy and the strictly
+ * positive remainder must be below dt_min. No retry or extension is allowed.
+ * The accepted record is written only on success. A failure leaves earlier
+ * batches committed. Never use an output deadline as the stage end.
+ */
+int fullmag_fdm_backend_step_rk45_stage_end_v1(
+    fullmag_fdm_backend *handle,
+    double proposed_dt_seconds,
+    double stage_end_time_seconds,
+    fullmag_fdm_adaptive_batch_step_v1 *out_step);
 
 /*
  * Copy the completed adaptive-attempt trace in one observation-time D2H batch.
@@ -2402,6 +2533,8 @@ int fullmag_fdm_multilayer_snapshot_scalars_v2(
 /** Resident single-layer PG-BB scalar/vector operation (FP64 and FP32).
  * Packed output holds FULLMAG_FDM_SINGLE_LAYER_BB_SCALAR_COUNT_V1 (22) doubles:
  *   [0..6]   e_ex, e_demag, e_ext, e_ani_uniaxial, e_ani_cubic, e_dmi, e_mel
+ *            With mechanics, [6] includes elastic energy (electric enthalpy
+ *            for quasistatic piezoelectricity) but excludes external loads.
  *   [7..10]  max_torque, max_h_eff, max_h_demag, max_grad
  *   [11..14] m_sum_x, m_sum_y, m_sum_z, m_weight_sum
  *   [15..19] weighted_g_norm_sq, chord_increment, s_dot_s, s_dot_y, y_dot_y
@@ -3499,6 +3632,13 @@ int fullmag_fdm_context_bind_elastodynamics_ext_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_elastodynamics_desc_v1 *desc,
     const fullmag_fdm_elastodynamics_ext_desc_v1 *ext);
+/* Signed load potential (-W_stat plus prescribed charge work, J) from the last successful mechanical
+ * scalar evaluation, including a resident single-layer BB evaluation.
+ * Returns zero outside quasistatic mechanics. This getter does not evaluate
+ * a new state. The scalar vector and reported internal energies are unchanged. */
+int fullmag_fdm_backend_last_quasistatic_load_potential_v1(
+    const fullmag_fdm_backend *handle,
+    double *out_load_potential_j);
 int fullmag_fdm_backend_get_mech_scalars_v1(
     const fullmag_fdm_backend *handle,
     double *out_e_el,
@@ -3581,6 +3721,8 @@ int fullmag_fdm_cpu_hpc_snapshot_save_v1(
     fullmag_fdm_cpu_hpc_backend *handle);
 int fullmag_fdm_cpu_hpc_snapshot_restore_v1(
     fullmag_fdm_cpu_hpc_backend *handle);
+int fullmag_fdm_cpu_hpc_quasistatic_load_potential_j_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle, double *out_load_potential_j);
 int fullmag_fdm_cpu_hpc_copy_mech_field_f64_v1(
     const fullmag_fdm_cpu_hpc_backend *handle,
     uint32_t field_id,

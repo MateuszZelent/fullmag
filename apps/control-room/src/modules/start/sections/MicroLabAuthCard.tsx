@@ -10,7 +10,6 @@ import {
   Layers,
   RotateCcw,
   ShieldCheck,
-  Trash2,
 } from "lucide-react";
 import { useId, useRef, useState, type FormEvent } from "react";
 
@@ -25,6 +24,8 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "@/shared/ui/InputGroup";
+
+import { MicroLabAccessAction } from "./MicroLabAccess";
 
 export const MICROLAB_CLI_TOKENS_URL =
   "https://amucontainers.orion.zfns.eu.org/dashboard/settings/cli-tokens";
@@ -132,21 +133,13 @@ function MicroLabTokenFormInner({ client, compact = false }: MicroLabTokenFormPr
               <RotateCcw aria-hidden="true" data-icon="inline-start" />
               {pending === "login" ? "Resuming…" : "Resume with saved host token"}
             </Button>
-            <Button
-              disabled={busy}
-              onClick={() => void forgetHostToken()}
-              size="sm"
-              type="button"
-              variant="ghost"
-            >
-              <Trash2 aria-hidden="true" data-icon="inline-start" />
-              {pending === "forget-host" ? "Forgetting…" : "Forget saved host token"}
-            </Button>
+            <MicroLabAccessAction forget disabled={busy} onConfirm={forgetHostToken} />
           </div>
         </div>
       )}
 
       <form
+        aria-label="Sign in to MicroLab"
         autoComplete="off"
         className="fm-start-account__form fm-ml-auth-form"
         noValidate
@@ -255,71 +248,44 @@ function MicroLabTokenFormInner({ client, compact = false }: MicroLabTokenFormPr
 
 export interface MicroLabAuthCardProps {
   readonly client?: MicroLabClient;
+  readonly onSettings?: () => void;
 }
 
-export function MicroLabAuthCard({ client }: MicroLabAuthCardProps) {
+export function MicroLabAuthCard({ client, onSettings }: MicroLabAuthCardProps) {
   const available = Boolean(client?.available());
 
   return (
-    <section
-      aria-labelledby="fm-ml-onboarding-title"
-      className="fm-ml-onboarding-wrap"
-    >
+    <section aria-labelledby="fm-ml-onboarding-title" className="fm-ml-onboarding-wrap">
+      <header className="fm-prefs-head">
+        <h1>MicroLab</h1>
+        {onSettings && <Button onClick={onSettings} size="sm" type="button" variant="ghost">Account settings</Button>}
+      </header>
       <div className="fm-ml-auth-card">
         <div className="fm-ml-auth-card__pitch">
-          <div className="fm-ml-auth-card__eyebrow">
-            <Badge variant="accent">PCSS · MicroLab HPC</Badge>
-            <span className="fm-ml-auth-card__cluster">Proxima GPU &amp; CPU Cluster</span>
-          </div>
-          <h2 className="fm-ml-auth-card__title" id="fm-ml-onboarding-title">
-            Connect Fullmag to MicroLab Compute
-          </h2>
-          <p className="fm-ml-auth-card__lead">
-            Launch interactive remote GPU sessions, dispatch parallel Slurm parameter sweeps, and mirror verified simulation outputs without leaving Control Room.
-          </p>
-
+          <div className="fm-ml-emblem"><Cpu aria-hidden="true" size={25} /></div>
+          <h2 className="fm-ml-auth-card__title" id="fm-ml-onboarding-title">PCSS MicroLab</h2>
+          <p className="fm-ml-auth-card__lead">Use Proxima GPUs and CPU nodes for simulations and parameter sweeps.</p>
           <ul className="fm-ml-auth-card__features">
             <li className="fm-ml-auth-card__feature" data-domain="visualization">
-              <span className="fm-ml-auth-card__feature-icon" aria-hidden="true">
-                <Cpu size={16} />
-              </span>
-              <div>
-                <strong>Interactive Remote Control Room</strong>
-                <p>
-                  Open live 3D/2D viewports and Inspector controls backed directly by dedicated Proxima GPU or CPU allocations.
-                </p>
-              </div>
+              <span className="fm-ml-auth-card__feature-icon" aria-hidden="true"><Cpu size={16} /></span>
+              <div><strong>Interactive sessions</strong><p>Control a remote simulation from the workspace.</p></div>
             </li>
             <li className="fm-ml-auth-card__feature" data-domain="study">
-              <span className="fm-ml-auth-card__feature-icon" aria-hidden="true">
-                <Layers size={16} />
-              </span>
-              <div>
-                <strong>Headless Slurm Batches &amp; Parallel B_ext Eigenmode Pools</strong>
-                <p>
-                  Submit up to 500 independent scripts or distributed field-sweep pools that run autonomously after closing the browser.
-                </p>
-              </div>
+              <span className="fm-ml-auth-card__feature-icon" aria-hidden="true"><Layers size={16} /></span>
+              <div><strong>Parallel sweeps</strong><p>Split a field sweep across Slurm workers.</p></div>
             </li>
             <li className="fm-ml-auth-card__feature" data-domain="physics">
-              <span className="fm-ml-auth-card__feature-icon" aria-hidden="true">
-                <HardDriveDownload size={16} />
-              </span>
-              <div>
-                <strong>Verified SHA-256 .zarr Local Sync</strong>
-                <p>
-                  Stream completed Zarr datasets to your local project folder with resumable 4 MiB block checksum verification.
-                </p>
-              </div>
+              <span className="fm-ml-auth-card__feature-icon" aria-hidden="true"><HardDriveDownload size={16} /></span>
+              <div><strong>Result sync</strong><p>Copy verified Zarr results to a local folder.</p></div>
             </li>
           </ul>
         </div>
 
         <div className="fm-ml-auth-card__pane">
           <div className="fm-ml-auth-card__pane-head">
-            <h3>Sign in to PCSS MicroLab</h3>
+            <h3>Sign in to MicroLab</h3>
             <p>
-              Credentials stay strictly between your local Fullmag server and MicroLab — never exposed to remote workspaces or diagnostics.
+              Sign in through the local FullMag server. Remote workspaces do not receive your token.
             </p>
           </div>
 

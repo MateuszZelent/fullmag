@@ -357,6 +357,8 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
       let stagedInput = null;
       const leases = {};
       let spawnedArgs = null;
+      let launches = 0;
+      const submissions = [];
       childProcess.execFileSync = (cmd, args, opts) => {
         if (cmd === "docker" && Array.isArray(args) && args[0] === "exec" && args[1] === "-i") {
           stagedInput = JSON.parse(String(opts?.input || "{}"));
@@ -373,6 +375,7 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
         return "";
       };
       childProcess.spawn = (cmd, args) => {
+        launches++;
         spawnedArgs = { cmd, args };
         const child = new EventEmitter();
         child.stdout = new EventEmitter();
@@ -428,7 +431,9 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
         }
         if (url.endsWith("/api/provisioner/jobs/prov_exec_1/complete")) {
           const body = JSON.parse(init.body);
-          writeSync(1, JSON.stringify({ leases, stagedCount: stagedInput?.files?.length ?? 0, spawnedArgs, completed: body }) + "\\n");
+          submissions.push(body);
+          if (submissions.length === 1) return new Response("Bad Gateway", { status: 502 });
+          writeSync(1, JSON.stringify({ submissions, launches, leases, stagedCount: stagedInput?.files?.length ?? 0, spawnedArgs, completed: body }) + "\\n");
           process.exit(0);
         }
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
@@ -448,6 +453,8 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
     });
     const parsed = JSON.parse(stdout.trim().split("\n").at(-1) || "null");
     assert.deepEqual(parsed.leases, { fast_rpc: 30, cleanup: 60, build_up: 1800 });
+    assert.equal(parsed.launches, 1);
+    assert.deepEqual(parsed.submissions, [parsed.completed, parsed.completed]);
     assert.equal(parsed.stagedCount, 2);
     assert.equal(parsed.spawnedArgs.cmd, "docker");
     assert.ok(parsed.spawnedArgs.timeoutsMs.includes(43_200_000), `Expected 12h execution timer, got ${parsed.spawnedArgs.timeoutsMs} ms`);
@@ -463,6 +470,55 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+});
+
+test("solver completion stops on rejection or ambiguous acknowledgement without reporting failure", async () => {
+  const { confirmSolverResult } = await import(server.href);
+  const body = { claimed_by: "prov-eos", status: "ready", result: { exit_code: 0 } };
+  for (const response of [
+    { status: 409, data: null },
+    { status: 403, data: null },
+    { status: 200, data: { ok: false } },
+    { status: 200, data: { ok: true, job: { job_id: "other", status: "completed" } } },
+  ]) {
+    const calls: unknown[] = [];
+    const request = async (route: string, value: unknown) => {
+      calls.push([route, value]);
+      return response;
+    };
+    await assert.rejects(confirmSolverResult(request, "prov_1", body), { code: "SOLVER_RESULT_UNCONFIRMED" });
+    assert.deepEqual(calls, [["/api/provisioner/jobs/prov_1/complete", body]]);
+  }
+});
+
+test("solver completion retries a lost reply and checks the original job identity", async () => {
+  const { confirmSolverResult } = await import(server.href);
+  const body = { claimed_by: "prov-eos", status: "ready", result: { exit_code: 0 } };
+  let calls = 0;
+  await confirmSolverResult(async (route: string, value: unknown, options: { signal: AbortSignal }) => {
+    assert.equal(route, "/api/provisioner/jobs/prov_1/complete");
+    assert.equal(value, body);
+    assert.ok(options.signal instanceof AbortSignal);
+    if (++calls === 1) throw new TypeError("fetch failed");
+    return { status: 200, data: { ok: true, job: { job_id: "prov_1", status: "completed" } } };
+  }, "prov_1", body);
+  assert.equal(calls, 2);
+});
+
+test("solver completion stops at its deadline even when a request fails slowly", async (t) => {
+  const { confirmSolverResult } = await import(server.href);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  let calls = 0;
+  const submit = async () => {
+    calls++;
+    now += 1_800_000;
+    return { status: 503, data: null };
+  };
+  await assert.rejects(confirmSolverResult(submit, "prov_1", {
+    claimed_by: "prov-eos", status: "ready", result: { exit_code: 0 },
+  }), { code: "SOLVER_RESULT_UNCONFIRMED" });
+  assert.equal(calls, 1);
 });
 
 test("commitsHaveEquivalentSolverRuntime reuses only solver-neutral diffs and fails closed otherwise", async () => {
@@ -634,4 +690,69 @@ test("runProvisioner stays alive across HTTP 502 claim errors instead of exiting
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+});
+
+test("resolveRepoSuiteDockerSpec resolves auto:fullmag-dev-backend with cleared entrypoint and env flags", async () => {
+  const mod = (await import(server.href)) as unknown as {
+    resolveRepoSuiteDockerSpec: (opts: {
+      image: string;
+      cmd: string[];
+      env?: Record<string, string> | null;
+      workspacePath: string;
+      containerLabel: string;
+      execCommand?: (cmd: string, args: string[]) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+    }) => Promise<{ resolvedImage: string; dockerArgs: string[] }>;
+  };
+
+  assert.equal(typeof mod.resolveRepoSuiteDockerSpec, "function");
+
+  const resolved = await mod.resolveRepoSuiteDockerSpec({
+    image: "auto:fullmag-dev-backend",
+    cmd: ["python3", "-B", "-m", "unittest", "discover", "-s", "packages/fullmag-py/tests", "-p", "test_api.py", "-v"],
+    env: { PYTHONPATH: "/workspace/packages/fullmag-py/src", PYTHONDONTWRITEBYTECODE: "1" },
+    workspacePath: "/repo/fullmag",
+    containerLabel: "fmv-suite-test",
+    execCommand: async () => ({
+      exitCode: 0,
+      stdout: "fullmag/development-backend:inputs-abc12345\t2026-12-21 10:00:00 +0000 UTC\n",
+      stderr: "",
+    }),
+  });
+
+  assert.equal(resolved.resolvedImage, "fullmag/development-backend:inputs-abc12345");
+  assert.ok(resolved.dockerArgs.includes("--network"));
+  assert.ok(resolved.dockerArgs.includes("none"));
+  assert.ok(resolved.dockerArgs.includes("--entrypoint"));
+  assert.ok(resolved.dockerArgs.includes("PYTHONPATH=/workspace/packages/fullmag-py/src"));
+  assert.ok(resolved.dockerArgs.includes("PYTHONDONTWRITEBYTECODE=1"));
+  assert.ok(resolved.dockerArgs.includes("/repo/fullmag:/workspace:ro"));
+  const imgIdx = resolved.dockerArgs.indexOf("fullmag/development-backend:inputs-abc12345");
+  assert.ok(imgIdx > resolved.dockerArgs.indexOf("--entrypoint"));
+  assert.equal(resolved.dockerArgs[imgIdx + 1], "python3");
+
+  // Fails closed when no local fullmag/development-backend image is available
+  await assert.rejects(
+    () =>
+      mod.resolveRepoSuiteDockerSpec({
+        image: "auto:fullmag-dev-backend",
+        cmd: ["python3", "--version"],
+        workspacePath: "/repo/fullmag",
+        containerLabel: "fmv-suite-missing",
+        execCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      }),
+    /Brak lokalnego obrazu fullmag\/development-backend/,
+  );
+
+  // Rejects invalid environment variable names
+  await assert.rejects(
+    () =>
+      mod.resolveRepoSuiteDockerSpec({
+        image: "python:3.12-slim",
+        cmd: ["python3", "--version"],
+        env: { "bad-name": "1" },
+        workspacePath: "/repo/fullmag",
+        containerLabel: "fmv-suite-badenv",
+      }),
+    /Nieprawidłowa nazwa zmiennej środowiskowej/,
+  );
 });

@@ -289,6 +289,18 @@ Runner nie może zawierać:
 - produkcyjnych kerneli libCEED albo hypre-device,
 - zdublowanych GPU-resident state machines.
 
+### Pole magnetyzacji drugiego rzędu na Tet4
+
+[ADR 0094](../adr/0094-fem-magnetization-order.md) rozdziela topologię Tet4
+i przestrzeń współczynników. `fullmag-plan/src/fem/p2.rs` kontroluje
+legalność, natywne FEM CPU przez MFEM numeruje stopnie swobody, składa
+formy i weryfikuje układ. `fullmag-runner/src/native_fem/p2_magnetization.rs`
+wiąże mapę z maską i odciskiem. Relaksacja PG-BB oraz wymuszona
+odpowiedź używają tej samej numeracji. Adapter API sprawdza dowody
+przygotowania, przekazanie stanu i rozmiar, a liniowy viewport otrzymuje
+ślad w wierzchołkach. Zmiana dotyczy FEM CPU double. Zakres GPU i FDM
+pozostaje bez zmian. Niezależne bramki opisuje [nota 0700](../physics/0700-frequency-domain-linearized-llg.md).
+
 ### Accepted FEM GPU w Workspace
 
 [ADR 0060](../adr/0060-accepted-fem-gpu-docker-workspace.md) rozszerza
@@ -460,6 +472,15 @@ managed runtime, operator execution, CPU/GPU parity i physics qualification
 pozostają **NOT VERIFIED**.
 
 ## 7.1 Architektura FEM Frequency-Domain I Eigenmodes
+
+Wariant `lagrange_consistent` dla CPU wiąże relaksację i wymuszenie
+przez tożsamość problemu statycznego i stan Lagrange'a V+E.
+Oba etapy używają operatorów w `backends/fem/cpu/lagrange_p2`.
+Newton i RF korzystają z faktoryzacji sprzężonej macierzy w FP32,
+z korektami i kontrolą reszty w FP64. Runner przenosi mapę MFEM
+przez wersjonowane ABI i sprawdza dowód przekazania. Nie wywołuje
+dla tej opcji PG-BB, operatora Bernsteina ani ścieżki modalnej.
+Zakres i kryteria opisuje [nota 0700](../physics/0700-frequency-domain-linearized-llg.md).
 
 Docelowe (planned) FEM frequency-domain obejmuje dwa różne produkty:
 `modal_eigen` i `driven_response`. Współdzielą kontrakt operatora z

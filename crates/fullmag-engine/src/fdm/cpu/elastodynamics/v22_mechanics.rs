@@ -155,6 +155,12 @@ pub struct SchoenbergEdgeSlip {
     pub adj_split_count: u8,
 }
 
+impl SchoenbergEdgeSlip {
+    fn has_viscous_memory(&self) -> bool {
+        self.d_slip > 0.0 || self.eta_harm > 0.0
+    }
+}
+
 /// Precomputed v2.2 topology & parameters stored on `StaggeredVirieuxGrid`.
 #[derive(Debug, Clone, Default)]
 pub struct V22GridExtension {
@@ -2810,13 +2816,29 @@ pub fn solve_v22_auxiliary_closure(
     dyn_ghost_tractions: Option<&DynamicGhostTractions>,
     load_scale: f64,
     include_external_loads: bool,
-    solve_slip: bool,
+    solve_all_slip: bool,
     edge_slip_w: &mut [f64],
     gl_ghost_g: &mut [f64],
     cache: &mut V22CellStateCache,
 ) -> Result<V22EvalResult, EngineError> {
     let ng = grid.ghost_edges.len();
-    let nw = if solve_slip { grid.v22.slip_edges.len() } else { 0 };
+    // Keep viscous jumps in the physical residual, but constrain their Newton increment.
+    let slips = &grid.v22.slip_edges;
+    let nw = if solve_all_slip {
+        slips.len()
+    } else {
+        slips.iter().filter(|se| !se.has_viscous_memory()).count()
+    };
+    let solve_slip = nw > 0;
+    let project_slip = |vector: &mut [f64]| {
+        if !solve_all_slip {
+            for (entry, edge) in vector.iter_mut().zip(slips) {
+                if edge.has_viscous_memory() {
+                    *entry = 0.0;
+                }
+            }
+        }
+    };
     let mut fx = vec![0.0_f64; grid.n_fx];
     let mut fy = vec![0.0_f64; grid.n_fy];
     let mut fz = vec![0.0_f64; grid.n_fz];
@@ -2916,6 +2938,7 @@ pub fn solve_v22_auxiliary_closure(
 
     let max_newton = if grid.v22.has_green_lagrange { 15 } else { 2 };
     for _ in 0..max_newton {
+        project_slip(&mut rw);
         let mut max_aux_err = 0.0_f64;
         for i in 0..ng {
             max_aux_err = max_aux_err.max(rg[i].abs() / dg_diag[i].max(1.0e-300));
@@ -2953,9 +2976,7 @@ pub fn solve_v22_auxiliary_closure(
                 grid, cache, &zero_x, &zero_y, &zero_z, &zero_sp, &p_w, &p_g, 0.0,
                 &mut fx, &mut fy, &mut fz, &mut fsp, &mut ap_g, &mut ap_w,
             );
-            if !solve_slip {
-                ap_w.fill(0.0);
-            }
+            project_slip(&mut ap_w);
             let pap: f64 = p_g.iter().zip(&ap_g).map(|(a, b)| a * b).sum::<f64>()
                 + p_w.iter().zip(&ap_w).map(|(a, b)| a * b).sum::<f64>();
             if !pap.is_finite() || pap <= 1.0e-300 {
@@ -3066,7 +3087,7 @@ pub fn solve_v22_quasistatic(
     let mut dyn_fy = vec![0.0_f64; grid.n_fy];
     let mut dyn_fz = vec![0.0_f64; grid.n_fz];
     if drives.has_face_forces {
-        drives.add_face_forces(grid, &scratch.ghost_tractions, t_s, &mut dyn_fx, &mut dyn_fy, &mut dyn_fz)?;
+        drives.add_normal_face_forces(t_s, &mut dyn_fx, &mut dyn_fy, &mut dyn_fz)?;
     }
 
     let is_nl = grid.v22.has_green_lagrange;
@@ -3451,8 +3472,17 @@ pub fn solve_v22_quasistatic(
 // Elastodynamics: Symplectic Velocity-Verlet & Nonlinear Implicit HHT-alpha
 // ============================================================================
 
-/// Update tangential Schoenberg slip states `w_slip` on viscous interface edges using
-/// unconditionally stable implicit Backward-Euler / midpoint step.
+/// Backward Euler for tangential slip and its rate on a viscous edge.
+/// The increment form avoids subtracting two nearly equal slips at small dt.
+fn slip_increment(w: f64, traction: f64, stiffness: f64, viscosity: f64, dt: f64) -> Option<(f64, f64)> {
+    if dt <= 0.0 || viscosity <= 0.0 {
+        return None;
+    }
+    let rate = (traction - stiffness * w) / (viscosity + dt * stiffness);
+    Some((w + dt * rate, rate))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn update_viscous_edge_slips(
     grid: &StaggeredVirieuxGrid,
     ux: &[f64],
@@ -3468,7 +3498,7 @@ fn update_viscous_edge_slips(
     edge_slip_w: &mut [f64],
     edge_slip_w_dot: &mut [f64],
 ) {
-    if !grid.v22.has_schoenberg || grid.v22.slip_edges.is_empty() {
+    if dt <= 0.0 || !grid.v22.has_schoenberg || grid.v22.slip_edges.is_empty() {
         return;
     }
     let mut g1 = [Vec::new(), Vec::new(), Vec::new()];
@@ -3490,22 +3520,23 @@ fn update_viscous_edge_slips(
         let eta_over_h = se.eta_harm / se.h_axis;
         let k_tot = se.k_slip + c_over_h;
         let d_tot = se.d_slip + eta_over_h;
-        if d_tot <= 0.0 || dt <= 0.0 {
-            let w_new = if k_tot > 0.0 { (se.c_harm * gamma_tot) / k_tot } else { 0.0 };
-            edge_slip_w_dot[se_idx] = if dt > 0.0 { (w_new - edge_slip_w[se_idx]) / dt } else { 0.0 };
-            edge_slip_w[se_idx] = w_new;
-        } else {
-            // Exact implicit Backward-Euler on (d_tot) * dw/dt + k_tot * w = c_harm * gamma_tot + eta_harm * gamma_dot
-            let w_old = edge_slip_w[se_idx];
-            let rhs = se.c_harm * gamma_tot + se.eta_harm * gamma_dot + (d_tot / dt) * w_old;
-            let w_new = rhs / (k_tot + d_tot / dt);
-            edge_slip_w_dot[se_idx] = (w_new - w_old) / dt;
-            edge_slip_w[se_idx] = w_new;
+        let traction = se.c_harm * gamma_tot + se.eta_harm * gamma_dot;
+        if let Some((w, rate)) = slip_increment(edge_slip_w[se_idx], traction, k_tot, d_tot, dt) {
+            edge_slip_w[se_idx] = w;
+            edge_slip_w_dot[se_idx] = rate;
         }
     }
 }
 
-/// Apply closed-form exact momentum-conserving implicit normal dashpot damping `D_nn`
+// Exact flow for two free, positive lumped masses. integrated_drag = dt * area * D_nn.
+fn damp_split_pair(vm: f64, vp: f64, mm: f64, mp: f64, integrated_drag: f64) -> (f64, f64) {
+    let exponent = -integrated_drag * (mm.recip() + mp.recip());
+    let removed = -(vp - vm) * exponent.exp_m1();
+    let mass = mm + mp;
+    (vm + (mp / mass) * removed, vp - (mm / mass) * removed)
+}
+
+/// Apply the momentum-conserving normal dashpot flow
 /// across all split Schoenberg normal faces `(v_minus, v_plus)`.
 fn apply_schoenberg_normal_dashpot_kick(
     grid: &StaggeredVirieuxGrid,
@@ -3528,15 +3559,9 @@ fn apply_schoenberg_normal_dashpot_kick(
             2 => vz[sf.face_idx],
             _ => unreachable!(),
         };
-        let vp = v_split_plus[sp];
-        let dv = vp - vm;
-        let inv_m_red = (1.0 / sf.mass_minus) + (1.0 / sf.mass_plus);
-        let factor = 1.0 / (1.0 + dt_kick * sf.area * sf.d_nn * inv_m_red);
-        let dv_new = dv * factor;
-        let delta_dv = dv - dv_new;
-        let m_tot = sf.mass_minus + sf.mass_plus;
-        let vm_new = vm + (sf.mass_plus / m_tot) * delta_dv;
-        let vp_new = vp - (sf.mass_minus / m_tot) * delta_dv;
+        let (vm_new, vp_new) = damp_split_pair(
+            vm, v_split_plus[sp], sf.mass_minus, sf.mass_plus, dt_kick * sf.area * sf.d_nn,
+        );
         match sf.axis {
             0 => vx[sf.face_idx] = vm_new,
             1 => vy[sf.face_idx] = vm_new,
@@ -3590,7 +3615,7 @@ fn eval_v22_dynamic_forces(
     let dyn_tr_opt = drives.has_ghost_tractions.then_some(&scratch.ghost_tractions);
 
     let has_visc_slip = grid.v22.has_schoenberg
-        && grid.v22.slip_edges.iter().any(|se| se.d_slip > 0.0);
+        && grid.v22.slip_edges.iter().any(SchoenbergEdgeSlip::has_viscous_memory);
     if has_visc_slip {
         update_viscous_edge_slips(
             grid, ux, uy, uz, u_split_plus, vx, vy, vz, v_split_plus, gl_ghost_g,
@@ -3612,8 +3637,7 @@ fn eval_v22_dynamic_forces(
 
     let mut rg = vec![0.0_f64; ng];
     let mut rw = vec![0.0_f64; grid.v22.slip_edges.len()];
-    // Note: pass `None` for normal dashpot inside force eval because Verlet applies the exact
-    // unconditionally stable closed-form implicit dashpot kick `apply_schoenberg_normal_dashpot_kick`!
+    // The normal dashpot is integrated separately on both sides of the Verlet update.
     let eval = evaluate_v22_forces_and_residuals(
         grid, ux, uy, uz, u_split_plus, edge_slip_w, gl_ghost_g,
         if grid.has_any_viscosity {
@@ -3648,13 +3672,12 @@ fn eval_v22_dynamic_forces(
     }
 
     if drives.has_face_forces {
-        drives.add_face_forces(grid, &scratch.ghost_tractions, t_s, fx_out, fy_out, fz_out)?;
+        drives.add_normal_face_forces(t_s, fx_out, fy_out, fz_out)?;
     }
     Ok(eval)
 }
 
-/// Symplectic Total-Lagrangian Velocity-Verlet substep supporting Green-Lagrange finite strain
-/// AND Schoenberg linear-slip interfaces (zero drift on lossless nonlinear oscillation!).
+/// Velocity-Verlet for finite strain and split faces with symmetric normal damping.
 #[allow(clippy::too_many_arguments)]
 pub fn step_v22_verlet_substep(
     grid: &StaggeredVirieuxGrid,
@@ -3674,7 +3697,13 @@ pub fn step_v22_verlet_substep(
     state.v22.ensure_sizes(&grid.v22, ng);
     let mut cache = V22CellStateCache::default();
 
-    if !state.forces_valid {
+    // Strang split: D(h/2) surrounds the complete kick-drift-kick, not just the drift.
+    let half_dt = 0.5 * dt_sub;
+    apply_schoenberg_normal_dashpot_kick(
+        grid, half_dt, &mut state.vx, &mut state.vy, &mut state.vz, &mut state.v22.v_split_plus,
+    );
+    // A Kelvin-Voigt force evaluated at a previous velocity is no longer current.
+    if !state.forces_valid || (grid.has_any_viscosity && grid.v22.has_schoenberg) {
         let ev0 = eval_v22_dynamic_forces(
             grid,
             &state.ux, &state.uy, &state.uz, &state.v22.u_split_plus,
@@ -3691,7 +3720,6 @@ pub fn step_v22_verlet_substep(
         state.forces_valid = true;
     }
 
-    let half_dt = 0.5 * dt_sub;
     let is_ps2d = grid.layout == FdmMechanicalLayoutIR::PlaneStress2D;
 
     let kick_axis = |faces: &[super::staggered_grid::FaceDofInfo],
@@ -3743,9 +3771,6 @@ pub fn step_v22_verlet_substep(
                 + half_dt * (state.v22.f_split_plus_cache[sp] / sf.mass_plus))
                 / (1.0 + c_half);
     }
-    apply_schoenberg_normal_dashpot_kick(
-        grid, half_dt, &mut state.vx, &mut state.vy, &mut state.vz, &mut state.v22.v_split_plus,
-    );
 
     // Drift (full step)
     for (i, f) in grid.faces_x.iter().enumerate() {
@@ -3850,7 +3875,7 @@ pub fn step_v22_implicit_hht(
     let dyn_tr0_opt = drives.has_ghost_tractions.then_some(&scratch.ghost_tractions);
     let mut cache0 = V22CellStateCache::default();
     if !state.hht_state.initialized {
-        let solve_slip0 = !grid.v22.slip_edges.iter().any(|se| se.d_slip > 0.0);
+        let solve_slip0 = !grid.v22.slip_edges.iter().any(SchoenbergEdgeSlip::has_viscous_memory);
         let _ = solve_v22_auxiliary_closure(
             grid, &state.ux, &state.uy, &state.uz, &state.v22.u_split_plus,
             Some((&vx_n, &vy_n, &vz_n, &vsp_n, &w_dot_n, &g_dot_n)),
@@ -3872,7 +3897,7 @@ pub fn step_v22_implicit_hht(
         &mut f0x, &mut f0y, &mut f0z, &mut f0sp, &mut rg0, &mut rw0,
     )?;
     if drives.has_face_forces {
-        drives.add_face_forces(grid, &scratch.ghost_tractions, t_start, &mut f0x, &mut f0y, &mut f0z)?;
+        drives.add_normal_face_forces(t_start, &mut f0x, &mut f0y, &mut f0z)?;
     }
 
     // Initialize acceleration a^0 = M^{-1} (F^0 - D v^0) if needed.
@@ -3970,7 +3995,7 @@ pub fn step_v22_implicit_hht(
     let mut dyn_fy = vec![0.0_f64; grid.n_fy];
     let mut dyn_fz = vec![0.0_f64; grid.n_fz];
     if drives.has_face_forces {
-        drives.add_face_forces(grid, &scratch.ghost_tractions, t_start + dt_sub, &mut dyn_fx, &mut dyn_fy, &mut dyn_fz)?;
+        drives.add_normal_face_forces(t_start + dt_sub, &mut dyn_fx, &mut dyn_fy, &mut dyn_fz)?;
     }
 
     let mut diag = V22PackedVec::zeros(grid);
@@ -4278,6 +4303,7 @@ pub fn eval_v22_h_mel_and_energies(
     scratch: &mut ForceEvalScratch,
     mut h_mel_mech_out: Option<&mut Vec<[f64; 3]>>,
     mut layer_h_out: Option<&mut [&mut [[f64; 3]]]>,
+    compute_load_potential: bool,
 ) -> Result<MechanicalEnergySummary, EngineError> {
     let nc = grid.cell_count();
     let ng = grid.ghost_edges.len();
@@ -4291,7 +4317,7 @@ pub fn eval_v22_h_mel_and_energies(
 
     let mut cache = V22CellStateCache::default();
     let solve_slip = !(grid.v22.has_schoenberg
-        && grid.v22.slip_edges.iter().any(|se| se.d_slip > 0.0));
+        && grid.v22.slip_edges.iter().any(SchoenbergEdgeSlip::has_viscous_memory));
     let ev = solve_v22_auxiliary_closure(
         grid, &state.ux, &state.uy, &state.uz, &state.v22.u_split_plus,
         None, mag_src, cell_drv_opt, dyn_tr_opt, 1.0, true, solve_slip,
@@ -4320,6 +4346,20 @@ pub fn eval_v22_h_mel_and_energies(
     state.v22.last_interface_energy_j = ev.e_if;
     state.v22.min_deformation_jacobian = ev.min_jacobian;
     state.v22.max_green_lagrange_strain = ev.max_gl_strain;
+    scratch.static_load_potential_j = if compute_load_potential {
+        let dynamic_ghost = dyn_tr_opt.map(|g| (g.t_p_on_q.as_slice(), g.t_q_on_p.as_slice()));
+        grid.static_load_potential_j(
+            state,
+            &cache.e_voigt,
+            mag_src,
+            cell_drv_opt,
+            dynamic_ghost,
+            drives.face_load_potential_j(grid, t_s, &state.ux, &state.uy, &state.uz)?,
+            true,
+        )
+    } else {
+        0.0
+    };
     let e_kin_el = compute_v22_kinetic_energy(grid, state);
 
     Ok(MechanicalEnergySummary {
@@ -4360,7 +4400,7 @@ pub fn reconstruct_v22_cell_observables(
 
     let mut cache = V22CellStateCache::default();
     let solve_slip = !(grid.v22.has_schoenberg
-        && grid.v22.slip_edges.iter().any(|se| se.d_slip > 0.0));
+        && grid.v22.slip_edges.iter().any(SchoenbergEdgeSlip::has_viscous_memory));
     let ev = solve_v22_auxiliary_closure(
         grid, &state.ux, &state.uy, &state.uz, &state.v22.u_split_plus,
         None, mag_src, cell_drv_opt, dyn_tr_opt, 1.0, true, solve_slip,
@@ -4563,5 +4603,52 @@ pub fn get_v22_telemetry(
         interface_energy_j: state.v22.last_interface_energy_j,
         min_deformation_jacobian: state.v22.min_deformation_jacobian,
         max_green_lagrange_strain: state.v22.max_green_lagrange_strain,
+    }
+}
+
+#[cfg(test)]
+mod normal_dashpot_tests {
+    use super::{damp_split_pair, slip_increment};
+
+    #[test]
+    fn only_a_positive_interval_advances_viscous_slip() {
+        let w = 3.1e-12;
+        let (gamma, gamma_dot) = (2.3e-4, 1.2e8);
+        let (h, mu, eta, k) = (1.0e-8, 2.7e10, 5.4e-4, 1.0e18);
+        let traction = mu * gamma + eta * gamma_dot;
+        let stiffness = k + mu / h;
+        assert!(slip_increment(w, traction, stiffness, eta / h, 0.0).is_none());
+        assert!(slip_increment(w, traction, stiffness, 0.0, 1.0e-14).is_none());
+        for drag in [0.0, 2.0e6] {
+            let dt = 8.0e-14;
+            let (new, rate) = slip_increment(w, traction, stiffness, drag + eta / h, dt).unwrap();
+            let bulk = mu * (gamma - new / h) + eta * (gamma_dot - rate / h);
+            let surface = k * new + drag * rate;
+            assert!((bulk - surface).abs() < 1.0e-8);
+            assert!(((new - w) / dt - rate).abs() < 1.0e-13);
+        }
+    }
+
+    #[test]
+    fn exact_decay_preserves_momentum_and_removes_only_relative_kinetic_energy() {
+        let (vm, vp, mm, mp) = (-1.25, 0.75, 2.0, 3.0);
+        let reduced = mm * mp / (mm + mp);
+        for x in [0.0_f64, 1.0e-8, 0.04, 1.0, 30.0, 1.0e6] {
+            let (a, b) = damp_split_pair(vm, vp, mm, mp, x * reduced);
+            assert!((mm * a + mp * b - (mm * vm + mp * vp)).abs() < 2.0e-15);
+            assert!((b - a - (vp - vm) * (-x).exp()).abs() < 1.0e-15);
+            let loss = 0.5 * (mm * (vm * vm - a * a) + mp * (vp * vp - b * b));
+            let exact = -0.5 * reduced * (vp - vm).powi(2) * (-2.0 * x).exp_m1();
+            assert!(loss >= 0.0 && (loss - exact).abs() < 2.0e-15);
+            let (c, d) = damp_split_pair(a, b, mm, mp, x * reduced);
+            let (e, f) = damp_split_pair(vm, vp, mm, mp, 2.0 * x * reduced);
+            assert!((c - e).abs() < 1.0e-15 && (d - f).abs() < 1.0e-15);
+        }
+    }
+
+    #[test]
+    fn weak_damping_transfers_a_nonzero_impulse_to_the_stationary_side() {
+        let (a, _) = damp_split_pair(0.0, 1.0, 1.0, 1.0, 1.0e-20);
+        assert!((a / 1.0e-20 - 1.0).abs() < 1.0e-15);
     }
 }

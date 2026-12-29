@@ -214,6 +214,31 @@ const scheduleTimer = setInterval(() => {
 }, 15_000);
 scheduleTimer.unref();
 
+// Periodic database bloat housekeeping (prunes obsolete commit_diffs, old terminal provision_jobs,
+// excess attempt_events, old exploratory attempt_logs, and old passed CI test cases).
+const dbHousekeepingTimer = setInterval(() => {
+  try {
+    const pruned = store.pruneDatabaseBloat();
+    const total =
+      pruned.commit_diffs_deleted +
+      pruned.provision_jobs_deleted +
+      pruned.attempt_events_deleted +
+      pruned.attempt_logs_deleted +
+      pruned.ci_passed_cases_deleted;
+    if (total > 0) {
+      console.log(JSON.stringify({ event: "fullmagvalid.portal.db_housekeeping", ...pruned }));
+    }
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "fullmagvalid.portal.db_housekeeping_error",
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  }
+}, 6 * 3600 * 1000);
+dbHousekeepingTimer.unref();
+
 server.listen(config.port, config.host, () => {
   console.log(
     JSON.stringify({
@@ -239,6 +264,8 @@ function shutdown(signal: string): void {
     clearTimeout(remoteSyncTimer);
     remoteSyncTimer = null;
   }
+  clearInterval(scheduleTimer);
+  clearInterval(dbHousekeepingTimer);
   console.log(JSON.stringify({ event: "fullmagvalid.portal.shutdown", signal }));
   server.close(() => {
     store.close();

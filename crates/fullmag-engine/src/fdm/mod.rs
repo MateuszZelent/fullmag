@@ -19,8 +19,8 @@ pub use cpu::elastodynamics::{
 };
 pub use cpu::fft::{
     compute_newell_kernel_spectra, compute_newell_kernel_spectra_thin_film_2d,
-    compute_periodic_newell_kernel_spectra, try_compute_periodic_newell_kernel_spectra,
-    DemagKernelSpectra, FftWorkspace,
+    compute_periodic_newell_kernel_spectra, try_compute_newell_kernel_spectra,
+    try_compute_periodic_newell_kernel_spectra, DemagKernelSpectra, FftWorkspace,
     FftWorkspaceTelemetry, FDM_FFT_WORKSPACE_TELEMETRY_SCHEMA_VERSION,
 };
 
@@ -53,7 +53,7 @@ pub use shared::observables::{
 pub use shared::VectorFieldSoA;
 
 pub use shared::terms::{
-    CubicAnisotropyConfig, DriveTimeFunction, EffectiveFieldTerms, MagnetoelasticTermConfig,
+    CubicAnisotropyConfig, DriveTimeFunction, EffectiveFieldTerms, FieldTime, MagnetoelasticTermConfig,
     OerstedCylinderConfig, RegionalFieldDriveTerm, SlonczewskiFormula, SlonczewskiSttConfig, SotConfig, SotFormula,
     UniaxialAnisotropyConfig, ZhangLiFormula, ZhangLiSttConfig,
 };

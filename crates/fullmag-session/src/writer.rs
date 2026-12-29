@@ -174,6 +174,25 @@ impl ReadTransaction {
         })
     }
 
+    /// Observe an initialized store under the same admission checks as a writer.
+    /// Only contention on the native descriptor is safe for the observer to retry.
+    pub(crate) fn acquire_validated(root: &Path) -> Result<Self> {
+        let guard = Self::acquire(root).map_err(|error| {
+            if matches!(error.downcast_ref::<TryLockError>(), Some(TryLockError::WouldBlock)) {
+                writer_busy_error(root, WriterBusyConflict::NativeDescriptor)
+            } else {
+                error
+            }
+        })?;
+        guard.validate_writer_admission()?;
+        Ok(guard)
+    }
+
+    /// Check the writer admission record without acquiring EX or publishing an owner.
+    pub fn validate_writer_admission(&self) -> Result<()> {
+        validate_existing_writer_admission(&self.root)
+    }
+
     pub(crate) fn require_root(&self, root: &Path) -> Result<()> {
         if self.root != root {
             bail!("session read transaction belongs to another store");
@@ -203,6 +222,46 @@ impl Writer {
         })
     }
 
+    /// Observe an initialized store without publishing a writer heartbeat.
+    /// A caller already inside its own write transaction must not open another
+    /// descriptor against its exclusive lock. Pin that exact lease instead.
+    pub(crate) fn with_read_fence<T>(
+        self: &Arc<Self>,
+        observe: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.with_read_transaction(|_| observe())
+    }
+
+    pub(crate) fn with_read_transaction<T>(
+        self: &Arc<Self>,
+        observe: impl FnOnce(Option<&ReadTransaction>) -> Result<T>,
+    ) -> Result<T> {
+        let parent = {
+            let mut held = self.held.lock().map_err(|_| anyhow::anyhow!("writer mutex poisoned"))?;
+            if let Some(active) = held.as_mut() {
+                if active.depth == 0 {
+                    return Err(writer_busy_error(&self.root, WriterBusyConflict::DepthZero));
+                }
+                if active.thread != std::thread::current().id() {
+                    return Err(writer_busy_error(&self.root, WriterBusyConflict::InProcessOtherThread));
+                }
+                active.depth += 1;
+                Some(WriteTransaction {
+                    writer: self.clone(),
+                    token: Some(active.record.token.clone()),
+                })
+            } else {
+                None
+            }
+        };
+        // Release the process mutex before any observation or guard drop.
+        if let Some(_parent) = parent {
+            return observe(None);
+        }
+        let read = ReadTransaction::acquire_validated(&self.root)?;
+        observe(Some(&read))
+    }
+
     pub(crate) fn acquire(self: &Arc<Self>) -> Result<WriteTransaction> {
         let mut held = self
             .held
@@ -220,10 +279,9 @@ impl Writer {
                     WriterBusyConflict::InProcessOtherThread,
                 ));
             }
-            let mut record = active.record.clone();
-            record.heartbeat_at = chrono::Utc::now();
-            write_owner_record(&self.root, &record)?;
-            active.record = record;
+            // The same thread is pinning the already published owner and native
+            // lock. Only the first acquire and final release change ownership.
+            // Data publications and resource lease heartbeats keep their own barriers.
             active.depth += 1;
             return Ok(WriteTransaction {
                 writer: self.clone(),
@@ -260,8 +318,8 @@ impl Writer {
             heartbeat_at: now,
             released: false,
         };
+        // The atomic owner publication already fences its parent directory.
         write_owner_record(&self.root, &record)?;
-        crate::durability::sync_directory(&self.root)?;
         let token = record.token.clone();
         *held = Some(Held {
             lock,
@@ -513,6 +571,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn publication_barriers_for_writer_acquisition_and_release() {
+        use crate::durability::{fail_directory_barrier_for, DIRECTORY_BARRIER_CALLS};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let writer = Writer::new(root.to_owned());
+        let before = DIRECTORY_BARRIER_CALLS.get();
+        let mut first = writer.acquire().unwrap();
+        // The new descriptor and its separate owner each need a barrier.
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 2);
+        assert!(!read_owner_record(root).unwrap().unwrap().released);
+        assert!(first.finish().unwrap());
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 3);
+        assert!(read_owner_record(root).unwrap().unwrap().released);
+
+        let mut second = writer.acquire().unwrap();
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 4);
+        assert!(second.finish().unwrap());
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 5);
+
+        let owner = root.join(OWNER_RECORD_PATH);
+        fail_directory_barrier_for(&owner);
+        let error = writer.acquire().err().expect("unconfirmed owner was admitted");
+        let uncertain = error.downcast_ref::<crate::PublicationUncertain>().unwrap();
+        assert_eq!(uncertain.destination(), owner.as_path());
+        let lock = File::open(root.join(LOCK_DESCRIPTOR_PATH)).unwrap();
+        lock.try_lock_shared().expect("owner failure leaked the writer lock");
+    }
+
+    #[test]
+    fn nested_writers_pin_one_owner_and_preserve_data_and_release_barriers() {
+        use crate::durability::{atomic_write, DIRECTORY_BARRIER_CALLS};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let writer = Writer::new(root.to_owned());
+        let peer = Writer::new(root.to_owned());
+        let mut outer = writer.acquire().unwrap();
+        let owner = fs::read(root.join(OWNER_RECORD_PATH)).unwrap();
+        let before = DIRECTORY_BARRIER_CALLS.get();
+
+        let mut inner = writer.acquire().unwrap();
+        let leaf = writer.acquire().unwrap();
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get(), before);
+        assert_eq!(fs::read(root.join(OWNER_RECORD_PATH)).unwrap(), owner);
+        atomic_write(&root.join("payload"), b"durable").unwrap();
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 1);
+
+        drop(leaf);
+        assert!(!outer.finish().unwrap());
+        assert_eq!(fs::read(root.join(OWNER_RECORD_PATH)).unwrap(), owner);
+        assert!(peer.acquire().err().unwrap().is::<StoreWriterBusy>());
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 1);
+        assert!(inner.finish().unwrap());
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 2);
+        assert!(read_owner_record(root).unwrap().unwrap().released);
+        drop(peer.acquire().unwrap());
+    }
+
+    #[test]
     fn explicit_writer_finish_reports_failed_durable_publication() {
         let directory = tempfile::tempdir().unwrap();
         let writer = Writer::new(directory.path().to_owned());
@@ -553,6 +671,27 @@ mod tests {
             std::fs::read(root.join(LOCK_DESCRIPTOR_PATH)).unwrap(),
             LOCK_DESCRIPTOR
         );
+    }
+
+    #[test]
+    fn nested_leases_publish_the_owner_only_at_the_outer_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let writer = Writer::new(directory.path().to_owned());
+        let owner_path = directory.path().join(OWNER_RECORD_PATH);
+        let outer = writer.acquire().unwrap();
+        let published = std::fs::read(&owner_path).unwrap();
+        let record: OwnerRecord = serde_json::from_slice(&published).unwrap();
+        assert!(!record.released);
+        let mut inner = writer.acquire().unwrap();
+        assert_eq!(std::fs::read(&owner_path).unwrap(), published);
+        assert!(!inner.finish().unwrap(), "a nested release must not end the lease");
+        assert_eq!(std::fs::read(&owner_path).unwrap(), published);
+        drop(outer);
+        let released: OwnerRecord =
+            serde_json::from_slice(&std::fs::read(&owner_path).unwrap()).unwrap();
+        assert!(released.released);
+        assert_eq!(released.token, record.token);
+        assert!(released.heartbeat_at >= record.heartbeat_at);
     }
 
     #[cfg(target_os = "linux")]

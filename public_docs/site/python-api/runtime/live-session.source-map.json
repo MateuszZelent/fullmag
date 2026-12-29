@@ -29,6 +29,12 @@
   "symbols": [],
   "sources": [
     {
+      "id": "local_gpu_lock",
+      "path": "packages/fullmag-py/src/fullmag/gpu_selection.py",
+      "symbol": "_locked_reservations",
+      "responsibility": "Bound file lock acquisition and protect local reservation records."
+    },
+    {
       "id": "source-1",
       "path": "packages/fullmag-py/src/fullmag/live/__init__.py",
       "symbol": "connect",
@@ -63,6 +69,12 @@
       "path": "packages/fullmag-py/src/fullmag/live/jupyter.py",
       "symbol": "monitor",
       "responsibility": "Stream scalar telemetry for live notebook plots and headless capture."
+    },
+    {
+      "id": "command_wait",
+      "path": "packages/fullmag-py/src/fullmag/client/commands.py",
+      "symbol": "class CommandHandle",
+      "responsibility": "Report confirmed native preparation failures for the requested run and stage."
     }
   ],
   "public_api": {

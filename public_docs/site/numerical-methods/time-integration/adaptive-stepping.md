@@ -35,12 +35,16 @@ Each active degree of freedom is scaled by the mixed absolute/relative tolerance
 i \in \mathcal{A}.
 ```
 
+The numerator is the norm of the embedded error vector. The denominator combines the absolute tolerance with a relative tolerance based on the larger of the old and candidate state norms.
+
 The global normalized error ratio for the attempted step is the active-set maximum norm (enforced consistently on both CPU and GPU lanes):
 
 ```{math}
 :label: eq-adaptive-global-error
 \eta = \max_{i \in \mathcal{A}} \eta_i.
 ```
+
+Taking the maximum ensures that every active magnetic point satisfies the normalized error threshold before a step is accepted.
 
 An attempted step is accepted only when $\eta \le 1$, all stage states are finite, and any configured geometric guards (`max_spin_rotation` and `norm_tolerance`) are satisfied. Given the error-estimator order $p$ (so the local truncation error scales as $\mathcal{O}(\Delta t^q)$ with $q = p + 1$), safety factor $s \in (0, 1]$, current error ratio $\eta_k = \eta$, and previous accepted non-zero error ratio $\eta_{k-1}$, the backend-neutral decision policy (`decide_adaptive_step` in `native/include/fullmag_adaptive_step_decision.hpp`) proposes the next step size via the order-aware history PI controller (`LLG-TD-POLICY-V1`):
 
@@ -58,6 +62,8 @@ s\,\eta_k^{-1/q}, & \text{rejected attempt or no prior accepted }\eta_{k-1} > 0,
 s\,\eta_k^{-0.7/q}\,\eta_{k-1}^{0.4/q}, & \text{accepted step with prior accepted }\eta_{k-1} > 0.
 \end{cases}
 ```
+
+The raw factor proposes a change in step size. The PI branch uses the previous accepted error when available. The inner clipping bounds the change factor and the outer clipping enforces the permitted time-step interval.
 
 For `coupled_imex_ark2` (only when a transient spin-transport module is active), adaptive error estimation compares one full coupled step against two half steps rather than an embedded RK tableau, while obeying the same `AdaptiveTimestep` bounds and atomic rollback rules.
 

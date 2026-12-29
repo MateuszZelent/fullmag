@@ -12,13 +12,13 @@ owner: fullmag-public-docs
 Choose the example that matches your sample. The piezoelectric calculation
 starts with electrodes. The other three cover nearly incompressible layers,
 an imperfect bond and a solid under large strain. The tables identify which
-FDM and FEM cases ran on CPU or GPU in double precision.
+FDM and FEM cases ran on CPU or GPU in double precision. An interdigital
+transducer (IDT) launches a surface acoustic wave (SAW). Ferromagnetic
+resonance (FMR) describes the magnetic response near resonance.
 
 1. **Coupled 2D/3D piezoelectricity, IDT electrodes & `Ni / YZ-LiNbO3` SAW–FMR (`G12`):**
-   self-consistent quasi-electrostatic Gauss-law coupling
-   ($\mathbf{T} = \mathbf{C}^E\boldsymbol{\varepsilon} - \mathbf{e}^{\mathsf{T}}\mathbf{E}$,
-   $\mathbf{D} = \mathbf{e}\boldsymbol{\varepsilon} + \boldsymbol{\epsilon}^S\mathbf{E}$,
-   $\nabla\cdot\mathbf{D} = \rho_{\mathrm{free}}$) across five verified SI crystal presets
+   quasi-electrostatic coupling of stress, strain and electric field across
+   five verified SI crystal presets
    (`YX-LiTaO3`, `AlN`, `ZnO`, `YZ-LiNbO3`, `128YX-LiNbO3`), all five electric boundary condition
    variants (`open_circuit`, `grounded`, `dirichlet`, `floating_electrode`, `idt_voltage`),
    8×8 Stroh SAW dispersion and vacuum half-space DtN closure, TX$\leftrightarrow$RX
@@ -32,9 +32,8 @@ FDM and FEM cases ran on CPU or GPU in double precision.
    while rejecting locked linear `Tet4` at $\nu_{\mathrm{eff}} \ge 0.48$.
 3. **Compliant Schoenberg linear-slip acoustic interfaces (`G13.2`):**
    zero-thickness imperfect-bonding interfaces (`fm.SchoenbergInterface` via
-   `study.mechanical_interfaces`) enforcing
-   $\mathbf{t} = \mathbf{K}_{\mathrm{if}}\llbracket\mathbf{u}\rrbracket + \mathbf{D}_{\mathrm{if}}\llbracket\dot{\mathbf{u}}\rrbracket$
-   with SPD stiffness $\mathbf{K}_{\mathrm{if}}$ and PSD damping $\mathbf{D}_{\mathrm{if}}$,
+   `study.mechanical_interfaces`) with positive-definite stiffness and
+   positive-semidefinite damping,
    exact $P/S$ $R/T$ unitarity (`1.49e-14` FDM / `1.34e-13` FEM), Floquet eigenmodes (`0.009%`),
    thin-layer $\mathcal{O}(h)$ halving (`16 → 8 → 4 nm`), and lossless time-domain energy conservation.
 4. **Finite-strain Green–Lagrange nonlinear elasticity (`G13.3`):**
@@ -58,12 +57,34 @@ archives). For continuum derivations, API references, and solver libraries, see
 
 ## 1. Coupled 2D/3D piezoelectricity, IDT electrodes & `Ni / YZ-LiNbO3` SAW–FMR (`G12`)
 
-In the quasi-electrostatic piezoelectric formulation ($\mathbf{E} = -\nabla\varphi_e$,
-$\nabla\cdot\mathbf{D} = \rho_{\mathrm{free}}$), the electric enthalpy density
-$H_{\mathrm{piezo}} = \frac{1}{2}\boldsymbol{\varepsilon}^{\mathsf{T}}\mathbf{C}^E\boldsymbol{\varepsilon} - \frac{1}{2}\mathbf{E}^{\mathsf{T}}\boldsymbol{\epsilon}^S\mathbf{E} - \mathbf{E}^{\mathsf{T}}\mathbf{e}\boldsymbol{\varepsilon}$
-couples mechanical displacement $\mathbf{u}$ and electric potential $\varphi_e$ in a single
-symmetric saddle-point linear system (or complex coupled frequency-domain system when combined
-with a magnetostrictive ferromagnet).
+In the quasi-electrostatic model, the electric potential sets the field
+$\mathbf{E}=-\nabla\varphi_e$. The stress and electric displacement satisfy
+
+$$
+\begin{aligned}
+\mathbf{T} &= \mathbf{C}^E\boldsymbol{\varepsilon}-\mathbf{e}^{\mathsf T}\mathbf{E},\\
+\mathbf{D} &= \mathbf{e}\boldsymbol{\varepsilon}+\boldsymbol{\epsilon}^S\mathbf{E},\\
+\nabla\cdot\mathbf{D} &= \rho_{\mathrm{free}}.
+\end{aligned}
+$$
+
+The electric enthalpy density is
+
+$$
+H_{\mathrm{piezo}} =
+\frac{1}{2}\boldsymbol{\varepsilon}^{\mathsf{T}}\mathbf{C}^E\boldsymbol{\varepsilon}
+- \frac{1}{2}\mathbf{E}^{\mathsf{T}}\boldsymbol{\epsilon}^S\mathbf{E}
+- \mathbf{E}^{\mathsf{T}}\mathbf{e}\boldsymbol{\varepsilon}.
+$$
+
+It couples displacement $\mathbf{u}$ and electric potential $\varphi_e$ in
+a symmetric saddle-point system. A frequency-domain system can be complex
+when the model also includes a magnetostrictive ferromagnet. The strain $\boldsymbol{\varepsilon}$ and stress $\mathbf{T}$ describe
+the mechanical response. $\mathbf{E}$ is the electric field, $\mathbf{D}$ the
+electric displacement, and $\rho_{\mathrm{free}}$ the free charge density.
+The tensors $\mathbf{C}^E$, $\mathbf{e}$ and $\boldsymbol{\epsilon}^S$ describe
+stiffness at fixed electric field, piezoelectric coupling and permittivity at fixed
+strain, respectively.
 
 ### Python example (`G12.1` 1D AlN actuator & open-circuit / floating-electrode authoring)
 
@@ -395,15 +416,29 @@ resonance alignment (`1.40e-8`), Kramers–Kronig power identity (`8.05e-16` / `
 
 ## 3. Compliant Schoenberg linear-slip acoustic interfaces (`G13.2`)
 
-Real thin-film heterostructures often feature ultrathin adhesive, oxide, or imperfect bonding
-interlayers that permit a displacement jump $\llbracket\mathbf{u}\rrbracket = \mathbf{u}_B - \mathbf{u}_A$
-proportional to interface traction:
+An ultrathin adhesive, oxide or imperfect bond can allow a displacement
+jump between materials A and B. Define it as
+$\llbracket\mathbf{u}\rrbracket=\mathbf{u}_B-\mathbf{u}_A$.
+The interface traction then follows
 
 $$\mathbf{t} = \mathbf{K}_{\mathrm{if}}\llbracket\mathbf{u}\rrbracket + \mathbf{D}_{\mathrm{if}}\llbracket\dot{\mathbf{u}}\rrbracket, \qquad \mathbf{K}_{\mathrm{if}} \succ 0,\quad \mathbf{D}_{\mathrm{if}} \succeq 0.$$
 
 FullMag implements Schoenberg linear-slip interfaces via split faces on `FDM` and split conforming
 facets on `FEM` across static equilibrium, `FrequencyResponse`, 1D-$z$ Floquet `Eigenmodes`, and
-time-domain elastodynamics, with interface energy $E_{\mathrm{if}} = \frac{1}{2}\int \llbracket\mathbf{u}\rrbracket^{\mathsf{T}}\mathbf{K}_{\mathrm{if}}\llbracket\mathbf{u}\rrbracket\,dS$.
+time-domain elastodynamics, with interface energy
+
+$$
+E_{\mathrm{if}}=\frac{1}{2}\int
+\llbracket\mathbf{u}\rrbracket^{\mathsf{T}}\mathbf{K}_{\mathrm{if}}
+\llbracket\mathbf{u}\rrbracket\,dS.
+$$
+
+The traction $\mathbf{t}$ is force per unit area. The stiffness
+$\mathbf{K}_{\mathrm{if}}$ relates it to the displacement jump, and
+$\mathbf{D}_{\mathrm{if}}$ accounts for the rate of that jump. Their units
+are $\mathrm{Pa/m}$ and $\mathrm{Pa\,s/m}$, respectively. Positive-definite
+stiffness stores positive elastic energy. Positive-semidefinite damping dissipates
+energy or leaves a direction undamped.
 
 ### Python example (`G13.2` Schoenberg bilayer acoustic scattering `FrequencyResponse`)
 
@@ -504,17 +539,46 @@ lossless time-domain drift (`3.29e-15`–`3.89e-15` FEM).
 For large deformations ($\lVert\nabla\mathbf{u}\rVert \sim \mathcal{O}(0.1\text{–}1)$) or finite
 rigid-body rotations, linear small-strain kinematics produces spurious non-zero strain energy.
 FullMag v2.2 introduces Total-Lagrangian finite-strain elasticity with the exact **Green–Lagrange
-strain tensor** $\mathbf{E} = \frac{1}{2}(\mathbf{F}^{\mathsf{T}}\mathbf{F} - \mathbf{I})$
-($\mathbf{F} = \mathbf{I} + \nabla_0\mathbf{u}$, $J = \det\mathbf{F} > 0$), consistent
-Newton–Raphson linearization, and two hyperelastic constitutive laws:
+strain tensor**
 
-- **Saint Venant–Kirchhoff (`constitutive_model="saint_venant_kirchhoff"`):**
-  $\Psi = \frac{1}{2}\mathbf{E}:\mathbb{C}:\mathbf{E}$, $\mathbf{S} = \mathbb{C}:\mathbf{E}$,
-  $\mathbf{P} = \mathbf{F}\mathbf{S}$ (supports all 7 crystal symmetries).
-- **Compressible Neo-Hookean (`constitutive_model="neo_hookean"`):**
-  $\Psi = \frac{\mu}{2}(\operatorname{tr}\mathbf{C} - 3) - \mu\ln J + \frac{\lambda}{2}(\ln J)^2$,
-  $\mathbf{S} = \mu(\mathbf{I} - \mathbf{C}^{-1}) + \lambda(\ln J)\mathbf{C}^{-1}$ (isotropic only;
-  anisotropic Neo-Hookean fails closed).
+$$
+\mathbf{E}=\frac{1}{2}(\mathbf{F}^{\mathsf{T}}\mathbf{F}-\mathbf{I}),
+\qquad \mathbf{F}=\mathbf{I}+\nabla_0\mathbf{u},
+\qquad J=\det\mathbf{F}>0.
+$$
+
+The solver uses a consistent Newton–Raphson linearization and supports
+two hyperelastic constitutive laws.
+
+For **Saint Venant–Kirchhoff** (`constitutive_model="saint_venant_kirchhoff"`),
+the stiffness tensor can represent all seven crystal symmetries.
+
+$$
+\Psi=\frac{1}{2}\mathbf{E}:\mathbb{C}:\mathbf{E},
+\qquad \mathbf{S}=\mathbb{C}:\mathbf{E},
+\qquad \mathbf{P}=\mathbf{F}\mathbf{S}.
+$$
+
+For **compressible Neo-Hookean** elasticity (`constitutive_model="neo_hookean"`),
+FullMag supports the isotropic law and rejects anisotropic inputs.
+
+$$
+\begin{aligned}
+\Psi &= \frac{\mu}{2}(\operatorname{tr}\mathbf{C}-3)
+       -\mu\ln J+\frac{\lambda}{2}(\ln J)^2,\\
+\mathbf{S} &= \mu(\mathbf{I}-\mathbf{C}^{-1})
+       +\lambda(\ln J)\mathbf{C}^{-1}.
+\end{aligned}
+$$
+
+Here $\mathbf{F}$ maps reference line elements to the deformed configuration and $J$
+is the local volume ratio. The Green–Lagrange strain $\mathbf{E}$ is unchanged by a
+superposed rigid rotation. In these laws $\mathbf{C}=\mathbf{F}^{\mathsf{T}}\mathbf{F}$
+is the right Cauchy–Green tensor, $\mathbb{C}$ is the elastic stiffness tensor,
+and $\Psi$ is energy per reference volume. The tensors $\mathbf{S}$ and $\mathbf{P}$
+are the second and first Piola–Kirchhoff stresses. The parameters $\lambda$ and $\mu$
+in the isotropic law are the Lamé constants.
+
 
 ### Python example (`G13.3` uniaxial Neo-Hookean / SVK stretch & finite-strain exports)
 

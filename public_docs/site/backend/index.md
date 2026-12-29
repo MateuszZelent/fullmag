@@ -9,7 +9,8 @@ owner: fullmag-public-docs
 (public-docs-backend-root)=
 # Backend
 
-Start with the quantity you want to understand.
+To understand a result, start with the physical quantity and the numerical
+method used to calculate it.
 
 - {doc}`../physics/index` gives the equations, signs and SI units.
 - {doc}`../numerical-methods/meshing/index` explains how geometry becomes

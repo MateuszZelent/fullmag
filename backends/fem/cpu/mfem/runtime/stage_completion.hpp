@@ -142,8 +142,9 @@ bool complete_stage_from_current_stats(
     const fullmag_fem_step_stats &stats);
 
 /*
- * Return whether the current torque-only relaxation sample is below tolerance
- * but still needs one or more confirmations. This includes the first low
+ * Return whether the current relaxation sample is below the torque tolerance
+ * but still needs one or more confirmations. A configured energy tolerance is
+ * an independent criterion and does not matter here. This includes the first low
  * sample: a caller may return a zero-dt stats sample so the existing stage
  * orchestrator can advance the consecutive-sample counter without attempting
  * another numerically unrepresentable minimizer step.
@@ -163,7 +164,9 @@ bool relaxation_torque_above_tolerance(
 
 /*
  * Return whether a zero-gradient direct-minimizer state cannot be published
- * as physical equilibrium and must be reported as numerical stagnation.
+ * as physical equilibrium and must be reported as numerical stagnation. This
+ * holds while a configured torque criterion is violated, or when only an energy
+ * criterion is configured: a state without accepted steps has no plateau.
  */
 bool relaxation_degenerate_gradient_requires_stagnation(
     const Context &ctx,
@@ -174,8 +177,8 @@ bool relaxation_degenerate_gradient_requires_stagnation(
  *
  * The function accumulates pseudo-time from non-negative `dt_seconds`, tracks
  * a 50 accepted-step total-energy window for plateau criteria, and checks stop
- * criteria in the native FEM priority order: energy plateau + torque,
- * torque-only, physical time, pseudo-time, then max steps.
+ * criteria in the native FEM priority order: confirmed torque, energy plateau,
+ * physical time, pseudo-time, then max steps.
  *
  * It does not integrate RK stages, compute fields, own adaptive control, or
  * publish common step metrics.

@@ -99,6 +99,22 @@ void window_partition_is_continuous_at_zero_lower_bound()
           "zero-min lower guard must stay non-negative");
 }
 
+void window_partition_places_multiple_shifts_for_dense_high_frequency_band()
+{
+    fd::FrequencyWindowPartitionRequest high_freq{};
+    high_freq.frequency_min_hz = 15.0e9;
+    high_freq.frequency_max_hz = 20.0e9;
+    high_freq.requested_mode_count = 48;
+
+    const fd::FrequencyWindowPartition partition =
+        fd::partition_frequency_window(high_freq);
+
+    check(partition.subwindows.size() >= 4,
+          "high-frequency window with large mode request must place multiple shifts");
+    check(partition.subwindows.size() <= 16,
+          "high-frequency window must still honor max_subwindow_count");
+}
+
 } // namespace
 
 int main()
@@ -107,5 +123,6 @@ int main()
     window_partition_adds_guard_bands();
     window_partition_never_uses_negative_frequency();
     window_partition_is_continuous_at_zero_lower_bound();
+    window_partition_places_multiple_shifts_for_dense_high_frequency_band();
     return 0;
 }

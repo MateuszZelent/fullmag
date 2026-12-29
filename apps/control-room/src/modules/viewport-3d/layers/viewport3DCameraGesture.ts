@@ -17,6 +17,7 @@ export type Viewport3DCameraGestureSource =
 interface Viewport3DCameraGestureState {
   active: boolean;
   changed: boolean;
+  lastMotionAt: number;
   disposed: boolean;
   epoch: number;
   fieldHoldActive: boolean;
@@ -32,6 +33,7 @@ export function createViewport3DCameraGestureRef(): Viewport3DCameraGestureRef {
     current: {
       active: false,
       changed: false,
+      lastMotionAt: -Infinity,
       disposed: false,
       epoch: 0,
       fieldHoldActive: false,
@@ -66,6 +68,7 @@ export function markViewport3DCameraGestureChanged(
 ): boolean {
   if (!isCurrentActiveEpoch(ref, epoch)) return false;
   ref.current.changed = true;
+  ref.current.lastMotionAt = performance.now();
   return true;
 }
 

@@ -77,6 +77,8 @@ import type {
 } from "../api/apiTypes";
 import type { CommandContext, CommandResult } from "../commands/commandTypes";
 import type { CommandActiveResource } from "../commands/commandTypes";
+import { sceneDocumentPayload } from "../authoring/sceneDocumentPayload";
+import { exportReport, restoreReport } from "../persistence/skyrmionWorkspace";
 import type { CommandContribution } from "../commands/commandTypes";
 import {
   assertCurrentSessionScope,
@@ -92,7 +94,12 @@ import {
 import { DEFAULT_RELAX_TORQUE_APM } from "@/shared/domain/physics/torqueUnits";
 import { regionRuntimeBlockerPrefix } from "@/shared/domain/region/regionCapabilityCatalog";
 import { createDefaultHysteresisStage } from "@/shared/domain/study/hysteresisDefaults";
-import { readStudyStageSource } from "@/shared/domain/study/studyStageSource";
+import { findSweepNodeInTree, readStudyStageSource } from "@/shared/domain/study/studyStageSource";
+import {
+  buildAddStudyPipelineSweepMergePatch,
+  buildRemoveStudyPipelineNodeMergePatch,
+  hasStudyPipelineNode,
+} from "@/shared/domain/study/sweepLoopPipelinePatch";
 import {
   applyControlRoomUiState,
   exportControlRoomUiState,
@@ -2387,9 +2394,139 @@ function continueHysteresisToNextStageCommand(): CommandContribution {
   };
 }
 
+function selectAuthoredSweepLoop(
+  context: CommandContext,
+  sweepId: string,
+  label: string,
+  index: number,
+): void {
+  const nodeId = `model:study:stages:sweep:${sweepId}`;
+  context.layout?.setActiveTab("study");
+  context.layout?.setPanelVisible("right", true);
+  context.selection?.set(
+    {
+      kind: "study.stage.sweep_loop",
+      label,
+      nodeId,
+      objectId: null,
+      ref: {
+        kind: "study.stage.sweep_loop",
+        nodeId,
+        stageId: sweepId,
+        stageIndex: index,
+        type: "study-stage",
+      },
+    },
+    "ribbon",
+  );
+}
+
+function sweepLoopAuthoringDisabledReason(scene: unknown): string | null {
+  const study =
+    scene && typeof scene === "object"
+      ? (scene as { study?: { study_pipeline?: unknown } }).study
+      : undefined;
+  const source = readStudyStageSource(study);
+  return source.kind === "invalid"
+    ? (source.error ?? "The Study pipeline is invalid.")
+    : null;
+}
+
+function addSweepLoopStageCommand(): CommandContribution {
+  return {
+    id: "study.add-sweep-loop-stage",
+    title: "Add Sweep Loop",
+    category: "Study",
+    group: "study-authoring",
+    scope: "workspace",
+    isEnabled: (context) =>
+      isApiAvailable(context) &&
+      sweepLoopAuthoringDisabledReason(
+        resourceData<SceneResource>(context, MODEL_SCENE_PATH),
+      ) === null,
+    disabledReason: (context) =>
+      disabledWithoutApi(context) ??
+      sweepLoopAuthoringDisabledReason(
+        resourceData<SceneResource>(context, MODEL_SCENE_PATH),
+      ),
+    run: async (context) => {
+      if (!context.api) {
+        return { message: "Control-room API is unavailable.", status: "failed" };
+      }
+      const obsoleteBeforeWrite = obsoleteSessionResult(context);
+      if (obsoleteBeforeWrite) return obsoleteBeforeWrite;
+
+      return runAuthoringMutationWithHistory<CommandResult>(
+        context,
+        "Add Sweep Loop",
+        async (preparation) => {
+          const scene =
+            preparation.before ??
+            await context.api!.model.scene(sessionRequestOptions(context));
+          const obsoleteAfterScene = obsoleteSessionResult(context);
+          if (obsoleteAfterScene) return obsoleteAfterScene;
+          const baseRevision = preparation.baseRevision ?? sceneBaseRevision(scene);
+          if (baseRevision === null) {
+            return {
+              message: "Scene revision is unavailable; refresh the scene and retry.",
+              status: "failed",
+            };
+          }
+          const invalidReason = sweepLoopAuthoringDisabledReason(scene);
+          if (invalidReason) return { message: invalidReason, status: "failed" };
+
+          const { request, sweepId, sweepLabel, sweepIndex } =
+            buildAddStudyPipelineSweepMergePatch(baseRevision, scene);
+          const response = await context.api!.model.commitTransaction(
+            request,
+            sessionRequestOptions(context),
+          );
+          const obsoleteAfterWrite = obsoleteSessionResult(context);
+          if (obsoleteAfterWrite) return obsoleteAfterWrite;
+          const revision = sceneRevision(response);
+          invalidateStudyAuthoringResources(context, revision);
+          selectAuthoredSweepLoop(context, sweepId, sweepLabel, sweepIndex);
+          return { message: "Sweep loop added (study_pipeline.v3).", status: "completed" };
+        },
+        undefined,
+        { captureWorkspaceStateAfter: true },
+      );
+    },
+  };
+}
+
+function selectedPipelineSweepId(context: CommandContext, scene: unknown): string | null {
+  const study =
+    scene && typeof scene === "object"
+      ? (scene as { study?: { study_pipeline?: unknown } }).study
+      : undefined;
+  const source = readStudyStageSource(study);
+  if (source.kind !== "pipeline") return null;
+  if (hasStageCommandInput(context.input)) {
+    const clickedId = commandInputStageId(context.input);
+    if (clickedId && findSweepNodeInTree(source.treeNodes, clickedId)) {
+      return clickedId;
+    }
+    return null;
+  }
+  const selection = context.selection?.get();
+  if (
+    selection?.kind === "study.stage.sweep_loop" &&
+    selection.ref?.type === "study-stage" &&
+    selection.ref.stageId &&
+    findSweepNodeInTree(source.treeNodes, selection.ref.stageId)
+  ) {
+    return selection.ref.stageId;
+  }
+  return null;
+}
+
 function stageRemovalDisabledReason(context: CommandContext): string | null {
   if (!context.api) return "Control Room API is not available.";
   const scene = resourceData<SceneResource>(context, MODEL_SCENE_PATH);
+  if (selectedPipelineSweepId(context, scene) !== null) {
+    return null;
+  }
   const editingReason = flatStageEditingReason(scene);
   if (editingReason) return editingReason;
   if (!hasStageCommandInput(context.input)) {
@@ -2437,6 +2574,27 @@ function removeSelectedStageCommand(): CommandContribution {
               message: "Scene revision is unavailable; refresh the scene and retry.",
               status: "failed",
             };
+          }
+          const pipelineSweepId = selectedPipelineSweepId(context, scene);
+          if (pipelineSweepId && hasStudyPipelineNode(scene, pipelineSweepId)) {
+            const request = buildRemoveStudyPipelineNodeMergePatch(
+              pipelineSweepId,
+              baseRevision,
+              scene,
+            );
+            const response = await context.api!.model.commitTransaction(
+              request,
+              sessionRequestOptions(context),
+            );
+            const obsoleteAfterWrite = obsoleteSessionResult(context);
+            if (obsoleteAfterWrite) return obsoleteAfterWrite;
+            if (selectedStageId(context) === pipelineSweepId) {
+              context.selection?.clear("ribbon");
+              selectionClearedByMutation = true;
+            }
+            const revision = sceneRevision(response);
+            invalidateStudyAuthoringResources(context, revision);
+            return { message: "Sweep loop removed.", status: "completed" };
           }
           const stages = studyStages(scene);
           const editingReason = flatStageEditingReason(scene);
@@ -2660,24 +2818,6 @@ function checkCapability(context: CommandContext, capability: string, actionName
   return null;
 }
 
-function plannedCommandMessage(title: string): string {
-  return `${title} is not implemented yet.`;
-}
-
-function plannedCommandRun(title: string) {
-  return () => ({
-    message: plannedCommandMessage(title),
-    status: "failed" as const,
-  });
-}
-
-function kPathDisabledReason(context: CommandContext): string | null {
-  return (
-    checkCapability(context, "eigen_modes", "updating k-path") ??
-    plannedCommandMessage("Update k-Path")
-  );
-}
-
 function fieldCalculationDisabledReason(context: CommandContext): string | null {
   return (
     checkCapability(context, "binary_fields", "field calculation") ??
@@ -2799,6 +2939,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
     DEFAULT_SAVE_STATE_STAGE,
     "Save-state stage added.",
   ),
+  addSweepLoopStageCommand(),
   continueHysteresisToNextStageCommand(),
   removeSelectedStageCommand(),
   {
@@ -3308,7 +3449,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         profile: "resume",
         ...(targetPath ? { target_path: targetPath } : {}),
         save_to_source: true,
-        ui_state: exportControlRoomUiState(context),
+        ui_state: { ...exportControlRoomUiState(context), ...exportReport(context.api.getActiveSessionId?.() ?? null, true) },
       }, sessionRequestOptions(context));
       const obsolete = obsoleteSessionResult(context);
       if (obsolete) return obsolete;
@@ -3329,9 +3470,9 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       };
     },
   },
-  {
-    id: "study.export-state",
-    title: "Export State",
+  ...(["resume", "compact"] as const).map((profile): CommandContribution => ({
+    id: profile === "resume" ? "study.export-state" : "study.export-without-results",
+    title: profile === "resume" ? "Save Workspace" : "Save without results",
     category: "Study",
     group: "study-recovery",
     scope: "runtime",
@@ -3343,13 +3484,36 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       }
 
       assertCurrentSessionScope(context);
+      const ui = { ...exportControlRoomUiState(context), ...exportReport(context.api.getActiveSessionId?.() ?? null, profile !== "compact") };
+      if (profile === "compact") {
+        // Session imports are read-only. Save an editable project without run history instead.
+        const projects = context.api.persistence.projects;
+        const scene = sceneDocumentPayload(await context.api.model.scene(sessionRequestOptions(context)));
+        assertCurrentSessionScope(context);
+        scene.editor = { ...(scene.editor as JsonObject), workspace_ui: ui };
+        const name = context.projectDocument?.getSnapshot().resource?.name ?? "Fullmag";
+        const fresh = await projects.create({ name });
+        if (!fresh.archive_base64) throw new Error("Missing project archive.");
+        const copy = await projects.authoringUpdate({
+          archive_base64: fresh.archive_base64,
+          display_name: name + ".fms",
+          expected_project_id: fresh.project_id,
+          expected_revision: fresh.revision,
+          scene_document: scene,
+        });
+        const obsolete = obsoleteSessionResult(context);
+        if (obsolete) return obsolete;
+        if (!copy.archive_base64) throw new Error("Missing model archive.");
+        maybeDownloadFmsExport(name + "-model.fms", copy.archive_base64);
+        return { status: "completed", message: "Project exported without results." };
+      }
       const targetPath = resolveSessionSaveTarget(context.input);
       if (targetPath) {
         const saved = await context.api.persistence.exports.create({
-          profile: "resume",
+          profile,
           target_path: targetPath,
           save_to_source: true,
-          ui_state: exportControlRoomUiState(context),
+          ui_state: ui,
         }, sessionRequestOptions(context));
         const obsolete = obsoleteSessionResult(context);
         if (obsolete) return obsolete;
@@ -3362,8 +3526,8 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         };
       }
       const response = await context.api.persistence.exports.create({
-        profile: "resume",
-        ui_state: exportControlRoomUiState(context),
+        profile,
+        ui_state: ui,
       }, sessionRequestOptions(context));
       const obsolete = obsoleteSessionResult(context);
       if (obsolete) return obsolete;
@@ -3378,7 +3542,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         status: "completed",
       };
     },
-  },
+  })),
   {
     id: "study.import-state",
     title: "Restore Runtime State",
@@ -3630,7 +3794,8 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           status: "pending",
         };
       }
-      applyControlRoomUiState(context, response.ui_state);
+      restoreReport(response.session_id, response.ui_state);
+      applyControlRoomUiState(context, response.ui_state, response.session_id);
       invalidateImportedSessionResources(context, response.session_id);
 
       return {
@@ -4375,16 +4540,6 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         buildRuntimeCommandFromContext(context, "compute_fields"),
         "Field calculation command accepted.",
       ),
-  },
-  {
-    id: "study.update-k-path",
-    title: "Update k-Path",
-    category: "Study",
-    group: "study-runtime",
-    scope: "runtime",
-    isEnabled: (context) => kPathDisabledReason(context) === null,
-    disabledReason: kPathDisabledReason,
-    run: plannedCommandRun("Update k-Path"),
   },
 ];
 

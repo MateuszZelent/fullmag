@@ -8,6 +8,7 @@
 
 #include "fullmag_fem.h"
 #include "core/fem_marker_map.hpp"
+#include "core/fem_mesh.hpp"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -72,11 +73,11 @@ static_assert(offsetof(fullmag_fem_direct_oersted_snapshot_result_v1, schema_ver
 static_assert(offsetof(fullmag_fem_direct_oersted_snapshot_result_v1, source_view_identity_digest) == 568);
 static_assert(sizeof(fullmag_fem_accepted_terminal_charge_terminal_v1) == 32);
 static_assert(sizeof(fullmag_fem_accepted_terminal_charge_interface_v1) == 104);
-static_assert(sizeof(fullmag_fem_accepted_terminal_charge_request_v1) == 360);
+static_assert(sizeof(fullmag_fem_accepted_terminal_charge_request_v1) == 392);
 static_assert(alignof(fullmag_fem_accepted_terminal_charge_request_v1) == 8);
 static_assert(offsetof(fullmag_fem_accepted_terminal_charge_request_v1, mesh) == 24);
-static_assert(offsetof(fullmag_fem_accepted_terminal_charge_request_v1, stable_vertex_identities) == 256);
-static_assert(offsetof(fullmag_fem_accepted_terminal_charge_request_v1, maximum_iterations) == 352);
+static_assert(offsetof(fullmag_fem_accepted_terminal_charge_request_v1, stable_vertex_identities) == 288);
+static_assert(offsetof(fullmag_fem_accepted_terminal_charge_request_v1, maximum_iterations) == 384);
 static_assert(sizeof(fullmag_fem_accepted_terminal_charge_result_v1) == 656);
 static_assert(alignof(fullmag_fem_accepted_terminal_charge_result_v1) == 8);
 static_assert(offsetof(fullmag_fem_accepted_terminal_charge_result_v1, canonical_payload) == 16);
@@ -85,13 +86,13 @@ static_assert(offsetof(fullmag_fem_accepted_terminal_charge_result_v1, error_mes
 static_assert(sizeof(fullmag_fem_accepted_external_lead_boundary_v1) == 40);
 static_assert(offsetof(fullmag_fem_accepted_external_lead_boundary_v1, circuit_id) == 32);
 static_assert(sizeof(fullmag_fem_accepted_external_lead_branch_v1) == 32);
-static_assert(sizeof(fullmag_fem_accepted_external_lead_request_v1) == 496);
+static_assert(sizeof(fullmag_fem_accepted_external_lead_request_v1) == 528);
 static_assert(alignof(fullmag_fem_accepted_external_lead_request_v1) == 8);
 static_assert(offsetof(fullmag_fem_accepted_external_lead_request_v1, charge) == 16);
-static_assert(offsetof(fullmag_fem_accepted_external_lead_request_v1, closure_revision) == 376);
-static_assert(offsetof(fullmag_fem_accepted_external_lead_request_v1, target_xyz_m) == 448);
-static_assert(offsetof(fullmag_fem_accepted_external_lead_request_v1, base_quadrature_order) == 464);
-static_assert(offsetof(fullmag_fem_accepted_external_lead_request_v1, maximum_source_target_pairs) == 488);
+static_assert(offsetof(fullmag_fem_accepted_external_lead_request_v1, closure_revision) == 408);
+static_assert(offsetof(fullmag_fem_accepted_external_lead_request_v1, target_xyz_m) == 480);
+static_assert(offsetof(fullmag_fem_accepted_external_lead_request_v1, base_quadrature_order) == 496);
+static_assert(offsetof(fullmag_fem_accepted_external_lead_request_v1, maximum_source_target_pairs) == 520);
 static_assert(sizeof(fullmag_fem_accepted_external_lead_result_v1) == 656);
 static_assert(alignof(fullmag_fem_accepted_external_lead_result_v1) == 8);
 static_assert(offsetof(fullmag_fem_accepted_external_lead_result_v1, canonical_payload) == 16);
@@ -397,6 +398,10 @@ MeshView make_mesh_view(
     if (descriptor.abi_version != FULLMAG_FEM_MESH_DESC_ABI_VERSION ||
         descriptor.struct_size != sizeof(fullmag_fem_mesh_desc)) {
         throw std::invalid_argument("steady transport mesh descriptor ABI mismatch");
+    }
+    std::string geometry_error;
+    if (!fullmag::fem::require_linear_solver_geometry(descriptor, geometry_error)) {
+        throw std::invalid_argument(geometry_error);
     }
     if (descriptor.nodes_xyz_len == 0 || descriptor.nodes_xyz == nullptr ||
         descriptor.nodes_xyz_len % 3u != 0u) {
@@ -886,6 +891,10 @@ MeshView validate_accepted_charge_input_mesh(const fullmag_fem_mesh_desc &mesh)
     const std::uint64_t maximum_elements = fullmag::fem::transport::ConservativeConstraintRank::kMaximumRows;
     rt0_require(mesh.abi_version == FULLMAG_FEM_MESH_DESC_ABI_VERSION &&
             mesh.struct_size == sizeof(mesh), "accepted charge mesh ABI mismatch");
+    std::string geometry_error;
+    if (!fullmag::fem::require_linear_solver_geometry(mesh, geometry_error)) {
+        throw std::invalid_argument(geometry_error);
+    }
     rt0_require(mesh.cell_types_len > 0 && mesh.cell_types_len <= maximum_elements &&
             mesh.nodes_xyz_len > 0 && mesh.nodes_xyz_len % 3 == 0 &&
             mesh.nodes_xyz_len / 3 <= 4 * mesh.cell_types_len &&

@@ -654,6 +654,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "preparation-strip".into(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],

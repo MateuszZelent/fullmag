@@ -525,4 +525,16 @@ describe("draftFormModel", () => {
     const validated = validateScenarioDraftInput(payload);
     assert.equal(validated.ok, true, JSON.stringify(validated.errors));
   });
+
+  it("uses realistic multi-minute/hour default timeouts and validates 72-hour scenarios", () => {
+    assert.equal(createNeutralDraftState("solver_headless").timeout_s, "3600");
+    assert.equal(createNeutralDraftState("ui", "interface_and_solver").timeout_s, "1800");
+    assert.equal(createNeutralDraftState("ui", "interface_only").timeout_s, "300");
+
+    const state72h = { ...createNeutralDraftState("solver_headless"), timeout_s: "259200" };
+    const payload = buildDraftPayloadFromForm(state72h);
+    assert.equal(payload.timeout_s, 259_200);
+    const validation = validateScenarioDraftInput(payload);
+    assert.equal(validation.ok, true, JSON.stringify(validation.errors));
+  });
 });

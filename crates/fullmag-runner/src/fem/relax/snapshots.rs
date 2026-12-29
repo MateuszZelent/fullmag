@@ -38,6 +38,35 @@ pub(crate) fn field_sample_targets<'a>(
     fields
 }
 
+// Save the full nodal density before any display resampling. The native
+// snapshots are captured at the same accepted state as the scalar table.
+pub(crate) fn energy_snapshot(
+    backend: &NativeFemBackend,
+    node_count: usize,
+    name: &str,
+    stats: &StepStats,
+) -> Result<Option<FieldSnapshot>, RunError> {
+    if !matches!(name, "eden_ex" | "eden_total") {
+        return Ok(None);
+    }
+    let request = crate::types::LivePreviewRequest {
+        quantity: name.to_owned(),
+        ..Default::default()
+    };
+    let snapshot = backend
+        .begin_energy_density_snapshot(&request, node_count, stats.step, stats.time, stats.dt)?
+        .ok_or_else(|| RunError {
+            message: format!("FEM energy density '{name}' is not available"),
+        })?;
+    Ok(Some(FieldSnapshot::spatial_scalar(
+        name,
+        stats.step,
+        stats.time,
+        stats.dt,
+        snapshot.into_density_values()?,
+    )))
+}
+
 pub(crate) fn record_field_sample(
     backend: &NativeFemBackend,
     engine: FemEngine,
@@ -48,7 +77,9 @@ pub(crate) fn record_field_sample(
     stats: &StepStats,
     targets: FieldSampleTargets,
 ) -> Result<ArtifactEnqueueMetrics, RunError> {
-    let snapshot = if engine == FemEngine::CpuNative && is_antenna_field_snapshot(&name) {
+    let snapshot = if let Some(density) = energy_snapshot(backend, node_count, &name, stats)? {
+        density
+    } else if engine == FemEngine::CpuNative && is_antenna_field_snapshot(&name) {
         build_antenna_field_snapshot(plan, &name, stats.step, stats.time, stats.dt)?
     } else if backend.has_cpu_mechanics() && is_mechanics_field_snapshot(&name) {
         build_mechanics_field_snapshot(backend, &name, stats.step, stats.time, stats.dt)?

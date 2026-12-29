@@ -55,10 +55,17 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 import fullmag as fm  # noqa: E402
+
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
 if __package__:
     from ._mechanical_equilibrium_snapshot import final_displacement
+    from ._mechanical_run_evidence import require_single_coupled_step
 else:
     from _mechanical_equilibrium_snapshot import final_displacement
+    from _mechanical_run_evidence import require_single_coupled_step
 
 GATE_ID = "G10_shape_rotation"
 MU0 = 4.0 * math.pi * 1.0e-7
@@ -372,7 +379,7 @@ def load_field(out_dir: Path, name: str, *, index: int = -1) -> np.ndarray:
                 else (1 if (name == "pressure" or name.startswith("eden_")) else 3)
             )
             cc = int(zattrs.get("component_count", default_cc))
-            arr = np.frombuffer((fdir / f"{fidx}.0").read_bytes(), dtype="<f8")
+            arr = zarr_row(fdir, fidx)
             mat = _decode_zarr_field_frame(arr, name, cc, zattrs)
             node_idx = _extract_submesh_node_indices(name, zattrs)
             return _remap_submesh(mat, node_idx)
@@ -597,6 +604,7 @@ def _run_g10a_state(
     )
     out_dir = work_dir / f"g10a_{tag}_{engine}_{device}.zarr"
     summary, out_dir = run_problem_direct(ir, until_s=dt, out_dir=out_dir)
+    require_single_coupled_step(out_dir, summary, dt)
     return summary, out_dir, nodes_arr, tets_list
 
 
@@ -850,6 +858,7 @@ def _run_g10b_quasistatic(
     )
     out_dir = work_dir / f"g10b_{tag}_{engine}_{device}.zarr"
     summary, out_dir = run_problem_direct(ir, until_s=dt, out_dir=out_dir)
+    require_single_coupled_step(out_dir, summary, dt)
     return summary, out_dir, nodes_arr, tets_list
 
 

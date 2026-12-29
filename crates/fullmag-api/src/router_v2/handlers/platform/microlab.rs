@@ -23,6 +23,7 @@ use axum::{
     response::Response,
     Json,
 };
+use fullmag_session::result_access;
 use reqwest::redirect::Policy;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -32,9 +33,12 @@ use crate::error::ApiError;
 
 mod device;
 mod profile;
-mod pools;
-mod queue;
+pub mod pools;
+pub mod queue;
 mod remote_engine;
+mod runners;
+pub(crate) use runners::RunnerApi;
+pub mod study_dag_orchestrator;
 mod workspace;
 
 const MICROLAB_CLI_LOGIN_URL: &str =
@@ -48,7 +52,7 @@ const MAX_SESSIONS: usize = 512;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(8);
 
-type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -906,7 +910,27 @@ fn parse_session_handle(value: &HeaderValue) -> Option<String> {
     (parsed.get_version_num() == 4).then(|| parsed.to_string())
 }
 
+#[derive(Clone)]
+pub(crate) struct SessionCleanup(Arc<remote_engine::HybridEngineCoordinator>);
+
+pub(crate) async fn detach_after_delete(
+    axum::extract::State(cleanup): axum::extract::State<SessionCleanup>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let response = next.run(request).await;
+    if response.status().is_success() {
+        // Only explicit deletion detaches a session. Closing the window or
+        // losing the network leaves the allocation and all accepted work alive.
+        tokio::spawn(async move { cleanup.0.close_binding(&id).await; });
+    }
+    response
+}
+
 pub(crate) struct MicroLabRoutes<S> {
+    pub(crate) cleanup: SessionCleanup,
+    pub(crate) runners: axum::Router<S>,
     pub(crate) session: axum::routing::MethodRouter<S>,
     pub(crate) device: axum::routing::MethodRouter<S>,
     pub(crate) workspace: axum::routing::MethodRouter<S>,
@@ -926,18 +950,27 @@ pub(crate) struct MicroLabRoutes<S> {
     pub(crate) remote_engine_run_control: axum::routing::MethodRouter<S>,
 }
 
-pub(crate) fn routes<S: remote_engine::EngineHost>() -> MicroLabRoutes<S> {
+pub(crate) fn routes<
+    S: remote_engine::EngineHost + study_dag_orchestrator::StudySweepHost,
+>() -> MicroLabRoutes<S> {
     let sessions = Arc::new(MicroLabSessions::new());
     MicroLabSessions::start_expiry_sweeper(&sessions);
     let pool_manager = Arc::new(pools::PoolManager::new(sessions.clone()));
-    let (pools, pool_detail, pool_control) = pools::routes(pool_manager);
+    let (pools, pool_detail, pool_control) = pools::routes(pool_manager.clone());
+    let study_orchestrator = Arc::new(study_dag_orchestrator::StudyDagOrchestrator::new(
+        pool_manager,
+    ));
+    let sub_routers = runners::routes(sessions.clone())
+        .merge(study_dag_orchestrator::router(study_orchestrator));
     let remote_coordinator = Arc::new(remote_engine::HybridEngineCoordinator::new(sessions.clone()));
-    let remote = remote_engine::routes(remote_coordinator);
+    let remote = remote_engine::routes(remote_coordinator.clone());
     MicroLabRoutes {
+        cleanup: SessionCleanup(remote_coordinator),
         session: routes_with_sessions(sessions.clone()),
         device: device::routes_with_sessions(sessions.clone()),
         workspace: workspace::routes_with_sessions(sessions.clone()),
         queue: queue::routes(sessions.clone(), false),
+        runners: sub_routers,
         chunk: queue::routes(sessions, true),
         pools,
         pool_detail,

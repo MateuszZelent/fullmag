@@ -25,18 +25,15 @@ When you need to understand Fullmag quickly, read in this order:
 9. `docs/specs/command-lifecycle-v1.md`
 10. `docs/specs/runtime-distribution-and-managed-backends-v1.md`
 11. `docs/specs/hpc-cluster-execution-v1.md`
-12. `docs/1_project_scope.md`
-13. `docs/2_repo_blueprint.md`
-14. `docs/specs/problem-ir-compatibility-v1.md`
-15. `docs/specs/problem-ir-v0.md`
-16. `docs/specs/capability-matrix-v0.md`
-17. `docs/specs/native-fem-backend-architecture-v1.md` as historical migration input
-18. `docs/specs/native-fem-magnetoelastic-patch-v1.md`
-19. `docs/specs/mesh-roundtrip-semantics-v1.md`
-20. `docs/specs/frequency-domain-artifacts-v2.md`
-21. `docs/specs/viewport3d-contract-v1.md`
-22. the relevant `docs/physics/` notes
-23. the relevant `docs/plans/active/` plan
+12. `docs/specs/problem-ir-compatibility-v1.md`
+13. `docs/specs/problem-ir-v0.md`
+14. `docs/specs/capability-matrix-v0.md`
+15. `docs/specs/native-fem-backend-architecture-v1.md` as historical migration input
+16. `docs/specs/native-fem-magnetoelastic-patch-v1.md`
+17. `docs/specs/mesh-roundtrip-semantics-v1.md`
+18. `docs/specs/frequency-domain-artifacts-v2.md`
+19. `docs/specs/viewport3d-contract-v1.md`
+20. the relevant `docs/physics/` notes
 
 ## Document hierarchy
 

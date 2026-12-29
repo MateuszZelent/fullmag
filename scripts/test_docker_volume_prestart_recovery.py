@@ -12,32 +12,13 @@ import docker_volume_prestart_recovery as recovery
 import docker_volume_reconcile as original
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / "docs/superpowers/plans/2026-10-23-oci-prestart-recovery-proposal.patch.txt"
 
 
 def proposed_sources():
-    result = {}
-    sections = re.split(r"(?m)^--- a/", PATCH.read_text())[1:]
-    if hasattr(original, "PRESTART_SCHEMA"):
-        return {section.split("\n", 1)[0]: (ROOT / section.split("\n", 1)[0]).read_text()
-                for section in sections}
-    for section in sections:
-        name, rest = section.split("\n", 1)
-        lines = (ROOT / name).read_text().splitlines(keepends=True)
-        out, cursor = [], 0
-        for hunk in re.split(r"(?m)^@@ ", rest)[1:]:
-            header, body = hunk.split("\n", 1)
-            start = int(re.match(r"-(\d+)", header).group(1)) - 1
-            out.extend(lines[cursor:start]); cursor = start
-            for row in body.splitlines(keepends=True):
-                if row.startswith((" ", "-")):
-                    if lines[cursor] != row[1:]:
-                        raise AssertionError("Proposal source changed: " + name)
-                    cursor += 1
-                if row.startswith((" ", "+")):
-                    out.append(row[1:])
-        out.extend(lines[cursor:]); result[name] = "".join(out)
-    return result
+    target = "scripts/docker_volume_reconcile.py"
+    if not hasattr(original, "PRESTART_SCHEMA"):
+        raise AssertionError("docker_volume_reconcile.py must implement PRESTART_SCHEMA")
+    return {target: (ROOT / target).read_text(encoding="utf-8")}
 
 
 class PrestartRecoveryTests(unittest.TestCase):

@@ -512,4 +512,71 @@ describe("magnonicsPhysics", () => {
     expect(Number.isNaN(simCut.ellipticity[10]!)).toBe(true);
     expect(Number.isNaN(simCut.lDecUm[10]!)).toBe(true);
   });
+
+  it("supports N > 8 basis modes, totally-pinned sine basis, and FDM discrete exchange in ks_matrix and saf_bilayer", () => {
+    // 1. N = 12 basis modes refines high-k hybridization beyond N = 8 on thick films
+    const thickDe: MagnonicsMaterialParams = {
+      ...DEFAULT_PERMALLOY_PARAMS,
+      model: "ks_matrix",
+      Aex: 0,
+      d_nm: 120,
+      H0_mT: 220,
+    };
+    const b8 = evalKalinikosSlavinMatrixBranchesGHz(0, 60, { ...thickDe, matrixModeCount: 8 });
+    const b14 = evalKalinikosSlavinMatrixBranchesGHz(0, 60, { ...thickDe, matrixModeCount: 14 });
+    const exactDe = evalDispersionFreqGHz(0, 60, { ...thickDe, model: "damon_eshbach" }, 0, "dipolar_saddle");
+    expect(b14).toHaveLength(14);
+    expect(Math.abs(b14[b14.length - 1]! - exactDe)).toBeLessThan(Math.abs(b8[b8.length - 1]! - exactDe));
+
+    // 2. Totally-pinned ks_matrix matches pinned ks_diagonal exactly at k = 0 and preserves skew-symmetric Q_nm hybridization
+    const pinnedMat: MagnonicsMaterialParams = {
+      ...DEFAULT_PERMALLOY_PARAMS,
+      model: "ks_matrix",
+      pinningMode: "pinned",
+      d_nm: 60,
+      H0_mT: 180,
+      matrixModeCount: 6,
+    };
+    const pinnedK0 = evalKalinikosSlavinMatrixBranchesGHz(0, 0, pinnedMat);
+    for (let n = 0; n < 4; n++) {
+      const diagK0 = evalKalinikosSlavinFreqGHz(0, 0, pinnedMat, n, "dipolar_saddle");
+      expect(pinnedK0[n]!).toBeCloseTo(diagK0, 5);
+    }
+    const pinnedHighK = evalKalinikosSlavinMatrixBranchesGHz(0, 35, pinnedMat);
+    expect(pinnedHighK[1]!).toBeGreaterThan(pinnedHighK[0]! + 0.2);
+
+    // 3. Discrete FDM exchange softens high-k frequencies in both ks_matrix and saf_bilayer
+    const ksCont = evalKalinikosSlavinMatrixBranchesGHz(0, 150, {
+      ...DEFAULT_PERMALLOY_PARAMS,
+      model: "ks_matrix",
+      matrixModeCount: 4,
+    });
+    const ksFdm = evalKalinikosSlavinMatrixBranchesGHz(0, 150, {
+      ...DEFAULT_PERMALLOY_PARAMS,
+      model: "ks_matrix",
+      matrixModeCount: 4,
+      fdmCellSizeNm: 5,
+    });
+    expect(ksFdm[0]!).toBeLessThan(ksCont[0]! - 0.5);
+
+    const safCont = evalSafBilayerBranchesGHz(0, 150, {
+      ...DEFAULT_PERMALLOY_PARAMS,
+      model: "saf_bilayer",
+      Ms: 1200e3,
+      Aex: 15e-12,
+      d_nm: 15,
+      H0_mT: 50,
+    });
+    const safFdm = evalSafBilayerBranchesGHz(0, 150, {
+      ...DEFAULT_PERMALLOY_PARAMS,
+      model: "saf_bilayer",
+      Ms: 1200e3,
+      Aex: 15e-12,
+      d_nm: 15,
+      H0_mT: 50,
+      fdmCellSizeNm: 5,
+    });
+    expect(safFdm.acousticGHz).toBeLessThan(safCont.acousticGHz - 0.5);
+    expect(safFdm.opticalGHz).toBeLessThan(safCont.opticalGHz - 0.5);
+  });
 });

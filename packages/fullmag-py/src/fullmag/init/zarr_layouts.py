@@ -13,10 +13,13 @@ also the OVF data order:
   ``[sample, component, cell]`` stored component-major, with the FDM grid in
   the ``layout`` attribute.
 
-fullmag's stage-autosave arrays ``stages/stage_*/fields/<q>`` ([sample, value])
-record neither their per-cell component order nor their grid, so they are
-rejected with an explanation instead of being guessed.  Stage tables are not
-field states.
+* fullmag's stage-autosave arrays ``stages/stage_*/fields/<q>``
+  ``[sample, value]`` in ``results.zarr`` and ``results.h5``.  Their
+  ``storage_layout`` and ``component_count`` attributes tell how one row splits
+  into cells and components.  Older arrays without them are rejected with an
+  explanation instead of being guessed.
+
+Stage tables are not field states.
 
 The module also finds the state array of a store opened without ``dataset=``
 and maps a path that points at an array to its store root.
@@ -62,7 +65,9 @@ class StructuredZarrState:
 def classify_zarr_state_layout(shape: tuple[int, ...], array_attrs: Mapping[str, Any]) -> str:
     """Name the layout of a Zarr array from its shape and its own attributes."""
     dimension_order = _string_list(array_attrs.get("dimension_order"))
-    if dimension_order == ["sample", "value"]:
+    if dimension_order == ["sample", "value"] or (
+        len(shape) == 2 and "storage_layout" in array_attrs and "component_count" in array_attrs
+    ):
         return LAYOUT_FULLMAG_STAGE_AUTOSAVE
     if dimension_order == ["sample", "quantity"]:
         return LAYOUT_FULLMAG_TABLE
@@ -119,14 +124,7 @@ def read_structured_zarr_state(
     shape = tuple(int(extent) for extent in array.shape)
     layout = classify_zarr_state_layout(shape, array_attrs)
     if layout == LAYOUT_FULLMAG_STAGE_AUTOSAVE:
-        raise ValueError(
-            f"Zarr dataset '{label}' is a fullmag stage-autosave array [sample, value] "
-            f"with shape {shape}; it records neither the per-cell component order "
-            "(interleaved x,y,z for host snapshots, component-major for native "
-            "GPU/FEM snapshots) nor the grid, so it cannot be loaded as a state. "
-            "Load the run's artifacts/fields/<quantity>.zarr series instead, or "
-            "write the state with fullmag.save_field_state()"
-        )
+        return _read_stage_autosave(array, shape, array_attrs, sample, label)
     if layout == LAYOUT_FULLMAG_TABLE:
         raise ValueError(
             f"Zarr dataset '{label}' is a fullmag scalar table [sample, quantity], not a field state"
@@ -219,10 +217,57 @@ def _read_field_series(
     values = np.ascontiguousarray(frame.T)
     _require_finite(values, label)
 
+    return _on_declared_grid(values, LAYOUT_FULLMAG_FIELD_SERIES, array_attrs.get("layout"), label)
+
+
+def _read_stage_autosave(
+    array: Any,
+    shape: tuple[int, ...],
+    array_attrs: Mapping[str, Any],
+    sample: int,
+    label: str,
+) -> StructuredZarrState:
+    np = _numpy()
+    storage = array_attrs.get("storage_layout")
+    if storage not in {"soa_component_major", "aos_interleaved"} or "component_count" not in array_attrs:
+        raise ValueError(
+            f"Zarr dataset '{label}' is a fullmag stage-autosave array [sample, value] "
+            f"with shape {shape} from an older version; it does not record whether one "
+            "row stores x,y,z per cell or all x first, so it cannot be loaded as a state. "
+            "Load the run's artifacts/fields/<quantity>.zarr series instead, or "
+            "write the state with fullmag.save_field_state()"
+        )
+    components = _integer(array_attrs["component_count"], "component_count", label)
+    if components not in (1, 3) or shape[1] == 0 or shape[1] % components:
+        raise ValueError(
+            f"Zarr dataset '{label}' with shape {shape} declares {components} components; "
+            "a field state needs 1 or 3"
+        )
+    _check_component_order(array_attrs, components, label)
+    row = np.asarray(array[_frame_index(sample, shape[0], label)], dtype=np.float64)
+    if storage == "soa_component_major":
+        values = np.ascontiguousarray(row.reshape((components, -1)).T)
+    else:
+        values = np.ascontiguousarray(row.reshape((-1, components)))
+    _require_finite(values, label)
+    provenance = array_attrs.get("provenance")
+    layout = provenance.get("layout") if isinstance(provenance, Mapping) else None
+    if layout is None and "grid_cells" in array_attrs:
+        layout = {
+            "backend": "fdm",
+            "grid_cells": array_attrs["grid_cells"],
+            "cell_size": array_attrs.get("cell_size_m"),
+            "origin_m": array_attrs.get("origin_m"),
+        }
+    return _on_declared_grid(values, LAYOUT_FULLMAG_STAGE_AUTOSAVE, layout, label)
+
+
+def _on_declared_grid(values: Any, name: str, layout: Any, label: str) -> StructuredZarrState:
+    """Attach the FDM grid that the writer declared for these cells, if any."""
+    cells = int(values.shape[0])
     grid_shape: tuple[int, int, int] | None = None
     spacing: tuple[float, float, float] | None = None
     origin: tuple[float, float, float] | None = None
-    layout = array_attrs.get("layout")
     if isinstance(layout, Mapping) and "fdm" in {layout.get("backend"), layout.get("kind")}:
         raw_grid = layout.get("grid_cells", layout.get("grid"))
         if raw_grid is not None:
@@ -235,7 +280,7 @@ def _read_field_series(
             origin = _optional_vec3(layout, ("origin_m",), label)
     return StructuredZarrState(
         values=values,
-        layout=LAYOUT_FULLMAG_FIELD_SERIES,
+        layout=name,
         grid_shape=grid_shape,
         grid_spacing=spacing,
         grid_origin=origin if origin is not None else ((0.0, 0.0, 0.0) if spacing else None),
@@ -267,9 +312,9 @@ def find_zarr_state_dataset(root: Any, path: Path, *, vector_only: bool) -> str 
     used, several raise (pass ``dataset=``), and a 1-D array is the last resort
     as before, unless the store holds grid arrays (then 1-D arrays are scalar
     series, not states).  Arrays under a ``table`` group (MuMax3 and fullmag
-    tables) are never candidates; a fullmag stage-autosave array is returned
-    only when nothing else exists, so that the reader explains why it cannot be
-    loaded.  Only shapes and attributes are read here, never array data.
+    tables) are never candidates.  fullmag stage-autosave arrays come last: the
+    ``m`` array of the newest stage is preferred.  Only shapes and attributes
+    are read here, never array data.
     """
     if hasattr(root, "shape"):
         return ""
@@ -310,10 +355,16 @@ def find_zarr_state_dataset(root: Any, path: Path, *, vector_only: bool) -> str 
         raise ValueError(
             f"{path} contains several candidate state arrays {found['grid']}; pass dataset= to choose one"
         )
-    for kind in ("grid", "flat", "stage"):
+    for kind in ("grid", "flat"):
         if found[kind]:
             return found[kind][0]
-    return None
+    return newest_stage_array(found["stage"])
+
+
+def newest_stage_array(names: list[str]) -> str | None:
+    """Pick ``m`` of the last stage, or the first field when no stage saved ``m``."""
+    magnetization = [name for name in names if name.split("/")[-1] == "m"]
+    return max(magnetization) if magnetization else (min(names) if names else None)
 
 
 def _zarr_state_candidate(array: Any, *, vector_only: bool) -> str | None:

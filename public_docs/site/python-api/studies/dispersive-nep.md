@@ -15,9 +15,7 @@ frequency window. The elastic response makes the magnetic operator depend on fre
 problem is a nonlinear eigenvalue problem (NEP). It is distinct from the ordinary magnetic
 `study.stages.add_eigenmodes(...)` study, which has no dynamical displacement field.
 
-The current provider models a finite magnetoelastic slab. It requires FEM CPU, FP64, P1 magnetization
-and P1 displacement, plus active magnetostriction. The planner rejects unsupported configurations;
-it does not redirect them to another solver.
+The current provider models a finite magnetoelastic slab. It requires FEM CPU in FP64, linear P1 elements for magnetization and displacement, and active magnetostriction. The planner rejects unsupported configurations.
 
 (python-api-studies-dispersive-nep-problem-statement)=
 ## Physical problem
@@ -43,9 +41,7 @@ K_{uq}\boldsymbol\psi+Z_u(\omega)\mathbf u&=0,
 \end{aligned}
 ```
 
-Here $\boldsymbol\psi$ is the magnetic tangent perturbation and $\mathbf u$ is displacement. When
-$Z_u(\omega)$ is invertible, eliminating displacement gives the frequency-dependent magnetic
-operator
+Here $\boldsymbol\psi$ is the magnetic perturbation in the tangent plane and $\mathbf u$ is the elastic displacement perturbation. $Z_m$ contains the magnetic stiffness, gyrotropic and damping terms. $Z_u$ contains elastic stiffness, damping and inertia. The blocks $K_{qu}$ and $K_{uq}$ couple the two fields. When $Z_u(\omega)$ is invertible, eliminating displacement gives the frequency-dependent magnetic operator
 
 ```{math}
 :label: eq-dispersive-nep-schur
@@ -54,7 +50,9 @@ T(\omega)\boldsymbol\psi=0,
 T(\omega)=Z_m(\omega)-K_{qu}Z_u(\omega)^{-1}K_{uq}.
 ```
 
-The solver checks both the original coupled system and its Schur residual. Candidates near an
+The elimination uses $\mathbf u=-Z_u(\omega)^{-1}K_{uq}\boldsymbol\psi$. The inverse is undefined at an elastic pole, and the reduced problem becomes sensitive near one.
+
+The reduced operator acts on the magnetic perturbation alone. The solver checks its residual and the residual of the original coupled system. Candidates near an
 acoustic pole or with too little magnetic participation are rejected. The implementation uses a
 real split of the complex pencil with SLEPc's rational EPS solver.
 

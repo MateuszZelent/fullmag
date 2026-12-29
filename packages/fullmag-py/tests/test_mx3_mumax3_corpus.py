@@ -37,8 +37,6 @@ def _find_main_repo_root(stage_root: Path) -> Path:
     if not common_dir.is_absolute():
         common_dir = (stage_root / common_dir).resolve()
     repo_root = common_dir.parent
-    if not (repo_root / "external_solvers" / "3" / "test").is_dir():
-        raise RuntimeError(f"Could not locate external_solvers/3 under {repo_root}")
     return repo_root
 
 
@@ -74,7 +72,7 @@ FULLMAG_REPO_MX3_FILES = [
     MAIN_REPO_ROOT / "apps/control-room/src/modules/start/model/__fixtures__/mx3/spin_torque_sweep.mx3",
     MAIN_REPO_ROOT / "apps/control-room/src/modules/start/model/__fixtures__/mx3/standardproblem4.mx3",
     MAIN_REPO_ROOT / "apps/control-room/src/modules/start/model/__fixtures__/mx3/uniform_relax.mx3",
-    MAIN_REPO_ROOT / "docs/diagnostics/viewport-2d-mumax3-parity-2026-10-28/mumax3-vortex-initial.mx3",
+    MAIN_REPO_ROOT / "tests/fixtures/mx3/mumax3-vortex-initial.mx3",
     MAIN_REPO_ROOT / "tests/fem_fdm_mumax3_sinc_layer/mumax3_case.mx3",
     MAIN_REPO_ROOT / "tests/fem_fdm_mumax3_sinc_layer/mumax3_demag_static_probe.mx3",
     MAIN_REPO_ROOT / "tests/fem_fdm_mumax3_sinc_layer/mumax3_relax_case.mx3",
@@ -224,7 +222,6 @@ def _audit_ir_sampling_contract(
             _configure_problem_ir_autosave(
                 lowered,
                 {"output_dir": f"audit_stage_{stage_idx}", "data_format": "zarr"},
-                until_seconds=lower_until,
             )
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{prefix}: configure_problem_ir_autosave failed: {type(exc).__name__}: {exc}")

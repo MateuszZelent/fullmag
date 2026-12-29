@@ -217,7 +217,19 @@ export class RefcountedNetworkRegistry {
 
       let connectedNow = false;
       if (record.activeAttemptIds.size === 0) {
-        const res = await this.dockerExec(["network", "connect", network, container]);
+        // Use a strictly negative gateway priority so attaching an ephemeral slot bridge
+        // never steals the runner container's default route to the Hub (Docker picks the
+        // alphabetically first network among equal gw-priority=0 networks).
+        let res = await this.dockerExec(["network", "connect", "--gw-priority", "-1", network, container]);
+        if (res.exitCode !== 0) {
+          const firstDetail = `${res.stderr || ""}\n${res.stdout || ""}`.trim();
+          const unsupportedGwPriority =
+            firstDetail.includes("unknown flag: --gw-priority") ||
+            (firstDetail.includes("--gw-priority") && firstDetail.includes("requires API version"));
+          if (unsupportedGwPriority) {
+            res = await this.dockerExec(["network", "connect", network, container]);
+          }
+        }
         if (res.exitCode !== 0) {
           const detail = `${res.stderr || ""}\n${res.stdout || ""}`.trim();
           if (!detail.includes("already exists in network")) {

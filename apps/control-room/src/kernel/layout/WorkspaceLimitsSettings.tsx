@@ -1,10 +1,11 @@
 "use client";
 
-import { useCallback, useEffect } from "react";
+import { useCallback } from "react";
 
 import { WORKSPACE_LIMITS_PATH } from "@/kernel/api/apiPaths";
 import type { WorkspaceLimitChange, WorkspaceLimitsResource } from "@/kernel/api/apiTypes";
 import { useKernel } from "@/kernel/KernelContext";
+import { useComputeRefresh, useComputeSamplingDelay } from "@/kernel/resources/useComputeSampling";
 import { useResource } from "@/kernel/resources/useResource";
 import {
   useCpuTelemetryResource,
@@ -13,7 +14,6 @@ import {
 import { LimitsBudgetPanel } from "@/shared/domain/limits/LimitsBudgetPanel";
 import { Button } from "@/shared/ui/Button";
 
-const TELEMETRY_REFRESH_MS = 5_000;
 const MIB = 1024 * 1024;
 
 function availableBytes(total: number, used: number): number | null {
@@ -39,21 +39,12 @@ export function WorkspaceLimitsSettings() {
   const refreshCpu = cpu.refetch;
   const refreshGpu = gpu.refetch;
 
-  useEffect(() => {
-    const refreshVisible = () => {
-      if (document.visibilityState === "visible") {
-        reload();
-        refreshCpu();
-        refreshGpu();
-      }
-    };
-    const timer = window.setInterval(refreshVisible, TELEMETRY_REFRESH_MS);
-    document.addEventListener("visibilitychange", refreshVisible);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refreshVisible);
-    };
-  }, [reload, refreshCpu, refreshGpu]);
+  const delay = useComputeSamplingDelay(true);
+  useComputeRefresh(delay, () => {
+    reload();
+    refreshCpu();
+    refreshGpu();
+  });
 
   const policyRevision = policy.data?.revision;
   const onChange = useCallback(async (change: WorkspaceLimitChange) => {

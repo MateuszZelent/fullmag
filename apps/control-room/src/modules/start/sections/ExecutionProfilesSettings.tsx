@@ -1,12 +1,15 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { ExecutionProfile, PublishExecutionProfileRequest } from "@/kernel/api/apiTypes";
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import { useExecutionProfilesResource } from "@/kernel/resources/useExecutionProfilesResource";
 import type { ComputeProbeController } from "../model/types";
 import { Button } from "@/shared/ui/Button";
+import {
+  Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger,
+} from "@/shared/ui/Dialog";
 import { DisabledReason } from "@/shared/ui/DisabledReason";
 import { safeRandomUuid } from "@/shared/utils/safeRandomUuid";
 import { Input } from "@/shared/ui/Input";
@@ -14,7 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 
 import { duplicateProfileDraft, profileFromDraft, sameProfile, type ExecutionProfileDraft } from "../model/executionProfileDraft";
 import { executionAvailabilityFor, type ExecutionAvailability } from "../model/executionAvailability";
-import { newExecutionProfileDraft } from "./ExecutionProfilesSettings.model";
+import { newExecutionProfileDraft, suggestedProfileVersion } from "./ExecutionProfilesSettings.model";
 
 type Profiles = ReturnType<typeof useExecutionProfilesResource>;
 type Defaults = ExecutionProfile["defaults"];
@@ -24,9 +27,11 @@ const GIB_FORMAT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 export function ExecutionProfilesSettings({
   canPublishExecutionProfiles = false,
   onPublishExecutionProfile,
+  onDraftChange,
   executionAvailability,
 }: {
   readonly canPublishExecutionProfiles?: boolean;
+  readonly onDraftChange?: (dirty: boolean) => void;
   readonly onPublishExecutionProfile?: ComputeProbeController["publishExecutionProfile"];
   readonly executionAvailability?: ExecutionAvailability;
 }) {
@@ -37,16 +42,23 @@ export function ExecutionProfilesSettings({
     resource={resource}
     canPublish={canPublishExecutionProfiles && onPublishExecutionProfile !== undefined}
     onPublish={onPublishExecutionProfile}
+    onDraftChange={onDraftChange}
   />;
 }
 
-function ProfileEditor({ executionAvailability, resource, canPublish, onPublish }: {
+function ProfileEditor({ executionAvailability, resource, canPublish, onPublish, onDraftChange }: {
   readonly executionAvailability?: ExecutionAvailability;
   readonly resource: Profiles;
   readonly canPublish: boolean;
+  readonly onDraftChange?: (dirty: boolean) => void;
   readonly onPublish?: ComputeProbeController["publishExecutionProfile"];
 }) {
   const [draft, setDraft] = useState<ExecutionProfileDraft | null>(null);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorMode, setEditorMode] = useState<"version" | "duplicate" | "create">("create");
+  const editorTitle = editorMode === "version" ? "New profile version" : editorMode === "duplicate" ? "Duplicate profile" : "Create profile";
+  const hasDraft = draft !== null;
+  useEffect(() => { onDraftChange?.(hasDraft); }, [hasDraft, onDraftChange]);
   const [pending, setPending] = useState<PublicationRequest | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -60,6 +72,7 @@ function ProfileEditor({ executionAvailability, resource, canPublish, onPublish 
   const finish = (profile: ExecutionProfile) => {
     setPending(null);
     setDraft(null);
+    setEditorOpen(false);
     setRefreshRequired(false);
     report(`Published ${profile.profile_id} · ${profile.version}.`);
     resource.refetch();
@@ -112,7 +125,7 @@ function ProfileEditor({ executionAvailability, resource, canPublish, onPublish 
     finally { inflight.current = false; setBusy(false); }
   };
   const apply = () => {
-    if (!draft || !resource.data || !ready || refreshRequired) return;
+    if (!draft || locked || !resource.data || !ready || refreshRequired) return;
     try {
       const profile = profileFromDraft(draft);
       void publish({ expected_revision: resource.data.revision, client_intent_id: safeRandomUuid(), profile });
@@ -120,11 +133,18 @@ function ProfileEditor({ executionAvailability, resource, canPublish, onPublish 
   };
   const begin = (profile?: ExecutionProfile) => {
     const nextDraft = newExecutionProfileDraft(profile, executionAvailability);
+    if (profile && resource.data) {
+      nextDraft.profile.version = suggestedProfileVersion(profile, resource.data.entries.map((entry) => entry.profile));
+    }
     setDraft(nextDraft);
+    setEditorMode(profile ? "version" : "create");
+    setEditorOpen(true);
     setRefreshRequired(false);
     report("");
   };
   const beginDuplicate = (profile: ExecutionProfile) => {
+    setEditorMode("duplicate");
+    setEditorOpen(true);
     setDraft(duplicateProfileDraft(profile, `exec:copy:${safeRandomUuid()}`));
     setRefreshRequired(false);
     report("");
@@ -138,6 +158,15 @@ function ProfileEditor({ executionAvailability, resource, canPublish, onPublish 
     else defaults[key] = value;
     update({ defaults });
   };
+  const refresh = () => {
+    resource.refetch();
+    setRefreshRequired(false);
+  };
+  const notice = message ? (
+    <p className={failed ? "fm-start-compute-settings__error" : "fm-start-compute-settings__notice"} role={failed ? "alert" : "status"}>
+      {message}
+    </p>
+  ) : null;
   const deviceAvailability = draft
     ? executionAvailabilityFor(executionAvailability, draft.profile.defaults.backend)
     : null;
@@ -149,7 +178,7 @@ function ProfileEditor({ executionAvailability, resource, canPublish, onPublish 
           <h2 className="fm-start-section__title" id="fm-start-profiles-title">Execution profiles</h2>
           <p className="fm-start-compute-settings__intro">Save reusable solver preferences as fixed versions. Running jobs keep their accepted settings.</p>
         </div>
-        <Button disabled={busy || resource.status === "loading"} onClick={() => { resource.refetch(); setRefreshRequired(false); }} size="sm" variant="secondary">Refresh profiles</Button>
+        <Button disabled={busy || resource.status === "loading"} onClick={refresh} size="sm" variant="secondary">Refresh profiles</Button>
       </div>
       {resource.error || resource.refreshError ? <p className="fm-start-compute-settings__error" role="alert">{(resource.error ?? resource.refreshError)?.message}</p> : null}
       {!resource.data && resource.status === "loading" ? <p role="status">Loading profiles…</p> : null}
@@ -226,47 +255,70 @@ function ProfileEditor({ executionAvailability, resource, canPublish, onPublish 
             );
           })}
         </ul> : ready ? <p className="fm-start-compute-settings__intro">No profiles yet. Create a version to save your preferred solver settings.</p> : null}
-      </> : <form onSubmit={(event) => { event.preventDefault(); apply(); }}>
-        <fieldset className="fm-start-profiles__fields" disabled={locked || !canPublish}>
-          <label>Profile ID<Input value={draft.profile.profile_id} onChange={(event) => update({ profile_id: event.target.value })} placeholder="exec:interactive" /></label>
-          <label>Version<Input value={draft.profile.version} onChange={(event) => update({ version: event.target.value })} placeholder="2" /></label>
-          <label className="fm-start-profiles__wide">Description<Input value={draft.profile.description} onChange={(event) => update({ description: event.target.value })} /></label>
-          <ProfileChoice label="Backend" value={draft.profile.defaults.backend} options={["auto", "fdm", "fem", "hybrid"]} onChange={(value) => updateDefault("backend", value)} disabled={locked || !canPublish} />
-          <ProfileChoice
-            disabled={locked || !canPublish}
-            disabledOptions={deviceAvailability?.gpu.enabled ? undefined : { gpu: deviceAvailability?.gpu.reason ?? "GPU availability is not confirmed." }}
-            label="Device"
-            onChange={(value) => updateDefault("device", value)}
-            options={["auto", "cpu", "gpu"]}
-            value={draft.profile.defaults.device}
-          />
-          <ProfileChoice label="Precision" value={draft.profile.defaults.precision} options={["single", "double"]} onChange={(value) => updateDefault("precision", value)} disabled={locked || !canPublish} />
-          <ProfileChoice label="Execution mode" value={draft.profile.defaults.mode} options={["strict", "extended", "hybrid"]} onChange={(value) => updateDefault("mode", value)} disabled={locked || !canPublish} />
-          <label>CPU threads per task<Input value={draft.threads} onChange={(event) => setDraft({ ...draft, threads: event.target.value })} placeholder="Inherit · auto · 8" /></label>
-          <label>RAM per task (GiB)<Input type="number" min="0" step="any" value={draft.ramGiB} onChange={(event) => setDraft({ ...draft, ramGiB: event.target.value })} placeholder={hasExplicitReset(draft.profile.defaults.resources?.ram) ? "Reset retained" : "Inherit"} /></label>
-          <label>Scratch per task (GiB)<Input type="number" min="0" step="any" value={draft.scratchGiB} onChange={(event) => setDraft({ ...draft, scratchGiB: event.target.value })} placeholder={hasExplicitReset(draft.profile.defaults.resources?.scratch) ? "Reset retained" : "Inherit"} /></label>
-          <label>GPU VRAM per device (GiB)<Input type="number" min="0" step="any" value={draft.vramGiB} onChange={(event) => setDraft({ ...draft, vramGiB: event.target.value })} placeholder={draft.profile.defaults.resources?.gpu === null || draft.profile.defaults.resources?.gpu?.vram_per_device_bytes === null ? "Reset retained" : "Inherit"} /></label>
-        </fieldset>
-        <p className="fm-start-compute-settings__intro">Inherit leaves the preference unset. Auto records an explicit automatic choice. GPU requests require a GPU; availability is checked when a task is submitted.</p>
-        {deviceAvailability && !deviceAvailability.gpu.enabled ? (
-          <p className="fm-start-compute-settings__notice" role="status">
-            GPU is unavailable: {deviceAvailability.gpu.reason}
-          </p>
-        ) : null}
-        <p className="fm-start-compute-settings__intro">Blank values inherit unless an existing explicit reset is retained unchanged. RAM, scratch, and VRAM values are requested per-task limits; actual admission and allocation are resolved when a task starts.</p>
-        <p className="fm-start-compute-settings__intro">Other advanced resource settings are retained when creating a new version. Saving a profile does not assign it to a study.</p>
-        <div className="fm-start-profiles__actions">
-          {pending ? <>
-            <Button disabled={busy} onClick={() => void checkPublication()} type="button" size="sm">Check publication</Button>
-            <Button disabled={busy || !canPublish} onClick={() => void publish(pending)} type="button" size="sm" variant="secondary">Retry same publication</Button>
-          </> : <>
-            <Button disabled={!ready || busy || refreshRequired || !canPublish} type="submit" size="sm">Apply profile</Button>
-            <Button disabled={busy} onClick={() => { setDraft(null); report(""); }} type="button" size="sm" variant="secondary">Cancel</Button>
-          </>}
-        </div>
-      </form>}
+      </> : (
+        <Dialog onOpenChange={setEditorOpen} open={editorOpen}>
+          <div className="fm-start-profiles__actions">
+            <DialogTrigger asChild>
+              <Button size="sm" type="button">{pending ? "Check publication status" : "Resume draft"}</Button>
+            </DialogTrigger>
+            <span className="fm-start-compute-settings__intro">{draft.profile.profile_id || "Unsaved profile"}</span>
+          </div>
+          <DialogContent className="fm-home-dialog fm-prefs-profile-dialog">
+            <DialogHeader>
+              <DialogTitle>{editorTitle}</DialogTitle>
+              <DialogDescription>Keep the draft to resume editing while Settings is open. Published versions are fixed.</DialogDescription>
+            </DialogHeader>
+            <form onSubmit={(event) => { event.preventDefault(); apply(); }}>
+              <fieldset className="fm-start-profiles__fields" disabled={locked || !canPublish}>
+                <label>Profile ID<Input name="profile" required readOnly={editorMode === "version"} value={draft.profile.profile_id} onChange={(event) => update({ profile_id: event.target.value })} placeholder="exec:interactive" /></label>
+                <label>Version<Input name="version" required value={draft.profile.version} onChange={(event) => update({ version: event.target.value })} placeholder="2" /></label>
+                <label className="fm-start-profiles__wide">Description<Input value={draft.profile.description} onChange={(event) => update({ description: event.target.value })} /></label>
+                <ProfileChoice label="Backend" value={draft.profile.defaults.backend} options={["auto", "fdm", "fem", "hybrid"]} onChange={(value) => updateDefault("backend", value)} disabled={locked || !canPublish} />
+                <ProfileChoice
+                  disabled={locked || !canPublish}
+                  disabledOptions={deviceAvailability?.gpu.enabled ? undefined : { gpu: deviceAvailability?.gpu.reason ?? "GPU availability is not confirmed." }}
+                  label="Device"
+                  onChange={(value) => updateDefault("device", value)}
+                  options={["auto", "cpu", "gpu"]}
+                  value={draft.profile.defaults.device}
+                />
+                <ProfileChoice label="Precision" value={draft.profile.defaults.precision} options={["single", "double"]} onChange={(value) => updateDefault("precision", value)} disabled={locked || !canPublish} />
+                <ProfileChoice label="Execution mode" value={draft.profile.defaults.mode} options={["strict", "extended", "hybrid"]} onChange={(value) => updateDefault("mode", value)} disabled={locked || !canPublish} />
+                <label>CPU threads per task<Input value={draft.threads} onChange={(event) => setDraft({ ...draft, threads: event.target.value })} placeholder="Inherit · auto · 8" /></label>
+                <label>RAM per task (GiB)<Input type="number" min="0" step="any" value={draft.ramGiB} onChange={(event) => setDraft({ ...draft, ramGiB: event.target.value })} placeholder={hasExplicitReset(draft.profile.defaults.resources?.ram) ? "Reset retained" : "Inherit"} /></label>
+                <label>Scratch per task (GiB)<Input type="number" min="0" step="any" value={draft.scratchGiB} onChange={(event) => setDraft({ ...draft, scratchGiB: event.target.value })} placeholder={hasExplicitReset(draft.profile.defaults.resources?.scratch) ? "Reset retained" : "Inherit"} /></label>
+                <label>GPU VRAM per device (GiB)<Input type="number" min="0" step="any" value={draft.vramGiB} onChange={(event) => setDraft({ ...draft, vramGiB: event.target.value })} placeholder={draft.profile.defaults.resources?.gpu === null || draft.profile.defaults.resources?.gpu?.vram_per_device_bytes === null ? "Reset retained" : "Inherit"} /></label>
+              </fieldset>
+              <p className="fm-start-compute-settings__intro">Inherit leaves the preference unset. Auto records an explicit automatic choice. A GPU request requires a compatible device when the task is submitted.</p>
+              {deviceAvailability && !deviceAvailability.gpu.enabled ? (
+                <p className="fm-start-compute-settings__notice" role="status">
+                  GPU is unavailable: {deviceAvailability.gpu.reason}
+                </p>
+              ) : null}
+              <p className="fm-start-compute-settings__intro">Blank values inherit unless an existing explicit reset is retained unchanged. RAM, scratch, and VRAM values are requested per-task limits. Allocation is resolved when a task starts.</p>
+              <p className="fm-start-compute-settings__intro">Other advanced resource settings are retained when creating a new version. Saving a profile does not assign it to a study.</p>
+              {notice}
+              <div className="fm-start-profiles__actions">
+                <DialogClose asChild><Button size="sm" type="button" variant="ghost">Keep draft</Button></DialogClose>
+                {(!ready || refreshRequired) && (
+                  <Button disabled={busy || resource.status === "loading"} onClick={refresh} size="sm" type="button" variant="secondary">
+                    Refresh profiles
+                  </Button>
+                )}
+                {pending ? <>
+                  <Button disabled={busy} onClick={() => void checkPublication()} type="button" size="sm">Check publication</Button>
+                  <Button disabled={busy || !canPublish} onClick={() => void publish(pending)} type="button" size="sm" variant="secondary">Retry same publication</Button>
+                </> : <>
+                  <Button disabled={!ready || busy || refreshRequired || !canPublish} type="submit" size="sm">Apply profile</Button>
+                  <Button disabled={busy} onClick={() => { setDraft(null); setEditorOpen(false); report(""); }} type="button" size="sm" variant="secondary">Cancel</Button>
+                </>}
+              </div>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
       {!canPublish ? <p className="fm-start-compute-settings__notice">Publishing profiles is available only in the local Fullmag desktop app.</p> : null}
-      {message ? <p className={failed ? "fm-start-compute-settings__error" : "fm-start-compute-settings__notice"} role={failed ? "alert" : "status"}>{message}</p> : null}
+      {!editorOpen && notice}
     </section>
   );
 }

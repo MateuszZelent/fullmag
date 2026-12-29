@@ -76,13 +76,9 @@ export function ComputeEnvironmentSettings({
         {onRefresh ? (
           <Button
             aria-label={
-              refreshing
-                ? view === "resources"
-                  ? "Refreshing host resources"
-                  : "Refreshing compute environment"
-                : view === "resources"
-                  ? "Refresh host resources"
-                  : "Refresh compute environment"
+              refreshing ? undefined : view === "resources"
+                ? "Refresh inventory of host resources"
+                : "Refresh compute environment"
             }
             disabled={refreshing}
             onClick={onRefresh}

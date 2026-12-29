@@ -9,8 +9,9 @@ owner: fullmag-public-docs
 (public-docs-frontend-capability-register)=
 # Control Room capabilities
 
-This page shows which workflows you can edit in the Control Room and which currently require
-Python. A Python API feature is browser-editable only when Control Room provides an editor for it.
+This page lists the workflows you can edit in Control Room and those that
+require Python. Some results are visible in the browser even when their
+settings can only be authored in Python.
 
 | Status | Meaning |
 |---|---|

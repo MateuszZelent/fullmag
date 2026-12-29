@@ -14,8 +14,7 @@ reviewed_revision: 8611d4a8d2a3dc621d78972768f767e5c9398648
 (python-api-materials-magnetostriction-laws-problem-statement)=
 ## Problem statement
 
-Magnetostriction laws define how magnetization couples to lattice strain and rotation inside a
-ferromagnet. FullMag provides two complementary authoring surfaces:
+Magnetostriction couples the magnetization of a ferromagnet to lattice strain. Assign `fm.MagnetoelasticMaterial` to configure magnetic, elastic and coupling properties together. To add the coupling to an existing magnet, set `film.magnetoelastic = fm.MagnetoelasticCoupling(...)`. The coupling supports cubic, isotropic and hexagonal laws and distinguishes stress-free from clamped anisotropy. `fm.MagnetostrictionLaw` remains available for legacy prescribed-strain scripts.
 
 - `fm.MagnetoelasticMaterial` is the first-class coupled material class
   (`material_class == "magnetoelastic"`), uniting magnetic (`Material`), elastic (`Elasticity` /
@@ -33,14 +32,15 @@ ferromagnet. FullMag provides two complementary authoring surfaces:
 (python-api-materials-magnetostriction-laws-governing-equations)=
 ## Governing equations
 
-In bidirectional mode, FullMag uses the traceless crystal-frame magnetoelastic energy density
-$w_{\mathrm{mel}}(\tilde{\mathbf{m}}, \tilde{\boldsymbol{\varepsilon}})$:
+In bidirectional mode, the energy density $w_{\mathrm{mel}}(\tilde{\mathbf m},\tilde{\boldsymbol{\varepsilon}})$ depends on magnetization and strain in the crystal frame. The tilde marks quantities in that frame. The cubic law below removes the direction-independent part of the strain coupling.
 
 - **Cubic (`"cubic"`):** $w_{\mathrm{mel}} = B_1\sum_i \tilde{\varepsilon}_{ii}(\tilde{m}_i^2 - \tfrac{1}{3}) + 2B_2(\tilde{\varepsilon}_{12}\tilde{m}_1\tilde{m}_2 + \tilde{\varepsilon}_{13}\tilde{m}_1\tilde{m}_3 + \tilde{\varepsilon}_{23}\tilde{m}_2\tilde{m}_3)$,
   with $B_1 = -\tfrac{3}{2}\lambda_{100}(C_{11} - C_{12})$ and $B_2 = -3\lambda_{111}C_{44}$.
 - **Isotropic (`"isotropic"`):** $B_1 = B_2 = -3\lambda_s \mu$ (for isotropic elasticity).
 - **Hexagonal (`"hexagonal"`):** four constants $(B_1, B_2, B_3, B_4)$ matching FullMag's
   basal/axial convention.
+
+The diagonal strain terms couple to the squared components of magnetization. The off-diagonal terms couple to pairs of components. For cubic elasticity, the expressions for $B_1$ and $B_2$ convert the measured magnetostriction constants into energy-density coefficients. In the isotropic case, $\mu$ is the shear modulus.
 
 Setting `include_rotation=True` adds Melcher's $\mathcal{O}(\omega^2)$ rotational energy and
 antisymmetric rotational stress $\boldsymbol{\sigma}^{\mathrm{rot}}$. Setting

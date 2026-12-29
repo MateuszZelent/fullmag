@@ -31,6 +31,9 @@ __device__ inline double regional_field_drive_multiplier(
         return params.offset + sin(
             two_pi * params.frequency_hz * time_s + params.phase_rad);
     case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE:
+        if (host.pulse_left_limit) {
+            return time_s > params.t_on_s && time_s <= params.t_off_s ? 1.0 : 0.0;
+        }
         return time_s >= params.t_on_s && time_s < params.t_off_s ? 1.0 : 0.0;
     case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PIECEWISE_LINEAR: {
         if (piecewise_points == nullptr || params.point_count == 0) return 0.0;

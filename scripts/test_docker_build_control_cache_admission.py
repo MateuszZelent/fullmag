@@ -601,6 +601,8 @@ class BuildAttemptWindowTests(unittest.TestCase):
                     lock.close()
             self.assertEqual(len(list(attempts.iterdir())), count)
             self.assertFalse((attempts / token).exists())
+            if phase == "verification" and count == 256 and blocker is None:
+                self.assertIn("Verification attempt limit (256) reached", result.stdout)
             return result.returncode
 
     @unittest.skipUnless(control.os.name == "posix", "Linux helper shell admission")
@@ -608,6 +610,18 @@ class BuildAttemptWindowTests(unittest.TestCase):
         for count, allowed in ((63, True), (64, True), (127, True), (128, False)):
             with self.subTest(count=count):
                 self.assertEqual(self._admission("toolchain", count) == 0, allowed)
+
+    @unittest.skipUnless(control.os.name == "posix", "Linux helper shell admission")
+    def test_verification_admits_long_sequences_without_releasing_prior_attempts(self):
+        for count, allowed in ((63, True), (64, True), (127, True), (128, True),
+                               (255, True), (256, False)):
+            with self.subTest(count=count):
+                self.assertEqual(self._admission("verification", count) == 0, allowed)
+        for blocker in ("active", "closing", "dangling-closing", "lock"):
+            for count in (64, 128, 255):
+                with self.subTest(blocker=blocker, count=count):
+                    self.assertNotEqual(self._admission("verification", count, blocker), 0)
+        self.assertNotIn("verification", control.CACHE_ONLY_PHASES)
 
     @unittest.skipUnless(control.os.name == "posix", "Linux helper shell admission")
     def test_other_phase_windows_are_unchanged(self):
@@ -627,6 +641,7 @@ class BuildAttemptWindowTests(unittest.TestCase):
 
     def test_receipt_reports_the_phase_specific_attempt_limit(self):
         for phase, limit in (("toolchain", 128), ("iteration", 128),
+                             ("verification", 256),
                              ("image-dev", 64), ("image-backend", 64),
                              ("development", 64), ("recreate-services", 64)):
             instance = self._control()
@@ -671,6 +686,53 @@ class DevelopmentCachePublicationTests(unittest.TestCase):
         self.addCleanup(handle.stop)
         return handle.start()
 
+    def test_build_space_uses_live_lease_and_preserves_outside_probe(self):
+        self.capture.return_value.stdout = b"Filesystem blocks used free capacity path\n/dev/sda 30 10 20 33% /control\n"
+        self.control._windows_backing_volume = lambda: None
+        self.control.namespace = "retained"
+        self.control.namespace_registry_sha256 = "e" * 64
+        self.assertEqual(self.control.space()["available_bytes"], 20480)
+        cmd = self.capture.call_args.args[0]
+        self.assertEqual(cmd[:5], ["docker", "exec", "--user", "65532:65532", self.helper])
+        self.assertIn(self.control.namespace_registry_sha256, cmd[-1])
+        self.assertIn("df -Pk /control", cmd[-1])
+        self.control.helper_args.assert_not_called()
+        self.control._active_operation = None
+        self.assertEqual(self.control.space()["used_bytes"], 10240)
+        self.control.helper_args.assert_called_once_with("df -Pk /control")
+
+    def test_space_rejects_lost_lease_before_or_during_measurement(self):
+        self.operation["logger"].poll.return_value = 1
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.space()
+        self.capture.assert_not_called()
+        self.operation["logger"].poll.side_effect = [None, 1]
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.space()
+        self.capture.assert_called_once()
+        self.control.helper_args.assert_not_called()
+
+    def test_failed_space_probe_does_not_spawn_a_fallback(self):
+        self.capture.side_effect = control.DockerObservationBudgetExceeded("timeout")
+        with self.assertRaises(control.DockerObservationBudgetExceeded):
+            self.control.require_build_space(operation=self.operation)
+        self.assertNotIn("filesystem_before_build", self.operation["receipt"])
+        self.control.helper_args.assert_not_called()
+
+    def test_service_pins_and_compose_use_the_current_helper_only_while_starting(self):
+        self.operation["receipt"]["state"] = "starting-services"
+        for name in ("compose.json", "receipt.json"):
+            self.control.write_bytes(self.root + "/" + name, b"service pins\n")
+            cmd = self.capture.call_args.args[0]
+            self.assertEqual(cmd[:3], ["docker", "exec", "-i"])
+            self.assertIn(self.helper, cmd)
+            self.assertIn("terminal.json", cmd[-1])
+            self.assertIn("active", cmd[-1])
+        self.control.helper_args.assert_not_called()
+        self.operation["receipt"]["state"] = "succeeded"
+        self.control.write_bytes(self.root + "/receipt.json", b"final\n")
+        self.assertEqual(self.capture.call_args.args[0], ["ordinary-helper"])
+
     def test_only_the_two_early_cache_publications_exec_in_the_existing_lease(self):
         for path in (self.root + "/backend-cache.json", "backend/group-storage.json"):
             self.control.write_bytes(path, b"cache profile\n")
@@ -687,6 +749,29 @@ class DevelopmentCachePublicationTests(unittest.TestCase):
         self.control._active_operation = None
         self.control.write_bytes("backend/group-storage.json", b"outside the operation\n")
         self.assertEqual(self.capture.call_args.args[0], ["ordinary-helper"])
+
+    def test_verification_logs_use_the_live_owner_and_never_a_late_writer(self):
+        self.operation["receipt"].update(phase="verification", state="running")
+        self.operation["root"] = root = "verification/attempts/" + self.token
+        for log in ("stdout.log", "stderr.log"):
+            self.control.write_bytes(root + "/" + log, b"evidence\n")
+            command = self.capture.call_args.args[0]
+            self.assertEqual(command[:6], ["docker", "exec", "-i", "--user", "65532:65532", self.helper])
+            self.assertIn("flock -n", command[-1])
+            self.assertIn(root + "/terminal.json", command[-1])
+            self.assertIn("/control/active", command[-1])
+            self.assertEqual(self.capture.call_args.kwargs["data"], b"evidence\n")
+        self.capture.reset_mock()
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.write_bytes("verification/attempts/" + "f"*32 + "/stdout.log", b"wrong")
+        self.operation["logger"].poll.return_value = 0
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.write_bytes(root + "/stderr.log", b"lost")
+        self.control._active_operation = None
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.write_bytes(root + "/stdout.log", b"unbound")
+        self.capture.assert_not_called()
+        self.control.helper_args.assert_not_called()
 
     def test_lost_or_malformed_lease_cannot_fall_back_to_a_new_writer(self):
         self.operation["logger"].poll.return_value = 0
