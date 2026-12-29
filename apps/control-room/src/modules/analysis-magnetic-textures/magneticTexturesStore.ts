@@ -3,7 +3,9 @@
 import { useSyncExternalStore } from "react";
 import fegeReport from "./fig3_5.skyrmion.json";
 
-import type { AnalysisContextStore, AnalysisSource, ActiveResultFieldRef, FolderBatchAnalysisSource } from "@/kernel/analysis";
+import type { AnalysisContextStore, AnalysisSource, AnalysisPersistenceAdapter, ActiveResultFieldRef, FolderBatchAnalysisSource } from "@/kernel/analysis";
+import { buildTextureReviewPythonScript, createTextureReviewPersistence, isMissingTextureReview, readTextureReview, resolveTextureReviewSource, textureReviewRecord,
+  type TextureReview, type TextureTrackCorrection } from "./textureReviewPersistence";
 import { createTrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { gyrotropicCandidateFrequencyHz, isGyrotropicCandidate, runTextureBatch, textureBatchMembers } from "./textureBatchAnalysis";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
@@ -168,7 +170,7 @@ function createInitialBundle() {
     invariants: { q: null, trust: "unavailable", p: null, c: null, w: null,
       helicityRad: null, textureClass: "Uniform / Unresolved", centerXyM: null, coreRadiusM: null,
       coreLocalEnergyJ: null, multiCoreDetected: false },
-    tracks: [], events: [], eventLinkOverrides: {},
+    tracks: [], events: [], eventLinkOverrides: {}, hasSavedTrackReview:false,
     lattice: { sites: [], delaunayEdges: [], globalPsi6Abs: 0, meanLocalPsi6Abs: 0,
       globalPsi4Abs: NaN, meanLocalPsi4Abs: NaN, latticeConstantMeanM: 0, bulkDefect5Count: 0, bulkDefect7Count: 0,
       disclination57Pairs: 0, boundaryExcludedCount: 0, pairCorrelationR_M: [],
@@ -226,7 +228,19 @@ export class MagneticTexturesModuleStore {
   private jobInFlight: string | null = null;
   private reportAnalyses = new Map<string, NonNullable<MagneticTexturesModuleStore["lastAnalysis"]>>();
   private classificationParameters: Readonly<Record<string, unknown>> | null = null;
-  private overrides: ReadonlyArray<Record<string, unknown>> = [];
+  private overrides: readonly TextureTrackCorrection[] = [];
+  private overrideEventIds: readonly string[] = [];
+  private baseTrackRevision: string | null = null;
+  private baseTrackPhasor: TextureReview["phasorConvention"] = "exp_plus_i_omega_t";
+  private baseTrackParameters: Readonly<Record<string, unknown>> = {};
+  private reviewAdapter: AnalysisPersistenceAdapter | null = null;
+  private reviewSource: AnalysisSource | null = null;
+  private savedReview: TextureReview | null = null;
+  private reviewActive = false;
+  private reviewMutation = 0;
+  private reviewWrites: Promise<void> = Promise.resolve();
+  private reviewTimer: ReturnType<typeof setTimeout> | null = null;
+  private reviewFlush: (() => void) | null = null;
   private uiCaptures: readonly PptxUiCaptureAttachmentV2[] = [];
   private lastAnalysis: { operation: TextureAnalysisJobOperationV2; parameters: Readonly<Record<string, unknown>>;
     source: TextureJobSourceSpecV2; referenceSource:TextureJobSourceSpecV2 | null;
@@ -278,7 +292,7 @@ export class MagneticTexturesModuleStore {
     this.lastAnalysis = null;
     this.reportAnalyses.clear();
     this.classificationParameters = null;
-    this.overrides = [];
+    this.resetReview();
     this.uiCaptures = [];
     this.liveFrames.clear();
     this.snapshot = { ...initial.state, ownerSourceId: this.source?.id ?? null,
@@ -287,6 +301,144 @@ export class MagneticTexturesModuleStore {
     this.modeSlicesById = initial.modeSlicesById;
     this.polarMapsById = initial.polarMapsById;
     this.emit();
+  }
+
+  private resetReview(): void {
+    this.flushTrackReviewSave();
+    this.overrides = [];
+    this.overrideEventIds = [];
+    this.baseTrackRevision = null;
+    this.baseTrackPhasor = "exp_plus_i_omega_t";
+    this.baseTrackParameters = {};
+    this.reviewAdapter = null;
+    this.reviewSource = null;
+    this.savedReview = null;
+    this.reviewActive = false;
+    this.reviewMutation += 1;
+  }
+
+  async loadSavedTrackReview(api: ControlRoomApi, adapterOverride?: AnalysisPersistenceAdapter): Promise<void> {
+    const source = this.source;
+    if (!source) return;
+    const generation = this.generation;
+    const mutation = this.reviewMutation;
+    const resolved = adapterOverride ? source : await resolveTextureReviewSource(api, source);
+    if (!resolved || generation !== this.generation || mutation !== this.reviewMutation) return;
+    const adapter = adapterOverride ?? createTextureReviewPersistence(api, resolved);
+    if (!adapter) return;
+    this.reviewAdapter = adapter;
+    this.reviewSource = resolved;
+    let records;
+    try {
+      records = await adapter.listRecords(resolved);
+    } catch (error) {
+      if (!isMissingTextureReview(error)) return;
+      records = [];
+    }
+    if (generation !== this.generation || mutation !== this.reviewMutation) return;
+    this.savedReview = readTextureReview(records, source.id);
+    this.patchState({hasSavedTrackReview:this.savedReview !== null});
+  }
+
+  private captureReview(): TextureReview | null {
+    if (!this.baseTrackRevision) return null;
+    return {baseRevision:this.baseTrackRevision, phasorConvention:this.baseTrackPhasor, baseParameters:this.baseTrackParameters,
+      corrections:[...this.overrides], eventIds:[...this.overrideEventIds],
+      selectedTrackIds:[...this.snapshot.selectedTrackIds], focusedTrackId:this.snapshot.focusedTrackId,
+      frameIndex:this.snapshot.inspectedFrameIndex, followMode:this.snapshot.followMode};
+  }
+
+  private applyReviewSelection(review: Pick<TextureReview, "selectedTrackIds" | "focusedTrackId" | "frameIndex" | "followMode">): void {
+    const ids = new Set(this.snapshot.tracks.map(t=>t.trackId));
+    const selected = review.selectedTrackIds.filter(id=>ids.has(id));
+    const maxIndex = Math.max(0, ...this.snapshot.tracks.flatMap(t=>t.points.map(p=>p.sampleIndex)));
+    this.patchState({selectedTrackIds:selected.length ? selected : this.snapshot.selectedTrackIds,
+      focusedTrackId:review.focusedTrackId && ids.has(review.focusedTrackId) ? review.focusedTrackId : this.snapshot.focusedTrackId,
+      inspectedFrameIndex:Math.min(maxIndex, review.frameIndex), followMode:review.followMode});
+  }
+
+  private flushTrackReviewSave(): void {
+    if (this.reviewTimer !== null) clearTimeout(this.reviewTimer);
+    this.reviewTimer = null;
+    const flush = this.reviewFlush;
+    this.reviewFlush = null;
+    flush?.();
+  }
+
+  private async saveTrackReview(api: ControlRoomApi): Promise<void> {
+    this.flushTrackReviewSave();
+    const source = this.source;
+    const review = this.captureReview();
+    if (!source || !review) return Promise.resolve();
+    const generation = this.generation;
+    const resolved = this.reviewSource ?? await resolveTextureReviewSource(api, source);
+    const adapter = resolved && (this.reviewAdapter ?? createTextureReviewPersistence(api, resolved));
+    if (!resolved || !adapter) throw new Error("Track correction could not be saved. Export the review recipe or select a source with a verified writable folder.");
+    if (generation === this.generation) {
+      this.reviewAdapter = adapter;
+      this.reviewSource = resolved;
+    }
+    const record = textureReviewRecord(resolved, review);
+    const write = this.reviewWrites.catch(() => undefined).then(async () => {
+      await adapter.saveRecord(resolved, record);
+      if (generation === this.generation) {
+        this.savedReview = review;
+        this.reviewActive = true;
+        this.patchState({hasSavedTrackReview:true});
+      }
+    });
+    this.reviewWrites = write;
+    return write;
+  }
+
+  private queueTrackReviewSave(): void {
+    if (!this.reviewActive || !this.reviewAdapter) return;
+    if (this.reviewTimer !== null) clearTimeout(this.reviewTimer);
+    const adapter = this.reviewAdapter;
+    const source = this.reviewSource;
+    const review = this.captureReview();
+    const generation = this.generation;
+    if (!source || !review) return;
+    this.reviewFlush = () => {
+      const record = textureReviewRecord(source, review);
+      const write = this.reviewWrites.catch(() => undefined).then(async () => {
+        await adapter.saveRecord(source, record);
+        if (generation === this.generation) this.savedReview = review;
+      });
+      this.reviewWrites = write;
+      void write.catch(error => {
+        if (generation === this.generation) this.patchState({statusMessage:error instanceof Error ? error.message : "Could not save track selection."});
+      });
+    };
+    this.reviewTimer = setTimeout(() => this.flushTrackReviewSave(), 500);
+  }
+
+  async restoreSavedTrackReview(api: ControlRoomApi): Promise<void> {
+    const review = this.savedReview;
+    if (!review) throw new Error("No saved track review is available.");
+    const generation = this.generation;
+    this.reviewMutation += 1;
+    await this.runAnalysis(api, "track", {...review.baseParameters, overrides:[]}, review.phasorConvention);
+    if (generation !== this.generation) return;
+    if (this.baseTrackRevision !== review.baseRevision) {
+      throw new Error("The source result has changed. Saved corrections were not applied.");
+    }
+    if (review.corrections.length) {
+      await this.runAnalysis(api, "track", {...review.baseParameters, overrides:review.corrections}, review.phasorConvention);
+      if (generation !== this.generation) return;
+    }
+    this.overrides = review.corrections;
+    this.overrideEventIds = review.eventIds;
+    this.reviewActive = true;
+    const links = Object.fromEntries(review.eventIds.map((id, i)=>[id, review.corrections[i].to_track_id]));
+    this.patchState({eventLinkOverrides:links, statusMessage:"Saved track review restored."});
+    this.applyReviewSelection(review);
+  }
+
+  getTrackReviewPythonScript(): string | null {
+    const review = this.reviewActive ? this.captureReview() : this.savedReview ?? this.captureReview();
+    if (!review || !this.source || this.source.kind === "folder-batch") return null;
+    return buildTextureReviewPythonScript(review, this.resolveJobSourceSpec());
   }
 
   getLastAnalysis() {
@@ -314,7 +466,7 @@ export class MagneticTexturesModuleStore {
     this.lastAnalysis = null;
     this.reportAnalyses.clear();
     this.classificationParameters = null;
-    this.overrides = [];
+    this.resetReview();
     this.uiCaptures = [];
     this.liveFrames.clear();
     this.resultId = null;
@@ -367,6 +519,7 @@ export class MagneticTexturesModuleStore {
       inspectedFrameIndex:
         followMode === "follow_live" ? latestIdx : this.snapshot.inspectedFrameIndex,
     });
+    this.queueTrackReviewSave();
     if (analysisContext) {
       this.publishSpatialContext(analysisContext);
     }
@@ -408,6 +561,7 @@ export class MagneticTexturesModuleStore {
       selectedTrackIds: next.length > 0 ? next : [trackId],
       focusedTrackId: trackId,
     });
+    this.queueTrackReviewSave();
     if (analysisContext) {
       this.publishSpatialContext(analysisContext);
     }
@@ -440,6 +594,7 @@ export class MagneticTexturesModuleStore {
           ? "inspect_frame"
           : this.snapshot.followMode,
     });
+    this.queueTrackReviewSave();
     if (analysisContext) {
       this.publishSpatialContext(analysisContext);
     }
@@ -449,21 +604,44 @@ export class MagneticTexturesModuleStore {
     const event = this.snapshot.events.find(e => e.event_id === eventId);
     const from = event?.after_ids[0];
     const sample = this.snapshot.tracks.find(t=>t.trackId === from)?.points.find(p=>p.timeS >= (event?.t_end_s ?? Infinity));
-    if (!from || !sample || sample.sequence == null || !linkedTrackId || !reason.trim()) {
+    if (!this.baseTrackRevision || !from || !sample || sample.sequence == null || !linkedTrackId || !reason.trim()) {
       throw new Error("Select an event with a sequenced outgoing track, a destination, and an explanation.");
     }
-    const next = [...this.overrides, {from_track_id:from, to_track_id:linkedTrackId,
-      from_sequence:sample.sequence, reason:reason.trim(), operator:"control-room"}];
-    await this.runAnalysis(api, "track", {overrides:next});
+    const selection = this.captureReview();
+    const oldIndex = this.overrideEventIds.indexOf(eventId);
+    const correction: TextureTrackCorrection = {from_track_id:from, to_track_id:linkedTrackId,
+      from_sequence:sample.sequence, reason:reason.trim(), operator:"control-room"};
+    const next = [...this.overrides];
+    const eventIds = [...this.overrideEventIds];
+    if (oldIndex < 0) { next.push(correction); eventIds.push(eventId); }
+    else next[oldIndex] = correction;
+    this.reviewMutation += 1;
+    await this.runAnalysis(api, "track", {...this.baseTrackParameters, overrides:next}, this.baseTrackPhasor);
     this.overrides = next;
-    this.patchState({eventLinkOverrides:{...this.snapshot.eventLinkOverrides, [eventId]:linkedTrackId},
+    this.overrideEventIds = eventIds;
+    this.patchState({eventLinkOverrides:Object.fromEntries(eventIds.map((id, i)=>[id, next[i].to_track_id])),
       statusMessage:"Track assignment recomputed with the recorded override."});
+    if (selection) this.applyReviewSelection(selection);
+    await this.saveTrackReview(api);
+  }
+
+  async undoEventOverride(api: ControlRoomApi, eventId?: string): Promise<void> {
+    if (!this.baseTrackRevision) throw new Error("No source-bound track result is available.");
+    const selection = this.captureReview();
+    const keep = this.overrideEventIds.map((id, i)=>({id, correction:this.overrides[i]}))
+      .filter(item=>eventId !== undefined && item.id !== eventId);
+    this.reviewMutation += 1;
+    await this.runAnalysis(api, "track", {...this.baseTrackParameters, overrides:keep.map(item=>item.correction)}, this.baseTrackPhasor);
+    this.overrides = keep.map(item=>item.correction);
+    this.overrideEventIds = keep.map(item=>item.id);
+    this.patchState({eventLinkOverrides:Object.fromEntries(keep.map(item=>[item.id, item.correction.to_track_id])),
+      statusMessage:"Original track assignments restored."});
+    if (selection) this.applyReviewSelection(selection);
+    await this.saveTrackReview(api);
   }
 
   async clearEventOverrides(api: ControlRoomApi): Promise<void> {
-    await this.runAnalysis(api, "track", {overrides:[]});
-    this.overrides = [];
-    this.patchState({eventLinkOverrides:{}, statusMessage:"Original track assignments restored."});
+    await this.undoEventOverride(api);
   }
 
   selectMode(modeId: string, analysisContext?: AnalysisContextStore): void {
@@ -730,17 +908,21 @@ export class MagneticTexturesModuleStore {
   }
 
   async runAnalysis(api: ControlRoomApi, operation: TextureAnalysisJobOperationV2,
-      parameters: Readonly<Record<string, unknown>> = {}): Promise<void> {
+      parameters: Readonly<Record<string, unknown>> = {},
+      phasorOverride?: TextureReview["phasorConvention"]): Promise<void> {
     if (this.source?.kind === "folder-batch") return this.runBatchAnalysis(api, this.source, operation, parameters);
     const source = this.resolveJobSourceSpec();
     const generation = this.generation;
     const cfg = this.snapshot.classifierConfig;
+    const phasor = phasorOverride ?? (cfg.phasorConvention === "exp_minus_i_omega_t" ? "exp_minus_i_omega_t" : "exp_plus_i_omega_t");
     const classifierConfig = {center_mode:cfg.centerMode, ...(cfg.centerMode === "manual" ? {center_xy_m:cfg.manualCenterXyM} : {}),
       r_min_m:cfg.rMinM,r_max_m:cfg.rMaxM,m_max:cfg.mMax,n_r:cfg.nR,n_phi:cfg.nPhi,
       projection:cfg.projection,purity_threshold:cfg.purityThreshold,standing_asymmetry_threshold:cfg.standingAsymmetryThreshold,
       radial_node_noise_rel:cfg.radialNodeNoiseRel};
-    const effective: Readonly<Record<string, unknown>> = { ...(this.overrides.length ? {overrides:this.overrides} : {}),
+    const merged: Record<string, unknown> = { ...(this.overrides.length ? {overrides:this.overrides} : {}),
       ...parameters, ...(operation === "classify_modes" ? {classifier_config:classifierConfig} : {}) };
+    if (Array.isArray(merged.overrides) && merged.overrides.length === 0) delete merged.overrides;
+    const effective: Readonly<Record<string, unknown>> = merged;
     const support = effective.support && typeof effective.support === "object" && !Array.isArray(effective.support)
       ? effective.support as Readonly<Record<string, unknown>> : null;
     const objectId = typeof effective.object_id === "string" ? effective.object_id : null;
@@ -765,7 +947,7 @@ export class MagneticTexturesModuleStore {
       const job = await api.analysis.textures.submitJob({
         source, operation, parameters:effective, object_id:objectId, support, reference_source:referenceSource,
         analysis_device:effective.analysis_device === "gpu" ? "gpu" : effective.analysis_device === "auto" ? "auto" : "cpu",
-        phasor_convention: this.snapshot.classifierConfig.phasorConvention === "exp_minus_i_omega_t" ? "exp_minus_i_omega_t" : "exp_plus_i_omega_t",
+        phasor_convention: phasor,
       });
       let resultId = job.result_id ?? null;
       let status: string = job.status;
@@ -813,6 +995,11 @@ export class MagneticTexturesModuleStore {
       } while (cursor && generation === this.generation);
       if (generation !== this.generation) return;
       this.resultId = resultId;
+      if (operation === "track" && !Array.isArray(effective.overrides)) {
+        this.baseTrackRevision = manifest.revision;
+        this.baseTrackPhasor = phasor;
+        this.baseTrackParameters = Object.fromEntries(Object.entries(effective).filter(([key])=>key !== "overrides"));
+      }
       this.lastAnalysis = {operation, parameters:effective, source, referenceSource, objectId, support};
       this.reportAnalyses.set(resultId, this.lastAnalysis);
       this.applyManifest(manifest, samples, events, operation, metadata);

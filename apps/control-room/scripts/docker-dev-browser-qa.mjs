@@ -382,6 +382,12 @@ async function runMagneticTexturesBrowserQa(page, session) {
   if (!objectId || !sourcePath.startsWith("/") || sourcePath.split("/").includes("..")) {
     throw new Error("Magnetic Textures QA requires an object ID and a safe absolute trajectory path.");
   }
+  const solutionBefore = await currentSessionRunIdentity(page);
+  if (solutionBefore.session_id !== session.session_id || solutionBefore.session_epoch !== session.session_epoch ||
+      solutionBefore.request_scope_epoch !== session.request_scope_epoch) {
+    throw new Error("The active solution does not match the selected session.");
+  }
+  let capturedBytes = 0;
   const oldTabs = await page.locator('[data-tab-kind="analyze"]').evaluateAll(tabs => tabs.map(t=>t.dataset.analyzeTabId));
   const newTab = page.getByRole("button", {name:"New Analyze Studio tab"});
   if (await newTab.isVisible()) await newTab.click();
@@ -404,9 +410,28 @@ async function runMagneticTexturesBrowserQa(page, session) {
     await locator.waitFor({state:"visible", timeout});
     const png = await locator.screenshot({type:"png",timeout});
     if (png.length < 24 || !png.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])) ||
-        png.length > maxCanvasScreenshotBytes) throw new Error(label + ": invalid or oversized PNG.");
+        png.length > maxCanvasScreenshotBytes || capturedBytes + png.length > 3 * maxCanvasScreenshotBytes) {
+      throw new Error(label + ": invalid or oversized PNG.");
+    }
+    capturedBytes += png.length;
     return {image_proof:true,media_type:"image/png",width:png.readUInt32BE(16),height:png.readUInt32BE(20),
-      byte_length:png.length,png_base64:png.toString("base64")};
+      byte_length:png.length,sha256:createHash("sha256").update(png).digest("hex"),png_base64:png.toString("base64")};
+  };
+  const originalViewport = page.viewportSize();
+  const originalTheme = await page.evaluate(() => document.documentElement.dataset.theme);
+  const textureJobPath = "/v2/analysis/textures/jobs";
+  let jobRequests = 0;
+  let probe = null;
+  const observeJob = request => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === textureJobPath) jobRequests++;
+  };
+  page.on("request", observeJob);
+  const setTheme = async theme => {
+    const current = await page.evaluate(() => document.documentElement.dataset.theme);
+    if (current === theme) return;
+    if (!["light","dark"].includes(theme)) throw new Error("Cannot restore an unrecognized theme.");
+    await page.keyboard.press("Control+Shift+T");
+    await page.waitForFunction(value => document.documentElement.dataset.theme === value, theme, {timeout:5000});
   };
   let subscriptionStarted = false;
   try {
@@ -430,11 +455,22 @@ async function runMagneticTexturesBrowserQa(page, session) {
       return waitForTracks(false);
     };
     const live = await startMeasured();
+    if (jobRequests !== 0) throw new Error("Live monitoring unexpectedly submitted an analysis job.");
     const chart = page.getByTestId("magtex-core-chart").locator("canvas").first();
     const liveChart = await capture(chart, "live 2D texture chart");
     await selectSessionTab(page, session);
     const liveCanvas = await assertCanvas(page, "magnetic live viewport");
     const liveViewport = await capture(page.locator(".fm-viewport-3d canvas").first(), "live 3D viewport");
+    // Observe the actual canvas context across workspace navigation and domain changes.
+    probe = await page.evaluateHandle(() => {
+      const canvas = document.querySelector(".fm-viewport-3d canvas");
+      const context = canvas?.getContext("webgl2") ?? canvas?.getContext("webgl");
+      if (!canvas || !context || context.isContextLost()) throw new Error("No live WebGL context to observe.");
+      const state = {canvas, context, losses:0, onLost:null};
+      state.onLost = () => { state.losses++; };
+      canvas.addEventListener("webglcontextlost", state.onLost);
+      return state;
+    });
     await analyzeTab.click({timeout});
     await page.getByTestId("magnetic-textures-workspace").waitFor({state:"visible",timeout});
     await page.getByText("Open a trajectory",{exact:true}).click();
@@ -444,16 +480,131 @@ async function runMagneticTexturesBrowserQa(page, session) {
     await page.getByRole("button",{name:"Load tracks",exact:true}).click({timeout});
     const replay = await waitForTracks(true);
     const replayChart = await capture(page.getByTestId("magtex-core-chart").locator("canvas").first(), "replay 2D texture chart");
+    const replayJobs = jobRequests;
+    if (replayJobs !== 1) throw new Error("Replay must submit exactly one track analysis job.");
+    const interactions = {};
+    const choices = page.locator('section[aria-label="Track and quantum number filter"] label.fm-magtex-choice-card');
+    const focusedTrack = async () => {
+      const cell = page.locator('section[aria-label="Focused track frame samples"] tbody tr th[scope="row"]').first();
+      return await cell.isVisible() ? (await cell.textContent())?.trim() ?? null : null;
+    };
+    const trackLabel = async choice => {
+      const text = await choice.locator(".fm-magtex-mono").first().textContent();
+      return text?.trim().replace(/^\[[^\]]+\]\s*/, "") ?? "";
+    };
+    const choose = async (choice, keyboard) => {
+      const label = await trackLabel(choice);
+      const checkbox = choice.getByRole("checkbox");
+      if (keyboard) { await checkbox.focus(); await page.keyboard.press("Space"); }
+      else await choice.click({timeout});
+      await page.waitForFunction(id => {
+        const row = document.querySelector('section[aria-label="Focused track frame samples"] tbody tr th[scope="row"]');
+        return row?.textContent?.trim() === id;
+      }, label, {timeout});
+      const observed = await focusedTrack();
+      // Restore the selection state while retaining focus on the observed track.
+      if (keyboard) { await checkbox.focus(); await page.keyboard.press("Space"); }
+      else await choice.click({timeout});
+      return observed;
+    };
+    if (await choices.count() >= 2 && await choices.nth(1).isVisible()) {
+      const first = await choose(choices.nth(0), true);
+      const second = await choose(choices.nth(1), false);
+      if (!first || !second || first === second) throw new Error("Keyboard and pointer did not select distinct measured tracks.");
+      interactions.track_selection = {state:"passed",keyboard_track:first,pointer_track:second};
+    } else {
+      interactions.track_selection = {state:"unavailable",reason:"The replay does not expose two visible tracks."};
+    }
+    const slider = page.getByLabel("Inspect trajectory frame index",{exact:true});
+    const rows = page.locator('section[aria-label="Focused track frame samples"] tbody tr[tabindex="0"]');
+    if (await slider.isVisible() && Number(await slider.getAttribute("max")) > 0 && await rows.count() >= 2) {
+      await slider.focus();
+      await page.keyboard.press("Home");
+      const home = Number(await slider.inputValue());
+      const target = rows.nth(1);
+      const cells = target.locator("td");
+      const frame = Number((await cells.nth(0).textContent())?.replace("#",""));
+      const timeText = (await cells.nth(1).textContent())?.trim() ?? "";
+      await target.focus();
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(index => Number(document.querySelector("#magtex-frame-slider")?.value) === index, frame, {timeout});
+      const frameLabel = (await page.locator('label[for="magtex-frame-slider"]').textContent()) ?? "";
+      const labelTime = Number(frameLabel.match(/\(([-+\d.eE]+) ns\)/)?.[1]);
+      if (home !== 0 || !Number.isSafeInteger(frame) || !timeText || !Number.isFinite(Number(timeText)) ||
+          !Number.isFinite(labelTime) || Math.abs(labelTime - Number(timeText)) > 0.006 ||
+          await target.getAttribute("data-selected") !== "true") throw new Error("Frame keyboard selection did not match the measured row.");
+      interactions.time_selection = {state:"passed",home_frame:home,selected_frame:frame,display_time_ns:timeText,
+        slider_time_ns:labelTime};
+    } else {
+      interactions.time_selection = {state:"unavailable",reason:"No visible multi-frame track or playback slider."};
+    }
+    const layouts = [];
+    for (const [width,height] of [[1440,900],[1280,800],[900,800]]) {
+      await page.setViewportSize({width,height});
+      for (const theme of ["light","dark"]) {
+        await setTheme(theme);
+        const workspace = page.getByTestId("magnetic-textures-workspace");
+        await workspace.waitFor({state:"visible",timeout});
+        const geometry = await workspace.evaluate(node => {
+          const rect = node.getBoundingClientRect();
+          const canvas = node.querySelector('[data-testid="magtex-core-chart"] canvas');
+          const chart = canvas?.getBoundingClientRect();
+          return {width:rect.width,height:rect.height,client_width:node.clientWidth,scroll_width:node.scrollWidth,
+            chart_width:chart?.width ?? 0,chart_height:chart?.height ?? 0,theme:document.documentElement.dataset.theme};
+        });
+        if (geometry.theme !== theme || geometry.width <= 0 || geometry.height <= 0 ||
+            geometry.chart_width <= 0 || geometry.chart_height <= 0 ||
+            await summary.getAttribute("data-result-id") !== replay.resultId) {
+          throw new Error("The measured replay was not visible and unchanged at " + width + "x" + height + " " + theme);
+        }
+        layouts.push({viewport_width:width,viewport_height:height,...geometry});
+      }
+    }
+    const coreTab = page.getByTestId("magtex-domain-tab-core");
+    const latticeTab = page.getByTestId("magtex-domain-tab-lattice");
+    let switches = 0;
+    for (let i=0; i<30; i++) {
+      const tab = i % 2 === 0 ? latticeTab : coreTab;
+      if (i % 2 === 0) { await tab.focus(); await page.keyboard.press("Enter"); }
+      else await tab.click({timeout});
+      if (await tab.getAttribute("aria-selected") !== "true") throw new Error("Domain switch did not activate.");
+      switches++;
+    }
+    if (jobRequests !== replayJobs || await summary.getAttribute("data-result-id") !== replay.resultId) {
+      throw new Error("Domain navigation changed the result or submitted another analysis job.");
+    }
+    await selectSessionTab(page,session);
+    const canvasAfter = await assertCanvas(page,"magnetic viewport after domain switches");
+    const webgl = await probe.evaluate(state => ({
+      context_loss_events:state.losses,old_context_lost:state.context.isContextLost(),
+      same_canvas:state.canvas === document.querySelector(".fm-viewport-3d canvas"),
+    }));
+    if (webgl.context_loss_events || webgl.old_context_lost) throw new Error("WebGL context was lost during navigation.");
+    await analyzeTab.click({timeout});
+    await page.getByTestId("magnetic-textures-workspace").waitFor({state:"visible",timeout});
     const resumed = await startMeasured();
     await stop.click({timeout});
     subscriptionStarted = false;
+    if (jobRequests !== replayJobs) throw new Error("Returning to live monitoring submitted another analysis job.");
     const sessionAfter = await sessionIdentity(page);
-    const unchanged = JSON.stringify(sessionAfter) === JSON.stringify(session);
-    if (!unchanged) throw new Error("Magnetic Textures QA changed the active session identity.");
+    const solutionAfter = await currentSessionRunIdentity(page);
+    const unchanged = JSON.stringify(sessionAfter) === JSON.stringify(session) &&
+      JSON.stringify(solutionAfter) === JSON.stringify(solutionBefore);
+    if (!unchanged) throw new Error("Magnetic Textures QA changed the active session or solution identity.");
     return {object_id:objectId,source_path:sourcePath,live_core_count:live.count,replay_core_count:replay.count,
-      result_id:replay.resultId,returned_live_core_count:resumed.count,session_unchanged:unchanged,
-      live_canvas:liveCanvas,live_chart:liveChart,live_viewport:liveViewport,replay_chart:replayChart};
+      result_id:replay.resultId,run_id:solutionBefore.run_id,returned_live_core_count:resumed.count,session_unchanged:unchanged,
+      live_canvas:liveCanvas,live_chart:liveChart,live_viewport:liveViewport,replay_chart:replayChart,
+      interactions,layouts,domain_switches:switches,additional_analysis_jobs:jobRequests - replayJobs,
+      webgl_after:canvasAfter,webgl_continuity:webgl,
+      ...(webgl.same_canvas ? {} : {webgl_continuity_note:"Canvas was replaced; continuous identity could not be verified."})};
   } finally {
+    page.off("request", observeJob);
+    if (probe) {
+      await probe.evaluate(state => state.canvas.removeEventListener("webglcontextlost",state.onLost)).catch(()=>{});
+      await probe.dispose().catch(()=>{});
+    }
+    if (originalViewport) await page.setViewportSize(originalViewport).catch(()=>{});
+    if (["light","dark"].includes(originalTheme)) await setTheme(originalTheme).catch(()=>{});
     if (subscriptionStarted) {
       await analyzeTab.click({timeout}).catch(()=>undefined);
       await page.getByRole("button",{name:"Stop live",exact:true}).click({timeout}).catch(()=>undefined);

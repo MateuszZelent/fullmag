@@ -113,6 +113,9 @@ export function MagneticTexturesSyncController(): JSX.Element | null {
       void magneticTexturesStore.stopLive(kernel.api).catch(() => undefined);
     }
     magneticTexturesStore.syncSourceOwner(activeSource, analysisContext);
+    if (kernel?.api && activeSource) {
+      void magneticTexturesStore.loadSavedTrackReview(kernel.api);
+    }
     magneticTexturesStore.publishSpatialContext(analysisContext);
   }, [activeSource, analysisContext, kernel?.api]);
 

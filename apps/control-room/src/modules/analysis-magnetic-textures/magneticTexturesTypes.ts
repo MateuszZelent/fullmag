@@ -279,6 +279,7 @@ export interface MagneticTexturesModuleState {
   readonly tracks: readonly MagneticTextureTrackSeries[];
   readonly events: readonly TextureEventWireV2[];
   readonly eventLinkOverrides: Readonly<Record<string, string>>;
+  readonly hasSavedTrackReview: boolean;
   readonly lattice: MagneticLatticeSnapshot;
   readonly waveguide: WaveguideScatteringSnapshot;
   readonly polarMap: PolarUnwrappedMap | null;
