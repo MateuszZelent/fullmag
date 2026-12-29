@@ -513,6 +513,7 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "interactive_runtime_host::tests::unrelated_command_cannot_clear_pending_stage_interrupt",
             "interactive_runtime_host::tests::fixed_fem_defers_only_pause_to_the_step_callback",
             "orchestrator::llg_pause::tests::fixed_fem_pause_keeps_the_authored_stage",
+            "orchestrator::tests::fixed_fem_resume_warns_only_for_a_held_demag_field",
             "step_utils::tests::frozen_spins_replan_keeps_the_paused_fem_field_and_duration",
             "dev_smoke::tests::parse_fmmt_header_accepts_complete_v3_geometry",
             "dev_smoke::tests::parse_fmmt_header_rejects_malformed_v3_headers_and_lengths",

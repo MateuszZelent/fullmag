@@ -23353,6 +23353,45 @@ mod tests {
     }
 
     #[test]
+    fn fixed_fem_resume_warns_only_for_a_held_demag_field() {
+        let warning_count = |engine: &str, origin, interval| {
+            let mut plan = tiny_shared_domain_fem_plan();
+            let BackendPlanIR::Fem(fem) = &mut plan else {
+                unreachable!()
+            };
+            fem.fe_order = 2;
+            fem.initial_magnetization = vec![[1., 0., 0.]; 20];
+            fem.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+            fem.time_stage.start_time_s = 140.5e-12;
+            fem.time_stage.output_origin_time_s = origin;
+            fem.field_refresh = Some(fullmag_ir::FieldRefreshPolicyIR {
+                demag_interval_s: interval,
+            });
+            let accelerator = if engine == "fem_cpu_native" {
+                "cpu"
+            } else {
+                "gpu"
+            };
+            let runtime = fullmag_runner::RuntimeEngineInfo {
+                backend_family: "fem".into(),
+                engine_id: engine.into(),
+                engine_label: engine.into(),
+                accelerator: accelerator.into(),
+            };
+            crate::diagnostics::diagnose_initial_backend_plan(&plan, &runtime)
+                .unwrap()
+                .warnings
+                .iter()
+                .filter(|message| message.contains("demag_interval_s"))
+                .count()
+        };
+        assert_eq!(warning_count("fem_cpu_native", None, Some(5e-12)), 0);
+        assert_eq!(warning_count("fem_cpu_native", Some(0.), None), 0);
+        assert_eq!(warning_count("fem_cpu_native", Some(0.), Some(5e-12)), 1);
+        assert_eq!(warning_count("fem_native_gpu", Some(0.), Some(5e-12)), 0);
+    }
+
+    #[test]
     fn initial_p2_live_display_uses_only_the_vertex_trace_without_changing_the_restart() {
         let mut plan = tiny_shared_domain_fem_plan();
         let BackendPlanIR::Fem(fem) = &mut plan else { unreachable!() };

@@ -330,8 +330,10 @@ skip and loss of the owner can still interrupt a step. An interactive
 When the user changes Frozen Spins at the pause, update only the selection,
 constraints and source state revision in the interrupted problem. Keep
 the other stage inputs. If the CPU holds the demagnetizing field between
-updates, it computes a fresh field on resume. This can change the next
-update time within the requested interval.
+updates, it computes a fresh field on resume. This restarts
+`demag_interval_s` at the resume time and can change the trajectory.
+The CLI warns on each such resume. This is a logical resume. To avoid
+restarting the interval, use fresh fields from the start of the run.
 
 The CLI keeps the original sampling origin in the execution plan when
 it rebuilds the stage from the accepted magnetization. The segment start
@@ -1164,6 +1166,8 @@ increment, while each relaxation must independently hold a strict certificate.
 | `crates/fullmag-ir/src/validation.rs` | `validate_adaptive_timestep` | Reject invalid adaptive settings and incompatible integrators. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `PausedLlg` | Zachowanie etapu i planu wraz z tożsamością właściwego solvera podczas pauzy. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `PausedFixedFem` | Preserve the active fixed-step FEM stage and its sampling origin. |
+| `crates/fullmag-cli/src/diagnostics.rs` | `diagnose_initial_backend_plan` | Warn when a fixed-step CPU resume restarts a held field interval. |
+| `crates/fullmag-cli/src/orchestrator.rs` | `fixed_fem_resume_warns_only_for_a_held_demag_field` | Check the warning on resume and its absence for fresh fields and uninterrupted stages. |
 | `crates/fullmag-cli/src/interactive_runtime_host.rs` | `RunningInterruptSignals` | Separate pause at an accepted step from cancellation inside a step. |
 | `crates/fullmag-cli/src/interactive_runtime_host.rs` | `fixed_fem_defers_only_pause_to_the_step_callback` | Check pause, stop, close and skip requests. |
 | `crates/fullmag-cli/src/step_utils.rs` | `frozen_spins_replan_keeps_the_paused_fem_field_and_duration` | Check a constraint edit during a pause. |

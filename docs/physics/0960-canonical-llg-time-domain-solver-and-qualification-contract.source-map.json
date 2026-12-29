@@ -246,6 +246,12 @@
   },
   "sources": [
     {
+      "id": "paused-fixed-fem-held-field",
+      "path": "crates/fullmag-cli/src/diagnostics.rs",
+      "symbol": "diagnose_initial_backend_plan",
+      "responsibility": "Warn when a resumed CPU stage recalculates a held demagnetizing field."
+    },
+    {
       "id": "paused-fixed-fem",
       "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
       "symbol": "PausedFixedFem",
@@ -422,6 +428,11 @@
       "path": "crates/fullmag-runner/src/interactive_runtime.rs",
       "symbol": "paused_fdm_resume_after_rejected_proposal",
       "scope": "Compare FDM CPU and CUDA resumption with an uninterrupted RK45 trajectory after a rejection."
+    },
+    {
+      "path": "crates/fullmag-cli/src/orchestrator.rs",
+      "symbol": "fixed_fem_resume_warns_only_for_a_held_demag_field",
+      "scope": "Check the warning for a resumed fixed CPU stage with a demagnetizing field interval."
     },
     {
       "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
