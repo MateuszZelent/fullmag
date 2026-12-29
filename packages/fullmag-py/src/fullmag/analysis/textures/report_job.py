@@ -35,9 +35,9 @@ def _number(value: Any, scale: float = 1.0) -> str:
 def _plot(samples, modes, palette):
     figure, _ = ppt._require_matplotlib()
     fig = figure(figsize=(10.2, 4.4), constrained_layout=True)
-    ax = fig.subplots()
-    ppt._style_ax(ax, palette)
     if modes:
+        ax = fig.subplots()
+        ppt._style_ax(ax, palette)
         ax.bar([str(m["mode_id"]) for m in modes],
                [float(m["frequency_hz"]) * 1e-9 for m in modes], color=palette.mpl_accent1)
         ax.set_ylabel("Frequency (GHz)")
@@ -45,20 +45,32 @@ def _plot(samples, modes, palette):
     else:
         def key(point):
             return point["track_id"], point.get("segment_id", "")
-        for (track_id, segment), points in itertools.groupby(sorted(samples, key=key), key=key):
+        axes = fig.subplots(1, 2, sharex=True)
+        end = max(abs(float(s["source_time_s"])) for s in samples)
+        scale, unit = ((1e15, "fs") if end < 1e-12 else
+                       (1e12, "ps") if end < 1e-9 else (1e9, "ns"))
+        track_ids = sorted({s["track_id"] for s in samples})
+        numbers = {tid: i for i, tid in enumerate(track_ids)}
+        labelled = set()
+        for ax, name in zip(axes, ("u", "v")):
+            ppt._style_ax(ax, palette)
+            ax.set_xlabel(f"Time ({unit})")
+            ax.set_ylabel(f"Unwrapped {name} (nm)")
+            ax.ticklabel_format(axis="y", useOffset=False)
+        for (track_id, _), points in itertools.groupby(sorted(samples, key=key), key=key):
             rows = sorted(points, key=lambda p: p["source_time_s"])
             # Never join samples across an explicit gap or a segment boundary.
             for _, group in itertools.groupby(enumerate(rows), lambda pair: pair[1].get("sequence", pair[0]) - pair[0]):
                 part = [s for _, s in group]
-                ts = [s["source_time_s"] * 1e9 for s in part]
-                for index, name in enumerate(("u", "v")):
-                    ax.plot(ts, [s["unwrapped_m"][index] * 1e9 for s in part],
-                            marker=".", linewidth=1.5, linestyle="--" if index else "-",
-                            label=f"{track_id} {segment} · {name}")
-        ax.set_xlabel("Time (ns)")
-        ax.set_ylabel("Unwrapped position (nm)")
-        if 0 < len(ax.lines) <= 8:
-            ax.legend(fontsize=8, loc="best")
+                ts = [s["source_time_s"] * scale for s in part]
+                index = numbers[track_id]
+                for coord, ax in enumerate(axes):
+                    ax.plot(ts, [s["unwrapped_m"][coord] * 1e9 for s in part],
+                            marker=".", linewidth=1.5, color=f"C{index % 10}",
+                            label=f"Track {index + 1}" if track_id not in labelled else None)
+                labelled.add(track_id)
+        if 0 < len(track_ids) <= 8:
+            axes[0].legend(fontsize=9, loc="best")
     return ppt._finalize_png(fig, palette, 160)
 
 
@@ -120,6 +132,135 @@ def _domain_plots(summary, palette):
             yield label, slot, ppt._finalize_png(fig, palette, 160)
 
 
+_PREVIEW_VERSION = "fullmag.texture_report_preview.v1"
+_SUPPORT_KEYS = ("object_id", "plane", "slice_mode", "slice_coordinate_m", "layer_index",
+                 "u_axis", "v_axis", "normal", "discretization", "method_id",
+                 "periodic_axes", "roi_bounds_m")
+_SERIES = {
+    "s_m": ("Along guide", "s", "m"),
+    "u_m": ("Across guide", "s", "m"),
+    "transmission_power": ("Transmission power", "Hz", "1"),
+    "reflection_power": ("Reflection power", "Hz", "1"),
+    "relative_phase_shift_rad": ("Relative phase", "Hz", "rad"),
+}
+
+
+def _qualified_source(manifest):
+    source, support = manifest.get("source") or {}, manifest.get("support") or {}
+    digest = source.get("content_sha256", "")
+    return (isinstance(digest, str) and len(digest) == 64
+            and all(c in "0123456789abcdefABCDEF" for c in digest)
+            and all(isinstance(source.get(k), str) and source[k].strip()
+                    for k in ("source_id", "source_kind"))
+            and all(isinstance(support.get(k), str) and support[k].strip()
+                    for k in ("object_id", "discretization", "method_id"))
+            and all(k in support for k in _SUPPORT_KEYS))
+
+
+def _compatible_sources(primary, other):
+    if not _qualified_source(primary) or not _qualified_source(other):
+        return False
+    a, b = primary["source"], other["source"]
+    if any(a.get(k) != b.get(k) for k in ("source_kind", "stage_id", "dataset_id")):
+        return False
+    same_content = a["content_sha256"].lower() == b["content_sha256"].lower()
+    named_dataset = all(isinstance(a.get(k), str) and a[k].strip() for k in ("stage_id", "dataset_id"))
+    return (same_content or named_dataset) and primary["support"] == other["support"]
+
+
+def _preview(manifest):
+    preview = manifest.get("report_preview") or {}
+    digest = preview.get("settings_sha256", "")
+    if (preview.get("schema_version") != _PREVIEW_VERSION or not isinstance(digest, str)
+            or len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest)):
+        raise ValueError("Comparison requires a bounded measurement preview and settings fingerprint")
+    for key, limit, methods in (("tracks", 128, ("none", "uniform_record_index")),
+                                ("modes", 64, ("none", "prefix"))):
+        group = preview.get(key) or {}
+        items, count, sampling = group.get("items"), group.get("original_count"), group.get("sampling")
+        if (not isinstance(items, list) or type(count) is not int or count < len(items)
+                or len(items) > limit or sampling not in methods
+                or (count > limit and sampling == "none")):
+            raise ValueError("Invalid comparison preview bounds or sampling")
+    series, metrics = preview.get("series"), preview.get("metrics")
+    if not isinstance(series, list) or len(series) > len(_SERIES) or not isinstance(metrics, list) or len(metrics) > 16:
+        raise ValueError("Invalid comparison preview observables")
+    seen = set()
+    for entry in series:
+        key = entry.get("key")
+        if key not in _SERIES or key in seen or (entry.get("label"), entry.get("x_unit"), entry.get("y_unit")) != _SERIES[key]:
+            raise ValueError("Incompatible comparison observable or units")
+        seen.add(key)
+        points, count, sampling = entry.get("points"), entry.get("original_count"), entry.get("sampling")
+        if (not isinstance(points, list) or len(points) > 128 or type(count) is not int
+                or count < len(points) or sampling not in ("none", "uniform_record_index")
+                or (count > 128 and sampling == "none")):
+            raise ValueError("Invalid comparison series bounds or sampling")
+    return preview
+
+
+def _comparison_keys(preview):
+    keys = {("series", s["key"]) for s in preview["series"] if s["points"]}
+    keys.update(("metric", m["key"], m["unit"]) for m in preview["metrics"])
+    for kind in ("tracks", "modes"):
+        if preview[kind]["items"]:
+            keys.add((kind,))
+    return keys
+
+
+def _comparison_plots(manifests, previews, palette):
+    """Plot independent observations without assuming track or mode identity across runs."""
+    figure, _ = ppt._require_matplotlib()
+    def axes():
+        fig = figure(figsize=(10.2, 4.4), constrained_layout=True)
+        ax = fig.subplots()
+        ppt._style_ax(ax, palette)
+        return fig, ax
+    def label(manifest, group):
+        return f"{manifest['result_id']} ({group['sampling']}, {len(group['items'])}/{group['original_count']})"
+    def finite(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+    if all(p["tracks"]["items"] for p in previews):
+        fig, ax = axes()
+        for manifest, preview in zip(manifests, previews):
+            group = preview["tracks"]
+            rows = group["items"]
+            ts = [r["time_s"] * 1e9 for r in rows]
+            color = ax.scatter(ts, [r["unwrapped_m"][0] * 1e9 for r in rows], marker="o",
+                               label=label(manifest, group) + " · u")
+            ax.scatter(ts, [r["unwrapped_m"][1] * 1e9 for r in rows], marker="x",
+                       color=color.get_facecolor()[0], label=label(manifest, group) + " · v")
+        ax.set(xlabel="Time (ns)", ylabel="Unwrapped position (nm)")
+        ax.legend(fontsize=7, loc="best")
+        yield "Trajectory comparison", "comparison_trajectory", ppt._finalize_png(fig, palette, 160)
+    if all(p["modes"]["items"] for p in previews):
+        fig, ax = axes()
+        for manifest, preview in zip(manifests, previews):
+            group = preview["modes"]
+            rows = group["items"]
+            ax.scatter([r["frequency_hz"] * 1e-9 for r in rows], [r["m"] for r in rows],
+                       label=label(manifest, group))
+        ax.set(xlabel="Frequency (GHz)", ylabel="Azimuthal index m")
+        ax.legend(fontsize=7, loc="best")
+        yield "Mode comparison", "comparison_modes", ppt._finalize_png(fig, palette, 160)
+    by_key = [{s["key"]: s for s in p["series"]} for p in previews]
+    for key in _SERIES:
+        if not all(key in group and group[key]["points"] for group in by_key):
+            continue
+        heading, x_unit, y_unit = _SERIES[key]
+        fig, ax = axes()
+        for manifest, group in zip(manifests, by_key):
+            series = group[key]
+            points = [p for p in series["points"] if finite(p.get("x")) and finite(p.get("y"))]
+            ax.scatter([p["x"] for p in points], [p["y"] for p in points],
+                       label=f"{manifest['result_id']} ({series['sampling']}, {len(points)}/{series['original_count']})")
+        ax.set(xlabel=f"{'Time' if x_unit == 's' else 'Frequency'} ({x_unit})",
+               ylabel=f"{heading} ({y_unit})")
+        ax.legend(fontsize=7, loc="best")
+        yield heading + " comparison", "comparison_" + key, ppt._finalize_png(fig, palette, 160)
+
+
 def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
     """Export a completed worker payload or materialized API result without guessing missing data."""
     manifest = spec.get("manifest") or {}
@@ -140,18 +281,33 @@ def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("Requested modes are absent from this result")
     comparisons = spec.get("comparison_results") or []
     comparands = []
+    previews = []
     observed = {identity}
+    if comparisons:
+        if (len(comparisons) > 16 or not _qualified_source(manifest)
+                or completeness.get("is_complete") is not True):
+            raise ValueError("Comparison requires qualified source and measurement support")
+        previews.append(_preview({**manifest, "report_preview": spec.get("report_preview")}))
     for ref in comparisons:
         ref_id = ref.get("result_id")
-        if not ref_id or ref_id in observed or ref.get("completeness", {}).get("is_complete") is not True:
+        if not ref_id or ref_id in observed or (ref.get("completeness") or {}).get("is_complete") is not True:
             raise ValueError("Comparison requires distinct, completed result IDs")
-        if ref.get("operation") != manifest.get("operation") or ref.get("algorithm_version") != manifest.get("algorithm_version"):
+        if (not manifest.get("operation") or not manifest.get("algorithm_version")
+                or ref.get("operation") != manifest.get("operation")
+                or ref.get("algorithm_version") != manifest.get("algorithm_version")):
             raise ValueError("Comparison requires the same operation and algorithm")
-        for key in ("plane", "normal", "u_axis", "v_axis", "periodic_axes", "method_id"):
-            if (ref.get("support") or {}).get(key) != (manifest.get("support") or {}).get(key):
-                raise ValueError(f"Incompatible measurement support for comparison: {key}")
+        if not _compatible_sources(manifest, ref):
+            raise ValueError("Incompatible source kind or measurement support for comparison")
+        preview = _preview(ref)
+        if preview["settings_sha256"] != previews[0]["settings_sha256"]:
+            raise ValueError("Comparison requires matching analysis settings")
+        if not (_comparison_keys(previews[0]) & _comparison_keys(preview)):
+            raise ValueError("Comparison has no shared measured observable")
+        previews.append(preview)
         observed.add(ref_id)
         comparands.append(ref)
+    if comparands and not set.intersection(*(_comparison_keys(p) for p in previews)):
+        raise ValueError("Selected results have no common measured observable")
     sections = {_SECTIONS.get(s, s) for s in (spec.get("include_sections") or ppt.ALL_SECTIONS_ORDERED)}
     if not sections.issubset(ppt.ALL_SECTIONS_ORDERED):
         raise ValueError("Unknown report section")
@@ -178,8 +334,16 @@ def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
             "cache_key": manifest.get("cache_key"), "algorithm_version": manifest.get("algorithm_version"),
             "provenance": provenance, "python_script": provenance.get("python_script"),
             "comparison_sources": [{"result_id": m["result_id"], "source": m["source"]} for m in comparands],
+            "comparison_sampling": [
+                {"result_id": m["result_id"], "settings_sha256": p["settings_sha256"],
+                 "tracks": {k: p["tracks"][k] for k in ("original_count", "sampling")},
+                 "modes": {k: p["modes"][k] for k in ("original_count", "sampling")},
+                 "series": [{k: s[k] for k in ("key", "original_count", "sampling")} for s in p["series"]]}
+                for m, p in zip([manifest, *comparands], previews)
+            ],
             "protocol": summary.get("protocol_provenance"),
             "selected_mode_ids": sorted(selected), "completeness": completeness, "plot_provenance": [],
+            "trajectory_track_order": sorted({s["track_id"] for s in samples}),
         }
         slides.append(page)
         return page
@@ -222,12 +386,14 @@ def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
                   [f"{k}    {v}" for k, v in inv.items() if v is not None][:12])
         elif samples:
             first = {}
-            for point in samples:
+            for point in sorted(samples, key=lambda s: (s["track_id"], s["source_time_s"])):
                 first.setdefault(point["track_id"], point)
             tables("equilibrium_topology", "First measurement per track",
-                   ["Track", "Time (ns)", "Local Q", "Radius (nm)"],
-                   [[str(tid), _number(s["source_time_s"], 1e9), _number(s.get("q_local")),
-                     _number(s.get("radius_m"), 1e9)] for tid, s in first.items()])
+                   ["Track", "Time (ns)", "u (nm)", "v (nm)", "Local Q", "Radius (nm)"],
+                   [[f"{i}   {tid}", _number(s["source_time_s"], 1e9),
+                     *[_number(coord, 1e9) for coord in s["unwrapped_m"][:2]],
+                     _number(s.get("q_local")), _number(s.get("radius_m"), 1e9)]
+                    for i, (tid, s) in enumerate(first.items(), 1)])
     if "spectrum_multiplets" in sections:
         for i in range(0, len(modes), 14):
             image(slide("spectrum_multiplets", "Mode frequencies"),
@@ -252,6 +418,19 @@ def export_texture_report(spec: Mapping[str, Any]) -> dict[str, Any]:
                    [[str(m["result_id"]), _number(m["completeness"].get("recorded_sample_count")),
                      _number(m.get("track_count")), _number(m.get("detection_count")), _number(m.get("event_count"))]
                     for m in [manifest, *comparands]])
+        if comparands:
+            for heading, slot, graphic in _comparison_plots([manifest, *comparands], previews, palette):
+                image(slide("nonlinear_dynamics", heading), graphic, "data_render", slot)
+            metric_maps = [{(m["key"], m["unit"]): m for m in p["metrics"]} for p in previews]
+            shared = set.intersection(*(set(m) for m in metric_maps))
+            rows = []
+            for key in sorted(shared):
+                for result, values in zip([manifest, *comparands], metric_maps):
+                    metric = values[key]
+                    rows.append([result["result_id"], metric["label"], metric["unit"], _number(metric["value"])])
+            if rows:
+                tables("nonlinear_dynamics", "Comparable scalar measurements",
+                       ["Result ID", "Observable", "Unit", "Value"], rows)
         metrics = []
         for domain in (summary, manifest.get("thiele_fit"), manifest.get("bicoherence_3ms")):
             for k, v in (domain or {}).items():
