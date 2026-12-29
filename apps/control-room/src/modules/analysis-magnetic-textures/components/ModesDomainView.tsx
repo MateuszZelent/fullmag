@@ -39,6 +39,7 @@ import {
   triggerBrowserBlobDownload,
 } from "../magneticTexturesModel";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
+import { isGyrotropicCandidate } from "../textureBatchAnalysis";
 import type { DrivenAntennaFilterId, ModesRegimeTabId } from "../magneticTexturesTypes";
 
 const POLAR_REPS: readonly { readonly id: ModeScalarRepresentation; readonly label: string }[] = [
@@ -85,7 +86,7 @@ const BICOHERENCE_TABLE_LABELS = {
 function formatModeFamilyLabel(mode: ClassifiedTopologicalMode): string {
   if (mode.classificationStatus !== "classified") return "Hybrid / Multi-harmonic";
   if (mode.m === 0) return mode.nR === 0 ? "Fundamental Breathing" : `Radial Breathing (n_r=${mode.nR})`;
-  if (Math.abs(mode.m) === 1) return `Gyrotropic (${mode.rotarySense.toUpperCase()})`;
+  if (isGyrotropicCandidate(mode)) return `Gyrotropic candidate (${mode.rotarySense.toUpperCase()})`;
   return `Azimuthal |m|=${Math.abs(mode.m)} (${mode.rotarySense.toUpperCase()})`;
 }
 

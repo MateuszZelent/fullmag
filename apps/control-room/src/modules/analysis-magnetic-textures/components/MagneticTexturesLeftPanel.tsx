@@ -50,6 +50,7 @@ export function MagneticTexturesLeftPanel(_props: AnalyzeModulePanelProps): JSX.
   const inspectedFrameIndex = useMagneticTexturesSelector((s) => s.inspectedFrameIndex);
   const tracks = useMagneticTexturesSelector((s) => s.tracks);
   const selectedTrackIds = useMagneticTexturesSelector((s) => s.selectedTrackIds);
+  const selectedTrackIdSet = new Set(selectedTrackIds);
   const focusedTrackId = useMagneticTexturesSelector((s) => s.focusedTrackId);
   const trackFilterQuery = useMagneticTexturesSelector((s) => s.trackFilterQuery);
   const filterNr = useMagneticTexturesSelector((s) => s.filterNr);
@@ -298,7 +299,7 @@ export function MagneticTexturesLeftPanel(_props: AnalyzeModulePanelProps): JSX.
 
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-1)" }}>
           {filteredTracks.map((track) => {
-            const checked = selectedTrackIds.includes(track.trackId);
+            const checked = selectedTrackIdSet.has(track.trackId);
             const focused = focusedTrackId === track.trackId;
             const latest = track.points[Math.min(inspectedFrameIndex, track.points.length - 1)];
             const glyph = latest?.polarity === 1 ? "+" : latest?.polarity === -1 ? "×" : "○";

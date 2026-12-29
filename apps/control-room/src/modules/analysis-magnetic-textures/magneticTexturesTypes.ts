@@ -189,8 +189,11 @@ export interface MultiRunSweepComparisonRow {
   readonly runId: string;
   readonly label: string;
   readonly parameterName: string;
-  readonly parameterValue: number;
+  readonly parameterValue: number | null;
   readonly parameterUnit: string;
+  readonly resultId?: string | null;
+  readonly comparisonEligible?: boolean;
+  readonly error?: string | null;
   readonly coreCount: number;
   readonly meanSpeedMS: number | null;
   readonly hallAngleDeg: number | null;

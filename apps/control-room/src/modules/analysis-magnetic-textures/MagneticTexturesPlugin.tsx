@@ -36,6 +36,7 @@ import { ModesDomainView } from "./components/ModesDomainView";
 import { ReportDomainView, captureWorkspaceCanvasBase64 } from "./components/ReportDomainView";
 import { WaveguideDomainView } from "./components/WaveguideDomainView";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "./magneticTexturesStore";
+import { recoverLiveTextureFrames } from "./liveTextureFrameRecovery";
 import type { MagneticTexturesDomainId } from "./magneticTexturesTypes";
 
 export const CLASSIFY_TOPOLOGICAL_MODES_COMMAND = "magnetic-textures.classify-modes";
@@ -75,12 +76,15 @@ function LiveTextureFrameSync(): null {
       if (first > previous + 1) {
         magneticTexturesStore.patchState({statusMessage: "Live history has a gap. Some frames are no longer retained."});
       }
-      for (let sequence = first; sequence <= lastSequence && !controller.signal.aborted; sequence += 1) {
-        const frameId = sequence === lastSequence ? latestFrameId : monitorId + "-f" + String(sequence).padStart(6, "0");
-        const frame = await api.analysis.textures.liveFrame(monitorId, frameId, {signal: controller.signal});
-        if (controller.signal.aborted) return;
-        magneticTexturesStore.acceptLiveFrame(frame);
-      }
+      await recoverLiveTextureFrames({
+        first, last:lastSequence, signal:controller.signal,
+        fetchFrame: sequence => {
+          const frameId = sequence === lastSequence ? latestFrameId : monitorId + "-f" + String(sequence).padStart(6, "0");
+          return api.analysis.textures.liveFrame(monitorId, frameId, {signal:controller.signal});
+        },
+        applyFrame: frame => magneticTexturesStore.acceptLiveFrame(frame),
+      });
+      if (controller.signal.aborted) return;
       magneticTexturesStore.publishSpatialContext(analysisContext);
     })().catch(error => {
       if (!controller.signal.aborted) magneticTexturesStore.patchState({
@@ -141,7 +145,7 @@ function TextureSourceControls(): JSX.Element {
       await magneticTexturesStore.runAnalysis(kernel.api, operation, {
         ...(parsed as Record<string, unknown>),
         ...(objectId.trim() ? { object_id: objectId.trim() } : {}),
-        ...(focusedTrackId ? { track_id: focusedTrackId } : {}),
+        ...(focusedTrackId && source?.kind !== "folder-batch" ? { track_id: focusedTrackId } : {}),
       });
       magneticTexturesStore.publishSpatialContext(analysisContext);
     } catch (error) {

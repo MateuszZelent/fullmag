@@ -3028,6 +3028,7 @@ export interface TopologicalPptxExportRequestV2 {
   readonly include_sections: readonly PptxReportSectionIdV2[];
   readonly selected_mode_ids?: readonly string[];
   readonly compare_run_ids?: readonly string[];
+  readonly comparison_result_ids?: readonly string[];
   readonly ui_capture_attachments?: readonly PptxUiCaptureAttachmentV2[];
   readonly title?: string | null;
 }

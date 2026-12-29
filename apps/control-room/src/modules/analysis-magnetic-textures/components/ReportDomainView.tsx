@@ -308,7 +308,7 @@ export function ReportDomainView(): JSX.Element {
                 <th scope="col">Cores</th>
                 <th scope="col">Mean |v| (m/s)</th>
                 <th scope="col">θ_SkH (deg)</th>
-                <th scope="col">f_gyro (GHz)</th>
+                <th scope="col">f_G candidate (GHz)</th>
                 <th scope="col">Δf doublet (MHz)</th>
                 <th scope="col">Status</th>
               </tr>
@@ -318,7 +318,7 @@ export function ReportDomainView(): JSX.Element {
                 <tr key={row.runId}>
                   <th scope="row">{row.label}</th>
                   <td className="fm-magtex-mono">
-                    {row.parameterValue.toExponential(2)} {row.parameterUnit}
+                    {row.parameterName} {row.parameterValue != null ? row.parameterValue.toExponential(2) : "—"} {row.parameterUnit}
                   </td>
                   <td className="fm-magtex-mono">{row.coreCount}</td>
                   <td className="fm-magtex-mono">
@@ -343,6 +343,7 @@ export function ReportDomainView(): JSX.Element {
                     >
                       {row.status}
                     </span>
+                    {row.error ? <span title={row.error}> {row.error}</span> : null}
                   </td>
                 </tr>
               ))}

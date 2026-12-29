@@ -4,11 +4,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { analysisContextStore } from "@/kernel/analysis";
 import { ANALYZE_MODULE_REGISTRY } from "@/kernel/analysis/analyzeModuleRegistry";
-import { normalizeLiveTextureFrameWire, normalizeTextureResultManifestWire, type ControlRoomApi } from "@/kernel/api/ControlRoomApi";
+import { normalizeLiveTextureFrameWire, normalizeTextureResultManifestWire, normalizePptxExportRequestWire, type ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import { exportTexturesDatasetToJson, exportTracksToCsv, magneticTexturesPlugin, magneticTexturesStore,
   MagneticTexturesModuleStore, buildMagneticTexturesPythonScript } from "./public";
 import { sha256HexSync } from "./components/ReportDomainView";
 import fege from "./fig3_5.skyrmion.json";
+import { recoverLiveTextureFrames } from "./liveTextureFrameRecovery";
+import { gyrotropicCandidateFrequencyHz, isGyrotropicCandidate, textureBatchMembers } from "./textureBatchAnalysis";
+import * as trajectoryClient from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -148,6 +151,83 @@ describe("Magnetic Textures", () => {
     expect(store.getSnapshot().tracks).toHaveLength(1);
     expect(store.getSnapshot().hasSavedFieldFrames).toBe(false);
     await store.stopLive(api);
+  });
+  it("recovers live frames in order with bounded concurrent requests", async () => {
+    const applied: number[] = [];
+    let active = 0, peak = 0;
+    await recoverLiveTextureFrames({first:0,last:19,signal:new AbortController().signal,
+      fetchFrame:async sequence=>{
+        active += 1;
+        peak = Math.max(peak,active);
+        if (sequence === 0) await new Promise(resolve=>setTimeout(resolve, 5));
+        else await Promise.resolve();
+        active -= 1;
+        return sequence;
+      },applyFrame:frame=>applied.push(frame)});
+    expect(applied).toEqual(Array.from({length:20},(_,i)=>i));
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(8);
+  });
+  it("does not fetch frames after recovery is aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const fetchFrame = vi.fn(async (sequence:number)=>sequence);
+    const applyFrame = vi.fn();
+    await recoverLiveTextureFrames({first:0,last:9,signal:controller.signal,fetchFrame,applyFrame});
+    expect(fetchFrame).not.toHaveBeenCalled();
+    expect(applyFrame).not.toHaveBeenCalled();
+  });
+  it("compares only explicit manifest parameters and retains successful batch results after a failure", async () => {
+    const source = {kind:"folder-batch" as const,id:"batch",rootPath:"/sweep",label:"Sweep",
+      memberPaths:["/sweep/a.zarr","/sweep/b.zarr","/sweep/c.zarr"],discoveryRevision:1};
+    const scan = {root_path:"/sweep",members:source.memberPaths.map((path,i)=>({
+      path,name:path.split("/").at(-1)!,kind:"trajectory" as const,size_bytes:0,sweep_value:i+1})),
+      detected_sweep:{name:"H",unit:"mT",source:"manifest",values:[1,2,3]},warnings:[]};
+    expect(textureBatchMembers(source,scan).map(m=>m.parameterValue)).toEqual([1,2,3]);
+    expect(textureBatchMembers(source,{...scan,detected_sweep:{...scan.detected_sweep,source:"filename"}})
+      .every(m=>m.parameterValue === null)).toBe(true);
+    const spy = vi.spyOn(trajectoryClient,"createTrajectoryPostprocessingClient").mockReturnValue(
+      {scanTrajectoryFolder:async()=>scan} as unknown as ReturnType<typeof trajectoryClient.createTrajectoryPostprocessingClient>);
+    try {
+      const m = mockApi();
+      const exportPptx = vi.fn(async()=>({output_path:"/r.pptx",sha256:"a".repeat(64),slide_count:2}));
+      const submitJob = vi.fn(async (request:{source:{path:string}})=>{
+        if (request.source.path.includes("b.zarr")) throw new Error("unreadable member");
+        return {job_id:request.source.path,status:"completed",result_id:request.source.path};
+      });
+      const api = {...m.api,analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,submitJob,
+        result:async(id:string)=>normalizeTextureResultManifestWire({result_id:id,blocks:[],warnings:[],
+          completeness:{is_complete:true},summary:{},provenance:{}}),
+        tracks:async(id:string)=>({result_id:id,items:[sample("A",1,3e-9,0)],tracks:[],next_cursor:null}),
+        events:async(id:string)=>({result_id:id,items:[],next_cursor:null})},reports:{exportPptx}}} as unknown as ControlRoomApi;
+      const store = new MagneticTexturesModuleStore();
+      store.syncSourceOwner(source);
+      await store.runAnalysis(api,"track");
+      expect(store.getSnapshot().sweepRows.map(r=>r.status)).toEqual(["ok","failed","ok"]);
+      expect(store.getSnapshot().sweepRows[1]?.error).toBe("unreadable member");
+      await store.exportPptxReport(api);
+      expect(exportPptx).toHaveBeenCalledWith(expect.objectContaining({
+        result_id:"/sweep/a.zarr",comparison_result_ids:["/sweep/c.zarr"]}));
+    } finally { spy.mockRestore(); }
+  });
+  it("keeps arbitrary, ambiguous and unqualified modes out of the gyrotropic candidate frequency", () => {
+    const candidate = {modeId:"g",frequencyHz:2e9,nR:0,m:1,nZ:null,rotarySense:"cw" as const,
+      classificationStatus:"classified" as const,coreLocalizationEta:0.7};
+    const modes = (items: typeof candidate[]) => items as unknown as Parameters<typeof gyrotropicCandidateFrequencyHz>[0];
+    expect(isGyrotropicCandidate(candidate)).toBe(true);
+    expect(isGyrotropicCandidate({...candidate,nR:1})).toBe(false);
+    expect(isGyrotropicCandidate({...candidate,m:2})).toBe(false);
+    expect(isGyrotropicCandidate({...candidate,nZ:1})).toBe(false);
+    expect(isGyrotropicCandidate({...candidate,coreLocalizationEta:0})).toBe(false);
+    expect(gyrotropicCandidateFrequencyHz(modes([candidate]),"diagnostic")).toBeNull();
+    expect(gyrotropicCandidateFrequencyHz(modes([candidate]),"qualified")).toBe(2e9);
+    expect(gyrotropicCandidateFrequencyHz(modes([candidate,{...candidate,modeId:"g2",m:-1}]),"qualified")).toBeNull();
+  });
+  it("forwards comparison result IDs in the report request", () => {
+    const wire = normalizePptxExportRequestWire({result_id:"a",comparison_result_ids:["b"],
+      output_filename:"r.pptx",theme:"publication_light",overwrite:false,include_sections:[]});
+    expect(wire).toMatchObject({result_id:"a",comparison_result_ids:["b"]});
+    expect(wire).not.toHaveProperty("compare_run_ids");
   });
   it("checks SHA-256 fallback against a standard vector", () => {
     expect(sha256HexSync(new TextEncoder().encode("abc")))

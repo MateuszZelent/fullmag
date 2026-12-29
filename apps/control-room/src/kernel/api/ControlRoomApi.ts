@@ -1448,6 +1448,7 @@ export function normalizePptxExportRequestWire(
     include_sections: [...request.include_sections],
     ...(request.selected_mode_ids ? { selected_mode_ids: [...request.selected_mode_ids] } : {}),
     ...(request.compare_run_ids ? { compare_run_ids: [...request.compare_run_ids] } : {}),
+    ...(request.comparison_result_ids ? { comparison_result_ids: [...request.comparison_result_ids] } : {}),
     ui_capture_attachments: (request.ui_capture_attachments ?? []).map((att) => ({
       slot_id: att.slot_id,
       png_base64: att.png_base64,

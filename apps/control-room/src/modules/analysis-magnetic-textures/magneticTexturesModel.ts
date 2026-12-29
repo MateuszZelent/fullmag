@@ -288,8 +288,9 @@ export function buildCoreTracksChartOption(
               : "Local core energy (aJ)";
 
   const series: LineSeriesOption[] = [];
+  const selectedIds = new Set(selectedTrackIds);
   tracks.forEach((track, tIdx) => {
-    const isSel = selectedTrackIds.length === 0 || selectedTrackIds.includes(track.trackId);
+    const isSel = selectedIds.size === 0 || selectedIds.has(track.trackId);
     const baseColor = palette.series[tIdx % palette.series.length] ?? palette.accent;
     const width = isSel ? 2.2 : 1.2;
 
@@ -994,12 +995,13 @@ export function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
   link.href = objectUrl;
   link.download = filename;
   link.rel = "noopener";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => {
-    if (typeof URL.revokeObjectURL === "function") {
-      URL.revokeObjectURL(objectUrl);
-    }
-  }, 0);
+  try {
+    document.body.appendChild(link);
+    link.click();
+  } finally {
+    link.remove();
+    setTimeout(() => {
+      if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(objectUrl);
+    }, 0);
+  }
 }

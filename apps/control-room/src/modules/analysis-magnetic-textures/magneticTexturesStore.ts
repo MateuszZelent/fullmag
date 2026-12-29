@@ -3,7 +3,9 @@
 import { useSyncExternalStore } from "react";
 import fegeReport from "./fig3_5.skyrmion.json";
 
-import type { AnalysisContextStore, AnalysisSource, ActiveResultFieldRef } from "@/kernel/analysis";
+import type { AnalysisContextStore, AnalysisSource, ActiveResultFieldRef, FolderBatchAnalysisSource } from "@/kernel/analysis";
+import { createTrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import { gyrotropicCandidateFrequencyHz, isGyrotropicCandidate, runTextureBatch, textureBatchMembers } from "./textureBatchAnalysis";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import { liveTextureTracksStore } from "@/kernel/resources/textureResources";
 import type {
@@ -648,8 +650,88 @@ export class MagneticTexturesModuleStore {
       statusMessage: `Live frame ${frame.frame_id} at ${frame.source_time_s} s.` });
   }
 
+  private async runBatchAnalysis(api: ControlRoomApi, source: FolderBatchAnalysisSource,
+    operation: TextureAnalysisJobOperationV2, parameters: Readonly<Record<string, unknown>>): Promise<void> {
+    const generation = this.generation;
+    const key = JSON.stringify([generation,operation,source.id,parameters]);
+    if (this.jobInFlight === key) return;
+    this.jobInFlight = key;
+    this.patchState({statusMessage:"Reading batch manifest."});
+    try {
+      if (!source.memberPaths.length) throw new Error("The folder batch has no members.");
+      let scan: import("@/shared/domain/analysis/trajectoryPostprocessingApi").TrajectoryFolderScanResponse | null = null;
+      let scanWarning = "";
+      try {
+        const client = createTrajectoryPostprocessingClient({api,sessionless:true,fallbackToLocal:false});
+        scan = await client.scanTrajectoryFolder({folder_path:source.rootPath,recursive:true});
+      } catch {
+        scanWarning = " Manifest unavailable. Comparison is disabled.";
+      }
+      const members = textureBatchMembers(source, scan);
+      const outcomes = await runTextureBatch(members, async member => {
+        const child = new MagneticTexturesModuleStore();
+        child.syncSourceOwner({kind:"standalone-file",id:"batch-member:" + member.path,path:member.path,
+          format:member.path.endsWith(".h5") || member.path.endsWith(".hdf5") ? "hdf5" : "zarr_v2",label:member.name});
+        child.patchClassifierConfig(this.snapshot.classifierConfig);
+        child.patchDynamicsConfig(this.snapshot.dynamicsConfig);
+        await child.runAnalysis(api, operation, parameters);
+        const id = child.getResultId();
+        if (!id) throw new Error("The member returned no result.");
+        return {id, child};
+      }, () => generation === this.generation);
+      if (generation !== this.generation) return;
+      const successful = outcomes.flatMap(o=>o.result ? [{member:o.member,...o.result}] : []);
+      const eligible = successful.filter(o=>o.member.parameterValue != null &&
+        o.child.getSnapshot().reportResults.find(r=>r.id === o.id)?.complete === true);
+      const comparable = new Set(eligible.map(o=>o.member.parameterValue)).size > 1
+        ? new Set(eligible.map(o=>o.id)) : new Set<string>();
+      const sweepRows = outcomes.map(({member,result,error}) => {
+        const state = result?.child.getSnapshot();
+        const velocities = state?.tracks.flatMap(t=>t.points.flatMap(p=>
+          p.vxMS != null && p.vyMS != null ? [Math.hypot(p.vxMS,p.vyMS)] : [])) ?? [];
+        const doublet = state?.doublets[0];
+        const gyroFrequency = state ? gyrotropicCandidateFrequencyHz(state.classifiedModes, state.invariants.trust) : null;
+        const complete = result?.child.getSnapshot().reportResults.find(r=>r.id === result.id)?.complete === true;
+        return {runId:member.path,label:member.name,parameterName:member.parameterName,
+          parameterValue:member.parameterValue,parameterUnit:member.parameterUnit,
+          coreCount:state?.tracks.length ?? 0,
+          meanSpeedMS:velocities.length ? velocities.reduce((a,b)=>a+b,0)/velocities.length : null,
+          hallAngleDeg:state?.waveguide.glsQualified ? state.waveguide.glsHallAngleDeg : null,
+          gyrotropicFreqGHz:gyroFrequency != null ? gyroFrequency * 1e-9 : null,
+          doubletSplittingMHz:doublet ? doublet.splittingHz * 1e-6 : null,
+          status:(!result ? "failed" : complete ? "ok" : "partial") as "failed" | "ok" | "partial",
+          resultId:result?.id ?? null,comparisonEligible:result ? comparable.has(result.id) : false,error:error ?? null};
+      });
+      const first = successful[0];
+      const results = successful.flatMap(({id,child})=>{
+        const record = child.getLastAnalysis();
+        if (record) this.reportAnalyses.set(id, record);
+        return child.getSnapshot().reportResults.filter(r=>r.id === id);
+      });
+      if (first) {
+        const child = first.child;
+        this.resultId = first.id;
+        this.lastAnalysis = child.lastAnalysis;
+        this.equilibrium = child.equilibrium;
+        this.modeSlicesById = child.modeSlicesById;
+        this.polarMapsById = child.polarMapsById;
+        this.classificationParameters = child.classificationParameters;
+        this.patchState({...child.getSnapshot(),ownerSourceId:source.id,sourceDatasetLabel:source.label,
+          activeDomain:this.snapshot.activeDomain,reportResults:results,
+          reportConfig:{...this.snapshot.reportConfig,resultId:first.id},sweepRows,
+          statusMessage:`Batch completed: ${successful.length} of ${members.length} members.${scanWarning}`});
+      } else {
+        this.patchState({sweepRows,reportResults:[],reportConfig:{...this.snapshot.reportConfig,resultId:null},
+          statusMessage:`All ${members.length} batch members failed.${scanWarning}`});
+      }
+    } finally {
+      if (this.jobInFlight === key) this.jobInFlight = null;
+    }
+  }
+
   async runAnalysis(api: ControlRoomApi, operation: TextureAnalysisJobOperationV2,
       parameters: Readonly<Record<string, unknown>> = {}): Promise<void> {
+    if (this.source?.kind === "folder-batch") return this.runBatchAnalysis(api, this.source, operation, parameters);
     const source = this.resolveJobSourceSpec();
     const generation = this.generation;
     const cfg = this.snapshot.classifierConfig;
@@ -848,6 +930,7 @@ export class MagneticTexturesModuleStore {
       }) : [];
       const moving = s.moving_scattering && typeof s.moving_scattering === "object" ? s.moving_scattering as Record<string, unknown> : null;
       const control = s.control_alignment && typeof s.control_alignment === "object" ? s.control_alignment as Record<string, unknown> : {};
+      const presentCases = new Set(Array.isArray(control.present_cases) ? control.present_cases.map(String) : []);
       const t = rows(scattering.t_amplitudes);
       const incident = n(scattering.incident_branch) ?? 0;
       const flux = scattering.power_normalized === true;
@@ -869,7 +952,7 @@ export class MagneticTexturesModuleStore {
           elasticPower:n(moving.elastic_power),sidebandPower:n(moving.sideband_power),sidebandRatio:n(moving.sideband_ratio),
           offsetsHz:nums(moving.dominant_sideband_offsets_hz)} : null,
         protocols:this.snapshot.waveguide.protocols.map(p => ({...p, stationaryValid:false,
-          summary: Array.isArray(control.present_cases) && control.present_cases.includes(p.id)
+          summary: presentCases.has(p.id)
             ? "Measured control case available" : "No measured control case loaded"})),
       }});
     }
@@ -1028,6 +1111,9 @@ export class MagneticTexturesModuleStore {
       theme: cfg.theme,
       overwrite: cfg.overwrite,
       include_sections: cfg.includeSections,
+      comparison_result_ids: this.snapshot.sweepRows.some(r=>r.resultId === cfg.resultId && r.comparisonEligible)
+        ? [...new Set(this.snapshot.sweepRows.filter(r=>r.comparisonEligible && r.resultId !== cfg.resultId)
+            .flatMap(r=>r.resultId ? [r.resultId] : []))] : [],
       selected_mode_ids: this.snapshot.selectedModeId &&
         this.snapshot.reportResults.find(r=>r.id === cfg.resultId)?.modeIds.includes(this.snapshot.selectedModeId)
         ? [this.snapshot.selectedModeId] : [],
@@ -1115,8 +1201,8 @@ export class MagneticTexturesModuleStore {
         ? "Hybrid"
         : mode.m === 0
           ? `Breathing (n_r=${mode.nR}, m=0)`
-          : Math.abs(mode.m) === 1
-            ? `Gyrotropic ${mode.rotarySense.toUpperCase()} (n_r=${mode.nR}, m=${mode.m})`
+          : isGyrotropicCandidate(mode)
+            ? `Gyrotropic candidate ${mode.rotarySense.toUpperCase()} (n_r=${mode.nR}, m=${mode.m})`
             : `Azimuthal ${mode.rotarySense.toUpperCase()} (n_r=${mode.nR}, m=${mode.m})`;
     return {
       id: `${sourceId}:magtex-mode:${modeId}`,
