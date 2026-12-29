@@ -76,6 +76,15 @@ Pełny detektor osiągnął p95 12139,5 ms w trzech próbach i szczyt RSS 922316
 
 Podgląd FDM wykrył 100 rdzeni i połączył 100 śladów. Całkowity Q wyniósł −100,00000000000001 przy −100 dla pełnego detektora. Największa różnica położenia wyniosła 2,01e−12 nm, a lokalnego Q 1,89e−15. Detekcja z połączeniem osiągnęła p95 208,9 ms w 30 próbach. Cała ścieżka Python live z gotowego snapshotu osiągnęła p95 237,5 ms, zakres 197,8–255,1 ms i szczyt RSS 201260 KiB. Szczyt RSS samego podglądu z połączeniem wyniósł 172824 KiB.
 
+Po podziale obliczeń na bloki po 32 wiersze powtórzyłem oba pomiary po
+30 razy na wersji `240cce48860665b8161d257b8070003f2760fd72`. Dla
+`--worker preview512` p95 wyniosło 120,48 ms, a dla
+`--worker live_preview512` 164,36 ms przy zakresie 147,59–215,81 ms.
+Szczyt RSS wyniósł odpowiednio 161988 i 191204 KiB. Każdy wariant wykrył
+100 rdzeni i zwrócił 100 powiązanych próbek. Maksymalna różnica położenia
+względem pełnego detektora wyniosła 1,97 × 10⁻¹² nm, a lokalnego Q
+1,89 × 10⁻¹⁵. Te pomiary nadal zaczynają się od danych w pamięci Pythona.
+
 Podgląd obsługuje izolowane skyrmiony na nieperiodycznej płaszczyźnie FDM z jednorodnym tłem. Promień, zwinięcie i heliczność pozostają nieokreślone. Wynik ma oznaczenie `insufficient_reference`. Przypadki nieobsługiwane przechodzą do pełnego detektora. Brak dowodu osiągnięcia 250 ms dla tych przypadków.
 
 Cel p95 od przekazania próbki do widocznego znacznika, koszt monitora do 5% czasu symulacji, transfer D2H, przełączanie sceny i analizy oraz stabilność pamięci długiego przebiegu pozostają `NOT VERIFIED`. Wymagają pomiaru w działającym solverze i Control Room.
