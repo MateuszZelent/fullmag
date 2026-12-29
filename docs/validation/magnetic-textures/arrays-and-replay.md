@@ -88,6 +88,31 @@ służą zachowane próbki, także te odebrane po zakończeniu symulacji.
 Pojedyncze powtórzenie przy innej prędkości źródła nie rozstrzyga
 o powtarzalnej poprawie wydajności.
 
+## Ponowna analiza po zmianie detektora
+
+Po zmianie `48a340dd73c10f78097519f3639a2ddfb60ddbda` otwarto archiwa
+z innego katalogu niż miejsce ich utworzenia. Dla każdej próby użyto
+pierwotnej geometrii, rzeczywistych czasów i konfiguracji monitora.
+Przy wyznaczaniu kształtu można pominąć trójkąty z trzema ujemnymi
+wartościami funkcji poziomicowej. Na obszarze bez periodyczności można
+też zebrać powtarzające się wierzchołki według pierwszego wystąpienia,
+jeżeli ich pozycje są dokładnie zgodne z geometrią źródłową. Obie zmiany
+zachowują kolejność sumowania. Przy rozbieżnych współrzędnych lub
+periodyczności pozostaje rozróżnienie obrazów tego samego wierzchołka.
+
+Ponowny postprocessing dał takie same położenia i lokalny ładunek jak
+zachowane wcześniej klatki API. W sieciach było 108 i 99 porównań,
+w macierzy wirów 36, a dla przejścia przez okres 130. Dodatkowe 49
+porównań pochodziło z czterech [prób wykonania](solver-lanes.md).
+Były to 34 pozycje pary rdzeni FDM CPU i po pięć pozycji pojedynczej
+tekstury dla FDM GPU, FEM CPU oraz FEM GPU. We wszystkich 422 przypadkach
+maksymalne różnice współrzędnych i Q wynosiły zero i nie było zamiany torów.
+Porównanie objęło 189 par klatek. Wszystkie zapisane chwile miały
+odpowiednik w danych monitora. Dla 1175 dodatkowych obserwacji monitora
+nie zapisano pola w tej samej chwili, dlatego pominięto je bez interpolacji.
+Te liczby opisują powtórną analizę tych samych pól. Zbieżność solvera
+wymaga odrębnych [porównań przy zmianie siatki i kroku](convergence.md).
+
 ## Identyfikatory prób z 29 grudnia 2026
 
 Dla sieci użyto solvera `6443287da50fb923be1ef5f5baf439b8d4e7dd74`.
