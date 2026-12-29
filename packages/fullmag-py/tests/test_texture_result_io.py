@@ -497,7 +497,9 @@ def test_unified_analysis_exports_and_worker_all_operations_dispatch(tmp_path: P
         )
         assert out["ok"] is True
         assert out["operation"] == op_name
-        assert len(out["samples"]) == 151
+        # Lattice analysis returns a spatial snapshot, without duplicating
+        # the trajectory in the JSON control response.
+        assert len(out["samples"]) == (0 if op_name == "lattice" else 151)
         results[op_name] = out
 
     assert results["waveguide"]["summary"]["selected_track_id"] == results["track"]["tracks"][0]["track_id"]

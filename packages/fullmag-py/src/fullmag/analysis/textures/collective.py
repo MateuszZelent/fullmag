@@ -546,7 +546,7 @@ def compute_msd_and_diffusion(
     dec = decompose_population_motion(
         tracks_or_positions,
         times_s=times_s,
-        method="drift" if removal_method == "none" else removal_method,
+        method=removal_method,
     )
     dt = _validate_uniform_times(dec.times_s, time_kind=inferred_tk)
     nt, n_sites, _ = dec.lab_positions_m.shape
@@ -561,7 +561,8 @@ def compute_msd_and_diffusion(
 
     # Independent realizations: non-overlapping segments of length max_lag across active tracks
     n_non_overlapping_windows = max(1, (nt - 1) // max_lag)
-    eff_particles_com = max(0, dec.common_id_count - 1) if dec.common_id_count > 1 else dec.common_id_count
+    eff_particles_com = (dec.common_id_count if removal_method == "none"
+                         else max(0, dec.common_id_count - 1))
     n_indep_lab = n_non_overlapping_windows * max(1, dec.common_id_count)
     n_indep_com = n_non_overlapping_windows * eff_particles_com
 

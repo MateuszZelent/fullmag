@@ -33,8 +33,9 @@ def _write_native(path: Path, case: str, *, v3: bool = False) -> None:
         else:
             m = np.zeros((ny, nx, 3))
             m[..., 2] = 1
-        if case in ("W1", "W3", "W4", "W5"):
-            wave = 0.015 * (np.sin(2 * np.pi * frequency * t - 40e6 * x) - np.sin(-40e6 * x))
+        if case in ("W1", "W1_reverse", "W3", "W4", "W5"):
+            k = -40e6 if case == "W1_reverse" else 40e6
+            wave = 0.015 * (np.sin(2 * np.pi * frequency * t - k * x) - np.sin(-k * x))
             m[..., 0] += wave[None, :]
             m /= np.linalg.norm(m, axis=-1, keepdims=True)
         frames.append(m.reshape(-1, 3).T.reshape(-1))
@@ -152,3 +153,42 @@ def test_reversed_incidence_keeps_lab_axis_and_uses_right_port(tmp_path: Path) -
     assert baseline["protocol_provenance"]["incident_probe_s_m"] == 50e-9
     assert baseline["control_alignment"]["present_cases"] == ["W0", "W1"]
     assert np.ptp(baseline["control_alignment"]["background_subtracted_incident"]) > 0
+
+
+@pytest.mark.parametrize("case,direction,incident_case", [("W4", 1, "W1"), ("W5", -1, "W1_reverse")])
+def test_moving_protocol_uses_authorized_incident_controls(tmp_path: Path, case, direction, incident_case):
+    paths = {name: tmp_path / (name + ".zarr") for name in (case, "W2", "W0", incident_case)}
+    for name, path in paths.items():
+        _write_native(path, name)
+    job = _job(paths[case], paths["W2"], case, "W2")
+    params = job["parameters"]
+    params["protocol"].update(incident_drive_direction=direction, group_velocity_m_s=direction * 1000)
+    params["waveguide_probes"].update(incident_equilibrium_frame_index=0, incident_baseline_equilibrium_frame_index=0)
+    job["incident_sources"] = {key: {"path": str(paths[name]), "stage_id": "propagate",
+        "fingerprint": key + "-server-fingerprint"} for key, name in (("W1", incident_case), ("W0", "W0"))}
+    out = execute_texture_analysis_job(job)["summary"]
+    alignment = out["control_alignment"]
+    assert alignment["present_cases"] == sorted(["W0", "W1", "W2", case])
+    assert alignment["wave_arrival_time_s"] is not None
+    assert np.ptp(alignment["background_subtracted_incident"]) > 0
+    assert out["protocol_provenance"]["incident_drive_direction"] == direction
+    assert out["protocol_provenance"]["incident_sources"]["W1"]["fingerprint"] == "W1-server-fingerprint"
+    params["protocol"]["group_velocity_m_s"] *= -1
+    with pytest.raises(ValueError, match="Group velocity"):
+        execute_texture_analysis_job(job)
+    params["protocol"]["group_velocity_m_s"] *= -1
+    job["incident_sources"]["W0"]["path"] = str(paths["W2"])
+    with pytest.raises(ValueError, match="distinct"):
+        execute_texture_analysis_job(job)
+
+
+def test_paired_drives_require_matching_equilibrium_fields():
+    from fullmag.analysis.textures.worker import _driven_mode_analysis
+    a = {"frequencies_hz": [1e9], "mean_magnetization_complex": {"real": [[1, 0]], "imag": [[0, 0]]},
+         "excitation_field_a_per_m": [1, 0, 0], "equilibrium_m0": [[0, 0, 1]]}
+    b = {**a, "excitation_field_a_per_m": [0, 1, 0], "equilibrium_m0": [[0, 1, 0]]}
+    with pytest.raises(ValueError, match="equilibrium_m0"):
+        _driven_mode_analysis({"driven_response": {"drive_x": a, "drive_y": b}}, None, "exp_plus_i_omega_t")
+    del b["equilibrium_m0"]
+    with pytest.raises(ValueError, match="incomplete"):
+        _driven_mode_analysis({"driven_response": {"drive_x": a, "drive_y": b}}, None, "exp_plus_i_omega_t")

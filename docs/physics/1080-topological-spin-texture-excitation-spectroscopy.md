@@ -164,7 +164,44 @@ $ m_0 = m_1 + m_2 $ niesprawdzone. W takim przypadku wynik pozostaje kandydatem
 ze sprzężeniem fazowym i nie otrzymuje flagi `confirmed_3ms`. Wysoka bikoherencja
 w obecności bezpośrednio wzbudzanych częstotliwości potomnych również nie
 potwierdza rozpadu. W analizie danych wymuszanych należy zachować sygnał napędu
-lub jego częstotliwości oraz sposób wyznaczenia liczb azymutalnych.
+lub jego częstotliwości oraz sposób wyznaczenia liczb azymutalnych. Brak danych
+napędu, jawnego potwierdzenia symetrii osiowej lub kontroli surogatowej pozostawia
+wynik kandydatem. Parametr `axisymmetric_symmetry_verified` oznacza deklarację
+niezależnej weryfikacji symetrii przestrzennej. Sama bikoherencja i zgodność
+indeksów $m$ nie wykluczają wspólnego wymuszenia.
+
+Flaga `confirmed_3ms` oznacza kandydata z potwierdzoną zgodnością
+widmową, przestrzenną i kontrolą napędu. Nie dowodzi przyczynowego
+sprzężenia nieliniowego. Wymaga zgodnych kształtów modów i zmierzonego
+pola przestrzennego, udokumentowanego napędu oraz kontroli surogatowej.
+Zadeklarowane indeksy i zerowy sygnał napędu bez pochodzenia nie wystarczają.
+
+Dla ważonych próbek przestrzennych obliczamy udział energii projekcji na
+dostarczony mod. Sumowanie obejmuje zaakceptowane segmenty tego samego
+pomiaru, a sygnał skalarny musi odpowiadać wskazanemu odczytowi pola.
+
+```{math}
+:label: eq-1080-3ms-spatial-overlap
+\eta = \frac{\sum_j |\sum_i w_i\mathbf{u}_i^*\cdot\mathbf{v}_{ji}|^2}
+{(\sum_i w_i|\mathbf{u}_i|^2)(\sum_{j,i}w_i|\mathbf{v}_{ji}|^2)}.
+```
+
+Wymagany udział wynosi co najmniej 0,90 dla każdego z trzech modów.
+Dla symetrii osiowej rzutujemy kształt na lokalną składową i sprawdzamy
+czystość harmonicznej azymutalnej na pełnych pierścieniach. Brak pokrycia
+pierścienia blokuje potwierdzenie. Dla sieci okresowej sprawdzamy wektor
+falowy modulo wektor sieci odwrotnej z jawną tolerancją w radianach na metr.
+
+```{math}
+:label: eq-1080-3ms-reciprocal
+\left|\mathbf{k}_p-\mathbf{k}_1-\mathbf{k}_2-\mathbf{G}\right|\leq \delta_k.
+```
+
+Wektory Blocha pochodzą z identyfikowanego rozwiązania modalnego. Zgodność
+wektorów i kształtów nie wyznacza elementu macierzowego oddziaływania.
+Brak danych o napędzie pozostawia pik kandydatem fazowym. Dane napędu
+zmierzonego muszą zawierać zmienny sygnał, a kontrola wyłączonego napędu
+wymaga zerowego zarejestrowanego sygnału i identyfikatora źródła.
 
 ---
 
@@ -261,6 +298,15 @@ lub jego częstotliwości oraz sposób wyznaczenia liczb azymutalnych.
 | $m_2$ | Liczba azymutalna drugiego modu potomnego | $1$ |
 | $S$ | Krótkoczasowe widmo Fouriera w estymatorze bikoherencji | $1$ |
 | $b^2$ | Znormalizowana bikoherencja trójmagnonowa | $1$ |
+| $\eta$ | Ważony udział projekcji przestrzennej | $1$ |
+| $w_i$ | Względna waga kwadratury | $1$ |
+| $\mathbf{u}_i$ | Zespolony kształt modu | $1$ |
+| $\mathbf{v}_{ji}$ | Zespolone pole widmowe segmentu | $1$ |
+| $\mathbf{k}_p$ | Wektor falowy modu p | $\mathrm{rad\,m^{-1}}$ |
+| $\mathbf{k}_1$ | Wektor falowy modu 1 | $\mathrm{rad\,m^{-1}}$ |
+| $\mathbf{k}_2$ | Wektor falowy modu 2 | $\mathrm{rad\,m^{-1}}$ |
+| $\mathbf{G}$ | Wektor sieci odwrotnej | $\mathrm{rad\,m^{-1}}$ |
+| $\delta_k$ | Tolerancja wektora falowego | $\mathrm{rad\,m^{-1}}$ |
 
 ---
 
@@ -366,6 +412,8 @@ planned_analysis_config = {
 | `TopologicalModeConfig.projection` | `str` | `"tangent_psi"` | $1$ | `"tangent_psi"` lub `"mz"` | Wybór pola projekcji na bazę harmonicznych cylindrycznych | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.topological_modes.projection` |
 | `TopologicalModeConfig.aperture_radius_m` | `float` | `16.0e-9` | $\mathrm{m}$ | `aperture_radius_m > 0.0` | Promień apertury lokalizacji rdzeniowej i energii rdzenia | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.topological_modes.aperture_radius_m` |
 | `ThieleFitConfig.window_samples` | `int` | `11` | $1$ | Nieparzysta liczba `>= 5` | Szerokość okna Savitzky–Golay do estymacji prędkości i przyspieszenia | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.thiele_fit.window_samples` |
+| `compute_three_magnon_bicoherence.mode_evidence` | `Mapping` lub `None` | `None` | $1$ | Zgodność wymiarów, skończoność danych i jawne pochodzenie | Zmierzony odczyt pola, kształty modów i dane symetrii | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.bicoherence_3ms.mode_evidence` |
+| `compute_three_magnon_bicoherence.drive_evidence` | `Mapping` lub `None` | `None` | $1$ | Zgodność wymiarów, skończoność danych i jawne pochodzenie | Pochodzenie i stan zarejestrowanego napędu | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.bicoherence_3ms.drive_evidence` |
 | `BicoherenceConfig.segment_samples` | `int` | `256` | $1$ | `segment_samples >= 32` | Długość segmentu Welcha dla estymatora bikoherencji 3MS | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.bicoherence_3ms.segment_samples` |
 | `PptxReportConfig.theme` | `str` | `"publication_light"` | $1$ | `"publication_light"` lub `"presentation_dark"` | Motyw kolorystyczny slajdów OOXML 16:9 | Platform-neutral OOXML | `postprocess_only:analysis.reports.pptx.theme` |
 

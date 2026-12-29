@@ -29,12 +29,12 @@ trajektorii działa tylko wtedy, gdy istnieje jeden ślad. Przy analizie sieci
 | Operacja | Dane w `parameters` |
 |---|---|
 | `detect`, `track` | Opcjonalna konfiguracja detektora w `config`. Detekcja obejmuje pierwszą klatkę, śledzenie cały dostępny przebieg. |
-| `lattice` | Opcjonalny `frame_id`. Wynik zawiera położenia, sąsiedztwo, lokalne parametry wiązań, oznaczenie brzegu i krawędzie. |
+| `lattice` | Opcjonalny `frame_id`. `k_vectors_rad_m` podaje jawne pary `[kx, ky]` w rad/m i włącza obliczenie `S_R(k)`. Wynik zawiera położenia, sąsiedztwo, lokalne parametry wiązań, oznaczenia brzegu, poligony Voronoia i `g(r)`, jeśli są dostępne. |
 | `collective` | `removal_method` przyjmuje `none`, `drift`, `rigid` lub `affine`. `k_vectors_rad_m` włącza widmo, a `peak` wskazuje `channel`, `k_index` i `frequency_index`. Opcjonalne `delta_m` zawiera dane wektorowe w kolejności śladów i klatek. |
 | `waveguide` | `track_id`, `waveguide` i opcjonalne `controls`, `scattering`, `moving_scattering`. Geometria `straight` wymaga `origin_m`, `direction`, `length_m`, `width_m`. `polyline` wymaga `centerline_points_m`, `width_m`. |
-| `classify_modes` | `equilibrium`, `x_coords_m`, `y_coords_m`, `modes` z `mode_id`, `frequency_hz`, `real`, `imag`. Opcjonalnie `driven_response` i `rf_diagnostics`. |
+| `classify_modes` | `equilibrium`, `x_coords_m`, `y_coords_m`, `modes` z `mode_id`, `frequency_hz`, `source_kind`, `real`, `imag`. Opcjonalnie `driven_response` i `rf_diagnostics`. |
 | `thiele_fit` | `track_id`, opcjonalne `fit_config` i `allow_resample`. Współczynniki bez niezależnej kalibracji siły mogą pozostać nieidentyfikowalne. |
-| `bicoherence_3ms` | `signal` lub `coordinate` równe `x` albo `y`, opcjonalne `drive_signal`, `drive_frequencies_hz`, `mode_m_by_frequency_hz`, `segment_samples`, `overlap_fraction`, `surrogate_trials`. `hilbert` włącza analizę obwiedni. `driven_frc` analizuje krzywą odpowiedzi. `compute_bicoherence: false` pozwala uruchomić te analizy osobno. |
+| `bicoherence_3ms` | `signal` lub `coordinate` równe `x` albo `y`, opcjonalne `drive_signal`, `drive_frequencies_hz`, `mode_m_by_frequency_hz`, `axisymmetric_symmetry_verified`, `segment_samples`, `overlap_fraction`, `surrogate_trials`. `hilbert` włącza analizę obwiedni. `driven_frc` analizuje krzywą odpowiedzi. `compute_bicoherence: false` pozwala uruchomić te analizy osobno. |
 | `export_pptx` | Wskazuje istniejący wynik analizy i ścieżkę raportu. Sekcje wybiera `include_sections`. |
 
 Dla fali prowadzonej `scattering` zawiera zmierzone
@@ -52,7 +52,10 @@ Widmo odpowiedzi kołowej można wyznaczyć z `driven_response` zawierającego
 `frequencies_hz` i `susceptibility_tensor` z tablicami `real` oraz
 `imag`. Alternatywnie należy podać parę `drive_x`, `drive_y` ze
 wspólną siatką częstotliwości, polem wzbudzającym i zespoloną średnią
-magnetyzacją. `rf_diagnostics` mapuje identyfikatory modów na ustawienia
+magnetyzacją. Każda składowa pary musi mieć tę samą
+równowagę, wskazaną przez zgodne `equilibrium_id`,
+`equilibrium_sha256` lub identyczne `equilibrium_m0`, oraz zgodną
+konwencję fazy i normalizację. `rf_diagnostics` mapuje identyfikatory modów na ustawienia
 takie jak `alpha`, `q_top`, `antenna_profile` i `weights`.
 
 `driven_frc` wymaga `frequencies_hz`, `power_p` i jawnego
@@ -63,6 +66,42 @@ maksymalnym tempem wzrostu oraz rozdzielczością jego znaku. Identyfikator
 etapu, hash i częstotliwości muszą odpowiadać źródłu. Dane przekazane w
 żądaniu zachowują oznaczenie pochodzenia i nie stanowią samodzielnego
 certyfikatu wykonania obliczeń Floqueta.
+
+Dopuszczalne wartości `source_kind` to `modal_eigen`,
+`driven_response`, `spatial_fft` i `phase_reconstruction`. Każdy mod
+wymaga jawnego rodzaju źródła. Pary przeciwbieżne są tworzone w obrębie
+tego samego rodzaju. Flaga `confirmed_3ms` wymaga kontroli przestrzennej, napędu i surogatów.
+Oznacza zgodność kandydata z tymi kryteriami. Nie dowodzi przyczynowego
+sprzężenia nieliniowego. Same indeksy `mode_m_by_frequency_hz` i flaga
+symetrii nie wystarczą.
+
+Opcjonalne `mode_evidence` zawiera `source_id`, `mesh_id`, `symmetry`
+równe `axisymmetric` lub `periodic`, rzeczywiste `spatial_signal` o wymiarach
+[T,N,3], `readout_weights` [N,3] i listę `modes`. Odczyt ważony musi
+odtwarzać analizowany sygnał skalarny z tolerancją względną 10⁻⁶.
+Pole ma limit 1 000 000 wartości. Opcjonalne dodatnie `spatial_weights` [N]
+określają kwadraturę. Bez nich stosowane są równe wagi. Każdy mod zawiera
+`frequency_hz`, `real` i `imag` [N,3] na tej samej siatce. Jeden prążek
+może odpowiadać jednemu modowi. Wymagany udział projekcji każdego z trzech
+modów wynosi 0,90.
+
+Dla `axisymmetric` każdy mod wymaga całkowitego `m`. Dane
+`azimuth_rad` [N], `angular_projection_real` i
+`angular_projection_imag` [N,3] definiują kąty i lokalną składową
+kształtu. Opcjonalne `angular_ring_ids` [N] grupuje próbki w pierścienie.
+Każdy pierścień musi pokrywać pełen kąt z odpowiednią gęstością.
+Dodatkowo ustaw `axisymmetric_symmetry_verified` na `true` po niezależnym
+sprawdzeniu symetrii układu. Dla `periodic` każdy mod wymaga
+`k_rad_m` w wymiarze bazy, a obiekt `mode_evidence` wymaga kwadratowej
+`reciprocal_basis_rad_m` z wektorami bazowymi w wierszach oraz dodatniej
+`k_tolerance_rad_m`. Wektory Blocha muszą pochodzić z rozwiązania modalnego.
+
+`drive_evidence` zawiera `source_id` oraz `kind` równe `measured` albo
+`verified_off`. Przekaż również `drive_signal` na tych samych czasach.
+Pomiar napędu musi być zmienny. Kontrola wyłączonego napędu wymaga
+zarejestrowanego sygnału zerowego i pustej listy częstotliwości napędu.
+Wynik zapisuje pochodzenie, udziały projekcji i wynik kontroli symetrii
+kątowej. Dane przestrzenne wymagają oryginalnej równomiernej osi czasu.
 
 ## Pomiary w falowodzie z zapisanych pól
 
@@ -109,6 +148,33 @@ bez odwróconej normalnej, jawnego początku i rozmiaru komórek oraz fizycznych
 czasów. Klatki równowagi trzeba wskazać osobno dla obu źródeł. Profil
 poprzeczny jest domyślnie analityczny. Można przekazać `mode_profiles`
 i `branch_ids` z własnej kalibracji.
+
+Dla `W4/W2` i `W5/W2` można dodać w `parameters` dwa źródła
+kontrolne. Serwer rozwiązuje je tak samo jak źródło główne.
+
+```json
+{
+  "incident_sources": {
+    "W1": {"kind": "artifact_path", "path": "/results/W1.zarr", "stage_id": "propagate"},
+    "W0": {"kind": "artifact_path", "path": "/results/W0.zarr", "stage_id": "propagate"}
+  },
+  "protocol": {"source_case": "W4", "reference_case": "W2", "incident_drive_direction": 1},
+  "waveguide_probes": {
+    "equilibrium_frame_index": 0,
+    "reference_equilibrium_frame_index": 0,
+    "incident_equilibrium_frame_index": 0,
+    "incident_baseline_equilibrium_frame_index": 0
+  }
+}
+```
+
+To fragment żądania. Uzupełnij go o geometrię i położenia sond z
+poprzedniego przykładu. Dla `W5` wybierz osobny `W1` z pobudzeniem
+od prawej i ustaw `incident_drive_direction: -1`. Zmierzona
+`group_velocity_m_s` musi mieć znak zgodny z kierunkiem od sondy do
+rdzenia. Bez pomiaru prędkości grupowej czas dotarcia pozostaje
+nieokreślony. Sygnał w porcie może zawierać odbicia, więc sam pomiar
+nie rozdziela składowych padającej i odbitej.
 
 Dla rozpraszania wybierz `W3` jako źródło i `W1` jako referencję, a następnie
 dodaj `reference_has_matching_pinning_trap: true` w `protocol` tylko wtedy,
@@ -157,6 +223,10 @@ python3 -B scripts/analysis/prepare_magnetic_waveguide_smoke.py \
   --resolve-results
 ```
 
+Dodaj `--with-incident-controls` do `--resolve-results`, aby uwzględnić
+pomiary W1/W0 dla W4/W5. Wymaga to również wariantu `w1_reverse`, który
+można wygenerować osobno przez `--only w1_reverse`.
+
 Plik `analysis-requests.resolved.json` zawiera cztery osobne żądania do
 `POST /v2/analysis/textures/jobs`. Sprawdź kompletność śladów i wybór klatki
 równowagi. Krótki eksperyment sprawdza przepływ danych. Nie potwierdza
@@ -171,3 +241,165 @@ trafiają do wykazu luk. Wyniki niepełne zawierają stan kompletności i znane
 liczby klatek. Macierze widmowe są dostępne w blokach danych wraz z kształtem
 i jednostkami. Wysoka bikoherencja bez sprawdzonej reguły momentu pędu lub
 przy bezpośrednim wzbudzeniu modów potomnych nie potwierdza rozpadu 3MS.
+
+## Ograniczenia analizy sieci
+
+Analiza obejmuje jedną klatkę i maksymalnie 2000 rdzeni. Odpowiedź zachowuje
+metadane śladów źródła, do 10 000 śladów, i pomija próbki trajektorii oraz
+zdarzenia. Do analizy ruchu należy uruchomić operację `track`. Obecne wyznaczanie
+korelacji radialnej używa tablic par punktów, których rozmiar rośnie jak
+`N²`. Żądanie większej liczby rdzeni jest odrzucane przed obliczeniami.
+Siatka `k_vectors_rad_m` może zawierać od 1 do 1024 wektorów, a iloczyn
+liczby rdzeni i wektorów nie może przekraczać 2 000 000. Wartość `S_R(k)`
+dotyczy wyłącznie podanych wektorów. Bez siatki k wynik nie zawiera widma
+ani wykrytych pików Bragga.
+
+Tablice lokalnego uporządkowania, krawędzi, poligonów, korelacji i
+struktury są przekazywane w blokach FMTB. Położenia i liczby sąsiadów
+pozostają w ograniczonym podsumowaniu używanym również przez eksport PPTX.
+Na brzegu próbki część komórek Voronoia nie ma skończonego poligonu.
+Krawędzie do okresowych obrazów pozostają w wyniku z przesunięciem obrazu,
+lecz widok nie rysuje ich pomiędzy położeniami w komórce podstawowej.
+Brakujące pomiary pozostają lukami.
+
+Dla układu współliniowego analiza nie podaje dwuwymiarowego uporządkowania
+wiązaniowego ani radialnej korelacji obszarowej. Dla sieci kwadratowej
+odniesieniem liczby koordynacyjnej jest 4, a dla heksagonalnej 6.
+
+Model normalizacji `g(r)` jest zapisany w `lattice_pair_normalization`.
+Dla pełnej okresowości jest to komórka okresowa. Dla otwartego obszaru
+używany jest jawny prostokąt ROI lub prostokąt siatki FDM. Gdy geometria
+obszaru jest nieznana, prostokąt jest szacowany z położeń rdzeni i wynik
+pozostaje przybliżony. Maski aktywnych komórek nie są uwzględniane w polu
+powierzchni prostokąta ani komórki okresowej. Widok pokazuje to ograniczenie.
+
+Dla ukośnego paska z okresowością w jednej osi widok nie pokazuje `g(r)`,
+ponieważ obecna korekta brzegowa zakłada pasek równoległy do osi. Przycięte
+ROI z okresowością oraz brak wymaganych wektorów komórki powodują jawny
+błąd analizy sieci. Koszyki bez dostępnej powierzchni pozostają lukami.
+
+## Ruch populacji i fazy rdzeni
+
+Operacja `collective` przyjmuje opcjonalne `msd_analysis` oraz
+`orbit_phases`. Oba wymagają rzeczywistej osi czasu i jednoznacznych,
+ciągłych odcinków śladów. Dla MSD odstępy czasu muszą być równomierne.
+Brakujące ślady nie są uzupełniane interpolacją.
+
+```json
+{
+  "msd_analysis": {
+    "dimension": 2,
+    "removal_method": "drift",
+    "max_lag_fraction": 0.25,
+    "gate": {
+      "min_independent_samples": 10,
+      "min_exponent": 0.8,
+      "max_exponent": 1.2,
+      "min_r_squared": 0.94,
+      "max_relative_uncertainty": 0.5,
+      "min_displacement_floor_m2": 1e-26
+    }
+  },
+  "orbit_phases": {
+    "disk_centers_m": {"track-a": [1e-8, 2e-8], "track-b": [3e-8, 2e-8]},
+    "polarities": {"track-a": 1, "track-b": -1}
+  }
+}
+```
+
+Wymiary 1 i 2 oznaczają odpowiednio składową u albo obie składowe
+płaszczyzny. Metoda usuwania ruchu przyjmuje `none`, `drift`,
+`rigid` lub `affine`. Dwie ostatnie wymagają pełnych śladów i
+odpowiednio rozróżnialnej lub niekollinearnej geometrii. Współczynnik
+dyfuzji jest podawany tylko po przejściu bramki nachylenia, dopasowania,
+niepewności i liczby okien. Liczba niezależnych próbek jest szacunkiem
+z niepokrywających się okien i wspólnych śladów. Korelacje między rdzeniami
+mogą zmniejszać rzeczywistą liczbę niezależnych obserwacji.
+
+Środki dysków są współrzędnymi `unwrapped_uv` w metrach. Fazy wymagają
+wirów lub antywirów oraz zsynchronizowanych śladów. Polaryzacja może pochodzić
+ze źródła albo z jawnej mapy operatora. Mapa musi zgadzać się z dostępnymi
+pomiarami. Wynik rozróżnia `measured` i `operator_declared`. Faza w samym
+środku jest nieokreślona i powoduje odmowę obliczenia.
+
+`summary.msd_analysis` zawiera wyniki kwalifikacji, współczynniki w m²/s
+lub `null`, przyczyny odmowy i identyfikatory bloków `msd_lag_times`,
+`msd_lab`, `msd_comoving`. `summary.orbit_phases` wskazuje bloki czasu,
+faz laboratoryjnych i wyrównanych, koherencji oraz opcjonalnych różnic faz
+par rdzeni. Macierze faz mają kształt [czas, ślad] w kolejności `track_ids`.
+Blok różnic zawiera indeksy dwóch śladów i różnicę w radianach. Liczby
+w blokach są przesyłane przez płaszczyznę danych FMTB.
+
+## Gałęzie modów
+
+Operacja `classify_modes` przyjmuje `branch_tracking`. Wystarczy ona do
+śledzenia gałęzi bez klasyfikacji cylindrycznej.
+
+```json
+{"branch_tracking": {"group": "mode_sweep", "use_reference": true, "min_subspace_exchange": 0.45}}
+```
+
+`use_reference` wybiera autoryzowane `reference_source` zamiast źródła
+głównego. Nie wolno podawać ścieżek w parametrach. Źródło musi być archiwum
+Zarr lub HDF5 zawierającym grupę o pojedynczej nazwie. Każdy krok ma
+niezależny identyfikator źródła i hash fizyki. Grupa `fullmag.mode_sweep.v1`
+wymaga atrybutów `schema`, `source_kind=modal_eigen`, `mesh_id`,
+`parameter_name`, `parameter_units`, `phasor_convention`, `source_ids`
+i `physics_sha256`. Konwencja fazy musi odpowiadać żądaniu. Identyczność
+siatki, kolejności węzłów i wag musi być potwierdzona przez producenta
+archiwum. Nie można łączyć modów różnych siatek na podstawie samej liczby
+węzłów.
+
+Wymagane tablice to `parameter_values` [S], `frequencies_hz` [S,M],
+`raw_indices` [S,M], `weights` [N] oraz `mode_vectors_ri`
+[S,M,N,3,2], gdzie ostatnia oś zawiera część rzeczywistą i urojoną.
+Parametr musi zmieniać się ściśle monotonicznie. Obsługiwane są 3–64 kroki,
+2–16 modów i do 2 000 000 wartości składowych wektorów. Wagi są
+nieujemne i nie wszystkie zerowe. Próg wymiany podprzestrzeni należy do
+(0,1]. Wynik `summary.branch_tracking` zawiera zdarzenia antyprzecięć,
+identyfikatory i pochodzenie. Bloki `branch_parameters`,
+`branch_frequencies`, `branch_overlaps`, `branch_raw_indices`
+mają odpowiednio kształty [S], [B,S], [B,S], [B,S].
+
+## Energia rdzenia i polaryzacja
+
+Operacja `bicoherence_3ms` może obliczyć korelację niezależnie od widma.
+Wybierz `track_id` oraz w razie potrzeby `segment_id`.
+
+```json
+{
+  "track_id": "track-a",
+  "compute_bicoherence": false,
+  "core_energy_polarity": {"group": "core_energy", "use_reference": true}
+}
+```
+
+Źródło główne lub autoryzowane źródło odniesienia musi zawierać grupę
+`fullmag.core_energy.v1`. Atrybuty obejmują `schema`, `energy_scope=core_aperture`,
+`coordinate_frame=unwrapped_uv`, `track_id`, `object_id`,
+`source_id`, `physics_sha256`, `aperture_radius_m`, `energy_components`
+oraz `nonlocal_energy_partition` o wartości `excluded`, `half_pair` lub
+`field_energy_density`. Wymagany jest zgodny `trajectory_source_id` lub
+`trajectory_physics_sha256`. Tablice `times_s` [T] i `centers_m` [T,2]
+muszą odpowiadać wybranemu śladowi. Polaryzacja pochodzi ze śladu. Energia
+całej próbki oraz norma modu własnego nie są energią rdzenia.
+
+Domyślna reprezentacja `integrated` wymaga `core_local_energy_j` [T].
+Reprezentacja `energy_representation=density` integruje
+`energy_density_j_per_m3` [T,Ny,Nx] lub [T,Nz,Ny,Nx] publiczną funkcją
+`compute_core_local_energy`. Wymaga zgodnego hasha fizyki materiału,
+`density_units=J/m^3`, `x_coords_m` i `y_coords_m` [Ny,Nx],
+`active_mask` [Ny,Nx] lub [Nz,Ny,Nx] oraz `cell_volume_m3`.
+Dla danych 3D wymagane jest również `cell_size_w_m`. Obsługiwana jest
+pełna, nieokresowa siatka XY FDM z jawną maską. Siatka, maska wybranego
+obiektu, objętość komórki i granice apertury są sprawdzane. Wariant ten
+odrzuca przycięte ROI, okresowość i FEM. Dane gęstości muszą pochodzić
+z obliczenia energii przy zgodnych parametrach materiałowych. Samo pole
+magnetyzacji nie wystarcza do wyznaczenia wszystkich składników energii.
+
+Opcjonalne `has_core_counts=true` wymaga tablicy `core_counts` [T].
+Trzy rdzenie w oknie są jedynie kandydatem na układ wir–antywir–wir.
+Odstęp czasu większy niż 5 ps ogranicza rozdzielczość takiej obserwacji.
+Wynik `summary.core_energy_polarity` wskazuje zdarzenia, promień, składniki
+i konwencję składników nielokalnych. Bloki czasu, energii, polaryzacji
+oraz opcjonalnego ładunku i liczby rdzeni mają jednostki s, J, 1, 1 i 1.

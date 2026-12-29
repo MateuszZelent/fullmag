@@ -126,7 +126,7 @@ def test_worker_three_magnon_qualification_preserves_drive_and_indices() -> None
     df = 1 / (segment * dt)
     f1, f2, fp = 3 * df, 7 * df, 10 * df
     signal = np.cos(2 * np.pi * f1 * t) + np.cos(2 * np.pi * f2 * t) + np.cos(2 * np.pi * fp * t)
-    parameters = {"signal": signal.tolist(), "segment_samples": segment, "surrogate_trials": 0}
+    parameters = {"signal": signal.tolist(), "segment_samples": segment, "surrogate_trials": 16}
     job = {"operation": "bicoherence_3ms", "inline_payload": _trajectory(n), "parameters": parameters}
 
     def target_channel():
@@ -138,7 +138,11 @@ def test_worker_three_magnon_qualification_preserves_drive_and_indices() -> None
 
     assert not target_channel()["confirmed_3ms"]
     parameters["mode_m_by_frequency_hz"] = {str(f1): 1, str(f2): 1, str(fp): 2}
-    assert target_channel()["confirmed_3ms"]
+    assert not target_channel()["confirmed_3ms"]  # no drive or symmetry evidence
+    parameters["drive_frequencies_hz"] = [fp]
+    assert not target_channel()["confirmed_3ms"]  # symmetry must be established
+    parameters["axisymmetric_symmetry_verified"] = True
+    assert not target_channel()["confirmed_3ms"]  # declared indices are not spatial evidence
     parameters["mode_m_by_frequency_hz"][str(fp)] = 3
     assert not target_channel()["confirmed_3ms"]
     parameters["mode_m_by_frequency_hz"][str(fp)] = 2
@@ -185,7 +189,7 @@ def test_worker_classifies_measured_mode_with_explicit_center_and_config() -> No
     job = {"operation": "classify_modes", "inline_payload": _trajectory(32), "parameters": {
         "equilibrium": m0.tolist(), "active_mask": mask.tolist(),
         "x_coords_m": axis.tolist(), "y_coords_m": axis.tolist(),
-        "modes": [{"mode_id": "mode-1", "frequency_hz": 4e9, "real": mode.real.tolist(),
+        "modes": [{"mode_id": "mode-1", "frequency_hz": 4e9, "source_kind": "spatial_fft", "real": mode.real.tolist(),
                    "imag": mode.imag.tolist()}],
         "classifier_config": {"center_mode": "manual", "center_xy_m": [0., 0.],
                               "m_max": 4, "n_r": 32, "n_phi": 64},
@@ -194,9 +198,60 @@ def test_worker_classifies_measured_mode_with_explicit_center_and_config() -> No
     json.dumps(result, allow_nan=False)
     classification = result["mode_classification"]
     assert classification["modes"][0]["mode_id"] == "mode-1"
+    assert classification["modes"][0]["source_kind"] == "spatial_fft"
     assert classification["texture_invariants"]["center_xy_m"] == [0., 0.]
     assert isinstance(classification["modes"][0]["n_r"], int)
     assert np.isfinite(classification["modes"][0]["purity"])
+    job["parameters"]["modes"][0]["source_kind"] = "invented"
+    with pytest.raises(ValueError, match="source_kind"):
+        execute_texture_analysis_job(job)
+    del job["parameters"]["modes"][0]["source_kind"]
+    with pytest.raises(ValueError, match="source_kind"):
+        execute_texture_analysis_job(job)
+    job["parameters"]["modes"][0]["source_kind"] = "spatial_fft"
     job["parameters"]["classifier_config"]["n_phi"] = 4
     with pytest.raises(ValueError, match="n_phi"):
         execute_texture_analysis_job(job)
+
+
+def test_waveguide_uses_selected_segment_and_measured_contour(monkeypatch) -> None:
+    import math
+    from fullmag.analysis.textures import worker
+    from fullmag.analysis.textures.models import (
+        TextureDetectionV1, TextureResultV1, TextureSupportV1, TextureTrackSampleV1,
+    )
+
+    cov = ((0.25e-18, 0.0), (0.0, 0.25e-18))
+    support = TextureSupportV1(support_id="s", object_id="wg", grid_shape_uv=(250, 50),
+                               cell_size_uv_m=(2e-9, 2e-9))
+    samples, detections = [], []
+    angles = np.linspace(0, 2 * math.pi, 24, endpoint=False)
+    for k in range(50):
+        t = k * 10e-12
+        segment = "first" if k < 25 else "second"
+        vy = 10.0 if k < 25 else -10.0
+        x, y = 100e-9 + 25 * t, 45e-9 + 10 * (min(k, 25) * 10e-12) - 10 * max(k - 25, 0) * 10e-12
+        fid, did = f"f{k}", f"d{k}"
+        samples.append(TextureTrackSampleV1(
+            analysis_id="a", track_id="track", segment_id=segment, frame_id=fid,
+            sequence=k, time_s=t, object_id="wg", detection_id=did,
+            texture_class="neel_skyrmion", wrapped_m=(x, y), unwrapped_m=(x, y),
+            velocity_m_s=(25, vy), q_local=-1, center_covariance_m2=cov))
+        detections.append(TextureDetectionV1(
+            detection_id=did, frame_id=fid, object_id="wg", texture_class="neel_skyrmion",
+            center_m=(x, y), q_local=-1, center_covariance_m2=cov,
+            contour_uv_m=np.column_stack((x + 12e-9 * np.cos(angles), y + 12e-9 * np.sin(angles)))))
+    result = TextureResultV1(analysis_id="a", support=support, tracks=tuple(samples), detections=tuple(detections))
+    monkeypatch.setattr(worker, "open_textures", lambda *args, **kwargs: result)
+    output = worker.execute_texture_analysis_job({
+        "operation": "waveguide", "inline_payload": {},
+        "parameters": {"track_id": "track", "segment_id": "first", "waveguide": {
+            "kind": "straight", "origin_m": [0, 50e-9], "direction": [1, 0],
+            "length_m": 500e-9, "width_m": 100e-9}},
+    })
+    summary = output["summary"]
+    assert summary["hall_qualified"]
+    assert summary["hall_angle_rad"] == pytest.approx(math.atan2(10, 25))
+    assert len(summary["contour_edge_clearance_m"]) == 25
+    assert summary["contour_edge_clearance_m"][0] == pytest.approx(33e-9)
+    json.dumps(output, allow_nan=False)

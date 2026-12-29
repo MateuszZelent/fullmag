@@ -23,7 +23,7 @@ from .models import (
     deterministic_id,
 )
 from .pipeline import open_textures, track_textures
-from .sources import open_texture_source, validate_physical_time_axis
+from .sources import execution_provenance_from_meta, open_texture_source, validate_physical_time_axis
 from .tracking import TextureTracker, TextureTrackerState
 
 SUPPORTED_JOB_OPERATIONS: tuple[str, ...] = (
@@ -224,8 +224,16 @@ def _json_safe(value: Any) -> Any:
 
 def _finish_job_payload(base: dict[str, Any]) -> Any:
     """Keep native support evidence in the public summary for every operation."""
-    source = base.get("manifest", {}).get("source", {})
-    fdm_support = source.get("manifest_meta", {}).get("fdm_support")
+    manifest = base.get("manifest", {})
+    source = manifest.get("source", {})
+    meta = source.get("manifest_meta", {})
+    execution = execution_provenance_from_meta(meta)
+    if execution:
+        manifest["provenance"] = {**(manifest.get("provenance") or {}), **execution}
+        base["summary"]["source_execution_provenance"] = execution["source_execution_provenance"]
+        if "resolved_execution" not in execution:
+            base["warnings"].append("Recorded execution resolution is incomplete or fallback lossiness is unknown.")
+    fdm_support = meta.get("fdm_support")
     if fdm_support is not None:
         base["summary"]["fdm_support"] = fdm_support
         if any(fdm_support.get(k) == "operator_declared" for k in ("ownership", "mask", "periodicity")):
@@ -334,6 +342,13 @@ def _selected_track(result: TextureResultV1, params: Mapping[str, Any]) -> tuple
     if not samples:
         raise ValueError("ERR_CODE:empty_track: selected track segment has no samples")
     return str(tid), samples
+
+
+def _selected_hall(result: TextureResultV1, track: list[Any]) -> Any:
+    from dataclasses import replace
+    from .transport import analyze_skyrmion_hall_angle_v1
+    selected = replace(result, tracks=tuple(track))
+    return analyze_skyrmion_hall_angle_v1(selected, track_id=track[0].track_id)
 
 
 def _waveguide_from_parameters(params: Mapping[str, Any]) -> Any:
@@ -491,10 +506,72 @@ def _protocol_from_sources(spec: Mapping[str, Any], params: Mapping[str, Any], r
         raise ValueError("Protocol contains no measured trajectories or probe sections")
     # Momentum-flux attribution requires a separate calibrated measurement.
     # A user flag alone cannot establish that force.
+    # Additional controls are resolved and fingerprinted by the API, never read
+    # from paths in user parameters. They supply the incident calibration for
+    # moving-texture experiments without treating the moving port as incident.
+    incident = spec.get("incident_sources")
+    direction = -1 if source_case == "W5" else 1
+    declared_direction = protocol.get("incident_drive_direction", direction)
+    if isinstance(declared_direction, bool) or declared_direction != direction:
+        raise ValueError("Incident drive direction must match the selected W4/W5 protocol")
+    incident_provenance = None
+    if incident is not None:
+        if source_case not in ("W4", "W5") or not isinstance(incident, Mapping) or set(incident) != {"W1", "W0"}:
+            raise ValueError("incident_sources requires W1 and W0 for W4/W5")
+        if source_sections is None or reference_sections is None:
+            raise ValueError("Incident controls require waveguide_probes")
+        from .waveguide_sources import read_waveguide_sections
+        from dataclasses import replace
+        seen_sources = {result.source.source_id, ref_stream.source.source_id}
+        incident_provenance = {}
+        for case in ("W1", "W0"):
+            control = incident[case]
+            if (not isinstance(control, Mapping) or not isinstance(control.get("path"), str)
+                or ".." in Path(control["path"]).parts or not control.get("fingerprint")):
+                raise ValueError("Incident controls must be resolved and fingerprinted by the API")
+            stream = open_texture_source(Path(control["path"]).resolve(),
+                stage_id=control.get("stage_id"), dataset=control.get("dataset_id"), **dict(source_options))
+            if stream.source.source_kind not in ("zarr", "zarr_zip") or stream.source.source_id in seen_sources:
+                raise ValueError("Incident controls must be distinct Zarr field series")
+            seen_sources.add(stream.source.source_id)
+            eq_key = "incident_equilibrium_frame_index" if case == "W1" else "incident_baseline_equilibrium_frame_index"
+            if eq_key not in settings:
+                raise ValueError(f"{eq_key} must identify the measured control equilibrium")
+            section_settings = {**settings, "reference_equilibrium_frame_index": settings[eq_key]}
+            section = read_waveguide_sections(stream.source, stream.support, guide, section_settings, reference=True)
+            if (section["geometry"] != source_sections["geometry"] or
+                section["component"] != source_sections["component"] or section["basis"] != source_sections["basis"] or
+                any(not np.array_equal(section[k], source_sections[k]) for k in ("times_s", "left_planes_m", "right_planes_m"))):
+                raise ValueError("Incident controls must share the source clock, geometry and probe basis")
+            port = (section["right_branch_signals"][:, 0, 0] if direction == -1
+                    else section["left_branch_signals"][:, -1, 0])
+            runs[case] = WaveguideControlRun(case_id=case, times_s=section["times_s"],
+                                             upstream_probe_signal=port, drive_direction=direction)
+            incident_provenance[case] = {"source_id": stream.source.source_id,
+                "stage_id": stream.source.stage_id, "dataset_id": stream.source.dataset_id,
+                "fingerprint": control["fingerprint"], "equilibrium_frame_index": settings[eq_key]}
+        port_s = float(source_sections["right_planes_m"][0] if direction == -1
+                       else source_sections["left_planes_m"][-1])
+        declared_port = protocol.get("upstream_probe_s_m")
+        if declared_port is not None and not math.isclose(float(declared_port), port_s, rel_tol=1e-9, abs_tol=1e-18):
+            raise ValueError("upstream_probe_s_m does not match the selected incident port")
+        core_s = float(src_proj.s_m[0])
+        if "core_initial_s_m" in protocol and not math.isclose(float(protocol["core_initial_s_m"]), core_s,
+                                                                rel_tol=1e-9, abs_tol=1e-18):
+            raise ValueError("core_initial_s_m does not match the selected track")
+        group_velocity = protocol.get("group_velocity_m_s")
+        if group_velocity is not None and (not math.isfinite(float(group_velocity)) or
+                                           float(group_velocity) * direction <= 0):
+            raise ValueError("Group velocity must be finite and point from the incident port toward the core")
+        upstream_probe = port_s
+        warnings.append("incident_port_signal_not_directionally_separated")
+    else:
+        core_s = float(src_proj.s_m[0]) if source_case in ("W4", "W5") else float(protocol.get("core_initial_s_m", 0.0))
+        upstream_probe = protocol.get("upstream_probe_s_m")
+        group_velocity = protocol.get("group_velocity_m_s")
     aligned = align_waveguide_control_protocol(
-        runs, core_initial_s_m=float(protocol.get("core_initial_s_m", 0.0)),
-        upstream_probe_s_m=protocol.get("upstream_probe_s_m"), group_velocity_m_s=protocol.get("group_velocity_m_s"),
-        momentum_flux_balance_verified=False,
+        runs, core_initial_s_m=core_s, upstream_probe_s_m=upstream_probe,
+        group_velocity_m_s=group_velocity, momentum_flux_balance_verified=False,
     )
     from dataclasses import asdict
     alignment = asdict(aligned)
@@ -539,6 +616,7 @@ def _protocol_from_sources(spec: Mapping[str, Any], params: Mapping[str, Any], r
     return {"control_alignment": alignment, "scattering": scattering, "warnings": warnings,
             "protocol_provenance": {
                 "source_case": source_case, "reference_case": reference_case,
+                "incident_sources": incident_provenance, "incident_drive_direction": direction,
                 "incident_port": "right" if source_case == "W5" else "left",
                 "incident_probe_s_m": (None if source_sections is None else float(
                     source_sections["right_planes_m"][0] if source_case == "W5"
@@ -637,6 +715,7 @@ def _driven_mode_analysis(params: Mapping[str, Any], classification: dict[str, A
                     excitation_field_a_per_m=tuple(raw["excitation_field_a_per_m"]),
                     mean_magnetization_complex=_complex_array(raw["mean_magnetization_complex"], "mean_magnetization_complex"),
                     equilibrium_id=raw.get("equilibrium_id"), equilibrium_sha256=raw.get("equilibrium_sha256"),
+                    equilibrium_m0=np.asarray(raw["equilibrium_m0"], dtype=float) if raw.get("equilibrium_m0") is not None else None,
                     phasor_convention=raw.get("phasor_convention", phasor),
                     normalization=raw.get("normalization", "dimensionless_unit_m"))
             dx, dy = drive_slice(response["drive_x"]), drive_slice(response["drive_y"])
@@ -761,25 +840,28 @@ def _classify_modes(params: Mapping[str, Any], result: TextureResultV1, phasor: 
             matched = [s for s in track if s.frame_id == fid and s.unwrapped_m is not None]
             if len(matched) != 1:
                 raise ValueError("ERR_CODE:unknown_frame: selected track is absent in requested frame")
-            center = matched[0].unwrapped_m
-        elif len(result.track_ids()) > 1:
-            raise ValueError("ERR_CODE:track_selection_required: select one track_id for mode classification")
+            center = matched[0].wrapped_m or matched[0].unwrapped_m
         elif result.track_ids():
-            track = result.get_track(result.track_ids()[0])
+            _, track = _selected_track(result, params)
             fid = params.get("frame_id") or track[-1].frame_id
             matched = [s for s in track if s.frame_id == fid and s.unwrapped_m is not None]
             if len(matched) != 1:
                 raise ValueError("ERR_CODE:unknown_frame: selected track is absent in requested frame")
-            center = matched[0].unwrapped_m
+            center = matched[0].wrapped_m or matched[0].unwrapped_m
     settings["center_xy_m"] = center
     cfg = TopologicalModeConfig(**settings)
-    modes = [
-        TopologicalModeInput(mode_id=str(m["mode_id"]), frequency_hz=float(m["frequency_hz"]),
-                             mode_field=np.asarray(m["real"], dtype=np.float64) +
-                             1j * np.asarray(m["imag"], dtype=np.float64),
-                             source_kind=m.get("source_kind", "modal_eigen"))
-        for m in params["modes"]
-    ]
+    modes = []
+    mode_ids = set()
+    for m in params["modes"]:
+        source_kind = m.get("source_kind")
+        if source_kind not in ("modal_eigen", "driven_response", "spatial_fft", "phase_reconstruction"):
+            raise ValueError("Each mode requires an explicit valid source_kind")
+        mode_id, frequency = str(m["mode_id"]), float(m["frequency_hz"])
+        if not mode_id or mode_id in mode_ids or not math.isfinite(frequency) or frequency <= 0:
+            raise ValueError("Mode IDs must be unique and frequencies finite and positive")
+        mode_ids.add(mode_id)
+        modes.append(TopologicalModeInput(mode_id=mode_id, frequency_hz=frequency,
+            mode_field=_complex_array(m, "mode"), source_kind=source_kind))
     cls = classify_topological_modes(modes, equilibrium=np.asarray(params["equilibrium"], dtype=np.float64),
                                      x_coords_m=np.asarray(params["x_coords_m"], dtype=np.float64),
                                      y_coords_m=np.asarray(params["y_coords_m"], dtype=np.float64),
@@ -792,7 +874,8 @@ def _classify_modes(params: Mapping[str, Any], result: TextureResultV1, phasor: 
                                "winding": inv.W, "helicity_rad": inv.helicity_rad, "texture_class": inv.texture_class,
                                "center_xy_m": inv.center_xy_m, "core_radius_m": inv.core_radius_m,
                                "core_local_energy_j": inv.core_local_energy_j, "multi_core_detected": inv.multi_core_detected},
-        "modes": [{"mode_id": m.mode_id, "frequency_hz": m.frequency_hz, "n_r": m.n_r, "m": m.m,
+        "modes": [{"mode_id": m.mode_id, "frequency_hz": m.frequency_hz, "source_kind": m.source_kind,
+                   "n_r": m.n_r, "m": m.m,
                    "m_lab_plus": m.m_lab_plus, "m_lab_minus": m.m_lab_minus, "n_z": m.n_z,
                    "rotary_sense": m.rotary_sense, "purity": m.purity, "rotary_asymmetry": m.rotary_asymmetry,
                    "classification_confidence": m.classification_confidence, "classification_status": m.classification_status,
@@ -846,7 +929,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
         support_warnings = (["Native FDM support includes operator-declared ownership, mask or periodicity."]
                             if fdm_support and any(fdm_support.get(k) == "operator_declared"
                             for k in ("ownership", "mask", "periodicity")) else [])
-        return _json_safe({"ok": True, "op": "run_job", "job_kind": op, "operation": op,
+        return _finish_job_payload({"ok": True, "op": "run_job", "job_kind": op, "operation": op,
                            "frame_summary": f_res.to_summary_dict(),
                            "detections": [d.to_dict(include_contours=True) for d in f_res.detections],
                            "detection_count": len(f_res.detections), "tracks": [], "samples": [],
@@ -920,7 +1003,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
         return _finish_job_payload(base)
 
     if op == "lattice":
-        from .lattice import analyze_lattice
+        from .lattice import LatticeAnalysisConfig, analyze_lattice, compute_structure_factor
         frame_id = params.get("frame_id")
         if frame_id is None:
             if not tex_res.frame_summaries:
@@ -928,21 +1011,128 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
             frame_id = tex_res.frame_summaries[0].frame_id
         if frame_id not in {f.frame_id for f in tex_res.frame_summaries}:
             raise ValueError(f"ERR_CODE:unknown_frame: {frame_id!r}")
-        lat = analyze_lattice(tex_res, frame_id=frame_id)
-        base["summary"] = {"operation": op, "frame_id": frame_id, "site_count": lat.site_count,
-                           "resolved_symmetry": lat.resolved_symmetry, "mean_psi6_abs": lat.psi6_mean_of_modulus,
-                           "global_psi6_abs": lat.psi6_modulus_of_mean, "mean_psi4_abs": lat.psi4_mean_of_modulus,
-                           "global_psi4_abs": lat.psi4_modulus_of_mean,
-                           "bulk_defect_count": len(lat.bulk_disclinations),
-                           "dislocation_57_count": len(lat.dislocation_pairs_5_7),
-                           "site_ids": lat.site_ids, "positions_m": lat.positions_m,
-                           "coordination_numbers": lat.coordination_numbers,
-                           "psi4_local": lat.psi4_local, "psi6_local": lat.psi6_local,
-                           "is_boundary": lat.is_boundary,
-                           "edges": [{"source_id": b.source_id, "target_id": b.target_id,
-                                      "displacement_m": b.displacement_m, "distance_m": b.distance_m,
-                                      "image_shift": b.image_shift} for row in lat.neighbors for b in row],
-                           "neighbors": [[b.target_id for b in row] for row in lat.neighbors]}
+        # A lattice result describes one frame, not the source's full trajectories.
+        # Avoid serializing unrelated samples and events into the bounded worker response.
+        # Track summaries retain the source count, while samples are not part of this static result.
+        if len(base["tracks"]) > 10_000:
+            raise ValueError("ERR_CODE:lattice_track_limit: at most 10000 source track summaries")
+        base["samples"], base["events"] = [], []
+        base["detection_count"] = len(tex_res.detections_for_frame(frame_id))
+        # The existing radial correlation and neighbor algorithms use pairwise arrays.
+        if len(tex_res.detections_for_frame(frame_id)) > 2000:
+            raise ValueError("ERR_CODE:lattice_site_limit: at most 2000 sites per frame")
+        k_vectors = params.get("k_vectors_rad_m")
+        if k_vectors is not None:
+            if not isinstance(k_vectors, (list, tuple)) or not 1 <= len(k_vectors) <= 1024:
+                raise ValueError("ERR_CODE:lattice_k_limit: supply 1 to 1024 explicit k vectors")
+            k_vectors = np.asarray(k_vectors, dtype=np.float64)
+            if k_vectors.shape != (len(k_vectors), 2) or not np.all(np.isfinite(k_vectors)):
+                raise ValueError("k_vectors_rad_m must contain finite (kx, ky) pairs")
+        support = tex_res.support
+        axes = tuple(support.periodic_axes)
+        vectors = list(support.period_vectors_uv_m)
+        grid_bounds = None
+        if support.discretization == "fdm" and support.grid_shape_uv and support.cell_size_uv_m:
+            origin = np.asarray(support.origin_m)
+            u0 = float(np.dot(origin, support.u_axis))
+            v0 = float(np.dot(origin, support.v_axis))
+            nu, nv = support.grid_shape_uv
+            du, dv = support.cell_size_uv_m
+            grid_bounds = ((u0, u0 + nu * du), (v0, v0 + nv * dv))
+        if any(axes):
+            if support.roi_bounds_uv_m is not None:
+                raise ValueError("ERR_CODE:lattice_period_roi: periodic lattice analysis with a cropped ROI is unsupported")
+            if len(vectors) != 2 or any(axes[i] and vectors[i] is None for i in range(2)):
+                raise ValueError("ERR_CODE:lattice_period_geometry: every periodic axis requires its source cell vector")
+            for i in range(2):
+                if vectors[i] is None:
+                    if grid_bounds is None:
+                        raise ValueError("ERR_CODE:lattice_period_geometry: the open-axis basis requires source grid geometry")
+                    span = grid_bounds[i][1] - grid_bounds[i][0]
+                    vectors[i] = (span, 0.0) if i == 0 else (0.0, span)
+        bounds = None
+        normalization = "site_bounding_box_estimate"
+        if all(axes):
+            normalization = "periodic_cell"
+        elif support.roi_bounds_uv_m is not None:
+            u0, u1, v0, v1 = support.roi_bounds_uv_m
+            bounds = ((u0, u1), (v0, v1))
+            normalization = "roi_rectangle"
+        elif grid_bounds is not None:
+            bounds = grid_bounds
+            normalization = "fdm_grid_rectangle"
+        if normalization in ("roi_rectangle", "fdm_grid_rectangle", "periodic_cell") and support.active_mask is not None and not np.all(support.active_mask):
+            normalization += "_ignores_mask"
+        # The radial clipping implementation assumes an axis-aligned open strip.
+        # Oblique partial periodicity still supports the lattice graph, but not g(r).
+        oblique_strip = False
+        if sum(axes) == 1:
+            i = 0 if axes[0] else 1
+            v = np.asarray(vectors[i], dtype=np.float64)
+            oblique_strip = abs(float(v[1-i])) > 1e-9 * float(np.linalg.norm(v))
+            if oblique_strip:
+                normalization = "unsupported_oblique_periodic_strip"
+        cfg = LatticeAnalysisConfig(periodic_axes=axes, period_vectors_m=vectors if any(axes) else None, bounds_m=bounds)
+        lat = analyze_lattice(tex_res, frame_id=frame_id, config=cfg)
+        if k_vectors is not None and lat.site_count * len(k_vectors) > 2_000_000:
+            raise ValueError("ERR_CODE:lattice_k_limit: N sites times Nk must not exceed 2000000")
+        # Coordinates and coordination remain available to the bounded PPTX summary.
+        summary = {"operation": op, "frame_id": frame_id, "site_count": lat.site_count,
+                   "resolved_symmetry": lat.resolved_symmetry, "mean_psi6_abs": lat.psi6_mean_of_modulus,
+                   "global_psi6_abs": lat.psi6_modulus_of_mean, "mean_psi4_abs": lat.psi4_mean_of_modulus,
+                   "global_psi4_abs": lat.psi4_modulus_of_mean,
+                   "bulk_defect_count": len(lat.bulk_disclinations),
+                   "dislocation_57_count": len(lat.dislocation_pairs_5_7),
+                   "site_ids": lat.site_ids, "positions_m": lat.positions_m,
+                   "coordination_numbers": lat.coordination_numbers, "is_boundary": lat.is_boundary,
+                   "lattice_constant_median_m": lat.lattice_constant_median_m,
+                   "lattice_blocks_schema": "lattice_arrays.v1", "lattice_pair_normalization": normalization,
+                   "lattice_unavailable": {}}
+        if lat.resolved_symmetry == "chain":
+            for metric in ("mean_psi4_abs", "global_psi4_abs", "mean_psi6_abs", "global_psi6_abs"):
+                summary[metric] = None
+            summary["lattice_unavailable"]["bond_order"] = "Two-dimensional bond order is unavailable for a chain."
+        def add_block(name: str, values: Any, unit: str) -> None:
+            arr = np.asarray(values, dtype=np.float64)
+            if arr.size:
+                base["raw_blocks"].append({"block_id": name, "kind": name, "units": unit,
+                                           "shape": list(arr.shape), "values": arr.ravel().tolist()})
+        if lat.resolved_symmetry != "chain":
+            for name, psi in (("lattice_psi4", lat.psi4_local), ("lattice_psi6", lat.psi6_local)):
+                add_block(name, np.column_stack((psi.real, psi.imag)), "1")
+        edges = [(b.source_index, b.target_index, *b.displacement_m, b.distance_m, *b.image_shift)
+                 for row in lat.neighbors for b in row]
+        if len(edges) > 16 * lat.site_count:
+            raise ValueError("ERR_CODE:lattice_edge_limit: first-shell graph exceeds 16 bonds per site")
+        add_block("lattice_edges", np.asarray(edges).reshape((-1, 7)), "index,index,m,m,m,index,index")
+        offsets, vertices = [0], []
+        for polygon in lat.voronoi_polygons_m:
+            if polygon is not None:
+                vertices.extend(polygon.tolist())
+            offsets.append(len(vertices))
+        if len(vertices) > 32 * lat.site_count:
+            raise ValueError("ERR_CODE:lattice_polygon_limit: more than 32 vertices per site")
+        add_block("lattice_voronoi_offsets", offsets, "index")
+        add_block("lattice_voronoi_vertices_m", np.asarray(vertices).reshape((-1, 2)), "m")
+        if not vertices:
+            summary["lattice_unavailable"]["voronoi"] = "No bounded Voronoi polygons are available."
+        if oblique_strip:
+            summary["lattice_unavailable"]["pair_correlation"] = "Radial clipping for an oblique periodic strip is unsupported."
+        elif lat.pair_correlation is not None and lat.site_count >= 2:
+            add_block("lattice_pair_r_m", lat.pair_correlation.r_centers_m, "m")
+            g = np.where(lat.pair_correlation.mean_available_ring_area_m2 > 0.0, lat.pair_correlation.g_r, np.nan)
+            add_block("lattice_pair_g", g, "1")
+        else:
+            summary["lattice_unavailable"]["pair_correlation"] = "Two-dimensional pair correlation requires a non-collinear sample."
+        if k_vectors is not None and lat.site_count:
+            # Limit temporary phase arrays while preserving the explicit requested k grid.
+            sk = np.concatenate([compute_structure_factor(lat.positions_m, k_vectors_rad_m=k_vectors[i:i+64]).s_k
+                                 for i in range(0, len(k_vectors), 64)])
+            add_block("lattice_k_rad_m", k_vectors, "rad/m")
+            add_block("lattice_structure_s", sk, "1")
+        else:
+            summary["lattice_unavailable"]["structure_factor"] = "Supply explicit k_vectors_rad_m and at least one site."
+        base["summary"] = summary
         return _finish_job_payload(base)
 
     if op == "collective":
@@ -970,6 +1160,8 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
                 summary["peak"] = {"track_ids": peak.track_ids, "amplitudes": peak.amplitudes,
                                    "phases_rad": peak.phases_rad, "phasors": peak.phasors}
         base["summary"] = summary
+        from .domain_diagnostics import population_diagnostics
+        population_diagnostics(base, tex_res, params)
         return _finish_job_payload(base)
 
     if op == "waveguide":
@@ -982,19 +1174,22 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
         tid, track, proj, hall = None, [], None, None
         if not no_core:
             tid, track = _selected_track(tex_res, params)
-            proj = project_trajectory_to_waveguide(track, guide)
-            hall = analyze_skyrmion_hall_angle_v1(tex_res, track_id=tid)
+            from dataclasses import replace
+            proj = project_trajectory_to_waveguide(replace(tex_res, tracks=tuple(track)), guide, track_id=tid)
+            hall = _selected_hall(tex_res, track)
         summary = {"operation": op, "selected_track_id": tid,
                    "times_s": None if proj is None else proj.times_s,
                    "s_m": None if proj is None else proj.s_m, "u_m": None if proj is None else proj.u_m,
-                   "velocity_s_m_s": None if proj is None else proj.v_tangent_m_s,
+                   "velocity_s_m_s": None if proj is None else proj.ds_dt_m_s,
+                   "velocity_tangent_m_s": None if proj is None else proj.v_tangent_m_s,
                    "velocity_u_m_s": None if proj is None else proj.v_normal_m_s,
                    "radii_m": [s.radius_m for s in track], "charges_q": [s.q_local for s in track],
                    "curvature_per_m": None if proj is None else proj.curvature_per_m,
                    "edge_clearance_m": None if proj is None else proj.center_edge_clearance_m,
+                   "contour_edge_clearance_m": None if proj is None else proj.contour_edge_clearance_m,
                    "projection_ambiguous": None if proj is None else proj.projection_ambiguous,
-                   "hall_qualified": False if hall is None else hall.reason_code == "ok",
-                   "hall_reason_code": "no_texture" if hall is None else hall.reason_code,
+                   "hall_qualified": False if hall is None else hall.reason_code is None,
+                   "hall_reason_code": "no_texture" if hall is None else (hall.reason_code or "ok"),
                    "hall_angle_rad": None if hall is None else hall.angle_rad,
                    "hall_angle_deg": None if hall is None else hall.angle_deg,
                    "control_alignment": _control_analysis(params), "scattering": _scattering_analysis(params),
@@ -1008,8 +1203,10 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
         return _finish_job_payload(base)
 
     if op == "classify_modes":
+        from .domain_diagnostics import branch_diagnostics
+        branch_diagnostics(base, spec, params, phasor)
         classification = _classify_modes(params, tex_res, phasor, cache_key)
-        if classification is None:
+        if classification is None and params.get("branch_tracking") is None:
             base["warnings"].append("insufficient_reference: complex spatial modes and equilibrium are required")
         else:
             base["mode_classification"] = classification
@@ -1028,9 +1225,14 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
             frc_result = _driven_frc_analysis(params, tex_res)
             base["summary"]["floquet_overlay"] = frc_result.pop("floquet_provenance")
             base["summary"]["driven_frc"] = frc_result
+        if op == "bicoherence_3ms" and params.get("core_energy_polarity") is not None and params["core_energy_polarity"] is not False:
+            from .domain_diagnostics import core_energy_diagnostics
+            core_tid, core_track = _selected_track(tex_res, params)
+            core_energy_diagnostics(base, spec, params, tex_res, core_track, core_tid)
+            base["summary"]["selected_track_id"] = core_tid
         if op == "bicoherence_3ms" and params.get("compute_bicoherence") is False and params.get("hilbert") is None:
-            if params.get("driven_frc") is None:
-                raise ValueError("Select at least one of bicoherence, hilbert or driven_frc")
+            if params.get("driven_frc") is None and "core_energy_polarity" not in base["summary"]:
+                raise ValueError("Select at least one of bicoherence, hilbert, driven_frc or core_energy_polarity")
             return _finish_job_payload(base)
         tid, track = _selected_track(tex_res, params)
         if any(s.time_s is None or s.unwrapped_m is None for s in track):
@@ -1076,17 +1278,27 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
                 fit_warnings.append("Topological charge is unavailable for part of the track.")
             if any(s.quality != "ok" for s in track):
                 raise ValueError("Thiele fit requires an unambiguous, valid track segment")
-            fit = fit_thiele_trajectory(ts, xy, config=fit_cfg, **fit_inputs)
+            # Events without identity cannot safely be excluded. Events involving only
+            # other tracks must not invalidate this track's fit.
+            selected_events = []
+            for event in tex_res.events:
+                ids = set(event.before_ids) | set(event.after_ids)
+                if ids and tid not in ids:
+                    continue
+                selected_events.append({"kind": event.kind,
+                                        "t_begin_s": event.t_begin_s if event.t_begin_s is not None else float(ts[0]),
+                                        "t_end_s": event.t_end_s if event.t_end_s is not None else float(ts[-1])})
+            fit = fit_thiele_trajectory(ts, xy, config=fit_cfg, events=selected_events, **fit_inputs)
             from .transport import analyze_skyrmion_hall_angle_v1
-            hall = analyze_skyrmion_hall_angle_v1(tex_res, track_id=tid)
-            hall_qualified = bool(hall.reason_code == "ok" and fit.skyrmion_hall_angle_rad is not None)
+            hall = _selected_hall(tex_res, track)
+            hall_qualified = hall.reason_code is None and hall.angle_rad is not None
             ratio_values = {k: v for k, v in fit.identifiable_ratios.items() if math.isfinite(v)}
             error_values = {k: v for k, v in fit.std_errors.items() if math.isfinite(v)}
             if len(error_values) != len(fit.std_errors):
                 fit_warnings.append("Some parameter standard errors are unavailable.")
             base["thiele_fit"] = {"schema_version": "thiele_fit.v1", "gyromagnetic_z": fit.gyromagnetic_z,
                 "mass_kg": fit.mass_kg, "dissipation_tensor_2x2": fit.dissipation_tensor_2x2,
-                "spring_tensor_2x2": fit.spring_tensor_2x2, "skyrmion_hall_angle_rad": fit.skyrmion_hall_angle_rad,
+                "spring_tensor_2x2": fit.spring_tensor_2x2, "skyrmion_hall_angle_rad": hall.angle_rad if hall_qualified else None,
                 "identifiable_ratios": ratio_values, "std_errors": error_values,
                 "r_squared": fit.r_squared, "residual_rms_n": fit.residual_rms_n, "fit_regime": fit.fit_regime,
                 "hall_angle_qualified": hall_qualified, "identifiable": fit.identifiable,
@@ -1121,6 +1333,8 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
             try:
                 validate_uniform_time_axis(ts)
             except ValueError:
+                if params.get("mode_evidence") is not None:
+                    raise ValueError("Spatial mode evidence requires the original uniform time axis")
                 if not params.get("allow_resample", True):
                     raise
                 values = np.column_stack((signal, drive)) if drive is not None else signal
@@ -1151,15 +1365,17 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
                 raise ValueError("ERR_CODE:insufficient_sampling: 3MS requires at least four Welch segments of >= 32 samples")
             bic = compute_three_magnon_bicoherence(ts, signal, config=BicoherenceConfig(**cfg_b),
                 drive_signal=drive, drive_frequencies_hz=params.get("drive_frequencies_hz"),
-                mode_m_by_frequency_hz=mode_map)
+                mode_m_by_frequency_hz=mode_map,
+                axisymmetric_symmetry_verified=params.get("axisymmetric_symmetry_verified", False),
+                mode_evidence=params.get("mode_evidence"), drive_evidence=params.get("drive_evidence"))
             base["summary"]["bicoherence_evidence"] = bic.provenance
             nf = len(bic.f_axis_hz)
-            base["raw_blocks"] = [
+            base["raw_blocks"].extend([
                 {"block_id": "bicoherence_f_axis_hz", "kind": "frequency_axis_hz", "units": "Hz",
                  "shape": [nf], "values": bic.f_axis_hz.tolist()},
                 {"block_id": "bicoherence_sq_matrix", "kind": "bicoherence_sq", "units": "1",
                  "shape": [nf, nf], "values": bic.bicoherence_sq.ravel().tolist()},
-            ]
+            ])
             base["bicoherence_3ms"] = {"schema_version": "bicoherence_3ms.v1", "frequency_count": nf,
                 "f_min_hz": bic.f_axis_hz[0], "f_max_hz": bic.f_axis_hz[-1],
                 "f_axis_block_id": "bicoherence_f_axis_hz", "bicoherence_sq_block_id": "bicoherence_sq_matrix",

@@ -118,6 +118,15 @@ Przypisanie siły magnonowej wymaga porównania trajektorii `W4` i `W2`,
 kalibracji padającej fali w `W1` z odniesieniem `W0`, kontroli bezpośredniego
 pola napędu przy rdzeniu i niezależnej weryfikacji bilansu strumienia pędu.
 Bez tych danych różnicę prędkości można raportować jako obserwablę kinematyczną.
+
+Dla W4/W5 można dołączyć W1 i W0 przez `incident_sources` w żądaniu
+analizy. API rozwiązuje źródła i przekazuje workerowi ich identyfikatory oraz
+odciski zawartości. Oś toru pozostaje skierowana w stronę +s. Dla W5 kontrola W1
+musi mieć odwrócone wymuszenie, a `incident_drive_direction` wynosi −1.
+Pole `group_velocity_m_s` ma znak kierunku propagacji i wymaga niezależnej
+kalibracji. Bez niego czas dotarcia pozostaje nieznany. Wartość przy sondzie
+jest różnicą pól W1 i W0 i może zawierać odbicia. Jej maksimum obwiedni daje
+jedynie przybliżony czas dotarcia po kalibracji prędkości grupowej.
 Okna odrzucone z powodu kolizji z sondą lub niepoprawnego rozdziału kierunków
 nie uczestniczą w estymacji mocy pasm bocznych. Gdy nie ma zaakceptowanych
 okien, moc i współczynnik pasm bocznych pozostają nieokreślone. Macierz
