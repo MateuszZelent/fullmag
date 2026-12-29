@@ -60,6 +60,14 @@ fn write_magnetization(path: &Path, values: &[f64]) -> Result<Value, String> {
     }))
 }
 
+/// Metadata may contain one boolean per grid cell. Coalesce JSON tokens into
+/// bounded writes and surface a failed final flush before notifying Python.
+fn write_texture_request(writer: impl Write, request: &Value) -> Result<(), String> {
+    let mut buffered = BufWriter::with_capacity(64 * 1024, writer);
+    serde_json::to_writer(&mut buffered, request).map_err(|e| e.to_string())?;
+    buffered.flush().map_err(|e| e.to_string())
+}
+
 pub(crate) struct LiveTextureProcess {
     child: Child,
     replies: Receiver<String>,
@@ -204,14 +212,15 @@ impl LiveTextureProcess {
         let descriptor = magnetization
             .map(|values| write_magnetization(&dir.join("magnetization.f64le"), values))
             .transpose()?;
-        let mut request_data = json!({
-            "snapshot": input, "state": checkpoint, "analysis_id": analysis_id, "sequence": sequence
-        });
+        let mut request_data = json!({"analysis_id": analysis_id, "sequence": sequence});
+        // Move large masks and the preceding checkpoint without re-encoding.
+        request_data["snapshot"] = input;
+        request_data["state"] = checkpoint.unwrap_or(Value::Null);
         if let Some(descriptor) = descriptor {
             request_data["magnetization_binary"] = descriptor;
         }
         let request = File::create(request_path).map_err(|e| e.to_string())?;
-        serde_json::to_writer(request, &request_data).map_err(|e| e.to_string())?;
+        write_texture_request(request, &request_data)?;
         if cancelled() {
             return Err(self.failure("Live texture subscription cancelled"));
         }
@@ -271,6 +280,39 @@ impl Drop for LiveTextureProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_request_batches_large_masks_and_checks_final_flush() {
+        #[derive(Default)]
+        struct Sink {
+            data: Vec<u8>,
+            writes: usize,
+            fail_flush: bool,
+        }
+
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.data.extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    return Err(std::io::Error::other("flush failed"));
+                }
+                Ok(())
+            }
+        }
+
+        let request = json!({"snapshot": {"active_mask": vec![true; 512 * 512]}});
+        let mut sink = Sink::default();
+        write_texture_request(&mut sink, &request).unwrap();
+        assert_eq!(sink.data, serde_json::to_vec(&request).unwrap());
+        assert!(sink.writes < 32, "{} writes for one mask", sink.writes);
+        sink.fail_flush = true;
+        assert_eq!(write_texture_request(&mut sink, &Value::Null).unwrap_err(), "flush failed");
+    }
 
     #[test]
     fn magnetization_wire_format_matches_python_fixture() {
