@@ -406,3 +406,103 @@ def test_selected_energy_segment_is_independent_of_unrelated_track_quality(tmp_p
     base = empty_base()
     core_energy_diagnostics(base, {"source_path": str(p)}, {"core_energy_polarity": True}, result, track, "t0")
     assert len(base["summary"]["core_energy_polarity"]["switch_events"]) == 1
+
+
+def test_collective_uses_requested_removal_for_summary_and_spectrum(tmp_path, monkeypatch):
+    from fullmag.analysis.textures.collective import (
+        CollectiveSpectrumConfig, analyze_collective_modes, decompose_population_motion,
+    )
+
+    t = np.linspace(0, 1, 16, endpoint=False)
+    initial = np.array([[1., 0.], [0., 1.], [-1., -1.]]) * 1e-8
+    xy = np.array([initial @ np.array([[np.cos(a), np.sin(a)], [-np.sin(a), np.cos(a)]])
+                   for a in t]) + np.stack((t * 1e-8, t * 0), axis=-1)[:, None, :]
+    result = result_from_positions(xy, dt=1e-12)
+    monkeypatch.setattr(worker, "open_textures", lambda *a, **k: result)
+    spec = {"operation": "collective", "source_path": str(tmp_path / "source.h5"),
+            "parameters": {"msd_analysis": {"removal_method": "rigid"},
+                           "k_vectors_rad_m": [[1e7, 0.0]]}}
+    out = worker.execute_texture_analysis_job(spec)
+    expected = decompose_population_motion(result, method="rigid")
+    spectrum = analyze_collective_modes(result, k_vectors_rad_m=[[1e7, 0.0]],
+                                       config=CollectiveSpectrumConfig(removal_method="rigid"))
+    assert out["summary"]["removal_method"] == "rigid"
+    assert out["summary"]["msd_analysis"]["removal_method"] == "rigid"
+    np.testing.assert_allclose(out["summary"]["residual_displacements_m"],
+                               expected.residual_displacements_m, atol=1e-22)
+    power = next(b for b in out["raw_blocks"] if b["block_id"] == "longitudinal_power")
+    assert power["units"] == "m^2" and "longitudinal_power" not in out["summary"]
+    np.testing.assert_allclose(np.reshape(power["values"], power["shape"]), spectrum.longitudinal_power, atol=1e-30)
+    spec["parameters"]["removal_method"] = "drift"
+    with pytest.raises(ValueError, match="Conflicting"):
+        worker.execute_texture_analysis_job(spec)
+
+
+def test_population_sweep_fits_centroid_not_mean_instantaneous_speed(monkeypatch, tmp_path):
+    from fullmag.analysis.textures.texture_sweep import population_window_drift
+
+    t = np.linspace(0, 2 * np.pi, 33)
+    orbit = np.stack((np.cos(t), np.sin(t)), axis=-1) * 1e-8
+    xy = np.stack((orbit, -orbit), axis=1)
+    result = result_from_positions(xy)
+    fit = population_window_drift(result)
+    assert fit["available"] and fit["speed_m_s"] == pytest.approx(0, abs=1e-10)
+    assert fit["steady_state_verified"] is False
+    drift = np.arange(len(t))[:, None, None] * np.array([2e-10, -1e-10])[None, None, :]
+    moved = result_from_positions(xy + drift)
+    measured = population_window_drift(moved)
+    np.testing.assert_allclose(measured["velocity_m_s"], [200., -100.], rtol=1e-12)
+    assert measured["time_grid_sha256"] == fit["time_grid_sha256"]
+    assert measured["object_counts"] == fit["object_counts"]
+    monkeypatch.setattr(worker, "open_textures", lambda *a, **k: moved)
+    out = worker.execute_texture_analysis_job({"operation": "track", "source_path": str(tmp_path / "source.h5")})
+    assert out["summary"]["population_window_drift"] == measured
+    assert population_window_drift(replace(moved, complete=False))["reason"] == "incomplete_source"
+    broken = replace(moved, tracks=moved.tracks[:-1])
+    assert population_window_drift(broken)["reason"] == "incomplete_track"
+    assumed = replace(moved, frame_summaries=(replace(moved.frame_summaries[0], time_kind="assumed_1ps"),
+                                             *moved.frame_summaries[1:]))
+    assert population_window_drift(assumed)["reason"] == "physical_time_required"
+
+
+def test_collective_rejects_relaxation_clock_before_computing_spectra(monkeypatch, tmp_path):
+    result = result_from_positions(np.zeros((8, 2, 2)))
+    result = replace(result, frame_summaries=tuple(
+        replace(f, time_kind="relaxation_iteration") for f in result.frame_summaries))
+    monkeypatch.setattr(worker, "open_textures", lambda *a, **k: result)
+    with pytest.raises(ValueError, match="physical_time_required"):
+        worker.execute_texture_analysis_job({"operation": "collective", "source_path": str(tmp_path / "source.h5"),
+                                             "parameters": {"k_vectors_rad_m": [[1e7, 0.]]}})
+
+
+def test_collective_spectrum_blocks_have_physical_units_and_bounded_vectors(monkeypatch, tmp_path):
+    result = result_from_positions(np.zeros((8, 2, 2)))
+    monkeypatch.setattr(worker, "open_textures", lambda *a, **k: result)
+    spec = {"operation": "collective", "source_path": str(tmp_path / "source.h5"),
+            "parameters": {"k_vectors_rad_m": [[1e7, 0.], [0., 1e7]]}}
+    out = worker.execute_texture_analysis_job(spec)
+    meta = out["summary"]["collective_spectrum"]
+    assert meta["k_vectors_rad_m"] == spec["parameters"]["k_vectors_rad_m"]
+    assert len(meta["frequencies_hz"]) == 8
+    units = {b["block_id"]: b["units"] for b in out["raw_blocks"]}
+    assert units["density_power"] == "1"
+    assert units["longitudinal_power"] == units["transverse_power"] == "m^2"
+    assert "density_power" not in out["summary"]
+    spec["parameters"]["k_vectors_rad_m"] = [[float("inf"), 0.]]
+    with pytest.raises(ValueError, match="finite"):
+        worker.execute_texture_analysis_job(spec)
+
+
+def test_zarr_diagnostic_group_missing_and_array_fail_clearly(tmp_path):
+    zarr = pytest.importorskip("zarr")
+    from fullmag.analysis.textures.domain_diagnostics import _group
+    path = tmp_path / "source.zarr"
+    root = zarr.open_group(str(path), mode="w")
+    root.create_dataset("not_a_group", shape=(1,), dtype="f8")
+    spec = {"source_path": str(path)}
+    with pytest.raises(ValueError, match="missing"):
+        with _group(spec, "missing", False):
+            pass
+    with pytest.raises(ValueError, match="must be a group"):
+        with _group(spec, "not_a_group", False):
+            pass

@@ -63,7 +63,13 @@ def _group(spec: Mapping[str, Any], group_name: Any, use_reference: Any):
         from .sources import _open_zarr_root_and_closer
         root, close, _ = _open_zarr_root_and_closer(path)
         try:
-            yield root[group_name]
+            try:
+                group = root[group_name]
+            except KeyError as exc:
+                raise ValueError(f"Diagnostic group {group_name!r} is missing") from exc
+            if hasattr(group, "shape"):
+                raise ValueError("Diagnostic node must be a group")
+            yield group
         finally:
             close()
     else:
