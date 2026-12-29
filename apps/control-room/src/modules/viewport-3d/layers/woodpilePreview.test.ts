@@ -45,6 +45,28 @@ describe("Woodpile preview in metres", () => {
     mesh.dispose();
   });
 
+  it.each([
+    { kind: "Woodpile", axis: 0, params: {
+      ...DEFAULT_WOODPILE, layers: 1, rods_per_layer: 1, length: 4310e-9, radius: 155e-9, half_height: 380e-9,
+    } },
+    { kind: "Ellipse", axis: 2, params: { rx: 155e-9, ry: 380e-9, height: 4e-6 } },
+  ])("exposes CAD points along the entire straight shaft of $kind", ({ kind, axis, params }) => {
+    const mesh = createScenePreviewBufferGeometry({ geometry_kind: kind, geometry_params: params });
+    const pos = mesh.getAttribute("position");
+    const coverage = new Set<number>();
+    for (let i = 0; i < pos.count; i++) {
+      const along = axis === 0 ? pos.getX(i) : pos.getZ(i);
+      if (Math.abs(along) >= 1.99e-6) continue;
+      const x = axis === 0 ? pos.getY(i) : pos.getX(i);
+      const y = axis === 0 ? pos.getZ(i) : pos.getY(i);
+      if (Math.abs(Math.hypot(x / 155e-9, y / 380e-9) - 1) < 1e-6) {
+        coverage.add(Math.floor((along + 2e-6) / 0.5e-6));
+      }
+    }
+    mesh.dispose();
+    expect(coverage).toEqual(new Set([0, 1, 2, 3, 4, 5, 6, 7]));
+  });
+
   it.each(["Woodpile", "CSG"])("keeps all 56 tips at their authored positions (%s)", (format) => {
     type Shape = Record<string, unknown>;
     const union = (a: Shape, b: Shape) => ({ geometry_kind: "Union", geometry_params: { a, b } });

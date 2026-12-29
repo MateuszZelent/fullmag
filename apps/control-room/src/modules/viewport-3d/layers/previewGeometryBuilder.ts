@@ -19,7 +19,7 @@ import {
   parseArray3DGeometry,
 } from "@/kernel/authoring/array3dModel";
 import { readWoodpileParams, validateWoodpile } from "@/shared/domain/geometry/woodpile";
-import { buildWoodpileEnvelope } from "./woodpilePreview";
+import { buildWoodpileEnvelope, shaftPreviewSegments } from "./woodpilePreview";
 import { parseCompositeGeometry } from "@/kernel/authoring/compositeGeometryModel";
 import { computeSceneGeometryBoundsMeters } from "@/shared/domain/geometry/sceneGeometryBounds";
 
@@ -810,7 +810,8 @@ export function createScenePreviewBufferGeometry(
     const [sizeX, sizeY, sizeZ] = bounds.size;
     // Ellipse is extruded along local Z. Transform wrappers rotate it afterwards.
     const geom = kind === "ellipse"
-      ? new CylinderGeometry(1, 1, 1, 32).rotateX(Math.PI / 2)
+      ? new CylinderGeometry(1, 1, 1, 32, shaftPreviewSegments(sizeZ, Math.min(sizeX, sizeY) / 2))
+          .rotateX(Math.PI / 2)
       : new SphereGeometry(1, 32, 16);
     geom.scale(sizeX / 2, sizeY / 2, kind === "ellipse" ? sizeZ : sizeZ / 2);
     geom.translate(...bounds.center);
