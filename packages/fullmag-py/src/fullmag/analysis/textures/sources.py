@@ -979,7 +979,7 @@ def open_texture_frames_from_zarr(
     plane: str = "xy",
     layer: int | None = None,
     slice_coordinate_m: float | None = None,
-    object_id: str = "default",
+    object_id: str | None = None,
     cell_size_m: Sequence[float] | None = None,
     origin_m: Sequence[float] | None = None,
     active_mask: NDArray[np.bool_] | None = None,
@@ -1040,6 +1040,30 @@ def open_texture_frames_from_zarr(
             sample=0,
             label=str(ds_path or resolved_path.name),
         )
+        if array_attrs.get("location") == "node":
+            if (ds_path.rsplit("/", 1)[-1] not in ("m", "m_t", "magnetization")
+                    or layer is not None or cell_size_m is not None or origin_m is not None
+                    or active_mask is not None):
+                raise ValueError("Native FEM requires magnetization, a physical slice and mesh ownership")
+            if layout != LAYOUT_FULLMAG_STAGE_AUTOSAVE:
+                raise ValueError("Native FEM requires a stage-autosave nodal array")
+            from .native_fem_source import open_native_fem_zarr
+            times_list, resolved_time_kind = _extract_times_and_kind_from_attrs(
+                merged_attrs, frame_count, override_time_kind=time_kind,
+            )
+            digest = _field_series_digest(target, array_attrs=array_attrs, store_attrs=store_attrs,
+                                          frame_count=frame_count, label=ds_path)
+            return open_native_fem_zarr(
+                store=store_path, dataset_path=ds_path, array_attrs=array_attrs, store_attrs=store_attrs,
+                shape=shape, source_kind=source_kind,
+                stage_id=stage_id or _dataset_stage_identity(root, store_path, ds_path),
+                plane=plane, slice_coordinate_m=slice_coordinate_m, object_id=object_id,
+                orientation_sign=orientation_sign, periodic_axes=periodic_axes,
+                period_vectors_uv_m=period_vectors_uv_m, roi_bounds_uv_m=roi_bounds_uv_m,
+                time_kind=time_kind, read_array=first_state.values, digest=digest,
+                times=times_list, resolved_time_kind=resolved_time_kind,
+                manifest_meta=_source_manifest_meta(root, ds_path, layout=layout, shape=shape),
+            )
         grid_shape = first_state.grid_shape
         spacing = tuple(float(v) for v in cell_size_m) if cell_size_m is not None else first_state.grid_spacing  # type: ignore[assignment]
         origin = tuple(float(v) for v in origin_m) if origin_m is not None else (first_state.grid_origin or (0.0, 0.0, 0.0))  # type: ignore[assignment]
@@ -1090,7 +1114,7 @@ def open_texture_frames_from_zarr(
             plane=plane,
             layer=layer,
             slice_coordinate_m=slice_coordinate_m,
-            object_id=object_id,
+            object_id=object_id or "default",
             active_mask=active_mask,
             periodic_axes=resolved_pbc,
             period_vectors_uv_m=period_vectors_uv_m,
