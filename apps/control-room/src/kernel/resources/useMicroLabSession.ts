@@ -221,6 +221,12 @@ function failureMessage(error: unknown, operation: "login" | "check" | "workspac
     }
     if (error.code === "unauthorized") return "Check your connection to the Fullmag API and try again.";
     if (error.code === "API_INSTANCE_MISMATCH") return "The Fullmag API restarted. Reopen Fullmag to sign in.";
+    if (error.code === "microlab_saved_login_conflict") {
+      return "A MicroLab login is already saved on this host. Resume it or choose Forget saved host token.";
+    }
+    if (error.code === "microlab_profile_changed") {
+      return "MicroLab settings changed in another Fullmag instance. Check saved access and try again.";
+    }
     if (error.code === "microlab_two_fa_setup_required") {
       return "Complete two-factor setup in MicroLab, then sign in again.";
     }
@@ -590,6 +596,11 @@ class AccountSession {
   }
 
   probeDevice = (signal?: AbortSignal): Promise<MicroLabDeviceStatusResource | null> => {
+    // Signing out clears the account before the server confirms the change.
+    // The workspace remount must not start a second, pre-confirmation read.
+    if (this.#state.pending === "logout" || this.#state.pending === "forget-host") {
+      return Promise.resolve(null);
+    }
     const requestDeviceStatus = this.client.device;
     if (!this.client.resumeTarget?.() || typeof requestDeviceStatus !== "function") {
       return Promise.resolve(null);
@@ -626,6 +637,14 @@ class AccountSession {
     this.#deviceProbePromise = promise;
     return promise;
   };
+
+  #probeAfterProfileChange() {
+    // A read started before the change cannot confirm the new saved login.
+    this.#profileMutationRevision++;
+    this.#deviceProbePromise = null;
+    this.#deviceProbeSignal = undefined;
+    return this.probeDevice();
+  }
 
   updateProfilePreferences = async (
     patch: Partial<Pick<MicroLabProfileSettings, "module_enabled" | "remember_on_host" | "auto_sign_in">>,
@@ -762,7 +781,7 @@ class AccountSession {
         result.host_token_saved ??
         (canPersistOnHost && options?.rememberOnHost ? true : this.#state.hostTokenSaved);
       this.#accept(result.session_handle, { ...result, host_token_saved: savedFlag });
-      await this.probeDevice();
+      await this.#probeAfterProfileChange();
     } catch (error) {
       if (isAbortError(error)) {
         if (revision === this.#revision) {
@@ -770,7 +789,10 @@ class AccountSession {
         }
         return;
       }
-      if (revision === this.#revision) this.#clear(failureMessage(error));
+      if (revision === this.#revision) {
+        this.#clear(failureMessage(error));
+        if (error instanceof ControlRoomApiError && error.status === 409) await this.#probeAfterProfileChange();
+      }
     }
   };
 
@@ -820,7 +842,7 @@ class AccountSession {
         await this.client.signOut(handle, { forgetHost: true });
         if (revision === this.#revision) {
           this.#clear(null, null, false, false);
-          await this.probeDevice();
+          await this.#probeAfterProfileChange();
         }
       } catch {
         if (revision === this.#revision) {
@@ -847,7 +869,7 @@ class AccountSession {
           ? { ...this.#state.device, host_token_saved: false, can_resume: false }
           : null,
       });
-      await this.probeDevice();
+      await this.#probeAfterProfileChange();
     } catch {
       if (revision === this.#revision) {
         this.#publish({
@@ -1371,7 +1393,7 @@ class AccountSession {
       }
       if (revision === this.#revision) {
         this.#clear(null, null, false, !forgetHost);
-        await this.probeDevice();
+        await this.#probeAfterProfileChange();
       }
     } catch {
       if (revision === this.#revision) {

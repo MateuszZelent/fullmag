@@ -644,11 +644,7 @@ impl MicroLabSessions {
     }
 
     fn can_refresh_session(&self, session: &SessionEntry) -> bool {
-        if session.auth_revision.is_some() {
-            session.host_token_saved
-        } else {
-            self.vault.has_saved_token()
-        }
+        session.host_token_saved && (session.auth_revision.is_some() || self.vault.has_saved_token())
     }
 
     async fn status(&self, handle: &str) -> Result<SessionStatusResponse, ApiError> {
@@ -1023,39 +1019,47 @@ async fn create_session(
                     "The MicroLab CLI token must contain 16 to 512 URL-safe characters.",
                 ));
             }
-            if remember_on_host == Some(true) && !sessions.can_manage_host_vault(&headers) {
-                return Err(device::vault_unavailable_error());
-            }
-            if let Some(path) = sessions.vault.profile_path() {
-                if !sessions.can_manage_host_vault(&headers) {
+            let remember = remember_on_host == Some(true);
+            if !sessions.can_manage_host_vault(&headers) {
+                if remember || sessions.vault.profile_path().is_some() {
                     return Err(device::vault_unavailable_error());
                 }
+                // API clients without a trusted UI origin cannot inspect local saved access.
+                return Ok(Json(sessions.create(&cli_token).await?).into_response());
+            }
+            if let Some(path) = sessions.vault.profile_path() {
                 return Ok(Json(
                     profile::login(
                         &sessions,
                         path,
                         &headers,
                         &cli_token,
-                        remember_on_host.unwrap_or(false),
+                        remember,
                     )
                     .await?,
                 )
                 .into_response());
             }
-            let mut created = sessions.create(&cli_token).await?;
-            sessions.set_device_signed_out(false);
-            if remember_on_host == Some(true) {
-                sessions.vault.save_token(&cli_token)?;
-                if let Some(port) = device::loopback_origin_port(&headers) {
-                    sessions
-                        .vault
-                        .write_shm_grant(port, &created.session_handle);
+            if !remember && sessions.vault.has_saved_token() {
+                return Err(profile::saved_login_conflict());
+            }
+            let (upstream, user) = sessions.authenticate(&cli_token).await?;
+            // Another tab can save a login while authentication is in flight.
+            // A temporary session never writes to the vault or the resume grant.
+            if !remember {
+                if sessions.vault.has_saved_token() {
+                    return Err(profile::saved_login_conflict());
                 }
-                created.host_token_saved = true;
-            } else {
-                // A session-only sign-in must not leave an older saved token
-                // or resume grant available in legacy non-DPAPI builds.
-                sessions.vault.forget_token();
+                return Ok(Json(sessions.register(upstream, user, None, None, false)?).into_response());
+            }
+            let created = sessions.register(upstream, user, None, None, true)?;
+            if let Err(error) = sessions.vault.save_token(&cli_token) {
+                sessions.sign_out(&created.session_handle)?;
+                return Err(error);
+            }
+            sessions.set_device_signed_out(false);
+            if let Some(port) = device::loopback_origin_port(&headers) {
+                sessions.vault.write_shm_grant(port, &created.session_handle);
             }
             Ok(Json(created).into_response())
         }
@@ -1691,6 +1695,68 @@ mod tests {
         worker.await.unwrap();
     }
 
+    async fn assert_saved_login_conflict(response: Response) {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["code"], "microlab_saved_login_conflict");
+        assert!(!reply.to_string().contains(TEST_CLI_TOKEN));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_profile_rejects_temporary_and_implicit_login_before_authentication() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullmag-profile.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let upstream = Arc::new(MockUpstream::active(future_expiry_ms()));
+        let sessions = Arc::new(MicroLabSessions::with_authenticator_and_vault(
+            upstream.clone(), device::HostVault::for_profile_tests(path, true),
+        ));
+        let worker = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                // Older helpers clear credentials on temporary or configure.
+                assert_eq!(request["op"], "status");
+                let reply = serde_json::json!({
+                    "enabled": true, "remember": true, "saved": true, "signed_out": false,
+                    "auto_sign_in": true, "revision": "a".repeat(32),
+                    "auth_revision": "c".repeat(32),
+                });
+                reader.get_mut().write_all(reply.to_string().as_bytes()).await.unwrap();
+            }
+        });
+        let app = Router::new()
+            .route("/session", routes_with_sessions(sessions.clone()))
+            .route("/device", device::routes_with_sessions(sessions));
+        for (request, body) in [
+            (Request::post("/session"), serde_json::json!({"cli_token": TEST_CLI_TOKEN})),
+            (Request::post("/session"), serde_json::json!({
+                "cli_token": TEST_CLI_TOKEN, "remember_on_host": false,
+            })),
+            (Request::put("/device"), serde_json::json!({
+                "module_enabled": true, "remember_on_host": false,
+                "auto_sign_in": false, "profile_revision": "a".repeat(32),
+            })),
+        ] {
+            let request = request
+                .header(header::ORIGIN, "http://127.0.0.1:3281")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string())).unwrap();
+            assert_saved_login_conflict(app.clone().oneshot(request).await.unwrap()).await;
+        }
+        tokio::time::timeout(Duration::from_secs(3), worker).await.unwrap().unwrap();
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn shared_profile_settings_require_local_origin_and_compare_and_swap() {
@@ -1816,6 +1882,67 @@ mod tests {
         assert!(payload.get("auth_revision").is_none());
         assert!(!String::from_utf8_lossy(&body).contains(TEST_CLI_TOKEN));
         worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_without_a_local_origin_does_not_use_or_expose_the_host_vault() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = device::HostVault::for_tests(
+            Some(temp.path().join("vault")), Some(temp.path().join("grant.json")), true,
+        );
+        vault.save_token(TEST_CLI_TOKEN).unwrap();
+        let sessions = Arc::new(MicroLabSessions::with_authenticator_and_vault(
+            Arc::new(MockUpstream::active(future_expiry_ms())), vault.clone(),
+        ));
+        let response = Router::new()
+            .route("/session", routes_with_sessions(sessions.clone()))
+            .oneshot(
+                Request::post("/session")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"cli_token":"different_fictional_token"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["host_token_saved"], false);
+        let handle = reply["session_handle"].as_str().unwrap();
+        assert!(!sessions.status(handle).await.unwrap().host_token_saved);
+        assert!(vault.load_token().as_deref() == Some(TEST_CLI_TOKEN));
+    }
+
+    #[tokio::test]
+    async fn full_session_registry_does_not_replace_a_saved_login() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = device::HostVault::for_tests(
+            Some(temp.path().join("vault")), Some(temp.path().join("grant.json")), true,
+        );
+        let sessions = Arc::new(MicroLabSessions::with_authenticator_and_vault(
+            Arc::new(MockUpstream::active(future_expiry_ms())), vault.clone(),
+        ));
+        let saved = sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        vault.save_token(TEST_CLI_TOKEN).unwrap();
+        vault.write_shm_grant(3281, &saved.session_handle);
+        for _ in 1..MAX_SESSIONS {
+            sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        }
+        let response = Router::new()
+            .route("/session", routes_with_sessions(sessions))
+            .oneshot(
+                Request::post("/session")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://localhost:3281")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(r#"{"cli_token":"different_fictional_token","remember_on_host":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(vault.load_token().as_deref() == Some(TEST_CLI_TOKEN));
+        assert!(vault.read_shm_grant().unwrap().handle == saved.session_handle);
     }
 
     #[tokio::test]
@@ -2065,8 +2192,7 @@ mod tests {
         assert!(!vault_dir.join("cli-token-v1.enc").exists());
         assert!(!shm_path.exists());
 
-        // A temporary sign-in after a remembered account removes the old
-        // credential/grant so a legacy build cannot restore it later.
+        // Neither old clients nor an explicit temporary login may clear the saved account.
         let refill = restarted_app
             .clone()
             .oneshot(
@@ -2088,6 +2214,30 @@ mod tests {
         assert_eq!(refill.status(), StatusCode::OK);
         assert!(vault_dir.join("cli-token-v1.enc").exists());
 
+        let grant = restarted_sessions.vault.read_shm_grant().unwrap().handle;
+        for body in [
+            serde_json::json!({"cli_token": TEST_CLI_TOKEN}),
+            serde_json::json!({"cli_token": TEST_CLI_TOKEN, "remember_on_host": false}),
+        ] {
+            let response = restarted_app.clone().oneshot(
+                Request::post(SESSION_PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://localhost:3241")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(body.to_string())).unwrap(),
+            ).await.unwrap();
+            assert_saved_login_conflict(response).await;
+            assert!(restarted_sessions.vault.has_saved_token());
+            assert!(restarted_sessions.vault.read_shm_grant().unwrap().handle == grant);
+        }
+
+        let forget = restarted_app.clone().oneshot(
+            Request::delete(DEVICE_PATH)
+                .header(header::ORIGIN, "http://localhost:3241")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(forget.status(), StatusCode::NO_CONTENT);
         let temporary = restarted_app
             .oneshot(
                 Request::post(SESSION_PATH)

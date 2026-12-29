@@ -61,6 +61,14 @@ pub(super) fn unavailable() -> ApiError {
         "Cannot access the user's MicroLab profile. Reconnect the local Fullmag launcher.")
 }
 
+pub(super) fn saved_login_conflict() -> ApiError {
+    ApiError::with_status_and_code(
+        StatusCode::CONFLICT,
+        "microlab_saved_login_conflict",
+        "A MicroLab login is saved on this host. To use a temporary session, first select Forget saved host token.",
+    )
+}
+
 fn changed() -> ApiError {
     ApiError::with_status_and_code(StatusCode::CONFLICT, "microlab_profile_changed",
         "MicroLab settings changed on another Fullmag instance. Refresh and retry.")
@@ -90,8 +98,10 @@ async fn request(path: &Path, body: Value) -> Result<Profile, ApiError> {
     let reply = tokio::time::timeout(std::time::Duration::from_secs(10), exchange(path, payload))
         .await.map_err(|_| unavailable())??;
     let value: Value = serde_json::from_slice(&reply).map_err(|_| unavailable())?;
-    if value["error"] == "changed" {
-        return Err(changed());
+    match value["error"].as_str() {
+        Some("changed") => return Err(changed()),
+        Some("saved_login") => return Err(saved_login_conflict()),
+        _ => {}
     }
     let profile: Profile = serde_json::from_value(value).map_err(|_| unavailable())?;
     let valid_revision = |value: &str| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit());
@@ -107,6 +117,17 @@ pub(super) async fn status(path: &Path, port: u16) -> Result<device::DeviceStatu
 
 pub(super) async fn configure(path: &Path, port: u16, settings: Settings)
     -> Result<device::DeviceStatusResponse, ApiError> {
+    // Older host helpers erase credentials on remember=false. Require the
+    // same empty profile revision for the check and the actual write.
+    if !settings.remember_on_host {
+        let current = request(path, json!({"op":"status", "port":port})).await?;
+        if current.revision != settings.profile_revision {
+            return Err(changed());
+        }
+        if current.saved {
+            return Err(saved_login_conflict());
+        }
+    }
     Ok(request(path, json!({"op":"configure", "port":port, "enabled":settings.module_enabled,
         "remember":settings.remember_on_host, "auto_sign_in":settings.auto_sign_in,
         "revision":settings.profile_revision})).await?.status())
@@ -142,6 +163,9 @@ pub(super) async fn login(sessions: &MicroLabSessions, path: &Path, headers: &He
     token: &str, remember: bool) -> Result<CreateSessionResponse, ApiError> {
     let port = device::loopback_origin_port(headers).ok_or_else(device::vault_unavailable_error)?;
     let current = request(path, json!({"op":"status", "port":port})).await?;
+    if !remember && current.saved {
+        return Err(saved_login_conflict());
+    }
     let (upstream, user) = sessions.authenticate(token).await?;
     let account_id = user.id.to_string();
     // Only persist after both login and account validation succeeded. A concurrent

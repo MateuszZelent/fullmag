@@ -321,6 +321,7 @@ describe("useMicroLabSession resilience, pause, host token vault, and toast aler
     expect(api.deviceLogin).toHaveBeenLastCalledWith({ explicit: true });
     expect(latest.account?.username).toBe("marie");
 
+    api.device.mockClear();
     api.device.mockResolvedValueOnce({
       available: true,
       host_token_saved: false,
@@ -332,5 +333,6 @@ describe("useMicroLabSession resilience, pause, host token vault, and toast aler
     expect(api.signOut).toHaveBeenCalledWith(handle, { forgetHost: true });
     expect(latest.account).toBeNull();
     expect(latest.hostTokenSaved).toBe(false);
+    expect(api.device).toHaveBeenCalledTimes(1);
   });
 });
