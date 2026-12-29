@@ -33,6 +33,7 @@ import { instanceTabLabel, sessionTone } from "./instanceTabModel";
 import {
   instanceOrigin,
   instanceTabs,
+  isPeerInstancePort,
   useInstanceTabs,
   usePageLocation,
 } from "./instanceTabs";
@@ -61,7 +62,7 @@ function LocalWindowAction({
 }) {
   const workspaceFullscreen = useWorkspaceFullscreen();
   const location = usePageLocation();
-  if (activePort !== null && location !== null) {
+  if (activePort !== null && location !== null && isPeerInstancePort(activePort, location)) {
     // Older instances can refuse to be framed and still open in their own window.
     return (
       <a
@@ -182,9 +183,9 @@ export function InstanceTabStrip() {
     live: homeOpen || liveSessions.length === 0 || tabs.openPorts.length > 0,
   });
   const instances = new Map(
-    (discovery.data?.instances ?? []).map((instance) => [instance.port, instance]),
+    (discovery.data?.instances ?? []).filter((instance) => !instance.is_self).map((instance) => [instance.port, instance]),
   );
-  const discoveryKnown = discovery.data !== null;
+  const discoveryKnown = discovery.data !== null || discovery.status === "error";
 
   const awaitingSession =
     !homeOpen &&
@@ -526,7 +527,7 @@ export function InstanceTabStrip() {
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-          {remote.activeRemoteId === null ? (
+          {remote.activeRemoteId === null && (tabs.activePort === null || instances.has(tabs.activePort)) ? (
             <LocalWindowAction activePort={tabs.activePort} allowFullscreen={!homeOpen && previewId === null} />
           ) : null}
         </div>

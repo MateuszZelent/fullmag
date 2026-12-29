@@ -127,6 +127,7 @@ export function parseTabRoute(pathname: string, search: string): TabRoute {
     return { kind: "preview", id: segments[1] };
   }
   if (segments.length === 2 && segments[0] === "instance") {
+    if (new URLSearchParams(search).has("port")) return { kind: "home" };
     const port = parsePort(segments[1]);
     return port === null ? { kind: "default" } : { kind: "instance", port };
   }
@@ -137,7 +138,12 @@ export function parseTabRoute(pathname: string, search: string): TabRoute {
     } catch {
       return { kind: "default" };
     }
-    const port = parsePort(new URLSearchParams(search).get("port"));
+    const ports = new URLSearchParams(search).getAll("port");
+    const port = parsePort(ports[0] ?? null);
+    // A broken peer link must never select a same-named local session.
+    if (ports.length > 0 && (port === null || ports.length !== 1 || segments.length !== 2)) {
+      return { kind: "home" };
+    }
     const separator = name.lastIndexOf("~");
     if (separator >= 0 && (separator === 0 || port !== null)) return { kind: "home" };
     return {
@@ -338,6 +344,18 @@ export interface TabRouteContext {
   readonly instances: readonly DiscoveredInstance[] | null;
 }
 
+function resolveInstancePort(
+  port: number,
+  instances: TabRouteContext["instances"],
+): TabRouteAction | "wait" {
+  if (instances === null) return "wait";
+  // A missing peer still owns an unavailable tab (ADR 0069). A port serving
+  // this very API, including an alias, must never cover the local workspace.
+  return instances.some((instance) => instance.port === port && instance.is_self)
+    ? { kind: "home" }
+    : { kind: "instance", port };
+}
+
 /**
  * Resolve a requested address into a tab, or `"wait"` until discovery
  * answers. A session that is no longer open anywhere on this host falls back
@@ -366,9 +384,9 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
     case "preview":
       return context.previewIds?.has(route.id) ? route : { kind: "home" };
     case "instance":
-      return { kind: "instance", port: route.port };
+      return resolveInstancePort(route.port, context.instances);
     case "session": {
-      if (route.port !== null) return { kind: "instance", port: route.port };
+      if (route.port !== null) return resolveInstancePort(route.port, context.instances);
       if (route.sessionId) {
         if (!context.localSessions) return "wait";
         const exists = context.localSessions.some((entry) =>
@@ -398,11 +416,11 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
         return { kind: "session" };
       }
       if (context.instances === null) return "wait";
-      const match = context.instances.find((instance) => {
+      const matches = context.instances.filter((instance) => {
         const session = instanceSession(instance);
         return !instance.is_self && session !== undefined && sessionSlug(session.name) === route.slug;
       });
-      return match ? { kind: "instance", port: match.port } : { kind: "home" };
+      return matches.length === 1 ? { kind: "instance", port: matches[0].port } : { kind: "home" };
     }
   }
 }
