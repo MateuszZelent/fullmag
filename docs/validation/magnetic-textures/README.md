@@ -18,6 +18,9 @@ warunki wykonania oraz granice wniosków.
   pracę na współrzędnych obu obiektów i ich środka.
 - [Zbieżność i skalowanie obliczeń](numerics.md) obejmują syntetyczne pola,
   siatki FDM i FEM oraz koszt analizy 1, 2, 100 i 1000 rdzeni.
+- [Falowód i ruch rdzenia w seriach W0–W5](waveguide-series-comparison.md) obejmują
+  obie strony wzbudzenia, trzy zestawy o różnych częstotliwościach lub amplitudach
+  i przykłady odrzucenia wyniku po zaniku tekstury albo nieudanej kalibracji.
 - [Analiza modów](real-mode-inputs.md) rozróżnia pomiar lokalnego sygnału,
   identyfikację modu i estymację odpowiedzi na zarejestrowane wymuszenie.
 - [Podgląd i odtwarzanie w przeglądarce](browser.md) obejmują zmianę toru,

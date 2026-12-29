@@ -2,13 +2,13 @@
 
 Porównywacz działa offline na ukończonych raportach `verify_magnetic_waveguide_series.py`. Wymaga rozstrzygniętych żądań, modeli, końcowych potwierdzeń uruchomienia i lokalnych archiwów Zarr. Ponownie odczytuje pola, odtwarza pomiary i sprawdza ich zgodność z raportami. Sprawdza też SHA modeli, żądań, archiwów i obu raportów dyspersji, tożsamość biegu, osobną kontrolę W1 z pułapką oraz ścisły tryb GPU FP64. Odczyt i hashowanie mogą objąć wiele GB danych.
 
-Wskaż trzy katalogi z modelami i wynikami. Ścieżki raportów i rozstrzygniętych żądań mogą znajdować się poza tymi katalogami. Katalog widoczny dla solvera jest rodzicem trzech nazw serii. Przykład w powłoce WSL po ustawieniu `W` na checkout i `Q` na katalog kwalifikacji
+Wskaż trzy katalogi z modelami i wynikami. Ścieżki raportów i rozstrzygniętych żądań mogą znajdować się poza tymi katalogami. Katalog widoczny dla solvera jest rodzicem trzech nazw serii. Przykład w powłoce WSL po ustawieniu `W` na checkout i `Q` na katalog kwalifikacji `qualification/stable`
 
 ```bash
 PYTHONPATH="$W/packages/fullmag-py/src" python3 -B \
   "$W/scripts/analysis/compare_magnetic_waveguide_series.py" \
   --repo-root "$W" \
-  --server-results-root /opt/fullmag/script-output/magnetic_textures/qualification \
+  --server-results-root /opt/fullmag/script-output/magnetic_textures/qualification/stable \
   --series "$Q/waves62" "$Q/waves62/waveguide-series.json" "$Q/waves62/analysis-requests.resolved.json" \
   --series "$Q/waveslow" "$Q/waveslow/waveguide-series.json" "$Q/waveslow/analysis-requests.resolved.json" \
   --series "$Q/waves60" "$Q/waves60/waveguide-series.json" "$Q/waves60/analysis-requests.resolved.json" \
@@ -33,3 +33,125 @@ Pełny zapis pól nie oznacza pełnej trajektorii. Weryfikator wykonuje osobne �
 Próg odniesienia ruchu wynosi `10⁻⁶ min(hx, hy)` i jest liczony z odstępów siatki. Dla komórki 4 nm daje 4 × 10⁻¹⁵ m. To jawny próg porównania numerycznego, bez interpretacji jako niepewność fizyczna. Arytmetycznie niezerowa różnica może leżeć poniżej progu. Sieczne ruchu między seriami powstają tylko przy przekroczeniu progu w obu kierunkach każdej serii. Pełne pokrycie jest wymagane również przy porównaniu odpowiedzi falowej.
 
 Starsze raporty bez niezależnego toru W2 i wersjonowanej kontroli pokrycia są odrzucane. Należy ponownie wykonać weryfikację na tych samych archiwach. Nie wymaga to ponownego uruchomienia solvera. Porównywacz sprawdza również zgodność interfejsowego DMI recepty, obu raportów dyspersji i szablonów `waves/w0.py` oraz `waves/w1.py` obok katalogów kalibracji.
+
+## Co pokazały rzeczywiste próby FDM GPU z 29 grudnia 2026
+
+Wymiary falowodu wynosiły 800 × 160 × 2 nm, a komórki 4 × 4 × 2 nm.
+Użyłem materiału o magnetyzacji nasycenia 580 kA/m, stałej wymiany
+15 pJ/m, anizotropii prostopadłej 0,78 MJ/m³ i tłumieniu 0,01.
+Przebiegi W0–W5 trwały 800 ps. Solver wykonał 8000 kroków po 0,1 ps.
+Zapisał stan początkowy i kolejne próbki co 1 ps. W1 z pułapką oraz
+W1 z anteną po przeciwnej stronie mają osobne przebiegi. W porównaniu
+W3 z tłem używam W1 z tą samą pułapką.
+
+### Dwa przypadki, w których nie można wyciągnąć wniosku o ruchu
+
+- Przy 18 GHz składowa wymuszenia wyjaśniała co najwyżej 0,21% wariancji
+  w sześciu sondach pustego falowodu. To za mało, żeby na tej podstawie
+  wyznaczać prędkość propagacji.
+- Przy 62,5 GHz, 1,5 mT i międzyfazowym DMI 2,8 mJ/m² kontrola kierunku
+  wypadła poprawnie. W2, W4 i W5 mają jednak po 19 próbek rdzenia na 801
+  pól. Tylko W3 z pułapką daje 801 próbek. Niezależny odczyt pola potwierdził
+  zanik odwróconej magnetyzacji w środku próbki w pierwszych 25 ps.
+  Powtórzenie analizy na pełnych archiwach daje `measured_unqualified`.
+  Nie należy raportować z tego przypadku przemieszczenia skyrmionu ani
+  rozpraszania przez trwałą teksturę.
+
+### Ponowna kalibracja obu kierunków
+
+Do kolejnych prób wybrałem DMI 3,65 mJ/m² po osobnym sprawdzeniu przeżycia
+rdzenia bez fali i pułapki. Dla tej zmiany powtórzyłem oba pomiary impulsowe
+i przebiegi odniesienia pustego falowodu. W każdym pomiarze uzyskałem 401
+klatek co 1 ps. W pierwszej kolumnie podaję planowaną częstotliwość napędu,
+w drugiej częstotliwość analizowanego koszyka widma impulsu.
+
+| Napęd [GHz] | Koszyk [GHz] | k w stronę +x [rad/nm] | k w stronę −x [rad/nm] |
+|---:|---:|---:|---:|
+| 60 | 59,8504 | 0,047753 | −0,047753 |
+| 62,5 | 62,3441 | 0,057179 | −0,057179 |
+
+Dla rozstawu sond 8 nm oba kierunki spełniają granicę 0,08 rad/nm
+w badanym paśmie. Wynik dotyczy tej projekcji poprzecznej i tego materiału.
+Znak nachylenia fazy nie określa kierunku przepływu energii.
+
+| Pomiar impulsowy | SHA-256 raportu |
+|---|---|
+| +x | `7a4297d9727799c25824866ac1f41fef79871811c9dd16de051693f6543b3611` |
+| −x | `63bed3690754f186b47c9ef36be61593083709bb986fb2cb4c214b224ab4e354` |
+
+### Ruch względem kontroli W2
+
+Porównanie obejmuje 24 niezależnie uruchomione zadania. W każdym zestawie
+są W0, W1, W1 z pułapką, W1 z odwróconą anteną, W2, W3, W4 i W5.
+Wszystkie trzy raporty przeszły dziewięć sprawdzeń pomiaru. W każdym z W2,
+W3, W4 i W5 ciągły tor obejmował 801 próbek, od 0 do 800 ps. Wykonanie
+solverów to FDM GPU FP64 w trybie strict. Analiza pól korzysta z CPU.
+
+Przyjąłem oś s w kierunku +x również po odwróceniu anteny. Kolejne kolumny
+podają składowe różnicy przemieszczeń przy 800 ps po odjęciu ruchu W2.
+Jednostką wyniku jest pikometr.
+
+| Częstotliwość [GHz] | Pole [mT] | Δs W4 [pm] | Δu W4 [pm] | Δs W5 [pm] | Δu W5 [pm] |
+|---:|---:|---:|---:|---:|---:|
+| 62,5 | 1,50 | −0,20005 | +0,66084 | −0,38426 | −0,43086 |
+| 62,5 | 0,75 | −0,09570 | +0,23751 | −0,18061 | −0,06869 |
+| 60,0 | 1,50 | +0,01671 | +0,25429 | −0,15934 | −0,08686 |
+
+Zmiana znaku Δu po odwróceniu anteny wystąpiła w każdej parze. Różnice
+są znacznie mniejsze od boku komórki 4000 pm. Nawet przy powtarzalnym
+śledzeniu podkomórkowym porównanie wymaga dalszego zagęszczania siatki
+przed interpretacją ilościową. Odróżniam reakcję względem W2 od przypisania
+siły magnonowej. Brakuje niezależnego pomiaru strumienia pędu. Badanie
+zależności od parametrów daje dwie sieczne, bez przedziału ufności.
+
+### Rozpraszanie przy ruchomym i ograniczonym rdzeniu
+
+Skrypt `scripts/analysis/measure_magnetic_waveguide_ports.py` odtwarza
+kierunkowe składowe pola z sygnałów w wielu przekrojach. Dzieli amplitudę
+składowej wychodzącej przez amplitudę w tym samym przekroju odpowiedniej
+pustej kontroli. Każdy pomiar wymaga rozdzielenia obu kierunków, kontroli fazy,
+jakości dopasowania w oknie i jawnej granicy |k| w paśmie z impulsu. Wymaga
+również właściwego portu odniesienia i odpowiedniej serii tła. Wartości
+bezwymiarowe w tabeli dotyczą amplitud pola. Do obliczenia współczynnika
+transmisji mocy potrzebna byłaby normalizacja do strumienia energii.
+
+| GHz | mT | Okno [ps] | W4 / W1 | W5 / W1 odwr. | W3 / W1 z pułapką |
+|---:|---:|---:|---:|---:|---:|
+| 62,5 | 1,50 | 401–600 | 0,50912 | 0,50913 | 0,97659 |
+| 62,5 | 1,50 | 601–800 | 0,47543 | 0,47545 | odrzucono |
+| 62,5 | 0,75 | 401–600 | 0,50918 | 0,50919 | 0,97436 |
+| 62,5 | 0,75 | 601–800 | 0,47550 | 0,47550 | odrzucono |
+| 60,0 | 1,50 | 401–600 | 0,70615 | 0,70614 | odrzucono |
+| 60,0 | 1,50 | 601–800 | 0,76903 | 0,76901 | 1,15096 |
+
+Dla częstotliwości 62,5 GHz wspólne okno wszystkich trzech porównań
+to 401–600 ps, a dla 60 GHz jest nim 601–800 ps. W drugim oknie 62,5 GHz
+odniesienie dla W3 przekracza dozwoloną resztę. Porównanie W4 i W5 pozostaje
+dostępne. Zmiana wyników między oknami jest większa niż różnica amplitud
+po zmianie kierunku. Nie ma podstaw do wnioskowania o różnej transmisji
+w obu kierunkach na podstawie tej różnicy. Wartość większa od 1 przy 60 GHz dotyczy lokalnej
+amplitudy względem pustej kontroli z pułapką. Dodatkowe pasmo 57,36 GHz
+przy napędzie 62,5 GHz odrzucono z powodu przesłuchu i reszty dopasowania.
+Sygnały nie potwierdzają w tym przypadku konwersji do pasma bocznego.
+
+### Ponowny odczyt i tożsamość zbioru danych
+
+Porównywacz sprawdza osobno skrót katalogu z API, identyfikator artefaktu
+i identyfikator odczytanego pola w konkretnym etapie. Ten ostatni zależy
+od ścieżki widzianej przez proces analizy. Po odczycie danych w WSL skrypt
+odtwarza go dla przypiętej ścieżki kontenera, z tych samych zdekodowanych
+klatek, czasów, geometrii i metadanych wykonania. Ścieżkę porównuje wcześniej
+z deklaracją modelu i powiązaniem uruchomienia. Zastąpienie identyfikatora
+pola identyfikatorem archiwum, zmiana etapu lub zbioru danych przerywa kontrolę.
+
+| Raport | SHA-256 |
+|---|---|
+| 62,5 GHz, 1,50 mT | `ba3e9a082a25c538416cb441ff13d2d191645c7c1020144255bbb81c97148ab4` |
+| 62,5 GHz, 0,75 mT | `068b42d625c83bae1ca39140132812c0b83b9ae87f0d22452a7252a88b9deb98` |
+| 60 GHz, 1,50 mT | `3fd2dd4cb6d5fc5cc4d9460db14bbcb46f45f7617df60f41d1d1ccd3af727a4c` |
+| Porównanie po ponownym odczycie | `cc29637b832354dd0af9719449a35137dd1ab54f29d02bdaa53e25dcd1150fec` |
+
+W biegu W4 przy 62,5 GHz i 1,50 mT licznik transferów pełnego wektora
+na potrzeby wszystkich obserwacji wskazał 3333 odczyty i 326 848 000 bajtów.
+Licznik pełnego wektora w pętli obliczeniowej wskazał zero bajtów.
+Pomiar obejmuje również inne obserwacje i nie izoluje kosztu monitora tekstur.
