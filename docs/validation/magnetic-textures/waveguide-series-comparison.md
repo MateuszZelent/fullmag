@@ -155,3 +155,26 @@ W biegu W4 przy 62,5 GHz i 1,50 mT licznik transferów pełnego wektora
 na potrzeby wszystkich obserwacji wskazał 3333 odczyty i 326 848 000 bajtów.
 Licznik pełnego wektora w pętli obliczeniowej wskazał zero bajtów.
 Pomiar obejmuje również inne obserwacje i nie izoluje kosztu monitora tekstur.
+
+### Kontrola odległości sondy od rdzenia
+
+Ponowny pomiar zespolonego ilorazu wymaga pełnego toru i promienia rdzenia.
+W każdym oknie odległość środka od sondy pomniejszona o promień musi być
+dodatnia i wynosić co najmniej 10 nm. Brak toru, niejednoznaczny rzut lub
+niezgodny zegar uniemożliwia podanie ilorazu. Wynik zawiera minimalny
+prześwit i powód odrzucenia dla każdej sondy. Próg jest warunkiem analizy,
+nie oszacowaniem niepewności położenia. Starszy raport bez tych pól wymaga
+ponownej analizy przed kwalifikacją okien.
+
+W powtórzonym odczycie trzech serii po dwa kierunki, dwa okna i trzy sondy
+dają 36 porównań. Wszystkie przeszły kontrolę prześwitu. Najmniejsza
+odległość pomniejszona o promień wynosiła 116,71 nm. Ponowny odczyt
+korzystał z oryginalnych identyfikatorów źródeł i już zmierzonych torów.
+Pełna kontrola skryptów, archiwów, dyspersji, czasów i przekrojów dała
+raport porównawczy SHA-256
+`96cde9a2bbaa8c1a724d5359506cc066383a63595d394ab8f5a98639c5ba7d28`.
+
+To kryterium sprawdza położenie względem sond. Wartości w tabeli dotyczą
+osobnego dopasowania fal biegnących na wielu przekrojach. Lokalny iloraz
+amplitud pojedynczej sondy może obejmować falę odbitą. Do interpretacji
+nieliniowej służy [porównanie bikoherencji z kontrolą bez napędu](waves62-local-3ms.md).

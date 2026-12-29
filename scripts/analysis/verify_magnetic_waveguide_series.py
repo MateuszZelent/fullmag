@@ -440,7 +440,8 @@ def read_section_stream(source, request):
     return read_waveguide_sections(stream.source, stream.support, guide, params["waveguide_probes"]), stream
 
 
-def paired_harmonic_response(times, positions, transmitted, empty, *, recipe, floor):
+def paired_harmonic_response(times, positions, transmitted, empty, *, recipe, floor,
+                             core_summary=None, probe_exclusion_margin_m=10e-9):
     """Compare driven-minus-undriven phasors at matched downstream sections."""
     from prepare_magnetic_waveguide_smoke import validate_recipe
     recipe = validate_recipe(recipe)
@@ -450,6 +451,19 @@ def paired_harmonic_response(times, positions, transmitted, empty, *, recipe, fl
             or a.shape != b.shape or a.shape != (len(t), len(x))
             or not math.isfinite(floor) or floor <= 0):
         raise ValueError("Invalid paired observation or amplitude floor")
+    if not math.isfinite(probe_exclusion_margin_m) or probe_exclusion_margin_m < 0:
+        raise ValueError("Invalid probe exclusion margin")
+    core = None
+    if isinstance(core_summary, dict) and core_summary.get("selected_track_id"):
+        try:
+            ct, cs, cr = (finite_array(core_summary[k], k) for k in ("times_s", "s_m", "radii_m"))
+            amb = np.asarray(core_summary["projection_ambiguous"])
+            if (ct.shape == cs.shape == cr.shape == t.shape and amb.shape == t.shape
+                    and amb.dtype.kind == "b" and not np.any(amb) and np.all(cr > 0)
+                    and np.allclose(ct, t, rtol=0, atol=max(np.min(np.diff(t))*1e-6, 1e-24))):
+                core = (cs, cr)
+        except (KeyError, TypeError, ValueError):
+            pass
     dt, f = recipe["sample_period_s"], recipe["drive_frequency_hz"]
     if (not np.allclose(np.diff(t), dt, atol=0, rtol=1e-5)
             or not math.isclose(t[-1] - t[0], recipe["duration_s"], rel_tol=1e-5, abs_tol=2*dt)):
@@ -475,9 +489,15 @@ def paired_harmonic_response(times, positions, transmitted, empty, *, recipe, fl
         sections = []
         for i, pos in enumerate(x):
             j = i + len(x)
-            eligible = min(level[i], level[j]) > floor and min(fraction[i], fraction[j]) >= 0.5
+            clearance = None if core is None else float(np.min(np.abs(core[0][sl] - pos) - core[1][sl]))
+            reason = ("missing_core_clearance" if clearance is None else
+                      "probe_too_close_to_core" if clearance <= 0 or clearance < probe_exclusion_margin_m else
+                      "insufficient_harmonic_signal" if min(level[i], level[j]) <= floor
+                      or min(fraction[i], fraction[j]) < 0.5 else None)
+            eligible = reason is None
             ratio = c[i] / c[j] if eligible else None
-            sections.append({"position_m": float(pos),
+            sections.append({"position_m": float(pos), "minimum_core_clearance_m": clearance,
+                             "accepted": eligible, "reason_code": reason,
                              "texture_rms_sqrt_m": float(level[i]), "empty_rms_sqrt_m": float(level[j]),
                              "texture_residual_rms_sqrt_m": float(np.sqrt(err[i])),
                              "empty_residual_rms_sqrt_m": float(np.sqrt(err[j])),
@@ -486,7 +506,9 @@ def paired_harmonic_response(times, positions, transmitted, empty, *, recipe, fl
                              "phase_rad": float(np.angle(ratio)) if eligible else None})
         windows.append({"first_time_s": float(t[sl][0]), "last_time_s": float(t[sl][-1]),
                         "sample_count": width, "sections": sections})
-    return {"windows": windows, "frequency_hz": f, "basis": "exp(+iwt)", "power_normalized": False}
+    return {"windows": windows, "frequency_hz": f, "basis": "exp(+iwt)", "power_normalized": False,
+            "probe_exclusion_margin_m": probe_exclusion_margin_m,
+            "selected_track_id": None if core is None else core_summary["selected_track_id"]}
 
 
 def validate_field_completeness(manifest, frame_count):
@@ -658,13 +680,15 @@ def measured_protocol(sections: dict, summaries: dict, floor: float, recipe=None
             for side in ("left", "right")}
     pinned = {side: difference({"w3": 1, "w1_trap": -1}, side) for side in ("left", "right")}
     response = {}
-    if recipe is not None:
+    coverage = texture_track_coverage(t, summaries, w2_summary, base["geometry"]["spacing_m"])
+    if recipe is not None and coverage["complete"]:
         response["w4_over_w1"] = paired_harmonic_response(
-            t, right, difference({"w4": 1, "w2": -1}, "right"), incident["right"], recipe=recipe, floor=floor)
+            t, right, difference({"w4": 1, "w2": -1}, "right"), incident["right"], recipe=recipe, floor=floor,
+            core_summary=summaries["w4_vs_w2"])
         if reverse_incident is not None:
             response["w5_over_w1_reverse"] = paired_harmonic_response(
-                t, left, reverse["left"], reverse_incident["left"], recipe=recipe, floor=floor)
-    coverage = texture_track_coverage(t, summaries, w2_summary, base["geometry"]["spacing_m"])
+                t, left, reverse["left"], reverse_incident["left"], recipe=recipe, floor=floor,
+                core_summary=summaries["w5_vs_w2"])
     motion = {}
     if coverage["complete"]:
         for label, key in (("w4", "w4_vs_w2"), ("w5", "w5_vs_w2")):

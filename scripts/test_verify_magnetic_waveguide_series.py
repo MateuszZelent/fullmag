@@ -321,7 +321,10 @@ class RecipePhaseTests(unittest.TestCase):
         tex[-200:] *= 1.5
         a = np.column_stack((tex, tex, np.cos(3*angle)))
         b = np.column_stack((ref, 0*ref, ref))
-        result = verify.paired_harmonic_response(t, [0, 8e-9, 16e-9], a, b, recipe=r, floor=1e-10)
+        core = {"times_s": t, "s_m": np.full(len(t), 100e-9), "radii_m": np.full(len(t), 10e-9),
+                "projection_ambiguous": np.zeros(len(t), dtype=bool), "selected_track_id": "track"}
+        result = verify.paired_harmonic_response(t, [0, 8e-9, 16e-9], a, b, recipe=r, floor=1e-10,
+                                                 core_summary=core)
         self.assertFalse(result["power_normalized"])
         early, late = result["windows"]
         self.assertLess(early["last_time_s"], late["first_time_s"])
@@ -336,6 +339,28 @@ class RecipePhaseTests(unittest.TestCase):
         self.assertEqual(short["windows"], [])
         with self.assertRaisesRegex(ValueError, "clocks"):
             verify.paired_harmonic_response(t * 2, [0, 1, 2], a, b, recipe=r, floor=1e-10)
+
+    def test_paired_response_rejects_missing_or_colliding_core(self):
+        r = self.recipe()
+        t = np.arange(801) * 1e-12
+        sig = 1e-7 * np.cos(2*np.pi*r["drive_frequency_hz"]*t)
+        a = np.column_stack((sig, sig, sig))
+        core = {"times_s": t, "s_m": np.full(len(t), 40e-9), "radii_m": np.full(len(t), 1e-9),
+                "projection_ambiguous": np.zeros(len(t), dtype=bool), "selected_track_id": "track"}
+        positions = [0, 40e-9, 80e-9]
+        missing = verify.paired_harmonic_response(t, positions, a, a, recipe=r, floor=1e-10)
+        self.assertTrue(all(s["gain"] is None for w in missing["windows"] for s in w["sections"]))
+        result = verify.paired_harmonic_response(t, positions, a, a, recipe=r, floor=1e-10, core_summary=core)
+        for window in result["windows"]:
+            left, collision, right = window["sections"]
+            self.assertTrue(left["accepted"] and right["accepted"])
+            self.assertFalse(collision["accepted"])
+            self.assertEqual(collision["reason_code"], "probe_too_close_to_core")
+            self.assertIsNone(collision["gain"])
+        core["projection_ambiguous"][0] = True
+        invalid = verify.paired_harmonic_response(t, positions, a, a, recipe=r, floor=1e-10, core_summary=core)
+        self.assertTrue(all(s["reason_code"] == "missing_core_clearance" for w in invalid["windows"]
+                            for s in w["sections"]))
 
     def test_signed_phase_below_one_sample_and_alias_rejection(self):
         t = np.arange(801) * 1e-12
