@@ -83,6 +83,7 @@ import {
   InspectorSection,
   rowMatchesSearchQuery,
 } from "./InspectorSection";
+import type { InspectorNavigation } from "@/kernel/layout/workspaceNavigation";
 import type {
   InspectorActionContext,
   InspectorFact,
@@ -304,6 +305,7 @@ function NoticeCard<TDraft>({
 }
 
 export interface InspectorTemplateProps<TDraft> {
+  navigation?: InspectorNavigation;
   spec: InspectorSpec<TDraft>;
   selection: Selection;
   draft: TDraft;
@@ -347,6 +349,7 @@ export interface InspectorTemplateProps<TDraft> {
 }
 
 export function InspectorTemplate<TDraft>({
+  navigation: toolNavigation,
   spec,
   selection,
   draft,
@@ -389,7 +392,7 @@ export function InspectorTemplate<TDraft>({
   className,
 }: InspectorTemplateProps<TDraft>): ReactNode {
   const host = useInspectorHostContext();
-  const navigation = host?.navigation;
+  const navigation = toolNavigation ?? host?.navigation;
   const { location, restoring } = useInspectorLocation(navigation);
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -477,7 +480,7 @@ export function InspectorTemplate<TDraft>({
   useEffect(() => {
     if (!navigation || restoring || spec.modeTabsPending || !location?.tab || location.tab === currentModeTabId) return;
     const latest = navigation.getSnapshot();
-    if (!latest.restore && latest.inspector === location) navigation.publishInspector({ tab: null });
+    if (!latest.restore && latest.inspector === location) navigation.publishInspector({ tab: null }, true);
   }, [currentModeTabId, location, navigation, restoring, spec.modeTabsPending]);
 
   const handleModeTabChange = useCallback(

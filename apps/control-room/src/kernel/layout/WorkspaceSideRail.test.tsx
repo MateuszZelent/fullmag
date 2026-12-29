@@ -439,6 +439,13 @@ describe("WorkspaceSideRail (right, Live Charts context)", () => {
       expect(liveChartsUiStore.getSnapshot().rightTool).toBe("measure");
       expect(liveChartsUiStore.getSnapshot().rightToolActive).toBe(true);
       expect(measureButton.getAttribute("data-active")).toBe("true");
+      const stale = readWorkspaceLocation("/session/A~disk/live-charts",
+        "?drawer=windows&right=live-chart-tool&tool=measure&chart=removed&pane=gone");
+      await act(async () => nav.restore("A", stale));
+      await act(async () => nav.finishExplorer(nav.getSnapshot().restore!.id, stale.explorer));
+      expect(nav.getSnapshot().panels).toMatchObject({
+        drawer: "windows", tool: "measure", chart: "overview", pane: "mag",
+      });
 
       // Clicking Selection deactivates right Live Charts tool and restores selection inspector context
       const selectionButton = findElement(

@@ -25,6 +25,7 @@ const PANELS = ["left", "right", "bottom"] as const;
 const OWNED = [
   "context", "left", "right", "tree", "rev", "run", "selected", "tab", "section", "closed", "dock",
   "split", "placement", "focus", "reversed", "hide", "collapsed", "drawer", "plugin", "tool",
+  "surface", "analysisSplit", "chart", "pane", "chartTab", "chartSection", "chartClosed",
 ];
 
 export interface WorkspaceLocation {
@@ -102,6 +103,7 @@ export function readWorkspaceLocation(pathname: string, search: string): Workspa
   const ids = (key: string) => [...new Set(params.getAll(key).filter(identifier))];
   const hidden = ids("hide");
   const open = ids("section");
+  const chartOpen = ids("chartSection");
   const nodeId = primary ? nodeFromSegments(parts) : null;
   return {
     nodeId,
@@ -109,6 +111,15 @@ export function readWorkspaceLocation(pathname: string, search: string): Workspa
     collapsed: params.get("collapsed") === "1",
     panels: primary === "analysis-plots" || primary === "live-charts" ? {
       drawer: id("drawer"), plugin: primary === "analysis-plots" ? id("plugin") : null, tool: id("tool"),
+      ...(primary === "analysis-plots" ? {
+        surface: id("surface"), analysisSplit: id("analysisSplit"),
+      } : {
+        chart: id("chart"), pane: id("pane"),
+        chartInspector: {
+          ...DEFAULT_INSPECTOR, tab: id("chartTab"), sections: chartOpen,
+          closed: ids("chartClosed").filter((key) => !chartOpen.includes(key)),
+        },
+      }),
     } : {},
     layout: {
       ...DEFAULT_LAYOUT,
@@ -154,7 +165,20 @@ export function workspaceHref(base: string, location: WorkspaceLocation): string
   const analyze = layout.activeViewportMainModuleId === "analysis-plots";
   if (analyze || layout.activeViewportMainModuleId === "live-charts") {
     write("drawer", location.panels.drawer);
-    if (analyze) write("plugin", location.panels.plugin);
+    if (analyze) {
+      write("plugin", location.panels.plugin);
+      write("surface", location.panels.surface, "charts");
+      write("analysisSplit", location.panels.analysisSplit, "solo");
+    } else {
+      write("chart", location.panels.chart, "overview");
+      write("pane", location.panels.pane, "mag");
+      const chart = location.panels.chartInspector;
+      if (chart && inspector.right === "live-chart-tool" && location.panels.tool === "inspector") {
+        write("chartTab", chart.tab);
+        for (const key of chart.sections) write("chartSection", key);
+        for (const key of chart.closed) write("chartClosed", key);
+      }
+    }
     if (inspector.right === (analyze ? "analyze-tool" : "live-chart-tool")) write("tool", location.panels.tool);
   }
   write("tab", inspector.tab);
@@ -180,7 +204,9 @@ export function workspaceHistoryKey(view?: WorkspaceLocation) {
   return JSON.stringify([
     view.layout.activeViewportMainModuleId, view.layout.viewportCompanion?.moduleId, view.layout.activeModuleTab,
     view.nodeId, view.selected.length > 1 ? view.selected : [], view.explorer.left, view.explorer.run ?? null,
-    view.panels.drawer, view.panels.plugin,
+    view.panels.drawer, view.panels.plugin, view.panels.surface ?? "charts", view.panels.analysisSplit ?? "solo",
+    view.panels.chart ?? "overview", view.panels.pane ?? "mag",
+    view.inspector.right === "live-chart-tool" && view.panels.tool === "inspector" ? view.panels.chartInspector?.tab : null,
     view.inspector.right.endsWith("-tool") ? view.panels.tool : null,
     view.inspector.right, view.inspector.tab, view.layout.activeBottomPanelTab,
   ]);

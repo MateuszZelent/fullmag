@@ -21,6 +21,15 @@ export function pendingNavigationBlocked(kernel: KernelApi): boolean {
   return true;
 }
 
+/** Uncovering the same mounted session preserves the draft behind Home or a preview. */
+export function sessionSwitchBlocked(
+  kernel: KernelApi,
+  activeSessionId: string | null | undefined,
+  targetSessionId: string,
+): boolean {
+  return targetSessionId !== activeSessionId && pendingNavigationBlocked(kernel);
+}
+
 /** Never push a replacement for a cancelled traverse. That would erase the Forward entries. */
 export function historyReturnDelta(accepted: number, incoming: number | null) {
   return incoming === null ? 0 : accepted - incoming;

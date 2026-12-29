@@ -2466,10 +2466,11 @@ def _validate_terminal_telemetry_snapshot(
 
 
 _WORKSPACE_VIEWS = {"3dview", "2dview", "script", "live-charts", "analyze"}
-_WORKSPACE_REPEATABLE = {"section", "closed", "selected", "hide"}
+_WORKSPACE_REPEATABLE = {"section", "closed", "selected", "hide", "chartSection", "chartClosed"}
 _WORKSPACE_QUERY = _WORKSPACE_REPEATABLE | {
     "context", "left", "right", "tab", "dock", "split", "placement", "focus", "reversed",
     "tree", "rev", "run", "collapsed", "drawer", "plugin", "tool",
+    "surface", "analysisSplit", "chart", "pane", "chartTab",
 }
 
 

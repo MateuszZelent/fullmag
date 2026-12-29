@@ -37,6 +37,21 @@ describe("Control Room addresses", () => {
     expect(workspaceHref("/session/Run_A~disk", { ...view, layout: DEFAULT_LAYOUT })).not.toMatch(/drawer=|tool=/);
   });
 
+  it("keeps the chart inspector independent from selection and restores Analyze surfaces", () => {
+    const base = "/session/Run_A~disk";
+    const charts = readWorkspaceLocation(base + "/live-charts",
+      "?right=live-chart-tool&tool=inspector&chartTab=python&chartClosed=x&tab=own&chart=energy&pane=energy");
+    const address = new URL(workspaceHref(base, charts), "https://example.test");
+    expect(charts.panels.chartInspector).toMatchObject({ tab: "python", closed: ["x"] });
+    expect(charts.inspector.tab).toBe("own");
+    expect(readWorkspaceLocation(address.pathname, address.search)).toEqual(charts);
+    const analysis = readWorkspaceLocation(base + "/analyze",
+      "?plugin=analysis.runs&surface=analyze-2d&analysisSplit=split-3d");
+    const split = new URL(workspaceHref(base, analysis), "https://example.test");
+    expect(analysis.panels).toMatchObject({ surface: "analyze-2d", analysisSplit: "split-3d" });
+    expect(readWorkspaceLocation(split.pathname, split.search)).toEqual(analysis);
+  });
+
   it("never resolves an expired canonical session to its namesake", () => {
     const route = parseTabRoute("/session/A~disk/2dview", "");
     const context = { currentSessionName: "Disk", instances: [], localSessions: [{ name: "Disk", session_id: "B" }] };

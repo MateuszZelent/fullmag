@@ -21,6 +21,7 @@ import { remoteBackends } from "../remote/remoteBackends";
 import { installSimulationPreparationTestDom } from "./simulationPreparationTestDom.test-support";
 import { TabRouteSync } from "./TabRouteSync";
 import { LayoutController } from "./LayoutController";
+import { sessionSwitchBlocked } from "./workspaceHistory";
 import { workspaceNavigation } from "./workspaceNavigation";
 import {
   activeTabRoute,
@@ -520,6 +521,23 @@ describe("tab addresses", () => {
       expect(pushState).toHaveBeenCalledTimes(0);
       expect(replaceState).toHaveBeenCalledWith(null, "", "/session/gamma");
       expect(locationState.pathname).toBe("/session/gamma");
+
+      // Another browser closes C. A remaining session, even with the same name,
+      // must not take over C's history entry or leave the client pinned to C.
+      currentSessions = [
+        { current: true, name: "Gamma", session_id: "sess-d", status: "awaiting_command" },
+      ];
+      await act(async () => {
+        sharedResourceRuntimeStore.updateData<SessionListResource>(
+          sessionsKey,
+          { schema_version: "2.0", sessions: currentSessions } as SessionListResource,
+          "closed-c",
+        );
+      });
+      expect(activeSessionId).toBeNull();
+      expect(homeView.isOpen()).toBe(true);
+      expect(locationState.pathname).toBe("/home");
+      expect(pushState).not.toHaveBeenCalled();
     } finally {
       await act(async () => root.unmount());
       dom.restore();
@@ -923,12 +941,47 @@ describe("tab addresses", () => {
       expect(notify).toHaveBeenCalledTimes(1);
       await traverse(8, latest);
       expect(nav.getSnapshot().inspector.tab).toBe("magnetic");
+
+      // Home covers the mounted draft. Returning to that exact view is safe.
+      expect(sessionSwitchBlocked(kernel, "sess-1", "sess-1")).toBe(false);
+      expect(sessionSwitchBlocked(kernel, "sess-1", "sess-2")).toBe(true);
+      await act(async () => homeView.open());
+      expect(location.pathname).toBe("/home");
+      await traverse(8, latest);
+      expect(homeView.isOpen()).toBe(false);
+      expect(nav.getSnapshot().restore).toBeNull();
+      expect(nav.getSnapshot().inspector.tab).toBe("magnetic");
+      expect(history.go).toHaveBeenCalledTimes(1);
       dirty = false;
       await traverse(7, initial);
       expect(nav.getSnapshot().inspector.tab).toBe("details");
       await act(async () => nav.finishExplorer(nav.getSnapshot().restore!.id, nav.getSnapshot().explorer));
-      expect(history.pushState).toHaveBeenCalledTimes(1);
+      expect(history.pushState).toHaveBeenCalledTimes(2);
       expect(position).toBe(7);
+
+      // The inspector resolved later and no longer offers the linked tab.
+      await act(async () => nav.publishInspector({ tab: null }, true));
+      expect(position).toBe(7);
+      expect(location.search).toBe("?dock=logs");
+      expect(history.pushState).toHaveBeenCalledTimes(2);
+
+      // Forward starts loading the Explorer, then the target disappears.
+      await traverse(8, latest);
+      const pending = nav.getSnapshot().restore!;
+      expect(pending.sessionId).toBe("sess-1");
+      await act(async () => {
+        sharedResourceRuntimeStore.updateData<SessionListResource>(
+          resourceRuntimeKeyForClientScope(SESSIONS_PATH, clientScope),
+          { ...collection, sessions: [{ ...collection.sessions[0], session_id: "sess-2" }] },
+          "closed-during-restore",
+        );
+      });
+      expect(nav.getSnapshot().restore).toBeNull();
+      expect(location.pathname).toBe("/home");
+      expect(position).toBe(8);
+      expect(history.pushState).toHaveBeenCalledTimes(2);
+      await act(async () => nav.finishExplorer(pending.id, pending));
+      expect(location.pathname).toBe("/home");
     } finally {
       await act(async () => root.unmount());
       notify.mockRestore();

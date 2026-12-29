@@ -17,6 +17,18 @@ export interface WorkspacePanels {
   readonly drawer?: string | null;
   readonly plugin?: string | null;
   readonly tool?: string | null;
+  readonly surface?: string | null;
+  readonly analysisSplit?: string | null;
+  readonly chart?: string | null;
+  readonly pane?: string | null;
+  readonly chartInspector?: InspectorLocation;
+}
+
+export interface InspectorNavigation {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => { inspector: InspectorLocation; restore: ExplorerRestore | null };
+  cancelRestore: (id: number) => void;
+  publishInspector: (patch: Partial<InspectorLocation>, correction?: boolean) => void;
 }
 
 interface NavigationTarget {
@@ -35,6 +47,7 @@ export interface ExplorerRestore extends ExplorerLocation {
 }
 
 interface NavigationSnapshot {
+  readonly correctionId: number;
   readonly panels: WorkspacePanels;
   readonly restoreId: number;
   readonly restore: ExplorerRestore | null;
@@ -53,6 +66,7 @@ function sameKeys(a: readonly string[], b: readonly string[]) {
 
 class WorkspaceNavigation {
   private state: NavigationSnapshot = {
+    correctionId: 0,
     restore: null, restoreId: 0, explorer: DEFAULT_EXPLORER, inspector: DEFAULT_INSPECTOR, panels: {},
   };
   private sequence = 0;
@@ -87,7 +101,7 @@ class WorkspaceNavigation {
 
   cancelRestore(id: number) {
     if (this.state.restore?.id !== id) return;
-    this.update({ restore: null, inspector: DEFAULT_INSPECTOR });
+    this.update({ restore: null, restoreId: 0, inspector: DEFAULT_INSPECTOR, panels: {} });
   }
 
   publishExplorer(explorer: ExplorerLocation) {
@@ -97,19 +111,37 @@ class WorkspaceNavigation {
     this.update({ explorer });
   }
 
-  publishPanels(panels: WorkspacePanels) {
+  publishPanels(panels: WorkspacePanels, correction = false) {
     const current = this.state.panels;
     if (this.state.restore || (current.drawer === panels.drawer && current.plugin === panels.plugin &&
-      current.tool === panels.tool)) return;
-    this.update({ panels });
+      current.tool === panels.tool && current.surface === panels.surface &&
+      current.analysisSplit === panels.analysisSplit && current.chart === panels.chart &&
+      current.pane === panels.pane)) return;
+    this.update({
+      panels: { ...panels, chartInspector: current.chartInspector },
+      correctionId: this.state.correctionId + Number(correction),
+    });
   }
 
-  publishInspector(patch: Partial<InspectorLocation>) {
-    const current = this.state.inspector;
+  // The Selection outlet stays mounted under Live Charts. Keep their tabs independent.
+  readonly charts: InspectorNavigation = {
+    subscribe: this.subscribe,
+    cancelRestore: (id) => this.cancelRestore(id),
+    getSnapshot: () => ({
+      inspector: this.state.panels.chartInspector ?? DEFAULT_INSPECTOR, restore: this.state.restore,
+    }),
+    publishInspector: (patch, correction) => this.publishInspector(patch, correction, true),
+  };
+
+  publishInspector(patch: Partial<InspectorLocation>, correction = false, chart = false) {
+    const current = chart ? this.state.panels.chartInspector ?? DEFAULT_INSPECTOR : this.state.inspector;
     const inspector = { ...current, ...patch };
     if (inspector.right === current.right && inspector.tab === current.tab &&
       sameKeys(inspector.sections, current.sections) && sameKeys(inspector.closed, current.closed)) return;
-    this.update({ inspector });
+    this.update({
+      ...(chart ? { panels: { ...this.state.panels, chartInspector: inspector } } : { inspector }),
+      correctionId: this.state.correctionId + Number(correction),
+    });
   }
 
   selectionChanged() {

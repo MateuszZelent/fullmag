@@ -19,10 +19,11 @@ const schema = "fullmag.docker-dev-study-stage-rerun-result.v1";
 const scenario = "study-stage-rerun";
 const sessionName = "P22 three Relax stages";
 const sessionSlug = "p22-three-relax-stages";
-const repeatableKeys = new Set(["section", "closed", "selected", "hide"]);
+const repeatableKeys = new Set(["section", "closed", "selected", "hide", "chartSection", "chartClosed"]);
 const workspaceKeys = new Set([
   ...repeatableKeys, "context", "left", "right", "tab", "dock", "split", "placement", "focus",
   "reversed", "tree", "rev", "run", "collapsed", "drawer", "plugin", "tool",
+  "surface", "analysisSplit", "chart", "pane", "chartTab",
 ]);
 const fixtureRuntimePath = "/opt/fullmag/source/examples/interactive_study/fdm_cpu_three_relax_continue.py";
 const stageIds = ["relax-a", "relax-b", "relax-c"];

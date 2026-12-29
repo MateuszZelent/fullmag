@@ -7,6 +7,8 @@ import { CommandRegistry } from "@/kernel/commands/CommandRegistry";
 import { EventBus } from "@/kernel/events/EventBus";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
 import { KernelContext } from "@/kernel/KernelContext";
+import { workspaceNavigation } from "@/kernel/layout/workspaceNavigation";
+import { readWorkspaceLocation } from "@/kernel/layout/workspaceLocation";
 import { LayoutController } from "@/kernel/layout/LayoutController";
 import {
   findElement,
@@ -573,6 +575,20 @@ describe("LiveChartsStudioInspector & InspectorContexts integration", () => {
       expect(outlet).not.toBeNull();
       expect(container.textContent).toContain("Live Chart Pane");
       expect(container.textContent).toContain("pane:mag");
+
+      const nav = workspaceNavigation(kernel);
+      const target = readWorkspaceLocation("/session/A~disk/live-charts",
+        "?right=live-chart-tool&tool=inspector&chartTab=python");
+      await act(async () => {
+        nav.restore("A", target);
+        nav.finishExplorer(nav.getSnapshot().restore!.id, target.explorer);
+      });
+      expect(container.textContent).toContain("pane_settings = {");
+      const series = findElement(container,
+        (el) => el.getAttribute("role") === "tab" && Boolean(el.textContent?.includes("Series")));
+      await act(async () => { series!.click(); });
+      expect(nav.getSnapshot().panels.chartInspector?.tab).toBe("series");
+      expect(nav.getSnapshot().inspector.tab).toBeNull();
 
       await act(async () => {
         liveChartsUiStore.setRightToolActive(false);

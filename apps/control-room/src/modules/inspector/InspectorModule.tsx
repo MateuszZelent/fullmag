@@ -169,13 +169,18 @@ function TopLevelGuardedInspector() {
   const lastSpatialRestore = useRef(0);
   useEffect(() => {
     if (restoreId === null || navigation.getSnapshot().restore) return;
+    // The rail applies the linked module and surface in a layout effect. Let
+    // its selectors catch up before consuming the restore for this render.
+    const active = kernel.analysisContext?.get();
+    if (isAnalyze && active && (active.activeModuleId !== analyzeModuleId ||
+        active.viewSurface !== analyzeViewSurface || active.splitMode !== analyzeSplitMode)) return;
     const prev = prevSpatialModeRef.current;
     prevSpatialModeRef.current = spatialVisualMode;
-    const restoring = restoreId !== lastSpatialRestore.current;
+    const restoring = restoreId !== 0 && restoreId !== lastSpatialRestore.current;
     lastSpatialRestore.current = restoreId;
-    const currentToolId =
-      kernel.analysisContext?.get().activeRightToolIdByModule[analyzeModuleId] ?? null;
+    const currentToolId = active?.activeRightToolIdByModule[analyzeModuleId] ?? null;
 
+    if (restoring && navigation.getSnapshot().panels.tool) return;
     if (spatialVisualMode && prev !== spatialVisualMode) {
       if (currentToolId && currentToolId !== ANALYZE_SPATIAL_INSPECTOR_TOOL_ID) {
         prevNonSpatialToolByModuleRef.current[analyzeModuleId] = currentToolId;
@@ -201,7 +206,8 @@ function TopLevelGuardedInspector() {
         kernel.analysisContext?.setActiveRightToolId(analyzeModuleId, restored);
       }
     }
-  }, [analyzeModuleId, isAnalyze, kernel.analysisContext, navigation, restoreId, spatialVisualMode]);
+  }, [analyzeModuleId, analyzeSplitMode, analyzeViewSurface, isAnalyze, kernel.analysisContext, navigation,
+    restoreId, spatialVisualMode]);
   const dirtyFieldCount = useStagedDirtyFieldCount();
   useLayoutEffect(() => {
     publishInspectorStagedDirtyCount(dirtyFieldCount);
@@ -243,6 +249,8 @@ function TopLevelGuardedInspector() {
         : liveContext;
 
   const handleContextChange = useCallback((next: InspectorContextMode) => {
+    const pending = navigation.getSnapshot().restore;
+    if (pending) navigation.cancelRestore(pending.id);
     if (next === "analyze-tool") {
       liveChartsUiStore.setRightToolActive(false);
       analyzeShellState.setRightAnalyzeToolActive(true);
@@ -256,7 +264,7 @@ function TopLevelGuardedInspector() {
     analyzeShellState.setRightAnalyzeToolActive(false);
     liveChartsUiStore.setRightToolActive(false);
     setViewport3DInspectorContext(next);
-  }, []);
+  }, [navigation]);
 
   const hasViewport3D = Boolean(kernel.modules.get("viewport-3d"));
   useRightInspectorNavigation({
@@ -560,6 +568,7 @@ class LiveChartsRightToolBoundary extends Component<
 }
 
 export function LiveChartsRightToolOutlet() {
+  const navigation = workspaceNavigation(useKernel());
   const rightTool = useLiveChartsUiSelector((s) => s.rightTool);
   const selectedPaneId = useLiveChartsUiSelector((s) => s.selectedPaneId);
 
@@ -570,7 +579,7 @@ export function LiveChartsRightToolOutlet() {
       data-live-charts-right-tool={rightTool}
     >
       <LiveChartsRightToolBoundary panelKey={`${rightTool}:${selectedPaneId}`}>
-        <LiveChartsStudioInspector />
+        <LiveChartsStudioInspector navigation={navigation.charts} />
       </LiveChartsRightToolBoundary>
     </section>
   );

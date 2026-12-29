@@ -2,11 +2,9 @@
 
 import { useCallback, useState, useSyncExternalStore } from "react";
 
-import type { InspectorLocation, workspaceNavigation } from "@/kernel/layout/workspaceNavigation";
+import type { InspectorLocation, InspectorNavigation as Navigation } from "@/kernel/layout/workspaceNavigation";
 
 import { useInspectorHostContext } from "./InspectorHostContext";
-
-type Navigation = ReturnType<typeof workspaceNavigation>;
 
 const noSubscription = () => () => undefined;
 
@@ -27,7 +25,8 @@ export function useInspectorTabLocation(navigation?: Navigation) {
 
 export function publishModeTab(navigation: Navigation, tab: string) {
   const state = navigation.getSnapshot();
-  if (!state.restore && state.inspector.tab !== tab) navigation.publishInspector({ tab });
+  if (state.restore) navigation.cancelRestore(state.restore.id);
+  if (navigation.getSnapshot().inspector.tab !== tab) navigation.publishInspector({ tab });
 }
 
 /** Controlled editors can also switch tabs from a field focus request. */
@@ -46,8 +45,9 @@ type Section = { readonly id: string; readonly defaultOpen?: boolean; readonly f
 
 /** Store only deviations from the spec, retaining overrides on other mode tabs. */
 export function publishSections(navigation: Navigation, targets: readonly Section[], open: boolean) {
-  const { inspector, restore } = navigation.getSnapshot();
-  if (restore) return;
+  const { restore } = navigation.getSnapshot();
+  if (restore) navigation.cancelRestore(restore.id);
+  const { inspector } = navigation.getSnapshot();
   const sections = new Set(inspector.sections);
   const closed = new Set(inspector.closed);
   for (const section of targets) {

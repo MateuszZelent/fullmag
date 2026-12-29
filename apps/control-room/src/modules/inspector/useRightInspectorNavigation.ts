@@ -60,7 +60,7 @@ export function useRightInspectorNavigation({
   useLayoutEffect(() => {
     const state = navigation.getSnapshot();
     if (restoreId === null || state.restore || restoreId !== state.restoreId) return;
-    const fromAddress = restoreId !== lastRestore.current;
+    const fromAddress = restoreId !== 0 && restoreId !== lastRestore.current;
     lastRestore.current = restoreId;
     const requested = fromAddress ? state.inspector.right : current;
     const next = availableContext(requested, isAnalyze, isLiveCharts, canShowViewportTools);
@@ -72,6 +72,6 @@ export function useRightInspectorNavigation({
       setViewport3DExportMode(requested === "export:3d" ? "3d" : "png");
     }
     if (next !== context) select(next);
-    if (right !== state.inspector.right) navigation.publishInspector({ right });
+    if (right !== state.inspector.right) navigation.publishInspector({ right }, fromAddress);
   }, [canShowViewportTools, context, current, isAnalyze, isLiveCharts, navigation, restoreId, select]);
 }

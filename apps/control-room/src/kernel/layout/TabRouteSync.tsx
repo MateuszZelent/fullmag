@@ -13,7 +13,7 @@ import { homeView, useHomeViewSnapshot } from "./homeView";
 import { getBottomDockExpanded, setBottomDockExpanded, useBottomDockExpanded } from "./bottomDockPreference";
 import { historyPosition, historyReturnDelta, pendingNavigationBlocked } from "./workspaceHistory";
 import { workspaceNavigation } from "./workspaceNavigation";
-import { readWorkspaceLocation, type WorkspaceLocation } from "./workspaceLocation";
+import { readWorkspaceLocation } from "./workspaceLocation";
 import { instanceTabLabel } from "./instanceTabModel";
 import { sessionPreviewSelection, useSessionPreviewSelection } from "./sessionPreviewSelection";
 import { instanceTabs, isEmbeddedInstanceTab, useInstanceTabs } from "./instanceTabs";
@@ -114,8 +114,9 @@ export function TabRouteSync() {
     }, [nav, selection]),
     () => selection?.get(), () => undefined,
   );
-  const restoring = useRef<WorkspaceLocation | null>(null);
+  const restoring = useRef<{ sessionId: string; nodeId: string | null } | null>(null);
   const position = useRef<number | null>(null);
+  const lastCorrection = useRef(0);
   const acceptedHref = useRef("");
   const returning = useRef(false);
   const sessions = useSessionCollection();
@@ -145,7 +146,10 @@ export function TabRouteSync() {
         returning.current = false;
         return;
       }
-      if (current !== acceptedHref.current && pendingNavigationBlocked(kernel)) {
+      // The exact view covered by Home, a preview or a peer is still mounted.
+      // Reopening a different URL in that session must still pass the guard.
+      if (current !== acceptedHref.current && current !== lastShownLocalSessionRef.current?.href &&
+          pendingNavigationBlocked(kernel)) {
         const delta = historyReturnDelta(position.current ?? 0, incoming);
         if (delta && !returning.current) {
           returning.current = true;
@@ -183,6 +187,7 @@ export function TabRouteSync() {
     if (isEmbeddedInstanceTab() || returning.current) return;
     const hasPendingRequest = requested !== null && handled.current !== requested;
     if (remoteState.activeRemoteId !== null && !hasPendingRequest) {
+      lastShownLocalSessionRef.current = null;
       const activeRemote = remoteState.connections.find(
         (conn) => conn.id === remoteState.activeRemoteId,
       );
@@ -215,6 +220,7 @@ export function TabRouteSync() {
     }
 
     // Opening an address only corrects the address bar afterwards.
+    const currentHref = window.location.pathname + window.location.search;
     let correction = false;
     if (hasPendingRequest && requested !== null) {
       const previewIds = new Set(
@@ -243,10 +249,12 @@ export function TabRouteSync() {
         api.setActiveSessionId(sessionId);
       });
       if (action.kind === "session" && requested.kind === "session" && layout && selection &&
+          currentHref !== lastShownLocalSessionRef.current?.href &&
           (action.sessionId || activeSession?.session_id)) {
         const target = requested.workspace ?? readWorkspaceLocation("", "");
         const sessionId = action.sessionId ?? activeSession!.session_id;
-        restoring.current = target;
+        lastShownLocalSessionRef.current = null;
+        restoring.current = { sessionId, nodeId: target.nodeId };
         nav.restore(sessionId, target);
         layout.replace({ ...layout.get(), ...target.layout });
         setBottomDockExpanded(!target.collapsed, { persist: false });
@@ -275,6 +283,26 @@ export function TabRouteSync() {
     const resolvedActiveSession = apiSessionId
       ? liveSessions.find((entry) => entry.session_id === apiSessionId) ?? null
       : null;
+    const pending = nav.getSnapshot().restore;
+    const shownId = pending?.sessionId ?? restoring.current?.sessionId ?? lastShownLocalSessionRef.current?.sessionId;
+    const localOrHome = activePort === null && activeAnalyzeTabId === null && sessionPreviewSelection.getSnapshot() === null;
+    if (!hasPendingRequest && collection && localOrHome && shownId) {
+      if (!homeView.isOpen() && apiSessionId && apiSessionId !== shownId && !resolvedActiveSession) {
+        // A newly created or replaced session may be pinned before the list refresh.
+        // Keep the old URL until we can address the new ID.
+        if (pending) nav.cancelRestore(pending.id);
+        restoring.current = null;
+        return;
+      }
+      if ((!apiSessionId || apiSessionId === shownId) &&
+          !liveSessions.some((entry) => entry.session_id === shownId)) {
+        // A peer closed the addressed session. Explorer may already be unmounted.
+        if (!homeView.isOpen()) homeView.open("home");
+        homeView.keepOpenAfterSessionClose(liveSessions.map((entry) => entry.session_id));
+        if (apiSessionId) api.setActiveSessionId(null);
+        correction = true;
+      }
+    }
     const effectiveActiveSessionId =
       resolvedActiveSession?.session_id ?? activeSession?.session_id ?? null;
     const effectiveSessionName = resolvedActiveSession
@@ -294,7 +322,6 @@ export function TabRouteSync() {
       instances: byPort,
       previewId: sessionPreviewSelection.getSnapshot(),
     });
-    const pending = nav.getSnapshot().restore;
     if (pending) {
       if (tab.kind === "session" && tab.port === null &&
           (apiSessionId ?? tab.sessionId) === pending.sessionId) return;
@@ -302,7 +329,9 @@ export function TabRouteSync() {
       restoring.current = null;
     }
     if (restoring.current) {
-      if (restoring.current.nodeId !== selection?.get().nodeId) nav.selectionChanged();
+      if (nav.getSnapshot().restoreId !== 0 && restoring.current.nodeId !== selection?.get().nodeId) {
+        nav.selectionChanged();
+      }
       restoring.current = null;
       correction = true;
     }
@@ -332,7 +361,6 @@ export function TabRouteSync() {
                   : effectiveSessionName || "Untitled simulation"
           } | ${APP_TITLE}`;
 
-    const currentHref = `${window.location.pathname}${window.location.search}`;
     const shown = bindShownTabRouteSessionId(locationRoute(), {
       currentHref,
       lastShownHref: lastShownLocalSessionRef.current?.href ?? null,
@@ -350,7 +378,9 @@ export function TabRouteSync() {
     const nextLocalSessionRecord =
       route.kind === "session" && route.port === null && route.sessionId
         ? { href, sessionId: route.sessionId }
-        : null;
+        : activeAnalyzeTabId === null && lastShownLocalSessionRef.current?.sessionId === effectiveActiveSessionId
+          ? lastShownLocalSessionRef.current
+          : null;
     const replacedSession =
       shown.kind === "session" &&
       shown.port === null &&
@@ -361,6 +391,13 @@ export function TabRouteSync() {
     const history = window.history;
     const indexed = typeof history.go === "function";
     const stored = historyPosition(history.state);
+    // Lazy inspectors can reject a tab after Explorer finishes. Correct the
+    // current entry without discarding the user's Forward stack.
+    const correctionId = nav.getSnapshot().correctionId;
+    if (lastCorrection.current !== correctionId) {
+      correction = true;
+      lastCorrection.current = correctionId;
+    }
     position.current ??= stored ?? 0;
     acceptedHref.current = href;
     if (href === currentHref && (!indexed || stored !== null)) {

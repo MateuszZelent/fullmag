@@ -15,6 +15,7 @@ import {
   usePageLocation,
 } from "@/kernel/layout/instanceTabs";
 import { workspaceViewGeneration } from "@/kernel/layout/localViewGeneration";
+import { pendingNavigationBlocked, sessionSwitchBlocked } from "@/kernel/layout/workspaceHistory";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
 import { usePlatformBuildIdentity } from "@/kernel/resources/usePlatformBuildIdentity";
 import { useHomeAppearance } from "@/kernel/layout/homeAppearance";
@@ -722,6 +723,7 @@ export function StartScreen({ kernel }: ModuleProps) {
     item: ApiWorkspaceItem,
     archive?: { runId: string; discretization: "fdm" | "fem" },
   ): Promise<string | null> => {
+    if (pendingNavigationBlocked(kernel)) return null;
     analyzeSessionTabs.openNew({
       mode: "standalone-folder",
       title: item.name,
@@ -1000,6 +1002,7 @@ export function StartScreen({ kernel }: ModuleProps) {
               activeSessions={activeSessions}
               onOpenActiveSession={(sessionId) => {
                 if (sessionId) {
+                  if (sessionSwitchBlocked(kernel, sessionIdentity?.sessionId, sessionId)) return;
                   sessionPreviewSelection.select(null);
                   analyzeSessionTabs.deactivate();
                   kernel.api.setActiveSessionId(sessionId);
@@ -1009,6 +1012,7 @@ export function StartScreen({ kernel }: ModuleProps) {
                 runCommand("workspace.return-to-workspace");
               }}
               onCloseActiveSession={(sessionId, sessionScope) => {
+                if (sessionId === sessionIdentity?.sessionId && pendingNavigationBlocked(kernel)) return;
                 const resolvedScope =
                   sessionScope?.trim() ||
                   sessions.resource.data?.sessions

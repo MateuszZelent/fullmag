@@ -53,10 +53,12 @@ import {
   useInspectorTabs,
 } from "@/modules/inspector/public";
 import {
+  isBuiltinLiveChartPaneKey,
   liveChartsUiStore,
   useLiveChartsUiSelector,
   type LiveChartsLeftTab,
   type LiveChartsRightTool,
+  type LiveChartsViewTab,
 } from "@/modules/live-charts/public";
 import {
   setViewport3DInspectorContext,
@@ -74,6 +76,7 @@ import { useToolbarRovingFocus } from "@/shared/ui/useToolbarRovingFocus";
 import { useSessionErrorCount } from "../diagnostics/sessionErrorStore";
 import { useKernel } from "../KernelContext";
 import { useSessionStatusSelector } from "../resources/useSessionStatus";
+import { liveChartsWorkspaceStore } from "../workspace/liveChartsWorkspace";
 import { analyzeShellState, useAnalyzeShellState } from "./analyzeShellState";
 import { useLayoutSelector } from "./useLayout";
 import {
@@ -87,6 +90,10 @@ import {
   buildRightRailZones,
   type RailItemTone,
 } from "./WorkspaceSideRail.model";
+
+const CHART_TABS: readonly LiveChartsViewTab[] = [
+  "overview", "magnetization", "energy", "convergence", "custom", "hysteresis", "fmr",
+];
 
 const INSPECTOR_TAB_ICONS: Record<string, LucideIcon> = {
   data: Database,
@@ -179,6 +186,7 @@ function useAnalyzeModuleRegistryRevision(): number {
  */
 export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
   const kernel = useKernel();
+  const navigation = workspaceNavigation(kernel);
   const sessionMode = useWorkspaceSessionMode();
   const panelVisible = useLayoutSelector((layout) => layout.panelVisible);
   const activeViewportId = useLayoutSelector(
@@ -194,6 +202,8 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     (s) => s.rightToolActive,
   );
   const activeLiveChartsRightTool = useLiveChartsUiSelector((s) => s.rightTool);
+  const chartTab = useLiveChartsUiSelector((s) => s.viewTab);
+  const chartPane = useLiveChartsUiSelector((s) => s.selectedPaneId);
 
   const explorerTab = useExplorerStoreSelector((explorer) => explorer.activeTab);
   const [liveErrorScope, setLiveErrorScope] = useState<LeftRailLiveErrorScope>({
@@ -300,6 +310,8 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
 
   const choose = (active: boolean, disabled: boolean, select: () => void) => () => {
     if (disabled) return;
+    const pending = navigation.getSnapshot().restore;
+    if (pending) navigation.cancelRestore(pending.id);
     if (open && active) {
       setOpen(false);
       return;
@@ -569,7 +581,6 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
 
   // Both rails observe the same controls. Only the right one owns the address
   // projection because it also knows which plugin tools are currently available.
-  const navigation = workspaceNavigation(kernel);
   const restoreId = useSyncExternalStore(navigation.subscribe, () => {
     const state = navigation.getSnapshot();
     return state.restore ? null : state.restoreId;
@@ -579,31 +590,62 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     if (side !== "right" || sessionMode !== "live-session" || restoreId === null) return;
     const state = navigation.getSnapshot();
     if (state.restore || state.restoreId !== restoreId) return;
-    if (applied.current !== restoreId) {
+    if (applied.current !== restoreId && restoreId !== 0) {
       applied.current = restoreId;
-      const { drawer, plugin, tool } = state.panels;
+      const { drawer, plugin, tool, surface, analysisSplit, chart, pane } = state.panels;
       if (isLiveCharts) {
+        const chartTab = CHART_TABS.find((tab) => tab === chart) ?? "overview";
+        const selected = liveChartsUiStore.getSnapshot().paneOrder.find((id) => id === pane);
+        const paneId = pane && isBuiltinLiveChartPaneKey(pane) ? pane : selected ?? "mag";
+        liveChartsUiStore.setViewTab(chartTab);
+        liveChartsUiStore.selectPane(paneId);
+        liveChartsWorkspaceStore.setSelectedDescriptorId(
+          chartTab === "energy" || chartTab === "convergence" || chartTab === "custom" ? chartTab : "magnetization",
+        );
         liveChartsUiStore.setLeftDrawerMode(drawer === "model" ? "explorer" : "live-charts");
-        liveChartsUiStore.setLeftTab(drawer === "entries" || drawer === "windows" ? drawer : "explorer");
-        if (state.inspector.right === "live-chart-tool") {
-          liveChartsUiStore.setRightTool(tool === "measure" || tool === "export" ? tool : "inspector");
-        }
+        const leftTab = drawer === "entries" || drawer === "windows" ? drawer : "explorer";
+        const rightTool = tool === "measure" || tool === "export" ? tool : "inspector";
+        liveChartsUiStore.setLeftTab(leftTab);
+        const showTool = state.inspector.right === "live-chart-tool";
+        if (showTool) liveChartsUiStore.setRightTool(rightTool);
+        // Applying defaults may leave every store unchanged. In that case there
+        // is no subsequent render to remove stale parameters from the address.
+        navigation.publishPanels({
+          drawer: drawer === "model" ? drawer : leftTab, tool: showTool ? rightTool : null,
+          chart: chartTab, pane: paneId,
+        }, true);
       } else if (isAnalyze) {
-        const manifest = visibleAnalyzeManifests.find((entry) => entry.id === plugin);
+        const manifest = visibleAnalyzeManifests.find((entry) => entry.id === (plugin ?? "analysis.runs"));
         const id = manifest?.id ?? "analysis.runs";
+        const caps = manifest?.spatialCapabilities;
         analyzeShellState.setLeftDrawerView(drawer === "model" ? "explorer" : "analyze-module");
         kernel.analysisContext?.setActiveModuleId(id);
+        const resolvedSurface =
+          surface === "analyze-2d" && caps?.supports2D ? surface :
+          surface === "analyze-3d" && caps?.supports3D ? surface : "charts";
+        const resolvedSplit =
+          analysisSplit === "split-2d" && caps?.supports2D ? analysisSplit :
+          analysisSplit === "split-3d" && caps?.supports3D ? analysisSplit :
+          analysisSplit === "compare-ab" && caps?.supportsCompareAB ? analysisSplit : "solo";
+        kernel.analysisContext?.setViewSurface(resolvedSurface);
+        kernel.analysisContext?.setSplitMode(resolvedSplit);
         // The outlet validates the requested ID against available panels after lazy loading.
         if (state.inspector.right === "analyze-tool") {
           kernel.analysisContext?.setActiveRightToolId(id, manifest && tool ? tool : "");
         }
+        navigation.publishPanels({
+          plugin: id, drawer: drawer === "model" ? drawer : null, surface: resolvedSurface,
+          analysisSplit: resolvedSplit, tool: state.inspector.right === "analyze-tool" && manifest ? tool : null,
+        }, true);
       }
       return;
     }
+    applied.current = restoreId;
     if (isLiveCharts) {
       navigation.publishPanels({
         drawer: liveChartsLeftDrawerMode === "explorer" ? "model" : activeLiveChartsLeftTab,
         tool: liveChartsRightToolActive ? activeLiveChartsRightTool : null,
+        chart: chartTab, pane: chartPane,
       });
     } else if (isAnalyze) {
       const resolved = zones[1].find((item) => item.active)?.id.slice("analyze-tool:".length);
@@ -611,13 +653,15 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
         plugin: activeAnalyzeModuleId,
         drawer: leftDrawerView === "explorer" ? "model" : null,
         tool: rightAnalyzeToolActive ? (activeLoadedPlugin ? resolved : activeAnalyzeRightToolId) : null,
-      });
+        surface: analyzeViewSurface, analysisSplit: analyzeSplitMode,
+      }, Boolean(activeLoadedPlugin && rightAnalyzeToolActive && resolved !== activeAnalyzeRightToolId));
     } else {
       navigation.publishPanels({});
     }
   }, [
     activeAnalyzeModuleId, activeAnalyzeRightToolId, activeLiveChartsLeftTab, activeLiveChartsRightTool,
-    activeLoadedPlugin, isAnalyze, isLiveCharts, kernel.analysisContext, leftDrawerView, liveChartsLeftDrawerMode,
+    activeLoadedPlugin, analyzeSplitMode, analyzeViewSurface, chartPane, chartTab,
+    isAnalyze, isLiveCharts, kernel.analysisContext, leftDrawerView, liveChartsLeftDrawerMode,
     liveChartsRightToolActive, navigation, restoreId, rightAnalyzeToolActive, sessionMode, side,
     visibleAnalyzeManifests, zones,
   ]);
