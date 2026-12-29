@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/runtime/artifacts.md",
-    "reviewed_revision": "d47fc3970202f15e2192f8d9ecb0126a3d44dee9"
+    "reviewed_revision": "f808ecf4d159e69fdec2abc1227c7fb76810cbdd"
   },
   "backend_matrix": [
     {
@@ -68,7 +68,7 @@
       "id": "source-7",
       "path": "crates/fullmag-cli/src/script_recovery.rs",
       "symbol": "ScriptRecovery",
-      "responsibility": "Lock the result and select a verified checkpoint."
+      "responsibility": "Check the prior result before accepting corrected inputs or reusing saved state."
     }
   ],
   "public_api": {

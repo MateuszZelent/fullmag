@@ -79,9 +79,15 @@ a run's Zarr output are rejected, because they record neither their component or
 
 Before the first run, set `study.storage(data_format="zarr", existing_output="continue")`.
 Run the script with the native CLI, for example `fullmag --headless drive.py`.
-After a stop, run the same command with the same output path. Keep the build,
-mesh, inputs, sampling, end time and device unchanged. GPU runs require the
-same GPU UUID. A completed run returns its result without another solve.
+If the first launch fails before a checkpoint or a completed relaxation,
+correct the inputs and use the same output path. The CLI starts a new
+attempt in a separate directory. If `auto` selects RK45, choose a
+supported integrator and timestep policy before you retry.
+
+To continue from saved state, run the same command with the same output
+path. Keep the build, mesh, inputs, sampling, end time and device unchanged.
+GPU runs require the same GPU UUID. A completed run returns its result
+without another solve.
 
 The CLI saves the first accepted step before the end of the run. It then
 checks for a new checkpoint every 60 seconds of wall time. A managed stop
@@ -223,7 +229,7 @@ Frontend source owner: `apps/control-room/src/modules/inspector/panels/RuntimeEx
 | Claim | Path | Stable symbol | Responsibility | Evidence |
 |---|---|---|---|---|
 | Artifact access and state persistence entrypoint | [`packages/fullmag-py/src/fullmag/runtime/simulation.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/runtime/simulation.py#L77) | [`class Result`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/runtime/simulation.py#L77) | Runtime artifact access and `Result.save_state` | Ownership and API contract tests |
-| Magnetization state I/O | [`packages/fullmag-py/src/fullmag/init/state_io.py`](https://github.com/MateuszZelent/fullmag/blob/d47fc3970202f15e2192f8d9ecb0126a3d44dee9/packages/fullmag-py/src/fullmag/init/state_io.py#L133) | [`save_magnetization`](https://github.com/MateuszZelent/fullmag/blob/d47fc3970202f15e2192f8d9ecb0126a3d44dee9/packages/fullmag-py/src/fullmag/init/state_io.py#L133), `load_magnetization`, `infer_magnetization_state_format` | JSON/Zarr/HDF5/OVF/NPZ/NPY magnetization round-trip | Read/write tests |
-| General field state container and I/O | [`packages/fullmag-py/src/fullmag/init/state_io.py`](https://github.com/MateuszZelent/fullmag/blob/d47fc3970202f15e2192f8d9ecb0126a3d44dee9/packages/fullmag-py/src/fullmag/init/state_io.py#L37) | [`class FieldState`](https://github.com/MateuszZelent/fullmag/blob/d47fc3970202f15e2192f8d9ecb0126a3d44dee9/packages/fullmag-py/src/fullmag/init/state_io.py#L37), `load_field_state`, `save_field_state` | Multi-format field-state container and metadata | Read/write tests |
-| Run output storage policy | [`packages/fullmag-py/src/fullmag/model/output_storage.py`](https://github.com/MateuszZelent/fullmag/blob/d47fc3970202f15e2192f8d9ecb0126a3d44dee9/packages/fullmag-py/src/fullmag/model/output_storage.py#L35) | [`class OutputStorage`](https://github.com/MateuszZelent/fullmag/blob/d47fc3970202f15e2192f8d9ecb0126a3d44dee9/packages/fullmag-py/src/fullmag/model/output_storage.py#L35) | Output directory, scratch, format, cleanup, and collision policies | Output storage tests |
-| Headless FEM recovery | [`crates/fullmag-cli/src/script_recovery.rs`](https://github.com/MateuszZelent/fullmag/blob/d47fc3970202f15e2192f8d9ecb0126a3d44dee9/crates/fullmag-cli/src/script_recovery.rs#L203) | [`ScriptRecovery`](https://github.com/MateuszZelent/fullmag/blob/d47fc3970202f15e2192f8d9ecb0126a3d44dee9/crates/fullmag-cli/src/script_recovery.rs#L203) | Lock the result and select a verified checkpoint. | Script recovery tests |
+| Magnetization state I/O | [`packages/fullmag-py/src/fullmag/init/state_io.py`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/packages/fullmag-py/src/fullmag/init/state_io.py#L133) | [`save_magnetization`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/packages/fullmag-py/src/fullmag/init/state_io.py#L133), `load_magnetization`, `infer_magnetization_state_format` | JSON/Zarr/HDF5/OVF/NPZ/NPY magnetization round-trip | Read/write tests |
+| General field state container and I/O | [`packages/fullmag-py/src/fullmag/init/state_io.py`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/packages/fullmag-py/src/fullmag/init/state_io.py#L37) | [`class FieldState`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/packages/fullmag-py/src/fullmag/init/state_io.py#L37), `load_field_state`, `save_field_state` | Multi-format field-state container and metadata | Read/write tests |
+| Run output storage policy | [`packages/fullmag-py/src/fullmag/model/output_storage.py`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/packages/fullmag-py/src/fullmag/model/output_storage.py#L35) | [`class OutputStorage`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/packages/fullmag-py/src/fullmag/model/output_storage.py#L35) | Output directory, scratch, format, cleanup, and collision policies | Output storage tests |
+| Headless FEM recovery | [`crates/fullmag-cli/src/script_recovery.rs`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/crates/fullmag-cli/src/script_recovery.rs#L203) | [`ScriptRecovery`](https://github.com/MateuszZelent/fullmag/blob/f808ecf4d159e69fdec2abc1227c7fb76810cbdd/crates/fullmag-cli/src/script_recovery.rs#L203) | Check the prior result before accepting corrected inputs or reusing saved state. | Script recovery tests |
