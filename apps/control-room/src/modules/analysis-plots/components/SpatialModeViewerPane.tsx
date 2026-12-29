@@ -1327,14 +1327,9 @@ export function SpatialModeViewerPane({
   ]);
 
   const handleTogglePhasePlayback = useCallback(() => {
-    setIsPlaying((prev) => {
-      const next = !prev;
-      if (next) {
-        ensurePhaseAnimatedRepresentation();
-      }
-      return next;
-    });
-  }, [ensurePhaseAnimatedRepresentation]);
+    if (!isPlaying) ensurePhaseAnimatedRepresentation();
+    setIsPlaying(!isPlaying);
+  }, [ensurePhaseAnimatedRepresentation, isPlaying]);
 
   const handlePhaseSliderChange = useCallback(
     (nextPhase: number) => {

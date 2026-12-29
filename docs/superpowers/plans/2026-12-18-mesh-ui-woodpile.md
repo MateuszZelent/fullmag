@@ -3,6 +3,7 @@
 Baza audytu i gałęzi `717bd2099f86d8deb130a548910fe81758a9b9a3`. Rejestr z 18.12.2026.
 Każdy wiersz bez wyniku pomiaru lub uruchomionego testu ma status **NOT VERIFIED**.
 Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
+[Uzupełnienie z 29.12.2026](../../validation/2026-12-29-woodpile-shell-inspector.md) obejmuje edycję operacji powłoki w przypadkach 06, 09 i 14, ponowną kontrolę archiwum R0 oraz pomiary R2 i R3. Zachowano pierwotne kwalifikacje każdego wariantu.
 [Pomiary, wyniki i ograniczenia](../../validation/2026-12-19-woodpile-mesh-qualification.md) odróżniają próby na rzeczywistej siatce od testów kontraktu.
 
 ## Kolejność i kryteria odbioru

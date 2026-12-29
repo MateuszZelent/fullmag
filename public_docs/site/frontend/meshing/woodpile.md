@@ -346,8 +346,93 @@ The split follows each selected edge into all adjoining tetrahedra,
 including air. Check `operation_statuses` in the shared mesh report for
 the applied count, rejected candidates and lower bound on the relative
 Jacobian determinant. A request exceeding the available splits fails.
-Keep this script profile separate from **Mesh → Edge**, other size rules
-and external mesh imports. It has no separate Inspector controls.
+Keep this profile separate from **Mesh → Edge**, other size rules and
+external mesh imports. Use **Mesh → Edge** for individual CAD curves.
+The shell profile splits eligible FEM edges inside a region.
+
+### Edit cap and joint refinement in Control Room
+
+For a quick check, open `examples/fem_woodpile_shell_editor.py`.
+This model has two crossed rods, a 30 nm nickel coating and air inside
+and outside the shell. To work on all 28 rods, use the example above.
+In a FEM session, choose **Files → Upload files**, **Bind script** and
+**Apply to Scene**. Wait for **In sync**.
+
+1. Open **Objects → Ni 30 nm → Mesh → Refinement & Fields**. The first
+   row sets **Cap sizing**. Numbered rows run in order after the initial
+   shared mesh. The panel shows the budget for each pass and the total.
+   The viewport outlines the area that contains candidate midpoints.
+   The actual set of edges depends on the mesh produced by earlier passes.
+2. Select **Cap sizing**. The **Cap maximum** applies from **Cap start**
+   outward. The distance used here is the larger of the absolute X and Y
+   coordinates. **Transition** extends inward toward the body size.
+   **Air grading half-size** sets the three distances from the world
+   origin at which the air mesh starts growing. Set the body minimum
+   and maximum on **Policy & Strategy**. The cap size must lie between
+   them. The Inspector displays lengths in nm and Python stores metres.
+3. Choose **Add cap region** to split edges whose midpoints lie outside
+   the square defined by **Outside XY**. For level 2, enter 1900 nm
+   and 14,500 splits. **Add priority ramp** increases the priority of
+   longer edges toward the ends. Enter 1975 and 2125 nm for this example.
+   At and beyond the second distance, the length used for ranking gets
+   a 25% boost. The ramp leaves the selection boundary unchanged.
+4. Choose **Add box region** for a joint. Set both XYZ corners in world
+   coordinates. In the two-rod model the box extends from (−200, −200,
+   −120) nm to (200, 200, 120) nm. Five splits apply across that entire
+   box. Use the arrow buttons to reorder passes. If a box spans several
+   joints, its split budget is shared.
+5. Choose **Apply** and **Mesh → Build All → Accept & Build**. Select
+   each row again to check the domain cell count after that pass, the
+   applied splits, rejected candidates and the lower bound on the relative
+   Jacobian determinant. A changed draft needs a new build. Inspect
+   **Quality** separately. A very small fraction of poor elements can
+   still affect the result. Check the count below the target, especially
+   when a percentage is close to 100%.
+6. Before saving, choose **Review Python** or open **Code**. Editing
+   a mesh rule can leave a bound script behind the scene. When you
+   see **Unpatched drift**, keep a copy of custom Python and select
+   **Sync Script from Scene** to regenerate the script. Choosing
+   **Apply to Scene** at this point would restore the old settings.
+   Wait for **In sync** and check the order, limits and units. For
+   example, after changing the box to 25 splits, look for
+   `refine_region(splits=25, bounds=...)`.
+7. Choose **File → Save Workspace with Results** to include the mesh.
+   This saves a session snapshot. Use **Home → Import → Choose file**
+   to inspect its type. **Check session archive** offers a viewing
+   session. Review the target name before confirming. Save any work
+   there first. An active session with the same ID prevents a second
+   copy from being imported into another session.
+8. To rebuild in a separate FEM session, keep the synchronized Python
+   script. The session archive also contains it in `project/main.py`.
+   Use **Files → Upload files → Bind script → Apply to Scene** and
+   **Build All**. Check the cap settings, region order and applied
+   counts. The script calls `body.mesh.woodpile_shell(...)` followed
+   by one `body.mesh.refine_region(...)` per row.
+9. After **Compute**, reopen **Refinement & Fields** and select each
+   pass. In the two-rod example with 25 box splits, the cap sizing
+   pass produced 35,835 domain cells, followed by 35,853 and 35,976
+   cells. Compare your numbers with the report for your mesh.
+   A new mesh revision may appear after Compute. Fullmag checks that
+   the results belong to the selected magnetic volume and the current
+   mesh. If it cannot confirm the match, inspect **Mesh Jobs** and the
+   current object settings before rebuilding.
+
+**Revert** discards edits before Apply. **Remove shell and regions**
+stages removal of the profile and all passes together.
+
+To start a new profile, use **Add woodpile shell** on the difference of
+two aligned solid stacks. Each stack is a union of one-layer Woodpile
+shapes. Use a single magnetic body, quadratic geometry and a manual
+Airbox with linear grading, a growth factor above 1 and a maximum at
+least as large as the body maximum. Disable automatic meshing and clear
+unrelated mesh overrides first. If body sizes are missing, the editor
+proposes a maximum of one sixteenth of the largest absolute extent from
+the origin and a minimum of one fifth of the maximum. Review these
+initial values and the interface tolerance before Apply. Build All checks the actual CAD solids
+and certifies the curved elements. If there are too few admissible edges,
+reduce the split budget or expand the region.
+
+### Save a reusable domain
 
 To keep the generated domain, call `study.mesh.save("ni28.fullmag-mesh")`
 after Build. For a later run with the same geometry and rules, replace
@@ -485,6 +570,33 @@ reference across all four caps. The COMSOL dynamic potential uses
 **Magnetic Insulation**. A Fullmag run using Poisson–Dirichlet is a
 comparison with a different boundary condition. [Model and GIF archive](https://zenodo.org/records/18552513)
 
+### Compare the phase at the ends
+
+For the **LEVEL = 2** CPU example, retain the complex RF field and
+sample the curved outer surface at the same locations as in movie S6.
+There are 56 ends, of which 28 are visible in that view. Average the
+complex out-of-plane component over each projected disk before computing
+its phase relative to the same reference end. Compare wrapped phase
+differences within each layer. The movie provides a colour signal,
+so use its first harmonic as the reference for a visual comparison.
+
+Inspect both ends of each rod. In **Analyze 3D**, pause playback,
+choose **Vector component → z** and select **|m̃|** for amplitude.
+Keep the colour range fixed and rotate the view by 180° about the
+vertical axis. In a row of four rods, the first rod now appears fourth.
+Track the same rod to compare its two ends. To compare the pattern in
+the two views, pair the first rod with the fourth and the second with
+the third.
+
+With the field at 45°, a quarter turn can hide the strongest motion
+behind the curved cap. Use **Phasor** to follow a period. A green
+point on the Jet scale in one frame may be crossing zero. Quantify
+the amplitude before inferring that the motion vanishes.
+Check multiple frequencies and mesh
+levels before drawing conclusions about resonance or convergence.
+The 3D phasor view labelled **Vertex samples only** omits mid-edge
+samples. Use the full P2 response for quantitative comparisons.
+
 ## Source-code index
 
 | Repository path | Stable symbol | Responsibility |
@@ -495,6 +607,10 @@ comparison with a different boundary condition. [Model and GIF archive](https://
 | `apps/control-room/src/modules/viewport-3d/layers/LocalMeshLayer.tsx` | `LocalMeshToolbar` | Crossing selection and exclusions |
 | `apps/control-room/src/modules/inspector/panels/mesh-details/CadRuleEditor.tsx` | `CadRuleEditor` | CAD query, sizing and report |
 | `apps/control-room/src/modules/viewport-3d/layers/CadMeshLayer.tsx` | `CadMeshLayer` | CAD overlay and direct picking |
+| `apps/control-room/src/modules/inspector/panels/mesh-details/WoodpileShellEditor.tsx` | `WoodpileShellEditor` | Shell sizing, ordered passes and report |
+| `apps/control-room/src/shared/domain/mesh/woodpileShell.ts` | `shellZones`, `shellPolicyError` | Preview coordinates and policy validation |
+| `packages/fullmag-py/src/fullmag/meshing/_curved_workflow.py` | `shell_recipe`, `build_shell` | Shared domain and operation order |
+| `packages/fullmag-py/src/fullmag/meshing/_quadratic_refinement.py` | `_ranked_edges`, `refine_region` | Candidate selection and element splitting |
 | `apps/control-room/src/kernel/events/cadPreview.ts` | `observeCadPreview` | Restore the current selection on return to 3D |
 | `tests/fem_woodpile_validation/verify_ni_caps.py` | `main` | Distances on all 56 caps and across the shell |
 | `tests/fem_woodpile_validation/native_comparison.py` | `compare_cases` | State, torque, energy and volume comparison |

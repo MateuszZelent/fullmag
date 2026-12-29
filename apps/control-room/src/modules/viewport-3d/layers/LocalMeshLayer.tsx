@@ -36,7 +36,7 @@ export function WeakMeshGroup({ bus, generation, colors }: {
   </mesh>;
 }
 
-type Edit = KernelEventMap["mesh:local-rule-preview"];
+type Edit = Omit<KernelEventMap["mesh:local-rule-preview"], "session">;
 type Tool = NonNullable<ReturnType<typeof useLocalMeshTool>>;
 
 export function useLocalMeshTool(bus: Bus, model: Viewport3DPrimitiveRenderModel | null, session: string | null, topology?: Viewport3DTopologyRenderModel | null) {
@@ -46,9 +46,11 @@ export function useLocalMeshTool(bus: Bus, model: Viewport3DPrimitiveRenderModel
   const [hover, setHover] = useState("");
   useEffect(() => {
     const off = bus.on("mesh:local-rule-preview", (e) => {
-      setEvent(e.editing || e.rule ? { ...e, session } : null);
+      if (e.session && e.session !== session) return;
+      setEvent(e.editing || e.rule || e.shellZones ? { ...e, session } : null);
       setHover("");
     });
+    if (session) bus.emit("mesh:local-rule-preview-requested", { session });
     return () => off();
   }, [bus, session]);
   const object = event && session === event.session
@@ -66,7 +68,7 @@ export function useLocalMeshTool(bus: Bus, model: Viewport3DPrimitiveRenderModel
   const hits = useMemo(() => spec ? woodpileCrossings(spec, layer, rowFilter) : [], [layer, rowFilter, spec]);
   const cuts = useMeshSections(topology, JSON.stringify([session, event?.objectId]));
   if (!object || !event) return null;
-  return { object, cuts, matrix, spec, hits, selectedId, setPicked, rowFilter, setRow, layer, setPair, rule: event.rule, rules: event.rules, background: event.background, bus, hover, setHover };
+  return { object, cuts, matrix, spec, hits, selectedId, setPicked, rowFilter, setRow, layer, setPair, rule: event.rule, rules: event.rules, background: event.background, shellZones: event.shellZones, bus, hover, setHover };
 }
 
 function choose(
@@ -93,6 +95,10 @@ export function LocalMeshToolbar({ tool, children }: { tool: Tool; children?: Re
     return objectFrame ? new Vector3(...anchor).applyMatrix4(tool.matrix).toArray() : anchor;
   }, [anchor, object.bounds.center, objectFrame, tool.matrix]);
   const count = hits.filter(h => crossingSize(h, rule) !== null).length;
+  if (tool.shellZones) return <aside aria-label="Shell preview"
+    className="absolute bottom-10 left-3 z-10 rounded-lg border border-fm-border bg-fm-panel p-2 text-xs">
+    {tool.shellZones.label} · {tool.shellZones.boxes.length ? "Selection envelope" : "Outside stack"}
+  </aside>;
   return (
     <aside aria-label="Local mesh selection" data-slot="mesh-3d-selection"
       className="absolute bottom-10 left-3 z-10 max-h-[75%] max-w-[min(31rem,90%)] overflow-y-auto break-all rounded-lg border border-fm-border bg-fm-panel p-2 text-xs shadow-sm">
@@ -231,6 +237,17 @@ function Zone({ target, h, extra, color }: {
 }
 
 export function LocalMeshLayer({ tool, colors }: { tool: Tool; colors: Viewport3DColors }) {
+  // Ordered edge splits use world-space midpoint tests, with no draggable rule handles.
+  if (tool.shellZones) return <>{tool.shellZones.boxes.map(({ center, size }) => (
+    <mesh key={center.join(",")} position={center} renderOrder={1000} userData={{ meshRuleZone: true }}>
+      <boxGeometry args={size} />
+      <meshBasicMaterial wireframe color={colors.accent} transparent opacity={0.75} depthWrite={false} depthTest={false} />
+    </mesh>
+  ))}</>;
+  return <EditableLocalMeshLayer tool={tool} colors={colors} />;
+}
+
+function EditableLocalMeshLayer({ tool, colors }: { tool: Tool; colors: Viewport3DColors }) {
   const { gl, camera, scene } = useThree();
   const invalidate = useBatchedInvalidate();
   const { spec, hits, matrix, rule, rules, background, bus, object, setHover, setPicked } = tool;
