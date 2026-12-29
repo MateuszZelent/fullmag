@@ -2949,7 +2949,17 @@ export interface ThreeMagnonBicoherenceResourceV2 {
   readonly provenance: TextureExecutionProvenanceV2;
 }
 
+export interface TextureSourceIdentityV2 {
+  readonly kind: string;
+  readonly sourceId: string;
+  readonly stageId: string | null;
+  readonly datasetId: string | null;
+  readonly portableSha256: string | null;
+  readonly execution: string | null;
+}
+
 export interface TextureResultManifestResourceV2 {
+  readonly sourceIdentity?: TextureSourceIdentityV2;
   readonly summary: Readonly<Record<string, unknown>>;
   readonly completeness?: Readonly<Record<string, unknown>>;
   readonly schema_version: "fullmag.magnetic_textures.v1";

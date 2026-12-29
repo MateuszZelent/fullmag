@@ -1469,7 +1469,8 @@ function normalizeTextureProvenanceWire(raw: unknown): import("./apiTypes").Text
     }
     return fallback;
   };
-  const disc = rec.discretization === "fem" || rec.discretization === "fdm" ? rec.discretization : "unknown";
+  const disc = rec.discretization === "fem" || rec.discretization === "fem_tet4_p1" || rec.discretization === "fem_p1" ? "fem"
+    : rec.discretization === "fdm" ? "fdm" : "unknown";
   const rawDevice = rec.resolved_analysis_device ?? rec.analysis_device;
   const dev = rawDevice === "gpu" || rawDevice === "cpu" ? rawDevice : "unknown";
   return {
@@ -1676,6 +1677,19 @@ export function normalizeTextureResultManifestWire(
 ): TextureResultManifestResourceV2 {
   const rec = asWireRecord(raw);
   const srcRec = asWireRecord(rec.source);
+  const provenanceRec = asWireRecord(rec.provenance);
+  const laneEvidence = (value: unknown, resolved: boolean) => {
+    const lane = asWireRecord(value);
+    const fields = [lane.backend, lane.device, lane.precision, lane.mode];
+    return fields.every(v => typeof v === "string" && /^[A-Za-z0-9_.-]+$/.test(v) &&
+      !/^(?:unknown|unresolved)$/i.test(v) && (!resolved || !/^auto$/i.test(v))) &&
+      typeof lane.lossy_fallback_used === "boolean" ? [...fields, lane.lossy_fallback_used] : null;
+  };
+  const requestedLane = laneEvidence(provenanceRec.requested_execution, false);
+  const resolvedLane = laneEvidence(provenanceRec.resolved_execution, true);
+  const analysisDevice = provenanceRec.resolved_analysis_device ?? provenanceRec.analysis_device;
+  const executionEvidence = requestedLane && resolvedLane && (analysisDevice === "cpu" || analysisDevice === "gpu")
+    ? JSON.stringify([requestedLane, resolvedLane, analysisDevice, provenanceRec.requested_analysis_device ?? null]) : null;
   const compRec = asWireRecord(rec.completeness);
   const blocksRaw = Array.isArray(rec.blocks) ? rec.blocks : [];
 
@@ -1774,6 +1788,12 @@ export function normalizeTextureResultManifestWire(
     result_id: String(rec.result_id ?? ""),
     revision: String(rec.revision ?? rec.cache_key ?? rec.result_id ?? "0"),
     source_id: String(rec.source_id ?? srcRec.source_id ?? ""),
+    sourceIdentity: {kind:typeof srcRec.source_kind === "string" ? srcRec.source_kind : "",
+      sourceId:typeof srcRec.source_id === "string" ? srcRec.source_id : "",
+      stageId:typeof srcRec.stage_id === "string" ? srcRec.stage_id : null,
+      datasetId:typeof srcRec.dataset_id === "string" ? srcRec.dataset_id : null,
+      portableSha256:typeof srcRec.portable_content_sha256 === "string" ? srcRec.portable_content_sha256 : null,
+      execution:executionEvidence},
     summary: asWireRecord(rec.summary),
     completeness: compRec,
     support: normalizeTextureSupportWire(rec.support),

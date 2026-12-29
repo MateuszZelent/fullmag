@@ -309,6 +309,9 @@ export function MagneticTexturesCenterWorkspace(
   const analysisContext = useAnalysisContextStore();
   const activeDomain = useMagneticTexturesSelector((s) => s.activeDomain);
   const statusMessage = useMagneticTexturesSelector((s) => s.statusMessage);
+  const kernel = useContext(KernelContext);
+  const canSaveSettings = useMagneticTexturesSelector(() => magneticTexturesStore.canSaveWorkspaceSettings());
+  const analysisHistory = useMagneticTexturesSelector(() => magneticTexturesStore.getAnalysisHistory());
 
   return (
     <div className="fm-magtex-workspace" data-testid="magnetic-textures-workspace">
@@ -334,6 +337,10 @@ export function MagneticTexturesCenterWorkspace(
           ))}
         </div>
 
+        {kernel?.api && canSaveSettings && <button type="button" className="fm-magtex-btn" onClick={() => {
+          if (kernel?.api) void magneticTexturesStore.saveWorkspaceSettings(kernel.api)
+            .catch(error => magneticTexturesStore.patchState({statusMessage:error instanceof Error ? error.message : "Could not save workspace settings."}));
+        }}>Save workspace settings</button>}
         <button
           type="button"
           className="fm-magtex-btn fm-magtex-btn--primary"
@@ -349,6 +356,18 @@ export function MagneticTexturesCenterWorkspace(
       </div>
 
       <TextureSourceControls />
+      {kernel?.api && analysisHistory.length > 0 && <details className="fm-magtex-card">
+        <summary>Saved analysis recipes ({analysisHistory.length})</summary>
+        <p>Recalculate only when the physical source and execution still match.</p>
+        <ol>{analysisHistory.map(recipe => <li key={recipe.recordId}>
+          {recipe.recordedAt} · {recipe.operation} · {recipe.resultId}{" "}
+          <button type="button" className="fm-magtex-btn" disabled={!recipe.parameters} onClick={() => {
+            if (kernel?.api) void magneticTexturesStore.replayAnalysisRecipe(kernel.api, recipe.recordId)
+              .catch(error => magneticTexturesStore.patchState({statusMessage:error instanceof Error ? error.message : "Could not replay the recipe."}));
+          }}>Recalculate</button>
+          {!recipe.parameters && <span> Inputs cannot be stored safely. Enter them again.</span>}
+        </li>)}</ol>
+      </details>}
       {(activeDomain === "lattice" || activeDomain === "modes") && <button type="button" className="fm-magtex-btn"
         disabled={!magneticTexturesStore.getUiCaptureIdentity()}
         onClick={() => {

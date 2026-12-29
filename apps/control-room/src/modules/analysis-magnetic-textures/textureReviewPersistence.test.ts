@@ -83,10 +83,12 @@ describe("magnetic texture track review persistence", () => {
     const mockApi = {...api, analysis:{...api.analysis, postprocessing:{definitions},
       textures:{...textures, async result(id: string) {
         return {...await textures.result(id), revision:"cache-" + sceneRevision,
-          source_id:"session:s:e1", support:{plane:"xy",object_id:"obj",origin_m:[0,0,0]},
+          source_id:"session:s:e1", sourceIdentity:{kind:"active_session",sourceId:"session:s:e1",
+            stageId:"stage",datasetId:"monitor",portableSha256:"a".repeat(64),execution:"fdm-cpu"},
+          support:{plane:"xy",object_id:"obj",origin_m:[0,0,0]},
           provenance:{field_revision:fieldRevision,mesh_revision:"3",resolved_execution:"fdm:cpu",discretization:"fdm"}};
       }}}} as unknown as ControlRoomApi;
-    const live: AnalysisSource = {kind:"active-study", id:"active-study:s:current", sessionId:"s",
+    const live: AnalysisSource = {kind:"active-study", id:"active-study:s:scope=s%3A1:current", sessionId:"s",
       runId:"current",status:"partial",label:"Live"};
     const first = new MagneticTexturesModuleStore();
     first.syncSourceOwner(live);
@@ -95,7 +97,7 @@ describe("magnetic texture track review persistence", () => {
     first.selectTrackAndFrame({trackId:"B",frameIndex:0});
     expect(first.canSaveTrackSelection()).toBe(true);
     await first.saveTrackSelection(mockApi);
-    expect(sceneRevision).toBe(2);
+    expect(sceneRevision).toBe(3);
     const script = first.getTrackReviewPythonScript();
     expect(script).toContain("request['inline_payload'] = snapshot");
     expect(script).toContain("Active snapshot source, field or mesh revision differs");
@@ -112,6 +114,104 @@ describe("magnetic texture track review persistence", () => {
     changed.syncSourceOwner(live);
     await changed.loadSavedTrackReview(mockApi);
     await expect(changed.restoreSavedTrackReview(mockApi)).rejects.toThrow("source result has changed");
+  });
+
+  it("rebinds a reopened scene to new session IDs, retaining settings and review history", async () => {
+    const {adapter, records} = persistence();
+    let session = "one";
+    let offset = 0;
+    const submitJob = vi.fn(async (request: {operation:string; parameters:Record<string,unknown>}) => ({
+      job_id:"job",operation:request.operation,status:"completed",result_id:request.parameters.overrides ? "corrected" : "base",
+    }));
+    const api = {analysis:{textures:{submitJob,
+      async result(id:string) { return {result_id:id,revision:session,source_id:"session:"+session,
+        sourceIdentity:{kind:"active_session",sourceId:"session:"+session,stageId:"stage",datasetId:"monitor",
+          portableSha256:offset === 0 ? "a".repeat(64) : "b".repeat(64),execution:"fdm-cpu"},
+        support:{plane:"xy",object_id:"obj",origin_m:[0,0,0]},blocks:[],warnings:[],summary:{operation:"track"},
+        provenance:{field_revision:session,mesh_revision:null,resolved_execution:"fdm:cpu",discretization:"fdm"}}; },
+      async tracks(id:string) { return {result_id:id,revision:session,next_cursor:null,
+        tracks:["A","B"].map(t=>({track_id:session+t,object_id:"obj"})),
+        items:["A","B"].map((t,i)=>({analysis_id:session,track_id:session+t,segment_id:session+t+"seg",
+          frame_id:session+"frame",detection_id:session+t+"det",sequence:0,time_s:1,
+          wrapped_m:[i*1e-9+offset,0],unwrapped_m:[i*1e-9+offset,0],velocity_m_s:null,quality_code:"ok"}))}; },
+      async events(id:string) { return {result_id:id,revision:session,next_cursor:null,items:[
+        {event_id:session+"event",kind:"merged_detection",status:"confirmed",t_begin_s:1,t_end_s:1,
+          before_ids:[session+"B"],after_ids:[session+"A"],confidence:null,reason_codes:[]}]}; },
+    }}} as unknown as ControlRoomApi;
+    const live = (id:string):AnalysisSource => ({kind:"active-study",id:"active-study:"+id,sessionId:id,
+      runId:"current",status:"partial",label:"Live"});
+    const first = new MagneticTexturesModuleStore();
+    first.syncSourceOwner(live(session));
+    await first.loadSavedTrackReview(api,adapter);
+    first.setDomain("modes");
+    first.patchDynamicsConfig({savgolWindow:11});
+    await first.saveWorkspaceSettings(api);
+    await first.runAnalysis(api,"track",{object_id:"obj"});
+    first.selectTrackAndFrame({trackId:"oneB",frameIndex:0});
+    await first.overrideEventLink(api,"oneevent","oneB","Crossing inspected");
+    await first.undoEventOverride(api,"oneevent");
+    expect(first.getReviewHistory().map(h=>h.action)).toEqual(["apply","undo"]);
+
+    session = "two";
+    const reopened = new MagneticTexturesModuleStore();
+    reopened.syncSourceOwner(live(session));
+    await reopened.loadSavedTrackReview(api,adapter);
+    expect(reopened.getSnapshot().activeDomain).toBe("modes");
+    expect(reopened.getSnapshot().dynamicsConfig.savgolWindow).toBe(11);
+    await reopened.restoreSavedTrackReview(api);
+    expect(reopened.getSnapshot().focusedTrackId).toBe("twoB");
+    expect(reopened.getReviewHistory().map(h=>h.action)).toEqual(["apply","undo"]);
+    expect([...records.values()].filter(r=>r.schemaVersion === "analysis.magnetic-textures.workspace-settings.v1")).toHaveLength(1);
+    expect(reopened.getAnalysisHistory().length).toBeGreaterThan(0);
+    const recipe = reopened.getAnalysisHistory().find(r=>r.operation === "track");
+    expect(recipe).toBeDefined();
+    if (!recipe) throw new Error("Missing saved recipe");
+    await reopened.replayAnalysisRecipe(api, recipe.recordId);
+
+    offset = 1e-8;
+    session = "three";
+    const changed = new MagneticTexturesModuleStore();
+    changed.syncSourceOwner(live(session));
+    await changed.loadSavedTrackReview(api,adapter);
+    const before = submitJob.mock.calls.length;
+    await expect(changed.replayAnalysisRecipe(api, recipe.recordId)).rejects.toThrow("source or execution has changed");
+    expect(changed.getSnapshot().reportResults).toEqual([]);
+    await expect(changed.restoreSavedTrackReview(api)).rejects.toThrow("source result has changed");
+    expect(submitJob.mock.calls.length).toBe(before+2);
+    expect(changed.getSnapshot().eventLinkOverrides).toEqual({});
+  });
+
+  it("rebinds saved corrections only to uniquely matching measured tracks and events", async () => {
+    const {adapter} = persistence();
+    let prefix = "old";
+    const {api:base} = analysisApi();
+    const api = {...base,analysis:{...base.analysis,textures:{...base.analysis.textures,
+      async result(id:string) { return {...await base.analysis.textures.result(id),source_id:"session:"+prefix,
+        sourceIdentity:{kind:"active_session",sourceId:"session:"+prefix,stageId:"stage",datasetId:"monitor",
+          portableSha256:"a".repeat(64),execution:"fdm-cpu"},
+        support:{plane:"xy",object_id:"obj",origin_m:[0,0,0]},
+        provenance:{field_revision:prefix,mesh_revision:prefix,resolved_execution:"fdm:cpu",discretization:"fdm"}}; },
+      async tracks(id:string) { const page = await base.analysis.textures.tracks(id);
+        return {...page,tracks:page.tracks?.map(t=>({...t,track_id:prefix+t.track_id})),
+          items:page.items.map(t=>({...t,track_id:prefix+t.track_id,segment_id:prefix+t.segment_id,
+            frame_id:prefix+t.frame_id,detection_id:prefix+t.detection_id}))}; },
+      async events(id:string) { const page = await base.analysis.textures.events(id);
+        return {...page,items:page.items.map(e=>({...e,event_id:prefix+e.event_id,
+          before_ids:e.before_ids.map(t=>prefix+t),after_ids:e.after_ids.map(t=>prefix+t),reason_codes:[]}))}; },
+    }}} as unknown as ControlRoomApi;
+    const live = (id:string):AnalysisSource => ({kind:"active-study",id:"study:"+id,sessionId:id,runId:"current",status:"partial",label:id});
+    const first = new MagneticTexturesModuleStore();
+    first.syncSourceOwner(live(prefix));
+    await first.loadSavedTrackReview(api,adapter);
+    await first.runAnalysis(api,"track",{object_id:"obj"});
+    await first.overrideEventLink(api,"oldevent","oldB","Reviewed");
+    prefix = "new";
+    const reopened = new MagneticTexturesModuleStore();
+    reopened.syncSourceOwner(live(prefix));
+    await reopened.loadSavedTrackReview(api,adapter);
+    await reopened.restoreSavedTrackReview(api);
+    expect(reopened.getSnapshot().eventLinkOverrides).toEqual({newevent:"newB"});
+    expect(reopened.getReviewHistory()[0]?.correction.reason).toBe("Reviewed");
   });
 
   it("restores justified corrections and selection after reopening and persists undo", async () => {

@@ -40,6 +40,38 @@ pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Hash the complete resolved physical input while excluding only runtime ownership
+/// counters. Geometry, masks, selected object, stage, time and magnetization remain bound.
+fn portable_live_texture_sha256(snapshot: &serde_json::Value) -> Result<String, ApiError> {
+    let object = snapshot.as_object().ok_or_else(|| ApiError::bad_request("Invalid live texture snapshot"))?;
+    if !["latest_magnetization", "magnetization"].iter().any(|key|
+        object.get(*key).and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()))
+        || !object.contains_key("object_id") || !object.contains_key("kind")
+    {
+        return Err(ApiError::bad_request("Live texture snapshot lacks physical source evidence"));
+    }
+    let physical: BTreeMap<&str, &serde_json::Value> = object.iter()
+        .filter(|(key, _)| !matches!(key.as_str(),
+            "session_id" | "session_epoch" | "scene_revision" | "field_revision" | "mesh_revision"))
+        .map(|(key, value)| (key.as_str(), value)).collect();
+    struct HashWriter<'a>(&'a mut Sha256);
+    impl Write for HashWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"fullmag.live-texture-source.v1\0");
+    {
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, HashWriter(&mut digest));
+        serde_json::to_writer(&mut writer, &physical).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        writer.flush().map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
+    Ok(digest.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Encode an `f64` array into a self-describing `FMTB.v1` binary payload block with embedded SHA-256.
 pub fn encode_fmtb_f64_block(
     block_id: impl Into<String>,
@@ -1914,6 +1946,7 @@ async fn resolve_and_validate_job_source(
                     dataset_revision: Some(format!("sha256:{}", identity.artifact_sha256)),
                     session_id: None, session_epoch: None,
                     content_sha256: identity.artifact_sha256.clone(),
+                    portable_content_sha256: Some(identity.artifact_sha256.clone()),
                 },
                 provenance, canonical_path: None, inline_payload: Some(inline),
             })
@@ -2017,6 +2050,7 @@ async fn resolve_and_validate_job_source(
             inline["monitor_id"] = serde_json::json!(monitor_id);
             inline["stage_id"] = serde_json::json!(stage_id);
             let content_sha256 = sha256_hex_bytes(inline.to_string().as_bytes());
+            let portable_content_sha256 = portable_live_texture_sha256(&inline)?;
             Ok(ResolvedJobInput {
                 source_summary: TextureSourceSummaryV2 {
                     source_id: format!("session:{}:e{}", req_ctx.session_id, req_ctx.session_epoch),
@@ -2028,6 +2062,7 @@ async fn resolve_and_validate_job_source(
                     session_id: Some(req_ctx.session_id),
                     session_epoch: Some(req_ctx.session_epoch),
                     content_sha256,
+                    portable_content_sha256: Some(portable_content_sha256),
                 },
                 provenance: TextureExecutionProvenanceV2 {
                     requested_execution: TextureExecutionLaneProvenanceV2 {
@@ -2114,6 +2149,7 @@ async fn resolve_and_validate_job_source(
                     session_id: None,
                     session_epoch: None,
                     content_sha256,
+                    portable_content_sha256: None,
                 },
                 provenance: default_file_provenance(),
                 canonical_path: Some(run_path),
@@ -2138,6 +2174,7 @@ async fn resolve_and_validate_job_source(
                     session_id: None,
                     session_epoch: None,
                     content_sha256,
+                    portable_content_sha256: None,
                 },
                 provenance: default_file_provenance(),
                 canonical_path: Some(canonical),
@@ -2989,12 +3026,36 @@ mod magnetic_textures_contracts {
     }
 
     #[test]
+    fn portable_live_texture_hash_binds_physics_not_session_counters() {
+        let first = serde_json::json!({"kind":"active_session_snapshot","object_id":"film",
+            "session_id":"a","session_epoch":1,"scene_revision":3,"field_revision":4,"mesh_revision":0,
+            "stage_id":"pulse","step":5,"time_s":1e-12,"grid":{"nx":2,"ny":1,"nz":1},
+            "active_mask":[true,true],"latest_magnetization":[1.0,0.0,0.0,0.0,1.0,0.0]});
+        let mut reopened = first.clone();
+        reopened["session_id"] = serde_json::json!("b");
+        reopened["session_epoch"] = serde_json::json!(9);
+        reopened["scene_revision"] = serde_json::json!(20);
+        reopened["field_revision"] = serde_json::json!(30);
+        reopened["mesh_revision"] = serde_json::json!(8);
+        let hash = portable_live_texture_sha256(&first).unwrap();
+        assert_eq!(hash, portable_live_texture_sha256(&reopened).unwrap());
+        for (key, value) in [("object_id", serde_json::json!("other")),
+            ("time_s", serde_json::json!(2e-12)), ("active_mask", serde_json::json!([true,false])),
+            ("latest_magnetization", serde_json::json!([0.0,0.0,0.0,0.0,1.0,0.0]))] {
+            let mut changed = reopened.clone();
+            changed[key] = value;
+            assert_ne!(hash, portable_live_texture_sha256(&changed).unwrap());
+        }
+        assert!(portable_live_texture_sha256(&serde_json::json!({"kind":"active_session_snapshot"})).is_err());
+    }
+
+    #[test]
     fn report_sources_require_the_same_identified_dataset() {
         let a = TextureSourceSummaryV2 {
             source_id: "run:a".into(), source_kind: "saved_run".into(),
             run_id: Some("a".into()), stage_id: Some("pulse".into()),
             dataset_id: Some("m".into()), dataset_revision: None,
-            session_id: None, session_epoch: None, content_sha256: "a".repeat(64),
+            session_id: None, session_epoch: None, content_sha256: "a".repeat(64), portable_content_sha256: None,
         };
         let mut b = a.clone();
         b.source_id = "run:b".into();
@@ -3155,6 +3216,7 @@ mod magnetic_textures_contracts {
                 session_id: None,
                 session_epoch: None,
                 content_sha256: "a".repeat(64),
+                portable_content_sha256: None,
             },
             provenance: default_file_provenance(),
             canonical_path: Some("measurement.zarr".into()),

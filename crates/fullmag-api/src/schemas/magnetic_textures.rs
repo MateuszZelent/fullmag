@@ -607,6 +607,9 @@ pub struct TextureSourceSummaryV2 {
     #[serde(default)]
     pub session_epoch: Option<u64>,
     pub content_sha256: String,
+    /// Hash of the physical source excluding live session ownership and revision counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable_content_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]

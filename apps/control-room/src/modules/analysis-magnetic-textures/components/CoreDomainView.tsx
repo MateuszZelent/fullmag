@@ -71,6 +71,7 @@ export function CoreDomainView(): JSX.Element {
   const tracks = useMagneticTexturesSelector((s) => s.tracks);
   const events = useMagneticTexturesSelector((s) => s.events);
   const eventLinkOverrides = useMagneticTexturesSelector((s) => s.eventLinkOverrides);
+  const reviewHistory = useMagneticTexturesSelector(() => magneticTexturesStore.getReviewHistory());
   const hasSavedTrackReview = useMagneticTexturesSelector((s) => s.hasSavedTrackReview);
   const canSaveSelection = useMagneticTexturesSelector(() => magneticTexturesStore.canSaveTrackSelection());
   const selectedTrackIds = useMagneticTexturesSelector((s) => s.selectedTrackIds);
@@ -241,6 +242,12 @@ export function CoreDomainView(): JSX.Element {
             const script = magneticTexturesStore.getTrackReviewPythonScript();
             if (script) triggerBrowserBlobDownload(new Blob([script], {type:"text/x-python;charset=utf-8"}), "magnetic_texture_track_review.py");
           }}>Export review Python</button>}
+          {reviewHistory.length > 0 && <details>
+            <summary>Track review history ({reviewHistory.length})</summary>
+            <ol>{reviewHistory.map((entry, index) => <li key={index}>
+              {entry.atIso} · {entry.action} · {entry.eventId} · {entry.correction.reason}
+            </li>)}</ol>
+          </details>}
           <label>Override explanation <input value={overrideReason} onChange={e=>setOverrideReason(e.target.value)} /></label>
           {kernel?.api && Object.keys(eventLinkOverrides).length > 0 && <button type="button" className="fm-magtex-btn" onClick={() => {
             if (kernel?.api) void magneticTexturesStore.clearEventOverrides(kernel.api)

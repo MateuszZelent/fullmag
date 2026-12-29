@@ -2,9 +2,11 @@ import {
   createAnalysisPersistenceAdapter,
   resolvePersistenceScopeForSource,
 } from "@/kernel/analysis/analysisPersistenceAdapter";
-import type { AnalysisPersistenceAdapter, AnalysisSource, SavedAnalysisRecord } from "@/kernel/analysis";
+import { extractActiveStudySourceIdentity, type AnalysisPersistenceAdapter, type AnalysisSource, type SavedAnalysisRecord } from "@/kernel/analysis";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import type { TextureJobSourceSpecV2, TextureResultManifestResourceV2, TextureTrackSampleWireV2, TextureEventWireV2 } from "@/kernel/api/apiTypes";
+import { safeTextureRecipeParameters } from "./textureAnalysisHistory";
+import { readTextureSceneBinding, type TextureSceneBinding } from "./textureSceneBinding";
 import { sha256HexSync } from "./magneticTexturesReportDownload";
 
 const MODULE_ID = "analysis.magnetic-textures";
@@ -18,9 +20,19 @@ export interface TextureTrackCorrection {
   readonly operator: string;
 }
 
+export interface TextureReviewHistoryEntry {
+  readonly action: "apply" | "undo";
+  readonly eventId: string;
+  readonly correction: TextureTrackCorrection;
+  readonly sourceId: string;
+  readonly atIso: string;
+}
+
 export interface TextureReview {
   readonly baseRevision: string;
-  readonly liveSource?: { readonly sourceId: string; readonly fieldRevision: string; readonly meshRevision: string };
+  readonly sceneBinding?: TextureSceneBinding;
+  readonly history?: readonly TextureReviewHistoryEntry[];
+  readonly liveSource?: { readonly sourceId: string; readonly fieldRevision: string; readonly meshRevision: string | null };
   readonly phasorConvention: "exp_plus_i_omega_t" | "exp_minus_i_omega_t";
   readonly baseParameters: Readonly<Record<string, unknown>>;
   readonly corrections: readonly TextureTrackCorrection[];
@@ -29,6 +41,11 @@ export interface TextureReview {
   readonly focusedTrackId: string | null;
   readonly frameIndex: number;
   readonly followMode: "follow_live" | "inspect_frame";
+}
+
+export function textureReviewOwnerId(sourceId: string): string {
+  if (/^magnetic-textures-owner:[a-f0-9]{64}$/.test(sourceId)) return sourceId;
+  return "magnetic-textures-owner:" + sha256HexSync(new TextEncoder().encode(sourceId));
 }
 
 function recordId(sourceId: string): string {
@@ -65,8 +82,20 @@ export async function resolveTextureReviewSource(api: ControlRoomApi, source: An
 export function createTextureReviewPersistence(api: ControlRoomApi, source: AnalysisSource): AnalysisPersistenceAdapter | null {
   const scope = resolvePersistenceScopeForSource(source, source.kind === "active-study");
   if (scope === "workspace-local") return null;
+  const definitions = api.analysis.postprocessing.definitions;
+  const sessionScopeKey = source.kind === "active-study" ? extractActiveStudySourceIdentity(source).sessionScopeKey : null;
+  if (source.kind === "active-study" && !sessionScopeKey) return null;
+  const pinnedDefinitions = sessionScopeKey ? {
+    list: (options?: {signal?:AbortSignal}) => definitions.list({...options, sessionScopeKey}),
+    create: (request: Parameters<typeof definitions.create>[0], options?: {signal?:AbortSignal}) =>
+      definitions.create(request, {...options, sessionScopeKey}),
+    patch: (id:string, request: Parameters<typeof definitions.patch>[1], options?: {signal?:AbortSignal}) =>
+      definitions.patch(id, request, {...options, sessionScopeKey}),
+    remove: (id:string, request: Parameters<typeof definitions.remove>[1], options?: {signal?:AbortSignal}) =>
+      definitions.remove(id, request, {...options, sessionScopeKey}),
+  } : definitions;
   return createAnalysisPersistenceAdapter(scope, {
-    postprocessingDefinitions: api.analysis.postprocessing.definitions,
+    postprocessingDefinitions: pinnedDefinitions,
     clientOptions: { api, sessionless: true },
     allowWorkspaceLocalFallback: false,
     // Sidecar reads must not merge browser-local records into a project review.
@@ -84,8 +113,10 @@ function isStringList(value: unknown): value is string[] {
 }
 
 export function readTextureReview(records: readonly SavedAnalysisRecord[], sourceId: string): TextureReview | null {
-  const record = records.find(r => r.recordId === recordId(sourceId) && r.sourceId === sourceId &&
-    r.moduleId === MODULE_ID && r.kind === "postprocess-recipe" && r.schemaVersion === SCHEMA);
+  const ownerId = textureReviewOwnerId(sourceId);
+  const record = records.find(r => (r.sourceId === sourceId || r.sourceId === ownerId) &&
+    r.recordId === recordId(r.sourceId) && r.moduleId === MODULE_ID &&
+    r.kind === "postprocess-recipe" && r.schemaVersion === SCHEMA);
   if (!record) return null;
   const p = record.payload;
   if (typeof p.baseRevision !== "string" || !p.baseRevision ||
@@ -106,12 +137,51 @@ export function readTextureReview(records: readonly SavedAnalysisRecord[], sourc
   }
   if (p.liveSource != null && (!isObject(p.liveSource) || typeof p.liveSource.sourceId !== "string" ||
       !p.liveSource.sourceId || typeof p.liveSource.fieldRevision !== "string" || !p.liveSource.fieldRevision ||
-      typeof p.liveSource.meshRevision !== "string" || !p.liveSource.meshRevision)) return null;
+      !(p.liveSource.meshRevision === null || (typeof p.liveSource.meshRevision === "string" && p.liveSource.meshRevision)))) return null;
   const liveSource = isObject(p.liveSource) ? {sourceId:String(p.liveSource.sourceId),
-    fieldRevision:String(p.liveSource.fieldRevision), meshRevision:String(p.liveSource.meshRevision)} : undefined;
-  return {baseRevision:p.baseRevision, ...(liveSource ? {liveSource} : {}), phasorConvention:p.phasorConvention, baseParameters:p.baseParameters, corrections, eventIds:p.eventIds,
+    fieldRevision:String(p.liveSource.fieldRevision), meshRevision:p.liveSource.meshRevision == null ? null : String(p.liveSource.meshRevision)} : undefined;
+  const history: TextureReviewHistoryEntry[] = [];
+  if (p.history != null) {
+    if (!Array.isArray(p.history)) return null;
+    for (const entry of p.history) {
+      if (!isObject(entry) || (entry.action !== "apply" && entry.action !== "undo") ||
+          typeof entry.eventId !== "string" || !entry.eventId || typeof entry.sourceId !== "string" ||
+          !entry.sourceId || typeof entry.atIso !== "string" || !Number.isFinite(Date.parse(entry.atIso)) ||
+          !isObject(entry.correction)) return null;
+      const c = entry.correction;
+      if (typeof c.from_track_id !== "string" || !c.from_track_id || typeof c.to_track_id !== "string" ||
+          !c.to_track_id || typeof c.from_sequence !== "number" || !Number.isSafeInteger(c.from_sequence) ||
+          c.from_sequence < 0 || typeof c.reason !== "string" || !c.reason.trim() || typeof c.operator !== "string") return null;
+      history.push({action:entry.action, eventId:entry.eventId, sourceId:entry.sourceId, atIso:entry.atIso,
+        correction:{from_track_id:c.from_track_id,to_track_id:c.to_track_id,from_sequence:c.from_sequence,
+          reason:c.reason,operator:c.operator}});
+    }
+  }
+  const sceneBinding = readTextureSceneBinding(p.sceneBinding);
+  if (p.sceneBinding != null && !sceneBinding) return null;
+  return {baseRevision:p.baseRevision, ...(p.history != null ? {history} : {}), ...(sceneBinding ? {sceneBinding} : {}), ...(liveSource ? {liveSource} : {}), phasorConvention:p.phasorConvention, baseParameters:p.baseParameters, corrections, eventIds:p.eventIds,
     selectedTrackIds:p.selectedTrackIds, focusedTrackId:p.focusedTrackId, frameIndex:p.frameIndex,
     followMode:p.followMode};
+}
+
+/** Find a review only within the current scene's definitions. Ambiguous
+ * records cannot be rebound automatically. Older records remain source-bound. */
+export function findSceneTextureReview(records: readonly SavedAnalysisRecord[], sourceId: string):
+    {sourceId:string; review:TextureReview} | null {
+  const exact = readTextureReview(records, sourceId);
+  if (exact) return {sourceId, review:exact};
+  const candidates = records.filter(r => r.moduleId === MODULE_ID && r.kind === "postprocess-recipe" &&
+    r.schemaVersion === SCHEMA && textureReviewOwnerId(r.sourceId) !== textureReviewOwnerId(sourceId))
+    .flatMap(r => {
+      const review = readTextureReview([r], r.sourceId);
+      return review?.sceneBinding ? [{sourceId:r.sourceId, review}] : [];
+    });
+  const owners = new Map<string, {sourceId:string;review:TextureReview}>();
+  for (const candidate of candidates) {
+    const key = textureReviewOwnerId(candidate.sourceId);
+    if (!owners.has(key) || candidate.sourceId === key) owners.set(key, candidate);
+  }
+  return owners.size === 1 ? [...owners.values()][0]! : null;
 }
 
 /**
@@ -123,7 +193,7 @@ export function liveTextureReviewRevision(sourceId: string, manifest: TextureRes
     samples: readonly TextureTrackSampleWireV2[], events: readonly TextureEventWireV2[],
     parameters: Readonly<Record<string, unknown>>, phasor: TextureReview["phasorConvention"]): string | null {
   const p = manifest.provenance;
-  if (p.field_revision == null || p.mesh_revision == null || !manifest.source_id) return null;
+  if (p.field_revision == null || (p.mesh_revision == null && p.discretization !== "fdm") || !manifest.source_id) return null;
   const ordered = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(ordered);
     if (value && typeof value === "object") return Object.fromEntries(
@@ -145,7 +215,22 @@ export function liveTextureReviewRevision(sourceId: string, manifest: TextureRes
 }
 
 export function textureReviewRecord(source: AnalysisSource, review: TextureReview): SavedAnalysisRecord {
-  return {recordId:recordId(source.id), kind:"postprocess-recipe", sourceId:source.id, moduleId:MODULE_ID,
+  if (source.kind === "active-study") {
+    if (!review.sceneBinding) throw new Error("The physical source or selected tracks cannot be verified for a saved review.");
+    const safeText = (text: string) => text.length <= 512 && !/[\\/]/.test(text) &&
+      !/(?:token|password|secret|credential)\s*[:=]/i.test(text);
+    const safeId = (id: string) => /^[A-Za-z0-9_.:-]{1,160}$/.test(id);
+    const corrections = [...review.corrections, ...(review.history ?? []).map(h=>h.correction)];
+    const ids = [...review.selectedTrackIds, ...review.eventIds, ...(review.focusedTrackId ? [review.focusedTrackId] : []),
+      ...corrections.flatMap(c=>[c.from_track_id,c.to_track_id]), ...(review.history ?? []).map(h=>h.eventId)];
+    if (!safeTextureRecipeParameters(review.baseParameters) || !ids.every(safeId) ||
+        (review.liveSource && !safeId(review.liveSource.sourceId)) ||
+        corrections.some(c=>!safeText(c.reason) || !safeText(c.operator))) {
+      throw new Error("The review contains paths, secrets or oversized inputs and cannot be saved in the study.");
+    }
+  }
+  const sourceId = source.kind === "active-study" ? textureReviewOwnerId(source.id) : source.id;
+  return {recordId:recordId(sourceId), kind:"postprocess-recipe", sourceId, moduleId:MODULE_ID,
     label:"Magnetic texture track corrections", schemaVersion:SCHEMA,
     payload:{...review}, updatedAtIso:new Date().toISOString()};
 }
@@ -191,7 +276,7 @@ export function buildTextureReviewPythonScript(review: TextureReview, source: Te
       "if not live or snapshot.get('kind') not in ('active_session_snapshot', 'active_fem_snapshot'):",
       "    raise ValueError('A source-bound active-session snapshot is required')",
       "source_id = 'session:{}:e{}'.format(snapshot.get('session_id'), snapshot.get('session_epoch'))",
-      "if source_id != live['sourceId'] or str(snapshot.get('field_revision')) != live['fieldRevision'] or str(snapshot.get('mesh_revision')) != live['meshRevision']:",
+      "if source_id != live['sourceId'] or str(snapshot.get('field_revision')) != live['fieldRevision'] or (live['meshRevision'] is not None and str(snapshot.get('mesh_revision')) != live['meshRevision']):",
       "    raise ValueError('Active snapshot source, field or mesh revision differs from the review')",
       ...(source.stage_id ? ["if snapshot.get('stage_id') != " + literal(source.stage_id) + ":",
         "    raise ValueError('Active snapshot stage differs from the review')"] : []),
