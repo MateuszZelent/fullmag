@@ -1,6 +1,8 @@
 //! ExchangeLlgProblem struct definition, constructors, and public API dispatch.
 
 use crate::fdm::cpu::state::FdmCpuStateLayout;
+#[cfg(feature = "parallel")]
+use crate::fdm::cpu::soa_par::SOA_PAR_CHUNK;
 use crate::{
     CellSize, EffectiveFieldObservables, EffectiveFieldTerms, EngineError, EngineErrorCode,
     EvaluationRequest, ExchangeLlgState, ExchangeLlgStateSoA, FdmBoundaryPolicy, FdmDemagBoundary,
@@ -22,8 +24,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// 31 injections).
 #[cfg(feature = "parallel")]
 #[inline]
-fn run_in_rayon_worker<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    if rayon::current_thread_index().is_some() || rayon::current_num_threads() <= 1 {
+fn run_in_rayon_worker<R: Send>(cell_count: usize, f: impl FnOnce() -> R + Send) -> R {
+    if cell_count <= SOA_PAR_CHUNK
+        || rayon::current_thread_index().is_some()
+        || rayon::current_num_threads() <= 1
+    {
         f()
     } else {
         rayon::join(f, || ()).0
@@ -32,7 +37,7 @@ fn run_in_rayon_worker<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 #[cfg(not(feature = "parallel"))]
 #[inline]
-fn run_in_rayon_worker<R>(f: impl FnOnce() -> R) -> R {
+fn run_in_rayon_worker<R>(_: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
@@ -465,13 +470,19 @@ impl ExchangeLlgProblem {
             && !self.boundary_policy.has_any_periodic()
             && self.demag_boundary == FdmDemagBoundary::Open
         {
-            return Ok(FftWorkspace::new_open_single_layer(
+            return FftWorkspace::try_new_open_single_layer(
                 self.grid.nx,
                 self.grid.ny,
                 self.cell_size.dx,
                 self.cell_size.dy,
                 self.cell_size.dz,
-            ));
+            )
+            .map_err(|reason| {
+                EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    format!("FDM FFT workspace rejected: {reason}"),
+                )
+            });
         }
 
         match self.demag_boundary {
@@ -509,14 +520,20 @@ impl ExchangeLlgProblem {
                     )
                 })
             }
-            _ => Ok(FftWorkspace::new(
+            _ => FftWorkspace::try_new(
                 self.grid.nx,
                 self.grid.ny,
                 self.grid.nz,
                 self.cell_size.dx,
                 self.cell_size.dy,
                 self.cell_size.dz,
-            )),
+            )
+            .map_err(|reason| {
+                EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    format!("FDM FFT workspace rejected: {reason}"),
+                )
+            }),
         }
     }
 
@@ -865,6 +882,40 @@ impl ExchangeLlgProblem {
         Ok(dt)
     }
 
+    /// There is no representable intermediate time between adjacent floats.
+    /// A shorter retry cannot commit the full event's timestamp.
+    pub(crate) fn check_event_clock(&self, start: f64, dt: f64) -> Result<()> {
+        if let Some(edge) = self.next_mechanical_event_s {
+            if edge.is_finite() && start.next_up() == edge && dt < edge - start {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InvalidTimestep,
+                    "attempt shorter than the last representable interval to a physical event",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_step_bounds(&self, dt: f64, policy: StepEndpointPolicy) -> Result<()> {
+        if self.temperature > 0.0 && self.thermal_step() == u64::MAX {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "thermal_interval_exhausted",
+            ));
+        }
+        if policy == StepEndpointPolicy::Ordinary
+            && self.dynamics.integrator == TimeIntegrator::RK23
+            && self.dynamics.adaptive_enabled
+            && dt < self.dynamics.adaptive.dt_min
+        {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidTimestep,
+                "adaptive RK23 interval is shorter than dt_min; cannot reach the requested boundary without exceeding it",
+            ));
+        }
+        Ok(())
+    }
+
     fn step_with_buffers_evaluation_policy(
         &self,
         state: &mut ExchangeLlgState,
@@ -881,6 +932,8 @@ impl ExchangeLlgProblem {
                 "dt must be finite and positive",
             ));
         }
+        self.check_step_bounds(dt, endpoint_policy)?;
+        self.check_event_clock(state.time_seconds, dt)?;
         bufs.select_layout(if self.soa_fast_path_supported() {
             FdmCpuStateLayout::Soa
         } else {
@@ -889,7 +942,7 @@ impl ExchangeLlgProblem {
         bufs.begin_adaptive_step();
         self.set_thermal_dt_for_attempt(dt);
 
-        let result = run_in_rayon_worker(|| {
+        let result = run_in_rayon_worker(self.grid.cell_count(), || {
             if self.llb.is_some() {
                 if endpoint_policy != StepEndpointPolicy::Ordinary {
                     return Err(EngineError::with_code(
@@ -1012,6 +1065,8 @@ impl ExchangeLlgProblem {
                 "dt must be finite and positive",
             ));
         }
+        self.check_step_bounds(dt, endpoint_policy)?;
+        self.check_event_clock(state.time_seconds, dt)?;
         if !self.soa_fast_path_supported() {
             let reason = self
                 .soa_fast_path_rejection_reason()
@@ -1025,7 +1080,7 @@ impl ExchangeLlgProblem {
         bufs.begin_adaptive_step();
         self.set_thermal_dt_for_attempt(dt);
 
-        let result = run_in_rayon_worker(|| match endpoint_policy {
+        let result = run_in_rayon_worker(self.grid.cell_count(), || match endpoint_policy {
             StepEndpointPolicy::HardPhysicalEndpoint => match self.dynamics.integrator {
                 TimeIntegrator::RK45 => {
                     self.rk45_step_soa_state_buf_at_hard_endpoint(state, dt, ws, bufs, evaluation)

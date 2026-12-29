@@ -236,6 +236,19 @@
       "sources": [
         "rust-conical"
       ]
+    },
+    {
+      "id": "preset-texture-bimeron-profile-identity",
+      "symbols": [
+        "s_pm",
+        "r",
+        "R",
+        "Delta"
+      ],
+      "sources": [
+        "rust-bimeron",
+        "rust-v2-bimeron-core-test"
+      ]
     }
   ],
   "symbols": [
@@ -556,6 +569,12 @@
       "latex": "\\ell",
       "meaning": "shortest physical profile length used in a resolution study",
       "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "s_pm",
+      "latex": "s_\\pm",
+      "meaning": "dimensionless radial arguments of the bimeron profile",
+      "si_unit": "1"
     }
   ],
   "sources": [

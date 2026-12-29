@@ -159,6 +159,7 @@ fn build_positive_tet_slab_mesh(
     let elem_count = tets.len();
     let facet_count = boundary_tris.len();
     MeshIR {
+        quadratic_geometry: None,
         mesh_name: name.to_string(),
         nodes,
         cells: FemConnectivityIR::from_tet4(tets),

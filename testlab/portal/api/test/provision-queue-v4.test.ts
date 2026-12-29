@@ -723,4 +723,145 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("propagates repo_suite_image and repo_suite_env from catalogEntries for fullmag-py-dsl-unit", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-prov-reposuite-"));
+    const store = new TestLabStore({
+      dbPath: path.join(dir, "hub.sqlite"),
+      artifactsDir: path.join(dir, "artifacts"),
+    });
+    const catalogEntry = {
+      scenario_id: "fullmag-py-dsl-unit",
+      title: "Fullmag Python DSL & ProblemIR Unit Suite",
+      goal: "Verify Python DSL unit tests",
+      mode: "solver_headless" as const,
+      target: "fullmag-repo-unit",
+      profile: "repo-unit-isolated",
+      catalog_tier: "pr_gate" as const,
+      execution_adapter: "repo_command" as const,
+      repo_suite_key: "fullmag-py-dsl-unit",
+      docker_image: "auto:fullmag-dev-backend",
+      env: {
+        PYTHONPATH: "/workspace/packages/fullmag-py/src",
+        PYTHONDONTWRITEBYTECODE: "1",
+      },
+      command: ["python3", "-B", "-m", "unittest", "discover", "-s", "packages/fullmag-py/tests", "-p", "test_api.py", "-v"],
+      steps: [{ step_id: "run", action: "run" }],
+      assertions: [{ assertion_id: "suite_ok", step_id: "run", kind: "solver.completed" as const }],
+    };
+    store.syncDeclarativeCatalog([catalogEntry]);
+    store.upsertRunnerNode({
+      node_id: "eos",
+      hostname: "eos.lan",
+      display_name: "EOS",
+      main_repo: "/repo/fullmag",
+      checkouts: [],
+      capabilities: ["docker"],
+      gpu_available: false,
+      gpu_devices: [],
+    });
+
+    const workerCreds = [
+      {
+        token: "worker-tok",
+        worker_id: "runner-solver-1",
+        worker_type: "runner-solver" as const,
+        allowed_environment_ids: ["env-fullmag-repo-unit"],
+      },
+    ];
+    const server = createPortalServer({
+      store,
+      provisionerToken: "prov-tok",
+      workerCredentials: workerCreds,
+      catalogEntries: [catalogEntry],
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const workerHeaders = { "Content-Type": "application/json", Authorization: "Bearer worker-tok" };
+    const provHeaders = { "Content-Type": "application/json", Authorization: "Bearer prov-tok" };
+
+    try {
+      const hbNode = await fetch(`${base}/api/provisioner/heartbeat`, {
+        method: "POST",
+        headers: provHeaders,
+        body: JSON.stringify({
+          node_id: "eos",
+          hostname: "eos",
+          capabilities: ["fullmag-checkout-provision"],
+          checkouts: [],
+        }),
+      });
+      assert.equal(hbNode.status, 200);
+
+      const { run } = store.enqueueRun({
+        scenario_id: "fullmag-py-dsl-unit",
+        environment_id: "env-fullmag-repo-unit",
+        requested_node_id: "eos",
+      });
+      const claimAttemptRes = await fetch(`${base}/api/workers/claim`, {
+        method: "POST",
+        headers: workerHeaders,
+        body: JSON.stringify({
+          worker_id: "runner-solver-1",
+          worker_type: "runner-solver",
+          supported_modes: ["solver_headless"],
+          environment_ids: ["env-fullmag-repo-unit"],
+          node_id: "eos",
+        }),
+      });
+      assert.equal(claimAttemptRes.status, 200);
+      const { assignment } = (await claimAttemptRes.json()) as {
+        assignment: { attempt_id: string; lease_token: string; lease_generation: number };
+      };
+      assert.equal(run.attempts[0]?.attempt_id, assignment.attempt_id);
+      store.heartbeatAttempt(assignment.attempt_id, {
+        worker_id: "runner-solver-1",
+        lease_token: assignment.lease_token,
+        lease_generation: assignment.lease_generation,
+        status: "running",
+      });
+
+      const provReq = await fetch(`${base}/api/workers/attempts/${assignment.attempt_id}/provision`, {
+        method: "POST",
+        headers: workerHeaders,
+        body: JSON.stringify({
+          worker_id: "runner-solver-1",
+          node_id: "eos",
+          checkout_id: "master",
+          mode: "repo_suite",
+          repo_suite_key: "fullmag-py-dsl-unit",
+        }),
+      });
+      assert.equal(provReq.status, 202);
+
+      const provClaim = await fetch(`${base}/api/provisioner/claim`, {
+        method: "POST",
+        headers: provHeaders,
+        body: JSON.stringify({ node_id: "eos", claimed_by: "prov-eos", lanes: ["build_up"] }),
+      });
+      assert.equal(provClaim.status, 200);
+      const { job } = (await provClaim.json()) as {
+        job: {
+          mode: string;
+          repo_suite_key: string;
+          repo_suite_image: string;
+          repo_suite_env: Record<string, string>;
+          repo_suite_command: string[];
+        };
+      };
+      assert.equal(job.mode, "repo_suite");
+      assert.equal(job.repo_suite_key, "fullmag-py-dsl-unit");
+      assert.equal(job.repo_suite_image, "auto:fullmag-dev-backend");
+      assert.deepEqual(job.repo_suite_env, {
+        PYTHONPATH: "/workspace/packages/fullmag-py/src",
+        PYTHONDONTWRITEBYTECODE: "1",
+      });
+      assert.ok(job.repo_suite_command.includes("test_api.py"));
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

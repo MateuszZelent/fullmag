@@ -9,11 +9,7 @@ owner: fullmag-public-docs
 (public-docs-python-api-root)=
 # Python API
 
-Start with `import fullmag as fm`. In a script, create a study with
-`fm.study(...)`, define the model and add stages in the order you want
-them to run. Use SI units unless the parameter name specifies another
-unit. For an interactive session, connect to a running instance with
-`fm.connect()`.
+Start with `import fullmag as fm`. In a script, create a study with `fm.study(...)`, define the model and add stages in execution order. Use SI units unless the parameter name specifies another unit. For an interactive session, connect to a running instance with `fm.connect()`.
 
 | Task | Start here |
 |---|---|

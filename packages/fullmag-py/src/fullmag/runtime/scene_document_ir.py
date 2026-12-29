@@ -88,6 +88,9 @@ _STUDY_FIELDS = frozenset(
         "execution_layers",
         "compute_resources",
         "fem_demag_solver_policy",
+        "fem_magnetization_order",
+        "fem_p2_formulation",
+        "fem_geometry_order",
         "fem_bb_preconditioner",
         "fem_demag_accuracy_contract",
         "exchange_enabled",
@@ -523,7 +526,7 @@ def _has_enabled_study_pipeline_node(nodes: object) -> bool:
     for node in nodes:
         if not isinstance(node, Mapping) or node.get("enabled", True) is False:
             continue
-        if node.get("node_kind") == "group":
+        if node.get("node_kind") in {"group", "sweep"}:
             if _has_enabled_study_pipeline_node(node.get("children")):
                 return True
         elif node.get("node_kind") in {"primitive", "macro"}:
@@ -586,7 +589,7 @@ def _reject_unlowered_scene_fields(scene: Mapping[str, object]) -> None:
             if not isinstance(pipeline, Mapping):
                 raise ValueError("SceneDocument.study.study_pipeline must be an object")
             if pipeline.get("version", "study_pipeline.v1") not in {
-                "study_pipeline.v1", "study_pipeline.v2"
+                "study_pipeline.v1", "study_pipeline.v2", "study_pipeline.v3"
             }:
                 raise ValueError("scene_document_study_pipeline_version_not_supported")
             if not isinstance(pipeline.get("nodes", []), list):
@@ -595,10 +598,12 @@ def _reject_unlowered_scene_fields(scene: Mapping[str, object]) -> None:
         mesh_interfaces = study.get("mesh_interfaces", [])
         if not isinstance(mesh_interfaces, list):
             raise ValueError("SceneDocument.study.mesh_interfaces must be a list")
-        if mesh_interfaces:
+        if any(not isinstance(item, Mapping) or not all(item.get(k) for k in (
+            "interface_id", "owner_a", "owner_b", "config"
+        )) for item in mesh_interfaces):
             raise ValueError(
-                "scene_document_mesh_interfaces_not_supported: "
-                "study.mesh_interfaces cannot be lowered to canonical Python yet"
+                "scene_document_mesh_interfaces_not_supported: each interface requires "
+                "an ID, two owners and a sizing policy"
             )
 
         table_autosave = study.get("table_autosave")

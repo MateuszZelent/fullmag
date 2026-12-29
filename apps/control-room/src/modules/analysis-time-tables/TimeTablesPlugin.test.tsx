@@ -6,12 +6,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 import { AnalysisContextStore } from "@/kernel/analysis";
+import {
+  createTrajectoryPostprocessingClient,
+  type TrajectoryFrameResponse,
+} from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 import { TimeTablesCenterWorkspace } from "./components/TimeTablesCenterWorkspace";
 import { TimeTablesLeftPanel } from "./components/TimeTablesLeftPanel";
 import { TIME_TABLES_RIGHT_TOOL_PANELS } from "./components/TimeTablesRightToolPanels";
 import {
   createSyntheticDemoTimeTable,
+  createSyntheticDemoTrajectoryFrame,
   getTimeTablesViewStore,
 } from "./timeTablesModel";
 
@@ -31,6 +36,7 @@ describe("Time & Tables Analyze Studio plugin", () => {
   const cleanups: (() => void)[] = [];
 
   afterEach(() => {
+    vi.useRealTimers();
     while (cleanups.length > 0) {
       cleanups.pop()?.();
     }
@@ -159,5 +165,87 @@ describe("Time & Tables Analyze Studio plugin", () => {
     expect(el.textContent).toContain("Spatial Frame");
     expect(el.textContent).toContain("Series Statistics");
     expect(el.textContent).toContain("24 × 24 × 1");
+  });
+
+  function mountPlayback(frameDelayMs: number, failFrame: number | null = null) {
+    vi.useFakeTimers();
+    const store = new AnalysisContextStore();
+    const viewStore = getTimeTablesViewStore(store);
+    const demo = createSyntheticDemoTimeTable();
+    const trajectory = { ...demo.trajectory!, syntheticDemo: false, totalFrames: 4 };
+    const requested: number[] = [];
+    const displayed: number[] = [];
+    let aborted = 0;
+    const client = {
+      ...createTrajectoryPostprocessingClient(),
+      fetchTrajectoryFrame: (
+        request: { readonly frame_index?: number },
+        options?: { readonly signal?: AbortSignal },
+      ) =>
+        new Promise<TrajectoryFrameResponse>((resolve, reject) => {
+          const index = request.frame_index ?? 0;
+          requested.push(index);
+          let settled = false;
+          const timer = setTimeout(() => {
+            settled = true;
+            if (index === failFrame) reject(new Error("frame unavailable"));
+            else resolve(createSyntheticDemoTrajectoryFrame(index, trajectory.totalFrames));
+          }, frameDelayMs);
+          options?.signal?.addEventListener("abort", () => {
+            // Effect cleanup also signals settled requests; count only pending ones.
+            if (settled) return;
+            clearTimeout(timer);
+            aborted += 1;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        }),
+    };
+    cleanups.push(
+      viewStore.subscribe(() => {
+        const index = viewStore.getSnapshot().activeFrame?.frame_index;
+        if (index !== undefined && displayed.at(-1) !== index) displayed.push(index);
+      }),
+    );
+    mount(
+      <TimeTablesCenterWorkspace
+        client={client}
+        initialTable={demo.table}
+        initialTrajectory={trajectory}
+        moduleId="analysis.time-tables"
+        splitMode="solo"
+        store={store}
+        viewStore={viewStore}
+        viewSurface="charts"
+      />,
+    );
+    act(() => viewStore.patch({ playbackFps: 8, playing: true }));
+    return { aborted: () => aborted, displayed, requested, viewStore };
+  }
+
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+  it("displays every frame when loading is slower than the playback interval", async () => {
+    const playback = mountPlayback(500);
+    for (let step = 0; step < 24; step += 1) await advance(100);
+    expect(playback.displayed.slice(0, 4)).toEqual([0, 1, 2, 3]);
+    expect(playback.aborted()).toBe(0);
+  });
+
+  it("keeps the selected frame rate when frames load quickly and stops on pause", async () => {
+    const playback = mountPlayback(5);
+    for (let step = 0; step < 40; step += 1) await advance(25);
+    // One second at 8 fps: the first frame plus about eight steps.
+    expect(playback.requested.length).toBeGreaterThanOrEqual(7);
+    expect(playback.requested.length).toBeLessThanOrEqual(9);
+    act(() => playback.viewStore.patch({ playing: false }));
+    const paused = playback.requested.length;
+    await advance(1000);
+    expect(playback.requested.length).toBe(paused);
+  });
+
+  it("continues past a frame that fails to load", async () => {
+    const playback = mountPlayback(200, 1);
+    for (let step = 0; step < 12; step += 1) await advance(100);
+    expect(playback.displayed.slice(0, 3)).toEqual([0, 2, 3]);
   });
 });

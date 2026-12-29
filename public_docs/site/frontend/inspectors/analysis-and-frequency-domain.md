@@ -36,7 +36,8 @@ modes and inspect overlap and stiffness diagnostics when available.
 
 **Analyze → Dispersion** shows how frequency varies with wave vector. A
 modal plot follows calculated branches. A Fourier map $S(k,f)$ shows the
-response to an excitation in a time-domain run.
+response at wavevector $k$ and frequency $f$ in a time-domain run. Its
+visible peaks also depend on how the source excites the sample.
 
 ```{image} /_static/images/ui/charts-dispersion-and-fmr-spectrum.png
 :alt: Spin-wave dispersion Modal fn(k) plot showing bv_bulk, de_surface, and pssw_1 branches versus path_s in Mrad/m

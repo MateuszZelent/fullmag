@@ -1432,6 +1432,57 @@ study.stages.add_run(
             [{"kind": "field", "name": "m", "every_seconds": 2e-12}],
         )
 
+    def test_sync_script_rewrite_appends_and_updates_hysteresis_stage_overrides(self) -> None:
+        from fullmag.runtime.scene_document import builder_overrides_from_scene_document
+
+        loaded = _load(_PREAMBLE)
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+        scene["study"]["stages"] = [
+            {
+                "kind": "hysteresis",
+                "entrypoint_kind": "flat_hysteresis",
+                "stage_id": "hysteresis-1",
+                "branch_mode": "major_loop",
+                "field_min_mT": -150.0,
+                "field_max_mT": 150.0,
+                "field_step_mT": 5.0,
+                "initial_protocol": "positive_saturation",
+                "measurement_axis": "field_axis",
+                "orientation": {"kind": "preset", "preset_name": "in_plane_x"},
+                "settle_pipeline": {
+                    "kind": "sequence",
+                    "steps": [
+                        {
+                            "kind": "relax",
+                            "method": "llg_overdamped",
+                            "torque_tolerance": 1e-4,
+                            "max_steps": 5000,
+                            "on_non_convergence": "continue_with_warning",
+                        }
+                    ],
+                },
+                "storage": {"magnetization": "key_events"},
+                "supervisor": {"mode": "auto"},
+            }
+        ]
+        overrides = builder_overrides_from_scene_document(scene)
+        rewritten = rewrite_loaded_problem_script(loaded, overrides=overrides)["rendered_source"]
+        self.assertIn("study.stages.add_hysteresis_sweep(", rewritten)
+        self.assertIn("field_min_mT=-150", rewritten)
+        self.assertIn("field_max_mT=150", rewritten)
+        self.assertIn("supervisor=fm.HysteresisSupervisor.auto()", rewritten)
+
+        reloaded = _load(rewritten)
+        self.assertEqual(len(reloaded.stages), 1)
+        scene2 = build_scene_document_from_builder(export_builder_draft(reloaded))
+        scene2["study"]["study_pipeline"] = None
+        scene2["study"]["stages"][0]["supervisor"] = {"mode": "pbc_realistic"}
+        scene2["study"]["stages"][0]["field_step_mT"] = 2.5
+        overrides2 = builder_overrides_from_scene_document(scene2)
+        rewritten2 = rewrite_loaded_problem_script(reloaded, overrides=overrides2)["rendered_source"]
+        self.assertIn("field_step_mT=2.5", rewritten2)
+        self.assertIn("supervisor=fm.HysteresisSupervisor.pbc_realistic()", rewritten2)
+
 
 if __name__ == "__main__":
     unittest.main()

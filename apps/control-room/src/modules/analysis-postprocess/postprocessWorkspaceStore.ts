@@ -270,6 +270,17 @@ export function createDefaultTrajectorySpec(
   };
 }
 
+function forFemNodalTrajectory(spec: TrajectoryPipelineSpec): TrajectoryPipelineSpec {
+  return {
+    ...spec,
+    roi_box: null,
+    z_range: null,
+    roi_crop_absorber: false,
+    downsample_shape: null,
+    strides: spec.strides ? [spec.strides[0], 1, 1, 1] : null,
+  };
+}
+
 export interface PostprocessWorkspaceState {
   readonly availableTrajectories: readonly TrajectoryFileSummary[];
   readonly listLoading: boolean;
@@ -284,6 +295,7 @@ export interface PostprocessWorkspaceState {
   readonly runningSingle: boolean;
   readonly runSingleError: string | null;
   readonly lastSingleResult: TrajectoryPostprocessResult | null;
+  readonly lastSingleSpec: TrajectoryPipelineSpec | null;
   readonly lastSingleDerivedDatasetId: string | null;
   readonly selectedPeakIndex: number | null;
   readonly folderScanPathInput: string;
@@ -320,6 +332,7 @@ export const DEFAULT_POSTPROCESS_WORKSPACE_STATE: PostprocessWorkspaceState = {
   runningSingle: false,
   runSingleError: null,
   lastSingleResult: null,
+  lastSingleSpec: null,
   lastSingleDerivedDatasetId: null,
   selectedPeakIndex: null,
   folderScanPathInput: "",
@@ -1067,21 +1080,25 @@ export class PostprocessWorkspaceController {
         return null;
       }
       const elapsedMs = Math.max(0.1, this.nowMs() - t0);
-      const times = meta.time_s_preview ?? [];
-      const firstT = times.length > 0 ? times[0]! : null;
-      const lastT = times.length > 1 ? times[times.length - 1]! : firstT;
-
+      const sameArray = this.state.inspectMeta?.path === meta.path &&
+        this.state.inspectMeta?.selected_array === meta.selected_array;
       const currentSpec = this.state.spec;
-      const nextTStart =
-        currentSpec.path === trimmed && currentSpec.t_start_s != null
-          ? currentSpec.t_start_s
-          : firstT;
-      const nextTEnd =
-        currentSpec.path === trimmed && currentSpec.t_end_s != null
-          ? currentSpec.t_end_s
-          : lastT;
-
+      const fem = meta.axis_order === "fem_nodal";
+      const operation = fem && currentSpec.operation !== "stft" ? "temporal_fft" : currentSpec.operation;
       const contextRoi = normalizeRoiBox(this.getContextStore().get().focus?.roiBox);
+      const nextSpec: TrajectoryPipelineSpec = {
+        ...currentSpec,
+        operation,
+        component: fem && !sameArray && currentSpec.component === "mz" ? "transverse" : currentSpec.component,
+        path: trimmed,
+        array_name: meta.selected_array,
+        // The metadata preview may be decimated and therefore omit the final frame.
+        t_start_s: sameArray ? currentSpec.t_start_s : null,
+        t_end_s: sameArray ? currentSpec.t_end_s : null,
+        frame_start: sameArray ? currentSpec.frame_start : null,
+        frame_end: sameArray ? currentSpec.frame_end : null,
+        roi_box: currentSpec.roi_box ?? contextRoi,
+      };
       this.commit({
         ...this.state,
         selectedTrajectoryPath: trimmed,
@@ -1090,14 +1107,7 @@ export class PostprocessWorkspaceController {
         inspectMeta: meta,
         inspectElapsedMs: elapsedMs,
         deviceInfo: meta.device_info ?? this.state.deviceInfo,
-        spec: {
-          ...currentSpec,
-          path: trimmed,
-          array_name: meta.selected_array,
-          t_start_s: nextTStart,
-          t_end_s: nextTEnd,
-          roi_box: currentSpec.roi_box ?? contextRoi,
-        },
+        spec: fem ? forFemNodalTrajectory(nextSpec) : nextSpec,
       });
       return meta;
     } catch (error) {
@@ -1172,7 +1182,7 @@ export class PostprocessWorkspaceController {
       return null;
     }
 
-    const finalSpec: TrajectoryPipelineSpec = {
+    const runSpec: TrajectoryPipelineSpec = {
       ...mergedSpec,
       path: effectivePath,
       roi_box: normalizeRoiBox(mergedSpec.roi_box),
@@ -1180,6 +1190,13 @@ export class PostprocessWorkspaceController {
 
     const store = this.getContextStore();
     const activeSourceAtDispatch = store.get().activeSource;
+    const scopedSpec = this.state.inspectMeta?.axis_order === "fem_nodal"
+      ? forFemNodalTrajectory(runSpec)
+      : runSpec;
+    const finalSpec = activeSourceAtDispatch?.kind === "active-study" || options?.specOverride?.persist_to_results != null
+      ? scopedSpec
+      : { ...scopedSpec, persist_to_results: false };
+    const persistRecipe = options?.persistRecipe ?? mergedSpec.persist_to_results;
     const pinnedSource = buildEffectiveSourceForSingle(activeSourceAtDispatch, effectivePath);
     const ownerToken = this.captureOwnerToken();
     const pinnedClient = this.getClient();
@@ -1192,7 +1209,7 @@ export class PostprocessWorkspaceController {
 
     this.commit({
       ...this.state,
-      spec: finalSpec,
+      spec: { ...finalSpec, persist_to_results: mergedSpec.persist_to_results },
       runningSingle: true,
       runSingleError: null,
     });
@@ -1257,7 +1274,7 @@ export class PostprocessWorkspaceController {
           kind: "single-trajectory",
           spec: finalSpec,
         },
-        hasSpatialModeSlice: Boolean(result.mode_slice_2d),
+        hasSpatialModeSlice: Boolean(result.fem_nodal || result.mode_slice_2d),
         ...(result.persisted_artifact_path
           ? { persistedArtifactPath: result.persisted_artifact_path }
           : {}),
@@ -1290,6 +1307,9 @@ export class PostprocessWorkspaceController {
             roiBox: finalSpec.roi_box ?? null,
           });
         } else if (!isSynthetic) {
+          if (result.fem_nodal && store.get().activeResultFieldRef?.sourceKind === "trajectory-mode-slice") {
+            store.setActiveResultFieldRef(null);
+          }
           store.patchFocus({
             datasetId: derivedDataset.id,
             roiBox: finalSpec.roi_box ?? null,
@@ -1299,7 +1319,7 @@ export class PostprocessWorkspaceController {
 
       if (
         !isSynthetic &&
-        (options?.persistRecipe ?? finalSpec.persist_to_results) &&
+        persistRecipe &&
         this.isOwnerCurrent(ownerToken)
       ) {
         await this.saveRecipeInternal(
@@ -1333,6 +1353,7 @@ export class PostprocessWorkspaceController {
           runningSingle: false,
           runSingleError: null,
           lastSingleResult: result,
+          lastSingleSpec: finalSpec,
           lastSingleDerivedDatasetId: derivedDataset.id,
           selectedPeakIndex: initialPeakIndex,
         });
@@ -1365,6 +1386,76 @@ export class PostprocessWorkspaceController {
     }
   }
 
+  private femModeRevision = 0;
+
+  private async openFemMode(
+    spec: TrajectoryPipelineSpec,
+    frequencyHz: number,
+    options: { signal?: AbortSignal; ensureSpatialPane?: boolean },
+    peakIndex?: number,
+  ): Promise<ActiveResultFieldRef | null> {
+    const client = this.getClient();
+    if (!client.fetchFemTrajectoryMode) return null;
+    const owner = this.captureOwnerToken();
+    const runRevision = this.singleRunRevision;
+    const modeRevision = ++this.femModeRevision;
+    const initialPath = this.state.spec.path;
+    const initialArray = this.state.spec.array_name;
+    const store = this.getContextStore();
+    const source = buildEffectiveSourceForSingle(store.get().activeSource, spec.path);
+    const existing = store.get().activeResultFieldRef;
+    const current = () => this.isOwnerCurrent(owner) && modeRevision === this.femModeRevision &&
+      runRevision === this.singleRunRevision && initialPath === this.state.spec.path &&
+      initialArray === this.state.spec.array_name && !options.signal?.aborted &&
+      (!store.get().activeSource || store.get().activeSource?.id === source.id);
+    this.commit({ ...this.state, runSingleError: null });
+    try {
+      const mode = await client.fetchFemTrajectoryMode({
+        ...forFemNodalTrajectory(spec),
+        operation: "temporal_fft",
+        focus_frequency_hz: frequencyHz,
+        focus_frequencies_hz: [],
+        persist_to_results: false,
+      }, { signal: options.signal });
+      if (!current()) return null;
+
+      const id = `trajectory-fem-mode:${source.id}:${modeRevision}`;
+      const leaseId = `lease:${owner.workspaceOwnerKey}:${id}`;
+      this.getDerivedRegistry().putPayload(leaseId, mode);
+      const fieldRef: ActiveResultFieldRef = {
+        id,
+        sourceId: source.id,
+        sourceKind: "trajectory-mode-slice",
+        discretization: "fem",
+        label: `${basenameOfPath(spec.path)} · Mode @ ${formatFrequencyGHz(frequencyHz)}`,
+        frequencyHz,
+        modeIndex: peakIndex,
+        payloadLeaseId: leaseId,
+        representation: existing?.representation ?? "amplitude",
+        component: existing?.discretization === "fem" ? existing.component : "dominant",
+        phasorConvention: "exp_plus_i_omega_t",
+        showNodes: existing?.showNodes ?? true,
+        showArrows: existing?.showArrows ?? false,
+        plane: existing?.plane ?? "xy",
+        sliceFraction: existing?.sliceFraction ?? 0.5,
+      };
+      store.setActiveResultFieldRef(fieldRef);
+      store.patchFocus({ frequencyHz, ...(peakIndex != null ? { pointIndex: peakIndex } : {}) });
+      if (options.ensureSpatialPane !== false && store.get().splitMode === "solo") {
+        store.setSplitMode("split-3d");
+      }
+      this.commit({
+        ...this.state,
+        ...(peakIndex != null ? { selectedPeakIndex: peakIndex } : {}),
+        spec: { ...this.state.spec, focus_frequency_hz: frequencyHz },
+      });
+      return fieldRef;
+    } catch (error) {
+      if (current()) this.commit({ ...this.state, runSingleError: errorMessage(error) });
+      return null;
+    }
+  }
+
   /**
    * Clicking a `temporal_fft` spectral peak loads its `TrajectoryModeSlice2D`
    * into `analysisContextStore.setActiveResultFieldRef(...)` and ensures the
@@ -1378,10 +1469,15 @@ export class PostprocessWorkspaceController {
     },
   ): Promise<ActiveResultFieldRef | null> {
     const last = this.state.lastSingleResult;
-    if (!last || peakIndex < 0 || peakIndex >= last.peaks.length) {
+    if (!last || last.operation !== "temporal_fft" || last.synthetic_fallback || peakIndex < 0 || peakIndex >= last.peaks.length) {
       return null;
     }
     const peak = last.peaks[peakIndex]!;
+    if (last.fem_nodal && this.state.lastSingleSpec) {
+      if (this.state.lastSingleSpec.path !== this.state.spec.path ||
+          this.state.lastSingleSpec.array_name !== this.state.spec.array_name) return null;
+      return this.openFemMode(this.state.lastSingleSpec, peak.frequency_hz, options ?? {}, peakIndex);
+    }
     const effectivePath = this.state.spec.path || this.state.selectedTrajectoryPath || "";
     const store = this.getContextStore();
     const pinnedSource = buildEffectiveSourceForSingle(store.get().activeSource, effectivePath);
@@ -1410,6 +1506,7 @@ export class PostprocessWorkspaceController {
         path: effectivePath,
         operation: "temporal_fft",
         focus_frequency_hz: peak.frequency_hz,
+        focus_frequencies_hz: [],
       };
       try {
         const peakResult = await pinnedClient.runTrajectoryPipeline(peakSpec, {
@@ -1500,22 +1597,31 @@ export class PostprocessWorkspaceController {
     options?: {
       readonly signal?: AbortSignal;
       readonly extract3D?: boolean;
+      readonly fromSpectrum?: boolean;
       readonly ensureSpatialPane?: boolean;
     },
   ): Promise<ActiveResultFieldRef | null> {
     if (!Number.isFinite(frequencyHz) || frequencyHz < 0) {
       return null;
     }
-    const effectivePath = this.state.spec.path || this.state.selectedTrajectoryPath || "";
+    const spectrumSpec = options?.fromSpectrum ? this.state.lastSingleSpec : null;
+    if (options?.fromSpectrum && (!spectrumSpec || spectrumSpec.path !== this.state.spec.path ||
+        spectrumSpec.array_name !== this.state.spec.array_name)) return null;
+    const sourceSpec = spectrumSpec ?? this.state.spec;
+    const effectivePath = sourceSpec.path || this.state.selectedTrajectoryPath || "";
     if (!effectivePath) return null;
+    if (spectrumSpec ? this.state.lastSingleResult?.fem_nodal : this.state.inspectMeta?.axis_order === "fem_nodal") {
+      return this.openFemMode({ ...sourceSpec, path: effectivePath }, frequencyHz, options ?? {});
+    }
     const store = this.getContextStore();
     const pinnedSource = buildEffectiveSourceForSingle(store.get().activeSource, effectivePath);
     const modeSpec: TrajectoryPipelineSpec = {
-      ...this.state.spec,
+      ...sourceSpec,
       path: effectivePath,
       operation: "temporal_fft",
       focus_frequency_hz: frequencyHz,
-      extract_mode_3d: options?.extract3D ?? this.state.spec.extract_mode_3d ?? false,
+      focus_frequencies_hz: [],
+      extract_mode_3d: options?.extract3D ?? sourceSpec.extract_mode_3d ?? false,
     };
     try {
       const res = await this.getClient().runTrajectoryPipeline(modeSpec, {

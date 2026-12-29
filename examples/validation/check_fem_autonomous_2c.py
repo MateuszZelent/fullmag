@@ -16,6 +16,11 @@ from scipy.integrate import solve_ivp
 from scipy.optimize import brentq, root
 
 if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
+if __package__:
     from ._fem_autonomous_2c_gpu import require_2c_gpu_autonomous_execution
     from ._fem_execution_attestation import require_fem_execution, require_orbit_point_identity
 else:
@@ -472,13 +477,12 @@ def read_frames(store, info, index, record, mask):
         desc["zarr_format"] == 2
         and desc["dtype"] == "<f8"
         and desc["shape"] == [32, width]
-        and desc["chunks"] == [1, width]
         and desc["order"] == "C"
         and desc["compressor"] is None
         and desc["filters"] is None,
         "unexpected phase field layout",
     )
-    frames = np.stack([np.fromfile(array / f"{i}.0", dtype="<f8") for i in range(32)])
+    frames = np.stack([zarr_row(array, i) for i in range(32)])
     require(frames.shape == (32, width) and np.isfinite(frames).all(), "broken orbit chunk")
     require(
         info.get("phase_samples_digest") == "sha256_concatenated_phase_chunks_le_f64"

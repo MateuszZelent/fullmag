@@ -475,6 +475,9 @@ async fn remesh_snapshot_preserves_canonical_policies_and_overwrites_client_spoo
             "objects": { object_id.clone(): scene.objects[0].mesh_override },
             "universe": scene.universe,
             "shared_domain": scene.study.shared_domain_mesh,
+            "mesh_defaults": scene.study.mesh_defaults,
+            "pbc": scene.study.pbc,
+            "mesh_interfaces": scene.study.mesh_interfaces,
             "regions": scene.objects[0].regions,
         });
         state

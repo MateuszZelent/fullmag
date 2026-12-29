@@ -1,0 +1,858 @@
+/* Public product documentation. The embedded Control Room keeps its own
+ * Catppuccin palette and original shell, using the existing docs tokens. */
+@font-face {
+  font-family: Inter;
+  src: url("InterVariable-v4.1.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+html:not([data-fullmag-embedded]) {
+  --fm-docs-bg-app: var(--surface);
+  --fm-docs-bg-chrome: var(--footer-bg);
+  --fm-docs-bg-surface: var(--mist);
+  --fm-docs-bg-elevated: var(--install-bg);
+  --fm-docs-bg-muted: var(--mist);
+  --fm-docs-bg-canvas: var(--surface);
+  --fm-docs-bg-hover: var(--controls-hover);
+  --fm-docs-bg-selected: color-mix(in srgb, var(--blue) 10%, var(--surface));
+  --fm-docs-border-subtle: var(--line);
+  --fm-docs-border-default: var(--line);
+  --fm-docs-border-strong: var(--secondary-line);
+  --fm-docs-text-primary: var(--ink);
+  --fm-docs-text-secondary: var(--text);
+  --fm-docs-text-muted: var(--text);
+  --fm-docs-text-disabled: color-mix(in srgb, var(--text) 70%, var(--surface));
+  --fm-docs-text-on-accent: white;
+  --fm-docs-action: var(--action);
+  --fm-docs-action-hover: var(--action-hover);
+  --fm-docs-accent: var(--blue);
+  --fm-docs-accent-text: var(--blue);
+  --fm-docs-accent-strong: var(--action-hover);
+  --fm-docs-accent-soft: color-mix(in srgb, var(--blue) 10%, var(--surface));
+  --fm-docs-mauve-text: var(--blue);
+  --font-sans: Inter, Arial, sans-serif;
+  --font-heading: Inter, Arial, sans-serif;
+  --font-text: Inter, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  --doc-scroll-thumb: #7e8da1;
+  --fm-docs-code-comment: #536579;
+  --fm-docs-code-keyword: #6437a3;
+  --fm-docs-code-string: #26724f;
+  --fm-docs-code-number: #964d1f;
+  --fm-docs-code-operator: #415770;
+  --article-heading--font: Inter, Arial, sans-serif;
+  --article-text--font: Inter, Arial, sans-serif;
+  --article-heading--color: var(--ink);
+  --article-text--color: var(--text);
+  --article-mono--color: var(--blue);
+  --header-height: 126px;
+  --header-padding: 32px;
+  scroll-padding-top: calc(var(--header-height) + 22px);
+  font-family: Inter, Arial, sans-serif;
+  font-synthesis: none;
+}
+html[data-theme="dark"]:not([data-fullmag-embedded]) {
+  --doc-scroll-thumb: #687f9b;
+  --fm-docs-code-comment: #a1aebf;
+  --fm-docs-code-keyword: #c5b7ed;
+  --fm-docs-code-string: #bed6b4;
+  --fm-docs-code-number: #e4bd9c;
+  --fm-docs-code-operator: #b5c4db;
+}
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme]):not([data-fullmag-embedded]) {
+    --doc-scroll-thumb: #687f9b;
+    --fm-docs-code-comment: #a1aebf;
+    --fm-docs-code-keyword: #c5b7ed;
+    --fm-docs-code-string: #bed6b4;
+    --fm-docs-code-number: #e4bd9c;
+    --fm-docs-code-operator: #b5c4db;
+  }
+}
+html:not([data-fullmag-embedded]) body {
+  font-family: Inter, Arial, sans-serif;
+  background: var(--surface);
+  color: var(--ink);
+}
+html:not([data-fullmag-embedded]) #main-header.fm-doc-header {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  overflow: visible;
+  background: var(--header);
+  color: var(--ink);
+  border-bottom: 1px solid var(--line);
+  backdrop-filter: blur(20px);
+}
+.fm-doc-header .fm-product-header {
+  position: relative;
+  background: transparent;
+  backdrop-filter: none;
+}
+.fm-doc-toolbar {
+  background: var(--surface);
+  color: var(--text);
+}
+.fm-doc-toolbar__inner,
+.fm-doc-toolbar__links {
+  display: flex;
+  align-items: center;
+}
+.fm-doc-toolbar__inner {
+  min-height: 45px;
+  justify-content: space-between;
+  gap: 16px;
+}
+.fm-doc-toolbar__links {
+  gap: clamp(14px, 2vw, 29px);
+  font-size: 0.84rem;
+  font-weight: 540;
+  letter-spacing: -0.015em;
+  min-width: 0;
+}
+.fm-doc-toolbar__links a {
+  white-space: nowrap;
+  text-decoration: none;
+}
+.fm-doc-toolbar__links a:hover {
+  color: var(--blue);
+}
+.fm-doc-toolbar__title {
+  color: var(--blue);
+  font-weight: 650;
+  padding-inline-end: 22px;
+  border-inline-end: 1px solid var(--line);
+}
+.fm-doc-search {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 9px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  background: var(--mist);
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 530;
+  cursor: pointer;
+}
+.fm-doc-search:hover {
+  border-color: var(--secondary-line);
+  color: var(--blue);
+}
+.fm-doc-search .icon {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+html:not([data-fullmag-embedded]) :focus-visible {
+  outline: 3px solid #2582fa;
+  outline-offset: 3px;
+}
+html:not([data-fullmag-embedded]) .fm-doc-frame > .fm-doc-layout {
+  padding: clamp(20px, 2.5vw, 38px) 0 0;
+}
+html:not([data-fullmag-embedded]) .fm-doc-grid {
+  width: min(1440px, 100% - var(--product-gutter) * 2);
+  max-width: none;
+  margin-inline: auto;
+  min-width: 0;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article {
+  min-width: 0;
+  max-width: none;
+  width: auto;
+  padding: 0;
+}
+html:not([data-fullmag-embedded]) .fm-doc-breadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  font-size: 0.83rem;
+  gap: 7px;
+  color: var(--text);
+  line-height: 1.45;
+  margin-bottom: 22px;
+}
+html:not([data-fullmag-embedded]) .fm-doc-breadcrumb a {
+  color: var(--blue);
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main {
+  color: var(--text);
+  font:
+    1rem/1.68 Inter,
+    Arial,
+    sans-serif;
+  font-variant-numeric: lining-nums;
+  overflow-wrap: anywhere;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article
+  > main
+  :is(h1, h2, h3, h4, h5, h6) {
+  font-family: Inter, Arial, sans-serif;
+  font-weight: 625;
+  color: var(--ink);
+  line-height: 1.15;
+  letter-spacing: -0.038em;
+  overflow-wrap: anywhere;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main h1 {
+  font-size: clamp(2.15rem, 3.45vw, 3.35rem);
+  margin: 0 0 22px;
+  letter-spacing: -0.052em;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main h2 {
+  font-size: clamp(1.65rem, 2.3vw, 2.25rem);
+  margin-block: 35px 17px;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main h3 {
+  font-size: clamp(1.28rem, 1.62vw, 1.65rem);
+  margin-block: 28px 13px;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main h4 {
+  font-size: 1.17rem;
+  margin-block: 24px 12px;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main :is(h5, h6) {
+  font-size: 1.05rem;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main p {
+  line-height: 1.68;
+  margin-block: 0.85em;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main h1 + p {
+  font-size: 1rem;
+  font-weight: 400;
+  margin-block: 0.85em;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main section:has(> h2) {
+  border-top: 1px solid var(--line);
+  margin-block: 32px;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main a {
+  color: var(--blue);
+  text-underline-offset: 0.17em;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article
+  > main
+  .fm-page-last-modified {
+  font-weight: 400;
+  font-size: 0.8rem;
+  margin-block: -4px 24px;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main pre {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 0.86rem;
+  line-height: 1.6;
+}
+/* Match the product's code example palette while retaining Pygments tokens. */
+html:not([data-fullmag-embedded])
+  .highlight
+  :is(.c, .ch, .cm, .cp, .cpf, .c1, .cs) {
+  color: var(--fm-docs-code-comment);
+}
+html:not([data-fullmag-embedded])
+  .highlight
+  :is(.k, .kc, .kd, .kn, .kp, .kr, .kt, .ow) {
+  color: var(--fm-docs-code-keyword);
+}
+html:not([data-fullmag-embedded])
+  .highlight
+  :is(.s, .sa, .sb, .sc, .dl, .sd, .s2, .se, .sh, .si, .s1, .sr, .ss, .sx) {
+  color: var(--fm-docs-code-string);
+}
+html:not([data-fullmag-embedded])
+  .highlight
+  :is(.m, .mb, .mf, .mh, .mi, .mo, .il) {
+  color: var(--fm-docs-code-number);
+}
+html:not([data-fullmag-embedded]) .highlight :is(.o, .p) {
+  color: var(--fm-docs-code-operator);
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main :not(pre) > code {
+  border-radius: 4px;
+  color: var(--blue);
+  padding: 0.1em 0.28em;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main :is(h1, h2, h3, h4, h5, h6) code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 0.88em;
+  font-weight: inherit;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main .fm-doc-fig__caption {
+  margin-block: 0;
+}
+/* Keep the table in the reading column when its contents can wrap. The
+ * existing horizontal scrollport remains available for genuinely wide matrices. */
+html:not([data-fullmag-embedded]) .fm-doc-article > main .table-wrapper {
+  margin-block: 1.25rem 1.75rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  scrollbar-color: var(--doc-scroll-thumb) var(--mist);
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main .table-wrapper table {
+  width: 100%;
+  min-width: 100%;
+  max-width: none;
+  margin: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.89rem;
+  line-height: 1.5;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main table caption {
+  padding: 0.75rem 0.9rem;
+  text-align: start;
+  color: var(--ink);
+  font-size: 0.875rem;
+  font-weight: 600;
+  caption-side: top;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main thead th {
+  min-inline-size: 4.5rem;
+  font-weight: 620;
+  color: var(--ink);
+  background: var(--mist);
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main :is(th, td) {
+  padding: 0.65rem 0.8rem;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main :is(th, td) :is(code, a) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--mist) 40%, var(--surface));
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main tbody tr:last-child > * {
+  border-bottom: 0;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main :is(th, td) p {
+  margin-block: 0;
+  line-height: 1.5;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main :is(th, td) p + p {
+  margin-top: 0.4em;
+}
+
+/* Display formulae as centred, numbered equations, with a local scroll area
+ * for expressions wider than the reading column. Inline mathematics stays inline. */
+html:not([data-fullmag-embedded]) .fm-doc-article > main div.math {
+  box-sizing: border-box;
+  margin-block: 1.15rem 1.35rem;
+  padding: 0.75rem 1rem;
+  background: color-mix(in srgb, var(--mist) 65%, var(--surface));
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--ink);
+  scrollbar-color: var(--doc-scroll-thumb) var(--mist);
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main div.math:has(> mjx-container[display="true"]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  column-gap: 0.85rem;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main div.math:has(> .eqno):has(> mjx-container[display="true"]) {
+  grid-template-columns: minmax(0, 1fr) max-content;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main div.math > mjx-container[display="true"] {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  justify-content: safe center;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  margin: 0.4em 0;
+  padding-block: 0.25em;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-color: var(--doc-scroll-thumb) var(--mist);
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main div.math > mjx-container[display="true"] > mjx-math {
+  flex: none;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main div.math > .eqno {
+  grid-column: 2;
+  grid-row: 1;
+  color: var(--text);
+  font-size: 0.82rem;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main div.math .headerlink {
+  margin-inline-start: 0.25rem;
+  opacity: 0;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main div.math:hover .headerlink,
+html:not([data-fullmag-embedded]) .fm-doc-article > main div.math:focus-within .headerlink {
+  opacity: 1;
+}
+@media (max-width: 40rem) {
+  html:not([data-fullmag-embedded]) .fm-doc-article > main div.math {
+    padding: 0.6rem 0.75rem;
+  }
+  html:not([data-fullmag-embedded])
+    .fm-doc-article > main div.math:has(> .eqno):has(> mjx-container[display="true"]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  html:not([data-fullmag-embedded]) .fm-doc-article > main div.math > .eqno {
+    grid-column: 1;
+    grid-row: 2;
+    justify-self: end;
+    margin-top: 0.25rem;
+  }
+}
+/* Long inline formulae occasionally exceed a narrow reading column. Keep
+ * their TeX and accessible MathML intact, constraining only the visual box. */
+html:not([data-fullmag-embedded]) .fm-doc-article > main span.math {
+  display: inline-block;
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  vertical-align: baseline;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main span.math > mjx-container {
+  display: inline-block;
+  max-inline-size: 100%;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main span.math > mjx-container[data-fm-scrollable] {
+  display: inline-block;
+  max-inline-size: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  vertical-align: middle;
+  padding-block: 0.18em;
+  scrollbar-color: var(--doc-scroll-thumb) var(--mist);
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main mjx-assistive-mml {
+  max-inline-size: 1px;
+  max-block-size: 1px;
+  overflow: hidden;
+}
+/* A scroll hint appears only when content actually exceeds the available
+ * width. The keyboard focusable region carries an equivalent accessible name. */
+html:not([data-fullmag-embedded]) .fm-doc-article > main .table-wrapper[data-fm-scrollable]::after,
+html:not([data-fullmag-embedded]) .fm-doc-article > main .fm-doc-fig__stage[data-fm-scrollable]::after {
+  content: "Scroll horizontally ↔";
+  display: block;
+  position: sticky;
+  inset-inline-start: 0;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.28rem 0.75rem;
+  background: var(--mist);
+  border-top: 1px solid var(--line);
+  color: var(--text);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main div.math:has(> mjx-container[data-fm-scrollable])::after {
+  content: "Scroll equation ↔";
+  grid-column: 1;
+  grid-row: 2;
+  justify-self: start;
+  color: var(--text);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main :is(.table-wrapper, mjx-container, .fm-doc-fig__stage)[data-fm-scrollable]:focus-visible {
+  outline-offset: -3px;
+}
+
+html:not([data-fullmag-embedded])
+  .fm-doc-article
+  > main
+  :is(.admonition, .sd-card, figure.fm-ui-figure, figure.fm-physics-figure) {
+  border-radius: 11px;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main .admonition {
+  background-color: var(--mist);
+  border-color: var(--line);
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main figure.fm-physics-figure {
+  background: color-mix(in srgb, var(--mist) 40%, var(--surface));
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main figure.fm-physics-figure figcaption,
+html:not([data-fullmag-embedded]) .fm-doc-article > main figure.fm-ui-figure figcaption {
+  font-size: 0.88rem;
+  line-height: 1.6;
+  color: var(--text);
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main .fm-ui-gallery {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+}
+.fm-doc-sidebar-label {
+  display: none;
+}
+html:not([data-fullmag-embedded]) .fm-doc-sidebar-label,
+html:not([data-fullmag-embedded]) .local-toc__caption {
+  display: block;
+  color: var(--ink);
+  font-size: 0.75rem;
+  font-weight: 650;
+  letter-spacing: 0.065em;
+  text-transform: uppercase;
+  margin: 0 0 14px;
+}
+html:not([data-fullmag-embedded]) :is(.global-toc, .local-toc) {
+  font-size: 0.84rem;
+  line-height: 1.48;
+  color: var(--text);
+  scrollbar-width: thin;
+}
+html:not([data-fullmag-embedded]) .global-toc li {
+  margin-block: 3px;
+}
+html:not([data-fullmag-embedded]) .global-toc li > ul {
+  padding-inline-start: 10px;
+}
+html:not([data-fullmag-embedded]) .global-toc li a,
+html:not([data-fullmag-embedded]) .local-toc a {
+  display: block;
+  padding: 6px 8px;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  text-decoration: none;
+}
+html:not([data-fullmag-embedded]) .global-toc li a:hover,
+html:not([data-fullmag-embedded]) .local-toc a:hover {
+  background: var(--mist);
+  color: var(--ink);
+}
+html:not([data-fullmag-embedded]) .global-toc li.current > a,
+html:not([data-fullmag-embedded]) .local-toc a.active {
+  color: var(--blue);
+  font-weight: 620;
+}
+html:not([data-fullmag-embedded]) .global-toc a.current,
+html:not([data-fullmag-embedded]) .local-toc a.active {
+  background: var(--fm-docs-bg-selected);
+  border-inline-start: 2px solid var(--blue);
+}
+html:not([data-fullmag-embedded]) .global-toc li.current > ul {
+  border-color: var(--line);
+}
+html:not([data-fullmag-embedded]) .global-toc a.fm-doc-status-planned {
+  color: var(--fm-docs-degraded-text);
+}
+html:not([data-fullmag-embedded]) #searchModal .modal-box {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: 0 18px 70px #091a3840;
+}
+html:not([data-fullmag-embedded]) #searchModal .input {
+  border: 1px solid var(--secondary-line);
+  border-radius: 10px;
+  background: var(--mist);
+}
+html:not([data-fullmag-embedded]) #searchModal .input:focus-within {
+  outline: 2px solid var(--blue);
+  outline-offset: 3px;
+  border-color: var(--blue);
+}
+html:not([data-fullmag-embedded]) #searchModal input:focus-visible {
+  outline: none;
+}
+html:not([data-fullmag-embedded]) .article-footer {
+  color: var(--text);
+  border-color: var(--line);
+}
+
+.fm-doc-footer {
+  background: var(--footer-bg);
+  border-top: 1px solid var(--line);
+  color: var(--text);
+  margin-top: 42px;
+  font-family: Inter, Arial, sans-serif;
+}
+.fm-doc-footer__inner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: start;
+  gap: 22px 40px;
+  padding-block: 34px;
+}
+.fm-doc-footer__brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink);
+  font-size: 24px;
+  font-weight: 690;
+  letter-spacing: -0.055em;
+  text-decoration: none;
+}
+.fm-doc-footer__brand img {
+  border-radius: 24%;
+}
+.fm-doc-footer__inner p {
+  margin-top: 9px;
+  font-size: 0.82rem;
+}
+.fm-doc-footer__links {
+  display: grid;
+  grid-template-columns: repeat(3, auto);
+  gap: 12px 28px;
+  font-size: 0.83rem;
+}
+.fm-doc-footer a:hover {
+  color: var(--blue);
+}
+.fm-doc-footer__meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px solid var(--line);
+  padding-block: 18px;
+  font-size: 0.76rem;
+}
+html:not([data-fullmag-embedded]) .fm-doc-embedded-footer,
+html:not([data-fullmag-embedded]) .fm-doc-embedded-breadcrumb,
+html[data-fullmag-embedded] .fm-doc-breadcrumb,
+html[data-fullmag-embedded] .fm-doc-footer {
+  display: none;
+}
+
+@media (min-width: 1024px) {
+  html:not([data-fullmag-embedded]) .fm-doc-grid {
+    display: grid;
+    grid-template-columns: minmax(155px, 230px) minmax(0, 1fr) minmax(
+        135px,
+        185px
+      );
+    gap: clamp(20px, 2.65vw, 43px);
+    align-items: start;
+  }
+  html:not([data-fullmag-embedded]) .fm-doc-grid--compact {
+    grid-template-columns: minmax(0, 1fr) minmax(150px, 210px);
+  }
+  html:not([data-fullmag-embedded]) .fm-doc-global {
+    grid-column: 1;
+    grid-row: 1;
+    width: auto;
+    border-inline-end: 1px solid var(--line);
+    padding-inline-end: 15px;
+  }
+  html:not([data-fullmag-embedded]) .fm-doc-article {
+    grid-column: 2;
+    grid-row: 1;
+    min-width: 0;
+  }
+  html:not([data-fullmag-embedded]) .fm-doc-local {
+    grid-column: 3;
+    grid-row: 1;
+    width: auto;
+    border-inline-start: 1px solid var(--line);
+    padding-inline-start: 15px;
+  }
+  html:not([data-fullmag-embedded]) .fm-doc-grid--compact .fm-doc-article {
+    grid-column: 1;
+  }
+  html:not([data-fullmag-embedded]) .fm-doc-grid--compact .fm-doc-local {
+    grid-column: 2;
+  }
+}
+@media (max-width: 1120px) {
+  html:not([data-fullmag-embedded]) {
+    --header-height: 114px;
+  }
+}
+@media (max-width: 1023px) {
+  html:not([data-fullmag-embedded]) .fm-doc-frame > nav {
+    padding: 11px var(--product-gutter);
+    background-color: var(--mist);
+    border-color: var(--line);
+  }
+  .fm-doc-toolbar__links > a:nth-child(n + 5) {
+    display: none;
+  }
+  html:not([data-fullmag-embedded]) .fm-doc-global,
+  html:not([data-fullmag-embedded]) .fm-doc-local {
+    display: none;
+  }
+}
+@media (max-width: 720px) {
+  .fm-doc-toolbar__links > a:not(.fm-doc-toolbar__title) {
+    display: none;
+  }
+  .fm-doc-toolbar__title {
+    border: 0;
+    padding: 0;
+  }
+}
+@media (max-width: 560px) {
+  html:not([data-fullmag-embedded]) {
+    --header-height: 108px;
+  }
+  .fm-doc-footer__links {
+    grid-template-columns: repeat(2, auto);
+    gap: 10px 24px;
+  }
+  .fm-doc-footer__inner {
+    padding-block: 24px;
+  }
+}
+@media (scripting: none) {
+  .fm-doc-search {
+    display: none;
+  }
+  html:not([data-fullmag-embedded]) #main-header.fm-doc-header {
+    position: static;
+  }
+  html:not([data-fullmag-embedded]) {
+    --header-height: 0px;
+  }
+}
+@media (forced-colors: active) {
+  .fm-doc-search,
+  .fm-doc-home-card {
+    border: 1px solid ButtonText;
+  }
+}
+
+/* Documentation landing: entry points for the existing scientific material. */
+.fm-doc-home-intro {
+  position: relative;
+  margin: 0 0 28px;
+  padding: clamp(20px, 2.3vw, 30px);
+  border: 1px solid var(--fm-docs-border-subtle);
+  border-radius: 13px;
+  background: var(--fm-docs-bg-surface);
+}
+html:not([data-fullmag-embedded]) .fm-doc-home-intro {
+  background:
+    radial-gradient(ellipse at 100% 0%, var(--hero-glow), transparent 62%),
+    linear-gradient(110deg, var(--surface), var(--hero-end));
+}
+.fm-doc-home-intro .fm-doc-lead {
+  color: var(--fm-docs-text-primary);
+  font-size: clamp(1.28rem, 1.9vw, 1.7rem);
+  font-weight: 620;
+  line-height: 1.3;
+  letter-spacing: -0.035em;
+  margin: 0 0 13px !important;
+}
+.fm-doc-home-intro .fm-doc-lead + p {
+  max-width: 65ch;
+}
+.fm-doc-home-intro .fm-home-actions {
+  gap: 10px;
+  margin-top: 20px;
+}
+.fm-doc-home-intro .fm-home-action {
+  font-weight: 580;
+  border-radius: 9px;
+  padding: 10px 15px;
+  font-size: 0.88rem;
+  text-decoration: none;
+}
+html:not([data-fullmag-embedded]) .fm-doc-home-intro .fm-home-action--primary {
+  background: var(--action);
+  border-color: var(--action);
+  color: white;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-home-intro
+  .fm-home-action--primary:hover {
+  background: var(--action-hover);
+  border-color: var(--action-hover);
+  color: white;
+}
+.fm-doc-home-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 13px;
+  margin-block: 19px 30px;
+}
+.fm-doc-home-grid .fm-doc-home-card {
+  display: block;
+  min-width: 0;
+  border: 1px solid var(--fm-docs-border-subtle);
+  border-radius: 11px;
+  background: var(--fm-docs-bg-app);
+  padding: 17px 19px;
+  color: var(--fm-docs-text-primary);
+  text-decoration: none !important;
+}
+.fm-doc-home-grid .fm-doc-home-card:hover {
+  border-color: var(--fm-docs-accent);
+  background: var(--fm-docs-bg-surface);
+}
+.fm-doc-home-card__title {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 10px;
+  font-weight: 620;
+  font-size: 1.04rem;
+  color: var(--fm-docs-text-primary);
+  letter-spacing: -0.022em;
+}
+.fm-doc-home-card__arrow {
+  color: var(--fm-docs-accent-text);
+}
+.fm-doc-home-card__summary {
+  display: block;
+  margin-top: 8px;
+  color: var(--fm-docs-text-secondary);
+  font-size: 0.88rem;
+  line-height: 1.55;
+}
+.fm-doc-home-related {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px 18px;
+  margin-block: 16px 21px;
+  font-size: 0.86rem;
+}
+.fm-doc-home-credit {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 24px;
+  font-size: 0.9rem;
+  margin: 16px 0;
+}
+.fm-doc-home-credit strong {
+  display: block;
+}
+@media (max-width: 600px) {
+  .fm-doc-home-grid,
+  .fm-doc-home-credit {
+    grid-template-columns: 1fr;
+  }
+  .fm-doc-home-grid .fm-doc-home-card {
+    padding: 17px;
+  }
+}

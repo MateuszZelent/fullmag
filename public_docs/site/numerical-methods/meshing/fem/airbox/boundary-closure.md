@@ -17,7 +17,7 @@ source_of_truth: "AirboxOptions, periodic OCC groups, 2D-periodic pure-Neumann g
 (airbox-boundary-closure-problem-statement)=
 ## Physical problem
 
-The mesher marks non-periodic outer airbox faces as `Gamma_out`; `study.demag(...)` separately authors the physical model. A closed mesh surface is not proof of an open-boundary closure.
+The mesher marks non-periodic outer airbox faces as `Gamma_out`. The physical boundary condition is selected separately through `study.demag(...)`. A closed mesh surface alone does not establish an open-boundary solution.
 
 (airbox-boundary-closure-governing-equations)=
 ## Governing equations
@@ -27,7 +27,10 @@ The mesher marks non-periodic outer airbox faces as `Gamma_out`; `study.demag(..
 \Gamma_{\mathrm{out}}=\partial\Omega_a\setminus\Gamma_{\mathrm{periodic}}.
 ```
 
+The set difference removes the faces assigned to periodic pairs from the airbox boundary. The remaining faces receive the outer marker.
+
 (airbox-boundary-closure-symbols-and-si-units)=
+
 ## Symbols and SI units
 
 | Symbol | Meaning | SI unit |

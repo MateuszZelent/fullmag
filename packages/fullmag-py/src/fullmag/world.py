@@ -37,6 +37,7 @@ import json
 import asyncio
 import math
 import os
+import sys
 import threading
 import warnings
 from contextlib import contextmanager
@@ -54,6 +55,8 @@ from fullmag.runtime.static_field_probe import (
 from fullmag._material_versions import PublishedMaterialVersion
 from fullmag._progress import emit_progress
 from fullmag._schema_meta import ParamMeta, inherit_doc
+from fullmag.meshing._curved_operations import CURVED_OPERATIONS, normalize_operation as _normalize_curved_operation
+from fullmag.meshing._gmsh_types import _NEUTRAL_OBJECT_MESH_CONTROLS, _is_default_mesh_control
 from fullmag._validation import (
     SamplingPeriod,
     as_vector3,
@@ -179,6 +182,11 @@ from fullmag.model.planar_monitor import (
     PlanarMonitor,
     StudyMonitorRegistry,
 )
+from fullmag.model.texture_monitor import (
+    TextureMonitor,
+    TextureMonitorConfig,
+    TextureSupportSpec,
+)
 from fullmag.model.output_storage import OutputStorage
 from fullmag.model.compute_resources import ComputeResources
 from fullmag.model.execution_profile import ExecutionProfile, ExecutionRequestLayer, _parallel_execution_lane
@@ -187,6 +195,15 @@ from fullmag.model.study import (
     FieldOnly,
     DEFAULT_RELAXATION_TORQUE_TOLERANCE_T,
     AdaptiveRefinement,
+    AutoFieldSchedule,
+    AdaptiveFieldStep,
+    GrainsPreset,
+    HysteresisSupervisor,
+    IsothermalPolicy,
+    NucleationSpot,
+    SaddleProbe,
+    SupervisorBudget,
+    ThermalKickPolicy,
     Eigenmodes,
     FloquetStability,
     NonlinearDispersion,
@@ -257,6 +274,10 @@ from fullmag.model.parameters import (
     ParameterLibrary,
 )
 from fullmag.model.discretization import (
+    validate_fem_magnetization_order,
+    FemP2Formulation,
+    validate_fem_p2_formulation,
+    validate_fem_geometry_order,
     FDM,
     FDMGrid,
     FEM,
@@ -265,7 +286,21 @@ from fullmag.model.discretization import (
     _MESH_SIZE_PRESET_ALIASES,
 )
 from fullmag.model.geometry import Box, Translate
-from fullmag.model.eigen import BiasFieldSweep, BlochBasis, serialize_dispersion_validation, serialize_k0_kittel_validation
+from fullmag.model.eigen import BiasFieldSweep, BlochBasis, ModeTracking, serialize_dispersion_validation, serialize_k0_kittel_validation
+from fullmag.model.sweep import (
+    AdaptiveBisectionPolicy,
+    FieldRetention,
+    MAX_SWEEP_NESTING_DEPTH,
+    ParametricModeTracking,
+    STUDY_PIPELINE_VERSION_V3,
+    SweepAxis,
+    SweepComputeRouting,
+    SweepLoopSpec,
+    SweepParamRef,
+    SweepScope,
+    SweepStatePolicy,
+    infer_pipelined_continuation_split,
+)
 
 VISUALIZATION_MODE = ("surface", "vectors", "wireframe", "surface+edges", "points")
 SURFACE_COLOR_SOURCE = (
@@ -302,6 +337,7 @@ RelaxationAlgorithmLiteral = Literal[
     "projected_gradient_bb",
     "nonlinear_cg",
     "tangent_plane_implicit",
+    "tangent_newton",
 ]
 
 _MESH_SIZE_CALIBRATIONS = (
@@ -2119,6 +2155,141 @@ class MagnetHandle:
         )
         return self
 
+    def apply_realism(
+        self,
+        grains: GrainsPreset | None = None,
+        nucleation_spot: NucleationSpot | None = None,
+    ) -> "MagnetHandle":
+        """Apply model-level polycrystalline Voronoi grains and/or a radial nucleation spot.
+
+        Lowers directly to existing ``fm.fields.voronoi(...)`` and radial
+        ``MaterialParameterField`` assignments (targeting ``Ku1`` when the
+        magnet has ``Ku1 > 0``, else ``Ms``) without introducing duplicate
+        physics engines.
+        """
+        self._assert_active_context()
+        if grains is not None and not isinstance(grains, GrainsPreset):
+            raise TypeError(
+                f"apply_realism(grains=...) expects GrainsPreset or None, got {type(grains).__name__}"
+            )
+        if nucleation_spot is not None and not isinstance(nucleation_spot, NucleationSpot):
+            raise TypeError(
+                "apply_realism(nucleation_spot=...) expects NucleationSpot or None, "
+                f"got {type(nucleation_spot).__name__}"
+            )
+        if grains is None and nucleation_spot is None:
+            return self
+
+        from fullmag import fields as fm_fields
+        from fullmag.model.domain_frame import geometry_bounds
+
+        target_names = {n for n in (self._object_id, self._name) if n}
+
+        if grains is not None:
+            if grains.object_ids is not None and not (target_names & set(grains.object_ids)):
+                raise ValueError(
+                    f"Magnet '{self._name}' is not included in GrainsPreset.object_ids={grains.object_ids!r}"
+                )
+            if grains.axis_distribution in ("cone", "cone_around_axis"):
+                axis_dist = "cone_around_axis"
+            elif grains.axis_distribution in ("in_plane", "uniform_in_plane"):
+                axis_dist = "uniform_in_plane"
+            else:
+                axis_dist = grains.axis_distribution
+            base_ku1 = float(self.Ku1) if self.Ku1 is not None else 0.0
+            ku1_std = abs(base_ku1) * float(grains.ku1_std_rel)
+            cone_angle_rad: float | None = None
+            cone_axis: tuple[float, float, float] | None = None
+            if axis_dist == "cone_around_axis":
+                if float(grains.cone_angle_rad) > 0.0:
+                    cone_angle_rad = float(grains.cone_angle_rad)
+                if (
+                    isinstance(self._anis_u_value, tuple)
+                    and len(self._anis_u_value) == 3
+                    and all(isinstance(c, (int, float)) for c in self._anis_u_value)
+                ):
+                    cone_axis = (
+                        float(self._anis_u_value[0]),
+                        float(self._anis_u_value[1]),
+                        float(self._anis_u_value[2]),
+                    )
+                else:
+                    cone_axis = (0.0, 0.0, 1.0)
+            vf = fm_fields.voronoi(
+                grain_size=grains.grain_size_m,
+                seed=grains.seed,
+                ms_std=grains.ms_std_rel,
+                ku1_mean=base_ku1,
+                ku1_std=ku1_std,
+                axis_distribution=axis_dist,
+                gb_exchange_scale=grains.gb_exchange_scale,
+                cone_angle_rad=cone_angle_rad,
+                cone_axis=cone_axis,
+            )
+            self.material_fields.add(vf)
+
+        if nucleation_spot is not None:
+            if nucleation_spot.object_id is not None and nucleation_spot.object_id not in target_names:
+                raise ValueError(
+                    f"Magnet '{self._name}' does not match NucleationSpot.object_id={nucleation_spot.object_id!r}"
+                )
+            base_ku1 = float(self.Ku1) if self.Ku1 is not None else 0.0
+            if nucleation_spot.parameter == "auto":
+                param_name = "Ku1" if base_ku1 > 0.0 else "Ms"
+            elif nucleation_spot.parameter == "ku1":
+                if base_ku1 <= 0.0:
+                    raise ValueError(
+                        f"Magnet '{self._name}': NucleationSpot(parameter='ku1') requires Ku1 > 0"
+                    )
+                param_name = "Ku1"
+            else:
+                param_name = "Ms"
+
+            if param_name == "Ku1":
+                outside_val = base_ku1
+                inside_val = base_ku1 * float(nucleation_spot.scale)
+                unit = "J/m^3"
+            else:
+                if self.Ms is None or float(self.Ms) <= 0.0:
+                    raise ValueError(
+                        f"Magnet '{self._name}': NucleationSpot targeting Ms requires Ms > 0"
+                    )
+                outside_val = float(self.Ms)
+                inside_val = outside_val * float(nucleation_spot.scale)
+                unit = "A/m"
+
+            bmin, bmax = geometry_bounds(self._shape)
+            if bmin is None or bmax is None:
+                raise ValueError(
+                    f"Magnet '{self._name}': geometry bounds unavailable for NucleationSpot placement"
+                )
+            center = (
+                bmin[0] + float(nucleation_spot.position_frac[0]) * (bmax[0] - bmin[0]),
+                bmin[1] + float(nucleation_spot.position_frac[1]) * (bmax[1] - bmin[1]),
+                bmin[2] + float(nucleation_spot.position_frac[2]) * (bmax[2] - bmin[2]),
+            )
+            prefix = f"{self._name}:realism:nucleation_spot:"
+            self._material_parameter_assignments = [
+                assignment
+                for assignment in self._material_parameter_assignments
+                if not assignment.assignment_id.startswith(prefix)
+            ]
+            radial = fm_fields.radial(
+                center=center,
+                radius=nucleation_spot.radius_m,
+                inside=inside_val,
+                outside=outside_val,
+                frame="world",
+                unit=unit,
+            )
+            self.set_material_field(
+                param_name,
+                radial,
+                assignment_id=f"{prefix}{param_name.lower()}",
+            )
+
+        return self
+
     def surface(self, selector: str) -> CouplingEndpoint:
         self._assert_active_context()
         return CouplingEndpoint.surface(self._name, selector)
@@ -2473,14 +2644,14 @@ class _MeshSpecState:
     algorithm_3d: int | None = None
     # Optimization
     optimize_method: str | None = None
-    optimize_iterations: int = 1
-    smoothing_steps: int = 1
+    optimize_iterations: int | None = None
+    smoothing_steps: int | None = None
     # Size control
-    size_factor: float = 1.0
-    size_from_curvature: int = 0
+    size_factor: float | None = None
+    size_from_curvature: int | None = None
     curvature_factor: float | None = None
     growth_rate: float | None = None
-    narrow_regions: int = 0
+    narrow_regions: int | None = None
     narrow_region_resolution: float | None = None
     interface_hmax: float | None = None
     interface_thickness: float | None = None
@@ -2519,7 +2690,7 @@ class _MeshSpecState:
     exact_layer_count: bool | None = None
     periodic_pair_ids: list[str] = field(default_factory=list)
 
-    def is_configured(self) -> bool:
+    def is_configured(self, *, preserve_neutral: bool = False) -> bool:
         return (
             self.hmax is not None
             or self.hmin is not None
@@ -2530,13 +2701,17 @@ class _MeshSpecState:
             or self.algorithm_2d is not None
             or self.algorithm_3d is not None
             or self.optimize_method is not None
-            or self.optimize_iterations != 1
-            or self.smoothing_steps != 1
-            or not math.isclose(self.size_factor, 1.0)
-            or self.size_from_curvature != 0
+            or self.optimize_iterations not in (None, 1)
+            or self.smoothing_steps not in (None, 1)
+            or (self.size_factor is not None and not math.isclose(self.size_factor, 1.0))
+            or self.size_from_curvature not in (None, 0)
             or self.curvature_factor is not None
             or self.growth_rate is not None
-            or self.narrow_regions != 0
+            or self.narrow_regions not in (None, 0)
+            or (preserve_neutral and any(value is not None for value in (
+                self.optimize_iterations, self.smoothing_steps, self.size_factor,
+                self.size_from_curvature, self.narrow_regions,
+            )))
             or self.narrow_region_resolution is not None
             or self.interface_hmax is not None
             or self.interface_thickness is not None
@@ -3085,8 +3260,8 @@ class GeometryMeshHandle:
             Minimum element size (SI metres). ``hmin`` remains accepted as a
             compatibility alias.
         order : int, optional
-            FEM basis order used by the solver (1 = linear, 2 = quadratic).
-            The stored mesh topology remains first-order.
+            Mesh connectivity order. Use 1 for Tet4 and set the
+            magnetic space separately with ``study.fem_magnetization_order()``.
         source : str, optional
             Path to external mesh file.
         calibrate_for : str, optional
@@ -3368,6 +3543,91 @@ class GeometryMeshHandle:
             self._owner._mesh_spec.algorithm_3d = dim3
         return self
 
+    def material_pairs(
+        self, other: Material | MagnetoelasticMaterial | PublishedMaterialVersion, *,
+        id: str, name: str, hmax: float, transition: float = 0.0, exclude: Sequence[str] = (),
+    ) -> "GeometryMeshHandle":
+        """Expand current whole-object material assignments into explicit interface rules.
+
+        Local materials match by instance, catalog entries by family and version.
+        Exclusions use immutable object IDs. An absent shared face never becomes a
+        gap rule. All generated rules remain editable on this policy's owner.
+        """
+        from .meshing._local_rules import validate_rule
+
+        self._owner._assert_active_context()
+        material = getattr(self._owner, "material", None)
+        if not isinstance(material, (Material, MagnetoelasticMaterial, PublishedMaterialVersion)):
+            raise ValueError("material_pairs requires a magnetic owner with an assigned material")
+        if not isinstance(other, (Material, MagnetoelasticMaterial, PublishedMaterialVersion)):
+            raise ValueError("material_pairs requires an assigned second material")
+        if not isinstance(id, str) or not id.strip() or not isinstance(name, str) or not name.strip():
+            raise ValueError("material_pairs requires an ID and name")
+        if isinstance(exclude, str) or not all(isinstance(item, str) and item for item in exclude):
+            raise ValueError("exclude requires a sequence of object IDs")
+
+        def matches(a, b):
+            return a is b or (isinstance(a, PublishedMaterialVersion) and isinstance(b, PublishedMaterialVersion)
+                              and (a.family, a.version) == (b.family, b.version))
+
+        if matches(material, other):
+            raise ValueError("material_pairs requires two distinct materials")
+        groups = [
+            {body.object_id or body._name for body in _state._magnets if matches(body.material, selected)}
+            for selected in (material, other)
+        ]
+        omitted = set(exclude)
+        if len(omitted) != len(exclude) or omitted - groups[0] - groups[1]:
+            raise ValueError("exclude contains duplicate or unknown object IDs")
+        first, second = (sorted(group - omitted) for group in groups)
+        if not first or not second:
+            raise ValueError("material_pairs requires at least one included object per material")
+        if len(first) * len(second) > 4096:
+            raise ValueError("material_pairs exceeds 4096 candidates, exclude objects or select individual pairs")
+        used = {f["params"]["id"] for f in self._owner._mesh_spec.size_fields if f["kind"] == "LocalRule"}
+        pending = []
+        for a in first:
+            for b in second:
+                key = id + "/" + json.dumps([a, b], ensure_ascii=False, separators=(",", ":"))
+                if key in used:
+                    raise ValueError(f"duplicate material pair rule ID {key}")
+                rule = dict(id=key, name=f"{name} · {a} / {b}", hmax=hmax, transition=transition,
+                            enabled=True, frame="world",
+                            target=dict(kind="pair", first_id=a, other_id=b, shared_only=True))
+                validate_rule(rule)
+                pending.append(rule)
+        for rule in pending:
+            self.local_rule(**rule)
+        return self
+
+    def local_rule(
+        self, *, id: str, name: str, target: Mapping[str, object], hmax: float,
+        transition: float = 0.0, frame: str = "object", enabled: bool = True,
+        exclude: Sequence[str] = (), overrides: Mapping[str, float] | None = None,
+        origin: Mapping[str, object] | None = None,
+        field_origin: Mapping[str, object] | None = None,
+    ) -> "GeometryMeshHandle":
+        """Attach a version-independent FEM selection to this object (lengths in m).
+
+        Crossing IDs such as L0:R1/L1:R1 follow layer and rod indices.
+        A world-space box stays fixed when its owner moves.
+        For CAD, use target={"kind": "cad", "level": "edge", "mode": "intersection",
+        "angle_deg": 45., "include": [], "exclude": [], "scope": "both",
+        "hmin": 0.5e-9, "thickness": 4e-9, "growth": 1.3}. Manual IDs are
+        returned by mesh_diagnostics.cad_catalog. They are never OCC tag numbers.
+        """
+        params = dict(id=id, name=name, target=dict(target), hmax=hmax,
+                      transition=transition, frame=frame, enabled=enabled)
+        if exclude:
+            params["exclude"] = list(exclude)
+        if overrides:
+            params["overrides"] = dict(overrides)
+        if origin is not None:
+            params["origin"] = dict(origin)
+        if field_origin is not None:
+            params["field_origin"] = dict(field_origin)
+        return self.size_field("LocalRule", **params)
+
     def size_field(self, kind: str, **params: object) -> "GeometryMeshHandle":
         """Add a Gmsh mesh size field.
 
@@ -3385,6 +3645,15 @@ class GeometryMeshHandle:
             )
         """
         self._owner._assert_active_context()
+        if kind == "LocalRule":
+            from .meshing._local_rules import bind_contact_state, validate_rule
+            validate_rule(params)
+            params = bind_contact_state(params, self._owner._shape)
+            if _state._backend == "fdm":
+                raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
+            if any(f["kind"] == kind and f["params"]["id"] == params["id"]
+                   for f in self._owner._mesh_spec.size_fields):
+                raise ValueError(f"duplicate local mesh rule ID {params['id']}")
         self._owner._mesh_spec.size_fields.append({"kind": kind, "params": json.loads(json.dumps(params, allow_nan=False))})
         return self
 
@@ -3412,6 +3681,59 @@ class GeometryMeshHandle:
             _MeshOperationSpec(kind="refine", params={"steps": steps})
         )
         return self
+
+    def _curved_operation(self, kind: str, **params: object) -> "GeometryMeshHandle":
+        self._owner._assert_active_context()
+        if not isinstance(self._owner, MagnetHandle):
+            raise ValueError(f"body.mesh.{kind} requires a magnetic FEM object")
+        if _state._domain_mesh_source is not None:
+            raise ValueError(f"body.mesh.{kind} cannot be added to an imported domain mesh")
+        if _state._backend == "fdm" or self._owner._fdm_cell_size is not None:
+            raise ValueError(f"body.mesh.{kind} requires FEM and cannot use cell_size")
+        self._owner._mesh_spec.operations.append(
+            _MeshOperationSpec(kind=kind, params=_normalize_curved_operation(kind, params))
+        )
+        return self
+
+    def woodpile_shell(
+        self, *,
+        cap_start: Annotated[float, ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        cap_maximum_element_size: Annotated[float, ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        transition_distance: Annotated[float, ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        grading_half_size: Annotated[Sequence[float], ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        interface_tolerance: Annotated[float, ParamMeta(unit="m", min=0.0)],
+    ) -> "GeometryMeshHandle":
+        """Set the quadratic shared-mesh profile for a magnetic woodpile shell.
+
+        All lengths are in metres. The cap size applies from max(abs(x), abs(y))
+        equal to cap_start outwards, with a transition towards the body interior.
+        Grading into air starts outside the three world-centred half sizes.
+        Interface tolerance limits displacement of quadratic interface nodes.
+        """
+        return self._curved_operation(
+            "woodpile_shell", cap_start=cap_start, cap_maximum_element_size=cap_maximum_element_size,
+            transition_distance=transition_distance, grading_half_size=grading_half_size,
+            interface_tolerance=interface_tolerance,
+        )
+
+    def refine_region(
+        self, *,
+        splits: Annotated[int, ParamMeta(unit="1", min=1.0, control="integer")],
+        outside_xy: Annotated[float | None, ParamMeta(unit="m", min=0.0, exclusive_min=True)] = None,
+        bounds: Annotated[Sequence[Sequence[float]] | None, ParamMeta(unit="m")] = None,
+        priority_ramp: Annotated[Sequence[float] | None, ParamMeta(unit="m", min=0.0)] = None,
+    ) -> "GeometryMeshHandle":
+        """Bisect shared tetrahedral edges in a world-space region at mesh build.
+
+        Select edge midpoints outside a centred XY square of half-width outside_xy
+        or inside inclusive (lower_xyz, upper_xyz) bounds. All lengths are in
+        metres. A priority_ramp=(lo, hi) scales chord length by 1 to 1.25 as
+        max(abs(x), abs(y)) increases from lo to hi. Calls run in authored order.
+        """
+        return self._curved_operation(
+            "refine_region", splits=splits, outside_xy=outside_xy, bounds=bounds,
+            priority_ramp=priority_ramp,
+        )
 
     def smooth(self, iterations: int = 1) -> "GeometryMeshHandle":
         self._owner._assert_active_context()
@@ -3906,6 +4228,9 @@ class _WorldState:
     _common_fdm_cell_size: tuple[float, float, float] | None = None
     _hmax: float | str | None = None
     _fem_order: int = 1
+    _fem_magnetization_order: Literal[1, 2] | None = None
+    _fem_p2_formulation: FemP2Formulation | None = None
+    _fem_geometry_order: Literal["auto", "linear", "quadratic"] | None = None
     _mesh_source: str | None = None
     _fem_demag_solver_policy: FemLinearSolverPolicy | None = None
     _fem_bb_preconditioner: str | None = None
@@ -3988,6 +4313,7 @@ class _WorldState:
     _created_mask_antennas: list[MaskAntenna] = field(default_factory=list)
     _added_mask_antenna_ids: set[str] = field(default_factory=set)
     _planar_monitors: list[PlanarMonitor] = field(default_factory=list)
+    _texture_monitors: list[TextureMonitor] = field(default_factory=list)
     _spin_torques: list[SpinTorqueModule] = field(default_factory=list)
     _spin_torque_activation: dict[str, bool] = field(default_factory=dict)
     _spin_transports: list[SpinDriftDiffusion] = field(default_factory=list)
@@ -4020,6 +4346,10 @@ class _WorldState:
     _script_source_root: Path | None = None
     _declared_stages: list[CapturedStage] = field(default_factory=list)
     _magnetization_constraints: list[FrozenSpins] = field(default_factory=list)
+    _active_sweep_stack: list["_ActiveSweepFrame"] = field(default_factory=list)
+    _pipeline_entries: list[tuple[str, Any]] = field(default_factory=list)
+    _has_sweep_nodes: bool = False
+    _used_pipeline_node_ids: set[str] = field(default_factory=set)
 
     # Live execution mode (ADR 0068): the fullmag.live session bound to this world.
     _live_session: Any | None = None
@@ -4031,6 +4361,375 @@ class _WorldState:
 _RELAXATION_DEFAULT_TORQUE_TOLERANCE_APM = DEFAULT_RELAXATION_TORQUE_TOLERANCE_APM
 _RELAXATION_DEFAULT_TORQUE_TOLERANCE_T = DEFAULT_RELAXATION_TORQUE_TOLERANCE_T
 _RELAX_UNSET = object()
+
+
+class _DefaultRelaxationAlgorithm(str):
+    """Keep the legacy DSL default while distinguishing an explicit LLG request."""
+
+
+_DEFAULT_RELAX_ALGORITHM = _DefaultRelaxationAlgorithm("llg_overdamped")
+
+
+def _resolve_relax_algorithm(algorithm: str) -> str:
+    if algorithm is _DEFAULT_RELAX_ALGORITHM:
+        return "tangent_newton" if _state._fem_p2_formulation == "lagrange_consistent" else "llg_overdamped"
+    if _state._fem_p2_formulation == "lagrange_consistent" and algorithm != "tangent_newton":
+        raise ValueError("lagrange_consistent requires algorithm='tangent_newton'")
+    return algorithm
+
+
+@dataclass
+class _ActiveSweepFrame:
+    sweep_id: str
+    label: str
+    axes: list[SweepAxis]
+    combinator: str
+    state_policy: SweepStatePolicy
+    field_retention: FieldRetention
+    adaptive_bisection: AdaptiveBisectionPolicy | None
+    compute_routing: SweepComputeRouting | None
+    invalidation_scope: str | None
+    enabled: bool
+    notes: str | None
+    source: str | None
+    saved_b_ext: tuple[float, float, float] | None
+    saved_base_damping: dict[str, float] = field(default_factory=dict)
+    saved_magnetization_constraints: list[FrozenSpins] = field(default_factory=list)
+    saved_field_drives: list[Any] = field(default_factory=list)
+    saved_mask_field_drives: list[Any] = field(default_factory=list)
+    saved_table_autosave: TableAutosave | None = None
+    saved_outputs: list[Any] = field(default_factory=list)
+    saved_outputs_explicit: bool = False
+    saved_texture_monitors: list[TextureMonitor] = field(default_factory=list)
+    saved_extra_runtime_metadata: dict[str, Any] = field(default_factory=dict)
+    saved_current_modules: list[Any] = field(default_factory=list)
+    saved_spin_torque_activation: dict[str, bool] = field(default_factory=dict)
+    saved_antenna_field_solve_stages: list[Any] = field(default_factory=list)
+    saved_antenna_target_projections: list[Any] = field(default_factory=list)
+    saved_solved_antenna_drives: list[Any] = field(default_factory=list)
+    saved_antenna_spectrum_requests: list[Any] = field(default_factory=list)
+    saved_magnet_states: list[tuple[Any, Any, float, list[tuple[Any, Any]]]] = field(
+        default_factory=list
+    )
+    saved_has_physical_stage: bool = False
+    saved_pending_m_assignments: list[MagnetizationAssignment] = field(default_factory=list)
+    pilot_field_t: list[float] | None = None
+    allocated_ids: list[str] = field(default_factory=list)
+    children: list[tuple[str, Any]] = field(default_factory=list)
+
+
+class _SweepContextManager:
+    """Context manager returned by ``study.sweep(...)`` yielding a ``SweepScope``."""
+
+    __slots__ = ("_frame_args", "_active_frame")
+
+    def __init__(
+        self,
+        *,
+        sweep_id: str,
+        label: str,
+        axes: list[SweepAxis],
+        combinator: str,
+        state_policy: SweepStatePolicy,
+        field_retention: FieldRetention,
+        adaptive_bisection: AdaptiveBisectionPolicy | None,
+        compute_routing: SweepComputeRouting | None,
+        invalidation_scope: str | None,
+        enabled: bool,
+        notes: str | None,
+        source: str | None,
+    ) -> None:
+        self._frame_args = {
+            "sweep_id": sweep_id,
+            "label": label,
+            "axes": axes,
+            "combinator": combinator,
+            "state_policy": state_policy,
+            "field_retention": field_retention,
+            "adaptive_bisection": adaptive_bisection,
+            "compute_routing": compute_routing,
+            "invalidation_scope": invalidation_scope,
+            "enabled": enabled,
+            "notes": notes,
+            "source": source,
+        }
+        self._active_frame: _ActiveSweepFrame | None = None
+
+    def __enter__(self) -> SweepScope:
+        sweep_id = self._frame_args["sweep_id"]
+        if len(_state._active_sweep_stack) + 1 > MAX_SWEEP_NESTING_DEPTH:
+            raise ValueError(
+                f"sweep {sweep_id!r} exceeds maximum allowed nesting depth of {MAX_SWEEP_NESTING_DEPTH}"
+            )
+        enclosing_axes = {
+            axis.name
+            for enclosing in _state._active_sweep_stack
+            for axis in enclosing.axes
+        }
+        axes_copy = list(self._frame_args["axes"])
+        for axis in axes_copy:
+            if axis.name in enclosing_axes:
+                raise ValueError(
+                    f"sweep {sweep_id!r} declares duplicate axis name {axis.name!r} "
+                    "already bound by an enclosing sweep"
+                )
+        if sweep_id in _state._used_pipeline_node_ids:
+            raise ValueError(f"duplicate study pipeline node id {sweep_id!r}")
+        _state._used_pipeline_node_ids.add(sweep_id)
+        capture = _capture_binding.current()
+        saved_magnet_states = [
+            (
+                magnet,
+                magnet._m_value,
+                magnet._alpha_value,
+                [(region, region.texture_override) for region in magnet._object_regions],
+            )
+            for magnet in _state._magnets
+        ]
+        frame_kwargs = dict(self._frame_args)
+        frame_kwargs["axes"] = axes_copy
+        frame = _ActiveSweepFrame(
+            **frame_kwargs,
+            saved_b_ext=_state._b_ext,
+            saved_base_damping=_current_base_damping_map(),
+            saved_magnetization_constraints=list(_state._magnetization_constraints),
+            saved_field_drives=list(_state._field_drives),
+            saved_mask_field_drives=list(_state._mask_field_drives),
+            saved_table_autosave=_state._table_autosave,
+            saved_outputs=list(_state._outputs),
+            saved_outputs_explicit=_state._outputs_explicit,
+            saved_texture_monitors=list(_state._texture_monitors),
+            saved_extra_runtime_metadata=copy.deepcopy(_state._extra_runtime_metadata),
+            saved_current_modules=list(_state._current_modules),
+            saved_spin_torque_activation=dict(_state._spin_torque_activation),
+            saved_antenna_field_solve_stages=list(_state._antenna_field_solve_stages),
+            saved_antenna_target_projections=list(_state._antenna_target_projections),
+            saved_solved_antenna_drives=list(_state._solved_antenna_drives),
+            saved_antenna_spectrum_requests=list(_state._antenna_spectrum_requests),
+            saved_magnet_states=saved_magnet_states,
+            saved_has_physical_stage=capture.has_physical_stage,
+            saved_pending_m_assignments=list(capture.pending_magnetization_assignments),
+            pilot_field_t=list(_state._b_ext) if _state._b_ext is not None else None,
+            allocated_ids=[sweep_id],
+        )
+        if capture.enabled:
+            capture.has_physical_stage = True
+            capture.pending_magnetization_assignments.clear()
+        self._active_frame = frame
+        _state._active_sweep_stack.append(frame)
+        refs = {
+            axis.name: SweepParamRef(
+                axis_name=axis.name,
+                si_unit=axis.si_unit,
+                display_unit=axis.display_unit,
+                pilot_value_si=axis.values_si[0],
+                sweep_id=sweep_id,
+            )
+            for axis in frame.axes
+        }
+        return SweepScope(sweep_id=sweep_id, refs=refs)
+
+    @staticmethod
+    def _restore_scoped_state(frame: _ActiveSweepFrame) -> None:
+        _state._b_ext = frame.saved_b_ext
+        _state._field_drives = frame.saved_field_drives
+        _state._mask_field_drives = frame.saved_mask_field_drives
+        _state._table_autosave = frame.saved_table_autosave
+        _state._outputs = frame.saved_outputs
+        _state._outputs_explicit = frame.saved_outputs_explicit
+        _state._texture_monitors = frame.saved_texture_monitors
+        _state._extra_runtime_metadata = frame.saved_extra_runtime_metadata
+        _state._current_modules = frame.saved_current_modules
+        _state._spin_torque_activation = frame.saved_spin_torque_activation
+        _state._antenna_field_solve_stages = frame.saved_antenna_field_solve_stages
+        _state._antenna_target_projections = frame.saved_antenna_target_projections
+        _state._solved_antenna_drives = frame.saved_solved_antenna_drives
+        _state._antenna_spectrum_requests = frame.saved_antenna_spectrum_requests
+        for magnet, saved_m, saved_alpha, saved_regions in frame.saved_magnet_states:
+            magnet._m_value = saved_m
+            magnet._alpha_value = saved_alpha
+            for region, saved_tex in saved_regions:
+                region.texture_override = saved_tex
+        capture = _capture_binding.current()
+        capture.has_physical_stage = frame.saved_has_physical_stage
+        capture.pending_magnetization_assignments = frame.saved_pending_m_assignments
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> Literal[False]:
+        frame = self._active_frame
+        self._active_frame = None
+        if frame is not None:
+            if _state._active_sweep_stack and _state._active_sweep_stack[-1] is frame:
+                _state._active_sweep_stack.pop()
+            elif frame in _state._active_sweep_stack:
+                _state._active_sweep_stack.remove(frame)
+            self._restore_scoped_state(frame)
+        if exc_type is not None or frame is None:
+            if frame is not None:
+                _state._magnetization_constraints = frame.saved_magnetization_constraints
+                for allocated in frame.allocated_ids:
+                    _state._used_pipeline_node_ids.discard(allocated)
+            return False
+
+        try:
+            child_nodes = _lower_sweep_frame_children(frame)
+            policy = frame.state_policy
+            if (
+                policy.kind == "pipelined_continuation"
+                and policy.sequential_prefix_until_stage_id is None
+            ):
+                prefix_id, default_ports = infer_pipelined_continuation_split(child_nodes)
+                policy = SweepStatePolicy.pipelined_continuation(
+                    sequential_prefix_until_stage_id=prefix_id,
+                    carry_ports=policy.carry_ports or default_ports,
+                    rollback_supervisor=policy.rollback_supervisor,
+                )
+            spec = SweepLoopSpec(
+                id=frame.sweep_id,
+                label=frame.label,
+                axes=tuple(frame.axes),
+                combinator=frame.combinator,
+                state_policy=policy,
+                field_retention=frame.field_retention,
+                adaptive_bisection=frame.adaptive_bisection,
+                compute_routing=frame.compute_routing,
+                invalidation_scope=frame.invalidation_scope,
+                enabled=frame.enabled,
+                notes=frame.notes,
+                source=frame.source,
+                children=tuple(child_nodes),
+            )
+            node_ir = spec.to_ir()
+        except Exception:
+            _state._magnetization_constraints = frame.saved_magnetization_constraints
+            for allocated in frame.allocated_ids:
+                _state._used_pipeline_node_ids.discard(allocated)
+            raise
+
+        if _state._active_sweep_stack:
+            parent = _state._active_sweep_stack[-1]
+            parent.children.append(("sweep", node_ir))
+            parent.allocated_ids.extend(frame.allocated_ids)
+        else:
+            _state._pipeline_entries.append(("sweep", node_ir))
+            _state._has_sweep_nodes = True
+        return False
+
+
+def _allocate_pipeline_node_id(prefix: str, requested: str | None) -> str:
+    used = _state._used_pipeline_node_ids | {
+        stage.stage_id for stage in _state._declared_stages if stage.stage_id
+    }
+    if requested is not None:
+        node_id = require_non_empty(requested, "stage_id")
+        if node_id in used:
+            raise ValueError(f"duplicate study pipeline node id {node_id!r}")
+        _state._used_pipeline_node_ids.add(node_id)
+        if _state._active_sweep_stack:
+            _state._active_sweep_stack[-1].allocated_ids.append(node_id)
+        return node_id
+    if prefix == "set_field" and "set_field" not in used:
+        _state._used_pipeline_node_ids.add("set_field")
+        if _state._active_sweep_stack:
+            _state._active_sweep_stack[-1].allocated_ids.append("set_field")
+        return "set_field"
+    index = 2 if prefix == "set_field" else 1
+    while f"{prefix}_{index}" in used:
+        index += 1
+    allocated = f"{prefix}_{index}"
+    _state._used_pipeline_node_ids.add(allocated)
+    if _state._active_sweep_stack:
+        _state._active_sweep_stack[-1].allocated_ids.append(allocated)
+    return allocated
+
+
+def _bind_sweep_axis_target_path(ref: SweepParamRef, target_path: str) -> None:
+    for frame in reversed(_state._active_sweep_stack):
+        if ref.sweep_id is not None and frame.sweep_id != ref.sweep_id:
+            continue
+        for idx, axis in enumerate(frame.axes):
+            if axis.name == ref.axis_name:
+                if axis.target_path is None:
+                    frame.axes[idx] = axis.with_target_path(target_path)
+                return
+    raise ValueError(
+        f"SweepParamRef {ref.token!r} must be used inside its active `with study.sweep(...) as sw:` block"
+    )
+
+
+def _current_base_damping_map() -> dict[str, float]:
+    out: dict[str, float] = {}
+    for magnet in _state._magnets:
+        alpha = getattr(magnet, "_alpha_value", None)
+        if isinstance(alpha, (int, float)) and not isinstance(alpha, bool):
+            out[magnet._object_id or magnet._name] = float(alpha)
+    return out
+
+
+def _lower_captured_stage_to_pipeline_node(
+    stage: CapturedStage,
+    *,
+    index: int,
+    base_damping: Mapping[str, float],
+    base_field: list[float] | None,
+) -> dict[str, object]:
+    from fullmag.runtime.loader import LoadedStage
+    from fullmag.runtime.script_builder.extractors.extract_stages import (
+        _export_study_pipeline_node,
+    )
+
+    loaded_stage = LoadedStage(
+        problem=stage.problem,
+        entrypoint_kind=stage.entrypoint_kind,
+        default_until_seconds=stage.default_until_seconds,
+        action=stage.action,
+        stage_id=stage.stage_id,
+        output_every_seconds=stage.output_every_seconds,
+        table_autosave=stage.table_autosave,
+        autosave=stage.autosave,
+        magnetization_assignments=stage.magnetization_assignments,
+    )
+    return _export_study_pipeline_node(
+        loaded_stage,
+        index=index,
+        base_damping=base_damping,
+        base_field=base_field,
+    )
+
+
+def _lower_sweep_frame_children(frame: _ActiveSweepFrame) -> list[dict[str, object]]:
+    base_damping = frame.saved_base_damping or _current_base_damping_map()
+    nodes: list[dict[str, object]] = []
+    for idx, entry in enumerate(frame.children):
+        kind = entry[0]
+        if kind == "set_field":
+            _, node_id, label, payload = entry
+            nodes.append(
+                {
+                    "node_kind": "primitive",
+                    "id": node_id,
+                    "label": label,
+                    "enabled": True,
+                    "source": "script_imported",
+                    "stage_kind": "set_field",
+                    "payload": copy.deepcopy(payload),
+                }
+            )
+        elif kind == "stage":
+            _, captured_stage, pilot_field_t = entry
+            nodes.append(
+                _lower_captured_stage_to_pipeline_node(
+                    captured_stage,
+                    index=idx,
+                    base_damping=base_damping,
+                    base_field=pilot_field_t,
+                )
+            )
+        elif kind == "sweep":
+            _, sweep_ir = entry
+            nodes.append(copy.deepcopy(sweep_ir))
+        else:
+            raise ValueError(f"unsupported sweep child entry kind {kind!r}")
+    return nodes
 
 
 @dataclass(frozen=True, slots=True)
@@ -4376,10 +5075,11 @@ class EigenmodesStageSpec:
     equilibrium_source: str = "relax"
     equilibrium_artifact: str | None = None
     normalization: str = "unit_l2"
-    damping_policy: str = "ignore"
+    damping_policy: str = "include"
     k_vector: tuple[float, float, float] | None = None
     k_sampling: object | None = None
     bias_field_sweep: BiasFieldSweep | None = None
+    mode_tracking: ModeTracking | ParametricModeTracking | None = None
     bc: str | dict[str, object] = "free"
     magnetostatic_bc: str = "open"
     solver_policy: FemEigenSolverPolicy | None = None
@@ -4469,7 +5169,7 @@ class FrequencyResponseStageSpec:
     equilibrium_source: str = "provided"
     equilibrium_artifact: str | None = None
     normalization: str = "unit_l2"
-    damping_policy: str = "ignore"
+    damping_policy: str = "include"
     k_vector: tuple[float, float, float] | None = None
     k_sampling: object | None = None
     bc: str | dict[str, object] = "free"
@@ -4708,6 +5408,9 @@ def _resolve_flat_relax_stop(
         raise ValueError("tol has been removed; use tolT or tolA")
     if tolA is not _RELAX_UNSET and tolT is not _RELAX_UNSET:
         raise ValueError("provide only one of tolT or tolA")
+    if (_state._fem_p2_formulation == "lagrange_consistent" and stop is None
+            and tolA is _RELAX_UNSET and tolT is _RELAX_UNSET):
+        tolA = 1e-3
     if tolA is _RELAX_UNSET:
         tol_tesla = (
             _RELAXATION_DEFAULT_TORQUE_TOLERANCE_T
@@ -4789,7 +5492,7 @@ def relax_stage(
     tolA: object = _RELAX_UNSET,
     tolT: object = _RELAX_UNSET,
     max_steps: object = _RELAX_UNSET,
-    algorithm: str = "llg_overdamped",
+    algorithm: str = _DEFAULT_RELAX_ALGORITHM,
     energy_tolerance: object = _RELAX_UNSET,
     max_relaxation_time_s: object = _RELAX_UNSET,
     max_pseudotime_s: object = _RELAX_UNSET,
@@ -4833,6 +5536,7 @@ def relax_stage(
         max_pseudotime_s=max_pseudotime_s,
         max_physical_time_s=max_physical_time_s,
     )
+    algorithm = _resolve_relax_algorithm(algorithm)
     resolved_relax_alpha = (
         1.0
         if relax_alpha is _RELAX_UNSET and algorithm == "llg_overdamped"
@@ -4959,6 +5663,7 @@ def eigenmodes_stage(
     k_vector: tuple[float, float, float] | None = None,
     k_sampling: object | None = None,
     bias_field_sweep: BiasFieldSweep | None = None,
+    mode_tracking: ModeTracking | ParametricModeTracking | None = None,
     bc: str | dict[str, object] = "free",
     magnetostatic_bc: str = "open",
     solver_rtol: float | None = None,
@@ -4991,6 +5696,7 @@ def eigenmodes_stage(
         k_vector=k_vector,
         k_sampling=k_sampling,
         bias_field_sweep=bias_field_sweep,
+        mode_tracking=mode_tracking,
         bc=bc,
         magnetostatic_bc=magnetostatic_bc,
         solver_policy=solver_policy,
@@ -5014,13 +5720,14 @@ def frequency_response_stage(
     equilibrium_source: str = "provided",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
-    damping_policy: str = "ignore",
+    damping_policy: str = "include",
     k_vector: tuple[float, float, float] | None = None,
     k_sampling: object | None = None,
     bc: str | dict[str, object] = "free",
     magnetostatic_bc: str = "open",
     solver_method: str | None = None,
     solver_preconditioner: str | None = None,
+    solver_preconditioner_workspace_bytes: int | None = None,
     solver_rtol: float | None = None,
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
@@ -5032,6 +5739,7 @@ def frequency_response_stage(
     solver_policy = _frequency_response_solver_policy(
         solver_method=solver_method,
         solver_preconditioner=solver_preconditioner,
+        solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         solver_rtol=solver_rtol,
         solver_max_iterations=solver_max_iterations,
         solver_restart_iterations=solver_restart_iterations,
@@ -5064,11 +5772,16 @@ def _frequency_response_solver_policy(
     *,
     solver_method: str | None,
     solver_preconditioner: str | None,
+    solver_preconditioner_workspace_bytes: int | None,
     solver_rtol: float | None,
     solver_max_iterations: int | None,
     solver_restart_iterations: int | None,
     MAX_ITERATIONS: int | None,
 ) -> FrequencyResponseSolverPolicy | None:
+    if _state._fem_p2_formulation == "lagrange_consistent":
+        if solver_method not in (None, "lagrange_direct_fp32"):
+            raise ValueError("lagrange_consistent requires solver_method='lagrange_direct_fp32'")
+        solver_method = "lagrange_direct_fp32"
     if MAX_ITERATIONS is not None:
         if solver_max_iterations is not None and solver_max_iterations != MAX_ITERATIONS:
             raise ValueError(
@@ -5078,6 +5791,7 @@ def _frequency_response_solver_policy(
     if (
         solver_method is None
         and solver_preconditioner is None
+        and solver_preconditioner_workspace_bytes is None
         and solver_rtol is None
         and solver_max_iterations is None
         and solver_restart_iterations is None
@@ -5086,6 +5800,7 @@ def _frequency_response_solver_policy(
     return FrequencyResponseSolverPolicy(
         method=solver_method,
         preconditioner=solver_preconditioner,
+        preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         rtol=solver_rtol,
         max_iterations=solver_max_iterations,
         restart_iterations=solver_restart_iterations,
@@ -5276,6 +5991,7 @@ def _capture_stage(
                 eigen_k_vector=stage_spec.k_vector,
                 eigen_k_sampling=stage_spec.k_sampling,
                 eigen_bias_field_sweep=stage_spec.bias_field_sweep,
+                eigen_mode_tracking=stage_spec.mode_tracking,
                 eigen_spin_wave_bc=stage_spec.bc,
                 eigen_magnetostatic_bc=stage_spec.magnetostatic_bc,
                 eigen_solver_policy=stage_spec.solver_policy,
@@ -5805,9 +6521,13 @@ def _warn_unused_mask_antennas() -> None:
 def finish_script_capture() -> list[CapturedStage]:
     """Return captured flat-script execution data and clear capture mode."""
     _warn_unused_mask_antennas()
-    captured = list(_capture_binding.current().stages)
-    _capture_binding.replace(_CaptureState())
-    reset()
+    try:
+        if sys.exc_info()[0] is None:
+            _validate_all_texture_monitors_bound()
+        captured = list(_capture_binding.current().stages)
+    finally:
+        _capture_binding.replace(_CaptureState())
+        reset()
     return captured
 
 
@@ -5838,7 +6558,49 @@ def capture_workspace_problem() -> Problem | None:
 def capture_declared_stages() -> list[CapturedStage]:
     if not _capture_binding.current().enabled:
         return []
+    _validate_all_texture_monitors_bound()
     return list(_state._declared_stages)
+
+
+def capture_study_pipeline_document(
+    base_problem: Problem | None = None,
+) -> dict[str, object] | None:
+    """Build canonical ``study_pipeline.v3`` when the script authored any ``study.sweep`` loop."""
+    if not _capture_binding.current().enabled or not _state._has_sweep_nodes:
+        return None
+    from fullmag.runtime.script_builder.extractors.extract_physics import (
+        _object_damping,
+        _problem_external_field,
+    )
+
+    base_damping = (
+        _object_damping(base_problem)
+        if base_problem is not None
+        else _current_base_damping_map()
+    )
+    base_field = (
+        _problem_external_field(base_problem)
+        if base_problem is not None
+        else (list(_state._b_ext) if _state._b_ext is not None else None)
+    )
+    nodes: list[dict[str, object]] = []
+    for idx, entry in enumerate(_state._pipeline_entries):
+        kind, value = entry
+        if kind == "sweep":
+            nodes.append(copy.deepcopy(value))
+        elif kind == "stage":
+            nodes.append(
+                _lower_captured_stage_to_pipeline_node(
+                    value,
+                    index=idx,
+                    base_damping=base_damping,
+                    base_field=base_field,
+                )
+            )
+    return {
+        "version": STUDY_PIPELINE_VERSION_V3,
+        "nodes": nodes,
+    }
 
 
 def capture_antenna_authoring_inventory() -> AntennaAuthoringInventory:
@@ -5879,11 +6641,32 @@ class RelaxStageBuilder:
                 raise ValueError(
                     f"relax stage {self._stage_id!r} already has table autosave configured"
                 )
-            _state._declared_stages[index] = replace(
+            updated = replace(
                 stage,
                 table_autosave=configured,
             )
+            _state._declared_stages[index] = updated
+            for p_idx, entry in enumerate(_state._pipeline_entries):
+                if entry[0] == "stage" and entry[1].stage_id == self._stage_id:
+                    _state._pipeline_entries[p_idx] = ("stage", updated)
+                    break
             return self
+        if _state._active_sweep_stack:
+            frame = _state._active_sweep_stack[-1]
+            for index, entry in enumerate(frame.children):
+                if entry[0] != "stage" or entry[1].stage_id != self._stage_id:
+                    continue
+                stage = entry[1]
+                if stage.entrypoint_kind != "flat_relax":
+                    raise ValueError(
+                        f"stage {self._stage_id!r} is not a relaxation stage"
+                    )
+                if stage.table_autosave is not None:
+                    raise ValueError(
+                        f"relax stage {self._stage_id!r} already has table autosave configured"
+                    )
+                frame.children[index] = ("stage", replace(stage, table_autosave=configured), entry[2])
+                return self
         raise ValueError(f"relax stage {self._stage_id!r} is no longer declared")
 
 
@@ -5964,8 +6747,27 @@ def _attach_stage_autosave(
             raise ValueError(
                 f"{stage_kind} stage {stage_id!r} already has autosave configured"
             )
-        _state._declared_stages[index] = replace(stage, autosave=policy)
+        updated = replace(stage, autosave=policy)
+        _state._declared_stages[index] = updated
+        for p_idx, entry in enumerate(_state._pipeline_entries):
+            if entry[0] == "stage" and entry[1].stage_id == stage_id:
+                _state._pipeline_entries[p_idx] = ("stage", updated)
+                break
         return
+    if _state._active_sweep_stack:
+        frame = _state._active_sweep_stack[-1]
+        for index, entry in enumerate(frame.children):
+            if entry[0] != "stage" or entry[1].stage_id != stage_id:
+                continue
+            stage = entry[1]
+            if stage.entrypoint_kind != expected_entrypoint:
+                raise ValueError(f"stage {stage_id!r} is not a {stage_kind} stage")
+            if stage.autosave is not None:
+                raise ValueError(
+                    f"{stage_kind} stage {stage_id!r} already has autosave configured"
+                )
+            frame.children[index] = ("stage", replace(stage, autosave=policy), entry[2])
+            return
     raise ValueError(f"{stage_kind} stage {stage_id!r} is no longer declared")
 
 
@@ -5982,11 +6784,207 @@ def _validate_stage_autosave_clock(stage_kind: str, policy: StageAutosave) -> No
         raise ValueError("run stage autosave requires physical-time cadence")
 
 
+def _declared_magnetic_object_ids() -> set[str]:
+    ids: set[str] = set()
+    for handle in _state._magnets:
+        ids.add(handle._name)
+        if handle._object_id:
+            ids.add(handle._object_id)
+    return ids
+
+
+def _validate_texture_monitor_target(monitor: TextureMonitor) -> None:
+    if monitor.object_id is None:
+        return
+    if monitor.object_id not in _declared_magnetic_object_ids():
+        raise ValueError(
+            f"TextureMonitor {monitor.name!r} targets unknown magnetic object {monitor.object_id!r}"
+        )
+    if monitor.support.region_id is not None:
+        target_handles = [
+            h
+            for h in _state._magnets
+            if monitor.object_id in {h._name, h._object_id}
+        ]
+        found_region = any(
+            monitor.support.region_id in {reg.name, reg.region_id}
+            for h in target_handles
+            for reg in h._object_regions
+        )
+        if not found_region:
+            raise ValueError(
+                f"TextureMonitor {monitor.name!r} targets unknown region {monitor.support.region_id!r} on object {monitor.object_id!r}"
+            )
+
+
+def _sync_stage_with_texture_monitors(
+    stage: CapturedStage,
+    all_monitors: Sequence[TextureMonitor],
+) -> CapturedStage:
+    updated_meta = dict(stage.problem.runtime_metadata)
+    if all_monitors:
+        updated_meta["texture_monitors"] = [m.to_ir() for m in all_monitors]
+    updated_problem = replace(stage.problem, runtime_metadata=updated_meta)
+    if stage.action is None and isinstance(updated_problem.study, TimeEvolution):
+        existing_ids = {
+            getattr(out, "id", None)
+            for out in updated_problem.study.outputs
+            if isinstance(out, TextureMonitor)
+        }
+        matching = [
+            m
+            for m in all_monitors
+            if (m.stage_id is None or m.stage_id == stage.stage_id)
+            and m.id not in existing_ids
+        ]
+        if matching:
+            te = updated_problem.study
+            updated_problem = replace(
+                updated_problem,
+                study=TimeEvolution(
+                    dynamics=te.dynamics,
+                    outputs=(*te.outputs, *matching),
+                    constraints=te.constraints,
+                    table_autosave=te._table_autosave,
+                    mechanics=te.mechanics,
+                    mechanical_scheme=te.mechanical_scheme,
+                    mechanical_solver=te.mechanical_solver,
+                    elastic_rtol=te.elastic_rtol,
+                    mechanical_dt=te.mechanical_dt,
+                    kinematics=te.kinematics,
+                    newton_max_iterations=te.newton_max_iterations,
+                    newton_rtol=te.newton_rtol,
+                    newton_atol=te.newton_atol,
+                    load_steps=te.load_steps,
+                    mechanical_layout=te.mechanical_layout,
+                    rho_inf=te.rho_inf,
+                ),
+            )
+    return replace(stage, problem=updated_problem)
+
+
+def _register_study_texture_monitor(monitor: TextureMonitor) -> None:
+    _validate_texture_monitor_target(monitor)
+    for stage in _visible_authored_stages():
+        if monitor.stage_id is not None and stage.stage_id == monitor.stage_id:
+            if stage.action is not None or not isinstance(
+                stage.problem.study, TimeEvolution
+            ):
+                raise ValueError(
+                    f"TextureMonitor {monitor.name!r} cannot attach to non-time-evolution stage {monitor.stage_id!r} ({stage.entrypoint_kind})"
+                )
+    next_monitors = [*_state._texture_monitors, monitor]
+    for idx, stage in enumerate(_state._declared_stages):
+        updated = _sync_stage_with_texture_monitors(stage, next_monitors)
+        _state._declared_stages[idx] = updated
+        for p_idx, entry in enumerate(_state._pipeline_entries):
+            if entry[0] == "stage" and entry[1].stage_id == stage.stage_id:
+                _state._pipeline_entries[p_idx] = ("stage", updated)
+                break
+    for frame in _state._active_sweep_stack:
+        for idx, entry in enumerate(frame.children):
+            if entry[0] == "stage":
+                frame.children[idx] = (
+                    "stage",
+                    _sync_stage_with_texture_monitors(entry[1], next_monitors),
+                    entry[2],
+                )
+
+
+def _validate_all_texture_monitors_bound() -> None:
+    if not _state._texture_monitors:
+        return
+    all_stages = [
+        *_visible_authored_stages(),
+        *(
+            _capture_binding.current().stages
+            if _capture_binding.current().enabled
+            else ()
+        ),
+    ]
+    valid_time_ids = {
+        st.stage_id
+        for st in all_stages
+        if st.stage_id
+        and st.action is None
+        and isinstance(st.problem.study, TimeEvolution)
+    }
+    all_ids = {st.stage_id for st in all_stages if st.stage_id}
+    for mon in _state._texture_monitors:
+        _validate_texture_monitor_target(mon)
+        if mon.stage_id is not None:
+            if mon.stage_id in all_ids and mon.stage_id not in valid_time_ids:
+                raise ValueError(
+                    f"TextureMonitor {mon.name!r} targets incompatible non-time-evolution stage {mon.stage_id!r}"
+                )
+            if all_stages and mon.stage_id not in valid_time_ids:
+                raise ValueError(
+                    f"TextureMonitor {mon.name!r} references undeclared stage_id {mon.stage_id!r}"
+                )
+
+
+def _commit_pipeline_stage(
+    captured_stage: CapturedStage,
+    *,
+    merged_constraints: list[FrozenSpins] | None = None,
+    notify_provenance: bool = False,
+) -> CapturedStage:
+    if _state._texture_monitors:
+        for mon in _state._texture_monitors:
+            _validate_texture_monitor_target(mon)
+            if mon.stage_id is not None and mon.stage_id == captured_stage.stage_id:
+                if captured_stage.action is not None or not isinstance(
+                    captured_stage.problem.study, TimeEvolution
+                ):
+                    raise ValueError(
+                        f"TextureMonitor {mon.name!r} cannot attach to non-time-evolution stage {captured_stage.stage_id!r} ({captured_stage.entrypoint_kind})"
+                    )
+        captured_stage = _sync_stage_with_texture_monitors(
+            captured_stage, _state._texture_monitors
+        )
+    if merged_constraints is not None:
+        _state._magnetization_constraints = merged_constraints
+    committed = _capture_magnetization_assignments(captured_stage)
+    if committed.stage_id:
+        _state._used_pipeline_node_ids.add(committed.stage_id)
+    if _state._active_sweep_stack:
+        frame = _state._active_sweep_stack[-1]
+        if committed.stage_id:
+            frame.allocated_ids.append(committed.stage_id)
+        frame.children.append(
+            (
+                "stage",
+                committed,
+                list(frame.pilot_field_t) if frame.pilot_field_t is not None else None,
+            )
+        )
+    else:
+        _state._declared_stages.append(committed)
+        _state._pipeline_entries.append(("stage", committed))
+    if notify_provenance:
+        _notify_provenance_stage_committed(
+            captured_stage.stage_id,
+            fallback_kind=captured_stage.entrypoint_kind.removeprefix("flat_"),
+        )
+    return committed
+
+
+def _visible_authored_stages() -> list[CapturedStage]:
+    visible: list[CapturedStage] = list(_state._declared_stages)
+    for frame in _state._active_sweep_stack:
+        for entry in frame.children:
+            if entry[0] == "stage":
+                visible.append(entry[1])
+    return visible
+
+
 class StudyStagesBuilder:
     """Declarative stage authoring facade for the flat study builder."""
 
     def _allocate_stage_id(self, kind: str, requested: str | None) -> str:
-        existing = {stage.stage_id for stage in _state._declared_stages if stage.stage_id}
+        existing = {
+            stage.stage_id for stage in _state._declared_stages if stage.stage_id
+        } | _state._used_pipeline_node_ids
         if requested is not None:
             stage_id = require_non_empty(requested, "stage_id")
             if stage_id in existing:
@@ -6061,11 +7059,10 @@ class StudyStagesBuilder:
         captured_stage: CapturedStage,
         merged_constraints: list[FrozenSpins],
     ) -> None:
-        _state._magnetization_constraints = merged_constraints
-        _state._declared_stages.append(_capture_magnetization_assignments(captured_stage))
-        _notify_provenance_stage_committed(
-            captured_stage.stage_id,
-            fallback_kind=captured_stage.entrypoint_kind.removeprefix("flat_"),
+        _commit_pipeline_stage(
+            captured_stage,
+            merged_constraints=merged_constraints,
+            notify_provenance=True,
         )
 
     def add_stage(
@@ -6106,7 +7103,7 @@ class StudyStagesBuilder:
         algorithm: Annotated[
             RelaxationAlgorithmLiteral | str,
             ParamMeta(choices_ref="SUPPORTED_RELAXATION_ALGORITHMS"),
-        ] = "llg_overdamped",
+        ] = _DEFAULT_RELAX_ALGORITHM,
         energy_tolerance: Annotated[object, ParamMeta(unit="J", min=0.0, group="tolerance_controls")] = _RELAX_UNSET,
         max_relaxation_time_s: Annotated[object, ParamMeta(unit="s", min=0.0, exclusive_min=True)] = _RELAX_UNSET,
         max_pseudotime_s: Annotated[object, ParamMeta(unit="s", min=0.0, exclusive_min=True)] = _RELAX_UNSET,
@@ -6367,7 +7364,7 @@ class StudyStagesBuilder:
             resolved_id = self._allocate_stage_id("add-field-drive", stage_id)
             problem_before_action = _build_problem()
             StudyFieldDriveRegistry().add(drive)
-            _state._declared_stages.append(
+            _commit_pipeline_stage(
                 CapturedStage(
                     problem=problem_before_action,
                     entrypoint_kind="flat_add_mask_field_drive",
@@ -6384,7 +7381,7 @@ class StudyStagesBuilder:
         resolved_id = self._allocate_stage_id("add-field-drive", stage_id)
         problem_before_action = _build_problem()
         StudyFieldDriveRegistry().add(drive)
-        _state._declared_stages.append(
+        _commit_pipeline_stage(
             CapturedStage(
                 problem=problem_before_action,
                 entrypoint_kind="flat_add_field_drive",
@@ -6407,7 +7404,7 @@ class StudyStagesBuilder:
         stage_id = require_non_empty(id, "id")
         if not isinstance(definition, AntennaFieldSolveStage):
             raise TypeError("definition must be an AntennaFieldSolveStage")
-        if any(
+        if stage_id in _state._used_pipeline_node_ids or any(
             stage.stage_id == stage_id
             for stage in _state._declared_stages
             if stage.stage_id is not None
@@ -6447,7 +7444,7 @@ class StudyStagesBuilder:
             problem_before_action = replace(problem_before_action,
                 antenna_field_solve_stages=(*problem_before_action.antenna_field_solve_stages, normalized_definition))
         _state._antenna_field_solve_stages.append(normalized_definition)
-        _state._declared_stages.append(
+        _commit_pipeline_stage(
             CapturedStage(
                 problem=problem_before_action,
                 entrypoint_kind="flat_antenna_field_solve",
@@ -6491,7 +7488,7 @@ class StudyStagesBuilder:
             del _state._field_drives[matching[0]]
         else:
             del _state._mask_field_drives[matching_masks[0]]
-        _state._declared_stages.append(
+        _commit_pipeline_stage(
             CapturedStage(
                 problem=problem_before_action,
                 entrypoint_kind="flat_remove_field_drive",
@@ -6563,7 +7560,7 @@ class StudyStagesBuilder:
             action["time_parameters"] = {
                 name: float(value) for name, value in time_parameters.items()
             }
-        _state._declared_stages.append(
+        _commit_pipeline_stage(
             CapturedStage(
                 problem=problem_before_action,
                 entrypoint_kind="flat_update_mask_field_drive",
@@ -6639,11 +7636,31 @@ class StudyStagesBuilder:
     ) -> "StudyStagesBuilder":
         """Enable, replace, or disable periodic output for subsequent stages."""
         if isinstance(quantity, StageAutosave):
+            if _state._active_sweep_stack:
+                frame = _state._active_sweep_stack[-1]
+                for index in range(len(frame.children) - 1, -1, -1):
+                    entry = frame.children[index]
+                    if entry[0] == "stage":
+                        frame.children[index] = (
+                            "stage",
+                            replace(entry[1], autosave=quantity),
+                            entry[2],
+                        )
+                        return self
+                raise ValueError(
+                    "autosave(StageAutosave(...)) requires a previously declared stage"
+                )
             if not _state._declared_stages:
                 raise ValueError("autosave(StageAutosave(...)) requires a previously declared stage")
             last_stage = _state._declared_stages[-1]
             idx = len(_state._declared_stages) - 1
-            _state._declared_stages[idx] = replace(last_stage, autosave=quantity)
+            updated = replace(last_stage, autosave=quantity)
+            _state._declared_stages[idx] = updated
+            for p_idx in range(len(_state._pipeline_entries) - 1, -1, -1):
+                entry = _state._pipeline_entries[p_idx]
+                if entry[0] == "stage" and entry[1] is last_stage:
+                    _state._pipeline_entries[p_idx] = ("stage", updated)
+                    break
             return self
         output: SaveField | SaveScalar | None = None
         if enabled:
@@ -6758,7 +7775,7 @@ class StudyStagesBuilder:
         stage_id: str,
         action: dict[str, object],
     ) -> None:
-        _state._declared_stages.append(
+        _commit_pipeline_stage(
             CapturedStage(
                 problem=problem,
                 entrypoint_kind=entrypoint_kind,
@@ -6817,6 +7834,7 @@ class StudyStagesBuilder:
         k_vector: tuple[float, float, float] | None = None,
         k_sampling: object | None = None,
         bias_field_sweep: BiasFieldSweep | None = None,
+        mode_tracking: ModeTracking | ParametricModeTracking | None = None,
         bc: str | dict[str, object] = "free",
         magnetostatic_bc: str = "open",
         solver_rtol: float | None = None,
@@ -6845,6 +7863,7 @@ class StudyStagesBuilder:
                 k_vector=k_vector,
                 k_sampling=k_sampling,
                 bias_field_sweep=bias_field_sweep,
+                mode_tracking=mode_tracking,
                 bc=bc,
                 magnetostatic_bc=magnetostatic_bc,
                 solver_rtol=solver_rtol,
@@ -7116,7 +8135,7 @@ class StudyStagesBuilder:
         orbit_stage = next(
             (
                 stage
-                for stage in _state._declared_stages
+                for stage in _visible_authored_stages()
                 if stage.stage_id == normalized_orbit_stage_id
             ),
             None,
@@ -7254,7 +8273,7 @@ class StudyStagesBuilder:
             raise ValueError("equilibrium_mechanics is only valid with equilibrium_source='provided'")
         if equilibrium_source == "relax" and not any(
             isinstance(stage.problem.study, Relaxation)
-            for stage in _state._declared_stages
+            for stage in _visible_authored_stages()
         ):
             raise ValueError(
                 "equilibrium_source='relax' requires a previously authored relaxation stage in this study"
@@ -7280,6 +8299,7 @@ class StudyStagesBuilder:
         self,
         *,
         frequencies_hz: Sequence[float],
+        stage_id: str | None = None,
         excitation_field_au_per_m: tuple[float, float, float] | None = None,
         excitation_phase_rad: float = 0.0,
         excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None,
@@ -7289,13 +8309,14 @@ class StudyStagesBuilder:
         equilibrium_source: str = "provided",
         equilibrium_artifact: str | None = None,
         normalization: str = "unit_l2",
-        damping_policy: str = "ignore",
+        damping_policy: str = "include",
         k_vector: tuple[float, float, float] | None = None,
         k_sampling: object | None = None,
         bc: str | dict[str, object] = "free",
         magnetostatic_bc: str = "open",
         solver_method: str | None = None,
         solver_preconditioner: str | None = None,
+        solver_preconditioner_workspace_bytes: int | None = None,
         solver_rtol: float | None = None,
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
@@ -7323,6 +8344,7 @@ class StudyStagesBuilder:
                 magnetostatic_bc=magnetostatic_bc,
                 solver_method=solver_method,
                 solver_preconditioner=solver_preconditioner,
+                solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
                 solver_rtol=solver_rtol,
                 solver_max_iterations=solver_max_iterations,
                 solver_restart_iterations=solver_restart_iterations,
@@ -7330,7 +8352,12 @@ class StudyStagesBuilder:
                 include_mechanics=include_mechanics,
                 equilibrium_mechanics=equilibrium_mechanics,
                 mechanical_damping_policy=mechanical_damping_policy,
-            )
+            ),
+            **(
+                {"stage_id": stage_id}
+                if stage_id is not None
+                else {}
+            ),
         )
 
     def add_frequency_response_stage(self, **kwargs: object) -> "StudyStagesBuilder":
@@ -7512,7 +8539,7 @@ class StudyStagesBuilder:
                 "references in StudyPlan instead of change_device stages"
             )
         normalized = _normalize_stage_device(device)
-        _state._declared_stages.append(
+        _commit_pipeline_stage(
             CapturedStage(
                 problem=_build_problem(),
                 entrypoint_kind="flat_change_device",
@@ -7530,9 +8557,10 @@ class StudyStagesBuilder:
     def add_hysteresis_sweep(
         self,
         *,
-        field_min_mT: float | None = None,
-        field_max_mT: float | None = None,
-        field_step_mT: float | None = None,
+        stage_id: str | None = None,
+        field_min_mT: float | Literal["auto"] | None = None,
+        field_max_mT: float | Literal["auto"] | None = None,
+        field_step_mT: float | Literal["auto"] | None = None,
         field_values_mT: Sequence[float] | None = None,
         direction: tuple[float, float, float] | None = None,
         orientation: FieldOrientation | None = None,
@@ -7547,19 +8575,34 @@ class StudyStagesBuilder:
         field_schedule: PiecewiseFieldSchedule | None = None,
         schedule_refinements: Sequence[FieldWindow] | None = None,
         adaptive_refinement: AdaptiveRefinement | None = None,
+        auto_field_schedule: AutoFieldSchedule | None = None,
         minor_loops: Sequence[MinorLoop] | None = None,
         record_electrical: bool = False,
         per_layer_magnetization: bool = False,
         dc_bias_current: float = 0.0,
         circuit_id: str | None = None,
+        bias_field_mT: tuple[float, float, float] | None = None,
+        supervisor: str | HysteresisSupervisor | None = None,
     ) -> "StudyStagesBuilder":
-        """Add a canonical hysteresis sweep stage."""
-        from fullmag.model.study import Hysteresis, SaveField, SaveScalar
+        """Add a canonical hysteresis sweep stage.
+
+        The stage applies ``H_i = H_bias + h_i u_H`` at every point. Any earlier
+        ``study.b_ext(...)`` is ignored during the sweep itself (remaining active
+        for preceding and following non-hysteresis stages); pass
+        ``bias_field_mT=(bx, by, bz)`` in mT to apply an explicit constant offset.
+        Pass ``field_min_mT="auto"``, ``field_max_mT="auto"``,
+        ``field_step_mT="auto"``, or ``auto_field_schedule=fm.AutoFieldSchedule(...)``
+        to estimate bounds and step from model physics and optional runtime
+        saturation bracketing. Pass ``supervisor="off" | "conservative" | "auto" |
+        "pbc_realistic"`` or ``fm.HysteresisSupervisor(...)`` to enable online
+        verification, adaptive field stepping, rollback, and saddle-point escape.
+        Solver settings configured via ``study.solver(...)`` before this stage
+        are inherited for damped LLG / dynamics settle steps.
+        """
+        from fullmag.model.study import Hysteresis
         s = _state
-        outputs = s._outputs if s._outputs else [
-            SaveField(field="m", every=1e-12),
-            SaveScalar(scalar="E_total", every=1e-12),
-        ]
+        # The loop itself is the stage result; fields need an explicit request.
+        outputs = list(s._outputs)
         resolved_circuit_id = circuit_id
         if resolved_circuit_id is None and (record_electrical or dc_bias_current != 0.0):
             if len(s._external_circuits) == 1:
@@ -7583,14 +8626,17 @@ class StudyStagesBuilder:
             field_schedule=field_schedule,
             schedule_refinements=schedule_refinements,
             adaptive_refinement=adaptive_refinement,
+            auto_field_schedule=auto_field_schedule,
             minor_loops=minor_loops,
             record_electrical=record_electrical,
             per_layer_magnetization=per_layer_magnetization,
             dc_bias_current=dc_bias_current,
             circuit_id=resolved_circuit_id,
+            bias_field_mT=bias_field_mT,
+            supervisor=supervisor,
             _table_autosave=s._table_autosave,
         )
-        return self.add_stage(stage)
+        return self.add_stage(stage, stage_id=stage_id)
 
     def add_iv_sweep(
         self,
@@ -7715,28 +8761,32 @@ class StudyStagesBuilder:
         )
 
         settle_stop = settle if settle is not None else RelaxStop()
-        for point_index, magnitude_t in enumerate(values):
-            b_ext(
-                magnitude_t * direction_unit[0],
-                magnitude_t * direction_unit[1],
-                magnitude_t * direction_unit[2],
-            )
-            if isinstance(timestep, AdaptiveTimestep):
-                self.add_relax(
-                    algorithm="llg_overdamped",
-                    adaptive_timestep=timestep,
-                    stop=settle_stop,
+        previous_b_ext = _state._b_ext
+        try:
+            for point_index, magnitude_t in enumerate(values):
+                b_ext(
+                    magnitude_t * direction_unit[0],
+                    magnitude_t * direction_unit[1],
+                    magnitude_t * direction_unit[2],
                 )
-            else:
-                self.add_relax(
-                    algorithm="llg_overdamped",
-                    dt=timestep,
-                    stop=settle_stop,
-                )
-            if save_state:
-                self.add_save_state(
-                    artifact_name=f"hysteresis_branch_point_{point_index + 1:03d}"
-                )
+                if isinstance(timestep, AdaptiveTimestep):
+                    self.add_relax(
+                        algorithm="llg_overdamped",
+                        adaptive_timestep=timestep,
+                        stop=settle_stop,
+                    )
+                else:
+                    self.add_relax(
+                        algorithm="llg_overdamped",
+                        dt=timestep,
+                        stop=settle_stop,
+                    )
+                if save_state:
+                    self.add_save_state(
+                        artifact_name=f"hysteresis_branch_point_{point_index + 1:03d}"
+                    )
+        finally:
+            _state._b_ext = previous_b_ext
         return self
 
 
@@ -8185,17 +9235,14 @@ class StudyMeshHandle:
             MeshArtifact,
             mesh_authoring_fingerprint,
             mesh_data_from_ir,
+            mesh_inputs_match,
         )
 
         active = _state._active_mesh_artifact
         current_authoring = _current_mesh_authoring_document()
-        if (
-            isinstance(active, MeshArtifact)
-            and active.authoring_fingerprint
-            == mesh_authoring_fingerprint(current_authoring)
-        ):
-            return active
         if isinstance(active, MeshArtifact):
+            if mesh_inputs_match(active.authoring_document, current_authoring):
+                return active
             _clear_bound_mesh_artifact()
         assets = _build_explicit_mesh_assets()
         domain = (assets or {}).get("fem_domain_mesh_asset")
@@ -8258,6 +9305,23 @@ class StudyMeshHandle:
         )
         return saved
 
+    @staticmethod
+    def _load_archive(path: str | Path, authoring: Mapping[str, object], expected_sha256: str | None = None):
+        from fullmag.meshing.persistence import load_mesh_artifact
+
+        # A shell may reuse only a generated native archive. Pin the exact
+        # audited bytes for subsequent lowering even on the first local load.
+        shell = bool(_curved_mesh_owners())
+        artifact = load_mesh_artifact(
+            path, expected_authoring_document=authoring, expected_sha256=expected_sha256,
+            _include_source_sha256=shell or expected_sha256 is not None,
+        )
+        if shell:
+            from fullmag.meshing._shell_archive import validate_shell_result
+
+            validate_shell_result(artifact)
+        return artifact
+
     def load(
         self,
         path: str | Path,
@@ -8265,8 +9329,6 @@ class StudyMeshHandle:
         expected_sha256: str | None = None,
         build_requested: bool | None = None,
     ) -> MeshPersistenceResult:
-        from fullmag.meshing.persistence import load_mesh_artifact
-
         if build_requested is not None:
             if not isinstance(build_requested, bool):
                 raise TypeError("build_requested must be a bool when provided")
@@ -8277,19 +9339,10 @@ class StudyMeshHandle:
             expected_authoring_document = _current_mesh_authoring_document()
         finally:
             _state._default_mesh_spec.build_requested = previous_build_requested
-        artifact = load_mesh_artifact(
-            path,
-            expected_authoring_document=expected_authoring_document,
-            expected_sha256=expected_sha256,
-            _include_source_sha256=expected_sha256 is not None,
-        )
+        artifact = self._load_archive(path, expected_authoring_document, expected_sha256)
         if build_requested is not None:
             _state._default_mesh_spec.build_requested = build_requested
-        _bind_mesh_artifact(
-            artifact,
-            Path(path),
-            canonical_scene_reference=expected_sha256 is not None,
-        )
+        _bind_mesh_artifact(artifact, Path(path))
         return MeshPersistenceResult(
             action="loaded",
             path=Path(path),
@@ -8301,19 +9354,13 @@ class StudyMeshHandle:
         self,
         path: str | Path,
     ) -> MeshPersistenceResult:
-        from fullmag.meshing.persistence import (
-            MeshConfigurationMismatch,
-            load_mesh_artifact,
-        )
+        from fullmag.meshing.persistence import MeshConfigurationMismatch
 
         target = Path(path)
         differences: tuple[str, ...] = ()
         if target.exists():
             try:
-                artifact = load_mesh_artifact(
-                    target,
-                    expected_authoring_document=_current_mesh_authoring_document(),
-                )
+                artifact = self._load_archive(target, _current_mesh_authoring_document())
             except MeshConfigurationMismatch as exc:
                 differences = exc.differences
                 _clear_bound_mesh_artifact()
@@ -8326,7 +9373,7 @@ class StudyMeshHandle:
                     authoring_fingerprint=artifact.authoring_fingerprint,
                 )
         self.save(target)
-        artifact = load_mesh_artifact(target)
+        artifact = self._load_archive(target, _current_mesh_authoring_document())
         _bind_mesh_artifact(artifact, target)
         return MeshPersistenceResult(
             action="saved",
@@ -8367,6 +9414,8 @@ class StudyMeshHandle:
             mesh_authoring_fingerprint,
         )
 
+        if _curved_mesh_owners():
+            raise ValueError("woodpile_shell cannot be combined with a mesh import")
         source = Path(path)
         importer = (
             import_comsol_mesh
@@ -8437,6 +9486,10 @@ class StudyCouplingsHandle:
         target: object,
         *,
         J1: float,
+        execution: str | None = None,
+        spacer: str | None = None,
+        spacer_material: str | None = None,
+        spacer_thickness_m: float | None = None,
         coupling_id: str | None = None,
         enabled: bool = True,
         capability_policy: str = "require_runtime",
@@ -8445,6 +9498,10 @@ class StudyCouplingsHandle:
             source,
             target,
             J1=J1,
+            execution=execution,
+            spacer=spacer,
+            spacer_material=spacer_material,
+            spacer_thickness_m=spacer_thickness_m,
             coupling_id=coupling_id,
             enabled=enabled,
             capability_policy=capability_policy,
@@ -8456,9 +9513,14 @@ class StudyCouplingsHandle:
         source: object,
         target: object,
         *,
-        J1: float,
+        J1: float | None = None,
         J2: float | None = None,
+        law: dict[str, object] | None = None,
         surface_selector: object | None = None,
+        spacer: str | None = None,
+        spacer_material: str | None = None,
+        spacer_thickness_m: float | None = None,
+        spacer_thickness_map: dict[str, object] | None = None,
         coupling_id: str | None = None,
         enabled: bool = True,
         capability_policy: str = "require_runtime",
@@ -8468,7 +9530,12 @@ class StudyCouplingsHandle:
             target,
             J1=J1,
             J2=J2,
+            law=law,
             surface_selector=surface_selector,
+            spacer=spacer,
+            spacer_material=spacer_material,
+            spacer_thickness_m=spacer_thickness_m,
+            spacer_thickness_map=spacer_thickness_map,
             coupling_id=coupling_id,
             enabled=enabled,
             capability_policy=capability_policy,
@@ -8794,7 +9861,11 @@ class StudyBuilder:
         self.mechanical_interfaces = StudyMechanicalInterfaceRegistry()
         self.add_simpleantenna = StudySimpleAntennaFactory()
         self.terms = StudyEnergyTermRegistry()
-        self.monitors = StudyMonitorRegistry(_state._planar_monitors)
+        self.monitors = StudyMonitorRegistry(
+            _state._planar_monitors,
+            texture_storage=_state._texture_monitors,
+            texture_registrar=_register_study_texture_monitor,
+        )
         self.universe = StudyUniverseHandle(self)
         self.airbox = StudyAirboxHandle(self)
         self.objects = StudyObjectsHandle(self)
@@ -9012,7 +10083,7 @@ class StudyBuilder:
             raise ValueError(f"conflicting antenna projection id {projection.id!r}")
         if any(item.id == drive.id for item in _state._solved_antenna_drives):
             raise ValueError(f"duplicate solved antenna drive id {drive.id!r}")
-        if any(
+        if drive.id in _state._used_pipeline_node_ids or any(
             stage.stage_id == drive.id
             for stage in _state._declared_stages
             if stage.stage_id is not None
@@ -9022,7 +10093,7 @@ class StudyBuilder:
         if existing_projection is None:
             _state._antenna_target_projections.append(projection)
         _state._solved_antenna_drives.append(drive)
-        _state._declared_stages.append(
+        _commit_pipeline_stage(
             CapturedStage(
                 problem=problem_before_action,
                 entrypoint_kind="flat_add_solved_antenna_drive",
@@ -9068,7 +10139,7 @@ class StudyBuilder:
             raise ValueError("antenna spectrum request must reference an H_ant_basis solve output")
         if request.port_mode_id is not None and request.port_mode_id not in solve.port_mode_ids:
             raise ValueError("antenna spectrum request port_mode_id is not in its solve stage")
-        if any(
+        if request.id in _state._used_pipeline_node_ids or any(
             stage.stage_id == request.id
             for stage in _state._declared_stages
             if stage.stage_id is not None
@@ -9076,7 +10147,7 @@ class StudyBuilder:
             raise ValueError(f"duplicate stage_id {request.id!r}")
         problem_before_action = _build_problem()
         _state._antenna_spectrum_requests.append(request)
-        _state._declared_stages.append(
+        _commit_pipeline_stage(
             CapturedStage(
                 problem=problem_before_action,
                 entrypoint_kind="flat_antenna_source_spectrum",
@@ -9268,6 +10339,42 @@ class StudyBuilder:
         _state._extra_runtime_metadata["output_storage"] = output_storage.to_ir()
         return self
 
+    def fem_geometry_order(
+        self,
+        order: Annotated[
+            Literal["auto", "linear", "quadratic"], ParamMeta(scene_field="fem_geometry_order")
+        ],
+    ) -> "StudyBuilder":
+        """Choose the coordinate map for every FEM domain, including air.
+
+        Args:
+            order: Use auto to inspect CAD, linear for chords or quadratic for a required curved map.
+        """
+        fem_geometry_order(order)
+        return self
+
+    def fem_magnetization_order(
+        self, order: Annotated[Literal[1, 2], ParamMeta(scene_field="fem_magnetization_order")]
+    ) -> "StudyBuilder":
+        """Select P1 linear or P2 quadratic magnetization on the entire FEM study.
+
+        Args:
+            order: Magnetization order, 1 for linear or 2 for quadratic. Geometry and potential stay unchanged.
+        """
+        fem_magnetization_order(order)
+        return self
+
+    def fem_p2_formulation(
+        self, formulation: Annotated[FemP2Formulation, ParamMeta(scene_field="fem_p2_formulation")]
+    ) -> "StudyBuilder":
+        """Choose the formulation for all quadratic FEM magnetization stages.
+
+        Args:
+            formulation: Standard lumped Bernstein or consistent Lagrange with unit nodal values.
+        """
+        fem_p2_formulation(formulation)
+        return self
+
     def fem_bb_preconditioner(self, policy: str) -> "StudyBuilder":
         """Select the GPU projected-gradient BB direction for this study."""
         fem_bb_preconditioner(policy)
@@ -9283,6 +10390,7 @@ class StudyBuilder:
         max_iterations: int = 500,
         print_level: int = 0,
         gpu_strategy: str = "auto",
+        newton_workspace_bytes: int | None = None,
     ) -> "StudyBuilder":
         fem_demag_solver(
             solver=solver,
@@ -9292,6 +10400,7 @@ class StudyBuilder:
             max_iterations=max_iterations,
             print_level=print_level,
             gpu_strategy=gpu_strategy,
+            newton_workspace_bytes=newton_workspace_bytes,
         )
         return self
 
@@ -9628,6 +10737,7 @@ class StudyBuilder:
 
     def to_problem(self, *, stage_index: int | None = None) -> Problem:
         """Materialize the current study world (or one declared stage) as a Problem."""
+        _validate_all_texture_monitors_bound()
         if stage_index is not None:
             if stage_index < 0 or stage_index >= len(_state._declared_stages):
                 raise IndexError(
@@ -9688,15 +10798,122 @@ class StudyBuilder:
 
     def b_ext(
         self,
-        magnitude: Annotated[float, ParamMeta(unit="T", control="scientific_number", group="representation", scene_field="external_field")],
-        by: Annotated[float | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
-        bz: Annotated[float | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
+        magnitude: Annotated[
+            float | SweepParamRef,
+            ParamMeta(unit="T", control="scientific_number", group="representation", scene_field="external_field"),
+        ],
+        by: Annotated[float | SweepParamRef | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
+        bz: Annotated[float | SweepParamRef | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
         *,
-        theta: Annotated[float | None, ParamMeta(unit="deg", group="representation")] = None,
-        phi: Annotated[float | None, ParamMeta(unit="deg", group="representation")] = None,
+        theta: Annotated[float | SweepParamRef | None, ParamMeta(unit="deg", group="representation")] = None,
+        phi: Annotated[float | SweepParamRef | None, ParamMeta(unit="deg", group="representation")] = None,
+        stage_id: str | None = None,
     ) -> "StudyBuilder":
-        b_ext(magnitude, by, bz, theta=theta, phi=phi)
+        b_ext(magnitude, by, bz, theta=theta, phi=phi, stage_id=stage_id)
         return self
+
+    def h_ext(
+        self,
+        hx: float | SweepParamRef,
+        hy: float | SweepParamRef | None = None,
+        hz: float | SweepParamRef | None = None,
+        *,
+        theta_rad: float | SweepParamRef | None = None,
+        phi_rad: float | SweepParamRef | None = None,
+        stage_id: str | None = None,
+    ) -> "StudyBuilder":
+        h_ext(
+            hx,
+            hy,
+            hz,
+            theta_rad=theta_rad,
+            phi_rad=phi_rad,
+            stage_id=stage_id,
+        )
+        return self
+
+    def sweep(
+        self,
+        name: str | None = None,
+        *,
+        axes: Sequence[SweepAxis],
+        combinator: str = "product",
+        state_policy: str | SweepStatePolicy = "independent",
+        field_retention: FieldRetention | None = None,
+        adaptive_bisection: AdaptiveBisectionPolicy | None = None,
+        compute_routing: SweepComputeRouting | None = None,
+        label: str | None = None,
+        enabled: bool = True,
+        notes: str | None = None,
+        source: str | None = "script_imported",
+        invalidation_scope: str | None = None,
+    ) -> _SweepContextManager:
+        """Declare a structured parametric study loop (``study_pipeline.v3``)."""
+        if isinstance(axes, (str, bytes, bytearray)) or not isinstance(axes, Sequence):
+            raise TypeError("study.sweep(...) axes must be a non-empty sequence of SweepAxis")
+        axis_list = list(axes)
+        if not axis_list:
+            raise ValueError("study.sweep(...) requires at least one SweepAxis")
+        if any(not isinstance(axis, SweepAxis) for axis in axis_list):
+            raise TypeError("study.sweep(...) axes must contain SweepAxis instances only")
+
+        if name is not None:
+            sweep_id = require_non_empty(name, "name")
+        else:
+            existing = _state._used_pipeline_node_ids | {
+                stage.stage_id for stage in _state._declared_stages if stage.stage_id
+            }
+            index = 1
+            while f"sweep_{index}" in existing:
+                index += 1
+            sweep_id = f"sweep_{index}"
+
+        from fullmag.model.sweep import _validate_sweep_axis_combination
+
+        _validate_sweep_axis_combination(sweep_id, axis_list, combinator)
+        resolved_policy = SweepStatePolicy.coerce(state_policy)
+        resolved_retention = (
+            FieldRetention.all()
+            if field_retention is None
+            else (
+                field_retention
+                if isinstance(field_retention, FieldRetention)
+                else FieldRetention.from_ir(field_retention)  # type: ignore[arg-type]
+            )
+        )
+        resolved_bisection = (
+            None
+            if adaptive_bisection is None
+            else (
+                adaptive_bisection
+                if isinstance(adaptive_bisection, AdaptiveBisectionPolicy)
+                else AdaptiveBisectionPolicy.from_ir(adaptive_bisection)  # type: ignore[arg-type]
+            )
+        )
+        resolved_routing = (
+            None
+            if compute_routing is None
+            else (
+                compute_routing
+                if isinstance(compute_routing, SweepComputeRouting)
+                else SweepComputeRouting.from_ir(compute_routing)  # type: ignore[arg-type]
+            )
+        )
+        resolved_label = label if label is not None else sweep_id
+        return _SweepContextManager(
+            sweep_id=sweep_id,
+            label=resolved_label,
+            axes=axis_list,
+            combinator=combinator,
+            state_policy=resolved_policy,
+            field_retention=resolved_retention,
+            adaptive_bisection=resolved_bisection,
+            compute_routing=resolved_routing,
+            invalidation_scope=invalidation_scope,
+            enabled=enabled,
+            notes=notes,
+            source=source,
+        )
 
     def save(
         self,
@@ -9964,7 +11181,7 @@ class StudyBuilder:
         tolA: object = _RELAX_UNSET,
         tolT: object = _RELAX_UNSET,
         max_steps: object = _RELAX_UNSET,
-        algorithm: str = "llg_overdamped",
+        algorithm: str = _DEFAULT_RELAX_ALGORITHM,
         energy_tolerance: object = _RELAX_UNSET,
         max_relaxation_time_s: object = _RELAX_UNSET,
         max_pseudotime_s: object = _RELAX_UNSET,
@@ -10036,6 +11253,7 @@ class StudyBuilder:
         k_vector: tuple[float, float, float] | None = None,
         k_sampling: object | None = None,
         bias_field_sweep: BiasFieldSweep | None = None,
+        mode_tracking: ModeTracking | ParametricModeTracking | None = None,
         bc: str = "free",
         magnetostatic_bc: str = "open",
         include_mechanics: bool | None = None,
@@ -10057,6 +11275,7 @@ class StudyBuilder:
             k_vector=k_vector,
             k_sampling=k_sampling,
             bias_field_sweep=bias_field_sweep,
+            mode_tracking=mode_tracking,
             bc=bc,
             magnetostatic_bc=magnetostatic_bc,
             include_mechanics=include_mechanics,
@@ -10080,6 +11299,7 @@ class StudyBuilder:
         magnetostatic_bc: str = "open",
         solver_method: str | None = None,
         solver_preconditioner: str | None = None,
+        solver_preconditioner_workspace_bytes: int | None = None,
         solver_rtol: float | None = None,
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
@@ -10102,6 +11322,7 @@ class StudyBuilder:
             magnetostatic_bc=magnetostatic_bc,
             solver_method=solver_method,
             solver_preconditioner=solver_preconditioner,
+            solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
             solver_rtol=solver_rtol,
             solver_max_iterations=solver_max_iterations,
             solver_restart_iterations=solver_restart_iterations,
@@ -10123,13 +11344,14 @@ def frequency_response(
     equilibrium_source: str = "provided",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
-    damping_policy: str = "ignore",
+    damping_policy: str = "include",
     k_vector: tuple[float, float, float] | None = None,
     k_sampling: object | None = None,
     bc: str | dict[str, object] = "free",
     magnetostatic_bc: str = "open",
     solver_method: str | None = None,
     solver_preconditioner: str | None = None,
+    solver_preconditioner_workspace_bytes: int | None = None,
     solver_rtol: float | None = None,
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
@@ -10141,6 +11363,7 @@ def frequency_response(
     solver_policy = _frequency_response_solver_policy(
         solver_method=solver_method,
         solver_preconditioner=solver_preconditioner,
+        solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         solver_rtol=solver_rtol,
         solver_max_iterations=solver_max_iterations,
         solver_restart_iterations=solver_restart_iterations,
@@ -10487,6 +11710,67 @@ def parallel_execution(
     return resolved
 
 
+def fem_geometry_order(
+    order: Annotated[
+        Literal["auto", "linear", "quadratic"], ParamMeta(scene_field="fem_geometry_order")
+    ],
+) -> None:
+    """Choose one geometry order for all FEM materials independently of field order.
+
+    Args:
+        order: Use auto to inspect CAD, linear for chords or quadratic for a required curved map.
+    """
+    selected = validate_fem_geometry_order(order)
+    if selected != _state._fem_geometry_order and (
+        _state._declared_stages or _capture_binding.current().stages
+    ):
+        raise ValueError("Set fem_geometry_order before adding stages to the study")
+    _state._fem_geometry_order = selected
+
+
+def fem_magnetization_order(
+    order: Annotated[Literal[1, 2], ParamMeta(scene_field="fem_magnetization_order")],
+) -> None:
+    """Choose the global FEM magnetization basis, independently of mesh and potential.
+
+    The default is linear P1. Quadratic P2 requires FEM CPU double precision,
+    Tet4 connectivity, one uniform magnet, exchange, Zeeman and Poisson
+    demagnetization for PG-BB relaxation and driven frequency response.
+    Curved geometry requires separate operator support.
+
+    Args:
+        order: Magnetization order, 1 for linear or 2 for quadratic. Geometry and potential stay unchanged.
+    """
+    selected = validate_fem_magnetization_order(order)
+    if selected != _state._fem_magnetization_order and (
+        _state._declared_stages or _capture_binding.current().stages
+    ):
+        raise ValueError("Set fem_magnetization_order before adding stages to the study")
+    _state._fem_magnetization_order = selected
+
+
+def fem_p2_formulation(
+    formulation: Annotated[FemP2Formulation, ParamMeta(scene_field="fem_p2_formulation")],
+) -> None:
+    """Choose the P2 mass formulation before adding any stages.
+
+    Set fem_magnetization_order(2) independently. The default is bernstein_lumped.
+    lagrange_consistent selects tangent Newton equilibrium and a refined
+    FP32 direct RF solve on FEM CPU with double precision. The default torque
+    tolerance is 0.001 A/m. Use one uniform RF drive with zero phase and a
+    preceding relaxation (equilibrium_source="relax").
+
+    Args:
+        formulation: bernstein_lumped or lagrange_consistent.
+    """
+    selected = validate_fem_p2_formulation(formulation)
+    if selected != _state._fem_p2_formulation and (
+        _state._declared_stages or _capture_binding.current().stages
+    ):
+        raise ValueError("Set fem_p2_formulation before adding stages to the study")
+    _state._fem_p2_formulation = selected
+
+
 def fem_bb_preconditioner(policy: str) -> str:
     """Set an explicit per-run GPU BB policy: auto, none, or exchange_mass."""
     if not isinstance(policy, str) or policy not in ("auto", "none", "exchange_mass"):
@@ -10504,6 +11788,7 @@ def fem_demag_solver(
     max_iterations: int = 500,
     print_level: int = 0,
     gpu_strategy: str = "auto",
+    newton_workspace_bytes: int | None = None,
 ) -> FemLinearSolverPolicy:
     """Set the native FEM demag/Poisson linear-solver policy."""
     policy = FemLinearSolverPolicy(
@@ -10514,6 +11799,7 @@ def fem_demag_solver(
         max_iterations=max_iterations,
         print_level=print_level,
         gpu_strategy=gpu_strategy,
+        newton_workspace_bytes=newton_workspace_bytes,
     )
     _state._fem_demag_solver_policy = policy
     return policy
@@ -10920,6 +12206,8 @@ def domain_mesh(
         splits. These markers must already exist in the mesh element marker
         array; Fullmag does not synthesize conformal region markers from shapes.
     """
+    if _curved_mesh_owners():
+        raise ValueError("woodpile_shell cannot be combined with a domain mesh source")
     rendered_source = _canonical_mesh_source_path(source, label="domain_mesh")
     # Physical eligibility is checked on the complete Problem, after all
     # objects/stages are declared. A pure observation mesh has no magnetic map.
@@ -11257,6 +12545,28 @@ def _collect_flat_geometries() -> list[object]:
 
 def _resolve_flat_fem_hint() -> FEM | None:
     s = _state
+    if s._fem_geometry_order is not None:
+        backend, _ = _parallel_execution_lane(s._extra_runtime_metadata, s._backend, s._device)
+        if backend != "fem":
+            raise ValueError("fem_geometry_order requires an explicit FEM backend")
+        if any(owner._mesh_spec.order not in (None, 1)
+               for owner in [*s._magnets, *s._auxiliary_mesh_owners.values()]):
+            raise ValueError("fem_geometry_order requires Tet4 connectivity (order=1)")
+    if (s._fem_demag_solver_policy is not None
+            and s._fem_demag_solver_policy.newton_workspace_bytes is not None
+            and s._fem_p2_formulation != "lagrange_consistent"):
+        raise ValueError("newton_workspace_bytes requires lagrange_consistent")
+    if s._fem_p2_formulation is not None and s._fem_magnetization_order != 2:
+        raise ValueError("fem_p2_formulation requires fem_magnetization_order(2)")
+    if s._fem_magnetization_order is not None:
+        backend, _ = _parallel_execution_lane(s._extra_runtime_metadata, s._backend, s._device)
+        if backend != "fem":
+            raise ValueError("fem_magnetization_order requires an explicit FEM backend")
+        if any(
+            owner._mesh_spec.order not in (None, 1)
+            for owner in [*s._magnets, *s._auxiliary_mesh_owners.values()]
+        ):
+            raise ValueError("fem_magnetization_order requires Tet4 connectivity (order=1) on every object")
 
     def _mesh_api_explicitly_declared() -> bool:
         if s._domain_mesh_source is not None:
@@ -11277,7 +12587,10 @@ def _resolve_flat_fem_hint() -> FEM | None:
                 return True
         return False
 
-    fem_backend_requested = s._backend in {"fem", "hybrid"}
+    fem_backend_requested = (
+        s._backend in {"fem", "hybrid"}
+        or s._fem_magnetization_order is not None or s._fem_geometry_order is not None
+    )
     explicit_mesh_api = _mesh_api_explicitly_declared()
     if s._backend == "fdm" and (
         s._domain_mesh_source is None
@@ -11364,10 +12677,12 @@ def _resolve_flat_fem_hint() -> FEM | None:
                     "Use one shared order/source for all geometries in this script."
                 )
 
-    generated_shared_domain = (
+    # Binding a verified artifact changes the source of the realized mesh,
+    # but must preserve the authored airbox and object sizing rules.
+    shared_domain_sizing = (
         study_surface
         and s._study_universe is not None
-        and not explicit_domain_mesh
+        and (not explicit_domain_mesh or s._active_mesh_artifact is not None)
         and shared_source is None
     )
 
@@ -11385,8 +12700,8 @@ def _resolve_flat_fem_hint() -> FEM | None:
 
     resolved_hmax = shared_hmax
     resolved_fem_hint_hmax: float | str | None = None
-    if generated_shared_domain:
-        strict_domain_requirements = build_requested
+    if shared_domain_sizing:
+        strict_domain_requirements = build_requested and not explicit_domain_mesh
         airbox_hmax = s._study_universe.airbox_hmax
         resolved_hmax = _resolve_object_base_hmax()
         if default_spec.hmax is not None and airbox_hmax is not None:
@@ -11471,7 +12786,10 @@ def _resolve_flat_fem_hint() -> FEM | None:
             resolved_fem_hint_hmax = _estimate_auto_hmax()
 
     return FEM(
-        order=shared_order or 1,
+        order=shared_order if shared_order is not None else 1,
+        magnetization_order=s._fem_magnetization_order,
+        p2_formulation=s._fem_p2_formulation,
+        geometry_order=s._fem_geometry_order,
         hmax=resolved_fem_hint_hmax if resolved_fem_hint_hmax is not None else resolved_hmax,
         mesh=shared_source,
         demag_solver_policy=s._fem_demag_solver_policy,
@@ -11480,10 +12798,14 @@ def _resolve_flat_fem_hint() -> FEM | None:
 
 
 def _mesh_spec_declares_override(spec: _MeshSpecState) -> bool:
-    return spec.is_configured()
+    # In the flat DSL, neutral values have never selected the shared FEM mesh.
+    # The study DSL preserves them as explicit per-object policy overrides.
+    return spec.is_configured(preserve_neutral=_state._api_surface == "study")
 
 
-def _mesh_spec_to_metadata(spec: _MeshSpecState) -> dict[str, object]:
+def _mesh_spec_to_metadata(
+    spec: _MeshSpecState, *, preserve_neutral: bool = False,
+) -> dict[str, object]:
     _validate_layered_mesh_spec(
         spec,
         context="mesh",
@@ -11512,20 +12834,20 @@ def _mesh_spec_to_metadata(spec: _MeshSpecState) -> dict[str, object]:
         payload["algorithm_3d"] = spec.algorithm_3d
     if spec.optimize_method is not None:
         payload["optimize"] = spec.optimize_method
-    if spec.optimize_iterations != 1:
+    if spec.optimize_iterations is not None and spec.optimize_iterations != 1:
         payload["optimize_iterations"] = spec.optimize_iterations
-    if spec.smoothing_steps != 1:
+    if spec.smoothing_steps is not None and spec.smoothing_steps != 1:
         payload["smoothing_steps"] = spec.smoothing_steps
-    if not math.isclose(spec.size_factor, 1.0):
+    if spec.size_factor is not None and not math.isclose(spec.size_factor, 1.0):
         payload["size_factor"] = spec.size_factor
-    if spec.size_from_curvature != 0:
+    if spec.size_from_curvature is not None and spec.size_from_curvature != 0:
         payload["size_from_curvature"] = spec.size_from_curvature
     if spec.curvature_factor is not None:
         payload["curvature_factor"] = spec.curvature_factor
     if spec.growth_rate is not None:
         payload["growth_rate"] = spec.growth_rate
         payload["maximum_element_growth_rate"] = spec.growth_rate
-    if spec.narrow_regions != 0:
+    if spec.narrow_regions is not None and spec.narrow_regions != 0:
         payload["narrow_regions"] = spec.narrow_regions
     if spec.narrow_region_resolution is not None:
         payload["narrow_region_resolution"] = spec.narrow_region_resolution
@@ -11603,24 +12925,48 @@ def _mesh_spec_to_metadata(spec: _MeshSpecState) -> dict[str, object]:
         payload["periodic_pair_ids"] = list(spec.periodic_pair_ids)
     if spec.operations:
         payload["operations"] = [
-            {"kind": operation.kind, "params": dict(operation.params)}
+            {"kind": operation.kind, "params": copy.deepcopy(operation.params)}
             for operation in spec.operations
         ]
+    if preserve_neutral:
+        for name, default in _NEUTRAL_OBJECT_MESH_CONTROLS.items():
+            value = getattr(spec, name)
+            if _is_default_mesh_control(value, default):
+                payload[name] = default
+            elif value is not None:
+                payload[name] = value
     return payload
 
 
+def _curved_mesh_owners() -> dict[MagnetHandle, dict[str, str]]:
+    """Keep the same ownership in the workflow and the mesh archive fingerprint."""
+    return {
+        handle: {
+            "geometry": handle._resolved_geometry().geometry_name,
+            "object_id": handle.object_id or handle._name,
+        }
+        for handle in _state._magnets
+        if any(op.kind in CURVED_OPERATIONS for op in handle._mesh_spec.operations)
+    }
+
+
 def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
-    configured_handles = [handle for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()] if handle._mesh_spec.is_configured()]
+    owners = [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
+    configured_handles = [handle for handle in owners if _mesh_spec_declares_override(handle._mesh_spec)]
+    study_surface = _state._api_surface == "study"
     explicit_domain_mesh = _state._domain_mesh_source is not None
     frozen_magnetic_submesh = _state._frozen_magnetic_submesh_source is not None
+    curved_owners = _curved_mesh_owners()
+    if curved_owners and _state._backend == "fdm":
+        raise ValueError("curved mesh operations require FEM")
     operations = []
-    for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()]:
+    for handle in owners:
         for operation in handle._mesh_spec.operations:
             operations.append(
                 {
-                    "geometry": handle._name,
+                    **curved_owners.get(handle, {"geometry": handle._name}),
                     "kind": operation.kind,
-                    "params": dict(operation.params),
+                    "params": copy.deepcopy(operation.params),
                 }
             )
     if _state._default_mesh_spec.operations:
@@ -11658,7 +13004,7 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
     fem_hint = _resolve_flat_fem_hint()
 
     # Collect MeshOptions from specs
-    if _state._api_surface == "study":
+    if study_surface:
         primary_spec = _state._default_mesh_spec
     else:
         all_specs = configured_handles + [_state._default_mesh_spec] if not configured_handles else configured_handles
@@ -11681,20 +13027,20 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
         mesh_options["size_preset"] = primary_spec.size_preset
     if primary_spec.optimize_method is not None:
         mesh_options["optimize"] = primary_spec.optimize_method
-    if primary_spec.optimize_iterations != 1:
+    if primary_spec.optimize_iterations is not None and primary_spec.optimize_iterations != 1:
         mesh_options["optimize_iterations"] = primary_spec.optimize_iterations
-    if primary_spec.smoothing_steps != 1:
+    if primary_spec.smoothing_steps is not None and primary_spec.smoothing_steps != 1:
         mesh_options["smoothing_steps"] = primary_spec.smoothing_steps
-    if primary_spec.size_factor != 1.0:
+    if primary_spec.size_factor is not None and primary_spec.size_factor != 1.0:
         mesh_options["size_factor"] = primary_spec.size_factor
-    if primary_spec.size_from_curvature > 0:
+    if primary_spec.size_from_curvature is not None and primary_spec.size_from_curvature > 0:
         mesh_options["size_from_curvature"] = primary_spec.size_from_curvature
     if primary_spec.curvature_factor is not None:
         mesh_options["curvature_factor"] = primary_spec.curvature_factor
     if primary_spec.growth_rate is not None:
         mesh_options["growth_rate"] = primary_spec.growth_rate
         mesh_options["maximum_element_growth_rate"] = primary_spec.growth_rate
-    if primary_spec.narrow_regions > 0:
+    if primary_spec.narrow_regions is not None and primary_spec.narrow_regions > 0:
         mesh_options["narrow_regions"] = primary_spec.narrow_regions
     if primary_spec.narrow_region_resolution is not None:
         mesh_options["narrow_region_resolution"] = primary_spec.narrow_region_resolution
@@ -11750,6 +13096,11 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
         ]
 
     per_geometry = []
+    has_local_rules = any(
+        f["kind"] == "LocalRule" for candidate in configured_handles for f in candidate._mesh_spec.size_fields
+    )
+    if has_local_rules and _state._backend == "fdm":
+        raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
     for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()]:
         entry = {
             "geometry": (handle._resolved_geometry().geometry_name
@@ -11758,7 +13109,13 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
                          else handle._name),
             "mode": "custom" if _mesh_spec_declares_override(handle._mesh_spec) else "inherit",
         }
-        entry.update(_mesh_spec_to_metadata(handle._mesh_spec))
+        entry.update(_mesh_spec_to_metadata(handle._mesh_spec, preserve_neutral=study_surface))
+        if handle in curved_owners:
+            entry.update(curved_owners[handle])
+        if has_local_rules:
+            entry["object_id"] = (getattr(handle, "_object_id", None)
+                                  or _state._auxiliary_geometry_object_ids.get(handle._name)
+                                  or handle._name)
         per_geometry.append(entry)
 
     mesh_workflow = {
@@ -11769,7 +13126,7 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
             if (_state._study_universe is not None or explicit_domain_mesh or frozen_magnetic_submesh)
             else "mesh"
         ),
-        "fem": fem_hint.to_ir() if fem_hint is not None else None,
+        "fem": fem_hint.to_mesh_ir() if fem_hint is not None else None,
         "operations": operations,
         "mesh_options": mesh_options if mesh_options else None,
         "default_mesh": _mesh_spec_to_metadata(_state._default_mesh_spec),
@@ -11806,6 +13163,24 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
     return mesh_workflow
 
 
+def _archive_object_mesh_metadata(
+    spec: _MeshSpecState, competing_controls: set[str],
+) -> dict[str, object]:
+    modern = _state._api_surface == "study"
+    payload = _mesh_spec_to_metadata(spec, preserve_neutral=modern)
+    if not modern:
+        return payload
+    if not spec.is_configured() or _state._automatic_airbox is not None or _state._automatic_mesh_objects:
+        # Even neutral settings may select a custom policy or suppress automatic sizing.
+        return payload
+    for name, neutral in _NEUTRAL_OBJECT_MESH_CONTROLS.items():
+        if name not in competing_controls and _is_default_mesh_control(payload.get(name), neutral):
+            # Archives written before explicit neutral controls omitted this key.
+            # With no competing value, Gmsh uses the same fallback.
+            del payload[name]
+    return payload
+
+
 def _current_mesh_authoring_document() -> dict[str, object]:
     geometries = _collect_flat_geometries()
     geometry_payloads: list[dict[str, object]] = []
@@ -11836,11 +13211,21 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         and not any(handle._mesh_spec.is_configured() for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()])
     ):
         fem_hint = None
-    fem_payload = fem_hint.to_ir() if fem_hint is not None else None
+    fem_payload = fem_hint.to_mesh_ir() if fem_hint is not None else None
     if isinstance(fem_payload, dict):
         fem_payload.pop("mesh", None)
         # The relaxation direction changes neither mesh authoring nor topology.
         fem_payload.pop("gpu_bb_preconditioner", None)
+    owners = [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
+    mesh_specs = [_state._default_mesh_spec, *(owner._mesh_spec for owner in owners)]
+    curved_owners = _curved_mesh_owners()
+    competing_controls = {
+        name for name, neutral in _NEUTRAL_OBJECT_MESH_CONTROLS.items()
+        if any(
+            (value := getattr(spec, name)) is not None and not _is_default_mesh_control(value, neutral)
+            for spec in mesh_specs
+        )
+    }
     return {
         "geometries": geometry_payloads,
         "fem": fem_payload,
@@ -11850,10 +13235,10 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         "default_mesh": _mesh_spec_to_metadata(_state._default_mesh_spec),
         "per_geometry_mesh": [
             {
-                "geometry": handle._name,
-                "mesh": _mesh_spec_to_metadata(handle._mesh_spec),
+                **curved_owners.get(handle, {"geometry": handle._name}),
+                "mesh": _archive_object_mesh_metadata(handle._mesh_spec, competing_controls),
             }
-            for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
+            for handle in owners
         ],
         "periodic_boundary_conditions": (
             _state._pbc.to_ir() if _state._pbc is not None else None
@@ -11882,8 +13267,6 @@ def _boundary_semantic_map(mesh: object) -> dict[str, int]:
 def _bind_mesh_artifact(
     artifact: object,
     source: Path,
-    *,
-    canonical_scene_reference: bool = False,
 ) -> None:
     source_path = source.expanduser()
     _state._active_mesh_artifact = artifact
@@ -11901,8 +13284,7 @@ def _bind_mesh_artifact(
     }
     source_sha256 = getattr(artifact, "source_sha256", None)
     if (
-        canonical_scene_reference
-        and source_path.suffix == ".fullmag-mesh"
+        source_path.suffix == ".fullmag-mesh"
         and isinstance(source_sha256, str)
         and _is_sha256_hex(source_sha256)
     ):
@@ -11939,9 +13321,17 @@ def _build_explicit_mesh_assets(
     *,
     _include_mesh_ir: bool = True,
 ) -> dict[str, Any] | None:
-    from fullmag.meshing.persistence import MeshArtifact, mesh_authoring_fingerprint
+    from fullmag.meshing.persistence import MeshArtifact, mesh_authoring_fingerprint, mesh_inputs_match
 
     active = _state._active_mesh_artifact
+    if isinstance(active, MeshArtifact) and not mesh_inputs_match(
+        active.authoring_document, _current_mesh_authoring_document()
+    ):
+        # A second Build after an edit must not reuse a stale in-memory result.
+        # Keep imported sources pinned so a mismatch cannot regenerate them.
+        if _state._domain_mesh_source is not None:
+            raise ValueError("Mesh authoring changed after import. Load a matching mesh before Build.")
+        _state._active_mesh_artifact = active = None
     if isinstance(active, MeshArtifact):
         domain_asset: dict[str, object] = {
             "mesh_source": str(_state._domain_mesh_source) if _state._domain_mesh_source else None,
@@ -12566,15 +13956,28 @@ def solver(
 # External fields
 # ---------------------------------------------------------------------------
 
+def _require_finite_field_scalar(raw_val: object, context: str) -> float:
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+        raise TypeError(f"{context} must be a real number, got {type(raw_val).__name__}")
+    val = float(raw_val)
+    if not math.isfinite(val):
+        raise ValueError(f"{context} must be finite, got {raw_val!r}")
+    return val
+
+
 def b_ext(
-    magnitude: Annotated[float, ParamMeta(unit="T", control="scientific_number", group="representation", scene_field="external_field")],
-    by: Annotated[float | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
-    bz: Annotated[float | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
+    magnitude: Annotated[
+        float | SweepParamRef,
+        ParamMeta(unit="T", control="scientific_number", group="representation", scene_field="external_field"),
+    ],
+    by: Annotated[float | SweepParamRef | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
+    bz: Annotated[float | SweepParamRef | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
     *,
-    theta: Annotated[float | None, ParamMeta(unit="deg", group="representation")] = None,
-    phi: Annotated[float | None, ParamMeta(unit="deg", group="representation")] = None,
+    theta: Annotated[float | SweepParamRef | None, ParamMeta(unit="deg", group="representation")] = None,
+    phi: Annotated[float | SweepParamRef | None, ParamMeta(unit="deg", group="representation")] = None,
+    stage_id: str | None = None,
 ) -> None:
-    """Set uniform external field **B** in Tesla.
+    """Set uniform external field **B** in Tesla (or bind symbolic sweep references inside ``study.sweep``).
 
     Two calling conventions:
 
@@ -12585,23 +13988,328 @@ def b_ext(
     """
     import math
 
+    has_sweep_ref = any(
+        isinstance(arg, SweepParamRef) for arg in (magnitude, by, bz, theta, phi)
+    )
+    if has_sweep_ref and not _state._active_sweep_stack:
+        raise ValueError(
+            "SweepParamRef can only be passed to b_ext() inside a `with study.sweep(...) as sw:` block"
+        )
+
+    if _state._active_sweep_stack:
+        frame = _state._active_sweep_stack[-1]
+        if theta is not None or phi is not None:
+            if by is not None or bz is not None:
+                raise TypeError(
+                    "Cannot mix positional (bx,by,bz) with keyword (theta,phi) arguments"
+                )
+            if isinstance(magnitude, SweepParamRef):
+                if magnitude.si_unit != "A/m":
+                    raise ValueError(
+                        f"b_ext() magnitude axis {magnitude.axis_name!r} must have SI unit 'A/m', "
+                        f"got {magnitude.si_unit!r}"
+                    )
+                _bind_sweep_axis_target_path(magnitude, "interactions.zeeman.field_a_per_m")
+                mag_expr: object = magnitude.token
+                pilot_mag_t = magnitude.pilot_value_si * _MU_0
+            else:
+                pilot_mag_t = _require_finite_field_scalar(magnitude, "b_ext() magnitude")
+                mag_expr = pilot_mag_t / _MU_0
+
+            if isinstance(theta, SweepParamRef):
+                if theta.si_unit != "rad":
+                    raise ValueError(
+                        f"b_ext() theta axis {theta.axis_name!r} must have SI unit 'rad', "
+                        f"got {theta.si_unit!r}"
+                    )
+                _bind_sweep_axis_target_path(theta, "interactions.zeeman.field_a_per_m")
+                theta_expr: object = theta.token
+                pilot_theta_rad = theta.pilot_value_si
+            else:
+                theta_deg = (
+                    _require_finite_field_scalar(theta, "b_ext() theta")
+                    if theta is not None
+                    else 0.0
+                )
+                pilot_theta_rad = math.radians(theta_deg)
+                theta_expr = pilot_theta_rad
+
+            if isinstance(phi, SweepParamRef):
+                if phi.si_unit != "rad":
+                    raise ValueError(
+                        f"b_ext() phi axis {phi.axis_name!r} must have SI unit 'rad', "
+                        f"got {phi.si_unit!r}"
+                    )
+                _bind_sweep_axis_target_path(phi, "interactions.zeeman.field_a_per_m")
+                phi_expr: object = phi.token
+                pilot_phi_rad = phi.pilot_value_si
+            else:
+                phi_deg = (
+                    _require_finite_field_scalar(phi, "b_ext() phi")
+                    if phi is not None
+                    else 0.0
+                )
+                pilot_phi_rad = math.radians(phi_deg)
+                phi_expr = pilot_phi_rad
+
+            pilot_b = (
+                pilot_mag_t * math.sin(pilot_theta_rad) * math.cos(pilot_phi_rad),
+                pilot_mag_t * math.sin(pilot_theta_rad) * math.sin(pilot_phi_rad),
+                pilot_mag_t * math.cos(pilot_theta_rad),
+            )
+            _state._b_ext = pilot_b
+            frame.pilot_field_t = list(pilot_b)
+            node_id = _allocate_pipeline_node_id("set_field", stage_id)
+            frame.children.append(
+                (
+                    "set_field",
+                    node_id,
+                    "Set External Field",
+                    {
+                        "h_ext_spherical_si_expr": {
+                            "magnitude_a_per_m": mag_expr,
+                            "theta_rad": theta_expr,
+                            "phi_rad": phi_expr,
+                        }
+                    },
+                )
+            )
+            return
+
+        if by is None or bz is None:
+            raise TypeError("b_ext() requires either (bx, by, bz) or (magnitude, theta=…, phi=…)")
+        expr_vals: list[object] = []
+        pilot_vals: list[float] = []
+        for idx, raw_val in enumerate((magnitude, by, bz)):
+            if isinstance(raw_val, SweepParamRef):
+                if raw_val.si_unit != "A/m":
+                    raise ValueError(
+                        f"b_ext() component {idx} axis {raw_val.axis_name!r} must have SI unit 'A/m', "
+                        f"got {raw_val.si_unit!r}"
+                    )
+                _bind_sweep_axis_target_path(raw_val, f"interactions.zeeman.field_a_per_m[{idx}]")
+                expr_vals.append(raw_val.token)
+                pilot_vals.append(raw_val.pilot_value_si * _MU_0)
+            else:
+                val_t = _require_finite_field_scalar(raw_val, f"b_ext() component {idx}")
+                expr_vals.append(val_t / _MU_0)
+                pilot_vals.append(val_t)
+        _state._b_ext = (pilot_vals[0], pilot_vals[1], pilot_vals[2])
+        frame.pilot_field_t = list(pilot_vals)
+        node_id = _allocate_pipeline_node_id("set_field", stage_id)
+        frame.children.append(
+            (
+                "set_field",
+                node_id,
+                "Set External Field",
+                {"h_ext_a_per_m_expr": expr_vals},
+            )
+        )
+        return
+
     if theta is not None or phi is not None:
         # Spherical mode: magnitude + angles
         if by is not None or bz is not None:
             raise TypeError(
                 "Cannot mix positional (bx,by,bz) with keyword (theta,phi) arguments"
             )
-        _theta = math.radians(theta if theta is not None else 0.0)
-        _phi = math.radians(phi if phi is not None else 0.0)
-        bx = magnitude * math.sin(_theta) * math.cos(_phi)
-        by_val = magnitude * math.sin(_theta) * math.sin(_phi)
-        bz_val = magnitude * math.cos(_theta)
+        mag_t = _require_finite_field_scalar(magnitude, "b_ext() magnitude")
+        theta_deg = (
+            _require_finite_field_scalar(theta, "b_ext() theta")
+            if theta is not None
+            else 0.0
+        )
+        phi_deg = (
+            _require_finite_field_scalar(phi, "b_ext() phi")
+            if phi is not None
+            else 0.0
+        )
+        _theta = math.radians(theta_deg)
+        _phi = math.radians(phi_deg)
+        bx = mag_t * math.sin(_theta) * math.cos(_phi)
+        by_val = mag_t * math.sin(_theta) * math.sin(_phi)
+        bz_val = mag_t * math.cos(_theta)
         _state._b_ext = (bx, by_val, bz_val)
     else:
         # Cartesian mode: b_ext(bx, by, bz)
         if by is None or bz is None:
             raise TypeError("b_ext() requires either (bx, by, bz) or (magnitude, theta=…, phi=…)")
-        _state._b_ext = (magnitude, by, bz)
+        bx = _require_finite_field_scalar(magnitude, "b_ext() bx")
+        by_val = _require_finite_field_scalar(by, "b_ext() by")
+        bz_val = _require_finite_field_scalar(bz, "b_ext() bz")
+        _state._b_ext = (bx, by_val, bz_val)
+
+
+def h_ext(
+    hx: float | SweepParamRef,
+    hy: float | SweepParamRef | None = None,
+    hz: float | SweepParamRef | None = None,
+    *,
+    theta_rad: float | SweepParamRef | None = None,
+    phi_rad: float | SweepParamRef | None = None,
+    stage_id: str | None = None,
+) -> None:
+    """Set uniform external magnetic field **H** in SI A/m (Cartesian or spherical SI radians).
+
+    Two calling conventions:
+
+    * **Cartesian** – ``h_ext(hx, hy, hz)`` in A/m
+    * **Spherical SI** – ``h_ext(magnitude_a_per_m, theta_rad=…, phi_rad=…)``
+      in A/m and radians (zero conversion drift for bit-exact SI round-trips).
+    """
+    import math
+
+    has_sweep_ref = any(
+        isinstance(arg, SweepParamRef) for arg in (hx, hy, hz, theta_rad, phi_rad)
+    )
+    if has_sweep_ref and not _state._active_sweep_stack:
+        raise ValueError(
+            "SweepParamRef can only be passed to h_ext() inside a `with study.sweep(...) as sw:` block"
+        )
+    if _state._active_sweep_stack:
+        frame = _state._active_sweep_stack[-1]
+        if theta_rad is not None or phi_rad is not None:
+            if hy is not None or hz is not None:
+                raise TypeError(
+                    "Cannot mix positional (hx,hy,hz) with keyword (theta_rad,phi_rad) arguments"
+                )
+            if isinstance(hx, SweepParamRef):
+                if hx.si_unit != "A/m":
+                    raise ValueError(
+                        f"h_ext() magnitude axis {hx.axis_name!r} must have SI unit 'A/m', "
+                        f"got {hx.si_unit!r}"
+                    )
+                _bind_sweep_axis_target_path(hx, "interactions.zeeman.field_a_per_m")
+                mag_expr: object = hx.token
+                pilot_mag_t = hx.pilot_value_si * _MU_0
+            else:
+                mag_si = _require_finite_field_scalar(hx, "h_ext() magnitude")
+                mag_expr = mag_si
+                pilot_mag_t = mag_si * _MU_0
+
+            if isinstance(theta_rad, SweepParamRef):
+                if theta_rad.si_unit != "rad":
+                    raise ValueError(
+                        f"h_ext() theta_rad axis {theta_rad.axis_name!r} must have SI unit 'rad', "
+                        f"got {theta_rad.si_unit!r}"
+                    )
+                _bind_sweep_axis_target_path(theta_rad, "interactions.zeeman.field_a_per_m")
+                theta_expr: object = theta_rad.token
+                pilot_theta_rad = theta_rad.pilot_value_si
+            else:
+                pilot_theta_rad = (
+                    _require_finite_field_scalar(theta_rad, "h_ext() theta_rad")
+                    if theta_rad is not None
+                    else 0.0
+                )
+                theta_expr = pilot_theta_rad
+
+            if isinstance(phi_rad, SweepParamRef):
+                if phi_rad.si_unit != "rad":
+                    raise ValueError(
+                        f"h_ext() phi_rad axis {phi_rad.axis_name!r} must have SI unit 'rad', "
+                        f"got {phi_rad.si_unit!r}"
+                    )
+                _bind_sweep_axis_target_path(phi_rad, "interactions.zeeman.field_a_per_m")
+                phi_expr: object = phi_rad.token
+                pilot_phi_rad = phi_rad.pilot_value_si
+            else:
+                pilot_phi_rad = (
+                    _require_finite_field_scalar(phi_rad, "h_ext() phi_rad")
+                    if phi_rad is not None
+                    else 0.0
+                )
+                phi_expr = pilot_phi_rad
+
+            pilot_b = (
+                pilot_mag_t * math.sin(pilot_theta_rad) * math.cos(pilot_phi_rad),
+                pilot_mag_t * math.sin(pilot_theta_rad) * math.sin(pilot_phi_rad),
+                pilot_mag_t * math.cos(pilot_theta_rad),
+            )
+            _state._b_ext = pilot_b
+            frame.pilot_field_t = list(pilot_b)
+            node_id = _allocate_pipeline_node_id("set_field", stage_id)
+            frame.children.append(
+                (
+                    "set_field",
+                    node_id,
+                    "Set External Field",
+                    {
+                        "h_ext_spherical_si_expr": {
+                            "magnitude_a_per_m": mag_expr,
+                            "theta_rad": theta_expr,
+                            "phi_rad": phi_expr,
+                        }
+                    },
+                )
+            )
+            return
+
+        if hy is None or hz is None:
+            raise TypeError(
+                "h_ext() requires either (hx, hy, hz) or (magnitude, theta_rad=…, phi_rad=…)"
+            )
+        expr_vals: list[object] = []
+        pilot_vals_t: list[float] = []
+        for idx, raw_val in enumerate((hx, hy, hz)):
+            if isinstance(raw_val, SweepParamRef):
+                if raw_val.si_unit != "A/m":
+                    raise ValueError(
+                        f"h_ext() component {idx} axis {raw_val.axis_name!r} must have SI unit 'A/m', "
+                        f"got {raw_val.si_unit!r}"
+                    )
+                _bind_sweep_axis_target_path(raw_val, f"interactions.zeeman.field_a_per_m[{idx}]")
+                expr_vals.append(raw_val.token)
+                pilot_vals_t.append(raw_val.pilot_value_si * _MU_0)
+            else:
+                val_si = _require_finite_field_scalar(raw_val, f"h_ext() component {idx}")
+                expr_vals.append(val_si)
+                pilot_vals_t.append(val_si * _MU_0)
+        _state._b_ext = (pilot_vals_t[0], pilot_vals_t[1], pilot_vals_t[2])
+        frame.pilot_field_t = list(pilot_vals_t)
+        node_id = _allocate_pipeline_node_id("set_field", stage_id)
+        frame.children.append(
+            (
+                "set_field",
+                node_id,
+                "Set External Field",
+                {"h_ext_a_per_m_expr": expr_vals},
+            )
+        )
+        return
+
+    if theta_rad is not None or phi_rad is not None:
+        if hy is not None or hz is not None:
+            raise TypeError(
+                "Cannot mix positional (hx,hy,hz) with keyword (theta_rad,phi_rad) arguments"
+            )
+        mag_si = _require_finite_field_scalar(hx, "h_ext() magnitude")
+        t_rad = (
+            _require_finite_field_scalar(theta_rad, "h_ext() theta_rad")
+            if theta_rad is not None
+            else 0.0
+        )
+        p_rad = (
+            _require_finite_field_scalar(phi_rad, "h_ext() phi_rad")
+            if phi_rad is not None
+            else 0.0
+        )
+        mag_t = mag_si * _MU_0
+        _state._b_ext = (
+            mag_t * math.sin(t_rad) * math.cos(p_rad),
+            mag_t * math.sin(t_rad) * math.sin(p_rad),
+            mag_t * math.cos(t_rad),
+        )
+        return
+
+    if hy is None or hz is None:
+        raise TypeError(
+            "h_ext() requires either (hx, hy, hz) or (magnitude, theta_rad=…, phi_rad=…)"
+        )
+    hx_si = _require_finite_field_scalar(hx, "h_ext() hx")
+    hy_si = _require_finite_field_scalar(hy, "h_ext() hy")
+    hz_si = _require_finite_field_scalar(hz, "h_ext() hz")
+    _state._b_ext = (hx_si * _MU_0, hy_si * _MU_0, hz_si * _MU_0)
 
 
 def antenna_field_source(
@@ -13251,6 +14959,7 @@ def _build_problem(
     eigen_k_vector: tuple[float, float, float] | None = None,
     eigen_k_sampling: object | None = None,
     eigen_bias_field_sweep: BiasFieldSweep | None = None,
+    eigen_mode_tracking: ModeTracking | ParametricModeTracking | None = None,
     eigen_spin_wave_bc: str | dict[str, object] = "free",
     eigen_magnetostatic_bc: str = "open",
     eigen_solver_policy: FemEigenSolverPolicy | None = None,
@@ -13349,24 +15058,9 @@ def _build_problem(
     if s._thermal_noise is not None:
         energy.append(s._thermal_noise)
 
-    # Study pipelines start with autosave disabled. Flat scripts retain the
-    # historical default unless they explicitly configure or clear outputs.
-    default_outputs = (
-        [
-            SaveField(field="u", every=1e-12),
-            SaveScalar(scalar="E_el", every=1e-12),
-        ]
-        if elastic_only
-        else [
-            SaveField(field="m", every=1e-12),
-            SaveScalar(scalar="E_total", every=1e-12),
-        ]
-    )
-    outputs = (
-        list(s._outputs)
-        if s._outputs_explicit
-        else ([] if s._api_surface == "study" else default_outputs)
-    )
+    # A run writes only what the script requests with save()/autosave()/
+    # tableautosave(). No surface adds a default field, table or cadence.
+    outputs = list(s._outputs)
 
     # Dynamics
     if field_only or study_kind == "antenna_field_solve":
@@ -13524,6 +15218,10 @@ def _build_problem(
         runtime_metadata["wait_for_solve"] = True
     if s._adaptive_mesh is not None:
         runtime_metadata["adaptive_mesh"] = dict(s._adaptive_mesh)
+    if s._texture_monitors:
+        runtime_metadata["texture_monitors"] = [
+            monitor.to_ir() for monitor in s._texture_monitors
+        ]
     # Assemble complete visualization_hint from all sources.
     viz_hint: dict[str, object] = dict(s._visualization_hint) if s._visualization_hint else {}
     if s._geometry_visualization_hints:
@@ -13624,6 +15322,7 @@ def _build_problem(
             k_sampling=eigen_k_sampling,
             k_vector=eigen_k_vector,
             bias_field_sweep=eigen_bias_field_sweep,
+            mode_tracking=eigen_mode_tracking,
             solver_policy=eigen_solver_policy,
             equilibrium_acceptance=eigen_equilibrium_acceptance,
             include_mechanics=resolved_eigen_include_mechanics,
@@ -13735,6 +15434,13 @@ def _build_problem(
             if frequency_observable is None
             else frequency_observable
         )
+        if (
+            frequency_excitation_field_au_per_m is not None
+            and frequency_excitation_field_t is not None
+        ):
+            raise ValueError(
+                "Cannot specify both excitation_field_au_per_m and excitation_field_t"
+            )
         resolved_fr_excitation = (
             ((0.0, 0.0, 0.0) if elastic_only else (0.0, 0.0, 1.0))
             if frequency_excitation_field_au_per_m is None
@@ -13778,7 +15484,18 @@ def _build_problem(
     elif study_kind == "antenna_field_solve":
         study = AntennaFieldSolve()
     elif study_kind == "hysteresis":
-        study = hysteresis_spec
+        if hysteresis_spec.dynamics is not None:
+            study = hysteresis_spec
+        elif s._llb_dynamics is not None or (
+            s._adaptive_timestep_policy is not None
+            or s._fixed_timestep is not None
+            or (s._integrator is not None and s._integrator != "auto")
+            or (s._gamma is not None and not math.isclose(s._gamma, DEFAULT_GAMMA))
+            or s._demag_interval_s is not None
+        ):
+            study = replace(hysteresis_spec, dynamics=dynamics)
+        else:
+            study = hysteresis_spec
     elif study_kind in {"iv_sweep", "bias_current_sweep", "rf_frequency_sweep"}:
         study = mtj_stage_spec
     else:
@@ -14404,7 +16121,7 @@ def relax(
     tolA: object = _RELAX_UNSET,
     tolT: object = _RELAX_UNSET,
     max_steps: object = _RELAX_UNSET,
-    algorithm: str = "llg_overdamped",
+    algorithm: str = _DEFAULT_RELAX_ALGORITHM,
     energy_tolerance: object = _RELAX_UNSET,
     max_relaxation_time_s: object = _RELAX_UNSET,
     max_pseudotime_s: object = _RELAX_UNSET,
@@ -14430,7 +16147,7 @@ def relax(
         Maximum number of relaxation steps.
     algorithm : str
         Relaxation algorithm: ``"llg_overdamped"``, ``"projected_gradient_bb"``,
-        ``"nonlinear_cg"``, or ``"tangent_plane_implicit"``.
+        ``"nonlinear_cg"``, ``"tangent_plane_implicit"`` or ``"tangent_newton"``.
     energy_tolerance : float, optional
         Energy convergence tolerance (|ΔE| between steps).
     relax_alpha : float or None
@@ -14471,6 +16188,7 @@ def relax(
         max_pseudotime_s=max_pseudotime_s,
         max_physical_time_s=max_physical_time_s,
     )
+    algorithm = _resolve_relax_algorithm(algorithm)
     resolved_relax_alpha = (
         1.0
         if relax_alpha is _RELAX_UNSET and algorithm == "llg_overdamped"
@@ -14651,6 +16369,7 @@ def eigenmodes(
     k_vector: tuple[float, float, float] | None = None,
     k_sampling: object | None = None,
     bias_field_sweep: BiasFieldSweep | None = None,
+    mode_tracking: ModeTracking | ParametricModeTracking | None = None,
     bc: str | dict[str, object] = "free",
     magnetostatic_bc: str = "open",
     include_mechanics: bool | None = None,
@@ -14700,6 +16419,7 @@ def eigenmodes(
         eigen_damping_policy=damping_policy,
         eigen_k_sampling=k_sampling,
         eigen_bias_field_sweep=bias_field_sweep,
+        eigen_mode_tracking=mode_tracking,
         eigen_k_vector=k_vector,
         eigen_spin_wave_bc=bc,
         eigen_magnetostatic_bc=magnetostatic_bc,
@@ -14731,6 +16451,9 @@ _STUDY_BUILDER_DOC_DELEGATES: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("mode", mode),
     ("threads", threads),
     ("parallel_execution", parallel_execution),
+    ("fem_magnetization_order", fem_magnetization_order),
+    ("fem_p2_formulation", fem_p2_formulation),
+    ("fem_geometry_order", fem_geometry_order),
     ("fem_demag_solver", fem_demag_solver),
     ("cell", cell),
     ("fdm", fdm),

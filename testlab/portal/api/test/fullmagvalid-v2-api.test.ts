@@ -375,6 +375,14 @@ describe("FullMagValid v2 HTTP API: Remote Sync, Freshness, CI Artifact Ingest &
       assert.equal(enqBody.run.requested_target_kind, "latest_remote_master");
       assert.equal(enqBody.run.requested_ref, "master");
 
+      const pinned = await fetch(`${base}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenario_id: "contract-guard-storage", target_node_id: "station-42", force_rerun: true }),
+      });
+      assert.equal(pinned.status, 202);
+      assert.equal((await pinned.json()).run.requested_node_id, "station-42");
+
       // 9. Provisioner remote-snapshot with 60 refs coalesces SSE remote.updated to <=1 event (0 when unchanged)
       const remoteEvents: unknown[] = [];
       const unsubscribe = store.subscribe((msg) => {

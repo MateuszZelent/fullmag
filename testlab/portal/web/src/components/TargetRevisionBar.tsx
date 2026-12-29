@@ -4,14 +4,18 @@ import {
   FolderGit2,
   GitBranch,
   GitCommitHorizontal,
+  PackageCheck,
   RefreshCw,
   Server,
+  Zap,
 } from "lucide-react";
 
 import type {
   EnvironmentRecord,
   ExecutionLane,
+  NodeBuildInventorySnapshot,
   ProvisionerCheckoutInfo,
+  ProvisionSlotRecord,
   RunnerNodeRecord,
   ScenarioMode,
   TargetRefKind,
@@ -19,12 +23,19 @@ import type {
 import type { RemoteStatusResponse } from "../api/client";
 import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import {
+  buildUnifiedBuiltVersions,
+  evaluateBuildReadiness,
+  formatBytesCompact,
+  resolveTargetCommitSha,
+} from "../model/buildReadiness";
+import {
   formatUtcDateTime,
   isValidCommitSha,
   shortSha,
   targetRevisionIssue,
   type TargetRevisionSelection,
 } from "../model/v2Helpers";
+import { BuildReadinessPill } from "./BuildReadinessPill";
 
 export interface TargetRevisionBarProps {
   readonly value: TargetRevisionSelection;
@@ -34,6 +45,8 @@ export interface TargetRevisionBarProps {
   readonly onSyncRemote?: () => void;
   readonly nodes: readonly RunnerNodeRecord[];
   readonly checkouts: readonly ProvisionerCheckoutInfo[];
+  readonly provisionSlots?: readonly ProvisionSlotRecord[];
+  readonly buildInventories?: readonly NodeBuildInventorySnapshot[];
   readonly environments?: readonly EnvironmentRecord[];
   readonly selectedEnvironmentId?: string;
   readonly onSelectEnvironment?: (envId: string) => void;
@@ -82,6 +95,27 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
   const selectedCheckoutObj = nodeCheckouts.find(c => c.checkout_id === value.checkoutId);
   const issue = targetRevisionIssue(value, props.checkouts);
   const shaInvalid = value.kind === "commit_sha" && value.commitSha.trim().length > 0 && !isValidCommitSha(value.commitSha);
+  const needsUi = props.filterMode === "ui";
+  const resolvedTarget = resolveTargetCommitSha(value, props.remoteStatus, props.checkouts);
+  const targetReadiness = evaluateBuildReadiness(
+    resolvedTarget.commitSha,
+    props.provisionSlots,
+    props.buildInventories,
+    { needsUi, nodeId: resolvedTarget.nodeId, dirty: resolvedTarget.dirty },
+  );
+  const readyBuilds = buildUnifiedBuiltVersions(
+    props.provisionSlots,
+    props.buildInventories,
+    props.remoteStatus,
+  ).filter((row) => row.readiness !== "cached_other_profile");
+
+  const branchStatusSuffix = (commitSha: string): string => {
+    const info = evaluateBuildReadiness(commitSha, props.provisionSlots, props.buildInventories, { needsUi });
+    if (info.status === "warm_slot") return " · Rozgrzany";
+    if (info.status === "cached_package") return " · W cache";
+    if (info.status === "needs_build" || info.status === "cached_other_profile") return " · Wymaga buildu";
+    return "";
+  };
 
   return (
     <div
@@ -193,7 +227,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
                   <optgroup label="Gałęzie zdalne">
                     {branches.map((b) => (
                       <option key={`b:${b.ref_name}`} value={b.ref_name}>
-                        {b.ref_name} ({shortSha(b.commit_sha)})
+                        {b.ref_name} ({shortSha(b.commit_sha)}{branchStatusSuffix(b.commit_sha)})
                       </option>
                     ))}
                   </optgroup>
@@ -202,7 +236,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
                   <optgroup label="Otwarte Pull Requesty">
                     {prs.map((pr) => (
                       <option key={`pr:${pr.ref_name}`} value={pr.ref_name}>
-                        PR #{pr.pr_number} · {pr.ref_name} ({shortSha(pr.commit_sha)})
+                        PR #{pr.pr_number} · {pr.ref_name} ({shortSha(pr.commit_sha)}{branchStatusSuffix(pr.commit_sha)})
                       </option>
                     ))}
                   </optgroup>
@@ -303,6 +337,51 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
       </div>
 
       {issue && !shaInvalid && <p className="tl-field-error" role="status">{issue}</p>}
+
+      {targetReadiness.status !== "unknown" && (
+        <div className="tl-revision-readiness" data-testid="target-revision-readiness">
+          <BuildReadinessPill readiness={targetReadiness} showEstimate />
+          <span className="tl-revision-readiness__detail">{targetReadiness.detailLabel}</span>
+        </div>
+      )}
+
+      {!readOnly && readyBuilds.length > 0 && (
+        <div className="tl-ready-builds" data-testid="target-ready-builds-strip">
+          <span className="tl-ready-builds__label">Gotowe buildy (1 klik):</span>
+          <div className="tl-ready-builds__list" role="group" aria-label="Wybierz już zbudowaną wersję Fullmaga">
+            {readyBuilds.slice(0, 5).map((item) => {
+              const selected =
+                value.kind === "commit_sha" &&
+                value.commitSha.trim().toLowerCase() === item.commit_sha;
+              const isWarm = item.readiness === "warm_slot";
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  className={`tl-ready-build-chip ${isWarm ? "tl-ready-build-chip--warm" : "tl-ready-build-chip--cached"}`}
+                  aria-pressed={selected}
+                  data-testid={`ready-build-chip-${shortSha(item.commit_sha)}`}
+                  title={`${item.commit_sha}${item.commit_title ? ` — ${item.commit_title}` : ""}${item.size_bytes ? ` (${formatBytesCompact(item.size_bytes)})` : ""}`}
+                  onClick={() =>
+                    onChange({
+                      ...value,
+                      kind: "commit_sha",
+                      commitSha: item.commit_sha,
+                    })
+                  }
+                >
+                  {isWarm ? <Zap size={12} aria-hidden="true" /> : <PackageCheck size={12} aria-hidden="true" />}
+                  <code>{shortSha(item.commit_sha)}</code>
+                  <span className="tl-ready-build-chip__meta">
+                    {item.matched_refs[0] ? `${item.matched_refs[0]} · ` : ""}
+                    {isWarm ? (item.frontend_ready ? "Rozgrzany (UI)" : "Rozgrzany") : "W cache"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Execution environment, solver lane, provision mode & force_rerun */}
       {(!readOnly || !props.hideExecutionControls) && <div className="tl-revision-bar__exec-row">

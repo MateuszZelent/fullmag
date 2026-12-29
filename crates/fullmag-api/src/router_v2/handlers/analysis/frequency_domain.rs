@@ -1472,6 +1472,7 @@ fn try_load_generation_mesh_volumes(
             };
             domain_mesh_mode = domain_mesh_mode.or(payload.domain_mesh_mode.clone());
             fullmag_ir::MeshIR {
+                quadratic_geometry: payload.quadratic_geometry,
                 mesh_name: payload.mesh_name,
                 nodes: payload.nodes,
                 cells: payload.cells,

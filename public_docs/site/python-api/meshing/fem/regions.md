@@ -20,7 +20,7 @@ Element sizes and transition distance use metres. The approximation order is dim
 (python-api-meshing-fem-regions-assumptions-and-validity)=
 ## Assumptions and validity
 
-A region belongs to a magnetic object. Its elements must fit the shared mesh at the region boundary.
+A region belongs to a magnetic object. Its elements share the region boundary with the surrounding elements in the conforming mesh.
 
 (python-api-meshing-fem-regions-problem-statement)=
 ## 1. When to use it
@@ -32,9 +32,7 @@ an independent solver mesh.
 (python-api-meshing-fem-regions-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-The transition distance sets the width over which the element size
-changes between the region and its surroundings. When regions overlap,
-check their priorities and the conflict policy in the build report.
+The transition distance sets how far the size target changes between the region and its surroundings. When regions overlap, check the priorities and conflict policy in the build report.
 
 ## 3. Python example
 

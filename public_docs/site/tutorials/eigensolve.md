@@ -115,8 +115,8 @@ before interpreting a gap or slope. The {doc}`magnonic crystal example <control-
 | Is the {doc}`periodic orbit stable <../numerical-methods/eigensolvers/floquet-stability>`? | `add_floquet_stability` | [Stability along the driven curve](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_floquet_frc_stability.py) |
 | Where are the {doc}`resonances of a magnet on an elastic substrate <../numerical-methods/frequency-domain/dispersive-nep>`? | `add_dispersive_nep` | [YIG film on GGG](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_dispersive_nep_slab.py) |
 
-The last four examples use **FEM CPU in double precision**. Use the Python
-package and runtime from the same checkout. The {doc}`periodic-orbit reference <../python-api/studies/nonlinear-orbits>` also has GPU examples
+The last four linked examples use **FEM CPU in double precision**. Use the
+Python package and runtime from the same checkout. The {doc}`periodic-orbit reference <../python-api/studies/nonlinear-orbits>` also describes GPU examples
 for finite orbits, driven periodic cells and their stability. The dispersive
 eigenproblem requires the CPU. These four stages do not support FDM. For
 linear FEM modes, see {doc}`../validation/qualification-status`.

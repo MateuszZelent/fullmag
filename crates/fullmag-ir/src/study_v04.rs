@@ -1,6 +1,7 @@
 use crate::waveguide_mesh::WaveguideCrossSectionMeshIR;
 use crate::{
-    AdaptiveRefinementIR, BiasFieldSweepIR, DynamicsIR, EigenDampingPolicyIR, EigenNormalizationIR,
+    AdaptiveRefinementIR, AutoFieldScheduleIR, BiasFieldSweepIR, DynamicsIR, EigenDampingPolicyIR,
+    EigenNormalizationIR,
     EigenOperatorConfigIR, EigenTargetIR, EquilibriumMechanicalStateIR, EquilibriumSourceIR,
     FieldOrientationIR, FieldScheduleIR, FieldUnitProvenanceIR, FieldWindowIR,
     FrequencyExcitationIR, FrequencyResponseNormalizationIR, FrequencyResponseSolverPolicyIR,
@@ -225,6 +226,8 @@ pub enum StudyIRV04 {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         adaptive_refinement: Option<AdaptiveRefinementIR>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_field_schedule: Option<AutoFieldScheduleIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         minor_loops: Option<Vec<MinorLoopIR>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         record_electrical: bool,
@@ -234,6 +237,12 @@ pub enum StudyIRV04 {
         dc_bias_current: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         circuit_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bias_field_mT: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dynamics: Option<DynamicsIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor: Option<crate::HysteresisSupervisorIR>,
         #[serde(deserialize_with = "crate::v04_spectral_wire::deserialize_sampling")]
         sampling: SamplingIR,
         spatial_representation: SpatialRepresentationIR,
@@ -530,11 +539,15 @@ impl StudyIRV04 {
                 field_schedule,
                 schedule_refinements,
                 adaptive_refinement,
+                auto_field_schedule,
                 minor_loops,
                 record_electrical,
                 per_layer_magnetization,
                 dc_bias_current,
                 circuit_id,
+                bias_field_mT,
+                dynamics,
+                supervisor,
                 sampling,
                 ..
             } => crate::StudyIR::Hysteresis {
@@ -556,11 +569,15 @@ impl StudyIRV04 {
                 field_schedule: field_schedule.clone(),
                 schedule_refinements: schedule_refinements.clone(),
                 adaptive_refinement: adaptive_refinement.clone(),
+                auto_field_schedule: auto_field_schedule.clone(),
                 minor_loops: minor_loops.clone(),
                 record_electrical: *record_electrical,
                 per_layer_magnetization: *per_layer_magnetization,
                 dc_bias_current: *dc_bias_current,
                 circuit_id: circuit_id.clone(),
+                bias_field_mT: *bias_field_mT,
+                dynamics: dynamics.clone(),
+                supervisor: supervisor.clone(),
                 sampling: sampling.clone(),
             },
             Self::IvSweep {
@@ -818,6 +835,13 @@ pub(crate) fn validate_v04_study_wire(value: &Value) -> Result<(), String> {
             "schedule_refinements",
             "adaptive_refinement",
             "minor_loops",
+            "record_electrical",
+            "per_layer_magnetization",
+            "dc_bias_current",
+            "circuit_id",
+            "bias_field_mT",
+            "dynamics",
+            "supervisor",
             "sampling",
             "spatial_representation",
         ],

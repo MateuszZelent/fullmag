@@ -110,8 +110,7 @@ pub(crate) fn require_pinned_host_ledger_root(
         .to_str()
         .context("canonical host ledger root is not valid UTF-8")?;
 
-    let writer = registry_writer(&registry_root)?;
-    let _lease = writer.acquire()?;
+    let _lease = crate::writer::ReadTransaction::acquire_validated(&registry_root)?;
     let registry = read_registry(&registry_root)?;
     match registry.roots_by_host_id.get(&policy.host_id) {
         Some(existing) if existing == canonical_ledger_text => Ok(canonical_ledger_target),

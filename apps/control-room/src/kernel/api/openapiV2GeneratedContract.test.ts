@@ -419,4 +419,19 @@ describe("generated OpenAPI v2 transport", () => {
     ]));
     expect(JSON.stringify(drive)).toContain("impressed_potential_jump");
   });
+
+  it("exposes session 3D thumbnail routes and summary fields in OpenAPI v2", () => {
+    const document = JSON.parse(
+      readFileSync(new URL("./generated/openapi-v2.json", import.meta.url), "utf8"),
+    );
+    expect(apiPaths.SESSION_THUMBNAIL_PATH).toBe("/v2/sessions/current/thumbnail");
+    expect(
+      apiPaths.sessionThumbnailUrl("http://127.0.0.1:3265/", "s 1", "g-abc"),
+    ).toBe("http://127.0.0.1:3265/v2/sessions/s%201/thumbnail?v=g-abc");
+    expect(document.paths["/v2/sessions/current/thumbnail"]?.get).toBeDefined();
+    expect(document.paths["/v2/sessions/current/thumbnail"]?.put).toBeDefined();
+    const summaryProps = document.components.schemas.SessionSummaryResource.properties;
+    expect(summaryProps.has_thumbnail).toBeDefined();
+    expect(summaryProps.thumbnail_revision).toBeDefined();
+  });
 });

@@ -35,78 +35,81 @@ def require(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def check_default_field_quantities() -> None:
+def field_output(quantity: str, every_seconds: float) -> dict[str, object]:
+    return {"kind": "field", "name": quantity, "every_seconds": every_seconds}
+
+
+def check_storage_alone_saves_nothing() -> None:
+    """The storage format is not a request to record a field or a table."""
     storage = OutputStorage().to_ir()
-    for stage, expected in (
-        ({"kind": "relaxation"}, FieldAutosave("m", every_steps=100)),
-        ({"kind": "run", "until_seconds": "1e-12"}, FieldAutosave("m", every=1e-12)),
+    for stage in (
+        {"kind": "relaxation"},
+        {"kind": "run", "until_seconds": "1e-12"},
+        {"kind": "time_evolution", "until_seconds": 4.0, "output_every_seconds": 0.5},
     ):
-        policy = configure_scene_stage_autosaves([stage], storage)[0]["autosave"]
-        require(policy["fields"] == [expected.to_ir()], "implicit field is not canonical m")
+        require(
+            "autosave" not in configure_scene_stage_autosaves([stage], storage)[0],
+            "output storage alone added an autosave to a stage",
+        )
+        pipeline = configure_study_pipeline_autosaves(
+            {"nodes": [{"node_kind": "stage", "stage_kind": stage["kind"], "payload": stage}]},
+            storage,
+        )
+        require(
+            "autosave" not in pipeline["nodes"][0]["payload"],
+            "output storage alone added an autosave to a pipeline stage",
+        )
+        ir = {"study": {"kind": stage["kind"], "sampling": {"outputs": []}}}
+        configure_problem_ir_autosave(ir, storage)
+        require(
+            "stage_autosave" not in ir["study"]["sampling"],
+            "output storage alone added an autosave to ProblemIR",
+        )
+
+
+def check_requested_fields() -> None:
+    storage = OutputStorage().to_ir()
+    outputs = [field_output("H_demag", 2e-13)]
+    for kind, expected in (
+        ("relaxation", FieldAutosave("H_demag", every_steps=100)),
+        ("run", FieldAutosave("H_demag", every=2e-13)),
+    ):
+        stage = {"kind": kind, "until_seconds": "1e-12", "sampling": {"outputs": outputs}}
+        configured = configure_scene_stage_autosaves([stage], storage)[0]
+        policy = configured["autosave"]
+        require(configured["until_seconds"] == "1e-12", "canonical stage time was rewritten")
+        require("autosave" not in stage, "autosave mutated the input scene")
+        require(policy["fields"] == [expected.to_ir()], "requested field or cadence changed")
         public_policy = StageAutosave(
             target=policy["target"],
             layout=policy["layout"],
             format=policy["format"],
             fields=[expected],
         )
-        require(public_policy.to_ir() == policy, "implicit autosave cannot round-trip through the public API")
-        rendered_public_policy = _render_stage_autosave(public_policy)
-        require(f"fm.FieldAutosave({json.dumps('m')}," in rendered_public_policy, "implicit autosave export lost canonical m")
+        require(public_policy.to_ir() == policy, "autosave cannot round-trip through the public API")
         require(
-            _render_scene_stage_autosave_suffix(policy) == rendered_public_policy,
+            _render_scene_stage_autosave_suffix(policy) == _render_stage_autosave(public_policy),
             "SceneDocument autosave export differs from the public API",
         )
         pipeline = configure_study_pipeline_autosaves(
-            {"nodes": [{"node_kind": "stage", "stage_kind": stage["kind"], "payload": stage}]},
+            {"nodes": [{"node_kind": "stage", "stage_kind": kind, "payload": stage}]},
             storage,
         )
-        require(pipeline["nodes"][0]["payload"]["autosave"] == policy, "pipeline implicit field differs from flat stage")
-        ir = {"study": {"kind": stage["kind"], "sampling": {"outputs": []}}}
-        configure_problem_ir_autosave(ir, storage, until_seconds=1e-12)
-        require(ir["study"]["sampling"]["stage_autosave"] == policy, "ProblemIR implicit field differs from scene export")
-
-
-def check_literal_stage_times() -> None:
-    default = OutputStorage()
-    literal_stage = {"kind": "run", "until_seconds": "1e-12"}
-    configured_literal = configure_scene_stage_autosaves(
-        [literal_stage], default.to_ir()
-    )[0]
-    require(configured_literal["until_seconds"] == "1e-12", "canonical stage time was rewritten")
-    require("autosave" not in literal_stage, "autosave mutated the input scene")
-    require(
-        configured_literal["autosave"]["fields"][0]["every_seconds"] == 1e-12,
-        "canonical string time did not supply the storage cadence",
-    )
-    literal_pipeline = configure_study_pipeline_autosaves(
-        {"nodes": [{"node_kind": "stage", "stage_kind": "run", "payload": literal_stage}]},
-        default.to_ir(),
-    )
-    require(
-        literal_pipeline["nodes"][0]["payload"]["autosave"] == configured_literal["autosave"],
-        "pipeline string time differs from flat stage autosave",
-    )
-    explicit_cadence = configure_scene_stage_autosaves(
-        [{**literal_stage, "output_every_seconds": "2e-13"}], default.to_ir()
-    )[0]
-    require(
-        explicit_cadence["autosave"]["fields"][0]["every_seconds"] == 2e-13,
-        "string output cadence did not take precedence over the run duration",
-    )
-    for invalid_time in (True, "", "0", "-1", "nan", "inf", "1e309", "1e-400", "1 * ps"):
-        try:
-            configure_scene_stage_autosaves(
-                [{"kind": "run", "until_seconds": invalid_time}], default.to_ir()
-            )
-        except ValueError as error:
-            require("positive output cadence" in str(error), "invalid time lost cadence validation")
-        else:
-            raise AssertionError(f"invalid stage time supplied a cadence: {invalid_time!r}")
+        require(
+            pipeline["nodes"][0]["payload"]["autosave"] == policy,
+            "pipeline autosave differs from flat stage",
+        )
+        ir = {"study": {"kind": kind, "sampling": {"outputs": outputs}}}
+        configure_problem_ir_autosave(ir, storage)
+        require(
+            ir["study"]["sampling"]["stage_autosave"] == policy,
+            "ProblemIR autosave differs from scene export",
+        )
 
 
 def main() -> None:
-    check_default_field_quantities()
-    check_literal_stage_times()
+    check_storage_alone_saves_nothing()
+    check_requested_fields()
     script_builder_dir = REPO / "packages/fullmag-py/src/fullmag/runtime/script_builder"
     script_builder_sources = tuple(
         sorted(
@@ -205,13 +208,6 @@ study.storage()
         "empty SceneDocument synthesized output cadence without a run stage",
     )
 
-    relaxation = configure_scene_stage_autosaves(
-        [{"kind": "relaxation"}], default.to_ir()
-    )[0]["autosave"]
-    require(relaxation["format"] == "zarr", "relaxation autosave format mismatch")
-    require(relaxation["fields"][0]["quantity"] == "m", "relaxation default quantity mismatch")
-    require(relaxation["fields"][0]["every_steps"] == 100, "relaxation cadence mismatch")
-
     time_stage = configure_scene_stage_autosaves(
         [
             {
@@ -233,24 +229,6 @@ study.storage()
     require(time_stage["format"] == "hdf5", "hdf5 stage format mismatch")
     require(time_stage["fields"][0]["quantity"] == "m", "authored output quantity changed")
     require(time_stage["fields"][0]["every_seconds"] == 0.5, "authored output cadence changed")
-
-    time_fallback = configure_scene_stage_autosaves(
-        [
-            {
-                "kind": "time_evolution",
-                "until_seconds": 4.0,
-                "output_every_seconds": 0.5,
-            }
-        ],
-        OutputStorage(data_format="h5").to_ir(),
-    )[0]["autosave"]
-    require(time_fallback["format"] == "hdf5", "time fallback autosave format mismatch")
-    require(
-        len(time_fallback["fields"]) == 1
-        and time_fallback["fields"][0]["quantity"] == "m"
-        and time_fallback["fields"][0]["every_seconds"] == 0.5,
-        "time fallback default quantity or cadence mismatch",
-    )
 
     explicit = {
         "kind": "stage_autosave",

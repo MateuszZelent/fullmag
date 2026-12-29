@@ -1,0 +1,344 @@
+{
+  "reference_doi": "10.1038/s41467-024-49976-6",
+  "reference_sha256": "cf6878f6371e118c3bd13b9519f25a8eec8a8c4507584ddce5060950e57a6302",
+  "calibration": {
+    "seed": 2954,
+    "shift_cells": 435,
+    "K_J_m3": 20000,
+    "pins": 1000,
+    "cells_per_pin": 19,
+    "minimum_spacing_nm": 15,
+    "targets": [
+      "s8a",
+      "s8b",
+      "fig3c"
+    ],
+    "method": "Collective coordinate screening on all three published simulation traces"
+  },
+  "open_track": {
+    "core_integration_radius_nm": 32,
+    "corner_radius_nm": 35,
+    "method": "FEM P1 sampled at FDM cell centres, normalized, midplane layer 37"
+  },
+  "csv_sha256": {
+    "open-track.csv": "1603869937db6b9a3d45f09de57ae10d3ee18a80bdff7dd7c5ff751e50b6638c",
+    "periodic.csv": "ec409cda0c30f3142317b382757a115b228b0430c5c560d20736e82ca934fcf7"
+  },
+  "runs": {
+    "s8a": {
+      "name": "j95_map2954_r2_k20000_x435",
+      "run_id": "run-live-03ea9299b2077ffb9841248fa250e2881f85863a109fff2f3e5ac80939959080-1",
+      "commit": "5884d1f60d92c61aa55bf9addd055ab37b5eeff6",
+      "version": "0.1.0-dev.20261225.g5884d1f60d92+9855",
+      "requested": {
+        "backend": "fdm",
+        "device": "gpu",
+        "minimum_resources": {
+          "cpu_millis": 1000,
+          "gpu_memory_bytes": 1,
+          "memory_bytes": 1,
+          "storage_bytes": 1
+        },
+        "mode": "strict",
+        "precision": "double"
+      },
+      "resolved": {
+        "backend": "fdm",
+        "device": "gpu",
+        "mode": "strict",
+        "precision": "double"
+      },
+      "script_sha256": "1b1e0fd9abc102c4f82cd173fc4269ac3cbdfba96d24f04c81a7cc90167c8db5",
+      "report_sha256": "a9b3ad8df87abab19faf647813179024ddbd17e67bfbb70921baba001930bf46",
+      "initial_max_torque_T": 9.999968858636509e-06,
+      "observations": 31,
+      "stages": [
+        {
+          "stage": "relax",
+          "started_at": "2026-12-25T20:27:12.420Z",
+          "finished_at": "2026-12-25T21:36:55.102Z",
+          "status": "completed",
+          "manifest_sha256": "72f6148e442d9e560b21545fd6124f841dae31e1fdaf394569c1d17b064c2080",
+          "run_spec_sha256": "ab51c0fdcb484f63dafa76725920d6d7f82fe9c386f246f5350b1ec28f51c88c"
+        },
+        {
+          "stage": "pulse",
+          "started_at": "2026-12-25T21:39:05.258Z",
+          "finished_at": "2026-12-25T21:52:12.072Z",
+          "status": "completed",
+          "manifest_sha256": "8e169b5d18c30e0a5ed23ea7c9e5463c1a0cc9b24646f758d5d7fd5e03cbcf34",
+          "run_spec_sha256": "ab51c0fdcb484f63dafa76725920d6d7f82fe9c386f246f5350b1ec28f51c88c"
+        },
+        {
+          "stage": "free",
+          "started_at": "2026-12-25T21:54:22.700Z",
+          "finished_at": "2026-12-26T02:29:32.061Z",
+          "status": "completed",
+          "manifest_sha256": "4d42ac2b5fab62f65cac1a9ce50f1368204adf4d3a2271f904206c1ac491d56e",
+          "run_spec_sha256": "ab51c0fdcb484f63dafa76725920d6d7f82fe9c386f246f5350b1ec28f51c88c"
+        }
+      ],
+      "generator_script_sha256": "1b1e0fd9abc102c4f82cd173fc4269ac3cbdfba96d24f04c81a7cc90167c8db5",
+      "current_A_m2": 9500000000.0,
+      "mask_sha256": "78a3d1923ebb2a7ed0827a89a3225818a3f603ac7dbf377d5597326c1d3ff972",
+      "field_sha256": {
+        "initial": "b30309781e752d3ff4db1d1e780ef0acb0bd133d1a5035a5f859793de3af514a",
+        "switch": "e48918e93e1bbfc7a78f46360a39e575ba49d78519e00bec3eaed3b57d0acc8f",
+        "final": "a5307f7c5f37d8c106b95dbc5bae0d2bac396916ac7a1e8cc93d443ffed68c1b"
+      },
+      "mae_nm": 2.0850762526096984,
+      "rmse_nm": 2.4933711276835453,
+      "final_error_nm": 1.378813079485451,
+      "max_abs_Q_plus_one": 0.00012047698032136012
+    },
+    "s8b": {
+      "name": "j380_map2954_r2_k20000_x435",
+      "run_id": "run-live-e0b4fa75945709993e5981246c333b528219b9fb8262db8d7db740badab06d2e-1",
+      "commit": "5884d1f60d92c61aa55bf9addd055ab37b5eeff6",
+      "version": "0.1.0-dev.20261225.g5884d1f60d92+9855",
+      "requested": {
+        "backend": "fdm",
+        "device": "gpu",
+        "minimum_resources": {
+          "cpu_millis": 1000,
+          "gpu_memory_bytes": 1,
+          "memory_bytes": 1,
+          "storage_bytes": 1
+        },
+        "mode": "strict",
+        "precision": "double"
+      },
+      "resolved": {
+        "backend": "fdm",
+        "device": "gpu",
+        "mode": "strict",
+        "precision": "double"
+      },
+      "script_sha256": "1470278ea654d5e80880c05a7dd9ff4474eaff34ce3150a17de6ce7c2ba1c8b0",
+      "report_sha256": "a896f86de4891b33999e1e71bb3225ec11a66361c2ec78506fc2da145eb7b4c0",
+      "initial_max_torque_T": 9.999968858636509e-06,
+      "observations": 31,
+      "stages": [
+        {
+          "stage": "relax",
+          "started_at": "2026-12-25T14:53:33.630Z",
+          "finished_at": "2026-12-25T15:57:48.109Z",
+          "status": "completed",
+          "manifest_sha256": "724b8089e15c2edbdd4525dcaec31c34b0e94651aa7bdf0c7f753a9bd988795f",
+          "run_spec_sha256": "d710352762608f797251f4726159e6a63923c1d8858d19e107931314aaf16941"
+        },
+        {
+          "stage": "pulse",
+          "started_at": "2026-12-25T15:59:24.647Z",
+          "finished_at": "2026-12-25T16:09:53.750Z",
+          "status": "completed",
+          "manifest_sha256": "a4fb6f32cfb67c50c03170ec59dc56fd329c78b2eeb9274f65ed2f9890519481",
+          "run_spec_sha256": "d710352762608f797251f4726159e6a63923c1d8858d19e107931314aaf16941"
+        },
+        {
+          "stage": "free",
+          "started_at": "2026-12-25T16:11:27.120Z",
+          "finished_at": "2026-12-25T20:21:52.298Z",
+          "status": "completed",
+          "manifest_sha256": "8056ee1f42a411277e6a7f748675c87f9402b870766d9937a79feb9d17ed9581",
+          "run_spec_sha256": "d710352762608f797251f4726159e6a63923c1d8858d19e107931314aaf16941"
+        }
+      ],
+      "generator_script_sha256": "1470278ea654d5e80880c05a7dd9ff4474eaff34ce3150a17de6ce7c2ba1c8b0",
+      "current_A_m2": 38000000000.0,
+      "mask_sha256": "78a3d1923ebb2a7ed0827a89a3225818a3f603ac7dbf377d5597326c1d3ff972",
+      "field_sha256": {
+        "initial": "b30309781e752d3ff4db1d1e780ef0acb0bd133d1a5035a5f859793de3af514a",
+        "switch": "b3fd66683cba26b5669441b53950192f14e81a77430e32f35af91b4cfc181527",
+        "final": "e3a8068b16141ba738f75b43c99731f5d21de7dc794202e9ba719a55ae7dc11b"
+      },
+      "mae_nm": 6.212702410305883,
+      "rmse_nm": 7.638693390355194,
+      "final_error_nm": 7.606975060779611,
+      "max_abs_Q_plus_one": 0.00011974563289940399
+    },
+    "fig3c": {
+      "name": "j570_map2954_r2_k20000_x435_rerun",
+      "run_id": "run-live-181b22cfff8edf5e6353f5e08bff19b5ec8e35ed6038bce4287e3d90732e2dc2-1",
+      "commit": "19ec8f30773c9e8f74b8734e57aaf160b3720b87",
+      "version": "0.1.0-dev.20261226.g19ec8f30773c+9856",
+      "requested": {
+        "backend": "fdm",
+        "device": "gpu",
+        "minimum_resources": {
+          "cpu_millis": 1000,
+          "gpu_memory_bytes": 1,
+          "memory_bytes": 1,
+          "storage_bytes": 1
+        },
+        "mode": "strict",
+        "precision": "double"
+      },
+      "resolved": {
+        "backend": "fdm",
+        "device": "gpu",
+        "mode": "strict",
+        "precision": "double"
+      },
+      "script_sha256": "24564f33df306e7e3f8c4078511086eea4c40cabd5bca27b832e645773bc00e5",
+      "report_sha256": "0c2646ecdcdbb84290aeb8d40196b566ef7081e3e5fb2f1f26001f3695bc752d",
+      "initial_max_torque_T": 9.999968858636509e-06,
+      "observations": 26,
+      "stages": [
+        {
+          "stage": "relax",
+          "started_at": "2026-12-26T13:03:30.622Z",
+          "finished_at": "2026-12-26T14:23:04.549Z",
+          "status": "completed",
+          "manifest_sha256": "2fadbf7686dabb792f00eb9e121ed805498844effbc1c9120ca560ba98d4464c",
+          "run_spec_sha256": "4872016280afca5fc27db4ca46d80c0f86658537302b2cb9bc035e8a2dcd1394"
+        },
+        {
+          "stage": "pulse",
+          "started_at": "2026-12-26T14:24:46.185Z",
+          "finished_at": "2026-12-26T14:37:05.717Z",
+          "status": "completed",
+          "manifest_sha256": "d0827d5efaf380e69e435e87a46799b40b462c4642d5992a0de8aeaec219a016",
+          "run_spec_sha256": "4872016280afca5fc27db4ca46d80c0f86658537302b2cb9bc035e8a2dcd1394"
+        },
+        {
+          "stage": "free",
+          "started_at": "2026-12-26T14:38:50.649Z",
+          "finished_at": "2026-12-26T17:39:02.426Z",
+          "status": "completed",
+          "manifest_sha256": "79bd1d7776eaa4f8e9b8d3c1fd5528e6e4784cd824778e78e9b49d9dae9a60ae",
+          "run_spec_sha256": "4872016280afca5fc27db4ca46d80c0f86658537302b2cb9bc035e8a2dcd1394"
+        }
+      ],
+      "generator_script_sha256": "33bd0ff495fd8c6b10694e0d1023c0729e7d2c37c8638bb13a5a9a94655816d0",
+      "current_A_m2": 57000000000.0,
+      "mask_sha256": "78a3d1923ebb2a7ed0827a89a3225818a3f603ac7dbf377d5597326c1d3ff972",
+      "field_sha256": {
+        "initial": "b30309781e752d3ff4db1d1e780ef0acb0bd133d1a5035a5f859793de3af514a",
+        "switch": "a5fc244a0b0462b5cffbdedf76b4e4fa283704390490ea86f83aeebba74a818f",
+        "final": "5b24d536d84fbf6f170ec3bbce1b2fb49c3a99fa9810cc58ab181012b946319d"
+      },
+      "mae_nm": 6.4166922420496055,
+      "rmse_nm": 8.029876880309397,
+      "final_error_nm": 1.9626532342904852,
+      "max_abs_Q_plus_one": 0.00013432020559278612
+    },
+    "open_fdm": {
+      "name": "open_fdm_200x100x150_h2",
+      "run_id": "run-live-89b92d7187c2340a21ebee7d2568980d6ce7dbb30c1523820000d28032aeb618-1",
+      "commit": "19ec8f30773c9e8f74b8734e57aaf160b3720b87",
+      "version": "0.1.0-dev.20261226.g19ec8f30773c+9856",
+      "requested": {
+        "backend": "fdm",
+        "device": "gpu",
+        "minimum_resources": {
+          "cpu_millis": 1000,
+          "gpu_memory_bytes": 1,
+          "memory_bytes": 1,
+          "storage_bytes": 1
+        },
+        "mode": "strict",
+        "precision": "double"
+      },
+      "resolved": {
+        "backend": "fdm",
+        "device": "gpu",
+        "mode": "strict",
+        "precision": "double"
+      },
+      "script_sha256": "7b7bd317c5d0d4a2807a3d5a7c2fd49c07469b9df2060ad8b5646f8e3ddaffe4",
+      "report_sha256": "02cd80aad8e6fd5738ed630c594398f69b426502619fc23ead6eb873c21fd170",
+      "initial_max_torque_T": 9.990154279881616e-06,
+      "observations": 7,
+      "stages": [
+        {
+          "stage": "relax",
+          "started_at": "2026-12-26T10:50:27.379Z",
+          "finished_at": "2026-12-26T10:50:56.926Z",
+          "status": "completed",
+          "manifest_sha256": "b3dc5474d6966e697e9d95f43912e6871274be81ae4f1a2a14b0bcc2f5f4fb9e",
+          "run_spec_sha256": "6c1d841f02a116d5c523c1787a95cee025f2d36e3b499012a33aa246301c3c41"
+        },
+        {
+          "stage": "pulse",
+          "started_at": "2026-12-26T10:51:18.479Z",
+          "finished_at": "2026-12-26T10:52:40.016Z",
+          "status": "completed",
+          "manifest_sha256": "d5ce4cfa9f9bdd5b8a570e2838f2c097f65b096b66830696bf27cdb2c691fbb1",
+          "run_spec_sha256": "6c1d841f02a116d5c523c1787a95cee025f2d36e3b499012a33aa246301c3c41"
+        },
+        {
+          "stage": "free",
+          "started_at": "2026-12-26T10:53:00.848Z",
+          "finished_at": "2026-12-26T10:54:56.585Z",
+          "status": "completed",
+          "manifest_sha256": "507945af44489459ad5f65b0594e470c726f360a3e0a44f03c11541393b9ad48",
+          "run_spec_sha256": "6c1d841f02a116d5c523c1787a95cee025f2d36e3b499012a33aa246301c3c41"
+        }
+      ],
+      "max_switch_gap": 0.0
+    },
+    "open_fem": {
+      "name": "open_fem_200x100x150_h2",
+      "run_id": "run-live-410c2d14c908d73eaa398e48b0f879a3c47a4d075bb95cbb26a12ec5d83d1899-1",
+      "commit": "19ec8f30773c9e8f74b8734e57aaf160b3720b87",
+      "version": "0.1.0-dev.20261226.g19ec8f30773c+9856",
+      "requested": {
+        "backend": "fem",
+        "device": "gpu",
+        "minimum_resources": {
+          "cpu_millis": 1000,
+          "gpu_memory_bytes": 1,
+          "memory_bytes": 1,
+          "storage_bytes": 1
+        },
+        "mode": "strict",
+        "precision": "double"
+      },
+      "resolved": {
+        "backend": "fem",
+        "device": "gpu",
+        "mode": "strict",
+        "precision": "double"
+      },
+      "script_sha256": "22d2a0f9d3551f79bfeaffab16a69b7d512c07e2363215358bfcf549e9452dcb",
+      "report_sha256": "cf25d01323d2f0abb87de72299f7658d089d3e632afa2184db7bd348ab8e235b",
+      "initial_max_torque_T": 9.618897935659577e-06,
+      "observations": 7,
+      "stages": [
+        {
+          "stage": "relax",
+          "started_at": "2026-12-26T11:30:56.961Z",
+          "finished_at": "2026-12-26T11:32:17.857Z",
+          "status": "completed",
+          "manifest_sha256": "679b671f92480d5bb6a7f4046eff1603210a9297cb63565beaed25f7c43da5ec",
+          "run_spec_sha256": "bcb551f81aec33c6fc564d024bc2cf96c599878a5847d657efe0be0a2d1a2d2d"
+        },
+        {
+          "stage": "pulse",
+          "started_at": "2026-12-26T11:43:23.097Z",
+          "finished_at": "2026-12-26T12:07:41.498Z",
+          "status": "completed",
+          "manifest_sha256": "9c6f20dfc0e8a00cc05b844cfd44ac9c7375d58e121cccf25177acaa3f363448",
+          "run_spec_sha256": "bcb551f81aec33c6fc564d024bc2cf96c599878a5847d657efe0be0a2d1a2d2d"
+        },
+        {
+          "stage": "free",
+          "started_at": "2026-12-26T12:15:11.816Z",
+          "finished_at": "2026-12-26T12:56:59.795Z",
+          "status": "completed",
+          "manifest_sha256": "346d5a2b7ffc53ff2a28d3cf19ffba5cb62e5de8f6735873293bdeba591a0af0",
+          "run_spec_sha256": "bcb551f81aec33c6fc564d024bc2cf96c599878a5847d657efe0be0a2d1a2d2d"
+        }
+      ],
+      "max_switch_gap": 0.0,
+      "native_mesh": {
+        "tets": 2250000,
+        "nodes": 391476,
+        "mesh_input_sha256": "7f37530a739cc2de85cd2d6b3f5630377ed87d23ee6a151f89421d1104f9cddc",
+        "topology": "sha256:f5366cf9441f87fc62df1c216c916c01a1492cdfd0157ce7d9209bdfa9fa6723",
+        "device": "NVIDIA GeForce RTX 4080 SUPER"
+      }
+    }
+  }
+}

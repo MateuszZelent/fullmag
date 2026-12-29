@@ -15,10 +15,7 @@ source_of_truth: docs/physics/1060-curvilinear-geometries-surface-normal-anisotr
 (curvilinear-problem-statement)=
 ## Problem statement
 
-In planar thin-film micromagnetics, the structural inversion-asymmetry direction of a heavy-metal /
-ferromagnet stack (for example $\mathrm{Pt/Co/AlO}_x$ or $\mathrm{W/CoFeB/MgO}$) and the
-perpendicular magnetic anisotropy (PMA) easy axis coincide with the fixed laboratory vector
-$+\hat{\mathbf z} = (0, 0, 1)^{\mathsf T}$. On three-dimensional curved shells—spherical caps,
+In a planar thin film, the easy axis of perpendicular magnetic anisotropy (PMA) and the direction that breaks inversion symmetry at the interface often follow the film normal. Here the laboratory $+\hat{\mathbf z}$ axis represents that normal. On three-dimensional curved shells—spherical caps,
 hollow spheres, cylindrical nanotubes, domes, tori, sinusoidal or arched waveguides
 (`fm.SinWaveguide`, `fm.ArchWaveguide`), and imported CAD/STL shells—the local crystallographic
 and interfacial symmetry frame rotates continuously with position $\mathbf r \in \Omega_m$ along
@@ -32,7 +29,7 @@ produces qualitatively wrong physics:
    $\mathbf u(\mathbf r) = \hat{\mathbf e}_r$ with fixed $+\hat{\mathbf z}$ evaluates to the
    spherical averages $\langle(\mathbf m\cdot\hat{\mathbf z})^2\rangle_{S^2} = 1/3$ and
    $\langle(\mathbf m\cdot\hat{\mathbf z})^4\rangle_{S^2} = 1/5$. For a Co-like shell
-   ($K_{u1} = 0.45\,\mathrm{MJ\,m^{-3}}$, $K_{u2} = 0.05\,\mathrm{MJ\,m^{-3}}$), over **$68.1\%$**
+   ($K_{u1} = 0.45\,\mathrm{MJ\,m^{-3}}$, $K_{u2} = 0.05\,\mathrm{MJ\,m^{-3}}$), **$68.0\%$**
    of the PMA energy is lost and artificial polar/equatorial symmetry breaking replaces uniform
    surface-normal anisotropy.
 2. **Cancellation of interfacial Dzyaloshinskii–Moriya interaction (iDMI).** For the same radial
@@ -71,12 +68,12 @@ produces qualitatively wrong physics:
      conservation in undamped LLG dynamics and gradient consistency in relaxation.
 
 ```{figure} /_static/diagrams/curvilinear-darboux-frame-and-spherical-shell.svg
-:alt: Three-panel physics diagram showing (a) the moving orthonormal Darboux triad (e_1, e_2, n_hat) on a curved spherical magnetic shell of radius R and thickness h, (b) normalized exchange, uniaxial PMA, and interfacial DMI energies on a spherical shell radial hedgehog comparing exact analytical integrals, curvilinear FEM CSR, and the broken flat +z model (-68.1% PMA loss and 100% iDMI cancellation), and (c) canonical Lifshitz Form A (zero energy on uniform m) versus spurious Form B Weingarten anisotropy.
+:alt: Three-panel physics diagram showing (a) the moving orthonormal Darboux triad (e_1, e_2, n_hat) on a curved spherical magnetic shell of radius R and thickness h, (b) normalized exchange, uniaxial PMA, and interfacial DMI energies on a spherical shell radial hedgehog comparing exact analytical integrals, curvilinear FEM CSR, and the broken flat +z model (-68.0% PMA loss and 100% iDMI cancellation), and (c) canonical Lifshitz Form A (zero energy on uniform m) versus spurious Form B Weingarten anisotropy.
 :width: 100%
 :name: fig-curvilinear-darboux-frame-and-spherical-shell
 :figclass: fm-physics-figure
 
-Curvilinear micromagnetic formulation and variational safeguards: **(a)** moving Darboux triad $(\hat{\mathbf e}_1, \hat{\mathbf e}_2, \hat{\mathbf n}(\mathbf r))$ on a spherical magnetic shell of radius $R$ and thickness $h$, contrasting the local surface normal $\hat{\mathbf n}(\mathbf r)$ against a fixed laboratory $+\hat{\mathbf z}$ vector; **(b)** normalized energies $E/E_{\mathrm{exact}}$ for a spherical radial hedgehog ($\mathbf m = +\hat{\mathbf e}_r$, $R = 30\,\mathrm{nm}$, $h = 1.5\,\mathrm{nm}$), confirming $<1.5\%$ agreement of FullMag curvilinear FEM CSR versus $-68.1\%$ PMA loss and $100\%$ iDMI cancellation under a flat $+\hat{\mathbf z}$ axis; **(c)** energy density on a uniform state $\mathbf m = \hat{\mathbf e}_x$ ($\nabla\mathbf m \equiv \mathbf 0$) on a cylinder of radius $R$, contrasting exact zero under canonical Lifshitz Form A against the spurious Weingarten anisotropy $-D\sin^2\varphi/R$ of Form B (Gaididei *et al.* 2014; Kravchuk *et al.* 2016; Streubel *et al.* 2016).
+Curvilinear micromagnetic formulation and variational safeguards: **(a)** moving Darboux triad $(\hat{\mathbf e}_1, \hat{\mathbf e}_2, \hat{\mathbf n}(\mathbf r))$ on a spherical magnetic shell of radius $R$ and thickness $h$, contrasting the local surface normal $\hat{\mathbf n}(\mathbf r)$ against a fixed laboratory $+\hat{\mathbf z}$ vector; **(b)** normalized energies $E/E_{\mathrm{exact}}$ for a spherical radial hedgehog ($\mathbf m = +\hat{\mathbf e}_r$, $R = 30\,\mathrm{nm}$, $h = 1.5\,\mathrm{nm}$), confirming $<1.5\%$ agreement of FullMag curvilinear FEM CSR versus $-68.0\%$ PMA loss and $100\%$ iDMI cancellation under a flat $+\hat{\mathbf z}$ axis; **(c)** energy density on a uniform state $\mathbf m = \hat{\mathbf e}_x$ ($\nabla\mathbf m \equiv \mathbf 0$) on a cylinder of radius $R$, contrasting exact zero under canonical Lifshitz Form A against the spurious Weingarten anisotropy $-D\sin^2\varphi/R$ of Form B (Gaididei *et al.* 2014; Kravchuk *et al.* 2016; Streubel *et al.* 2016).
 ```
 
 (curvilinear-governing-equations)=
@@ -95,6 +92,8 @@ E_{\mathrm{ex}}[\mathbf m]
 = \int_{\Omega_m} A(\mathbf r)\sum_{a\in\{x,y,z\}} |\nabla m_a|^2\,\mathrm dV.
 ```
 
+The integrand sums the squared spatial gradients of the three Cartesian magnetization components. The exchange stiffness $A$ weights the cost of a change in direction.
+
 For a thin curved shell with midsurface $\mathcal S$, thickness $h \ll R_{\min}$, and orthonormal
 Darboux frame $\{\hat{\mathbf e}_1(\mathbf r), \hat{\mathbf e}_2(\mathbf r), \hat{\mathbf n}(\mathbf r)\}$
 ($\hat{\mathbf n} = \hat{\mathbf e}_1 \times \hat{\mathbf e}_2$), expanding
@@ -112,6 +111,8 @@ algebraic identity reads
 + \frac{m_\rho^2 + m_\varphi^2}{\rho^2}
 + \frac{2(m_\rho\partial_\varphi m_\varphi - m_\varphi\partial_\varphi m_\rho)}{\rho^2}.
 ```
+
+The first two groups describe gradients of the components in the moving cylindrical frame. Differentiating the frame adds the last two terms, which favour axial alignment and select a sense of rotation. The Cartesian expression already includes them.
 
 The penultimate term $\rho^{-2}(m_\rho^2 + m_\varphi^2) = \rho^{-2}(1 - m_z^2)$ is the
 curvature-induced easy-axis exchange anisotropy favoring the cylinder axis $\hat{\mathbf e}_z$, and
@@ -135,6 +136,8 @@ E_{\mathrm{uni}}[\mathbf m]
 \right]\mathrm dV,
 ```
 
+The quadratic and quartic terms depend on the angle between the magnetization and the local easy axis. For positive coefficients, alignment lowers the energy.
+
 ```{math}
 :label: eq-pub-curv-uniaxial-field
 \mathbf H_{\mathrm{uni}}(\mathbf r)
@@ -142,6 +145,8 @@ E_{\mathrm{uni}}[\mathbf m]
 + 4 K_{u2}(\mathbf r)\,\bigl(\mathbf m\cdot\mathbf u(\mathbf r)\bigr)^3}
 {\mu_0 M_s(\mathbf r)}\,\mathbf u(\mathbf r).
 ```
+
+The field points along the local easy axis. Its magnitude follows from the derivative of the quadratic and quartic energy terms.
 
 For purely interfacial anisotropy (Néel iPMA / VCMA) concentrated on a curved surface
 $\Gamma_{\mathrm{int}} \subset \partial\Omega_m$ with outward geometric normal
@@ -154,6 +159,8 @@ E_{\mathrm{iPMA}}[\mathbf m]
 = -\int_{\Gamma_{\mathrm{int}}} K_i(\mathbf r)\,
 \bigl(\mathbf m(\mathbf r)\cdot\hat{\mathbf n}_\Gamma(\mathbf r)\bigr)^2\,\mathrm dS.
 ```
+
+The surface integral uses an energy per area, $K_i$. The normal here is the geometric normal to the interface.
 
 ### Curvilinear interfacial DMI ($C_{nv}$): canonical Form A vs. spurious Form B
 
@@ -170,6 +177,8 @@ vanishes identically for any globally uniform state $\mathbf m(\mathbf r) = \mat
 \mathbf d(\mathbf r) = D(\mathbf r)\,\hat{\mathbf n}(\mathbf r),
 ```
 
+The vector $\mathbf d$ combines the local DMI strength $D$ with the direction that breaks inversion symmetry at the interface.
+
 the continuum limit uniquely selects **canonical Lifshitz Form A**:
 
 ```{math}
@@ -183,6 +192,8 @@ w_{\mathrm i}(\mathbf m, \nabla\mathbf m; \mathbf d)
 \Bigr].
 ```
 
+The Lifshitz combination contains derivatives of $\mathbf m$ alone. It vanishes when magnetization is uniform in the laboratory frame, even when $\mathbf d$ varies.
+
 In planar films ($\nabla\hat{\mathbf n} \equiv \mathbf 0$), literature frequently writes the
 equivalent planar shorthand
 $w_{\mathrm i}^{(B)} = D[(\mathbf m\cdot\hat{\mathbf n})(\nabla\cdot\mathbf m) - \mathbf m\cdot\nabla(\mathbf m\cdot\hat{\mathbf n})]$.
@@ -194,6 +205,8 @@ difference proportional to the Weingarten shape operator $\mathbf W = \nabla_{\m
 w_{\mathrm i}^{(B)}(\mathbf r) - w_{\mathrm i}(\mathbf r)
 = -D(\mathbf r)\,\mathbf m\cdot\bigl[(\mathbf m\cdot\nabla)\hat{\mathbf n}(\mathbf r)\bigr].
 ```
+
+The product rule produces the extra term when the normal varies. It depends on the shape of the surface and can change the energy of a uniform magnetization.
 
 On a sphere of radius $R$ ($\hat{\mathbf n} = \hat{\mathbf e}_r$), this artifact equals
 $-(D/R)(1 - m_r^2)$—an unphysical easy-surface/easy-normal anisotropy that flips sign under
@@ -218,9 +231,11 @@ field $\mathbf v$ (assembled directly by FullMag's FEM quadrature without integr
 \Bigr\}\,\mathrm dV,
 ```
 
-where $(\nabla\mathbf m)_{ab} = \partial_b m_a$ and $A:B = \sum_{a,b} A_{ab} B_{ab}$. Integrating
-the second term by parts for any smooth spatially varying $\mathbf d(\mathbf r) = D(\mathbf r)\hat{\mathbf n}(\mathbf r)$
-produces the exact divergence identity
+The first term multiplies the test field $\mathbf v$ and the second multiplies its gradient. This weak form is useful when assembling the energy derivative on finite elements.
+
+The gradient convention is $(\nabla\mathbf m)_{ab}=\partial_b m_a$ and $A:B=\sum_{a,b}A_{ab}B_{ab}$.
+
+Integrating the second term by parts gives the following identity
 
 ```{math}
 :label: eq-pub-curv-idmi-ibp
@@ -231,6 +246,8 @@ produces the exact divergence identity
 \Bigr\}\cdot\mathbf v\,\mathrm dV
 + \int_{\partial\Omega_m} \Bigl[(\mathbf d\times\boldsymbol\nu)\times\mathbf m\Bigr]\cdot\mathbf v\,\mathrm dS.
 ```
+
+Integration by parts separates the volume contribution from the boundary contribution. The curl of $\mathbf d$ appears in the volume term when the DMI vector varies.
 
 Two fundamental laws follow immediately from Eq. {eq}`eq-pub-curv-idmi-ibp`:
 
@@ -246,6 +263,8 @@ Two fundamental laws follow immediately from Eq. {eq}`eq-pub-curv-idmi-ibp`:
 + \frac{1}{\mu_0 M_s(\mathbf r)}\,
 \mathbf m(\mathbf r)\times\bigl(\nabla\times\mathbf d(\mathbf r)\bigr).
 ```
+
+The first term depends on magnetization gradients. The second accounts for spatial variation of $\mathbf d$ and vanishes when its curl is zero.
 
    Since $\nabla\times\mathbf d = (\nabla D)\times\hat{\mathbf n} + D(\nabla\times\hat{\mathbf n})$,
    the curl term vanishes identically for uniform $D$ on an equidistant signed-distance shell
@@ -266,6 +285,8 @@ Two fundamental laws follow immediately from Eq. {eq}`eq-pub-curv-idmi-ibp`:
 = \mathbf 0
 \qquad \text{on }\partial\Omega_m.
 ```
+
+The exchange gradient and DMI contribution balance at a free boundary. The outward boundary normal $\boldsymbol\nu$ may differ from the interface symmetry direction in $\mathbf d$.
 
    On the top and bottom shell faces where $\boldsymbol\nu = \pm\hat{\mathbf n}$,
    $\mathbf d\times\boldsymbol\nu = \mathbf 0$ so Eq. {eq}`eq-pub-curv-idmi-natural-bc` reduces to
@@ -289,6 +310,8 @@ E_{\mathrm{uni}}(\pm\hat{\mathbf e}_r) = -(K_{u1} + K_{u2})\,V_{\mathrm{shell}},
 E_{\mathrm i}(\pm\hat{\mathbf e}_r) = 8\pi R h D.
 ```
 
+Both signs of the radial state give the same energies. The exchange term scales with shell thickness $h$, the anisotropy with shell volume, and the DMI term with $Rh$.
+
 2. **Cylindrical nanotube spin-wave non-reciprocity:** on an axially magnetized nanotube
    ($\mathbf m_0 = +\hat{\mathbf e}_z$, radius $R$, axial field $H_{0,z}$, radial PMA $K_{u1}$ with
    $\mathbf u = \hat{\mathbf e}_\rho$, radial iDMI $\mathbf d = D\hat{\mathbf e}_\rho$), linearized
@@ -308,8 +331,19 @@ E_{\mathrm i}(\pm\hat{\mathbf e}_r) = 8\pi R h D.
 = \frac{2\gamma_0 m_{\mathrm{az}}}{\mu_0 M_s}\left(\frac{4 A}{R^2} + \frac{2 D}{R}\right),
 ```
 
-   with $h_\varphi = \mu_0 M_s H_{0,z} + 2A\bigl(k_z^2 + (m_{\mathrm{az}}^2 + 1)/R^2\bigr) + 2D/R$
-   and $h_\rho = h_\varphi - 2 K_{u1}$.
+The square-root term gives the part even in the azimuthal mode index. The term proportional to $m_{\mathrm{az}}$ changes sign, so opposite azimuthal modes have different frequencies.
+
+   The two stiffness terms in the dispersion are defined by
+
+```{math}
+:label: eq-pub-curv-nanotube-stiffness
+\begin{aligned}
+h_\varphi &= \mu_0 M_s H_{0,z} + 2A\bigl(k_z^2 + (m_{\mathrm{az}}^2 + 1)/R^2\bigr) + 2D/R,\\
+h_\rho &= h_\varphi - 2 K_{u1}.
+\end{aligned}
+```
+
+The two stiffness fields contain the axial and azimuthal exchange contributions. Radial anisotropy changes $h_\rho$ relative to $h_\varphi$.
 
 3. **Open circular-arc boundary-value problem:** in the thin-shell limit ($h/R \to 0$, zero demag)
    on an open arc $\varphi \in [-\Phi_0, +\Phi_0]$ of radius $R$ with in-plane magnetization
@@ -322,6 +356,8 @@ E_{\mathrm i}(\pm\hat{\mathbf e}_r) = 8\pi R h D.
 \qquad
 \Theta'(\pm\Phi_0) = -\left(1 + \frac{D R}{2 A}\right).
 ```
+
+The differential equation sets the equilibrium tilt inside the arc. The endpoint condition balances exchange and DMI, with the geometric contribution represented by the constant 1.
 
 (curvilinear-symbols-and-si-units)=
 ## Symbols and SI units
@@ -675,6 +711,8 @@ Moriya vector:
 \mathbf d_{ij} = \frac{1}{2}\bigl(\mathbf d_i + \mathbf d_j\bigr).
 ```
 
+The shared face uses the arithmetic mean of the neighbouring DMI vectors. Reversing the bond reverses the discrete Moriya vector.
+
 The discrete total energy, exact cell gradient $\mathbf R_i = \partial E_{\mathrm i}^{\mathrm{FDM}}/\partial\mathbf m_i$,
 and effective field on both `FDM CPU` and `FDM GPU` (FP64) are
 
@@ -689,6 +727,8 @@ E_{\mathrm i}^{\mathrm{FDM}}(\mathbf m)
 \mathbf H_{\mathrm i,i}^{\mathrm{FDM}}
 = -\frac{\mathbf R_i}{\mu_0 M_{s,i} V_i}.
 ```
+
+The factor of one half counts each bond once. Differentiating the bond energy gives $\mathbf R_i$, which is converted to a field using the magnetic moment of the cell.
 
 Key properties of Eqs. {eq}`eq-pub-curv-fdm-bond-moriya-vector`–{eq}`eq-pub-curv-fdm-energy-field`:
 
@@ -737,6 +777,8 @@ $\mathbf d_e(q) = \sum_a \tilde{\phi}_{e,a}(q)\mathbf d_a$ ($\mathbf d_a = D_a\h
 \mathbf d_{ji}^{\mathrm{int}} = -\mathbf d_{ij}^{\mathrm{int}}.
 ```
 
+The quadrature sum integrates the local DMI vector with gradients of the basis functions. Exchanging node indices changes the sign, and the diagonal contribution vanishes.
+
 Runtime evaluation on both `FEM CPU` and `FEM GPU` remains **completely unchanged**:
 
 ```{math}
@@ -747,6 +789,8 @@ Runtime evaluation on both `FEM CPU` and `FEM GPU` remains **completely unchange
 \qquad
 E_{\mathrm i}(\mathbf m_h) = \frac{1}{2}\sum_{i=0}^{N-1} \mathbf m_i\cdot\mathbf R_i.
 ```
+
+The node field follows from the assembled energy gradient and the lumped nodal volume. The factor of one half in the energy accounts for the quadratic form.
 
 Because $\mathbf d_e(q)$ is static with respect to the mesh, it is integrated **once at CSR
 assembly** in `build_gpu_dmi_csr_from_mfem`:

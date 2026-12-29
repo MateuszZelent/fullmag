@@ -360,8 +360,9 @@ zapotrzebowanie na pamięć czterokrotnie przy tej samej reprezentacji.
 
 W plikach `eigen/spectrum.v2.json` i `eigen/spectrum.v3.json` nagłówek
 `bdmm` przechowuje translacje i bazę odwrotną w jednostkach SI.
-Lista `bloch_harmonics` dla każdego modu obejmuje rząd zerowy oraz oba
-znaki pierwszego rzędu każdej osi. Moduł `fullmag.analysis.fem_bdmm`
+Lista `bloch_harmonics` dla każdego modu obejmuje rząd zerowy, oba znaki
+pierwszego rzędu każdej osi oraz rzędy drugiego sąsiedztwa (w tym drugi rząd
+na osiach i strefy przekątne) w podprzestrzeni okresowej. Moduł `fullmag.analysis.fem_bdmm`
 udostępnia odczyt przez `load_fem_bdmm_spectrum`, rozwinięcie pasm
 przez `unfold_fem_spectrum` i ważone dopasowanie przez `fit_fem_frequencies`.
 Dla innych rzędów wywołaj `project_fem_mode` na zapisanym zespolonym
@@ -582,8 +583,11 @@ względem zera jest nieokreślony.
 Przy FEM sprawdź zbieżność zarówno częstotliwości, jak i projekcji przy
 zagęszczaniu siatki. Dla zewnętrznej granicy powietrza sprawdź też
 zależność wyniku od jej odległości. Lokalny warunek Robina ze współczynnikiem
-$|\mathbf q|$ dla dwóch okresowych osi dokładnie odwzorowuje zanik podstawowej
-harmonicznej, a wyższe harmoniczne mają inne długości zaniku.
+$|\mathbf q|$ złożonym do pierwszej strefy Brillouina dla dwóch okresowych osi
+dokładnie odwzorowuje zanik podstawowej harmonicznej (przechodząc w brzeg
+Neumanna w punktach sieci odwrotnej), a wyższe harmoniczne mają inne długości
+zaniku; dla jednej okresowej osi współczynnik Robina skaluje zanik podłużny
+zmodyfikowanego równania Helmholtza.
 
 Sama nota i testy operatora nie kwalifikują czasu skanu ani GPU.
 

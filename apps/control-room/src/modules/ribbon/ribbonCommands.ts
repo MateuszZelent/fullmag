@@ -845,13 +845,75 @@ function getRibbonAnalysisContext(context: CommandContext): AnalysisContextStore
   return context.analysisContext ?? analysisContextStore;
 }
 
-function resolveRibbonAnalysisSource(context: CommandContext): AnalysisSource {
-  const active = getRibbonAnalysisContext(context).get().activeSource;
-  if (active) return active;
+function resolveLiveStageIdForRibbon(
+  context: CommandContext,
+  status: Partial<LiveStatusResource> | null | undefined,
+): string | undefined {
+  const selectionRef = context.selection?.get?.()?.ref;
+  if (selectionRef?.type === "study-stage") {
+    const selectedId = selectionRef.stageId?.trim();
+    if (selectedId && selectedId !== "hysteresis") return selectedId;
+  }
 
+  const stageExecRec = asRecord(asRecord(status)?.stage_execution);
+  const rawExecStages = Array.isArray(stageExecRec?.stages)
+    ? stageExecRec.stages
+    : [];
+  const hysteresisExecStages = rawExecStages
+    .map((entry) => asRecord(entry))
+    .filter(
+      (st): st is Record<string, unknown> =>
+        st !== null &&
+        (st.kind === "hysteresis" || st.kind === "flat_hysteresis"),
+    );
+  const pickedExec =
+    hysteresisExecStages.find((st) => st.status === "running") ??
+    [...hysteresisExecStages].reverse().find((st) => st.status === "completed") ??
+    hysteresisExecStages[0];
+  if (pickedExec) {
+    const authored =
+      typeof pickedExec.authored_stage_id === "string"
+        ? pickedExec.authored_stage_id.trim()
+        : "";
+    const rawId =
+      typeof pickedExec.stage_id === "string" ? pickedExec.stage_id.trim() : "";
+    const id = authored || rawId;
+    if (id) return id;
+  }
+
+  const rawScene = context.resourceData?.[MODEL_SCENE_PATH];
+  const sceneRec = asRecord(rawScene);
+  const sceneData = asRecord(sceneRec?.data ?? rawScene);
+  const studyRec = asRecord(sceneData?.study);
+  const sceneStages = Array.isArray(studyRec?.stages) ? studyRec.stages : [];
+  for (let idx = 0; idx < sceneStages.length; idx += 1) {
+    const st = asRecord(sceneStages[idx]);
+    if (st?.kind === "hysteresis") {
+      const id = typeof st.stage_id === "string" ? st.stage_id.trim() : "";
+      return id || `stage-${String(idx).padStart(3, "0")}`;
+    }
+  }
+  return undefined;
+}
+
+function resolveRibbonAnalysisSource(context: CommandContext): AnalysisSource {
   const rawStatus = context.resourceData?.[SESSION_STATUS_RESOURCE_KEY];
   const record = asRecord(rawStatus);
   const status = (record?.data ?? rawStatus) as Partial<LiveStatusResource> | null | undefined;
+  const resolvedStageId = resolveLiveStageIdForRibbon(context, status);
+
+  const active = getRibbonAnalysisContext(context).get().activeSource;
+  if (active) {
+    if (
+      active.kind === "active-study" &&
+      resolvedStageId &&
+      (!active.stageId || active.stageId === "hysteresis")
+    ) {
+      return { ...active, stageId: resolvedStageId };
+    }
+    return active;
+  }
+
   const runId = status?.run?.run_id ?? "current";
   const sessionId =
     status?.session?.session_id ?? context.api?.getActiveSessionId?.() ?? "current";
@@ -871,6 +933,7 @@ function resolveRibbonAnalysisSource(context: CommandContext): AnalysisSource {
     }),
     sessionId,
     runId,
+    ...(resolvedStageId ? { stageId: resolvedStageId } : {}),
     status: "completed",
     label: runId === "current" ? "Active Study" : `Run ${runId}`,
     ...(discretization ? { discretization } : {}),
@@ -892,9 +955,12 @@ async function openRibbonAnalyzeTarget(
   const analysisContext = getRibbonAnalysisContext(context);
   const capturedContextScope = context.sessionScopeKey ?? null;
   const source = resolveRibbonAnalysisSource(context);
+  const focusStageId =
+    source.kind === "active-study" && source.stageId ? source.stageId : undefined;
   const outcome = await openAnalyzeForSource(
     {
       source,
+      ...(focusStageId ? { focus: { stageId: focusStageId } } : {}),
       ...(options.moduleId ? { moduleId: options.moduleId } : {}),
       ...(options.rightToolId ? { rightToolId: options.rightToolId } : {}),
       ...(options.splitMode ? { splitMode: options.splitMode } : {}),

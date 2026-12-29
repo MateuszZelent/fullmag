@@ -358,6 +358,23 @@ export function HysteresisCenterWorkspace({
         return;
       }
 
+      if (
+        params.seriesId === "supervisor:events" &&
+        Array.isArray(params.value) &&
+        typeof params.value[2] === "number"
+      ) {
+        const matched = resolveHysteresisChartPointById(
+          stageData.points,
+          [...stageData.branches],
+          [...stageData.minorLoops],
+          params.value[2],
+        );
+        if (matched) {
+          selectPoint(matched);
+          return;
+        }
+      }
+
       if (Array.isArray(params.value) && typeof params.value[2] === "number") {
         const matched = resolveHysteresisChartPointById(
           stageData.points,
@@ -562,6 +579,11 @@ export function HysteresisCenterWorkspace({
             {overlays.filter((o) => o.points.length > 0).length > 0 ? (
               <Badge variant="secondary">
                 +{overlays.filter((o) => o.points.length > 0).length} compare
+              </Badge>
+            ) : null}
+            {stageData?.supervisorLog?.events?.length ? (
+              <Badge variant="secondary">
+                Supervisor · {stageData.supervisorLog.events.length} events
               </Badge>
             ) : null}
           </div>

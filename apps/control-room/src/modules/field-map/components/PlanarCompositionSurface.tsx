@@ -31,6 +31,7 @@ type Props = Omit<ComponentProps<typeof PlanarSurface>, "fieldOverlayContent"> &
   renderBaseLegend?: (model: FieldMapRenderModel, meta: PlanarFieldMetaResource) => ReactNode;
   onLayerRangeChange?: (layerId: string, next: PlanarColorRangeUpdate) => void;
   onLayerColormapChange?: (layerId: string, colormap: string) => void;
+  extraFieldOverlayContent?: ReactNode;
   /**
    * Whole-view masks (`planar.layers`, ADR 0080 W5). A pass is drawn when the
    * mask AND the layer flag are on; omitted, every layer flag applies as is.
@@ -46,7 +47,7 @@ const ALL_MASKS_ON: PlanarLayerState = {
 /** One surface and one bounded atomic frame for independently requested fields. */
 export function PlanarCompositionSurface({
   active, baseMeta, baseQuery, source, profiles, renderBaseLegend, vectorBudget = 2000, targetLabels,
-  onLayerRangeChange, onLayerColormapChange,
+  onLayerRangeChange, onLayerColormapChange, extraFieldOverlayContent,
   viewMasks = ALL_MASKS_ON, ...surface
 }: Props) {
   const store = useMemo(() => createPlanarCompositionFrameStore(), []);
@@ -92,6 +93,7 @@ export function PlanarCompositionSurface({
       vectorBudget={vectorBudget}
     />)}
     <PlanarCompositionBuffers
+      extraFieldOverlayContent={extraFieldOverlayContent}
       frame={frame}
       layerRangeModes={layerRangeModes}
       onLayerColormapChange={onLayerColormapChange}

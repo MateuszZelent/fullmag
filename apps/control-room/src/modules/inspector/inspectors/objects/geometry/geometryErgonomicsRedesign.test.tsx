@@ -246,6 +246,12 @@ vi.mock("@/kernel/resources/useSessionScopedResourceKey", () => ({
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
   publishCommittedSceneResource: mocks.publishCommittedScene,
   useGeometryValidationResource: () => ({ data: null, status: "ready" }),
+  useObjectMeshPolicyResource: () => ({ status: "ready", data: {
+    object_id: "bars", config: { size_fields: [{ kind: "LocalRule", params: {
+      id: "joints", name: "Joints", enabled: true, frame: "object", hmax: 1e-9, transition: 0,
+      target: { kind: "layers", state: "overlap" },
+    } }] },
+  } }),
   useSceneResource: () => ({
     data: mocks.sceneData,
     refetch: vi.fn(),
@@ -348,6 +354,39 @@ describe("Geometry Inspector Ergonomics Redesign (PR 1–3 DOM verification)", (
   afterEach(() => {
     mounted?.unmount();
     mounted = null;
+  });
+
+  it("opens local sizing from an editable Woodpile and stages a shell preset", async () => {
+    mocks.sceneData = {
+      materials: [],
+      objects: [{ id: "bars", name: "Rods", geometry: { geometry_kind: "Woodpile", geometry_params: {} } }],
+      revision: 5,
+    };
+    mounted = mountWave4TestElement(<GeometryObjectInspectorPanel selection={{
+      kind: "object.geometry", label: "Geometry", moduleSource: "explorer",
+      nodeId: "model:object:bars:geometry", objectId: "bars", ref: null,
+    }} />);
+    const button = (label: string) => findElements(mounted!.host, (el) =>
+      el.tagName === "BUTTON" && el.textContent?.trim() === label)[0]!;
+    expect(mounted.host.textContent).toContain("6 rods · 9 crossings");
+    await act(async () => button("Open local mesh rules").click());
+    expect(mocks.setSelection).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "object.mesh", objectId: "bars",
+        ref: expect.objectContaining({ initialMeshTab: "refinement" }) }), "inspector",
+    );
+    await act(async () => button("Penetration series").click());
+    const selectDepth = (depth: string) => findElements(mounted!.host, (el) =>
+      el.getAttribute("aria-label") === "Use penetration " + depth + " nm")[0]!;
+    expect(selectDepth("0").disabled).toBe(true);
+    await act(async () => selectDepth("-1").click());
+    expect(mounted.host.textContent).toContain("Contact · gap");
+    expect(mounted.host.textContent).toContain("Rebind · Joints");
+    await act(async () => selectDepth("2").click());
+    expect(mounted.host.textContent).toContain("Contact · overlap");
+    expect(mounted.host.textContent).toContain("684 nm²");
+    await act(async () => button("Shell · 8 layers").click());
+    expect(mounted.host.textContent).toContain("24 rods · 63 crossings");
+    expect(mocks.commitTransaction).not.toHaveBeenCalled();
   });
 
   it("renders 2 tabs (Geometry + Placement), Primitive Modifiers bar, header Delete Object, and hides identity Reset Scale", () => {

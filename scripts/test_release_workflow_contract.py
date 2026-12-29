@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -29,6 +30,81 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", content)
         self.assertNotIn("push:", content)
         self.assertNotIn("pull_request:", content)
+
+    @unittest.skipUnless(os.name == "posix", "GitHub CLI fixture uses a POSIX executable")
+    def test_just_release_dispatches_one_unpublished_build_and_prints_its_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            python = directory / "fixture-python"
+            python.symlink_to(sys.executable)
+            cli = directory / "gh"
+            calls = directory / "calls.jsonl"
+            url = "https://github.com/team/fullmag/actions/runs/918"
+            cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['CALLS'], 'a') as log:\n"
+                "    print(json.dumps([sys.argv[1:], json.load(sys.stdin)]), file=log)\n"
+                "if os.environ['RESPONSE'] == 'refused': sys.exit(4)\n"
+                "if os.environ['RESPONSE'] == 'empty': sys.exit(0)\n"
+                f"print(json.dumps({{'workflow_run_id': 918, 'html_url': '{url}'}}))\n",
+                encoding="utf-8",
+            )
+            cli.chmod(0o700)
+
+            # Even a successful dispatch must never prepare local build paths.
+            checkout = directory / "Fullmag Test"
+            (checkout / "scripts/ci").mkdir(parents=True)
+            for name in ("justfile", "scripts/just_storage_shell.sh", "scripts/ci/dispatch_desktop_release.py"):
+                (checkout / name).write_bytes((ROOT / name).read_bytes())
+            (checkout / "scripts/fullmag_storage.py").write_text(
+                "import sys\nif sys.argv[1] != 'resolve': sys.exit('unexpected local build job')\n",
+                encoding="utf-8",
+            )
+
+            def release(*args, response="accepted"):
+                calls.write_text("")
+                env = {
+                    **os.environ,
+                    "PATH": tmp + os.pathsep + os.environ["PATH"],
+                    "FULLMAG_STORAGE_PYTHON": str(python),
+                    "GH_CONFIG_DIR": tmp,
+                    "GH_TOKEN": "fixture",
+                    "GITHUB_TOKEN": "fixture",
+                    "CALLS": str(calls),
+                    "RESPONSE": response,
+                }
+                return subprocess.run(
+                    ["just", "release", *args], cwd=checkout, env=env, capture_output=True, text=True, timeout=30
+                )
+
+            for args, platform in [((), "both"), (("windows",), "windows"), (("linux",), "linux")]:
+                with self.subTest(platform=platform):
+                    result = release(*args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(url, result.stdout)
+                    [call] = calls.read_text().splitlines()
+                    command, payload = json.loads(call)
+                    self.assertEqual(command[0], "api")
+                    self.assertIn("repos/{owner}/{repo}/actions/workflows/release.yml/dispatches", command)
+                    self.assertIn("X-GitHub-Api-Version: 2026-03-10", command)
+                    self.assertEqual(command[command.index("--method") + 1], "POST")
+                    self.assertEqual(command[command.index("--input") + 1], "-")
+                    self.assertEqual(payload, {
+                        "ref": "master",
+                        "inputs": {"platform": platform, "solver_profile": "native-mpi", "publish": False},
+                    })
+                    self.assertIs(payload["inputs"]["publish"], False)
+            for response in ("refused", "empty"):
+                with self.subTest(response=response):
+                    result = release("linux", response=response)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn(url, result.stdout)
+                    self.assertEqual(len(calls.read_text().splitlines()), 1)
+            for invalid in ("macos", "windows; exit 0", "linux --publish"):
+                with self.subTest(invalid=invalid):
+                    self.assertNotEqual(release(invalid).returncode, 0)
+                    self.assertEqual(calls.read_text(), "")
 
     def test_tag_binding_accepts_same_commit_and_rejects_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -80,6 +156,19 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 manifest["files_sha256"][path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
             manifest_path.write_text(json.dumps(manifest))
             subprocess.run([*command, "linux-x86_64"], check=True, capture_output=True)
+            pinned = [*command, "linux-x86_64", "--desktop", "native-mpi", "53", "team/fullmag"]
+            manifest.update(product="fullmag", repository="team/fullmag", solver_profile="native-mpi", release_build=53)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8-sig")
+            subprocess.run(pinned, check=True, capture_output=True)
+            for key, invalid in (
+                ("product", "other"), ("repository", "owner/fork"), ("solver_profile", "native"),
+                ("release_build", "53"), ("release_build", 52), ("release_build", None),
+            ):
+                with self.subTest(key=key, invalid=invalid):
+                    manifest_path.write_text(json.dumps({**manifest, key: invalid}))
+                    mismatch = subprocess.run(pinned, capture_output=True, text=True)
+                    self.assertNotEqual(mismatch.returncode, 0)
+                    self.assertIn("desktop update identity", mismatch.stderr)
             # An internally consistent inventory can still omit the attribution.
             notice = root / "NOTICE"
             notice.unlink()
@@ -255,8 +344,87 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 self.assertEqual(len(checks), 1)
                 self.assertNotIn("if", checks[0])
                 self.assertIn("script_mode_worker_exit", checks[0]["run"].split())
+                self.assertIn("desktop_window::tests", checks[0]["run"].split())
+                self.assertIn("desktop_updates::tests", checks[0]["run"].split())
                 stage = next(s for s in steps if "stage_release_runtime.py" in s.get("run", ""))
                 self.assertLess(steps.index(checks[0]), steps.index(stage))
+
+    def test_release_manifests_bind_solver_profile_build_number_and_repository(self) -> None:
+        jobs = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        expected_env = {
+            "SOLVER_PROFILE": "${{ inputs.solver_profile }}",
+            "RELEASE_BUILD": "${{ github.run_number }}",
+            "REPOSITORY": "${{ github.repository }}",
+        }
+        for job in ("build-linux", "build-windows"):
+            with self.subTest(job=job):
+                assemble = next(
+                    step for step in jobs[job]["steps"]
+                    if step.get("name", "").startswith("Assemble ")
+                )
+                self.assertEqual({key: assemble["env"].get(key) for key in expected_env}, expected_env)
+
+        linux_assemble = next(
+            step for step in jobs["build-linux"]["steps"]
+            if step.get("name") == "Assemble Linux release bundle"
+        )
+        run = linux_assemble["run"]
+        heredoc = "python - \"$DIST_DIR\" \"$TAG\" \"$GIT_SHA\" <<'PY'\n"
+        start = run.index(heredoc) + len(heredoc)
+        end = run.index("\nPY", start)
+        serializer = run[start:end]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dist = root / "dist"
+            dist.mkdir()
+            (root / "source-identity.json").write_text(
+                json.dumps({"head_commit_full": "a" * 40}), encoding="utf-8"
+            )
+            env = os.environ.copy()
+            env.update({
+                "SOLVER_PROFILE": "native-mpi",
+                "RELEASE_BUILD": "123",
+                "REPOSITORY": "fullmag/fullmag",
+                "VERSION_PREFIX": "0.1.0",
+            })
+            subprocess.run(
+                [sys.executable, "-B", "-c", serializer, str(dist), "v0.1.0-20261217-120000", "a" * 40],
+                cwd=root,
+                env=env,
+                check=True,
+            )
+            manifest = json.loads((dist / "release-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            {key: manifest[key] for key in ("solver_profile", "release_build", "repository")},
+            {"solver_profile": "native-mpi", "release_build": 123, "repository": "fullmag/fullmag"},
+        )
+
+        windows_assemble = next(
+            step for step in jobs["build-windows"]["steps"]
+            if step.get("name") == "Assemble Windows release bundle"
+        )
+        self.assertIn("$solverProfile = $env:SOLVER_PROFILE", windows_assemble["run"])
+        self.assertIn("release_build = $releaseBuild", windows_assemble["run"])
+        self.assertIn("$repository = $env:REPOSITORY", windows_assemble["run"])
+
+    def test_release_body_has_one_dynamic_desktop_update_marker(self) -> None:
+        publish_job = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["publish-release"]
+        self.assertEqual(publish_job["if"], "inputs.publish")
+        steps = publish_job["steps"]
+        publish = next(step for step in steps if step.get("name") == "Create GitHub Release")
+        body = publish["with"]["body"]
+        marker_lines = [line for line in body.splitlines() if line.startswith("<!-- fullmag-desktop-v1 ")]
+        self.assertEqual(len(marker_lines), 1)
+        marker_json = marker_lines[0].removeprefix("<!-- fullmag-desktop-v1 ").removesuffix(" -->")
+        self.assertEqual(
+            marker_json,
+            '{"solver_profile":"${{ inputs.solver_profile }}","release_build":${{ github.run_number }}}',
+        )
+        resolved = marker_json.replace("${{ inputs.solver_profile }}", "native-mpi")
+        resolved = resolved.replace("${{ github.run_number }}", "123")
+        self.assertEqual(json.loads(resolved), {"solver_profile": "native-mpi", "release_build": 123})
+        self.assertEqual(publish["with"]["tag_name"], "${{ needs.prepare-release.outputs.tag_name }}")
 
     def test_both_release_jobs_smoke_the_packaged_cpu_solver_before_upload(self) -> None:
         jobs = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]

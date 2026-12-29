@@ -19,10 +19,247 @@ import path from "node:path";
 
 export const DEFAULT_MIN_FREE_BYTES = 20 * 1024 ** 3; // 20 GiB
 export const DEFAULT_MAX_USED_PCT = 90;
-export const DEFAULT_IDLE_TTL_MS = 45 * 60 * 1000; // 45 minutes
+export const DEFAULT_IDLE_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+export const DEFAULT_RELEASE_PROBE_RETRIES = 4;
+export const DEFAULT_RELEASE_PROBE_RETRY_DELAY_MS = 4_000;
 
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const MAX_CAPTURE_CHARS = 256 * 1024;
+const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))/g;
+const PNPM_PROGRESS_RE = /^(?:.*\s*\|\s*)?(?:Progress:\s+resolved\b|Packages:\s+[+-]\d+|Downloading\b|\.\.\.)/i;
+const DOCKER_DAEMON_RETRYABLE_RE = /Error response from daemon:\s*(?:No such container|container\s+.*is not running)/i;
+const ERROR_LINE_RE = /^(?:error:|traceback\b|fatal:|failed\b)/i;
+
+/**
+ * Strips ANSI control codes and carriage-return progress overwrites from a build log line.
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+export function sanitizeBuildLogLine(raw) {
+  const stripped = String(raw ?? "").replace(ANSI_ESCAPE_RE, "");
+  const segments = stripped.split("\r");
+  let chosen = "";
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const candidate = segments[i].trimEnd();
+    if (candidate.trim().length > 0) {
+      chosen = candidate;
+      break;
+    }
+  }
+  if (!chosen) return "";
+  return chosen.length > 1000 ? `${chosen.slice(0, 999)}…` : chosen;
+}
+
+function formatElapsedDuration(elapsedMs) {
+  const totalSec = Math.max(0, Math.round(elapsedMs / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+}
+
+/**
+ * Tails `docker logs -f --since <sinceIso>` for a slot's backend (and optional frontend)
+ * containers while `docker_dev.py up` runs, throttling noisy progress spam and emitting
+ * periodic heartbeats when containers stay quiet.
+ *
+ * @param {{
+ *   composeProject: string;
+ *   needsUi?: boolean;
+ *   sinceIso?: string;
+ *   onLog?: (line: string, stream?: string) => void;
+ *   spawnImpl?: typeof spawn;
+ *   pollIntervalMs?: number;
+ *   heartbeatIntervalMs?: number;
+ *   pnpmThrottleMs?: number;
+ *   now?: () => number;
+ * }} options
+ * @returns {{ markActivity: () => void; stop: () => void }}
+ */
+export function startSlotContainerLogTailer({
+  composeProject,
+  needsUi = true,
+  sinceIso,
+  onLog,
+  spawnImpl = spawn,
+  pollIntervalMs = 2_000,
+  heartbeatIntervalMs = 30_000,
+  pnpmThrottleMs = 10_000,
+  now = () => Date.now(),
+}) {
+  if (!composeProject || typeof onLog !== "function") {
+    return { markActivity() {}, stop() {} };
+  }
+
+  const startedAtMs = now();
+  let lastEmittedAtMs = startedAtMs;
+  let lastPnpmProgressAtMs = -Infinity;
+  let stopped = false;
+
+  const safeEmit = (line, stream = "build") => {
+    if (stopped || !line) return;
+    lastEmittedAtMs = now();
+    try {
+      onLog(line, stream);
+    } catch {
+      // Never break container log tailing if a callback throws.
+    }
+  };
+
+  const baseSince =
+    typeof sinceIso === "string" && sinceIso.trim()
+      ? sinceIso.trim()
+      : new Date(startedAtMs).toISOString();
+
+  const targets = [
+    { name: `${composeProject}-backend-1`, tag: "BACKEND", sinceIso: baseSince, child: null, attached: false, seenLine: false },
+    ...(needsUi
+      ? [{ name: `${composeProject}-frontend-1`, tag: "FRONTEND", sinceIso: baseSince, child: null, attached: false, seenLine: false }]
+      : []),
+  ];
+  const killTimers = new Set();
+
+  const handleLine = (target, rawLine) => {
+    const clean = sanitizeBuildLogLine(rawLine);
+    if (!clean) return;
+    if (DOCKER_DAEMON_RETRYABLE_RE.test(clean)) return;
+    target.seenLine = true;
+    if (PNPM_PROGRESS_RE.test(clean)) {
+      const currentMs = now();
+      if (currentMs - lastPnpmProgressAtMs < pnpmThrottleMs) {
+        return;
+      }
+      lastPnpmProgressAtMs = currentMs;
+    }
+    safeEmit(`[${target.tag}] ${clean}`, "build");
+  };
+
+  const attachTarget = (target) => {
+    if (stopped || target.attached) return;
+    let child;
+    try {
+      child = spawnImpl("docker", ["logs", "-f", "--since", target.sinceIso, target.name], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      return;
+    }
+    target.attached = true;
+    target.child = child;
+    let outRem = "";
+    let errRem = "";
+
+    const pumpChunk = (rem, chunk) => {
+      const combined = rem + chunk.toString("utf8");
+      const parts = combined.split("\n");
+      let nextRem = parts.pop() ?? "";
+      for (const part of parts) {
+        handleLine(target, part);
+      }
+      if (nextRem.length > 8192) {
+        handleLine(target, nextRem);
+        nextRem = "";
+      }
+      return nextRem;
+    };
+
+    child.stdout?.on("data", (chunk) => {
+      outRem = pumpChunk(outRem, chunk);
+    });
+    child.stderr?.on("data", (chunk) => {
+      errRem = pumpChunk(errRem, chunk);
+    });
+
+    const cleanupChild = () => {
+      if (outRem) {
+        handleLine(target, outRem);
+        outRem = "";
+      }
+      if (errRem) {
+        handleLine(target, errRem);
+        errRem = "";
+      }
+      if (target.child === child) {
+        target.child = null;
+        target.attached = false;
+        if (target.seenLine) {
+          target.sinceIso = new Date(now()).toISOString();
+        }
+      }
+    };
+
+    child.on("close", cleanupChild);
+    child.on("error", cleanupChild);
+  };
+
+  const pollAll = () => {
+    if (stopped) return;
+    for (const target of targets) {
+      if (!target.attached) {
+        attachTarget(target);
+      }
+    }
+  };
+
+  pollAll();
+  const pollTimer = pollIntervalMs > 0 ? setInterval(pollAll, pollIntervalMs) : null;
+  pollTimer?.unref?.();
+
+  const heartbeatTimer =
+    heartbeatIntervalMs > 0
+      ? setInterval(() => {
+          if (stopped) return;
+          const currentMs = now();
+          if (currentMs - lastEmittedAtMs >= heartbeatIntervalMs) {
+            const elapsed = formatElapsedDuration(currentMs - startedAtMs);
+            safeEmit(
+              `[PROVISIONER] Budowanie i start kontenerów ${composeProject} w toku (upłynęło ${elapsed})...`,
+              "build",
+            );
+          }
+        }, Math.min(heartbeatIntervalMs, 10_000))
+      : null;
+  heartbeatTimer?.unref?.();
+
+  return {
+    markActivity() {
+      lastEmittedAtMs = now();
+    },
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      if (pollTimer) clearInterval(pollTimer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      for (const target of targets) {
+        const child = target.child;
+        target.child = null;
+        target.attached = false;
+        if (!child) continue;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Process may have already exited.
+        }
+        const killTimer = setTimeout(() => {
+          killTimers.delete(killTimer);
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process already exited.
+          }
+        }, 1500);
+        killTimer.unref?.();
+        killTimers.add(killTimer);
+        const clearKill = () => {
+          clearTimeout(killTimer);
+          killTimers.delete(killTimer);
+        };
+        child.once?.("close", clearKill);
+        child.once?.("error", clearKill);
+      }
+    },
+  };
+}
 
 export class SlotPoolError extends Error {
   /**
@@ -143,7 +380,12 @@ export function defaultDiskProbe(targetPath) {
  *
  * @param {string} bin
  * @param {string[]} args
- * @param {{ cwd?: string; timeoutMs?: number; env?: Record<string, string> }} [opts]
+ * @param {{
+ *   cwd?: string;
+ *   timeoutMs?: number;
+ *   env?: Record<string, string>;
+ *   onLine?: (line: string, stream: "stdout" | "stderr") => void;
+ * }} [opts]
  * @returns {Promise<{ exitCode: number; stdout: string; stderr: string; stdoutTruncated?: boolean }>}
  */
 export function defaultExecCommand(bin, args, opts = {}) {
@@ -151,6 +393,7 @@ export function defaultExecCommand(bin, args, opts = {}) {
     typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs
       : 0;
+  const onLine = typeof opts.onLine === "function" ? opts.onLine : null;
 
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
@@ -162,35 +405,72 @@ export function defaultExecCommand(bin, args, opts = {}) {
     let stdout = "";
     let stdoutTruncated = false;
     let stderr = "";
+    let stdoutRem = "";
+    let stderrRem = "";
     let timedOut = false;
     let timer = null;
+    let sigkillTimer = null;
+
+    const emitLine = (line, stream) => {
+      if (!onLine || !line) return;
+      try {
+        onLine(line, stream);
+      } catch {
+        // Never break subprocess execution due to a logging callback error.
+      }
+    };
+
+    const pumpStreamLines = (rem, text, stream) => {
+      if (!onLine) return "";
+      const parts = (rem + text).split(/\r?\n/);
+      let nextRem = parts.pop() ?? "";
+      for (const line of parts) {
+        if (line.length > 0) emitLine(line, stream);
+      }
+      if (nextRem.length > 8192) {
+        emitLine(nextRem, stream);
+        nextRem = "";
+      }
+      return nextRem;
+    };
+
+    const clearTimers = () => {
+      if (timer) clearTimeout(timer);
+      if (sigkillTimer) clearTimeout(sigkillTimer);
+    };
 
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         timedOut = true;
         child.kill("SIGTERM");
-        setTimeout(() => child.kill("SIGKILL"), 3000).unref?.();
+        sigkillTimer = setTimeout(() => child.kill("SIGKILL"), 3000);
+        sigkillTimer.unref?.();
       }, timeoutMs);
       timer.unref?.();
     }
 
     child.stdout?.on("data", (chunk) => {
-      if (stdoutTruncated) return;
       const text = chunk.toString("utf8");
-      const remaining = MAX_CAPTURE_CHARS - stdout.length;
-      stdoutTruncated = text.length > remaining;
-      stdout += text.slice(0, remaining);
+      if (!stdoutTruncated) {
+        const remaining = MAX_CAPTURE_CHARS - stdout.length;
+        stdoutTruncated = text.length > remaining;
+        stdout += text.slice(0, remaining);
+      }
+      stdoutRem = pumpStreamLines(stdoutRem, text, "stdout");
     });
 
     child.stderr?.on("data", (chunk) => {
+      const text = chunk.toString("utf8");
       if (stderr.length < MAX_CAPTURE_CHARS) {
-        const text = chunk.toString("utf8");
         stderr += text.slice(0, MAX_CAPTURE_CHARS - stderr.length);
       }
+      stderrRem = pumpStreamLines(stderrRem, text, "stderr");
     });
 
     child.on("close", (code) => {
-      if (timer) clearTimeout(timer);
+      clearTimers();
+      if (stdoutRem.length > 0) emitLine(stdoutRem, "stdout");
+      if (stderrRem.length > 0) emitLine(stderrRem, "stderr");
       resolve({
         exitCode: timedOut ? 124 : (code ?? 1),
         ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
@@ -200,7 +480,7 @@ export function defaultExecCommand(bin, args, opts = {}) {
     });
 
     child.on("error", (err) => {
-      if (timer) clearTimeout(timer);
+      clearTimers();
       resolve({
         exitCode: 1,
         stdout,
@@ -226,6 +506,8 @@ export class SlotPoolManager {
    *   minFreeBytes?: number;
    *   maxUsedPct?: number;
    *   idleTtlMs?: number;
+   *   releaseProbeRetries?: number;
+   *   releaseProbeRetryDelayMs?: number;
    *   diskProbe?: () => Promise<{ freeBytes: number; usedPct: number }> | { freeBytes: number; usedPct: number };
    *   execCommand?: (bin: string, args: string[], opts?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> }) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
    *   checkReadiness?: (req: { slotId: string; worktreePath: string; composeProject: string; commitSha: string; needsUi: boolean }) => Promise<{ cleanGit: boolean; backendCommitSha: string | null; frontendHttpOk: boolean; backendApiUrl?: string; frontendUrl?: string | null }>;
@@ -271,9 +553,25 @@ export class SlotPoolManager {
       typeof options.idleTtlMs === "number" && Number.isFinite(options.idleTtlMs) && options.idleTtlMs > 0
         ? options.idleTtlMs
         : DEFAULT_IDLE_TTL_MS;
+    this.releaseProbeRetries =
+      typeof options.releaseProbeRetries === "number" &&
+      Number.isFinite(options.releaseProbeRetries) &&
+      options.releaseProbeRetries >= 1
+        ? Math.trunc(options.releaseProbeRetries)
+        : DEFAULT_RELEASE_PROBE_RETRIES;
+    this.releaseProbeRetryDelayMs =
+      typeof options.releaseProbeRetryDelayMs === "number" &&
+      Number.isFinite(options.releaseProbeRetryDelayMs) &&
+      options.releaseProbeRetryDelayMs >= 0
+        ? Math.trunc(options.releaseProbeRetryDelayMs)
+        : DEFAULT_RELEASE_PROBE_RETRY_DELAY_MS;
 
     this.now = typeof options.now === "function" ? options.now : () => Date.now();
+    this.hasCustomExecCommand =
+      typeof options.execCommand === "function" && options.execCommand !== defaultExecCommand;
     this.execCommand = typeof options.execCommand === "function" ? options.execCommand : defaultExecCommand;
+    this.containerLogTailer =
+      typeof options.containerLogTailer === "function" ? options.containerLogTailer : null;
     this.diskProbe =
       typeof options.diskProbe === "function" ? options.diskProbe : () => defaultDiskProbe(this.projectRoot);
     this.checkReadiness =
@@ -282,6 +580,8 @@ export class SlotPoolManager {
         : (req) => this.#defaultCheckReadiness(req);
     this.resetSession = typeof options.resetSession === "function" ? options.resetSession : null;
     this.onSlotChange = typeof options.onSlotChange === "function" ? options.onSlotChange : null;
+    this.onPostBuildCleanupNeeded =
+      typeof options.onPostBuildCleanupNeeded === "function" ? options.onPostBuildCleanupNeeded : null;
     this.gitLock =
       typeof options.gitLock === "function" ? options.gitLock : (fn) => this.#withDefaultGitMetadataLock(fn);
 
@@ -303,6 +603,7 @@ export class SlotPoolManager {
         updatedAt: initialIso,
         lastUsedSeq: 0,
         idleSinceMs: null,
+        pendingPostBuildCleanup: false,
       };
       this.#slots.push(slot);
       this.#slotById.set(slotId, slot);
@@ -431,7 +732,7 @@ export class SlotPoolManager {
   }
 
   /**
-   * Evicts any `warm_idle` slots whose idle duration has exceeded `idleTtlMs` (default 45m).
+   * Evicts any `warm_idle` slots whose idle duration has exceeded `idleTtlMs` (default 8h).
    *
    * @returns {Promise<import("@testlab/contracts").ProvisionSlotRecord[]>}
    */
@@ -503,6 +804,16 @@ export class SlotPoolManager {
     if (!["auto", "required", "disabled"].includes(gpuAccess)) {
       throw new SlotPoolError("INVALID_GPU_ACCESS", "Nieprawidłowa polityka dostępu do GPU.");
     }
+    const emitLog =
+      typeof req?.onLog === "function"
+        ? (line, stream = "build") => {
+            try {
+              req.onLog(line, stream);
+            } catch {
+              // Never fail slot acquisition because of a log listener.
+            }
+          }
+        : null;
 
     // Serialize slot selection & disk preflight so concurrent acquireSlot calls never race on the same slot,
     // while releasing the lock before running long `docker_dev.py up` builds.
@@ -543,12 +854,18 @@ export class SlotPoolManager {
           if (!needsUi || (candidate.frontendReady && probe.frontendHttpOk)) {
             const urls = this.#buildSlotUrls(candidate, probe, candidate.frontendReady);
             if (this.resetSession) {
-              await this.resetSession({
-                slotId: candidate.slotId,
-                worktreePath: candidate.worktreePath,
-                composeProject: candidate.composeProject,
-                backendApiUrl: urls.backendApiUrl,
-              });
+              try {
+                await this.resetSession({
+                  slotId: candidate.slotId,
+                  worktreePath: candidate.worktreePath,
+                  composeProject: candidate.composeProject,
+                  backendApiUrl: urls.backendApiUrl,
+                });
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                await this.#evictSlotInternal(candidate, `warm_slot_session_reset_failed: ${msg}`);
+                continue;
+              }
             }
             this.#touchSlot(candidate);
             candidate.idleSinceMs = null;
@@ -612,6 +929,10 @@ export class SlotPoolManager {
     });
 
     if (reservation.kind === "leased_warm") {
+      emitLog?.(
+        `[PROVISIONER] Ponowne użycie rozgrzanego slotu ${reservation.slot.slotId} (${reservation.slot.composeProject}) @ ${rawSha.slice(0, 12)}.`,
+        "build",
+      );
       return {
         slotId: reservation.slot.slotId,
         worktreePath: reservation.slot.worktreePath,
@@ -629,6 +950,7 @@ export class SlotPoolManager {
         commitSha: rawSha,
         attemptId,
         recorderSessionId,
+        onLog: emitLog,
       });
     }
 
@@ -639,6 +961,7 @@ export class SlotPoolManager {
       gpuAccess,
       attemptId,
       recorderSessionId,
+      onLog: emitLog,
     });
   }
 
@@ -670,14 +993,10 @@ export class SlotPoolManager {
           `Slot ${slot.slotId} jest dzierżawiony przez '${slot.leasedAttemptId}', odmowa zwolnienia przez '${attemptId}'.`,
         );
       }
-      if (
-        recorderSessionId &&
-        slot.leasedRecorderSessionId &&
-        slot.leasedRecorderSessionId !== recorderSessionId
-      ) {
+      if (slot.leasedRecorderSessionId && slot.leasedRecorderSessionId !== recorderSessionId) {
         throw new SlotPoolError(
           "SLOT_LEASE_MISMATCH",
-          `Slot ${slot.slotId} jest dzierżawiony przez sesję '${slot.leasedRecorderSessionId}', odmowa zwolnienia przez '${recorderSessionId}'.`,
+          `Slot ${slot.slotId} jest dzierżawiony przez sesję '${slot.leasedRecorderSessionId}', odmowa zwolnienia przez '${recorderSessionId ?? "none"}'.`,
         );
       }
     } else if (slot.state === "empty" || slot.state === "quarantined_blocked") {
@@ -719,20 +1038,80 @@ export class SlotPoolManager {
       }
     }
 
-    const probe = await this.#safeCheckReadiness({
-      slot,
-      commitSha: slot.currentCommitSha || "",
-      needsUi: slot.frontendReady,
-    });
-    const healthyAfterRun =
-      probe.cleanGit === true &&
-      typeof probe.backendCommitSha === "string" &&
-      slot.currentCommitSha !== null &&
-      probe.backendCommitSha.trim().toLowerCase() === slot.currentCommitSha &&
-      (!slot.frontendReady || probe.frontendHttpOk === true);
+    let probe = {
+      cleanGit: false,
+      dirtyGit: undefined,
+      backendCommitSha: null,
+      frontendHttpOk: false,
+      diagnostics: null,
+    };
+    let healthyAfterRun = false;
+    for (let attempt = 1; attempt <= this.releaseProbeRetries; attempt += 1) {
+      probe = await this.#safeCheckReadiness({
+        slot,
+        commitSha: slot.currentCommitSha || "",
+        needsUi: slot.frontendReady,
+      });
+      const commitMatches =
+        typeof probe.backendCommitSha === "string" &&
+        slot.currentCommitSha !== null &&
+        probe.backendCommitSha.trim().toLowerCase() === slot.currentCommitSha;
+      const deterministicMismatch =
+        typeof probe.backendCommitSha === "string" &&
+        probe.backendCommitSha.trim().length > 0 &&
+        !commitMatches;
+      // Only break out of retries when git status deterministically proved dirty files
+      // (or a custom checkReadiness callback returned cleanGit=false without dirtyGit).
+      // Transient `git status` timeouts under heavy host I/O must retry instead of evicting
+      // a healthy warm slot on attempt 1.
+      const deterministicDirty =
+        typeof probe.dirtyGit === "boolean" ? probe.dirtyGit : !probe.cleanGit;
+      healthyAfterRun =
+        probe.cleanGit === true &&
+        commitMatches &&
+        (!slot.frontendReady || probe.frontendHttpOk === true);
+      if (healthyAfterRun || deterministicDirty || deterministicMismatch) {
+        break;
+      }
+      console.warn(
+        JSON.stringify({
+          event: "testlab.slot_pool.release_probe_retry",
+          slot_id: slot.slotId,
+          attempt,
+          max_attempts: this.releaseProbeRetries,
+          clean_git: probe.cleanGit,
+          dirty_git: probe.dirtyGit ?? null,
+          backend_commit_sha: probe.backendCommitSha,
+          expected_commit_sha: slot.currentCommitSha,
+          frontend_ready_required: slot.frontendReady,
+          frontend_http_ok: probe.frontendHttpOk,
+          diagnostics: probe.diagnostics ?? null,
+        }),
+      );
+      if (attempt < this.releaseProbeRetries && this.releaseProbeRetryDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.releaseProbeRetryDelayMs));
+      }
+    }
 
     if (!healthyAfterRun) {
-      const reason = !probe.cleanGit ? "dirty_worktree_after_attempt" : "container_unhealthy_after_attempt";
+      const reason =
+        probe.dirtyGit === true || (probe.dirtyGit === undefined && !probe.cleanGit)
+          ? "dirty_worktree_after_attempt"
+          : "container_unhealthy_after_attempt";
+      console.warn(
+        JSON.stringify({
+          event: "testlab.slot_pool.evicting_after_release",
+          slot_id: slot.slotId,
+          reason,
+          clean_git: probe.cleanGit,
+          dirty_git: probe.dirtyGit ?? null,
+          backend_commit_sha: probe.backendCommitSha,
+          expected_commit_sha: slot.currentCommitSha,
+          frontend_ready_required: slot.frontendReady,
+          frontend_http_ok: probe.frontendHttpOk,
+          diagnostics: probe.diagnostics ?? null,
+        }),
+      );
       return this.#evictSlotInternal(slot, reason);
     }
 
@@ -750,11 +1129,21 @@ export class SlotPoolManager {
 
     this.#touchSlot(slot);
     slot.idleSinceMs = this.now();
-    return this.#transitionSlot(slot, {
+    const settledRecord = await this.#transitionSlot(slot, {
       state: "warm_idle",
       freeDiskBytes,
       blockReason: null,
     });
+    if (slot.pendingPostBuildCleanup) {
+      slot.pendingPostBuildCleanup = false;
+      this.#notifyPostBuildCleanup({
+        slotId: slot.slotId,
+        composeProject: slot.composeProject,
+        commitSha: slot.currentCommitSha,
+        reason: "warm_idle_after_fresh_build",
+      });
+    }
+    return settledRecord;
   }
 
   /**
@@ -786,12 +1175,59 @@ export class SlotPoolManager {
     });
   }
 
-  async #completeFrontendPromotion({ slot, commitSha, attemptId, recorderSessionId }) {
-    const upRes = await this.execCommand(
-      "python3",
-      ["-B", "scripts/docker_dev.py", "--repo-root", this.mainRepo, "up", "--source-root", slot.worktreePath],
-      { cwd: this.mainRepo },
+  #startContainerTailer({ composeProject, needsUi, onLog }) {
+    if (!onLog) return { markActivity() {}, stop() {} };
+    const sinceIso = new Date(this.now()).toISOString();
+    if (this.containerLogTailer) {
+      return this.containerLogTailer({ composeProject, needsUi, sinceIso, onLog });
+    }
+    if (this.hasCustomExecCommand) {
+      return { markActivity() {}, stop() {} };
+    }
+    return startSlotContainerLogTailer({
+      composeProject,
+      needsUi,
+      sinceIso,
+      onLog,
+      now: this.now,
+    });
+  }
+
+  async #completeFrontendPromotion({ slot, commitSha, attemptId, recorderSessionId, onLog = null }) {
+    onLog?.(
+      `[PROVISIONER] Dogrzewanie frontendu na slocie ${slot.slotId} (${slot.composeProject}) @ ${commitSha.slice(0, 12)}...`,
+      "build",
     );
+    const tailer = this.#startContainerTailer({
+      composeProject: slot.composeProject,
+      needsUi: true,
+      onLog,
+    });
+    let upRes;
+    try {
+      upRes = await this.execCommand(
+        "python3",
+        ["-B", "scripts/docker_dev.py", "--repo-root", this.mainRepo, "up", "--source-root", slot.worktreePath],
+        {
+          cwd: this.mainRepo,
+          ...(onLog
+            ? {
+                onLine: (rawLine, stream) => {
+                  const clean = sanitizeBuildLogLine(rawLine);
+                  if (!clean) return;
+                  tailer.markActivity();
+                  onLog(
+                    `[LAUNCHER] ${clean}`,
+                    stream === "stderr" && ERROR_LINE_RE.test(clean) ? "stderr" : "build",
+                  );
+                },
+              }
+            : {}),
+        },
+      );
+    } finally {
+      tailer.stop();
+    }
     if (upRes.exitCode !== 0) {
       const detail = (upRes.stderr || upRes.stdout || `exitCode=${upRes.exitCode}`).trim();
       await this.#evictSlotInternal(slot, `frontend_promotion_failed: ${detail}`);
@@ -800,6 +1236,11 @@ export class SlotPoolManager {
         `Nie udało się dogrzać frontendu na slocie ${slot.slotId}: ${detail}`,
       );
     }
+
+    onLog?.(
+      `[PROVISIONER] Weryfikacja gotowości frontendu i backendu na slocie ${slot.slotId}...`,
+      "build",
+    );
 
     const probe = await this.#safeCheckReadiness({
       slot,
@@ -868,11 +1309,16 @@ export class SlotPoolManager {
     };
   }
 
-  async #completeFreshPreparation({ slot, commitSha, needsUi, gpuAccess, attemptId, recorderSessionId }) {
+  async #completeFreshPreparation({ slot, commitSha, needsUi, gpuAccess, attemptId, recorderSessionId, onLog = null }) {
     let worktreeCreated = false;
     let registeredInStorage = false;
+    const shortSha = commitSha.slice(0, 12);
 
     try {
+      onLog?.(
+        `[PROVISIONER] Przygotowywanie nowego slotu ${slot.slotId} @ ${shortSha} (needs_ui=${needsUi}, gpu=${gpuAccess})...`,
+        "build",
+      );
       await this.gitLock(async () => {
         const catRes = await this.execCommand(
           "git",
@@ -880,6 +1326,7 @@ export class SlotPoolManager {
           { cwd: this.mainRepo },
         );
         if (catRes.exitCode !== 0) {
+          onLog?.(`[PROVISIONER] Pobieranie commita ${shortSha} z origin...`, "build");
           const fetchRes = await this.execCommand("git", ["-C", this.mainRepo, "fetch", "origin"], {
             cwd: this.mainRepo,
           });
@@ -891,6 +1338,7 @@ export class SlotPoolManager {
           }
         }
 
+        onLog?.(`[PROVISIONER] Tworzenie worktree ${slot.slotId} @ ${shortSha}...`, "build");
         const addRes = await this.execCommand(
           "git",
           ["-C", this.mainRepo, "worktree", "add", "--detach", slot.worktreePath, commitSha],
@@ -905,6 +1353,7 @@ export class SlotPoolManager {
         worktreeCreated = true;
       });
 
+      onLog?.(`[PROVISIONER] Rejestrowanie slotu ${slot.slotId} w rejestrze Fullmaga...`, "build");
       const regRes = await this.execCommand(
         "python3",
         [
@@ -943,7 +1392,36 @@ export class SlotPoolManager {
         gpuAccess,
         ...(needsUi ? [] : ["--headless"]),
       ];
-      const upRes = await this.execCommand("python3", upArgs, { cwd: this.mainRepo });
+      onLog?.(
+        `[PROVISIONER] Uruchamianie docker_dev.py up dla grupy ${slot.composeProject} (${needsUi ? "backend + frontend" : "headless"})...`,
+        "build",
+      );
+      const tailer = this.#startContainerTailer({
+        composeProject: slot.composeProject,
+        needsUi,
+        onLog,
+      });
+      let upRes;
+      try {
+        upRes = await this.execCommand("python3", upArgs, {
+          cwd: this.mainRepo,
+          ...(onLog
+            ? {
+                onLine: (rawLine, stream) => {
+                  const clean = sanitizeBuildLogLine(rawLine);
+                  if (!clean) return;
+                  tailer.markActivity();
+                  onLog(
+                    `[LAUNCHER] ${clean}`,
+                    stream === "stderr" && ERROR_LINE_RE.test(clean) ? "stderr" : "build",
+                  );
+                },
+              }
+            : {}),
+        });
+      } finally {
+        tailer.stop();
+      }
       if (upRes.exitCode !== 0) {
         throw new SlotPoolError(
           "DOCKER_DEV_UP_FAILED",
@@ -951,6 +1429,10 @@ export class SlotPoolManager {
         );
       }
 
+      onLog?.(
+        `[PROVISIONER] Weryfikacja gotowości i zgodności commita ${shortSha} na slocie ${slot.slotId}...`,
+        "build",
+      );
       const probe = await this.#safeCheckReadiness({
         slot,
         commitSha,
@@ -978,6 +1460,7 @@ export class SlotPoolManager {
       const urls = this.#buildSlotUrls(slot, probe, needsUi);
       this.#touchSlot(slot);
       slot.idleSinceMs = null;
+      slot.pendingPostBuildCleanup = true;
       await this.#transitionSlot(slot, {
         state: "leased",
         currentCommitSha: commitSha,
@@ -986,6 +1469,11 @@ export class SlotPoolManager {
         leasedRecorderSessionId: recorderSessionId,
         blockReason: null,
       });
+
+      onLog?.(
+        `[PROVISIONER] Slot ${slot.slotId} (${slot.composeProject}) gotowy do uruchomienia testu.`,
+        "build",
+      );
 
       return {
         slotId: slot.slotId,
@@ -1127,7 +1615,9 @@ export class SlotPoolManager {
       });
     }
 
-    return this.#transitionSlot(slot, {
+    const wasPendingCleanup = Boolean(slot.pendingPostBuildCleanup);
+    slot.pendingPostBuildCleanup = false;
+    const emptyRecord = await this.#transitionSlot(slot, {
       state: "empty",
       currentCommitSha: null,
       frontendReady: false,
@@ -1135,6 +1625,27 @@ export class SlotPoolManager {
       leasedRecorderSessionId: null,
       blockReason: null,
     });
+    if (wasPendingCleanup) {
+      this.#notifyPostBuildCleanup({
+        slotId: slot.slotId,
+        composeProject: slot.composeProject,
+        commitSha: null,
+        reason: "evicted_after_fresh_build",
+      });
+    }
+    return emptyRecord;
+  }
+
+  #notifyPostBuildCleanup(info) {
+    if (typeof this.onPostBuildCleanupNeeded !== "function") return;
+    try {
+      const maybePromise = this.onPostBuildCleanupNeeded(info);
+      if (maybePromise && typeof maybePromise.catch === "function") {
+        maybePromise.catch(() => {});
+      }
+    } catch {
+      // Post-build cleanup scheduling must never fail slot release or eviction.
+    }
   }
 
   async #safeCheckReadiness({ slot, commitSha, needsUi }) {
@@ -1148,17 +1659,21 @@ export class SlotPoolManager {
       });
       return {
         cleanGit: Boolean(res?.cleanGit),
+        ...(typeof res?.dirtyGit === "boolean" ? { dirtyGit: res.dirtyGit } : {}),
         backendCommitSha: typeof res?.backendCommitSha === "string" ? res.backendCommitSha : null,
         frontendHttpOk: Boolean(res?.frontendHttpOk),
         backendApiUrl: typeof res?.backendApiUrl === "string" ? res.backendApiUrl : undefined,
         frontendUrl:
           typeof res?.frontendUrl === "string" || res?.frontendUrl === null ? res.frontendUrl : undefined,
+        diagnostics: res?.diagnostics ?? null,
       };
-    } catch {
+    } catch (err) {
       return {
         cleanGit: false,
+        dirtyGit: false,
         backendCommitSha: null,
         frontendHttpOk: false,
+        diagnostics: { error: err instanceof Error ? err.message : String(err) },
       };
     }
   }
@@ -1166,22 +1681,27 @@ export class SlotPoolManager {
   async #defaultCheckReadiness({ worktreePath, composeProject, commitSha, needsUi }) {
     const statusRes = await this.execCommand("git", ["-C", worktreePath, "status", "--porcelain"], {
       cwd: this.mainRepo,
-      timeoutMs: 8000,
+      timeoutMs: 25_000,
     });
     const headRes = await this.execCommand("git", ["-C", worktreePath, "rev-parse", "HEAD"], {
       cwd: this.mainRepo,
-      timeoutMs: 8000,
+      timeoutMs: 25_000,
     });
+    const expectedSha = String(commitSha || "").toLowerCase();
+    const actualHead = headRes.exitCode === 0 ? headRes.stdout.trim().toLowerCase() : null;
     const cleanGit =
       statusRes.exitCode === 0 &&
       statusRes.stdout.trim().length === 0 &&
       headRes.exitCode === 0 &&
-      headRes.stdout.trim().toLowerCase() === String(commitSha || "").toLowerCase();
+      actualHead === expectedSha;
+    const dirtyGit =
+      (statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0) ||
+      (headRes.exitCode === 0 && actualHead !== expectedSha);
 
     const backendContainer = `${composeProject}-backend-1`;
     const pyBackendProbe = [
       "import json, urllib.request",
-      'with urllib.request.urlopen("http://127.0.0.1:8081/v2/platform/openapi.json", timeout=5) as resp:',
+      'with urllib.request.urlopen("http://127.0.0.1:8081/v2/platform/openapi.json", timeout=20) as resp:',
       "    doc = json.loads(resp.read())",
       'ident = doc.get("x-fullmag-build-identity") or (doc.get("info") or {}).get("x-fullmag-build-identity") or {}',
       'print(ident.get("git_commit", ""))',
@@ -1189,7 +1709,7 @@ export class SlotPoolManager {
     const backendProbe = await this.execCommand(
       "docker",
       ["exec", backendContainer, "python3", "-c", pyBackendProbe],
-      { cwd: this.mainRepo, timeoutMs: 10_000 },
+      { cwd: this.mainRepo, timeoutMs: 25_000 },
     );
     const backendCommitSha =
       backendProbe.exitCode === 0 && backendProbe.stdout.trim()
@@ -1197,13 +1717,15 @@ export class SlotPoolManager {
         : null;
 
     let frontendHttpOk = false;
+    let feProbeExit = null;
+    let feProbeStatus = null;
     if (needsUi) {
       const frontendContainer = `${composeProject}-frontend-1`;
       // Do not follow the `/` -> `/workspace` redirect here: following it triggers cold Next.js
       // dev compilation of the full workspace bundle and times out short readiness probes.
       const pyFrontendProbe = [
         "import http.client",
-        'conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=15)',
+        'conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=30)',
         "try:",
         '    conn.request("GET", "/", headers={"Host": "127.0.0.1:8080", "Connection": "close"})',
         "    resp = conn.getresponse()",
@@ -1215,16 +1737,27 @@ export class SlotPoolManager {
       const feProbe = await this.execCommand(
         "docker",
         ["exec", frontendContainer, "/usr/local/bin/python3", "-c", pyFrontendProbe],
-        { cwd: this.mainRepo, timeoutMs: 20_000 },
+        { cwd: this.mainRepo, timeoutMs: 35_000 },
       );
+      feProbeExit = feProbe.exitCode;
       const status = Number(feProbe.stdout.trim());
+      feProbeStatus = Number.isFinite(status) ? status : null;
       frontendHttpOk = feProbe.exitCode === 0 && status >= 200 && status < 400;
     }
 
     return {
       cleanGit,
+      dirtyGit,
       backendCommitSha,
       frontendHttpOk,
+      diagnostics: {
+        git_status_exit: statusRes.exitCode,
+        git_head_exit: headRes.exitCode,
+        backend_probe_exit: backendProbe.exitCode,
+        backend_probe_stderr: backendProbe.exitCode === 0 ? null : backendProbe.stderr.trim().slice(0, 240) || null,
+        frontend_probe_exit: feProbeExit,
+        frontend_probe_status: feProbeStatus,
+      },
     };
   }
 

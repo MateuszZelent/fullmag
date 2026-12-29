@@ -21,6 +21,10 @@ impl utoipa::OpenApi for ApiDoc {
         doc.merge(ApiDocPart10::openapi());
         doc.merge(ApiDocPart11::openapi());
         doc.merge(ApiDocPart12::openapi());
+        doc.merge(ApiDocStudySweeps::openapi());
+        doc.merge(ApiDocParametricCube::openapi());
+        doc.merge(ApiDocSessionlessAnalysis::openapi());
+        doc.merge(ApiDocMagneticTextures::openapi());
         doc.merge(crate::router_v2::handlers::platform::microlab::RunnerApi::openapi());
         doc
     }
@@ -49,6 +53,8 @@ impl utoipa::OpenApi for ApiDoc {
         crate::router_v2::handlers::platform::realtime::ws_current_live,
         crate::router_v2::handlers::sessions::create,
         crate::router_v2::handlers::sessions::status::get_status,
+        crate::router_v2::handlers::sessions::thumbnail::get_thumbnail,
+        crate::router_v2::handlers::sessions::thumbnail::put_thumbnail,
         crate::router_v2::handlers::sessions::files::list_session_files,
         crate::router_v2::handlers::sessions::files::upload_session_files,
         crate::router_v2::handlers::sessions::files::mkdir_session_files,
@@ -263,6 +269,9 @@ struct ApiDocPart1;
         crate::schemas::workspace_items::WorkspacePlaybackGeometryQuery,
         crate::schemas::workspace_items::WorkspaceSetting,
         crate::schemas::workspace_items::WorkspaceSettingRequest,
+        crate::router_v2::handlers::workspace_drafts::WorkspaceDraft,
+        crate::router_v2::handlers::workspace_drafts::WorkspaceDraftList,
+        crate::router_v2::handlers::workspace_drafts::WorkspaceDraftRestored,
         crate::router_v2::handlers::workspace_limits::WorkspaceLimitsResource,
         crate::router_v2::handlers::workspace_limits::WorkspaceLimitsPatch,
         crate::resource_limits::WorkspaceLimit,
@@ -285,6 +294,8 @@ struct ApiDocPart1;
         crate::schemas::sessions::CreateSessionResponse,
         crate::schemas::sessions::SessionListResource,
         crate::schemas::sessions::SessionSummaryResource,
+        crate::schemas::sessions::SessionThumbnailUploadRequest,
+        crate::schemas::sessions::SessionThumbnailUploadResponse,
         crate::router_v2::handlers::sessions::preview::CreateSessionPreviewRequest,
         crate::schemas::sessions::ScratchSceneSchemaVersion,
         crate::schemas::sessions::ScratchSceneDocumentResource,
@@ -462,6 +473,9 @@ struct ApiDocPart3;
     paths(
         crate::router_v2::handlers::workspace_archived_results::list_archived_results,
         crate::router_v2::handlers::workspace_archived_results::restore_archived_result,
+        crate::router_v2::handlers::workspace_drafts::list_drafts,
+        crate::router_v2::handlers::workspace_drafts::discard_draft,
+        crate::router_v2::handlers::workspace_drafts::restore_draft,
         crate::router_v2::handlers::workspace_items::list_items,
         crate::router_v2::handlers::workspace_items::post_item,
         crate::router_v2::handlers::workspace_items::get_item,
@@ -603,6 +617,7 @@ struct ApiDocPart4;
         crate::router_v2::handlers::meshing::mesh::get_mesh_realized_size_fields,
         crate::router_v2::handlers::meshing::mesh::get_mesh_quality_gates,
         crate::router_v2::handlers::meshing::mesh::get_mesh_periodic_pairs,
+        crate::router_v2::handlers::meshing::cad_entities::get_cad_entities_binary,
         crate::router_v2::handlers::meshing::mesh::get_mesh_periodic_pairs_binary,
         crate::router_v2::handlers::meshing::mesh::get_mesh_shared_domain_manifest,
         crate::router_v2::handlers::meshing::mesh::get_mesh_shared_domain_topology,
@@ -1015,6 +1030,9 @@ struct ApiDocPart7;
         crate::router_v2::handlers::model::planar_monitors::delete_planar_monitor,
         crate::router_v2::handlers::model::planar_monitors::duplicate_planar_monitor,
         crate::router_v2::handlers::analysis::analytic_references::list_analytic_reference_models,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::inspect_postprocessing_trajectory,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::run_postprocessing_trajectory,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::get_postprocessing_trajectory_fem_mode,
         crate::router_v2::handlers::analysis::postprocessing::list_postprocessing_definitions,
         crate::router_v2::handlers::analysis::postprocessing::create_postprocessing_definition,
         crate::router_v2::handlers::analysis::postprocessing::get_postprocessing_definition,
@@ -1467,6 +1485,7 @@ struct ApiDocPart10;
         crate::schemas::runtime::AntennaInspectionDiscoveryResource,
         crate::schemas::runtime::AntennaInspectionDiscoveryState,
         crate::schemas::runtime::ParallelExecutionTelemetryResource,
+        crate::schemas::hysteresis::HysteresisAutoFieldEstimateSchema,
         crate::schemas::hysteresis::HysteresisStagePlanSchema,
         crate::schemas::hysteresis::HysteresisStorageEstimateSchema,
         crate::schemas::hysteresis::HysteresisProtocolSchema,
@@ -1556,6 +1575,9 @@ struct ApiDocPart11;
     paths(
         crate::router_v2::handlers::analysis::hysteresis::get_stage_settle_trace,
         crate::router_v2::handlers::analysis::hysteresis::get_settle_trace,
+        crate::router_v2::handlers::analysis::hysteresis::get_supervisor_log,
+        crate::router_v2::handlers::analysis::hysteresis::launch_supervisor_comparison_variant,
+        crate::router_v2::handlers::analysis::sessionless_data::get_sessionless_hysteresis_supervisor_log,
         crate::router_v2::handlers::platform::system::get_engine_log,
         crate::router_v2::handlers::platform::system::get_cpu_telemetry,
         crate::router_v2::handlers::platform::system::get_gpu_telemetry,
@@ -1655,6 +1677,12 @@ struct ApiDocPart11;
         crate::schemas::hysteresis::HysteresisMinorLoopsResource,
         crate::schemas::hysteresis::HysteresisSettleTraceEntrySchema,
         crate::schemas::hysteresis::HysteresisSettleTraceResource,
+        crate::schemas::hysteresis::HysteresisSupervisorEventMetricsSchema,
+        crate::schemas::hysteresis::HysteresisSupervisorEventSchema,
+        crate::schemas::hysteresis::HysteresisSupervisorSummarySchema,
+        crate::schemas::hysteresis::HysteresisSupervisorLogResource,
+        crate::schemas::hysteresis::HysteresisSupervisorComparisonVariantRequest,
+        crate::schemas::hysteresis::HysteresisSupervisorComparisonVariantResponse,
         crate::schemas::hysteresis::HysteresisMetricsSchema,
         crate::schemas::hysteresis::HysteresisMetricsResource,
         crate::schemas::hysteresis::HysteresisMetricStatusSchema,
@@ -1691,6 +1719,158 @@ struct ApiDocPart11;
 )]
 struct ApiDocPart12;
 
+#[derive(OpenApi)]
+#[openapi(components(schemas(
+    crate::router_v2::handlers::platform::microlab::pools::RequestedDevice,
+    crate::router_v2::handlers::platform::microlab::pools::FailurePolicy,
+    crate::router_v2::handlers::platform::microlab::pools::PoolStatus,
+    crate::router_v2::handlers::platform::microlab::pools::ShardStatus,
+    crate::router_v2::handlers::platform::microlab::pools::PoolInputFile,
+    crate::router_v2::handlers::platform::microlab::pools::ShardArtifactCarrySpec,
+    crate::router_v2::handlers::platform::microlab::pools::PoolOutputFile,
+    crate::router_v2::handlers::platform::microlab::pools::PoolWorkerStatus,
+    crate::router_v2::handlers::platform::microlab::pools::PoolShardStatus,
+    crate::router_v2::handlers::platform::microlab::pools::MicroLabPoolDetail,
+    fullmag_ir::SweepInvalidationScope,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::SweepStatePolicyKind,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::SubmitStudySweepDagRequest,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::StudySweepDagPlanPreview,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::PilotSizingEstimate,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::StudySweepDagRunResponse,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::RetryStudySweepCasesRequest,
+)))]
+struct ApiDocStudySweeps;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_manifest,
+        crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_tensor,
+        crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_mode_field,
+        crate::router_v2::handlers::analysis::parametric_cube::get_saved_run_parametric_cube_manifest,
+        crate::router_v2::handlers::analysis::parametric_cube::get_saved_run_parametric_cube_tensor,
+        crate::router_v2::handlers::analysis::parametric_cube::get_saved_run_parametric_cube_mode_field,
+    ),
+    components(schemas(
+        fullmag_ir::ModalFieldRetentionKind,
+        fullmag_ir::ModalFieldRetentionPolicy,
+        fullmag_ir::SwitchingBoundaryMarkerIR,
+        fullmag_ir::PlaquetteHolonomyWarningIR,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeAxisSummary,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeNominalMeshSummary,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeCaseExecutionSummary,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeManifestResponse,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricModeFieldKind,
+        crate::router_v2::handlers::analysis::parametric_cube::ModeFieldView,
+        crate::router_v2::handlers::analysis::parametric_cube::ModeFieldOmittedByRetentionError,
+        crate::router_v2::handlers::analysis::parametric_cube::StaleEigenModeMeshError,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeModeFieldConflictError,
+    ))
+)]
+struct ApiDocParametricCube;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::router_v2::handlers::workspace_items::browse_directory,
+        crate::router_v2::handlers::analysis::sessionless_data::get_analysis_sidecar,
+        crate::router_v2::handlers::analysis::sessionless_data::put_analysis_sidecar,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::list_postprocessing_trajectories,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::scan_postprocessing_folder,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::get_postprocessing_trajectory_frame,
+    ),
+    components(schemas(
+        crate::schemas::analysis_sessionless::WorkspaceBrowseEntryKind,
+        crate::schemas::analysis_sessionless::WorkspaceBrowseEntry,
+        crate::schemas::analysis_sessionless::WorkspaceBrowseResponse,
+        crate::schemas::analysis_sessionless::SavedAnalysisRecordDto,
+        crate::schemas::analysis_sessionless::AnalysisSidecarDocument,
+        crate::schemas::trajectory_postprocessing::TrajectoryFileSummary,
+        crate::schemas::trajectory_postprocessing::TrajectoryListResponse,
+        crate::schemas::trajectory_postprocessing::TrajectoryFrameRequest,
+        crate::schemas::trajectory_postprocessing::TrajectoryFrameResponse,
+        crate::schemas::trajectory_postprocessing::TrajectoryFolderScanRequest,
+        crate::schemas::trajectory_postprocessing::FolderScanMemberKind,
+        crate::schemas::trajectory_postprocessing::FolderScanMember,
+        crate::schemas::trajectory_postprocessing::DetectedSweepParameter,
+        crate::schemas::trajectory_postprocessing::TrajectoryFolderScanResponse,
+    ))
+)]
+struct ApiDocSessionlessAnalysis;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::router_v2::handlers::analysis::magnetic_textures::get_live_textures_analysis,
+        crate::router_v2::handlers::analysis::magnetic_textures::create_live_texture_subscription,
+        crate::router_v2::handlers::analysis::magnetic_textures::delete_live_texture_subscription,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_live_texture_frame,
+        crate::router_v2::handlers::analysis::magnetic_textures::submit_texture_analysis_job,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_texture_analysis_job,
+        crate::router_v2::handlers::analysis::magnetic_textures::cancel_texture_analysis_job,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_texture_analysis_result,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_texture_analysis_result_tracks,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_texture_analysis_result_events,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_texture_analysis_result_block,
+        crate::router_v2::handlers::analysis::magnetic_textures::export_topological_pptx_report,
+        crate::router_v2::handlers::analysis::magnetic_textures::download_topological_pptx_report,
+    ),
+    components(schemas(
+        crate::schemas::magnetic_textures::TextureSupportPlaneV2,
+        crate::schemas::magnetic_textures::TextureSliceModeV2,
+        crate::schemas::magnetic_textures::TextureStoragePolicyV2,
+        crate::schemas::magnetic_textures::TextureFamilyV2,
+        crate::schemas::magnetic_textures::TextureAnalysisDeviceV2,
+        crate::schemas::magnetic_textures::PhasorConventionV2,
+        crate::schemas::magnetic_textures::TextureRoiBoundsV2,
+        crate::schemas::magnetic_textures::TextureSupportRequestV2,
+        crate::schemas::magnetic_textures::TextureSupportSummaryV2,
+        crate::schemas::magnetic_textures::TextureExecutionLaneProvenanceV2,
+        crate::schemas::magnetic_textures::TextureExecutionProvenanceV2,
+        crate::schemas::magnetic_textures::LiveTextureCapabilitiesV2,
+        crate::schemas::magnetic_textures::LiveTextureMonitorStatusV2,
+        crate::schemas::magnetic_textures::LiveTextureMonitorSummaryV2,
+        crate::schemas::magnetic_textures::CreateTextureSubscriptionRequestV2,
+        crate::schemas::magnetic_textures::LiveTextureSubscriptionResourceV2,
+        crate::schemas::magnetic_textures::DeleteTextureSubscriptionResponseV2,
+        crate::schemas::magnetic_textures::LiveTexturesAnalysisResourceV2,
+        crate::schemas::magnetic_textures::TextureDetectionSummaryV2,
+        crate::schemas::magnetic_textures::TextureTrackSampleSummaryV2,
+        crate::schemas::magnetic_textures::TextureTrackSummaryV2,
+        crate::schemas::magnetic_textures::TextureEventSummaryV2,
+        crate::schemas::magnetic_textures::LiveTextureFrameResourceV2,
+        crate::schemas::magnetic_textures::TextureJobOperationV2,
+        crate::schemas::magnetic_textures::TextureJobSourceSpecV2,
+        crate::schemas::magnetic_textures::CreateTextureAnalysisJobRequestV2,
+        crate::schemas::magnetic_textures::TextureJobStatusV2,
+        crate::schemas::magnetic_textures::TextureAnalysisJobResourceV2,
+        crate::schemas::magnetic_textures::TextureSourceSummaryV2,
+        crate::schemas::magnetic_textures::TextureGapRecordV2,
+        crate::schemas::magnetic_textures::TextureResultCompletenessV2,
+        crate::schemas::magnetic_textures::TextureBinaryBlockDescriptorV2,
+        crate::schemas::magnetic_textures::TopologicalEquilibriumInvariantsV2,
+        crate::schemas::magnetic_textures::AzimuthalHarmonicWeightV2,
+        crate::schemas::magnetic_textures::TopologicalModeEntryV2,
+        crate::schemas::magnetic_textures::GyroscopicDoubletEntryV2,
+        crate::schemas::magnetic_textures::CircularDichroismSummaryV2,
+        crate::schemas::magnetic_textures::TopologicalModeClassificationResourceV2,
+        crate::schemas::magnetic_textures::ThieleTrajectoryFitResourceV2,
+        crate::schemas::magnetic_textures::ThreeMagnonChannelCandidateV2,
+        crate::schemas::magnetic_textures::ThreeMagnonBicoherenceResourceV2,
+        crate::schemas::magnetic_textures::TextureAnalysisResultManifestV2,
+        crate::schemas::magnetic_textures::TextureTracksQueryV2,
+        crate::schemas::magnetic_textures::TextureTracksPageResourceV2,
+        crate::schemas::magnetic_textures::TextureEventsQueryV2,
+        crate::schemas::magnetic_textures::TextureEventsPageResourceV2,
+        crate::schemas::magnetic_textures::PptxReportThemeV2,
+        crate::schemas::magnetic_textures::PptxUiCaptureAttachmentV2,
+        crate::schemas::magnetic_textures::TopologicalPptxExportRequestV2,
+        crate::schemas::magnetic_textures::PlotProvenanceSummaryV2,
+        crate::schemas::magnetic_textures::TopologicalPptxExportReceiptV2,
+    ))
+)]
+struct ApiDocMagneticTextures;
+
 pub fn openapi_json() -> Value {
     std::thread::Builder::new()
         .name("fullmag-openapi-schema".to_string())
@@ -1705,6 +1885,41 @@ fn openapi_json_on_large_stack() -> Value {
     let mut doc = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI v2 should serialize");
     add_platform_document_paths(&mut doc);
     add_session_collection_paths(&mut doc);
+    if let Some(paths) = doc["paths"].as_object_mut() {
+        for action in ["inspect", "run"] {
+            let session_path = format!("/v2/sessions/current/analysis/postprocessing/trajectories/{action}");
+            if let Some(mut operation) = paths.get(&session_path).cloned() {
+                operation["post"]["operationId"] =
+                    json!(format!("{action}_sessionless_postprocessing_trajectory"));
+                paths.insert(format!("/v2/analysis/postprocessing/trajectories/{action}"), operation);
+            }
+        }
+        if let Some(mut operation) = paths
+            .get("/v2/sessions/current/analysis/postprocessing/trajectories/list")
+            .cloned()
+        {
+            operation["get"]["operationId"] =
+                json!("list_sessionless_postprocessing_trajectories");
+            paths.insert(
+                "/v2/analysis/postprocessing/trajectories/list".to_string(),
+                operation,
+            );
+        }
+        for (action, session_op_id) in [
+            ("scan-folder", "scan_session_postprocessing_folder"),
+            ("frame", "get_session_postprocessing_trajectory_frame"),
+        ] {
+            let sessionless_path =
+                format!("/v2/analysis/postprocessing/trajectories/{action}");
+            if let Some(mut operation) = paths.get(&sessionless_path).cloned() {
+                operation["post"]["operationId"] = json!(session_op_id);
+                paths.insert(
+                    format!("/v2/sessions/current/analysis/postprocessing/trajectories/{action}"),
+                    operation,
+                );
+            }
+        }
+    }
     add_session_scope_header_parameter(&mut doc);
     add_explicit_session_id_paths(&mut doc);
     add_bearer_security_scheme(&mut doc);
@@ -1911,6 +2126,7 @@ fn add_platform_document_paths(doc: &mut Value) {
         .expect("MicroLab pool control path must be valid OpenAPI JSON"),
     );
     insert_microlab_remote_engine_paths(paths);
+    insert_microlab_study_sweep_paths(paths);
     paths.insert(
         "/v2/platform/openapi.json".to_string(),
         json!({
@@ -1975,6 +2191,38 @@ fn insert_microlab_remote_engine_paths(paths: &mut serde_json::Map<String, Value
             route.to_string(),
             serde_json::from_str(raw_json)
                 .expect("MicroLab remote engine path must be valid OpenAPI JSON"),
+        );
+    }
+}
+
+#[inline(never)]
+fn insert_microlab_study_sweep_paths(paths: &mut serde_json::Map<String, Value>) {
+    for (route, raw_json) in [
+        (
+            "/v2/platform/microlab/study-sweeps/plan",
+            include_str!("router_v2/handlers/platform/microlab.study_sweeps_plan.openapi.json"),
+        ),
+        (
+            "/v2/platform/microlab/study-sweeps/runs",
+            include_str!("router_v2/handlers/platform/microlab.study_sweeps_runs.openapi.json"),
+        ),
+        (
+            "/v2/platform/microlab/study-sweeps/runs/{pool_id}",
+            include_str!(
+                "router_v2/handlers/platform/microlab.study_sweeps_run_detail.openapi.json"
+            ),
+        ),
+        (
+            "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry",
+            include_str!(
+                "router_v2/handlers/platform/microlab.study_sweeps_run_retry.openapi.json"
+            ),
+        ),
+    ] {
+        paths.insert(
+            route.to_string(),
+            serde_json::from_str(raw_json)
+                .expect("MicroLab study sweep path must be valid OpenAPI JSON"),
         );
     }
 }
@@ -2363,6 +2611,9 @@ mod tests {
                 "relax",
                 "run",
                 "eigenmodes",
+                "nonlinear_dispersion",
+                "floquet_stability",
+                "dispersive_nep",
                 "frequency_response",
                 "hysteresis",
                 "iv_sweep",
@@ -2874,6 +3125,247 @@ mod tests {
                     "POST {path} session_id path parameter mismatch"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn router_v2_microlab_study_sweeps_document_contracts_without_secrets() {
+        let doc = openapi_json();
+        let json = "application/json";
+
+        // 1. Existing pools POST task spec must declare DAG dependency & artifact-carry fields.
+        let pool_task_props = &doc["paths"]["/v2/platform/microlab/pools"]["post"]["requestBody"]
+            ["content"][json]["schema"]["properties"]["tasks"]["items"]["properties"];
+        assert_eq!(pool_task_props["depends_on_shards"]["type"], "array");
+        assert_eq!(pool_task_props["carry_artifacts_from"]["type"], "array");
+
+        // 2. All 4 study-sweep DAG routes must be registered with required session header.
+        for (path, method, ok_status, schema_name) in [
+            (
+                "/v2/platform/microlab/study-sweeps/plan",
+                "post",
+                "200",
+                "StudySweepDagPlanPreview",
+            ),
+            (
+                "/v2/platform/microlab/study-sweeps/runs",
+                "post",
+                "202",
+                "StudySweepDagRunResponse",
+            ),
+            (
+                "/v2/platform/microlab/study-sweeps/runs/{pool_id}",
+                "get",
+                "200",
+                "StudySweepDagRunResponse",
+            ),
+            (
+                "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry",
+                "post",
+                "202",
+                "StudySweepDagRunResponse",
+            ),
+        ] {
+            let op = &doc["paths"][path][method];
+            assert!(op.is_object(), "{method} {path} must be registered in OpenAPI v2");
+            let params = op["parameters"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{method} {path} must declare parameters"));
+            assert!(
+                params.iter().any(|p| {
+                    p["name"] == "x-fullmag-microlab-session"
+                        && p["in"] == "header"
+                        && p["required"] == true
+                }),
+                "{method} {path} must require x-fullmag-microlab-session header"
+            );
+            assert_eq!(
+                op["responses"][ok_status]["content"][json]["schema"]["$ref"],
+                format!("#/components/schemas/{schema_name}"),
+                "{method} {path} {ok_status} response must reference {schema_name}"
+            );
+            let resp_401 = &op["responses"]["401"];
+            assert_eq!(
+                resp_401["content"][json]["schema"]["$ref"],
+                "#/components/schemas/ApiErrorResponse"
+            );
+            assert!(resp_401["headers"]["WWW-Authenticate"].is_object());
+            assert_eq!(
+                op["responses"]["403"]["content"][json]["schema"]["$ref"],
+                "#/components/schemas/ApiErrorResponse",
+                "{method} {path} must document 403 ApiErrorResponse"
+            );
+        }
+
+        // 3. Registered study sweep schemas must never expose secrets.
+        for saved_path in [
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}",
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/tensor.bin",
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/mode-field",
+        ] {
+            let op = &doc["paths"][saved_path]["get"];
+            assert!(
+                op.is_object(),
+                "saved-run parametric cube route {saved_path} must be registered"
+            );
+            let params = op["parameters"]
+                .as_array()
+                .expect("saved-run parametric cube route must declare parameters");
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["in"] == "path" && p["name"] == "run_id"),
+                "{saved_path} must declare run_id path parameter"
+            );
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["in"] == "header" && p["name"] == "If-None-Match"),
+                "{saved_path} must declare If-None-Match"
+            );
+        }
+
+        let schemas = &doc["components"]["schemas"];
+        for schema_name in [
+            "SubmitStudySweepDagRequest",
+            "StudySweepDagPlanPreview",
+            "PilotSizingEstimate",
+            "StudySweepDagRunResponse",
+            "RetryStudySweepCasesRequest",
+            "ShardArtifactCarrySpec",
+        ] {
+            let schema = &schemas[schema_name];
+            assert!(schema.is_object(), "schema {schema_name} must be exported");
+            let text = schema.to_string();
+            for secret in ["cli_token", "access_token", "session_handle"] {
+                assert!(!text.contains(secret), "{schema_name} must not expose {secret}");
+            }
+        }
+    }
+
+    #[test]
+    fn openapi_exposes_thin_parametric_cube_v2_routes_and_409_schemas() {
+        let doc = openapi_json();
+        let manifest_path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}";
+        let tensor_path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/tensor.bin";
+        let field_path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field";
+
+        let manifest_op = &doc["paths"][manifest_path]["get"];
+        assert_eq!(
+            manifest_op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ParametricCubeManifestResponse"
+        );
+        assert!(manifest_op["responses"]["304"].is_object());
+        assert!(manifest_op["responses"]["200"]["headers"]["ETag"].is_object());
+        assert_eq!(
+            manifest_op["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ApiErrorResponse"
+        );
+
+        let tensor_op = &doc["paths"][tensor_path]["get"];
+        assert!(tensor_op["responses"]["200"]["content"]["application/octet-stream"].is_object());
+        assert!(tensor_op["responses"]["304"].is_object());
+        assert_eq!(
+            tensor_op["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ApiErrorResponse"
+        );
+
+        let field_op = &doc["paths"][field_path]["get"];
+        assert!(field_op["responses"]["200"]["content"]["application/octet-stream"].is_object());
+        assert_eq!(
+            field_op["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ParametricCubeModeFieldConflictError"
+        );
+
+        for path in [manifest_path, tensor_path, field_path] {
+            let params = doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parametric cube route must declare parameters");
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["$ref"] == "#/components/parameters/FullmagSessionScope"),
+                "{path} must declare FullmagSessionScope"
+            );
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["in"] == "header" && p["name"] == "If-None-Match"),
+                "{path} must declare If-None-Match"
+            );
+            let explicit_path = path.replace("/sessions/current/", "/sessions/{session_id}/");
+            assert!(
+                doc["paths"][&explicit_path]["get"].is_object(),
+                "explicit session path {explicit_path} must be projected"
+            );
+        }
+
+        for saved_path in [
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}",
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/tensor.bin",
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/mode-field",
+        ] {
+            let op = &doc["paths"][saved_path]["get"];
+            assert!(
+                op.is_object(),
+                "saved-run parametric cube route {saved_path} must be registered"
+            );
+            let params = op["parameters"]
+                .as_array()
+                .expect("saved-run parametric cube route must declare parameters");
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["in"] == "path" && p["name"] == "run_id"),
+                "{saved_path} must declare run_id path parameter"
+            );
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["in"] == "header" && p["name"] == "If-None-Match"),
+                "{saved_path} must declare If-None-Match"
+            );
+        }
+
+        let schemas = &doc["components"]["schemas"];
+        for schema_name in [
+            "ParametricCubeManifestResponse",
+            "ModeFieldOmittedByRetentionError",
+            "StaleEigenModeMeshError",
+            "ParametricCubeModeFieldConflictError",
+        ] {
+            assert!(
+                schemas[schema_name].is_object(),
+                "schema {schema_name} must be exported"
+            );
+        }
+    }
+
+    #[test]
+    fn openapi_exposes_sessionless_browse_sidecar_and_trajectory_routes() {
+        let doc = openapi_json();
+        assert!(doc["paths"]["/v2/workspace/browse"]["get"].is_object());
+        assert!(doc["paths"]["/v2/analysis/persistence/sidecar"]["get"].is_object());
+        assert!(doc["paths"]["/v2/analysis/persistence/sidecar"]["put"].is_object());
+        assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/list"]["get"].is_object());
+        assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/scan-folder"]["post"].is_object());
+        assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/frame"]["post"].is_object());
+        assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/list"]["get"].is_object());
+        assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/scan-folder"]["post"].is_object());
+        assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/frame"]["post"].is_object());
+
+        let schemas = &doc["components"]["schemas"];
+        for schema_name in [
+            "WorkspaceBrowseResponse",
+            "AnalysisSidecarDocument",
+            "TrajectoryListResponse",
+            "TrajectoryFolderScanResponse",
+            "TrajectoryFrameResponse",
+        ] {
+            assert!(
+                schemas[schema_name].is_object(),
+                "schema {schema_name} must be exported"
+            );
         }
     }
 }

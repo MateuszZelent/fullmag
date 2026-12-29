@@ -27,6 +27,7 @@
 #include "gpu/cuda/state/magnetization_state.hpp"
 #include "gpu/cuda/state/residency_state.hpp"
 #include "gpu/cuda/state/runtime_coefficients_state.hpp"
+#include "gpu/cuda/state/supervisor_state.hpp"
 #include "gpu/cuda/transfer/packed_field_download_state.hpp"
 #include "gpu/cuda/transfer/transfer_audit.hpp"
 
@@ -93,6 +94,7 @@ struct FemGpuState {
     FemGpuMeshRegionDeviceState mesh_regions{};
     FemGpuReductionWorkspaceDeviceState reductions{};
     FemGpuRelaxationDeviceState relaxation{};
+    FemGpuSupervisorDeviceState supervisor{};
     uint64_t demag_predictor_invalidation_epoch = 0;
     mutable FemGpuSlonczewskiThicknessCache slonczewski_thickness_cache{};
     mutable FemGpuRegionalDriveCacheState regional_drive_cache{};
@@ -239,6 +241,12 @@ bool gpu_state_upload_runtime_coefficients(
     TransferAudit &audit,
     std::string &error);
 
+bool gpu_state_update_uniform_alpha(
+    FemGpuState &state,
+    double uniform_alpha,
+    TransferAudit &audit,
+    std::string &error);
+
 /* Upload the variational Ms-weighted nodal magnetic moments W_i = sum_e Ms_e int_e N_i dV. */
 bool gpu_state_upload_ms_weighted_node_volumes(
     FemGpuState &state,
@@ -338,7 +346,9 @@ bool gpu_state_upload_exchange_legacy_sparse(
     uint64_t periodic_reduced_node_len = 0,
     const uint32_t *periodic_representative_nodes = nullptr,
     uint64_t periodic_representative_nodes_len = 0,
-    uint64_t periodic_reduced_node_count = 0);
+    uint64_t periodic_reduced_node_count = 0,
+    const double *lumped_moment = nullptr,
+    uint64_t lumped_moment_len = 0);
 
 void gpu_state_destroy(FemGpuState &state);
 

@@ -1,4 +1,7 @@
+import { normalizeMeshGeometryDiagnostics, type MeshGeometryDiagnostics } from "./qualityStatistics";
+
 export interface MeshBuildHistoryEntry {
+  geometry?: MeshGeometryDiagnostics | null;
   id: string;
   buildId: string | null;
   commandId: string | null;
@@ -201,8 +204,13 @@ export function normalizeMeshBuildHistory(
     const nodeCount = asNumber(record.node_count);
     const elementCount = asNumber(record.element_count);
 
+    const geometry = normalizeMeshGeometryDiagnostics(
+      { generation_id: meshGenerationId, ...asRecord(record.mesh_statistics) },
+      meshGenerationId,
+    );
     entries.push({
       id,
+      ...(geometry ? { geometry } : {}),
       buildId,
       commandId,
       canonicalPolicySnapshot,

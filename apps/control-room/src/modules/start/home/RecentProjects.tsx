@@ -112,7 +112,7 @@ const NOUN: Readonly<Record<KindFilter, { title: string; plural: string }>> = {
 };
 
 const PLACEHOLDER: Readonly<Record<KindFilter, string>> = {
-  all: "Filter by name, path or tag",
+  all: "Name, run ID, path or tag",
   project: "Filter by name, path or tag",
   script: "Filter by name or path",
   result: "Filter by name, run ID or path",
@@ -171,6 +171,7 @@ export interface RecentProjectsProps {
   readonly onOpenResult: (item: ApiWorkspaceItem) => Promise<string | null>;
   /** Restores one archive and opens the returned workspace result item. */
   readonly onOpenArchivedResult: (entry: ApiWorkspaceArchivedResult) => Promise<string | null>;
+  readonly presentation?: "studio" | "focus" | "gallery";
   readonly searchRef?: Ref<HTMLInputElement>;
 }
 
@@ -189,6 +190,7 @@ export function RecentProjects({
   onOpenResult,
   onOpenArchivedResult,
   searchRef,
+  presentation = "studio",
 }: RecentProjectsProps) {
   const {
     searchFocusNonce,
@@ -232,7 +234,7 @@ export function RecentProjects({
       : filter;
   // The settings default applies until the user picks a view in this session.
   const [chosenView, setView] = useState<"list" | "grid" | null>(null);
-  const view = chosenView ?? settings.defaultView;
+  const view = chosenView ?? (presentation === "gallery" ? "grid" : settings.defaultView);
   const [query, setQuery] = useState("");
   const [notice, setNotice] = useState<Notice | null>(null);
   const [addOpen, setAddOpen] = useState(false);
@@ -787,7 +789,7 @@ export function RecentProjects({
   };
 
   return (
-    <section aria-labelledby="fm-start-recent-title" className="fm-start-section">
+    <section aria-labelledby="fm-start-recent-title" className="fm-start-section fm-overview-recent">
       <SectionHeader
         id="fm-start-recent-title"
         title={noun.title}

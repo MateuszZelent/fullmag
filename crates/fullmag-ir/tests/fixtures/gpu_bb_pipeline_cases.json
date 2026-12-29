@@ -496,5 +496,65 @@
         }
       ]
     }
+  },
+  {
+    "name": "hysteresis_pgbb_with_llg_fallback",
+    "valid": true,
+    "pipeline": {
+      "version": "study_pipeline.v1",
+      "nodes": [
+        {
+          "node_kind": "primitive",
+          "id": "hyst-1",
+          "label": "Hysteresis 1",
+          "stage_kind": "hysteresis",
+          "payload": {
+            "kind": "hysteresis",
+            "entrypoint_kind": "flat_hysteresis",
+            "settle_pipeline": {
+              "kind": "sequence",
+              "steps": [
+                {
+                  "kind": "minimize",
+                  "method": "projected_gradient_bb"
+                },
+                {
+                  "kind": "relax",
+                  "method": "llg_overdamped"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "hysteresis_llg_only",
+    "valid": false,
+    "pipeline": {
+      "version": "study_pipeline.v1",
+      "nodes": [
+        {
+          "node_kind": "primitive",
+          "id": "hyst-2",
+          "label": "Hysteresis 2",
+          "stage_kind": "hysteresis",
+          "payload": {
+            "kind": "hysteresis",
+            "entrypoint_kind": "flat_hysteresis",
+            "settle_pipeline": {
+              "kind": "sequence",
+              "steps": [
+                {
+                  "kind": "relax",
+                  "method": "llg_overdamped"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
   }
 ]

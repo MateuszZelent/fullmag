@@ -14,6 +14,42 @@ mod accepted_fem_preparation_supervisor;
 mod accepted_study_supervisor;
 #[doc(hidden)]
 pub use accepted_study_supervisor::released_native_failure_matches_catalog;
+
+/// Public MicroLab pool & Study DAG orchestration API surface (used by integration tests and downstream tooling).
+pub mod microlab {
+    pub use crate::error::{ApiDiagnostic, ApiError};
+    pub use crate::router_v2::handlers::platform::microlab::{
+        pools,
+        queue::{self, Partition},
+        study_dag_orchestrator,
+        BoxFuture,
+    };
+}
+
+/// Public ParametricCube FMPC01 codec & thin v2 analysis route surface (used by integration tests).
+pub mod parametric_cube {
+    pub use crate::router_v2::handlers::analysis::parametric_cube::{
+        decode_parametric_cube_fmpc01, encode_parametric_cube_fmpc01, router_for_cube_root,
+        router_for_cube_store, validate_parametric_dataset_id, DecodedFmpc01Column,
+        DecodedFmpc01Cube, Fmpc01AxisMetadata, Fmpc01ColumnData, Fmpc01ColumnDescriptor,
+        Fmpc01ColumnMetadata, Fmpc01Dtype, Fmpc01Header, Fmpc01Metadata, Fmpc01RankScope,
+        ModeFieldOmittedByRetentionError, ModeFieldView, ParametricCubeAxisSummary,
+        ParametricCubeCaseExecutionSummary, ParametricCubeManifestResponse,
+        ParametricCubeModeFieldConflictError, ParametricCubeNominalMeshSummary,
+        ParametricCubeStore, ParametricModeFieldKind, ParametricModeFieldQuery,
+        StaleEigenModeMeshError, FMPC01_COLUMN_DESCRIPTOR_BYTES, FMPC01_FLAG_HAS_K_AXIS,
+        FMPC01_FLAG_HAS_PLAQUETTE_HOLONOMY, FMPC01_FLAG_HAS_SWITCHING_BOUNDARIES,
+        FMPC01_FLAG_HAS_TRACKING, FMPC01_FLAG_IS_PARTIAL, FMPC01_HEADER_BYTES,
+        FMPC01_KNOWN_FLAGS_MASK, FMPC01_MAGIC, FMPC01_SEMANTIC_AXIS_VALUES,
+        FMPC01_SEMANTIC_BLS_INTENSITY, FMPC01_SEMANTIC_BRANCH_ID, FMPC01_SEMANTIC_ELLIPTICITY,
+        FMPC01_SEMANTIC_ETA_FMR, FMPC01_SEMANTIC_E_TOTAL_J, FMPC01_SEMANTIC_FIELD_RETAINED_MASK,
+        FMPC01_SEMANTIC_FREQ_HZ, FMPC01_SEMANTIC_IPR, FMPC01_SEMANTIC_K_PATH_S,
+        FMPC01_SEMANTIC_K_VEC, FMPC01_SEMANTIC_LINEWIDTH_HZ, FMPC01_SEMANTIC_MAX_TORQUE_A_PER_M,
+        FMPC01_SEMANTIC_M_AVG, FMPC01_SEMANTIC_OVERLAP_PREV_AXIS0,
+        FMPC01_SEMANTIC_OVERLAP_PREV_K, FMPC01_SEMANTIC_V_GROUP_M_PER_S, FMPC01_VERSION,
+        PARAMETRIC_CUBE_MANIFEST_SCHEMA_V1,
+    };
+}
 #[path = "accepted_worker_execution_receipt.rs"]
 mod accepted_worker_execution_receipt;
 #[path = "accepted_profile_admission.rs"]

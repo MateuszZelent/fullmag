@@ -62,13 +62,15 @@ void add_sot_rhs_aos(
     std::vector<double> &rhs_xyz,
     double &max_rhs,
     double evaluation_time_s,
-    double stage_start_time_s);
+    double stage_start_time_s,
+    bool incoming = false);
 
 /* Evaluate the immutable dimensionless source multiplier at an RK stage. */
 double evaluate_sot_envelope(
     const SotRuntimeState &sot,
     double evaluation_time_s,
-    double stage_start_time_s);
+    double stage_start_time_s,
+    bool incoming = false);
 
 /*
  * Find the first discontinuity knot strictly after the accepted time and

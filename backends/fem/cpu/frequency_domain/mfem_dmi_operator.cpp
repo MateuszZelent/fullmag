@@ -197,11 +197,21 @@ FrequencyDomainStatus apply_mfem_dmi_element_tangent_operator(
         }
         return FrequencyDomainStatus::validation_error;
     }
-    if (!std::isfinite(uniform_ms) || uniform_ms <= 0.0) {
+    if (ms_field == nullptr && (!std::isfinite(uniform_ms) || uniform_ms <= 0.0)) {
         if (out_diagnostics != nullptr) {
             copy_error(out_diagnostics->error_message, "MFEM DMI element tangent operator requires positive uniform Ms");
         }
         return FrequencyDomainStatus::validation_error;
+    }
+    if (ms_field != nullptr) {
+        for (std::uint64_t node_index = 0; node_index < descriptor.node_count; ++node_index) {
+            if (!std::isfinite(ms_field[node_index]) || ms_field[node_index] <= 0.0) {
+                if (out_diagnostics != nullptr) {
+                    copy_error(out_diagnostics->error_message, "MFEM DMI element tangent operator requires positive nodal Ms");
+                }
+                return FrequencyDomainStatus::validation_error;
+            }
+        }
     }
 
     const std::uint64_t node_count = descriptor.node_count;

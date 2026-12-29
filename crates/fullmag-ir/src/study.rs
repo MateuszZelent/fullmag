@@ -1062,6 +1062,23 @@ pub struct StageCompletionIR {
 }
 
 impl StageCompletionIR {
+    /// A named Relax source must meet its own stopping criterion. Mapped
+    /// RF also checks stationarity again with its own physical operator.
+    pub fn qualifies_driven_equilibrium(&self) -> bool {
+        self.status == "completed"
+            && self.converged
+            && matches!(
+                (self.reason, self.metric),
+                (Some(StageStopReason::Torque), Some(StageMetricKind::MaxTorqueApm))
+                    | (Some(StageStopReason::Energy), Some(StageMetricKind::TotalEnergyPlateauRangeJ))
+            )
+            && matches!(
+                (self.metric_value, self.threshold),
+                (Some(value), Some(threshold))
+                    if value.is_finite() && threshold.is_finite() && value >= 0.0 && value <= threshold
+            )
+    }
+
     pub fn metric_unit(&self) -> Option<&'static str> {
         self.metric.map(StageMetricKind::unit)
     }
@@ -1211,6 +1228,9 @@ pub struct FemLinearSolverPolicy {
     pub print_level: u32,
     #[serde(default = "default_fem_gpu_strategy")]
     pub gpu_strategy: String,
+    /// Combined potential and tangent Newton workspace for consistent P2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newton_workspace_bytes: Option<u64>,
 }
 
 fn default_linear_solver() -> String {
@@ -1229,6 +1249,17 @@ fn default_fem_gpu_strategy() -> String {
     "auto".to_string()
 }
 
+impl FemLinearSolverPolicy {
+    pub fn resolve_newton_workspace_bytes(policy: Option<&Self>) -> Result<u64, &'static str> {
+        let bytes = policy.and_then(|p| p.newton_workspace_bytes)
+            .unwrap_or(FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES);
+        if !(1..=(64_u64 << 30)).contains(&bytes) {
+            return Err("fem.demag_solver_policy.newton_workspace_bytes must be in 1..=68719476736");
+        }
+        Ok(bytes)
+    }
+}
+
 impl Default for FemLinearSolverPolicy {
     fn default() -> Self {
         Self {
@@ -1239,6 +1270,7 @@ impl Default for FemLinearSolverPolicy {
             max_iterations: default_max_iterations(),
             print_level: 0,
             gpu_strategy: default_fem_gpu_strategy(),
+            newton_workspace_bytes: None,
         }
     }
 }
@@ -1267,6 +1299,39 @@ pub struct ThermalSeedConfig {
     /// Seed value; used only when policy = Fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    /// Runtime-only continuation binding. The requested policy and seed remain unchanged.
+    #[serde(skip)]
+    pub runtime_stream: Option<ThermalStreamState>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThermalStreamState {
+    pub resolved_seed: u64,
+    pub next_interval: u64,
+}
+
+impl ThermalSeedConfig {
+    fn matching_runtime_stream(&self) -> Option<ThermalStreamState> {
+        self.runtime_stream.filter(|stream| match self.policy {
+            SeedPolicy::Fixed => self.seed == Some(stream.resolved_seed),
+            SeedPolicy::SystemEntropy => true,
+        })
+    }
+
+    pub fn resolved_seed(&self) -> Option<u64> {
+        self.matching_runtime_stream().map(|stream| stream.resolved_seed).or(match self.policy {
+            SeedPolicy::Fixed => self.seed,
+            SeedPolicy::SystemEntropy => None,
+        })
+    }
+
+    pub fn has_invalid_fixed_seed(&self) -> bool {
+        self.policy == SeedPolicy::Fixed && !self.seed.is_some_and(|seed| seed != 0)
+    }
+
+    pub fn interval_offset(&self) -> u64 {
+        self.matching_runtime_stream().map_or(0, |stream| stream.next_interval)
+    }
 }
 
 impl Default for ThermalSeedConfig {
@@ -1274,6 +1339,7 @@ impl Default for ThermalSeedConfig {
         Self {
             policy: SeedPolicy::SystemEntropy,
             seed: None,
+            runtime_stream: None,
         }
     }
 }
@@ -2048,6 +2114,8 @@ pub enum FrequencyResponseSolverMethodIR {
     GpuOperatorHostKrylov,
     GpuDeviceKrylov,
     GpuSparseDirect,
+    /// Consistent Lagrange P2 mixed solve with FP64 residual refinement.
+    LagrangeDirectFp32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2055,9 +2123,21 @@ pub enum FrequencyResponseSolverMethodIR {
 pub enum FrequencyResponsePreconditionerIR {
     Auto,
     GraphDemagCoarse,
+    BernsteinTwoLevel,
+    BernsteinPoisson,
     DemagCoarse,
     BlockJacobi,
     None,
+    /// Explicit restricted additive Schwarz correction on FEM CPU with oneMKL.
+    BernsteinPoissonRas,
+    /// Factor the scaled mixed system once in FP32, keeping the outer GMRES in FP64.
+    BernsteinPoissonFp32,
+}
+
+impl FrequencyResponsePreconditionerIR {
+    pub fn is_bernstein_poisson(self) -> bool {
+        matches!(self, Self::BernsteinPoisson | Self::BernsteinPoissonRas | Self::BernsteinPoissonFp32)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2072,6 +2152,39 @@ pub struct FrequencyResponseSolverPolicyIR {
     pub max_iterations: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_iterations: Option<u64>,
+    /// Optional budget for the coupled preconditioner alone, separate from Krylov storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preconditioner_workspace_bytes: Option<u64>,
+}
+
+impl FrequencyResponseSolverPolicyIR {
+    pub const DEFAULT_PRECONDITIONER_WORKSPACE_BYTES: u64 = 5 << 30;
+    pub const LAGRANGE_DEFAULT_RTOL: f64 = 1e-9;
+    pub const LAGRANGE_DEFAULT_MAX_ITERATIONS: u64 = 10;
+
+    pub fn validate_preconditioner_workspace(&self) -> Result<(), &'static str> {
+        let lagrange = self.method == Some(FrequencyResponseSolverMethodIR::LagrangeDirectFp32);
+        if lagrange {
+            if self.preconditioner.is_some() || self.restart_iterations.is_some() {
+                return Err("lagrange_direct_fp32 does not accept a preconditioner or restart_iterations");
+            }
+            if self.rtol.is_some_and(|tol| !tol.is_finite() || tol <= 0.0 || tol > 1e-5)
+                || self.max_iterations.is_some_and(|n| !(1..=64).contains(&n))
+            {
+                return Err("lagrange_direct_fp32 requires 0 < rtol <= 1e-5 and 1..=64 refinement iterations");
+            }
+        }
+        let Some(bytes) = self.preconditioner_workspace_bytes else {
+            return Ok(());
+        };
+        if !(1..=(64_u64 << 30)).contains(&bytes) {
+            return Err("frequency_response.solver_policy.preconditioner_workspace_bytes must be in 1..=68719476736");
+        }
+        if !lagrange && !self.preconditioner.is_some_and(FrequencyResponsePreconditionerIR::is_bernstein_poisson) {
+            return Err("frequency_response.solver_policy.preconditioner_workspace_bytes requires a coupled Bernstein + Poisson preconditioner");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2599,6 +2712,8 @@ pub enum StudyIR {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         adaptive_refinement: Option<AdaptiveRefinementIR>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_field_schedule: Option<AutoFieldScheduleIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         minor_loops: Option<Vec<MinorLoopIR>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         record_electrical: bool,
@@ -2608,6 +2723,14 @@ pub enum StudyIR {
         dc_bias_current: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         circuit_id: Option<String>,
+        /// Constant mu0*H_bias in mT added to every point:
+        /// H_i = H_bias + h_i u_H (docs/physics/0930-hysteresis-sweep-semantics.md).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bias_field_mT: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dynamics: Option<DynamicsIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor: Option<crate::HysteresisSupervisorIR>,
         sampling: SamplingIR,
     },
     IvSweep {
@@ -2896,6 +3019,37 @@ impl StudyIR {
             .expect("this study does not define LLG dynamics")
     }
 
+    /// Return true when this study executes a `projected_gradient_bb` energy
+    /// minimization step (either directly as `Relaxation` or inside a
+    /// `Hysteresis` settle pipeline).
+    pub fn uses_projected_gradient_bb(&self) -> bool {
+        match self {
+            Self::Relaxation {
+                algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+                ..
+            } => true,
+            Self::Hysteresis {
+                settle_pipeline: Some(pipeline),
+                ..
+            } => {
+                let step_is_pgbb = |step: &SettleStepIR| match step {
+                    SettleStepIR::Minimize { method, .. }
+                    | SettleStepIR::Relax { method, .. }
+                    | SettleStepIR::DynamicsSettle { method, .. } => {
+                        method == "projected_gradient_bb"
+                    }
+                };
+                match pipeline {
+                    SettlePipelineIR::Sequence { steps } => steps.iter().any(step_is_pgbb),
+                    SettlePipelineIR::Tree { default, branches } => {
+                        step_is_pgbb(default) || branches.iter().any(|b| step_is_pgbb(&b.run))
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub fn optional_dynamics(&self) -> Option<&DynamicsIR> {
         match self {
             StudyIR::AntennaFieldSolve { .. } => None,
@@ -2906,8 +3060,10 @@ impl StudyIR {
             | StudyIR::Eigenmodes { dynamics, .. }
             | StudyIR::FrequencyResponse { dynamics, .. } => Some(dynamics),
             StudyIR::Relaxation { dynamics, .. } => dynamics.as_ref(),
-            StudyIR::Hysteresis { .. }
-            | StudyIR::IvSweep { .. }
+            StudyIR::Hysteresis { dynamics, .. } => {
+                Some(dynamics.as_ref().unwrap_or_else(|| get_default_dynamics()))
+            }
+            StudyIR::IvSweep { .. }
             | StudyIR::BiasCurrentSweep { .. }
             | StudyIR::RfFrequencySweep { .. } => Some(get_default_dynamics()),
             StudyIR::FieldOnly { .. } => None,
@@ -3144,6 +3300,8 @@ pub enum OutputIR {
         #[serde(skip_serializing_if = "Option::is_none")]
         component: Option<String>,
     },
+    /// Planned magnetic-texture tracking and sectioning monitor.
+    TextureMonitor(crate::TextureMonitorIR),
 }
 
 impl OutputIR {
@@ -3330,6 +3488,83 @@ pub struct AdaptiveRefinementIR {
     pub include_high_susceptibility: bool,
     #[serde(default = "default_adaptive_refinement_include_in_metrics")]
     pub include_in_metrics: bool,
+}
+
+fn default_auto_field_schedule_kind() -> String {
+    "auto_field_schedule".to_string()
+}
+
+fn default_auto_field_mode() -> String {
+    "physics_and_probe".to_string()
+}
+
+fn default_auto_field_true() -> bool {
+    true
+}
+
+fn default_auto_field_margin_factor() -> f64 {
+    1.25
+}
+
+fn default_auto_field_target_points_per_branch() -> u32 {
+    21
+}
+
+fn default_auto_field_adaptive_min_step_ratio() -> f64 {
+    0.1
+}
+
+fn default_auto_field_angular_policy() -> String {
+    "per_variant".to_string()
+}
+
+/// Requested physics-based automatic hysteresis field bounds and step policy.
+///
+/// Preserves the explicit `"auto"` intent in `ProblemIR` separately from
+/// planner/runtime resolved values recorded in provenance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(non_snake_case)]
+pub struct AutoFieldScheduleIR {
+    #[serde(default = "default_auto_field_schedule_kind")]
+    pub kind: String,
+    #[serde(default = "default_auto_field_mode")]
+    pub mode: String,
+    #[serde(default = "default_auto_field_true")]
+    pub auto_min: bool,
+    #[serde(default = "default_auto_field_true")]
+    pub auto_max: bool,
+    #[serde(default = "default_auto_field_true")]
+    pub auto_step: bool,
+    #[serde(default = "default_auto_field_margin_factor")]
+    pub margin_factor: f64,
+    #[serde(default = "default_auto_field_target_points_per_branch")]
+    pub target_points_per_branch: u32,
+    #[serde(default = "default_auto_field_true")]
+    pub enable_adaptive_refinement: bool,
+    #[serde(default = "default_auto_field_adaptive_min_step_ratio")]
+    pub adaptive_min_step_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_probe_field_mT: Option<f64>,
+    #[serde(default = "default_auto_field_angular_policy")]
+    pub angular_policy: String,
+}
+
+impl Default for AutoFieldScheduleIR {
+    fn default() -> Self {
+        Self {
+            kind: default_auto_field_schedule_kind(),
+            mode: default_auto_field_mode(),
+            auto_min: true,
+            auto_max: true,
+            auto_step: true,
+            margin_factor: default_auto_field_margin_factor(),
+            target_points_per_branch: default_auto_field_target_points_per_branch(),
+            enable_adaptive_refinement: true,
+            adaptive_min_step_ratio: default_auto_field_adaptive_min_step_ratio(),
+            max_probe_field_mT: None,
+            angular_policy: default_auto_field_angular_policy(),
+        }
+    }
 }
 
 fn default_hysteresis_angular_family_kind() -> String {
@@ -3528,6 +3763,99 @@ fn default_field_segment_endpoint_policy() -> String {
 }
 
 #[cfg(test)]
+mod frequency_preconditioner_tests {
+    use super::{FrequencyResponsePreconditionerIR, FrequencyResponseSolverPolicyIR};
+
+    #[test]
+    fn lagrange_refinement_rejects_krylov_options_and_excessive_tolerances() {
+        let mut policy: FrequencyResponseSolverPolicyIR = serde_json::from_value(serde_json::json!({
+            "method": "lagrange_direct_fp32", "rtol": 1e-9, "max_iterations": 10,
+            "preconditioner_workspace_bytes": 5_u64 << 30,
+        })).unwrap();
+        assert!(policy.validate_preconditioner_workspace().is_ok());
+        policy.preconditioner_workspace_bytes = None;
+        for invalid in [
+            serde_json::json!({"rtol": 2e-5}),
+            serde_json::json!({"max_iterations": 65}),
+            serde_json::json!({"preconditioner": "bernstein_poisson_fp32"}),
+            serde_json::json!({"restart_iterations": 1}),
+        ] {
+            let mut input = serde_json::to_value(&policy).unwrap();
+            input.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
+            let invalid: FrequencyResponseSolverPolicyIR = serde_json::from_value(input).unwrap();
+            assert!(invalid.validate_preconditioner_workspace().is_err());
+        }
+    }
+
+    #[test]
+    fn coupled_preconditioner_workspace_is_optional_and_bounded() {
+        use FrequencyResponsePreconditionerIR as Pc;
+        let absent: FrequencyResponseSolverPolicyIR = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_value(&absent).unwrap(), serde_json::json!({}));
+        assert_eq!(FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES, 5_368_709_120);
+        for (choice, name) in [
+            (Pc::BernsteinPoisson, "bernstein_poisson"),
+            (Pc::BernsteinPoissonRas, "bernstein_poisson_ras"),
+            (Pc::BernsteinPoissonFp32, "bernstein_poisson_fp32"),
+        ] {
+            for bytes in [1_u64, 5 << 30, 64 << 30] {
+                let wire = serde_json::json!({"preconditioner": name, "preconditioner_workspace_bytes": bytes});
+                let policy: FrequencyResponseSolverPolicyIR = serde_json::from_value(wire.clone()).unwrap();
+                assert_eq!(policy.preconditioner, Some(choice));
+                policy.validate_preconditioner_workspace().unwrap();
+                assert_eq!(serde_json::to_value(policy).unwrap(), wire);
+            }
+            for bytes in [0_u64, (64 << 30) + 1] {
+                let policy = FrequencyResponseSolverPolicyIR {
+                    preconditioner: Some(choice),
+                    preconditioner_workspace_bytes: Some(bytes),
+                    ..absent.clone()
+                };
+                assert!(policy.validate_preconditioner_workspace().is_err());
+            }
+        }
+        for choice in [None, Some(Pc::None), Some(Pc::Auto), Some(Pc::BernsteinTwoLevel), Some(Pc::BlockJacobi)] {
+            let policy = FrequencyResponseSolverPolicyIR {
+                preconditioner: choice,
+                preconditioner_workspace_bytes: Some(1),
+                ..absent.clone()
+            };
+            assert!(policy.validate_preconditioner_workspace().is_err());
+        }
+        for invalid in ["true", "-1", "1.5", r#""5""#] {
+            let input = format!(r#"{{"preconditioner":"bernstein_poisson_fp32","preconditioner_workspace_bytes":{invalid}}}"#);
+            assert!(serde_json::from_str::<FrequencyResponseSolverPolicyIR>(&input).is_err());
+        }
+    }
+
+    #[test]
+    fn frequency_response_two_level_preconditioner_is_explicit() {
+        let choice = FrequencyResponsePreconditionerIR::BernsteinTwoLevel;
+        let key = serde_json::json!("bernstein_two_level");
+        assert_eq!(serde_json::to_value(choice).unwrap(), key);
+        assert_eq!(
+            serde_json::from_value::<FrequencyResponsePreconditionerIR>(key).unwrap(),
+            choice
+        );
+        let mixed: FrequencyResponsePreconditionerIR = serde_json::from_str(r#""bernstein_poisson""#).unwrap();
+        assert_eq!(mixed, FrequencyResponsePreconditionerIR::BernsteinPoisson);
+        assert_ne!(mixed, choice);
+        assert_eq!(serde_json::to_value(mixed).unwrap(), "bernstein_poisson");
+        let ras: FrequencyResponseSolverPolicyIR = serde_json::from_value(serde_json::json!({
+            "preconditioner": "bernstein_poisson_ras",
+        })).unwrap();
+        assert_eq!(ras.preconditioner, Some(FrequencyResponsePreconditionerIR::BernsteinPoissonRas));
+        assert_eq!(serde_json::to_value(ras).unwrap(), serde_json::json!({
+            "preconditioner": "bernstein_poisson_ras",
+        }));
+        let auto: FrequencyResponsePreconditionerIR = serde_json::from_str(r#""auto""#).unwrap();
+        assert_eq!(auto, FrequencyResponsePreconditionerIR::Auto);
+        let absent: FrequencyResponseSolverPolicyIR = serde_json::from_str("{}").unwrap();
+        assert!(absent.preconditioner.is_none());
+    }
+}
+
+#[cfg(test)]
 mod fem_linear_solver_policy_tests {
     use super::FemLinearSolverPolicy;
 
@@ -3543,6 +3871,27 @@ mod fem_linear_solver_policy_tests {
         .expect("legacy policy JSON without gpu_strategy must deserialize");
         assert_eq!(legacy.gpu_strategy, "auto");
         assert_eq!(legacy, FemLinearSolverPolicy::default());
+        assert!(legacy.newton_workspace_bytes.is_none());
+        assert!(serde_json::to_value(&legacy).unwrap().get("newton_workspace_bytes").is_none());
+    }
+
+    #[test]
+    fn newton_workspace_is_bounded_and_preserves_the_legacy_default() {
+        let resolve = FemLinearSolverPolicy::resolve_newton_workspace_bytes;
+        assert_eq!(resolve(None).unwrap(), 5_u64 << 30);
+        let mut policy = FemLinearSolverPolicy::default();
+        assert_eq!(resolve(Some(&policy)).unwrap(), 5_u64 << 30);
+        for bytes in [1, 32_u64 << 30, 64_u64 << 30] {
+            policy.newton_workspace_bytes = Some(bytes);
+            let wire = serde_json::to_value(&policy).unwrap();
+            assert_eq!(wire["newton_workspace_bytes"], bytes);
+            let decoded = serde_json::from_value(wire).unwrap();
+            assert_eq!(resolve(Some(&decoded)).unwrap(), bytes);
+        }
+        for bytes in [0, (64_u64 << 30) + 1] {
+            policy.newton_workspace_bytes = Some(bytes);
+            assert!(resolve(Some(&policy)).is_err());
+        }
     }
 
     #[test]

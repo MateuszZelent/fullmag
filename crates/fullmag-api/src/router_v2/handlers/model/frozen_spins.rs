@@ -1203,6 +1203,10 @@ fn collect_pipeline_stage_ids(
                 ids.insert(node.id.clone());
                 collect_pipeline_stage_ids(&node.children, ids);
             }
+            fullmag_authoring::StudyPipelineNode::Sweep(node) => {
+                ids.insert(node.id.clone());
+                collect_pipeline_stage_ids(&node.children, ids);
+            }
         }
     }
 }

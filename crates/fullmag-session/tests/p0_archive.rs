@@ -172,7 +172,10 @@ fn archive_roundtrip_preserves_independent_coordinator_attempts() {
     let lease_b = resource_lease("task-b", "attempt-b", "resource-task-b", "lease-b", 1);
     store.commit_resource_lease(&lease_a).unwrap();
     store.commit_resource_lease(&lease_b).unwrap();
-    let payload = serde_json::json!({"fixture": "journal archive"});
+    let payload = serde_json::json!({
+        "fixture": "journal archive",
+        "checkpoint": {"command_sequence": 0, "event_sequence": 1}
+    });
     let entry = FmsCoordinatorJournalEntry {
         schema_version: FMS_COORDINATOR_JOURNAL_SCHEMA.into(),
         entry_id: "event-a".into(),
@@ -286,9 +289,15 @@ fn archive_roundtrip_preserves_independent_coordinator_attempts() {
     );
     imported.commit_worker_inbox(&applied).unwrap();
     assert!(imported.commit_worker_inbox(&pending).is_err());
+    let next_payload = serde_json::json!({
+        "fixture": "journal archive",
+        "checkpoint": {"command_sequence": 0, "event_sequence": 2}
+    });
     let next = FmsCoordinatorJournalEntry {
         entry_id: "event-b-next".into(),
         sequence: 2,
+        payload_sha256: canonical_json_sha256(&next_payload),
+        payload: next_payload,
         ..other
     };
     imported.commit_coordinator_journal_entry(&next).unwrap();

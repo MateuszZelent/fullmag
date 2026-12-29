@@ -3,6 +3,7 @@ import type {
   NumericCloseAssertion,
   ParityCloseAssertion,
   EnvironmentRecord,
+  ManifestSweep,
   ScenarioAssertion,
   ScenarioDraftInput,
   ScenarioInputRef,
@@ -90,7 +91,7 @@ export interface DraftFormState {
       | "ui_stages"
       | "ui_guardian_policy"
     >
-  >;
+  > & { readonly default_sweep?: ManifestSweep };
 }
 
 export function createDefaultAssertionRow(
@@ -135,7 +136,7 @@ export function createNeutralDraftState(
       ui_scope: "interface_only",
       target: "solver-runtime-cpu",
       profile: "solver-cpu-default",
-      timeout_s: "120",
+      timeout_s: "3600",
       inputs: [],
       steps: [
         {
@@ -160,7 +161,7 @@ export function createNeutralDraftState(
       ui_scope: "interface_and_solver",
       target: "application-ui",
       profile: "chromium-headless",
-      timeout_s: "120",
+      timeout_s: "1800",
       inputs: [],
       steps: [
         {
@@ -184,7 +185,7 @@ export function createNeutralDraftState(
     ui_scope: "interface_only",
     target: "application-ui",
     profile: "chromium-headless",
-    timeout_s: "60",
+    timeout_s: "300",
     inputs: [],
     steps: [
       {
@@ -331,7 +332,13 @@ export function formStateFromVersion(
     version.manifest?.profile ??
     (resolvedMode === "ui" ? "chromium-headless" : "solver-cpu-default");
   const resolvedTimeout = String(
-    version.timeout_s ?? version.manifest?.timeout_s ?? (resolvedMode === "ui" ? 60 : 120),
+    version.timeout_s ??
+      version.manifest?.timeout_s ??
+      (resolvedMode === "ui"
+        ? resolvedUiScope === "interface_and_solver"
+          ? 1800
+          : 300
+        : 3600),
   );
   const entrypointName =
     version.entrypoint ??
@@ -371,6 +378,7 @@ export function formStateFromVersion(
     ...(version.fidelity_diagnostics !== undefined
       ? { fidelity_diagnostics: version.fidelity_diagnostics }
       : {}),
+    ...(version.manifest?.default_sweep ? { default_sweep: version.manifest.default_sweep } : {}),
     ...(webglProfile != null ? { webgl_profile: webglProfile } : {}),
     ...(uiSeed != null ? { ui_seed: uiSeed } : {}),
     ...(uiStages != null ? { ui_stages: uiStages } : {}),
@@ -454,6 +462,9 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
       ...(original?.norm ? { norm: original.norm } : {}),
       ...(original?.tolerance_profile ? { tolerance_profile: original.tolerance_profile } : {}),
       ...(original?.apply_on_sweep ? { apply_on_sweep: original.apply_on_sweep } : {}),
+      ...(original?.discretization_limits
+        ? { discretization_limits: original.discretization_limits }
+        : {}),
       ...(original?.source_line != null ? { source_line: original.source_line } : {}),
     };
     switch (row.kind) {

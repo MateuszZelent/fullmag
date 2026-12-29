@@ -190,20 +190,20 @@ def zarr_rows(group: Path) -> np.ndarray:
         raise DataError(f"{group}: expected raw uncompressed C-order Zarr v2 <f8")
     if not isinstance(shape, list) or not isinstance(chunks, list) or len(shape) != 2:
         raise DataError(f"{group}: expected shape[samples,width], got {shape}/{chunks}")
-    if shape[0] != 6 or shape[1] <= 0 or chunks != [1, shape[1]]:
-        raise DataError(f"{group}: expected six rows and chunks [1,width], got {shape}/{chunks}")
+    if shape[0] != 6 or shape[1] <= 0 or len(chunks) != 2 or chunks[0] < 1 or chunks[1] != shape[1]:
+        raise DataError(f"{group}: expected six rows and chunks [rows,width], got {shape}/{chunks}")
     sep = meta.get("dimension_separator", ".")
     if sep not in (".", "/"):
         raise DataError(f"{group}: unsupported dimension separator {sep!r}")
     rows = []
     for i in STEPS:
-        chunk = group / str(i) / "0" if sep == "/" else group / f"{i}.0"
+        chunk = group / f"{i // chunks[0]}{sep}0"
         if not chunk.is_file():
             raise DataError(f"missing raw row chunk {chunk}")
         payload = chunk.read_bytes()
-        if len(payload) != shape[1] * 8:
-            raise DataError(f"{chunk}: wrong raw row byte length {len(payload)}")
-        rows.append(np.frombuffer(payload, dtype="<f8").copy())
+        if len(payload) != chunks[0] * shape[1] * 8:
+            raise DataError(f"{chunk}: wrong raw chunk byte length {len(payload)}")
+        rows.append(np.frombuffer(payload, dtype="<f8").reshape(chunks)[i % chunks[0]].copy())
     data = np.vstack(rows)
     if not np.all(np.isfinite(data)):
         raise DataError(f"{group}: non-finite values")

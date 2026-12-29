@@ -176,7 +176,6 @@ pub fn lattice(plan: &FemEigenPlanIR) -> Result<BlochLattice, String> {
             EquilibriumSourceIR::Provided | EquilibriumSourceIR::RelaxedInitialState
         )
         || !plan.bias_field_samples.is_empty()
-        || plan.mode_tracking.is_some()
         || plan.include_mechanics
         || plan.mechanical_plan.is_some()
         || plan.mtj_interfaces.is_some()

@@ -10,8 +10,8 @@ source_of_truth: docs/specs/capability-matrix-v0.json
 (public-docs-architecture-planner-and-capabilities)=
 # Planner and capabilities
 
-The planner checks a complete request. A device that can relax a film may
-lack support for the next stage, even when the mesh stays the same.
+The planner checks the entire study. A device that can relax a film may
+lack support for its next stage, even when the mesh stays the same.
 
 ## Read a planning decision
 
@@ -21,7 +21,8 @@ lack support for the next stage, even when the mesh stays the same.
   `auto`, keep both the request and the decision with your results.
 - **Rejection reasons** identify the incompatible options. A forced GPU
   request cannot switch to CPU. Use `strict` and explicit choices when you
-  compare implementations.
+  compare implementations. The request can still fail if the required solver is unavailable or
+  cannot fit in device memory.
 
 For example, the nonlinear orbit, Floquet stability and dispersive slab
 stages require FEM CPU with double precision. A GPU result for a linear

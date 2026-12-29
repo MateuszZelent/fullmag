@@ -15,11 +15,7 @@ source_of_truth: docs/physics/0600-periodic-boundary-conditions.md
 (boundary-conditions-problem-statement)=
 ## Problem statement
 
-Boundary conditions close the variational or finite-difference problem at every physical and
-auxiliary-field boundary. FullMag keeps the physical boundary law, discretisation realization,
-selected backend, and resolved boundary markers distinct. A periodic or Floquet magnetization
-seam, a natural exchange boundary, a DMI surface law, an absorbing damping layer, a frozen-spin
-constraint, and an FEM airbox closure are separate contracts.
+Boundary conditions specify how magnetization or an auxiliary field behaves at the edge of a domain. A free magnetic surface, a periodic pair of faces and an outer airbox boundary require different conditions. Fullmag records the physical condition and how the selected solver represents its boundary markers.
 
 (boundary-conditions-governing-equations)=
 ## Governing equations
@@ -32,6 +28,8 @@ The free exchange surface law, periodic identification, and airbox closure are r
 \qquad \mathbf m(\mathbf r+L_d\hat{\mathbf e}_d)=\mathbf m(\mathbf r),
 \qquad \partial_n u+\beta u=0\;\text{on }\partial\Omega_{\mathrm{air}}.
 ```
+
+The three relations describe different boundaries. The first is a magnetic surface with interfacial DMI, the second identifies opposite periodic faces, and the third closes the potential problem at the outer airbox surface.
 
 The DMI term is present only for the corresponding interfacial realization (with unit
 interface-symmetry normal $\hat{\mathbf{n}}$ and outward boundary normal $\boldsymbol{\nu}$;
@@ -69,8 +67,9 @@ A\,(\nabla\mathbf{m})\mathbf{n}
 \qquad\text{on }\partial\Omega_m,
 ```
 
-where $\mathbf{n}$ is the outward unit normal. This represents zero exchange torque at
-free surfaces — the magnetization is free to rotate without constraint at the boundary.
+where $\mathbf{n}$ is the outward unit normal. This imposes zero normal exchange derivative at a free surface.
+
+The normal derivative vanishes at a free exchange surface. A magnetization direction can then change along the surface while exchange imposes no normal derivative there.
 
 In FEM implementations, this condition is the natural (variational) boundary condition
 and requires no explicit enforcement. In FDM implementations, open or inactive neighbours
@@ -86,6 +85,8 @@ $\partial\Omega_m$ is modified. The exchange-plus-DMI surface term becomes
 2A\,\partial_{\boldsymbol{\nu}}\mathbf{m} + D\left[(\hat{\mathbf{n}}\times\boldsymbol{\nu})\times\mathbf{m}\right] = \mathbf{0}
 \qquad\text{(interfacial DMI)},
 ```
+
+The surface term from DMI balances the exchange contribution. The resulting magnetization can tilt at the edge, with the sense of the tilt set by the sign of $D$.
 
 $2A\,\partial_{\boldsymbol{\nu}}\mathbf{m} + D\,(\mathbf{m}\times\boldsymbol{\nu}) = \mathbf{0}$
 for isotropic bulk DMI, and the corresponding rotated-axis chiral boundary law for Göbel rotated
@@ -111,6 +112,8 @@ where $L_d$ is the period length along direction $d$. For linear spin-wave eigen
 frequency-domain dispersion studies with non-zero Bloch wavevector $\mathbf{k}$, `fm.FloquetBC`
 generalizes the seam identification to the phase-twisted Bloch law
 $\delta\mathbf{m}(\mathbf{r} + L_d\hat{\mathbf{e}}_d) = e^{-\mathrm{i} k_d L_d}\delta\mathbf{m}(\mathbf{r})$.
+
+The two points separated by one period have the same magnetization. In the linear Floquet problem, a perturbation instead acquires a phase determined by the wavevector.
 
 ### Floquet eigenmodes on FEM GPU
 

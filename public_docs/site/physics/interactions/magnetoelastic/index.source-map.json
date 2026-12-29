@@ -245,6 +245,11 @@
     }
   ],
   "symbols": [
+    {"id": "P_ext", "latex": "$\\mathcal{P}_{\\mathrm{ext}}$", "meaning": "external mechanical and magnetic power", "si_unit": "$\\mathrm{W}$"},
+    {"id": "v", "latex": "$\\mathbf{v}$", "meaning": "mechanical velocity", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "f_ext", "latex": "$\\mathbf{f}_{\\mathrm{ext}}$", "meaning": "external force per unit volume", "si_unit": "$\\mathrm{N\\,m^{-3}}$"},
+    {"id": "sigma_drive", "latex": "$\\boldsymbol{\\sigma}^{\\mathrm{drive}}$", "meaning": "applied drive stress", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "H_ext", "latex": "$\\mathbf{H}_{\\mathrm{ext}}$", "meaning": "applied magnetic field", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
     { "id": "u", "latex": "$\\mathbf{u}$", "meaning": "mechanical displacement field", "si_unit": "$\\mathrm{m}$" },
     { "id": "eps", "latex": "$\\varepsilon_{ij}$", "meaning": "symmetric infinitesimal tensor strain", "si_unit": "$1$" },
     { "id": "gamma", "latex": "$\\gamma_{ij}$", "meaning": "engineering shear strain ($2\\varepsilon_{ij}$ for $i\\neq j$)", "si_unit": "$1$" },
@@ -281,6 +286,7 @@
     { "id": "kBT", "latex": "$k_B T$", "meaning": "thermal energy scale in Langevin acoustic bath", "si_unit": "$\\mathrm{J}$" }
   ],
   "equations": [
+    {"id": "eq-mel-external-power", "symbols": ["P_ext", "v", "f_ext", "sigma_drive", "H_ext", "rho"], "sources": ["py-kv-damping", "fdm-absorbers-fdt", "ir-drives-v2"]},
     { "id": "eq-mel-kinematics-strain-rotation", "symbols": ["u", "eps", "omega_rot", "theta_rot"], "sources": ["ir-elasticity-v2", "fem-bond-rot"] },
     { "id": "eq-public-magnetoelastic-mel-voigt", "symbols": ["eps", "gamma"], "sources": ["py-mechanical-load", "fem-cpu-mel", "fem-gpu-upload"] },
     { "id": "eq-mel-stress-voigt-and-kelvin-mandel", "symbols": ["eps", "C_KM"], "sources": ["py-elasticity-v2", "ir-elasticity-v2"] },

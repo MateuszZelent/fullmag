@@ -14,9 +14,7 @@ source_of_truth: MeshSizeControls, SharedMeshAssemblyPolicy, stage-first mesh fa
 :::{admonition} Three states must never be confused
 :class: important
 
-Fullmag distinguishes **authored policy**, **backend-effective policy**, and **realized mesh**.
-Applying a policy does not rebuild the mesh. A geometry or policy change makes the current FEM mesh
-stale. Only a successful mesh-build command publishes a new mesh asset and realization report.
+The authored policy, the policy effective in the backend and the realized mesh are separate records. Applying a policy marks the current FEM mesh stale. A successful build publishes the new mesh and its realization report.
 :::
 
 (python-api-discretization-mesh-controls-problem-statement)=
@@ -33,13 +31,12 @@ FEM meshing is controlled at several nested scopes:
 | shared assembly compatibility record | `SharedMeshAssemblyPolicy` | not exposed as an effective UI policy | preserved API data; the current shared-domain builder does not consume its fields |
 | realized asset | `study.build_domain_mesh()` result | Mesh Build monitor/report/quality | exact nodes, elements, markers, quality, fallbacks, digest |
 
-A lower scope overrides only the keys it owns. Empty/`None` values inherit; they do not write zero.
-The final shared-domain builder must satisfy all active scopes simultaneously.
+A more specific policy overrides only the keys it owns. Empty and `None` values inherit the enclosing policy. The shared-domain builder combines the active policies and checks conformity.
 
 (python-api-discretization-mesh-controls-governing-equations)=
 ## Numerical interpretation
 
-A size field defines a requested metric-like target, schematically
+Each size field supplies a target element size. Where several fields apply, the smallest target is
 
 ```{math}
 :label: eq-python-api-mesh-controls-min-field
@@ -47,7 +44,9 @@ h_{\mathrm{target}}(\mathbf x)
 =\min_{s\in\mathcal S(\mathbf x)}h_s(\mathbf x),
 ```
 
-followed by growth, conformity, geometry, and mesher constraints. Therefore:
+Here $\mathcal S(\mathbf x)$ is the set of fields active at $\mathbf x$. The minimum gives the local target before the mesher applies conformity and geometry constraints.
+
+Growth and geometry constraints also influence the elements Gmsh generates. Consequently:
 
 - the smallest overlapping field wins locally;
 - requested `hmax` is not a guaranteed measured maximum;
@@ -191,6 +190,7 @@ the resolved target report records which effective value controlled each partiti
 | `fullmag.model.discretization.SharedMeshAssemblyPolicy.airbox_hmax_factor` | `float` | `3.0` | $1$ | Finite and positive. | Preserved compatibility value; not consumed by the current builder. | Inert compatibility data | `shared_mesh_assembly_policy.airbox_hmax_factor` |
 | `FemLinearSolverPolicy.atol` | `float \| None` | `None` | $1$ | Finite and positive when supplied. | Optional absolute residual floor for the FEM Poisson linear solver. | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.atol` |
 | `FemLinearSolverPolicy.print_level` | `int` | `0` | $1$ | Integer >= 0. | Native FEM linear-solver diagnostic verbosity level. | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.print_level` |
+| `FemLinearSolverPolicy.newton_workspace_bytes` | `int \| None` | `None` | B | Integer from 1 to 68719476736 for `lagrange_consistent` only. | Workspace limit for the coupled Newton and Poisson solve. The default is 5 GiB. The RF stage has a separate limit. | FEM CPU double, tangent Newton. | `backend_policy.discretization_hints.fem.demag_solver_policy.newton_workspace_bytes` |
 | `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto", "cg_amg", "cudss", "cudss_fp32"]` | `"auto"` | $1$ | One of `"auto"`, `"cg_amg"`, `"cudss"`, or `"cudss_fp32"`. | GPU Poisson solver. `"auto"` selects FP64 cuDSS within budget or hypre. `"cudss_fp32"` requires an FP32 factor and FP64 refinement. | FEM GPU demag. `"cudss_fp32"` is experimental for strict Poisson runs and relaxation with `precision="double"`. | `backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy` |
 
 ## Stage-first commands

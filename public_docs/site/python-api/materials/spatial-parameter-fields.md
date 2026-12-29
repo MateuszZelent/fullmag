@@ -16,11 +16,7 @@ Expanded from a constructor stub into the complete authoring, precedence, unit, 
 (python-api-materials-spatial-parameter-fields-problem-statement)=
 ## Contract
 
-Spatial parameter fields replace a single material scalar by a deterministic field defined over a
-magnetic object or one of its object-owned regions. They are authored as typed data, not arbitrary
-Python callbacks, so the request can be serialized, validated, reproduced, and materialized by FDM
-or FEM planners. A field written as an equation of position (`fm.fields.function`) is typed data
-as well: the equation is checked and stored as text, and Fullmag never calls Python to evaluate it.
+A spatial parameter field gives a material property a value at each position in a magnet or an owned region. Define it with a typed factory such as `fm.fields.linear` or `fm.fields.sampled`. The definition is stored in `ProblemIR` so the planner can reproduce the values on the selected grid or mesh. A function field stores a checked expression of position. Fullmag evaluates that expression through its field language.
 
 A field assignment has five independent pieces of intent:
 
@@ -53,7 +49,7 @@ $w_{a_*}\in\{0,1\}$; a weighted transition blends the winning field with the bas
 `mesh_relative(cells=3, scope="boundary")`, so the default boundary width is three local mesh
 spacings and points on both sides of the boundary can have $0<w_{a_*}<1$.
 
-The built-in analytic field families are:
+The constant field equals $p_c$ everywhere. The linear field adds the gradient $\mathbf g$ dotted with the position $\mathbf x_f$ to the base value $p_b$. The radial field selects the inside or outside value according to the distance from centre $\mathbf c$ compared with radius $r$. The formulas follow.
 
 ```{math}
 :label: eq-material-spatial-constant
@@ -74,8 +70,7 @@ p_{\mathrm{out}}, & \lVert\mathbf x_f-\mathbf c\rVert>r,
 \end{cases}
 ```
 
-A function field evaluates an authored scalar equation $F$ of position with named parameter
-values $\boldsymbol\theta$:
+A function field evaluates a scalar equation $F$ at position $\mathbf x_f$ using the named parameters $\boldsymbol\theta$:
 
 ```{math}
 :label: eq-material-spatial-function
@@ -96,9 +91,7 @@ three-component analytic vector functions (`fm.fields.vector_function`):
 \lVert\mathbf F_{\mathrm{vec}}(\mathbf x_f;\boldsymbol\theta)\rVert > 10^{-8},
 ```
 
-while `fm.fields.surface_normal(polarity=..., source=...)` resolves unit shell normals through the
-deterministic four-tier planner pipeline (`analytic_sdf` $\to$ `cad_brep` $\to$ `mesh_harmonic` $\to$
-explicit vector fields); see {doc}`../../physics/curvilinear-geometries`. In every analytic family,
+The vector function is normalized to unit length and must have norm greater than $10^{-8}$. The surface-normal factory obtains shell normals from the analytic geometry, CAD boundary representation, mesh-based harmonic reconstruction or an explicit vector field, in that order. See {doc}`../../physics/curvilinear-geometries`. In every analytic family,
 $\mathbf x_f$ is evaluated in the authored `object` or `world` frame. An inline sampled field
 (`fm.fields.sampled(..., values=[...])`) attaches its flat array directly to
 `material_field_assets` for FDM cell or FEM node materialization across all four FP64 lanes;

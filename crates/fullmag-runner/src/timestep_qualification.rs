@@ -13,6 +13,13 @@ const VALIDATOR_SCHEMA: &str = "fullmag.llg_timestep_qualification.validator.v1"
 const REGISTRY_JSON: &str =
     include_str!("../../../benchmarks/fem-llg/qualification-registry-v1.json");
 
+// Empty values mean the managed build could not verify the registry and inputs.
+pub(crate) fn compiled_binding() -> Option<(&'static str, &'static str)> {
+    let inputs = env!("FULLMAG_RK45_BUILD_INPUTS_SHA256");
+    let artifact = env!("FULLMAG_RK45_BUILD_ARTIFACT_SHA256");
+    (is_sha256(inputs) && is_sha256(artifact)).then_some((inputs, artifact))
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TimestepPolicyKind {
@@ -231,14 +238,31 @@ fn has_required_gates(state: TimestepValidationState, gates: &[String]) -> bool 
     }
 }
 
-/// Resolve a qualification only from an exact registry, runtime-source and
-/// artifact binding. Invalid, missing, dirty, stale, or partial evidence is
-/// deliberately indistinguishable from an unvalidated lane.
+fn matches_build_binding(
+    identity: &TimestepExecutionIdentityKey,
+    inputs: &str,
+    binding: Option<(&str, &str)>,
+) -> bool {
+    binding.is_some_and(|(trusted_inputs, trusted_artifact)| {
+        is_sha256(trusted_inputs)
+            && is_sha256(trusted_artifact)
+            && inputs == trusted_inputs
+            && identity.qualification_artifact_sha256.as_deref() == Some(trusted_artifact)
+            && identity.integrator == fullmag_ir::IntegratorChoice::Rk45
+    })
+}
+
+/// Resolve a qualification only from an exact registry and the binding
+/// verified during this managed build. Caller-provided hashes cannot establish
+/// a binding. Invalid, missing, dirty, stale, or partial evidence stays unvalidated.
 pub(crate) fn qualification_resolution_for(
     identity: &TimestepExecutionIdentityKey,
     runtime_source_inputs_sha256: &str,
 ) -> QualificationResolution {
-    if !is_sha256(runtime_source_inputs_sha256) {
+    let Some(binding) = compiled_binding() else {
+        return QualificationResolution::default();
+    };
+    if !matches_build_binding(identity, runtime_source_inputs_sha256, Some(binding)) {
         return QualificationResolution::default();
     }
     let Some(registry) = registry() else {
@@ -251,7 +275,11 @@ pub(crate) fn qualification_resolution_for(
     else {
         return QualificationResolution::default();
     };
-    if entry.validation_state == TimestepValidationState::Unvalidated {
+    if entry.validation_state != TimestepValidationState::AlgebraValidated
+        || identity.integrator != fullmag_ir::IntegratorChoice::Rk45
+        || entry.completed_gates.len() != 1
+        || entry.completed_gates[0] != "algebra"
+    {
         return QualificationResolution::default();
     }
     if identity.backend == TimestepBackend::Fem
@@ -379,6 +407,63 @@ mod tests {
         ] {
             assert_eq!(ids.iter().filter(|id| **id == expected).count(), 1);
         }
+    }
+
+    #[test]
+    fn every_promoted_lane_requires_exact_runtime_and_artifact_hashes() {
+        let registry = registry().expect("embedded registry");
+        let mut matched = 0;
+        for entry in &registry.entries {
+            if entry.validation_state == TimestepValidationState::Unvalidated {
+                continue;
+            }
+            let key = entry.key.clone();
+            let hash = entry.runtime_source_inputs_sha256.as_deref().unwrap();
+            let mut identity = TimestepExecutionIdentityKey {
+                capability_id: key.capability_id,
+                qualification_id: key.qualification_id,
+                backend: key.backend,
+                device: key.device,
+                precision: key.precision,
+                integrator: key.integrator,
+                timestep_policy: key.timestep_policy,
+                qualification_artifact_sha256: entry.artifact_sha256.clone(),
+            };
+            let expected = if entry.validation_state == TimestepValidationState::AlgebraValidated
+                && entry.completed_gates.len() == 1 && entry.completed_gates[0] == "algebra"
+                && super::compiled_binding().is_some_and(|(inputs, artifact)| {
+                    inputs == hash && Some(artifact) == entry.artifact_sha256.as_deref()
+                }) {
+                entry.validation_state
+            } else {
+                TimestepValidationState::Unvalidated
+            };
+            assert_eq!(validation_state_for(&identity, hash), expected);
+            if expected == TimestepValidationState::AlgebraValidated {
+                matched += 1;
+            }
+            let stale = if hash.starts_with('0') { "1".repeat(64) } else { "0".repeat(64) };
+            assert_eq!(validation_state_for(&identity, &stale), TimestepValidationState::Unvalidated);
+            identity.qualification_artifact_sha256 = None;
+            assert_eq!(validation_state_for(&identity, hash), TimestepValidationState::Unvalidated);
+        }
+        let required = std::env::var("FULLMAG_LLG_RK45_BINDING_REQUIRED").as_deref() == Ok("1");
+        if super::compiled_binding().is_some() || required {
+            assert_eq!(matched, 10, "build binding must cover the entire algebra bundle");
+        }
+        eprintln!("LLG_RK45_BUILD_BINDING matched={matched} total={}", registry.entries.len());
+    }
+
+    #[test]
+    fn caller_hashes_cannot_replace_the_compiled_binding() {
+        let inputs = "a".repeat(64);
+        let artifact = "b".repeat(64);
+        let identity = fem_cpu_identity(Some(&artifact));
+        assert!(super::matches_build_binding(&identity, &inputs, Some((&inputs, &artifact))));
+        assert!(!super::matches_build_binding(&identity, &inputs, None));
+        assert!(!super::matches_build_binding(&identity, &"c".repeat(64), Some((&inputs, &artifact))));
+        assert!(!super::matches_build_binding(&identity, &inputs, Some((&inputs, &"c".repeat(64)))));
+        assert!(!super::matches_build_binding(&fem_cpu_identity(None), &inputs, Some((&inputs, &artifact))));
     }
 
     #[test]

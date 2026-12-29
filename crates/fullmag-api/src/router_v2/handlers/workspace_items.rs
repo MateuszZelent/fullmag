@@ -470,7 +470,7 @@ pub async fn get_item_playback_frame(
         WorkspacePlaybackGeometryQuery,
     ),
     responses(
-        (status = 200, description = "Revision-pinned saved FEM topology (FMMT v2) or active-node support (FMSP v1)", content_type = "application/octet-stream"),
+        (status = 200, description = "Revision-pinned saved FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) or active-node support (FMSP v1)", content_type = "application/octet-stream"),
         (status = 400, description = "Invalid item id or geometry part"),
         (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "The item or geometry file is missing"),
@@ -765,7 +765,7 @@ fn read_only_error(found: u32, supported: u32) -> ApiError {
     )
 }
 
-fn map_error(error: WorkspaceError) -> ApiError {
+pub(crate) fn map_error(error: WorkspaceError) -> ApiError {
     match error {
         WorkspaceError::NotFound(what) => ApiError::not_found(format!("workspace item not found: {what}")),
         WorkspaceError::ReadOnly { found, supported } => read_only_error(found, supported),
@@ -853,9 +853,9 @@ fn live_status(item: &Item) -> ItemStatus {
 /// Which items have a preview image, and where a result folder gets one.
 ///
 /// A project owns its stored preview (`project/preview/thumb.png`). A result
-/// folder has no image of its own: it shows the stored preview of the project
-/// named in its run manifest, and only that; a script run or a folder without
-/// a manifest has none, and nothing is rendered in its place.
+/// of a run that finished in this API owns the session preview stored then.
+/// Any other result shows the stored preview of the project named in its run
+/// manifest, and only that; without one it has none and nothing is rendered.
 pub(crate) struct Thumbnails {
     own: HashSet<i64>,
     /// Stored preview owner by stable project id.

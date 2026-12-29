@@ -553,6 +553,234 @@ function Reset-HubStagingPermissions([string]$Path) {
     } "Failed to normalize ACLs on $Path" | Out-Null
 }
 
+function Resolve-HubDepsRoot([string]$RootPath, [hashtable]$EnvMap) {
+    $defaultDeps = Join-Path $RootPath "deps"
+    $raw = ""
+    if ($EnvMap -and $EnvMap.ContainsKey("FULLMAGVALID_DEPS_ROOT") -and $EnvMap["FULLMAGVALID_DEPS_ROOT"]) {
+        $raw = ([string]$EnvMap["FULLMAGVALID_DEPS_ROOT"]).Trim()
+    }
+    if (-not $raw) { return $defaultDeps }
+    if ($raw -notmatch '^[A-Za-z]:\\') {
+        throw "FULLMAGVALID_DEPS_ROOT must be an absolute local Windows path (got '$raw')."
+    }
+    $full = [System.IO.Path]::GetFullPath($raw)
+    $pathRoot = [System.IO.Path]::GetPathRoot($full)
+    $resolved = $full.TrimEnd("\")
+    if ($resolved -ieq $pathRoot.TrimEnd("\") -or $resolved -match '^[A-Za-z]:$') {
+        throw "FULLMAGVALID_DEPS_ROOT cannot be a drive root (got '$raw')."
+    }
+    $rootFull = [System.IO.Path]::GetFullPath($RootPath).TrimEnd("\")
+    if ($resolved -ieq $rootFull) {
+        throw "FULLMAGVALID_DEPS_ROOT cannot equal DataRoot '$rootFull'."
+    }
+    if ($rootFull.StartsWith("$resolved\", [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "FULLMAGVALID_DEPS_ROOT cannot be an ancestor directory of DataRoot '$rootFull'."
+    }
+    $reserved = @("app", "app-next", "app-prev", "staging", "data", "bin", "config", "logs", "artifacts", "caddy-data")
+    foreach ($sub in $reserved) {
+        $forbidden = Join-Path $rootFull $sub
+        if ($resolved -ieq $forbidden -or $resolved.StartsWith("$forbidden\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "FULLMAGVALID_DEPS_ROOT cannot point inside reserved Hub directory '$forbidden'."
+        }
+    }
+    return $resolved
+}
+
+function Test-DirectoryHasStrictHubAcl([string]$Path, [string[]]$AllowedSids = @("S-1-5-18", "S-1-5-32-544")) {
+    try {
+        $acl = Get-Acl -LiteralPath $Path
+        if (-not $acl.AreAccessRulesProtected) { return $false }
+        $allowRules = @($acl.Access | Where-Object { $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow })
+        if ($allowRules.Count -eq 0) { return $false }
+        foreach ($rule in $allowRules) {
+            $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            if ($AllowedSids -notcontains $sid) { return $false }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Ensure-SecureHubDepsRoot([string]$DepsRoot, [string]$RootPath) {
+    if (Test-Path -LiteralPath $DepsRoot) {
+        $item = Get-Item -LiteralPath $DepsRoot -Force
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "FULLMAGVALID_DEPS_ROOT '$DepsRoot' must be a real directory, not a symlink or junction."
+        }
+        if (-not $item.PSIsContainer) {
+            throw "FULLMAGVALID_DEPS_ROOT '$DepsRoot' exists and is not a directory."
+        }
+    } else {
+        New-Item -ItemType Directory -Path $DepsRoot -Force | Out-Null
+    }
+    $rootFull = [System.IO.Path]::GetFullPath($RootPath).TrimEnd("\")
+    $depsFull = [System.IO.Path]::GetFullPath($DepsRoot).TrimEnd("\")
+    if (-not $depsFull.StartsWith("$rootFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not (Test-DirectoryHasStrictHubAcl -Path $DepsRoot)) {
+            Invoke-NativeChecked {
+                & icacls $DepsRoot /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)"
+            } "Failed to harden NTFS ACL on external deps root $DepsRoot" | Out-Null
+            Invoke-NativeChecked {
+                & icacls $DepsRoot /reset /T /C /Q /L
+            } "Failed to normalize inherited ACLs under external deps root $DepsRoot" | Out-Null
+            if (-not (Test-DirectoryHasStrictHubAcl -Path $DepsRoot)) {
+                throw "External FULLMAGVALID_DEPS_ROOT '$DepsRoot' failed strict NTFS ACL verification."
+            }
+        }
+    }
+}
+
+function Invoke-HubNodeJson([string[]]$Arguments, [string]$FailureMessage) {
+    $quotedArgs = @(foreach ($arg in $Arguments) {
+        $escaped = [string]$arg
+        if ($escaped.Length -eq 0 -or $escaped -match '[\s"]') {
+            $escaped = $escaped -replace '(\\*)"', '$1$1\"'
+            $escaped = $escaped -replace '(\\+)$', '$1$1'
+            '"' + $escaped + '"'
+        } else {
+            $escaped
+        }
+    })
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $nodeExe
+    $psi.Arguments = $quotedArgs -join " "
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $stdoutText = $proc.StandardOutput.ReadToEnd()
+        $proc.WaitForExit()
+        $stderrText = $stderrTask.GetAwaiter().GetResult()
+        $code = $proc.ExitCode
+    } finally {
+        $proc.Dispose()
+    }
+    if ($code -ne 0) {
+        $details = ($stderrText + "`n" + $stdoutText).Trim()
+        if ($details.Length -gt 2000) { $details = $details.Substring($details.Length - 2000) }
+        throw "$FailureMessage (exit code $code)`n$details"
+    }
+    $trimmed = $stdoutText.Trim()
+    if (-not $trimmed) {
+        throw "$FailureMessage (empty JSON output from node helper)"
+    }
+    return ($trimmed | ConvertFrom-Json)
+}
+
+function Ensure-HubDependencies(
+    [string]$StageDir,
+    [string]$AppPrevDir,
+    [string]$DepsRoot,
+    [string]$NpmCacheDir,
+    [string]$RootPath
+) {
+    $depsHelper = Join-Path $StageDir "deploy\windows\hub-deps-cache.mjs"
+    if (-not (Test-Path -LiteralPath $depsHelper -PathType Leaf)) {
+        Write-UpdaterLog "Legacy release without hub-deps-cache.mjs; running full npm ci in $StageDir..."
+        Push-Location $StageDir
+        try {
+            $ciWatch = [System.Diagnostics.Stopwatch]::StartNew()
+            Invoke-NativeChecked { & $npmCmd ci --no-audit --no-fund --prefer-offline --cache $NpmCacheDir } "npm ci in app-next failed" | Out-Null
+            $ciWatch.Stop()
+            Write-UpdaterLog "npm ci finished in $([Math]::Round($ciWatch.Elapsed.TotalSeconds, 1))s."
+        } finally {
+            Pop-Location
+        }
+        return $null
+    }
+
+    Ensure-SecureHubDepsRoot -DepsRoot $DepsRoot -RootPath $RootPath
+
+    $hashInfo = Invoke-HubNodeJson -Arguments @("--no-warnings", $depsHelper, "hash", $StageDir) -FailureMessage "Failed to compute Hub deps lock hash"
+    $lockHash = [string]$hashInfo.lock_hash
+    $checkInfo = Invoke-HubNodeJson -Arguments @("--no-warnings", $depsHelper, "check", $DepsRoot, $lockHash) -FailureMessage "Failed to inspect Hub deps cache"
+    $cacheDir = [string]$checkInfo.cache_dir
+
+    $depsWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    if ([bool]$checkInfo.valid) {
+        $linkInfo = Invoke-HubNodeJson -Arguments @("--no-warnings", $depsHelper, "link", $StageDir, $cacheDir, $lockHash) -FailureMessage "Failed to link cached Hub dependencies"
+        $depsWatch.Stop()
+        Write-UpdaterLog "Deps cache HIT (lock=$lockHash): linked $($linkInfo.linkedDirs) dirs + $($linkInfo.workspaceLinks) workspaces in $([Math]::Round($depsWatch.Elapsed.TotalSeconds, 2))s (skipped npm ci)."
+        return $lockHash
+    }
+
+    # Try instant O(1) bootstrap from stopped app-prev when its lockfile hash matches identically.
+    if ($AppPrevDir -and (Test-Path -LiteralPath $AppPrevDir)) {
+        try {
+            $seedInfo = Invoke-HubNodeJson -Arguments @("--no-warnings", $depsHelper, "seed-from-prev", $AppPrevDir, $DepsRoot, $lockHash) -FailureMessage "Failed to bootstrap deps cache from app-prev"
+            if ([bool]$seedInfo.seeded) {
+                $cacheDir = [string]$seedInfo.cacheDir
+                $rootFull = [System.IO.Path]::GetFullPath($RootPath).TrimEnd("\")
+                $depsFull = [System.IO.Path]::GetFullPath($DepsRoot).TrimEnd("\")
+                if (-not $depsFull.StartsWith("$rootFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Reset-HubStagingPermissions -Path $cacheDir
+                }
+                $linkInfo = Invoke-HubNodeJson -Arguments @("--no-warnings", $depsHelper, "link", $StageDir, $cacheDir, $lockHash) -FailureMessage "Failed to link bootstrapped Hub dependencies"
+                $depsWatch.Stop()
+                Write-UpdaterLog "Deps cache BOOTSTRAPPED from app-prev (lock=$lockHash): linked $($linkInfo.linkedDirs) dirs in $([Math]::Round($depsWatch.Elapsed.TotalSeconds, 2))s (skipped npm ci)."
+                return $lockHash
+            } elseif ($seedInfo.PSObject.Properties["reason"]) {
+                Write-UpdaterLog "Deps cache bootstrap from app-prev skipped (reason=$($seedInfo.reason))."
+            }
+        } catch {
+            Write-UpdaterLog "WARN: Skipping app-prev deps cache bootstrap ($($_.Exception.Message)); falling back to cold npm ci."
+        }
+    }
+
+    # Cold cache miss (lockfile or Node major changed): populate immutable deps/<lockHash> ONCE.
+    Write-UpdaterLog "Deps cache MISS (lock=$lockHash); populating $DepsRoot\$lockHash via npm ci (live Hub stays online)..."
+    $tmpDepsDir = Join-Path $DepsRoot "$lockHash.tmp-$PID"
+    try {
+        [void](Invoke-HubNodeJson -Arguments @("--no-warnings", $depsHelper, "stage-manifests", $StageDir, $tmpDepsDir) -FailureMessage "Failed to stage manifests for deps cache")
+        Push-Location $tmpDepsDir
+        try {
+            $ciWatch = [System.Diagnostics.Stopwatch]::StartNew()
+            Invoke-NativeChecked { & $npmCmd ci --no-audit --no-fund --prefer-offline --cache $NpmCacheDir } "npm ci in deps cache failed" | Out-Null
+            $ciWatch.Stop()
+            Write-UpdaterLog "Cold deps npm ci (lock=$lockHash) finished in $([Math]::Round($ciWatch.Elapsed.TotalSeconds, 1))s."
+        } finally {
+            Pop-Location
+        }
+        Reset-HubStagingPermissions -Path $tmpDepsDir
+        $finInfo = Invoke-HubNodeJson -Arguments @("--no-warnings", $depsHelper, "finalize", $tmpDepsDir, $DepsRoot, $lockHash) -FailureMessage "Failed to finalize Hub deps cache entry"
+        $cacheDir = [string]$finInfo.cacheDir
+        $linkInfo = Invoke-HubNodeJson -Arguments @("--no-warnings", $depsHelper, "link", $StageDir, $cacheDir, $lockHash) -FailureMessage "Failed to link newly built Hub dependencies"
+        $depsWatch.Stop()
+        Write-UpdaterLog "Deps cache READY (lock=$lockHash): linked $($linkInfo.linkedDirs) dirs in $([Math]::Round($depsWatch.Elapsed.TotalSeconds, 1))s total."
+        return $lockHash
+    } catch {
+        if (Test-Path -LiteralPath $tmpDepsDir) {
+            Remove-HubTree -Path $tmpDepsDir -BestEffort
+        }
+        throw
+    }
+}
+
+function Invoke-HubDepsAndStagingPrune([string]$RootPath, [string]$AppDirPath, [string]$DepsRoot, [string]$ActiveLockHash) {
+    $depsHelper = Join-Path $AppDirPath "deploy\windows\hub-deps-cache.mjs"
+    if (-not (Test-Path -LiteralPath $depsHelper -PathType Leaf)) { return }
+    try {
+        $pruneArgs = @("--no-warnings", $depsHelper, "prune", $RootPath, $DepsRoot)
+        if ($ActiveLockHash) { $pruneArgs += $ActiveLockHash }
+        $info = Invoke-HubNodeJson -Arguments $pruneArgs -FailureMessage "Failed to prune Hub deps cache"
+        $removedTotal = @($info.removedDeps).Count + @($info.removedTmp).Count + @($info.removedFailed).Count
+        if ($removedTotal -gt 0) {
+            Write-UpdaterLog "Pruned stale Hub cache/staging: deps=$(@($info.removedDeps).Count), tmp=$(@($info.removedTmp).Count), failed=$(@($info.removedFailed).Count) (kept deps: $(@($info.keptDeps) -join ', '))."
+        }
+    } catch {
+        Write-UpdaterLog "WARN: Post-update deps/staging prune skipped: $($_.Exception.Message)"
+    }
+}
+
 function New-HubBackup([string]$Source, [string]$Destination, [string]$Staging) {
     $backupScriptPath = Join-Path $Staging "sqlite-backup-$PID.cjs"
     $backupScriptBody = @'
@@ -1184,14 +1412,14 @@ try {
     if (-not (Test-Path -LiteralPath $npmCacheDir)) {
         New-Item -ItemType Directory -Path $npmCacheDir -Force | Out-Null
     }
-    Write-UpdaterLog "Running npm ci & npm run build in $appNextDir (live Hub stays online)..."
+    $depsRoot = Resolve-HubDepsRoot -RootPath $DataRoot -EnvMap $envMap
+    $appPrevDir = Join-Path $DataRoot "app-prev"
+    $depsLockHash = $null
+    $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1"
+    $depsLockHash = Ensure-HubDependencies -StageDir $appNextDir -AppPrevDir $appPrevDir -DepsRoot $depsRoot -NpmCacheDir $npmCacheDir -RootPath $DataRoot
+    Write-UpdaterLog "Starting npm run build in $appNextDir (live Hub stays online)..."
     Push-Location $appNextDir
     try {
-        $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1"
-        $ciWatch = [System.Diagnostics.Stopwatch]::StartNew()
-        Invoke-NativeChecked { & $npmCmd ci --no-audit --no-fund --prefer-offline --cache $npmCacheDir } "npm ci in app-next failed" | Out-Null
-        $ciWatch.Stop()
-        Write-UpdaterLog "npm ci finished in $([Math]::Round($ciWatch.Elapsed.TotalSeconds, 1))s; starting npm run build..."
         Save-UpdateStatus -State "building"
         $buildWatch = [System.Diagnostics.Stopwatch]::StartNew()
         Invoke-HubPackageBuild -Path $appNextDir
@@ -1251,6 +1479,7 @@ try {
     }
     if (Switch-HubBuild -RootPath $DataRoot -Port $internalPort -TargetSha $targetSha -InstalledSha $installedSha -InstalledBuiltAt $installedBuiltAt -BackupFile $backupFile -DbPath $dbPath -BackupElapsed $backupClock.Elapsed @auto) {
         Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
+        Invoke-HubDepsAndStagingPrune -RootPath $DataRoot -AppDirPath $appDir -DepsRoot $depsRoot -ActiveLockHash $depsLockHash
         Write-UpdaterLog "SUCCESS: FullMagValid Hub updated to $branch @ $shortSha and passed loopback and HTTPS health checks."
         $script:FailedTargetSha = $null
         Save-UpdateStatus -State "succeeded" -Finished $true

@@ -23,7 +23,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from docker_compose_identity import compose_network_name, compose_project_identity
+from docker_compose_identity import (
+    compose_network_name, compose_project_identity, compose_source_identity, worktree_project_segment,
+)
 import fullmag_storage as storage
 
 WORKTREE_PROJECT_PREFIX = "fullmag-worktree-"
@@ -262,6 +264,22 @@ def _remove_retired_control_volume(compose_project: str, record: dict[str, Any])
     return control_vol
 
 
+def _check_no_active_lease(layout, compose_project: str, *, helper_image: str | None,
+                           retirement_resume: str | None) -> None:
+    """Read the group's control lease before the first container is touched."""
+    from bootstrap_docker_toolchain import control_volume_name
+
+    volumes = _docker("volume", "ls", "--format", "{{.Name}}").stdout.splitlines()
+    if control_volume_name(compose_project) not in {line.strip() for line in volumes}:
+        return
+    from docker_orphaned_lease import require_no_active_lease
+
+    try:
+        require_no_active_lease(layout, helper_image=helper_image, retirement_resume=retirement_resume)
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        raise LifecycleError(f"Worktree close changed nothing. {error}") from error
+
+
 def close_worktree(
     repo_root: str | Path,
     task_id: str,
@@ -296,6 +314,8 @@ def close_worktree(
         _check_close_owner(layout, task_id, owner, purpose)
         if cleanup_ephemera:
             storage.cleanup_worktree_ephemera(layout, dry_run=True)
+        _check_no_active_lease(layout, compose_project, helper_image=retirement_helper_image,
+                               retirement_resume=retirement_resume)
         container_cleanup = None
         if remove_containers:
             container_cleanup = _stop_and_remove_group_containers(compose_project)
@@ -373,9 +393,8 @@ def _docker_all_worktree_containers() -> list[dict[str, Any]]:
 
 
 def _docker_all_worktree_volumes() -> list[str]:
-    res = _docker("volume", "ls", "--format", "{{.Name}}", allow_failure=True)
-    if res.returncode != 0:
-        return []
+    # An unknown volume list could hide a control lease, so a failure stops gc.
+    res = _docker("volume", "ls", "--format", "{{.Name}}")
     volumes: list[str] = []
     for line in res.stdout.splitlines():
         name = line.strip()
@@ -443,8 +462,76 @@ def _active_lock_worktree_ids(storage_root: Path) -> set[str]:
     return active
 
 
+def _control_lease_block(wt_path: Path, project: str, control_volumes: list[str]) -> dict[str, str] | None:
+    """Explain why a checkout's group must be kept, or return ``None`` when no lease exists."""
+    from bootstrap_docker_toolchain import control_volume_name
+    from docker_build_control import BuildControl
+    from docker_orphaned_lease import active_lease_error
+    from docker_worktree_finish import control_helper_image
+
+    try:
+        if control_volumes != [control_volume_name(project)]:
+            raise LifecycleError(f"Unexpected control volumes: {', '.join(control_volumes)}")
+        # Git-only identity: the environment here may belong to another checkout.
+        identity = compose_source_identity(wt_path)
+        error = active_lease_error(BuildControl(identity, control_helper_image(identity)))
+    except Exception as failure:  # noqa: BLE001 - any failed read keeps this group and lets the others continue
+        return {
+            "reason": "control-lease-unreadable",
+            "detail": f"Cannot read /control/active: {type(failure).__name__}: {failure}",
+            "next_step": (
+                "Fix the reported cause and run the dry run again. For a checkout without current Compose files, "
+                "close this worktree with worktree_lifecycle.py close --retirement-helper-image sha256:<image-id>."
+            ),
+        }
+    if error is None:
+        return None
+    return {"reason": "active-control-lease", "detail": str(error),
+            "next_step": "Follow the recovery named in detail, then run the dry run again."}
+
+
+def _missing_checkout_block(storage_root: Path, project: str) -> dict[str, str]:
+    """Explain why a group without a checkout is kept and how to retire it."""
+    record: dict[str, Any] = {}
+    for registry in sorted((storage_root / "index").glob("*.json")):
+        if WORKTREE_PROJECT_PREFIX + worktree_project_segment(registry.stem) != project:
+            continue
+        try:
+            loaded = json.loads(registry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(loaded, dict):
+            record = loaded
+            break
+    detail = ("The checkout is missing, so its Compose identity and /control/active were not read; "
+              "attempt and phase are unknown.")
+    retirement = record.get("docker_cache_retirement")
+    if (record.get("state") == "completed" and isinstance(retirement, dict)
+            and retirement.get("state") == "succeeded" and retirement.get("compose_project") == project):
+        detail += " The registry records a completed cache retirement for this group."
+        next_step = "None required: keep the control volume. Removing it needs a separate decision."
+    else:
+        path = record.get("repo_root")
+        where = path if isinstance(path, str) else "its original path (no registry record names it)"
+        next_step = (f"Recreate the worktree at {where}, because the group name depends on that path, "
+                     "then run just worktree-close there. It reads the marker and retires the private caches.")
+    return {"reason": "control-volume-without-checkout", "detail": detail, "next_step": next_step}
+
+
+def _in_group(container: dict[str, Any], project: str) -> bool:
+    if container["project"]:
+        return container["project"] == project
+    return container["name"].startswith(project + "-")
+
+
 def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any]:
-    """Audit and (with --apply) reclaim merged/clean worktrees and orphaned fullmag-worktree-* artifacts."""
+    """Audit and (with --apply) reclaim merged/clean worktrees and orphaned fullmag-worktree-* artifacts.
+
+    A group with a control volume is reclaimed only after its ``/control/active``
+    was read and found absent. Otherwise the whole group is kept and reported.
+    """
+    from bootstrap_docker_toolchain import CONTROL_VOLUME_PREFIX
+
     layout = storage.resolve_layout(repo_root)
     main_repo = _find_main_repo(layout["repo_root"])
     storage_root = Path(layout["storage_root"])
@@ -469,6 +556,7 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
     protected: list[dict[str, Any]] = []
     safe_to_reclaim: list[dict[str, Any]] = []
     needs_decision: list[dict[str, Any]] = []
+    retained: list[dict[str, Any]] = []
     stray_in_tree_targets: list[dict[str, Any]] = []
 
     records = storage.worktree_records(main_repo)
@@ -490,12 +578,29 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
             continue
         exists = wt_path.is_absolute() and wt_path.is_dir()
         wt_id = storage.identifier(wt_path.resolve()) if exists else storage.identifier(wt_path)
-        project = f"{WORKTREE_PROJECT_PREFIX}{wt_id}"
+        project = WORKTREE_PROJECT_PREFIX + worktree_project_segment(wt_id)
         existing_wt_ids.add(wt_id)
         existing_projects.add(project)
         branch = (rec.get("branch") or "").removeprefix("refs/heads/")
 
+        group_volumes = [v for v in wt_volumes if project in v or wt_id in v]
+        control_volumes = [v for v in group_volumes if v.startswith(CONTROL_VOLUME_PREFIX)]
+        matched_containers = [c["name"] for c in wt_containers if _in_group(c, project)]
+        matched_images = [img for img in wt_images if img.startswith(f"fullmag/{project}-")]
+        group = {
+            "path": str(wt_path),
+            "worktree_id": wt_id,
+            "compose_project": project,
+            "branch": branch or None,
+            "containers": matched_containers,
+            "volumes": group_volumes,
+            "images": matched_images,
+        }
+
         if not exists:
+            if control_volumes:
+                retained.append({**group, **_missing_checkout_block(storage_root, project)})
+                continue
             safe_to_reclaim.append({
                 "kind": "prunable-worktree",
                 "path": str(wt_path),
@@ -532,18 +637,14 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
             })
             continue
 
-        matched_containers = [c["name"] for c in containers_by_project.get(project, [])]
-        matched_volumes = [v for v in wt_volumes if (project in v or wt_id in v) and v not in running_mounted_vols]
-        matched_images = [img for img in wt_images if img.startswith(f"fullmag/{project}-")]
+        block = _control_lease_block(wt_path, project, control_volumes) if control_volumes else None
+        if block is not None:
+            retained.append({**group, **block})
+            continue
         safe_to_reclaim.append({
             "kind": "merged-clean-worktree",
-            "path": str(wt_path),
-            "worktree_id": wt_id,
-            "compose_project": project,
-            "branch": branch or None,
-            "containers": matched_containers,
-            "volumes": matched_volumes,
-            "images": matched_images,
+            **group,
+            "volumes": [v for v in group_volumes if v not in running_mounted_vols],
         })
 
     reclaimed_wt_ids = {item["worktree_id"] for item in safe_to_reclaim}
@@ -551,11 +652,35 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
     active_projects = existing_projects - reclaimed_projects
     active_wt_ids = existing_wt_ids - reclaimed_wt_ids
 
+    # The remaining control volumes belong to checkouts Git no longer knows.
+    # Their names end with one hash after the complete project name.
+    orphaned_control_projects = {
+        v.removeprefix(CONTROL_VOLUME_PREFIX).rpartition("-")[0]
+        for v in wt_volumes
+        if v.startswith(CONTROL_VOLUME_PREFIX)
+        and not any(p in v for p in existing_projects)
+        and not any(w in v for w in existing_wt_ids)
+    }
+
+    for project in sorted(orphaned_control_projects):
+        retained.append({
+            "path": None,
+            "worktree_id": None,
+            "compose_project": project,
+            "branch": None,
+            "containers": [c["name"] for c in wt_containers if _in_group(c, project)],
+            "volumes": [v for v in wt_volumes if project in v],
+            "images": [img for img in wt_images if img.startswith(f"fullmag/{project}-")],
+            **_missing_checkout_block(storage_root, project),
+        })
+    retained_projects = {item["compose_project"] for item in retained}
+
     orphaned_containers = [
         c for c in wt_containers
         if c["state"].lower() != "running"
         and c["project"] not in active_projects
         and c["project"] not in reclaimed_projects
+        and not any(_in_group(c, p) for p in retained_projects)
     ]
     orphaned_volumes = [
         v for v in wt_volumes
@@ -564,11 +689,13 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
         and not any(w in v for w in active_wt_ids)
         and not any(p in v for p in reclaimed_projects)
         and not any(w in v for w in reclaimed_wt_ids)
+        and not any(p in v for p in orphaned_control_projects)
     ]
     orphaned_images = [
         img for img in wt_images
         if not any(img.startswith(f"fullmag/{p}-") for p in active_projects)
         and not any(img.startswith(f"fullmag/{p}-") for p in reclaimed_projects)
+        and not any(img.startswith(f"fullmag/{p}-") for p in orphaned_control_projects)
     ]
     orphaned_ephemera: list[dict[str, Any]] = []
     for category in EPHEMERAL_CATEGORIES:
@@ -579,6 +706,8 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
             if entry.is_symlink():
                 continue
             if entry.name in active_wt_ids or entry.name in reclaimed_wt_ids or entry.name == main_wt_id:
+                continue
+            if WORKTREE_PROJECT_PREFIX + worktree_project_segment(entry.name) in orphaned_control_projects:
                 continue
             orphaned_ephemera.append({
                 "category": category,
@@ -714,7 +843,13 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
                 del_res = _git(main_repo, "branch", "-d", item["branch"], allow_failure=True)
                 if del_res.returncode == 0:
                     applied["deleted_branches"].append(item["branch"])
-        _git(main_repo, "worktree", "prune", allow_failure=True)
+        if any(item["path"] and not Path(item["path"]).is_dir() for item in retained):
+            # A global prune would also drop the registration of a retained checkout.
+            for item in safe_to_reclaim:
+                if item["kind"] == "prunable-worktree":
+                    _git(main_repo, "worktree", "remove", item["path"], allow_failure=True)
+        else:
+            _git(main_repo, "worktree", "prune", allow_failure=True)
 
     disk_after = storage.disk_headroom(storage_root)
     return {
@@ -725,6 +860,7 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
             "protected": len(protected),
             "safe_to_reclaim_worktrees": len(safe_to_reclaim),
             "needs_decision_worktrees": len(needs_decision),
+            "retained_groups": len(retained),
             "orphaned_exited_containers": len(orphaned_containers),
             "orphaned_volumes": len(orphaned_volumes),
             "orphaned_images": len(orphaned_images),
@@ -736,6 +872,7 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
         "protected": protected,
         "safe_to_reclaim": safe_to_reclaim,
         "needs_decision": needs_decision,
+        "retained": retained,
         "stray_in_tree_targets": stray_in_tree_targets,
         "orphaned": {
             "containers": [c["name"] for c in orphaned_containers],

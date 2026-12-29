@@ -289,6 +289,49 @@ describe("FolderBatchOrchestrator (Review Focus #2)", () => {
     expect(vals[9]).toBeCloseTo(0.1, 6);
   });
 
+  it("executes batch Python FFT with 10 ps from a nested Zarr table", async ({ skip }) => {
+    const { execFileSync, spawnSync } = await import("node:child_process");
+    if (spawnSync("python3", ["-c", "import zarr"]).status !== 0) skip();
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const tmp = mkdtempSync(join(tmpdir(), "fullmag-stage-zarr-"));
+    const member = join(tmp, "results.zarr");
+    try {
+      execFileSync("python3", ["-c", `
+import numpy as np, zarr
+nt = 10000
+dt = 1e-11
+t = np.arange(nt) * dt
+root = zarr.open(${JSON.stringify(member)}, mode="w", zarr_version=2)
+stage = root.create_group("stages/stage_0001_ringdown")
+table = stage.array("table", np.column_stack((np.arange(nt), t)), chunks=(nt, 2))
+table.attrs["quantities"] = ["step", "t"]
+fields = stage.create_group("fields")
+wave = np.cos(2 * np.pi * 7.8e9 * t) + 0.6 * np.cos(2 * np.pi * 10.39e9 * t)
+data = np.column_stack((0*t, 0*t, 0*t, 0*t, wave, 2*wave))
+m = fields.array("m", data, chunks=(nt, 6))
+m.attrs["dt_s"] = 1e-12
+m.attrs["provenance"] = {"execution_engine": "fem_native_gpu"}
+`]);
+      const script = generateFolderBatchPythonScript({
+        kind: "folder-batch", id: "batch:fem-stage", rootPath: tmp, label: "FEM stage",
+        memberPaths: [member], discoveryRevision: 1,
+      }, {
+        operation: "temporal_fft", component: "mz", baseline: "mean", window: "rect",
+        zero_pad_factor: 1, roi_crop_absorber: false, persist_to_results: false,
+      }, "curve-overlay");
+      const result = execFileSync("python3", ["-c", script + `
+idx = np.argsort(results[0]["psd"])[-2:]
+print(",".join(str(f) for f in results[0]["freqs_hz"][idx]))
+`], { encoding: "utf8" }).trim().split("\n").at(-1)?.split(",").map(Number);
+      expect(result?.[0]).toBeCloseTo(10.39e9, -1);
+      expect(result?.[1]).toBeCloseTo(7.8e9, -1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("executes generated folder batch Python script on real HDF5 fixtures for dispersion_1d and transverse temporal_fft", async () => {
     const { execFileSync } = await import("node:child_process");
     const { mkdtempSync, rmSync } = await import("node:fs");

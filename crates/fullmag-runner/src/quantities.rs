@@ -665,6 +665,7 @@ mod tests {
             mesh_name: "unit_tet".to_string(),
             mesh_source: None,
             mesh: MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "unit_tet".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],

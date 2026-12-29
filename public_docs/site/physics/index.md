@@ -10,10 +10,7 @@ source_of_truth: docs/physics/0000-physics-documentation-standard.md
 (public-docs-physics-root)=
 # Physics reference
 
-Each public physics page follows the same chain:
-
-physical problem → continuous equations → FDM and FEM interpretations → implementation → test →
-reproducible example.
+The reference starts with the physical problem and its continuous equations. It then explains how FDM and FEM represent those equations, where the implementation lives, and what the available tests and examples establish.
 
 ```{figure} /_static/diagrams/fullmag-object-interaction-architecture.svg
 :alt: Fullmag architecture pipeline from fm.study and scene objects with immutable object_id, regions, SI materials, and explicit physics modules through ProblemIR requested intent and the fail-closed planner to four separate execution lanes (FDM CPU, FDM GPU, FEM CPU, FEM GPU) and materialized binary/scalar Zarr outputs.
@@ -21,7 +18,7 @@ reproducible example.
 :name: fig-fullmag-object-interaction-architecture
 :figclass: fm-physics-figure
 
-Canonical Fullmag object, physics-module, `ProblemIR`, and four-lane execution architecture. Scene objects carry immutable `object_id`, user `name`, presentational `type`, geometry AST, `ObjectRegion` partitions, and SI `Material` records; explicit physics modules register field terms ($\mathcal{K}_{\mathrm{field}} \to \mathbf{H}_k$), direct torques ($\boldsymbol{\tau}_{\mathrm{direct}}$), coupled PDEs, and inter-region couplings ($\Gamma_{ab}$). `ProblemIR` preserves **requested intent**, while `fullmag-plan` resolves execution fail-closed across the four separate lanes (**FDM CPU**, **FDM GPU**, **FEM CPU**, **FEM GPU**) and materialized Zarr/binary observables (see Abert 2019, [CC-BY PDF](https://link.springer.com/content/pdf/10.1140/epjb/e2019-90599-6.pdf)).
+Scene objects have a permanent `object_id`, a user-facing `name`, and a display `type`. Their geometry, regions and SI material values describe the sample. Explicitly enabled physics modules add fields, direct torques, coupled equations or links between regions. `ProblemIR` records the request, and `fullmag-plan` checks whether the selected FDM CPU, FDM GPU, FEM CPU or FEM GPU lane can execute it. The resulting observables are stored with their execution provenance.
 ```
 
 ```{toctree}
@@ -42,8 +39,7 @@ curvilinear-geometries
 
 ## Explore the physics library
 
-The library is grouped by purpose so you can open only the branch you need. The complete
-Sphinx navigation remains available in the site sidebar and inside each section page.
+Start with the shared definitions in Foundations, or go directly to the interaction you need. The sidebar also lists the pages in each section.
 
 :::{dropdown} Foundations
 :class-container: fm-physics-menu__group

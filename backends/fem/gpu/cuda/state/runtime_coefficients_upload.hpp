@@ -69,6 +69,13 @@ bool gpu_runtime_coefficients_upload(
     TransferAudit &audit,
     std::string &error);
 
+bool gpu_runtime_coefficients_update_uniform_alpha(
+    const FemGpuLifecycleDeviceState &lifecycle,
+    FemGpuMaterialDeviceState &materials,
+    double uniform_alpha,
+    TransferAudit &audit,
+    std::string &error);
+
 bool gpu_mtj_runtime_coefficients_upload(
     const double *ms_weighted_node_volumes,
     uint64_t node_count,

@@ -20,7 +20,7 @@ use crate::{
     },
     live_accepted_continuation::find_published_final_state,
     router_v2::handlers::data::{
-        fields::mesh_topology_hash_bytes,
+        bernstein_trace, fields::mesh_topology_hash_bytes,
         resolved_spatial_field::multilayer_native_carrier_fingerprint,
     },
     router_v2::handlers::shared::{conditional_binary_response, stable_strong_etag},
@@ -34,12 +34,66 @@ use crate::{
 
 const MAX_RESULT_BYTES: u64 = fullmag_runtime_control::MAX_ACCEPTED_MODEL_DOCUMENT_BYTES;
 
+/// Called only after validating the complete coefficient layout against the
+/// pinned plan. Project the playback copy, leaving the full CAS state intact.
+fn p2_playback_trace(
+    layout: &serde_json::Value,
+    values: &mut Vec<[f64; 3]>,
+    node_count: usize,
+) -> Result<Vec<bool>, ApiError> {
+    let (vertices, _) = crate::live_accepted_projection::display_trace(layout, values.len())?;
+    if vertices != node_count {
+        return Err(ApiError::conflict("Saved P2 trace differs from its topology"));
+    }
+    let support = layout
+        .pointer("/p2_magnetization/active_node_mask")
+        .and_then(serde_json::Value::as_array)
+        .filter(|mask| mask.len() == values.len())
+        .and_then(|mask| {
+            mask[..vertices]
+                .iter()
+                .map(serde_json::Value::as_bool)
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| ApiError::conflict("Invalid saved P2 magnetic support"))?;
+    values.truncate(vertices);
+    Ok(support)
+}
+
+#[test]
+fn p2_display_trace_limits_saved_fmvp_and_fmsp_to_geometry_vertices() {
+    let mut layout = serde_json::json!({
+        "backend": "fem", "geometry_node_count": 5, "n_nodes": 14, "fe_order": 2,
+        "p2_magnetization": {"vertex_count": 5, "edge_count": 9,
+            "ordering": "vertices_then_mfem_edges", "basis": "bernstein",
+            "active_node_mask": [true, true, true, true, false,
+                true, true, true, true, true, true, false, false, false]}
+    });
+    let mut values = vec![[1., 0., 0.]; 14];
+    values[4] = [0.; 3];
+    values[5] = [0., 1., 0.];
+    values[11..].fill([0.; 3]);
+    let source = values.clone();
+    assert!(p2_playback_trace(&layout, &mut values, 14).is_err());
+    let support = p2_playback_trace(&layout, &mut values, 5).unwrap();
+    assert_eq!(values.as_slice(), &source[..5]);
+    assert_eq!(support, [true, true, true, true, false]);
+    let body = super::saved_geometry::encode_saved_support(&support).unwrap();
+    assert_eq!(&body[8..16], &5u64.to_le_bytes());
+    assert_eq!(&body[24..], &[0b1111]);
+    layout["p2_magnetization"]["active_node_mask"] = serde_json::json!(vec![true; 5]);
+    let mut values = source.clone();
+    assert!(p2_playback_trace(&layout, &mut values, 5).is_err());
+    assert_eq!(values, source);
+}
+
 struct ResultState {
     resource: StudyResultStateResource,
     magnetization: Vec<[f64; 3]>,
     binary_grid: [u32; 3],
     mesh: Option<fullmag_runner::FemMeshPayload>,
     support: Option<Vec<bool>>,
+    display: Option<bernstein_trace::Trace>,
 }
 
 fn load_result_state(
@@ -47,6 +101,7 @@ fn load_result_state(
     project_id: &str,
     run_id: &str,
     artifact_id: &str,
+    prefer_midpoints: bool,
 ) -> Result<ResultState, ApiError> {
     let result = find_published_final_state(store, run_id, artifact_id)
         .map_err(|error| ApiError::conflict_with_code("study_result_binding_invalid", error))?
@@ -63,7 +118,7 @@ fn load_result_state(
         &bytes,
     )
     .map_err(|error| ApiError::unprocessable(format!("unsupported Study state: {error}")))?;
-    let DecodedStudyArtifact::MagnetizationState(magnetization) = decoded else {
+    let DecodedStudyArtifact::MagnetizationState(mut magnetization) = decoded else {
         return Err(ApiError::unprocessable(
             "Study result is not a magnetization state",
         ));
@@ -98,14 +153,41 @@ fn load_result_state(
         &result.identity.step_id,
         result.accepted_state_ref.as_ref(),
     )?;
-    let expected_layout = fullmag_runner::study_magnetization_layout_for_plan(execution_plan)
-        .map_err(|error| ApiError::unprocessable(error.message))?;
-    if magnetization.layout != expected_layout {
-        return Err(ApiError::conflict(
-            "saved magnetization layout differs from its pinned plan",
-        ));
+    // The P2 branch of validate_accepted_state_domain calls
+    // validate_exact_study_layout. Avoid rebuilding the MFEM map solely to
+    // repeat that validation when reading a large saved airbox.
+    if !matches!(&execution_plan.backend_plan, BackendPlanIR::Fem(plan) if plan.is_p2_magnetization()) {
+        let expected_layout = fullmag_runner::study_magnetization_layout_for_plan(execution_plan)
+            .map_err(|error| ApiError::unprocessable(error.message))?;
+        if magnetization.layout != expected_layout {
+            return Err(ApiError::conflict(
+                "saved magnetization layout differs from its pinned plan",
+            ));
+        }
     }
 
+    // validate_accepted_state_domain already compared the full P2 layout
+    // with the exact pinned plan. Evaluate before projecting the legacy copy.
+    let display = match &execution_plan.backend_plan {
+        BackendPlanIR::Fem(plan) if prefer_midpoints && plan.is_p2_magnetization()
+            && !plan.is_lagrange_consistent() && plan.mesh.quadratic_geometry.is_some() => {
+            if magnetization.values.len() as u64 > MAX_RESULT_BYTES / 28 {
+                return Err(ApiError::unprocessable("Study P2 display exceeds the response budget"));
+            }
+            Some(bernstein_trace::state_trace(
+                &plan.mesh, &magnetization.layout, &magnetization.values,
+            )?)
+        }
+        _ => None,
+    };
+    let p2_support = match &execution_plan.backend_plan {
+        BackendPlanIR::Fem(plan) if plan.is_p2_magnetization() => Some(p2_playback_trace(
+            &magnetization.layout,
+            &mut magnetization.values,
+            plan.mesh.nodes.len(),
+        )?),
+        _ => None,
+    };
     let sample_count = magnetization.values.len() as u64;
     let packed_grid = || {
         u32::try_from(sample_count)
@@ -134,7 +216,7 @@ fn load_result_state(
         }
         BackendPlanIR::FdmMultilayer(plan) => {
             let (fingerprint, layout_count) =
-                multilayer_native_carrier_fingerprint(&expected_layout).ok_or_else(|| {
+                multilayer_native_carrier_fingerprint(&magnetization.layout).ok_or_else(|| {
                     ApiError::conflict("accepted multilayer Study has no exact native layout")
                 })?;
             if layout_count != sample_count {
@@ -192,15 +274,19 @@ fn load_result_state(
                 element_count: plan.mesh.cell_count() as u64,
             };
             mesh = Some(fullmag_runner::FemMeshPayload::from(plan));
-            let semantics =
-                fullmag_application::decode_magnetization_field_semantics(&magnetization).map_err(
-                    |error| ApiError::conflict(format!("invalid historical FEM support: {error}")),
-                )?;
+            let support = match p2_support {
+                Some(mask) => Some(mask),
+                None => fullmag_application::decode_magnetization_field_semantics(&magnetization)
+                    .map_err(|error| {
+                        ApiError::conflict(format!("invalid historical FEM support: {error}"))
+                    })?
+                    .map(|semantics| semantics.active_node_mask),
+            };
             (
                 geometry,
                 packed_grid()?,
                 plan.mesh.topology_fingerprint_v6(),
-                semantics.map(|semantics| semantics.active_node_mask),
+                support,
             )
         }
         _ => {
@@ -234,6 +320,7 @@ fn load_result_state(
         ));
     }
     Ok(ResultState {
+        display,
         resource: StudyResultStateResource {
             project_id: project_id.to_owned(),
             source: result.identity,
@@ -259,6 +346,7 @@ async fn with_result<T: Send + 'static>(
     project_id: String,
     run_id: String,
     artifact_id: String,
+    prefer_midpoints: bool,
     render: impl FnOnce(ResultState) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     super::validate_lookup_id(&artifact_id, "Study result artifact")?;
@@ -272,6 +360,7 @@ async fn with_result<T: Send + 'static>(
                 &project_id,
                 &run_id,
                 &artifact_id,
+                prefer_midpoints,
             )?)
         },
     )
@@ -316,7 +405,7 @@ pub async fn get_study_result_state(
     State(state): State<Arc<AppState>>,
     Path((project_id, run_id, artifact_id)): Path<(String, String, String)>,
 ) -> Result<Json<StudyResultStateResource>, ApiError> {
-    with_result(state, project_id, run_id, artifact_id, |result| {
+    with_result(state, project_id, run_id, artifact_id, false, |result| {
         Ok(Json(result.resource))
     })
     .await
@@ -341,7 +430,8 @@ pub async fn get_study_result_magnetization(
     Path((project_id, run_id, artifact_id)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let (resource, bytes) = with_result(state, project_id, run_id, artifact_id, |result| {
+    let prefer = bernstein_trace::requested(&headers);
+    let (resource, bytes, sampled) = with_result(state, project_id, run_id, artifact_id, prefer, |result| {
         let resource = result.resource;
         if resource.sample_count > MAX_RESULT_BYTES / 24 {
             return Err(ApiError::unprocessable(
@@ -349,26 +439,38 @@ pub async fn get_study_result_magnetization(
             ));
         }
         let hash = mesh_topology_hash_bytes(&resource.topology_fingerprint)?;
+        let sampled = result.display.is_some();
+        let (values, indices, digest, grid) = if let Some(trace) = result.display {
+            let count = u32::try_from(trace.indices.len())
+                .map_err(|_| ApiError::unprocessable("Study P2 display exceeds FMVP capacity"))?;
+            (trace.values, trace.indices, trace.map_sha256, [count, 1, 1])
+        } else {
+            (result.magnetization.into_iter().flatten().collect(), Vec::new(), String::new(), result.binary_grid)
+        };
         let metadata = FieldVectorBinaryMetadata {
             domain_generation_id: &resource.domain_generation_id,
             mesh_topology_revision: 1,
             mesh_topology_hash: hash,
-            scope_kind: "full",
-            scope_id: "",
-            indexing: FieldVectorIndexing::FullDomain,
-            node_indices: &[],
+            scope_kind: if sampled { bernstein_trace::SCOPE } else { "full" },
+            scope_id: &digest,
+            indexing: if sampled {
+                FieldVectorIndexing::ExplicitNodeIndices
+            } else {
+                FieldVectorIndexing::FullDomain
+            },
+            node_indices: &indices,
         };
-        let values = result
-            .magnetization
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        let body = serialize_field_vector_binary_v3("m", 3, result.binary_grid, &values, &metadata)
+        let body = serialize_field_vector_binary_v3("m", 3, grid, &values, &metadata)
             .map_err(ApiError::internal)?;
-        Ok((resource, body))
+        if sampled && body.len() as u64 > MAX_RESULT_BYTES {
+            return Err(ApiError::unprocessable("Study P2 binary exceeds the response budget"));
+        }
+        Ok((resource, body, sampled))
     })
     .await?;
-    let mut response = binary_response(&headers, &resource, "magnetization-fmvp-v3", bytes)?;
+    let kind = if sampled { "magnetization-fmvp-v3-p2-midpoints-v1" } else { "magnetization-fmvp-v3" };
+    let mut response = binary_response(&headers, &resource, kind, bytes)?;
+    bernstein_trace::vary(response.headers_mut(), sampled);
     response.headers_mut().insert(
         "x-fullmag-encoding",
         HeaderValue::from_static("FMVP;version=3"),
@@ -394,7 +496,7 @@ pub async fn get_study_result_topology(
     Path((project_id, run_id, artifact_id)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let (resource, bytes) = with_result(state, project_id, run_id, artifact_id, |result| {
+    let (resource, bytes) = with_result(state, project_id, run_id, artifact_id, false, |result| {
         let mesh = result
             .mesh
             .ok_or_else(|| ApiError::not_found("Study result has no FEM topology"))?;
@@ -408,7 +510,12 @@ pub async fn get_study_result_topology(
         Ok((result.resource, body))
     })
     .await?;
-    binary_response(&headers, &resource, "topology-fmmt-v2", bytes)
+    let format = if bytes.get(4) == Some(&3) {
+        "topology-fmmt-v3"
+    } else {
+        "topology-fmmt-v2"
+    };
+    binary_response(&headers, &resource, format, bytes)
 }
 
 #[utoipa::path(get,
@@ -429,7 +536,7 @@ pub async fn get_study_result_support(
     Path((project_id, run_id, artifact_id)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let (resource, bytes) = with_result(state, project_id, run_id, artifact_id, |result| {
+    let (resource, bytes) = with_result(state, project_id, run_id, artifact_id, false, |result| {
         let bytes = result
             .support
             .as_deref()
@@ -486,11 +593,12 @@ fn binary_response(
     body: Vec<u8>,
 ) -> Result<Response, ApiError> {
     let etag = stable_strong_etag(&format!(
-        "{}:{}:{}:{}:{kind}",
+        "{}:{}:{}:{}:{}:{kind}",
         resource.project_id,
         resource.source.run_id,
         resource.artifact_sha256,
         resource.topology_fingerprint,
+        resource.sample_count,
     ));
     let mut response = conditional_binary_response(headers, &etag, body);
     for (name, value) in [

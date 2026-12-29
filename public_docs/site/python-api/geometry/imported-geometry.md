@@ -14,9 +14,7 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-geometry-imported-geometry-problem-statement)=
 ## Problem statement
 
-`ImportedGeometry` records an external geometry or mesh asset path, its multiplicative unit/scale
-normalization, and its volume-vs-surface import policy; CAD tessellation or mesh extraction happens
-in the downstream resolver rather than at Python construction time.
+Use `fm.ImportedGeometry` to reference a CAD or mesh file. Specify its units and any additional scale, then choose a solid or a surface import. Construction records the file and policy. The mesher reads and resolves the asset later.
 
 Construction validates source asset identifiers, scale factors, units, and import modes in Python;
 calling `to_ir()` emits the canonical `ProblemIR` record consumed by the meshing and study pipeline.
@@ -24,14 +22,7 @@ calling `to_ir()` emits the canonical `ProblemIR` record consumed by the meshing
 (python-api-geometry-imported-geometry-governing-equations)=
 ## Governing equations
 
-`ImportedGeometry` maps an external CAD or mesh asset (`.step`/`.stp`, `.stl`, `.msh`, or `.npz`
-geometry asset) onto physical SI coordinates $\mathbf{x}_{\mathrm{SI}} = \mathbf{s}_{\mathrm{eff}} \odot \mathbf{x}_{\mathrm{src}}$,
-where the effective scale $\mathbf{s}_{\mathrm{eff}} = \mathbf{s} \cdot u_{\mathrm{unit}}$ is the
-product of the explicit `scale` factor and the SI factor implied by `units` (e.g. `units="nm"`
-multiplies `scale` by $10^{-9}\,\mathrm{m}$). Never pass both `scale=1.0e-9` and `units="nm"`, as
-that scales coordinates by $10^{-18}\,\mathrm{m}$. Coordinate normalization and mesh import
-semantics are documented in {doc}`../../physics/geometry-and-materials` and
-{doc}`../../numerical-methods/meshing/fem/ferromagnet/imported-mesh`.
+An imported point is converted to SI coordinates by $\mathbf{x}_{\mathrm{SI}}=\mathbf{s}_{\mathrm{eff}}\odot\mathbf{x}_{\mathrm{src}}$. The product $\odot$ scales each coordinate separately. The effective scale $\mathbf{s}_{\mathrm{eff}}=\mathbf{s}\cdot u_{\mathrm{unit}}$ combines the explicit `scale` with the conversion implied by `units`. For example, `units="nm"` contributes $10^{-9}\,\mathrm{m}$ per source unit. Setting `scale=1.0e-9` as well would give $10^{-18}\,\mathrm{m}$ per source unit. See {doc}`../../physics/geometry-and-materials` and {doc}`../../numerical-methods/meshing/fem/ferromagnet/imported-mesh` for import and mesh semantics.
 
 (python-api-geometry-imported-geometry-symbols-and-si-units)=
 ## Symbols and SI units
@@ -113,9 +104,9 @@ default `"volume"` key is omitted.
 (python-api-geometry-imported-geometry-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves the external asset path, inferred format, combined SI scaling, and
-`"full"`/`"surface"` volume policy in `ProblemIR` independently of `resolved execution`.
-`Validation errors` reject invalid types, empty paths, non-positive scales, and unrecognized `units`
+ProblemIR records the requested intent, including the external asset path, inferred format, combined SI scaling, and
+`"full"`/`"surface"` volume policy in `ProblemIR`. The resolved execution is recorded separately.
+Validation errors identify invalid types, empty paths, non-positive scales, and unrecognized `units`
 or `volume` modes, while `unsupported combinations` (such as unhealed open shells or unsupported
 extensions) fail closed at the mesher or backend boundary.
 

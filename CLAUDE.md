@@ -140,8 +140,7 @@ Image-only builds use Git/source identity without host storage; API user-data mo
 
 Key decision records: ADR 0061 (same-container build and runtime), ADR 0064 (Linux/WSL host),
 ADR 0067 (independent DEV groups), ADR 0076 (one private volume per group); guides in `docs/guides/docker-development-architecture.md` and
-`docs/guides/docker-build-storage-lifecycle.md`; current state and measurements in
-`docs/audits/2026-10-21-docker-dev-workflow-audit.md`.
+`docs/guides/docker-build-storage-lifecycle.md`.
 
 ### Documentation map
 

@@ -206,6 +206,30 @@ def resolve_container_cli_binary(backend_container_id: str) -> str:
     )
 
 
+def cpu_cuda_compatibility_path(backend_container_id: str) -> str | None:
+    """Use the same image-owned CUDA loader path as the CPU backend entrypoint."""
+    if not CONTAINER_ID_RE.fullmatch(backend_container_id):
+        raise ValueError(f"invalid backend container ID: {backend_container_id!r}")
+    probe = subprocess.run(
+        docker_argv(
+            "exec", backend_container_id, "/bin/sh", "-ec",
+            'case "${FULLMAG_DOCKER_DEVICE_ACCESS:-gpu}" in '
+            'gpu) ;; '
+            'cpu) test -f /usr/local/cuda/compat/libcuda.so.1; '
+            'printf "%s" "${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/cuda/compat" ;; '
+            '*) exit 1 ;; esac',
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if probe.returncode:
+        raise DiscoveryError("Unable to validate the backend device access and CPU CUDA compatibility library")
+    directories = dict.fromkeys(path for path in probe.stdout.split(":") if path)
+    return ":".join(directories) or None
+
+
 def build_docker_exec_mpi_args(
     *,
     backend_container_id: str,
@@ -218,6 +242,8 @@ def build_docker_exec_mpi_args(
     extra_cli_args: Sequence[str] = (),
     output_group: str | None = None,
     nonlinear_cuda_trace: bool = False,
+    disable_preview_3d: bool = False,
+    cpu_library_path: str | None = None,
 ) -> list[str]:
     """Build the ``docker`` argv executing ``mpirun`` inside the backend container."""
     if not CONTAINER_ID_RE.fullmatch(backend_container_id):
@@ -297,8 +323,12 @@ def build_docker_exec_mpi_args(
         "--env",
         f"XDG_DATA_HOME={resolved_scratch / 'data'}",
     ]
+    if cpu_library_path is not None:
+        args.extend(["--env", f"LD_LIBRARY_PATH={cpu_library_path}"])
     if nonlinear_cuda_trace:
         args.extend(["--env", "FULLMAG_FEM_NONLINEAR_CUDA_TRACE=1"])
+    if disable_preview_3d:
+        args.extend(["--env", "FULLMAG_DISABLE_PREVIEW_3D=1"])
     if validated_omp is not None:
         args.extend(["--env", f"OMP_NUM_THREADS={validated_omp}"])
 
@@ -424,6 +454,7 @@ def run_mpi_script(
     extra_cli_args: Sequence[str] = (),
     output_group: str | None = None,
     nonlinear_cuda_trace: bool = False,
+    disable_preview_3d: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Discover the selected group's backend container and run the batch MPI script."""
@@ -437,6 +468,7 @@ def run_mpi_script(
     pins = discover_backend_pins(Path(repo_root), source_root=source_root, port=port)
     container_script = resolve_container_script_path(pins.source_root, script)
     cli_binary = CONTAINER_CLI_BINARY if dry_run else resolve_container_cli_binary(pins.backend_container_id)
+    cpu_library_path = cpu_cuda_compatibility_path(pins.backend_container_id)
     docker_args = build_docker_exec_mpi_args(
         backend_container_id=pins.backend_container_id,
         np=validated_np,
@@ -448,6 +480,8 @@ def run_mpi_script(
         extra_cli_args=extra_cli_args,
         output_group=output_group,
         nonlinear_cuda_trace=nonlinear_cuda_trace,
+        disable_preview_3d=disable_preview_3d,
+        cpu_library_path=cpu_library_path,
     )
     command = docker_argv(*docker_args)
 
@@ -506,6 +540,7 @@ def run_mpi_script(
             output_group=output_group,
             cli_seconds=elapsed,
             nonlinear_cuda_trace=nonlinear_cuda_trace,
+            disable_preview_3d=disable_preview_3d,
         )
         with (session / f"{source.stem}.cli.json").open("x", encoding="utf-8") as handle:
             json.dump(result, handle, ensure_ascii=False, sort_keys=True, indent=2)
@@ -575,6 +610,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Reserve a new /user-data/<group> for one script, its CLI record and single-rank Zarr",
     )
     parser.add_argument(
+        "--disable-preview-3d",
+        action="store_true",
+        help="Skip 3D preview fields for this batch run. Keep the requested output files.",
+    )
+    parser.add_argument(
         "--nonlinear-cuda-trace",
         action="store_true",
         help="Record bounded CUPTI activity for headless nonlinear FEM GPU and Floquet stages",
@@ -603,6 +643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             extra_cli_args=args.extra_cli_args,
             output_group=args.output_group,
             nonlinear_cuda_trace=args.nonlinear_cuda_trace,
+            disable_preview_3d=args.disable_preview_3d,
             dry_run=bool(args.dry_run),
         )
     except (BuildControlError, StorageError, OSError, ValueError, subprocess.SubprocessError) as error:

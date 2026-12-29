@@ -87,9 +87,11 @@ T_ZL,G  = -v_e + beta m x v_e                [1/s]
 ```
 
 so a magnetic texture advects along electron flow (`u_e`, opposite to `J_c`),
-matching Zhang–Li (2004), Thiaville (2005), Najafi SP5 (2009), and
-`zhang_li.mumax3.v1` at `g = 2` (with exact SI `e = 1.602176634e-19 C` and
-`mu_B = 9.2740100783e-24 J/T`). With tangential projection
+matching the electron-flow convention of Zhang–Li (2004), Thiaville (2005),
+Najafi SP5 (2009) and `zhang_li.mumax3.v1`. The latter uses its own
+numerical constants and drift magnitude (see note 0990).
+For `zhang_li.fullmag.v2`, use `e = 1.602176634e-19 C` and
+`mu_B = 9.2740100783e-24 J/T`. With tangential projection
 `v_perp = v_e - m(m dot v_e)`, the explicit contribution is
 
 ```text
@@ -324,7 +326,32 @@ definitions in `TimeEnvelopeIR`; PWL endpoints are held and pulse support is
 tabulated envelope remains fail-closed until its artifact is materialized into
 an owned native buffer. The native FEM step wrapper now clips a trial step at
 the first future pulse/PWL knot inside the requested interval, converting
-stage-local knots to absolute time before the RK transaction starts. The
+stage-local knots to absolute time before the RK transaction starts.
+
+At a pulse discontinuity, the RK derivative at the right endpoint of
+a trial interval uses the incoming (left) limit. The next interval starts
+with the outgoing (right) value. Thus the incoming multiplier is
+$A\,\mathbf{1}_{(t_\mathrm{on},t_\mathrm{off}]}(t)$ and the outgoing
+multiplier is $A\,\mathbf{1}_{[t_\mathrm{on},t_\mathrm{off})}(t)$, with
+$A$ the dimensionless envelope amplitude. The same rule applies if an
+interior stage rounds to the endpoint in binary64. A stage rounded to the
+start uses the outgoing value. Snapshot and direct torque queries use the
+outgoing value at the observed time. Cached endpoint derivatives from
+a pulse cannot be reused as outgoing FSAL derivatives.
+
+Event search compares representable absolute knots strictly after the
+accepted time and within the requested duration, without an absolute
+one-second tolerance. A stage-local knot is formed by adding the stage
+origin before comparison. An endpoint clipped by subtracting a knot
+retains that exact knot when the stage time and accepted clock are
+published. PWL knots use the same event search and remain continuous.
+If distinct authored knots collapse to the same binary64 absolute time,
+the intervening interval is not representable and cannot be resolved by
+the integrator. Regression coverage compares pulse intervals with the
+corresponding constant-drive and zero-drive evolutions on CPU and CUDA,
+and separately checks the two one-sided values and sub-femtosecond knots.
+
+The
 event search is stateless (it uses the immutable descriptor and accepted
 `current_time`), so there is no mutable envelope cursor to restore. The managed
 native FEM CPU Heun contract covers the failure-after-candidate boundary: the
@@ -444,8 +471,10 @@ and must define inflow, zero-gradient outflow, mask boundary, and PBC per axis.
 The FEM/reference central oracle is `zl_central_reference_v1`. FDM additionally
 exposes the explicitly external-solver-matched
 `zhang_li.mumax3.v1`/`zl_mumax3_central_v1` realization: it uses
-`b=P mu_B/[2 e M_s (1+beta^2)]`, a centered `(m_{i+1}-m_{i-1})/(2 Delta x)`
-stencil, and MuMax3 clamped/PBC neighbours. It is FDM-only and cannot be
+`b=P mu_B/[2 e M_s (1+beta^2)]`, the unhalved neighbour difference
+`(m_{i+1}-m_{i-1})/Delta x`, and MuMax3 clamped/PBC neighbours.
+The factor of two is already in `b`. Thus the long-wavelength drift
+magnitude for uniform current is `2 b |J_c|` in m/s (note 0990). It is FDM-only and cannot be
 silently substituted for the FEM central formula. A future MUSCL/TVD operator
 requires a new formula version.
 
@@ -814,6 +843,11 @@ hidden change to `alpha`.
 
 | Path | Symbol | Responsibility |
 |---|---|---|
+| `backends/fem/cpu/mfem/interactions/sot.cpp` | `next_sot_envelope_event_time` | Find representable pulse and PWL knots in the requested interval. |
+| `backends/fem/core/fem_rk_stage_time.hpp` | `rk_stage_time` | Retain exact clipped SOT knots in the stage and accepted clocks. |
+| `backends/fem/core/fem_rk_stage_time.hpp` | `rk_incoming_stage` | Select the incoming limit when an RK stage reaches the endpoint. |
+| `backends/fem/tests/rk_explicit_contract.cpp` | `main` | Run CPU pulse evolution against constant and zero drives. |
+| `backends/fem/tests/cuda_rk_heun_rk4_fsal_predictor_contract.cpp` | `main` | Run strict CUDA pulse evolution against constant and zero drives. |
 | `packages/fullmag-py/src/fullmag/model/spin_torque.py` | `class TimeExpression` | Preserve expression source, finite constants and absolute physical event times in public Slonczewski authoring. |
 | `crates/fullmag-ir/src/time_expression.rs` | `compile` | Validate declared events and compile the existing safe field-expression dialect for time. |
 | `crates/fullmag-expr/src/bytecode.rs` | `eval_time_program_adjacent` | Resolve one-sided Heaviside values when the event times are adjacent binary64 numbers. |
@@ -840,6 +874,8 @@ hidden change to `alpha`.
 | `backends/fem/gpu/cuda/runtime/gpu_state_runtime.cpp` | `initialize_context_gpu_state` | Bootstrap upload ordering |
 | `backends/fdm/include/spin_torque.hpp` | `prescribed_sot_explicit_rhs` | Canonical prescribed-SOT Gilbert source and single explicit Gilbert conversion shared by CUDA precision lanes |
 | `backends/fdm/include/context.hpp` | `sot_params_from_ctx` | Native FDM SOT descriptor normalization and signed SI prefactor |
+| `crates/fullmag-engine/src/fdm/cpu/fields/direct_torques.rs` | `zhang_li_mumax3_torque_at_with` | CPU MuMax-compatible prefactor and neighbour difference |
+| `backends/fdm/gpu/cuda/integrators/llg_fp64.cu` | `zhang_li_neighbor_index` | CUDA FP64 central stencil and periodic or clamped neighbours |
 | `crates/fullmag-engine/src/fdm/cpu/fields/direct_torques.rs` | `prescribed_sot_scales` | Independent CPU reference scales for canonical and legacy prescribed SOT |
 | `crates/fullmag-engine/src/fdm/cpu/fields/direct_torques.rs` | `sot_torque` | CPU reference torque evaluation with active/target mask intersection |
 | `crates/fullmag-engine/src/fdm/cpu/fields/direct_torques.rs` | `prescribed_sot_torque_from_config` | Backend-neutral canonical SOT SI/Gilbert algebra shared by FDM and the Rust FEM reference |

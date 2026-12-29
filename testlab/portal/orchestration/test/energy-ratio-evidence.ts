@@ -9,7 +9,7 @@ export function energyEvidence(target: string, drift = 1e-8, dtFs = 20, backend:
   const lane = [backend, "cpu", "double"];
   const ids = [target + "-damped", target];
   const model = {
-    Ms: 1e6, A: 1e-11, Ku1: 1e6, Ku2: 0, Kc1: 0, Kc2: 0, Kc3: 0,
+    Ms: 1e6, A: 1e-20, Ku1: 1e6, Ku2: 0, Kc1: 0, Kc2: 0, Kc3: 0,
     Dind: 0, Dbulk: 0, rotated_interfacial_dmi: 0, temperature_K: 0, spin_driven: false, frozen_spins: false,
     axis: [0, 0, 1], exchange: true, demag: false, uniform: true,
   };

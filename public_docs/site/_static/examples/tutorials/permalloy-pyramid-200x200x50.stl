@@ -1,0 +1,44 @@
+solid permalloy_pyramid_200x200x50
+  facet normal 0 0 -1
+    outer loop
+      vertex -100 -100 0
+      vertex 100 100 0
+      vertex 100 -100 0
+    endloop
+  endfacet
+  facet normal 0 0 -1
+    outer loop
+      vertex -100 -100 0
+      vertex -100 100 0
+      vertex 100 100 0
+    endloop
+  endfacet
+  facet normal 0 -0.447213595 0.894427191
+    outer loop
+      vertex -100 -100 0
+      vertex 100 -100 0
+      vertex 0 0 50
+    endloop
+  endfacet
+  facet normal 0.447213595 0 0.894427191
+    outer loop
+      vertex 100 -100 0
+      vertex 100 100 0
+      vertex 0 0 50
+    endloop
+  endfacet
+  facet normal 0 0.447213595 0.894427191
+    outer loop
+      vertex 100 100 0
+      vertex -100 100 0
+      vertex 0 0 50
+    endloop
+  endfacet
+  facet normal -0.447213595 0 0.894427191
+    outer loop
+      vertex -100 100 0
+      vertex -100 -100 0
+      vertex 0 0 50
+    endloop
+  endfacet
+endsolid permalloy_pyramid_200x200x50

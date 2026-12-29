@@ -25,16 +25,27 @@ pub mod execution_profile;
 pub mod execution_profile_materialization;
 pub mod field_drive_validation;
 pub mod frequency_response_contract;
+pub mod hysteresis_supervisor;
 pub mod mask_field_drive;
 pub mod mechanics;
 pub mod mesh_assets;
 pub mod mesh_hints;
 pub mod mesh_policy;
+mod quadratic_geometry;
+pub use quadratic_geometry::QuadraticGeometryIR;
 pub mod mixed_certificate;
 pub mod mixed_certificate_v2;
 pub mod mixed_certificate_v3;
 pub mod native_indexed_geometry;
 pub mod model;
+mod cad_selection;
+pub use cad_selection::validate_cad_local_rule;
+mod woodpile;
+pub use woodpile::{WoodpileModeIR, WoodpileSpecIR};
+mod iec_map;
+pub use iec_map::{validate_iec_samples, IecSampleIR, IecThicknessMapIR, ResolvedIecMapIR};
+mod iec_table;
+pub use iec_table::{IecTableIR, IecTablePointIR, ResolvedIecTableIR};
 pub mod mtj;
 pub use mtj::{
     AxialCapSelectorIR, BoxFaceSelectorIR, ExchangeBiasAfModelIR, ExchangeBiasInterfaceIR,
@@ -50,11 +61,13 @@ pub use mtj::{
 };
 pub mod output_storage;
 pub mod object_binding;
+pub mod parametric_tracking;
 pub mod physics_object;
 pub mod plan;
 mod fdm_plane_stress;
 pub use fdm_plane_stress::{fdm_surface_face_code, FdmThomsenProfile};
 pub mod planar_monitor;
+pub mod texture_monitor;
 pub mod project_output_policy;
 pub mod quantities;
 pub mod selection;
@@ -98,6 +111,7 @@ pub use execution_profile_materialization::{
 };
 pub use field_drive_validation::*;
 pub use frequency_response_contract::*;
+pub use hysteresis_supervisor::*;
 pub use mask_field_drive::*;
 pub use mechanics::*;
 pub use mesh_assets::*;
@@ -121,9 +135,17 @@ pub use mixed_certificate_v3::{
 pub use model::*;
 pub use output_storage::*;
 pub use object_binding::*;
+pub use parametric_tracking::{
+    AdaptiveBisectionPolicyIR, ModalFieldRetentionKind, ModalFieldRetentionPolicy,
+    ParametricModeTrackingIR, ParametricModeTrackingMethodIR, PlaquetteHolonomyWarningIR,
+    PortCarryRule, SweepInitialStateSeed, SweepInvalidationScope, SweepStatePolicy,
+    SwitchingBoundaryMarkerIR, TrackedParametricPointIR, TrackedParametricSheets2DIR,
+    TrackedParametricSummary1DIR,
+};
 pub use physics_object::*;
 pub use plan::*;
 pub use planar_monitor::*;
+pub use texture_monitor::*;
 pub use project_output_policy::configure_project_autosave_policy;
 pub use quantities::{
     field_to_quantity_output, scalar_to_quantity_output, OutputSinkIR, QuantityOutputIR,
@@ -948,6 +970,8 @@ impl ProblemIR {
                         projection_policy: None,
                     }),
                     fem: Some(FemHintsIR {
+                        p2_formulation: None,
+                        geometry_order: None,
                         gpu_bb_preconditioner: None,
                         order: 1,
                         hmax: 2e-9,
@@ -1008,6 +1032,66 @@ impl ProblemIR {
         }
     }
 
+    /// Legacy coupled-mechanics studies use the FEM order for displacement.
+    /// Their magnetic state remains P1 and keeps the existing sample contract.
+    pub fn requests_p2_magnetization(&self) -> bool {
+        self.backend_policy.discretization_hints.as_ref()
+            .and_then(|hints| hints.fem.as_ref())
+            .is_some_and(|fem| fem.order == 2)
+            && self.elasticity_modules.is_empty()
+            && self.magnetoelastic_modules.is_empty()
+            && self.piezoelectric_modules.is_empty()
+    }
+
+    pub fn requests_lagrange_consistent(&self) -> bool {
+        self.backend_policy.discretization_hints.as_ref()
+            .and_then(|hints| hints.fem.as_ref())
+            .and_then(|fem| fem.p2_formulation)
+            == Some(FemP2FormulationIR::LagrangeConsistent)
+    }
+
+    fn validate_fem_p2_formulation(&self, errors: &mut Vec<String>) {
+        let hints = self.backend_policy.discretization_hints.as_ref()
+            .and_then(|hints| hints.fem.as_ref());
+        let explicit = hints.is_some_and(|fem| fem.p2_formulation.is_some());
+        let policy = hints.and_then(|fem| fem.demag_solver_policy.as_ref());
+        if policy.is_some_and(|p| p.newton_workspace_bytes.is_some()) && !self.requests_lagrange_consistent() {
+            errors.push("fem.demag_solver_policy.newton_workspace_bytes requires lagrange_consistent".into());
+        }
+        if let Err(message) = FemLinearSolverPolicy::resolve_newton_workspace_bytes(policy) {
+            errors.push(message.into());
+        }
+        if explicit && (self.backend_policy.requested_backend != BackendTarget::Fem
+            || !self.requests_p2_magnetization())
+        {
+            errors.push("fem.p2_formulation requires explicit FEM magnetic order 2".into());
+        }
+        let consistent_method = match &self.study {
+            StudyIR::Relaxation { algorithm, .. } => *algorithm == RelaxationAlgorithmIR::TangentNewton,
+            StudyIR::FrequencyResponse { equilibrium, solver_policy, .. } => {
+                let lagrange = solver_policy.as_ref().and_then(|policy| policy.method)
+                    == Some(FrequencyResponseSolverMethodIR::LagrangeDirectFp32);
+                if lagrange && !matches!(equilibrium, EquilibriumSourceIR::RelaxedInitialState) {
+                    errors.push("lagrange_direct_fp32 requires a typed relaxed_initial_state predecessor".into());
+                }
+                lagrange
+            }
+            _ => false,
+        };
+        // A staged workspace has no active solver before the pipeline expands.
+        // Each resulting stage is validated again and P2 time integration
+        // is independently rejected by the FEM planner.
+        let metadata = &self.problem_meta.runtime_metadata;
+        let carrier = matches!(self.study, StudyIR::TimeEvolution { .. })
+            && matches!(self.problem_meta.entrypoint_kind.as_str(), "flat_workspace" | "flat_sequence")
+            && !metadata.contains_key("active_stage_id")
+            && metadata.get("study_pipeline").and_then(|pipeline| pipeline.get("nodes"))
+                .and_then(|nodes| nodes.as_array()).is_some_and(|nodes| !nodes.is_empty());
+        if self.requests_lagrange_consistent() != consistent_method && !carrier {
+            errors.push("fem.p2_formulation=lagrange_consistent and tangent_newton relaxation or lagrange_direct_fp32 RF must be selected together".into());
+        }
+    }
+
     /// Returns `true` for first-class pure-phonon / elastic-only studies with zero magnets
     /// and at least one `ObjectElasticityModuleIR` attached to non-magnetic solid geometry.
     pub fn is_elastic_only(&self) -> bool {
@@ -1046,6 +1130,10 @@ impl ProblemIR {
         require_qualified_execution: bool,
     ) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        self.validate_fem_p2_formulation(&mut errors);
+        if let Some(workflow) = self.problem_meta.runtime_metadata.get("mesh_workflow") {
+            cad_selection::validate_workflow(workflow, &mut errors);
+        }
         if let Err(error) = self.static_field_probe() {
             errors.push(error);
         }
@@ -1121,6 +1209,7 @@ impl ProblemIR {
         validate_field_drives(self, &mut errors);
         crate::mask_field_drive::validate_mask_field_drives(self, &mut errors);
         validate_planar_monitors(self, &mut errors);
+        validate_texture_monitors(self, &mut errors);
         validate_spin_wave_response_request(self, &mut errors);
         validate_oersted_energy_terms(self, &mut errors);
         validate_dmi_energy_terms(self, &mut errors);
@@ -1168,7 +1257,7 @@ impl ProblemIR {
             || self
                 .couplings
                 .iter()
-                .any(|c| c.enabled && matches!(c.parameters, CouplingParametersIR::InterlayerExchange { .. }));
+                .any(|c| c.enabled && c.parameters.is_iec());
         if !no_magnet_mode
             && self.energy_terms.is_empty()
             && !has_material_anisotropy
@@ -1427,6 +1516,12 @@ impl ProblemIR {
                             ));
                         }
                     }
+                    OutputIR::TextureMonitor(monitor) => {
+                        errors.push(format!(
+                            "elastic_only forbids magnetic texture_monitor output '{}'",
+                            monitor.monitor_id
+                        ));
+                    }
                     OutputIR::Scalar { name, .. }
                     | OutputIR::ScalarAuto { name, .. }
                     | OutputIR::ScalarResolvedAuto { name, .. } => {
@@ -1532,6 +1627,17 @@ impl ProblemIR {
                         }
                     }
                     InitialMagnetizationIR::SampledField { values } => {
+                        if self.requests_lagrange_consistent() {
+                            errors.push(format!(
+                                "magnet '{}': sampled_field lacks a verified P2 Lagrange basis and formulation",
+                                magnet.name
+                            ));
+                        } else if self.requests_p2_magnetization() {
+                            errors.push(format!(
+                                "magnet '{}': sampled_field has no Bernstein coefficient map for P2 magnetization; use a uniform initializer and a mapped study handoff",
+                                magnet.name
+                            ));
+                        }
                         if values.is_empty() {
                             errors.push(format!(
                                 "magnet '{}': sampled_field values must not be empty",
@@ -1608,7 +1714,7 @@ impl ProblemIR {
         }
 
         for geometry in &self.geometry.entries {
-            validate_geometry_entry(geometry, 0, &mut errors);
+            validate_geometry_for_backend(geometry, self.backend_policy.requested_backend, &mut errors);
         }
 
         let geometry_names: BTreeSet<&str> = self
@@ -1763,13 +1869,9 @@ impl ProblemIR {
                             "fem.gpu_bb_preconditioner requires explicit FEM backend".to_string(),
                         );
                     }
-                    if !matches!(
-                        &self.study,
-                        StudyIR::Relaxation {
-                            algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
-                            ..
-                        }
-                    ) && !bb_pipeline::is_gpu_bb_pipeline_carrier(self) {
+                    if !self.study.uses_projected_gradient_bb()
+                        && !bb_pipeline::is_gpu_bb_pipeline_carrier(self)
+                    {
                         errors.push(
                             "fem.gpu_bb_preconditioner requires projected_gradient_bb relaxation"
                                 .to_string(),
@@ -1778,6 +1880,8 @@ impl ProblemIR {
                 }
                 if fem.order == 0 {
                     errors.push("fem.order must be >= 1".to_string());
+                } else if fem.order > 2 {
+                    errors.push("fem.order must be 1 or 2".to_string());
                 }
                 if fem.hmax <= 0.0 {
                     errors.push("fem.hmax must be positive".to_string());
@@ -2102,13 +2206,37 @@ fn validate_region_owned_semantics(problem: &ProblemIR, errors: &mut Vec<String>
                     _ => {}
                 }
             }
+            (
+                CouplingKindIR::InterlayerExchange,
+                CouplingParametersIR::InterlayerExchangeTable { binding, law },
+            ) => {
+                if let Err(message) = law.validate_binding(binding, |id| {
+                    let mut matches = problem.physics_objects.iter().filter(|o| o.object_id == id);
+                    matches!(matches.next(), Some(obj) if obj.object_type == PhysicsObjectTypeIR::Conductor)
+                        && matches.next().is_none()
+                }) {
+                    errors.push(format!("couplings[{index}] '{}': {message}", coupling.coupling_id));
+                }
+                if !matches!(coupling.source, CouplingEndpointIR::Surface { .. })
+                    || !matches!(coupling.target, CouplingEndpointIR::Surface { .. })
+                {
+                    errors.push(format!("couplings[{index}] tabulated IEC endpoints must be surfaces"));
+                }
+            }
             (CouplingKindIR::Rkky, CouplingParametersIR::Rkky { j1 })
             | (
                 CouplingKindIR::InterlayerExchange,
-                CouplingParametersIR::InterlayerExchange { j1, j2: _ },
+                CouplingParametersIR::InterlayerExchange { j1, .. },
             ) => {
                 if !j1.is_finite() {
                     errors.push(format!("couplings[{index}] J1 must be finite"));
+                }
+                if let CouplingParametersIR::InterlayerExchange { binding: Some(binding), j2, .. } =
+                    &coupling.parameters
+                {
+                    if let Err(message) = binding.validate(*j2, &problem.physics_objects) {
+                        errors.push(format!("couplings[{index}] '{}': {message}", coupling.coupling_id));
+                    }
                 }
                 if let CouplingParametersIR::InterlayerExchange { j2: Some(j2), .. } =
                     &coupling.parameters
@@ -2353,6 +2481,20 @@ fn validate_object_region_shape(index: usize, shape: &RegionShapeIR, errors: &mu
     }
 }
 
+fn validate_geometry_for_backend(
+    geometry: &GeometryEntryIR,
+    backend: BackendTarget,
+    errors: &mut Vec<String>,
+) {
+    validate_geometry_entry(geometry, 0, errors);
+    if matches!(backend, BackendTarget::Fdm | BackendTarget::Hybrid) && geometry.contains_woodpile() {
+        errors.push(format!(
+            "Woodpile geometry '{}' requires FEM. FDM and hybrid are unsupported.",
+            geometry.name()
+        ));
+    }
+}
+
 fn validate_geometry_entry(geometry: &GeometryEntryIR, depth: usize, errors: &mut Vec<String>) {
     if depth > 64 {
         errors.push(format!(
@@ -2527,6 +2669,14 @@ fn validate_geometry_entry(geometry: &GeometryEntryIR, depth: usize, errors: &mu
                     "arch_waveguide geometry '{}' z0 must be finite",
                     name
                 ));
+            }
+        }
+        GeometryEntryIR::Woodpile { name, spec } => {
+            if name.trim().is_empty() {
+                errors.push("Woodpile geometry name must not be empty".into());
+            }
+            if let Err(message) = spec.validate_topology() {
+                errors.push(format!("geometry '{name}': {message}"));
             }
         }
         GeometryEntryIR::WrinkleShell {
@@ -4252,6 +4402,100 @@ fn validate_hysteresis_adaptive_refinement(
     }
 }
 
+#[allow(non_snake_case)]
+fn validate_hysteresis_auto_field_schedule(
+    policy: &AutoFieldScheduleIR,
+    field_min_mT: Option<f64>,
+    field_max_mT: Option<f64>,
+    field_step_mT: Option<f64>,
+    field_values_mT: Option<&Vec<f64>>,
+    field_schedule: Option<&FieldScheduleIR>,
+    errors: &mut Vec<String>,
+) {
+    if policy.kind != "auto_field_schedule" {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.kind is unsupported".to_string(),
+        );
+    }
+    if !matches!(policy.mode.as_str(), "physics_and_probe" | "physics_only") {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.mode must be 'physics_and_probe' or 'physics_only'"
+                .to_string(),
+        );
+    }
+    if !(policy.auto_min || policy.auto_max || policy.auto_step) {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule requires at least one of auto_min, auto_max, or auto_step to be true"
+                .to_string(),
+        );
+    }
+    if !policy.margin_factor.is_finite()
+        || policy.margin_factor < 1.0
+        || policy.margin_factor > 20.0
+    {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.margin_factor must be finite and in [1.0, 20.0]"
+                .to_string(),
+        );
+    }
+    if !(3..=500).contains(&policy.target_points_per_branch) {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.target_points_per_branch must be in [3, 500]"
+                .to_string(),
+        );
+    }
+    if !policy.adaptive_min_step_ratio.is_finite()
+        || policy.adaptive_min_step_ratio <= 0.0
+        || policy.adaptive_min_step_ratio >= 1.0
+    {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.adaptive_min_step_ratio must be finite and in (0.0, 1.0)"
+                .to_string(),
+        );
+    }
+    if let Some(cap) = policy.max_probe_field_mT {
+        if !cap.is_finite() || cap <= 0.0 {
+            errors.push(
+                "study.stages[].hysteresis.auto_field_schedule.max_probe_field_mT must be finite and positive"
+                    .to_string(),
+            );
+        }
+    }
+    if !matches!(
+        policy.angular_policy.as_str(),
+        "per_variant" | "shared_envelope"
+    ) {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.angular_policy must be 'per_variant' or 'shared_envelope'"
+                .to_string(),
+        );
+    }
+    if field_values_mT.is_some() || field_schedule.is_some() {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule cannot be combined with explicit field_values_mT or piecewise field_schedule"
+                .to_string(),
+        );
+    }
+    if policy.auto_min && field_min_mT.is_some() {
+        errors.push(
+            "study.stages[].hysteresis cannot specify both numeric field_min_mT and auto_field_schedule.auto_min=true"
+                .to_string(),
+        );
+    }
+    if policy.auto_max && field_max_mT.is_some() {
+        errors.push(
+            "study.stages[].hysteresis cannot specify both numeric field_max_mT and auto_field_schedule.auto_max=true"
+                .to_string(),
+        );
+    }
+    if policy.auto_step && field_step_mT.is_some() {
+        errors.push(
+            "study.stages[].hysteresis cannot specify both numeric field_step_mT and auto_field_schedule.auto_step=true"
+                .to_string(),
+        );
+    }
+}
+
 
 pub(crate) struct StudyRootValidationContext<'a> {
     pub energy_terms: &'a [EnergyTermIR],
@@ -4467,6 +4711,9 @@ for output in &study.sampling().outputs {
                     quantity_id
                 ));
             }
+        }
+        OutputIR::TextureMonitor(monitor) => {
+            monitor.validate_structural("sampling.outputs.texture_monitor", &mut errors);
         }
     }
 }
@@ -4746,7 +4993,7 @@ match &study {
                 }
                 if matches!(equilibrium, EquilibriumSourceIR::Artifact { .. })
                     || bias_field_sweep.is_some()
-                    || mode_tracking.is_some()
+                    || (mode_tracking.is_some() && !operator.kind.is_fem_full_tangent())
                     || *include_mechanics
                     || equilibrium_mechanics.is_some()
                     || mechanical_damping_policy.is_some()
@@ -5042,6 +5289,9 @@ match &study {
             );
         }
         if let Some(policy) = solver_policy {
+            if let Err(message) = policy.validate_preconditioner_workspace() {
+                errors.push(message.to_owned());
+            }
             if let Some(rtol) = policy.rtol {
                 if !rtol.is_finite() || rtol <= 0.0 {
                     errors.push(
@@ -5131,13 +5381,32 @@ match &study {
         field_schedule,
         schedule_refinements,
         adaptive_refinement,
+        auto_field_schedule,
         minor_loops,
         dc_bias_current,
         circuit_id,
+        bias_field_mT,
+        dynamics,
+        supervisor,
         ..
     } => {
+        if let Some(dynamics) = dynamics {
+            if dynamics.is_llb() {
+                errors.push(
+                    "study.stages[].hysteresis does not support LLB dynamics; use LLG dynamics"
+                        .to_string(),
+                );
+            } else {
+                validate_study_dynamics(dynamics, &mut errors);
+            }
+        }
         if !dc_bias_current.is_finite() {
             errors.push("study.stages[].hysteresis.dc_bias_current must be finite".to_string());
+        }
+        if bias_field_mT.as_ref().is_some_and(|bias| !vector_is_finite(bias)) {
+            errors.push(
+                "study.stages[].hysteresis.bias_field_mT must contain finite values".to_string(),
+            );
         }
         if circuit_id
             .as_deref()
@@ -5270,8 +5539,22 @@ match &study {
         if let Some(policy) = adaptive_refinement {
             validate_hysteresis_adaptive_refinement(policy, &mut errors);
         }
+        if let Some(auto_sched) = auto_field_schedule {
+            validate_hysteresis_auto_field_schedule(
+                auto_sched,
+                *field_min_mT,
+                *field_max_mT,
+                *field_step_mT,
+                field_values_mT.as_ref(),
+                field_schedule.as_ref(),
+                &mut errors,
+            );
+        }
         if let Some(loops) = minor_loops {
             validate_hysteresis_minor_loops(loops, &mut errors);
+        }
+        if let Some(sup) = supervisor {
+            sup.validate("study.stages[].hysteresis.supervisor", &mut errors);
         }
         if let Some(pipeline) = settle_pipeline {
             match pipeline {

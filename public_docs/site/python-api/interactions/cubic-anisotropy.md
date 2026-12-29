@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-interactions-cubic-anisotropy-problem-statement)=
 ## Problem statement
 
-`fm.CubicAnisotropy` stores signed first-, second-, and third-order cubic anisotropy constants (`kc1`, `kc2`, `kc3`) and two crystal axes (`axis1`, `axis2`) for canonical `ProblemIR` lowering.
+Cubic anisotropy makes the magnetic energy depend on the direction of magnetization relative to the crystal axes. Set `Kc1`, `Kc2`, `Kc3`, `anisC1` and `anisC2` on the magnet returned by `study.geometry(...)`, or supply them to `fm.Material`. The standalone `fm.CubicAnisotropy(...)` object also exposes the energy-term record.
 
 In stage-first study scripts, per-magnet cubic anisotropy is authored directly on a `MagnetHandle` (`film.Kc1`, `film.Kc2`, `film.Kc3`, `film.anisC1`, `film.anisC2`) or on `fm.Material`, while `fm.CubicAnisotropy(...)` exposes the standalone energy-term record.
 
 (python-api-interactions-cubic-anisotropy-governing-equations)=
 ## Governing equations
 
-Cubic magnetocrystalline anisotropy projects reduced magnetization $\mathbf{m}$ onto orthonormal crystal axes $\mathbf{c}_1$, $\mathbf{c}_2$, and $\mathbf{c}_3 = \mathbf{c}_1\times\mathbf{c}_2$ via direction cosines $\alpha_a = \mathbf{m}\cdot\mathbf{c}_a$ with constants $K_{c1}, K_{c2}, K_{c3}$. The full energy density and effective field equations are documented in {doc}`../../physics/interactions/anisotropy/cubic` and {doc}`../../physics/interactions/anisotropy/index`.
+The direction cosines $\alpha_a=\mathbf{m}\cdot\mathbf{c}_a$ give the projection of the unit magnetization $\mathbf{m}$ onto each crystal axis. The first two axes define the third through $\mathbf{c}_3=\mathbf{c}_1\times\mathbf{c}_2$ when the frame is orthonormal. The constants $K_{c1}$, $K_{c2}$ and $K_{c3}$ weight the cubic energy terms. The energy polynomial and its effective field are given in {doc}`../../physics/interactions/anisotropy/cubic`.
 
 (python-api-interactions-cubic-anisotropy-symbols-and-si-units)=
 ## Symbols and SI units
@@ -31,7 +31,7 @@ Anisotropy energy-density constants (`kc1`, `kc2`, `kc3`, and `MagnetHandle` att
 (python-api-interactions-cubic-anisotropy-assumptions-and-validity)=
 ## Assumptions and validity
 
-At Python construction, `fm.CubicAnisotropy` converts `kc1`, `kc2`, and `kc3` via `float(...)` and checks only that `axis1` and `axis2` each have length 3 via `fullmag._validation.as_vector3` (converting components with `float(...)`). Python construction does **not** reject non-finite numbers or zero-norm vectors, does **not** normalize `axis1` or `axis2`, and does **not** verify mutual orthogonality. Finiteness, non-zero norm, unit-vector normalization, and orthogonality (`axis1` perpendicular to `axis2`) are enforced at planner and backend lowering, where invalid inputs fail closed.
+At construction, `fm.CubicAnisotropy` converts the constants and axis components to floats and checks that each axis has three components. It leaves the vectors unchanged. The planner and backend check finiteness, nonzero length and the required crystal-frame conditions. Supply mutually perpendicular axes to avoid backend-specific validation differences.
 
 (python-api-interactions-cubic-anisotropy-python-api)=
 ## Python API
@@ -96,7 +96,7 @@ canonical_ir = term.to_ir()
 (python-api-interactions-cubic-anisotropy-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves signed `kc1`/`kc2`/`kc3` constants and authored `axis1`/`axis2` vectors independently of `resolved execution`. `Validation errors` reject axis sequences whose length is not 3 at Python construction (`ValueError` from `as_vector3`), while non-finite constants, zero-norm axes, or collinear crystal axes fail closed at planner/backend validation. `Unsupported combinations` (such as non-orthogonal crystal axes on strict FEM paths) fail closed at planning.
+ProblemIR records the requested intent, including signed `kc1`/`kc2`/`kc3` constants and authored `axis1`/`axis2` vectors. The resolved execution is recorded separately. Validation errors identify axis sequences whose length is not 3 at Python construction (`ValueError` from `as_vector3`), while non-finite constants, zero-norm axes, or collinear crystal axes fail closed at planner/backend validation. `Unsupported combinations` (such as non-orthogonal crystal axes on strict FEM paths) fail closed at planning.
 
 (python-api-interactions-cubic-anisotropy-discrete-realization)=
 ## Discrete realization

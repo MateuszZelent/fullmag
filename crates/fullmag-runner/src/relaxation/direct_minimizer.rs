@@ -134,7 +134,7 @@ pub(crate) fn direct_minimizer_control(
     let algorithm = match control.algorithm {
         RelaxationAlgorithmIR::ProjectedGradientBb => DirectMinimizerAlgorithm::ProjectedGradientBb,
         RelaxationAlgorithmIR::NonlinearCg => DirectMinimizerAlgorithm::NonlinearCg,
-        RelaxationAlgorithmIR::LlgOverdamped | RelaxationAlgorithmIR::TangentPlaneImplicit => {
+        RelaxationAlgorithmIR::TangentNewton | RelaxationAlgorithmIR::LlgOverdamped | RelaxationAlgorithmIR::TangentPlaneImplicit => {
             return None;
         }
     };

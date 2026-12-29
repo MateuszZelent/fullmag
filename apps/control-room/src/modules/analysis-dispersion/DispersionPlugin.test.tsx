@@ -431,6 +431,25 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       expect(pyF0).toBeCloseTo(tsF0, 3);
       expect(pyFEnd).toBeCloseTo(tsFEnd, 2);
     }
+
+    // Verify pinned + discrete-FDM-exchange ks_matrix Python export also matches TypeScript
+    const pinnedFdmMat = {
+      ...DEFAULT_DISPERSION_MATERIAL,
+      model: "ks_matrix" as const,
+      pinningMode: "pinned" as const,
+      matrixModeCount: 10,
+      fdmCellSizeNm: 5,
+    };
+    const pinnedScript = generateDispersionPythonSnippet(pinnedFdmMat, "dipolar_de_bv", 15.0, "de");
+    const pinnedOut = execFileSync(
+      "python3",
+      ["-c", `${pinnedScript}\nprint(f"PROBE_F0={f_GHz[20,20]:.6f} PROBE_END={f_GHz[40,40]:.6f}")\n`],
+      { encoding: "utf8" },
+    );
+    const pinnedMatch = /PROBE_F0=([0-9.eE+-]+) PROBE_END=([0-9.eE+-]+)/.exec(pinnedOut);
+    expect(pinnedMatch).not.toBeNull();
+    expect(Number(pinnedMatch![1])).toBeCloseTo(evalDispersionFreqGHz(0, 0, pinnedFdmMat, 0, "dipolar_saddle"), 3);
+    expect(Number(pinnedMatch![2])).toBeCloseTo(evalDispersionFreqGHz(30.0, 4.5, pinnedFdmMat, 0, "dipolar_saddle"), 2);
   });
 
   it("exposes 3D and PNG export commands and store dialog state", () => {

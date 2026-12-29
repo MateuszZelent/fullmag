@@ -53,14 +53,17 @@ RUNTIME_IMAGE_CONTEXT_SCHEMA = "fullmag.direct-compose.runtime-image-context.v1"
 BACKEND_START_INPUTS_SCHEMA = "fullmag.direct-compose.backend-start-inputs.v1"
 OPERATOR_PROBE_ENVIRONMENT_SCHEMA = "fullmag.operator-probe-environment.v1"
 RUN_PERFORMANCE_STEP_CSV_ENV = "FULLMAG_RUN_PERFORMANCE_STEP_CSV"
+RUST_LOG_ENV = "RUST_LOG"
+OPTIONAL_OPERATOR_ENVIRONMENT = (RUN_PERFORMANCE_STEP_CSV_ENV, RUST_LOG_ENV)
 OPERATOR_PROBE_ENVIRONMENT_DEFAULTS = {
     "FULLMAG_MIXED_P1_DEVICE": "gpu",
-    "FULLMAG_ARTIFACT_FIELD_STORAGE": "json",
+    "FULLMAG_ARTIFACT_FIELD_STORAGE": "single",
 }
 OPERATOR_PROBE_ENVIRONMENT_ALLOWED = {
     "FULLMAG_MIXED_P1_DEVICE": frozenset({"cpu", "gpu"}),
-    "FULLMAG_ARTIFACT_FIELD_STORAGE": frozenset({"json", "zarr"}),
+    "FULLMAG_ARTIFACT_FIELD_STORAGE": frozenset({"single", "json", "zarr"}),
     RUN_PERFORMANCE_STEP_CSV_ENV: frozenset({"0", "1"}),
+    RUST_LOG_ENV: frozenset({"error", "warn", "info", "debug", "trace"}),
 }
 BASE_CONTEXT_FILES = (
     ("Dockerfile.dev", "docker/all-in-one/Dockerfile.dev"),
@@ -166,9 +169,9 @@ def _operator_probe_environment_from_host() -> dict[str, str]:
 
     values = {name: os.environ.get(name, default)
               for name, default in OPERATOR_PROBE_ENVIRONMENT_DEFAULTS.items()}
-    step_csv = os.environ.get(RUN_PERFORMANCE_STEP_CSV_ENV)
-    if step_csv is not None:
-        values[RUN_PERFORMANCE_STEP_CSV_ENV] = step_csv
+    for name in OPTIONAL_OPERATOR_ENVIRONMENT:
+        if name in os.environ:
+            values[name] = os.environ[name]
     return _normalize_operator_probe_environment(values)
 
 
@@ -2629,6 +2632,13 @@ def _parser() -> argparse.ArgumentParser:
     reattest.add_argument("--expected-host-device", type=int, required=True)
     reattest.add_argument("--apply", action="store_true")
     reattest.add_argument("--interrupted-iteration", help="exact absent helper iteration to reconcile after an abrupt host stop")
+    observe_start = subparsers.add_parser(
+        "observe-pending-development", help="Observe an interrupted Linux GUI start under its original live lease")
+    observe_start.add_argument("--source-root", type=Path, required=True)
+    observe_start.add_argument("--port", type=int, required=True)
+    for pin in ("attempt", "config-sha256", "receipt-sha256", "helper-container-id"):
+        observe_start.add_argument("--" + pin, required=True)
+    observe_start.add_argument("--apply", action="store_true")
     resume_parser = subparsers.add_parser("resume-volume", help="Observe one exact retained volume DEV start without restarting backend")
     resume_parser.add_argument("--attempt", required=True)
     resume_parser.add_argument("--config-sha256", required=True)
@@ -2808,6 +2818,8 @@ def _parser() -> argparse.ArgumentParser:
         stop_mode.add_argument("--preview", action="store_true")
         stop_mode.add_argument("--apply", action="store_true")
         if name == "stop-scheduler-timeout-volume":
+            stop_empty.add_argument("--initial-sample-writer-resume", metavar="RESUME_ATTEMPT",
+                                    help="select only an initial ledger writer conflict with this frontend-only resume")
             stop_mode.add_argument("--confirm-stopped", metavar="STOP_ATTEMPT",
                                    help="confirm a stopped pair under its original lease without sending a signal")
         stop_empty.add_argument("--expected-plan-sha256")
@@ -2864,6 +2876,10 @@ def _parser() -> argparse.ArgumentParser:
         "--held-fem-study", action="store_true",
         help="archive a blocked relax/eigenmodes study after an owner-bound sample expired before preparation launch",
     )
+    stop_diagnostic.add_argument(
+        "--cancelled-before-spawn", action="store_true",
+        help="archive a failed FEM scheduler after authenticated manual cancellation before preparation launch",
+    )
     stop_diagnostic.add_argument("--held-read-helper",
         help="full ID of the never-started control reader for this development's group-ledger.json, if retained")
     stop_held = subparsers.add_parser(
@@ -2887,9 +2903,9 @@ def _parser() -> argparse.ArgumentParser:
     cancelled_activation.add_argument("--iteration-attempt", required=True)
     cancelled_activation.add_argument(
         "--runtime-phase",
-        choices=("iteration", "resume"),
+        choices=("iteration", "resume", "initial-development"),
         default="iteration",
-        help="select the exact retained continuation terminal; defaults to legacy iteration",
+        help="select the retained terminal; initial-development requires both attempt pins to match",
     )
     cancelled_activation.add_argument("--activation-attempt", required=True)
     cancelled_activation.add_argument("--config-sha256", required=True)
@@ -2929,7 +2945,7 @@ def _parser() -> argparse.ArgumentParser:
     preowner_policy.add_argument("--expected-plan-sha256")
     preowner_policy.add_argument(
         "--variant", choices=("legacy", "cold-memory-increase-restore-stored-budget", "cold-resume-restore-stored-budget",
-                              "post-drain-foreign-writer"), default="legacy")
+                              "cold-recreate-restore-stored-budget", "post-drain-foreign-writer"), default="legacy")
     preowner_policy.add_argument("--writer-owner-sha256", help="Exact bytes of the retired supervisor's private ledger writer")
     preowner_policy.add_argument("--resume-attempt", help="exact failed resume for the resumed stored-budget variant")
     preowner_policy.add_argument("--recreate-attempt", help="completed recreate bridging the historical drain")
@@ -2979,9 +2995,9 @@ def _parser() -> argparse.ArgumentParser:
                                  choices=("fem-demag-poisson", "fem-cuda-activity-trace",
                                           "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
-                                          "fem-cpu-nonlinear", "fem-gpu-nonlinear",
-                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                                          "fem-cudss-poisson-budget"),
+                                          "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
+                                          "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
+                                          "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"),
                                  help="require an allowlisted native contract before publishing the replacement backend package")
     recreate_volume.add_argument(
         "--helper-source-root", type=Path,
@@ -3016,6 +3032,10 @@ def _parser() -> argparse.ArgumentParser:
             "and is never resolved as a host path"
         ),
     )
+    recreate_volume.add_argument("--recovery-network-failure-attempt",
+                                 help="exact reconciled failure of this same-store recovery bridge")
+    recreate_volume.add_argument("--recovery-network-failure-sha256",
+                                 help="SHA-256 of that confirmed network failure terminal")
     recreate_volume.add_argument("--completed-recreation-attempt", help="Continue this exact succeeded removal without repeating rm")
     recreate_volume.add_argument("--completed-recreation-sha256", help="SHA-256 of the completed removal terminal receipt")
     recreate_volume.add_argument("--drained-successor-proof", help="Exact control-volume proof of a later successful managed drain")
@@ -3026,6 +3046,8 @@ def _parser() -> argparse.ArgumentParser:
     recreate_volume.add_argument("--terminal-observation-proof-sha256", help="SHA-256 of the exact terminal observation proof")
     recreate_volume.add_argument("--scheduler-timeout-stop", help="Fresh archive only: exact pre-Ready scheduler stop attempt")
     recreate_volume.add_argument("--scheduler-timeout-stop-sha256", help="SHA-256 of that exact raw stop terminal receipt")
+    recreate_volume.add_argument("--initial-sample-writer-resume", metavar="RESUME_ATTEMPT",
+                                 help="archive only the corresponding initial ledger writer conflict stop")
     recreate_volume.add_argument("--held-fem-study-plan-sha256", help="original accepted FEM study stop plan for fresh retirement")
     recreate_volume.add_argument("--pending-namespace-read",
         help="full ID of the original never-started control namespace reader for the pinned fresh retirement")
@@ -3164,9 +3186,9 @@ def _parser() -> argparse.ArgumentParser:
                              choices=("fem-demag-poisson", "fem-cuda-activity-trace",
                                           "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
-                                          "fem-cpu-nonlinear", "fem-gpu-nonlinear",
-                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                                          "fem-cudss-poisson-budget"),
+                                          "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
+                                          "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
+                                          "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"),
                              help="qualify the package with this native contract before API startup")
         command.add_argument(
             "--profile", choices=sorted(BUILD_PROFILE_TO_CARGO_PROFILE),
@@ -3355,7 +3377,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 from docker_volume_stop_preowner_policy import stop
             elif args.writer_owner_sha256:
                 raise _fail("Writer SHA-256 is only valid for a post-drain writer stop")
-            elif args.variant in {"cold-memory-increase-restore-stored-budget", "cold-resume-restore-stored-budget"}:
+            elif args.variant in {"cold-memory-increase-restore-stored-budget", "cold-resume-restore-stored-budget",
+                                  "cold-recreate-restore-stored-budget"}:
                 if args.proof_path or not args.drain_attempt:
                     raise _fail("Cold stored-budget restore requires drain attempt without terminal observation proof")
                 from docker_volume_cold_budget_restore import stop
@@ -3415,6 +3438,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = stop_bootstrap_frontend(args)
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         elif args.action == "recreate-volume":
+            if args.recovery_network_failure_attempt is not None or args.recovery_network_failure_sha256 is not None:
+                if (not args.recovery_authorization or not args.recovery_network_failure_attempt
+                        or not args.recovery_network_failure_sha256 or args.resume_recreation
+                        or args.fresh_state or args.retire_only):
+                    raise _fail("Network retry requires an explicit same-store recovery and both failure pins")
             if args.lost_state_stop and (not args.fresh_state or any((
                     args.retire_only, args.resume_recreation, args.recovery_authorization,
                     args.migrate_host_capacity, args.completed_recreation_attempt,
@@ -3459,6 +3487,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     not args.fresh_state or args.retire_only or args.recovery_authorization
                     or args.resume_recreation or args.completed_recreation_attempt):
                 raise _fail("--fresh-storage-root requires a fresh replacement without retained recovery")
+            if args.initial_sample_writer_resume is not None and not (
+                    args.retire_only and args.fresh_state and args.scheduler_timeout_stop
+                    and args.scheduler_timeout_stop_sha256):
+                raise _fail("initial ledger writer resume requires both pre-Ready stop pins and fresh retirement")
             if args.retire_only:
                 if not args.fresh_state or args.recovery_authorization or args.resume_recreation or args.completed_recreation_attempt:
                     raise _fail("retire-only requires fresh-state and cannot combine recovery or continuation")
@@ -3491,6 +3523,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.action == "reattest-host-device-volume":
             from docker_volume_host_device import run as reattest_host_device
             print(json.dumps(reattest_host_device(args), sort_keys=True))
+        elif args.action == "observe-pending-development":
+            from docker_volume_development_observe import observe
+            observe(args)
         elif args.action == "resume-volume":
             from docker_volume_dev import resume
             resume(args)

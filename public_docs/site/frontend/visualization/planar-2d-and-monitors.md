@@ -59,7 +59,8 @@ the saved fields and check the bias field for each frame.
 ```
 
 Choose **Export PNG** for an image or **Export data (CSV)** for the values
-on the selected slice. The CSV covers that cut through the volume.
+on the selected slice. Record the slice position and units when comparing
+the CSV with another cut.
 
 ## Source-code index
 

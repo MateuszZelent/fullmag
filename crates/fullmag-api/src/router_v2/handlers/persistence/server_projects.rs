@@ -144,7 +144,7 @@ pub async fn save_project_server(
             .unwrap_or(&[]),
     );
 
-    tokio::task::spawn_blocking(move || {
+    let (saved, scene) = tokio::task::spawn_blocking(move || {
         save_project_server_blocking(
             request,
             &policy,
@@ -155,7 +155,11 @@ pub async fn save_project_server(
         )
     })
     .await
-    .map_err(|error| ApiError::internal(format!("save project task failed: {error}")))?
+    .map_err(|error| ApiError::internal(format!("save project task failed: {error}")))??;
+    if let Ok(scene) = serde_json::from_value::<SceneDocument>(scene) {
+        crate::scene_draft::mark_saved_in_sessions(&state, &scene).await;
+    }
+    Ok(saved)
 }
 
 fn parse_save_inputs(
@@ -219,6 +223,7 @@ fn parse_save_inputs(
     Ok((parsed_scene, applied_source_bytes, expected_project_id))
 }
 
+/// Returns the response together with the scene written to the file.
 fn save_project_server_blocking(
     mut request: ProjectServerSaveRequest,
     policy: &DataRootPolicy,
@@ -226,7 +231,7 @@ fn save_project_server_blocking(
     db_path: &Path,
     session_dir: Option<&Path>,
     mut stl_allowed_roots: Vec<PathBuf>,
-) -> Result<(StatusCode, Json<ProjectServerSaveResource>), ApiError> {
+) -> Result<((StatusCode, Json<ProjectServerSaveResource>), Value), ApiError> {
     let resolved_target = policy.resolve_new_target(&request.target_path, session_dir)?;
     ensure_fms_extension(&resolved_target.full_target)?;
     if resolved_target.full_target.parent() != Some(resolved_target.parent_canonical.as_path())
@@ -433,6 +438,7 @@ fn save_project_server_blocking(
     if let Some(applied_bytes) = applied_source_bytes {
         apply_applied_source_preserving_archival(&mut draft, applied_bytes)?;
     }
+    let saved_scene = draft.definition.scene.value().clone();
 
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let same_path = source_canonical.as_deref() == Some(target_path.as_path());
@@ -697,8 +703,11 @@ fn save_project_server_blocking(
                 same_receipt.save_as,
             );
             return Ok((
-                status_code,
-                Json(save_receipt_to_resource(same_receipt, item_id)?),
+                (
+                    status_code,
+                    Json(save_receipt_to_resource(same_receipt, item_id)?),
+                ),
+                saved_scene,
             ));
         } else {
             CommitOverwritePolicy::ReplaceExistingWritableProject
@@ -728,8 +737,11 @@ fn save_project_server_blocking(
         receipt.save_as,
     );
     Ok((
-        status_code,
-        Json(save_receipt_to_resource(receipt, item_id)?),
+        (
+            status_code,
+            Json(save_receipt_to_resource(receipt, item_id)?),
+        ),
+        saved_scene,
     ))
 }
 

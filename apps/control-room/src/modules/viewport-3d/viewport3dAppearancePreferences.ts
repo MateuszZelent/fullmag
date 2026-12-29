@@ -1,3 +1,5 @@
+import type { Viewport3DInteractionMeshMode } from "./viewport3dFrameRate";
+
 export type Viewport3DBackgroundMode = "solid" | "gradient";
 export type Viewport3DLightingMode = "flat" | "studio";
 export type Viewport3DLightingSpace = "camera" | "world";
@@ -9,6 +11,8 @@ export interface Viewport3DAppearancePreferences {
   materialRoughness: number;
   materialMetalness: number;
   softShadows: boolean;
+  showFps: boolean;
+  interactionMeshMode: Viewport3DInteractionMeshMode;
   exportScale: 1 | 2 | 4;
   backgroundMode: Viewport3DBackgroundMode;
   backgroundStrength: number;
@@ -39,6 +43,8 @@ export const DEFAULT_VIEWPORT_3D_APPEARANCE_PREFERENCES = Object.freeze({
   materialRoughness: 0.35,
   materialMetalness: 0.5,
   softShadows: true,
+  showFps: false,
+  interactionMeshMode: "auto",
   exportScale: 2,
   backgroundMode: "gradient",
   backgroundStrength: 0.65,
@@ -123,6 +129,7 @@ export function resolveViewport3DAppearanceDiagnostics({
 
 const APPEARANCE_ENUMS = {
   renderMode: ["scientific", "presentation"],
+  interactionMeshMode: ["auto", "on", "off"],
   backgroundMode: ["solid", "gradient"],
   lightingMode: ["flat", "studio"],
   lightingSpace: ["camera", "world"],
@@ -152,6 +159,8 @@ export function normalizeViewport3DAppearancePreferences(
     materialRoughness: numericValue(record.materialRoughness, APPEARANCE_NUMERIC_BOUNDS.materialRoughness, defaults.materialRoughness),
     materialMetalness: numericValue(record.materialMetalness, APPEARANCE_NUMERIC_BOUNDS.materialMetalness, defaults.materialMetalness),
     softShadows: booleanValue(record.softShadows, defaults.softShadows),
+    showFps: booleanValue(record.showFps, defaults.showFps),
+    interactionMeshMode: enumValue(record.interactionMeshMode, APPEARANCE_ENUMS.interactionMeshMode, defaults.interactionMeshMode),
     exportScale: record.exportScale === 1 || record.exportScale === 2 || record.exportScale === 4 ? record.exportScale : defaults.exportScale,
     backgroundMode: enumValue(record.backgroundMode, APPEARANCE_ENUMS.backgroundMode, defaults.backgroundMode),
     backgroundStrength: numericValue(record.backgroundStrength, APPEARANCE_NUMERIC_BOUNDS.backgroundStrength, defaults.backgroundStrength),
@@ -181,6 +190,8 @@ export function applyViewport3DAppearancePatch(
   if (isFiniteNumber(record.materialRoughness)) next.materialRoughness = clamp(record.materialRoughness, APPEARANCE_NUMERIC_BOUNDS.materialRoughness);
   if (isFiniteNumber(record.materialMetalness)) next.materialMetalness = clamp(record.materialMetalness, APPEARANCE_NUMERIC_BOUNDS.materialMetalness);
   if (typeof record.softShadows === "boolean") next.softShadows = record.softShadows;
+  if (typeof record.showFps === "boolean") next.showFps = record.showFps;
+  if (isEnumValue(record.interactionMeshMode, APPEARANCE_ENUMS.interactionMeshMode)) next.interactionMeshMode = record.interactionMeshMode;
   if (record.exportScale === 1 || record.exportScale === 2 || record.exportScale === 4) next.exportScale = record.exportScale;
 
 

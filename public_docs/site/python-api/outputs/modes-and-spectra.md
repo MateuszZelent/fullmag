@@ -21,10 +21,7 @@ three profiles. See {doc}`../../tutorials/eigensolve` for a dispersion run.
 (python-api-outputs-modes-and-spectra-governing-equations)=
 ## 2. Governing equations
 
-Mode and spectrum mathematics belong to {doc}`../../numerical-methods/eigensolvers/index` and
-{doc}`../../numerical-methods/eigensolvers/linearized-llg`. Each returned eigenmode $(\lambda_n, \mathbf q_n)$
-is reconstructed into 3D magnetization coordinates $\delta\mathbf m_n = T\mathbf q_n$ and paired
-with its complex eigenvalue $\lambda_n = \sigma_n + \mathrm i\omega_n$ ($f_n = |\omega_n|/(2\pi)$).
+The eigensolver returns an eigenvalue $\lambda_n$ and a vector $\mathbf q_n$ in tangent-plane coordinates. The map $T$ reconstructs the spatial magnetization profile $\delta\mathbf m_n=T\mathbf q_n$ in three dimensions. In $\lambda_n=\sigma_n+\mathrm i\omega_n$, the real part sets the exponential rate and the imaginary part sets the angular frequency. The reported frequency in hertz is $f_n=|\omega_n|/(2\pi)$. See {doc}`../../numerical-methods/eigensolvers/index` and {doc}`../../numerical-methods/eigensolvers/linearized-llg`.
 
 (python-api-outputs-modes-and-spectra-symbols-and-si-units)=
 ## 3. Symbols and SI units
@@ -87,7 +84,8 @@ study.stages.add_relax(stage_id="relax", algorithm="nonlinear_cg", max_steps=100
 study.save("spectrum")
 study.save("mode", indices=[0, 1, 2])
 study.stages.add_eigenmodes(
-    count=8, target="lowest", equilibrium_source="relax",
+    count=8, target="nearest", target_frequency=8.0e9,
+    equilibrium_source="relax", damping_policy="ignore",
     operator="full_2x2", include_demag=True, bc="free",
     k_vector=(0.0, 0.0, 0.0), magnetostatic_bc="open_airbox_k0",
 )

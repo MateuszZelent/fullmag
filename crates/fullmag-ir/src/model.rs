@@ -139,6 +139,11 @@ pub enum GeometryEntryIR {
         #[serde(default)]
         z0: f64,
     },
+    Woodpile {
+        name: String,
+        #[serde(flatten)]
+        spec: crate::WoodpileSpecIR,
+    },
     WrinkleShell {
         name: String,
         width: f64,
@@ -281,6 +286,21 @@ fn default_wrinkle_c13_over_c33() -> f64 {
 }
 
 impl GeometryEntryIR {
+    pub fn contains_woodpile(&self) -> bool {
+        match self {
+            Self::Woodpile { .. } => true,
+            Self::Translate { base: child, .. }
+            | Self::Transform { child, .. }
+            | Self::SlicePlane { child, .. }
+            | Self::Array3D { child, .. } => child.contains_woodpile(),
+            Self::Difference { base: a, tool: b, .. }
+            | Self::Union { a, b, .. }
+            | Self::Intersection { a, b, .. }
+            | Self::Xor { left: a, right: b, .. } => a.contains_woodpile() || b.contains_woodpile(),
+            _ => false,
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::ImportedGeometry { name, .. }
@@ -288,6 +308,7 @@ impl GeometryEntryIR {
             | Self::Cylinder { name, .. }
             | Self::SinWaveguide { name, .. }
             | Self::ArchWaveguide { name, .. }
+            | Self::Woodpile { name, .. }
             | Self::WrinkleShell { name, .. }
             | Self::MicrostripAntenna { name, .. }
             | Self::CpwAntenna { name, .. }
@@ -753,9 +774,102 @@ pub enum CouplingEndpointIR {
     Surface { object: String, selector: String },
 }
 
+/// Explicit migration and optional physical conductor for one IEC interface.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct IecBindingIR {
+    pub version: String,
+    pub requested_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacer: Option<IecSpacerIR>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct IecSpacerIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_map: Option<crate::IecThicknessMapIR>,
+    pub object_id: String,
+    pub material: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_m: Option<f64>,
+}
+
+impl IecBindingIR {
+    pub fn validate(&self, j2: Option<f64>, objects: &[crate::PhysicsObjectIR]) -> Result<(), String> {
+        self.validate_conductor(j2, |id| {
+            let mut candidates = objects.iter().filter(|o| o.object_id == id);
+            matches!(candidates.next(), Some(obj) if obj.object_type == crate::PhysicsObjectTypeIR::Conductor)
+                && candidates.next().is_none()
+        })
+    }
+
+    pub fn validate_conductor(
+        &self,
+        j2: Option<f64>,
+        is_unique_conductor: impl FnOnce(&str) -> bool,
+    ) -> Result<(), String> {
+        if self.spacer.as_ref().is_some_and(|s| s.thickness_map.is_some()) {
+            return Err("a Ru thickness map requires a tabulated IEC law".into());
+        }
+        if self.version != "constant_iec.v1" {
+            return Err("unsupported IEC binding version".into());
+        }
+        match self.requested_kind.as_str() {
+            "rkky" if j2 == Some(0.0) => {}
+            "interlayer_exchange" if self.spacer.is_some() => {}
+            _ => return Err("expected explicit bilinear rkky (J2=0) or IEC with a spacer".into()),
+        }
+        if let Some(spacer) = &self.spacer {
+            spacer.validate(is_unique_conductor)?;
+        }
+        Ok(())
+    }
+}
+
+impl IecSpacerIR {
+    pub fn validate(&self, is_unique_conductor: impl FnOnce(&str) -> bool) -> Result<(), String> {
+        if self.material.trim().is_empty() || self.object_id.trim().is_empty()
+            || self.thickness_m.is_some_and(|d| !d.is_finite() || d <= 0.0)
+        {
+            return Err("a spacer requires an ID, material and positive finite nominal thickness".into());
+        }
+        if !is_unique_conductor(&self.object_id) {
+            return Err(format!("expected one nonmagnetic conductor '{}'", self.object_id));
+        }
+        Ok(())
+    }
+}
+
+/// A nonmagnetic volume. The enclosing operator owns the active face mask and weights.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedIecSpacerIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial: Option<crate::ResolvedIecMapIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<crate::ResolvedIecTableIR>,
+    pub object_id: String,
+    pub geometry_id: String,
+    pub material: String,
+    pub lower_object_id: String,
+    pub upper_object_id: String,
+    pub z_bounds_m: [f64; 2],
+    pub thickness_m: f64,
+    pub active_area_m2: f64,
+    pub pair_count: usize,
+    /// FDM treats the gap analytically. FEM resolves actual nonmagnetic prisms.
+    pub prism_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CouplingParametersIR {
+    InterlayerExchangeTable {
+        binding: IecBindingIR,
+        law: Box<crate::IecTableIR>,
+    },
     Exchange {
         mode: ExchangeCouplingModeIR,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -768,6 +882,8 @@ pub enum CouplingParametersIR {
     },
     InterlayerExchange {
         j1: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<IecBindingIR>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         j2: Option<f64>,
     },

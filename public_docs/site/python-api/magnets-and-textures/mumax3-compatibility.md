@@ -13,11 +13,7 @@ source_of_truth: crates/fullmag-plan/src/magnetization_textures_v2.rs, packages/
 (mumax3-problem-statement)=
 ## Physical problem
 
-Fullmag exposes the analytic initial-magnetization configurations listed in the pinned Mumax3
-submodule revision `f656494b29516bead825b444b1f0b38c6e6c7dbf`, subject to the explicit exceptions
-below. The names refer to the public Python factories and the
-version-2 canonical Rust sampler used by both FEM and FDM planning; see also
-{doc}`preset-textures`.
+Fullmag provides analytic initial magnetization profiles based on the pinned MuMax3 revision `f656494b29516bead825b444b1f0b38c6e6c7dbf`. The Python factories and version-2 Rust sampler use explicit physical parameters. Both FEM and FDM planners sample these profiles. The exceptions below explain where the parameters differ from MuMax3. See also {doc}`preset-textures`.
 
 | Mumax3 configuration | Fullmag factory | Status |
 |---|---|---|

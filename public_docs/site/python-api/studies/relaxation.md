@@ -32,7 +32,7 @@ Fullmag supports four relaxation algorithm families (`Relaxation.algorithm`):
 (python-api-studies-relaxation-governing-equations)=
 ## 2. Governing equations
 
-At a local equilibrium on $\mathbb{S}^2$, the tangential component of the effective magnetic field vanishes at every active magnetic node or cell $i \in \mathcal{A}$ ($M_{s,i} > 0$):
+At a stationary point on the unit sphere $\mathbb S^2$, the effective field has no tangential component at an active magnetic node or cell $i\in\mathcal A$, where $M_{s,i}>0$
 
 ```{math}
 :label: eq-python-relaxation-torque
@@ -41,12 +41,16 @@ At a local equilibrium on $\mathbb{S}^2$, the tangential component of the effect
 \tau_{\max}(\mathbf{m}) = \max_{i \in \mathcal{A}} \|\boldsymbol{\tau}_i(\mathbf{m})\|_2 \le \varepsilon_{\tau}.
 ```
 
+The cross product measures the field component perpendicular to $\mathbf m_i$. The maximum over active points must be below the field-residual threshold $\varepsilon_\tau$. A small torque establishes stationarity to this tolerance. It does not by itself establish a global minimum.
+
 When a user supplies `torque_tolerance` in tesla ($\tau_{\mathrm{T}}$ via `tolT` or `torque_tolerance_unit="T"`), `RelaxStop` normalizes it to the canonical field-residual threshold in $\mathrm{A\,m^{-1}}$ via vacuum permeability $\mu_0$:
 
 ```{math}
 :label: eq-python-relaxation-tolerance-conversion
 \varepsilon_{\tau} = \frac{\tau_{\mathrm{T}}}{\mu_0}.
 ```
+
+Dividing the induction threshold in tesla by $\mu_0$ gives the equivalent field threshold in amperes per metre.
 
 (python-api-studies-relaxation-symbols-and-si-units)=
 ## 3. Symbols and SI units

@@ -1,0 +1,437 @@
+{
+  "document": {
+    "path": "docs/physics/0835-parametric-field-mode-transport-and-switching-boundaries.md",
+    "title": "Parametric field-dependent modal transport, switching boundaries, and 2D (B, k) branch tracking",
+    "interaction": "parametric field-dependent modal parallel transport, switching boundaries, and multi-dimensional branch tracking"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "planned",
+      "reason": "Cell-volume weighted parallel-transport modal overlap and study_pipeline.v3 loop execution are planned for Milestones M1-M3; no runtime or validation evidence exists in M0."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "planned",
+      "reason": "Device-resident FDM GPU sweep execution with strict GPU provenance and FP64 coordinator mode tracking is planned for Milestones M2-M3; no runtime or validation evidence exists in M0."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "planned",
+      "reason": "Lumped/consistent P1 parallel-transport tracking extends existing k-path tracking.rs and tracking_mass.rs in Milestones M1-M3; no managed MFEM field-transport runtime evidence exists in M0."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "planned",
+      "reason": "Pipelined continuation and PCSS MicroLab proxima GPU dispatch with verified GPU UUID provenance and zero CPU fallback are planned for Milestones M2-M3; no runtime or validation evidence exists in M0."
+    }
+  ],
+  "sources": [
+    {
+      "id": "planned-parametric-tracking",
+      "path": "docs/physics/0835-parametric-field-mode-transport-and-switching-boundaries.md",
+      "symbol": "DOC-ANCHOR:planned-parametric-mode-transport",
+      "responsibility": "Planned mathematical contract for crates/fullmag-runner/src/eigen/parametric_tracking.rs (Rodrigues SO(3) transport, switching boundary detection, transported overlap, Hungarian assignment, 2D MCST, and plaquette holonomy).",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "planned-study-pipeline-v3",
+      "path": "docs/specs/parametric-study-loops-v1.md",
+      "symbol": "DOC-ANCHOR:study-pipeline-v3-schema",
+      "responsibility": "Planned study_pipeline.v3 schema contract for crates/fullmag-authoring/src/builder.rs (SweepLoopNode) and crates/fullmag-ir shared parametric sweep structs.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "planned-sweep-invalidation",
+      "path": "docs/specs/parametric-study-loops-v1.md",
+      "symbol": "DOC-ANCHOR:sweep-invalidation-and-state-policy",
+      "responsibility": "Planned invalidation classifier and state-policy contract for crates/fullmag-plan/src/sweep_invalidation.rs.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "authoring-study-pipeline-node",
+      "path": "crates/fullmag-authoring/src/builder.rs",
+      "symbol": "StudyPipelineNode",
+      "responsibility": "Existing StudyPipelineDocument node enum (serialized default study_pipeline.v1 / StudyDocumentV2 alias) to be extended with Sweep(SweepLoopNode) in study_pipeline.v3.",
+      "evidence_status": "source_visible"
+    },
+    {
+      "id": "ir-mode-tracking",
+      "path": "crates/fullmag-ir/src/eigen_contract.rs",
+      "symbol": "ModeTrackingIR",
+      "responsibility": "Existing shared mode-tracking IR contract in fullmag-ir (acyclic owner shared by fullmag-application and fullmag-runner).",
+      "evidence_status": "source_visible"
+    },
+    {
+      "id": "ir-bias-field-sweep",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "BiasFieldSweepIR",
+      "responsibility": "Existing physical K0 bias-field sweep IR in SI A/m retained for lossless backward compatibility.",
+      "evidence_status": "source_visible"
+    },
+    {
+      "id": "runner-track-branches",
+      "path": "crates/fullmag-runner/src/eigen/tracking.rs",
+      "symbol": "track_branches",
+      "responsibility": "Existing fixed-equilibrium k-path Kuhn-Munkres overlap branch tracker.",
+      "evidence_status": "source_visible"
+    },
+    {
+      "id": "runner-mass-overlap",
+      "path": "crates/fullmag-runner/src/eigen/tracking.rs",
+      "symbol": "mass_weighted_overlap_outcome",
+      "responsibility": "Existing fail-closed length-checked legacy unsquared mass-weighted modal overlap evaluator (distinct from squared parametric O_mn).",
+      "evidence_status": "source_visible"
+    },
+    {
+      "id": "runner-consistent-p1-mass",
+      "path": "crates/fullmag-runner/src/eigen/tracking_mass.rs",
+      "symbol": "ConsistentP1TrackingMetric",
+      "responsibility": "Existing consistent P1 tet4 mass inner product pinned to immutable mesh topology SHA-256.",
+      "evidence_status": "source_visible"
+    },
+    {
+      "id": "runner-eigen-sweep-seed",
+      "path": "crates/fullmag-runner/src/fem/eigen_sweep.rs",
+      "symbol": "prepare_bias_field_sample_plan",
+      "responsibility": "Existing K0 bias-field sample continuation and relax_each seed preparation.",
+      "evidence_status": "source_visible"
+    },
+    {
+      "id": "py-mode-tracking",
+      "path": "packages/fullmag-py/src/fullmag/model/eigen.py",
+      "symbol": "class ModeTracking",
+      "responsibility": "Existing public Python ModeTracking dataclass to be extended with track_axes, switching_threshold, antiparallel_eps, and plaquette_holonomy_check.",
+      "evidence_status": "source_visible"
+    },
+    {
+      "id": "py-bias-field-sweep",
+      "path": "packages/fullmag-py/src/fullmag/model/eigen.py",
+      "symbol": "class BiasFieldSweep",
+      "responsibility": "Existing public Python physical bias-field sweep dataclass in SI A/m.",
+      "evidence_status": "source_visible"
+    }
+  ],
+  "symbols": [
+    {"id": "step_i", "latex": "$i$", "meaning": "outer parametric sweep step index (e.g. bias field index)", "si_unit": "$1$"},
+    {"id": "k_idx_j", "latex": "$j$", "meaning": "inner parametric wavevector sample index along $\\mathbf{k}$-path", "si_unit": "$1$"},
+    {"id": "mode_m", "latex": "$m$", "meaning": "raw modal eigenindex at step $i$", "si_unit": "$1$"},
+    {"id": "mode_n", "latex": "$n$", "meaning": "raw modal eigenindex at step $i+1$", "si_unit": "$1$"},
+    {"id": "site_q", "latex": "$q$", "meaning": "discrete active magnetic site index (FDM cell or FEM node)", "si_unit": "$1$"},
+    {"id": "site_set", "latex": "$\\mathcal{Q}$", "meaning": "ordered index set of active magnetic sites on a fixed mesh/grid", "si_unit": "$1$"},
+    {"id": "position_rq", "latex": "$\\mathbf{r}_q$", "meaning": "Cartesian spatial coordinate of active magnetic site $q$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "time_t", "latex": "$t$", "meaning": "physical time", "si_unit": "$\\mathrm{s}$"},
+    {"id": "total_m", "latex": "$\\mathbf{m}^{(i)}(\\mathbf{r}_q, t)$", "meaning": "total unit magnetization vector at parameter step $i$", "si_unit": "$1$"},
+    {"id": "eq_m_i", "latex": "$\\mathbf{m}_0^{(i)}(\\mathbf{r}_q)$", "meaning": "unit equilibrium magnetization vector at parameter step $i$", "si_unit": "$1$"},
+    {"id": "eq_m_next", "latex": "$\\mathbf{m}_0^{(i+1)}(\\mathbf{r}_q)$", "meaning": "unit equilibrium magnetization vector at parameter step $i+1$", "si_unit": "$1$"},
+    {"id": "dm_m_i", "latex": "$\\delta\\mathbf{m}_m^{(i)}(\\mathbf{r}_q)$", "meaning": "complex linearized modal eigenvector for mode $m$ at step $i$", "si_unit": "$1$"},
+    {"id": "dm_n_next", "latex": "$\\delta\\mathbf{m}_n^{(i+1)}(\\mathbf{r}_q)$", "meaning": "complex linearized modal eigenvector for mode $n$ at step $i+1$", "si_unit": "$1$"},
+    {"id": "imag_i", "latex": "$\\mathrm{i}$", "meaning": "imaginary unit satisfying $\\mathrm{i}^2 = -1$", "si_unit": "$1$"},
+    {"id": "omega_m", "latex": "$\\omega_m^{(i)}$", "meaning": "modal angular eigenfrequency of mode $m$ at step $i$", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "freq_m", "latex": "$f_m^{(i)}$", "meaning": "physical modal eigenfrequency of mode $m$ at step $i$", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "freq_n", "latex": "$f_n^{(i+1)}$", "meaning": "physical modal eigenfrequency of mode $n$ at step $i+1$", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "B_ext", "latex": "$\\mathbf{B}_{\\mathrm{ext}}$", "meaning": "external magnetic flux density (authoring/display quantity)", "si_unit": "$\\mathrm{T}$"},
+    {"id": "H_ext", "latex": "$\\mathbf{H}_{\\mathrm{ext}}$", "meaning": "external magnetic field strength (canonical solver SI quantity)", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "mu_0", "latex": "$\\mu_0$", "meaning": "vacuum magnetic permeability $4\\pi \\times 10^{-7}$", "si_unit": "$\\mathrm{H\\,m^{-1}}$"},
+    {"id": "k_vec", "latex": "$\\mathbf{k}$", "meaning": "Bloch/Floquet spin-wave wavevector", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "rot_axis_v", "latex": "$\\mathbf{v}_i(\\mathbf{r}_q)$", "meaning": "local cross-product rotation vector $\\mathbf{m}_0^{(i)} \\times \\mathbf{m}_0^{(i+1)}$", "si_unit": "$1$"},
+    {"id": "rot_axis_comp", "latex": "$v_{i,x}(\\mathbf{r}_q), v_{i,y}(\\mathbf{r}_q), v_{i,z}(\\mathbf{r}_q)$", "meaning": "Cartesian components of $\\mathbf{v}_i(\\mathbf{r}_q)$", "si_unit": "$1$"},
+    {"id": "skew_v", "latex": "$[\\mathbf{v}_i(\\mathbf{r}_q)]_\\times$", "meaning": "$3 \\times 3$ skew-symmetric cross-product operator for $\\mathbf{v}_i(\\mathbf{r}_q)$", "si_unit": "$1$"},
+    {"id": "cos_c", "latex": "$c_i(\\mathbf{r}_q)$", "meaning": "local equilibrium alignment cosine $\\mathbf{m}_0^{(i)} \\cdot \\mathbf{m}_0^{(i+1)}$", "si_unit": "$1$"},
+    {"id": "ident_I", "latex": "$\\mathbf{I}$", "meaning": "$3 \\times 3$ real identity matrix", "si_unit": "$1$"},
+    {"id": "rot_R", "latex": "$R_i(\\mathbf{r}_q)$", "meaning": "minimal-rotation $\\mathrm{SO}(3)$ parallel-transport matrix at site $q$", "si_unit": "$1$"},
+    {"id": "eps_rot", "latex": "$\\varepsilon_{\\mathrm{rot}}$", "meaning": "antiparallel singularity guard threshold (default $10^{-6}$)", "si_unit": "$1$"},
+    {"id": "delta_m_max", "latex": "$\\Delta m_{\\max}(i \\to i+1)$", "meaning": "maximum Euclidean equilibrium change across active sites", "si_unit": "$1$"},
+    {"id": "c_min", "latex": "$c_{\\min}(i \\to i+1)$", "meaning": "minimum equilibrium alignment cosine across active sites", "si_unit": "$1$"},
+    {"id": "delta_m_switch", "latex": "$\\Delta m_{\\mathrm{switch}}$", "meaning": "discontinuous switching-boundary threshold (default $0.35$)", "si_unit": "$1$"},
+    {"id": "weight_wq", "latex": "$w_q$", "meaning": "positive discrete magnetic volume or mass weight at site $q$", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "overlap_Omn", "latex": "$O_{mn}(i \\to i+1)$", "meaning": "normalized mass-weighted phase-invariant parallel-transported overlap", "si_unit": "$1$"},
+    {"id": "overlap_floor", "latex": "$O_{\\mathrm{floor}}$", "meaning": "minimum acceptable squared modal overlap for parametric branch linking (default $0.55$)", "si_unit": "$1$"},
+    {"id": "freq_window", "latex": "$\\Delta f_{\\mathrm{win}}$", "meaning": "optional maximum eigenfrequency jump window (`frequency_window_hz`)", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "mode_counts", "latex": "$M_i, M_{i+1}$", "meaning": "counts of raw eigenmodes at steps $i$ and $i+1$", "si_unit": "$1$"},
+    {"id": "max_match_size", "latex": "$r$", "meaning": "maximum-cardinality rectangular matching size $\\min(M_i, M_{i+1})$", "si_unit": "$1$"},
+    {"id": "cost_Cmn", "latex": "$C_{mn}(i \\to i+1)$", "meaning": "bipartite assignment cost entry for mode pair $(m, n)$", "si_unit": "$1$"},
+    {"id": "cost_block", "latex": "$C_{\\mathrm{block}}$", "meaning": "sentinel rejection cost $r + 1 > r$ for disallowed mode pairs", "si_unit": "$1$"},
+    {"id": "matchings_M", "latex": "$\\mathcal{M}_{i,i+1}$", "meaning": "set of maximum-cardinality one-to-one matchings of size $r = \\min(M_i, M_{i+1})$", "si_unit": "$1$"},
+    {"id": "pi_full_star", "latex": "$\\pi_{\\mathrm{full}}^*$", "meaning": "optimal maximum-cardinality Kuhn–Munkres assignment prior to blocked-edge pruning", "si_unit": "$1$"},
+    {"id": "pi_star", "latex": "$\\pi^*$", "meaning": "pruned optimal bipartite mode assignment retaining only allowed pairs", "si_unit": "$1$"},
+    {"id": "graph_G", "latex": "$G$", "meaning": "2D parametric grid adjacency graph $(V, E)$ excluding switching cuts", "si_unit": "$1$"},
+    {"id": "edge_e", "latex": "$e$", "meaning": "undirected adjacency edge $(u, v)$ in the 2D parametric graph $G$", "si_unit": "$1$"},
+    {"id": "edge_score_s", "latex": "$s(e)$", "meaning": "edge minimum-overlap confidence score for edge $e$", "si_unit": "$1$"},
+    {"id": "forest_set", "latex": "$\\mathcal{T}(G)$", "meaning": "set of spanning forests over connected components of $G$", "si_unit": "$1$"},
+    {"id": "mcst_Tstar", "latex": "$T^*$", "meaning": "Maximum-Confidence Spanning Forest for global 2D sheet labeling", "si_unit": "$1$"},
+    {"id": "plaquette", "latex": "$\\square_{i,j}$", "meaning": "intact $2 \\times 2$ elementary plaquette at grid indices $(i, j)$", "si_unit": "$1$"},
+    {"id": "holonomy_Pi", "latex": "$\\Pi_{\\square_{i,j}}$", "meaning": "composed closed-loop permutation around plaquette $\\square_{i,j}$", "si_unit": "$1$"},
+    {"id": "holonomy_h", "latex": "$h(\\square_{i,j})$", "meaning": "binary plaquette holonomy indicator ($1$ if $\\Pi_{\\square_{i,j}} \\ne \\mathrm{id}$)", "si_unit": "$1$"}
+  ],
+  "equations": [
+    {
+      "id": "eq-equilibrium-tangent-decomposition",
+      "symbols": ["step_i", "mode_m", "site_q", "position_rq", "time_t", "total_m", "eq_m_i", "dm_m_i", "imag_i", "omega_m"],
+      "sources": ["planned-parametric-tracking", "runner-track-branches"]
+    },
+    {
+      "id": "eq-field-unit-conversion",
+      "symbols": ["H_ext", "B_ext", "mu_0", "omega_m", "freq_m"],
+      "sources": ["planned-study-pipeline-v3", "ir-bias-field-sweep", "py-bias-field-sweep"]
+    },
+    {
+      "id": "eq-minimal-rotation-parallel-transport",
+      "symbols": ["step_i", "position_rq", "eq_m_i", "eq_m_next", "rot_axis_v", "cos_c", "ident_I", "skew_v", "rot_R", "eps_rot"],
+      "sources": ["planned-parametric-tracking", "runner-eigen-sweep-seed"]
+    },
+    {
+      "id": "eq-skew-symmetric-matrix",
+      "symbols": ["step_i", "position_rq", "skew_v", "rot_axis_comp"],
+      "sources": ["planned-parametric-tracking"]
+    },
+    {
+      "id": "eq-switching-boundary-criterion",
+      "symbols": ["step_i", "site_q", "site_set", "position_rq", "eq_m_i", "eq_m_next", "delta_m_max", "c_min"],
+      "sources": ["planned-parametric-tracking", "planned-sweep-invalidation"]
+    },
+    {
+      "id": "eq-switching-boundary-trigger",
+      "symbols": ["delta_m_max", "delta_m_switch", "c_min", "eps_rot"],
+      "sources": ["planned-parametric-tracking", "planned-sweep-invalidation"]
+    },
+    {
+      "id": "eq-transported-modal-overlap",
+      "symbols": ["step_i", "mode_m", "mode_n", "site_q", "site_set", "position_rq", "weight_wq", "rot_R", "dm_m_i", "dm_n_next", "overlap_Omn"],
+      "sources": ["planned-parametric-tracking", "runner-mass-overlap", "runner-consistent-p1-mass"]
+    },
+    {
+      "id": "eq-hungarian-branch-assignment",
+      "symbols": ["step_i", "mode_m", "mode_n", "overlap_Omn", "overlap_floor", "freq_window", "freq_m", "freq_n", "mode_counts", "max_match_size", "cost_Cmn", "cost_block", "matchings_M", "pi_full_star", "pi_star"],
+      "sources": ["planned-parametric-tracking", "runner-track-branches", "ir-mode-tracking", "py-mode-tracking"]
+    },
+    {
+      "id": "eq-2d-mcst-sheet-labeling",
+      "symbols": ["edge_e", "edge_score_s", "pi_star", "overlap_Omn", "graph_G", "forest_set", "mcst_Tstar", "k_vec"],
+      "sources": ["planned-parametric-tracking", "planned-study-pipeline-v3"]
+    },
+    {
+      "id": "eq-plaquette-holonomy-diagnostic",
+      "symbols": ["step_i", "k_idx_j", "plaquette", "holonomy_Pi", "holonomy_h", "pi_star"],
+      "sources": ["planned-parametric-tracking", "planned-sweep-invalidation"]
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "study.sweep.name",
+        "type": "str",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "non-empty `[a-zA-Z0-9_-]+`, unique within document",
+        "meaning": "stable identifier for loop node and provenance",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].id"
+      },
+      {
+        "python": "study.sweep.axes",
+        "type": "Sequence[SweepAxis]",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "non-empty sequence of `SweepAxis` with unique `name`",
+        "meaning": "ordered symbolic parametric sweep axes",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].axes[]"
+      },
+      {
+        "python": "study.sweep.combinator",
+        "type": "str",
+        "default": "\"product\"",
+        "si_unit": "$1$",
+        "validation": "one of `\"product\"`, `\"zip\"`; `\"zip\"` requires equal axis lengths",
+        "meaning": "multi-axis case combination rule",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].combinator"
+      },
+      {
+        "python": "study.sweep.state_policy",
+        "type": "str",
+        "default": "\"independent\"",
+        "si_unit": "$1$",
+        "validation": "one of `\"independent\"`, `\"continuation\"`, `\"pipelined_continuation\"`",
+        "meaning": "inter-case causal state policy and legal parallelism",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].state_policy.kind"
+      },
+      {
+        "python": "study.sweep.field_retention",
+        "type": "FieldRetention",
+        "default": "FieldRetention(policy=\"all\")",
+        "si_unit": "$1$",
+        "validation": "valid `FieldRetention` policy instance",
+        "meaning": "3D eigenmode and equilibrium chunk retention policy",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].field_retention"
+      },
+      {
+        "python": "fm.linspace",
+        "type": "Callable[[float, float, int], tuple[float, ...]]",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "finite `start`, `stop` and integer `count >= 1`",
+        "meaning": "evenly spaced axis sample generator (planned M1 helper lowered into `SweepAxis.generator`)",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].axes[].generator"
+      },
+      {
+        "python": "fm.SweepAxis.name",
+        "type": "str",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "valid Python identifier unique in enclosing sweep scope",
+        "meaning": "symbolic axis name exposed on context handle `sw.<name>`",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].axes[].name"
+      },
+      {
+        "python": "fm.SweepAxis.values",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "$\\mathrm{A\\,m^{-1}}$",
+        "validation": "non-empty finite numeric sequence converted to canonical SI using `unit` ($\\mathrm{A\\,m^{-1}}$ default for field axes; general axes follow their `unit` SI conversion)",
+        "meaning": "parametric axis sample coordinates normalized to the canonical SI unit of `unit`",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].axes[].values_si"
+      },
+      {
+        "python": "fm.SweepAxis.unit",
+        "type": "str",
+        "default": "\"A/m\"",
+        "si_unit": "$1$",
+        "validation": "recognized SI or display unit (`\"A/m\"`, `\"T\"`, `\"mT\"`, `\"rad/m\"`, `\"Hz\"`, `\"rad\"`, `\"deg\"`, `\"m\"`, `\"1\"`)",
+        "meaning": "authoring/display unit normalized to canonical SI",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].axes[].display_unit"
+      },
+      {
+        "python": "fm.FieldRetention.policy",
+        "type": "str",
+        "default": "\"all\"",
+        "si_unit": "$1$",
+        "validation": "one of `\"all\"`, `\"top_modes\"`, `\"stride\"`, `\"spectrum_only\"`",
+        "meaning": "selector for 3D modal eigenvector persistence",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].field_retention.policy"
+      },
+      {
+        "python": "fm.FieldRetention.top_k",
+        "type": "int | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "required integer `>= 1` iff `policy == \"top_modes\"`, else `None`",
+        "meaning": "number of retained modes per `(case_idx, k_idx)`",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].field_retention.top_k"
+      },
+      {
+        "python": "fm.FieldRetention.stride",
+        "type": "int | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "required integer `>= 1` iff `policy == \"stride\"`, else `None`",
+        "meaning": "outer-axis sampling stride (endpoints always kept)",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].field_retention.stride"
+      },
+      {
+        "python": "fm.FieldRetention.store_equilibrium_m",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "boolean",
+        "meaning": "whether per-case 3D equilibrium magnetization is persisted",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].field_retention.store_equilibrium_m"
+      },
+      {
+        "python": "fm.ModeTracking.method",
+        "type": "str",
+        "default": "\"overlap_hungarian\"",
+        "si_unit": "$1$",
+        "validation": "one of `\"overlap_hungarian\"`, `\"overlap_greedy\"`",
+        "meaning": "bipartite branch assignment algorithm",
+        "backend_support": "FDM/FEM CPU/GPU (planned for field transport)",
+        "problem_ir": "study.stages[].mode_tracking.method"
+      },
+      {
+        "python": "fm.ModeTracking.track_axes",
+        "type": "tuple[str, ...]",
+        "default": "(\"k\",)",
+        "si_unit": "$1$",
+        "validation": "non-empty tuple of declared sweep axis names and/or `\"k\"`",
+        "meaning": "axes included in 1D/2D branch and sheet tracking",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study.stages[].mode_tracking.track_axes"
+      },
+      {
+        "python": "fm.ModeTracking.overlap_floor",
+        "type": "float",
+        "default": "`0.55` (parametric) / `0.50` (legacy `k`-only)",
+        "si_unit": "$1$",
+        "validation": "finite float in `[0.0, 1.0]`",
+        "meaning": "minimum squared transported overlap $O_{\\mathrm{floor}}$ for parametric tracking (legacy standalone `k`-only retains unsquared `0.50` default)",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study.stages[].mode_tracking.overlap_floor"
+      },
+      {
+        "python": "fm.ModeTracking.switching_threshold",
+        "type": "float",
+        "default": "0.35",
+        "si_unit": "$1$",
+        "validation": "finite float in `(0.0, 2.0]`",
+        "meaning": "maximum pointwise jump $\\Delta m_{\\mathrm{switch}}$ before emitting `SwitchingBoundary`",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study.stages[].mode_tracking.switching_threshold"
+      },
+      {
+        "python": "fm.ModeTracking.antiparallel_eps",
+        "type": "float",
+        "default": "1e-6",
+        "si_unit": "$1$",
+        "validation": "finite float in `(0.0, 1e-2]`",
+        "meaning": "antiparallel cosine guard $\\varepsilon_{\\mathrm{rot}}$ preventing Rodrigues singularity",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study.stages[].mode_tracking.antiparallel_eps"
+      },
+      {
+        "python": "fm.ModeTracking.frequency_window_hz",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "`None` or finite positive float `> 0`",
+        "meaning": "optional hard frequency jump cap $\\Delta f_{\\mathrm{win}}$",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study.stages[].mode_tracking.frequency_window_hz"
+      },
+      {
+        "python": "fm.ModeTracking.max_branch_gap",
+        "type": "int",
+        "default": "1",
+        "si_unit": "$1$",
+        "validation": "integer `>= 0`",
+        "meaning": "maximum skipped step gap along a continuous branch",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study.stages[].mode_tracking.max_branch_gap"
+      },
+      {
+        "python": "fm.ModeTracking.plaquette_holonomy_check",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "boolean",
+        "meaning": "enable $2 \\times 2$ plaquette holonomy diagnostics on 2D $(B, \\mathbf{k})$ grids",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study.stages[].mode_tracking.plaquette_holonomy_check"
+      }
+    ]
+  }
+}

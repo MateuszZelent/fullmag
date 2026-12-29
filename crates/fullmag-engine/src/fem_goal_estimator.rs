@@ -225,6 +225,7 @@ mod tests {
 
     fn two_tet_mesh() -> (MeshTopology, FaceTopology) {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "two_tet".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

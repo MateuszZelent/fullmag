@@ -1,6 +1,6 @@
 # FullMagValid — zdalny runner na stacji roboczej zespołu
 
-Ten zestaw pozwala podłączyć dowolną stację roboczą z sieci uczelnianej (`150.254.0.0/16`) do centralnego Hubu **FullMagValid** (`https://valid.fullmag.mzelent.pl:8443`) bez uruchamiania lokalnego portalu i bez dostępu sieciowego do bazy SQLite.
+Ten zestaw pozwala podłączyć dowolną stację roboczą z sieci uczelnianej (`<CAMPUS_CIDR>`) do centralnego Hubu **FullMagValid** (`https://valid.fullmag.mzelent.pl:8443`) bez uruchamiania lokalnego portalu i bez dostępu sieciowego do bazy SQLite.
 
 ## Podłączenie nowej stacji w 3 krokach
 
@@ -50,6 +50,8 @@ Nakładka `compose.mumax3-gpu.yaml` przekazuje GPU NVIDIA do `runner-solver`, mo
 ### Provisioner checkoutów (`systemd --user`)
 
 Aby utrzymać lokalnego agenta `fullmag-provisioner` z automatycznym restartem po restarcie WSL/Linux, uruchom `testlab/deploy/remote-runner/start-provisioner.mjs` jako usługę `systemd --user` z `Restart=always`. Ustaw również `FMV_NODE_ID` w `testlab/deploy/remote-runner/.env` na nazwę hosta stacji roboczej (np. wynik `hostname`), aby kontenery `runner-solver` i `runner-ui` zgłaszały ten sam `node_id` co hostowy provisioner zamiast losowego ID kontenera Docker.
+
+Gdy żaden backend slotu nie działa, provisioner czyta listę zbudowanych pakietów w krótkim kontenerze pomocniczym `fullmagvalid-inventory-scan-<uuid>`, a przycinanie magazynu wykonuje w `fullmagvalid-store-collect-<uuid>`. Oba mają etykietę `com.fullmag.valid-provisioner.helper`. Po przekroczeniu czasu provisioner usuwa własny kontener, odkłada następny skan (od 2 do 30 minut) i co minutę sprząta swoje kontenery, które nigdy nie wystartowały. Innych kontenerów nie usuwa. Zmiany w kodzie provisionera działają dopiero po restarcie usługi.
 
 ## Bezpieczeństwo i odwoływanie dostępu
 

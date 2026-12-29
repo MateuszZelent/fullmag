@@ -17,14 +17,12 @@ source_of_truth: "FDM schema and planner tests"
 (fdm-boundary-correction-problem-statement)=
 ## Physical problem
 
-`FDM` records a requested Cartesian cut-cell tier: `none`, `volume`, or `full`. It is an FDM discretization hint, not FEM surface meshing, and does not permit an implicit fallback to `none`.
+`FDM` records the requested treatment of cells intersected by a boundary. The options are `none`, `volume`, and `full`. The planner rejects unsupported requests and does not silently select `none`.
 
 (fdm-boundary-correction-governing-equations)=
 ## Governing equations
 
-The following occupancy-weighted energy is a conceptual quadrature model used to explain the
-meaning of a volume fraction. It is **not** an implementation-backed formula from the cited
-`FDM` schema or planner tests; those sources only validate, lower, and plan boundary hints.
+A cell cut by the magnetic boundary contains a magnetic fraction $\phi_i$ of its volume. In a simple quadrature model, multiply the cell energy density $w_i$ by that occupied volume and sum over cells. The cited schema and planner tests establish the boundary options and their validation. They do not establish this expression as a backend kernel formula.
 
 ```{math}
 :label: eq-fdm-boundary-energy
@@ -111,7 +109,7 @@ Sweep cell size and correction tier, record IR/backend/precision and energy or t
 (fdm-boundary-correction-limitations)=
 ## Limitations
 
-No universal CPU/GPU parity or accuracy order is established. The displayed energy equation is conceptual, not a transcription of a backend kernel. The missing finiteness guard for `boundary_delta_min` means callers must reject `NaN` themselves. The example applies all four FDM settings directly through `StudyBuilder.fdm(...)`.
+No general CPU/GPU agreement or order of accuracy has been established. The displayed energy is a conceptual model. Direct Python construction accepts `NaN` for `boundary_delta_min`, so callers must check finiteness before passing the value. The example sets the boundary options through `StudyBuilder.fdm(...)`.
 
 (fdm-boundary-correction-scientific-bibliography)=
 ## Scientific bibliography

@@ -26,6 +26,56 @@ fn require_same_gpu_identity(
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn verify_source_fem_physics(
+    carrier: &fullmag_ir::FemPlanIR,
+    resolved_source_fem: &fullmag_ir::FemPlanIR,
+    gpu_requested: bool,
+    gpu_device_ordinal: Option<i32>,
+) -> Result<(), RunError> {
+    let error = |message: &str| RunError {
+        message: message.into(),
+    };
+    let mut expected = crate::dispatch::normalized_fem_plan_for_runtime(carrier)?;
+    if resolved_source_fem.mesh != expected.mesh {
+        return Err(error(
+            "Floquet source orbit and current stage must use the same FEM mesh",
+        ));
+    }
+    // The plan belongs to this analysis stage. Its physics must match the
+    // separately authenticated orbit source across all regimes (2A, 2B, 2C,
+    // CPU and GPU); the device lane is checked independently through the
+    // source receipt and ordinal.
+    if gpu_requested {
+        expected = crate::native_fem::fem_plan_for_engine_session(
+            crate::dispatch::FemEngine::NativeGpu,
+            &expected,
+        )?;
+        if expected
+            .gpu_device_index
+            .is_some_and(|index| Some(index) != gpu_device_ordinal)
+        {
+            return Err(error(
+                "Floquet GPU request selected a different ordinal from its source orbit",
+            ));
+        }
+        expected.gpu_device_index = gpu_device_ordinal;
+    } else {
+        expected.mfem_device_string = Some("cpu".into());
+        expected.gpu_device_index = None;
+    }
+    expected.time_stage = resolved_source_fem.time_stage.clone();
+    expected
+        .initial_magnetization
+        .clone_from(&resolved_source_fem.initial_magnetization);
+    if resolved_source_fem != &expected {
+        return Err(error(
+            "Floquet stage and stored orbit have different resolved FEM physics",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub fn run_planned_floquet_stability(
     problem: &ProblemIR,
     plan: &ExecutionPlanIR,
@@ -138,47 +188,7 @@ pub fn run_planned_floquet_stability(
         resolved_source_fem.gpu_device_index = Some(ordinal);
     }
     let dc = source.parameters.regime == fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator;
-    {
-        let mut expected = crate::dispatch::normalized_fem_plan_for_runtime(carrier)?;
-        if source.fem.mesh != expected.mesh {
-            return Err(error(
-                "Floquet source orbit and current stage must use the same FEM mesh".into(),
-            ));
-        }
-        if dc || gpu_requested {
-            // The plan belongs to this analysis stage. Its physics must match
-            // the separately authenticated orbit source; the device lane is
-            // checked independently through the source receipt and ordinal.
-            if gpu_requested {
-                expected = crate::native_fem::fem_plan_for_engine_session(
-                    crate::dispatch::FemEngine::NativeGpu,
-                    &expected,
-                )?;
-                if expected
-                    .gpu_device_index
-                    .is_some_and(|index| Some(index) != gpu_device_ordinal)
-                {
-                    return Err(error(
-                        "Floquet GPU request selected a different ordinal from its source orbit"
-                            .into(),
-                    ));
-                }
-                expected.gpu_device_index = gpu_device_ordinal;
-            } else {
-                expected.mfem_device_string = Some("cpu".into());
-                expected.gpu_device_index = None;
-            }
-            expected.time_stage = source.fem.time_stage.clone();
-            expected
-                .initial_magnetization
-                .clone_from(&source.fem.initial_magnetization);
-            if resolved_source_fem != expected {
-                return Err(error(
-                    "Floquet stage and stored orbit have different resolved FEM physics".into(),
-                ));
-            }
-        }
-    }
+    verify_source_fem_physics(carrier, &resolved_source_fem, gpu_requested, gpu_device_ordinal)?;
     let has_periodic_metadata = !source.fem.mesh.periodic_boundary_pairs.is_empty()
         || !source.fem.mesh.periodic_node_pairs.is_empty();
     let driven = source.parameters.regime == fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc;
@@ -672,4 +682,31 @@ pub fn run_planned_floquet_stability(
     Err(RunError {
         message: "floquet_stability requires a native FEM build with SLEPc".into(),
     })
+}
+
+#[cfg(all(test, any(feature = "fem-gpu", feature = "fem-native")))]
+mod tests {
+    use super::verify_source_fem_physics;
+
+    #[test]
+    fn cpu_driven_and_conservative_floquet_reject_mismatched_source_fem_physics() {
+        let carrier = crate::native_fem::make_test_plan();
+        let mut source = crate::dispatch::normalized_fem_plan_for_runtime(&carrier).unwrap();
+        source.mfem_device_string = Some("cpu".into());
+        source.gpu_device_index = None;
+        verify_source_fem_physics(&carrier, &source, false, None)
+            .expect("matching CPU FEM physics must pass verification");
+
+        let mut altered_field = source.clone();
+        altered_field.external_field = Some([10.0, 20.0, 30.0]);
+        let err = verify_source_fem_physics(&carrier, &altered_field, false, None)
+            .expect_err("CPU Floquet must reject altered external_field in stored orbit");
+        assert!(err.message.contains("different resolved FEM physics"));
+
+        let mut altered_damping = source;
+        altered_damping.material.damping = 0.05;
+        let err = verify_source_fem_physics(&carrier, &altered_damping, false, None)
+            .expect_err("CPU Floquet must reject altered damping in stored orbit");
+        assert!(err.message.contains("different resolved FEM physics"));
+    }
 }

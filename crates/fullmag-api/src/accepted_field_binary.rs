@@ -8,7 +8,9 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub(crate) const ACCEPTED_FIELD_BINARY_SCHEMA: &str = "fullmag.accepted_field.f64le.v1";
-const MAX_VALUES_PER_CHUNK: usize = 65_536;
+/// Values in one CAS object (8 MiB). Every object costs two files, so small
+/// chunks flood the disk. Readers accept any smaller chunk of older runs.
+pub(crate) const MAX_VALUES_PER_CHUNK: usize = 1 << 20;
 const BYTES_PER_VALUE: usize = std::mem::size_of::<f64>();
 /// Decoded, digest-verified field values kept for repeated reads (field vector,
 /// meta, slices of one accepted field). Keyed by the verified values digest,

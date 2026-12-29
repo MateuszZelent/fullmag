@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useRef,
   useState,
 } from "react";
 import {
@@ -36,6 +37,7 @@ import { useKernel } from "../KernelContext";
 import { remoteBackends } from "../remote/remoteBackends";
 import { analyzeSessionTabs } from "./analyzeSessionTabs";
 import { createProblemWithPendingFormGuard } from "./createProblemWithPendingFormGuard";
+import { homeView } from "./homeView";
 import { markPendingTabSessionReplacement } from "./tabRoutes";
 import { sessionRequestScopeKey } from "../resources/sessionResourceIdentity";
 import {
@@ -45,7 +47,7 @@ import {
 import { requestDomainSetupNavigation } from "./domainSetupNavigation";
 import { useOutputStorageDefaults } from "../resources/useOutputStorageDefaults";
 import { tauriInvoke } from "../persistence/ProjectDocumentController";
-import { createProjectAuthoringSessionBinding } from "../persistence/ProjectAuthoringSessionBinding";
+import { createProjectForSession } from "../persistence/ProjectAuthoringSessionBinding";
 import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
 import {
   useOptionalCanUseLocalDesktopFs,
@@ -88,6 +90,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/shared/ui/Dialog";
+import { GridSample } from "@/shared/domain/mesh/GridSample";
 import { Input } from "@/shared/ui/Input";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import {
@@ -113,10 +116,45 @@ export interface NewProblemRequest {
   readonly open: boolean;
 }
 
+let pendingNewProblemRequest: { readonly backend?: NewProblemBackend } | null = null;
+const pendingNewProblemListeners = new Set<() => void>();
+
+/**
+ * Opens the local New Simulation dialog even if triggered while transitioning
+ * away from a remote tab whose local `AppMenuBar` is about to remount.
+ */
+export function requestNewProblemDialog(backend?: NewProblemBackend): void {
+  pendingNewProblemRequest = { backend };
+  for (const listener of pendingNewProblemListeners) listener();
+}
+
+export function resetNewProblemDialogRequestForTests(): void {
+  pendingNewProblemRequest = null;
+}
+
 export function useNewProblemRequest(): readonly [NewProblemRequest, (open: boolean) => void] {
   const kernel = useKernel();
-  const [request, setRequest] = useState<NewProblemRequest>({ key: 0, open: false });
+  const [request, setRequest] = useState<NewProblemRequest>(() => {
+    if (pendingNewProblemRequest !== null) {
+      const pending = pendingNewProblemRequest;
+      pendingNewProblemRequest = null;
+      return { backend: pending.backend, key: 1, open: true };
+    }
+    return { key: 0, open: false };
+  });
   useEffect(() => {
+    const consumePending = () => {
+      if (pendingNewProblemRequest === null) return;
+      const pending = pendingNewProblemRequest;
+      pendingNewProblemRequest = null;
+      setRequest((current) => ({
+        backend: pending.backend,
+        key: current.key + 1,
+        open: true,
+      }));
+    };
+    pendingNewProblemListeners.add(consumePending);
+    consumePending();
     const unsubscribe = kernel.bus.on("workspace:new-problem-requested", ({ solver }) => {
       setRequest((current) => ({
         backend: solver === "FEM" ? "fem" : solver === "FDM" ? "fdm" : undefined,
@@ -125,6 +163,7 @@ export function useNewProblemRequest(): readonly [NewProblemRequest, (open: bool
       }));
     });
     return () => {
+      pendingNewProblemListeners.delete(consumePending);
       unsubscribe();
     };
   }, [kernel.bus]);
@@ -416,6 +455,14 @@ export function NewProblemDialog({
     tempError && (tempParent.trim() || tempTouched),
   );
 
+  // Validation can reveal a hidden field. Only a user action should collapse
+  // the disclosure again, including while the first valid character is typed.
+  const storagePanel = useRef<HTMLDetailsElement>(null);
+  const revealStorage = outputInvalid || tempInvalid || !!folderError || !formatAvailable || defaults.status === "error";
+  useEffect(() => {
+    if (open && revealStorage) storagePanel.current?.setAttribute("open", "");
+  }, [open, revealStorage]);
+
   const update = <K extends keyof OutputStorageDefaultsRequest>(
     key: K,
     value: OutputStorageDefaultsRequest[K],
@@ -440,6 +487,8 @@ export function NewProblemDialog({
     if (action.kind === "focus-field" && typeof document !== "undefined") {
       const target = document.getElementById(action.fieldId);
       if (target && "focus" in target && typeof target.focus === "function") {
+        const storage = target.closest?.<HTMLDetailsElement>("details.fm-new-problem__storage");
+        if (storage) storage.open = true;
         target.focus();
       }
     }
@@ -562,8 +611,12 @@ export function NewProblemDialog({
       // Leave any active standalone Analyze tab in the tab strip while moving
       // focus to the newly created live simulation tab.
       analyzeSessionTabs.deactivate();
+      const isLocalWorkspace = remoteBackends.getSnapshot().activeRemoteId === null;
+      if (isLocalWorkspace) {
+        homeView.close();
+      }
       const response = outcome.response;
-      if (replaceCurrent && remoteBackends.getSnapshot().activeRemoteId === null) {
+      if (replaceCurrent && isLocalWorkspace) {
         markPendingTabSessionReplacement(targetSessionId, response.session_id);
       }
       if (typeof kernel.api.setActiveSessionId === "function") {
@@ -589,17 +642,11 @@ export function NewProblemDialog({
         warnings.push("Review your preserved Inspector changes before continuing.");
       } else if (kernel.projectDocument) {
         try {
-          const project = await kernel.projectDocument.create(name.trim());
-          const binding = createProjectAuthoringSessionBinding(
+          await createProjectForSession(
+            kernel.projectDocument,
             kernel.api,
-            project.project_id,
+            name.trim(),
             response.session_id,
-          );
-          kernel.projectDocument.bindAuthoringSession(binding);
-          const sceneDocument = await binding.readSceneDocument();
-          await kernel.projectDocument.synchronizeAuthoring(
-            sceneDocument,
-            binding.verifyCurrent,
           );
         } catch (cause) {
           warnings.push(`The project document could not be prepared: ${message(cause)}`);
@@ -721,6 +768,7 @@ export function NewProblemDialog({
                     autoFocus
                     disabled={disabled}
                     id="fm-new-problem-name"
+                    placeholder="Name your study"
                     maxLength={128}
                     required
                     value={name}
@@ -743,10 +791,11 @@ export function NewProblemDialog({
                   <legend className="fm-new-problem__legend">Discretization</legend>
                   <SegmentedControl
                     aria-label="Discretization"
+                    className="fm-new-problem__methods"
                     disabled={disabled}
                     options={[
-                      { label: "FDM", value: "fdm" },
-                      { label: "FEM", value: "fem" },
+                      { label: "FDM", value: "fdm", leadingIcon: <GridSample fem={false} /> },
+                      { label: "FEM", value: "fem", leadingIcon: <GridSample fem /> },
                     ]}
                     value={backend}
                     onValueChange={(nextBackend) => {
@@ -966,177 +1015,180 @@ export function NewProblemDialog({
                   </p>
                 </fieldset>
               </section>
-              <section className="fm-new-problem__section" aria-label="Results storage">
-                <div className="fm-new-problem__section-heading">
-                  <FolderOpen size={15} aria-hidden="true" />
-                  <h3>Results storage</h3>
-                </div>
-                <PathField
-                  canBrowse={canBrowse}
-                  description="An absolute directory on the machine running Fullmag (for example /state/runs/projects)."
-                  disabled={disabled}
-                  error={outputError}
-                  id="fm-new-problem-output"
-                  invalid={outputInvalid}
-                  label="Results directory"
-                  value={settings.output_parent}
-                  onBlur={() => setOutputTouched(true)}
-                  onBrowse={() => void browse("output_parent")}
-                  onChange={(value) => {
-                    setOutputTouched(true);
-                    update("output_parent", value);
-                  }}
-                />
-                <div className="fm-new-problem__field">
-                  <div className="fm-new-problem__label-row">
-                    <label htmlFor="fm-new-problem-folder">Project folder</label>
-                    <Button
-                      disabled={disabled || folderOverride === null}
-                      size="sm"
-                      type="button"
-                      variant="ghost"
-                      onClick={() => setFolderOverride(null)}
-                    >
-                      Use suggested
-                    </Button>
+              <details ref={storagePanel} className="fm-new-problem__storage">
+                <summary>Output and storage</summary>
+                <section className="fm-new-problem__section" aria-label="Results storage">
+                  <div className="fm-new-problem__section-heading">
+                    <FolderOpen size={15} aria-hidden="true" />
+                    <h3>Results storage</h3>
                   </div>
-                  <Input
-                    aria-describedby={
-                      folderError
-                        ? "fm-new-problem-folder-error fm-new-problem-folder-hint"
-                        : "fm-new-problem-folder-hint"
-                    }
-                    aria-invalid={folderError ? "true" : "false"}
-                    aria-label="Project folder"
+                  <PathField
+                    canBrowse={canBrowse}
+                    description="An absolute directory on the machine running Fullmag (for example /state/runs/projects)."
                     disabled={disabled}
-                    id="fm-new-problem-folder"
-                    value={folder}
-                    onChange={(event) => setFolderOverride(event.target.value)}
+                    error={outputError}
+                    id="fm-new-problem-output"
+                    invalid={outputInvalid}
+                    label="Results directory"
+                    value={settings.output_parent}
+                    onBlur={() => setOutputTouched(true)}
+                    onBrowse={() => void browse("output_parent")}
+                    onChange={(value) => {
+                      setOutputTouched(true);
+                      update("output_parent", value);
+                    }}
                   />
-                  {folderError ? (
-                    <p
-                      className="fm-new-problem__field-error"
-                      id="fm-new-problem-folder-error"
-                    >
-                      {folderError}
+                  <div className="fm-new-problem__field">
+                    <div className="fm-new-problem__label-row">
+                      <label htmlFor="fm-new-problem-folder">Project folder</label>
+                      <Button
+                        disabled={disabled || folderOverride === null}
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                        onClick={() => setFolderOverride(null)}
+                      >
+                        Use suggested
+                      </Button>
+                    </div>
+                    <Input
+                      aria-describedby={
+                        folderError
+                          ? "fm-new-problem-folder-error fm-new-problem-folder-hint"
+                          : "fm-new-problem-folder-hint"
+                      }
+                      aria-invalid={folderError ? "true" : "false"}
+                      aria-label="Project folder"
+                      disabled={disabled}
+                      id="fm-new-problem-folder"
+                      value={folder}
+                      onChange={(event) => setFolderOverride(event.target.value)}
+                    />
+                    {folderError ? (
+                      <p
+                        className="fm-new-problem__field-error"
+                        id="fm-new-problem-folder-error"
+                      >
+                        {folderError}
+                      </p>
+                    ) : null}
+                    <p className="fm-new-problem__hint" id="fm-new-problem-folder-hint">
+                      The suggested name includes a timestamp.
                     </p>
-                  ) : null}
-                  <p className="fm-new-problem__hint" id="fm-new-problem-folder-hint">
-                    The suggested name includes a timestamp.
-                  </p>
-                </div>
-                <fieldset className="fm-new-problem__field fm-new-problem__fieldset">
-                  <legend className="fm-new-problem__legend">Field &amp; table data</legend>
-                  <SegmentedControl
-                    aria-label="Data format"
-                    disabled={disabled}
-                    options={[
-                      { label: "Zarr", value: "zarr" },
-                      { label: "HDF5", value: "hdf5", disabled: !hdf5Supported },
-                    ]}
-                    value={settings.data_format}
-                    onValueChange={(value) => update("data_format", value)}
-                  />
-                  <p className="fm-new-problem__hint">
-                    {settings.data_format === "zarr"
-                      ? "Chunked arrays, suited to large simulations and Python analysis."
-                      : "Field and table datasets stored in HDF5 files."}
-                  </p>
-                  {base?.hdf5_unavailable_reason ? (
-                    <p className="fm-new-problem__hint">{base.hdf5_unavailable_reason}</p>
-                  ) : !base && defaults.status === "error" ? (
+                  </div>
+                  <fieldset className="fm-new-problem__field fm-new-problem__fieldset">
+                    <legend className="fm-new-problem__legend">Field &amp; table data</legend>
+                    <SegmentedControl
+                      aria-label="Data format"
+                      disabled={disabled}
+                      options={[
+                        { label: "Zarr", value: "zarr" },
+                        { label: "HDF5", value: "hdf5", disabled: !hdf5Supported },
+                      ]}
+                      value={settings.data_format}
+                      onValueChange={(value) => update("data_format", value)}
+                    />
                     <p className="fm-new-problem__hint">
-                      HDF5 availability requires storage defaults to load; Zarr is ready.
+                      {settings.data_format === "zarr"
+                        ? "Chunked arrays, suited to large simulations and Python analysis."
+                        : "Field and table datasets stored in HDF5 files."}
+                    </p>
+                    {base?.hdf5_unavailable_reason ? (
+                      <p className="fm-new-problem__hint">{base.hdf5_unavailable_reason}</p>
+                    ) : !base && defaults.status === "error" ? (
+                      <p className="fm-new-problem__hint">
+                        HDF5 availability requires storage defaults to load; Zarr is ready.
+                      </p>
+                    ) : null}
+                  </fieldset>
+                </section>
+                <section className="fm-new-problem__section" aria-label="Temporary storage">
+                  <PathField
+                    canBrowse={canBrowse}
+                    description="Each run uses its own folder inside this directory."
+                    disabled={disabled}
+                    error={tempError}
+                    id="fm-new-problem-temp"
+                    invalid={tempInvalid}
+                    label="Temporary directory"
+                    value={tempParent}
+                    onBlur={() => setTempTouched(true)}
+                    onBrowse={() => void browse("temp_parent")}
+                    onChange={(value) => {
+                      setTempTouched(true);
+                      update("temp_parent", value);
+                    }}
+                  />
+                  <details className="fm-new-problem__advanced">
+                    <summary>Cleanup &amp; existing results</summary>
+                    <div className="fm-new-problem__advanced-fields">
+                      <label
+                        className="fm-new-problem__field"
+                        htmlFor="fm-new-problem-cleanup"
+                      >
+                        <span>Remove temporary files</span>
+                        <Select
+                          disabled={disabled}
+                          value={settings.cleanup}
+                          onValueChange={(value) =>
+                            update(
+                              "cleanup",
+                              value as OutputStorageDefaultsRequest["cleanup"],
+                            )
+                          }
+                        >
+                          <SelectTrigger id="fm-new-problem-cleanup">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="on_success">After successful runs</SelectItem>
+                            <SelectItem value="always">After every run</SelectItem>
+                            <SelectItem value="never">Keep temporary files</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </label>
+                      <label
+                        className="fm-new-problem__field"
+                        htmlFor="fm-new-problem-existing"
+                      >
+                        <span>If a destination already exists</span>
+                        <Select
+                          disabled={disabled}
+                          value={settings.existing_output}
+                          onValueChange={(value) =>
+                            update(
+                              "existing_output",
+                              value as OutputStorageDefaultsRequest["existing_output"],
+                            )
+                          }
+                        >
+                          <SelectTrigger id="fm-new-problem-existing">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="timestamp">Add a unique suffix</SelectItem>
+                            <SelectItem value="error">Stop if destination exists</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </label>
+                    </div>
+                  </details>
+                  <label className="fm-new-problem__check">
+                    <Checkbox
+                      checked={remember}
+                      disabled={disabled}
+                      onChange={(event) => setRemember(event.target.checked)}
+                    />
+                    <span>Use these storage settings for new simulations</span>
+                  </label>
+                  {defaults.status === "error" && remember ? (
+                    <p className="fm-new-problem__hint">
+                      Workspace defaults are currently unavailable; creation still proceeds
+                      even if saving defaults fails.
                     </p>
                   ) : null}
-                </fieldset>
-              </section>
-              <section className="fm-new-problem__section" aria-label="Temporary storage">
-                <PathField
-                  canBrowse={canBrowse}
-                  description="Each run uses its own folder inside this directory."
-                  disabled={disabled}
-                  error={tempError}
-                  id="fm-new-problem-temp"
-                  invalid={tempInvalid}
-                  label="Temporary directory"
-                  value={tempParent}
-                  onBlur={() => setTempTouched(true)}
-                  onBrowse={() => void browse("temp_parent")}
-                  onChange={(value) => {
-                    setTempTouched(true);
-                    update("temp_parent", value);
-                  }}
-                />
-                <details className="fm-new-problem__advanced">
-                  <summary>Cleanup &amp; existing results</summary>
-                  <div className="fm-new-problem__advanced-fields">
-                    <label
-                      className="fm-new-problem__field"
-                      htmlFor="fm-new-problem-cleanup"
-                    >
-                      <span>Remove temporary files</span>
-                      <Select
-                        disabled={disabled}
-                        value={settings.cleanup}
-                        onValueChange={(value) =>
-                          update(
-                            "cleanup",
-                            value as OutputStorageDefaultsRequest["cleanup"],
-                          )
-                        }
-                      >
-                        <SelectTrigger id="fm-new-problem-cleanup">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="on_success">After successful runs</SelectItem>
-                          <SelectItem value="always">After every run</SelectItem>
-                          <SelectItem value="never">Keep temporary files</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </label>
-                    <label
-                      className="fm-new-problem__field"
-                      htmlFor="fm-new-problem-existing"
-                    >
-                      <span>If a destination already exists</span>
-                      <Select
-                        disabled={disabled}
-                        value={settings.existing_output}
-                        onValueChange={(value) =>
-                          update(
-                            "existing_output",
-                            value as OutputStorageDefaultsRequest["existing_output"],
-                          )
-                        }
-                      >
-                        <SelectTrigger id="fm-new-problem-existing">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="timestamp">Add a unique suffix</SelectItem>
-                          <SelectItem value="error">Stop if destination exists</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </label>
-                  </div>
-                </details>
-                <label className="fm-new-problem__check">
-                  <Checkbox
-                    checked={remember}
-                    disabled={disabled}
-                    onChange={(event) => setRemember(event.target.checked)}
-                  />
-                  <span>Use these storage settings for new simulations</span>
-                </label>
-                {defaults.status === "error" && remember ? (
-                  <p className="fm-new-problem__hint">
-                    Workspace defaults are currently unavailable; creation still proceeds
-                    even if saving defaults fails.
-                  </p>
-                ) : null}
-              </section>
+                </section>
+              </details>
             </div>
             <aside className="fm-new-problem__preview" aria-label="Storage preview">
               <div className="fm-new-problem__section-heading">

@@ -74,7 +74,29 @@ def pending_reader_pin(control, development, identifier, original, row):
             "control_record": relative, "command_sha256": hashlib.sha256(canonical(cmd)).hexdigest()}
 
 
-def failure_log_pin(owner, raw):
+def verify_cancelled_permit(row, lease, task, stop, proof):
+    # This function is also embedded in the probe, under the ledger and store writers.
+    import re
+    expected = {"schema_version": "host_resource_release_proof.v1", "kind": "preparation_no_spawn",
+                "host_id": row["host_id"], "store_id": row["identity"]["store_id"],
+                "request_sha256": row["request_sha256"], "released_preparation_lease": lease,
+                "unadmitted_task": task}
+    if (row.get("state") != "released" or row.get("preparation_launch_gate") != {"state": "closed"}
+            or row.get("preparation_launch_owner") is not None or row.get("worker_launch_gate") is not None
+            or lease.get("state") != "released" or not lease.get("released_at")
+            or type(lease.get("heartbeat_sequence")) is not int or lease["heartbeat_sequence"] != 0
+            or lease.get("heartbeat_at") != lease.get("acquired_at") or task["lifecycle"] != "cancelled"
+            or lease["task_id"] != task["task_id"] or proof != expected):
+        raise ValueError("Released permit lacks an exact preparation_no_spawn proof")
+    if (stop.get("schema_version") != "task_cancellation_intent.v1"
+            or stop.get("run_id") != lease["run_id"] or stop.get("expected_catalog_revision") != 1
+            or stop.get("task") != {**task, "lifecycle": "accepted"}
+            or not re.fullmatch("cancel-live-[a-f0-9]{64}", str(stop.get("cancellation_id")))
+            or not re.fullmatch("[a-f0-9]{64}", str(stop.get("request_sha256")))):
+        raise ValueError("Cancellation intent does not bind the exact prelaunch task")
+
+
+def failure_log_pin(owner, raw, *, cancelled=False):
     """Require the final cause recorded by the failed preparation child in this generation."""
     children = owner.get("children", [])
     if (owner.get("state") != "failed" or len(children) != 2 or
@@ -82,6 +104,13 @@ def failure_log_pin(owner, raw):
             != {"compute": "exited_success", "preparation": "exited_failure"}):
         raise BuildControlError("Held FEM study does not have the exact failed preparation owner")
     lines = raw.decode("utf-8").splitlines()
+    if cancelled:
+        if not lines or lines[-1] != (
+                "accepted FEM preparation scheduler failed: supervise scheduled FEM preparation: "
+                "preparation supervisor found a released lease without a durable process exit"):
+            raise BuildControlError("Missing cancelled-before-spawn supervisor failure")
+        return {"preparation_stderr_sha256": hashlib.sha256(raw).hexdigest(),
+                "cause": "released_without_process_exit"}
     stamp = r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?\+00:00"
     match = re.fullmatch(
         r"accepted FEM preparation scheduler failed: supervise scheduled FEM preparation: preflight: "
@@ -174,6 +203,10 @@ def verify_stopped_study(control, record, previous, actual, *, archive=None):
     pin(runtime + "/runtime-services/" + owner_token + "/preparation.stderr.log",
         store["failure"]["preparation_stderr_sha256"])
     pin(ledger + "/HOST_RESOURCE_LEDGER.json", store["ledger_sha256"])
+    if store.get("mode") == "cancelled_before_spawn":
+        digest = store["release_proof_sha256"]
+        require(re.fullmatch(r"[a-f0-9]{64}", digest))
+        pin(ledger + "/proofs/" + digest + ".json", digest)
     verify_frozen_store(Path(previous["state_root"]), store)
     return {"stop_plan_sha256": record["held_study_plan_sha256"], "run_id": store["run_id"],
             "lease_task": store["lease_task"], "ledger_sha256": store["ledger_sha256"],
@@ -217,11 +250,12 @@ def verify_frozen_store(state_root, store):
         require(hashlib.sha256(raw).hexdigest() == store["store_pins"].get(str(path.relative_to(root))))
         if name in ("run_intent.json", "run_catalog.json"):
             documents[name] = json.loads(raw)
-    graph = inspect_held_study(root, documents["run_intent.json"], documents["run_catalog.json"], store["lease_task"])
+    graph = inspect_held_study(root, documents["run_intent.json"], documents["run_catalog.json"], store["lease_task"],
+                               cancelled=store.get("mode") == "cancelled_before_spawn")
     require(all(store["study"].get(key) == value for key, value in graph.items()))
 
 
-def inspect_held_study(root, intent, catalog, lease_task):
+def inspect_held_study(root, intent, catalog, lease_task, *, cancelled=False):
     # Also embedded in the probe running inside the original mounted backend.
     import hashlib
     import json
@@ -271,17 +305,33 @@ def inspect_held_study(root, intent, catalog, lease_task):
     spec = intent["specification"]
     execution = spec.get("requested_execution", {})
     require(all(execution.get(key) == value for key, value in
-                {"backend": "fem", "device": "gpu", "mode": "strict", "precision": "double"}.items()),
+                {"backend": "fem", "device": "cpu" if cancelled else "gpu", "mode": "strict", "precision": "double"}.items()),
             "unexpected execution request")
     study_ref = spec.get("study", {})
     plan_sha, catalog_sha = intent.get("study_object_ref"), intent.get("study_catalog_object_ref")
-    require(study_ref.get("plan_version") == "study_plan.v4" and plan_sha == study_ref.get("plan_sha256")
+    version = "study_plan.v2" if cancelled else "study_plan.v4"
+    require(study_ref.get("plan_version") == version and plan_sha == study_ref.get("plan_sha256")
             and catalog_sha == spec.get("study_catalog_sha256"), "run and specification object references differ")
     plan = json.loads(check_object(plan_sha, 1024 * 1024, keep=True), object_pairs_hook=unique)
     check_object(catalog_sha, 128 * 1024 * 1024)
-    require(plan.get("schema_version") == "study_plan.v4" and plan.get("study_id") == study_ref.get("study_id")
+    require(plan.get("schema_version") == version and plan.get("study_id") == study_ref.get("study_id")
             and isinstance(plan.get("study_id"), str) and bool(plan["study_id"]), "wrong accepted study")
     steps = plan.get("steps")
+    if cancelled:
+        run_id = intent["run_id"]
+        task_id = "task-" + hashlib.sha256((run_id + "\0relax").encode()).hexdigest()
+        require(isinstance(steps, list) and len(steps) == 1 and steps[0].get("enabled") is True
+                and steps[0].get("step_id") == "relax" and not steps[0].get("completion_dependencies")
+                and not steps[0].get("inputs") and steps[0].get("kind") == {"kind": "primitive", "stage_kind": "relax"},
+                "expected one manual relax step")
+        tasks = catalog.get("tasks", [])
+        require(catalog.get("run_id") == run_id and catalog.get("schema_version") == "run_catalog.v1"
+                and catalog.get("revision") == 3 and len(tasks) == 1 and tasks[0].get("task_id") == lease_task == task_id
+                and tasks[0].get("lifecycle") == "cancelled" and tasks[0].get("artifact_ids") == []
+                and tasks[0].get("readiness") == {"state": "blocked", "reason": "accepted_task_awaiting_preparation"},
+                "catalog does not identify a single cancelled unprepared task")
+        return {"plan_sha256": plan_sha, "catalog_sha256": catalog_sha, "relax_task": task_id,
+                "project_id": spec.get("snapshot", {}).get("project_id")}
     require(isinstance(steps, list) and len(steps) == 2, "expected two steps")
     relax, eigen = steps
     for step, kind in [(relax, "relax"), (eigen, "eigenmodes")]:

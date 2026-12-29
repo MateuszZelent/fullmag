@@ -21,7 +21,7 @@
       "validated_at": null,
       "validator_schema": null,
       "completed_gates": [],
-      "reason": "Current managed artifacts predate exact schema-v3 source and registry bindings."
+      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
     },
     {
       "key": {
@@ -43,7 +43,7 @@
       "validated_at": null,
       "validator_schema": null,
       "completed_gates": [],
-      "reason": "Current managed artifacts predate exact schema-v3 source and registry bindings."
+      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
     },
     {
       "key": {
@@ -65,7 +65,7 @@
       "validated_at": null,
       "validator_schema": null,
       "completed_gates": [],
-      "reason": "No exact fixed-step FEM qualification artifact is registered."
+      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
     },
     {
       "key": {
@@ -87,7 +87,7 @@
       "validated_at": null,
       "validator_schema": null,
       "completed_gates": [],
-      "reason": "No exact fixed-step FEM qualification artifact is registered."
+      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
     },
     {
       "key": {
@@ -109,7 +109,7 @@
       "validated_at": null,
       "validator_schema": null,
       "completed_gates": [],
-      "reason": "No exact fixed-step FDM qualification artifact is registered."
+      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
     },
     {
       "key": {
@@ -131,7 +131,7 @@
       "validated_at": null,
       "validator_schema": null,
       "completed_gates": [],
-      "reason": "No exact fixed-step FDM qualification artifact is registered."
+      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
     },
     {
       "key": {
@@ -153,7 +153,7 @@
       "validated_at": null,
       "validator_schema": null,
       "completed_gates": [],
-      "reason": "No exact fixed-step FDM qualification artifact is registered."
+      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
     },
     {
       "key": {
@@ -175,7 +175,7 @@
       "validated_at": null,
       "validator_schema": null,
       "completed_gates": [],
-      "reason": "Bounded RK23/RK45 retry/failure traces, constant-field oracle, exact RHS accounting, and the bounded steady-state allocation/work-to-accuracy gate pass across AoS, buffer-SoA and persistent-SoA; no clean hash-bound artifact for an exact adaptive FDM CPU integrator/interaction tuple is registered."
+      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
     },
     {
       "key": {
@@ -197,7 +197,7 @@
       "validated_at": null,
       "validator_schema": null,
       "completed_gates": [],
-      "reason": "Managed CUDA proves the public headless batched runner, RK23/RK45 FP64 Gilbert macrospin oracle, atomic rollback, same-time field parity, zero fallback, zero hot-loop control-scalar D2H, and at least tenfold fewer terminal synchronizations; no clean hash-bound artifact for an exact adaptive FDM CUDA integrator/interaction tuple is registered."
+      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
     },
     {
       "key": {
@@ -219,7 +219,7 @@
       "validated_at": null,
       "validator_schema": null,
       "completed_gates": [],
-      "reason": "Existing native CUDA FP32 RK23/RK45 adaptive realization has its own executable identity; no clean source-bound public adaptive FP32 interaction-tuple qualification artifact is registered. FP64 and fixed-step qualifications are not inherited."
+      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
     }
   ]
 }

@@ -691,3 +691,68 @@ test("runProvisioner stays alive across HTTP 502 claim errors instead of exiting
     rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("resolveRepoSuiteDockerSpec resolves auto:fullmag-dev-backend with cleared entrypoint and env flags", async () => {
+  const mod = (await import(server.href)) as unknown as {
+    resolveRepoSuiteDockerSpec: (opts: {
+      image: string;
+      cmd: string[];
+      env?: Record<string, string> | null;
+      workspacePath: string;
+      containerLabel: string;
+      execCommand?: (cmd: string, args: string[]) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+    }) => Promise<{ resolvedImage: string; dockerArgs: string[] }>;
+  };
+
+  assert.equal(typeof mod.resolveRepoSuiteDockerSpec, "function");
+
+  const resolved = await mod.resolveRepoSuiteDockerSpec({
+    image: "auto:fullmag-dev-backend",
+    cmd: ["python3", "-B", "-m", "unittest", "discover", "-s", "packages/fullmag-py/tests", "-p", "test_api.py", "-v"],
+    env: { PYTHONPATH: "/workspace/packages/fullmag-py/src", PYTHONDONTWRITEBYTECODE: "1" },
+    workspacePath: "/repo/fullmag",
+    containerLabel: "fmv-suite-test",
+    execCommand: async () => ({
+      exitCode: 0,
+      stdout: "fullmag/development-backend:inputs-abc12345\t2026-12-21 10:00:00 +0000 UTC\n",
+      stderr: "",
+    }),
+  });
+
+  assert.equal(resolved.resolvedImage, "fullmag/development-backend:inputs-abc12345");
+  assert.ok(resolved.dockerArgs.includes("--network"));
+  assert.ok(resolved.dockerArgs.includes("none"));
+  assert.ok(resolved.dockerArgs.includes("--entrypoint"));
+  assert.ok(resolved.dockerArgs.includes("PYTHONPATH=/workspace/packages/fullmag-py/src"));
+  assert.ok(resolved.dockerArgs.includes("PYTHONDONTWRITEBYTECODE=1"));
+  assert.ok(resolved.dockerArgs.includes("/repo/fullmag:/workspace:ro"));
+  const imgIdx = resolved.dockerArgs.indexOf("fullmag/development-backend:inputs-abc12345");
+  assert.ok(imgIdx > resolved.dockerArgs.indexOf("--entrypoint"));
+  assert.equal(resolved.dockerArgs[imgIdx + 1], "python3");
+
+  // Fails closed when no local fullmag/development-backend image is available
+  await assert.rejects(
+    () =>
+      mod.resolveRepoSuiteDockerSpec({
+        image: "auto:fullmag-dev-backend",
+        cmd: ["python3", "--version"],
+        workspacePath: "/repo/fullmag",
+        containerLabel: "fmv-suite-missing",
+        execCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      }),
+    /Brak lokalnego obrazu fullmag\/development-backend/,
+  );
+
+  // Rejects invalid environment variable names
+  await assert.rejects(
+    () =>
+      mod.resolveRepoSuiteDockerSpec({
+        image: "python:3.12-slim",
+        cmd: ["python3", "--version"],
+        env: { "bad-name": "1" },
+        workspacePath: "/repo/fullmag",
+        containerLabel: "fmv-suite-badenv",
+      }),
+    /Nieprawidłowa nazwa zmiennej środowiskowej/,
+  );
+});

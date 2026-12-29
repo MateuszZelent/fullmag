@@ -6,6 +6,7 @@ use fullmag_plan::{capture_study_input_references, StudyProblemCatalog, StudyPro
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use crate::{ImmutableAssetReference, RunSpecification, ScriptPipelineNodeKind};
+use crate::script_source_capture::{PACKED_CAPTURE_SCHEMA, RUNTIME_BUNDLE_PREFIX, ScriptRuntimeBundle, SOURCE_ONLY_CAPTURE_SCHEMA, UNPACKED_CAPTURE_SCHEMA};
 use crate::script_stage_contract::{ResolvedScriptStageAction, ScriptExecutionConfig, ScriptMagnetizationAssignment};
 use crate::script_stage_materialization::StageOutputPolicy;
 
@@ -343,6 +344,105 @@ pub fn bind_scene_study_physical_state_flow(
         }
         assignments
     };
+    // A requested RF equilibrium needs the predecessor in either order.
+    // Preserve the established P2 Provided flow and standalone P1 Provided
+    // input. Explicit graph edges always take precedence.
+    let enabled: Vec<_> = study.steps.iter().enumerate()
+        .filter(|(_, s)| s.enabled && !matches!(&s.kind, StudyStepKind::Group { .. }))
+        .map(|(i, _)| i).collect();
+    if inputs.iter().any(|input| input.problem.requests_lagrange_consistent()) {
+        // V+E has the same size for both bases. Check even explicitly wired
+        // graphs before planning so a legacy state cannot enter Newton RF.
+        let by_id: BTreeMap<_, _> = inputs.iter().map(|i| (i.step_id.as_str(), &i.problem)).collect();
+        if by_id.len() != inputs.len() {
+            bail!("duplicate materialized input for Lagrange P2");
+        }
+        for (position, &index) in enabled.iter().enumerate() {
+            let step = &study.steps[index];
+            if !matches!(&step.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::FrequencyResponse }) {
+                continue;
+            }
+            let target = by_id.get(step.step_id.as_str()).copied().context("missing driven response")?;
+            if !target.requests_lagrange_consistent() {
+                continue;
+            }
+            let previous = position.checked_sub(1).map(|p| &study.steps[enabled[p]])
+                .context("lagrange_consistent RF requires an immediately preceding tangent_newton relaxation")?;
+            let source = by_id.get(previous.step_id.as_str()).copied().context("missing tangent_newton predecessor")?;
+            if !matches!(&previous.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax })
+                || !source.requests_lagrange_consistent()
+                || !source.requests_p2_magnetization()
+                || !matches!(&source.study, fullmag_ir::StudyIR::Relaxation {
+                    algorithm: fullmag_ir::RelaxationAlgorithmIR::TangentNewton, mechanics: None, ..
+                })
+                || !matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::RelaxedInitialState, include_mechanics: false, ..
+                })
+                || step.initial_state_overlay.is_some()
+                || step.inputs.iter().any(|input| !matches!(&input.source,
+                    StudyInputSource::StepOutput { step_id, port, .. }
+                        if step_id == &previous.step_id && port == "final_state"))
+            {
+                bail!("lagrange_consistent RF requires the unmodified final_state of the preceding tangent_newton relaxation");
+            }
+            validate_physical_state_predecessor(Some(source), target)?;
+        }
+    }
+    if let &[first, last] = enabled.as_slice() {
+        let start = &study.steps[first];
+        let end = &study.steps[last];
+        if assignments.is_empty()
+            && matches!(&start.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax })
+            && matches!(&end.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::FrequencyResponse })
+            && end.inputs.is_empty() && end.initial_state_overlay.is_none()
+        {
+            let by_id: BTreeMap<_, _> = inputs.iter()
+                .map(|i| (i.step_id.as_str(), &i.problem)).collect();
+            if by_id.len() != inputs.len() {
+                bail!("duplicate materialized input for relaxation and driven response");
+            }
+            let source = by_id.get(start.step_id.as_str()).copied()
+                .context("relaxation has no materialized input")?;
+            let target = by_id.get(end.step_id.as_str()).copied()
+                .context("driven response has no materialized input")?;
+            let provided_p2 = source.requests_p2_magnetization()
+                && target.requests_p2_magnetization()
+                && matches!(&source.study, fullmag_ir::StudyIR::Relaxation { .. })
+                && matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::Provided, ..
+                });
+            let relaxed = source.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && source.requests_p2_magnetization() == target.requests_p2_magnetization()
+                && matches!(&source.study, fullmag_ir::StudyIR::Relaxation {
+                    algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+                        | fullmag_ir::RelaxationAlgorithmIR::TangentNewton, mechanics: None, ..
+                })
+                && matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::RelaxedInitialState, include_mechanics: false, ..
+                });
+            if target.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && (provided_p2 || relaxed)
+            {
+                validate_physical_state_predecessor(Some(source), target)?;
+                let prior = start.step_id.clone();
+                let (ports, overlay) = physical_state_input(target, Some(&prior), &[])?;
+                if !start.outputs.iter().any(|p| p.port_id == "final_state") {
+                    study.steps[first].outputs.push(StudyOutputPort {
+                        port_id: "final_state".into(), data_kind: StudyPortDataKind::State,
+                    });
+                }
+                let response = &mut study.steps[last];
+                response.inputs = ports;
+                response.initial_state_overlay = overlay;
+                if !response.completion_dependencies.contains(&prior) {
+                    response.completion_dependencies.push(prior);
+                }
+                study.schema_version = fullmag_authoring::STUDY_PLAN_SCHEMA_VERSION.into();
+                study.validate()?;
+                return Ok(());
+            }
+        }
+    }
     if !study.steps.iter().filter(|step| step.enabled).all(|step| {
         is_physical(step) || matches!(&step.kind, StudyStepKind::Group { .. })
     }) {
@@ -667,8 +767,15 @@ fn safe_relative(value:&str)->bool {
 }
 fn digest(value:&str)->bool { value.len()==64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
 fn validate_capture_shape(capture:&Value)->Result<u64> {
-    strict_keys(capture,&["schema_version","entry_relative_path","runtime","records","observed_reads","inventory_sha256"])?;
-    if capture["schema_version"]!="fullmag.script-source-capture.v1" { bail!("unsupported script capture schema"); }
+    let (packed, source_only) = match capture["schema_version"].as_str() {
+        Some(UNPACKED_CAPTURE_SCHEMA) => (false, false),
+        Some(PACKED_CAPTURE_SCHEMA) => (true, false),
+        Some(SOURCE_ONLY_CAPTURE_SCHEMA) => (false, true),
+        _ => bail!("unsupported script capture schema"),
+    };
+    let mut required = vec!["schema_version", "entry_relative_path", "runtime", "records", "observed_reads", "inventory_sha256"];
+    if packed { required.push("runtime_bundles"); }
+    strict_keys(capture, &required)?;
     let entry=capture["entry_relative_path"].as_str().context("capture entry missing")?;
     let runtime=&capture["runtime"];
     strict_keys(runtime,&["python_version","implementation","executable_sha256","numpy_version","fullmag_source_tree_sha256","fullmag_version_binding","capture_policy","native_io_completeness","source_bytes","runtime_bytes"])?;
@@ -689,7 +796,7 @@ fn validate_capture_shape(capture:&Value)->Result<u64> {
         if size>32*1024*1024 { bail!("capture individual file limit"); }
         match file["role"].as_str() {
             Some("source") if path.starts_with("source/") => { source_total=source_total.checked_add(size).context("source capture overflow")?; },
-            Some("runtime") if ["fullmag/","stdlib/","numpy/","numpy-libs/","numpy-dist-info/","interpreter/"].iter().any(|prefix|path.starts_with(prefix)) => {
+            Some("runtime") if !source_only && ["fullmag/","stdlib/","numpy/","numpy-libs/","numpy-dist-info/","interpreter/"].iter().any(|prefix|path.starts_with(prefix)) => {
                 runtime_total=runtime_total.checked_add(size).context("runtime capture overflow")?;
                 interpreter|=path.starts_with("interpreter/") && file["sha256"]==runtime["executable_sha256"];
                 if path.starts_with("fullmag/") { fullmag.push(json!({"relative_path":path,"sha256":sha,"byte_count":size})); }
@@ -699,11 +806,56 @@ fn validate_capture_shape(capture:&Value)->Result<u64> {
         found_entry |= path==entry && file["role"]=="source";
     }
     fullmag.sort_by(|a,b|a["relative_path"].as_str().cmp(&b["relative_path"].as_str()));
-    if !found_entry || !interpreter || fullmag.is_empty() || source_total>8*1024*1024 || runtime_total>128*1024*1024 || runtime["runtime_bytes"]!=runtime_total || runtime["source_bytes"].as_u64().is_none_or(|preflight|preflight<source_total || preflight>8*1024*1024) || fullmag_ir::canonical_ir_json_sha256(&json!(fullmag))?!=runtime["fullmag_source_tree_sha256"] { bail!("capture entry/runtime identity or aggregate budget"); }
+    if !found_entry || source_total>8*1024*1024 || runtime["source_bytes"].as_u64().is_none_or(|preflight|preflight<source_total || preflight>8*1024*1024) { bail!("capture entry/runtime identity or aggregate budget"); }
+    if source_only {
+        // The runtime stays installed on the system; only its identity is recorded.
+        if runtime["runtime_bytes"].as_u64().is_none_or(|bytes| bytes==0 || bytes>128*1024*1024) { bail!("capture entry/runtime identity or aggregate budget"); }
+    } else if !interpreter || fullmag.is_empty() || runtime_total>128*1024*1024 || runtime["runtime_bytes"]!=runtime_total || fullmag_ir::canonical_ir_json_sha256(&json!(fullmag))?!=runtime["fullmag_source_tree_sha256"] { bail!("capture entry/runtime identity or aggregate budget"); }
     let reads=capture["observed_reads"].as_array().context("capture reads missing")?;
     if reads.iter().any(|path|!path.as_str().is_some_and(|path|paths.contains(&path.to_ascii_lowercase()))) { bail!("observed read missing from capture"); }
+    if packed { validate_runtime_bundles(capture, files)?; }
     Ok(source_total)
 }
+
+fn capture_runtime_bundles(capture: &Value) -> Result<Vec<ScriptRuntimeBundle>> {
+    if capture["schema_version"] != PACKED_CAPTURE_SCHEMA {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_value(capture["runtime_bundles"].clone())?)
+}
+
+fn validate_runtime_bundles(capture: &Value, files: &[Value]) -> Result<()> {
+    let mut remaining = files.iter().filter(|file| file["role"] == "runtime")
+        .map(|file| {
+            let path = file["relative_path"].as_str().context("missing runtime path")?;
+            let length = file["byte_count"].as_u64().context("missing runtime byte count")?;
+            Ok((path, length))
+        }).collect::<Result<BTreeMap<_, _>>>()?;
+    let mut assets = BTreeSet::new();
+    for bundle in capture_runtime_bundles(capture)? {
+        let path = bundle.relative_path.as_str();
+        let asset_id = format!("script-file-{}", crate::study_artifact_content_sha256(path.as_bytes()));
+        if !path.starts_with(RUNTIME_BUNDLE_PREFIX) || !safe_relative(path)
+            || bundle.asset_id != asset_id || !assets.insert(bundle.asset_id)
+            || !digest(&bundle.sha256) || bundle.files.is_empty() || bundle.byte_count > 32 * 1024 * 1024
+        {
+            bail!("invalid runtime bundle identity or size");
+        }
+        let mut length = 0u64;
+        for path in &bundle.files {
+            length = length.checked_add(remaining.remove(path.as_str()).context("duplicate or unknown runtime bundle member")?)
+                .context("runtime bundle length overflow")?;
+        }
+        if length != bundle.byte_count {
+            bail!("runtime bundle size differs from its capture files");
+        }
+    }
+    if !remaining.is_empty() {
+        bail!("runtime bundles do not cover the captured environment");
+    }
+    Ok(())
+}
+
 
 /// Immutable source ties real compiled IDs to exact captured catalog bytes.
 pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyProblemCatalog,bytes:&[u8])->Result<Value> {
@@ -957,16 +1109,76 @@ pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyP
 }
 
 /// Verify pinned capture inputs and return the exact bytes retained with role `source`.
-pub fn validate_script_source_assets(specification:&RunSpecification,source:&Value,mut read:impl FnMut(&str,u64)->Result<Vec<u8>>)->Result<u64> {
-    let source_bytes = validate_capture_shape(&source["capture"])?;
-    for file in source["capture"]["records"].as_array().context("capture files missing")? {
-        let id=file["asset_id"].as_str().context("asset ID missing")?;let sha=file["sha256"].as_str().context("asset digest missing")?;
-        let reference=specification.immutable_assets.iter().find(|asset| asset.asset_id==id).context("capture file missing from immutable RunSpec assets")?;
-        if reference.content_sha256!=sha { bail!("source asset digest differs from RunSpec"); }
-        let bytes=read(sha,file["byte_count"].as_u64().context("capture byte count missing")?.max(1))?;
-        if bytes.len() as u64!=file["byte_count"].as_u64().context("capture byte count missing")? || crate::study_artifact_content_sha256(&bytes)!=sha { bail!("captured asset bytes changed or missing"); }
+pub fn validate_script_source_assets<B: AsRef<[u8]>>(
+    specification: &RunSpecification,
+    source: &Value,
+    read: impl FnMut(&str, u64) -> Result<B>,
+) -> Result<u64> {
+    let assets = specification.immutable_assets.iter()
+        .map(|asset| (asset.asset_id.clone(), asset.content_sha256.clone()))
+        .collect();
+    validate_script_source_asset_bytes(&assets, source, read)
+}
+
+fn validate_script_source_asset_bytes<B: AsRef<[u8]>>(
+    assets: &BTreeMap<String, String>,
+    source: &Value,
+    mut read: impl FnMut(&str, u64) -> Result<B>,
+) -> Result<u64> {
+    let capture = &source["capture"];
+    let source_bytes = validate_capture_shape(capture)?;
+    let records = capture["records"].as_array().context("capture files missing")?;
+    let packed = capture["schema_version"] == PACKED_CAPTURE_SCHEMA;
+    let mut runtime = BTreeMap::new();
+    for file in records {
+        let id = file["asset_id"].as_str().context("asset ID missing")?;
+        let sha = file["sha256"].as_str().context("asset digest missing")?;
+        let length = file["byte_count"].as_u64().context("capture byte count missing")?;
+        if packed && file["role"] == "runtime" {
+            let path = file["relative_path"].as_str().context("runtime path missing")?;
+            runtime.insert(path, (sha, usize::try_from(length)?));
+            continue;
+        }
+        read_captured_asset(assets, id, sha, length, &mut read)?;
+    }
+    for bundle in capture_runtime_bundles(capture)? {
+        let bytes = read_captured_asset(assets, &bundle.asset_id, &bundle.sha256, bundle.byte_count, &mut read)?;
+        let bytes = bytes.as_ref();
+        let mut offset = 0usize;
+        for path in &bundle.files {
+            let (sha, length) = runtime.remove(path.as_str()).context("runtime bundle member missing")?;
+            let end = offset.checked_add(length).context("runtime bundle offset overflow")?;
+            let data = bytes.get(offset..end).context("runtime bundle member exceeds payload")?;
+            if crate::study_artifact_content_sha256(data) != sha {
+                bail!("runtime bundle member digest differs from its captured file");
+            }
+            offset = end;
+        }
+        if offset != bytes.len() {
+            bail!("runtime bundle contains unreferenced bytes");
+        }
+    }
+    if !runtime.is_empty() {
+        bail!("captured runtime files missing from bundles");
     }
     Ok(source_bytes)
+}
+
+fn read_captured_asset<B: AsRef<[u8]>>(
+    assets: &BTreeMap<String, String>,
+    asset_id: &str,
+    sha: &str,
+    length: u64,
+    read: &mut impl FnMut(&str, u64) -> Result<B>,
+) -> Result<B> {
+    if assets.get(asset_id).context("capture asset missing from immutable RunSpec assets")? != sha {
+        bail!("source asset digest differs from RunSpec");
+    }
+    let bytes = read(sha, length.max(1))?;
+    if bytes.as_ref().len() as u64 != length || crate::study_artifact_content_sha256(bytes.as_ref()) != sha {
+        bail!("captured asset bytes changed or missing");
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -977,6 +1189,112 @@ mod tests {
         let fullmag=json!([{"relative_path":"fullmag/__init__.py","sha256":crate::study_artifact_content_sha256(b"fullmag"),"byte_count":7}]);
         json!({"schema_version":"fullmag.script-source-capture.v1","entry_relative_path":"source/main.py","records":records,"runtime":{"python_version":"3.10.12","implementation":"cpython","numpy_version":null,"executable_sha256":crate::study_artifact_content_sha256(b"python"),"fullmag_source_tree_sha256":fullmag_ir::canonical_ir_json_sha256(&fullmag).unwrap(),"fullmag_version_binding":"source_tree_only","capture_policy":"trusted_readonly_dsl_observed_io.v1","native_io_completeness":"NOT_VERIFIED","source_bytes":4,"runtime_bytes":13},"observed_reads":["source/main.py"],"inventory_sha256":"a".repeat(64)})
     }
+    #[test]
+    fn script_source_capture_packages_runtime_files_and_validates_replay() {
+        use crate::script_source_capture::pack_runtime_files;
+
+        let mut manifest = capture();
+        let mut files = BTreeMap::from([
+            ("source/main.py".into(), b"pass".to_vec()),
+            ("fullmag/__init__.py".into(), b"fullmag".to_vec()),
+            ("interpreter/python".into(), b"python".to_vec()),
+        ]);
+        let entries = manifest["records"].as_array_mut().unwrap();
+        for index in 0..2080 {
+            let path = format!("stdlib/module_{index:04}.py");
+            let bytes = format!("VERSION = {index}\n").into_bytes();
+            entries.push(json!({
+                "relative_path": path,
+                "asset_id": format!("script-file-{}", crate::study_artifact_content_sha256(path.as_bytes())),
+                "sha256": crate::study_artifact_content_sha256(&bytes),
+                "byte_count": bytes.len(),
+                "role": "runtime",
+            }));
+            files.insert(path, bytes);
+        }
+        let count = files.len();
+        let runtime_bytes = files.values().map(Vec::len).sum::<usize>() - 4;
+        manifest["runtime"]["runtime_bytes"] = json!(runtime_bytes);
+        let old_manifest = manifest.clone();
+        let old_files = files.clone();
+        let (mut second_manifest, mut second_files) = (manifest.clone(), files.clone());
+        pack_runtime_files(&mut manifest, &mut files).unwrap();
+        pack_runtime_files(&mut second_manifest, &mut second_files).unwrap();
+
+        assert_eq!(count, 2083);
+        assert_eq!(files.len(), 4);
+        assert_eq!(files, second_files);
+        assert_eq!(manifest, second_manifest);
+        assert_eq!(validate_capture_shape(&manifest).unwrap(), 4);
+
+        let references = |capture: &Value, bytes: &BTreeMap<String, Vec<u8>>| {
+            let assets = bytes.iter().map(|(path, bytes)| {
+                let id = format!("script-file-{}", crate::study_artifact_content_sha256(path.as_bytes()));
+                (id, crate::study_artifact_content_sha256(bytes))
+            }).collect::<BTreeMap<_, _>>();
+            let content = bytes.values().map(|bytes| (crate::study_artifact_content_sha256(bytes), bytes))
+                .collect::<BTreeMap<_, _>>();
+            let source = json!({"capture": capture});
+            let mut reads = 0;
+            let source_bytes = validate_script_source_asset_bytes(&assets, &source, |hash, maximum| {
+                reads += 1;
+                let data = *content.get(hash).context("fixture bytes missing")?;
+                assert!(data.len() as u64 <= maximum);
+                Ok(data.clone())
+            })?;
+            Ok::<_, anyhow::Error>((source_bytes, reads))
+        };
+        assert_eq!(references(&manifest, &files).unwrap(), (4, 4));
+        assert_eq!(references(&old_manifest, &old_files).unwrap(), (4, 2083));
+
+        let mut tampered = manifest.clone();
+        let record = tampered["records"].as_array_mut().unwrap().last_mut().unwrap();
+        record["sha256"] = json!("0".repeat(64));
+        let error = references(&tampered, &files).unwrap_err();
+        assert!(error.to_string().contains("runtime bundle member digest"));
+
+        let mut invalid = manifest;
+        invalid["runtime_bundles"][0]["files"][0] = json!("source/main.py");
+        assert!(validate_capture_shape(&invalid).is_err());
+    }
+
+    #[test]
+    fn script_source_capture_retains_sources_and_only_identifies_the_runtime() {
+        use crate::script_source_capture::retain_authored_sources;
+
+        let mut manifest = capture();
+        manifest["observed_reads"] = json!(["fullmag/__init__.py", "source/main.py"]);
+        let mut files = BTreeMap::from([
+            ("source/main.py".to_owned(), b"pass".to_vec()),
+            ("fullmag/__init__.py".to_owned(), b"fullmag".to_vec()),
+            ("interpreter/python".to_owned(), b"python".to_vec()),
+        ]);
+        let runtime = manifest["runtime"].clone();
+        retain_authored_sources(&mut manifest, &mut files).unwrap();
+        assert_eq!(files, BTreeMap::from([("source/main.py".to_owned(), b"pass".to_vec())]));
+        assert_eq!(manifest["schema_version"], "fullmag.script-source-capture.v3");
+        assert_eq!(manifest["runtime"], runtime);
+        assert_eq!(manifest["observed_reads"], json!(["source/main.py"]));
+        assert_eq!(manifest["records"].as_array().unwrap().len(), 1);
+
+        let id = manifest["records"][0]["asset_id"].as_str().unwrap().to_owned();
+        let assets = BTreeMap::from([(id, crate::study_artifact_content_sha256(b"pass"))]);
+        let source = json!({"capture": manifest.clone()});
+        assert_eq!(validate_script_source_asset_bytes(&assets, &source, |_, _| Ok(b"pass".to_vec())).unwrap(), 4);
+        assert!(validate_script_source_asset_bytes(&assets, &source, |_, _| Ok(b"fail".to_vec())).is_err());
+
+        let mut with_runtime = manifest.clone();
+        with_runtime["records"].as_array_mut().unwrap().push(capture()["records"][1].clone());
+        assert!(validate_capture_shape(&with_runtime).is_err());
+        for (field, value) in [("executable_sha256", json!("short")), ("python_version", Value::Null),
+            ("runtime_bytes", json!(0))] {
+            let mut invalid = manifest.clone();
+            invalid["runtime"][field] = value;
+            assert!(validate_capture_shape(&invalid).is_err(), "{field}");
+        }
+        assert!(retain_authored_sources(&mut manifest, &mut files).is_err());
+    }
+
     fn physical_config() -> ScriptExecutionConfig {
         let mut first=fullmag_ir::ProblemIR::bootstrap_example();
         first.current_density=Some([1.0,0.0,0.0]);

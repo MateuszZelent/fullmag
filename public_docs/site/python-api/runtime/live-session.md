@@ -12,9 +12,7 @@ owner: fullmag-public-docs
 (python-api-runtime-live-session-problem-statement)=
 ## Contract
 
-Use `fm.connect()` in a Python shell, script or notebook to edit a
-study while you watch it in Control Room. Call `fm.relax()` or `fm.run()`
-to compute, then read the result with `fm.field()` or `fm.table()`.
+Use `fm.connect()` in a shell, script or notebook to edit a study while viewing it in Control Room. Call `fm.relax()` or `fm.run()` to compute. Read fields and tables with `fm.field()` and `fm.table()`.
 
 By default, the client attaches to the current session or creates one
 if needed. **`new_session=True` replaces the current session.** Save any
@@ -207,9 +205,7 @@ run. Choose **File → Save canonical copy as…** to export the current model.
 
 ### Interactive stage re-execution with Control Room
 
-Because `fm.relax()` and `fm.run()` append stages cleanly into `scene.study.stages` and target them
-by `stage_index`, any authored stage remains inspectable—and re-executable—from the **Study** and
-**Stage** Inspector panels:
+`fm.relax()` and `fm.run()` append stages to `scene.study.stages` and target them by `stage_index`. The **Study** and **Stage** inspectors can therefore display and rerun an authored stage:
 
 ```{image} /_static/images/ui/inspector-study-stages-and-rerun.png
 :alt: Control Room Study and Stage Inspectors showing authored stage cards, initial-state selector, and Compute / re-run controls
@@ -270,6 +266,25 @@ raise `CommandFailedError`; unreachable hosts raise `FullmagConnectionError`; co
 scene mutations raise `StaleRevisionError` (`409`). Validation errors report the rejected domain or
 timing rule client-side (`ValueError`) or before execution, and unsupported combinations fail closed via
 `LiveModeError` or `UnsupportedCapabilityError` rather than falling back silently.
+
+If FEM preparation stops before the solver starts, the Study can stay
+open for a retry. For an accepted `solve`, `run` or `relax` command,
+`CommandHandle.wait()` raises `CommandFailedError` when it confirms a
+preparation failure for that run and target. Inspect the exception's
+`preparation_failure` for the stage, message and retry availability.
+The server keeps the command status `accepted`. With
+`raise_on_failure=False`, read `handle.preparation_failure` alongside
+the returned command detail. After an operator retries the stage, call
+`wait()` again on the same handle. Waiting never submits another Compute.
+
+A local Python script without a live connection can also reserve a GPU
+through `fm.reserve_gpu()`. It waits at most five seconds for each access
+to the local reservation file lock. A timeout does not establish that the
+GPU is free. If the file exists but cannot be read or validated, the
+operation fails and preserves it. A failed local release can be retried
+with the same lease. This only targets its original reservation.
+Live sessions manage reservations through the server. Avoid releasing an
+old live handle after replacing the reservation in that session.
 
 (python-api-runtime-live-session-discrete-realization)=
 ## Discrete realization
@@ -348,3 +363,5 @@ Frontend source owners: `apps/control-room/src/modules/start/home/ActiveSessions
 | Sweeps | [`packages/fullmag-py/src/fullmag/live/sweep.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/live/sweep.py) | `sweep` | Dispatch parameter sweep points concurrently across running groups | `test_live_sweep.py` |
 | Jupyter monitor | [`packages/fullmag-py/src/fullmag/live/jupyter.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/live/jupyter.py) | `monitor` | Stream scalar telemetry for live notebook plots and headless capture | `test_live_client_data.py` |
 | Server presence store | [`crates/fullmag-api/src/router_v2/handlers/sessions/clients.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-api/src/router_v2/handlers/sessions/clients.rs) | `SESSION_CLIENT_TTL_MS` | Track live client heartbeats within 30 s TTL and emit `"session-clients"` invalidations | `live` presence API handler |
+| Local GPU leases | `packages/fullmag-py/src/fullmag/gpu_selection.py` | `_locked_reservations` | Bound local lock acquisition and validate the ledger before changes. | `test_gpu_reservation_ledger.py` |
+| Preparation failures | `packages/fullmag-py/src/fullmag/client/commands.py` | `class CommandHandle` | Match failure notices to the accepted command and stage. | `test_live_command_preparation.py` |

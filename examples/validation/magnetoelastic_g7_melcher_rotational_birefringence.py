@@ -40,6 +40,11 @@ sys.path.insert(0, str(REPO_ROOT / "packages" / "fullmag-py" / "src"))
 import fullmag as fm  # noqa: E402
 
 if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
+if __package__:
     from ._mechanical_run_evidence import require_single_coupled_step
 else:
     from _mechanical_run_evidence import require_single_coupled_step
@@ -301,7 +306,7 @@ def _load_zarr_frames(out_dir: Path, name: str) -> list[np.ndarray]:
     cc = int(zattrs.get("component_count", default_cc))
     out: list[np.ndarray] = []
     for i in range(n_fr):
-        raw = np.frombuffer((fdir / f"{i}.0").read_bytes(), dtype="<f8")
+        raw = zarr_row(fdir, i)
         out.append(raw.reshape(-1) if cc == 1 else raw.reshape(-1, cc))
     return out
 

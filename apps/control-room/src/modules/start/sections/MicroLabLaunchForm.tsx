@@ -1,18 +1,25 @@
 "use client";
 
 import { ArrowRight, Check, Cpu, Database, ExternalLink, FolderDown, Gpu, Layers, Laptop, RotateCcw } from "lucide-react";
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useState, type FormEvent } from "react";
 
 import type { MicroLabQueue } from "@/kernel/resources/microLabQueue";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from "@/shared/ui/AlertDialog";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
 import { RadioGroup, RadioGroupItem } from "@/shared/ui/RadioGroup";
+import { safeRandomUuid } from "@/shared/utils/safeRandomUuid";
 import { Textarea } from "@/shared/ui/Textarea";
 
 import type { Catalog } from "./microLabActivity";
+import { useMicroLabSubmission } from "./microLabSubmission";
 import { useCopyFolder } from "./MicroLabJobs";
 import { defaults, partitions, readPreferences, savePreferences, validTime, type Mode, type Preferences } from "./microLabPreferences";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
+import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 
 function validScripts(paths: string[]) {
   return paths.length > 0 && paths.length <= 100 && paths.every(
@@ -58,8 +65,13 @@ export function MicroLabLaunchForm({
       "remote-controlled": readPreferences(user, "remote-controlled", catalog),
       headless: readPreferences(user, "headless", catalog),
     };
-    if (initialDraft?.projectId && catalog.projects.some((p) => p.id === initialDraft.projectId)) {
-      base[mode] = { ...base[mode], project: initialDraft.projectId };
+    if (initialDraft) {
+      // A clone must never send a job to an unrelated project or substitute a saved CPU queue for a missing GPU partition.
+      base[mode] = {
+        ...base[mode],
+        project: catalog.projects.find((project) => project.id === initialDraft.projectId)?.id ?? null,
+        partition: partitions(catalog).find((partition) => partition === initialDraft.partition) ?? null,
+      };
     }
     return base;
   });
@@ -70,13 +82,15 @@ export function MicroLabLaunchForm({
       mode === "remote-controlled" && initialDraft?.name ? initialDraft.name : "Fullmag",
     headless: mode === "headless" && initialDraft?.name ? initialDraft.name : "Fullmag",
   }));
-  const isDirty = scripts.trim().length > 0 || name[mode].trim() !== "Fullmag";
+  const { canCopy, folder, setFolder, pick, pickerError } = useCopyFolder(queue);
+  const { unconfirmed, forget, submit: send } = useMicroLabSubmission(queue, mode);
+  const isDirty = !unconfirmed && (
+    scripts !== (initialDraft?.scriptPath ?? "") || name[mode] !== (initialDraft?.name || "Fullmag") || Boolean(folder)
+  );
   useEffect(() => {
     onDirtyChange?.(isDirty);
   }, [isDirty, onDirtyChange]);
   const [attempted, setAttempted] = useState(false);
-  const retry = useRef<{ fingerprint: string; id: string } | null>(null);
-  const { canCopy, folder, setFolder, pick, pickerError } = useCopyFolder(queue);
   const prefs = options[mode];
   const choices = partitions(catalog);
   const partition = prefs.partition && choices.includes(prefs.partition) ? prefs.partition : null;
@@ -95,6 +109,10 @@ export function MicroLabLaunchForm({
 
   const error = !project ? "Choose a project with available scratch storage."
     : !partition ? "Choose an available PCSS partition."
+    : !Number.isInteger(prefs.cpus) || prefs.cpus < PCSS_MINIMUM_NUM_CPUS || prefs.cpus > 128
+      ? `Choose at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores for a new Fullmag PCSS allocation.`
+      : !Number.isInteger(prefs.memory) || prefs.memory < PCSS_MINIMUM_MEMORY_GB || prefs.memory > 1024
+        ? `Choose at least ${PCSS_MINIMUM_MEMORY_GB} GB RAM for a new Fullmag PCSS allocation.`
     : !name[mode].trim() ? "Enter a name."
     : !validTime(prefs.time) ? "Use HH:MM:SS between 00:00:01 and 168:00:00."
     : !remote && !validScripts(paths) ? "Enter 1–100 relative .py paths under fullmag_scratch, one per line."
@@ -102,7 +120,7 @@ export function MicroLabLaunchForm({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pending) return;
+    if (pending || unconfirmed) return;
     if (error || !project || !partition) {
       setAttempted(true);
       if (!project) document.getElementById(id)?.focus();
@@ -114,16 +132,58 @@ export function MicroLabLaunchForm({
       num_cpus: prefs.cpus, memory_gb: prefs.memory, time_limit: prefs.time,
       ...(catalog.partitions ? { partition } : {}),
     };
-    const fingerprint = JSON.stringify(command);
-    if (retry.current?.fingerprint !== fingerprint) retry.current = { fingerprint, id: crypto.randomUUID() };
-    if (await queue.enqueue({ ...command, request_id: retry.current.id }, remote ? folder : null)) {
-      retry.current = null;
+    if (await send({ command: { ...command, request_id: safeRandomUuid() }, folder: remote ? folder : null })) {
       submitted(remote ? queue.snapshot().lastRemoteId : undefined);
     }
   }
 
+  if (unconfirmed) {
+    const { command, message } = unconfirmed;
+    const projectName = catalog.projects.find((item) => item.id === command.project_id)?.name;
+    return (
+      <section aria-label="Unconfirmed submission" className="fm-ml-retry">
+        <p role="alert">{message}</p>
+        <div>
+          <h3>{command.name}</h3>
+          <p>{projectName ?? `Project #${command.project_id}`} · {command.partition ?? "Default partition"}</p>
+          <p>{command.num_cpus} CPU · {command.memory_gb} GB · {command.time_limit}</p>
+          {command.scripts.length > 0 && (
+            <details><summary>Scripts ({command.scripts.length})</summary><pre>{command.scripts.join("\n")}</pre></details>
+          )}
+          {unconfirmed.folder && <p>Copy results to {unconfirmed.folder.name}</p>}
+          <p>Request ID <code>{command.request_id}</code></p>
+        </div>
+        <p>This request stays available while you are signed in on this page.</p>
+        <div className="fm-prefs-actions">
+          <AlertDialog>
+            <AlertDialogTrigger asChild>
+              <Button disabled={pending} size="sm" type="button" variant="secondary">Start over</Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Forget this retry?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  MicroLab may already have accepted this request. Check the queue first. Submitting a new request can create another job.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Keep request</AlertDialogCancel>
+                <AlertDialogAction disabled={pending} onClick={() => forget(unconfirmed)} variant="danger">Start over</AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+          <Button disabled={pending} onClick={async () => {
+            if (await send(unconfirmed)) submitted(remote ? queue.snapshot().lastRemoteId : undefined);
+          }} size="sm" type="button" variant="primary">
+            {pending ? "Retrying…" : "Retry same request"}
+          </Button>
+        </div>
+      </section>
+    );
+  }
+
   return (
-    <form className="fm-queue-form" onSubmit={submit} aria-busy={pending}>
+    <form className="fm-queue-form" onSubmit={submit} aria-busy={pending} noValidate>
       <fieldset disabled={pending}>
         <div className="fm-ml-modes" role="group" aria-label="Job type">
           {(["remote-controlled", "headless"] as const).map(item => (
@@ -135,6 +195,9 @@ export function MicroLabLaunchForm({
             </Button>
           ))}
         </div>
+        {initialDraft && (!project || !partition) && (
+          <p role="status">Review the project and partition. The original selection is unavailable.</p>
+        )}
         <div className="fm-ml-line">
           <MicroLabProjectPicker id={id} projects={catalog.projects} value={prefs.project} select={project => update({ project })} />
           <label className="fm-ml-field">
@@ -159,12 +222,14 @@ export function MicroLabLaunchForm({
         <div className="fm-ml-resources">
           <label className="fm-ml-field">
             CPUs
-            <Input name="num_cpus" type="number" value={prefs.cpus || ""} min={remote ? 4 : 1} max={128} required
+            <Input aria-invalid={attempted && (!Number.isInteger(prefs.cpus) || prefs.cpus < PCSS_MINIMUM_NUM_CPUS || prefs.cpus > 128) ? "true" : undefined}
+              name="num_cpus" type="number" value={prefs.cpus || ""} min={PCSS_MINIMUM_NUM_CPUS} max={128} required
               onChange={event => update({ cpus: Number(event.target.value) })} />
           </label>
           <label className="fm-ml-field">
             RAM (GB)
-            <Input name="memory_gb" type="number" value={prefs.memory || ""} min={1} max={1024} required
+            <Input aria-invalid={attempted && (!Number.isInteger(prefs.memory) || prefs.memory < PCSS_MINIMUM_MEMORY_GB || prefs.memory > 1024) ? "true" : undefined}
+              name="memory_gb" type="number" value={prefs.memory || ""} min={PCSS_MINIMUM_MEMORY_GB} max={1024} required
               onChange={event => update({ memory: Number(event.target.value) })} />
           </label>
           <label className="fm-ml-field">
@@ -206,7 +271,7 @@ export function MicroLabLaunchForm({
             <RotateCcw size={12} aria-hidden="true" /> Reset
           </Button>
         </div>
-        {attempted && error && <p role="alert">{error}</p>}
+        {attempted && error && <p id={`${id}-validation`} role="alert">{error}</p>}
       </fieldset>
       <footer>
         <a href={webUi.href} target="_blank" rel="noopener noreferrer">

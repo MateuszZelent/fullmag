@@ -12,14 +12,12 @@ owner: fullmag-public-docs
 (python-api-outputs-fields-and-scalars-problem-statement)=
 ## Contract
 
-Choose `fm.SaveField` to keep values across the sample or `fm.SaveScalar`
-to record a single number at each output time.
+Choose `fm.SaveField` to keep values across the sample or `fm.SaveScalar` to record a single number at each output time. Add the requests to the stage after defining the model and solver policy.
 
 (python-api-outputs-fields-and-scalars-governing-equations)=
 ## Governing equations
 
-For example, `H_ex` is the exchange field in A/m and `E_ex` is the total
-exchange energy in joules. See {doc}`../interactions/exchange` for their definitions.
+For example, `H_ex` is a spatial field in $\mathrm{A\,m^{-1}}$, while `E_ex` is the total exchange energy in joules. See {doc}`../interactions/exchange` for the definitions.
 
 (python-api-outputs-fields-and-scalars-symbols-and-si-units)=
 ## Symbols and SI units

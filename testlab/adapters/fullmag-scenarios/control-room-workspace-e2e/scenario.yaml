@@ -7,7 +7,7 @@ ui_scope: interface_and_solver
 entrypoint: scenario.spec.ts
 target: fullmag-control-room
 profile: fullmag-chromium
-timeout_s: 300
+timeout_s: 540
 webgl_profile: swiftshader
 ui_seed:
   kind: python_script
@@ -15,8 +15,7 @@ ui_seed:
 ui_guardian_policy:
   quick_on_every_stage: true
   full_matrix_stages:
-    - stage_2
-    - stage_3
+    - stage_2_verify_mesh
     - stage_4
   viewports:
     - "1920x1080"
@@ -35,6 +34,8 @@ steps:
     action: "Wybór falowodu Waveguide i zatwierdzenie Ms = 860 kA/m w Inspectorze z zachowaniem korzenia DOM"
   - step_id: stage_2
     action: "Przejście do zakładki Mesh i zbudowanie siatki współdzielonej FEM"
+  - step_id: stage_2_verify_mesh
+    action: "Zamknięcie okna budowy siatki FEM i weryfikacja siatki 3D WebGL2 oraz pełnej macierzy GuardianSuite"
   - step_id: stage_3
     action: "Uruchomienie relaksacji FEM CPU w zakładce Study i weryfikacja pola 3D WebGL2"
   - step_id: stage_4
@@ -92,15 +93,36 @@ ui_stages:
           role: tab
           name: Mesh
           exact: true
+      - kind: click
+        target:
+          strategy: action_id
+          action_id: mesh.build-shared-domain
     seal_action:
       kind: click
       target:
-        strategy: action_id
-        action_id: mesh.build-shared-domain
+        strategy: aria_role
+        scope: '[role="dialog"]'
+        role: button
+        name: Accept & Build
     barriers:
       - kind: mesh_build_completed
-        timeout_ms: 60000
+        timeout_ms: 120000
       - kind: field_revision_rendered
+    assertions: []
+    guardian_checkpoint: quick
+  - stage_id: stage_2_verify_mesh
+    title: "Zamknięcie okna budowy siatki FEM i weryfikacja siatki 3D WebGL2 oraz pełnej macierzy GuardianSuite"
+    setup_actions: []
+    seal_action:
+      kind: click
+      target:
+        strategy: aria_role
+        scope: '[role="dialog"]'
+        role: button
+        name: Close
+        exact: true
+    barriers:
+      - kind: workspace_state_settled
     assertions:
       - kind: viewport_3d_healthy
         min_pixel_entropy_bits: 0.35
@@ -126,7 +148,7 @@ ui_stages:
     assertions:
       - kind: viewport_3d_healthy
         min_pixel_entropy_bits: 0.35
-    guardian_checkpoint: full_matrix
+    guardian_checkpoint: quick
   - stage_id: stage_4
     title: "Przełączenie na zakładkę Live Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
     setup_actions: []

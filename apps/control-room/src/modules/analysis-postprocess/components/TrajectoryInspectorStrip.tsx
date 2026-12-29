@@ -95,6 +95,11 @@ export function TrajectoryInspectorStrip({
       )}
       data-slot="trajectory-inspector-strip"
     >
+      <div role="status" className={inspectMeta?.time_sampling_method === "assumed_1ps" ? "mb-fm-2 text-sm" : undefined}>
+        {inspectMeta?.time_sampling_method === "assumed_1ps"
+          ? "Physical sampling time is unavailable. The displayed frequency scale assumes 1 ps per frame."
+          : null}
+      </div>
       <div className="flex flex-wrap items-center justify-between gap-fm-2 min-w-0">
         <div className="flex min-w-0 flex-wrap items-center gap-fm-2">
           <Database size={14} className="shrink-0 text-fm-analyze-accent-text" aria-hidden="true" />

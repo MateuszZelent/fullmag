@@ -269,6 +269,7 @@ fn b2_vortex_mtj_problem(
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -3.2e-3,
             j2: Some(-0.1e-3),
         },
@@ -423,11 +424,15 @@ fn b2_vortex_mtj_problem(
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: true,
         per_layer_magnetization: true,
         dc_bias_current: dc_bias_current_a,
         circuit_id: Some(circuit_id),
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,

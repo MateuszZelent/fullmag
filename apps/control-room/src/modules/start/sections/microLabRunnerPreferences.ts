@@ -1,4 +1,10 @@
 import type { MicroLabPoolPartition } from "@/kernel/api/apiTypes";
+import {
+  PCSS_DEFAULT_MEMORY_GB,
+  PCSS_DEFAULT_NUM_CPUS,
+  PCSS_MINIMUM_MEMORY_GB,
+  PCSS_MINIMUM_NUM_CPUS,
+} from "@/shared/compute/pcssResourceLimits";
 import type { Catalog } from "./microLabActivity";
 
 export interface RunnerPreferences {
@@ -32,8 +38,8 @@ export function defaultRunnerPreferences(catalog: Catalog | null): RunnerPrefere
     project: catalog?.projects.length === 1 ? catalog.projects[0]!.id : null,
     partition,
     name: "Fullmag shared runner",
-    cpus: 5,
-    memoryGb: 32,
+    cpus: PCSS_DEFAULT_NUM_CPUS,
+    memoryGb: PCSS_DEFAULT_MEMORY_GB,
     timeLimit: "04:00:00",
     idleSeconds: 1800,
   };
@@ -54,7 +60,8 @@ export function runnerPreset(hash: string, catalog: Catalog | null) {
   const cpus = number("cpus");
   const memoryGb = number("memory");
   const hours = number("hours");
-  if (!partition || cpus < 4 || cpus > 128 || memoryGb < 1 || memoryGb > 1024 || hours < 1 || hours > 168) return null;
+  if (!partition || cpus < PCSS_MINIMUM_NUM_CPUS || cpus > 128 ||
+    memoryGb < PCSS_MINIMUM_MEMORY_GB || memoryGb > 1024 || hours < 1 || hours > 168) return null;
   return { partition, cpus, memoryGb, timeLimit: `${String(hours).padStart(2, "0")}:00:00` };
 }
 

@@ -24,7 +24,9 @@ import type {
   CampaignDagNodeRecord,
   EnvironmentRecord,
   LabRunRecord,
+  NodeBuildInventorySnapshot,
   ProvisionerCheckoutInfo,
+  ProvisionSlotRecord,
   RunnerNodeRecord,
   ScenarioDetailRecord,
   ScenarioVersionRecord,
@@ -82,6 +84,8 @@ export interface RightInspectorPanelProps {
   readonly nodes?: readonly RunnerNodeRecord[];
   readonly workers?: readonly WorkerRegistrationRecord[];
   readonly checkouts?: readonly ProvisionerCheckoutInfo[];
+  readonly provisionSlots?: readonly ProvisionSlotRecord[];
+  readonly buildInventories?: readonly NodeBuildInventorySnapshot[];
   readonly selectedEnvironmentId?: string;
   readonly onSelectEnvironment?: (envId: string) => void;
   readonly provisionMode?: "reuse_or_build" | "rebuild";
@@ -324,6 +328,8 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                   onSyncRemote={props.onSyncRemote}
                   nodes={props.nodes ?? []}
                   checkouts={props.checkouts ?? []}
+                  provisionSlots={props.provisionSlots}
+                  buildInventories={props.buildInventories}
                   environments={props.environments}
                   selectedEnvironmentId={props.selectedEnvironmentId}
                   onSelectEnvironment={props.onSelectEnvironment}

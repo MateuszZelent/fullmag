@@ -22,8 +22,26 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyGpuVisibility, parseNvidiaSmiGpuList } from "../../workers/common/src/gpu-visibility.mjs";
+import {
+  DEFAULT_KEEP_BUILDKIT,
+  DEFAULT_KEEP_DEV_IMAGES,
+  createInventoryScanState,
+  defaultBuildExecCommand,
+  findLocalDevBackendImage,
+  resolveMaxBuiltBytes,
+  resolveMaxBuiltVersions,
+  resolveSharedStorageContext,
+  runPostBuildCleanup,
+  scanBuiltPackages,
+  sweepNeverStartedHelpers,
+} from "./build-inventory.mjs";
 import { RefcountedNetworkRegistry } from "./network-attachments.mjs";
-import { SlotPoolManager, defaultExecCommand } from "./slot-pool.mjs";
+import {
+  SlotPoolManager,
+  defaultExecCommand,
+  sanitizeBuildLogLine,
+  startSlotContainerLogTailer,
+} from "./slot-pool.mjs";
 
 export { parseNvidiaSmiGpuList };
 
@@ -41,6 +59,8 @@ const NODE_ID = (process.env.FULLMAGVALID_NODE_ID || os.hostname()).trim();
 const NODE_DISPLAY_NAME = (process.env.FULLMAGVALID_NODE_DISPLAY_NAME || NODE_ID).trim();
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const SAFE_DOCKER_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]+$/;
+const AUTO_DEV_BACKEND_IMAGE_ALIAS = "auto:fullmag-dev-backend";
+const REPO_SUITE_SAFE_ENV_RE = /^[A-Z_][A-Z0-9_]*$/;
 const RUNNER_UI_CONTAINER =
   process.env.FULLMAGVALID_RUNNER_UI_CONTAINER ||
   process.env.TESTLAB_RUNNER_UI_CONTAINER ||
@@ -57,11 +77,11 @@ const ALLOWED_COMPOSE_NETWORK_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)_de
 const EXEC_SOLVER_SAFE_ENV_RE =
   /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
 // Standalone agent, no compiled @testlab/contracts dependency on the host.
-const MAX_SCENARIO_TIMEOUT_S = 86_400;
+const MAX_SCENARIO_TIMEOUT_S = 259_200;
 // Match runner-solver's outage tolerance through claim, renewal and handoff.
 const BUILD_JOB_LEASE_S = 30 * 60;
 const EXEC_SOLVER_MAX_STDOUT_CHARS = 512 * 1024;
-const REPO_SUITE_TIMEOUT_MS = 180_000;
+const DEFAULT_REPO_SUITE_TIMEOUT_MS = 30 * 60 * 1000;
 const REPO_SUITE_MAX_OUTPUT_CHARS = 512 * 1024;
 const POLL_MS = Math.max(
   20,
@@ -71,6 +91,71 @@ const POLL_MS = Math.max(
 export const MODULE_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
 let mainRepo;
+
+export async function resolveRepoSuiteDockerSpec({
+  image,
+  cmd,
+  env = null,
+  workspacePath,
+  containerLabel,
+  execCommand = defaultBuildExecCommand,
+}) {
+  const normalizedImage = String(image ?? "python:3.12-slim").trim();
+  const normalizedCmd = Array.isArray(cmd) ? cmd.map(String) : [];
+  if (normalizedCmd.length === 0 || !SAFE_DOCKER_IMAGE_RE.test(normalizedImage)) {
+    throw new Error(
+      `Nieprawidłowa konfiguracja repo_suite (image='${normalizedImage}', cmd_len=${normalizedCmd.length}).`,
+    );
+  }
+
+  const envArgs = [];
+  if (env && typeof env === "object" && !Array.isArray(env)) {
+    for (const [key, value] of Object.entries(env)) {
+      if (!REPO_SUITE_SAFE_ENV_RE.test(key)) {
+        throw new Error(`Nieprawidłowa nazwa zmiennej środowiskowej repo_suite: '${key}'.`);
+      }
+      if (typeof value !== "string" || value.length > 4096 || value.includes("\0")) {
+        throw new Error(`Nieprawidłowa wartość zmiennej środowiskowej repo_suite '${key}'.`);
+      }
+      envArgs.push("-e", `${key}=${value}`);
+    }
+  }
+
+  let resolvedImage = normalizedImage;
+  let clearEntrypoint = false;
+  if (normalizedImage === AUTO_DEV_BACKEND_IMAGE_ALIAS) {
+    const devImage = await findLocalDevBackendImage({ execCommand });
+    if (!devImage) {
+      throw new Error(
+        "Brak lokalnego obrazu fullmag/development-backend:inputs-* wymaganego przez repo_suite (zbuduj środowisko przez just docker-dev).",
+      );
+    }
+    resolvedImage = devImage;
+    clearEntrypoint = true;
+  }
+
+  const dockerArgs = [
+    "run",
+    "--rm",
+    "--name",
+    containerLabel,
+    "--network",
+    "none",
+    "--memory",
+    "2g",
+    "--pids-limit",
+    "256",
+    ...envArgs,
+    "-v",
+    `${workspacePath}:/workspace:ro`,
+    "-w",
+    "/workspace",
+    ...(clearEntrypoint ? ["--entrypoint", ""] : []),
+    resolvedImage,
+    ...normalizedCmd,
+  ];
+  return { resolvedImage, dockerArgs };
+}
 
 function resolveRunnerContainerForWorker(
   workerId,
@@ -606,9 +691,27 @@ async function discoverRegisteredCheckouts(repoDir = mainRepo, nodeId = NODE_ID)
   return checkouts;
 }
 
-function createPortalClient({ portalUrl = PORTAL_URL, token = TOKEN, fetchImpl = globalThis.fetch } = {}) {
+export function createPortalClient({
+  portalUrl = PORTAL_URL,
+  token = TOKEN,
+  fetchImpl = globalThis.fetch,
+  defaultTimeoutMs = 30_000,
+} = {}) {
   const baseUrl = String(portalUrl).replace(/\/+$/, "");
-  return async function portalRequest(route, body, { signal } = {}) {
+  return async function portalRequest(route, body, { signal, timeoutMs } = {}) {
+    const explicitTimeoutMs =
+      typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? Math.trunc(timeoutMs)
+        : null;
+    // When caller supplies its own AbortSignal without an explicit timeoutMs (e.g.
+    // confirmSolverResult's 60s AbortSignal.timeout), honor it without imposing a shorter default.
+    const effectiveTimeoutMs = explicitTimeoutMs ?? (signal ? 0 : defaultTimeoutMs);
+    const timeoutSignal =
+      effectiveTimeoutMs > 0 ? AbortSignal.timeout(effectiveTimeoutMs) : null;
+    const combinedSignal =
+      signal && timeoutSignal
+        ? AbortSignal.any([signal, timeoutSignal])
+        : (signal ?? timeoutSignal ?? undefined);
     const res = await fetchImpl(`${baseUrl}${route}`, {
       method: "POST",
       headers: {
@@ -617,7 +720,7 @@ function createPortalClient({ portalUrl = PORTAL_URL, token = TOKEN, fetchImpl =
         Accept: "application/json",
       },
       body: JSON.stringify(body ?? {}),
-      ...(signal ? { signal } : {}),
+      ...(combinedSignal ? { signal: combinedSignal } : {}),
     });
     if (res.status === 204) return { status: 204, data: null };
     const text = await res.text();
@@ -1214,7 +1317,92 @@ export async function executeCleanupJob(job, ctx) {
       .catch(() => {});
   };
 
+  // Renew the 60s cleanup job lease every 20s while slot release probes or eviction run
+  // so dead provisioners still expire in 60s, while live retries never race with Hub reconcile.
+  const cleanupHeartbeatMs =
+    typeof ctx.jobHeartbeatMs === "number" && Number.isFinite(ctx.jobHeartbeatMs) && ctx.jobHeartbeatMs > 0
+      ? Math.min(ctx.jobHeartbeatMs, 20_000)
+      : 20_000;
+  const cleanupLeaseHeartbeatTimer = setInterval(() => {
+    ctx
+      .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/heartbeat`, {
+        claimed_by: claimedBy,
+        lease_ttl_s: 60,
+      })
+      .catch(() => {});
+  }, cleanupHeartbeatMs);
+  cleanupLeaseHeartbeatTimer.unref?.();
+
   try {
+    const cleanupAction = String(payload?.action ?? job?.action ?? "").trim();
+    if (cleanupAction === "cleanup_build_cache") {
+      if (typeof ctx.runBuildCacheCleanup !== "function") {
+        throw new Error("Funkcja sprzątania pamięci podręcznej buildów nie jest skonfigurowana na tej stacji.");
+      }
+      pushLog("[CLEANUP] Rozpoczynanie bezpiecznego sprzątania pamięci podręcznej buildów Fullmaga...");
+      const report = await ctx.runBuildCacheCleanup({
+        trigger: "manual",
+        ...(payload.max_built_versions !== undefined ? { maxBuiltVersions: payload.max_built_versions } : {}),
+      });
+      pushLog(
+        `[CLEANUP] Sprzątanie zakończone (${report.status}): zachowano ${report.kept_built_versions}/${report.max_built_versions} buildów, usunięto ${report.evicted_package_keys.length} pakietów i ${report.removed_slot_images.length} obrazów slotów.`,
+      );
+      await flushLogs();
+      const result = { action: "cleanup_build_cache", report };
+      await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        claimed_by: claimedBy,
+        status: "ready",
+        result,
+      });
+      return result;
+    }
+
+    if (cleanupAction === "evict_slot") {
+      if (!slotId || !ctx.slotPool) {
+        throw new Error("Zadanie evict_slot wymaga poprawnego slot_id oraz aktywnej puli slotów.");
+      }
+      const targetSlot = ctx.slotPool.getSlot(slotId);
+      if (!targetSlot) {
+        throw new Error(`Nieznany slot provisionera: '${slotId}'.`);
+      }
+      const activeRefs = slotAttempts(ctx.networkRegistry, targetSlot.compose_project).size;
+      if (activeRefs > 0) {
+        throw new Error(
+          `Nie można zwolnić slotu ${slotId}: aktywne podłączenia sieciowe Multi-GPU (${activeRefs}).`,
+        );
+      }
+      const evictReason = String(payload.reason || "manual_ui_evict").trim() || "manual_ui_evict";
+      pushLog(`[CLEANUP] Zwalnianie slotu ${slotId} (${evictReason})...`);
+      const evicted = await ctx.slotPool.evictSlot(slotId, evictReason);
+      await ctx.syncBuildsToHub?.().catch(() => {});
+      pushLog(`[CLEANUP] Slot ${slotId} przeszedł do stanu '${evicted.state}'.`);
+      await flushLogs();
+      const result = {
+        action: "evict_slot",
+        slot_id: slotId,
+        slot_state: evicted.state,
+        ...(evicted.block_reason ? { block_reason: evicted.block_reason } : {}),
+      };
+      if (evicted.state !== "empty") {
+        const failureMsg =
+          evicted.block_reason ||
+          `Nie udało się bezpiecznie zwolnić slotu ${slotId} (stan końcowy: ${evicted.state}).`;
+        await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+          claimed_by: claimedBy,
+          status: "failed",
+          error: failureMsg,
+          result,
+        });
+        return result;
+      }
+      await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        claimed_by: claimedBy,
+        status: "ready",
+        result,
+      });
+      return result;
+    }
+
     if (!ephemeralDir && !attachedNetwork && !slotId) {
       throw new Error("Brak ephemeral_dir, attached_network oraz slot_id w zadaniu czyszczenia.");
     }
@@ -1276,24 +1464,37 @@ export async function executeCleanupJob(job, ctx) {
 
     let releasedSlotState = null;
     if (slotId && ctx.slotPool) {
-      if (attemptKey) {
+      if (attemptKey && ctx.attemptToSlot.get(attemptKey) === slotId) {
         ctx.attemptToSlot.delete(attemptKey);
       }
       const currentSlot = ctx.slotPool.getSlot(slotId);
       const remainingRefs = currentSlot ? slotAttempts(ctx.networkRegistry, currentSlot.compose_project).size : 0;
+      const requestedRecorderId =
+        typeof payload.recorder_session_id === "string" && payload.recorder_session_id.trim()
+          ? payload.recorder_session_id.trim()
+          : null;
+      const recorderOwnedByOther =
+        Boolean(currentSlot?.leased_recorder_session_id) &&
+        currentSlot.leased_recorder_session_id !== requestedRecorderId;
+      const isLateCheckoutCleanup =
+        payload.reason === "LATE_UI_CHECKOUT" || payload.reason === "LATE_SOLVER_CHECKOUT";
       const currentLeaseStillActive =
         currentSlot?.leased_attempt_id &&
         attemptKey &&
         currentSlot.leased_attempt_id !== attemptKey &&
         ctx.attemptToSlot.get(currentSlot.leased_attempt_id) === slotId;
-      const leasedMatches = currentSlot?.state === "leased" && !currentLeaseStillActive;
+      const leasedMatches = isLateCheckoutCleanup
+        ? Boolean(attemptKey) &&
+          currentSlot?.state === "leased" &&
+          currentSlot.leased_attempt_id === attemptKey
+        : currentSlot?.state === "leased" && !currentLeaseStillActive;
 
-      if (remainingRefs === 0 && leasedMatches) {
+      if (remainingRefs === 0 && leasedMatches && !recorderOwnedByOther) {
         try {
           const released = await ctx.slotPool.releaseSlot({
             slotId,
-            attemptId: currentSlot.leased_attempt_id ?? attemptKey,
-            recorderSessionId: payload.recorder_session_id ?? null,
+            attemptId: isLateCheckoutCleanup ? attemptKey : (currentSlot.leased_attempt_id ?? attemptKey),
+            recorderSessionId: requestedRecorderId,
             forceEvict: Boolean(payload.force_evict),
           });
           releasedSlotState = released.state;
@@ -1343,6 +1544,8 @@ export async function executeCleanupJob(job, ctx) {
       })
       .catch(() => {});
     throw err;
+  } finally {
+    clearInterval(cleanupLeaseHeartbeatTimer);
   }
 }
 
@@ -1390,8 +1593,9 @@ async function executeReconcileJob(job, ctx) {
       const slot = ctx.slotPool.getSlot(slotId);
       if (slot) {
         const remainingRefs = slotAttempts(ctx.networkRegistry, slot.compose_project).size;
-        const leaseMatchesAttempt =
-          !attemptKey || !slot.leased_attempt_id || slot.leased_attempt_id === attemptKey;
+        const leaseMatchesAttempt = attemptKey
+          ? !slot.leased_attempt_id || slot.leased_attempt_id === attemptKey
+          : !slot.leased_attempt_id;
 
         if (slot.state === "leased") {
           if (leaseMatchesAttempt && remainingRefs === 0) {
@@ -1536,7 +1740,11 @@ export async function confirmSolverResult(portalRequest, jobId, body) {
     } catch (error) {
       if (error instanceof SyntaxError && Number.isInteger(error.status)) {
         response = { status: error.status };
-      } else if (signal.aborted || (error instanceof TypeError && ["fetch failed", "terminated"].includes(error.message))) {
+      } else if (
+        signal.aborted ||
+        (error && typeof error === "object" && error.name === "TimeoutError") ||
+        (error instanceof TypeError && ["fetch failed", "terminated"].includes(error.message))
+      ) {
         reason = "brak odpowiedzi";
       } else {
         reason = "nieprawidłowa odpowiedź";
@@ -1559,6 +1767,80 @@ export async function confirmSolverResult(portalRequest, jobId, body) {
   });
 }
 
+const RESET_SLOT_SESSIONS_SCRIPT = [
+  "import json, sys, urllib.error, urllib.parse, urllib.request",
+  'base = "http://127.0.0.1:8081"',
+  "try:",
+  '    with urllib.request.urlopen(base + "/v2/sessions", timeout=10) as resp:',
+  '        payload = json.loads(resp.read().decode("utf-8"))',
+  "except urllib.error.HTTPError as err:",
+  "    if err.code == 404:",
+  '        print(json.dumps({"closed": [], "unsupported": True}))',
+  "        sys.exit(0)",
+  '    sys.stderr.write(f"GET /v2/sessions failed with HTTP {err.code}\\n")',
+  "    sys.exit(2)",
+  'sessions = payload.get("sessions") if isinstance(payload, dict) else []',
+  "closed = []",
+  "for entry in sessions or []:",
+  '    sid = entry.get("session_id") if isinstance(entry, dict) else None',
+  "    if not isinstance(sid, str) or not sid.strip():",
+  "        continue",
+  '    url = base + "/v2/sessions/" + urllib.parse.quote(sid.strip(), safe="") + "?purge_files=true"',
+  '    req = urllib.request.Request(url, method="DELETE")',
+  "    try:",
+  "        with urllib.request.urlopen(req, timeout=15) as dresp:",
+  "            if dresp.status not in (200, 202, 204):",
+  '                sys.stderr.write(f"unexpected HTTP {dresp.status} closing {sid}\\n")',
+  "                sys.exit(2)",
+  "            closed.append(sid)",
+  "    except urllib.error.HTTPError as err:",
+  "        if err.code == 404:",
+  "            continue",
+  '        detail = err.read().decode("utf-8", "replace")[:200]',
+  '        sys.stderr.write(f"DELETE /v2/sessions/{sid} failed with HTTP {err.code}: {detail}\\n")',
+  "        sys.exit(2)",
+  'print(json.dumps({"closed": closed}))',
+].join("\n");
+
+/**
+ * Closes and purges all live backend sessions in a warm slot container so each
+ * attempt starts with a clean `/v2/sessions` slate (no leaked tabs or stale
+ * `/v2/sessions/current` bindings from previous runs).
+ *
+ * @param {{
+ *   slotId?: string;
+ *   composeProject: string;
+ *   execCmd?: typeof defaultExecCommand;
+ * }} req
+ * @returns {Promise<{ closed: string[]; unsupported?: boolean }>}
+ */
+export async function resetSlotBackendSessions({ slotId, composeProject, execCmd = defaultExecCommand }) {
+  const project = String(composeProject || "").trim();
+  const backendContainer = `${project}-backend-1`;
+  if (!ALLOWED_BACKEND_CONTAINER_RE.test(backendContainer)) {
+    throw new Error(`Odrzucono nieautoryzowaną nazwę kontenera podczas resetu sesji: '${backendContainer}'`);
+  }
+  const res = await execCmd(
+    "docker",
+    ["exec", backendContainer, "/usr/local/bin/python3", "-c", RESET_SLOT_SESSIONS_SCRIPT],
+    { timeoutMs: 30_000 },
+  );
+  if (res.exitCode !== 0) {
+    const detail = (res.stderr || res.stdout || `exitCode=${res.exitCode}`).trim();
+    throw new Error(`Reset sesji na slocie ${slotId || project} (${backendContainer}) nie powiódł się: ${detail}`);
+  }
+  try {
+    const parsed = JSON.parse(String(res.stdout || "{}").trim() || "{}");
+    const closed = Array.isArray(parsed?.closed) ? parsed.closed.map(String) : [];
+    return {
+      closed,
+      ...(parsed?.unsupported ? { unsupported: true } : {}),
+    };
+  } catch {
+    return { closed: [] };
+  }
+}
+
 export async function executeBuildUpOrExecJob(job, ctx) {
   const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
   const mode = String(job.mode ?? payload.mode ?? "reuse_or_build").trim();
@@ -1568,19 +1850,30 @@ export async function executeBuildUpOrExecJob(job, ctx) {
   const claimedBy = typeof job?.claimed_by === "string" && job.claimed_by.trim() ? job.claimed_by.trim() : ctx.claimedBy;
   const isExecSolver = mode === "exec_solver";
   const defaultStage = isExecSolver ? "execution" : "checkout_build";
+  const MAX_QUEUED_LOGS = 5_000;
   const logQueue = [];
   const pushLog = (line, stream = "build", stageKey = defaultStage) => {
+    if (logQueue.length >= MAX_QUEUED_LOGS) {
+      logQueue.shift();
+    }
     logQueue.push({ stage_key: stageKey, stream, line, created_at: new Date().toISOString() });
   };
-  const flushLogs = async () => {
-    if (logQueue.length === 0) return;
-    const batch = logQueue.splice(0, 200);
-    await ctx
-      .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/logs`, { lines: batch })
-      .catch(() => {});
+  let flushChain = Promise.resolve();
+  const flushLogs = (drainAll = true) => {
+    const run = async () => {
+      do {
+        if (logQueue.length === 0) break;
+        const batch = logQueue.splice(0, 200);
+        await ctx
+          .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/logs`, { lines: batch })
+          .catch(() => {});
+      } while (drainAll && logQueue.length > 0);
+    };
+    flushChain = flushChain.then(run, run);
+    return flushChain;
   };
   const flushTimer = setInterval(() => {
-    void flushLogs();
+    void flushLogs(false);
   }, 250);
   flushTimer.unref?.();
 
@@ -1763,6 +2056,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
       const rawCmd = job.repo_suite_command ?? payload.repo_suite_command;
       const cmd = Array.isArray(rawCmd) ? rawCmd.map(String) : [];
       const image = String(job.repo_suite_image ?? payload.repo_suite_image ?? "python:3.12-slim").trim();
+      const rawEnv = job.repo_suite_env ?? payload.repo_suite_env ?? null;
       const suiteKey = job.repo_suite_key ?? payload.repo_suite_key ?? "repo_suite";
       const checkoutId = String(job.checkout_id ?? payload.checkout_id ?? "master").trim();
       const targetCommit = String(job.target_commit ?? job.requested_commit_sha ?? payload.target_commit ?? "")
@@ -1807,32 +2101,28 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         throw new Error(`Checkout '${checkoutId}' nie jest zarejestrowanym checkoutem Git.`);
       }
 
+      const containerLabel = `fmv-suite-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const { resolvedImage, dockerArgs } = await resolveRepoSuiteDockerSpec({
+        image,
+        cmd,
+        env: rawEnv,
+        workspacePath: target.path,
+        containerLabel,
+        execCommand: ctx.execCmd,
+      });
+
       pushLog(
-        `[REPO-SUITE] Uruchamianie '${suiteKey}' w kontenerze izolowanym (${image}, --network none, RO ${target.path}) @ ${target.commit_sha.slice(0, 10)}`,
+        `[REPO-SUITE] Uruchamianie '${suiteKey}' w kontenerze izolowanym (${resolvedImage}, --network none, RO ${target.path}) @ ${target.commit_sha.slice(0, 10)}`,
         "system",
         "execution",
       );
       await flushLogs();
       const t0 = Date.now();
-      const containerLabel = `fmv-suite-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-      const dockerArgs = [
-        "run",
-        "--rm",
-        "--name",
-        containerLabel,
-        "--network",
-        "none",
-        "--memory",
-        "2g",
-        "--pids-limit",
-        "256",
-        "-v",
-        `${target.path}:/workspace:ro`,
-        "-w",
-        "/workspace",
-        image,
-        ...cmd,
-      ];
+      const rawSuiteTimeoutS = Number(job.repo_suite_timeout_s ?? payload.repo_suite_timeout_s);
+      const repoSuiteTimeoutMs =
+        Number.isFinite(rawSuiteTimeoutS) && rawSuiteTimeoutS > 0
+          ? Math.min(MAX_SCENARIO_TIMEOUT_S, Math.max(1, Math.round(rawSuiteTimeoutS))) * 1000
+          : DEFAULT_REPO_SUITE_TIMEOUT_MS;
       let combinedOutput = "";
       let timedOut = false;
       let exitCode = 1;
@@ -1842,7 +2132,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
           const killTimer = setTimeout(() => {
             timedOut = true;
             pushLog(
-              `[REPO-SUITE] Przekroczono limit czasu ${Math.round(REPO_SUITE_TIMEOUT_MS / 1000)}s — zatrzymywanie kontenera ${containerLabel}.`,
+              `[REPO-SUITE] Przekroczono limit czasu ${Math.round(repoSuiteTimeoutMs / 1000)}s — zatrzymywanie kontenera ${containerLabel}.`,
               "stderr",
               "execution",
             );
@@ -1851,7 +2141,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
             } catch {
               child.kill("SIGKILL");
             }
-          }, REPO_SUITE_TIMEOUT_MS);
+          }, repoSuiteTimeoutMs);
           killTimer.unref?.();
           const pump = (text, stream) => {
             if (combinedOutput.length < REPO_SUITE_MAX_OUTPUT_CHARS) {
@@ -1898,7 +2188,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         duration_ms: durationMs,
         cases,
       };
-      await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+      await confirmSolverResult(ctx.portalRequest, job.job_id, {
         claimed_by: claimedBy,
         status: "ready",
         result,
@@ -1928,6 +2218,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         `[PROVISIONER] Przydzielanie izolowanego slotu z puli valid-slot-1..${ctx.slotPool.maxSlots} @ ${targetCommit.slice(0, 12)} (needs_ui=${needsFrontend})...`,
         "build",
       );
+      await flushLogs(true);
       const lease = await ctx.slotPool.acquireSlot({
         attemptId: attemptKey,
         recorderSessionId: payload.recorder_session_id ?? null,
@@ -1935,6 +2226,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         needsUi: needsFrontend,
         gpuAccess,
         forceRebuild: mode === "rebuild",
+        onLog: (line, stream = "build") => pushLog(line, stream),
       });
       ctx.attemptToSlot.set(attemptKey, lease.slotId);
       const backendContainer = `${lease.composeProject}-backend-1`;
@@ -1985,7 +2277,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
               source_snapshot_sha256: createHash("sha256").update(`clean:${targetCommit}`, "utf8").digest("hex"),
             };
 
-        await flushLogs();
+        await flushLogs(true);
         const result = {
           slot_id: lease.slotId,
           checkout_id: lease.slotId,
@@ -2125,40 +2417,57 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         gpuAccess,
       ];
       pushLog(`[PROVISIONER] Uruchamianie autoryzowanego launchera Fullmag: python3 ${args.join(" ")}`, "build");
-      await flushLogs();
+      await flushLogs(true);
 
-      const exitCode = await new Promise((resolve) => {
-        const child = spawn("python3", args, {
-          cwd: ctx.repoDir,
-          env: { ...process.env, PYTHONUNBUFFERED: "1" },
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        let outBuf = "";
-        let errBuf = "";
-        const pump = (text, stream) => {
-          const parts = text.split(/\r?\n/);
-          const rem = parts.pop() ?? "";
-          for (const line of parts) {
-            if (line.length > 0) pushLog(line, stream);
-          }
-          return rem;
-        };
-        child.stdout.on("data", (chunk) => {
-          outBuf = pump(outBuf + chunk.toString("utf8"), "build");
-        });
-        child.stderr.on("data", (chunk) => {
-          errBuf = pump(errBuf + chunk.toString("utf8"), "stderr");
-        });
-        child.on("close", (code) => {
-          if (outBuf.trim()) pushLog(outBuf, "build");
-          if (errBuf.trim()) pushLog(errBuf, "stderr");
-          resolve(code ?? 1);
-        });
-        child.on("error", (err) => {
-          pushLog(`Spawn error: ${err.message}`, "stderr");
-          resolve(1);
-        });
+      const containerTailer = startSlotContainerLogTailer({
+        composeProject: target.compose_project,
+        needsUi: needsFrontend,
+        sinceIso: new Date().toISOString(),
+        onLog: (line, stream = "build") => pushLog(line, stream),
       });
+      let exitCode;
+      try {
+        exitCode = await new Promise((resolve) => {
+          const child = spawn("python3", args, {
+            cwd: ctx.repoDir,
+            env: { ...process.env, PYTHONUNBUFFERED: "1" },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let outBuf = "";
+          let errBuf = "";
+          const pump = (text, stream) => {
+            const parts = text.split(/\r?\n/);
+            const rem = parts.pop() ?? "";
+            for (const line of parts) {
+              const clean = sanitizeBuildLogLine(line);
+              if (clean.length > 0) {
+                containerTailer.markActivity();
+                pushLog(clean, stream);
+              }
+            }
+            return rem;
+          };
+          child.stdout.on("data", (chunk) => {
+            outBuf = pump(outBuf + chunk.toString("utf8"), "build");
+          });
+          child.stderr.on("data", (chunk) => {
+            errBuf = pump(errBuf + chunk.toString("utf8"), "stderr");
+          });
+          child.on("close", (code) => {
+            const cleanOut = sanitizeBuildLogLine(outBuf);
+            const cleanErr = sanitizeBuildLogLine(errBuf);
+            if (cleanOut) pushLog(cleanOut, "build");
+            if (cleanErr) pushLog(cleanErr, "stderr");
+            resolve(code ?? 1);
+          });
+          child.on("error", (err) => {
+            pushLog(`Spawn error: ${err.message}`, "stderr");
+            resolve(1);
+          });
+        });
+      } finally {
+        containerTailer.stop();
+      }
 
       if (exitCode !== 0) {
         throw new Error(`Launcher Fullmag docker_dev.py zakończył się kodem ${exitCode}.`);
@@ -2215,7 +2524,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
       `[PROVISIONER] Środowisko Fullmag gotowe → ${targetUrl} (API: ${backendApiUrl}, host: http://127.0.0.1:${frontendPort ?? "—"})`,
       "system",
     );
-    await flushLogs();
+    await flushLogs(true);
 
     const result = {
       checkout_id: target.checkout_id,
@@ -2252,7 +2561,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
     if (code === "SOLVER_RESULT_UNCONFIRMED" ||
         code === "CHECKOUT_HANDOFF_UNKNOWN" || code === "CHECKOUT_LEASE_REJECTED") throw err;
     pushLog(`[PROVISIONER] BŁĄD: ${message}`, "stderr");
-    await flushLogs();
+    await flushLogs(true);
     await ctx
       .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
         claimed_by: claimedBy,
@@ -2288,19 +2597,139 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const signal = config.signal ?? null;
   const withGitLock = createSerialMutex();
   const withSlotSyncLock = createSerialMutex();
+  const withBuildCleanupLock = createSerialMutex();
+  const withBuildSyncLock = createSerialMutex();
+  const gitMetaCache = new Map();
+  const inventoryScanState = createInventoryScanState();
+  let cachedStorageContext = null;
+  let lastCleanupReport = null;
+
+  const configuredMaxBuiltVersions = resolveMaxBuiltVersions(
+    config.maxBuiltVersions ?? process.env.FULLMAG_PROVISIONER_MAX_BUILT_VERSIONS,
+  );
+  const configuredMaxBuiltBytes = resolveMaxBuiltBytes(
+    config.maxBuiltBytes ?? process.env.FULLMAG_PROVISIONER_MAX_BUILT_BYTES,
+  );
+  const configuredKeepDevImages = Number(
+    config.keepDevImages ?? process.env.FULLMAG_PROVISIONER_KEEP_DEV_IMAGES ?? DEFAULT_KEEP_DEV_IMAGES,
+  );
+  const configuredKeepBuildkit = String(
+    config.keepBuildkit ?? process.env.FULLMAG_PROVISIONER_KEEP_BUILDKIT ?? DEFAULT_KEEP_BUILDKIT,
+  );
 
   const portalRequest = createPortalClient({ portalUrl, token, fetchImpl });
 
   const syncSlotsToHub = (slots) =>
     withSlotSyncLock(async () => {
       if (!Array.isArray(slots) || slots.length === 0) return;
-      await portalRequest("/api/provisioner/slots/sync", {
-        node_id: nodeId,
-        slots,
-      }).catch(() => {});
+      await portalRequest(
+        "/api/provisioner/slots/sync",
+        {
+          node_id: nodeId,
+          slots,
+        },
+        { ...(signal ? { signal } : {}), timeoutMs: 10_000 },
+      ).catch(() => {});
+    });
+
+  const buildExecCmd = config.execCommand ?? defaultBuildExecCommand;
+  let deferredPostBuildCleanup = false;
+  let deferredPostBuildMeta = null;
+
+  async function ensureStorageContext() {
+    if (cachedStorageContext) return cachedStorageContext;
+    cachedStorageContext = await resolveSharedStorageContext({
+      mainRepo: repoDir,
+      execCommand: buildExecCmd,
+    });
+    return cachedStorageContext;
+  }
+
+  const syncBuildsToHub = (explicitInventory = null) =>
+    withBuildSyncLock(async () => {
+      if (config.enableBuildInventory === false) return null;
+      try {
+        let inventory = explicitInventory;
+        if (!inventory) {
+          const storageCtx = await ensureStorageContext();
+          inventory = await scanBuiltPackages({
+            mainRepo: repoDir,
+            nodeId,
+            slots: slotPool.listSlots(),
+            execCommand: buildExecCmd,
+            maxBuiltVersions: configuredMaxBuiltVersions,
+            maxBuiltBytes: configuredMaxBuiltBytes,
+            gitMetaCache,
+            lastCleanup: lastCleanupReport,
+            storageContext: storageCtx,
+            scanState: inventoryScanState,
+          });
+        }
+        await portalRequest(
+          "/api/provisioner/builds/sync",
+          inventory,
+          { ...(signal ? { signal } : {}), timeoutMs: 10_000 },
+        ).catch(() => {});
+        return inventory;
+      } catch {
+        cachedStorageContext = null;
+        return null;
+      }
+    });
+
+  // Cheap enough to run beside a leased benchmark slot, when full inventory scans are paused.
+  const sweepHelperContainers = async () => {
+    if (config.enableBuildInventory === false) return;
+    const storageCtx = await ensureStorageContext();
+    await sweepNeverStartedHelpers({
+      packagesVolume: storageCtx.volumes.packages,
+      execCommand: buildExecCmd,
+    });
+  };
+
+  const runBuildCacheCleanup = ({ trigger = "post_build", maxBuiltVersions } = {}) =>
+    withBuildCleanupLock(async () => {
+      const effectiveMaxVersions = resolveMaxBuiltVersions(maxBuiltVersions ?? configuredMaxBuiltVersions);
+      let storageCtx = null;
+      try {
+        storageCtx = await ensureStorageContext();
+      } catch {
+        cachedStorageContext = null;
+      }
+      const { report, inventory } = await runPostBuildCleanup({
+        mainRepo: repoDir,
+        nodeId,
+        slots: slotPool.listSlots(),
+        getSlots: () => slotPool.listSlots(),
+        trigger,
+        maxBuiltVersions: effectiveMaxVersions,
+        maxBuiltBytes: configuredMaxBuiltBytes,
+        keepDevImages: configuredKeepDevImages,
+        keepBuildkit: configuredKeepBuildkit,
+        execCommand: buildExecCmd,
+        gitMetaCache,
+        storageContext: storageCtx,
+        scanState: inventoryScanState,
+      });
+      lastCleanupReport = report;
+      await syncBuildsToHub(inventory);
+      return report;
     });
 
   const configuredMaxSlots = Number(config.maxSlots ?? process.env.FULLMAG_PROVISIONER_MAX_SLOTS ?? 2);
+  const configuredIdleTtlMs = resolveSlotIdleTtlMs({
+    idleTtlMs: config.idleTtlMs,
+    envIdleTtlS:
+      process.env.FULLMAG_PROVISIONER_SLOT_IDLE_TTL_S?.trim() ||
+      process.env.FULLMAGVALID_SLOT_IDLE_TTL_S?.trim(),
+  });
+  const hasCustomExecCmd = typeof config.execCmd === "function" && config.execCmd !== defaultExecCommand;
+  const slotResetSession =
+    typeof config.resetSession === "function"
+      ? config.resetSession
+      : hasCustomExecCmd
+        ? null
+        : (req) => resetSlotBackendSessions({ ...req, execCmd });
   const slotPool =
     config.slotPool ??
     new SlotPoolManager({
@@ -2308,21 +2737,69 @@ export async function runConcurrentProvisionerLoops(config = {}) {
       projectRoot,
       nodeId,
       maxSlots: Number.isFinite(configuredMaxSlots) ? configuredMaxSlots : 2,
+      ...(configuredIdleTtlMs !== undefined ? { idleTtlMs: configuredIdleTtlMs } : {}),
       execCommand: execCmd,
+      ...(slotResetSession ? { resetSession: slotResetSession } : {}),
       gitLock: withGitLock,
     });
-
-  const previousOnSlotChange = slotPool.onSlotChange;
-  slotPool.onSlotChange = async (slotRecord) => {
-    if (typeof previousOnSlotChange === "function") {
-      await previousOnSlotChange(slotRecord);
-    }
-    await syncSlotsToHub([slotRecord]);
-  };
 
   const runnerUiContainer = config.runnerUiContainer || RUNNER_UI_CONTAINER;
   const runnerSolverContainer = config.runnerSolverContainer || RUNNER_SOLVER_CONTAINER;
   const attemptToSlot = new Map();
+
+  const hasLeasedSlot = () => slotPool.listSlots().some((s) => s && s.state === "leased");
+
+  const schedulePostBuildCleanup = (info) => {
+    if (config.enableBuildInventory === false || config.enablePostBuildCleanup === false) {
+      return;
+    }
+    if (hasLeasedSlot()) {
+      deferredPostBuildCleanup = true;
+      deferredPostBuildMeta = info ?? deferredPostBuildMeta;
+      console.log(
+        JSON.stringify({
+          event: "testlab.fullmag_provisioner.post_build_cleanup_deferred_leased",
+          slot_id: info?.slotId ?? null,
+          reason: info?.reason ?? null,
+        }),
+      );
+      return;
+    }
+    deferredPostBuildCleanup = false;
+    deferredPostBuildMeta = null;
+    void runBuildCacheCleanup({ trigger: "post_build" }).catch((err) => {
+      console.error(
+        JSON.stringify({
+          event: "testlab.fullmag_provisioner.post_build_cleanup_error",
+          slot_id: info?.slotId ?? null,
+          reason: info?.reason ?? null,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    });
+  };
+
+  const previousOnSlotChange = slotPool.onSlotChange;
+  slotPool.onSlotChange = async (slotRecord) => {
+    if (slotRecord?.state === "leased" && slotRecord.leased_attempt_id) {
+      attemptToSlot.set(slotRecord.leased_attempt_id, slotRecord.slot_id);
+    }
+    if (typeof previousOnSlotChange === "function") {
+      await previousOnSlotChange(slotRecord);
+    }
+    await syncSlotsToHub([slotRecord]);
+    if (deferredPostBuildCleanup && !hasLeasedSlot()) {
+      schedulePostBuildCleanup(deferredPostBuildMeta);
+    }
+  };
+
+  const previousOnPostBuildCleanup = slotPool.onPostBuildCleanupNeeded;
+  slotPool.onPostBuildCleanupNeeded = (info) => {
+    if (typeof previousOnPostBuildCleanup === "function") {
+      Promise.resolve(previousOnPostBuildCleanup(info)).catch(() => {});
+    }
+    schedulePostBuildCleanup(info);
+  };
 
   const networkRegistry =
     config.networkRegistry ??
@@ -2341,6 +2818,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
     },
   });
   await syncSlotsToHub(slotPool.listSlots());
+  await syncBuildsToHub().catch(() => {});
 
   const fastRpcConcurrency = Number(config.fastRpcConcurrency ?? 4);
   const cleanupConcurrency = Number(config.cleanupConcurrency ?? 4);
@@ -2349,6 +2827,10 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const pollIdleMs = Math.max(10, Math.trunc(Number(config.pollIdleMs ?? POLL_MS)));
   const jobHeartbeatMs = Math.max(200, Math.trunc(Number(config.jobHeartbeatMs ?? 25_000)));
   const reapIdleIntervalMs = Math.max(1000, Math.trunc(Number(config.reapIdleIntervalMs ?? 60_000)));
+  const buildInventoryIntervalMs = Math.max(
+    5_000,
+    Math.trunc(Number(config.buildInventoryIntervalMs ?? 60_000)),
+  );
 
   const ctx = {
     portalUrl,
@@ -2366,7 +2848,14 @@ export async function runConcurrentProvisionerLoops(config = {}) {
     jobHeartbeatMs,
     runnerUiContainer,
     runnerSolverContainer,
-    onBuildSettled: typeof config.onBuildSettled === "function" ? config.onBuildSettled : null,
+    syncBuildsToHub,
+    runBuildCacheCleanup,
+    onBuildSettled: async () => {
+      if (typeof config.onBuildSettled === "function") {
+        await config.onBuildSettled();
+      }
+      await syncBuildsToHub().catch(() => {});
+    },
   };
 
   const dispatcher = createProvisionerDispatcher({
@@ -2401,9 +2890,29 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   };
 
   const reapTimer = setInterval(() => {
-    slotPool.reapExpiredIdleSlots().catch(() => {});
+    slotPool
+      .reapExpiredIdleSlots()
+      .then((evicted) => {
+        if (Array.isArray(evicted) && evicted.length > 0) {
+          void syncBuildsToHub().catch(() => {});
+        }
+      })
+      .catch(() => {});
   }, reapIdleIntervalMs);
   reapTimer.unref?.();
+
+  // A scan slower than the interval must not queue further ticks behind itself.
+  let inventoryTickPending = false;
+  const buildInventoryTimer = setInterval(() => {
+    if (inventoryTickPending) return;
+    inventoryTickPending = true;
+    void (hasLeasedSlot() ? sweepHelperContainers() : syncBuildsToHub())
+      .catch(() => {})
+      .finally(() => {
+        inventoryTickPending = false;
+      });
+  }, buildInventoryIntervalMs);
+  buildInventoryTimer.unref?.();
 
   async function runLaneClaimLoop({ poolLane, lanes, leaseTtlS, loopWaitMs }) {
     while (!signal?.aborted) {
@@ -2412,6 +2921,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
 
       try {
         const claimStartedAt = Date.now();
+        const claimTimeoutMs = Math.max(30_000, (Number(loopWaitMs) || 0) + 15_000);
         const claimed = await portalRequest(
           "/api/provisioner/claim",
           {
@@ -2421,7 +2931,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
             wait_ms: loopWaitMs,
             lease_ttl_s: leaseTtlS,
           },
-          { signal },
+          { ...(signal ? { signal } : {}), timeoutMs: claimTimeoutMs },
         );
 
         if (signal?.aborted) break;
@@ -2490,7 +3000,9 @@ export async function runConcurrentProvisionerLoops(config = {}) {
     await dispatcher.drain();
   } finally {
     clearInterval(reapTimer);
+    clearInterval(buildInventoryTimer);
     slotPool.onSlotChange = previousOnSlotChange;
+    slotPool.onPostBuildCleanupNeeded = previousOnPostBuildCleanup;
   }
 }
 
@@ -2562,6 +3074,19 @@ async function publishLocalRemoteSnapshot(portalRequest, repoDir = mainRepo) {
   } catch {
     // Non-fatal offline git fallback
   }
+}
+
+export function resolveSlotIdleTtlMs({ idleTtlMs, envIdleTtlS } = {}) {
+  if (typeof idleTtlMs === "number" && Number.isFinite(idleTtlMs) && idleTtlMs >= 1) {
+    return Math.trunc(idleTtlMs);
+  }
+  if (envIdleTtlS !== undefined && envIdleTtlS !== null && String(envIdleTtlS).trim() !== "") {
+    const parsedS = Number(envIdleTtlS);
+    if (Number.isFinite(parsedS) && parsedS > 0) {
+      return Math.min(7 * 24 * 3600, Math.max(60, Math.trunc(parsedS))) * 1000;
+    }
+  }
+  return undefined;
 }
 
 export function resolveDefaultMaxSlots({ envMaxSlots, gpuCount = 0, hasUiRunner = false } = {}) {

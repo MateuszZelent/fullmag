@@ -501,6 +501,22 @@ struct OrbitField::Impl {
                 return false;
             }
         }
+        const auto periodic_scalar_consistent = [&](const std::vector<double> &field,
+                                                    std::size_t node_index,
+                                                    std::size_t rep_index,
+                                                    const char *label) -> bool {
+            if (field.empty() || node_index == rep_index) return true;
+            const double val = field[node_index];
+            const double ref = field[rep_index];
+            const double scale = std::max({1.0, std::abs(val), std::abs(ref)});
+            if (!std::isfinite(val) || !std::isfinite(ref) ||
+                std::abs(val - ref) > 256.0 * std::numeric_limits<double>::epsilon() * scale) {
+                error = std::string("Driven FEM periodic orbit has inconsistent ") + label +
+                    " within a node class";
+                return false;
+            }
+            return true;
+        };
         for (std::size_t node = 0; node < nodes; ++node) {
             const auto cls = has_periodic_pairs
                 ? static_cast<std::size_t>(ctx.mesh.periodic_reduced_node[node]) : node;
@@ -510,6 +526,19 @@ struct OrbitField::Impl {
             }
             const bool active = ctx.mesh.magnetic_node_mask[node] != 0u;
             if (active) {
+                if (has_periodic_pairs) {
+                    const std::size_t rep = representative[cls];
+                    if (!periodic_scalar_consistent(ctx.material_fields.Ms_field, node, rep, "Ms_field") ||
+                        (anisotropy.uniaxial_enabled &&
+                         (!periodic_scalar_consistent(ctx.material_fields.Ku_field, node, rep, "Ku_field") ||
+                          !periodic_scalar_consistent(ctx.material_fields.Ku2_field, node, rep, "Ku2_field"))) ||
+                        (anisotropy.cubic_enabled &&
+                         (!periodic_scalar_consistent(ctx.material_fields.Kc1_field, node, rep, "Kc1_field") ||
+                          !periodic_scalar_consistent(ctx.material_fields.Kc2_field, node, rep, "Kc2_field") ||
+                          !periodic_scalar_consistent(ctx.material_fields.Kc3_field, node, rep, "Kc3_field")))) {
+                        return false;
+                    }
+                }
                 const double alpha = ctx.material_fields.alpha_field.empty()
                     ? material.damping : ctx.material_fields.alpha_field[node];
                 const double weight = kMu0 * nodal_ms_mass[node] / material.gyromagnetic_ratio;

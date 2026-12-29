@@ -32,6 +32,7 @@ void publish_final_step_stats_impl(
     Context &ctx,
     const std::array<double, kGpuFinalScalarSlots> &scalars,
     double mtj_variational_energy_j,
+    double iec_energy_j,
     fullmag_fem_step_stats &stats)
 {
     auto scalar = [&](GpuFinalScalarSlot slot) {
@@ -73,7 +74,7 @@ void publish_final_step_stats_impl(
     const double moment_weight = scalar(GpuFinalScalarSlot::MomentWeight);
 
     stats.max_rhs_amplitude = max_rhs;
-    stats.exchange_energy_joules = exchange_energy;
+    stats.exchange_energy_joules = exchange_energy + (ctx.interlayer_exchange.enabled ? iec_energy_j : 0.0);
     stats.demag_energy_joules = demag_energy;
     stats.external_energy_joules = external_energy;
     stats.drive_energy_joules = drive_energy;
@@ -159,16 +160,17 @@ void gpu_rk_publish_final_step_stats(
     const std::array<double, kGpuFinalScalarSlots> &scalars,
     fullmag_fem_step_stats &stats)
 {
-    publish_final_step_stats_impl(ctx, scalars, 0.0, stats);
+    publish_final_step_stats_impl(ctx, scalars, 0.0, 0.0, stats);
 }
 
 void gpu_rk_publish_final_step_stats_with_mtj(
     Context &ctx,
     const std::array<double, kGpuFinalScalarSlots> &scalars,
     double mtj_variational_energy_j,
+    double iec_energy_j,
     fullmag_fem_step_stats &stats)
 {
-    publish_final_step_stats_impl(ctx, scalars, mtj_variational_energy_j, stats);
+    publish_final_step_stats_impl(ctx, scalars, mtj_variational_energy_j, iec_energy_j, stats);
 }
 
 } // namespace fullmag::fem

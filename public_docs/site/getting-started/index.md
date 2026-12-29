@@ -9,8 +9,9 @@ owner: fullmag-public-docs
 (public-docs-getting-started-root)=
 # Getting started
 
-Start by relaxing a small magnetic film. You can run the same problem on a
-regular grid or on a mesh that follows the film boundary.
+Start by relaxing a small magnetic film towards a static state. You can
+run the same problem on a regular grid or on a mesh that follows the film
+boundary.
 
 1. {doc}`Install FullMag <installation>`. You can write models locally with
    Python. To run them you also need a FullMag instance.
@@ -28,6 +29,8 @@ in a notebook.
 
 ## What to try next
 
+- {doc}`Simulate 2D-PBC thin-film hysteresis with the online supervisor <../tutorials/control-room-pbc-hysteresis-supervisor>`.
+- {doc}`Simulate 3D Permalloy pyramid hysteresis across axes, grains, and spin injection (FEM GPU) <../tutorials/control-room-pyramid-hysteresis>`.
 - {doc}`Find the spin-wave modes of a periodic strip <../tutorials/eigensolve>`.
 - {doc}`Excite a waveguide with a short pulse <../tutorials/control-room-spin-wave-dispersion>`.
 - {doc}`Build a film with holes <../tutorials/control-room-perforated-film>`.

@@ -550,7 +550,7 @@ function renderScenePixels(
     target = new WebGLRenderTarget(width, height, {
       depthBuffer: true,
       format: RGBAFormat,
-      stencilBuffer: false,
+      stencilBuffer: true,
       samples: renderer.getContext().getContextAttributes?.()?.antialias ? Math.min(4, renderer.capabilities?.maxSamples ?? 0) : 0,
       type: UnsignedByteType,
     });

@@ -10,12 +10,7 @@ source_of_truth: docs/physics/0520-fem-robin-airbox-demag-bootstrap-reference.md
 (public-docs-physics-interactions-demagnetization-boundary-conditions)=
 # Boundary Conditions
 
-Boundary conditions select the magnetostatic Green problem. They are part of the physical
-realization and the numerical operator, not a cosmetic mesh option. This chapter documents the
-outer closure for the shared-domain FEM Poisson realization and contrasts it with the FDM
-open-boundary convolution. The complete Poisson solve, field recovery, and energy reduction are
-documented in {doc}`fem-poisson-airbox`; this page owns the boundary operator and its
-provenance.
+Boundary conditions determine how the potential responds at the edge of the computational domain. This page describes the outer condition for the shared-domain FEM Poisson solve and compares it with FDM open-boundary convolution. The solve and field recovery are described in {doc}`fem-poisson-airbox`.
 
 (demag-boundary-problem-statement)=
 ## 1. Physical problem and boundary partition
@@ -47,6 +42,8 @@ u(\mathbf x)\longrightarrow 0
 \lvert\mathbf x\rvert\longrightarrow\infty.
 ```
 
+For an isolated sample, the potential decays at infinity. A finite airbox replaces this condition with a boundary law on its outer surface.
+
 The two finite-airbox closures are different mathematical problems.
 
 ### Dirichlet closure
@@ -57,6 +54,8 @@ The selected outer boundary is assigned a prescribed potential:
 :label: eq-demag-boundary-dirichlet
 u=0\qquad\text{on }\Gamma_a.
 ```
+
+The Dirichlet closure fixes the potential to zero on the selected outer surface $\Gamma_a$. Its accuracy depends on how far that surface is from the sample.
 
 The value is enforced as an essential condition. In the discrete MFEM system, the corresponding
 essential true degrees of freedom are discovered from the selected boundary marker and eliminated
@@ -74,6 +73,8 @@ The selected outer boundary uses a first-order open-boundary approximation:
 \partial_n u=\mathbf n\cdot\nabla u.
 ```
 
+The Robin closure relates the outward derivative to the potential through $\beta$. It approximates the effect of the exterior on the finite airbox.
+
 Here $\partial_n$ is the outward normal derivative. Integrating the Poisson equation by parts
 adds a boundary mass contribution to the volume stiffness operator:
 
@@ -85,12 +86,16 @@ adds a boundary mass contribution to the volume stiffness operator:
 \qquad\forall v\in V.
 ```
 
+The volume integral describes the potential gradient. The surface integral adds the Robin contribution on $\Gamma_a$, and the right-hand side contains the magnetization source.
+
 Its discrete operator is
 
 ```{math}
 :label: eq-demag-boundary-robin-discrete
 A_{\mathrm R}=K+\beta B_{\Gamma_a}.
 ```
+
+The matrix $K$ comes from the volume integral. The boundary mass matrix $B_{\Gamma_a}$ contributes only on the selected outer faces.
 
 $K$ is assembled from the volume stiffness integrator and $B_{\Gamma_a}$ is assembled from a
 boundary mass integrator on the selected marker only. The Robin surface contribution is therefore
@@ -118,6 +123,8 @@ $R_\star$:
 R_\star=\frac12\max_{d\in\mathcal A_{\mathrm{open}}}
 \left(x_{d,\max}-x_{d,\min}\right).
 ```
+
+The dimensionless factor $c$ is divided by a length derived from the open mesh axes. The resulting $\beta$ has units of inverse length.
 
 $\mathcal A_{\mathrm{open}}$ contains the non-periodic coordinate axes. If the mesh has periodic
 node-pair metadata, the planner excludes the corresponding axes from this extent calculation. If

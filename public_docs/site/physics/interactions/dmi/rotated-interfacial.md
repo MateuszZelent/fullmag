@@ -10,9 +10,7 @@ source_of_truth: docs/physics/0406-rotated-interfacial-dmi.md
 (public-docs-physics-interactions-dmi-rotated-interfacial)=
 # Rotated interfacial Dzyaloshinskii–Moriya interaction
 
-Rotated interfacial DMI (rDMI) is the symmetry-specific interaction used by the
-Göbel *et al.* in-plane bimeron model. It is a separate physical term in Fullmag,
-not an alias for conventional interfacial DMI or bulk DMI.
+Rotated interfacial DMI describes the interaction in the in-plane bimeron model of Göbel *et al.* Its energy couples different magnetization components from the conventional interfacial and bulk forms.
 
 (rotated-interfacial-dmi-problem-statement)=
 ## Physical problem
@@ -36,6 +34,8 @@ m_z\partial_xm_x-m_x\partial_xm_z+
 m_x\partial_ym_y-m_y\partial_ym_x\right)\,\mathrm dV.
 ```
 
+The $x$ and $y$ derivatives couple different pairs of magnetization components. The sign of $D$ selects the preferred sense of rotation.
+
 This is $D(L_{zx}^{x}+L_{xy}^{y})$. The sign of $D$ selects the preferred
 chirality and is never replaced with its absolute value. With Fullmag's
 $\mathbf H_\mathrm{eff}=-(\mu_0M_s)^{-1}\delta E/\delta\mathbf m$ convention,
@@ -45,6 +45,8 @@ $\mathbf H_\mathrm{eff}=-(\mu_0M_s)^{-1}\delta E/\delta\mathbf m$ convention,
 \mathbf H_{\mathrm{rDMI}}=\frac{2D}{\mu_0M_s}
 \left(\partial_xm_z-\partial_ym_y,\;\partial_ym_x,\;-\partial_xm_x\right)^\mathsf T.
 ```
+
+The entries give the three Cartesian components of the field for constant $D$. They follow from varying the rotated energy.
 
 The FEM weak form uses the complete first variation,
 
@@ -57,6 +59,8 @@ v_z\partial_xm_x+m_z\partial_xv_x-v_x\partial_xm_z-m_x\partial_xv_z
 \right]\,\mathrm dV.
 ```
 
+The terms involving $\mathbf v$ vary the magnetization. Those involving its derivatives vary the gradient. Together they give the weak residual used by FEM.
+
 Combined with exchange, an open magnetic surface with outward normal
 $\mathbf n=(n_x,n_y,n_z)^\mathsf T$ obeys
 
@@ -64,6 +68,8 @@ $\mathbf n=(n_x,n_y,n_z)^\mathsf T$ obeys
 :label: eq-rotated-interfacial-dmi-natural-boundary
 2A\partial_n\mathbf m+D(n_xm_z-n_ym_y,\;n_ym_x,\;-n_xm_x)^\mathsf T=\mathbf0.
 ```
+
+On an open face, the normal components $n_x$ and $n_y$ determine the rotated DMI contribution. On a face normal to $z$, only the exchange condition remains.
 
 Periodic faces do not receive the open-surface correction. A material-mask edge
 is an open magnetic surface; the non-magnetic airbox contributes neither rDMI
@@ -232,6 +238,8 @@ assembles the complete weak residual (`dmi_weak_residual.cpp`) and projects the 
 \mathbf H_{\mathrm{rDMI},a}=-\frac{\mathbf g_a}
 {\mu_0M_{s,a}M_a^{\mathrm{lump}}}.
 ```
+
+The nodal residual $\mathbf g_a$ is divided by the saturation magnetization and lumped mass to recover the field. The minus sign follows from the energy-to-field convention.
 
 FEM GPU uses the **unified preassembled skew-symmetric CSR GPU DMI operator**
 (`dmi_csr_operator.cpp::build_gpu_dmi_csr_from_mfem` and

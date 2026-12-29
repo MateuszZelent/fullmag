@@ -42,9 +42,7 @@ solver execution when the mesh asset and quality/provenance report are needed.
 (python-api-meshing-fem-build-and-quality-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-Element shapes and sizes determine how accurately the mesh can represent
-gradients. Inspect the distribution of quality values as well as the
-minimum, especially near interfaces.
+Element size and shape affect how accurately the mesh represents gradients. Inspect the quality distribution and its minimum, especially near interfaces.
 
 ## 3. Python example
 

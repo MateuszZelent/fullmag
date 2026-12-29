@@ -9,6 +9,7 @@ import {
   Layers,
   Pause,
   Play,
+  RotateCcw,
   Square,
   X,
 } from "lucide-react";
@@ -53,6 +54,8 @@ export interface MicroLabPoolMonitorProps {
   readonly selectedShardKey: string | null;
   readonly onSelectShard: (selection: MicroLabSelectedPoolShard | null) => void;
   readonly onControlPool: (poolId: string, action: MicroLabPoolControlAction) => Promise<unknown>;
+  readonly onRetryPool?: (poolId: string) => Promise<unknown>;
+  readonly retryingPoolId?: string | null;
   readonly onRequestCancelPool: (pool: MicroLabPoolSummary) => void;
 }
 
@@ -62,6 +65,8 @@ export function MicroLabPoolMonitor({
   selectedShardKey,
   onSelectShard,
   onControlPool,
+  onRetryPool,
+  retryingPoolId,
   onRequestCancelPool,
 }: MicroLabPoolMonitorProps) {
   if (pools.length === 0) return null;
@@ -118,6 +123,7 @@ export function MicroLabPoolMonitor({
                       <strong>{summary.completed_tasks}</strong> / {summary.total_tasks} shards completed
                     </span>
                     <span>· {summary.max_workers} parallel workers</span>
+                    {summary.queued_tasks > 0 && <span>· {summary.queued_tasks} queued</span>}
                     {summary.running_tasks > 0 && <span>· {summary.running_tasks} running</span>}
                     {summary.failed_tasks > 0 && (
                       <span className="fm-ml-pool-card__failed-count">
@@ -127,44 +133,70 @@ export function MicroLabPoolMonitor({
                   </div>
                 </div>
 
-                {!isTerminal && (
+                {(!isTerminal || (summary.failed_tasks > 0 && Boolean(onRetryPool))) && (
                   <div className="fm-ml-pool-card__actions">
-                    {summary.status === "paused" ? (
+                    {summary.failed_tasks > 0 && onRetryPool && (
                       <Button
-                        onClick={() => void onControlPool(summary.pool_id, "resume")}
+                        aria-label={`Retry failed shards in ${summary.name}`}
+                        disabled={!isTerminal || retryingPoolId === summary.pool_id}
+                        onClick={() => void onRetryPool(summary.pool_id)}
                         size="sm"
                         type="button"
                         variant="secondary"
                       >
-                        <Play aria-hidden="true" data-icon="inline-start" size={12} />
-                        Resume pool
-                      </Button>
-                    ) : (
-                      <Button
-                        onClick={() => void onControlPool(summary.pool_id, "pause")}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        <Pause aria-hidden="true" data-icon="inline-start" size={12} />
-                        Pause pool
+                        <RotateCcw aria-hidden="true" data-icon="inline-start" size={12} />
+                        {retryingPoolId === summary.pool_id
+                          ? "Retrying…"
+                          : "Retry failed shards"}
                       </Button>
                     )}
-                    <Button
-                      aria-label={`Cancel pool ${summary.name}`}
-                      onClick={() => onRequestCancelPool(summary)}
-                      size="sm"
-                      type="button"
-                      variant="ghost"
-                    >
-                      <Square aria-hidden="true" data-icon="inline-start" size={12} />
-                      Cancel pool
-                    </Button>
+                    {!isTerminal && (
+                      <>
+                        {summary.status === "paused" ? (
+                          <Button
+                            onClick={() => void onControlPool(summary.pool_id, "resume")}
+                            size="sm"
+                            type="button"
+                            variant="secondary"
+                          >
+                            <Play aria-hidden="true" data-icon="inline-start" size={12} />
+                            Resume pool
+                          </Button>
+                        ) : (
+                          <Button
+                            onClick={() => void onControlPool(summary.pool_id, "pause")}
+                            size="sm"
+                            type="button"
+                            variant="ghost"
+                          >
+                            <Pause aria-hidden="true" data-icon="inline-start" size={12} />
+                            Pause pool
+                          </Button>
+                        )}
+                        <Button
+                          aria-label={`Cancel pool ${summary.name}`}
+                          onClick={() => onRequestCancelPool(summary)}
+                          size="sm"
+                          type="button"
+                          variant="ghost"
+                        >
+                          <Square aria-hidden="true" data-icon="inline-start" size={12} />
+                          Cancel pool
+                        </Button>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
 
               <div className="fm-ml-pool-card__progress-row">
+                {detail && detail.shards.length === summary.total_tasks && summary.total_tasks > 0 && summary.total_tasks <= 64 && (
+                  <div aria-hidden="true" className="fm-ml-shard-track">
+                    {detail.shards.map((shard) => (
+                      <span key={shard.shard_id} data-status={shard.status} title={`${shard.label} · ${shard.status}`} />
+                    ))}
+                  </div>
+                )}
                 <progress
                   aria-label={`${summary.name} shard completion`}
                   max={Math.max(1, summary.total_tasks)}
@@ -193,7 +225,7 @@ export function MicroLabPoolMonitor({
               {detail && detail.shards.length > 0 && (
                 <details className="fm-ml-log-details" open={summary.failed_tasks > 0}>
                   <summary>
-                    Shards ({detail.shards.length})
+                    Inspect shards ({detail.shards.length})
                     {summary.failed_tasks > 0
                       ? ` · ${summary.failed_tasks} with exceptions (click to inspect)`
                       : ""}

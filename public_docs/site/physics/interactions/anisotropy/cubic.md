@@ -10,9 +10,7 @@ source_of_truth: docs/physics/0403-cubic-anisotropy.md
 (public-docs-physics-interactions-anisotropy-cubic)=
 # Cubic magnetocrystalline anisotropy
 
-Cubic anisotropy couples the reduced magnetization to a crystal frame. FullMag implements three
-energy-density constants, `Kc1`, `Kc2`, and `Kc3`, and two user-supplied crystal axes. The third
-axis is derived as $\mathbf c_3=\mathbf c_1\times\mathbf c_2$.
+Cubic anisotropy makes the energy depend on the direction of magnetization relative to the crystal axes. Fullmag uses three energy-density coefficients, `Kc1`, `Kc2` and `Kc3`. Two supplied axes define the frame, and their cross product gives the third.
 
 The public compatibility object `fullmag.CubicAnisotropy` is migrated into canonical material
 fields before ProblemIR lowering. It is not a second native energy owner. The API and migration
@@ -60,6 +58,8 @@ Let $\mathbf c_1$ and $\mathbf c_2$ be orthonormal crystal axes and define
 \qquad a\in\{1,2,3\}.
 ```
 
+The first two unit axes define the crystal frame, and their cross product gives the third. The direction cosines $\alpha_a$ are the components of magnetization in that frame.
+
 For a normalized magnetization and an orthonormal frame, the $\alpha_a$ are direction cosines and
 $\alpha_1^2+\alpha_2^2+\alpha_3^2=1$. This identity is a physical frame property, not a license
 to omit axis validation.
@@ -74,6 +74,8 @@ Define the cubic invariant
 \Sigma=\alpha_1^2\alpha_2^2+\alpha_2^2\alpha_3^2+\alpha_3^2\alpha_1^2.
 ```
 
+The invariant $\Sigma$ combines pairs of squared direction cosines. Permuting or reversing the crystal axes leaves it unchanged.
+
 The implemented density and total energy are
 
 ```{math}
@@ -82,6 +84,8 @@ w_{\mathrm c}=K_{c1}\Sigma+K_{c2}\alpha_1^2\alpha_2^2\alpha_3^2+K_{c3}\Sigma^2,
 \qquad
 E_{\mathrm c}=\int_{\Omega_m}w_{\mathrm c}\,\mathrm dV.
 ```
+
+The density contains three independent coefficients in the convention used here. Integrating it over the magnetic region gives the cubic anisotropy energy.
 
 The crystal-frame derivatives used to construct the effective field are
 
@@ -103,12 +107,16 @@ K_{c1}\alpha_3(\alpha_1^2+\alpha_2^2)
 \end{aligned}
 ```
 
+Each $g_a$ is the negative energy-density derivative with respect to the corresponding direction cosine, divided by $\mu_0M_s$. These quantities are field components in the crystal frame.
+
 The effective field is reconstructed in the laboratory frame:
 
 ```{math}
 :label: eq-cubic-effective-field
 \mathbf H_{\mathrm c}=g_1\mathbf c_1+g_2\mathbf c_2+g_3\mathbf c_3.
 ```
+
+The three crystal-frame components are combined along their axes to obtain the field in the laboratory frame.
 
 The minus sign follows the FullMag convention
 $\mathbf H=-\frac{1}{\mu_0M_s}\frac{\delta E}{\delta\mathbf m}$. The field is local and does
@@ -271,6 +279,8 @@ E_{\mathrm c}^{\mathrm{FDM}}
 =
 \sum_i\left(K_{c1,i}\Sigma_i+K_{c2,i}\alpha_{1,i}^2\alpha_{2,i}^2\alpha_{3,i}^2+K_{c3,i}\Sigma_i^2\right)V_i.
 ```
+
+The FDM energy sum multiplies the local cubic energy density by the cell volume. The coefficients and direction cosines are evaluated in each active cell.
 
 The local field is added to `H_eff`; inactive cells contribute zero.
 

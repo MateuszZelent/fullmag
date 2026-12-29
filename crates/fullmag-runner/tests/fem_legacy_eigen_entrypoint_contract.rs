@@ -56,8 +56,8 @@ fn legacy_fem_eigen_entrypoint_is_not_compiled_into_runner() {
         "the legacy FEM execution facade must remain unreachable until explicitly replaced by the canonical dispatch owner"
     );
     assert!(
-        dispatch.contains("fem_eigen::execute_cpu_fem_eigen(plan, outputs)")
-            && !dispatch.contains("fem_eigen::execute_baseline_fem_eigen(plan, outputs)"),
+        dispatch.contains("fem_eigen::execute_cpu_fem_eigen_with_producer_identity(")
+            && !dispatch.contains("fem_eigen::execute_baseline_fem_eigen("),
         "the compiled dispatch owner must use the canonical CPU eigensolver, never the retired baseline entrypoint"
     );
 }

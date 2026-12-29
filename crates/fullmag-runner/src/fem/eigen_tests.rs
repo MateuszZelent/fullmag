@@ -506,6 +506,8 @@ fn phase3_spatial_graded_ms_and_aex_relax_and_eigen_signatures_match() {
     eigen_ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -515,6 +517,7 @@ fn phase3_spatial_graded_ms_and_aex_relax_and_eigen_signatures_match() {
         hybrid: None,
     });
     let mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "strip_graded_open".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -3707,6 +3710,7 @@ fn modal_v6_xy_shared_domain_mesh() -> fullmag_ir::MeshIR {
     let mut facets = boundary_faces.to_vec();
     facets.extend(boundary_faces.iter().map(|face| face.map(|node| node + 8)));
     fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "modal-v6-xy-open-z".to_string(),
         nodes,
         cells: fullmag_ir::FemConnectivityIR::from_tet4(cells),
@@ -3828,6 +3832,7 @@ fn modal_v6_multi_part_mesh_and_parts() -> (fullmag_ir::MeshIR, Vec<fullmag_ir::
     );
 
     let mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "modal-v6-multi-part-xy-open-z".to_string(),
         nodes,
         cells: fullmag_ir::FemConnectivityIR::from_tet4(cells),
@@ -4769,6 +4774,7 @@ pub(super) fn minimal_native_modal_plan() -> FemEigenPlanIR {
         mesh_name: "native_modal_mesh".to_string(),
         mesh_source: None,
         mesh: fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "native_modal_mesh".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -5089,6 +5095,7 @@ pub(super) fn real_bounded_k0_problem(
     .expect("standalone bounded K0 ProblemIR JSON must deserialize");
 
     let mut mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "runner_exact_k0_shared_domain".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -11245,6 +11252,7 @@ fn runner_allows_floquet_without_dynamic_demag_gate() {
 #[test]
 fn floquet_phase_uses_minus_sign_and_boundary_translation() {
     let mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "periodic_tet".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -11310,6 +11318,7 @@ fn floquet_phase_uses_minus_sign_and_boundary_translation() {
 fn native_modal_floquet_pair_payload_uses_selected_boundary_translation() {
     let mut plan = minimal_native_modal_plan();
     plan.mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "periodic_tet".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -13210,6 +13219,113 @@ fn eigen_diagnostics_reference_single_k_executor_publishes_without_native_provid
 }
 
 #[test]
+fn reference_executor_rejects_anisotropy_across_the_equilibrium() {
+    let mut plan = minimal_native_modal_plan();
+    plan.equilibrium = EquilibriumSourceIR::Provided;
+    plan.operator.kind = fullmag_ir::EigenOperatorIR::Full2x2;
+    plan.operator.include_demag = false;
+    plan.enable_demag = false;
+    plan.damping_policy = EigenDampingPolicyIR::Ignore;
+    plan.material.uniaxial_anisotropy = Some(1.0e4);
+    plan.material.anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    plan.target = fullmag_ir::EigenTargetIR::Lowest;
+    plan.count = 1;
+    let handoff = AcceptedFemEigenEquilibriumHandoff::from_accepted_linearization(
+        &plan,
+        plan.equilibrium_magnetization.clone(),
+        format!("sha256:{}", "a".repeat(64)),
+        format!("sha256:{}", "b".repeat(64)),
+    )
+    .expect("the small in-memory plan should create an accepted-equilibrium fixture");
+
+    let error = execute_fem_eigen_inner(
+        &plan,
+        &[],
+        false,
+        false,
+        None,
+        0,
+        None,
+        None,
+        Some(&handoff),
+        None,
+        None,
+    )
+    .expect_err("an easy axis across m0 splits K11 and K22");
+    assert!(
+        error
+            .message
+            .starts_with("fem_eigen_reference_operator_unsupported_physics"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn sparse_lobpcg_rejects_si_matrices_that_the_drop_tolerance_would_erase() {
+    let mut plan = minimal_native_modal_plan();
+    plan.target = fullmag_ir::EigenTargetIR::Lowest;
+    // Mass entries of a nanometre P1 mesh are about 1e-27 m^3.
+    let mass = DMatrix::<f64>::identity(8, 8) * 1.0e-27;
+    let stiffness = &mass * 4.0e4;
+
+    let error = solve_real_symmetric_eigenpairs_sparse(&plan, &stiffness, &mass, 1, None, 4, 8)
+        .err()
+        .expect("an erased mass matrix must not produce a spectrum");
+    assert!(
+        error.message.starts_with("fem_eigen_sparse_lobpcg_unreliable"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn sparse_eigenpair_certification_rejects_bad_residuals_and_mass_norms() {
+    let pair = |residual_relative_l2: f64, mass_norm: f64| RealEigenpair {
+        eigenvalue_real: 1.0,
+        eigenvalue_imag: 0.0,
+        residual_absolute_l2: residual_relative_l2,
+        residual_relative_l2,
+        residual_linf: residual_relative_l2,
+        mass_norm,
+        vector: DVector::from_vec(vec![1.0]),
+    };
+    assert!(require_certified_sparse_eigenpairs(1, &[pair(1.0e-9, 1.0)]).is_ok());
+    for (residual, mass_norm) in [(1.0e-3, 1.0), (f64::NAN, 1.0), (1.0e-9, 0.0), (1.0e-9, f64::NAN)] {
+        assert!(require_certified_sparse_eigenpairs(1, &[pair(residual, mass_norm)]).is_err());
+    }
+}
+
+#[test]
+fn gpu_uniform_mode_is_published_only_for_the_mode_that_was_requested() {
+    let mut plan = minimal_native_modal_plan();
+    plan.target = fullmag_ir::EigenTargetIR::Lowest;
+    let hz_per_field = plan.gyromagnetic_ratio / std::f64::consts::TAU;
+    let fields = [4.0e4, 4.0e4, 9.0e4, 9.0e4];
+
+    plan.count = 2;
+    assert!(reject_incomplete_gpu_uniform_mode_request(&plan).is_err());
+    plan.count = 1;
+    assert!(reject_incomplete_gpu_uniform_mode_request(&plan).is_ok());
+
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 4.0e4, 1.0e-12).is_ok());
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 4.0e4, 1.0e-2).is_err());
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 4.0e4, f64::NAN).is_err());
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 9.0e4, 1.0e-12).is_err());
+
+    plan.target = fullmag_ir::EigenTargetIR::Nearest {
+        frequency_hz: 8.9e4 * hz_per_field,
+    };
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 4.0e4, 1.0e-12).is_err());
+
+    plan.target = fullmag_ir::EigenTargetIR::FrequencyWindow {
+        frequency_min_hz: 5.0e4 * hz_per_field,
+        frequency_max_hz: 1.0e5 * hz_per_field,
+    };
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 4.0e4, 1.0e-12).is_err());
+}
+
+#[test]
 fn reference_include_method_evidence_reaches_spectrum_v2_diagnostics_and_manifest() {
     let mut plan = minimal_native_modal_plan();
     plan.equilibrium = EquilibriumSourceIR::Provided;
@@ -14139,3 +14255,122 @@ fn visualization_profile_omits_coefficients_and_qualification_or_legacy_export_e
     );
 }
 
+/// One relaxed magnet with two authored regions, and the binary-marker plan
+/// that the native backend executes for it.
+fn two_region_relax_plans(
+    markers: [u32; 2],
+    declare_region_materials: bool,
+) -> (fullmag_ir::FemPlanIR, fullmag_ir::FemPlanIR) {
+    let mut source = relax_source_plan_from_eigen(&minimal_native_modal_plan());
+    source.mesh.nodes.push([0.0, 0.0, -1.0]);
+    source.mesh.set_tet4_cells(vec![[0, 1, 2, 3], [0, 2, 1, 4]]);
+    source.mesh.element_markers = markers.to_vec();
+    source.initial_magnetization.push([1.0, 0.0, 0.0]);
+    if declare_region_materials {
+        source.region_materials = markers
+            .iter()
+            .map(|marker| fullmag_ir::FemRegionMaterialIR {
+                object_id: format!("body-{marker}"),
+                material: source.material.clone(),
+                element_marker: *marker,
+            })
+            .collect();
+    } else {
+        source.object_segments = vec![fullmag_ir::FemObjectSegmentIR {
+            object_id: "rod".to_string(),
+            geometry_id: Some("rod_geom".to_string()),
+            node_start: 0,
+            node_count: 5,
+            element_start: 0,
+            element_count: 2,
+            boundary_face_start: 0,
+            boundary_face_count: 0,
+        }];
+    }
+    let executed = crate::dispatch::normalized_fem_plan_for_runtime(&source)
+        .expect("two magnetic regions normalize to one magnetic mask");
+    assert_eq!(executed.mesh.element_markers, vec![1, 1]);
+    (source, executed)
+}
+
+#[test]
+fn two_region_relaxation_certificate_binds_the_authored_mesh_topology() {
+    for (markers, declare_region_materials) in [([1, 2], false), ([7, 9], true)] {
+        let (source, executed) = two_region_relax_plans(markers, declare_region_materials);
+        let authored = crate::types::fem_mesh_topology_fingerprint(
+            &crate::types::FemMeshPayload::from(&source),
+        );
+        // Hashing the executed plan loses the region identity. This was the
+        // certificate/provenance mismatch.
+        assert_ne!(
+            crate::types::fem_mesh_topology_fingerprint(&crate::types::FemMeshPayload::from(
+                &executed
+            )),
+            authored
+        );
+        assert_eq!(
+            certified_source_mesh_topology_sha256(&source, &executed).unwrap(),
+            authored
+        );
+    }
+}
+
+#[test]
+fn relaxation_certificate_binds_the_executed_quadratic_edge_positions() {
+    let mut source = relax_source_plan_from_eigen(&minimal_native_modal_plan());
+    let mut executed = source.clone();
+    source.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+        points_m: vec![
+            [0.5, -0.0625, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.5, 0.5, 0.0],
+            [0.5, 0.0, 0.5],
+            [0.0, 0.5, 0.5],
+        ],
+    });
+    let check = |executed: &fullmag_ir::FemPlanIR| {
+        certified_source_mesh_topology_sha256(&source, executed)
+    };
+    assert!(check(&executed).is_err());
+    executed.mesh.quadratic_geometry = source.mesh.quadratic_geometry.clone();
+    assert!(check(&executed).is_ok());
+    executed.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][1] = -0.03125;
+    assert!(check(&executed)
+        .expect_err("unchanged corners do not imply the same curved element")
+        .message
+        .contains("executed topology differs"));
+}
+
+#[test]
+fn relaxation_certificate_rejects_an_executed_mesh_other_than_the_source() {
+    let (source, executed) = two_region_relax_plans([1, 2], false);
+    let error = |executed: &fullmag_ir::FemPlanIR| {
+        certified_source_mesh_topology_sha256(&source, executed)
+            .expect_err("a different executed mesh must not be certified")
+            .message
+    };
+
+    let mut moved = executed.clone();
+    moved.mesh.nodes[4][2] = -2.0;
+    assert!(error(&moved).contains("executed topology differs"));
+
+    let mut rewired = executed.clone();
+    rewired.mesh.set_tet4_cells(vec![[0, 1, 2, 3], [0, 1, 2, 4]]);
+    assert!(error(&rewired).contains("executed topology differs"));
+
+    let mut truncated = executed.clone();
+    truncated.mesh.element_markers.pop();
+    assert!(error(&truncated).contains("marker count differs"));
+
+    // Both cells belong to one authored region, so they need one executed marker.
+    let mut uniform = source.clone();
+    uniform.mesh.element_markers = vec![1, 1];
+    let mut split = executed;
+    split.mesh.element_markers = vec![1, 0];
+    assert!(certified_source_mesh_topology_sha256(&uniform, &split)
+        .expect_err("one authored region must keep one executed marker")
+        .message
+        .contains("split an authored region"));
+}

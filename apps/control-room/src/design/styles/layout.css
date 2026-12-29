@@ -228,7 +228,7 @@
 }
 
 .fm-workspace-shell:has(> .fm-home-overlay) >
-  :not(.fm-slot[data-slot-id="app-menu"]):not(.fm-home-overlay):not(.fm-workspace-overlay-host):not(.fm-runtime-degraded-banner) {
+  :not(.fm-slot[data-slot-id="app-menu"]):not(.fm-home-overlay):not(.fm-workspace-overlay-host):not(.fm-runtime-degraded-banner):not(dialog.fm-assembly) {
   visibility: hidden;
 }
 

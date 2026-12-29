@@ -12,9 +12,7 @@ owner: fullmag-public-docs
 (python-api-runtime-artifacts-problem-statement)=
 ## Contract
 
-Use `Result.save_state` to keep the final magnetization. Use `FieldState`,
-`load_field_state` and `save_field_state` for other scalar or vector data.
-For storage settings, see {doc}`../outputs/autosave`.
+Use `result.save_state(...)` to save final magnetization. For other scalar or vector fields, use `fm.FieldState` with `fm.load_field_state` and `fm.save_field_state`. A field file must retain its coordinates or mesh so each value can be located. See {doc}`../outputs/autosave` for storage settings.
 
 (python-api-runtime-artifacts-governing-equations)=
 ## Governing equations

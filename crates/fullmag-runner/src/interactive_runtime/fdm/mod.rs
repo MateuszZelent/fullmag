@@ -27,7 +27,9 @@ impl InteractiveFdmPreviewRuntime {
                 } else {
                     None
                 };
-                let fft_workspace = problem.create_workspace();
+                let fft_workspace = problem.try_create_workspace().map_err(|error| RunError {
+                    message: error.to_string(),
+                })?;
                 let integrator_buffers = problem.create_integrator_buffers();
                 let provenance = cpu_execution_provenance(plan)?;
                 InteractiveFdmPreviewRuntimeInner::Cpu(CpuInteractiveFdmPreviewRuntime {

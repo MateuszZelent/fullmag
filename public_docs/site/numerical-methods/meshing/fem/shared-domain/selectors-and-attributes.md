@@ -30,7 +30,7 @@ Numeric Gmsh entity tags are build-session identifiers that can change after CSG
 (selectors-governing-equations)=
 ## Governing equations
 
-Each selector descriptor $S_k$ maps the realized geometry model $G$ and geometric tolerance $\tau$ to a matched entity set, and combined targeting takes the deduplicated union:
+A selector $S$ takes the realized geometry $G$ and tolerance $\tau$ and returns matching entity identifiers. When several selectors are combined, duplicate identifiers are removed:
 
 ```{math}
 :label: eq-selector-resolution-fem-shared-domain-selectors-and-attributes

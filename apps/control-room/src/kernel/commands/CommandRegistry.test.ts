@@ -98,6 +98,30 @@ describe("CommandRegistry", () => {
     expect(unsubscribe).toHaveBeenCalledOnce();
   });
 
+  it("allows only session import to start from a stable empty workspace", async () => {
+    const registry = new CommandRegistry();
+    let scope: string | null = null;
+    let observe = () => {};
+    registry.attachSessionScopeSource({
+      getScopeKey: () => scope,
+      subscribe: (next) => { observe = next; return () => {}; },
+    });
+    for (const id of ["study.import-state", "ordinary"]) {
+      registry.register(command(id, {
+        run: (context) => {
+          expect(context.isCurrentSessionScope?.()).toBe(id === "study.import-state");
+          scope = "session=b&epoch=2";
+          observe();
+          scope = null;
+          observe();
+          expect(context.isCurrentSessionScope?.()).toBe(false);
+          return { status: "completed" };
+        },
+      }));
+      expect((await registry.execute(id, { source: "test" })).status).toBe("completed");
+    }
+  });
+
   it("keeps an explicitly stale scope and releases the observer after an error", async () => {
     const registry = new CommandRegistry();
     const unsubscribe = vi.fn();

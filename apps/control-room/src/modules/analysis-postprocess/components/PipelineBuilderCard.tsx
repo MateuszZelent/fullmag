@@ -151,6 +151,7 @@ export function PipelineBuilderCard({
   const controller = usePostprocessWorkspaceController(explicitController);
   const contextRoiBox = useAnalysisContextSelector((s) => s.focus?.roiBox ?? null);
   const inspectMeta = usePostprocessWorkspaceSelector((s) => s.inspectMeta, controller);
+  const femNodal = inspectMeta?.axis_order === "fem_nodal";
   const spec = usePostprocessWorkspaceSelector((s) => s.spec, controller);
   const runningSingle = usePostprocessWorkspaceSelector(
     (s) => s.runningSingle,
@@ -550,7 +551,7 @@ export function PipelineBuilderCard({
         ? params.value[0] * 1e9
         : lastResult.frequencies_hz[params.dataIndex];
     if (typeof freqFromValue === "number" && Number.isFinite(freqFromValue) && freqFromValue > 0) {
-      void controller.extractModeAtFrequency(freqFromValue);
+      void controller.extractModeAtFrequency(freqFromValue, { fromSpectrum: true });
     }
   };
 
@@ -714,34 +715,36 @@ export function PipelineBuilderCard({
         className="flex flex-wrap items-center justify-between gap-fm-2 rounded-fm-field border border-fm-subtle bg-fm-app px-fm-3 py-fm-2"
         data-slot="quick-speed-strip"
       >
-        <div className="flex flex-wrap items-center gap-fm-1.5">
-          <span className="text-fm-2xs font-medium text-fm-muted">Draft / Stride:</span>
-          <Button
-            size="sm"
-            variant={!spec.downsample_shape && !spec.strides ? "primary" : "secondary"}
-            onClick={() => controller.applyQuickSpeedPreset("full")}
-          >
-            Full Res
-          </Button>
-          <Button
-            size="sm"
-            variant={spec.downsample_shape ? "primary" : "secondary"}
-            onClick={() => controller.applyQuickSpeedPreset("draft_50")}
-          >
-            Draft 50×50
-          </Button>
-          <Button
-            size="sm"
-            variant={
-              spec.strides && !spec.downsample_shape
-                ? "primary"
-                : "secondary"
-            }
-            onClick={() => controller.applyQuickSpeedPreset("stride_2")}
-          >
-            Stride ::2
-          </Button>
-        </div>
+        {!femNodal && (
+          <div className="flex flex-wrap items-center gap-fm-1.5">
+            <span className="text-fm-2xs font-medium text-fm-muted">Draft / Stride:</span>
+            <Button
+              size="sm"
+              variant={!spec.downsample_shape && !spec.strides ? "primary" : "secondary"}
+              onClick={() => controller.applyQuickSpeedPreset("full")}
+            >
+              Full Res
+            </Button>
+            <Button
+              size="sm"
+              variant={spec.downsample_shape ? "primary" : "secondary"}
+              onClick={() => controller.applyQuickSpeedPreset("draft_50")}
+            >
+              Draft 50×50
+            </Button>
+            <Button
+              size="sm"
+              variant={
+                spec.strides && !spec.downsample_shape
+                  ? "primary"
+                  : "secondary"
+              }
+              onClick={() => controller.applyQuickSpeedPreset("stride_2")}
+            >
+              Stride ::2
+            </Button>
+          </div>
+        )}
 
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-fm-2">
           <div className="min-w-0 flex-1" style={{ minInlineSize: "min(100%, 210px)" }}>
@@ -860,60 +863,62 @@ export function PipelineBuilderCard({
       </div>
 
       {/* Absorber ROI Crop & Space -> Plot roi_box Sync */}
-      <div
-        className="flex flex-wrap items-center justify-between gap-fm-2 rounded-fm-field border border-fm-subtle bg-fm-app px-fm-3 py-fm-2"
-        data-slot="roi-crop-strip"
-      >
-        <div className="flex flex-wrap items-center gap-fm-3">
-          <label className="flex items-center gap-fm-2 text-fm-xs text-fm-secondary">
-            <Switch
-              aria-label="Crop absorbing boundary cells"
-              checked={spec.roi_crop_absorber}
-              onCheckedChange={(checked) =>
-                controller.updateSpec({ roi_crop_absorber: checked })
-              }
-            />
-            <span>Absorber ROI Crop</span>
-          </label>
-
-          {spec.roi_crop_absorber ? (
-            <label className="flex items-center gap-fm-1 text-fm-2xs text-fm-muted">
-              <span>Margin</span>
-              <NumericDraftInput
-                aria-label="Absorber margin cells"
-                className="w-16 font-fm-mono text-fm-xs tabular-nums"
-                integer
-                min={0}
-                value={spec.absorber_margin_cells ?? 6}
-                onCommit={(cells) => {
-                  if (cells !== null) {
-                    controller.updateSpec({ absorber_margin_cells: cells });
-                  }
-                }}
+      {!femNodal && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-fm-2 rounded-fm-field border border-fm-subtle bg-fm-app px-fm-3 py-fm-2"
+          data-slot="roi-crop-strip"
+        >
+          <div className="flex flex-wrap items-center gap-fm-3">
+            <label className="flex items-center gap-fm-2 text-fm-xs text-fm-secondary">
+              <Switch
+                aria-label="Crop absorbing boundary cells"
+                checked={spec.roi_crop_absorber}
+                onCheckedChange={(checked) =>
+                  controller.updateSpec({ roi_crop_absorber: checked })
+                }
               />
-              <span>cells</span>
+              <span>Absorber ROI Crop</span>
             </label>
-          ) : null}
-        </div>
 
-        <div className="flex flex-wrap items-center gap-fm-2" data-slot="roi-box-indicator">
-          <Crosshair size={13} className="text-fm-analyze-accent-text" aria-hidden="true" />
-          <Badge variant={effectiveRoiBox ? "accent" : "secondary"}>
-            Space → Plot ROI: {formatRoiBoxSummary(effectiveRoiBox)}
-          </Badge>
-          {effectiveRoiBox ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label="Clear spatial ROI box"
-              onClick={() => controller.clearRoiBox()}
-            >
-              <X size={12} aria-hidden="true" />
-              <span>Clear ROI</span>
-            </Button>
-          ) : null}
+            {spec.roi_crop_absorber ? (
+              <label className="flex items-center gap-fm-1 text-fm-2xs text-fm-muted">
+                <span>Margin</span>
+                <NumericDraftInput
+                  aria-label="Absorber margin cells"
+                  className="w-16 font-fm-mono text-fm-xs tabular-nums"
+                  integer
+                  min={0}
+                  value={spec.absorber_margin_cells ?? 6}
+                  onCommit={(cells) => {
+                    if (cells !== null) {
+                      controller.updateSpec({ absorber_margin_cells: cells });
+                    }
+                  }}
+                />
+                <span>cells</span>
+              </label>
+            ) : null}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-fm-2" data-slot="roi-box-indicator">
+            <Crosshair size={13} className="text-fm-analyze-accent-text" aria-hidden="true" />
+            <Badge variant={effectiveRoiBox ? "accent" : "secondary"}>
+              Space → Plot ROI: {formatRoiBoxSummary(effectiveRoiBox)}
+            </Badge>
+            {effectiveRoiBox ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label="Clear spatial ROI box"
+                onClick={() => controller.clearRoiBox()}
+              >
+                <X size={12} aria-hidden="true" />
+                <span>Clear ROI</span>
+              </Button>
+            ) : null}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* 5 Transform Buttons */}
       <div className="flex min-w-0 flex-col gap-fm-1">
@@ -928,7 +933,7 @@ export function PipelineBuilderCard({
           role="group"
           aria-label="Trajectory transform operation"
         >
-          {POSTPROCESS_OPERATIONS.map((op) => {
+          {POSTPROCESS_OPERATIONS.filter((op) => !femNodal || op.id === "temporal_fft" || op.id === "stft").map((op) => {
             const active = spec.operation === op.id;
             return (
               <button
@@ -1081,7 +1086,7 @@ export function PipelineBuilderCard({
           {lastResult.operation === "temporal_fft" && lastResult.peaks.length > 0 ? (
             <div className="flex flex-col gap-fm-1" data-slot="temporal-fft-peaks">
               <span className="text-fm-2xs font-medium text-fm-muted">
-                Detected Spectral Peaks (click to load 2D spatial mode slice)
+                Detected spectral peaks (select a peak to view its spatial mode)
               </span>
               <div className="flex flex-wrap gap-fm-1">
                 {lastResult.peaks.map((peak, idx) => {

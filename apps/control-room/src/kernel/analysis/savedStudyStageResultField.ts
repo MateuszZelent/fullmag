@@ -5,7 +5,7 @@ import type {
 } from "@/kernel/api/apiTypes";
 import type { DecodedTopology } from "@/kernel/api/codecs";
 import type { DecodedSavedSupport } from "@/kernel/api/codecs/savedSupportCodec";
-import { studyResultCacheKey } from "@/kernel/api/studyResultPlayback";
+import { studyResultCacheKey, type StudyResultDisplay } from "@/kernel/api/studyResultPlayback";
 
 import type {
   ActiveResultFieldRef,
@@ -22,6 +22,7 @@ export interface SavedStudyStageResultSpatialPayload {
   readonly topology: DecodedTopology | null;
   readonly support: DecodedSavedSupport | null;
   readonly magnetization: Float64Array;
+  readonly trace?: StudyResultDisplay["trace"];
   readonly label: string;
 }
 
@@ -116,7 +117,7 @@ type StudyResultProjectsApi = Pick<
   | "studyResultTopology"
   | "studyResultSupport"
   | "studyResultMagnetization"
->;
+> & Partial<Pick<ControlRoomApi["persistence"]["projects"], "studyResultDisplay">>;
 
 export function hasStudyResultProjectsApi(
   api: ControlRoomApi | null | undefined,
@@ -159,10 +160,13 @@ export async function loadSavedStudyStageResultIntoCache(
   const state = await projects.studyResultState(result, {
     signal: options.signal,
   });
-  const [topology, support, magnetization] = await Promise.all([
+  const [topology, support, display] = await Promise.all([
     projects.studyResultTopology(state, { signal: options.signal }),
     projects.studyResultSupport(state, { signal: options.signal }),
-    projects.studyResultMagnetization(state, { signal: options.signal }),
+    projects.studyResultDisplay
+      ? projects.studyResultDisplay(state, { signal: options.signal })
+      : projects.studyResultMagnetization(state, { signal: options.signal })
+          .then((samples): StudyResultDisplay => ({ samples })),
   ]);
 
   const stageLabel = result.authored_stage_id ?? result.source.step_id;
@@ -171,7 +175,8 @@ export async function loadSavedStudyStageResultIntoCache(
     state,
     topology,
     support,
-    magnetization,
+    magnetization: display.samples,
+    ...(display.trace ? { trace: display.trace } : {}),
     label: `${stageLabel} · ${result.source.case_id} · step ${state.step}`,
   };
   registry.putPayload(leaseId, payload);

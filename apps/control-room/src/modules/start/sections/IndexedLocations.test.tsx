@@ -159,13 +159,11 @@ describe("SettingsSection", () => {
       </ThemeProvider>,
     );
 
-  it("shows only the MicroLab opt-in before compute preferences during server rendering", () => {
-    const microLab = { resumeTarget: () => null, deviceLogin: vi.fn(), queue: vi.fn(), chunk: vi.fn(), available: () => true, workspace: vi.fn(), check: vi.fn(), signIn: vi.fn(), signOut: vi.fn() };
-    const html = renderSettings({ microLab });
-    expect(html).toContain("Enable MicroLab");
+  it("keeps sign-in fields out of Appearance and offers the account section", () => {
+    const html = renderSettings();
+    expect(html).toContain("MicroLab account");
     expect(html).not.toContain("MicroLab CLI token");
     expect(html).not.toContain("amucontainers");
-    expect(html.indexOf("Enable MicroLab")).toBeLessThan(html.indexOf("Compute settings sections"));
   });
 
   it("shows Indexed locations when the backend serves the database", () => {
@@ -174,20 +172,21 @@ describe("SettingsSection", () => {
     expect(html).not.toContain("Scanned locations");
   });
 
-  it("organizes Settings into 4 glass cards with accessible compute tabs and ThemeSwitcher", () => {
+  it("opens on Appearance and exposes every settings group on desktop and mobile", () => {
     const html = renderSettings();
-
-    expect(html).toContain('role="tablist"');
-    expect(html).toContain('aria-label="Compute settings sections"');
-    expect(html).toContain('data-value="overview"');
-    expect(html).toContain('data-value="resources"');
-    expect(html).toContain('data-value="profiles"');
-    expect(html).toContain('data-value="limits"');
-    expect(html).toContain('aria-selected="true"');
-    expect(html).toContain('data-execution-profiles="mock"');
-    expect(html).toContain("Appearance &amp; recent lists");
+    expect(html).toContain('aria-label="Settings sections"');
+    expect(html).toContain('aria-current="page"');
+    expect(html).toContain('aria-label="Settings section"');
+    for (const label of [
+      "Personal", "Workspace", "Application", "Author profile", "MicroLab account",
+      "Compute host", "Resources", "Execution profiles", "Limits &amp; budgets",
+      "Privacy &amp; telemetry", "Updates", "Diagnostics", "License",
+    ]) expect(html).toContain(label);
     expect(html).toContain("Color theme");
-    expect(html).toContain('aria-label="Color theme:');
+    expect(html.match(/type="radio"/g)).toHaveLength(3);
+    expect(html).toContain('aria-label="Interface density"');
+    expect(html).toContain('aria-label="Home layout"');
+    expect(html).toContain('aria-label="Default view of the recent projects list"');
   });
 
   it("keeps the desktop's Scanned locations without it", () => {

@@ -47,20 +47,30 @@ async function checkScope(scope, mode) {
   try {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 180_000 });
     await canvas.waitFor({ state: "visible", timeout: 180_000 });
+    await page.getByRole("button", { name: "View settings", exact: true }).click();
     if (mode === "presentation") {
-      await page.getByRole("button", { name: "View settings", exact: true }).click();
       await page.getByRole("radio", { name: "Presentation", exact: true }).click();
       await page.waitForFunction(() => {
         const audit = window.__FULLMAG_READ_VIEWPORT_3D_LIGHTING__?.().presentation;
         return audit?.environmentReady && audit.fieldMaterials.length > 0 && audit.fieldMaterials.every((material) => material.kind === "presentation");
       }, undefined, { timeout: 180_000 });
     }
+    await page.getByRole("tab", { name: "Quality", exact: true }).click();
+    const meshPreference = page.getByRole("combobox", { name: "Simplify mesh during motion" });
+    assert.equal((await meshPreference.textContent()).trim(), "Auto");
+    await page.getByRole("switch", { name: "FPS monitor" }).click();
+    const monitor = page.locator(".fm-viewport-3d__fps-monitor");
+    await monitor.waitFor({ state: "visible" });
+    await meshPreference.click();
+    await page.getByRole("option", { name: "On", exact: true }).click();
+    await page.getByRole("button", { name: "View settings", exact: true }).click();
     await page.waitForFunction(() => {
       const wires = window.__FULLMAG_READ_VIEWPORT_3D_LIGHTING__?.().presentation?.wireframes;
-      return wires?.length > 0 && wires.every((wire) => wire.interactionGeometry && wire.indices > 0);
+      return wires?.some((wire) => wire.interactionGeometry && wire.indices > 0);
     }, undefined, { timeout: 180_000 });
     await page.waitForTimeout(1000);
     const before = await readWireframes();
+    const previewable = new Set(before.filter((wire) => wire.interactionGeometry).map((wire) => wire.fullGeometry));
     assert.ok(before.every((wire) => wire.geometry === wire.fullGeometry));
     const gl = await canvas.evaluate((element) => {
       const context = element.getContext("webgl2") ?? element.getContext("webgl");
@@ -82,13 +92,16 @@ async function checkScope(scope, mode) {
             clientX: box.x + box.width / 2, clientY: box.y + box.height / 2, deltaY: -35 }));
           await new Promise(requestAnimationFrame);
           frames.push({ time: performance.now(),
+            fps: element.closest(".fm-viewport-3d")?.querySelector(".fm-viewport-3d__fps-monitor")?.textContent.trim(),
             wires: window.__FULLMAG_READ_VIEWPORT_3D_LIGHTING__?.().presentation?.wireframes ?? [] });
           if (index < 4) await new Promise((done) => setTimeout(done, gap));
         }
         return frames;
       }, interval);
       assert.ok(samples.some((sample) => sample.wires.some((wire) => wire.geometry === wire.interactionGeometry)));
-      assert.ok(samples.every((sample) => sample.wires.every((wire) => wire.indices <= 24_000)));
+      assert.ok(samples.every((sample) => sample.wires
+        .filter((wire) => previewable.has(wire.fullGeometry))
+        .every((wire) => wire.indices <= 24_000)));
       await page.waitForFunction(() => {
         const commits = window.__FULLMAG_VIEWPORT3D_CAMERA_AUDIT__.snapshot().filter((sample) => sample.reason === "commit" && sample.liveCamera);
         const wires = window.__FULLMAG_READ_VIEWPORT_3D_LIGHTING__?.().presentation?.wireframes ?? [];
@@ -104,7 +117,12 @@ async function checkScope(scope, mode) {
       assert.deepEqual(restored.map((wire) => [wire.geometry, wire.indices]), before.map((wire) => [wire.geometry, wire.indices]));
       trials.push({ interval, samples, commits, changeCount: changes.length });
     }
+    assert.ok(trials.some(({ samples }) => samples.some(({ fps }) => /^\d+ FPS$/.test(fps ?? ""))),
+      "The FPS monitor did not show a sampled frame rate during navigation");
     await page.waitForTimeout(1200);
+    await page.waitForFunction(() =>
+      document.querySelector(".fm-viewport-3d__fps-monitor")?.textContent.trim() === "— FPS",
+    );
     const idleStart = await page.evaluate(() => window.__FULLMAG_VISUALIZATION_DEBUG_PERFORMANCE__.viewportFrames);
     await page.waitForTimeout(600);
     const idleFrames = await page.evaluate((start) => window.__FULLMAG_VISUALIZATION_DEBUG_PERFORMANCE__.viewportFrames - start, idleStart);

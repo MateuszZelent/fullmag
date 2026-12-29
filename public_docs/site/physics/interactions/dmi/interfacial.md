@@ -32,6 +32,8 @@ w_{\mathrm i}(\mathbf m,\nabla\mathbf m;D,\hat{\mathbf n})
 -\mathbf m\cdot\nabla(\mathbf m\cdot\hat{\mathbf n})\right].
 ```
 
+The interface normal $\hat{\mathbf n}$ specifies the direction of broken inversion symmetry. The density couples the normal component of magnetization to spatial rotation. For a varying normal, use the Lifshitz form described below.
+
 For the current FDM orientation $\hat{\mathbf n}=\hat{\mathbf z}$ this is
 
 ```{math}
@@ -39,6 +41,8 @@ For the current FDM orientation $\hat{\mathbf n}=\hat{\mathbf z}$ this is
 w_{\mathrm i}=D\left[m_z(\partial_xm_x+\partial_ym_y)
 -m_x\partial_xm_z-m_y\partial_ym_z\right].
 ```
+
+With the normal along $+z$, the $z$ derivatives cancel. The remaining terms describe rotation along the two in-plane directions.
 
 The $z$-derivative terms cancel for a uniform $+\hat{\mathbf z}$ axis. For spatially varying
 curvilinear normals $\hat{\mathbf n}(\mathbf r)$ on curved 3D shells ($\nabla\hat{\mathbf n}\neq\mathbf 0$),
@@ -57,6 +61,8 @@ inside $\mathbf m\cdot\hat{\mathbf n}$; see {doc}`/physics/curvilinear-geometrie
 E_{\mathrm i}[\mathbf m]=\int_{\Omega_m}w_{\mathrm i}\,\mathrm dV.
 ```
 
+The integral sums the local DMI density over the magnetic material.
+
 Writing $G_{ab}=\partial_bm_a$ and $m_n=\mathbf m\cdot\hat{\mathbf n}$, the first variation
 implemented by the FEM residual is
 
@@ -69,7 +75,9 @@ D\left(\hat{\mathbf n}\,\nabla\cdot\mathbf m-(\nabla\mathbf m)^T\hat{\mathbf n}\
 \right]\mathrm dV.
 ```
 
-After integration by parts, the volume effective field is
+The first term varies the magnetization and the second varies its gradient. The colon sums products of corresponding tensor components.
+
+For constant $D$ and a fixed interface normal, integration by parts gives the volume field
 
 ```{math}
 :label: eq-interfacial-dmi-effective-field
@@ -79,6 +87,8 @@ After integration by parts, the volume effective field is
 -(\nabla\cdot\mathbf m)\hat{\mathbf n}\right].
 ```
 
+For constant $D$ and a fixed interface normal, integration by parts gives this volume field. A spatially varying coefficient or normal must be treated through the full weak variation.
+
 For $+\hat{\mathbf z}$:
 
 ```{math}
@@ -86,6 +96,8 @@ For $+\hat{\mathbf z}$:
 \mathbf H_{\mathrm i}=\frac{2D}{\mu_0M_s}
 \begin{bmatrix}\partial_xm_z\\\partial_ym_z\\-(\partial_xm_x+\partial_ym_y)\end{bmatrix}.
 ```
+
+For the $+z$ normal, the first two field components depend on in-plane changes in $m_z$. The last component depends on the in-plane divergence of magnetization.
 
 The integrated variation also contains the natural boundary contribution
 
@@ -96,14 +108,19 @@ The integrated variation also contains the natural boundary contribution
 \left[(\hat{\mathbf n}\times\boldsymbol\nu)\times\mathbf m\right]\cdot\mathbf v\,\mathrm dS,
 ```
 
-with $\boldsymbol\nu$ the outward magnetic-boundary normal. When exchange is present, the free
-boundary stationarity law is
+The surface term remains after integration by parts. The interface-symmetry normal and the outward normal of the magnetic sample can point in different directions.
+
+Here $\boldsymbol\nu$ is the outward normal to the magnetic boundary.
+
+With exchange present, free-boundary stationarity requires
 
 ```{math}
 :label: eq-interfacial-dmi-exchange-boundary
 2A\,\partial_{\boldsymbol\nu}\mathbf m
 +D\left[(\hat{\mathbf n}\times\boldsymbol\nu)\times\mathbf m\right]=\mathbf0.
 ```
+
+At an open magnetic surface, the exchange derivative balances the DMI surface term. This balance sets the edge tilt.
 
 The native FEM weak residual contains the volume first variation and therefore carries the
 natural boundary physics. Adding a separate identical DMI boundary term would double-count it.
@@ -148,8 +165,7 @@ Chiral edge canting profile solved from $2A\partial_{\boldsymbol\nu}\mathbf m + 
 (interfacial-dmi-assumptions-and-validity)=
 ## Assumptions and validity
 
-- `D` is a surface-energy coefficient in $\mathrm{J\,m^{-2}}$, not exchange stiffness or
-  volume anisotropy.
+- The continuum coefficient `D` has units of $\mathrm{J\,m^{-2}}$. Multiplication by a spatial derivative gives the volume energy density.
 - `M_s` is finite and positive; the field scales as $1/M_s$ and the energy has no hidden $\mu_0$.
 - The public normal is either a finite non-zero 3-vector or a 3-component vector
   `MaterialParameterField` (`fm.fields.surface_normal`, `fm.fields.vector_function`,
@@ -291,6 +307,8 @@ E_{\mathrm i}^{\mathrm{FDM}}=\sum_{i\in\mathcal A}D
 \left[m_z(\delta_xm_x+\delta_ym_y)-m_x\delta_xm_z-m_y\delta_ym_z\right]_iV_i.
 ```
 
+The FDM stencil estimates the in-plane derivatives in each active cell. Open faces also receive the boundary correction described below.
+
 $\delta_x$ and $\delta_y$ use $1/(2\Delta x)$ and $1/(2\Delta y)$. Periodic axes wrap;
 inactive or non-periodic missing neighbors are replaced by the center cell. Inactive cells have
 zero field and energy. For general tilted or spatially varying curvilinear normals
@@ -322,6 +340,8 @@ R_{\mathrm i,h}(\mathbf m_h;\mathbf v_h)=\sum_{e,q}w_{e,q}
 +\frac{\partial w_{\mathrm i}}{\partial\nabla\mathbf m}:\nabla\mathbf v_h\right]_{e,q}.
 ```
 
+The FEM residual sums the variation at quadrature points. Each weight $w_{e,q}$ includes the element integration weight.
+
 The effective field is recovered from the residual by
 
 ```{math}
@@ -329,6 +349,8 @@ The effective field is recovered from the residual by
 \mathbf H_{\mathrm i,h,i}=-\frac{\mathbf g_{\mathrm i,h,i}}
 {\mu_0M_{s,i}w_i^{\mathrm{lump}}}.
 ```
+
+The nodal residual $\mathbf g_{\mathrm i,h,i}$ is converted to a field using the local saturation magnetization and lumped mass.
 
 The energy is the direct quadrature sum of $w_{\mathrm i}$, not a second reduction of the
 projected field. Missing MFEM context, FE space, mesh, or lumped mass is a fail-closed error.

@@ -9,13 +9,13 @@ owner: fullmag-public-docs
 (public-docs-tutorials-control-room-spin-wave-dispersion)=
 # Spin-Wave Dispersion in a Permalloy Waveguide (FDM GPU)
 
-This tutorial calculates and validates the dipole–exchange Damon–Eshbach dispersion
-$S(k_x, f)$ for a Permalloy ($\mathrm{Ni}_{80}\mathrm{Fe}_{20}$) strip in Control Room. It covers
-the FDM model, the $2000 \times 200 \times 5\ \mathrm{nm}^3$ waveguide, its material and field
-settings, absorbing boundaries, and broadband $\operatorname{sinc}$ excitation. The `Relax` →
-`Run` study streams the trajectory to `py_sw_de.h5`; GPU `cuFFT` postprocessing produces the
-dispersion map for comparison with finite-width Kalinikos–Slavin theory. The final section shows
-the 2D and 3D dispersion views and their export options.
+A spin wave is a travelling disturbance of the magnetization. This tutorial shows how to
+measure its frequency at each wavevector in a Permalloy ($\mathrm{Ni}_{80}\mathrm{Fe}_{20}$) strip.
+The strip is magnetized across its width, so waves travelling along its length have
+Damon–Eshbach geometry. A broadband pulse excites many wavelengths and frequencies in one run.
+The `Relax` → `Run` study saves the magnetization to `py_sw_de.h5`. GPU `cuFFT`
+postprocessing turns that trajectory into a dispersion map, which can be compared with a
+finite-width model based on Kalinikos–Slavin theory.
 
 This example derives $S(k,f)$ from a time-domain run. For dispersion calculated directly from
 linear eigenmodes at sampled wavevectors, see {doc}`eigensolve`.
@@ -58,15 +58,23 @@ demagnetization, static Zeeman bias, and the space–time microwave excitation:
 
 $$\mathbf{H}_{\mathrm{eff}}(\mathbf{r}, t) = \frac{2 A_{\mathrm{ex}}}{\mu_0 M_s} \nabla^2 \mathbf{m} + \mathbf{H}_{\mathrm{demag}}[\mathbf{m}] + \frac{\mathbf{B}_0}{\mu_0} + \frac{\mathbf{B}_{\mathrm{rf}}(\mathbf{r}, t)}{\mu_0}.$$
 
-The magnetostatic exchange length of Permalloy sets the upper limit on spatial discretization:
+Here $A_{\mathrm{ex}}$ is the exchange stiffness and $\mu_0$ is the permeability of free
+space. Exchange penalizes rapid changes in $\mathbf{m}$, the demagnetizing field comes from
+magnetic poles within and at the surface of the strip, and the two $\mathbf{B}/\mu_0$ terms
+represent the static bias and microwave drive. The first cross product causes precession
+around the effective field. The term multiplied by $\alpha$ damps that motion toward the field.
+
+
+The exchange length compares the energy cost of twisting neighbouring magnetization with
+the magnetostatic energy. It provides a useful scale for choosing the cell size:
 
 $$l_{\mathrm{ex}} = \sqrt{\frac{2 A_{\mathrm{ex}}}{\mu_0 M_s^2}} = \sqrt{\frac{2 \times 13\ \mathrm{pJ/m}}{4\pi \times 10^{-7} \times (800\ \mathrm{kA/m})^2}} \approx 5.69\ \mathrm{nm}.$$
 
-Choosing an isotropic cell size $\Delta x = \Delta y = \Delta z = 5\ \mathrm{nm} < l_{\mathrm{ex}}$
-($\Delta / l_{\mathrm{ex}} = 0.88$) resolves both short-wavelength exchange spin waves and the
-transverse demagnetizing edge wells while keeping the $5\ \mathrm{nm}$ film thickness to a single
-vertical layer ($N_z = 1$), since the first perpendicular standing spin-wave (PSSW, $p = 1$)
-mode lies above $100\ \mathrm{GHz}$ for $d = 5\ \mathrm{nm}$.
+The $5\ \mathrm{nm}$ cells are slightly smaller than $l_{\mathrm{ex}}$, with
+$\Delta/l_{\mathrm{ex}}=0.88$. This is a starting point for resolving exchange and the
+fields near the strip edges. One cell spans the film thickness ($N_z=1$), so the calculation
+assumes a uniform magnetization through the thickness. Thickness-dependent modes require
+additional layers and a convergence check.
 
 ### 1.2 Infinite-film Kalinikos–Slavin vs. finite-width waveguide theory
 
@@ -76,9 +84,12 @@ is given by the Kalinikos–Slavin relation:
 
 $$f_{\mathrm{KS}}(k, \varphi_k) = \frac{\gamma}{2\pi} \sqrt{\left(B_{\mathrm{int}} + \mu_0 M_s l_{\mathrm{ex}}^2 k^2 + \mu_0 M_s \left[1 - P(kd)\right]\right)\left(B_{\mathrm{int}} + \mu_0 M_s l_{\mathrm{ex}}^2 k^2 + \mu_0 M_s P(kd)\sin^2\varphi_k\right)},$$
 
-where $P(kd) = 1 - \frac{1 - e^{-kd}}{kd}$ is the thin-film dipolar matrix element and
-$\varphi_k$ is the angle between the wavevector $\mathbf{k}$ and the static magnetization
-$\mathbf{M}_0$:
+Here $k=|\mathbf{k}|$ is the wavevector magnitude in $\mathrm{rad/m}$, $d$ is the film
+thickness, and $B_{\mathrm{int}}$ is the static internal field in tesla. The dimensionless
+factor $P(kd)=1-\frac{1-e^{-kd}}{kd}$ describes the dipolar field averaged through the
+film. Its limit at $k=0$ is zero. The angle $\varphi_k$ is measured between $\mathbf{k}$
+and the static magnetization $\mathbf{M}_0$. This fundamental-thickness-mode approximation
+gives three useful limits:
 
 - **Damon–Eshbach (DE, magnetostatic surface wave)** geometry: $\varphi_k = \pi/2$ ($\mathbf{k} \perp \mathbf{M}_0$), where the dipolar term increases $f(k)$ monotonically with positive group velocity $v_g = 2\pi\,\partial f / \partial k > 0$.
 - **Backward Volume (BV)** geometry: $\varphi_k = 0$ ($\mathbf{k} \parallel \mathbf{M}_0$), where $1 - P(kd)$ initially decreases the frequency, producing negative group velocity $v_g < 0$ at small $k$ before the quadratic exchange term overtakes it.
@@ -115,8 +126,10 @@ relative to the 1D infinite-film curve evaluated at $B_{\mathrm{int}} = B_0 = 10
 
    $$\tilde{k}_x^2 = \left[\frac{2}{\Delta x}\sin\!\left(\frac{k_x \Delta x}{2}\right)\right]^2.$$
 
-   At $k_x = 120\ \mathrm{rad/\mu m}$ ($\Delta x = 5\ \mathrm{nm}$), $k_x\Delta x / 2 = 0.30\ \mathrm{rad}$,
-   producing a $-3\%$ lattice softening of the exchange stiffness—exact and predictable.
+   Here $\tilde{k}_x^2$ replaces $k_x^2$ for a sinusoidal wave along $x$. At
+   $k_x = 120\ \mathrm{rad/\mu m}$ and $\Delta x = 5\ \mathrm{nm}$, the coefficient is
+   about $3\%$ smaller than its continuum value. The discrepancy grows as the wavelength
+   approaches the cell spacing.
 
 ### 1.3 Broadband $\operatorname{sinc}$ excitation, Nyquist budget, and ABL design
 
@@ -126,15 +139,20 @@ microwave field polarized along $+\hat{\mathbf{z}}$ (orthogonal to $\mathbf{M}_0
 
 $$\mathbf{B}_{\mathrm{rf}}(x, t) = B_0^{\mathrm{rf}}\, \operatorname{sinc}\!\left(\frac{2\pi x}{\Lambda_x}\right) \operatorname{sinc}\!\left(2\pi f_c (t - t_0)\right)\hat{\mathbf{e}}_z, \qquad \operatorname{sinc}(u) \equiv \frac{\sin u}{u}.$$
 
-Its 2D Fourier transform has rectangular support in $(k_x, f)$ space with uniform spectral
-weight across $|k_x| \le k_{\max} = 2\pi / \Lambda_x$ and $0 \le f \le f_c$:
+The ideal, unbounded pulse has a flat Fourier amplitude for $|k_x|\le 2\pi/\Lambda_x$
+and $|f|\le f_c$. The negative frequencies mirror the positive ones for a real field.
+A finite strip and a finite time record broaden the sharp cutoffs:
 
 - Setting $\Lambda_x = 25\ \mathrm{nm}$ gives $k_{\max} = 251.3\ \mathrm{rad/\mu m}$ (well below the grid Nyquist limit $\pi / \Delta x = 628.3\ \mathrm{rad/\mu m}$).
-- Setting $f_c = 30\ \mathrm{GHz}$ and pulse center $t_0 = 0.3\ \mathrm{ns}$ ($300\ \mathrm{ps}$, nine full oscillation cycles before the peak) preserves causal pulse symmetry.
-- Choosing a small linear-regime amplitude $B_0^{\mathrm{rf}} = 2\ \mathrm{mT}$ prevents nonlinear four-magnon scattering and harmonic generation.
+- Setting $f_c=30\ \mathrm{GHz}$ and $t_0=0.3\ \mathrm{ns}$ puts the peak at
+   $300\ \mathrm{ps}$. The ideal sinc has tails at all times. Starting the run at $t=0$ truncates
+   the earlier tail.
+- The drive amplitude is $B_0^{\mathrm{rf}}=2\ \mathrm{mT}$. To check the linear
+   approximation, repeat the run at a lower amplitude and compare the normalized spectra.
 - Sampling the magnetization every $\Delta t_s = 12.5\ \mathrm{ps}$ gives a temporal Nyquist frequency $f_{\mathrm{Nyq}} = \frac{1}{2\Delta t_s} = 40\ \mathrm{GHz} > f_c$, leaving a $10\ \mathrm{GHz}$ anti-aliasing guard band.
-- Integrating for $T = 10\ \mathrm{ns}$ produces $N_t = 801$ frames with raw frequency resolution $\Delta f = 1 / T = 0.10\ \mathrm{GHz}$ ($0.05\ \mathrm{GHz}$ after $2\times$ zero-padding).
-- Adding $200\ \mathrm{nm}$ quadratic absorbing boundary layers at $x = \pm 1000\ \mathrm{nm}$ ($\alpha_{\mathrm{eff}}(u) = 0.008 + 0.5 u^2$) eliminates reflected standing waves while preserving a $1600\ \mathrm{nm}$ reflection-free central analysis region ($\Delta k_x = 2\pi / 1.6\ \mathrm{\mu m} = 3.93\ \mathrm{rad/\mu m}$, or $1.96\ \mathrm{rad/\mu m}$ after $2\times$ zero-padding).
+- Integrating for $T = 10\ \mathrm{ns}$ produces $N_t = 801$ frames with raw frequency resolution $\Delta f = 1 / T = 0.10\ \mathrm{GHz}$ ($0.05\ \mathrm{GHz}$ bin spacing after $2\times$ zero-padding, with no increase in
+   physical frequency resolution).
+- Adding $200\ \mathrm{nm}$ quadratic absorbing boundary layers at $x = \pm 1000\ \mathrm{nm}$ ($\alpha_{\mathrm{eff}}(u) = 0.008 + 0.5 u^2$) reduces end reflections while preserving a $1600\ \mathrm{nm}$ central analysis region ($\Delta k_x = 2\pi / 1.6\ \mathrm{\mu m} = 3.93\ \mathrm{rad/\mu m}$, or $1.96\ \mathrm{rad/\mu m}$ after $2\times$ zero-padding).
 
 ---
 
@@ -430,12 +448,9 @@ streaming the full 3D magnetization `m` continuously into `py_sw_de.h5` every `1
 ```
 
 ```{note}
-**How continuous HDF5 streaming works under the hood:** Instead of accumulating all $801$
-three-component magnetization snapshots in GPU VRAM or writing $801$ separate files, the runtime
-creates an extensible chunked HDF5 dataset once at stage start and streams each sampled GPU
-frame to disk asynchronously on the $12.5\ \mathrm{ps}$ cadence. Memory usage remains constant
-regardless of trajectory length, and completed frames can be inspected while long runs
-progress.
+Continuous HDF5 output appends sampled magnetization frames to an extensible dataset in
+one file. The sampling interval controls how much data the run writes and sets the highest
+frequency that can be resolved without aliasing.
 ```
 
 ---
@@ -577,7 +592,8 @@ Extracting the fundamental mode peak $f_{\mathrm{sim}}(k_x)$ from `py_sw_de.h5` 
 against both the naive 1D infinite-film formula ($B_{\mathrm{int}} = 100\ \mathrm{mT}$) and the
 2D finite-width waveguide model ($B_{\mathrm{int}} = 84.08\ \mathrm{mT}$, $w_{\mathrm{eff}} = 213.3\ \mathrm{nm}$,
 discrete FDM exchange $\Delta x = 5\ \mathrm{nm}$) confirms quantitative agreement better than
-$0.18\ \mathrm{GHz}$ ($< 1.5\%$ relative deviation) across the entire measured wavevector range:
+$0.18\ \mathrm{GHz}$ for the tabulated wavevectors. At $k_x=0$ this is about $2\%$ of
+the simulated frequency. The table compares selected points from the recorded run:
 
 | $k_x$ ($\mathrm{rad/\mu m}$) | $f_{\mathrm{sim}}$ ($\mathrm{GHz}$) | 1D $\infty$-Film KS ($100\ \mathrm{mT}$) | $\Delta f_{\mathrm{1D}}$ ($\mathrm{GHz}$) | 2D Waveguide KS + FDM ($84.1\ \mathrm{mT}$) | $\Delta f_{\mathrm{2D}}$ ($\mathrm{GHz}$) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -748,11 +764,17 @@ study.stages.add_run(stage_id="run_de_dynamics", until=10.0 * ns).autosave(
 
 ## 12. References and Further Reading
 
-1. C. Kittel, *On the Theory of Ferromagnetic Resonance Absorption*, Phys. Rev. **73**, 155–161 (1948).
-2. B. A. Kalinikos and A. N. Slavin, *Theory of dipole-exchange spin wave spectrum for ferromagnetic films with mixed exchange boundary conditions*, J. Phys. C: Solid State Phys. **19**, 7013–7033 (1986).
-3. K. Y. Guslienko, S. O. Demokritov, B. Hillebrands, and A. N. Slavin, *Effective dipolar boundary conditions for dynamic magnetization in thin magnetic stripes*, Phys. Rev. B **66**, 132402 (2002).
+1. C. Kittel, *On the Theory of Ferromagnetic Resonance Absorption*, Phys. Rev. **73**, 155–161 (1948). [DOI](https://doi.org/10.1103/PhysRev.73.155)
+2. B. A. Kalinikos and A. N. Slavin, *Theory of dipole-exchange spin wave spectrum for ferromagnetic films with mixed exchange boundary conditions*, J. Phys. C: Solid State Phys. **19**, 7013–7033 (1986). [DOI](https://doi.org/10.1088/0022-3719/19/35/014)
+3. K. Y. Guslienko, S. O. Demokritov, B. Hillebrands, and A. N. Slavin, *Effective dipolar boundary conditions for dynamic magnetization in thin magnetic stripes*, Phys. Rev. B **66**, 132402 (2002). [DOI](https://doi.org/10.1103/PhysRevB.66.132402)
 4. D. Kumar, O. Dmytriiev, S. Ponraj, and A. Barman, *Numerical calculation of spin wave dispersions in magnetic nanostructures*, J. Phys. D: Appl. Phys. **45**, 015001 (2012).
 5. G. Venkat, D. Kumar, M. Franchin, O. Dmytriiev, M. Mruczkiewicz, H. Fangohr, A. Barman, M. Krawczyk, and A. Prabhakar, *Proposal for a Standard Micromagnetic Problem: Spin Wave Dispersion in a Magnonic Waveguide*, IEEE Trans. Magn. **49**, 524–529 (2013).
+
+For an introduction to spin waves and their use in devices, see A. Mahmoud et al.,
+*Introduction to spin wave computing*, J. Appl. Phys. **128**, 161101 (2020),
+[DOI](https://doi.org/10.1063/5.0019328), and P. Pirro et al., *Advances in coherent
+magnonics*, Nat. Rev. Mater. **6**, 1114–1135 (2021),
+[DOI](https://doi.org/10.1038/s41578-021-00332-w).
 
 **Related FullMag documentation:**
 

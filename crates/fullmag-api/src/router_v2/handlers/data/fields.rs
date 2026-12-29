@@ -998,6 +998,89 @@ fn canonical_quantity_id(requested: &str) -> Cow<'_, str> {
         .unwrap_or_else(|_| Cow::Borrowed(requested))
 }
 
+fn hysteresis_snapshot_search_dirs(
+    artifact_dir: &std::path::Path,
+    stage_id: Option<&str>,
+) -> Vec<std::path::PathBuf> {
+    let mut roots = vec![artifact_dir.to_path_buf()];
+    if artifact_dir.file_name().and_then(|name| name.to_str()) == Some("artifacts") {
+        if let Some(parent) = artifact_dir.parent() {
+            if parent != artifact_dir {
+                roots.push(parent.to_path_buf());
+            }
+        }
+    }
+
+    let mut dirs = Vec::new();
+    let mut push_unique = |path: std::path::PathBuf| {
+        if !dirs.iter().any(|existing| existing == &path) {
+            dirs.push(path);
+        }
+    };
+
+    push_unique(artifact_dir.to_path_buf());
+
+    let preferred_stage = stage_id
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty()
+                && *id != "."
+                && *id != ".."
+                && !id.contains('/')
+                && !id.contains('\\')
+        });
+
+    if let Some(stage_id) = preferred_stage {
+        let suffix_under = format!("_{stage_id}");
+        let suffix_dash = format!("-{stage_id}");
+        for root in &roots {
+            for container in ["stages", "hysteresis"] {
+                let direct = root.join(container).join(stage_id);
+                if direct.is_dir() {
+                    push_unique(direct);
+                }
+                if let Ok(entries) = std::fs::read_dir(root.join(container)) {
+                    let mut matched: Vec<std::path::PathBuf> = entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| {
+                            path.is_dir()
+                                && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                                    name == stage_id
+                                        || name.ends_with(&suffix_under)
+                                        || name.ends_with(&suffix_dash)
+                                })
+                        })
+                        .collect();
+                    matched.sort();
+                    for path in matched {
+                        push_unique(path);
+                    }
+                }
+            }
+        }
+    }
+
+    for root in &roots {
+        for container in ["stages", "hysteresis"] {
+            if let Ok(entries) = std::fs::read_dir(root.join(container)) {
+                let mut child_dirs: Vec<std::path::PathBuf> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect();
+                child_dirs.sort();
+                for path in child_dirs {
+                    push_unique(path);
+                }
+            }
+        }
+        push_unique(root.clone());
+    }
+
+    dirs
+}
+
 pub(crate) fn persisted_hysteresis_magnetization_values(
     snapshot: &SessionStateResponse,
     snapshot_id: &str,
@@ -1017,37 +1100,40 @@ pub(crate) fn persisted_hysteresis_magnetization_values(
     }
     let artifact_dir = current_artifact_dir(snapshot)
         .ok_or_else(|| ApiError::not_found("no artifact directory for persisted field snapshot"))?;
-    if let Some((values, grid)) =
-        persisted_hysteresis_zarr_magnetization_values(&artifact_dir, snapshot_id)?
-    {
-        validate_persisted_hysteresis_snapshot_domain(snapshot, snapshot_id, &values, grid)?;
-        return Ok((values, grid));
-    }
-    let path = artifact_dir
-        .join("hysteresis_snapshots")
-        .join(snapshot_id)
-        .join("m.json");
-    let content = std::fs::read_to_string(&path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            ApiError::not_found(format!("hysteresis snapshot '{snapshot_id}' was not found"))
-        } else {
-            ApiError::internal(format!(
-                "failed to read hysteresis snapshot '{}': {}",
-                snapshot_id, error
-            ))
+    for search_dir in hysteresis_snapshot_search_dirs(&artifact_dir, None) {
+        if let Some((values, grid)) =
+            persisted_hysteresis_zarr_magnetization_values(&search_dir, snapshot_id)?
+        {
+            validate_persisted_hysteresis_snapshot_domain(snapshot, snapshot_id, &values, grid)?;
+            return Ok((values, grid));
         }
-    })?;
-    let raw: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
-        ApiError::internal(format!(
-            "failed to parse hysteresis snapshot '{}': {}",
-            snapshot_id, error
-        ))
-    })?;
-    let values = flatten_json_field_values(&raw);
-    let element_count = values.len() / 3;
-    let grid = json_field_grid(&raw).unwrap_or([element_count as u32, 1, 1]);
-    validate_persisted_hysteresis_snapshot_domain(snapshot, snapshot_id, &values, grid)?;
-    Ok((values, grid))
+        let path = search_dir
+            .join("hysteresis_snapshots")
+            .join(snapshot_id)
+            .join("m.json");
+        if path.is_file() {
+            let content = std::fs::read_to_string(&path).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to read hysteresis snapshot '{}': {}",
+                    snapshot_id, error
+                ))
+            })?;
+            let raw: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to parse hysteresis snapshot '{}': {}",
+                    snapshot_id, error
+                ))
+            })?;
+            let values = flatten_json_field_values(&raw);
+            let element_count = values.len() / 3;
+            let grid = json_field_grid(&raw).unwrap_or([element_count as u32, 1, 1]);
+            validate_persisted_hysteresis_snapshot_domain(snapshot, snapshot_id, &values, grid)?;
+            return Ok((values, grid));
+        }
+    }
+    Err(ApiError::not_found(format!(
+        "hysteresis snapshot '{snapshot_id}' was not found"
+    )))
 }
 
 pub(crate) async fn validate_hysteresis_snapshot_stage_scope(
@@ -5049,7 +5135,7 @@ fn node_indices_for_airbox_part(
     Ok(node_indices)
 }
 
-fn magnetic_node_index_set(mesh: &FemMeshPayload) -> BTreeSet<usize> {
+pub(crate) fn magnetic_node_index_set(mesh: &FemMeshPayload) -> BTreeSet<usize> {
     let mut node_indices = BTreeSet::new();
     for part in &mesh.mesh_parts {
         if part.role == "magnetic_object" {
@@ -6318,7 +6404,15 @@ fn analysis_frequency_response_vector_response(
             )));
         }
     }
-    let values = decode_complex_f64_pairs_little_endian(&bytes)?;
+    let mut values = decode_complex_f64_pairs_little_endian(&bytes)?;
+    let raw_count = response_raw_count(&values, metadata.component_count)?;
+    let display = (metadata.p2_response && super::bernstein_trace::requested(headers))
+        .then_some(&mut values);
+    let source_map = super::response_source_map::resolve_source_map(
+        snapshot.fem_mesh.as_ref().map(|mesh| (&**mesh, mesh.topology_fingerprint())),
+        &artifact_dir, &frequency_point_path, generation.as_ref(), raw_count, display,
+    )?;
+    let sampled = source_map.as_ref().is_some_and(|map| map.map_sha256.is_some());
     let (raw_values, n_comp, default_component) =
         if let Some(component_count) = metadata.component_count {
             analysis_complex_component_view_values(
@@ -6341,22 +6435,22 @@ fn analysis_frequency_response_vector_response(
     )?;
     let (out_n_comp, projected) = project_values(&raw_values, n_comp, &component)?;
     let point_count = raw_values.len() / n_comp;
-    let out_grid = [point_count as u32, 1, 1];
-    let exact_scope = super::response_source_map::resolve_source_map(
-        snapshot, &artifact_dir, &frequency_point_path, generation.as_ref(), point_count,
-    )?.map(|indices| ResolvedFieldScope {
+    let exact_scope = source_map.map(|map| ResolvedFieldScope {
         domain: ResolvedFieldScopeDomain::Magnetic,
-        kind: "magnetic_only".into(), id: None,
-        node_indices: indices.into_iter().map(|index| index as usize).collect(),
+        kind: if sampled { super::bernstein_trace::SCOPE } else { "magnetic_only" }.into(),
+        id: map.map_sha256,
+        node_indices: map.indices.into_iter().map(|index| index as usize).collect(),
         value_indices: Vec::new(), grid: None, carrier_hash: None,
     });
+    let point_count = exact_scope.as_ref().map_or(point_count, |scope| scope.node_indices.len());
+    let (out_grid, projected) = response_display_trace(&projected, out_n_comp, point_count)?;
     let AnalysisFieldVectorBinary {
         bytes: binary,
         topology_hash,
         indexing,
         node_index_count,
     } = serialize_analysis_field_vector_binary(
-        snapshot, field_id, out_n_comp, out_grid, &projected, exact_scope.as_ref(),
+        snapshot, field_id, out_n_comp, out_grid, projected, exact_scope.as_ref(),
     )?;
     let content_digest = crate::router_v2::handlers::analysis::frequency_domain::response_field_content_digest_from_bytes(
         &artifact_dir,
@@ -6399,6 +6493,7 @@ fn analysis_frequency_response_vector_response(
         node_index_count,
     );
     insert_artifact_generation_header(&mut resp, artifact_generation_id.as_deref());
+    super::bernstein_trace::vary(resp.headers_mut(), sampled);
     if artifact_generation_id.is_some() != member.is_some() {
         return Err(ApiError::internal(
             "frequency-domain artifact generation membership was not preserved",
@@ -6409,6 +6504,55 @@ fn analysis_frequency_response_vector_response(
         generation.as_ref(),
     )?;
     Ok(Some(resp))
+}
+
+#[test]
+fn bernstein_rf_samples_complex_coefficients_before_amplitude_and_phase() {
+    // All values are global XYZ pairs. Averaging amplitudes or angles first
+    // would miss cancellation of the real part.
+    let space = fullmag_runner::P2MagnetizationSpace {
+        vertex_count: 2,
+        edge_dofs: Vec::new(),
+        edge_vertices: vec![[0, 1]],
+        coordinates: Vec::new(),
+        active: vec![true; 3],
+        map_sha256: format!("sha256:{}", "a".repeat(64)),
+    };
+    let endpoint = [-1., 0., 0., 0., 0., 0.];
+    let input = [endpoint, endpoint, [1., 2., 2., 0., 0., 0.]];
+    let trace = super::bernstein_trace::sample_trace(
+        &space, &[[0, 1]], 0..input.len(), |i| input[i],
+    ).unwrap();
+    let view = |kind| analysis_complex_component_view_values(
+        &trace.values, 3, Some(kind), Some(std::f64::consts::FRAC_PI_2),
+    ).unwrap().0;
+    assert_eq!(&trace.values[12..], &[0., 1., 1., 0., 0., 0.]);
+    assert_eq!(&view("amplitude")[6..], &[1., 1., 0.]);
+    assert!((view("phase")[6] - std::f64::consts::FRAC_PI_2).abs() < 1e-14);
+    assert!((view("phase_rotated_real")[6] + 1.).abs() < 1e-14);
+}
+
+fn response_raw_count(values: &[f64], component_count: Option<usize>) -> Result<usize, ApiError> {
+    let count = component_count.unwrap_or(if values.len() % 6 == 0 { 3 } else { 1 });
+    let stride = count.checked_mul(2).filter(|&n| n != 0 && values.len() % n == 0)
+        .ok_or_else(|| ApiError::conflict("response_field_invalid_complex_stride"))?;
+    Ok(values.len() / stride)
+}
+
+// Legacy P2 maps select the vertex prefix. The negotiated midpoint map
+// already has exactly one row per display sample, in FMMT order.
+fn response_display_trace(
+    values: &[f64],
+    components: usize,
+    point_count: usize,
+) -> Result<([u32; 3], &[f64]), ApiError> {
+    let count = u32::try_from(point_count)
+        .map_err(|_| ApiError::conflict("response_field_source_grid_overflow"))?;
+    let extent = point_count.checked_mul(components)
+        .ok_or_else(|| ApiError::conflict("response_field_source_extent_overflow"))?;
+    let trace = values.get(..extent)
+        .ok_or_else(|| ApiError::conflict("response_field_source_extent_mismatch"))?;
+    Ok(([count, 1, 1], trace))
 }
 
 fn response_field_payload_path_from_manifest(
@@ -6511,8 +6655,8 @@ fn response_field_payload_path_from_point_artifact(
         })
 }
 
-struct AnalysisFieldVectorBinary {
-    bytes: Vec<u8>,
+pub(crate) struct AnalysisFieldVectorBinary {
+    pub(crate) bytes: Vec<u8>,
     topology_hash: Option<String>,
     indexing: FieldVectorIndexing,
     node_index_count: Option<usize>,
@@ -6639,6 +6783,7 @@ struct ResponseFieldDataPlaneMetadata {
     default_view: String,
     default_phase_rad: f64,
     source_mesh_identity: Option<EigenModeSourceMeshIdentity>,
+    p2_response: bool,
     component_basis: Option<String>,
     object_coverage: Option<Vec<EigenModeObjectCoverage>>,
 }
@@ -6731,6 +6876,7 @@ fn response_field_data_plane_metadata_from_point_artifact(
             default_view: "complex".to_string(),
             default_phase_rad: 0.0,
             source_mesh_identity: None,
+            p2_response: false,
             component_basis: None,
             object_coverage: None,
         });
@@ -6783,6 +6929,9 @@ fn response_field_data_plane_metadata_from_point_artifact(
     let available_views = validate_response_field_available_views(&point, relative_path)?;
     let default_view = validate_response_field_default_view(&point, relative_path)?;
     let default_phase_rad = validate_response_field_default_phase_rad(&point, relative_path)?;
+    let compact = point.get("schema_version").and_then(serde_json::Value::as_str)
+        == Some("fullmag.fem.driven_response_point.v1");
+    let p2_response = compact && point.get("p2_map_sha256").is_some_and(|sha| !sha.is_null());
     Ok(ResponseFieldDataPlaneMetadata {
         payload_path: relative_path.to_string(),
         component_count: Some(component_count as usize),
@@ -6790,7 +6939,12 @@ fn response_field_data_plane_metadata_from_point_artifact(
         available_views,
         default_view,
         default_phase_rad,
-        source_mesh_identity: if point.get("schema_version").and_then(serde_json::Value::as_str) == Some("fullmag.fem.driven_response_point.v1") {
+        p2_response,
+        // A P2 point counts coefficients. Its source geometry and ordered
+        // map are verified from the immutable descriptor, not Eigen metadata.
+        source_mesh_identity: if p2_response {
+            None
+        } else if compact {
             Some(serde_json::from_value(serde_json::json!({
                 "mesh_generation_id": point.get("source_mesh_generation_id"),
                 "topology_fingerprint": point.get("source_mesh_topology_fingerprint"),
@@ -7006,6 +7160,7 @@ fn parse_eigen_mode_data_plane_metadata_from_json(
         default_view,
         default_phase_rad,
         source_mesh_identity: Some(source_mesh_identity),
+        p2_response: false,
         component_basis,
         object_coverage,
     })
@@ -7677,28 +7832,44 @@ pub(crate) fn load_run_scoped_fem_mesh(
                     return Ok(Some(cached.clone()));
                 }
             }
-            if let Ok(bytes) = generation.read_member(dir, "metadata.json") {
-                if let Some(payload) = try_parse_fem_mesh_bytes(&bytes) {
-                    let topology_fingerprint =
-                        fullmag_runner::fem_mesh_topology_fingerprint(&payload);
-                    let resolved = RunScopedFemMesh {
-                        payload,
-                        mesh_revision: 1,
-                        topology_fingerprint,
-                    };
-                    if let Ok(mut guard) = generation_fem_mesh_cache().lock() {
-                        if !guard
-                            .iter()
-                            .any(|(cached_dir, cached_id, _)| cached_dir == dir && cached_id == &gen_id)
-                        {
-                            if guard.len() >= 4 {
-                                guard.pop_front();
-                            }
-                            guard.push_back((dir.clone(), gen_id, resolved.clone()));
-                        }
+            let payload = generation.read_member(dir, "metadata.json").ok()
+                .and_then(|bytes| try_parse_fem_mesh_bytes(&bytes))
+                .or_else(|| {
+                    // Accepted driven response stores the source plan instead of metadata.json.
+                    if !generation.is_immutable() || !generation.commit.content.members
+                        .contains_key("response/magnetic_response_sweep.v3.json")
+                    {
+                        return None;
                     }
-                    return Ok(Some(resolved));
+                    let bytes = generation.read_member_bounded(
+                        dir, "input/plan.v1.json", MAX_CAS_FEM_MESH_JSON_BYTES,
+                    ).ok()?;
+                    let plan: fullmag_ir::FemFrequencyResponsePlanIR =
+                        serde_json::from_slice(&bytes).ok()?;
+                    Some(fullmag_runner::StageFemMeshAsset::build_from_fem_frequency_response_plan(
+                        &plan,
+                    ).payload)
+                });
+            if let Some(payload) = payload {
+                let topology_fingerprint =
+                    fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+                let resolved = RunScopedFemMesh {
+                    payload,
+                    mesh_revision: 1,
+                    topology_fingerprint,
+                };
+                if let Ok(mut guard) = generation_fem_mesh_cache().lock() {
+                    if !guard
+                        .iter()
+                        .any(|(cached_dir, cached_id, _)| cached_dir == dir && cached_id == &gen_id)
+                    {
+                        if guard.len() >= 4 {
+                            guard.pop_front();
+                        }
+                        guard.push_back((dir.clone(), gen_id, resolved.clone()));
+                    }
                 }
+                return Ok(Some(resolved));
             }
         }
         // Fallback to saved playback sidecar geometry (playback.json + geometry artifact).
@@ -7766,7 +7937,7 @@ fn validate_eigen_mode_source_mesh_identity_against_run_mesh(
     Ok(())
 }
 
-fn serialize_analysis_field_vector_binary_for_run_mesh(
+pub(crate) fn serialize_analysis_field_vector_binary_for_run_mesh(
     domain_generation_id: &str,
     run_mesh: Option<&RunScopedFemMesh>,
     field_id: &str,
@@ -7774,6 +7945,23 @@ fn serialize_analysis_field_vector_binary_for_run_mesh(
     out_grid: [u32; 3],
     projected: &[f64],
     explicit_node_indices: Option<&[u32]>,
+) -> Result<AnalysisFieldVectorBinary, ApiError> {
+    serialize_run_mesh_samples(
+        domain_generation_id, run_mesh, field_id, out_n_comp, out_grid, projected,
+        explicit_node_indices, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serialize_run_mesh_samples(
+    domain_generation_id: &str,
+    run_mesh: Option<&RunScopedFemMesh>,
+    field_id: &str,
+    out_n_comp: usize,
+    out_grid: [u32; 3],
+    projected: &[f64],
+    explicit_node_indices: Option<&[u32]>,
+    display_digest: Option<&str>,
 ) -> Result<AnalysisFieldVectorBinary, ApiError> {
     if out_n_comp == 0 {
         return Err(ApiError::internal(
@@ -7841,8 +8029,8 @@ fn serialize_analysis_field_vector_binary_for_run_mesh(
         domain_generation_id,
         mesh_topology_revision: run_mesh.mesh_revision,
         mesh_topology_hash: topology_hash_bytes,
-        scope_kind,
-        scope_id: "",
+        scope_kind: if display_digest.is_some() { super::bernstein_trace::SCOPE } else { scope_kind },
+        scope_id: display_digest.unwrap_or(""),
         indexing,
         node_indices: &node_indices,
     };
@@ -7863,6 +8051,7 @@ fn load_run_scoped_plain_field_values(
     artifact_dir: &std::path::Path,
     quantity_id: &str,
     snapshot_id: Option<&str>,
+    stage_id: Option<&str>,
 ) -> Result<(Vec<f64>, [u32; 3]), ApiError> {
     if let Some(snapshot_id) = snapshot_id.map(str::trim).filter(|s| !s.is_empty()) {
         if snapshot_id.contains('/')
@@ -7874,35 +8063,36 @@ fn load_run_scoped_plain_field_values(
                 "snapshot_id must be a single path segment",
             ));
         }
-        if let Some((values, grid)) =
-            persisted_hysteresis_zarr_magnetization_values(artifact_dir, snapshot_id)?
-        {
-            return Ok((values, grid));
-        }
-        let snap_path = artifact_dir
-            .join("hysteresis_snapshots")
-            .join(snapshot_id)
-            .join("m.json");
-        let content = std::fs::read_to_string(&snap_path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                ApiError::not_found(format!(
-                    "hysteresis snapshot '{snapshot_id}' was not found in run directory"
-                ))
-            } else {
-                ApiError::internal(format!(
-                    "failed to read hysteresis snapshot '{snapshot_id}': {error}"
-                ))
+        for search_dir in hysteresis_snapshot_search_dirs(artifact_dir, stage_id) {
+            if let Some((values, grid)) =
+                persisted_hysteresis_zarr_magnetization_values(&search_dir, snapshot_id)?
+            {
+                return Ok((values, grid));
             }
-        })?;
-        let raw: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
-            ApiError::unprocessable(format!(
-                "failed to parse hysteresis snapshot '{snapshot_id}': {error}"
-            ))
-        })?;
-        let values = flatten_json_field_values(&raw);
-        let point_count = values.len() / 3;
-        let grid = json_field_grid(&raw).unwrap_or([point_count as u32, 1, 1]);
-        return Ok((values, grid));
+            let snap_path = search_dir
+                .join("hysteresis_snapshots")
+                .join(snapshot_id)
+                .join("m.json");
+            if snap_path.is_file() {
+                let content = std::fs::read_to_string(&snap_path).map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to read hysteresis snapshot '{snapshot_id}': {error}"
+                    ))
+                })?;
+                let raw: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
+                    ApiError::unprocessable(format!(
+                        "failed to parse hysteresis snapshot '{snapshot_id}': {error}"
+                    ))
+                })?;
+                let values = flatten_json_field_values(&raw);
+                let point_count = values.len() / 3;
+                let grid = json_field_grid(&raw).unwrap_or([point_count as u32, 1, 1]);
+                return Ok((values, grid));
+            }
+        }
+        return Err(ApiError::not_found(format!(
+            "hysteresis snapshot '{snapshot_id}' was not found in run directory"
+        )));
     }
 
     let canonical = canonical_quantity_id(quantity_id);
@@ -7951,10 +8141,218 @@ fn load_run_scoped_plain_field_values(
         }
     }
 
+    if let Some(field) = last_stage_store_vectors(artifact_dir, canonical.as_ref())? {
+        return Ok(field);
+    }
+    if let Some(field) = last_hdf5_store_vectors(artifact_dir, canonical.as_ref())? {
+        return Ok(field);
+    }
+
     Err(ApiError::not_found(format!(
         "run-scoped field '{quantity_id}' was not found in '{}'",
         artifact_dir.display()
     )))
+}
+
+/// Vectors stored as x.., y.., z.. or already as x, y, z per point.
+fn interleaved_vectors(stored: Vec<f64>, component_major: bool) -> Vec<f64> {
+    if !component_major {
+        return stored;
+    }
+    let points = stored.len() / 3;
+    (0..points * 3)
+        .map(|index| stored[(index % 3) * points + index / 3])
+        .collect()
+}
+
+/// `.h5` files that the run left in its artifact directory, in name order.
+fn hdf5_stores(artifact_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut stores: Vec<std::path::PathBuf> = std::fs::read_dir(artifact_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "h5"))
+        .collect();
+    stores.sort();
+    stores
+}
+
+#[cfg(not(feature = "stage-autosave-hdf5"))]
+fn last_hdf5_store_vectors(
+    artifact_dir: &std::path::Path,
+    _quantity: &str,
+) -> Result<Option<(Vec<f64>, [u32; 3])>, ApiError> {
+    if hdf5_stores(artifact_dir).is_empty() {
+        return Ok(None);
+    }
+    Err(ApiError::with_status_and_code(
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        "hdf5_feature_disabled",
+        "This run saved its fields in HDF5, but fullmag-api was built without the 'stage-autosave-hdf5' feature.",
+    ))
+}
+
+/// The HDF5 counterpart of `last_stage_store_vectors`.
+#[cfg(feature = "stage-autosave-hdf5")]
+fn last_hdf5_store_vectors(
+    artifact_dir: &std::path::Path,
+    quantity: &str,
+) -> Result<Option<(Vec<f64>, [u32; 3])>, ApiError> {
+    for store in hdf5_stores(artifact_dir).into_iter().rev() {
+        let failed = |error: hdf5::Error| {
+            ApiError::internal(format!("failed to read '{}': {error}", store.display()))
+        };
+        let file = hdf5::File::open(&store).map_err(failed)?;
+        if !file.link_exists("stages") {
+            continue;
+        }
+        let stages = file.group("stages").map_err(failed)?;
+        let mut names = stages.member_names().map_err(failed)?;
+        // Stage groups start with their index, so the last one is the newest.
+        names.sort();
+        for name in names.into_iter().rev() {
+            let Ok(dataset) = stages.dataset(&format!("{name}/fields/{quantity}")) else {
+                continue;
+            };
+            let shape = dataset.shape();
+            let component_major = match dataset
+                .attr("storage_layout")
+                .and_then(|attribute| attribute.read_scalar::<hdf5::types::VarLenUnicode>())
+                .as_ref()
+                .map(|layout| layout.as_str())
+            {
+                Ok("soa_component_major") => true,
+                Ok("aos_interleaved") => false,
+                // Older files do not say how the components are arranged.
+                _ => continue,
+            };
+            let components = dataset
+                .attr("component_count")
+                .and_then(|attribute| attribute.read_scalar::<u64>());
+            if shape.len() != 2
+                || shape[0] == 0
+                || shape[1] == 0
+                || shape[1] % 3 != 0
+                || !matches!(components, Ok(3))
+            {
+                continue;
+            }
+            let selection = hdf5::Selection::Hyperslab(hdf5::Hyperslab::from(vec![
+                hdf5::SliceOrIndex::Index(shape[0] - 1),
+                hdf5::SliceOrIndex::SliceTo {
+                    start: 0,
+                    step: 1,
+                    end: shape[1],
+                    block: 1,
+                },
+            ]));
+            let stored = dataset
+                .read_slice_1d::<f64, _>(selection)
+                .map_err(failed)?
+                .to_vec();
+            let points = shape[1] / 3;
+            let grid = dataset
+                .attr("grid_cells")
+                .and_then(|attribute| attribute.read_raw::<u64>())
+                .ok()
+                .filter(|cells| cells.len() == 3)
+                .filter(|cells| cells.iter().product::<u64>() == points as u64)
+                .map(|cells| [cells[0] as u32, cells[1] as u32, cells[2] as u32])
+                .unwrap_or([points as u32, 1, 1]);
+            return Ok(Some((interleaved_vectors(stored, component_major), grid)));
+        }
+    }
+    Ok(None)
+}
+
+/// Last saved sample of a vector field in the primary store of the run
+/// (`<target>.zarr/stages/<stage>/fields/<quantity>`), as interleaved x, y, z.
+fn last_stage_store_vectors(
+    artifact_dir: &std::path::Path,
+    quantity: &str,
+) -> Result<Option<(Vec<f64>, [u32; 3])>, ApiError> {
+    let sorted = |dir: &std::path::Path| {
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let mut arrays = Vec::new();
+    for store in sorted(artifact_dir) {
+        if store.extension().is_some_and(|extension| extension == "zarr") {
+            for stage in sorted(&store.join("stages")) {
+                arrays.push(stage.join("fields").join(quantity));
+            }
+        }
+    }
+    let document = |path: std::path::PathBuf| -> Option<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    };
+    // Stage folders start with their index, so the last one is the newest.
+    for array in arrays.into_iter().rev() {
+        let (Some(meta), Some(attrs)) =
+            (document(array.join(".zarray")), document(array.join(".zattrs")))
+        else {
+            continue;
+        };
+        let extent = |pointer: &str| {
+            meta.pointer(pointer)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0)
+        };
+        let (samples, width) = (extent("/shape/0"), extent("/shape/1"));
+        let chunk_rows = extent("/chunks/0");
+        let component_major = match attrs["storage_layout"].as_str() {
+            Some("soa_component_major") => true,
+            Some("aos_interleaved") => false,
+            // Older stores do not say how the components are arranged.
+            _ => continue,
+        };
+        if samples == 0
+            || width == 0
+            || chunk_rows == 0
+            || extent("/chunks/1") != width
+            || width % 3 != 0
+            || attrs["component_count"].as_u64() != Some(3)
+            || meta["dtype"].as_str() != Some("<f8")
+            || !meta["compressor"].is_null()
+        {
+            continue;
+        }
+        let sample = samples - 1;
+        let path = array.join(format!("{}.0", sample / chunk_rows));
+        let read = || -> std::io::Result<Vec<u8>> {
+            use std::io::{Read, Seek, SeekFrom};
+            let row_bytes = width * std::mem::size_of::<f64>();
+            let mut file = std::fs::File::open(&path)?;
+            file.seek(SeekFrom::Start(((sample % chunk_rows) * row_bytes) as u64))?;
+            let mut bytes = vec![0_u8; row_bytes];
+            file.read_exact(&mut bytes)?;
+            Ok(bytes)
+        };
+        let stored: Vec<f64> = read()
+            .map_err(|error| {
+                ApiError::internal(format!("failed to read field '{}': {error}", path.display()))
+            })?
+            .chunks_exact(8)
+            .map(|bytes| f64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+            .collect();
+        let points = width / 3;
+        let values = interleaved_vectors(stored, component_major);
+        let grid = attrs
+            .pointer("/provenance/layout/grid_cells")
+            .and_then(|cells| serde_json::from_value::<[u32; 3]>(cells.clone()).ok())
+            .filter(|cells| cells.iter().map(|n| *n as usize).product::<usize>() == points)
+            .unwrap_or([points as u32, 1, 1]);
+        return Ok(Some((values, grid)));
+    }
+    Ok(None)
 }
 
 /// Sessionless run/folder-scoped FMVP v5 binary vector encoder.
@@ -8180,6 +8578,13 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
     let generation = source.local_generation().cloned();
 
     if let Some(frequency_index) = parse_analysis_frequency_response_field_id(field_id) {
+        if let Some(expected) = query.artifact_generation_id.as_deref()
+            .map(str::trim).filter(|id| !id.is_empty())
+        {
+            if source.generation_id() != Some(expected) {
+                return Err(ApiError::conflict("stale_artifact_generation_id: response generation differs"));
+            }
+        }
         let frequency_point_path =
             response_frequency_point_path(artifact_dir, frequency_index, generation.as_ref())?;
         let relative_path = if let Some(path) =
@@ -8233,7 +8638,26 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
             &metadata.available_views,
             Some(effective_view),
         )?;
-        let values = decode_complex_f64_pairs_little_endian(&bytes)?;
+        let mut values = decode_complex_f64_pairs_little_endian(&bytes)?;
+        if metadata.payload_value_count.is_some_and(|count| count != values.len() as u64) {
+            return Err(ApiError::conflict("response_field_payload_value_count_mismatch"));
+        }
+        let mapped_v3 = run_mesh.is_some() && generation.as_ref().is_some_and(|generation| {
+            generation.commit.content.members.contains_key("response/magnetic_response_sweep.v3.json")
+        });
+        let source_map = if metadata.p2_response || mapped_v3 {
+            let mesh = run_mesh.as_ref().map(|m| (&m.payload, m.topology_fingerprint.as_str()));
+            let raw_count = response_raw_count(&values, metadata.component_count)?;
+            let display = (metadata.p2_response && super::bernstein_trace::requested(headers))
+                .then_some(&mut values);
+            let map = super::response_source_map::resolve_source_map(
+                mesh, artifact_dir, &frequency_point_path, generation.as_ref(), raw_count, display,
+            )?.ok_or_else(|| ApiError::conflict("response_field_source_map_unavailable"))?;
+            Some(map)
+        } else {
+            None
+        };
+        let display_digest = source_map.as_ref().and_then(|map| map.map_sha256.as_deref());
         let (raw_values, n_comp, default_component) =
             if let Some(component_count) = metadata.component_count {
                 analysis_complex_component_view_values(
@@ -8256,15 +8680,17 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
         )?;
         let (out_n_comp, projected) = project_values(&raw_values, n_comp, &component)?;
         let point_count = raw_values.len() / n_comp;
-        let out_grid = [point_count as u32, 1, 1];
-        let encoded = serialize_analysis_field_vector_binary_for_run_mesh(
+        let point_count = source_map.as_ref().map_or(point_count, |map| map.indices.len());
+        let (out_grid, projected) = response_display_trace(&projected, out_n_comp, point_count)?;
+        let encoded = serialize_run_mesh_samples(
             &domain_gen,
             run_mesh.as_ref(),
             field_id,
             out_n_comp,
             out_grid,
-            &projected,
-            None,
+            projected,
+            source_map.as_ref().map(|map| map.indices.as_slice()),
+            display_digest,
         )?;
         let digest_hex = format!("{:x}", Sha256::digest(&encoded.bytes));
         let revision = sha256_hex_revision(&digest_hex).unwrap_or(1);
@@ -8293,6 +8719,10 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
             encoded.node_index_count,
         );
         insert_artifact_generation_header(&mut resp, source.generation_id());
+        super::bernstein_trace::vary(resp.headers_mut(), display_digest.is_some());
+        crate::router_v2::handlers::analysis::results::ensure_generation_capture_current(
+            artifact_dir, generation.as_ref(),
+        )?;
         return Ok(resp);
     }
 
@@ -8301,6 +8731,7 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
         artifact_dir,
         field_id,
         query.snapshot_id.as_deref(),
+        query.stage_id.as_deref(),
     )?;
     let component = parse_field_component(field_id, query.component.as_deref(), 3)?;
     let (out_n_comp, projected) = project_values(&raw_values, 3, &component)?;
@@ -8345,7 +8776,7 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
     Ok(resp)
 }
 
-/// Sessionless run/folder-scoped FMMT v2 binary mesh encoder.
+/// Sessionless run/folder-scoped FMMT binary mesh encoder.
 /// Validates mesh identity against the *run's* field metadata when applicable.
 #[allow(dead_code)]
 pub(crate) fn build_run_scoped_field_mesh_response(
@@ -8417,8 +8848,9 @@ pub(crate) fn build_run_scoped_field_mesh_response_with_fallback_mesh_and_source
     let binary = crate::field_store::serialize_fem_mesh_topology_binary_v2(&run_mesh.payload)
         .map_err(|error| ApiError::unprocessable(format!("run FEM topology is unsupported: {error}")))?;
     let digest_hex = format!("{:x}", Sha256::digest(&binary));
+    let version = binary[4];
     let etag = crate::router_v2::handlers::shared::stable_strong_etag(&format!(
-        "run-fmmt2:{run_id}:{}:{digest_hex}",
+        "run-fmmt{version}:{run_id}:{}:{digest_hex}",
         run_mesh.topology_fingerprint
     ));
     let mut resp =
@@ -8426,7 +8858,11 @@ pub(crate) fn build_run_scoped_field_mesh_response_with_fallback_mesh_and_source
     let h = resp.headers_mut();
     h.insert(
         HeaderName::from_static(HDR_ENCODING),
-        HeaderValue::from_static("FMMT;version=2"),
+        HeaderValue::from_static(if version == 3 {
+            "FMMT;version=3"
+        } else {
+            "FMMT;version=2"
+        }),
     );
     if let Ok(val) = HeaderValue::from_str(&run_mesh.topology_fingerprint) {
         h.insert(HeaderName::from_static("x-fullmag-mesh-topology-hash"), val);
@@ -8728,6 +9164,7 @@ fn is_fem_runtime(snapshot: &crate::types::SessionStateResponse) -> bool {
                 | RuntimeEngineId::FemEigenNativeGpu
                 | RuntimeEngineId::FemFrequencyResponseDenseValidation
                 | RuntimeEngineId::FemFrequencyResponseProductionCpu
+                | RuntimeEngineId::FemFrequencyResponseProductionGpu
         )
     ) || (snapshot.fem_mesh.is_some() && !is_fdm_snapshot(snapshot))
 }
@@ -11765,6 +12202,7 @@ mod tests {
         .expect("minimal live snapshot request should deserialize");
         let mut snapshot = default_current_live_state(&request);
         snapshot.fem_mesh = Some(FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "availability-fem".to_string(),
             mesh_id: "mesh:availability-fem".to_string(),
             nodes: vec![
@@ -11939,6 +12377,7 @@ mod tests {
         snapshot.capabilities = None;
         snapshot.metadata = Some(serde_json::json!({"magnetic_state_present": false}).into());
         snapshot.fem_mesh = Some(FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "stored-domain".into(), mesh_id: "mesh:stored-domain".into(),
             nodes: vec![[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]],
             cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0,1,2,3]]),
@@ -12456,6 +12895,7 @@ mod tests {
     #[test]
     fn airbox_field_scope_honors_explicit_part_scope_id() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "multi-airbox-test".to_string(),
             mesh_id: "multi-airbox-test:1".to_string(),
             nodes: vec![[0.0, 0.0, 0.0]; 8],
@@ -12650,6 +13090,7 @@ mod tests {
     #[test]
     fn compact_magnetic_field_scope_keeps_global_nodes_and_uses_compact_offsets() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "compact-scope-test".to_string(),
             mesh_id: "compact-scope-test:1".to_string(),
             nodes: vec![[0.0, 0.0, 0.0]; 5],
@@ -12991,6 +13432,7 @@ mod tests {
             fem_mesh: None,
         });
         snapshot.fem_mesh = Some(FemMeshPayload {
+            quadratic_geometry: None,
             facets: fullmag_ir::FemFacetConnectivityIR::empty(),
             boundary_markers: Vec::new(),
             domain_frame: None,
@@ -13293,15 +13735,9 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn load_run_scoped_fem_mesh_reads_and_caches_immutable_generation_metadata() {
-        let root = std::env::temp_dir().join(format!(
-            "run-scoped-fem-mesh-gen-cache-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-
-        let mesh = FemMeshPayload {
+    fn generation_test_mesh() -> FemMeshPayload {
+        FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "gen-cache-test".to_string(),
             mesh_id: "mesh:gen-cache-test".to_string(),
             nodes: vec![
@@ -13323,7 +13759,104 @@ mod tests {
             generation_id: Some("mesh-gen-immutable-1".to_string()),
             per_domain_quality: std::collections::HashMap::new(),
             build_report: None,
+        }
+    }
+
+    #[test]
+    fn response_map_p2_run_scoped_fmvp_projects_only_authenticated_vertices() {
+        assert_run_scoped_response_map(true);
+    }
+
+    #[test]
+    fn response_map_p1_run_scoped_fmvp_uses_verified_nonprefix_map() {
+        assert_run_scoped_response_map(false);
+    }
+
+    fn assert_run_scoped_response_map(p2: bool) {
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let mesh = generation_test_mesh();
+        let fingerprint = fullmag_runner::fem_mesh_topology_fingerprint(&mesh);
+        // Geometry alone would mark all four vertices as magnetic. The
+        // immutable input restricts the samples to vertices 1 and 3.
+        let (map, full_count, indexing, p2_map) = if p2 {
+            (
+                vec![1_u64, 3, 5, 9],
+                10,
+                "bernstein_p2_vertices_then_mfem_edges",
+                Some(format!("sha256:{}", "d".repeat(64))),
+            )
+        } else {
+            (vec![1_u64, 3], 4, "full_domain_node_order", None)
         };
+        let bytes = map.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>();
+        let binding = json!({
+            "full_node_count": full_count, "native_node_count": map.len(),
+            "topology_fingerprint": format!("sha256:{}", "a".repeat(64)),
+            "equilibrium_sha256": "b".repeat(64),
+            "magnetic_node_indices_sha256": fullmag_session::hex_sha256(&bytes),
+        });
+        let mut descriptor = binding.clone();
+        descriptor["magnetic_node_indices"] = json!(map);
+        let input = json!({
+            "schema_version": "fullmag.fem.driven_response_input.v1",
+            "descriptor": descriptor, "equilibrium_verified": !p2,
+            "source_mesh_identity": {
+                "mesh_generation_id": mesh.generation_id, "topology_fingerprint": fingerprint,
+                "node_count": 4, "indexing": indexing,
+                "p2_map_sha256": p2_map,
+            },
+        });
+        let payload = "response/field_payloads.zarr/frequency_0000/vector_xyz_complex/0.0.0";
+        let mut point = json!({
+            "schema_version": "fullmag.fem.driven_response_point.v1",
+            "source_mesh_generation_id": mesh.generation_id,
+            "source_mesh_topology_fingerprint": fingerprint, "p2_map_sha256": p2_map,
+            "component_count": 3, "component_basis": "global_xyz",
+            "complex_pair_count": map.len() * 3, "payload_value_count": map.len() * 6,
+            "field_payload_path": payload,
+            "available_views": super::default_frequency_domain_field_views(),
+            "default_view": "real", "default_phase_rad": 0.0,
+        });
+        point.as_object_mut().unwrap().extend(binding.as_object().unwrap().clone());
+        let sweep = "response/magnetic_response_sweep.v3.json";
+        let mut manifest = json!({"artifacts": {
+            "response_sweep_v3_path": sweep,
+            "response_input_descriptor_v1_path": "input/descriptor.v1.json",
+        }});
+        if !p2 {
+            manifest["equilibrium_verified"] = json!(true);
+            manifest["input_provenance"] = json!({
+                "equilibrium_verified": true, "equilibrium_sha256": "b".repeat(64),
+            });
+        }
+        fullmag_runner::artifact_generation::publish_immutable(root.path(), None, vec![
+            ("metadata.json".into(), serde_json::to_vec(&mesh).unwrap()),
+            ("frequency_domain/manifest.v1.json".into(), serde_json::to_vec(&manifest).unwrap()),
+            (sweep.into(), b"{}".to_vec()),
+            ("input/descriptor.v1.json".into(), serde_json::to_vec(&input).unwrap()),
+            ("input/magnetic_node_indices.u64le".into(), bytes),
+            ("response/frequency_points/frequency_0000.json".into(), serde_json::to_vec(&point).unwrap()),
+            (payload.into(), vec![0_u8; map.len() * 6 * 8]),
+        ]).unwrap();
+        let response = super::build_run_scoped_field_vector_response(
+            root.path(), "response-run", "analysis:frequency-response:frequency-0000",
+            &Default::default(), &axum::http::HeaderMap::new(),
+        ).unwrap();
+        assert_eq!(response.headers()["x-fullmag-point-count"], "2");
+        assert_eq!(response.headers()["x-fullmag-node-index-count"], "2");
+    }
+
+    #[test]
+    fn load_run_scoped_fem_mesh_reads_and_caches_immutable_generation_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "run-scoped-fem-mesh-gen-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mesh = generation_test_mesh();
         let expected_fp = fullmag_runner::fem_mesh_topology_fingerprint(&mesh);
         let mesh_bytes = serde_json::to_vec(&mesh).unwrap();
         let commit = fullmag_runner::artifact_generation::publish_immutable(
@@ -13498,6 +14031,75 @@ mod tests {
             "unexpected error message: {}",
             err_500.message
         );
+    }
+
+    #[test]
+    fn run_scoped_plain_field_values_finds_snapshot_in_sibling_stage_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let artifacts_dir = dir.path().join("artifacts");
+        let snap_dir = dir
+            .path()
+            .join("stages/stage_01_flat_hysteresis/hysteresis_snapshots/pt_0005");
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(
+            snap_dir.join("m.json"),
+            serde_json::json!({
+                "grid": [2, 1, 1],
+                "values": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (values, grid) = super::load_run_scoped_plain_field_values(
+            &artifacts_dir,
+            "m",
+            Some("pt_0005"),
+            Some("stage_01_flat_hysteresis"),
+        )
+        .expect("load hysteresis snapshot from sibling stage dir");
+        assert_eq!(grid, [2, 1, 1]);
+        assert_eq!(values, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn run_scoped_plain_field_values_reads_last_sample_of_primary_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let array = dir.path().join("results.zarr/stages/stage_0000_run/fields/m");
+        std::fs::create_dir_all(&array).unwrap();
+        std::fs::write(
+            array.join(".zarray"),
+            serde_json::json!({
+                "zarr_format": 2, "shape": [3, 6], "chunks": [2, 6], "dtype": "<f8",
+                "compressor": null, "order": "C", "filters": null, "fill_value": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            array.join(".zattrs"),
+            serde_json::json!({
+                "component_count": 3, "storage_layout": "soa_component_major",
+                "provenance": {"layout": {"grid_cells": [2, 1, 1]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // The last chunk holds one real sample and one padding row.
+        let last = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let chunk: Vec<u8> = last
+            .iter()
+            .chain([9.0; 6].iter())
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        std::fs::write(array.join("1.0"), chunk).unwrap();
+
+        let (values, grid) =
+            super::load_run_scoped_plain_field_values(dir.path(), "m", None, None)
+                .expect("load the last stored sample");
+        assert_eq!(grid, [2, 1, 1]);
+        assert_eq!(values, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
     }
 }
 fn is_airbox_selection_id(id: &str) -> bool {

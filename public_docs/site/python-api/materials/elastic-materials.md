@@ -14,9 +14,7 @@ reviewed_revision: 8611d4a8d2a3dc621d78972768f767e5c9398648
 (python-api-materials-elastic-materials-problem-statement)=
 ## Problem statement
 
-FullMag models elastic solids on both ferromagnetic objects (`study.geometry(...)`) and
-non-magnetic substrates (`study.solid(...)` / `fm.NonMagneticSolid`). Two first-class authoring
-surfaces cover elastic constitutive models:
+An elastic material specifies how a solid responds to deformation. Assign `fm.ElasticMaterial` to a nonmagnetic solid, or attach `fm.Elasticity` to a magnetic or nonmagnetic body. The material supports crystal symmetry, orientation and damping. The built-in substrate entries can be assigned through `solid.material`.
 
 - `fm.ElasticMaterial` is the first-class `elastic_solid` material class
   (`material_class == "elastic_solid"`). It preserves full v1 cubic positional/keyword signature
@@ -34,15 +32,7 @@ surfaces cover elastic constitutive models:
 (python-api-materials-elastic-materials-governing-equations)=
 ## Governing equations
 
-Hooke's law links stress $\boldsymbol{\sigma}_V$ and engineering-Voigt strain
-$\boldsymbol{\varepsilon}^{\mathrm{eng}}$ through the symmetric $6\times 6$ Voigt stiffness matrix
-$\mathbf{C}_V$ with strain-energy density
-$w_{\mathrm{el}} = \frac{1}{2}(\boldsymbol{\varepsilon}^{\mathrm{eng}})^\top \mathbf{C}_V \boldsymbol{\varepsilon}^{\mathrm{eng}}$
-over mass density $\rho$. When a crystal orientation $\mathbf{R} \in SO(3)$ is given via
-`crystal_axes`, FullMag rotates $\mathbf{C}_V$ into the laboratory frame with the $6\times 6$
-Bond matrix $\mathbf{C}_V^{\mathrm{lab}} = \mathbf{M}_\sigma(\mathbf{R})\mathbf{C}_V^{\mathrm{cryst}}\mathbf{M}_\sigma^\top(\mathbf{R})$.
-See {doc}`../../physics/interactions/magnetoelastic/index` for all seven symmetry matrices, Born
-stability conditions, and damping definitions.
+Hooke's law relates stress and engineering-Voigt strain through the stiffness matrix $`mathbf C_V$. The elastic energy density is $w_{`mathrm{el}}=`tfrac12(`boldsymbol{`varepsilon}^{`mathrm{eng}})^`top `mathbf C_V`boldsymbol{`varepsilon}^{`mathrm{eng}}$. The factor of one half comes from the linear increase of stress with strain. If the crystal is rotated by $`mathbf R$, the Bond matrix transforms the stiffness into the laboratory frame as $`mathbf C_V^{`mathrm{lab}}=`mathbf M_`sigma(`mathbf R)`mathbf C_V^{`mathrm{cryst}}`mathbf M_`sigma^`top(`mathbf R)$. Density enters the equation of motion separately. See {doc}`../../physics/interactions/magnetoelastic/index` for the symmetry matrices, stability conditions and damping conventions.
 
 (python-api-materials-elastic-materials-symbols-and-si-units)=
 ## Symbols and SI units

@@ -2,10 +2,13 @@
  * adaptive_error_reduction_contract.cpp - native FDM adaptive-step reduction contract.
  *
  * Adaptive RK23/DP45 kernels must not download per-cell error or guard metrics
- * to the host. The embedded error, post-projection norm defect, and geodesic
+ * to the host. The embedded error, pre-projection norm defect, and geodesic
  * spin rotation share one device pass and one triplet reduction.
  */
 
+#include "../gpu/cuda/runtime/adaptive_candidate.hpp"
+
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -62,6 +65,22 @@ std::string function_body(const std::string &source, const std::string &signatur
 
     std::fprintf(stderr, "FAIL: unterminated function body for %s\n", signature.c_str());
     std::exit(1);
+}
+
+void raw_candidate_norm_is_preserved_before_projection() {
+    using namespace fullmag::fdm;
+    // A radial perturbation disappears completely after unit projection.
+    for (double radial : {-3.1955278168e-6, 2.0e-6}) {
+        const double x = adaptive_rk23_raw_component(1.0, radial, radial, radial, 1.0);
+        const double norm = adaptive_candidate_norm(x, 0.0, 0.0);
+        check(std::abs(std::abs(norm - 1.0) - std::abs(radial)) < 3e-16,
+              "RK23 must retain the raw radial defect");
+        const double dp_x = adaptive_dp45_raw_component(
+            1.0, radial, radial, radial, radial, radial, 1.0);
+        check(std::abs(std::abs(adaptive_candidate_norm(dp_x, 0.0, 0.0) - 1.0)
+                       - std::abs(radial)) < 3e-16,
+              "DP45 must retain the raw radial defect");
+    }
 }
 
 void adaptive_error_reductions_stay_device_side() {
@@ -123,9 +142,9 @@ void adaptive_error_reductions_stay_device_side() {
             "adaptive error kernels must reduce all numerical metrics in the same per-cell pass");
     }
     check(
-        metrics.find("fabs(norm1 - 1.0)") != std::string::npos &&
+        metrics.find("fabs(raw_norm - 1.0)") != std::string::npos &&
             metrics.find("acos(cosine)") != std::string::npos,
-        "adaptive metrics must publish post-projection unit-norm defect and geodesic rotation");
+        "adaptive metrics must publish pre-projection unit-norm defect and geodesic rotation");
     check(
         controller.find("max_norm_defect / norm_tolerance") !=
                 std::string::npos &&
@@ -343,6 +362,7 @@ void adaptive_integrators_accept_device_owned_dt() {
 } // namespace
 
 int main() {
+    raw_candidate_norm_is_preserved_before_projection();
     adaptive_error_reductions_stay_device_side();
     adaptive_error_scalar_reduction_uses_compute_stream();
     adaptive_policy_calculation_uses_compute_stream();

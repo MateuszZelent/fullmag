@@ -24,6 +24,7 @@ struct DenseDrivenResponseValidationProblem {
     bool (*cancel_requested)(void *user_data) = nullptr;
     void *cancel_user_data = nullptr;
     const double *drive_imag = nullptr;
+    double angular_frequency_sign = 1.0;
 };
 
 struct DenseDrivenResponseValidationResult {

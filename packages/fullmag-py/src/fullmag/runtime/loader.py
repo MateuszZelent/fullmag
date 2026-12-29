@@ -93,8 +93,6 @@ class LoadedStage:
             configure_problem_ir_autosave(
                 ir,
                 runtime_metadata.get("output_storage"),
-                until_seconds=horizon,
-                output_every_seconds=self.output_every_seconds,
             )
         if self.stage_id is not None or probe:
             if not isinstance(runtime_metadata, dict):
@@ -185,6 +183,7 @@ class LoadedProblem:
     antenna_inventory: AntennaAuthoringInventory = field(default_factory=AntennaAuthoringInventory)
     provenance_trace: list[CallSiteRecord] = field(default_factory=list)
     runtime_dependencies: list[str] = field(default_factory=list)
+    study_pipeline: dict[str, object] | None = None
 
     def has_declared_execution_profile(self) -> bool:
         """Whether any lowered problem in this script uses typed execution intent.
@@ -527,6 +526,7 @@ def load_problem_from_script(
         if workspace_problem is not None:
             workspace_problem = antenna_inventory.merge_into(workspace_problem)
         declared_stages = world.capture_declared_stages()
+        authored_study_pipeline = world.capture_study_pipeline_document(workspace_problem)
         captured_stages = world.finish_script_capture()
         provenance_trace = list(recorder.records) if recorder is not None else []
         runtime_dependencies = (
@@ -560,6 +560,7 @@ def load_problem_from_script(
                 antenna_inventory=antenna_inventory,
                 provenance_trace=provenance_trace,
                 runtime_dependencies=runtime_dependencies,
+                study_pipeline=authored_study_pipeline,
             )
 
         if declared_stages and workspace_problem is not None:
@@ -589,6 +590,7 @@ def load_problem_from_script(
                 antenna_inventory=antenna_inventory,
                 provenance_trace=provenance_trace,
                 runtime_dependencies=runtime_dependencies,
+                study_pipeline=authored_study_pipeline,
             )
 
         if workspace_problem is not None:
@@ -603,6 +605,7 @@ def load_problem_from_script(
                 antenna_inventory=antenna_inventory,
                 provenance_trace=provenance_trace,
                 runtime_dependencies=runtime_dependencies,
+                study_pipeline=authored_study_pipeline,
             )
 
 

@@ -1,6 +1,6 @@
 "use client";
 
-import type { MouseEvent, Ref } from "react";
+import { useEffect, useRef, type MouseEvent, type Ref } from "react";
 
 import { useEmbeddedInstanceTab } from "@/kernel/layout/instanceTabs";
 import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
@@ -40,9 +40,8 @@ function RailItemContent({ entry }: { readonly entry: RailEntry }) {
       <span className="fm-start-rail__label">{entry.label}</span>
       {entry.count !== undefined ? (
         <span
-          aria-label={`${entry.count} available`}
+          aria-hidden="true"
           className="fm-start-rail__count"
-          role="group"
         >
           {entry.count}
         </span>
@@ -61,6 +60,11 @@ export function StartRail({
   ref,
   section,
 }: StartRailProps) {
+  const nav = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const link = nav.current?.querySelector?.<HTMLElement>('[aria-current="page"]');
+    link?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [section]);
   const microLabEnabled = useMicroLabEnabled();
   const embedded = useEmbeddedInstanceTab();
   const sections = RAIL_SECTIONS.filter(
@@ -69,7 +73,7 @@ export function StartRail({
 
   return (
     <div className="fm-start__rail" ref={ref}>
-      <nav aria-label="Start screen sections" className="fm-start-rail__landmark">
+      <nav ref={nav} aria-label="Start screen sections" className="fm-start-rail__landmark">
         <TooltipProvider delayDuration={250}>
           <ul className="fm-start-rail__nav">
             {sections.map((entry) => {

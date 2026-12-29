@@ -270,7 +270,8 @@ pub(crate) fn geometry_supports_analytic_normal(entry: &GeometryEntryIR) -> bool
         GeometryEntryIR::Union { a, b, .. } | GeometryEntryIR::Intersection { a, b, .. } => {
             geometry_supports_analytic_sdf(a) && geometry_supports_analytic_sdf(b)
         }
-        GeometryEntryIR::ImportedGeometry { .. }
+        GeometryEntryIR::Woodpile { .. }
+        | GeometryEntryIR::ImportedGeometry { .. }
         | GeometryEntryIR::PolygonPrism { .. }
         | GeometryEntryIR::Xor { .. }
         | GeometryEntryIR::Array3D { .. }
@@ -750,6 +751,7 @@ fn shape_is_curved_sdf_supported(shape: &GeometryShape) -> bool {
         | GeometryShape::PolygonPrism { .. }
         | GeometryShape::Xor { .. }
         | GeometryShape::Array3D { .. }
+        | GeometryShape::Woodpile(_)
         | GeometryShape::Imported { .. } => false,
     }
 }

@@ -918,7 +918,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         },
         {
           "annotation": "tuple[float, float, float]",
@@ -1333,7 +1333,7 @@
           "control": "integer",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "int, optional FEM basis order used by the solver (1 = linear, 2 = quadratic). The stored mesh topology remains first-order.",
+          "meaning": "int, optional Mesh connectivity order. Use 1 for Tet4 and set the magnetic space separately with ``study.fem_magnetization_order()``.",
           "min": 1.0,
           "name": "order",
           "required": false,
@@ -1849,6 +1849,215 @@
         "build_fn"
       ]
     },
+    "GeometryMeshHandle.local_rule": {
+      "domain": "mesh_workflow",
+      "id": "GeometryMeshHandle.local_rule",
+      "name": "local_rule",
+      "owner": "GeometryMeshHandle",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Immutable rule identity.",
+          "name": "id",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.id",
+          "required": true,
+          "validation": "Nonempty and unique on the owner."
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Editable label.",
+          "name": "name",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.name",
+          "required": true,
+          "validation": "Nonempty."
+        },
+        {
+          "annotation": "Mapping[str, object]",
+          "control": "expression",
+          "kind": "keyword_only",
+          "meaning": "Object, region, shape, pair or crossing.",
+          "name": "target",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target",
+          "required": true,
+          "unit": "SI",
+          "validation": "Selector must resolve unambiguously."
+        },
+        {
+          "alias_of": "maximum_element_size",
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "keyword_only",
+          "meaning": "Maximum target size.",
+          "name": "hmax",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.hmax",
+          "required": true,
+          "unit": "m",
+          "validation": "Finite and positive."
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "keyword_only",
+          "meaning": "Transition to the background.",
+          "name": "transition",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.transition",
+          "required": false,
+          "unit": "m",
+          "validation": "Finite and nonnegative."
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "object",
+          "default_repr": "'object'",
+          "kind": "keyword_only",
+          "meaning": "Frame of manual coordinates.",
+          "name": "frame",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.frame",
+          "required": false,
+          "validation": "world or object."
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "keyword_only",
+          "meaning": "Whether to apply the rule.",
+          "name": "enabled",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.enabled",
+          "required": false,
+          "validation": "Boolean."
+        },
+        {
+          "annotation": "Sequence[str]",
+          "control": "string_list",
+          "default": [],
+          "default_repr": "()",
+          "kind": "keyword_only",
+          "meaning": "Exceptions for this rule.",
+          "name": "exclude",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.exclude",
+          "required": false,
+          "validation": "Unique resolved hit IDs."
+        },
+        {
+          "annotation": "Mapping[str, float] | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Size by hit ID.",
+          "name": "overrides",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.overrides",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive finite values on included hits."
+        },
+        {
+          "annotation": "Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Evidence for a static quality rule.",
+          "name": "origin",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.origin",
+          "required": false,
+          "validation": "Generation, element index and quality metric."
+        },
+        {
+          "annotation": "Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Evidence for a static angle rule.",
+          "name": "field_origin",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.field_origin",
+          "required": false,
+          "unit": "SI",
+          "validation": "Generation, revision, part, angle and edge length."
+        }
+      ],
+      "summary": "Attach a version-independent FEM selection to this object (lengths in m).",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "GeometryMeshHandle.material_pairs": {
+      "domain": "mesh_workflow",
+      "id": "GeometryMeshHandle.material_pairs",
+      "name": "material_pairs",
+      "owner": "GeometryMeshHandle",
+      "params": [
+        {
+          "annotation": "Material | MagnetoelasticMaterial | PublishedMaterialVersion",
+          "control": "material_ref",
+          "kind": "positional_or_keyword",
+          "meaning": "Other parameter for GeometryMeshHandle.material_pairs (Material | MagnetoelasticMaterial | PublishedMaterialVersion).",
+          "name": "other",
+          "required": true
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Id parameter for GeometryMeshHandle.material_pairs (str).",
+          "name": "id",
+          "required": true
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Human-readable name identifying this entity, object, or stage.",
+          "name": "name",
+          "required": true
+        },
+        {
+          "alias_of": "maximum_element_size",
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "keyword_only",
+          "meaning": "Maximum finite-element mesh edge length in meters.",
+          "name": "hmax",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "keyword_only",
+          "meaning": "Transition parameter for GeometryMeshHandle.material_pairs (float).",
+          "name": "transition",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[str]",
+          "control": "string_list",
+          "default": [],
+          "default_repr": "()",
+          "kind": "keyword_only",
+          "meaning": "Exclude parameter for GeometryMeshHandle.material_pairs (Sequence[str]).",
+          "name": "exclude",
+          "required": false
+        }
+      ],
+      "summary": "Expand current whole-object material assignments into explicit interface rules.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "GeometryMeshHandle.optimize": {
       "domain": "mesh_workflow",
       "id": "GeometryMeshHandle.optimize",
@@ -1914,6 +2123,63 @@
         }
       ],
       "summary": "Uniformly refine the finite-element mesh of this geometry.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "GeometryMeshHandle.refine_region": {
+      "domain": "mesh_workflow",
+      "id": "GeometryMeshHandle.refine_region",
+      "name": "refine_region",
+      "owner": "GeometryMeshHandle",
+      "params": [
+        {
+          "annotation": "int",
+          "control": "integer",
+          "kind": "keyword_only",
+          "meaning": "Splits parameter for GeometryMeshHandle.refine_region (int).",
+          "min": 1.0,
+          "name": "splits",
+          "required": true,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Outside xy parameter for GeometryMeshHandle.refine_region (m).",
+          "min": 0.0,
+          "name": "outside_xy",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "Sequence[Sequence[float]] | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Bounds parameter for GeometryMeshHandle.refine_region (m).",
+          "name": "bounds",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "Sequence[float] | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Priority ramp parameter for GeometryMeshHandle.refine_region (m).",
+          "min": 0.0,
+          "name": "priority_ramp",
+          "required": false,
+          "unit": "m"
+        }
+      ],
+      "summary": "Bisect shared tetrahedral edges in a world-space region at mesh build.",
       "surface": [
         "study",
         "flat",
@@ -2340,6 +2606,74 @@
         "build_fn"
       ]
     },
+    "GeometryMeshHandle.woodpile_shell": {
+      "domain": "mesh_workflow",
+      "id": "GeometryMeshHandle.woodpile_shell",
+      "name": "woodpile_shell",
+      "owner": "GeometryMeshHandle",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Cap start parameter for GeometryMeshHandle.woodpile_shell (m).",
+          "min": 0.0,
+          "name": "cap_start",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Cap maximum element size parameter for GeometryMeshHandle.woodpile_shell (m).",
+          "min": 0.0,
+          "name": "cap_maximum_element_size",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Transition distance parameter for GeometryMeshHandle.woodpile_shell (m).",
+          "min": 0.0,
+          "name": "transition_distance",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "quantity",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Grading half size parameter for GeometryMeshHandle.woodpile_shell (m).",
+          "min": 0.0,
+          "name": "grading_half_size",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "keyword_only",
+          "meaning": "Interface tolerance parameter for GeometryMeshHandle.woodpile_shell (m).",
+          "min": 0.0,
+          "name": "interface_tolerance",
+          "required": true,
+          "unit": "m"
+        }
+      ],
+      "summary": "Set the quadratic shared-mesh profile for a magnetic woodpile shell.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "MagnetHandle.add_region": {
       "domain": "geometry_materials",
       "id": "MagnetHandle.add_region",
@@ -2510,6 +2844,38 @@
         }
       ],
       "summary": "Create a mask antenna on the bound magnet or region.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "MagnetHandle.apply_realism": {
+      "domain": "runtime_solver",
+      "id": "MagnetHandle.apply_realism",
+      "name": "apply_realism",
+      "owner": "MagnetHandle",
+      "params": [
+        {
+          "annotation": "GrainsPreset | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Grains parameter for MagnetHandle.apply_realism (GrainsPreset | None).",
+          "name": "grains",
+          "required": false
+        },
+        {
+          "annotation": "NucleationSpot | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Nucleation spot parameter for MagnetHandle.apply_realism (NucleationSpot | None).",
+          "name": "nucleation_spot",
+          "required": false
+        }
+      ],
+      "summary": "Apply model-level polycrystalline Voronoi grains and/or a radial nucleation spot.",
       "surface": [
         "study",
         "flat",
@@ -4548,6 +4914,164 @@
         "build_fn"
       ]
     },
+    "fm.AdaptiveFieldStep": {
+      "aliases": [
+        "AdaptiveFieldStep"
+      ],
+      "domain": "stages",
+      "id": "fm.AdaptiveFieldStep",
+      "name": "AdaptiveFieldStep",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "positional_or_keyword",
+          "meaning": "Enable shrink parameter for AdaptiveFieldStep (bool).",
+          "name": "enable_shrink",
+          "required": false
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "positional_or_keyword",
+          "meaning": "Enable grow parameter for AdaptiveFieldStep (bool).",
+          "name": "enable_grow",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Min step mt parameter for AdaptiveFieldStep (float | None).",
+          "name": "min_step_mT",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Max step mt parameter for AdaptiveFieldStep (float | None).",
+          "name": "max_step_mT",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.06,
+          "default_repr": "0.06",
+          "kind": "positional_or_keyword",
+          "meaning": "Max dm parameter for AdaptiveFieldStep (float).",
+          "name": "max_dm",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 15.0,
+          "default_repr": "15.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Max angle deg parameter for AdaptiveFieldStep (deg).",
+          "name": "max_angle_deg",
+          "required": false,
+          "unit": "deg"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.1,
+          "default_repr": "0.1",
+          "kind": "positional_or_keyword",
+          "meaning": "Max structural energy jump rel parameter for AdaptiveFieldStep (float).",
+          "name": "max_structural_energy_jump_rel",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.004,
+          "default_repr": "0.004",
+          "kind": "positional_or_keyword",
+          "meaning": "Flat dm parameter for AdaptiveFieldStep (float).",
+          "name": "flat_dm",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.001,
+          "default_repr": "0.001",
+          "kind": "positional_or_keyword",
+          "meaning": "Flat chi per mt parameter for AdaptiveFieldStep (float).",
+          "name": "flat_chi_per_mT",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 3,
+          "default_repr": "3",
+          "kind": "positional_or_keyword",
+          "meaning": "Flat streak parameter for AdaptiveFieldStep (int).",
+          "name": "flat_streak",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1.6,
+          "default_repr": "1.6",
+          "kind": "positional_or_keyword",
+          "meaning": "Grow factor parameter for AdaptiveFieldStep (float).",
+          "name": "grow_factor",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.5,
+          "default_repr": "0.5",
+          "kind": "positional_or_keyword",
+          "meaning": "Shrink factor parameter for AdaptiveFieldStep (float).",
+          "name": "shrink_factor",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 2,
+          "default_repr": "2",
+          "kind": "positional_or_keyword",
+          "meaning": "Rollback depth parameter for AdaptiveFieldStep (int).",
+          "name": "rollback_depth",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "expression",
+          "default": [
+            0.0
+          ],
+          "default_repr": "(0.0,)",
+          "kind": "positional_or_keyword",
+          "meaning": "Preserve exact fields mt parameter for AdaptiveFieldStep (Sequence[float]).",
+          "name": "preserve_exact_fields_mT",
+          "required": false
+        }
+      ],
+      "summary": "Online adaptive field-step and ring-buffer rollback controls for hysteresis sweeps.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.AdaptiveRefinement": {
       "aliases": [
         "AdaptiveRefinement"
@@ -6195,6 +6719,119 @@
         }
       ],
       "summary": "Single-axis lattice specification for ``Array3D``.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.AutoFieldSchedule": {
+      "aliases": [
+        "AutoFieldSchedule"
+      ],
+      "domain": "stages",
+      "id": "fm.AutoFieldSchedule",
+      "name": "AutoFieldSchedule",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "physics_and_probe",
+          "default_repr": "'physics_and_probe'",
+          "kind": "positional_or_keyword",
+          "meaning": "Operational mode governing behavior or qualification scope.",
+          "name": "mode",
+          "required": false
+        },
+        {
+          "annotation": "bool | None",
+          "control": "switch",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Auto min parameter for AutoFieldSchedule (bool | None).",
+          "name": "auto_min",
+          "required": false
+        },
+        {
+          "annotation": "bool | None",
+          "control": "switch",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Auto max parameter for AutoFieldSchedule (bool | None).",
+          "name": "auto_max",
+          "required": false
+        },
+        {
+          "annotation": "bool | None",
+          "control": "switch",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Auto step parameter for AutoFieldSchedule (bool | None).",
+          "name": "auto_step",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1.25,
+          "default_repr": "1.25",
+          "kind": "positional_or_keyword",
+          "meaning": "Margin factor parameter for AutoFieldSchedule (float).",
+          "name": "margin_factor",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 21,
+          "default_repr": "21",
+          "kind": "positional_or_keyword",
+          "meaning": "Target points per branch parameter for AutoFieldSchedule (int).",
+          "name": "target_points_per_branch",
+          "required": false
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "positional_or_keyword",
+          "meaning": "Enable adaptive refinement parameter for AutoFieldSchedule (bool).",
+          "name": "enable_adaptive_refinement",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.1,
+          "default_repr": "0.1",
+          "kind": "positional_or_keyword",
+          "meaning": "Adaptive min step ratio parameter for AutoFieldSchedule (float).",
+          "name": "adaptive_min_step_ratio",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Max probe field mt parameter for AutoFieldSchedule (float | None).",
+          "name": "max_probe_field_mT",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "per_variant",
+          "default_repr": "'per_variant'",
+          "kind": "positional_or_keyword",
+          "meaning": "Angular policy parameter for AutoFieldSchedule (str).",
+          "name": "angular_policy",
+          "required": false
+        }
+      ],
+      "summary": "Physics-based automatic hysteresis field bounds and step policy.",
       "surface": [
         "study",
         "flat",
@@ -9392,7 +10029,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for DispersiveNep (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Sequence[float]",
@@ -9935,7 +10573,7 @@
           "validation": "Non-empty finite field list"
         },
         {
-          "annotation": "ModeTracking | None",
+          "annotation": "ModeTracking | ParametricModeTracking | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
@@ -12271,12 +12909,12 @@
           "annotation": "int",
           "control": "number",
           "kind": "positional_or_keyword",
-          "meaning": "finite-element order",
+          "meaning": "Mesh order, also used as the legacy field order if no separate order is set.",
           "name": "order",
-          "problem_ir": "`backend_policy.discretization_hints.fem.order`",
+          "problem_ir": "`problem_meta.runtime_metadata.mesh_workflow.fem.order`",
           "required": true,
           "unit": "1",
-          "validation": "integer `>= 1`"
+          "validation": "Positive integer. Use `1` with an explicit magnetization order."
         },
         {
           "annotation": "float | None",
@@ -12335,9 +12973,55 @@
           "problem_ir": "`backend_policy.discretization_hints.fem.gpu_bb_preconditioner`",
           "required": false,
           "validation": "`\"auto\"`, `\"none\"`, or `\"exchange_mass\"`; explicit values require FEM GPU `projected_gradient_bb`"
+        },
+        {
+          "annotation": "Literal[1, 2] | None",
+          "choices": [
+            1,
+            2
+          ],
+          "control": "select",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Polynomial order of reduced magnetization.",
+          "name": "magnetization_order",
+          "problem_ir": "`backend_policy.discretization_hints.fem.order`",
+          "required": false,
+          "validation": "`1` or `2` with Tet4 connectivity. Omit for legacy settings."
+        },
+        {
+          "annotation": "FemP2Formulation | None",
+          "choices": [
+            "bernstein_lumped",
+            "lagrange_consistent"
+          ],
+          "control": "select",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Omission preserves lumped Bernstein P2. Consistent P2 uses Lagrange nodal values, full mass and a quadrature multiplier.",
+          "name": "p2_formulation",
+          "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`",
+          "required": false,
+          "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`."
+        },
+        {
+          "annotation": "FemGeometryOrder | None",
+          "choices": [
+            "auto",
+            "linear",
+            "quadratic"
+          ],
+          "control": "select",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Coordinate map for materials and air. Omission preserves the previous recipe.",
+          "name": "geometry_order",
+          "problem_ir": "`backend_policy.discretization_hints.fem.geometry_order`",
+          "required": false,
+          "validation": "Exact lowercase value. Select FEM before the first stage. Use connectivity order 1."
         }
       ],
-      "summary": "Construct a Fullmag FEM model object.",
+      "summary": "FEM mesh controls and an optional study-wide magnetization space.",
       "surface": [
         "study",
         "flat",
@@ -12548,6 +13232,18 @@
           "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy`",
           "required": false,
           "validation": "One of `\"auto\"`, `\"cg_amg\"`, `\"cudss\"`, or `\"cudss_fp32\"`."
+        },
+        {
+          "annotation": "int | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Workspace limit for the coupled Newton and Poisson solve. The default is 5 GiB. The RF stage has a separate limit.",
+          "name": "newton_workspace_bytes",
+          "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.newton_workspace_bytes`",
+          "required": false,
+          "unit": "B",
+          "validation": "Integer from 1 to 68719476736 for `lagrange_consistent` only."
         }
       ],
       "summary": "Native FEM demag/Poisson linear-solver policy.",
@@ -13526,7 +14222,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for FloquetStability (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Literal['last', 'all'] | Sequence[int]",
@@ -14000,8 +14697,8 @@
           ],
           "choices_ref": "SUPPORTED_EIGEN_DAMPING_POLICIES",
           "control": "select",
-          "default": "ignore",
-          "default_repr": "'ignore'",
+          "default": "include",
+          "default_repr": "'include'",
           "kind": "positional_or_keyword",
           "meaning": "Damping treatment in the linearized operator",
           "name": "damping_policy",
@@ -14147,6 +14844,7 @@
             "gpu_device_krylov",
             "gpu_operator_host_krylov",
             "gpu_sparse_direct",
+            "lagrange_direct_fp32",
             "modal_reduced",
             "schur_reduced"
           ],
@@ -14164,6 +14862,10 @@
           "annotation": "str | None",
           "choices": [
             "auto",
+            "bernstein_poisson",
+            "bernstein_poisson_fp32",
+            "bernstein_poisson_ras",
+            "bernstein_two_level",
             "block_jacobi",
             "demag_coarse",
             "graph_demag_coarse",
@@ -14177,7 +14879,7 @@
           "name": "preconditioner",
           "problem_ir": "`solver_policy.preconditioner`",
           "required": false,
-          "validation": "One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`"
+          "validation": "One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras`, `bernstein_poisson_fp32` (FEM CPU for Bernstein, oneMKL for RAS and FP32 factors)"
         },
         {
           "annotation": "float | None",
@@ -14214,6 +14916,18 @@
           "required": false,
           "unit": "1",
           "validation": "Positive integer $\\le$ `max_iterations`"
+        },
+        {
+          "annotation": "int | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Additional correction memory limit, default 5 GiB",
+          "name": "preconditioner_workspace_bytes",
+          "problem_ir": "`solver_policy.preconditioner_workspace_bytes`",
+          "required": false,
+          "unit": "B",
+          "validation": "Integer 1 to 68719476736 bytes for a coupled Poisson correction"
         }
       ],
       "summary": "Construct a Fullmag FrequencyResponseSolverPolicy model object.",
@@ -15249,6 +15963,113 @@
         "build_fn"
       ]
     },
+    "fm.GrainsPreset": {
+      "aliases": [
+        "GrainsPreset"
+      ],
+      "domain": "stages",
+      "id": "fm.GrainsPreset",
+      "name": "GrainsPreset",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 2.5e-08,
+          "default_repr": "2.5e-08",
+          "kind": "positional_or_keyword",
+          "meaning": "Grain size m parameter for GrainsPreset (m).",
+          "name": "grain_size_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 1337,
+          "default_repr": "1337",
+          "kind": "positional_or_keyword",
+          "meaning": "Deterministic pseudorandom number generator seed.",
+          "name": "seed",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.03,
+          "default_repr": "0.03",
+          "kind": "positional_or_keyword",
+          "meaning": "Ms std rel parameter for GrainsPreset (float).",
+          "name": "ms_std_rel",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.05,
+          "default_repr": "0.05",
+          "kind": "positional_or_keyword",
+          "meaning": "Ku1 std rel parameter for GrainsPreset (float).",
+          "name": "ku1_std_rel",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "choices": [
+            "cone",
+            "cone_around_axis",
+            "uniform_3d",
+            "in_plane",
+            "uniform_in_plane"
+          ],
+          "choices_ref": "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS",
+          "control": "select",
+          "default": "cone",
+          "default_repr": "'cone'",
+          "kind": "positional_or_keyword",
+          "meaning": "Axis distribution parameter for GrainsPreset (str).",
+          "name": "axis_distribution",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.05,
+          "default_repr": "0.05",
+          "kind": "positional_or_keyword",
+          "meaning": "Cone angle rad parameter for GrainsPreset (rad).",
+          "name": "cone_angle_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1.0,
+          "default_repr": "1.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Gb exchange scale parameter for GrainsPreset (float).",
+          "name": "gb_exchange_scale",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[str] | None",
+          "control": "string_list",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Object ids parameter for GrainsPreset (Sequence[str] | None).",
+          "name": "object_ids",
+          "required": false
+        }
+      ],
+      "summary": "Model-level polycrystalline Voronoi grain disorder preset.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.HarmonicSurfaceTraction": {
       "aliases": [
         "HarmonicSurfaceTraction"
@@ -15380,40 +16201,40 @@
           "validation": "Field/scalar outputs"
         },
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Lower uniform-sweep field bound",
+          "meaning": "Lower sweep field bound (or physics-estimated bound when `\"auto\"`)",
           "name": "field_min_mT",
-          "problem_ir": "`field_min_mT`",
+          "problem_ir": "`field_min_mT` / `auto_field_schedule.auto_min`",
           "required": false,
           "unit": "mT",
-          "validation": "Finite; required for a uniform sweep"
+          "validation": "Finite number or `\"auto\"`; required for a uniform or auto sweep"
         },
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Upper uniform-sweep field bound",
+          "meaning": "Upper sweep field bound (or physics-estimated bound when `\"auto\"`)",
           "name": "field_max_mT",
-          "problem_ir": "`field_max_mT`",
+          "problem_ir": "`field_max_mT` / `auto_field_schedule.auto_max`",
           "required": false,
           "unit": "mT",
-          "validation": "Finite; required for a uniform sweep"
+          "validation": "Finite number or `\"auto\"`; required for a uniform or auto sweep"
         },
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Uniform-sweep field increment",
+          "meaning": "Sweep field increment (or physics-estimated nice step when `\"auto\"`)",
           "name": "field_step_mT",
-          "problem_ir": "`field_step_mT`",
+          "problem_ir": "`field_step_mT` / `auto_field_schedule.auto_step`",
           "required": false,
           "unit": "mT",
-          "validation": "Finite and nonzero; required for a uniform sweep"
+          "validation": "Finite nonzero number or `\"auto\"`; required for a uniform or auto sweep"
         },
         {
           "annotation": "Sequence[float] | None",
@@ -15519,6 +16340,7 @@
           "name": "saturation",
           "problem_ir": "`saturation`",
           "required": false,
+          "unit": "mT",
           "validation": "Validated `SaturationProbe` thresholds and failure policy"
         },
         {
@@ -15598,6 +16420,17 @@
           "validation": "Positive pass/insertion limits and step bounds"
         },
         {
+          "annotation": "AutoFieldSchedule | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Fine-grained policy for physics-based automatic bounds, Layer-B saturation probing, and adaptive-step synthesis",
+          "name": "auto_field_schedule",
+          "problem_ir": "`auto_field_schedule`",
+          "required": false,
+          "validation": "Validated `AutoFieldSchedule` (`mode`, `margin_factor`, `target_points_per_branch`, `angular_policy`, `max_probe_field_mT`)"
+        },
+        {
           "annotation": "Sequence[MinorLoop] | None",
           "control": "expression",
           "default_repr": "None",
@@ -15656,6 +16489,40 @@
           "problem_ir": "`circuit_id`",
           "required": false,
           "validation": "Nonempty when set"
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Constant bias $\\mu_0 \\mathbf{H}_{\\text{bias}}$ added at every sweep point",
+          "name": "bias_field_mT",
+          "problem_ir": "`bias_field_mT`",
+          "required": false,
+          "unit": "mT",
+          "validation": "Exactly 3 finite values; fixed laboratory-frame vector"
+        },
+        {
+          "annotation": "str | HysteresisSupervisor | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Online adaptive step, rollback, solver escalation, variational saddle probe, isothermal dwell, and preflight realism policy",
+          "name": "supervisor",
+          "problem_ir": "`supervisor`",
+          "required": false,
+          "validation": "`None`, `\"off\"`, `\"conservative\"`, `\"auto\"`, `\"pbc_realistic\"`, or validated `HysteresisSupervisor`"
+        },
+        {
+          "annotation": "MagneticDynamics | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Inherited solver defaults (timestep, integrator, $\\gamma$) for LLG settle steps",
+          "name": "dynamics",
+          "problem_ir": "`dynamics`",
+          "required": false,
+          "validation": "LLG dynamics only (LLB rejected)"
         }
       ],
       "summary": "Construct a Fullmag Hysteresis model object.",
@@ -15832,6 +16699,151 @@
         }
       ],
       "summary": "Construct a Fullmag HysteresisStorage model object.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.HysteresisSupervisor": {
+      "aliases": [
+        "HysteresisSupervisor"
+      ],
+      "domain": "stages",
+      "id": "fm.HysteresisSupervisor",
+      "name": "HysteresisSupervisor",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "choices": [
+            "off",
+            "conservative",
+            "auto",
+            "pbc_realistic",
+            "custom"
+          ],
+          "choices_ref": "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES",
+          "control": "select",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "positional_or_keyword",
+          "meaning": "Operational mode governing behavior or qualification scope.",
+          "name": "mode",
+          "required": false
+        },
+        {
+          "annotation": "AdaptiveFieldStep | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Adaptive step parameter for HysteresisSupervisor (AdaptiveFieldStep | None).",
+          "name": "adaptive_step",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "choices": [
+            "off",
+            "advise",
+            "auto"
+          ],
+          "choices_ref": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Solver escalation parameter for HysteresisSupervisor (str | None).",
+          "name": "solver_escalation",
+          "required": false
+        },
+        {
+          "annotation": "SaddleProbe | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Perturbation probe parameter for HysteresisSupervisor (SaddleProbe | None).",
+          "name": "perturbation_probe",
+          "required": false
+        },
+        {
+          "annotation": "ThermalKickPolicy | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Thermal kick parameter for HysteresisSupervisor (ThermalKickPolicy | None).",
+          "name": "thermal_kick",
+          "required": false
+        },
+        {
+          "annotation": "IsothermalPolicy | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Isothermal parameter for HysteresisSupervisor (IsothermalPolicy | None).",
+          "name": "isothermal",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "choices": [
+            "off",
+            "advise",
+            "preflight_auto",
+            "restart_auto"
+          ],
+          "choices_ref": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Grains policy parameter for HysteresisSupervisor (str | None).",
+          "name": "grains_policy",
+          "required": false
+        },
+        {
+          "annotation": "GrainsPreset | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Grains preset parameter for HysteresisSupervisor (GrainsPreset | None).",
+          "name": "grains_preset",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "choices": [
+            "off",
+            "advise",
+            "preflight_auto",
+            "restart_auto"
+          ],
+          "choices_ref": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Nucleation spot policy parameter for HysteresisSupervisor (str | None).",
+          "name": "nucleation_spot_policy",
+          "required": false
+        },
+        {
+          "annotation": "NucleationSpot | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Nucleation spot parameter for HysteresisSupervisor (NucleationSpot | None).",
+          "name": "nucleation_spot",
+          "required": false
+        },
+        {
+          "annotation": "SupervisorBudget | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Budget parameter for HysteresisSupervisor (SupervisorBudget | None).",
+          "name": "budget",
+          "required": false
+        }
+      ],
+      "summary": "Online verification, rollback, adaptive stepping, and saddle-escape supervisor for hysteresis sweeps.",
       "surface": [
         "study",
         "flat",
@@ -16578,19 +17590,19 @@
           "required": true
         },
         {
-          "annotation": "float",
+          "annotation": "float | None",
           "control": "quantity",
+          "default_repr": "None",
           "kind": "positional_or_keyword",
           "meaning": "Bilinear interlayer exchange coupling energy per unit area in J/m^2.",
           "name": "J1",
-          "required": true,
+          "required": false,
           "unit": "J/m^2"
         },
         {
-          "annotation": "float",
+          "annotation": "float | None",
           "control": "quantity",
-          "default": 0.0,
-          "default_repr": "0.0",
+          "default_repr": "None",
           "kind": "positional_or_keyword",
           "meaning": "Biquadratic interlayer exchange coupling energy per unit area in J/m^2.",
           "name": "J2",
@@ -16636,6 +17648,53 @@
           "meaning": "Capability policy parameter for InterlayerExchangeCoupling (str).",
           "name": "capability_policy",
           "required": false
+        },
+        {
+          "annotation": "dict[str, object] | None",
+          "control": "expression",
+          "default_repr": "field(default=None, kw_only=True)",
+          "kind": "positional_or_keyword",
+          "meaning": "Inline iec_table.v1 Ru series in m and J/m2. Requires a spacer and excludes J1 and J2.",
+          "name": "law",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "field(default=None, kw_only=True)",
+          "kind": "positional_or_keyword",
+          "meaning": "Spacer parameter for InterlayerExchangeCoupling (str | None).",
+          "name": "spacer",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "field(default=None, kw_only=True)",
+          "kind": "positional_or_keyword",
+          "meaning": "Spacer material parameter for InterlayerExchangeCoupling (str | None).",
+          "name": "spacer_material",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "field(default=None, kw_only=True)",
+          "kind": "positional_or_keyword",
+          "meaning": "Spacer thickness m parameter for InterlayerExchangeCoupling (m).",
+          "name": "spacer_thickness_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "dict[str, object] | None",
+          "control": "expression",
+          "default_repr": "field(default=None, kw_only=True)",
+          "kind": "positional_or_keyword",
+          "meaning": "Optional ru_thickness_map.v1 grid in global XY (m). Interpolate thickness before applying the Ru law.",
+          "name": "spacer_thickness_map",
+          "required": false,
+          "unit": "m"
         }
       ],
       "summary": "Authoring object for bilinear + biquadratic interlayer exchange (§3.2).",
@@ -16685,6 +17744,75 @@
         }
       ],
       "summary": "CSG Boolean intersection: keep only overlapping region.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.IsothermalPolicy": {
+      "aliases": [
+        "IsothermalPolicy"
+      ],
+      "domain": "stages",
+      "id": "fm.IsothermalPolicy",
+      "name": "IsothermalPolicy",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "number",
+          "kind": "positional_or_keyword",
+          "meaning": "Temperature k parameter for IsothermalPolicy (float).",
+          "name": "temperature_K",
+          "required": true
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 5e-10,
+          "default_repr": "5e-10",
+          "kind": "positional_or_keyword",
+          "meaning": "Dwell time s parameter for IsothermalPolicy (s).",
+          "name": "dwell_time_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1e-10,
+          "default_repr": "1e-10",
+          "kind": "positional_or_keyword",
+          "meaning": "Average window s parameter for IsothermalPolicy (s).",
+          "name": "average_window_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1e-13,
+          "default_repr": "1e-13",
+          "kind": "positional_or_keyword",
+          "meaning": "Timestep s parameter for IsothermalPolicy (s).",
+          "name": "timestep_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 42,
+          "default_repr": "42",
+          "kind": "positional_or_keyword",
+          "meaning": "Deterministic pseudorandom number generator seed.",
+          "name": "seed",
+          "required": false,
+          "unit": "1"
+        }
+      ],
+      "summary": "Explicit finite-temperature isothermal hysteresis dwell-and-average policy.",
       "surface": [
         "study",
         "flat",
@@ -19161,12 +20289,13 @@
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Pitch parameter for MeanderAntennaLayout (float | None).",
+          "meaning": "Pitch parameter for MeanderAntennaLayout (m).",
           "name": "pitch",
-          "required": false
+          "required": false,
+          "unit": "m"
         },
         {
           "annotation": "float | None",
@@ -20732,7 +21861,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for NonlinearAutoOscillator (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "int",
@@ -20824,7 +21954,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for NonlinearDispersion (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "float | None",
@@ -20978,7 +22109,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for NonlinearFrequencyResponse (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "int",
@@ -21071,6 +22203,83 @@
         }
       ],
       "summary": "Construct a Fullmag NormalCurrentElectrode model object.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.NucleationSpot": {
+      "aliases": [
+        "NucleationSpot"
+      ],
+      "domain": "stages",
+      "id": "fm.NucleationSpot",
+      "name": "NucleationSpot",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "tuple[float, float, float]",
+          "control": "vec3",
+          "default": [
+            0.25,
+            0.25,
+            0.5
+          ],
+          "default_repr": "(0.25, 0.25, 0.5)",
+          "kind": "positional_or_keyword",
+          "meaning": "Position frac parameter for NucleationSpot (tuple[float, float, float]).",
+          "name": "position_frac",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 2e-08,
+          "default_repr": "2e-08",
+          "kind": "positional_or_keyword",
+          "meaning": "Radius m parameter for NucleationSpot (m).",
+          "name": "radius_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "str",
+          "choices": [
+            "auto",
+            "ku1",
+            "ms"
+          ],
+          "choices_ref": "SUPPORTED_NUCLEATION_SPOT_PARAMETERS",
+          "control": "select",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "positional_or_keyword",
+          "meaning": "Parameter parameter for NucleationSpot (str).",
+          "name": "parameter",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.85,
+          "default_repr": "0.85",
+          "kind": "positional_or_keyword",
+          "meaning": "Scale parameter for NucleationSpot (float).",
+          "name": "scale",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Immutable identifier linking this object across scene, mesh, and script bindings.",
+          "name": "object_id",
+          "required": false
+        }
+      ],
+      "summary": "Model-level radial nucleation defect preset for hysteresis realism.",
       "surface": [
         "study",
         "flat",
@@ -23096,12 +24305,12 @@
       "params": [
         {
           "annotation": "Vector3",
-          "control": "quantity",
+          "control": "expression",
           "kind": "positional_or_keyword",
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": true,
-          "unit": "m"
+          "unit": "1"
         },
         {
           "annotation": "Vector3",
@@ -24965,6 +26174,7 @@
             "llg_overdamped",
             "nonlinear_cg",
             "projected_gradient_bb",
+            "tangent_newton",
             "tangent_plane_implicit"
           ],
           "choices_ref": "SUPPORTED_RELAXATION_ALGORITHMS",
@@ -25235,7 +26445,7 @@
           "validation": "`lebedev_4grid` for 3D small strain"
         }
       ],
-      "summary": "Energy minimization study that drives the system toward a (meta)stable",
+      "summary": "Find a constrained equilibrium for the selected magnetic formulation.",
       "surface": [
         "study",
         "flat",
@@ -25880,6 +27090,101 @@
         }
       ],
       "summary": "Construct a Fullmag RuntimeSelection model object.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.SaddleProbe": {
+      "aliases": [
+        "SaddleProbe"
+      ],
+      "domain": "stages",
+      "id": "fm.SaddleProbe",
+      "name": "SaddleProbe",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "choices": [
+            "off",
+            "advise",
+            "auto"
+          ],
+          "choices_ref": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
+          "control": "select",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "positional_or_keyword",
+          "meaning": "Policy parameter for SaddleProbe (str).",
+          "name": "policy",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.02,
+          "default_repr": "0.02",
+          "kind": "positional_or_keyword",
+          "meaning": "Angle rad parameter for SaddleProbe (rad).",
+          "name": "angle_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "positional_or_keyword",
+          "meaning": "Include low k modes parameter for SaddleProbe (bool).",
+          "name": "include_low_k_modes",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-06,
+          "default_repr": "1e-06",
+          "kind": "positional_or_keyword",
+          "meaning": "Min energy drop rel parameter for SaddleProbe (float).",
+          "name": "min_energy_drop_rel",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-22,
+          "default_repr": "1e-22",
+          "kind": "positional_or_keyword",
+          "meaning": "Min energy drop abs j parameter for SaddleProbe (float).",
+          "name": "min_energy_drop_abs_j",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 2,
+          "default_repr": "2",
+          "kind": "positional_or_keyword",
+          "meaning": "Probe every n locked parameter for SaddleProbe (int).",
+          "name": "probe_every_n_locked",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 1337,
+          "default_repr": "1337",
+          "kind": "positional_or_keyword",
+          "meaning": "Deterministic pseudorandom number generator seed.",
+          "name": "seed",
+          "required": false,
+          "unit": "1"
+        }
+      ],
+      "summary": "Deterministic variational T=0 saddle-point perturbation probe policy.",
       "surface": [
         "study",
         "flat",
@@ -29086,6 +30391,63 @@
         "build_fn"
       ]
     },
+    "fm.SupervisorBudget": {
+      "aliases": [
+        "SupervisorBudget"
+      ],
+      "domain": "stages",
+      "id": "fm.SupervisorBudget",
+      "name": "SupervisorBudget",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 40,
+          "default_repr": "40",
+          "kind": "positional_or_keyword",
+          "meaning": "Max rollbacks per branch parameter for SupervisorBudget (int).",
+          "name": "max_rollbacks_per_branch",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 16,
+          "default_repr": "16",
+          "kind": "positional_or_keyword",
+          "meaning": "Max probes per branch parameter for SupervisorBudget (int).",
+          "name": "max_probes_per_branch",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 500,
+          "default_repr": "500",
+          "kind": "positional_or_keyword",
+          "meaning": "Max points per branch parameter for SupervisorBudget (int).",
+          "name": "max_points_per_branch",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 1,
+          "default_repr": "1",
+          "kind": "positional_or_keyword",
+          "meaning": "Max restarts parameter for SupervisorBudget (int).",
+          "name": "max_restarts",
+          "required": false
+        }
+      ],
+      "summary": "Hard per-branch intervention budgets guaranteeing deterministic supervisor termination.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.SurfaceBoundary": {
       "aliases": [
         "SurfaceBoundary"
@@ -29984,6 +31346,92 @@
         }
       ],
       "summary": "Construct a Fullmag TextureTransform3D model object.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.ThermalKickPolicy": {
+      "aliases": [
+        "ThermalKickPolicy"
+      ],
+      "domain": "stages",
+      "id": "fm.ThermalKickPolicy",
+      "name": "ThermalKickPolicy",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "choices": [
+            "off",
+            "advise",
+            "auto"
+          ],
+          "choices_ref": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
+          "control": "select",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "positional_or_keyword",
+          "meaning": "Policy parameter for ThermalKickPolicy (str).",
+          "name": "policy",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 150.0,
+          "default_repr": "150.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Temperature k parameter for ThermalKickPolicy (float).",
+          "name": "temperature_K",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 5e-11,
+          "default_repr": "5e-11",
+          "kind": "positional_or_keyword",
+          "meaning": "Duration s parameter for ThermalKickPolicy (s).",
+          "name": "duration_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1e-13,
+          "default_repr": "1e-13",
+          "kind": "positional_or_keyword",
+          "meaning": "Timestep s parameter for ThermalKickPolicy (s).",
+          "name": "timestep_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "positional_or_keyword",
+          "meaning": "Quench to zero k parameter for ThermalKickPolicy (bool).",
+          "name": "quench_to_zero_K",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 271828,
+          "default_repr": "271828",
+          "kind": "positional_or_keyword",
+          "meaning": "Deterministic pseudorandom number generator seed.",
+          "name": "seed",
+          "required": false,
+          "unit": "1"
+        }
+      ],
+      "summary": "In-loop finite-temperature kick + T=0 variational quench escape policy.",
       "surface": [
         "study",
         "flat",
@@ -31275,7 +32723,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         }
       ],
       "summary": "A float32 lattice of 3-vectors in tesla (mumax3 ``newVectorMask``).",
@@ -31343,7 +32791,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": true,
-          "unit": "m"
+          "unit": "1"
         }
       ],
       "summary": "Rebuild a mask from its IR payload (used by exported scripts).",
@@ -31563,6 +33011,182 @@
         }
       ],
       "summary": "Strict authoring request for a 2.5D nonlinear waveguide orbit.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.Woodpile": {
+      "aliases": [
+        "Woodpile"
+      ],
+      "domain": "geometry_materials",
+      "id": "fm.Woodpile",
+      "name": "Woodpile",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 2,
+          "default_repr": "2",
+          "kind": "positional_or_keyword",
+          "meaning": "Layer count",
+          "min": 1,
+          "name": "layers",
+          "problem_ir": "geometry.entries[].layers",
+          "required": false,
+          "unit": "1",
+          "validation": "Positive"
+        },
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 3,
+          "default_repr": "3",
+          "kind": "positional_or_keyword",
+          "meaning": "Rods in each layer",
+          "min": 1,
+          "name": "rods_per_layer",
+          "problem_ir": "geometry.entries[].rods_per_layer",
+          "required": false,
+          "unit": "1",
+          "validation": "Positive, up to 2500 rods overall"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 3e-07,
+          "default_repr": "3e-07",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Tip-to-tip length",
+          "min": 0,
+          "name": "length",
+          "problem_ir": "geometry.entries[].length",
+          "required": false,
+          "unit": "m",
+          "validation": "Greater than twice the radius"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 3e-08,
+          "default_repr": "3e-08",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Horizontal radius",
+          "min": 0,
+          "name": "radius",
+          "problem_ir": "geometry.entries[].radius",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Vertical half-height",
+          "min": 0,
+          "name": "half_height",
+          "problem_ir": "geometry.entries[].half_height",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 9e-08,
+          "default_repr": "9e-08",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "In-plane spacing",
+          "min": 0,
+          "name": "pitch",
+          "problem_ir": "geometry.entries[].pitch",
+          "required": false,
+          "unit": "m",
+          "validation": "Parallel rods must be disjoint"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1.8e-08,
+          "default_repr": "1.8e-08",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Vertical spacing",
+          "min": 0,
+          "name": "axis_spacing",
+          "problem_ir": "geometry.entries[].axis_spacing",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive, only adjacent layers can intersect"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Normal offset, zero for solid rods",
+          "min": 0,
+          "name": "shell_thickness",
+          "problem_ir": "geometry.entries[].shell_thickness",
+          "required": false,
+          "unit": "m",
+          "validation": "Below the smallest radius of curvature"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Lateral shift on layers 2 and 3 of each repeat",
+          "name": "stagger",
+          "problem_ir": "geometry.entries[].stagger",
+          "required": false,
+          "unit": "m",
+          "validation": "Crossings must remain on straight spans"
+        },
+        {
+          "annotation": "Literal['union', 'partition', 'separate']",
+          "choices": [
+            "union",
+            "partition",
+            "separate"
+          ],
+          "control": "select",
+          "default": "union",
+          "default_repr": "'union'",
+          "kind": "positional_or_keyword",
+          "meaning": "Topology",
+          "name": "mode",
+          "problem_ir": "geometry.entries[].mode",
+          "required": false,
+          "validation": "union, partition or separate"
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "woodpile",
+          "default_repr": "'woodpile'",
+          "kind": "positional_or_keyword",
+          "meaning": "Geometry label",
+          "name": "name",
+          "problem_ir": "geometry.entries[].name",
+          "required": false,
+          "validation": "Nonempty"
+        }
+      ],
+      "summary": "Finite FEM stack of orthogonal, elliptically rounded rods (lengths in m).",
       "surface": [
         "study",
         "flat",
@@ -32635,7 +34259,7 @@
       ],
       "params": [
         {
-          "annotation": "float",
+          "annotation": "float | SweepParamRef",
           "control": "scientific_number",
           "group": "representation",
           "kind": "positional_or_keyword",
@@ -32646,7 +34270,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "scientific_number",
           "default_repr": "None",
           "group": "representation",
@@ -32657,7 +34281,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "scientific_number",
           "default_repr": "None",
           "group": "representation",
@@ -32668,7 +34292,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "quantity",
           "default_repr": "None",
           "group": "representation",
@@ -32679,7 +34303,7 @@
           "unit": "deg"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "quantity",
           "default_repr": "None",
           "group": "representation",
@@ -32688,9 +34312,18 @@
           "name": "phi",
           "required": false,
           "unit": "deg"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
         }
       ],
-      "summary": "Set uniform external field **B** in Tesla.",
+      "summary": "Set uniform external field **B** in Tesla (or bind symbolic sweep references inside ``study.sweep``).",
       "surface": [
         "flat"
       ]
@@ -33920,6 +35553,15 @@
           "unit": "A/m"
         },
         {
+          "annotation": "ModeTracking | ParametricModeTracking | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Mode tracking parameter for fm.eigenmodes (ModeTracking | ParametricModeTracking | None).",
+          "name": "mode_tracking",
+          "required": false
+        },
+        {
           "annotation": "str | dict[str, object]",
           "control": "expression",
           "default": "free",
@@ -34153,6 +35795,15 @@
           "name": "bias_field_sweep",
           "required": false,
           "unit": "A/m"
+        },
+        {
+          "annotation": "ModeTracking | ParametricModeTracking | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Mode tracking parameter for fm.eigenmodes_stage (ModeTracking | ParametricModeTracking | None).",
+          "name": "mode_tracking",
+          "required": false
         },
         {
           "annotation": "str | dict[str, object]",
@@ -34567,9 +36218,80 @@
           "meaning": "Gpu strategy parameter for fm.fem_demag_solver (str).",
           "name": "gpu_strategy",
           "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton workspace bytes parameter for fm.fem_demag_solver (B).",
+          "name": "newton_workspace_bytes",
+          "required": false,
+          "unit": "B"
         }
       ],
       "summary": "Set the native FEM demag/Poisson linear-solver policy.",
+      "surface": [
+        "flat"
+      ]
+    },
+    "fm.fem_geometry_order": {
+      "aliases": [
+        "fem_geometry_order"
+      ],
+      "domain": "runtime_solver",
+      "id": "fm.fem_geometry_order",
+      "name": "fem_geometry_order",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "Literal['auto', 'linear', 'quadratic']",
+          "choices": [
+            "auto",
+            "linear",
+            "quadratic"
+          ],
+          "control": "select",
+          "kind": "positional_or_keyword",
+          "meaning": "Coordinate map for materials and air. Omission preserves the previous recipe.",
+          "name": "order",
+          "problem_ir": "`backend_policy.discretization_hints.fem.geometry_order`",
+          "required": true,
+          "scene_field": "fem_geometry_order",
+          "validation": "Exact lowercase value. Select FEM before the first stage. Use connectivity order 1."
+        }
+      ],
+      "summary": "Choose one geometry order for all FEM materials independently of field order.",
+      "surface": [
+        "flat"
+      ]
+    },
+    "fm.fem_magnetization_order": {
+      "aliases": [
+        "fem_magnetization_order"
+      ],
+      "domain": "runtime_solver",
+      "id": "fm.fem_magnetization_order",
+      "name": "fem_magnetization_order",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "Literal[1, 2]",
+          "choices": [
+            1,
+            2
+          ],
+          "control": "select",
+          "kind": "positional_or_keyword",
+          "meaning": "Global magnetization order across the study. Omission retains P1 on linear meshes.",
+          "name": "order",
+          "problem_ir": "`backend_policy.discretization_hints.fem.order`",
+          "required": true,
+          "scene_field": "fem_magnetization_order",
+          "validation": "Integer `1` or `2`. Boolean, float and string values fail."
+        }
+      ],
+      "summary": "Choose the global FEM magnetization basis, independently of mesh and potential.",
       "surface": [
         "flat"
       ]
@@ -34594,6 +36316,37 @@
         }
       ],
       "summary": "Compatibility alias for ``fm.object_mesh_defaults(order=...)``.",
+      "surface": [
+        "flat"
+      ]
+    },
+    "fm.fem_p2_formulation": {
+      "aliases": [
+        "fem_p2_formulation"
+      ],
+      "domain": "runtime_solver",
+      "id": "fm.fem_p2_formulation",
+      "name": "fem_p2_formulation",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "FemP2Formulation",
+          "choices": [
+            "bernstein_lumped",
+            "lagrange_consistent"
+          ],
+          "control": "select",
+          "kind": "positional_or_keyword",
+          "meaning": "Select the formulation for relaxation and driven response across the study.",
+          "name": "formulation",
+          "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`",
+          "required": true,
+          "scene_field": "fem_p2_formulation",
+          "unit": "1",
+          "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`. Set it before any stage."
+        }
+      ],
+      "summary": "Choose the P2 mass formulation before adding any stages.",
       "surface": [
         "flat"
       ]
@@ -35215,8 +36968,8 @@
           ],
           "choices_ref": "SUPPORTED_EIGEN_DAMPING_POLICIES",
           "control": "select",
-          "default": "ignore",
-          "default_repr": "'ignore'",
+          "default": "include",
+          "default_repr": "'include'",
           "kind": "keyword_only",
           "meaning": "Treatment of Gilbert damping in eigenmode/spectral calculation.",
           "name": "damping_policy",
@@ -35279,6 +37032,7 @@
             "gpu_device_krylov",
             "gpu_operator_host_krylov",
             "gpu_sparse_direct",
+            "lagrange_direct_fp32",
             "modal_reduced",
             "schur_reduced"
           ],
@@ -35292,11 +37046,32 @@
         },
         {
           "annotation": "str | None",
-          "control": "text",
+          "choices": [
+            "auto",
+            "bernstein_poisson",
+            "bernstein_poisson_fp32",
+            "bernstein_poisson_ras",
+            "bernstein_two_level",
+            "block_jacobi",
+            "demag_coarse",
+            "graph_demag_coarse",
+            "none"
+          ],
+          "choices_ref": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
+          "control": "select",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for fm.frequency_response (str | None).",
           "name": "solver_preconditioner",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Solver preconditioner workspace bytes parameter for fm.frequency_response (int | None).",
+          "name": "solver_preconditioner_workspace_bytes",
           "required": false
         },
         {
@@ -35474,8 +37249,8 @@
           ],
           "choices_ref": "SUPPORTED_EIGEN_DAMPING_POLICIES",
           "control": "select",
-          "default": "ignore",
-          "default_repr": "'ignore'",
+          "default": "include",
+          "default_repr": "'include'",
           "kind": "keyword_only",
           "meaning": "Treatment of Gilbert damping in eigenmode/spectral calculation.",
           "name": "damping_policy",
@@ -35538,6 +37313,7 @@
             "gpu_device_krylov",
             "gpu_operator_host_krylov",
             "gpu_sparse_direct",
+            "lagrange_direct_fp32",
             "modal_reduced",
             "schur_reduced"
           ],
@@ -35551,11 +37327,32 @@
         },
         {
           "annotation": "str | None",
-          "control": "text",
+          "choices": [
+            "auto",
+            "bernstein_poisson",
+            "bernstein_poisson_fp32",
+            "bernstein_poisson_ras",
+            "bernstein_two_level",
+            "block_jacobi",
+            "demag_coarse",
+            "graph_demag_coarse",
+            "none"
+          ],
+          "choices_ref": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
+          "control": "select",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for fm.frequency_response_stage (str | None).",
           "name": "solver_preconditioner",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Solver preconditioner workspace bytes parameter for fm.frequency_response_stage (int | None).",
+          "name": "solver_preconditioner_workspace_bytes",
           "required": false
         },
         {
@@ -38227,6 +40024,7 @@
             "llg_overdamped",
             "nonlinear_cg",
             "projected_gradient_bb",
+            "tangent_newton",
             "tangent_plane_implicit"
           ],
           "choices_ref": "SUPPORTED_RELAXATION_ALGORITHMS",
@@ -38234,7 +40032,7 @@
           "default": "llg_overdamped",
           "default_repr": "'llg_overdamped'",
           "kind": "keyword_only",
-          "meaning": "str Relaxation algorithm: ``\"llg_overdamped\"``, ``\"projected_gradient_bb\"``, ``\"nonlinear_cg\"``, or ``\"tangent_plane_implicit\"``.",
+          "meaning": "str Relaxation algorithm: ``\"llg_overdamped\"``, ``\"projected_gradient_bb\"``, ``\"nonlinear_cg\"``, ``\"tangent_plane_implicit\"`` or ``\"tangent_newton\"``.",
           "name": "algorithm",
           "required": false
         },
@@ -38416,6 +40214,7 @@
             "llg_overdamped",
             "nonlinear_cg",
             "projected_gradient_bb",
+            "tangent_newton",
             "tangent_plane_implicit"
           ],
           "choices_ref": "SUPPORTED_RELAXATION_ALGORITHMS",
@@ -41008,7 +42807,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         },
         {
           "annotation": "tuple[float, float, float]",
@@ -41917,11 +43716,12 @@
       "params": [
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "kind": "positional_or_keyword",
-          "meaning": "Pitch parameter for texture.artificial_spin_ice (float).",
+          "meaning": "Pitch parameter for texture.artificial_spin_ice (m).",
           "name": "pitch",
-          "required": true
+          "required": true,
+          "unit": "m"
         },
         {
           "annotation": "Literal['square', 'kagome']",
@@ -45229,7 +47029,7 @@
       ],
       "params": [
         {
-          "annotation": "float",
+          "annotation": "float | SweepParamRef",
           "control": "scientific_number",
           "group": "representation",
           "kind": "positional_or_keyword",
@@ -45240,7 +47040,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "scientific_number",
           "default_repr": "None",
           "group": "representation",
@@ -45251,7 +47051,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "scientific_number",
           "default_repr": "None",
           "group": "representation",
@@ -45262,7 +47062,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "quantity",
           "default_repr": "None",
           "group": "representation",
@@ -45273,7 +47073,7 @@
           "unit": "deg"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "quantity",
           "default_repr": "None",
           "group": "representation",
@@ -45282,9 +47082,18 @@
           "name": "phi",
           "required": false,
           "unit": "deg"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
         }
       ],
-      "summary": "Set uniform external field **B** in Tesla.",
+      "summary": "Set uniform external field **B** in Tesla (or bind symbolic sweep references inside ``study.sweep``).",
       "surface": [
         "study",
         "build_fn"
@@ -45603,15 +47412,16 @@
           "validation": "resolves to typed endpoint; must be `\"surface\"` for `rkky`/`interlayer_exchange`"
         },
         {
-          "annotation": "float",
+          "annotation": "float | None",
           "control": "quantity",
+          "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "bilinear RKKY / interlayer exchange constant",
           "name": "J1",
           "problem_ir": "parameters.j1",
-          "required": true,
+          "required": false,
           "unit": "J/m^2",
-          "validation": "finite float"
+          "validation": "Required for constant IEC and for rkky. Omit for a table."
         },
         {
           "annotation": "float | None",
@@ -45623,16 +47433,75 @@
           "problem_ir": "parameters.j2",
           "required": false,
           "unit": "J/m^2",
-          "validation": "finite float when supplied"
+          "validation": "Finite value when supplied"
+        },
+        {
+          "annotation": "dict[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Thickness-dependent bilinear and biquadratic exchange",
+          "name": "law",
+          "problem_ir": "parameters.law",
+          "required": false,
+          "validation": "One iec_table.v1 Ru series. Excludes J1 and J2."
         },
         {
           "annotation": "object | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Surface selector parameter for study.couplings.interlayer_exchange (object | None).",
+          "meaning": "Select facing surfaces with `auto_facing` or specify the surface endpoints separately",
           "name": "surface_selector",
-          "required": false
+          "problem_ir": "source.selector and target.selector",
+          "required": false,
+          "validation": "For `interlayer_exchange` with two objects"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Object ID of the nonmagnetic conductor filling the gap",
+          "name": "spacer",
+          "problem_ir": "parameters.binding.spacer.object_id",
+          "required": false,
+          "validation": "Requires `spacer_material`"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Nonmagnetic material label for the spacer",
+          "name": "spacer_material",
+          "problem_ir": "parameters.binding.spacer.material",
+          "required": false,
+          "validation": "Requires `spacer`"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Optional nominal spacer thickness in metres",
+          "name": "spacer_thickness_m",
+          "problem_ir": "parameters.binding.spacer.thickness_m",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive and consistent with the physical gap"
+        },
+        {
+          "annotation": "dict[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Local effective thickness in global XY",
+          "name": "spacer_thickness_map",
+          "problem_ir": "parameters.binding.spacer.thickness_map",
+          "required": false,
+          "unit": "m",
+          "validation": "Requires law and an explicit Ru spacer. Cover the full active interface."
         },
         {
           "annotation": "str | None",
@@ -45717,7 +47586,52 @@
           "problem_ir": "parameters.j1",
           "required": true,
           "unit": "J/m^2",
-          "validation": "finite float"
+          "validation": "Required for constant IEC and for rkky. Omit for a table."
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Explicitly lower bilinear RKKY to constant IEC with J2 = 0",
+          "name": "execution",
+          "problem_ir": "parameters.binding.requested_kind",
+          "required": false,
+          "validation": "Use `\"iec_v1\"` for `rkky` only"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Object ID of the nonmagnetic conductor filling the gap",
+          "name": "spacer",
+          "problem_ir": "parameters.binding.spacer.object_id",
+          "required": false,
+          "validation": "Requires `spacer_material`"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Nonmagnetic material label for the spacer",
+          "name": "spacer_material",
+          "problem_ir": "parameters.binding.spacer.material",
+          "required": false,
+          "validation": "Requires `spacer`"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Optional nominal spacer thickness in metres",
+          "name": "spacer_thickness_m",
+          "problem_ir": "parameters.binding.spacer.thickness_m",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive and consistent with the physical gap"
         },
         {
           "annotation": "str | None",
@@ -46540,6 +48454,15 @@
           "unit": "A/m"
         },
         {
+          "annotation": "ModeTracking | ParametricModeTracking | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Mode tracking parameter for study.eigenmodes (ModeTracking | ParametricModeTracking | None).",
+          "name": "mode_tracking",
+          "required": false
+        },
+        {
           "annotation": "str",
           "control": "text",
           "default": "free",
@@ -46863,9 +48786,82 @@
           "meaning": "Gpu strategy parameter for study.fem_demag_solver (str).",
           "name": "gpu_strategy",
           "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton workspace bytes parameter for study.fem_demag_solver (B).",
+          "name": "newton_workspace_bytes",
+          "required": false,
+          "unit": "B"
         }
       ],
       "summary": "Set the native FEM demag/Poisson linear-solver policy.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.fem_geometry_order": {
+      "aliases": [
+        "StudyBuilder.fem_geometry_order"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.fem_geometry_order",
+      "name": "fem_geometry_order",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "Literal['auto', 'linear', 'quadratic']",
+          "choices": [
+            "auto",
+            "linear",
+            "quadratic"
+          ],
+          "control": "select",
+          "kind": "positional_or_keyword",
+          "meaning": "Coordinate map for materials and air. Omission preserves the previous recipe.",
+          "name": "order",
+          "problem_ir": "`backend_policy.discretization_hints.fem.geometry_order`",
+          "required": true,
+          "scene_field": "fem_geometry_order",
+          "validation": "Exact lowercase value. Select FEM before the first stage. Use connectivity order 1."
+        }
+      ],
+      "summary": "Choose the coordinate map for every FEM domain, including air.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.fem_magnetization_order": {
+      "aliases": [
+        "StudyBuilder.fem_magnetization_order"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.fem_magnetization_order",
+      "name": "fem_magnetization_order",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "Literal[1, 2]",
+          "choices": [
+            1,
+            2
+          ],
+          "control": "select",
+          "kind": "positional_or_keyword",
+          "meaning": "Global magnetization order across the study. Omission retains P1 on linear meshes.",
+          "name": "order",
+          "problem_ir": "`backend_policy.discretization_hints.fem.order`",
+          "required": true,
+          "scene_field": "fem_magnetization_order",
+          "validation": "Integer `1` or `2`. Boolean, float and string values fail."
+        }
+      ],
+      "summary": "Select P1 linear or P2 quadratic magnetization on the entire FEM study.",
       "surface": [
         "study",
         "build_fn"
@@ -46890,6 +48886,38 @@
         }
       ],
       "summary": "Compatibility alias for ``fm.object_mesh_defaults(order=...)``.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.fem_p2_formulation": {
+      "aliases": [
+        "StudyBuilder.fem_p2_formulation"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.fem_p2_formulation",
+      "name": "fem_p2_formulation",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "FemP2Formulation",
+          "choices": [
+            "bernstein_lumped",
+            "lagrange_consistent"
+          ],
+          "control": "select",
+          "kind": "positional_or_keyword",
+          "meaning": "Select the formulation for relaxation and driven response across the study.",
+          "name": "formulation",
+          "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`",
+          "required": true,
+          "scene_field": "fem_p2_formulation",
+          "unit": "1",
+          "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`. Set it before any stage."
+        }
+      ],
+      "summary": "Choose the formulation for all quadratic FEM magnetization stages.",
       "surface": [
         "study",
         "build_fn"
@@ -47103,6 +49131,7 @@
             "gpu_device_krylov",
             "gpu_operator_host_krylov",
             "gpu_sparse_direct",
+            "lagrange_direct_fp32",
             "modal_reduced",
             "schur_reduced"
           ],
@@ -47116,11 +49145,32 @@
         },
         {
           "annotation": "str | None",
-          "control": "text",
+          "choices": [
+            "auto",
+            "bernstein_poisson",
+            "bernstein_poisson_fp32",
+            "bernstein_poisson_ras",
+            "bernstein_two_level",
+            "block_jacobi",
+            "demag_coarse",
+            "graph_demag_coarse",
+            "none"
+          ],
+          "choices_ref": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
+          "control": "select",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for study.frequency_response (str | None).",
           "name": "solver_preconditioner",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Solver preconditioner workspace bytes parameter for study.frequency_response (int | None).",
+          "name": "solver_preconditioner_workspace_bytes",
           "required": false
         },
         {
@@ -47388,6 +49438,77 @@
         }
       ],
       "summary": "Configure smart GPU selection and allocation policy in canonical ProblemIR.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.h_ext": {
+      "aliases": [
+        "StudyBuilder.h_ext"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.h_ext",
+      "name": "h_ext",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "float | SweepParamRef",
+          "control": "number",
+          "kind": "positional_or_keyword",
+          "meaning": "Hx parameter for study.h_ext (float | SweepParamRef).",
+          "name": "hx",
+          "required": true
+        },
+        {
+          "annotation": "float | SweepParamRef | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Hy parameter for study.h_ext (float | SweepParamRef | None).",
+          "name": "hy",
+          "required": false
+        },
+        {
+          "annotation": "float | SweepParamRef | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Hz parameter for study.h_ext (float | SweepParamRef | None).",
+          "name": "hz",
+          "required": false
+        },
+        {
+          "annotation": "float | SweepParamRef | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Theta rad parameter for study.h_ext (rad).",
+          "name": "theta_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "float | SweepParamRef | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Phi rad parameter for study.h_ext (rad).",
+          "name": "phi_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        }
+      ],
+      "summary": "Configure or invoke StudyBuilder.h_ext in the Fullmag Python DSL.",
       "surface": [
         "study",
         "build_fn"
@@ -48050,6 +50171,113 @@
         "build_fn"
       ]
     },
+    "study.monitors.add_textures": {
+      "aliases": [
+        "StudyMonitorRegistry.add_textures"
+      ],
+      "domain": "outputs_monitors",
+      "id": "study.monitors.add_textures",
+      "name": "add_textures",
+      "owner": "StudyMonitorRegistry",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Human-readable name identifying this entity, object, or stage.",
+          "name": "name",
+          "required": true
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Immutable identifier linking this object across scene, mesh, and script bindings.",
+          "name": "object_id",
+          "required": false
+        },
+        {
+          "annotation": "TextureSupportSpec | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Support parameter for study.monitors.add_textures (TextureSupportSpec | Mapping[str, object] | None).",
+          "name": "support",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "keyword_only",
+          "meaning": "Every s parameter for study.monitors.add_textures (s).",
+          "name": "every_s",
+          "required": true,
+          "unit": "s"
+        },
+        {
+          "annotation": "TextureStoragePolicyLiteral",
+          "control": "expression",
+          "default": "replayable",
+          "default_repr": "'replayable'",
+          "kind": "keyword_only",
+          "meaning": "Storage parameter for study.monitors.add_textures (TextureStoragePolicyLiteral).",
+          "name": "storage",
+          "required": false
+        },
+        {
+          "annotation": "TextureMonitorConfig | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Config parameter for study.monitors.add_textures (TextureMonitorConfig | Mapping[str, object] | None).",
+          "name": "config",
+          "required": false
+        },
+        {
+          "annotation": "TextureFamilyLiteral | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Texture family parameter for study.monitors.add_textures (TextureFamilyLiteral | None).",
+          "name": "texture_family",
+          "required": false
+        },
+        {
+          "annotation": "TextureAnalysisDeviceLiteral",
+          "control": "expression",
+          "default": "cpu",
+          "default_repr": "'cpu'",
+          "kind": "keyword_only",
+          "meaning": "Analysis device parameter for study.monitors.add_textures (TextureAnalysisDeviceLiteral).",
+          "name": "analysis_device",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Monitor id parameter for study.monitors.add_textures (str | None).",
+          "name": "monitor_id",
+          "required": false
+        }
+      ],
+      "summary": "Configure add_textures on study.monitors.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.monitors.items": {
       "aliases": [
         "StudyMonitorRegistry.items"
@@ -48060,6 +50288,21 @@
       "owner": "StudyMonitorRegistry",
       "params": [],
       "summary": "Configure items on study.monitors.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.monitors.texture_items": {
+      "aliases": [
+        "StudyMonitorRegistry.texture_items"
+      ],
+      "domain": "outputs_monitors",
+      "id": "study.monitors.texture_items",
+      "name": "texture_items",
+      "owner": "StudyMonitorRegistry",
+      "params": [],
+      "summary": "Configure texture_items on study.monitors.",
       "surface": [
         "study",
         "build_fn"
@@ -48127,7 +50370,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         }
       ],
       "summary": "An empty array mask (mumax3 ``newVectorMask``), by default on the FDM grid.",
@@ -48857,6 +51100,7 @@
             "llg_overdamped",
             "nonlinear_cg",
             "projected_gradient_bb",
+            "tangent_newton",
             "tangent_plane_implicit"
           ],
           "choices_ref": "SUPPORTED_RELAXATION_ALGORITHMS",
@@ -50265,6 +52509,15 @@
           "unit": "A/m"
         },
         {
+          "annotation": "ModeTracking | ParametricModeTracking | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Mode tracking parameter for study.stages.add_eigenmodes (ModeTracking | ParametricModeTracking | None).",
+          "name": "mode_tracking",
+          "required": false
+        },
+        {
           "annotation": "str | dict[str, object]",
           "control": "expression",
           "default": "free",
@@ -50513,6 +52766,15 @@
           "unit": "Hz"
         },
         {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        },
+        {
           "annotation": "tuple[float, float, float] | None",
           "control": "vec3",
           "default_repr": "None",
@@ -50618,8 +52880,8 @@
           ],
           "choices_ref": "SUPPORTED_EIGEN_DAMPING_POLICIES",
           "control": "select",
-          "default": "ignore",
-          "default_repr": "'ignore'",
+          "default": "include",
+          "default_repr": "'include'",
           "kind": "keyword_only",
           "meaning": "Treatment of Gilbert damping in eigenmode/spectral calculation.",
           "name": "damping_policy",
@@ -50682,6 +52944,7 @@
             "gpu_device_krylov",
             "gpu_operator_host_krylov",
             "gpu_sparse_direct",
+            "lagrange_direct_fp32",
             "modal_reduced",
             "schur_reduced"
           ],
@@ -50695,11 +52958,32 @@
         },
         {
           "annotation": "str | None",
-          "control": "text",
+          "choices": [
+            "auto",
+            "bernstein_poisson",
+            "bernstein_poisson_fp32",
+            "bernstein_poisson_ras",
+            "bernstein_two_level",
+            "block_jacobi",
+            "demag_coarse",
+            "graph_demag_coarse",
+            "none"
+          ],
+          "choices_ref": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
+          "control": "select",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for study.stages.add_frequency_response (str | None).",
           "name": "solver_preconditioner",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Solver preconditioner workspace bytes parameter for study.stages.add_frequency_response (int | None).",
+          "name": "solver_preconditioner_workspace_bytes",
           "required": false
         },
         {
@@ -50873,8 +53157,17 @@
       "owner": "StudyStagesBuilder",
       "params": [
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        },
+        {
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Field min mt parameter for study.stages.add_hysteresis_sweep (mT).",
@@ -50883,8 +53176,8 @@
           "unit": "mT"
         },
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Field max mt parameter for study.stages.add_hysteresis_sweep (mT).",
@@ -50893,8 +53186,8 @@
           "unit": "mT"
         },
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Field step mt parameter for study.stages.add_hysteresis_sweep (mT).",
@@ -50987,9 +53280,10 @@
           "control": "expression",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Saturation parameter for study.stages.add_hysteresis_sweep (SaturationProbe | None).",
+          "meaning": "Saturation parameter for study.stages.add_hysteresis_sweep (mT).",
           "name": "saturation",
-          "required": false
+          "required": false,
+          "unit": "mT"
         },
         {
           "annotation": "str",
@@ -51056,6 +53350,15 @@
           "required": false
         },
         {
+          "annotation": "AutoFieldSchedule | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Auto field schedule parameter for study.stages.add_hysteresis_sweep (AutoFieldSchedule | None).",
+          "name": "auto_field_schedule",
+          "required": false
+        },
+        {
           "annotation": "Sequence[MinorLoop] | None",
           "control": "expression",
           "default_repr": "None",
@@ -51103,6 +53406,25 @@
           "kind": "keyword_only",
           "meaning": "Circuit id parameter for study.stages.add_hysteresis_sweep (str | None).",
           "name": "circuit_id",
+          "required": false
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Bias field mt parameter for study.stages.add_hysteresis_sweep (mT).",
+          "name": "bias_field_mT",
+          "required": false,
+          "unit": "mT"
+        },
+        {
+          "annotation": "str | HysteresisSupervisor | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Supervisor parameter for study.stages.add_hysteresis_sweep (str | HysteresisSupervisor | None).",
+          "name": "supervisor",
           "required": false
         }
       ],
@@ -51892,7 +54214,8 @@
             "llg_overdamped",
             "projected_gradient_bb",
             "nonlinear_cg",
-            "tangent_plane_implicit"
+            "tangent_plane_implicit",
+            "tangent_newton"
           ],
           "choices_ref": "SUPPORTED_RELAXATION_ALGORITHMS",
           "control": "select",
@@ -53071,6 +55394,134 @@
         "build_fn"
       ]
     },
+    "study.sweep": {
+      "aliases": [
+        "StudyBuilder.sweep"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.sweep",
+      "name": "sweep",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Human-readable name identifying this entity, object, or stage.",
+          "name": "name",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[SweepAxis]",
+          "control": "expression",
+          "kind": "keyword_only",
+          "meaning": "Axes parameter for study.sweep (Sequence[SweepAxis]).",
+          "name": "axes",
+          "required": true,
+          "unit": "1"
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "product",
+          "default_repr": "'product'",
+          "kind": "keyword_only",
+          "meaning": "Combinator parameter for study.sweep (str).",
+          "name": "combinator",
+          "required": false
+        },
+        {
+          "annotation": "str | SweepStatePolicy",
+          "control": "expression",
+          "default": "independent",
+          "default_repr": "'independent'",
+          "kind": "keyword_only",
+          "meaning": "State policy parameter for study.sweep (str | SweepStatePolicy).",
+          "name": "state_policy",
+          "required": false
+        },
+        {
+          "annotation": "FieldRetention | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Field retention parameter for study.sweep (FieldRetention | None).",
+          "name": "field_retention",
+          "required": false
+        },
+        {
+          "annotation": "AdaptiveBisectionPolicy | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Adaptive bisection parameter for study.sweep (AdaptiveBisectionPolicy | None).",
+          "name": "adaptive_bisection",
+          "required": false
+        },
+        {
+          "annotation": "SweepComputeRouting | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Compute routing parameter for study.sweep (SweepComputeRouting | None).",
+          "name": "compute_routing",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Label parameter for study.sweep (str | None).",
+          "name": "label",
+          "required": false
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "keyword_only",
+          "meaning": "Enable or disable this feature or stage.",
+          "name": "enabled",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Notes parameter for study.sweep (str | None).",
+          "name": "notes",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default": "script_imported",
+          "default_repr": "'script_imported'",
+          "kind": "keyword_only",
+          "meaning": "Source entity, surface, or equilibrium source.",
+          "name": "source",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Invalidation scope parameter for study.sweep (str | None).",
+          "name": "invalidation_scope",
+          "required": false
+        }
+      ],
+      "summary": "Declare a structured parametric study loop (``study_pipeline.v3``).",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.tableadd": {
       "aliases": [
         "StudyBuilder.tableadd"
@@ -53737,7 +56188,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1990",
+      "description": "Enum choices from fullmag/model/problem.py:2236",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -53793,7 +56244,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2184",
+      "description": "Enum choices from fullmag/model/problem.py:2430",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -53823,7 +56274,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1984",
+      "description": "Enum choices from fullmag/model/problem.py:2230",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -53837,7 +56288,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1997",
+      "description": "Enum choices from fullmag/model/problem.py:2243",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -53849,7 +56300,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:283",
+      "description": "Promoted choices from fullmag/world.py:318",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -53865,7 +56316,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:2002",
+      "description": "Enum choices from fullmag/model/problem.py:2248",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -53893,7 +56344,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:280",
+      "description": "Promoted choices from fullmag/world.py:315",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -53905,7 +56356,7 @@
       ]
     },
     "MESH_SIZE_CALIBRATIONS": {
-      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:512",
+      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:531",
       "id": "MESH_SIZE_CALIBRATIONS",
       "labels": {
         "general_physics": "General Physics",
@@ -53925,7 +56376,7 @@
       ]
     },
     "MESH_SIZE_PRESETS": {
-      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:520",
+      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:539",
       "id": "MESH_SIZE_PRESETS",
       "labels": {
         "coarse": "Coarse",
@@ -53971,7 +56422,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_FORMATS": {
-      "description": "Promoted choices from fullmag/model/study.py:500",
+      "description": "Promoted choices from fullmag/model/study.py:540",
       "id": "SUPPORTED_AUTOSAVE_FORMATS",
       "labels": {
         "hdf5": "HDF5 Archive",
@@ -53985,7 +56436,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:499",
+      "description": "Promoted choices from fullmag/model/study.py:539",
       "id": "SUPPORTED_AUTOSAVE_LAYOUTS",
       "labels": {
         "continuous": "Continuous Timeline",
@@ -53994,6 +56445,30 @@
       "values": [
         "continuous",
         "separate"
+      ]
+    },
+    "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES": {
+      "description": "Promoted choices from fullmag/model/study.py:3838",
+      "id": "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES",
+      "labels": {
+        "per_variant": "Per Variant",
+        "shared_envelope": "Shared Envelope"
+      },
+      "values": [
+        "per_variant",
+        "shared_envelope"
+      ]
+    },
+    "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES": {
+      "description": "Promoted choices from fullmag/model/study.py:3837",
+      "id": "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES",
+      "labels": {
+        "physics_and_probe": "Physics And Probe",
+        "physics_only": "Physics Only"
+      },
+      "values": [
+        "physics_and_probe",
+        "physics_only"
       ]
     },
     "SUPPORTED_COLOR_MODES": {
@@ -54075,7 +56550,7 @@
       ]
     },
     "SUPPORTED_EIGEN_DAMPING_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:60",
+      "description": "Promoted choices from fullmag/model/study.py:62",
       "id": "SUPPORTED_EIGEN_DAMPING_POLICIES",
       "labels": {
         "ignore": "Ignore Damping (Conservative)",
@@ -54087,7 +56562,7 @@
       ]
     },
     "SUPPORTED_EIGEN_NORMALIZATIONS": {
-      "description": "Promoted choices from fullmag/model/study.py:59",
+      "description": "Promoted choices from fullmag/model/study.py:61",
       "id": "SUPPORTED_EIGEN_NORMALIZATIONS",
       "labels": {
         "unit_l2": "Unit L2 Norm",
@@ -54099,7 +56574,7 @@
       ]
     },
     "SUPPORTED_EIGEN_OPERATORS": {
-      "description": "Promoted choices from fullmag/model/study.py:56",
+      "description": "Promoted choices from fullmag/model/study.py:58",
       "id": "SUPPORTED_EIGEN_OPERATORS",
       "labels": {
         "full_2x2": "Full 2x2 Linearized Operator",
@@ -54111,7 +56586,7 @@
       ]
     },
     "SUPPORTED_EIGEN_TARGETS": {
-      "description": "Promoted choices from fullmag/model/study.py:57",
+      "description": "Promoted choices from fullmag/model/study.py:59",
       "id": "SUPPORTED_EIGEN_TARGETS",
       "labels": {
         "frequency_window": "Frequency Window",
@@ -54125,7 +56600,7 @@
       ]
     },
     "SUPPORTED_ELASTIC_KINEMATICS": {
-      "description": "Promoted choices from fullmag/model/study.py:72",
+      "description": "Promoted choices from fullmag/model/study.py:74",
       "id": "SUPPORTED_ELASTIC_KINEMATICS",
       "labels": {
         "green_lagrange": "Green Lagrange",
@@ -54137,7 +56612,7 @@
       ]
     },
     "SUPPORTED_EQUILIBRIUM_SOURCES": {
-      "description": "Promoted choices from fullmag/model/study.py:58",
+      "description": "Promoted choices from fullmag/model/study.py:60",
       "id": "SUPPORTED_EQUILIBRIUM_SOURCES",
       "labels": {
         "artifact": "Artifact",
@@ -54151,7 +56626,7 @@
       ]
     },
     "SUPPORTED_FIELD_ORIENTATION_PRESETS": {
-      "description": "Promoted choices from fullmag/model/study.py:385",
+      "description": "Promoted choices from fullmag/model/study.py:425",
       "id": "SUPPORTED_FIELD_ORIENTATION_PRESETS",
       "labels": {
         "in_plane_x": "In-Plane (+x)",
@@ -54167,7 +56642,7 @@
       ]
     },
     "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:200",
+      "description": "Promoted choices from fullmag/model/study.py:202",
       "id": "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES",
       "labels": {
         "include_both": "Include Both",
@@ -54181,10 +56656,14 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS": {
-      "description": "Promoted choices from fullmag/model/study.py:247",
+      "description": "Promoted choices from fullmag/model/study.py:250",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
       "labels": {
         "auto": "Auto (recommended)",
+        "bernstein_poisson": "Bernstein P2/P1 + Poisson (FEM CPU)",
+        "bernstein_poisson_fp32": "Bernstein + Poisson FP32 factorization (FEM CPU, oneMKL)",
+        "bernstein_poisson_ras": "Bernstein + Poisson RAS (FEM CPU, oneMKL)",
+        "bernstein_two_level": "Bernstein P2/P1 (FEM CPU)",
         "block_jacobi": "Block Jacobi",
         "demag_coarse": "Demag Coarse-Grid",
         "graph_demag_coarse": "Graph Demag Coarse-Grid",
@@ -54192,6 +56671,10 @@
       },
       "values": [
         "auto",
+        "bernstein_poisson",
+        "bernstein_poisson_fp32",
+        "bernstein_poisson_ras",
+        "bernstein_two_level",
         "block_jacobi",
         "demag_coarse",
         "graph_demag_coarse",
@@ -54199,7 +56682,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS": {
-      "description": "Promoted choices from fullmag/model/study.py:235",
+      "description": "Promoted choices from fullmag/model/study.py:237",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -54209,6 +56692,7 @@
         "gpu_device_krylov": "GPU Device Krylov",
         "gpu_operator_host_krylov": "GPU Operator + Host Krylov",
         "gpu_sparse_direct": "GPU Sparse Direct (cuDSS)",
+        "lagrange_direct_fp32": "Lagrange FP32 with FP64 refinement",
         "modal_reduced": "Modal Reduced-Order",
         "schur_reduced": "Schur Reduced"
       },
@@ -54220,12 +56704,31 @@
         "gpu_device_krylov",
         "gpu_operator_host_krylov",
         "gpu_sparse_direct",
+        "lagrange_direct_fp32",
         "modal_reduced",
         "schur_reduced"
       ]
     },
+    "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS": {
+      "description": "Promoted choices from fullmag/model/study.py:3950",
+      "id": "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS",
+      "labels": {
+        "cone": "Cone",
+        "cone_around_axis": "Cone Around Axis",
+        "in_plane": "In Plane",
+        "uniform_3d": "Uniform 3d",
+        "uniform_in_plane": "Uniform In Plane"
+      },
+      "values": [
+        "cone",
+        "cone_around_axis",
+        "uniform_3d",
+        "in_plane",
+        "uniform_in_plane"
+      ]
+    },
     "SUPPORTED_HYSTERESIS_BRANCH_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:403",
+      "description": "Promoted choices from fullmag/model/study.py:443",
       "id": "SUPPORTED_HYSTERESIS_BRANCH_MODES",
       "labels": {
         "major_loop": "Major Hysteresis Loop",
@@ -54241,7 +56744,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS": {
-      "description": "Promoted choices from fullmag/model/study.py:396",
+      "description": "Promoted choices from fullmag/model/study.py:436",
       "id": "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS",
       "labels": {
         "as_authored": "As Authored",
@@ -54259,7 +56762,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES": {
-      "description": "Promoted choices from fullmag/model/study.py:391",
+      "description": "Promoted choices from fullmag/model/study.py:431",
       "id": "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES",
       "labels": {
         "easy_axis": "Easy Axis",
@@ -54273,7 +56776,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:409",
+      "description": "Promoted choices from fullmag/model/study.py:449",
       "id": "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES",
       "labels": {
         "branch_only": "Branch Only",
@@ -54287,7 +56790,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION": {
-      "description": "Promoted choices from fullmag/model/study.py:414",
+      "description": "Promoted choices from fullmag/model/study.py:454",
       "id": "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION",
       "labels": {
         "every_n": "Every N",
@@ -54302,6 +56805,24 @@
         "key_events",
         "none",
         "selected"
+      ]
+    },
+    "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES": {
+      "description": "Promoted choices from fullmag/model/study.py:3936",
+      "id": "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES",
+      "labels": {
+        "auto": "Auto (recommended)",
+        "conservative": "Conservative",
+        "custom": "Custom",
+        "off": "Off",
+        "pbc_realistic": "PBC Realistic"
+      },
+      "values": [
+        "off",
+        "conservative",
+        "auto",
+        "pbc_realistic",
+        "custom"
       ]
     },
     "SUPPORTED_INTEGRATORS": {
@@ -54371,7 +56892,7 @@
       ]
     },
     "SUPPORTED_MAGNETOSTATIC_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:197",
+      "description": "Promoted choices from fullmag/model/study.py:199",
       "id": "SUPPORTED_MAGNETOSTATIC_BCS",
       "labels": {
         "floquet_airbox": "Floquet-Bloch Airbox",
@@ -54387,7 +56908,7 @@
       ]
     },
     "SUPPORTED_MECHANICAL_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:73",
+      "description": "Promoted choices from fullmag/model/study.py:75",
       "id": "SUPPORTED_MECHANICAL_LAYOUTS",
       "labels": {
         "lebedev_4grid": "Lebedev 4grid"
@@ -54397,7 +56918,7 @@
       ]
     },
     "SUPPORTED_MECHANICAL_SCHEMES": {
-      "description": "Promoted choices from fullmag/model/study.py:64",
+      "description": "Promoted choices from fullmag/model/study.py:66",
       "id": "SUPPORTED_MECHANICAL_SCHEMES",
       "labels": {
         "auto": "Auto (recommended)",
@@ -54417,7 +56938,7 @@
       ]
     },
     "SUPPORTED_MECHANICAL_SOLVERS": {
-      "description": "Promoted choices from fullmag/model/study.py:63",
+      "description": "Promoted choices from fullmag/model/study.py:65",
       "id": "SUPPORTED_MECHANICAL_SOLVERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -54431,7 +56952,7 @@
       ]
     },
     "SUPPORTED_MODAL_STORAGE_PROFILES": {
-      "description": "Promoted choices from fullmag/model/outputs.py:743",
+      "description": "Promoted choices from fullmag/model/outputs.py:741",
       "id": "SUPPORTED_MODAL_STORAGE_PROFILES",
       "labels": {
         "qualification": "Qualification",
@@ -54444,24 +56965,40 @@
         "qualification"
       ]
     },
+    "SUPPORTED_NUCLEATION_SPOT_PARAMETERS": {
+      "description": "Promoted choices from fullmag/model/study.py:3957",
+      "id": "SUPPORTED_NUCLEATION_SPOT_PARAMETERS",
+      "labels": {
+        "auto": "Auto (recommended)",
+        "ku1": "Ku1",
+        "ms": "Ms"
+      },
+      "values": [
+        "auto",
+        "ku1",
+        "ms"
+      ]
+    },
     "SUPPORTED_RELAXATION_ALGORITHMS": {
-      "description": "Promoted choices from fullmag/model/study.py:40",
+      "description": "Promoted choices from fullmag/model/study.py:41",
       "id": "SUPPORTED_RELAXATION_ALGORITHMS",
       "labels": {
         "llg_overdamped": "LLG Overdamped Dynamics",
         "nonlinear_cg": "Nonlinear Conjugate Gradient",
         "projected_gradient_bb": "Projected Gradient (Barzilai-Borwein)",
+        "tangent_newton": "Tangent Newton",
         "tangent_plane_implicit": "Tangent-Plane Implicit"
       },
       "values": [
         "llg_overdamped",
         "nonlinear_cg",
         "projected_gradient_bb",
+        "tangent_newton",
         "tangent_plane_implicit"
       ]
     },
     "SUPPORTED_RELAX_MECHANICS": {
-      "description": "Promoted choices from fullmag/model/study.py:61",
+      "description": "Promoted choices from fullmag/model/study.py:63",
       "id": "SUPPORTED_RELAX_MECHANICS",
       "labels": {
         "none": "None",
@@ -54475,7 +57012,7 @@
       ]
     },
     "SUPPORTED_RUN_MECHANICS": {
-      "description": "Promoted choices from fullmag/model/study.py:62",
+      "description": "Promoted choices from fullmag/model/study.py:64",
       "id": "SUPPORTED_RUN_MECHANICS",
       "labels": {
         "elastodynamics": "Full Elastodynamics",
@@ -54491,7 +57028,7 @@
       ]
     },
     "SUPPORTED_SATURATION_FAILURE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:231",
+      "description": "Promoted choices from fullmag/model/study.py:233",
       "id": "SUPPORTED_SATURATION_FAILURE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -54503,7 +57040,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO": {
-      "description": "Promoted choices from fullmag/model/study.py:207",
+      "description": "Promoted choices from fullmag/model/study.py:209",
       "id": "SUPPORTED_SETTLE_APPLIES_TO",
       "labels": {
         "all_points": "All Points",
@@ -54529,7 +57066,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS": {
-      "description": "Promoted choices from fullmag/model/study.py:218",
+      "description": "Promoted choices from fullmag/model/study.py:220",
       "id": "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS",
       "labels": {
         "all_points": "All Points",
@@ -54559,7 +57096,7 @@
       ]
     },
     "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:201",
+      "description": "Promoted choices from fullmag/model/study.py:203",
       "id": "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -54575,7 +57112,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA": {
-      "description": "Promoted choices from fullmag/model/study.py:222",
+      "description": "Promoted choices from fullmag/model/study.py:224",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA",
       "labels": {
         "energy_delta_below": "Energy Delta Below",
@@ -54595,7 +57132,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS": {
-      "description": "Promoted choices from fullmag/model/study.py:230",
+      "description": "Promoted choices from fullmag/model/study.py:232",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS",
       "labels": {
         "all_of": "All Of",
@@ -54607,7 +57144,7 @@
       ]
     },
     "SUPPORTED_SPIN_WAVE_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:196",
+      "description": "Promoted choices from fullmag/model/study.py:198",
       "id": "SUPPORTED_SPIN_WAVE_BCS",
       "labels": {
         "floquet": "Floquet",
@@ -54624,8 +57161,38 @@
         "surface_anisotropy"
       ]
     },
+    "SUPPORTED_SUPERVISOR_REALISM_POLICIES": {
+      "description": "Promoted choices from fullmag/model/study.py:3944",
+      "id": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
+      "labels": {
+        "advise": "Advise",
+        "off": "Off",
+        "preflight_auto": "Preflight Auto",
+        "restart_auto": "Restart Auto"
+      },
+      "values": [
+        "off",
+        "advise",
+        "preflight_auto",
+        "restart_auto"
+      ]
+    },
+    "SUPPORTED_SUPERVISOR_TOOL_POLICIES": {
+      "description": "Promoted choices from fullmag/model/study.py:3943",
+      "id": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
+      "labels": {
+        "advise": "Advise",
+        "auto": "Auto (recommended)",
+        "off": "Off"
+      },
+      "values": [
+        "off",
+        "advise",
+        "auto"
+      ]
+    },
     "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES": {
-      "description": "Promoted choices from fullmag/model/study.py:439",
+      "description": "Promoted choices from fullmag/model/study.py:479",
       "id": "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES",
       "labels": {
         "dt": "Dt",
@@ -54729,7 +57296,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:271",
+      "description": "Promoted choices from fullmag/world.py:306",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -54751,7 +57318,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:282",
+      "description": "Promoted choices from fullmag/world.py:317",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -54771,7 +57338,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:281",
+      "description": "Promoted choices from fullmag/world.py:316",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -54787,7 +57354,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:270",
+      "description": "Promoted choices from fullmag/world.py:305",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -55092,6 +57659,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "894ff9ba1ab47e5f7138ad416e83248e683d17e0c93f811eed37c966d4b18a94",
+  "schema_sha256": "fc18b10bfc955f27cf2c6cc7b6a9e6e647be73af3a1e8fb70e63bcc11f4e3058",
   "schema_version": "dsl_schema.v1"
 }

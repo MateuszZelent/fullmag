@@ -2,21 +2,19 @@
  * Per-user preferences the status strip shows, read from the workspace
  * database through `GET|PUT /v2/workspace/settings/{key}`.
  *
- * Honesty rules: this build has no telemetry sender and no update channel.
- * `telemetry.enabled` records a choice only, and its text never says data is
- * sent. `update.available` is written by a future updater; until it exists the
- * notice is absent. Nothing here reaches beyond the local backend.
+ * Telemetry records a choice only. The optional update notice belongs to
+ * the workspace backend. Neither setting contacts a remote service.
  */
 
 export const TELEMETRY_SETTING_KEY = "telemetry.enabled";
 export const UPDATE_SETTING_KEY = "update.available";
 
-export const TELEMETRY_OFF_TEXT = "Telemetry off — this build sends no data";
-export const TELEMETRY_ON_TEXT = "Telemetry on — no collector is configured in this build";
+export const TELEMETRY_OFF_TEXT = "Telemetry off — this build sends no usage data";
+export const TELEMETRY_ON_TEXT = "Telemetry on — preference saved, no usage data is sent";
 export const TELEMETRY_UNAVAILABLE_TEXT = "Telemetry setting unavailable";
 
 export const TELEMETRY_EXPLANATION =
-  "Telemetry is a stored preference only. This build has no telemetry sender and no collector, so no usage data leaves this machine whichever way the switch is set. The choice is saved per user in the workspace database so a future build that adds a collector asks nothing new of you. It is off by default.";
+  "Fullmag saves this choice in your workspace. This build collects no usage data. The switch is off by default and does not affect solver statistics or update checks.";
 
 export interface SettingAnswer {
   readonly key: string;
@@ -71,6 +69,5 @@ export type PreferencesState =
   | {
       readonly kind: "ready";
       readonly telemetryEnabled: boolean;
-      readonly update: UpdateNotice | undefined;
     }
   | { readonly kind: "unavailable"; readonly reason: string };

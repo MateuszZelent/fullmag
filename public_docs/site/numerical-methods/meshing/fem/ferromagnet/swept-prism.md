@@ -25,14 +25,14 @@ The strict swept-prism route extrudes a triangular source face into native `pris
 (swept-prism-governing-equations)=
 ## Governing equations
 
-An exact swept-prism magnetic body realizes $N_{\mathrm{planes}} = n + 1$ planar node sheets and exclusively `prism6` volume cells:
+An exact sweep with $n$ element layers has $n+1$ planes of nodes. Every volume cell in the swept body is a six-node prism:
 
 ```{math}
 :label: eq-swept-prism-layer-planes
 N_{\mathrm{planes}}=n+1,\qquad t_c=\mathrm{prism6}\ \text{in the swept body}.
 ```
 
-In `pure_prism_p2` (`transition="pure_prism"`), the shared domain $D = \Omega_m \cup \Omega_{\mathrm{air}}$ is extruded in three consecutive stages (lower graded air slabs, $n = L \ge 1$ uniform film layers alongside lateral air, and upper graded air slabs) from one conforming 2D triangular base mesh with lateral distance-graded target size:
+In `pure_prism_p2` (`transition="pure_prism"`), the shared domain $D = \Omega_m \cup \Omega_{\mathrm{air}}$ is extruded in three consecutive stages (lower graded air slabs, $n = L \ge 1$ uniform film layers alongside lateral air, and upper graded air slabs) from one conforming triangular base mesh. The lateral target size grows with distance from the film, up to the airbox cap:
 
 ```{math}
 :label: eq-swept-prism-lateral-size

@@ -30,7 +30,7 @@ fix the layer count. If you have an existing mesh, see {doc}`imported-mesh`.
 (python-api-meshing-fem-ferromagnet-free-tetrahedral-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-The exchange length gives a starting point for choosing `maximum_element_size`.
+The exchange length gives a starting scale for `maximum_element_size`. It compares exchange stiffness with the magnetostatic energy scale:
 
 $$
 l_{\mathrm{ex}} = \sqrt{\frac{2A}{\mu_0 M_s^2}},
@@ -38,8 +38,7 @@ $$
 
 where $A$ — exchange stiffness ($\mathrm{J\,m^{-1}}$), $M_s$ — saturation
 magnetization ($\mathrm{A\,m^{-1}}$), $\mu_0$ — vacuum permeability
-($\mathrm{H\,m^{-1}}$). For a correct domain-wall description, elements should not
-be significantly larger than $l_{\mathrm{ex}}$.
+($\mathrm{H\,m^{-1}}$). To resolve a domain wall, begin with elements comparable to or smaller than $l_{\mathrm{ex}}$, then check convergence of the quantity of interest.
 
 | Symbol | Meaning | SI unit |
 |---|---|---|

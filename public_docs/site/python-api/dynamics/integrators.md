@@ -12,12 +12,12 @@ owner: fullmag-public-docs
 (python-api-dynamics-integrators-problem-statement)=
 ## 1. Physical problem and overview
 
-`LLG.integrator` (and `study.solver(integrator=...)`) selects the numerical time-integration scheme used to advance the semi-discrete Landau–Lifshitz–Gilbert (LLG) equation across time-evolution and overdamped relaxation stages. Fullmag distinguishes fixed-step-only schemes (`heun`, `rk4`, `abm3`), adaptive-capable schemes (`rk23`, `rk45`, and `coupled_imex_ark2` for coupled transient M3 spin drift-diffusion), and the planner-resolved `"auto"` mode.
+Choose the time integrator with `LLG.integrator` or `study.solver(integrator=...)`. Heun, RK4 and ABM3 use fixed steps. RK23 and RK45 support adaptive steps. The coupled IMEX ARK2 scheme also supports adaptive stepping for transient M3 spin drift-diffusion. The planner selects a supported scheme for `"auto"`.
 
 (python-api-dynamics-integrators-governing-equations)=
 ## 2. Governing equations
 
-For an $S$-stage explicit Runge–Kutta scheme with Butcher tableau $(a_{j\ell}, b_j, \widetilde{b}_j, c_j)$, advancing active spin state $y_n = \{\mathbf{m}_i(t_n)\}_{i \in \mathcal{A}}$ by $\Delta t$ evaluates
+An $S$-stage explicit Runge–Kutta scheme advances the active spin state $y_n=\{\mathbf m_i(t_n)\}_{i\in\mathcal A}$ over a step $\Delta t$. The tableau coefficients $a_{j\ell}$ combine earlier stage derivatives, $c_j$ gives each stage time, and $b_j$ weights the final update. The embedded weights $\widetilde b_j$ provide an error estimate for adaptive schemes. The update is
 
 ```{math}
 :label: eq-python-integrator-rk
@@ -36,6 +36,8 @@ y_{n+1}^{(p)} = \mathcal{N}\!\left(y_n + \frac{\Delta t}{12}\left(23 F_n - 16 F_
 \qquad
 y_{n+1} = \mathcal{N}\!\left(y_n + \frac{\Delta t}{12}\left(5 F(t_{n+1}, y_{n+1}^{(p)}) + 8 F_n - F_{n-1}\right)\right).
 ```
+
+The first line predicts the next state from the three most recent derivatives. The second evaluates the derivative at that prediction and corrects the state. The coefficients assume a constant step size, which is why ABM3 requires a fixed $\Delta t$.
 
 (python-api-dynamics-integrators-symbols-and-si-units)=
 ## 3. Symbols and SI units

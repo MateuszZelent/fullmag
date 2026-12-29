@@ -58,7 +58,8 @@ it("finds partial names without diacritics, multiple words and job IDs", () => {
 });
 
 it("persists only scheduling fields per account and mode and never switches a removed CPU choice to GPU", () => {
-  const settings = { ...defaults(catalog), project: 8, partition: "standard" as const, cpus: 8, memory: 48, time: "07:15:00" };
+  expect(defaults(catalog)).toMatchObject({ cpus: 10, memory: 24 });
+  const settings = { ...defaults(catalog), project: 8, partition: "standard" as const, cpus: 10, memory: 48, time: "07:15:00" };
   const draft = { ...settings, name: "secret", scripts: "secret.py", token: "secret", folder: "secret" };
   expect(savePreferences(3, "remote-controlled", draft)).toBe(true);
   expect(JSON.stringify(localStorage)).not.toContain("secret");
@@ -71,7 +72,8 @@ it("persists only scheduling fields per account and mode and never switches a re
 
 it("discards broken settings and rejects invalid resource limits", () => {
   expect(savePreferences(3, "remote-controlled", { ...defaults(catalog), cpus: 1 })).toBe(false);
-  expect(savePreferences(3, "headless", { ...defaults(catalog), cpus: 1 })).toBe(true);
+  expect(savePreferences(3, "headless", { ...defaults(catalog), cpus: 1 })).toBe(false);
+  expect(savePreferences(3, "remote-controlled", { ...defaults(catalog), memory: 23 })).toBe(false);
   localStorage.setItem(localStorage.key(0)!, "{");
   expect(readPreferences(3, "headless", catalog)).toEqual(defaults(catalog));
   expect(["00:00:00", "01:60:00", "168:00:01", "oops"].some(validTime)).toBe(false);

@@ -324,7 +324,7 @@ fn find_repo_root_from(start: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
-fn packaged_install_root(start: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn packaged_install_root(start: &std::path::Path) -> Option<PathBuf> {
     let bin_dir = start.parent()?;
     if !bin_dir
         .file_name()?

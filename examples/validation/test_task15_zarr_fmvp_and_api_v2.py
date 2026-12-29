@@ -56,6 +56,11 @@ for _p in (
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+if __package__:
+    from ._zarr_rows import zarr_row_bytes
+else:
+    from _zarr_rows import zarr_row_bytes
+
 import fullmag as fm  # noqa: E402
 
 
@@ -481,9 +486,7 @@ def read_zarr_2d_array(array_dir: Path) -> tuple[list[int], list[list[float]]]:
     rows: list[list[float]] = []
     n_samples, width = shape
     for s_idx in range(n_samples):
-        chunk = (array_dir / f"{s_idx}.0").read_bytes()
-        assert len(chunk) == width * 8, (s_idx, len(chunk), width * 8)
-        rows.append(list(struct.unpack(f"<{width}d", chunk)))
+        rows.append(list(struct.unpack(f"<{width}d", zarr_row_bytes(array_dir, s_idx))))
     return shape, rows
 
 

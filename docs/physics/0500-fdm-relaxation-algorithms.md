@@ -223,6 +223,28 @@ The two BB step candidates, clamped to $[\lambda_{\min},\lambda_{\max}]$, are
 \lambda\leftarrow\min\!\left(\max(\lambda_{\mathrm{BB}},\lambda_{\min}),\lambda_{\max}\right).
 ```
 
+For resident FP32 PG-BB the stored chord is paired with the old tangent
+gradient. This excludes the radial error of rounded unit vectors. When the
+absolute objective change is within the existing roundoff budget, also require
+
+```{math}
+:label: eq-fdm-relax-fp32-secant
+
+\Delta E_{\mathrm{lin,chord}}
++\tfrac12\langle\tilde{\boldsymbol{s}}_k,\tilde{\boldsymbol{y}}_k\rangle_E
+\le c_1\Delta E_{\mathrm{lin,chord}} .
+```
+
+This estimates the energy change in joules by integrating a linear change
+in tangent gradient along the step. It is a local approximation for short
+steps on the sphere. The test rejects excessive curvature even if rounded
+energies coincide. The measured objective must still pass the bounded
+Armijo test. Accept the first trial that passes both checks. Do not rank
+unresolved energies. If the proposed step times the maximum gradient is
+below FP32 spacing at unity, start at a nominal maximum spin change of
+$5\times10^{-7}$, subject to the existing step limits. Backtracking can still
+reduce that step. This safeguard changes neither the torque nor its threshold.
+
 The preferred formula alternates every accepted step, starting with BB1. BB1
 requires a finite $\langle\tilde{\boldsymbol{s}},\tilde{\boldsymbol{y}}\rangle_E>0$.
 BB2 additionally requires a finite
@@ -454,13 +476,11 @@ algorithm from one runner entry point.
 
 ### 5.4 FDM CUDA realization
 
-The CUDA lane (`execution_engine="cuda_fdm"`) runs LLG on the native CUDA RK
-pipeline. For PG-BB and NCG it keeps the optimizer state on the host and uses
-the device for field and energy evaluation: each trial uploads the trial
-magnetization and reads the device energy statistics; each accepted step copies
-the device effective field back to compute the tangent gradient. The step-size
-update, PR+ coefficient, transport, and Armijo test are the shared helpers used
-by equations {eq}`eq-fdm-relax-bb-secant` to {eq}`eq-fdm-relax-ncg-initial-step`.
+The CUDA lane (`execution_engine="cuda_fdm"`) uses native CUDA RK for LLG.
+Single-grid PG-BB keeps the accepted spin, trial spin and gradient on the
+GPU. The runner uses scalar reductions to decide the line search and BB step.
+`evaluate_metrics_kernel` in `backends/fdm/gpu/cuda/runtime/single_layer_bb.cu`
+computes the stored chord, transported secant products and maximum torque.
 Single precision applies the bounded $\varepsilon_E$ of `0580`; double precision
 uses $\varepsilon_E=0$. Frozen Spins with a direct minimizer are rejected before
 the loop starts (`frozen_spins_cuda_direct_minimizer_unqualified`), because the
@@ -495,24 +515,30 @@ exposed in `ProblemIR`.
 ### 5.7 Stagnation and degenerate gradients
 
 An exactly zero metric gradient norm is not treated as convergence by itself.
-When the torque criterion is enabled, already satisfied, and no energy criterion
-is configured, the runner refreshes the field and runs the torque confirmation;
-otherwise, or if confirmation fails, the stop is `numerical_stagnation` with
-`converged=false`. A non-finite or negative gradient norm, or an invalid active
-magnetization, is a numerical error.
+When the torque criterion is enabled and already satisfied, the runner refreshes
+the field and runs the torque confirmation; otherwise, or if confirmation fails,
+the stop is `numerical_stagnation` with `converged=false`. An energy criterion
+configured next to the torque criterion does not block this confirmation: the two
+criteria are independent (`0580`, section 3.4), and a state without a
+gradient cannot produce the 50 accepted states an energy plateau needs. A run that
+starts exactly torque-free, such as a saturated film in a hysteresis preparation
+settle, therefore converges with reason `torque` after zero accepted steps. A
+non-finite or negative gradient norm, or an invalid active magnetization, is a
+numerical error.
 
 Na CPU wyczerpanie Armijo może wystąpić już poniżej jawnego progu torque,
 gdy energia nie ma reprezentowalnej ściśle mniejszej wartości. Wtedy PG-BB
 i NCG, AoS oraz SoA, ponownie wyliczają pole ostatniego zaakceptowanego
 stanu i stosują to samo potwierdzenie co przy zerowym gradiencie. Wymagane
-są skończone m/E/H, spełniony próg torque i brak kryterium energii. Do dwóch
-świeżych odczytów pola uzupełnia trzy próbki potwierdzenia; nie są trzema
+są skończone m/E/H i spełniony próg torque; dodatkowe kryterium energii nie
+blokuje potwierdzenia, bo oba kryteria są niezależne (`0580`, sekcja 3.4). Do
+dwóch świeżych odczytów pola uzupełnia trzy próbki potwierdzenia; nie są trzema
 różnymi zaakceptowanymi stanami. Magnetyzacja, energia, liczba kroków,
 ostatni zaakceptowany krok i okno plateau pozostają niezmienione. Liczniki
-pola odzwierciedlają wykonane ewaluacje. Niespełniony próg, błąd świeżego
-potwierdzenia albo obecne kryterium energii zachowują `numerical_stagnation`
-i `converged=false`. Nie akceptujemy odrzuconego kandydata Armijo ani
-nie promujemy błędu numerycznego do zbieżności. Jest to wyjątek CPU;
+pola odzwierciedlają wykonane ewaluacje. Niespełniony próg albo błąd świeżego
+potwierdzenia zachowują `numerical_stagnation` i `converged=false`, więc
+zatrzymanie przy dużym torque nadal nie jest zbieżnością. Nie akceptujemy
+odrzuconego kandydata Armijo ani nie promujemy błędu numerycznego do zbieżności. Jest to wyjątek CPU;
 legalność i polityka pozostałych realizacji pozostają jawnie odrębne.
 
 ### 5.8 Observable and artifact refresh on CPU
@@ -794,6 +820,7 @@ backend error; `max_steps` is a budget stop. None of them sets
 | eq-fdm-relax-retraction | `crates/fullmag-runner/src/relaxation/direct_minimizer_reference.rs` | `normalized_direct_spin` |
 | eq-fdm-relax-overdamped-llg | `crates/fullmag-runner/src/relaxation/convergence.rs` | `llg_overdamped_uses_pure_damping` |
 | eq-fdm-relax-armijo-chord | `crates/fullmag-runner/src/relaxation/direct_minimizer_reference.rs` | `fdm_representable_chord_energy_linear_increment_soa` |
+| eq-fdm-relax-fp32-secant | `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `resident_bb_trial_accepted` |
 | eq-fdm-relax-armijo-acceptance | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `projected_gradient_armijo_accepts_with_tolerance` |
 | eq-fdm-relax-pgbb-update, eq-fdm-relax-bb-secant, eq-fdm-relax-bb-steps (CPU) | `crates/fullmag-runner/src/relaxation/direct_minimizer_reference.rs` | `execute_projected_gradient_bb_soa` |
 | eq-fdm-relax-bb-secant, eq-fdm-relax-bb-steps (CUDA) | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `projected_gradient_step_size_update` |
@@ -831,6 +858,7 @@ their status is taken from the existing CI `rust-contracts` job.
 | `projected_gradient_bb_soa_matches_aos_reference_path` | `crates/fullmag-runner/src/relaxation/direct_minimizer_reference.rs` | FDM CPU | SoA and AoS PG-BB kernels agree |
 | `nonlinear_cg_soa_matches_aos_reference_path` | `crates/fullmag-runner/src/relaxation/direct_minimizer_reference.rs` | FDM CPU | SoA and AoS NCG kernels agree |
 | `armijo_uses_representable_retraction_chord` | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | FDM CPU/GPU shared | acceptance uses the stored chord, not the analytic slope |
+| `resident_bb_resolves_roundoff_with_the_gradient_secant` | `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | FDM GPU FP32 | Check descent, curvature and energy bounds near roundoff |
 | `single_precision_armijo_uses_bounded_energy_roundoff_budget` | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | FDM GPU FP32 | bounded $\varepsilon_E$ only in single precision |
 | `cpu_fdm_realization_follows_problem_soa_rejection` | `crates/fullmag-runner/src/relaxation/provenance.rs` | FDM CPU | SoA/AoS realization mapping from the recorded layout |
 | `total_energy_helpers_include_local_conservative_terms` | `crates/fullmag-engine/src/lib.rs` | FDM CPU | direct-minimizer energy matches full observables for anisotropy and magnetoelastic terms |

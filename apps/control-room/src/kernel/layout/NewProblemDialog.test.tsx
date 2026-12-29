@@ -33,6 +33,8 @@ import {
   pendingDomainSetupNavigation,
   pendingDomainSetupNavigationTarget,
 } from "./domainSetupNavigation";
+import { homeView } from "./homeView";
+import { resetLocalViewStateForTests } from "./localViewState";
 import { NewProblemDialog } from "./NewProblemDialog";
 import {
   clearPendingTabSessionReplacement,
@@ -117,6 +119,7 @@ vi.mock("@/shared/ui/Select", () => ({
 
 afterEach(() => {
   vi.restoreAllMocks();
+  resetLocalViewStateForTests();
   clearPendingTabSessionReplacement();
   testMockState.identity = null;
   testMockState.sessions = null;
@@ -129,6 +132,8 @@ describe("NewProblemDialog", () => {
     const { body, dispose } = await mountDialog({ create });
 
     try {
+      expect(findElement(body, (item) => item.tagName === "SUMMARY" && item.textContent === "Output and storage",
+        "Output settings disclosure")).toBeTruthy();
       await act(async () => findRadio(body, "FEM").click());
 
       expect(body.textContent).toContain(
@@ -253,6 +258,23 @@ describe("NewProblemDialog", () => {
       expect(findButton(body, "Create simulation").disabled).toBe(true);
       expect(body.textContent).toContain("CUDA runtime driver not detected.");
       expect(findButton(body, "Switch to Double (f64)")).toBeTruthy();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("keeps the storage fields open as a folder validation error clears", async () => {
+    const { body, dispose } = await mountDialog({ create: vi.fn() });
+    try {
+      const storage = findElement(body, (item) => item.tagName === "DETAILS" &&
+        item.getAttribute("class") === "fm-new-problem__storage", "Storage disclosure");
+      const field = findElement(body, (item) => item.getAttribute("id") === "fm-new-problem-folder", "Project folder");
+      storage.setAttribute("open", "");
+      await act(async () => setInputValue(field, ""));
+      expect(field.getAttribute("aria-invalid")).toBe("true");
+      await act(async () => setInputValue(field, "r"));
+      expect(field.getAttribute("aria-invalid")).toBe("false");
+      expect(storage.hasAttribute("open")).toBe(true);
     } finally {
       await dispose();
     }
@@ -1185,6 +1207,43 @@ describe("NewProblemDialog", () => {
           replace_current: false,
         }),
       );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("closes an open local Home overlay once a new simulation creation is accepted", async () => {
+    const create = vi.fn(async () => createResponse(2, "session-from-home"));
+    homeView.open("home");
+    const { body, dispose } = await mountDialog({ create });
+
+    try {
+      expect(homeView.isOpen()).toBe(true);
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(homeView.isOpen()).toBe(false);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("keeps Home open when simulation creation fails before acknowledgement", async () => {
+    const create = vi.fn(async () => {
+      throw new Error("backend busy");
+    });
+    homeView.open("home");
+    const { body, dispose } = await mountDialog({ create });
+
+    try {
+      expect(homeView.isOpen()).toBe(true);
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(homeView.isOpen()).toBe(true);
+      expect(body.textContent).toContain("backend busy");
     } finally {
       await dispose();
     }

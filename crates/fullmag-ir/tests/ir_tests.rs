@@ -2581,11 +2581,15 @@ fn hysteresis_validation_accepts_field_unit_provenance() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2631,11 +2635,15 @@ fn hysteresis_validation_rejects_invalid_field_unit_provenance() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2699,11 +2707,15 @@ fn hysteresis_validation_rejects_invalid_piecewise_schedule() {
         }),
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2761,11 +2773,15 @@ fn hysteresis_validation_rejects_overlapping_dense_windows_without_priority() {
             },
         ]),
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2808,6 +2824,7 @@ fn hysteresis_validation_accepts_major_with_minor_loops_branch_mode() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 25.0,
             return_mT: -25.0,
@@ -2818,6 +2835,9 @@ fn hysteresis_validation_accepts_major_with_minor_loops_branch_mode() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Field {
                 name: "m".to_string(),
@@ -2866,6 +2886,7 @@ fn hysteresis_validation_accepts_replace_parent_minor_loop_continuation_policy()
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 25.0,
             return_mT: -25.0,
@@ -2876,6 +2897,9 @@ fn hysteresis_validation_accepts_replace_parent_minor_loop_continuation_policy()
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2913,6 +2937,7 @@ fn hysteresis_validation_accepts_minor_loop_intermediate_fields() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 50.0,
             return_mT: -50.0,
@@ -2923,6 +2948,9 @@ fn hysteresis_validation_accepts_minor_loop_intermediate_fields() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2960,6 +2988,7 @@ fn hysteresis_validation_rejects_duplicate_minor_loop_intermediate_boundary() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 50.0,
             return_mT: -50.0,
@@ -2970,6 +2999,9 @@ fn hysteresis_validation_rejects_duplicate_minor_loop_intermediate_boundary() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3013,6 +3045,7 @@ fn hysteresis_validation_rejects_unknown_minor_loop_continuation_policy() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 25.0,
             return_mT: -25.0,
@@ -3023,6 +3056,9 @@ fn hysteresis_validation_rejects_unknown_minor_loop_continuation_policy() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3083,11 +3119,15 @@ fn hysteresis_validation_rejects_run_next_algorithm_without_next_step() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3146,11 +3186,15 @@ fn hysteresis_validation_rejects_run_next_algorithm_tree_without_fallback_branch
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3211,11 +3255,15 @@ fn hysteresis_validation_rejects_retry_with_smaller_dt_without_scale() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3276,11 +3324,15 @@ fn hysteresis_validation_rejects_invalid_settle_step_selection_contract() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3341,11 +3393,15 @@ fn hysteresis_validation_rejects_direct_minimizer_physical_time_budget() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3457,11 +3513,15 @@ fn hysteresis_validation_rejects_dynamics_settle_stop_criteria() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3533,6 +3593,7 @@ fn hysteresis_validation_rejects_invalid_public_contract_values() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 10.0,
             return_mT: 10.0,
@@ -3543,6 +3604,9 @@ fn hysteresis_validation_rejects_invalid_public_contract_values() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3611,11 +3675,15 @@ fn hysteresis_validation_accepts_custom_measurement_axis_vector() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3628,6 +3696,187 @@ fn hysteresis_validation_accepts_custom_measurement_axis_vector() {
 
     ir.validate()
         .expect("custom hysteresis measurement axis vector should validate");
+}
+
+#[test]
+fn hysteresis_bias_field_is_optional_finite_and_round_trips() {
+    let bias_study = |bias_field_mT: Option<[f64; 3]>| StudyIR::Hysteresis {
+        field_min_mT: None,
+        field_max_mT: None,
+        field_step_mT: None,
+        field_values_mT: Some(vec![-99.0, -98.0]),
+        field_unit_provenance: None,
+        direction: Some([0.0, 1.0, 0.0]),
+        orientation: None,
+        measurement_axis: MeasurementAxisIR::Named("field_axis".to_string()),
+        angular_family: None,
+        initial_protocol: "as_authored".to_string(),
+        initial_state_ref: None,
+        saturation: None,
+        branch_mode: "major_loop".to_string(),
+        settle_pipeline: None,
+        storage: None,
+        field_schedule: None,
+        schedule_refinements: None,
+        adaptive_refinement: None,
+        auto_field_schedule: None,
+        minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
+        bias_field_mT,
+        dynamics: None,
+        supervisor: None,
+        sampling: SamplingIR {
+            outputs: vec![OutputIR::Scalar {
+                name: "mz".to_string(),
+                every_seconds: 1.0e-12,
+            }],
+            table_autosave: None,
+            stage_autosave: None,
+        },
+    };
+
+    // Absent bias keeps the serialized study free of the key.
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.study = bias_study(None);
+    ir.validate().expect("hysteresis without bias should validate");
+    let json = serde_json::to_value(&ir.study).expect("serialize study");
+    assert!(json.get("bias_field_mT").is_none());
+
+    // A finite bias validates and round-trips exactly (B_z = 1 nT = 1e-6 mT).
+    ir.study = bias_study(Some([0.0, 0.0, 1.0e-6]));
+    ir.validate().expect("finite hysteresis bias should validate");
+    let json = serde_json::to_value(&ir.study).expect("serialize study");
+    assert_eq!(json["bias_field_mT"], serde_json::json!([0.0, 0.0, 1.0e-6]));
+    let back: StudyIR = serde_json::from_value(json).expect("deserialize study");
+    assert_eq!(back, ir.study);
+
+    ir.study = bias_study(Some([0.0, f64::NAN, 0.0]));
+    let errors = ir.validate().expect_err("non-finite bias must fail");
+    assert!(errors
+        .iter()
+        .any(|error| error.contains("hysteresis.bias_field_mT must contain finite values")));
+
+    // Global Cartesian bias is allowed alongside an angular family.
+    let mut with_family = bias_study(Some([0.0, 0.0, 1.0e-6]));
+    if let StudyIR::Hysteresis { angular_family, .. } = &mut with_family {
+        *angular_family = Some(HysteresisAngularFamilyIR {
+            kind: "angular_family".to_string(),
+            family_id: "ip_oop".to_string(),
+            label: "IP/OOP".to_string(),
+            variants: vec![
+                HysteresisAngularVariantIR {
+                    variant_id: "x".to_string(),
+                    label: "X".to_string(),
+                    orientation: FieldOrientationIR::Preset {
+                        preset_name: "in_plane_x".to_string(),
+                    },
+                    measurement_axis: None,
+                },
+                HysteresisAngularVariantIR {
+                    variant_id: "y".to_string(),
+                    label: "Y".to_string(),
+                    orientation: FieldOrientationIR::Preset {
+                        preset_name: "in_plane_y".to_string(),
+                    },
+                    measurement_axis: None,
+                },
+            ],
+        });
+    }
+    ir.study = with_family;
+    ir.validate()
+        .expect("finite global bias with angular_family should validate");
+}
+
+#[test]
+fn hysteresis_dynamics_round_trips_validates_and_rejects_llb() {
+    let mut ir = ProblemIR::bootstrap_example();
+    let custom_llg = DynamicsIR::Llg {
+        gyromagnetic_ratio: 2.31e5,
+        integrator: "rk4".to_string(),
+        fixed_timestep: Some(2.0e-13),
+        adaptive_timestep: None,
+        field_refresh: None,
+        mechanics: None,
+    };
+    ir.study = StudyIR::Hysteresis {
+        field_min_mT: None,
+        field_max_mT: None,
+        field_step_mT: None,
+        field_values_mT: Some(vec![10.0, 0.0, -10.0]),
+        field_unit_provenance: None,
+        direction: Some([1.0, 0.0, 0.0]),
+        orientation: None,
+        measurement_axis: MeasurementAxisIR::field_axis(),
+        angular_family: None,
+        initial_protocol: "as_authored".to_string(),
+        initial_state_ref: None,
+        saturation: None,
+        branch_mode: "major_loop".to_string(),
+        settle_pipeline: None,
+        storage: None,
+        field_schedule: None,
+        schedule_refinements: None,
+        adaptive_refinement: None,
+        auto_field_schedule: None,
+        minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
+        bias_field_mT: None,
+        dynamics: Some(custom_llg.clone()),
+        supervisor: None,
+        sampling: SamplingIR {
+            outputs: vec![OutputIR::Scalar {
+                name: "mz".to_string(),
+                every_seconds: 1.0e-12,
+            }],
+            table_autosave: None,
+            stage_autosave: None,
+        },
+    };
+    ir.validate().expect("hysteresis with custom LLG dynamics should validate");
+    assert_eq!(ir.study.optional_dynamics(), Some(&custom_llg));
+    let json = serde_json::to_value(&ir.study).expect("serialize hysteresis study");
+    assert_eq!(json["dynamics"]["fixed_timestep"], serde_json::json!(2.0e-13));
+    let decoded: StudyIR = serde_json::from_value(json).expect("deserialize hysteresis study");
+    assert_eq!(decoded, ir.study);
+
+    // v0.4 wire accepts dynamics and electrical hysteresis fields.
+    let mut v04 = serde_json::to_value(ProblemIRV04::bootstrap_example()).unwrap();
+    let mut v04_study = serde_json::to_value(&ir.study).unwrap();
+    v04_study["spatial_representation"] = serde_json::json!({"kind": "full_3d"});
+    v04_study["record_electrical"] = serde_json::json!(false);
+    v04["study"] = v04_study;
+    let decoded_v04: ProblemIRV04 = serde_json::from_value(v04)
+        .expect("v0.4 wire must accept hysteresis dynamics and electrical keys");
+    decoded_v04.validate().expect("v0.4 hysteresis with dynamics must validate");
+
+    // LLB dynamics on hysteresis must fail closed.
+    if let StudyIR::Hysteresis { dynamics, .. } = &mut ir.study {
+        *dynamics = Some(DynamicsIR::Llb {
+            gyromagnetic_ratio: 2.211e5,
+            integrator: "heun".to_string(),
+            fixed_timestep: Some(1.0e-13),
+            adaptive_timestep: None,
+            field_refresh: None,
+            temperature_k: 300.0,
+            spin_s: 0.5,
+            lambda_damp: 0.05,
+            mu_at: None,
+            stochastic: false,
+            thermal_seed: None,
+            m_reg: 1.0e-6,
+        });
+    }
+    let errors = ir.validate().expect_err("hysteresis with LLB dynamics must fail");
+    assert!(errors
+        .iter()
+        .any(|error| error.contains("does not support LLB dynamics")));
 }
 
 #[test]
@@ -3655,11 +3904,15 @@ fn hysteresis_validation_accepts_checkpoint_with_initial_state_ref() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3699,11 +3952,15 @@ fn hysteresis_validation_rejects_checkpoint_without_initial_state_ref() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![],
             table_autosave: None,
@@ -3747,11 +4004,15 @@ fn hysteresis_validation_rejects_zero_custom_measurement_axis_vector() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![],
             table_autosave: None,
@@ -3765,6 +4026,240 @@ fn hysteresis_validation_rejects_zero_custom_measurement_axis_vector() {
     assert!(errors
         .iter()
         .any(|error| error.contains("measurement_axis custom vector must not be zero")));
+}
+
+#[test]
+fn hysteresis_auto_field_schedule_validates_defaults_mixed_and_conflicts() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.study = StudyIR::Hysteresis {
+        field_min_mT: None,
+        field_max_mT: None,
+        field_step_mT: None,
+        field_values_mT: None,
+        field_unit_provenance: None,
+        direction: Some([1.0, 0.0, 0.0]),
+        orientation: None,
+        measurement_axis: MeasurementAxisIR::field_axis(),
+        angular_family: None,
+        initial_protocol: "positive_saturation".to_string(),
+        initial_state_ref: None,
+        saturation: None,
+        branch_mode: "major_loop".to_string(),
+        settle_pipeline: None,
+        storage: None,
+        field_schedule: None,
+        schedule_refinements: None,
+        adaptive_refinement: None,
+        auto_field_schedule: Some(AutoFieldScheduleIR::default()),
+        minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
+        sampling: SamplingIR {
+            outputs: vec![],
+            table_autosave: None,
+            stage_autosave: None,
+        },
+    };
+    ir.validate().expect("default auto_field_schedule should validate");
+    let json = serde_json::to_string(&ir).expect("auto_field_schedule should serialize");
+    let decoded: ProblemIR =
+        serde_json::from_str(&json).expect("auto_field_schedule should round-trip");
+    assert_eq!(decoded.study, ir.study);
+
+    // Mixed mode: explicit bounds + auto_step must validate.
+    let mut mixed = ir.clone();
+    if let StudyIR::Hysteresis {
+        field_min_mT,
+        field_max_mT,
+        auto_field_schedule,
+        ..
+    } = &mut mixed.study
+    {
+        *field_min_mT = Some(-50.0);
+        *field_max_mT = Some(50.0);
+        *auto_field_schedule = Some(AutoFieldScheduleIR {
+            auto_min: false,
+            auto_max: false,
+            auto_step: true,
+            ..AutoFieldScheduleIR::default()
+        });
+    }
+    mixed.validate().expect("mixed explicit bounds + auto_step must validate");
+
+    // Conflict: both numeric field_min_mT and auto_min=true must be rejected.
+    let mut conflict = ir.clone();
+    if let StudyIR::Hysteresis { field_min_mT, .. } = &mut conflict.study {
+        *field_min_mT = Some(-50.0);
+    }
+    let errs = conflict
+        .validate()
+        .expect_err("numeric field_min_mT + auto_min=true must fail");
+    assert!(errs
+        .iter()
+        .any(|e| e.contains("auto_field_schedule.auto_min=true")));
+
+    // Invalid parameters must be rejected.
+    let mut invalid = ir.clone();
+    if let StudyIR::Hysteresis {
+        auto_field_schedule,
+        ..
+    } = &mut invalid.study
+    {
+        *auto_field_schedule = Some(AutoFieldScheduleIR {
+            mode: "bogus".to_string(),
+            margin_factor: 0.5,
+            target_points_per_branch: 2,
+            adaptive_min_step_ratio: 1.5,
+            max_probe_field_mT: Some(-10.0),
+            angular_policy: "bad".to_string(),
+            ..AutoFieldScheduleIR::default()
+        });
+    }
+    let bad_errs = invalid.validate().expect_err("invalid auto_field_schedule must fail");
+    assert!(bad_errs.iter().any(|e| e.contains("auto_field_schedule.mode")));
+    assert!(bad_errs.iter().any(|e| e.contains("margin_factor")));
+    assert!(bad_errs.iter().any(|e| e.contains("target_points_per_branch")));
+    assert!(bad_errs.iter().any(|e| e.contains("adaptive_min_step_ratio")));
+    assert!(bad_errs.iter().any(|e| e.contains("max_probe_field_mT")));
+    assert!(bad_errs.iter().any(|e| e.contains("angular_policy")));
+}
+
+#[test]
+fn hysteresis_supervisor_ir_omits_none_roundtrips_custom_and_validates_contracts() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.study = StudyIR::Hysteresis {
+        field_min_mT: Some(-100.0),
+        field_max_mT: Some(100.0),
+        field_step_mT: Some(10.0),
+        field_values_mT: None,
+        field_unit_provenance: None,
+        direction: Some([1.0, 0.0, 0.0]),
+        orientation: None,
+        measurement_axis: MeasurementAxisIR::field_axis(),
+        angular_family: None,
+        initial_protocol: "positive_saturation".to_string(),
+        initial_state_ref: None,
+        saturation: None,
+        branch_mode: "major_loop".to_string(),
+        settle_pipeline: None,
+        storage: None,
+        field_schedule: None,
+        schedule_refinements: None,
+        adaptive_refinement: None,
+        auto_field_schedule: None,
+        minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
+        sampling: SamplingIR {
+            outputs: vec![],
+            table_autosave: None,
+            stage_autosave: None,
+        },
+    };
+    let baseline_json = serde_json::to_value(&ir.study).expect("serialize hysteresis without supervisor");
+    assert!(
+        baseline_json.get("supervisor").is_none(),
+        "supervisor: None must be omitted from JSON"
+    );
+    ir.validate().expect("hysteresis with supervisor=None must validate");
+
+    // Full custom supervisor payload round-trips and validates cleanly.
+    let custom = HysteresisSupervisorIR {
+        mode: HysteresisSupervisorModeIR::Custom,
+        adaptive_step: Some(AdaptiveFieldStepIR {
+            enable_shrink: true,
+            enable_grow: true,
+            min_step_mT: Some(0.25),
+            max_step_mT: Some(25.0),
+            rollback_depth: 3,
+            preserve_exact_fields_mT: vec![0.0, 10.0],
+            ..Default::default()
+        }),
+        solver_escalation: Some(ToolPolicyIR::Auto),
+        perturbation_probe: Some(SaddleProbeIR::default()),
+        thermal_kick: Some(ThermalKickPolicyIR::default()),
+        isothermal: None,
+        grains_policy: Some(ModelRealismPolicyIR::PreflightAuto),
+        grains_preset: Some(GrainsPresetIR {
+            axis_distribution: "in_plane".to_string(),
+            ..Default::default()
+        }),
+        nucleation_spot_policy: Some(ModelRealismPolicyIR::Advise),
+        nucleation_spot: Some(NucleationSpotIR::default()),
+        budget: Some(SupervisorBudgetIR::default()),
+    };
+    if let StudyIR::Hysteresis { supervisor, .. } = &mut ir.study {
+        *supervisor = Some(custom.clone());
+    }
+    ir.validate().expect("valid custom supervisor must validate");
+    let encoded = serde_json::to_string(&ir).expect("serialize ProblemIR with supervisor");
+    let decoded: ProblemIR = serde_json::from_str(&encoded).expect("deserialize ProblemIR with supervisor");
+    assert_eq!(decoded.study, ir.study);
+
+    // Invalid supervisor parameters fail closed through ProblemIR::validate().
+    if let StudyIR::Hysteresis { supervisor, .. } = &mut ir.study {
+        *supervisor = Some(HysteresisSupervisorIR {
+            mode: HysteresisSupervisorModeIR::Custom,
+            adaptive_step: Some(AdaptiveFieldStepIR {
+                rollback_depth: 0,
+                ..Default::default()
+            }),
+            perturbation_probe: Some(SaddleProbeIR {
+                angle_rad: 2.0,
+                min_energy_drop_rel: 0.0,
+                ..Default::default()
+            }),
+            thermal_kick: Some(ThermalKickPolicyIR {
+                quench_to_zero_K: false,
+                ..Default::default()
+            }),
+            nucleation_spot: Some(NucleationSpotIR {
+                scale: 1.5,
+                position_frac: [-0.1, 0.5, 0.5],
+                ..Default::default()
+            }),
+            budget: Some(SupervisorBudgetIR {
+                max_points_per_branch: 1,
+                max_restarts: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let errs = ir.validate().expect_err("invalid supervisor must fail validation");
+    assert!(errs.iter().any(|e| e.contains("rollback_depth")));
+    assert!(errs.iter().any(|e| e.contains("angle_rad")));
+    assert!(errs.iter().any(|e| e.contains("min_energy_drop_rel")));
+    assert!(errs.iter().any(|e| e.contains("quench_to_zero_K")));
+    assert!(errs.iter().any(|e| e.contains("scale")));
+    assert!(errs.iter().any(|e| e.contains("position_frac")));
+    assert!(errs.iter().any(|e| e.contains("max_points_per_branch")));
+    assert!(errs.iter().any(|e| e.contains("max_restarts")));
+
+    // StudyIRV04::Hysteresis accepts and validates supervisor wire payloads.
+    let v04_study: StudyIRV04 = serde_json::from_value(serde_json::json!({
+        "kind": "hysteresis",
+        "field_min_mT": -100.0,
+        "field_max_mT": 100.0,
+        "field_step_mT": 10.0,
+        "supervisor": { "mode": "pbc_realistic" },
+        "sampling": { "outputs": [] },
+        "spatial_representation": { "kind": "full_3d" }
+    }))
+    .expect("StudyIRV04::Hysteresis with supervisor must deserialize");
+    v04_study
+        .validate()
+        .expect("StudyIRV04::Hysteresis with supervisor must validate");
 }
 
 #[test]
@@ -5592,6 +6087,7 @@ fn frequency_response_round_trips_as_first_class_study() {
         solver_policy: Some(FrequencyResponseSolverPolicyIR {
             method: Some(FrequencyResponseSolverMethodIR::GpuOperatorHostKrylov),
             preconditioner: Some(FrequencyResponsePreconditionerIR::BlockJacobi),
+            preconditioner_workspace_bytes: None,
             rtol: Some(1.0e-2),
             max_iterations: Some(128),
             restart_iterations: Some(32),
@@ -5924,6 +6420,7 @@ fn periodic_constraint_set_accepts_bloch_phase_policy() {
 #[test]
 fn mesh_periodic_pair_validation_allows_shared_boundary_marker_pairs() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "box".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -5961,6 +6458,7 @@ fn mesh_periodic_pair_validation_allows_shared_boundary_marker_pairs() {
 #[test]
 fn mesh_periodic_pair_validation_allows_fragmented_boundary_pairs_with_same_pair_id() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fragmented_periodic_box".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -6062,6 +6560,7 @@ fn mesh_periodic_boundary_pair_accepts_documented_marker_form() {
 #[test]
 fn mesh_periodic_pair_validation_rejects_bad_translation_residual() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "box".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -6104,6 +6603,7 @@ fn mesh_periodic_pair_validation_rejects_bad_translation_residual() {
 #[test]
 fn mesh_periodic_pair_validation_rejects_duplicate_destination_nodes() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "box".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -7507,6 +8007,7 @@ fn preset_texture_backward_compat_params_alias() {
 
 fn mixed_topology_mesh() -> MeshIR {
     MeshIR {
+        quadratic_geometry: None,
         mesh_name: "mixed".into(),
         nodes: vec![
             [0.0, 0.0, 0.0],

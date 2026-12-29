@@ -1,0 +1,104 @@
+name: Public website
+
+on:
+  pull_request:
+    paths:
+      - "website/**"
+      - "CITATION.bib"
+      - ".zenodo.json"
+      - "public_docs/site/**"
+      - "apps/control-room/public/fonts/**"
+      - "apps/desktop/src-tauri/icons/icon.png"
+      - "apps/control-room/public/brand/fullmag-favicon.svg"
+      - "apps/control-room/public/brand/fullmag-logo-vector.svg"
+      - "apps/control-room/public/brand/hybrid-assembly-renderer.mjs"
+      - "apps/control-room/public/favicon.ico"
+      - ".github/workflows/website.yml"
+  push:
+    branches: [master]
+    paths:
+      - "website/**"
+      - "CITATION.bib"
+      - ".zenodo.json"
+      - "public_docs/site/**"
+      - "apps/control-room/public/fonts/**"
+      - "apps/desktop/src-tauri/icons/icon.png"
+      - "apps/control-room/public/brand/fullmag-favicon.svg"
+      - "apps/control-room/public/brand/fullmag-logo-vector.svg"
+      - "apps/control-room/public/brand/hybrid-assembly-renderer.mjs"
+      - "apps/control-room/public/favicon.ico"
+      - ".github/workflows/website.yml"
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy the website after documentation domain migration
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  website:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - name: Validate website and compatibility redirects
+        run: |
+          python -B -m unittest discover -s website/tests -p 'test_*.py' -v
+          node --check website/site/main.js
+          node --check website/site/navigation.js
+          node --check website/site/privacy-preferences.js
+          node --check website/site/intro.mjs
+          node --check website/site/intro-model.mjs
+          node --check apps/control-room/public/brand/hybrid-assembly-renderer.mjs
+          node --check website/site/intro.worker.mjs
+          node --test website/tests/*.test.mjs
+      - name: Package website preview
+        run: python -B website/build.py --output website/dist
+      - name: Test the actual website on desktop and mobile
+        run: |
+          npm ci --prefix website
+          npm exec --prefix website -- playwright install --with-deps chromium --only-shell
+          python -m http.server 4180 --bind 127.0.0.1 --directory website/dist &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          curl --fail --silent --retry 5 --retry-connrefused http://127.0.0.1:4180/ -o /dev/null
+          npm run --prefix website test:browser
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fullmag-website-${{ github.sha }}
+          path: website/dist
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/master'
+    needs: website
+    runs-on: ubuntu-latest
+    environment: public-website
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Confirm the new documentation domain
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --max-time 30 https://docs.fullmag.mzelent.pl/searchindex.js -o /tmp/fullmag-searchindex.js
+          grep -q 'Search.setIndex' /tmp/fullmag-searchindex.js
+          curl --fail --silent --show-error --max-time 30 https://docs.fullmag.mzelent.pl/python-api/index.html -o /tmp/fullmag-python-api.html
+          grep -q 'Python API' /tmp/fullmag-python-api.html
+      - name: Package production website
+        run: python -B website/build.py --docs-base https://docs.fullmag.mzelent.pl
+      - name: Deploy to Cloudflare Workers
+        uses: cloudflare/wrangler-action@v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: "4.176.1"
+          workingDirectory: website
+          command: deploy

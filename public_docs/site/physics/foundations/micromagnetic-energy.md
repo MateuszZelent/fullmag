@@ -13,9 +13,7 @@ source_of_truth: packages/fullmag-py/src/fullmag/model/energy.py and packages/fu
 (foundation-energy-problem-statement)=
 # Micromagnetic energy
 
-Fullmag represents physical contributions as typed energy terms. This page owns the shared
-variational contract and composition rule; interaction-specific equations and parameters
-remain on their canonical owner pages.
+Fullmag represents conservative contributions as energy terms. Their sum determines the magnetic energy and, through its variation, the field that drives magnetization. The interaction pages give the equations and parameters for each term.
 
 (foundation-energy-governing-equations)=
 ## Governing equations
@@ -25,11 +23,15 @@ remain on their canonical owner pages.
 E[\mathbf{m}]=\sum_{k\in\mathcal{K}}E_k[\mathbf{m}].
 ```
 
+The index set $\mathcal{K}$ contains the enabled energy contributions. The total energy is their sum, with each term evaluated for the same magnetization state.
+
 ```{math}
 :label: eq-foundation-energy-variation
 \delta E_k[\mathbf{m};\boldsymbol{\eta}]
 =-\mu_0\int_{\Omega_m}M_s\,\mathbf{H}_k\cdot\boldsymbol{\eta}\,\mathrm{d}V.
 ```
+
+A small change $\boldsymbol{\eta}$ perpendicular to $\mathbf{m}$ changes the energy by the amount shown. This relation defines the field contribution $\mathbf{H}_k$ through its effect on the energy. It also fixes the sign and units used by the equation of motion.
 
 (foundation-energy-symbols-and-si-units)=
 ## Symbols and SI units
@@ -53,9 +55,7 @@ The sum includes only explicitly enabled terms (see
 {numref}`fig-interactions-taxonomy-energy-vs-torque` for the taxonomy across all 12 interactions
 and {numref}`fig-effective-field-and-direct-torque-composition` for how conservative energy
 variation $\delta E_k$ maps to $\mathbf{H}_k$ separately from direct torques
-$\boldsymbol{\tau}_{\mathrm{direct}}$). Each interaction owns its sign, units, discretization,
-and boundary law. FEM and FDM reductions can use different weights and quadrature, so the
-composition equation alone is not a parity claim.
+$\boldsymbol{\tau}_{\mathrm{direct}}$). Each interaction specifies its sign, units, discretization and boundary law. FDM cell weights and FEM quadrature can differ, so agreement of the continuous sums alone cannot establish numerical agreement.
 
 (foundation-energy-python-api)=
 ## Python API

@@ -1133,7 +1133,7 @@ export function evalKalinikosSlavinMatrixBranchesWithEllipticity(
   params: MagnonicsMaterialParams,
   regime?: DispersionRegime,
 ): KalinikosSlavinMatrixBranch[] {
-  const N = Math.max(2, Math.min(8, Math.round(params.matrixModeCount ?? 4)));
+  const N = Math.max(2, Math.min(16, Math.round(params.matrixModeCount ?? 4)));
   const effectiveRegime = regime ?? params.regime ?? "dipolar_saddle";
   const gammaGHzPerT = resolveGammaGHzPerT(params.gamma);
   const Ms = Math.max(1e-3, params.Ms);
@@ -1158,6 +1158,7 @@ export function evalKalinikosSlavinMatrixBranchesWithEllipticity(
   const kz = kzRadPerUm * 1e6;
   const ky = kyRadPerUm * 1e6;
   const k2 = kz * kz + ky * ky;
+  const k2Ex = evalEffectiveExchangeK2(kz, ky, params.fdmCellSizeNm);
   const k = Math.sqrt(k2);
   const kd = k * d_m;
   const cosPhi = k > 1e-12 ? kz / k : 1;
@@ -1165,9 +1166,12 @@ export function evalKalinikosSlavinMatrixBranchesWithEllipticity(
   const cos2Phi = cosPhi * cosPhi;
   const sin2Phi = sinPhi * sinPhi;
   const fDmiShift = evalDmiShiftGHz(kz, ky, Ms, gammaGHzPerT, cosM, params);
+  const isPinned = params.pinningMode === "pinned";
 
   const kappa = new Float64Array(N);
-  for (let n = 0; n < N; n++) kappa[n] = (n * Math.PI) / d_m;
+  for (let n = 0; n < N; n++) {
+    kappa[n] = ((isPinned ? n + 1 : n) * Math.PI) / d_m;
+  }
 
   // Exact k = 0 decoupling shortcut (P = 0, Q = 0 -> exact Smit–Beljers Hessian + exchange PSSWs)
   if (k < 1e-12) {
@@ -1184,37 +1188,60 @@ export function evalKalinikosSlavinMatrixBranchesWithEllipticity(
     return out;
   }
 
-  // Build exact unpinned cosine-basis P_nn' (symmetric) and Q_nn' (skew-symmetric) matrices
+  // Build exact unpinned cosine-basis or totally-pinned sine-basis P_nn' (symmetric) and Q_nn' (skew-symmetric) matrices
   const P: Float64Array[] = Array.from({ length: N }, () => new Float64Array(N));
   const Q: Float64Array[] = Array.from({ length: N }, () => new Float64Array(N));
 
-  for (let n = 0; n < N; n++) {
-    const cn = n === 0 ? 1 : Math.SQRT2;
-    const kn = kappa[n]!;
-    for (let m = 0; m < N; m++) {
-      const cm = m === 0 ? 1 : Math.SQRT2;
-      const km = kappa[m]!;
-      const signN = n % 2 === 0 ? 1 : -1;
-      if (n === m) {
-        if (n === 0) {
-          P[n]![m] = kd < 1e-5 ? 0.5 * kd : 1 - (1 - Math.exp(-kd)) / kd;
-        } else {
-          const frac = k2 / Math.max(1e-30, k2 + kn * kn);
-          const surf = kd < 1e-5 ? 0 : ((2 * frac) / kd) * (1 - signN * Math.exp(-kd));
-          P[n]![m] = Math.max(0, Math.min(1, frac * (1 - surf)));
-        }
-      } else if ((n + m) % 2 === 0) {
-        if (kd >= 1e-5) {
-          const fn = k2 / Math.max(1e-30, k2 + kn * kn);
-          const fm = k2 / Math.max(1e-30, k2 + km * km);
-          P[n]![m] = -fn * fm * ((cn * cm) / kd) * (1 - signN * Math.exp(-kd));
-        }
-      } else if (kd >= 1e-7) {
-        const kn2 = kn * kn;
+  if (isPinned) {
+    for (let n = 0; n < N; n++) {
+      const p = n + 1;
+      const kn = kappa[n]!;
+      const kn2 = kn * kn;
+      const signP = p % 2 === 0 ? 1 : -1;
+      for (let m = 0; m < N; m++) {
+        const km = kappa[m]!;
         const km2 = km * km;
-        const t1 = (2 * k * kn2) / (d_m * (k2 + kn2) * (kn2 - km2));
-        const t2 = (k * k2 * (1 + signN * Math.exp(-kd))) / (d_m * (k2 + kn2) * (k2 + km2));
-        Q[n]![m] = cn * cm * (t1 - t2);
+        const denom = d_m * (k2 + kn2) * (k2 + km2);
+        if ((n + m) % 2 === 0) {
+          const diag = n === m ? k2 / Math.max(1e-30, k2 + kn2) : 0;
+          const surf =
+            kd < 1e-9 ? 0 : ((2 * k * kn * km) / Math.max(1e-30, denom)) * (1 - signP * Math.exp(-kd));
+          P[n]![m] = n === m ? Math.max(0, Math.min(1, diag + surf)) : surf;
+        } else if (kd >= 1e-9) {
+          const pref = (2 * k * kn * km) / Math.max(1e-30, denom);
+          Q[n]![m] = pref * ((2 * k2 + kn2 + km2) / (kn2 - km2) + signP * Math.exp(-kd));
+        }
+      }
+    }
+  } else {
+    for (let n = 0; n < N; n++) {
+      const cn = n === 0 ? 1 : Math.SQRT2;
+      const kn = kappa[n]!;
+      for (let m = 0; m < N; m++) {
+        const cm = m === 0 ? 1 : Math.SQRT2;
+        const km = kappa[m]!;
+        const signN = n % 2 === 0 ? 1 : -1;
+        if (n === m) {
+          if (n === 0) {
+            P[n]![m] = kd < 1e-5 ? 0.5 * kd : 1 - (1 - Math.exp(-kd)) / kd;
+          } else {
+            const frac = k2 / Math.max(1e-30, k2 + kn * kn);
+            const surf = kd < 1e-5 ? 0 : ((2 * frac) / kd) * (1 - signN * Math.exp(-kd));
+            P[n]![m] = Math.max(0, Math.min(1, frac * (1 - surf)));
+          }
+        } else if ((n + m) % 2 === 0) {
+          if (kd >= 1e-5) {
+            const fn = k2 / Math.max(1e-30, k2 + kn * kn);
+            const fm = k2 / Math.max(1e-30, k2 + km * km);
+            P[n]![m] = -fn * fm * ((cn * cm) / kd) * (1 - signN * Math.exp(-kd));
+          }
+        } else if (kd >= 1e-7) {
+          const kn2 = kn * kn;
+          const km2 = km * km;
+          const t1 = (2 * k * kn2) / (d_m * (k2 + kn2) * (kn2 - km2));
+          const t2 = (k * k2 * (1 + signN * Math.exp(-kd))) / (d_m * (k2 + kn2) * (k2 + km2));
+          Q[n]![m] = cn * cm * (t1 - t2);
+        }
       }
     }
   }
@@ -1227,7 +1254,7 @@ export function evalKalinikosSlavinMatrixBranchesWithEllipticity(
     const H: Float64Array[] = Array.from({ length: dim }, () => new Float64Array(dim));
     for (let n = 0; n < N; n++) {
       const kn = kappa[n]!;
-      const ex = wM * alphaEx * (k2 + kn * kn);
+      const ex = wM * alphaEx * (k2Ex + kn * kn);
       for (let m = 0; m < N; m++) {
         const diag = n === m ? 1 : 0;
         const pnm = P[n]![m]!;
@@ -1255,7 +1282,7 @@ export function evalKalinikosSlavinMatrixBranchesWithEllipticity(
 
     for (let n = 0; n < N; n++) {
       const kn = kappa[n]!;
-      const ex = wM * alphaEx * (k2 + kn * kn);
+      const ex = wM * alphaEx * (k2Ex + kn * kn);
       for (let m = 0; m < N; m++) {
         const diag = n === m ? 1 : 0;
         const pnm = P[n]![m]!;
@@ -1507,7 +1534,7 @@ export function evalSafBilayerBranchesGHz(
   const kz = kzRadPerUm * 1e6;
   const ky = kyRadPerUm * 1e6;
   const k = Math.hypot(kz, ky);
-  const k2 = k * k;
+  const k2Ex = evalEffectiveExchangeK2(kz, ky, params.fdmCellSizeNm);
   const phiK = Math.atan2(ky, kz);
   const sin1 = k > 1e-12 ? Math.sin(phiK - phi1) : 0;
   const sin2 = k > 1e-12 ? Math.sin(phiK - phi2) : 0;
@@ -1539,13 +1566,13 @@ export function evalSafBilayerBranchesGHz(
   const wM2 = gamma * MU0 * Ms2;
 
   const Om1x =
-    gamma * (H0 * Math.cos(phi1) + Bk1 * Math.cos(phi1) * Math.cos(phi1) + BiecX1 + ((2 * A1) / Ms1) * k2);
+    gamma * (H0 * Math.cos(phi1) + Bk1 * Math.cos(phi1) * Math.cos(phi1) + BiecX1 + ((2 * A1) / Ms1) * k2Ex);
   const Om2x =
-    gamma * (H0 * Math.cos(phi2) + Bk2 * Math.cos(phi2) * Math.cos(phi2) + BiecX2 + ((2 * A2) / Ms2) * k2);
+    gamma * (H0 * Math.cos(phi2) + Bk2 * Math.cos(phi2) * Math.cos(phi2) + BiecX2 + ((2 * A2) / Ms2) * k2Ex);
   const Om1y =
-    gamma * (H0 * Math.cos(phi1) + Bk1 * Math.cos(2 * phi1) + BiecY1 + ((2 * A1) / Ms1) * k2);
+    gamma * (H0 * Math.cos(phi1) + Bk1 * Math.cos(2 * phi1) + BiecY1 + ((2 * A1) / Ms1) * k2Ex);
   const Om2y =
-    gamma * (H0 * Math.cos(phi2) + Bk2 * Math.cos(2 * phi2) + BiecY2 + ((2 * A2) / Ms2) * k2);
+    gamma * (H0 * Math.cos(phi2) + Bk2 * Math.cos(2 * phi2) + BiecY2 + ((2 * A2) / Ms2) * k2Ex);
 
   const wExXX = (-gamma * (J1 + 2 * J2 * cosD)) / sNorm;
   const wExYY = (-gamma * (J1 * cosD + 2 * J2 * cos2D)) / sNorm;

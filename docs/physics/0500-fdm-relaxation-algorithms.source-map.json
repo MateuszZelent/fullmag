@@ -156,6 +156,11 @@
       ]
     },
     {
+      "id": "eq-fdm-relax-fp32-secant",
+      "symbols": ["Delta_E_lin_chord", "s_tilde", "y_tilde", "energy_metric", "c_1"],
+      "sources": ["resident_bb_trial_accepted", "resident_bb_metrics"]
+    },
+    {
       "id": "eq-fdm-relax-bb-steps",
       "symbols": [
         "lambda",
@@ -633,6 +638,24 @@
       "responsibility": "Armijo acceptance",
       "lane": "FDM CPU/GPU",
       "tests": "single_precision_armijo_uses_bounded_energy_roundoff_budget",
+      "evidence_status": "source-test"
+    },
+    {
+      "id": "resident_bb_trial_accepted",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs",
+      "symbol": "resident_bb_trial_accepted",
+      "responsibility": "Check the directional energy estimate inside the FP32 energy budget",
+      "lane": "FDM GPU",
+      "tests": "resident_bb_resolves_roundoff_with_the_gradient_secant",
+      "evidence_status": "source-test"
+    },
+    {
+      "id": "resident_bb_metrics",
+      "path": "backends/fdm/gpu/cuda/runtime/single_layer_bb.cu",
+      "symbol": "evaluate_metrics_kernel",
+      "responsibility": "Reduce the rounded chord and transported secant products",
+      "lane": "FDM GPU",
+      "tests": "resident_bb_resolves_roundoff_with_the_gradient_secant",
       "evidence_status": "source-test"
     },
     {

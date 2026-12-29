@@ -4,7 +4,10 @@
  * folds the same menus into submenus on narrower ones.
  */
 async function resolveAppMenuTrigger(page, name, timeout) {
-  const bar = page.getByRole("button", { name, exact: true });
+  const menubar = page.getByRole("menubar", { name: "Application menu" });
+  const bar = menubar
+    .getByRole("menuitem", { name, exact: true })
+    .or(menubar.getByRole("button", { name, exact: true }));
   const compact = page.getByRole("button", { name: "Main menu", exact: true });
   const deadline = Date.now() + timeout;
   for (;;) {

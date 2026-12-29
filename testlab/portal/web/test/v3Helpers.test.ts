@@ -200,11 +200,13 @@ describe("v3Helpers", () => {
   it("reopens body-only presets without adding Poisson or Fredkin-Koehler lanes", () => {
     const catalog = readFileSync(new URL("../../../catalog/repo-suites.json", import.meta.url), "utf8");
     for (const id of ["anisenergy-parity-convergence", "regional-exchange-spatial-convergence"]) {
-      const { variants, criteria } = readWizardPreset(catalog, id);
+      const { variants, criteria, fixedAssertions } = readWizardPreset(catalog, id);
       assert.equal(variants.some(usesFemAirbox), false);
       const rules = buildAssertionsFromWizardCriteria(criteria, "run_study", ["solver_ok"]);
-      assert.deepEqual(rules.map(r => [r.actual.field, r.atol, r.rtol, r.unit]),
-        id.startsWith("regional") ? [["norm_error", 1e-10, 0, "1"]] : [["energy_ratio_R", 1e-6, 0, "1"]]);
+      // A study made from a preset keeps every limit of the catalog study.
+      const entry = JSON.parse(catalog).scenarios.find((s: { scenario_id: string }) => s.scenario_id === id);
+      const limits = (r: any) => [r.kind, r.actual?.field ?? r.metric, r.atol, r.rtol, r.unit, r.norm, r.apply_on_sweep];
+      assert.deepEqual([...rules, ...fixedAssertions].map(limits), entry.assertions.slice(1).map(limits));
       const restored = mergeStudyVariantsWithDefaults(variants);
       assert.equal(restored.some(usesFemAirbox), false);
       const fem = restored.filter(v => v.spec.discretization === "fem");

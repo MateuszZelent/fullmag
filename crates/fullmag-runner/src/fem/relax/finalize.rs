@@ -371,6 +371,7 @@ fn max_scalar_amplitude(values: &[f64]) -> f64 {
 }
 
 fn certify_native_linearization_recompute(
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     accepted: &NativeEquilibriumEvaluation,
     recomputed: &NativeEquilibriumEvaluation,
@@ -530,8 +531,10 @@ fn certify_native_linearization_recompute(
         });
     }
 
-    let mesh = crate::types::FemMeshPayload::from(plan);
-    let mesh_topology_sha256 = crate::types::fem_mesh_topology_fingerprint(&mesh);
+    let mesh_topology_sha256 =
+        crate::fem::eigen_equilibrium_contract::certified_source_mesh_topology_sha256(
+            source_plan, plan,
+        )?;
     let identity =
         crate::fem::equilibrium_identity::EquilibriumIdentitySignaturesV1::from_relax_plan(plan)?;
     let (schema_version, recompute_provider) = if has_mtj_surface {
@@ -577,9 +580,30 @@ fn certify_native_linearization_recompute(
     Ok(certificate)
 }
 
+/// Bind a nonmodal endpoint to the accepted scalar row used by the artifact writer.
+pub(crate) fn certification_unavailable_artifact(
+    reason: Option<&str>,
+    endpoint: &StepStats,
+) -> Result<AuxiliaryArtifact, RunError> {
+    Ok(AuxiliaryArtifact {
+        relative_path: "equilibrium/certification_unavailable.v1.json".into(),
+        bytes: serde_json::to_vec(&serde_json::json!({
+            "schema_version": "fullmag.fem_equilibrium_certification_unavailable.v1",
+            "reason": reason,
+            "accepted_step": endpoint.step,
+            "time_seconds": endpoint.time,
+            "state_role": "time_domain_observation_only",
+        }))
+        .map_err(|error| RunError {
+            message: format!("encode FEM certification availability: {error}"),
+        })?,
+    })
+}
+
 pub(crate) fn finalize_native_fem_relaxation(
     backend: &mut NativeFemBackend,
     engine: FemEngine,
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     fem_mesh_generation_id: &Option<String>,
     node_count: usize,
@@ -593,6 +617,7 @@ pub(crate) fn finalize_native_fem_relaxation(
     finalize_native_fem_relaxation_with_vortex(
         backend,
         engine,
+        source_plan,
         plan,
         fem_mesh_generation_id,
         node_count,
@@ -611,6 +636,43 @@ pub(crate) fn finalize_native_fem_relaxation(
 pub(crate) fn finalize_native_fem_relaxation_with_vortex(
     backend: &mut NativeFemBackend,
     engine: FemEngine,
+    source_plan: &FemPlanIR,
+    plan: &FemPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    node_count: usize,
+    initial_magnetization: Vec<[f64; 3]>,
+    field_schedules: Vec<OutputSchedule>,
+    live: Option<&mut LiveStepConsumer<'_>>,
+    artifacts: ArtifactRecorder,
+    steps: Vec<StepStats>,
+    finalization: NativeFemRelaxationFinalization,
+    vortex_terminal: Option<&crate::native_fem::mtj_transport::NativeFemVortexTrackerContext>,
+    vortex_during_run: bool,
+) -> Result<ExecutedRun, RunError> {
+    finalize_native_fem_relaxation_with_vortex_and_options(
+        backend,
+        engine,
+        source_plan,
+        plan,
+        fem_mesh_generation_id,
+        node_count,
+        initial_magnetization,
+        field_schedules,
+        live,
+        artifacts,
+        steps,
+        finalization,
+        vortex_terminal,
+        vortex_during_run,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
+    backend: &mut NativeFemBackend,
+    engine: FemEngine,
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     fem_mesh_generation_id: &Option<String>,
     node_count: usize,
@@ -622,16 +684,15 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
     finalization: NativeFemRelaxationFinalization,
     vortex_terminal: Option<&crate::native_fem::mtj_transport::NativeFemVortexTrackerContext>,
     vortex_during_run: bool,
+    skip_m_download: bool,
 ) -> Result<ExecutedRun, RunError> {
     // Modal certification covers a narrower static physics contract than
     // time-domain execution. Keep that gate on the certificate itself; a
     // legal driven/current/thermal run must still publish its accepted state.
-    let certification_unavailable = if plan.time_stage.static_field_probe.is_some() {
-        // A single prescribed-state measurement supplies no independent
-        // equilibrium recomputation and cannot certify a modal source.
-        Some("static field observation without equilibrium certification".into())
+    let certification_unavailable = if skip_m_download {
+        Some("device-resident hysteresis supervisor candidate solve".into())
     } else {
-        crate::fem::equilibrium_identity::validate_supported_relax_source(plan)
+        crate::validate_fem_relaxation_producer_source_scope(plan)
             .err().map(|error| error.message)
     };
     let mut artifacts = artifacts;
@@ -1114,7 +1175,16 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
             continue;
         }
         let copy_start = std::time::Instant::now();
-        if engine == FemEngine::CpuNative
+        if let Some(snapshot) = super::snapshots::energy_snapshot(
+            backend, node_count, &schedule.name, &final_stats,
+        )? {
+            if copy_diagnostic {
+                diagnostic_field_snapshots.push(snapshot.clone());
+            }
+            if enqueue_payload {
+                artifacts.record_field_sample(snapshot, targets)?;
+            }
+        } else if engine == FemEngine::CpuNative
             && super::snapshots::is_antenna_field_snapshot(&schedule.name)
         {
             if enqueue_payload {
@@ -1194,70 +1264,86 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
 
     let copy_start = std::time::Instant::now();
     let mut equilibrium_artifacts = Vec::new();
-    let (final_magnetization, final_representation) = if let Some(accepted) = accepted_native_equilibrium {
-        let recomputed = copy_native_equilibrium_evaluation(backend, node_count, plan)?;
-        let certificate = certify_native_linearization_recompute(plan, &accepted, &recomputed)?;
-        let accepted_path = CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(&plan.material, plan.mtj_interfaces.as_ref());
-        let (fields_path, refresh_path) = CertifiedFemEquilibriumFields::artifact_paths_for_plan(&plan.material, plan.mtj_interfaces.as_ref());
-        for (relative_path, bytes) in [
-            (accepted_path, serde_json::to_vec_pretty(&accepted.fields)),
-            (fields_path, serde_json::to_vec_pretty(&recomputed.fields)),
-            (refresh_path, serde_json::to_vec_pretty(&certificate)),
-        ] {
-            equilibrium_artifacts.push(AuxiliaryArtifact {
-                relative_path: relative_path.into(),
-                bytes: bytes.map_err(|error| RunError { message: format!("encode native FEM certificate: {error}") })?,
+    let (final_magnetization, final_node_map_opt, final_snapshot_receipt_opt) = if skip_m_download {
+        (Vec::new(), None, None)
+    } else {
+        let (final_magnetization, final_representation) =
+            if let Some(accepted) = accepted_native_equilibrium {
+                let recomputed = copy_native_equilibrium_evaluation(backend, node_count, plan)?;
+                let certificate = certify_native_linearization_recompute(
+                    source_plan, plan, &accepted, &recomputed,
+                )?;
+                let accepted_path = CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
+                    &plan.material,
+                    plan.mtj_interfaces.as_ref(),
+                );
+                let (fields_path, refresh_path) = CertifiedFemEquilibriumFields::artifact_paths_for_plan(
+                    &plan.material,
+                    plan.mtj_interfaces.as_ref(),
+                );
+                for (relative_path, bytes) in [
+                    (accepted_path, serde_json::to_vec_pretty(&accepted.fields)),
+                    (fields_path, serde_json::to_vec_pretty(&recomputed.fields)),
+                    (refresh_path, serde_json::to_vec_pretty(&certificate)),
+                ] {
+                    equilibrium_artifacts.push(AuxiliaryArtifact {
+                        relative_path: relative_path.into(),
+                        bytes: bytes.map_err(|error| RunError {
+                            message: format!("encode native FEM certificate: {error}"),
+                        })?,
+                    });
+                }
+                (recomputed.magnetization, recomputed.representation)
+            } else {
+                equilibrium_artifacts.push(certification_unavailable_artifact(
+                    certification_unavailable.as_deref(),
+                    &final_stats,
+                )?);
+                (
+                    copy_native_fem_field_snapshot(backend, "m", node_count)?,
+                    backend.representation_receipt()?,
+                )
+            };
+        let final_node_map = backend.local_node_index_map()?;
+        final_node_map
+            .validate_representation(&final_representation)
+            .map_err(|message| RunError { message })?;
+        let native_indexed_geometry = backend
+            .indexed_geometry_sha256(plan.mesh.nodes.len() as u64, plan.mesh.cells.len() as u64)?;
+        let expected_indexed_geometry =
+            fullmag_ir::native_indexed_geometry::fem_native_indexed_geometry_sha256(
+                &plan.mesh.nodes,
+                &plan.mesh.cells,
+            )
+            .map_err(|message| RunError { message })?;
+        if native_indexed_geometry != expected_indexed_geometry {
+            return Err(RunError {
+                message:
+                    "live native FEM indexed geometry differs from the accepted MeshIR projection"
+                        .into(),
             });
         }
-        (recomputed.magnetization, recomputed.representation)
-    } else {
-        equilibrium_artifacts.push(AuxiliaryArtifact {
-            relative_path: "equilibrium/certification_unavailable.v1.json".into(),
-            bytes: serde_json::to_vec(&serde_json::json!({
-                "schema_version": "fullmag.fem_equilibrium_certification_unavailable.v1",
-                "reason": certification_unavailable,
-                "accepted_step": final_stats.step, "time_seconds": final_stats.time,
-                "state_role": "time_domain_observation_only",
-            })).map_err(|error| RunError { message: format!("encode FEM certification availability: {error}") })?,
-        });
+        let mut final_snapshot_receipt =
+            fullmag_quantities::fem_state_snapshot_receipt::FemLocalNodeSnapshotReceipt::capture(
+                final_stats.step,
+                final_stats.time,
+                final_stats.dt,
+                &final_magnetization,
+                final_representation,
+            )
+            .map_err(|message| RunError { message })?;
+        final_snapshot_receipt.native_node_map_sha256 = Some(
+            final_node_map
+                .content_sha256()
+                .map_err(|message| RunError { message })?,
+        );
+        final_snapshot_receipt.native_indexed_geometry_sha256 = Some(native_indexed_geometry);
         (
-            copy_native_fem_field_snapshot(backend, "m", node_count)?,
-            backend.representation_receipt()?,
+            final_magnetization,
+            Some(final_node_map),
+            Some(final_snapshot_receipt),
         )
     };
-    let final_node_map = backend.local_node_index_map()?;
-    final_node_map
-        .validate_representation(&final_representation)
-        .map_err(|message| RunError { message })?;
-    let native_indexed_geometry = backend
-        .indexed_geometry_sha256(plan.mesh.nodes.len() as u64, plan.mesh.cells.len() as u64)?;
-    let expected_indexed_geometry =
-        fullmag_ir::native_indexed_geometry::fem_native_indexed_geometry_sha256(
-            &plan.mesh.nodes,
-            &plan.mesh.cells,
-        )
-        .map_err(|message| RunError { message })?;
-    if native_indexed_geometry != expected_indexed_geometry {
-        return Err(RunError {
-            message: "live native FEM indexed geometry differs from the accepted MeshIR projection"
-                .into(),
-        });
-    }
-    let mut final_snapshot_receipt =
-        fullmag_quantities::fem_state_snapshot_receipt::FemLocalNodeSnapshotReceipt::capture(
-            final_stats.step,
-            final_stats.time,
-            final_stats.dt,
-            &final_magnetization,
-            final_representation,
-        )
-        .map_err(|message| RunError { message })?;
-    final_snapshot_receipt.native_node_map_sha256 = Some(
-        final_node_map
-            .content_sha256()
-            .map_err(|message| RunError { message })?,
-    );
-    final_snapshot_receipt.native_indexed_geometry_sha256 = Some(native_indexed_geometry);
     finalization_field_copy_wall_time_ns =
         finalization_field_copy_wall_time_ns.saturating_add(elapsed_ns(copy_start));
     finalization_field_copy_bytes =
@@ -1320,26 +1406,33 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
             })?,
         });
     }
-    let node_map_bytes = serde_json::to_vec(&final_node_map).map_err(|error| RunError {
-        message: format!("failed to encode final FEM local-node map: {error}"),
-    })?;
-    if node_map_bytes.len() > fullmag_quantities::fem_local_node_map::MAX_FEM_LOCAL_NODE_MAP_BYTES {
-        return Err(RunError {
-            message: "final FEM local-node map exceeds serialized byte budget".into(),
+    if let Some(final_node_map) = final_node_map_opt {
+        let node_map_bytes = serde_json::to_vec(&final_node_map).map_err(|error| RunError {
+            message: format!("failed to encode final FEM local-node map: {error}"),
+        })?;
+        if node_map_bytes.len()
+            > fullmag_quantities::fem_local_node_map::MAX_FEM_LOCAL_NODE_MAP_BYTES
+        {
+            return Err(RunError {
+                message: "final FEM local-node map exceeds serialized byte budget".into(),
+            });
+        }
+        auxiliary_artifacts.push(AuxiliaryArtifact {
+            relative_path: fullmag_quantities::fem_local_node_map::FEM_FINAL_NODE_MAP_ARTIFACT
+                .into(),
+            bytes: node_map_bytes,
         });
     }
-    auxiliary_artifacts.push(AuxiliaryArtifact {
-        relative_path: fullmag_quantities::fem_local_node_map::FEM_FINAL_NODE_MAP_ARTIFACT.into(),
-        bytes: node_map_bytes,
-    });
-    auxiliary_artifacts.push(AuxiliaryArtifact {
-        relative_path:
-            fullmag_quantities::fem_state_snapshot_receipt::FEM_FINAL_SNAPSHOT_RECEIPT_ARTIFACT
-                .into(),
-        bytes: serde_json::to_vec(&final_snapshot_receipt).map_err(|error| RunError {
-            message: format!("failed to encode final FEM state representation: {error}"),
-        })?,
-    });
+    if let Some(final_snapshot_receipt) = final_snapshot_receipt_opt {
+        auxiliary_artifacts.push(AuxiliaryArtifact {
+            relative_path:
+                fullmag_quantities::fem_state_snapshot_receipt::FEM_FINAL_SNAPSHOT_RECEIPT_ARTIFACT
+                    .into(),
+            bytes: serde_json::to_vec(&final_snapshot_receipt).map_err(|error| RunError {
+                message: format!("failed to encode final FEM state representation: {error}"),
+            })?,
+        });
+    }
     auxiliary_artifacts.extend(equilibrium_artifacts);
     if let Some(telemetry) = backend.stage_oersted_telemetry() {
         auxiliary_artifacts.push(AuxiliaryArtifact {

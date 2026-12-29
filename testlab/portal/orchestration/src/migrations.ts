@@ -1389,6 +1389,42 @@ const MIGRATIONS: readonly Migration[] = [
           AND executed_commit_sha IS NOT NULL;
     `,
   },
+  {
+    id: "017_node_build_inventory",
+    sql: `
+      -- Per-node inventory of built Fullmag backend packages in fullmag-shared-packages-v1,
+      -- protected shared volumes status, and latest post-build cleanup report.
+      CREATE TABLE IF NOT EXISTS node_build_inventories (
+        node_id TEXT PRIMARY KEY,
+        snapshot_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    id: "018_prune_obsolete_commit_diffs",
+    sql: `
+      -- Fast per-scenario latest verified commit lookup so freshness/diff discovery only
+      -- tracks active scenario baselines instead of every historical commit in lab_runs.
+      -- Keep startup migrations schema-only (no bulk DELETE or VACUUM during boot) so
+      -- large SQLite files always start well within the updater readiness timeout;
+      -- historical bloat cleanup runs post-startup via periodic housekeeping or
+      -- POST /api/admin/maintenance/reset-history.
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_scenario_diff_base
+        ON lab_runs(scenario_id, created_at DESC)
+        WHERE status = 'completed'
+          AND verdict IN ('passed', 'failed')
+          AND target_dirty = 0 AND commit_mismatch = 0
+          AND executed_commit_sha IS NOT NULL;
+
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_scenario_ref_diff_base
+        ON lab_runs(scenario_id, requested_ref, created_at DESC)
+        WHERE status = 'completed'
+          AND verdict IN ('passed', 'failed')
+          AND target_dirty = 0 AND commit_mismatch = 0
+          AND executed_commit_sha IS NOT NULL;
+    `,
+  },
 ];
 
 export function applyMigrations(
@@ -1404,6 +1440,10 @@ export function applyMigrations(
     );
   }
   db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA synchronous = NORMAL;");
+  db.exec("PRAGMA cache_size = -65536;");
+  db.exec("PRAGMA temp_store = MEMORY;");
+  db.exec("PRAGMA journal_size_limit = 33554432;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec(`

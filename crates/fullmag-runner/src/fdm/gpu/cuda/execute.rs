@@ -22,7 +22,8 @@ use crate::fdm::gpu::cuda::live_observations::{
 use crate::capabilities::GPU_M1_LIVE_PREVIEW_FIELDS;
 #[cfg(feature = "cuda")]
 use crate::fdm::gpu::cuda::native::{
-    single_grid_demag_operator_kind, NativeFdmBackend, NativeLlgCheckpointRecoveryV1,
+    adaptive_max_error, single_grid_demag_operator_kind,
+    NativeFdmBackend, NativeLlgCheckpointRecoveryV1,
     NativeStatsMode, NativeStatsPolicy,
 };
 #[cfg(feature = "cuda")]
@@ -195,7 +196,8 @@ fn save_cuda_llg_step_checkpoint(
 use crate::types::{
     ExecutionProvenance, FdmGpuEndpointCacheTelemetry, FdmGpuObservationPolicyProvenance,
     LiveFieldMaterializationState, LiveFieldMaterializationStatus, LivePreviewField,
-    LivePreviewRequest, RunResult, RunStatus, StepAction, StepStats, StepUpdate,
+    LivePreviewRequest, PersistentCudaFdmSessionStats, RunResult, RunStatus, StepAction, StepStats,
+    StepUpdate,
 };
 #[cfg(feature = "cuda")]
 use crate::{
@@ -1364,7 +1366,8 @@ fn resolve_observation_policy(
 }
 
 #[cfg(feature = "cuda")]
-fn mechanical_batch_limit(
+fn adaptive_batch_limit(
+    clock: FieldScheduleClock,
     policy: &fullmag_ir::AdaptiveTimeStepIR,
     time: f64,
     dt: f64,
@@ -1383,13 +1386,22 @@ fn mechanical_batch_limit(
             || next <= latest
             // The actual deadline uses each schedule's period. Stop early
             // for the largest possible rounding allowance across schedules.
-            || crate::schedules::elastic_due_through(next, f64::INFINITY) >= sample
+            || (if clock.is_mechanical() {
+                crate::schedules::elastic_due_through(next, f64::INFINITY)
+            } else {
+                next
+            }) >= sample
             || end - next < policy.dt_min
         {
             return count;
         }
         latest = next;
         upper_dt = (upper_dt * policy.growth_limit).min(policy.dt_max.unwrap_or(f64::INFINITY));
+        // A later graph proposal is unknown. If it could cross the target,
+        // re-enter with the actual accepted clock and an explicit first dt.
+        if upper_dt > end - latest {
+            return count;
+        }
     }
     capacity
 }
@@ -1735,15 +1747,6 @@ fn execute_pure_elastic_fdm_gpu(
 }
 
 #[cfg(feature = "cuda")]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PersistentCudaFdmSessionStats {
-    pub(crate) create_count: usize,
-    pub(crate) reuse_count: usize,
-    pub(crate) magnetization_upload_count: usize,
-    pub(crate) magnetization_upload_skipped_count: usize,
-}
-
-#[cfg(feature = "cuda")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CudaFdmSessionKey {
     requested_backend: fullmag_ir::BackendTarget,
@@ -1760,6 +1763,7 @@ struct CudaFdmSessionKey {
     ms_bits: u64,
     a_bits: u64,
     alpha_bits: u64,
+    has_alpha_field: bool,
     gamma_bits: u64,
     ku1_bits: Option<u64>,
     kc1_bits: Option<u64>,
@@ -1786,6 +1790,7 @@ impl CudaFdmSessionKey {
         cuda_device_index: Option<u32>,
         plan: &FdmPlanIR,
         use_adaptive_batch: bool,
+        normalize_integrator: bool,
     ) -> Self {
         Self {
             requested_backend,
@@ -1799,15 +1804,23 @@ impl CudaFdmSessionKey {
                 plan.cell_size[2].to_bits(),
             ],
             precision: plan.precision,
-            integrator: plan
-                .integrator
-                .unwrap_or(fullmag_ir::IntegratorChoice::Heun),
+            integrator: if normalize_integrator {
+                fullmag_ir::IntegratorChoice::Heun
+            } else {
+                plan.integrator
+                    .unwrap_or(fullmag_ir::IntegratorChoice::Heun)
+            },
             enable_exchange: plan.enable_exchange,
             enable_demag: plan.enable_demag,
             use_adaptive_batch,
             ms_bits: plan.material.saturation_magnetisation.to_bits(),
             a_bits: plan.material.exchange_stiffness.to_bits(),
-            alpha_bits: plan.material.damping.to_bits(),
+            alpha_bits: if plan.material.alpha_field.is_some() {
+                plan.material.damping.to_bits()
+            } else {
+                0
+            },
+            has_alpha_field: plan.material.alpha_field.is_some(),
             gamma_bits: plan.gyromagnetic_ratio.to_bits(),
             ku1_bits: plan.material.uniaxial_anisotropy_ku1.map(f64::to_bits),
             kc1_bits: plan.material.cubic_anisotropy_kc1.map(f64::to_bits),
@@ -1864,6 +1877,13 @@ pub(crate) struct PersistentCudaFdmSession {
     configured_vortex_key: Option<[u64; 4]>,
     resident_magnetization: Option<Vec<[f64; 3]>>,
     stats: PersistentCudaFdmSessionStats,
+    supervisor_ring_slot_count: u32,
+    supervisor_needs_thermal_prealloc: bool,
+    supervisor_ring_allocated: bool,
+    supervisor_thermal_prepared: bool,
+    current_integrator: fullmag_ir::IntegratorChoice,
+    current_thermal_k: f64,
+    current_thermal_seed: u64,
 }
 
 #[cfg(feature = "cuda")]
@@ -1875,7 +1895,111 @@ impl PersistentCudaFdmSession {
             configured_vortex_key: None,
             resident_magnetization: None,
             stats: PersistentCudaFdmSessionStats::default(),
+            supervisor_ring_slot_count: 0,
+            supervisor_needs_thermal_prealloc: false,
+            supervisor_ring_allocated: false,
+            supervisor_thermal_prepared: false,
+            current_integrator: fullmag_ir::IntegratorChoice::Heun,
+            current_thermal_k: 0.0,
+            current_thermal_seed: 0,
         }
+    }
+
+    pub(crate) fn configure_supervisor(
+        &mut self,
+        ring_slot_count: u32,
+        needs_thermal_prealloc: bool,
+    ) {
+        self.supervisor_ring_slot_count = ring_slot_count;
+        self.supervisor_needs_thermal_prealloc = needs_thermal_prealloc;
+    }
+
+    pub(crate) fn has_active_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    pub(crate) fn supervisor_save_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_save_slot called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.supervisor_save_slot(slot)
+    }
+
+    pub(crate) fn supervisor_restore_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_restore_slot called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.supervisor_restore_slot(slot)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_perturb(
+        &mut self,
+        angle_rad: f64,
+        mode_flags: u32,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_perturb called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.supervisor_perturb(angle_rad, mode_flags, seed)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    /// Replace the resident magnetization between settles.
+    pub(crate) fn supervisor_upload_magnetization(
+        &mut self,
+        magnetization: &[[f64; 3]],
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_upload_magnetization called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.upload_magnetization(magnetization)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    /// `H_eff` [A/m] of a trial state at the field of the last settle. Leaves the
+    /// trial state resident; the caller restores its ring slot afterwards.
+    pub(crate) fn supervisor_effective_field(
+        &mut self,
+        magnetization: &[[f64; 3]],
+    ) -> Result<Vec<[f64; 3]>, RunError> {
+        self.supervisor_upload_magnetization(magnetization)?;
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_effective_field called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.refresh_observables()?;
+        backend.copy_h_eff(magnetization.len())
+    }
+
+    pub(crate) fn supervisor_set_thermal(
+        &mut self,
+        temperature_k: f64,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_set_thermal called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.set_thermal(temperature_k, seed)?;
+        self.current_thermal_k = temperature_k;
+        self.current_thermal_seed = seed;
+        Ok(())
+    }
+
+    pub(crate) fn copy_resident_m(&self, cell_count: usize) -> Result<Vec<[f64; 3]>, RunError> {
+        let backend = self.backend.as_ref().ok_or_else(|| RunError {
+            message: "CUDA FDM copy_resident_m called without active persistent backend".to_string(),
+        })?;
+        backend.copy_m(cell_count)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -1883,6 +2007,10 @@ impl PersistentCudaFdmSession {
         self.key = None;
         self.configured_vortex_key = None;
         self.resident_magnetization = None;
+        self.supervisor_ring_allocated = false;
+        self.supervisor_thermal_prepared = false;
+        self.current_thermal_k = 0.0;
+        self.current_thermal_seed = 0;
     }
 
     #[cfg(test)]
@@ -1914,6 +2042,8 @@ impl PersistentCudaFdmSession {
             terminal,
             Some(self),
             None,
+            false,
+            false,
         )
     }
 
@@ -1942,6 +2072,36 @@ impl PersistentCudaFdmSession {
             terminal,
             Some(self),
             terminal_vortex,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_cuda_fdm_device_resident(
+        &mut self,
+        requested_backend: fullmag_ir::BackendTarget,
+        requested_device: &str,
+        execution_mode: fullmag_ir::ExecutionMode,
+        plan: &FdmPlanIR,
+        until_seconds: f64,
+        terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
+        use_device_state: bool,
+    ) -> Result<ExecutedRun, RunError> {
+        execute_cuda_fdm_impl(
+            requested_backend,
+            requested_device,
+            execution_mode,
+            plan,
+            until_seconds,
+            &[],
+            None,
+            None,
+            None,
+            Some(self),
+            terminal_vortex,
+            true,
+            use_device_state,
         )
     }
 }
@@ -1970,6 +2130,8 @@ pub(crate) fn execute_cuda_fdm(
         terminal,
         None,
         None,
+        false,
+        false,
     )
 }
 
@@ -1998,6 +2160,8 @@ pub(crate) fn execute_cuda_fdm_with_terminal_vortex(
         terminal,
         None,
         terminal_vortex,
+        false,
+        false,
     )
 }
 
@@ -2032,6 +2196,8 @@ fn execute_cuda_fdm_impl(
     mut terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
     mut persistent_session: Option<&mut PersistentCudaFdmSession>,
     terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
+    skip_m_download: bool,
+    use_device_state: bool,
 ) -> Result<ExecutedRun, RunError> {
     let static_probe = crate::static_field_probe::check_horizon(&plan.time_stage, until_seconds)?;
     let output_clock = FieldScheduleClock::for_fdm(plan);
@@ -2199,7 +2365,13 @@ fn execute_cuda_fdm_impl(
             message: "FDM CUDA step recovery cannot combine with persistent, terminal, autosave, or vortex state".to_string(),
         });
     }
-    let use_adaptive_batch = !static_probe && solver_recovery.is_none()
+    let supervisor_active = persistent_session.as_deref().is_some_and(|session| {
+        session.supervisor_ring_slot_count > 0 || session.supervisor_needs_thermal_prealloc
+    });
+    let allow_thermal = persistent_session
+        .as_deref()
+        .is_some_and(|session| session.supervisor_needs_thermal_prealloc);
+    let use_adaptive_batch = !static_probe && !supervisor_active && solver_recovery.is_none()
         && adaptive_batch_execution_eligible(
             plan,
             live.is_some(),
@@ -2212,8 +2384,8 @@ fn execute_cuda_fdm_impl(
         && plan.spin_transport_plans.is_empty()
         && plan.fdm_gpu_charge_transports.is_empty()
         && plan.frozen_spins.is_none()
-        && plan.temperature.unwrap_or(0.0) <= 0.0
-        && plan.thermal_seed_config.is_none()
+        && (allow_thermal
+            || (plan.temperature.unwrap_or(0.0) <= 0.0 && plan.thermal_seed_config.is_none()))
         && plan.slonczewski_time_expression.is_none()
         && plan.oersted_time_dep_kind == 0
         && plan.elastodynamics.is_none()
@@ -2223,7 +2395,7 @@ fn execute_cuda_fdm_impl(
     // Reused interactive contexts retain their preview capacity. A standalone
     // run with the explicitly disabled cadence and no display selector still
     // uses the same science-output pipeline and can publish progress.
-    let enable_async_preview_pool = persistent_eligible
+    let enable_async_preview_pool = (persistent_eligible && !skip_m_download)
         || !live.as_ref().is_some_and(|consumer| {
             consumer.display_selection.is_none()
                 && consumer.field_cadence.every_n() == u64::MAX
@@ -2252,10 +2424,20 @@ fn execute_cuda_fdm_impl(
             cuda_device_index,
             plan,
             use_adaptive_batch,
+            supervisor_active,
         )
     });
     let mut reused_without_upload = false;
     let mut configured_vortex_key = None;
+    let desired_integrator = plan
+        .integrator
+        .unwrap_or(fullmag_ir::IntegratorChoice::Heun);
+    let desired_temp_k = plan.temperature.unwrap_or(0.0);
+    let desired_thermal_seed = plan
+        .thermal_seed_config
+        .as_ref()
+        .and_then(|cfg| cfg.resolved_seed())
+        .unwrap_or(0);
     let mut backend = if let (Some(session), Some(key)) =
         (persistent_session.as_deref_mut(), persistent_key.as_ref())
     {
@@ -2266,12 +2448,30 @@ fn execute_cuda_fdm_impl(
             session.clear();
             None
         };
+        let setup_start = Instant::now();
         if let Some(mut backend) = existing_backend {
             let resident = session.resident_magnetization.take();
             session.key = None;
             session.configured_vortex_key = None;
+            if session.current_integrator != desired_integrator {
+                backend.set_integrator(desired_integrator)?;
+                session.current_integrator = desired_integrator;
+            }
             backend.reconfigure_hysteresis_stage(plan, observation_policy.native)?;
-            let needs_upload = resident.as_deref() != Some(plan.initial_magnetization.as_slice());
+            if plan.material.alpha_field.is_none() {
+                backend.set_uniform_damping(plan.material.damping)?;
+            }
+            if session.supervisor_thermal_prepared
+                && (desired_temp_k.to_bits() != session.current_thermal_k.to_bits()
+                    || (desired_temp_k > 0.0
+                        && desired_thermal_seed != session.current_thermal_seed))
+            {
+                backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                session.current_thermal_k = desired_temp_k;
+                session.current_thermal_seed = desired_thermal_seed;
+            }
+            let needs_upload =
+                !use_device_state && resident.as_deref() != Some(plan.initial_magnetization.as_slice());
             if needs_upload {
                 backend.upload_magnetization(&plan.initial_magnetization)?;
                 session.stats.magnetization_upload_count += 1;
@@ -2280,12 +2480,28 @@ fn execute_cuda_fdm_impl(
                 reused_without_upload = true;
             }
             session.stats.reuse_count += 1;
+            session.stats.reuse_wall_time_ns += setup_start.elapsed().as_nanos() as u64;
             backend
         } else {
             session.clear();
             configured_vortex_key = None;
-            let backend = create_backend()?;
+            let mut backend = create_backend()?;
+            if session.supervisor_ring_slot_count > 0 {
+                backend.supervisor_alloc_ring(session.supervisor_ring_slot_count)?;
+                session.supervisor_ring_allocated = true;
+            }
+            if session.supervisor_needs_thermal_prealloc {
+                backend.supervisor_prepare_thermal()?;
+                session.supervisor_thermal_prepared = true;
+                if desired_temp_k > 0.0 {
+                    backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                }
+            }
+            session.current_integrator = desired_integrator;
+            session.current_thermal_k = desired_temp_k;
+            session.current_thermal_seed = desired_thermal_seed;
             session.stats.create_count += 1;
+            session.stats.create_wall_time_ns += setup_start.elapsed().as_nanos() as u64;
             session.stats.magnetization_upload_count += 1;
             backend
         }
@@ -2417,7 +2633,9 @@ fn execute_cuda_fdm_impl(
             None => {}
         }
     }
-    let initial_magnetization = if reused_without_upload {
+    let initial_magnetization = if skip_m_download {
+        Vec::new()
+    } else if reused_without_upload {
         plan.initial_magnetization.clone()
     } else {
         backend.copy_m(cell_count)?
@@ -2482,6 +2700,7 @@ fn execute_cuda_fdm_impl(
             executed_stride: backend.stats_policy().stride,
         }),
         fdm_fft_execution,
+        random_seed: backend.resolved_thermal_seed(),
         timestep_policy,
         executed_physics_kinds: if direct_minimizer_control(plan.relaxation.as_ref()).is_none()
             && (plan.zhang_li_formula_version.is_some()
@@ -2571,12 +2790,20 @@ fn execute_cuda_fdm_impl(
         } else {
             current_stats.clone()
         };
-    backend.apply_average_m_to_step_stats_from_values(
-        &mut initial_scalar_stats,
-        &initial_magnetization,
-    );
-    if has_active_regional_drive_energy {
-        apply_regional_drive_energy(plan, &mut initial_scalar_stats, &initial_magnetization);
+    if !initial_magnetization.is_empty() {
+        backend.apply_average_m_to_step_stats_from_values(
+            &mut initial_scalar_stats,
+            &initial_magnetization,
+        );
+        if has_active_regional_drive_energy {
+            apply_regional_drive_energy(plan, &mut initial_scalar_stats, &initial_magnetization);
+        }
+    } else {
+        let [mx, my, mz] = backend.average_magnetization()?;
+        initial_scalar_stats.mx = mx;
+        initial_scalar_stats.my = my;
+        initial_scalar_stats.mz = mz;
+        ensure_single_object_scalars(&mut initial_scalar_stats, "free");
     }
     if track_vortex_during_run {
         let vc = backend.snapshot_mtj_observables_v1(false, true)?.1;
@@ -2684,7 +2911,7 @@ fn execute_cuda_fdm_impl(
             let reached_end = match output_clock {
                 // Only an accepted step can round to a mechanical endpoint.
                 FieldScheduleClock::Mechanics(_) => false,
-                FieldScheduleClock::Solver if use_adaptive_batch => is_due(current_time, until_seconds),
+                FieldScheduleClock::Solver if use_adaptive_batch => false,
                 FieldScheduleClock::Solver => current_time > 0.0 && until_seconds - current_time
                     <= (until_seconds.abs() * 1.0e-12).min(OUTPUT_TIME_TOLERANCE),
             };
@@ -2706,25 +2933,34 @@ fn execute_cuda_fdm_impl(
                     target_time,
                     &drive_event_schedule,
                 );
-                let batch = if output_clock.is_mechanical() {
-                    let policy = plan.adaptive_timestep.as_ref().expect("adaptive batch policy");
-                    // Eligibility excludes dynamic drives. Use the deadline to
-                    // limit the number of advances, never to shorten an RK step.
-                    if until_seconds - current_time < policy.dt_min {
-                        if plan.integrator != Some(fullmag_ir::IntegratorChoice::Rk45) {
-                            return Err(RunError {
-                                message: "prescribed-strain RK23 interval is below dt_min".into(),
-                            });
-                        }
-                        backend.step_rk45_stage_end(dt, until_seconds)?
-                    } else {
-                        let limit = mechanical_batch_limit(
-                            policy, current_time, dt, target_time, until_seconds, requested_limit,
-                        );
-                        backend.step_adaptive_batch_interruptible(dt, until_seconds, limit, None)?
+                let policy = plan.adaptive_timestep.as_ref().expect("adaptive batch policy");
+                // Output deadlines limit batch size. Only the physical stage
+                // endpoint may shorten an RK45 attempt below dt_min.
+                let batch = if until_seconds - current_time < policy.dt_min {
+                    if plan.integrator != Some(fullmag_ir::IntegratorChoice::Rk45) {
+                        return Err(RunError {
+                            message: "FDM CUDA RK23 physical endpoint is below dt_min".into(),
+                        });
                     }
+                    backend.step_rk45_stage_end(dt, until_seconds)?
                 } else {
-                    backend.step_adaptive_batch_interruptible(dt, target_time, requested_limit, None)?
+                    // A nearby output deadline cannot authorize a subminimum
+                    // integration step. Advance to a legal accepted state and
+                    // publish the due output there. Otherwise target the output
+                    // boundary directly, keeping the final-stage exception separate.
+                    let native_target = if target_time - current_time >= policy.dt_min {
+                        target_time
+                    } else {
+                        until_seconds
+                    };
+                    // Even a one-ULP overshoot must be clipped before submission.
+                    // Both target choices above leave at least dt_min.
+                    let dt = dt.min(native_target - current_time);
+                    let limit = adaptive_batch_limit(
+                        output_clock, policy, current_time, dt, target_time, native_target,
+                        requested_limit,
+                    );
+                    backend.step_adaptive_batch_interruptible(dt, native_target, limit, None)?
                 };
                 let Some(batch) = batch else {
                     continue;
@@ -2754,7 +2990,8 @@ fn execute_cuda_fdm_impl(
                 if output_clock.is_mechanical() {
                     stats.time = current_time;
                 }
-                stats.error_estimate = Some(terminal.normalized_error);
+                stats.max_error = adaptive_max_error(plan.adaptive_timestep.as_ref());
+                stats.error_estimate = Some(backend.reported_terminal_adaptive_error()?);
                 stats.rejected_attempts = terminal.rejected_attempts;
                 stats.dt_suggested = Some(terminal.suggested_next_dt);
                 ensure_single_object_scalars(&mut stats, "free");
@@ -2872,8 +3109,7 @@ fn execute_cuda_fdm_impl(
                 .and_then(|consumer| consumer.interrupt_requested);
             // Keep the original proposal and the physical endpoint separate.
             // A drive can disable batching even for a prescribed-strain run.
-            let short_endpoint = output_clock.is_mechanical()
-                && plan.elastodynamics.as_ref().is_none_or(|elasto| {
+            let short_endpoint = plan.elastodynamics.as_ref().is_none_or(|elasto| {
                     elasto.mode == fullmag_ir::FdmMechanicalModeIR::PrescribedStrain
                 })
                 && plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45)
@@ -3290,7 +3526,7 @@ fn execute_cuda_fdm_impl(
                 gpu_transport.as_mut(),
                 track_vortex_during_run,
             )?;
-            if let Some(recovery) = solver_recovery.as_ref() {
+            if let Some(recovery) = solver_recovery.as_ref().filter(|recovery| recovery.due()) {
                 save_cuda_llg_step_checkpoint(
                     &backend,
                     recovery,
@@ -3356,8 +3592,9 @@ fn execute_cuda_fdm_impl(
         }
     }
 
-    let final_magnetization = if let Some(cached) = magnetization_cache.take_for_step(terminal_step)
-    {
+    let final_magnetization = if skip_m_download {
+        Vec::new()
+    } else if let Some(cached) = magnetization_cache.take_for_step(terminal_step) {
         cached
     } else if terminal_step == 0 && !direct_minimizer_ran {
         initial_magnetization.clone()
@@ -3366,17 +3603,26 @@ fn execute_cuda_fdm_impl(
     };
     if let Some(final_stats) = latest_stats.as_mut() {
         final_stats.fsal_reused |= any_fsal_reused;
-        apply_average_m_to_step_stats_with_active_mask(
-            final_stats,
-            &final_magnetization,
-            plan.active_mask.as_deref(),
-            plan.material.ms_field.as_deref(),
-        );
-        if has_active_regional_drive_energy {
-            apply_regional_drive_energy(plan, final_stats, &final_magnetization);
+        if !final_magnetization.is_empty() {
+            apply_average_m_to_step_stats_with_active_mask(
+                final_stats,
+                &final_magnetization,
+                plan.active_mask.as_deref(),
+                plan.material.ms_field.as_deref(),
+            );
+            if has_active_regional_drive_energy {
+                apply_regional_drive_energy(plan, final_stats, &final_magnetization);
+            }
+        } else {
+            let [mx, my, mz] = backend.average_magnetization()?;
+            final_stats.mx = mx;
+            final_stats.my = my;
+            final_stats.mz = mz;
+            ensure_single_object_scalars(final_stats, "free");
         }
     }
-    let accepted_state_snapshot = if plan.spin_transport_plans.is_empty()
+    let accepted_state_snapshot = if !skip_m_download
+        && plan.spin_transport_plans.is_empty()
         && plan.fdm_gpu_charge_transports.is_empty()
         && (plan.frozen_spins.is_none() || terminal.is_some())
         && plan.temperature.unwrap_or(0.0) <= 0.0
@@ -3659,7 +3905,7 @@ fn execute_cuda_fdm_impl(
         Some(&mut artifacts),
         Ok(()),
     )?;
-    let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
+    let (field_snapshots, field_snapshot_count, mut provenance) = artifacts.finish();
     if let Some(context) = terminal.as_mut() {
         (context.drain_writer)()?;
     }
@@ -3723,10 +3969,17 @@ fn execute_cuda_fdm_impl(
     }
 
     if let (Some(session), Some(key)) = (persistent_session, persistent_key) {
+        if let Some(receipt) = provenance.fdm_gpu_execution_receipt.as_mut() {
+            receipt.persistent_session = Some(session.stats);
+        }
         session.backend = Some(backend);
         session.key = Some(key);
         session.configured_vortex_key = configured_vortex_key;
-        session.resident_magnetization = Some(final_magnetization.clone());
+        session.resident_magnetization = if skip_m_download {
+            None
+        } else {
+            Some(final_magnetization.clone())
+        };
     }
 
     Ok(ExecutedRun {
@@ -3932,6 +4185,7 @@ mod adaptive_batch_tests {
         let mut thermal = plan.clone();
         thermal.temperature = Some(300.0);
         thermal.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(0x5a17),
         });
@@ -4097,7 +4351,7 @@ mod adaptive_batch_tests {
         ));
         assert!(source.contains("RunStatus::Cancelled"));
         assert!(
-            source.contains("step_adaptive_batch_interruptible(dt, target_time, requested_limit, None)?")
+            source.contains("step_adaptive_batch_interruptible(dt, native_target, limit, None)?")
         );
         let batch_eligibility = source
             .split("fn adaptive_batch_execution_eligible(")
@@ -4291,6 +4545,27 @@ mod adaptive_batch_tests {
     }
 
     #[test]
+    fn adaptive_batch_limits_work_before_output_and_short_physical_end() {
+        let policy = fullmag_ir::AdaptiveTimeStepIR {
+            tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::MaxError,
+            atol: 1e-6,
+            rtol: 0.0,
+            dt_initial: Some(1.0),
+            dt_min: 1.0,
+            dt_max: Some(2.0),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.2,
+            max_spin_rotation: None,
+            norm_tolerance: None,
+        };
+        let clock = FieldScheduleClock::Solver;
+        assert_eq!(super::adaptive_batch_limit(clock, &policy, 0.0, 1.0, 0.5, 10.0, 64), 1);
+        assert_eq!(super::adaptive_batch_limit(clock, &policy, 0.0, 1.0, 10.0, 1.5, 64), 1);
+        assert_eq!(super::adaptive_batch_limit(clock, &policy, 0.0, 1.0, 1000.0, 1000.0, 64), 64);
+    }
+
+    #[test]
     fn batch_stops_at_earliest_future_output_boundary() {
         let scalar = schedule(8.0e-12);
         let field = schedule(5.0e-12);
@@ -4412,18 +4687,18 @@ mod adaptive_batch_tests {
             (2.0 * h, 2.5 * h, 1),
             (0.0, 128.0 * h, 64),
         ] {
-            assert_eq!(super::mechanical_batch_limit(&policy, start, h, target, target, 64), limit);
+            assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, start, h, target, target, 64), limit);
         }
         let end = 5.0 * h;
-        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, end, end, 1), 1);
-        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, 0.005 * h, end, 64), 1);
-        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, 2.01 * h, end, 64), 3);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, end, end, 1), 1);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, 0.005 * h, end, 64), 1);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, 2.01 * h, end, 64), 3);
         policy.dt_max = Some(8.0 * h);
         // A proposal can double after the first step. Do not combine a short
         // physical remainder with either of those accepted steps.
         let short_end = 3.01 * h;
-        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, short_end, short_end, 64), 2);
-        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, 2.5 * h, end, 64), 2);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, short_end, short_end, 64), 2);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, 2.5 * h, end, 64), 2);
         let (time, due) = super::accepted_batch_clock(
             FieldScheduleClock::Mechanics(0.0), 0.0, 0.5 * h, 0.5 * h, h, h, std::iter::empty(),
         ).unwrap();
@@ -4921,12 +5196,7 @@ mod adaptive_batch_tests {
         );
     }
 
-    #[test]
-    fn headless_adaptive_runner_batches_between_output_boundaries() {
-        if !super::super::native::is_cuda_available() {
-            eprintln!("skipping CUDA adaptive runner batch contract: native CUDA unavailable");
-            return;
-        }
+    fn headless_adaptive_plan() -> FdmPlanIR {
         let mut plan = FdmPlanIR::default();
         plan.grid = GridDimensions { cells: [1, 1, 1] };
         plan.cell_size = [5.0e-9; 3];
@@ -4961,6 +5231,103 @@ mod adaptive_batch_tests {
         plan.enable_demag = false;
         plan.external_field = Some([0.0, 0.0, 8.0e5]);
         plan.relaxation = None;
+        plan
+    }
+
+    #[test]
+    fn llg_adaptive_batch_clips_legal_one_ulp_endpoint_without_crossing_dt_min() {
+        if !super::super::native::is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "native CUDA is required for adaptive endpoint clipping");
+            return;
+        }
+        let h = 1.0e-15_f64;
+        let target = h.next_down();
+        for integrator in [IntegratorChoice::Rk23, IntegratorChoice::Rk45] {
+            for precision in [ExecutionPrecision::Single, ExecutionPrecision::Double] {
+                let mut plan = headless_adaptive_plan();
+                plan.integrator = Some(integrator);
+                plan.precision = precision;
+                plan.precision_policy = fullmag_ir::FdmPrecisionPolicyIR::resolve(precision);
+                let policy = plan.adaptive_timestep.as_mut().unwrap();
+                policy.dt_min = h / 2.0;
+                policy.dt_max = Some(h);
+                // The second full step would miss this target by one ULP.
+                let second = (2.0 * h).next_down();
+                assert_eq!(super::adaptive_batch_limit(
+                    super::FieldScheduleClock::Solver, policy, 0.0, h, second, second, 64,
+                ), 1);
+                for end in [target, second] {
+                    let outputs = [OutputIR::Scalar {
+                        name: "E_total".to_string(),
+                        every_seconds: end,
+                    }];
+                    let executed = execute_cuda_fdm(
+                        BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan,
+                        end, &outputs, None, None, None,
+                    ).expect("CUDA must receive an admissible interval at the stage end");
+                    let receipt = executed.provenance.fdm_gpu_execution_receipt.as_ref().unwrap();
+                    assert_eq!(receipt.executed, "cuda_fdm");
+                    assert_eq!(receipt.fallback_count, 0);
+                    let step = executed.result.steps.last().unwrap();
+                    assert_eq!(step.time, end);
+                    assert_eq!(step.dt, if end == target { end } else { end - h });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn llg_adaptive_batches_avoid_empty_graph_launches_at_output_boundaries() {
+        if !super::super::native::is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "native CUDA is required for adaptive launch accounting");
+            return;
+        }
+        let mut plan = headless_adaptive_plan();
+        plan.integrator = Some(IntegratorChoice::Rk45);
+        // All deadlines are exactly representable. No output requires interpolation.
+        let h = 2.0_f64.powi(-49);
+        let policy = plan.adaptive_timestep.as_mut().unwrap();
+        policy.dt_initial = Some(h);
+        policy.dt_max = Some(h);
+        policy.dt_min = h / 8.0;
+        let run = |cadence: u64| {
+            let outputs = [OutputIR::Scalar {
+                name: "E_total".to_string(),
+                every_seconds: cadence as f64 * h,
+            }];
+            let executed = execute_cuda_fdm(
+                BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan,
+                32.0 * h, &outputs, None, None, None,
+            ).expect("bounded graph batches must reach the requested time");
+            let receipt = executed.provenance.fdm_gpu_execution_receipt.as_ref().unwrap();
+            assert_eq!(receipt.executed, "cuda_fdm");
+            assert_eq!(receipt.fallback_count, 0);
+            let controls = receipt.adaptive_execution.as_ref().unwrap();
+            assert_eq!(controls.realization, "cuda_conditional_graph_batched_v1");
+            assert!(controls.accounting_valid);
+            assert_eq!(controls.graph_launch_count, 32);
+            assert_eq!(executed.result.steps.last().unwrap().time, 32.0 * h);
+            eprintln!("LLG batches cadence={cadence} launches={} terminal_syncs={} control_d2h_bytes={}",
+                controls.graph_launch_count, controls.terminal_control_host_sync_count,
+                controls.terminal_control_d2h_bytes);
+            (executed.result.final_magnetization, controls.terminal_control_host_sync_count)
+        };
+        let (dense, dense_syncs) = run(1);
+        let (sparse, sparse_syncs) = run(16);
+        assert!(sparse_syncs < dense_syncs);
+        assert_eq!(dense.len(), 1);
+        assert_eq!(dense, sparse);
+    }
+
+    #[test]
+    fn headless_adaptive_runner_batches_between_output_boundaries() {
+        if !super::super::native::is_cuda_available() {
+            eprintln!("skipping CUDA adaptive runner batch contract: native CUDA unavailable");
+            return;
+        }
+        let plan = headless_adaptive_plan();
         let outputs = vec![
             OutputIR::Scalar {
                 name: "E_total".to_string(),
@@ -5028,5 +5395,69 @@ mod adaptive_batch_tests {
         assert!(endpoint.cache_identity_valid);
         assert!(endpoint.stats_snapshot_request_count > 0);
         assert_eq!(endpoint.demag_evaluation_count, 0);
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod thermal_replay_tests {
+    use super::execute_cuda_fdm;
+    use crate::fdm::gpu::cuda::native::is_cuda_available;
+    use fullmag_ir::{
+        BackendTarget, ExecutionMode, ExecutionPrecision, FdmMaterialIR, FdmPlanIR, GridDimensions,
+        IntegratorChoice, OutputIR, SeedPolicy, ThermalSeedConfig,
+    };
+
+    #[test]
+    fn cuda_thermal_entropy_replays_100_steps_independent_of_sampling() {
+        if !is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "CUDA is required for thermal replay qualification");
+            eprintln!("skipping thermal replay: native CUDA unavailable");
+            return;
+        }
+        let mut plan = FdmPlanIR {
+            grid: GridDimensions { cells: [1, 1, 1] },
+            cell_size: [5.0e-9; 3],
+            region_mask: vec![0],
+            initial_magnetization: vec![[0.8, 0.0, 0.6]],
+            material: FdmMaterialIR {
+                saturation_magnetisation: 8.0e5,
+                damping: 0.1,
+                ..Default::default()
+            },
+            gyromagnetic_ratio: 2.211e5,
+            precision: ExecutionPrecision::Double,
+            integrator: Some(IntegratorChoice::Heun),
+            fixed_timestep: Some(1.0e-14),
+            temperature: Some(300.0),
+            thermal_seed_config: Some(ThermalSeedConfig::default()),
+            enable_exchange: false,
+            enable_demag: false,
+            external_field: Some([0.0, 0.0, 8.0e5]),
+            ..Default::default()
+        };
+        let run = |plan: &FdmPlanIR, cadence: f64| {
+            let outputs = [OutputIR::Scalar { name: "E_total".into(), every_seconds: cadence }];
+            execute_cuda_fdm(BackendTarget::Fdm, "gpu", ExecutionMode::Strict, plan,
+                1.0e-12, &outputs, None, None, None).expect("strict thermal CUDA run")
+        };
+        let original = run(&plan, 5.0e-13);
+        let seed = original.provenance.random_seed.filter(|seed| *seed != 0)
+            .expect("entropy must resolve to a nonzero seed");
+        let original_telemetry = original.provenance.fdm_gpu_step_transaction_telemetry.as_ref()
+            .expect("original accepted interval telemetry");
+        assert!(original_telemetry.accounting_valid);
+        assert_eq!(original_telemetry.accepted_step_index, 100);
+        plan.thermal_seed_config = Some(ThermalSeedConfig {
+            policy: SeedPolicy::Fixed, seed: Some(seed), runtime_stream: None,
+        });
+        let replay = run(&plan, 1.0e-14);
+        let replay_telemetry = replay.provenance.fdm_gpu_step_transaction_telemetry.as_ref()
+            .expect("replayed accepted interval telemetry");
+        assert!(replay_telemetry.accounting_valid);
+        assert_eq!(replay_telemetry.accepted_step_index, 100);
+        assert_eq!(replay.provenance.random_seed, Some(seed));
+        assert_eq!(replay.result.final_magnetization, original.result.final_magnetization);
+        assert_ne!(replay.result.steps.len(), original.result.steps.len());
     }
 }

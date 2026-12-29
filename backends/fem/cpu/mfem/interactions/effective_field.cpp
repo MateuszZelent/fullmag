@@ -112,7 +112,8 @@ bool compute_effective_fields_for_magnetization(
     PhaseTimings *timings,
     std::string &error,
     uint64_t stage_identity,
-    DemagFieldEvaluation demag_evaluation)
+    DemagFieldEvaluation demag_evaluation,
+    bool incoming)
 {
     if (ctx.exchange.enabled) {
         h_ex_xyz.resize(m_xyz.size());
@@ -148,10 +149,13 @@ bool compute_effective_fields_for_magnetization(
     double demag = 0.0;
     if (ctx.demag.enabled) {
         ScopedPhaseTimer timer(timings != nullptr ? &timings->demag.wall_time_ns : nullptr);
-        const auto compute_demag = demag_evaluation == DemagFieldEvaluation::Fresh
-            ? compute_fresh_demag_field_for_magnetization
-            : compute_demag_field_for_magnetization;
-        if (!compute_demag(ctx, m_xyz, h_demag_xyz, demag, allow_interrupt, timings, error)) {
+        const bool computed = demag_evaluation == DemagFieldEvaluation::Fresh
+            ? compute_fresh_demag_field_for_magnetization(
+                  ctx, m_xyz, h_demag_xyz, demag, allow_interrupt, timings, error)
+            : compute_demag_field_for_magnetization(
+                  ctx, m_xyz, h_demag_xyz, demag, allow_interrupt, timings, error,
+                  demag_evaluation == DemagFieldEvaluation::RefreshUnchangedState);
+        if (!computed) {
             return false;
         }
         if (allow_interrupt && poll_interrupt(ctx)) {
@@ -226,7 +230,7 @@ bool compute_effective_fields_for_magnetization(
         }
         add_zeeman_field(ctx, h_eff_xyz);
         if (!ctx.zeeman.regional_drives.empty()) {
-            materialize_regional_field_drive(ctx, evaluation_time_s);
+            materialize_regional_field_drive(ctx, evaluation_time_s, incoming);
             for (size_t i = 0; i < h_eff_xyz.size(); ++i) {
                 h_eff_xyz[i] += ctx.zeeman.h_drive_xyz[i];
             }

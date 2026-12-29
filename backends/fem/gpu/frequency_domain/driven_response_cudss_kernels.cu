@@ -155,7 +155,7 @@ __global__ void driven_response_update_omega_entries_kernel(
     const std::uint32_t csr_index = slot_csr_indices[tid];
     const double2 base = slot_base_values[tid];
     const double coeff = slot_omega_imag_coeffs[tid];
-    csr_values[csr_index] = make_double2(base.x, base.y - omega * coeff);
+    csr_values[csr_index] = make_double2(base.x, base.y + omega * coeff);
 }
 
 __global__ void driven_response_unscaled_residual_norm_kernel(

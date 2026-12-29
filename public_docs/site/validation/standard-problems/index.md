@@ -13,9 +13,9 @@ owner: fullmag-public-docs
 
 In µMAG Standard Problem 4 a field reverses a Permalloy strip.
 The {doc}`comparison study <../mumag-sp4-fem-fdm-study>` shows the switching
-time, energy and magnetization maps for FDM and FEM on a GPU. Check both
-applied fields. The FEM results meet the Field 1 timing criterion while
-the reported Field 2 crossings occur early.
+time, energy and magnetization maps for FDM and FEM on a GPU. Check the two
+applied fields separately. The FEM results meet the Field 1 timing criterion,
+while the reported Field 2 crossings occur early.
 
 ## Current-driven motion and spin waves
 

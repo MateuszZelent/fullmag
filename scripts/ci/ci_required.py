@@ -274,10 +274,24 @@ BOOTSTRAP_QUALIFICATION_PATHS = frozenset({
     ".github/workflows/eigensolve-spectrum-scope-contracts.yml",
 })
 
+BOOTSTRAP_QUALIFICATION_PATTERNS = (
+    "backends/fem/**",
+    "crates/fullmag-runner/src/fem/**",
+    "crates/fullmag-runner/src/eigen/**",
+    "crates/fullmag-runner/src/native_fem/**",
+    "crates/fullmag-plan/src/fem/**",
+    "crates/fullmag-plan/src/fem*.rs",
+)
+
 
 def bootstrap_qualification_required(paths: Iterable[str]) -> bool:
-    """Verify the extended profiles when their workflow wiring changes."""
-    return not BOOTSTRAP_QUALIFICATION_PATHS.isdisjoint(paths)
+    """Verify the extended profiles on workflow-wiring or FEM/SLEPc solver changes."""
+    for path in paths:
+        if path in BOOTSTRAP_QUALIFICATION_PATHS:
+            return True
+        if any(path_matches(path, pattern) for pattern in BOOTSTRAP_QUALIFICATION_PATTERNS):
+            return True
+    return False
 
 
 def _write_plan_outputs(plan: Mapping[str, bool], *, bootstrap_qualification: bool) -> None:

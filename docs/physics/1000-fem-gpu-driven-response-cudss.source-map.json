@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "docs/physics/1000-fem-gpu-driven-response-cudss.md",
-    "reviewed_revision": "311062d617"
+    "reviewed_revision": "0759e31e7"
   },
   "backend_matrix": [
     {
@@ -431,10 +431,17 @@
       "evidence_status": "contract_test"
     },
     {
+      "id": "abi-solve-v15",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_frequency_domain_solve_driven_response_v15",
+      "responsibility": "C ABI v15 entry point delivering gpu_direct_policy, exported Poisson sparse blocks, and linearization_physics (P1 exchange weights, static H_eff0, physical drive/volumes).",
+      "evidence_status": "abi"
+    },
+    {
       "id": "abi-solve-v14",
       "path": "backends/fem/src/api.cpp",
       "symbol": "fullmag_fem_frequency_domain_solve_driven_response_v14",
-      "responsibility": "C ABI entry point delivering gpu_direct_policy and optional exported Poisson sparse blocks.",
+      "responsibility": "Backward-compatible C ABI v14 entry point delivering gpu_direct_policy and optional exported Poisson sparse blocks.",
       "evidence_status": "abi"
     },
     {
@@ -447,15 +454,15 @@
     {
       "id": "abi-header",
       "path": "native/include/fullmag_fem.h",
-      "symbol": "fullmag_fem_frequency_domain_solve_driven_response_v14",
-      "responsibility": "Public C ABI declaration of v14 driven response solve, direct options, and sparse Poisson block export.",
+      "symbol": "fullmag_fem_frequency_domain_solve_driven_response_v15",
+      "responsibility": "Public C ABI declaration of v15 driven response solve, linearization physics payload, direct options, and sparse Poisson block export.",
       "evidence_status": "abi"
     },
     {
       "id": "ffi-mirror",
       "path": "crates/fullmag-fem-sys/src/lib.rs",
       "symbol": "fullmag_fem_demag_poisson_sparse_blocks",
-      "responsibility": "Rust FFI layout-verified mirror of exported Poisson CSR blocks and v14 direct options.",
+      "responsibility": "Rust FFI layout-verified mirror of exported Poisson CSR blocks, v14 direct options, and v15 linearization physics.",
       "evidence_status": "mirror_test"
     },
     {

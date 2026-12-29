@@ -23,6 +23,13 @@ import {
 } from "./computeEngineModel";
 
 describe("computeEngineModel", () => {
+  it("uses the Fullmag PCSS minimums as defaults for new allocations", () => {
+    expect(createDefaultRemoteEnginePolicy().pcss_defaults).toMatchObject({
+      num_cpus: 10,
+      memory_gb: 24,
+    });
+  });
+
   it("explains incompatible solver choices before applying the shared runner", () => {
     const study = { requested_backend: "fdm", requested_precision: "double", requested_device: "auto" };
     const runner = { configuration: { partition: "standard" as const }, lanes: ["fdm:double"] };
@@ -31,6 +38,80 @@ describe("computeEngineModel", () => {
     expect(runnerStudyProblem({ scene: { study: { ...study, requested_backend: "fem" } } }, runner)).toContain("FEM");
     expect(runnerStudyProblem({ study: { ...study, requested_precision: "single" } }, runner)).toContain("Single");
     expect(runnerStudyProblem({ study: { ...study, requested_mode: "preview" } }, runner)).toContain("strict");
+  });
+
+  it("does not limit shared-runner preflight to Relax and Run", () => {
+    const runner = { configuration: { partition: "standard" as const }, lanes: ["fdm:double"] };
+    const execution = { requested_backend: "fdm", requested_precision: "double", requested_device: "auto" };
+
+    for (const { stage_kind } of FALLBACK_STAGE_CATALOG.compute_stages) {
+      expect(runnerStudyProblem({ study: {
+        ...execution,
+        stages: [{ kind: stage_kind, stage_id: `stage-${stage_kind}` }],
+      } }, runner), stage_kind).toBeNull();
+    }
+  });
+
+  it("allows primitive stages inside groups and reports unsupported macro nodes", () => {
+    const runner = { configuration: { partition: "standard" as const }, lanes: ["fdm:double"] };
+    const execution = { requested_backend: "fdm", requested_precision: "double", requested_device: "auto" };
+    const groupedStudy = { study: { ...execution, study_pipeline: { version: "study_pipeline.v1", nodes: [
+      { id: "group", node_kind: "group", children: [
+        { id: "mode", node_kind: "primitive", stage_kind: "eigenmodes" },
+      ] },
+    ] } } };
+    expect(runnerStudyProblem(groupedStudy, runner)).toBeNull();
+
+    const macroStudy = { study: { ...execution, study_pipeline: { version: "study_pipeline.v1", nodes: [
+      { id: "macro", node_kind: "macro", macro_kind: "relax_run" },
+    ] } } };
+    expect(runnerStudyProblem(macroStudy, runner)).toContain("macro stages");
+  });
+
+  it.each(["change_device", "save_state", "load_state", "export"])(
+    "reports unsupported shared-runner control directive %s",
+    (stageKind) => {
+      const runner = { configuration: { partition: "standard" as const }, lanes: ["fdm:double"] };
+      expect(runnerStudyProblem({ study: {
+        requested_backend: "fdm",
+        requested_precision: "double",
+        requested_device: "auto",
+        study_pipeline: { version: "study_pipeline.v1", nodes: [
+          { id: "directive", node_kind: "primitive", stage_kind: stageKind },
+        ] },
+      } }, runner)).toContain("state I/O");
+    },
+  );
+
+  it("keeps supported input and output directives in a shared-runner study", () => {
+    const runner = { configuration: { partition: "standard" as const }, lanes: ["fdm:double"] };
+    expect(runnerStudyProblem({ study: {
+      requested_backend: "fdm",
+      requested_precision: "double",
+      requested_device: "auto",
+      study_pipeline: { version: "study_pipeline.v1", nodes: [
+        { id: "field", node_kind: "primitive", stage_kind: "set_field" },
+        { id: "current", node_kind: "primitive", stage_kind: "set_current" },
+        { id: "drive", node_kind: "primitive", stage_kind: "add_field_drive" },
+        { id: "table", node_kind: "primitive", stage_kind: "table_autosave" },
+        { id: "solve", node_kind: "primitive", stage_kind: "relax" },
+      ] },
+    } }, runner)).toBeNull();
+  });
+
+  it("keeps file-backed FEM meshes eligible for shared-runner preflight", () => {
+    const runner = { configuration: { partition: "standard" as const }, lanes: ["fem:double"] };
+    expect(runnerStudyProblem({ study: {
+      requested_backend: "fem",
+      requested_precision: "double",
+      requested_device: "auto",
+      fem_domain_mesh: {
+        source: "assets/domain.fullmag-mesh",
+        sha256: "a".repeat(64),
+        build_requested: false,
+      },
+      stages: [{ kind: "relax", stage_id: "relax-file-mesh" }],
+    } }, runner)).toBeNull();
   });
 
   it("uses legacy lanes on the allocation's primary device and admits explicitly qualified CPU work on Proxima", () => {

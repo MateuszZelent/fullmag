@@ -5,6 +5,10 @@ import { useId, useState } from "react";
 
 import { useOptionalKernel } from "@/kernel/KernelContext";
 import { useOptionalRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from "@/shared/ui/AlertDialog";
 import { Button } from "@/shared/ui/Button";
 import { Checkbox } from "@/shared/ui/Checkbox";
 import { DisabledReason } from "@/shared/ui/DisabledReason";
@@ -27,6 +31,7 @@ import { useWorkspaceRoots } from "../model/useWorkspaceRoots";
 import type { ApiScanReport, ApiWorkspaceRoot } from "../model/workspaceApiTypes";
 
 interface IndexedLocationsProps {
+  readonly onDirty?: (dirty: boolean) => void;
   readonly workspace: WorkspaceItemsController;
 }
 
@@ -35,7 +40,7 @@ interface IndexedLocationsProps {
  * has no folder picker, so a folder is added by typing its absolute path; the
  * desktop app also offers its native picker.
  */
-export function IndexedLocations({ workspace }: IndexedLocationsProps) {
+export function IndexedLocations({ workspace, onDirty }: IndexedLocationsProps) {
   const roots = useWorkspaceRoots();
   const baseId = useId();
   const [draft, setDraft] = useState<readonly ApiWorkspaceRoot[] | null>(null);
@@ -48,16 +53,23 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
   const kernel = useOptionalKernel();
   const runtimeCtx = useOptionalRuntimeContext();
   const picker = useDesktopInvoke();
-  const canBrowseServer =
-    Boolean(kernel?.hasServerFileBrowserHost?.() && kernel?.requestServerFileBrowser) ||
-    Boolean(runtimeCtx?.capabilities.server_file_browser && kernel?.requestServerFileBrowser);
+  const canBrowseServer = Boolean(
+    kernel?.hasServerFileBrowserHost?.() &&
+    kernel.requestServerFileBrowser &&
+    runtimeCtx?.capabilities.server_file_browser,
+  );
 
   const served = roots.state.kind === "ready" ? roots.state.roots : null;
   const current = draft ?? served ?? [];
   const dirty = draft !== null && served !== null && !sameRoots(draft, served);
   const edit = (next: readonly ApiWorkspaceRoot[]) => {
+    if (saving || workspace.scanning) return;
     setDraft(next);
+    onDirty?.(Boolean(served && !sameRoots(next, served)));
     setSaved(false);
+    setProblem(null);
+    setReport(null);
+    setScanFailure(null);
   };
 
   const add = (raw: string) => {
@@ -73,7 +85,7 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
 
   const browse = async () => {
     try {
-      if (kernel?.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser) {
+      if (canBrowseServer && kernel?.requestServerFileBrowser) {
         const selection = await kernel.requestServerFileBrowser({
           allowCreateFolder: true,
           allowUpload: false,
@@ -93,13 +105,14 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
   };
 
   const save = async () => {
-    if (!draft) return;
+    if (!draft || !dirty || saving || workspace.scanning) return;
     setSaving(true);
     try {
       const failure = await roots.save(draft);
       setProblem(failure);
       if (!failure) {
         setDraft(null);
+        onDirty?.(false);
         setSaved(true);
       }
     } catch (error) {
@@ -110,21 +123,27 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
   };
 
   const scan = async () => {
+    if (served === null || dirty || saving || workspace.scanning) return;
     setScanFailure(null);
-    const outcome = await workspace.scan();
-    if ("report" in outcome) setReport(outcome.report);
-    else setScanFailure(outcome.failure);
+    setReport(null);
+    try {
+      const outcome = await workspace.scan();
+      if ("report" in outcome) setReport(outcome.report);
+      else setScanFailure(outcome.failure);
+    } catch (error) {
+      setScanFailure(error instanceof Error ? error.message : String(error));
+    }
   };
 
   const pathEmpty = path.trim() === "";
   const addFolderButton = (
-    <Button disabled={pathEmpty} size="sm" type="submit" variant="secondary">
+    <Button disabled={pathEmpty || saving || workspace.scanning} size="sm" type="submit" variant="secondary">
       <Plus aria-hidden="true" size={14} />
       Add folder
     </Button>
   );
 
-  const saveDisabled = !dirty || saving;
+  const saveDisabled = !dirty || saving || workspace.scanning;
   const saveButton = (
     <Button
       disabled={saveDisabled}
@@ -138,7 +157,7 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
     </Button>
   );
 
-  const scanDisabled = workspace.scanning || dirty;
+  const scanDisabled = workspace.scanning || dirty || saving || served === null;
   const scanButton = (
     <Button
       aria-busy={workspace.scanning}
@@ -203,6 +222,7 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
                 {ALL_KINDS.map((kind) => (
                   <label className="fm-start-roots__check" key={kind}>
                     <Checkbox
+                      disabled={saving || workspace.scanning || (root.kinds.length === 1 && root.kinds.includes(kind))}
                       checked={root.kinds.includes(kind)}
                       onChange={() =>
                         edit(updateRoot(current, root.path, (r) => toggleKind(r, kind)))
@@ -214,6 +234,7 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
               </span>
               <label className="fm-start-roots__check">
                 <Checkbox
+                  disabled={saving || workspace.scanning}
                   checked={root.recursive}
                   onChange={() =>
                     edit(
@@ -228,6 +249,7 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
               </label>
               <label className="fm-start-roots__check">
                 <Checkbox
+                  disabled={saving || workspace.scanning}
                   checked={root.enabled}
                   onChange={() =>
                     edit(
@@ -240,15 +262,32 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
                 />
                 Enabled
               </label>
-              <Button
-                aria-label={`Remove ${root.path}`}
-                onClick={() => edit(removeRoot(current, root.path))}
-                size="icon"
-                type="button"
-                variant="ghost"
-              >
-                <Trash2 aria-hidden="true" size={14} />
-              </Button>
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button
+                    aria-label={`Remove ${root.path}`}
+                    disabled={saving || workspace.scanning}
+                    size="icon"
+                    title="Remove from indexed locations"
+                    type="button"
+                    variant="ghost"
+                  >
+                    <Trash2 aria-hidden="true" size={14} />
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Remove indexed folder?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      After you save, FullMag will stop indexing <strong className="fm-prefs-path">{root.path}</strong>. Files stay on disk.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Keep folder</AlertDialogCancel>
+                    <AlertDialogAction onClick={() => edit(removeRoot(current, root.path))} variant="danger">Remove folder</AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
             </li>
           ))}
         </ul>
@@ -268,7 +307,9 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
               aria-describedby={problem ? `${baseId}-problem` : undefined}
               aria-invalid={problem !== null}
               autoComplete="off"
-              onChange={(event) => setPath(event.target.value)}
+              disabled={saving || workspace.scanning}
+              name="folder"
+              onChange={(event) => { setPath(event.target.value); setProblem(null); }}
               placeholder="/home/user/simulations"
               spellCheck={false}
               type="text"
@@ -283,7 +324,7 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
             addFolderButton
           )}
           {canBrowseServer || picker ? (
-            <Button onClick={() => void browse()} size="sm" type="button" variant="secondary">
+            <Button disabled={saving || workspace.scanning} onClick={() => void browse()} size="sm" type="button" variant="secondary">
               <FolderOpen aria-hidden="true" size={14} />
               Browse…
             </Button>
@@ -297,6 +338,15 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
       ) : null}
 
       <div className="fm-start-roots__actions">
+        {dirty && (
+          <Button
+            disabled={saving}
+            onClick={() => { setDraft(null); setPath(""); setProblem(null); onDirty?.(false); }}
+            size="sm"
+            type="button"
+            variant="ghost"
+          >Revert</Button>
+        )}
         {saveDisabled ? (
           <DisabledReason
             reason={
@@ -324,6 +374,7 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
 
       {report ? (
         <div className="fm-start-scan" role="status">
+          <h3>Scan report</h3>
           <p className="fm-start-inspector__note">{describeScan(report)}</p>
           {report.warnings.length > 0 ? (
             <ul className="fm-start-scan__warnings">

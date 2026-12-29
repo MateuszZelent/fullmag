@@ -1,6 +1,132 @@
-/* Interactive 2D & 3D scientific tutorial figures for FullMag public documentation.
- * Uses FullMag Catppuccin Latte (light) & Mocha (dark) CSS custom properties from fullmag-docs.css.
- */
+/* Scientific charts use semantic figure colors. Public charts follow the
+ * product palette; embedded charts keep the Control Room palette. */
+html {
+  --fm-plot-bg: #f4f6fb;
+  --fm-plot-wave-neutral: #f4f6fb;
+  --fm-plot-panel: #ffffff;
+  --fm-plot-card: rgba(255, 255, 255, 0.94);
+  --fm-plot-border: #bcc0cc;
+  --fm-plot-grid: rgba(76, 79, 105, 0.14);
+  --fm-plot-text: #1e2030;
+  --fm-plot-secondary: #4c4f69;
+  --fm-plot-muted: #5c5f77;
+  --fm-plot-violet: #8839ef;
+  --fm-plot-teal: #179299;
+  --fm-plot-sky: #04a5e5;
+  --fm-plot-warm: #fe640b;
+  --fm-plot-red: #d20f39;
+  --fm-plot-blue: #1e66f5;
+  --fm-plot-green: #40a02b;
+  --fm-plot-hole: #e6e9ef;
+  --fm-plot-hole-stroke: rgba(76, 79, 105, 0.55);
+  --fm-plot-halo: rgba(255, 255, 255, 0.92);
+  --fm-plot-violet-muted: rgba(136, 57, 239, 0.32);
+}
+html[data-theme="dark"] {
+  --fm-plot-bg: #11111b;
+  --fm-plot-wave-neutral: #181a28;
+  --fm-plot-panel: #181825;
+  --fm-plot-card: rgba(24, 24, 37, 0.92);
+  --fm-plot-border: #45475a;
+  --fm-plot-grid: rgba(205, 214, 244, 0.14);
+  --fm-plot-text: #cdd6f4;
+  --fm-plot-secondary: #bac2de;
+  --fm-plot-muted: #a6adc8;
+  --fm-plot-violet: #cba6f7;
+  --fm-plot-teal: #94e2d5;
+  --fm-plot-sky: #89dceb;
+  --fm-plot-warm: #fab387;
+  --fm-plot-red: #f38ba8;
+  --fm-plot-blue: #89b4fa;
+  --fm-plot-green: #a6e3a1;
+  --fm-plot-hole: #1e1e2e;
+  --fm-plot-hole-stroke: rgba(205, 214, 244, 0.55);
+  --fm-plot-halo: rgba(17, 17, 27, 0.88);
+  --fm-plot-violet-muted: rgba(203, 166, 247, 0.36);
+}
+html:not([data-fullmag-embedded]) {
+  --fm-plot-bg: var(--surface);
+  --fm-plot-wave-neutral: var(--mist);
+  --fm-plot-panel: var(--mist);
+  --fm-plot-card: color-mix(in srgb, var(--surface) 94%, transparent);
+  --fm-plot-border: var(--secondary-line);
+  --fm-plot-grid: color-mix(in srgb, var(--text) 16%, transparent);
+  --fm-plot-text: var(--ink);
+  --fm-plot-secondary: var(--text);
+  --fm-plot-muted: var(--text);
+  --fm-plot-violet: #6b38b5;
+  --fm-plot-teal: #0e746c;
+  --fm-plot-sky: #186c9c;
+  --fm-plot-warm: #9c5409;
+  --fm-plot-red: #b82e24;
+  --fm-plot-blue: var(--blue);
+  --fm-plot-green: #1d6f30;
+  --fm-plot-hole: var(--install-bg);
+  --fm-plot-hole-stroke: color-mix(in srgb, var(--text) 55%, transparent);
+  --fm-plot-halo: color-mix(in srgb, var(--surface) 90%, transparent);
+  --fm-plot-violet-muted: color-mix(in srgb, var(--fm-plot-violet) 50%, transparent);
+}
+html[data-theme="dark"]:not([data-fullmag-embedded]) {
+  --fm-plot-violet: #c5a3ff;
+  --fm-plot-teal: #5ee0cc;
+  --fm-plot-sky: #89dceb;
+  --fm-plot-warm: #f0b86e;
+  --fm-plot-red: #f38388;
+  --fm-plot-green: #8ce099;
+}
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme]) {
+    --fm-plot-bg: #11111b;
+    --fm-plot-wave-neutral: #181a28;
+    --fm-plot-panel: #181825;
+    --fm-plot-card: rgba(24, 24, 37, 0.92);
+    --fm-plot-border: #45475a;
+    --fm-plot-grid: rgba(205, 214, 244, 0.14);
+    --fm-plot-text: #cdd6f4;
+    --fm-plot-secondary: #bac2de;
+    --fm-plot-muted: #a6adc8;
+    --fm-plot-violet: #cba6f7;
+    --fm-plot-teal: #94e2d5;
+    --fm-plot-sky: #89dceb;
+    --fm-plot-warm: #fab387;
+    --fm-plot-red: #f38ba8;
+    --fm-plot-blue: #89b4fa;
+    --fm-plot-green: #a6e3a1;
+    --fm-plot-hole: #1e1e2e;
+    --fm-plot-hole-stroke: rgba(205, 214, 244, 0.55);
+    --fm-plot-halo: rgba(17, 17, 27, 0.88);
+    --fm-plot-violet-muted: rgba(203, 166, 247, 0.36);
+  }
+  html:not([data-theme]):not([data-fullmag-embedded]) {
+    --fm-plot-bg: var(--surface);
+    --fm-plot-wave-neutral: var(--mist);
+    --fm-plot-panel: var(--mist);
+    --fm-plot-card: color-mix(in srgb, var(--surface) 94%, transparent);
+    --fm-plot-border: var(--secondary-line);
+    --fm-plot-grid: color-mix(in srgb, var(--text) 16%, transparent);
+    --fm-plot-text: var(--ink);
+    --fm-plot-secondary: var(--text);
+    --fm-plot-muted: var(--text);
+    --fm-plot-blue: var(--blue);
+    --fm-plot-hole: var(--install-bg);
+    --fm-plot-hole-stroke: color-mix(in srgb, var(--text) 55%, transparent);
+    --fm-plot-halo: color-mix(in srgb, var(--surface) 90%, transparent);
+    --fm-plot-violet-muted: color-mix(in srgb, var(--fm-plot-violet) 50%, transparent);
+    --fm-plot-violet: #c5a3ff;
+    --fm-plot-teal: #5ee0cc;
+    --fm-plot-sky: #89dceb;
+    --fm-plot-warm: #f0b86e;
+    --fm-plot-red: #f38388;
+    --fm-plot-green: #8ce099;
+  }
+}
+html {
+  --fm-plot-warm-soft: color-mix(in srgb, var(--fm-plot-warm) 16%, transparent);
+  --fm-plot-red-soft: color-mix(in srgb, var(--fm-plot-red) 12%, transparent);
+  --fm-plot-teal-soft: color-mix(in srgb, var(--fm-plot-teal) 18%, transparent);
+  --fm-plot-blue-soft: color-mix(in srgb, var(--fm-plot-blue) 10%, transparent);
+  --fm-plot-muted-soft: color-mix(in srgb, var(--fm-plot-muted) 35%, transparent);
+}
 
 .fm-doc-fig {
   margin: 1.5rem 0;
@@ -80,8 +206,9 @@ html[data-theme="dark"] .fm-doc-fig {
   border: 1px solid var(--fm-docs-border-default, #bcc0cc);
   background: var(--fm-docs-bg-surface, #f7f8fb);
   color: var(--fm-docs-text-primary, #4c4f69);
-  border-radius: 6px;
-  padding: 0.28rem 0.62rem;
+  border-radius: 7px;
+  min-height: 32px;
+  padding: 0.35rem 0.68rem;
   font-size: 0.76rem;
   font-weight: 600;
   line-height: 1.2;
@@ -96,8 +223,8 @@ html[data-theme="dark"] .fm-doc-fig {
 
 .fm-doc-fig__btn[aria-pressed="true"],
 .fm-doc-fig__btn.is-active {
-  background: var(--fm-docs-accent, #1e66f5);
-  border-color: var(--fm-docs-accent, #1e66f5);
+  background: var(--fm-docs-action, var(--fm-docs-accent, #1e66f5));
+  border-color: var(--fm-docs-action, var(--fm-docs-accent, #1e66f5));
   color: var(--fm-docs-text-on-accent, #ffffff);
 }
 
@@ -133,12 +260,17 @@ html[data-theme="dark"] .fm-doc-fig {
 .fm-doc-fig__stage {
   position: relative;
   width: 100%;
-  background: var(--fm-docs-bg-canvas, #dce0e8);
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: var(--fm-plot-bg);
+  scrollbar-color: var(--doc-scroll-thumb, #7e8da1) var(--fm-docs-bg-surface);
 }
 
 .fm-doc-fig__canvas {
   display: block;
   width: 100%;
+  max-width: none;
   touch-action: none;
 }
 
@@ -176,5 +308,42 @@ html[data-theme="dark"] .fm-doc-fig {
 @media (max-width: 680px) {
   .fm-doc-fig__slider-group input[type="range"] {
     width: 84px;
+  }
+}
+
+/* Public figure cards share the same visual language as article figures. */
+html:not([data-fullmag-embedded]) .fm-doc-fig {
+  border-radius: 11px;
+  box-shadow: none;
+}
+html:not([data-fullmag-embedded]) .fm-doc-fig__header {
+  background: var(--mist);
+  padding: 0.85rem 1rem;
+}
+html:not([data-fullmag-embedded]) .fm-doc-fig__title {
+  font-size: 0.95rem;
+  font-weight: 640;
+}
+html:not([data-fullmag-embedded]) .fm-doc-fig__btn {
+  border-color: var(--secondary-line);
+}
+html:not([data-fullmag-embedded]) .fm-doc-fig__btn:is(.is-active, [aria-pressed="true"]) {
+  border-color: var(--action);
+}
+html:not([data-fullmag-embedded]) .fm-doc-fig__btn:is(.is-active, [aria-pressed="true"]):hover {
+  background: var(--action-hover);
+  color: white;
+}
+html:not([data-fullmag-embedded]) .fm-doc-fig__footer,
+html:not([data-fullmag-embedded]) .fm-doc-fig__caption {
+  background: var(--surface);
+}
+html:not([data-fullmag-embedded]) .fm-doc-fig__caption {
+  font-size: 0.88rem;
+  line-height: 1.6;
+}
+@media (pointer: coarse) {
+  .fm-doc-fig__btn {
+    min-height: 40px;
   }
 }

@@ -36,16 +36,13 @@ the field settings.
 (python-api-meshing-fem-ferromagnet-boundary-layers-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-For a first spacing $t_1$ and a growth ratio $s$, the ideal spacings and
-total thickness $T$ follow a geometric series.
+For first spacing $t_1$, growth ratio $s$ and $N$ layers, the requested spacings $t_i$ and total thickness $T$ form a geometric series:
 
 $$
 t_i \;=\; t_1\,s^{\,i-1}, \qquad T \;=\; \sum_{i=1}^{N} t_i,
 $$
 
-Fullmag passes the same input length to Gmsh's `hwall_n` and `thickness`.
-The formula describes the requested grading. It does not predict the number
-of elements Gmsh will generate.
+Fullmag passes the same input length to Gmsh's `hwall_n` and `thickness`. The series describes ideal layer growth. Gmsh determines the actual element count.
 
 | Symbol | Meaning | SI unit |
 |---|---|---|

@@ -141,11 +141,57 @@ void inconsistent_periodic_axis()
     check(!field.prepare_driven(error) && error.find("axis") != std::string::npos,
           "a periodic class must not silently discard a different easy axis");
 }
+
+void rejects_nonvariational_interfacial_anisotropy_in_driven_orbit()
+{
+    Context ctx{};
+    make_local_cell(ctx);
+    ctx.interfacial_anisotropy.enabled = true;
+    ctx.interfacial_anisotropy.m_dependent_nonvariational = true;
+    std::string error;
+    FemOrbitField field(ctx);
+    check(!field.prepare_driven(error) &&
+              error.find("variational") != std::string::npos,
+          "driven FEM orbit must reject nonvariational m-dependent interfacial anisotropy");
+}
+
+void inconsistent_periodic_material_fields()
+{
+    const auto expect_rejected = [](const char *label, auto mutate) {
+        Context ctx{};
+        make_local_cell(ctx);
+        mutate(ctx);
+        std::string error;
+        FemOrbitField field(ctx);
+        check(!field.prepare_driven(error),
+              std::string("periodic driven orbit must reject inconsistent ") + label);
+    };
+    expect_rejected("Ms_field", [](Context &ctx) {
+        ctx.material_fields.Ms_field[2] = 7.0e5;
+    });
+    expect_rejected("Ku_field", [](Context &ctx) {
+        ctx.material_fields.Ku_field = {6.0e4, 6.0e4, 7.0e4};
+    });
+    expect_rejected("Ku2_field", [](Context &ctx) {
+        ctx.material_fields.Ku2_field[2] = 9.0e3;
+    });
+    expect_rejected("Kc1_field", [](Context &ctx) {
+        ctx.material_fields.Kc1_field = {-1.7e4, -1.7e4, -2.0e4};
+    });
+    expect_rejected("Kc2_field", [](Context &ctx) {
+        ctx.material_fields.Kc2_field = {9.0e3, 9.0e3, 1.2e4};
+    });
+    expect_rejected("Kc3_field", [](Context &ctx) {
+        ctx.material_fields.Kc3_field[2] = 8.0e3;
+    });
+}
 } // namespace
 
 int main()
 {
     complex_local_tangent();
     inconsistent_periodic_axis();
+    rejects_nonvariational_interfacial_anisotropy_in_driven_orbit();
+    inconsistent_periodic_material_fields();
     return 0;
 }

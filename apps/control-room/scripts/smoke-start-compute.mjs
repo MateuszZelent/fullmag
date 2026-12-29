@@ -5,6 +5,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { chromium } from "playwright";
 
+import { runStartTelemetrySmoke } from "./lib/start-telemetry-smoke.mjs";
+
 const url = new URL(process.env.CONTROL_ROOM_URL ?? "http://localhost:3197/workspace");
 const storageRoot = process.env.FULLMAG_PROJECT_STORAGE_ROOT;
 const output = process.env.FULLMAG_START_COMPUTE_REPORT_DIR;
@@ -24,7 +26,8 @@ const sourcePaths = [
   "modules/start/model/diagnostics.ts", "modules/start/ui/StartStatusBar.tsx", "modules/start/rail/StartRail.tsx",
   "modules/start/rail/ComputeEnvironmentWidget.tsx", "modules/start/sections/SettingsSection.tsx",
   "modules/start/sections/ComputeEnvironmentSettings.tsx", "design/styles/components/index.css",
-  "design/styles/start-compute.css", "design/styles/start-screen.css",
+  "design/styles/start-compute.css", "design/styles/start-screen.css", "design/styles/primitives.css",
+  "modules/start/model/useStartPreferences.ts", "modules/start/ui/TelemetrySwitch.tsx", "shared/ui/Switch.tsx",
 ];
 const source = {
   commit: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
@@ -84,6 +87,11 @@ try {
     await livePage.screenshot({ path: resolve(reportRoot, `compute-live-${theme}.png`), fullPage: true });
   }
   await liveContext.close();
+
+  const preferences = await browser.newPage({ viewport: { width: 1024, height: 768 } });
+  evidence.telemetry = await runStartTelemetrySmoke(preferences, { url: url.href });
+  checks.push("telemetry label and keyboard input change the saved value without moving the track");
+  await preferences.close();
 
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
   let mode = "gpu";

@@ -29,7 +29,22 @@
       "reason": "Stochastic CUDA thermal field implemented on qualified fixed-step FDM GPU paths"
     }
   ],
-  "equations": [],
+  "equations": [
+    {
+      "id": "eq-python-api-thermal-field",
+      "symbols": [],
+      "sources": [
+        "source_thermal_amplitude"
+      ]
+    },
+    {
+      "id": "eq-python-api-thermal-amplitude",
+      "symbols": [],
+      "sources": [
+        "source_thermal_amplitude"
+      ]
+    }
+  ],
   "symbols": [],
   "sources": [
     {
@@ -43,6 +58,12 @@
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "class StudyBuilder",
       "responsibility": "study.thermal_noise(...) stage-first study facade"
+    },
+    {
+      "id": "source_thermal_amplitude",
+      "path": "backends/fem/cpu/mfem/interactions/thermal_brown_sigma.cpp",
+      "symbol": "thermal_brown_sigma",
+      "responsibility": "Brown thermal-field amplitude for the bare gyromagnetic ratio and nodal volume"
     }
   ],
   "public_api": {

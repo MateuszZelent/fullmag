@@ -157,6 +157,7 @@ $dirs = @(
     (Join-Path $DataRoot "config"),
     (Join-Path $DataRoot "data"),
     (Join-Path $DataRoot "data\backups"),
+    (Join-Path $DataRoot "deps"),
     (Join-Path $DataRoot "artifacts"),
     (Join-Path $DataRoot "caddy-data"),
     (Join-Path $DataRoot "logs")
@@ -262,7 +263,68 @@ if (-not $SkipBuild) {
     Push-Location $appDir
     try {
         $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1"
-        Invoke-NativeChecked { & $npmCmd.Source ci --no-audit --no-fund } "npm ci failed" | Out-Null
+        $depsHelper = Join-Path $appDir "deploy\windows\hub-deps-cache.mjs"
+        $depsRoot = Join-Path $DataRoot "deps"
+        $rootFull = [System.IO.Path]::GetFullPath($DataRoot).TrimEnd("\")
+        if ($envMap.ContainsKey("FULLMAGVALID_DEPS_ROOT") -and $envMap["FULLMAGVALID_DEPS_ROOT"]) {
+            $rawDeps = ([string]$envMap["FULLMAGVALID_DEPS_ROOT"]).Trim()
+            if ($rawDeps -notmatch '^[A-Za-z]:\\') {
+                throw "FULLMAGVALID_DEPS_ROOT must be an absolute local Windows path (got '$rawDeps')."
+            }
+            $fullDeps = [System.IO.Path]::GetFullPath($rawDeps)
+            $depsPathRoot = [System.IO.Path]::GetPathRoot($fullDeps)
+            $depsRoot = $fullDeps.TrimEnd("\")
+            if ($depsRoot -ieq $depsPathRoot.TrimEnd("\") -or $depsRoot -match '^[A-Za-z]:$') {
+                throw "FULLMAGVALID_DEPS_ROOT cannot be a drive root (got '$rawDeps')."
+            }
+            if ($depsRoot -ieq $rootFull -or $rootFull.StartsWith("$depsRoot\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "FULLMAGVALID_DEPS_ROOT cannot equal or be an ancestor of DataRoot '$rootFull'."
+            }
+            foreach ($sub in @("app", "app-next", "app-prev", "staging", "data", "bin", "config", "logs", "artifacts", "caddy-data")) {
+                $forbidden = Join-Path $rootFull $sub
+                if ($depsRoot -ieq $forbidden -or $depsRoot.StartsWith("$forbidden\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw "FULLMAGVALID_DEPS_ROOT cannot point inside reserved Hub directory '$forbidden'."
+                }
+            }
+        }
+        if (Test-Path -LiteralPath $depsRoot) {
+            $depsItem = Get-Item -LiteralPath $depsRoot -Force
+            if (($depsItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or -not $depsItem.PSIsContainer) {
+                throw "FULLMAGVALID_DEPS_ROOT '$depsRoot' must be a real directory, not a symlink or junction."
+            }
+        } else {
+            New-Item -ItemType Directory -Path $depsRoot -Force | Out-Null
+        }
+        if (-not $depsRoot.StartsWith("$rootFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            Invoke-NativeChecked {
+                & icacls $depsRoot /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)"
+            } "Failed to harden NTFS ACL on external deps root $depsRoot" | Out-Null
+            Invoke-NativeChecked {
+                & icacls $depsRoot /reset /T /C /Q /L
+            } "Failed to normalize inherited ACLs under external deps root $depsRoot" | Out-Null
+        }
+        $linkedFromCache = $false
+        if (Test-Path -LiteralPath $depsHelper -PathType Leaf) {
+            $hashOut = (Invoke-NativeChecked { & $nodeCmd.Source --no-warnings $depsHelper hash $appDir } "Failed to compute Hub deps lock hash") -join "`n"
+            $lockHash = [string](($hashOut | ConvertFrom-Json).lock_hash)
+            $checkOut = (Invoke-NativeChecked { & $nodeCmd.Source --no-warnings $depsHelper check $depsRoot $lockHash } "Failed to inspect Hub deps cache") -join "`n"
+            $checkInfo = $checkOut | ConvertFrom-Json
+            if ([bool]$checkInfo.valid) {
+                $cacheDir = [string]$checkInfo.cache_dir
+                Invoke-NativeChecked { & $nodeCmd.Source --no-warnings $depsHelper link $appDir $cacheDir $lockHash --allow-any-basename } "Failed to link cached Hub dependencies" | Out-Null
+                Write-Host "Reused cached Hub dependencies (lock=$lockHash); skipped npm ci."
+                $linkedFromCache = $true
+            }
+        }
+        if (-not $linkedFromCache) {
+            $existingAppNm = Join-Path $appDir "node_modules"
+            if (Test-Path -LiteralPath $existingAppNm) {
+                Invoke-NativeChecked {
+                    & $nodeCmd.Source -e "require('node:fs').rmSync(process.argv[1],{recursive:true,force:true,maxRetries:5})" $existingAppNm
+                } "Failed to clear stale node_modules before npm ci" | Out-Null
+            }
+            Invoke-NativeChecked { & $npmCmd.Source ci --no-audit --no-fund } "npm ci failed" | Out-Null
+        }
         Invoke-NativeChecked { & $npmCmd.Source run build } "npm run build failed" | Out-Null
     } finally {
         Pop-Location
@@ -473,9 +535,9 @@ foreach ($wrapper in @($runServerPs1, $runCaddyPs1, $runBackupPs1, $refreshWslFi
     }
 }
 
-# Re-apply ACLs so newly created app/bin/config files inherit strict permissions cleanly.
+# Re-apply ACLs so newly created app/bin/config files inherit strict permissions cleanly without traversing junctions.
 Invoke-NativeChecked {
-    & icacls $DataRoot /reset /T /C /Q
+    & icacls $DataRoot /reset /T /C /Q /L
 } "Failed to normalize inherited ACLs under $DataRoot" -MaxOkExitCode 1 | Out-Null
 Invoke-NativeChecked {
     & icacls $DataRoot /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*${currentSid}:(OI)(CI)(F)"

@@ -217,6 +217,7 @@ fn frozen_spins_fdm_cpu_masks_stt_sot_and_thermal_rhs() {
     });
     plan.temperature = Some(300.0);
     plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+        runtime_stream: None,
         policy: fullmag_ir::SeedPolicy::Fixed,
         seed: Some(7),
     });
@@ -237,6 +238,7 @@ fn frozen_spins_thermal_fixed_seed_is_bitwise_reproducible() {
     plan.enable_exchange = false;
     plan.temperature = Some(300.0);
     plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+        runtime_stream: None,
         policy: fullmag_ir::SeedPolicy::Fixed,
         seed: Some(0x5eed),
     });
@@ -343,6 +345,7 @@ fn frozen_spins_all_frozen_telemetry_retains_stt_sot_and_thermal_rhs() {
     });
     plan.temperature = Some(300.0);
     plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+        runtime_stream: None,
         policy: fullmag_ir::SeedPolicy::Fixed,
         seed: Some(7),
     });

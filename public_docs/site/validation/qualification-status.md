@@ -11,8 +11,9 @@ source_of_truth: docs/specs/capability-matrix-v0.md
 # Qualification Status
 
 Find the calculation you want to run, then read the column for the
-engine and device together with the limits in the last column. A passing
-test covers the stated precision, mesh, solver and workload.
+engine and device together with the limits in the last column. FDM and FEM
+refer to the spatial discretization. CPU and GPU identify the execution
+device. A passing test covers the stated precision, mesh, solver and workload.
 
 ## How to read the evidence
 

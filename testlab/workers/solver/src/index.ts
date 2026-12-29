@@ -1,3 +1,4 @@
+import { microLabConfig, microLabExecutor, requiresMicroLabGpu, type MicroLabConfig } from "./microlab.js";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -82,6 +83,7 @@ export interface SolverTargetAdapter {
 }
 
 export interface ProcessSolverAdapterOptions {
+  readonly microLab?: MicroLabConfig | null;
   readonly pythonBin?: string;
   readonly samplePeriodMs?: number;
   readonly gpuProbe?: GpuProbeFn;
@@ -915,6 +917,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
   readonly adapterId = "process-python-solver-adapter";
   readonly supportsCancel = true;
 
+  private readonly microLab: MicroLabConfig | null;
   private readonly pythonBin: string;
   private readonly samplePeriodMs: number;
   private readonly gpuProbe?: GpuProbeFn;
@@ -926,6 +929,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
   private cachedSoftwareVersion: string | null;
 
   constructor(options: ProcessSolverAdapterOptions = {}) {
+    this.microLab = options.microLab ?? null;
     this.pythonBin = options.pythonBin ?? process.env.TESTLAB_PYTHON_BIN ?? "python3";
     this.samplePeriodMs = options.samplePeriodMs ?? 200;
     this.gpuProbe = options.gpuProbe;
@@ -1386,6 +1390,16 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
   async executeAttempt(ctx: AttemptExecutionContext): Promise<AttemptExecutionResult> {
     const { assignment } = ctx;
 
+    const remote = this.microLab;
+    if (remote || assignment.requested_node_id?.startsWith("microlab-")) {
+      if (!remote || assignment.requested_node_id !== remote.node ||
+          !["env-fullmag-solver", "env-fullmag-solver-gpu"].includes(assignment.environment.environment_id) ||
+          assignment.execution_adapter === "repo_command" || assignment.execution_adapter === "mumax3_oracle" ||
+          assignment.requested_solver_spec?.engine === "mumax3" || assignment.provision_mode === "rebuild") {
+        throw new Error("MicroLab requires an explicitly targeted Fullmag solver with a prebuilt runtime");
+      }
+    }
+
     // Direct MuMax3 Oracle path (independent of Fullmag build/checkout)
     if (
       assignment.execution_adapter === "mumax3_oracle" ||
@@ -1415,6 +1429,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           targetCommit: assignment.requested_commit_sha ?? null,
           nodeId: assignment.requested_node_id ?? null,
           stageKey: "execution",
+          timeoutS: assignment.timeout_s,
         });
         const ok = res.exitCode === 0;
         const label = `${res.checkoutId}@${res.commitSha.slice(0, 8)}`;
@@ -1634,7 +1649,11 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     const wantsFullmagProvision =
       Boolean(assignment.target_checkout) ||
       assignment.environment.capabilities.includes("fullmag-checkout-provision");
-    if (wantsFullmagProvision) {
+    if (remote) {
+      await ctx.updateStage("checkout_build", "skipped", {
+        summary: "MicroLab PCSS — wersja obrazu zostanie sprawdzona w wyniku solvera.",
+      });
+    } else if (wantsFullmagProvision) {
       const checkoutId = assignment.target_checkout || "master";
       const provMode = assignment.provision_mode === "rebuild" ? "rebuild" : "reuse_or_build";
       await ctx.updateStage("checkout_build", "running", {
@@ -1754,9 +1773,9 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
 
     // Strip all worker/portal credentials from the script environment.
     const reqSpec = assignment.requested_solver_spec ?? null;
-    const allocatedGpu = assignment.allocated_gpu ?? null;
+    const allocatedGpu = remote ? null : assignment.allocated_gpu ?? null;
     const realGpuUuid = isRealGpuUuid(allocatedGpu?.uuid) ? allocatedGpu!.uuid.trim() : null;
-    const executionNodeId = assignment.allocated_node_id ?? allocatedGpu?.node_id ?? null;
+    const executionNodeId = remote ? null : assignment.allocated_node_id ?? allocatedGpu?.node_id ?? null;
     const isExplicitCpuRun =
       reqSpec?.device === "cpu" ||
       (!allocatedGpu &&
@@ -1840,7 +1859,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       resolvedProfile: assignment.requested_profile,
       targetGpuUuid: isExplicitCpuRun ? null : realGpuUuid,
       samplePeriodMs: this.samplePeriodMs,
-      gpuProbe: this.gpuProbe,
+      gpuProbe: remote ? async () => ({ unavailableReason: "REMOTE_GPU" }) : this.gpuProbe,
     });
 
     const startNs = process.hrtime.bigint();
@@ -1860,15 +1879,15 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     let processGroup: number | undefined;
     let launchFailed = false;
     let targetConfirmedStopped = false;
-    const useContainerBackendExec = Boolean(
-      ephemeralBackendContainer && ephemeralDir && ctx.executeFullmagBackendPython,
-    );
+    const executeBackend = remote ? microLabExecutor(remote, ctx)
+      : ephemeralBackendContainer && ephemeralDir ? ctx.executeFullmagBackendPython : undefined;
+    const useContainerBackendExec = Boolean(executeBackend);
     let containerPreparedField3dSpecs: Array<Field3dCloseAssertion & { readonly reference_path: string }> | null = null;
     let containerField3dErrorDetail: string | null = null;
     let unpackedContainerCandidateStage = false;
     let stagedContainerFinalArchive: { readonly path: string; readonly format: "zst" | "gz" } | null = null;
     try {
-      if (useContainerBackendExec && ctx.executeFullmagBackendPython) {
+      if (executeBackend) {
         const scriptRelPath = path.relative(ctx.packageDir, scriptPath).replace(/\\/g, "/");
         if (!isSafeRelativePath(scriptRelPath)) {
           throw new Error(`Nieprawidłowa ścieżka skryptu względem pakietu: ${scriptRelPath}`);
@@ -2033,6 +2052,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
             safeContainerEnv[k] = v;
           }
         }
+        if (remote) safeContainerEnv.FULLMAG_ARTIFACT_FIELD_STORAGE = nativeFieldWriter ? "zarr" : "json";
         if (ephemeralDir) {
           safeContainerEnv.TESTLAB_SCRATCH_DIR = `${ephemeralDir}/scratch_stages`;
         }
@@ -2057,7 +2077,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
 
         ctx.appendLog(
           "execution",
-          `[CONTAINER] Delegowanie wykonania Python/Fullmag do kontenera ${ephemeralBackendContainer} (${scriptRelPath})...`,
+          remote ? `MicroLab PCSS (${scriptRelPath})` : `[CONTAINER] Delegowanie wykonania Python/Fullmag do kontenera ${ephemeralBackendContainer} (${scriptRelPath})...`,
           "system",
         );
         await ctx.flushLogs();
@@ -2066,7 +2086,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           telemetry.start(process.pid);
         }
 
-        const execRes = await ctx.executeFullmagBackendPython({
+        const execRes = await executeBackend({
           checkoutId: provisionedCheckoutId || assignment.target_checkout || "master",
           nodeId: executionNodeId ?? assignment.requested_node_id ?? null,
           scriptRelPath,
@@ -2603,7 +2623,13 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       }
     }
 
-    const ok = exitCode === 0 && targetConfirmedStopped && !ctx.isCancelled() && !ctx.isTimedOut();
+    const wrongCommit = remote && assignment.requested_commit_sha &&
+      nativeBuildIdentity?.git_commit !== assignment.requested_commit_sha;
+    const wrongDevice = remote && requiresMicroLabGpu(assignment) &&
+      !resolvedLane?.endsWith("_gpu");
+    const remoteMismatch = wrongCommit ? "MicroLab nie potwierdził żądanej rewizji Fullmaga."
+      : wrongDevice ? "MicroLab nie potwierdził wykonania GPU." : null;
+    const ok = !remoteMismatch && exitCode === 0 && targetConfirmedStopped && !ctx.isCancelled() && !ctx.isTimedOut();
     await ctx.emitEvent({
       level: ok ? "info" : "error",
       event_type: "solver.finished",
@@ -2619,11 +2645,11 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       },
     });
 
-    const failure = !targetConfirmedStopped
+    const failure = remoteMismatch ?? (!targetConfirmedStopped
       ? `Nie potwierdzono zatrzymania grupy procesów zadania ${targetExecutionId}.`
       : launchFailed
         ? "Nie udało się uruchomić interpretera Pythona."
-        : `Skrypt ${scriptRelPath} zakończył się błędem (kod wyjścia ${String(exitCode)}).`;
+        : `Skrypt ${scriptRelPath} zakończył się błędem (kod wyjścia ${String(exitCode)}).`);
     await ctx.updateStage(
       "execution",
       ctx.isCancelled() ? "cancelled" : ok ? "completed" : "failed",
@@ -2683,7 +2709,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       effectiveTargetExecutionId = null;
     }
 
-    const nativeSolver = assignment.evidence_tier === "runtime_solver";
+    const nativeSolver = Boolean(remote) || assignment.evidence_tier === "runtime_solver";
     const buildIdentity = nativeSolver ? nativeBuildIdentity : provisionedBuildIdentity;
     const targetSoftwareVersion = nativeSolver
       ? (nativeBuildIdentity?.git_commit ? `Fullmag@${nativeBuildIdentity.git_commit.slice(0, 12)}` : undefined)
@@ -2694,7 +2720,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       solverCompleted: ok,
       solverExitCode: exitCode,
       targetConfirmedStopped,
-      verdict: launchFailed || !targetConfirmedStopped ? "infra_error" : undefined,
+      verdict: remoteMismatch || launchFailed || !targetConfirmedStopped ? "infra_error" : undefined,
       resolvedProfile: assignment.requested_profile,
       targetSoftwareVersion,
       // The provisioned checkout and the binary that produced the simulation are independent witnesses.
@@ -2746,9 +2772,14 @@ export function createSolverRunnerLoop(options: {
   readonly adapter?: SolverTargetAdapter;
 }): WorkerRunnerLoop {
   const client = createSolverWorkerClient(options.baseUrl, options.workerToken);
+  const microLab = microLabConfig({ ...process.env, FULLMAGVALID_NODE_ID: options.nodeId ?? process.env.FULLMAGVALID_NODE_ID });
+  if (microLab && options.environmentIds?.some(id => !["env-fullmag-solver", "env-fullmag-solver-gpu"].includes(id))) {
+    throw new Error("MicroLab supports only Fullmag solver environments");
+  }
   const adapter =
     options.adapter ??
     new ProcessSolverTargetAdapter({
+      microLab,
       hubBaseUrl: options.baseUrl,
       workerToken: options.workerToken,
     });
@@ -2777,11 +2808,11 @@ export function createSolverRunnerLoop(options: {
     workerType: "runner-solver",
     nodeId: options.nodeId,
     supportedModes: ["solver_headless"],
-    capabilities: options.capabilities ?? defaultCapabilities,
-    environmentIds: options.environmentIds,
-    gpuDevices: options.gpuDevices,
+    capabilities: microLab ? ["microlab", "python3", "cpu", "gpu"] : options.capabilities ?? defaultCapabilities,
+    environmentIds: options.environmentIds ?? (microLab ? ["env-fullmag-solver", "env-fullmag-solver-gpu"] : undefined),
+    gpuDevices: microLab ? undefined : options.gpuDevices,
     detectGpuDevices:
-      options.gpuDevices === undefined
+      !microLab && options.gpuDevices === undefined
         ? (options.detectGpuDevices ?? (() => detectVisibleNvidiaGpus()))
         : undefined,
     maxConcurrency: options.maxConcurrency,

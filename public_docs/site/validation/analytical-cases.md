@@ -28,6 +28,12 @@ E_{\mathrm{demag}}^{\mathrm{Aharoni}}
 N_x + N_y + N_z = 1.
 ```
 
+Here $V=L_xL_yL_z$ is the prism volume, $m_i$ is the component of the unit magnetization
+along axis $i$, and $N_i$ is the dimensionless demagnetizing factor for that axis. The sum
+of the three factors is one. The expression gives the total magnetostatic self-energy for
+uniform magnetization.
+
+
 FullMag benchmarks a $300 \times 300 \times 5\;\mathrm{nm}$ Permalloy thin film with
 $M_s = 800\;\mathrm{kA\,m^{-1}}$, $A_{\mathrm{ex}} = 13\;\mathrm{pJ\,m^{-1}}$
 (exchange length $\ell_{\mathrm{ex}} = \sqrt{2 A_{\mathrm{ex}} / (\mu_0 M_s^2)} \approx 5.69\;\mathrm{nm}$),
@@ -59,7 +65,7 @@ FEM discretizations using
 The Aharoni benchmark demonstrates two key discretization facts:
 
 1. FullMag's analytic Newell demagnetizing tensor on FDM reproduces the exact rectangular prism
-   energy to $-6 \times 10^{-7}\%$ (near FP64 round-off), whereas MuMax3's numerical quadrature
+   energy to $-6 \times 10^{-7}\%$ (a relative difference of about $6 \times 10^{-9}$), whereas MuMax3's numerical quadrature
    converges monotonically toward Aharoni as `DemagAccuracy` increases.
 2. On thin films ($L_z \ll L_x, L_y$), first-order scalar-potential FEM (`mixed prism P1`)
    underestimates $E_{\mathrm{demag}}$ by $26\%\text{–}33\%$, whereas pure extruded prismatic meshes
@@ -80,6 +86,11 @@ $k = 2\pi / \lambda$ has a closed-form exchange effective field and total exchan
 \qquad
 E_{\mathrm{ex}} = A_{\mathrm{ex}} k^2 V.
 ```
+
+The spatial Laplacian of this helix is $-k^2\mathbf{m}$, so the exchange field points
+opposite to the local magnetization. The energy increases with $k^2$ and with the magnetic
+volume $V$. Here $\lambda$ is the helix wavelength.
+
 
 The FEM acceptance gate is scripted in
 [`tests/fem_exchange_validation/sinusoidal_mode.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/tests/fem_exchange_validation/sinusoidal_mode.py)
@@ -189,6 +200,14 @@ M_y = \frac{Y_s \Delta z}{6 \Delta y}
 b_y = Y_s E_{\mathrm{inc}} d_y \Delta z.
 ```
 
+In the surface condition, $\mathbf{n}$ is the outward unit normal, $\mathbf{E}_t$ is
+the tangential electric field, and $\mathbf{H}$ is the magnetic field. The incident
+electric-field phasor $E_{\mathrm{inc}}$ has phase $\phi$, and $Y_s$ is the sheet
+admittance. In the discrete block, $M_y$ contributes to the surface conductance matrix
+and $b_y$ is the drive contribution along $y$, with $d_y$ the corresponding component
+of the unit drive direction.
+
+
 Analytical validation gates implemented in
 [`scripts/test_rf_fit_surface_gap_port.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/scripts/test_rf_fit_surface_gap_port.py)
 against
@@ -230,6 +249,33 @@ Worked scripts and per-mode tables are documented in
 {doc}`../examples/magnetoelastic/isolated-phonons/index` and
 {doc}`../examples/magnetoelastic/coupled-magnon-polarons/index`.
 
+## Stoner–Wohlfarth 2D-PBC uniaxial easy- and hard-axis hysteresis
+
+In an infinitely extended uniaxial thin film ($160 \times 160 \times 5\;\mathrm{nm}$ periodic unit
+cell, $40 \times 40 \times 1$ cells, 2D PBC with `truncated_images=(8, 8, 0)`,
+$M_s = 800\;\mathrm{kA\,m^{-1}}$, $A_{\mathrm{ex}} = 13\;\mathrm{pJ\,m^{-1}}$,
+$K_{u1} = 40\;\mathrm{kJ\,m^{-3}}$, $\hat{\mathbf{u}}_K = +\hat{\mathbf{x}}$), exact coherent
+rotation predicts $\mu_0 H_K = 2 K_{u1}/M_s = 100.0\;\mathrm{mT}$: a square easy-axis loop
+($H_c^{\pm} = \pm 100.0\;\mathrm{mT}$, $|M_r| = 1$, area $400.0\;\mathrm{mT}$) and a reversible
+linear hard-axis ramp $m_y = \operatorname{clip}(H_y / H_K, -1, +1)$ ($H_c = 0$, $M_r = 0$,
+area $0\;\mathrm{mT}$).
+
+Measured December 2026 FDM CUDA FP64 results (`NVIDIA GeForce RTX 4080 SUPER`, `fallback_count = 0`,
+zero hot-loop H2D/D2H transfers):
+
+| Sweep axis & mode | Analytical oracle | Measured $\lvert H_c\rvert$ [$\mathrm{mT}$] | Measured $\lvert M_r\rvert$ | Measured area [$\mathrm{mT}$] | Notes |
+|---|---|---:|---:|---:|---|
+| **Easy axis, `supervisor="off"`** | $100.0\;\mathrm{mT}$, area $400.0\;\mathrm{mT}$ | locked | `1.0000` | `0.00` | Trapped on zero-torque saddle ($E_{\mathrm{tot}}(-160) = +11.31\;\mathrm{aJ}$) |
+| **Easy axis, `supervisor="auto"`** | $100.0\;\mathrm{mT}$, area $400.0\;\mathrm{mT}$ | `98.44` (`-1.56%`) | `1.0000` | `393.75` | Recorded before the $\lambda_{\min}$ test; the $150\;\mathrm{K}$ kick crossed a true barrier |
+| **Easy axis, `supervisor="auto"`, with $\lambda_{\min}$ test** | $100.0\;\mathrm{mT}$ | $99.375$–$100.0$ (last field step), same on both branches and for three seeds | `1.0000` | not recorded | `examples/validation/hysteresis_stability_certificate.py`; no thermal kick |
+| **Easy axis, `supervisor="pbc_realistic"`** | Polycrystalline Voronoi ($25\;\mathrm{nm}$) | `96.56` | `1.0000` | `386.22` | Physical grain softening (`-3.44%`), seed asymmetry $+0.625\;\mathrm{mT}$ |
+| **Hard axis, `supervisor="off"`** | $0.0\;\mathrm{mT}$, linear $m_y = H_y/H_K$ | locked | `1.0000` | `0.00` | Trapped on co-aligned pitchfork saddle for $\lvert H_y\rvert < H_K$ |
+| **Hard axis, `supervisor="auto"`** | $0.0\;\mathrm{mT}$, linear $m_y = H_y/H_K$ | `0.0170` | `0.0002` | `0.228` | Detector 4b escapes unloading saddle; $< 0.4\%$ error vs $H_y/H_K$ across $[-95, +95]\;\mathrm{mT}$ |
+| **Hard axis, `supervisor="pbc_realistic"`** | Polycrystalline linear ramp | `0.2532` | `0.0025` | `0.283` | Smooth grain-induced tilt (`0` saddle escapes needed) |
+
+Full derivation, Control Room setup, interactive plots, and reproducible Python scripts are
+documented in {doc}`../tutorials/control-room-pbc-hysteresis-supervisor`.
+
 ## Four-lane analytical validation coverage
 
 | Analytical case | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Notes |
@@ -241,6 +287,7 @@ Worked scripts and per-mode tables are documented in
 | **Macrospin LLG / STT / DMI / thermal** | unit/reference oracles | CUDA FP64/FP32 precision-policy oracles | local C++ contracts PASS | local C++ contracts + CSR DMI 15-config parity (`<= 1.12e-15`) | Boltzmann macrospin statistics remain unverified |
 | **Modal Kittel & Kalinikos–Slavin** | unsupported (`semantic_only`) | unsupported (`semantic_only`) | source-visible / bounded fixtures | bounded open-airbox `cuDSS` (PR #539) / source-visible Floquet (PR #558) | see {doc}`../numerical-methods/eigensolvers/modal-validation` |
 | **Magnetoelastic (`G1`–`G8`) & pure-phonon (`elastic_only`)** | executed PASS (FP64) | executed PASS (RTX 4080 SUPER, parity `< 1e-14`) | executed PASS (FP64 + 4-rank MPI `G8`) | executed PASS (RTX 4080 SUPER, parity `< 1e-14`) | see {doc}`../examples/magnetoelastic/index` and {doc}`qualification-status` |
+| **Stoner–Wohlfarth 2D-PBC uniaxial hysteresis** | unit/parity coverage | executed PASS (FP64, RTX 4080 SUPER: easy `99.375`–`100.0 mT`, hard `< 0.5%`, `fallback=0`) | unit/parity coverage | unit/parity coverage | see {doc}`../tutorials/control-room-pbc-hysteresis-supervisor` |
 | **Full-wave FIT surface gap-port TEM** | research-only CPU script | unsupported | research-only (Palace external reference) | unsupported | not promoted to public `ProblemIR` or GPU |
 
 ## Symbols and SI units

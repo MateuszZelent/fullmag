@@ -11,7 +11,7 @@ import { describe, it } from "node:test";
 
 import { RetentionGcLoop, TestLabStore } from "@testlab/orchestration";
 import { WorkerProtocolClient, WorkerProtocolError, WorkerRunnerLoop } from "@testlab/worker-common";
-import { createPortalServer } from "../dist/index.js";
+import { createPortalServer, parseSingleByteRange } from "../dist/index.js";
 
 function listAllFilesRecursive(rootDir: string): string[] {
   if (!existsSync(rootDir)) return [];
@@ -950,6 +950,199 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
     } finally {
       mockServer.closeAllConnections();
       await new Promise<void>((r) => mockServer.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("serves video/webm recordings inline with Accept-Ranges, HEAD, HTTP 206 Partial Content, and 416 Range Not Satisfiable", async () => {
+    assert.deepEqual(parseSingleByteRange("bytes=0-9", 100), { kind: "range", start: 0, end: 9 });
+    assert.deepEqual(parseSingleByteRange("bytes=90-", 100), { kind: "range", start: 90, end: 99 });
+    assert.deepEqual(parseSingleByteRange("bytes=-15", 100), { kind: "range", start: 85, end: 99 });
+    assert.deepEqual(parseSingleByteRange("bytes=90-500", 100), { kind: "range", start: 90, end: 99 });
+    assert.deepEqual(parseSingleByteRange("bytes=0-99999999999999999999999", 100), {
+      kind: "range",
+      start: 0,
+      end: 99,
+    });
+    assert.deepEqual(parseSingleByteRange("bytes=0-5, 10-15", 100), { kind: "ignore" });
+    assert.deepEqual(parseSingleByteRange("items=0-5", 100), { kind: "ignore" });
+    assert.deepEqual(parseSingleByteRange("bytes=100-120", 100), { kind: "unsatisfiable" });
+    assert.deepEqual(parseSingleByteRange("bytes=10-5", 100), { kind: "unsatisfiable" });
+    assert.deepEqual(parseSingleByteRange("bytes=0-0", 0), { kind: "unsatisfiable" });
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-video-range-"));
+    const artifactsDir = path.join(dir, "artifacts");
+    const store = new TestLabStore({ dbPath: path.join(dir, "hub.sqlite"), artifactsDir });
+    const server = createPortalServer({
+      store,
+      workerCredentials: [
+        {
+          token: "ui-tok",
+          worker_id: "runner-ui-1",
+          worker_type: "runner-ui",
+          allowed_environment_ids: ["env-fullmag-ui"],
+        },
+      ],
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    let authServer: ReturnType<typeof createPortalServer> | null = null;
+    try {
+      const scenario = store.createScenarioDraft({
+        scenario_id: "ui-video-range-check",
+        title: "UI Video Range Test",
+        goal: "Verify inline video/webm Range and HEAD streaming",
+        mode: "ui",
+        ui_scope: "interface_only",
+        target: "fullmag-control-room",
+        profile: "ui-chromium",
+        entrypoint_source: 'import { test } from "@playwright/test";\ntest("ui", async () => {});\n',
+        steps: [{ step_id: "s1", action: "Open workspace" }],
+        assertions: [
+          {
+            assertion_id: "a1",
+            step_id: "s1",
+            kind: "ui.visible",
+            locator: { test_id: "root" },
+            expected: true,
+          },
+        ],
+      });
+      const enqueued = store.enqueueRun({
+        scenario_id: scenario.scenario_id,
+        version_id: scenario.latest_version_id,
+        environment_id: "env-fullmag-ui",
+        requested_profile: "ui-chromium",
+        target_checkout: "master",
+      });
+
+      const workerClient = new WorkerProtocolClient({
+        baseUrl,
+        workerToken: "ui-tok",
+        workerId: "runner-ui-1",
+      });
+      await workerClient.register({
+        worker_id: "runner-ui-1",
+        worker_type: "runner-ui",
+        capabilities: ["chromium", "playwright", "trace-zip"],
+        supported_modes: ["ui"],
+        environment_ids: ["env-fullmag-ui"],
+      });
+      const claim = await workerClient.claimNext({
+        worker_id: "runner-ui-1",
+        worker_type: "runner-ui",
+        capabilities: ["chromium", "playwright", "trace-zip"],
+        supported_modes: ["ui"],
+        environment_ids: ["env-fullmag-ui"],
+      });
+      assert.ok(claim);
+
+      const videoPayload = Buffer.from("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+      const videoPath = path.join(dir, "recording.webm");
+      writeFileSync(videoPath, videoPayload);
+
+      await workerClient.uploadArtifactStream({
+        attemptId: claim.attempt_id,
+        workerId: "runner-ui-1",
+        leaseToken: claim.lease_token,
+        leaseGeneration: claim.lease_generation,
+        relativePath: "recording.webm",
+        filePath: videoPath,
+        contentType: "video/webm",
+        role: "observer",
+      });
+
+      const artUrl = `${baseUrl}/api/attempts/${encodeURIComponent(claim.attempt_id)}/artifacts/recording.webm`;
+
+      // Full GET: inline video/webm with Accept-Ranges: bytes and strict CSP
+      const fullRes = await fetch(artUrl);
+      assert.equal(fullRes.status, 200);
+      assert.equal(fullRes.headers.get("content-type"), "video/webm");
+      assert.equal(fullRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(fullRes.headers.get("content-disposition"), null);
+      assert.equal(fullRes.headers.get("content-security-policy"), "sandbox; default-src 'none'");
+      assert.equal(fullRes.headers.get("content-length"), String(videoPayload.length));
+      assert.deepEqual(Buffer.from(await fullRes.arrayBuffer()), videoPayload);
+
+      // HEAD: returns headers with zero body; missing artifact returns 404 with Cache-Control: no-store
+      const headRes = await fetch(artUrl, { method: "HEAD" });
+      assert.equal(headRes.status, 200);
+      assert.equal(headRes.headers.get("content-type"), "video/webm");
+      assert.equal(headRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(headRes.headers.get("content-length"), String(videoPayload.length));
+      assert.equal((await headRes.arrayBuffer()).byteLength, 0);
+
+      const missingHead = await fetch(
+        `${baseUrl}/api/attempts/${encodeURIComponent(claim.attempt_id)}/artifacts/missing.webm`,
+        { method: "HEAD" },
+      );
+      assert.equal(missingHead.status, 404);
+      assert.equal(missingHead.headers.get("cache-control"), "no-store");
+
+      // Explicit byte range: 206 Partial Content
+      const partialRes = await fetch(artUrl, { headers: { Range: "bytes=10-19" } });
+      assert.equal(partialRes.status, 206);
+      assert.equal(partialRes.headers.get("content-range"), `bytes 10-19/${videoPayload.length}`);
+      assert.equal(partialRes.headers.get("content-length"), "10");
+      assert.equal(await partialRes.text(), "ABCDEFGHIJ");
+
+      // Suffix byte range: last 6 bytes
+      const suffixRes = await fetch(artUrl, { headers: { Range: "bytes=-6" } });
+      assert.equal(suffixRes.status, 206);
+      assert.equal(
+        suffixRes.headers.get("content-range"),
+        `bytes ${videoPayload.length - 6}-${videoPayload.length - 1}/${videoPayload.length}`,
+      );
+      assert.equal(await suffixRes.text(), "uvwxyz");
+
+      // Unsatisfiable range: 416 with Content-Length: 0
+      const badRangeRes = await fetch(artUrl, { headers: { Range: "bytes=99999-" } });
+      assert.equal(badRangeRes.status, 416);
+      assert.equal(badRangeRes.headers.get("content-range"), `bytes */${videoPayload.length}`);
+      assert.equal(badRangeRes.headers.get("content-length"), "0");
+
+      // Verify HEAD enforces auth in github_oauth mode (401 unauthenticated, 200 with valid worker token)
+      authServer = createPortalServer({
+        store,
+        authMode: "github_oauth",
+        githubOAuth: {
+          clientId: "cid",
+          clientSecret: "csec",
+          repo: "MateuszZelent/fullmag",
+          allowedUsers: ["admin"],
+          adminUsers: ["admin"],
+          sessionSecret: "0123456789abcdef0123456789abcdef",
+          sessionTtlSeconds: 3600,
+        },
+        workerCredentials: [
+          {
+            token: "ui-tok",
+            worker_id: "runner-ui-1",
+            worker_type: "runner-ui",
+            allowed_environment_ids: ["env-fullmag-ui"],
+          },
+        ],
+      });
+      await new Promise<void>((r) => authServer!.listen(0, "127.0.0.1", r));
+      const authBase = `http://127.0.0.1:${(authServer.address() as AddressInfo).port}`;
+      const authArtUrl = `${authBase}/api/attempts/${encodeURIComponent(claim.attempt_id)}/artifacts/recording.webm`;
+      const unauthHead = await fetch(authArtUrl, { method: "HEAD" });
+      assert.equal(unauthHead.status, 401);
+      const workerHead = await fetch(authArtUrl, {
+        method: "HEAD",
+        headers: { Authorization: "Bearer ui-tok" },
+      });
+      assert.equal(workerHead.status, 200);
+      assert.ok(enqueued.run.lab_run_id);
+    } finally {
+      if (authServer) {
+        authServer.closeAllConnections();
+        await new Promise<void>((r) => authServer!.close(() => r()));
+      }
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+      store.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

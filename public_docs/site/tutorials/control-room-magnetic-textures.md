@@ -9,7 +9,9 @@ owner: fullmag-public-docs
 (public-docs-tutorials-control-room-magnetic-textures)=
 # Set and Compare Magnetic Textures in Control Room
 
-Use the same magnetic disk to compare a uniform initial state with a vortex. In a new **FDM simulation**, create a cylinder named `Disk` with **Radius 80 nm** and **Height / thickness 10 nm**. Assign permalloy using the material steps in {doc}`control-room-fdm-relaxation`.
+Use the same magnetic disk to compare a uniform initial state with a vortex.
+In a vortex, the in-plane magnetization circulates around a core whose
+magnetization points out of the plane. In a new **FDM simulation**, create a cylinder named `Disk` with **Radius 80 nm** and **Height / thickness 10 nm**. Assign permalloy using the material steps in {doc}`control-room-fdm-relaxation`.
 
 ## 1. Set a uniform direction
 
@@ -29,7 +31,8 @@ The slice preview shows parallel arrows for the uniform state.
 
 1. In the same Inspector, select **Vortex** and set **Texture plane** to **XY**.
 2. Set **Circulation** to **CCW (+1)**, **Core polarity** to **Up (+1)**, and **Core radius** to **15 nm**.
-3. Choose **Apply Texture**. View the disk along Z with the orientation cube to inspect the in-plane circulation and the core.
+3. Choose **Apply Texture**. View the disk along Z with the orientation cube to inspect the in-plane circulation and the core. Circulation sets the direction around the disk, and polarity sets the
+direction of the core magnetization.
 
 ```{figure} /_static/images/tutorials/control-room-magnetic-textures/02-vortex.png
 :alt: Vortex on the disk with an upward core and counterclockwise circulation

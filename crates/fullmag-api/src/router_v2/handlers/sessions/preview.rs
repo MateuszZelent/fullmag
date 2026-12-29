@@ -120,6 +120,8 @@ impl Preview {
             current: false,
             session_epoch: None,
             session_scope: None,
+            has_thumbnail: false,
+            thumbnail_revision: None,
         }
     }
 }

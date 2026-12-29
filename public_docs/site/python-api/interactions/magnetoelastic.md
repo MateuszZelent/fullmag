@@ -13,13 +13,7 @@ reviewed_revision: 8611d4a8d2a3dc621d78972768f767e5c9398648
 (magnetoelastic-api-problem-statement)=
 ## Problem statement
 
-In stage-first FullMag studies, bidirectional magnetoelastic coupling is attached directly to
-objects: attach `fm.Elasticity` to every ferromagnetic film (`study.geometry(...)`) and
-non-magnetic elastic solid (`study.solid(...)`), attach `fm.MagnetoelasticCoupling` to each
-ferromagnet, configure boundary conditions via `body.mechanical_bc.*` and optional drives via
-`study.acoustic_drives.*`, and enable mechanics on stages (`mechanics="quasistatic" | "elastodynamics"`,
-or `include_mechanics=True` for `add_eigenmodes` / `add_frequency_response`). For pure-phonon
-(`elastic_only`) studies, omit `study.geometry(...)` and use only `study.solid(...)`.
+Magnetoelastic coupling lets strain influence magnetization and magnetization generate stress. In a stage-first study, attach `fm.Elasticity` to each elastic body and `fm.MagnetoelasticCoupling` to each coupled ferromagnet. Set boundary conditions through `body.mechanical_bc` and add acoustic drives through `study.acoustic_drives`. Enable mechanics on the stages that need it. For a pure elastic study, use `study.solid(...)` without a magnetic geometry. The legacy prescribed-strain link objects remain available for existing scripts.
 
 Legacy Mode 1 prescribed-strain link objects (`fm.Magnetoelastic`, `fm.ElasticBody`,
 `fm.PrescribedStrain`, `fm.QuasistaticElasticity`, `fm.Elastodynamics`) remain supported for
@@ -28,18 +22,7 @@ backward compatibility.
 (python-api-interactions-magnetoelastic-governing-equations)=
 ## Governing equations
 
-Bidirectional coupling adds the magnetoelastic, Melcher rotational, optional Nanson surface-tilt
-shape-anisotropy (`include_shape_rotation=True`, `shape_normal`), and optional Barnett gyromagnetic
-(`include_barnett_field=True` / `include_barnett_gyromagnetic=True`) effective fields and torques
-to LLG inside $\Omega_{\mathrm{mag}}$, and adds the magnetostrictive, antisymmetric rotational,
-shape-tilt, and reciprocal Einstein–de Haas stresses to the momentum equation
-$\rho \ddot{\mathbf{u}} + \alpha_M \rho \dot{\mathbf{u}} = \nabla \cdot \boldsymbol{\sigma}^{\mathrm{tot}} + \mathbf{f}_{\mathrm{ext}}$
-on $\Omega_{\mathrm{mech}} = \Omega_{\mathrm{mag}} \cup \Omega_{\mathrm{sub}}$ (automatically
-using mixed displacement–pressure $u$–$p$ Taylor–Hood `P2/P1` on FEM and staggered mixed $u$–$p$ on
-FDM when $\nu_{\mathrm{eff}} \ge 0.499$). For full continuum derivations, boundary conditions, and
-solver details, see {doc}`../../physics/interactions/magnetoelastic/index`,
-{doc}`../materials/elastic-materials`, {doc}`../materials/magnetostriction-laws`, and
-{doc}`../boundary-conditions/mechanical-boundary-conditions`.
+In the mechanical domain $\Omega_{\mathrm{mech}}=\Omega_{\mathrm{mag}}\cup\Omega_{\mathrm{sub}}$, the displacement satisfies $\rho\ddot{\mathbf{u}}+\alpha_M\rho\dot{\mathbf{u}}=\nabla\cdot\boldsymbol{\sigma}^{\mathrm{tot}}+\mathbf{f}_{\mathrm{ext}}$. The left side contains inertia and mass-proportional damping. The right side contains the divergence of total stress and any external force density. The coupled model adds magnetostrictive and rotational stresses, with optional shape-tilt and Barnett terms. The magnetic field receives the reciprocal contributions in $\Omega_{\mathrm{mag}}$. The full equations and conditions are in {doc}`../../physics/interactions/magnetoelastic/index`, {doc}`../materials/magnetostriction-laws` and {doc}`../boundary-conditions/mechanical-boundary-conditions`.
 
 (python-api-interactions-magnetoelastic-symbols-and-si-units)=
 ## Symbols and SI units

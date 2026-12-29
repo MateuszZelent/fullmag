@@ -12,6 +12,9 @@ owner: fullmag-public-docs
 Start with a solid on its own to check the sound speed and boundary
 conditions. Add a magnetic layer to see how coupling changes the spectrum.
 The labels `G1` through `G13` identify the corresponding validation scripts.
+A magnon is a quantized magnetic excitation and a phonon is a quantized
+elastic vibration. Their coupling can shift or split the frequencies in
+the spectrum.
 
 | Question | Worked example |
 |---|---|

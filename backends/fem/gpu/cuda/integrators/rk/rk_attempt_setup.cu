@@ -12,6 +12,7 @@
 #include "gpu/cuda/integrators/rk/rk_attempt_setup.hpp"
 
 #include "context.hpp"
+#include "core/fem_rk_stage_time.hpp"
 #include "gpu/cuda/constraints/frozen_spins.cuh"
 #include "gpu/cuda/fields/vector_field_kernels.hpp"
 #include "gpu/cuda/integrators/rk/rk_component_copy.hpp"
@@ -139,9 +140,9 @@ bool gpu_rk_prepare_stage_attempt(
             gpu.rk.k[1],
             stream,
             n,
-            ctx.state.current_time + (is_heun ? 1.0 : (is_rk45 ? 0.2 : 0.5)) * active_dt,
+            rk_stage_time(ctx, active_dt, is_heun ? 1.0 : (is_rk45 ? 0.2 : 0.5)),
             "launch GPU RK stage-1 h_eff accumulation",
-            reason)) {
+            reason, false, is_heun || rk_incoming_stage(ctx, active_dt, is_rk45 ? 0.2 : 0.5))) {
         gpu.rk.fsal_valid = false;
         return false;
     }

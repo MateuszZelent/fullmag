@@ -1,10 +1,16 @@
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
-import type { ProjectFromScriptRequest, ScriptFidelityResource } from "@/kernel/api/apiTypes";
+import type {
+  OutputStorageDefaultsRequest,
+  OutputStorageSettings,
+  ProjectFromScriptRequest,
+  ScriptFidelityResource,
+} from "@/kernel/api/apiTypes";
 import { describeFidelity, type FidelityView } from "@/kernel/persistence/scriptImportFidelity";
 
 import type { Mx3Translation } from "./mx3Import";
 import type { ScriptActionState } from "./scriptOpen";
 import { templateScript, templateScriptFileName, type StudyTemplate } from "./templates";
+import type { SolverKind } from "./types";
 
 /**
  * Creating a project from a template or a translated .mx3 script
@@ -29,6 +35,18 @@ export interface ScriptProjectSource {
   readonly origin: string;
   /** The project name; the script stem when empty. */
   readonly projectName: string;
+  /** Optional solver discretization for template-backed scripts. */
+  readonly solver?: SolverKind;
+}
+
+export interface ProjectCreateOptions {
+  readonly projectName?: string;
+  readonly outputStorage?: OutputStorageSettings | null;
+  readonly createNewSlot?: boolean;
+  readonly requestedDevice?: "auto" | "cpu" | "gpu";
+  readonly requestedPrecision?: "single" | "double";
+  readonly rememberStorageDefaults?: boolean;
+  readonly storageDefaultsToSave?: OutputStorageDefaultsRequest | null;
 }
 
 export type ScriptProjectOutcome =
@@ -37,7 +55,10 @@ export type ScriptProjectOutcome =
   | { readonly kind: "failed"; readonly message: string };
 
 /** Creates the project through the project document controller. */
-export type ProjectCreator = (source: ScriptProjectSource) => Promise<ScriptProjectOutcome>;
+export type ProjectCreator = (
+  source: ScriptProjectSource,
+  options?: ProjectCreateOptions,
+) => Promise<ScriptProjectOutcome>;
 
 export const PROJECT_CREATE_UNAVAILABLE =
   "Creating a project needs the project document service, which is not available here.";
@@ -53,14 +74,18 @@ const baseName = (fileName: string): string => {
   return (dot > 0 ? leaf.slice(0, dot) : leaf).trim();
 };
 
-export function buildTemplateProjectSource(template: StudyTemplate): ScriptProjectSource | null {
-  const text = templateScript(template);
+export function buildTemplateProjectSource(
+  template: StudyTemplate,
+  solver: SolverKind = template.solver,
+): ScriptProjectSource | null {
+  const text = templateScript(template, solver);
   if (text === null) return null;
   return {
-    fileName: templateScriptFileName(template),
+    fileName: templateScriptFileName(template, solver),
     text,
     origin: `template:${template.id}`,
     projectName: template.name,
+    solver,
   };
 }
 
@@ -131,10 +156,14 @@ export function consentCopy(source: ScriptProjectSource, hashPrefix: string | nu
 }
 
 /** The request body for the API; only built after the person confirmed. */
-export function buildFromScriptRequest(source: ScriptProjectSource): ProjectFromScriptRequest {
+export function buildFromScriptRequest(
+  source: ScriptProjectSource,
+  options?: Pick<ProjectCreateOptions, "projectName">,
+): ProjectFromScriptRequest {
+  const projectName = options?.projectName?.trim() || source.projectName;
   return {
     source: { name: source.fileName, text: source.text },
-    project_name: source.projectName,
+    project_name: projectName,
     origin: source.origin,
     consent: { executed_by_user: true },
   };

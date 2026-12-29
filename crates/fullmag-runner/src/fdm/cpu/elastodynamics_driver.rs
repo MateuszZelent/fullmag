@@ -960,7 +960,9 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         &mech_engine.grid,
         elasto_plan.mag_subgrid_offset,
     );
-    let mut ws = problem.create_workspace();
+    let mut ws = problem.try_create_workspace().map_err(|error| RunError {
+        message: error.to_string(),
+    })?;
     let initial_magnetization = state.magnetization().to_vec();
     let mut m = initial_magnetization.clone();
     let start_time = state.time_seconds;

@@ -228,6 +228,30 @@
   pointer-events: none;
 }
 
+/* ── Parametric study loop rail (Study domain hue, nested depth support) ── */
+.fm-explorer-tree-loop-rail {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: var(--fm-radius-xs);
+  background: var(--fm-hue-study);
+  opacity: 0.78;
+  pointer-events: none;
+}
+
+.fm-explorer-tree-loop-rail--nested {
+  background: color-mix(in srgb, var(--fm-hue-study) 72%, var(--fm-accent));
+  opacity: 0.92;
+}
+
+.fm-explorer-tree-row--sweep-loop .fm-explorer-tree-row__badge {
+  border-color: color-mix(in srgb, var(--fm-hue-study) 48%, var(--fm-border-subtle));
+  background: color-mix(in srgb, var(--fm-hue-study) 12%, transparent);
+  color: var(--fm-hue-study-text);
+  font-weight: 500;
+}
+
 /* ── Semantic icon colors ── */
 /* Each icon token maps to a harmonious semantic color */
 .fm-explorer-tree-row__icon[data-icon="layers"] {
@@ -289,6 +313,11 @@
 
 .fm-explorer-tree-row__icon[data-icon="database"] {
   color: var(--fm-explorer-icon-data);
+}
+
+/* Override semantic layers icon color with Study domain hue on sweep loop rows. */
+.fm-explorer-tree-row--sweep-loop .fm-explorer-tree-row__icon[data-icon] {
+  color: var(--fm-hue-study);
 }
 
 /* Dim icons on muted/disabled rows, but keep color on selected */

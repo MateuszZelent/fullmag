@@ -9,10 +9,7 @@ owner: fullmag-public-docs
 (public-docs-physics-interactions-demagnetization-root)=
 # Demagnetization
 
-Demagnetization is the non-local magnetostatic self-interaction. The continuum physical problem is
-common to all backends, while FDM convolution, multilayer FDM convolution, FEM Poisson airbox,
-FEM–BEM Fredkin–Koehler, periodic kernels, and future FMM realizations are distinct numerical
-operators with separate qualification.
+Demagnetization is the field produced by the magnetization itself. Each part of the sample can affect distant parts. FDM convolution and FEM potential methods represent this same magnetostatic problem in different ways. Their boundary conditions and validation requirements must be checked separately.
 
 ```{toctree}
 :maxdepth: 1
@@ -51,6 +48,8 @@ In the quasistatic, source-free magnetostatic approximation,
 \nabla\cdot(\mathbf H_{\mathrm d}+\mathbf M)=0 .
 ```
 
+With no free current in the magnetostatic problem, the demagnetizing field has zero curl. The second equation expresses the absence of magnetic monopoles in the flux density.
+
 Introducing a magnetic scalar potential $u$,
 
 ```{math}
@@ -59,6 +58,8 @@ Introducing a magnetic scalar potential $u$,
 \qquad
 \Delta u=\nabla\cdot\mathbf M
 ```
+
+The scalar potential $u$ gives the field by its negative gradient. The divergence of magnetization supplies the source, including the surface contribution where magnetization ends.
 
 in the distributional sense, including volume charge $\rho_m = -\nabla\cdot\mathbf M$ and surface
 charge $\sigma_m = \mathbf M\cdot\mathbf n$. The open-boundary solution satisfies
@@ -73,6 +74,8 @@ E_{\mathrm d}
 =
 \frac{\mu_0}{2}\int_{\mathbb R^3}\lvert\mathbf H_{\mathrm d}\rvert^2\,\mathrm dV .
 ```
+
+The first integral uses the field inside the magnetic material. The second uses the field energy over all space. They agree for the same open-boundary solution, and the factor $1/2$ avoids counting the self-interaction twice.
 
 The two forms are an important implementation cross-check when evaluated with consistent spatial
 support, integration weights, and boundary closures.

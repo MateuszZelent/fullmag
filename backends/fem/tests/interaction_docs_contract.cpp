@@ -426,92 +426,6 @@ void capability_matrix_blocks_validation_promotion_for_risky_fem_terms() {
     }
 }
 
-void progress_report_marks_interaction_docs_gate_closed() {
-    const std::filesystem::path root = repo_root();
-    const std::string progress = read_text_file(
-        root / "docs" / "reports" / "16.05.2026" /
-        "fullmag_fem_cpu_refactor_progress_2026-05-16.md");
-
-    check(
-        progress.find("| Dodac dokumentacje fizyczna u gory plikow solvera | zrobione kontraktowo dla aktywnych interakcji |") !=
-            std::string::npos,
-        "progress report must mark per-interaction physical docs/docstrings as contract-covered");
-    check(
-        progress.find("`fem_interaction_docs_contract`") != std::string::npos &&
-            progress.find("boundary docstring") != std::string::npos,
-        "progress report must cite the interaction docs contract and boundary docstring coverage");
-}
-
-void progress_report_marks_local_interaction_split_contract_covered() {
-    const std::filesystem::path root = repo_root();
-    const std::string progress = read_text_file(
-        root / "docs" / "reports" / "16.05.2026" /
-        "fullmag_fem_cpu_refactor_progress_2026-05-16.md");
-
-    check(
-        progress.find("| Wydzielic lokalne oddzialywania (`anis`, `cubic`, `DMI`, `thermal`, `STT`, `Oersted`) | zrobione kontraktowo |") !=
-            std::string::npos,
-        "progress report must mark local interaction split as contract-covered");
-    check(
-        progress.find("`fem_zeeman_contract`") != std::string::npos &&
-            progress.find("`fem_anisotropy_contract`") != std::string::npos &&
-            progress.find("`fem_dmi_contract`") != std::string::npos &&
-            progress.find("`fem_thermal_brown_contract`") != std::string::npos &&
-            progress.find("`fem_stt_contract`") != std::string::npos &&
-            progress.find("`fem_oersted_contract`") != std::string::npos &&
-            progress.find("`fem_magnetoelastic_contract`") != std::string::npos &&
-            progress.find("`fem_effective_field_contract`") != std::string::npos,
-        "progress report must cite local-interaction contract gates");
-    check(
-        progress.find("dalsza walidacja runtime MFEM-stack i fixture fizyczne pozostaje osobna") !=
-            std::string::npos,
-        "progress report must keep active runtime/fixture validation separate from module split coverage");
-}
-
-void progress_report_marks_validation_matrix_contract_covered() {
-    const std::filesystem::path root = repo_root();
-    const std::string progress = read_text_file(
-        root / "docs" / "reports" / "16.05.2026" /
-        "fullmag_fem_cpu_refactor_progress_2026-05-16.md");
-
-    check(
-        progress.find("| Stworzyc pelna macierz testow FEM CPU | zrobione kontraktowo |") !=
-            std::string::npos,
-        "progress report must mark the FEM CPU validation matrix as contract-covered");
-    check(
-        progress.find("`docs/validation/fem_cpu_validation_matrix.md`") !=
-                std::string::npos &&
-            progress.find("Current Local Gates") != std::string::npos &&
-            progress.find("Required Physics Fixtures") != std::string::npos &&
-            progress.find("Environment Boundary") != std::string::npos,
-        "progress report must cite the validation matrix sections");
-    check(
-        progress.find("runtime-open fixture/convergence gates MFEM-stack pozostaja osobna kwalifikacja") !=
-            std::string::npos,
-        "progress report must keep active runtime fixture qualification open");
-}
-
-void progress_report_summary_matches_contract_closed_scope() {
-    const std::filesystem::path root = repo_root();
-    const std::string progress = read_text_file(
-        root / "docs" / "reports" / "16.05.2026" /
-        "fullmag_fem_cpu_refactor_progress_2026-05-16.md");
-
-    check(
-        progress.find("Ten wpis zamyka kontraktowy wycinek modularizacji native FEM CPU") !=
-            std::string::npos,
-        "progress report introduction must describe the current contract-closed modularization scope");
-    check(
-        progress.find("Produkcyjna") != std::string::npos &&
-            progress.find("kwalifikacja runtime MFEM/libCEED i fixture numeryczne pozostaja osobnymi") !=
-                std::string::npos,
-        "progress report introduction must keep production runtime qualification separate");
-    check(
-        progress.find("pierwszy maly wycinek") == std::string::npos &&
-            progress.find("pierwsze wydzielenia z monolitu") == std::string::npos,
-        "progress report introduction must not describe the current table as only the first small slice");
-}
-
 void interaction_headers_declare_ownership_boundaries() {
     const std::filesystem::path interactions =
         fem_source_root() / "cpu" / "mfem" / "interactions";
@@ -571,10 +485,6 @@ int main() {
     validation_matrix_names_runtime_validation_stage();
     validation_matrix_documents_scope_and_runtime_boundary();
     capability_matrix_blocks_validation_promotion_for_risky_fem_terms();
-    progress_report_marks_interaction_docs_gate_closed();
-    progress_report_marks_local_interaction_split_contract_covered();
-    progress_report_marks_validation_matrix_contract_covered();
-    progress_report_summary_matches_contract_closed_scope();
     interaction_headers_declare_ownership_boundaries();
     interaction_contract_uses_canonical_fem_backend_root();
     return 0;

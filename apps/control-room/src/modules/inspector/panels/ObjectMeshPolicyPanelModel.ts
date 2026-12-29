@@ -9,6 +9,8 @@ import type {
 } from "@/kernel/api/apiTypes";
 import { defaultObjectMeshPolicyResource } from "@/kernel/resources/geometryLifecycleResources";
 
+import { validateLocalMeshFields } from "@/shared/domain/mesh/localRules";
+
 export { defaultObjectMeshPolicyResource };
 
 const OBJECT_POLICY_MANUAL_BOX_SOURCE = "object_policy_manual_box";
@@ -451,7 +453,7 @@ function targetConfigFromEffectiveObject(
 
 export function objectMeshPolicyJsonError(configText: string): string | null {
   const parsed = parseConfig(configText);
-  return parsed.ok ? null : parsed.error;
+  return parsed.ok ? validateLocalMeshFields(parsed.value.size_fields) : parsed.error;
 }
 
 function synchronizeObjectMeshPolicyJson(draft: ObjectMeshPolicyDraft): ObjectMeshPolicyDraft {
@@ -507,6 +509,10 @@ export function updateObjectMeshPolicyDraft(
 export function buildObjectMeshPolicyReplaceRequest(
   draft: ObjectMeshPolicyDraft,
 ): ReturnType<typeof buildObjectMeshPolicyFormRequest> {
+  if (draft.present) {
+    const fieldError = objectMeshPolicyJsonError(draft.configText);
+    if (fieldError) return { error: fieldError };
+  }
   const synchronized = synchronizeObjectMeshPolicyJson(draft);
   const result = buildObjectMeshPolicyFormRequest(synchronized.configSynchronized ? { ...synchronized, meshStrategy: "" } : synchronized);
   if (!synchronized.configSynchronized || "error" in result || !result.request) return result;
@@ -1100,21 +1106,24 @@ function applyManualBoxSizeField(
   }
 
   const fields = Array.isArray(rawFields) ? rawFields : [];
-  const nextFields = fields.filter(
-    (entry) => !isEditableManualBoxSizeField(entry, draft.source),
-  );
+  // The legacy form edits one slot. Equal boxes may describe independent
+  // regions, so never remove every descriptor carrying the same source.
+  const index = fields.findIndex((entry) => isEditableManualBoxSizeField(entry, draft.source));
+  const nextFields = [...fields];
   if (draft.enabled) {
     const parsed = parseManualBoxSizeField(draft);
     if (!parsed.ok) return parsed;
-    const original = asRecord(fields.find((entry) => isEditableManualBoxSizeField(entry, draft.source)));
+    const original = asRecord(fields[index]);
     const params = { ...asRecord(original?.params), ...parsed.params };
     delete params.Source;
-    nextFields.push({
+    nextFields[index < 0 ? nextFields.length : index] = {
       ...original,
       kind: "Box",
       source: OBJECT_POLICY_MANUAL_BOX_SOURCE,
       params,
-    } as JsonValue);
+    } as JsonValue;
+  } else if (index >= 0) {
+    nextFields.splice(index, 1);
   }
 
   if (nextFields.length === 0) {

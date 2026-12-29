@@ -21,7 +21,7 @@ This FEM contract carries linear `tet4`, `prism6`, `pyramid5`, and imported `hex
 (mixed-elements-governing-equations)=
 ## Governing equations
 
-Variable-arity connectivity is stored in typed CSR form:
+Compressed sparse row (CSR) connectivity stores each cell’s node indices in one array. The cell type $t_c$ determines the number of nodes $a(t_c)$, and consecutive offsets select the cell’s slice:
 
 ```{math}
 :label: eq-mixed-elements-csr

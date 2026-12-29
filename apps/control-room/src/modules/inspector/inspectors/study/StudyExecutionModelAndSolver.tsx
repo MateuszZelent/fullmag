@@ -16,6 +16,10 @@ import { ProjectBatchesSection } from "../../panels/ProjectBatchesSection";
 import { ProjectRunsSection } from "../../panels/ProjectRunsSection";
 import { hasStudyExecutionProfile } from "../../panels/StudyExecutionProfileModel";
 import {
+  femGeometryOrderIssue,
+  femMagnetizationOrderIssue,
+  isFemGeometryOrder,
+  isOnlyFemOrderChange,
   normalizeDemagRealizationForLane,
   type StudyGlobalDraft,
 } from "../../panels/StudyGlobalAuthoringModel";
@@ -25,13 +29,137 @@ import {
   TIME_UNITS_SI,
   TORQUE_APM_UNITS_SI,
 } from "../../panels/study/ConnectedInspectorSpec";
-import type { InspectorSectionSpec } from "../../template";
+import type { InspectorNotice, InspectorRowSpec, InspectorSectionSpec } from "../../template";
 import {
   type StudyExecutionTestSnapshot,
   type StudyExecutionDraft,
   isExplicitFdmDraft,
   parseVector3Text,
+  resolveEffectiveDeviceDisplay,
+  resolveLockedSessionDiscretization,
 } from "./studyShared";
+
+export function buildFemGeometryNotices(
+  draft: StudyExecutionDraft,
+  previousOrder: StudyExecutionDraft["femGeometryOrder"],
+  incompatibleMeshOrder: boolean,
+): InspectorNotice<StudyExecutionDraft>[] {
+  if (resolveLockedSessionDiscretization(draft) !== "fem") return [];
+  const list: InspectorNotice<StudyExecutionDraft>[] = [];
+  if (incompatibleMeshOrder) {
+    list.push({
+      id: "fem-legacy-mesh-order",
+      tone: "warn",
+      text: "Set order=1 for Tet4 and Tri3 connectivity in mesh defaults and object policies before choosing geometry or magnetization order.",
+      focusFieldKey: "femGeometryOrder",
+    });
+  }
+  if (draft.femGeometryOrder === "quadratic" || draft.femGeometryOrder === "auto") {
+    list.push({
+      id: "fem-geometry-support",
+      tone: "info",
+      placement: "after-content",
+      text: "Build can prepare curved elements. Solve checks support for every selected interaction and device before starting.",
+    });
+  }
+  if (draft.femGeometryOrder !== previousOrder) {
+    list.push({
+      id: "fem-geometry-rebuild",
+      tone: "info",
+      placement: "after-content",
+      text: "After Apply, run Mesh → Build. Recompute the equilibrium if the geometry changes.",
+    });
+  }
+  return list;
+}
+
+export function buildExecutionDeviceRows({
+  incompatibleMeshOrder,
+  requestedBackendHint,
+  hasAuthoredOrder,
+}: {
+  incompatibleMeshOrder: boolean;
+  requestedBackendHint: string | null;
+  hasAuthoredOrder: boolean;
+}): InspectorRowSpec<StudyExecutionDraft>[] {
+  return [
+    {
+      key: "femGeometryOrder",
+      label: "Geometry order",
+      type: "segmented",
+      wide: true,
+      showWhen: (d) => resolveLockedSessionDiscretization(d) === "fem",
+      disabledReason: (d) => {
+        if (incompatibleMeshOrder) return "Use Tet4 and Tri3 connectivity (order=1) first.";
+        if (!d.executionProfileBound && (requestedBackendHint ?? d.discretization) !== "fem") {
+          return "Geometry order requires an explicit FEM backend.";
+        }
+        return null;
+      },
+      options: [
+        { value: "auto", label: "Auto" },
+        { value: "linear", label: "Linear" },
+        { value: "quadratic", label: "Quadratic" },
+      ],
+      hint: "Auto uses quadratic geometry for curved CAD and linear geometry for flat solids. One choice covers all materials and air. Leaving this unset preserves the saved mesh recipe.",
+      validate: (_value, d) => femGeometryOrderIssue(
+        d.femGeometryOrder, d.executionProfileBound ? null : requestedBackendHint ?? d.discretization,
+      ),
+      toPythonSnippet: (value) => isFemGeometryOrder(value)
+        ? `study.fem_geometry_order("${value}")`
+        : "# No explicit FEM geometry order",
+    },
+    {
+      key: "femMagnetizationOrder",
+      label: "Magnetization order",
+      type: "segmented",
+      wide: true,
+      showWhen: (d) => resolveLockedSessionDiscretization(d) === "fem",
+      disabledReason: () => incompatibleMeshOrder ? "Use Tet4 and Tri3 connectivity (order=1) first." : null,
+      options: [
+        { value: "1", label: "P1 linear" },
+        { value: "2", label: "P2 quadratic" },
+      ],
+      hint: "Use P2 on CPU in double precision with one uniform magnet, Tet4, exchange, Zeeman and Poisson demag. Choose PG-BB for relaxation. Driven FMR requires a provided equilibrium with vertex and edge coefficients, free boundaries and k = 0 (Γ). Geometry and potential orders stay unchanged.",
+      validate: (value, d) => {
+        // The global validator checks the active profile request on Apply.
+        if (d.executionProfileBound) return null;
+        if (value === "1" && !hasAuthoredOrder) return null;
+        return femMagnetizationOrderIssue(
+          value, requestedBackendHint ?? d.discretization,
+          d.requestedDevice, d.precision, d.magneticObjectCount,
+        );
+      },
+      toPythonSnippet: (value) => `study.fem_magnetization_order(${value})`,
+    },
+    {
+      key: "requestedDevice",
+      label: "Device",
+      type: "segmented",
+      structural: true,
+      disabledReason: (d) =>
+        d.executionProfileBound
+          ? "Managed by bound execution profile."
+          : null,
+      validate: (val, d) =>
+        val === "gpu" && !d.cudaAvailable
+          ? "No CUDA GPU detected; explicit GPU never falls back to CPU."
+          : null,
+      options: [
+        { value: "auto", label: "Auto" },
+        { value: "gpu", label: "GPU (CUDA)" },
+        { value: "cpu", label: "CPU" },
+      ],
+    },
+    {
+      label: "Resolved device",
+      type: "readonly",
+      showWhen: (d) => d.requestedDevice === "auto" || d.requestedDevice === "gpu",
+      format: (d) => resolveEffectiveDeviceDisplay(d).readoutValue,
+    },
+  ];
+}
+
 export function buildHydratedStudyExecutionBaseline({
   globalDraft,
   gpuTelemetry,
@@ -237,6 +365,8 @@ export function buildHydratedStudyExecutionBaseline({
         Number(fdm?.boundaryDeltaMin ?? rawStudyFdm?.boundary_delta_min) || 1e-10,
       femDemagSolver,
       femDemagPolicyJson: globalDraft.femDemagSolverPolicy || "",
+      femGeometryOrder: globalDraft.femGeometryOrder,
+      femMagnetizationOrder: globalDraft.femMagnetizationOrder ?? "1",
       externalFieldTesla: parseVector3Text(globalDraft.externalField),
       defaultIntegrator:
         globalDraft.solver.integrator === "heun" ||
@@ -291,8 +421,24 @@ export function applyStudyExecutionDraftToGlobal(
   draft: StudyExecutionDraft,
   sessionDiscretization: string | null,
   commitGlobalDraft: (updater: (base: StudyGlobalDraft) => StudyGlobalDraft) => Promise<boolean>,
+  baseline: StudyExecutionDraft,
 ): Promise<boolean> {
         const explicitFdm = isExplicitFdmDraft(draft);
+        // Compare with the displayed baseline. Applying a different field
+        // must never turn a missing request into an authored geometry order.
+        const orders: Pick<StudyGlobalDraft, "femGeometryOrder" | "femMagnetizationOrder"> = {
+          ...(!explicitFdm && draft.femGeometryOrder !== undefined &&
+            draft.femGeometryOrder !== baseline.femGeometryOrder
+            ? { femGeometryOrder: draft.femGeometryOrder }
+            : {}),
+          ...(!explicitFdm && draft.femMagnetizationOrder !== baseline.femMagnetizationOrder
+            ? { femMagnetizationOrder: draft.femMagnetizationOrder }
+            : {}),
+        };
+        if (!explicitFdm && isOnlyFemOrderChange(draft, baseline)) {
+          // Keep inferred solver defaults out of the authored study.
+          return commitGlobalDraft((base) => ({ ...base, ...orders }));
+        }
         return commitGlobalDraft((base) => {
           const baseBackend = base.requestedBackend.trim().toLowerCase();
           const preservedBackend =
@@ -305,7 +451,10 @@ export function applyStudyExecutionDraftToGlobal(
             ...base,
             requestedBackend: preservedBackend,
             requestedDevice: draft.requestedDevice,
-            gpuSelection: draft.gpuSelection,
+            gpuSelection:
+              draft.requestedDevice.trim().toLowerCase() === "cpu"
+                ? undefined
+                : draft.gpuSelection,
           requestedPrecision: draft.precision,
           requestedMode: draft.qualificationMode,
           exchangeEnabled: draft.exchangeEnabled,
@@ -316,6 +465,7 @@ export function applyStudyExecutionDraftToGlobal(
           femDemagSolverPolicy: !explicitFdm
             ? draft.femDemagPolicyJson
             : base.femDemagSolverPolicy,
+          ...orders,
           ...(explicitFdm
             ? {
                 fdm: {
@@ -447,6 +597,8 @@ export function createFallbackStudyExecutionBaseline(
       boundaryDeltaMinM: 1e-10,
       femDemagSolver: "auto",
       femDemagPolicyJson: "",
+      femGeometryOrder: testSnapshot?.discretization === "fem" ? "auto" : undefined,
+      femMagnetizationOrder: "1",
       externalFieldTesla: [0, 0, 0],
       defaultIntegrator: "auto",
       defaultTimestepMode: "auto",

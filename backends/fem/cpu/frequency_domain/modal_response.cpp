@@ -138,6 +138,8 @@ FrequencyDomainStatus solve_modal_response_diagonal_validation_problem(
                 shape * (problem.drive_imag != nullptr ? problem.drive_imag[dof] : 0.0);
         }
     }
+    const double omega_sign =
+        (problem.angular_frequency_sign == -1.0) ? -1.0 : 1.0;
     for (std::uint64_t row = 0; row < n; ++row) {
         for (std::uint64_t column = 0; column < n; ++column) {
             for (std::uint64_t mode = 0; mode < mode_count; ++mode) {
@@ -148,7 +150,7 @@ FrequencyDomainStatus solve_modal_response_diagonal_validation_problem(
                 stiffness_matrix[static_cast<std::size_t>(row * n + column)] +=
                     row_shape * problem.modal_stiffness_diagonal[mode] * column_shape;
                 mass_matrix[static_cast<std::size_t>(row * n + column)] +=
-                    row_shape * problem.modal_mass_diagonal[mode] * column_shape;
+                    omega_sign * row_shape * problem.modal_mass_diagonal[mode] * column_shape;
             }
         }
     }
@@ -161,7 +163,7 @@ FrequencyDomainStatus solve_modal_response_diagonal_validation_problem(
             copy_error(out_result, "modal response validation problem has invalid frequency");
             return FrequencyDomainStatus::validation_error;
         }
-        const double omega = kTwoPi * frequency_hz;
+        const double omega = omega_sign * kTwoPi * frequency_hz;
         for (std::uint64_t mode = 0; mode < mode_count; ++mode) {
             const double stiffness = problem.modal_stiffness_diagonal[mode];
             const double omega_mass = omega * problem.modal_mass_diagonal[mode];

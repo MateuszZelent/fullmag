@@ -1,7 +1,11 @@
 "use client";
 
 import type { LivePhaseUniform } from "@/kernel/visualization/livePhaseUniform";
-import { Viewport3DWireframeGestureContext } from "./Viewport3DInteractionWireframe.model";
+import type { TextureOverlayModel } from "@/shared/domain/analysis/textureOverlay";
+import { TextureTracksLayer } from "./TextureTracksLayer";
+import { Viewport3DMeshPreviewContext } from "./Viewport3DInteractionWireframe.model";
+import { Viewport3DFramePerformance } from "./Viewport3DFramePerformance";
+import type { Viewport3DFrameRateChannel } from "../viewport3dFrameRate";
 import { Viewport3DComplexPhaseInvalidator } from "./Viewport3DComplexPhaseInvalidator";
 
 import type { RequestDiagnosticsController } from "@/kernel/api/RequestDiagnosticsController";
@@ -250,6 +254,7 @@ interface Viewport3DSceneProps {
   dimensionFrameDensity: Viewport3DDimensionFrameDensity;
   dimensionFrameMode: Viewport3DDimensionFrameMode;
   fdmLaneActive: boolean;
+  frameRateChannel?: Viewport3DFrameRateChannel;
   airboxSettings: VisualizationTargetSettings;
   fdmDomain: FdmGridRenderDomain | null;
   fdmAirboxInstanceModel: FdmCuboidInstanceModel | null | undefined;
@@ -313,6 +318,7 @@ interface Viewport3DSceneProps {
     modifiers?: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean },
   ) => void;
   onSelectPlanarMonitor: (monitorId: string, isDraft: boolean) => void;
+  cadPickingActive?: boolean;
   onSelectRegion: (selection: RegionOverlaySelection) => void;
   onSelectDomain: () => void;
   onSelectFdmTarget: (target: VisualizationTargetRef) => void;
@@ -376,6 +382,8 @@ interface Viewport3DSceneProps {
   visualProfileId: Viewport3DVisualProfileId;
   qualityProfileId?: Viewport3DVisualProfileId;
   vortexCoreOverlay?: VortexCoreOverlayModel | null;
+  textureTracksOverlay?: TextureOverlayModel | null;
+  onSelectTextureTrack?: (trackId: string, additive: boolean) => void;
   spatialFftOverlay?: SpatialFftOverlayModel | null;
 }
 
@@ -1026,6 +1034,7 @@ function Viewport3DOverlayLayerStack({
   onSelectFdmTarget,
   onSelectFdmUniverseOutsideSupport,
   onSelectPlanarMonitor,
+  cadPickingActive,
   onPlanarHandleGestureActiveChange,
   scaleLabelsVisible,
   scaleUnitMode,
@@ -1057,6 +1066,7 @@ function Viewport3DOverlayLayerStack({
   | "onSelectFdmTarget"
   | "onSelectFdmUniverseOutsideSupport"
   | "onSelectPlanarMonitor"
+  | "cadPickingActive"
   | "scaleLabelsVisible"
   | "scaleUnitMode"
   | "selectionBounds"
@@ -1104,19 +1114,23 @@ function Viewport3DOverlayLayerStack({
             preview={planarMonitorFramePreview}
             tracker={tracker}
           />
-          <PlanarMonitorNormalHandle
-            colors={colors}
-            onGestureActiveChange={onPlanarHandleGestureActiveChange}
-            preview={planarMonitorFramePreview}
-          />
-          <PlanarMonitorRotationRings
-            colors={colors}
-            onGestureActiveChange={onPlanarHandleGestureActiveChange}
-            preview={planarMonitorFramePreview}
-          />
+          {!cadPickingActive && (
+            <>
+              <PlanarMonitorNormalHandle
+                colors={colors}
+                onGestureActiveChange={onPlanarHandleGestureActiveChange}
+                preview={planarMonitorFramePreview}
+              />
+              <PlanarMonitorRotationRings
+                colors={colors}
+                onGestureActiveChange={onPlanarHandleGestureActiveChange}
+                preview={planarMonitorFramePreview}
+              />
+            </>
+          )}
         </>
       ) : null}
-      <PlanarMonitorFacePicker />
+      {!cadPickingActive && <PlanarMonitorFacePicker />}
       {viewport3DBoundsLayersEnabledFromBrowserConfig() ? (
         <>
           <DomainBoxLayer
@@ -1497,6 +1511,7 @@ function Viewport3DModelLayerStack({
   onSelectObject,
   onSelectPart,
   onSelectRegion,
+  cadPickingActive,
   primitiveModel,
   regionOverlayMode,
   regionOverlays,
@@ -1572,6 +1587,7 @@ function Viewport3DModelLayerStack({
   | "onSelectObject"
   | "onSelectPart"
   | "onSelectRegion"
+  | "cadPickingActive"
   | "primitiveModel"
   | "regionOverlayMode"
   | "regionOverlays"
@@ -1846,7 +1862,7 @@ function Viewport3DModelLayerStack({
 
   return (
     <>
-      {authoredRegionOverlaysVisible ? (
+      {authoredRegionOverlaysVisible && !cadPickingActive ? (
         <RegionOverlayNativePickingLayer
           onSelectRegion={onSelectRegion}
           regions={regionOverlays}
@@ -2494,6 +2510,7 @@ export function Viewport3DScene({
   onCameraInteractionEnd,
   onCameraInteractionStart,
   orbitDebugStore,
+  frameRateChannel,
   onCaptureFrameReady,
   onSelectObject,
   onSelectDomain,
@@ -2503,6 +2520,7 @@ export function Viewport3DScene({
   onSelectFdmCell,
   onSelectPart,
   onSelectRegion,
+  cadPickingActive,
   orbitDebugAngles,
   orbitDebugCommitRevision,
   orbitDebugRevision,
@@ -2547,6 +2565,8 @@ export function Viewport3DScene({
   visualProfileId,
   qualityProfileId,
   vortexCoreOverlay = null,
+  textureTracksOverlay = null,
+  onSelectTextureTrack,
   spatialFftOverlay = null,
 }: Viewport3DSceneProps) {
   // The renderer reconciles separately and may still run worker-producing
@@ -2576,6 +2596,12 @@ export function Viewport3DScene({
     }
   }, [cameraGestureRef, onCameraInteractionEnd]);
   const [moveGestureActive, setMoveGestureActive] = useState(false);
+  const simplifiedMesh = useRef(false);
+  const meshPreviewEnabled = appearance.interactionMeshMode !== "off";
+  const meshPreview = useMemo(() => ({
+    enabled: meshPreviewEnabled,
+    simplified: simplifiedMesh,
+  }), [meshPreviewEnabled]);
   const [renderableMeshPartKeys, setRenderableMeshPartKeys] = useState<
     ReadonlySet<string>
   >(() => new Set());
@@ -2906,7 +2932,15 @@ export function Viewport3DScene({
   );
 
   return (
-    <Viewport3DWireframeGestureContext.Provider value={cameraGestureRef}>
+    <Viewport3DMeshPreviewContext.Provider value={meshPreview}>
+      <Viewport3DFramePerformance
+        cameraGesture={cameraGestureRef}
+        channel={frameRateChannel}
+        mode={appearance.interactionMeshMode}
+        moveGestureActive={moveGestureActive}
+        showFps={appearance.showFps}
+        simplifiedRef={simplifiedMesh}
+      />
     <VectorGlyphDerivedBufferCacheProvider tracker={tracker}>
       <ArtifactFieldLayer adoptionRegistry={adoptionRegistry} model={artifactFieldOverlay ?? null} colors={colors} tracker={tracker} sessionIdentity={sessionIdentity ?? null} />
       <AntennaFieldLayer model={antennaFieldOverlay ?? null} colors={colors} tracker={tracker} sessionIdentity={sessionIdentity ?? null} />
@@ -2960,6 +2994,7 @@ export function Viewport3DScene({
         onSelectFdmTarget={onSelectFdmTarget}
         onSelectFdmUniverseOutsideSupport={onSelectFdmUniverseOutsideSupport}
         onSelectPlanarMonitor={onSelectPlanarMonitor}
+        cadPickingActive={cadPickingActive}
         onPlanarHandleGestureActiveChange={handleMoveGestureActiveChange}
         scaleLabelsVisible={scaleLabelsVisible}
         scaleUnitMode={scaleUnitMode}
@@ -3019,6 +3054,7 @@ export function Viewport3DScene({
         onSelectObject={onSelectObject}
         onSelectPart={onSelectPart}
         onSelectRegion={onSelectRegion}
+        cadPickingActive={cadPickingActive}
         primitiveModel={primitiveModel}
         regionOverlayMode={regionOverlayMode}
         regionOverlays={regionOverlays}
@@ -3083,6 +3119,14 @@ export function Viewport3DScene({
           tracker={tracker}
         />
       ) : null}
+      {textureTracksOverlay ? (
+        <TextureTracksLayer
+          colors={colors}
+          model={textureTracksOverlay}
+          onSelectTrack={onSelectTextureTrack}
+          tracker={tracker}
+        />
+      ) : null}
       {spatialFftOverlay ? (
         <SpatialFftModeLayer
           colors={colors}
@@ -3114,6 +3158,6 @@ export function Viewport3DScene({
         moveGestureActive={moveGestureActive}
       />
     </VectorGlyphDerivedBufferCacheProvider>
-    </Viewport3DWireframeGestureContext.Provider>
+    </Viewport3DMeshPreviewContext.Provider>
   );
 }

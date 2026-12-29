@@ -305,9 +305,12 @@ fn fdm_gpu_adaptive_error_kernels_exclude_inactive_and_frozen_cells() {
                 && source.contains("const uint8_t * __restrict__ frozen_mask"),
             "{relative} must receive both canonical masks"
         );
+        let excludes_inactive = source.contains("has_active_mask && active_mask[idx] == 0")
+            || source.contains("(!has_active_mask || active_mask[idx] != 0)");
+        let excludes_frozen = source.contains("has_frozen_mask && frozen_mask[idx] != 0")
+            || source.contains("(!has_frozen_mask || frozen_mask[idx] == 0)");
         assert!(
-            source.contains("has_active_mask && active_mask[idx] == 0")
-                && source.contains("has_frozen_mask && frozen_mask[idx] != 0"),
+            excludes_inactive && excludes_frozen,
             "{relative} must exclude inactive and frozen cells from adaptive error"
         );
         assert!(
@@ -318,17 +321,24 @@ fn fdm_gpu_adaptive_error_kernels_exclude_inactive_and_frozen_cells() {
 
     let reductions = std::fs::read_to_string(root.join("runtime/reductions_fp64.cu"))
         .expect("read adaptive reduction source");
+    let controller = std::fs::read_to_string(root.join("runtime/adaptive_controller.cuh"))
+        .expect("read adaptive controller header");
     assert!(
-        reductions.contains("const bool finite_max_sq = isfinite(max_sq)"),
+        reductions.contains("#include \"adaptive_controller.cuh\""),
+        "reductions_fp64.cu must include adaptive_controller.cuh"
+    );
+    assert!(
+        controller.contains("const bool finite_max_sq = isfinite(max_error_sq)"),
         "device adaptive policy must fail closed on a non-finite reduction"
     );
     assert!(
-        reductions.contains("non_finite_adaptive_error"),
-        "host adaptive policy must publish a non-finite error reason"
+        reductions.contains("ADAPTIVE_DEVICE_REASON_INVALID_CURRENT_ERROR")
+            && reductions.contains("\"invalid_current_error\""),
+        "host adaptive policy must publish an invalid/non-finite current error reason"
     );
     assert!(
-        reductions.contains("ADAPTIVE_DT_MIN_ULP_FACTOR")
-            && reductions.contains("fabs(dt - adaptive_dt_min)"),
+        controller.contains("ADAPTIVE_DT_MIN_ULP_FACTOR")
+            && controller.contains("fabs(dt - adaptive_dt_min)"),
         "device adaptive policy must share the rounded dt_min exhaustion boundary"
     );
 }

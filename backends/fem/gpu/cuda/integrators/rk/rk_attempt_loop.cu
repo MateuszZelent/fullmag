@@ -9,6 +9,7 @@
 #include "gpu/cuda/integrators/rk/rk_attempt_loop.hpp"
 
 #include "context.hpp"
+#include "core/fem_rk_stage_time.hpp"
 #include "gpu/cuda/integrators/rk/rk_adaptive_decision_readback.hpp"
 #include "gpu/cuda/integrators/rk/rk_adaptive_runtime.hpp"
 #include "gpu/cuda/integrators/rk/rk_error_norm_runtime.hpp"
@@ -400,9 +401,9 @@ bool gpu_rk_run_accepted_attempt_loop(
                             scratch_view,
                             stream,
                             n,
-                            ctx.state.current_time + active_dt,
+                            rk_stage_time(ctx, active_dt),
                             "launch GPU RK Barnett endpoint dm/dt",
-                            reason)) {
+                            reason, false, /*incoming=*/true)) {
                         return false;
                     }
                     out_dm_dt_next = &scratch_view;

@@ -24,7 +24,8 @@ Then choose a device that supports the whole study.
 ## Finite differences (FDM)
 
 FDM samples the magnet on a regular grid. It works well for rectangular films
-and layered structures. The {doc}`FFT demagnetization calculation <../numerical-methods/demag-solvers/fdm-convolution>`
+and layered structures. The cell spacing controls which spatial variations
+the grid can resolve. The {doc}`FFT demagnetization calculation <../numerical-methods/demag-solvers/fdm-convolution>`
 needs no surrounding air mesh. A curved edge becomes a staircase of cells.
 Reduce the cell size and check how much the result changes.
 

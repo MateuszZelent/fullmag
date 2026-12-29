@@ -12,7 +12,7 @@ owner: fullmag-public-docs
 (python-api-studies-time-evolution-problem-statement)=
 ## 1. Physical problem and overview
 
-`fm.TimeEvolution` (and the stage-workflow builder `study.stages.add_run(until=..., stage_id=...)`, plus live helpers `fm.run(...)` and `fm.run_while(...)` / `fm.RunWhile`) defines a physical time-domain integration study or stage that evolves the magnetization field $\mathbf{m}(\mathbf{x}, t)$ over a finite time interval $[t_0, t_0 + T]$ under the Landau–Lifshitz–Gilbert (LLG) equation with precession enabled ($s_{\mathrm{prec}} = 1$). It owns the `LLG` dynamics policy, field/scalar output schedules (`outputs`), optional tabular autosave (`table_autosave`), and stage-applicable `FrozenSpins` constraints.
+`fm.TimeEvolution` evolves the magnetization $\mathbf m(\mathbf x,t)$ under the Landau–Lifshitz–Gilbert equation with precession enabled. In a stage workflow, use `study.stages.add_run(until=..., stage_id=...)`. The live helpers are `fm.run(...)`, `fm.run_while(...)` and `fm.RunWhile`. Configure the `LLG` policy, output schedules, optional table autosave and applicable `FrozenSpins` constraints on the study or stage.
 
 (python-api-studies-time-evolution-governing-equations)=
 ## 2. Governing equations
@@ -34,6 +34,8 @@ Over a time-evolution stage of duration $T = t_{\mathrm{end}} - t_0 > 0$, each a
 \qquad
 t \in [t_0, t_0 + T],
 ```
+
+The first cross product describes precession about the effective field. The double cross product gives damping. The final term adds direct current-induced torque as a rate of change of the unit magnetization.
 
 subject to $\|\mathbf{m}_i(t)\|_2 = 1$ and $\dot{\mathbf{m}}_j(t) = \mathbf{0}$ on any degree of freedom $j$ belonging to an active `FrozenSpins` constraint set.
 

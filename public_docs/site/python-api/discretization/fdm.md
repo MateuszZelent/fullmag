@@ -11,7 +11,7 @@ owner: fullmag-public-docs
 
 (python-api-discretization-fdm-problem-statement)=
 ## Contract
-This page records the current public Python authoring contract and canonical lowering for `FDM` and `FDMDemag`; it does not redefine solver physics. For CUDA and CPU FDM acceleration details (batched cuFFT, device-resident PG-BB, and fused kernels), see {ref}`numerical-methods-performance-fdm-core`.
+`FDM` sets the Cartesian mesh policy. `FDMDemag` configures the grid and transfer used for demagnetization. Both lower into the study's discretization hints. For CPU and CUDA acceleration details, see {ref}`numerical-methods-performance-fdm-core`.
 
 (python-api-discretization-fdm-governing-equations)=
 ## Governing equations
@@ -23,7 +23,7 @@ Every owned input has its SI unit below; $1$ denotes dimensionless data.
 
 (python-api-discretization-fdm-assumptions-and-validity)=
 ## Assumptions and validity
-Constructor checks run immediately. Lowering and planning additionally check mesh cardinality, capability, and backend legality.
+Constructors validate the input values. The planner then checks the grid against the geometry and the requested interaction and device capabilities.
 
 (python-api-discretization-fdm-python-api)=
 ## Python API

@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-current-and-excitations-rf-drive-problem-statement)=
 ## Problem statement
 
-`fm.RfDrive` pairs a peak/reference excitation current with either a frequency-derived sinusoidal waveform or an explicit `TimeDependence` object (`fm.Constant`, `fm.Sinusoidal`, `fm.Pulse`, `fm.PiecewiseLinear`, or `fm.SincPulse`). An explicit `waveform` takes precedence over `frequency_hz` / `phase_rad` convenience arguments.
+`fm.RfDrive` sets the current waveform for an antenna or excitation channel. Supply a frequency and phase for a sinusoid, or pass an explicit waveform such as `fm.Pulse`. An explicit waveform takes precedence when both forms are given. The drive is attached to `fm.AntennaFieldSource` through `study.antenna_field_source(...)`.
 
 Construction validates typed drive parameters in Python; calling `to_ir()` lowers the drive into its canonical `ProblemIR` dictionary for `fm.AntennaFieldSource` and `study.antenna_field_source(...)` attachment.
 
 (python-api-current-and-excitations-rf-drive-governing-equations)=
 ## Governing equations
 
-`fm.RfDrive` constructs a scalar temporal current envelope $I(t) = I_0\,w(t)$ for an antenna or excitation channel, where $w(t)$ defaults to a harmonic drive $\sin(2\pi f t + \phi)$ when `frequency_hz` is given (and `waveform` is `None`), or delegates to an explicit `waveform` object. Coupled with a 2.5D antenna field basis, this scales the resulting magnetic induction $\mathbf{B}(\mathbf{x}, t) = I(t)\,\mathbf{b}_{\mathrm{unit}}(\mathbf{x})$ ($\mathbf{H} = \mathbf{B}/\mu_0$) described in {doc}`../../physics/interactions/oersted-field/index` and {doc}`../../physics/interactions/zeeman/index`.
+The current is $I(t)=I_0w(t)$, where $I_0$ is the reference current and $w$ is a dimensionless waveform. The frequency form uses $w(t)=\sin(2\pi ft+\phi)$, with frequency $f$ and phase $\phi$. An explicit waveform supplies $w$ directly. A unit-current antenna basis gives $\mathbf B(\mathbf x,t)=I(t)\mathbf b_{\mathrm{unit}}(\mathbf x)$, so the current changes the amplitude of the spatial pattern. The effective field is $\mathbf H=\mathbf B/\mu_0$. See {doc}`../../physics/interactions/oersted-field/index` and {doc}`../../physics/interactions/zeeman/index`.
 
 (python-api-current-and-excitations-rf-drive-symbols-and-si-units)=
 ## Symbols and SI units
@@ -109,7 +109,7 @@ canonical_ir = rf.to_ir()
 (python-api-current-and-excitations-rf-drive-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` is preserved in `ProblemIR` independently of `resolved execution`. `Validation errors` reject invalid waveform types, missing current amplitude, and non-positive frequencies, while `unsupported combinations` fail closed at the planner or backend boundary.
+ProblemIR records the requested intent. The resolved execution is recorded separately. Validation errors identify invalid waveform types, missing current amplitude, and non-positive frequencies, while unsupported combinations are rejected at the planner or backend boundary.
 
 (python-api-current-and-excitations-rf-drive-discrete-realization)=
 ## Discrete realization

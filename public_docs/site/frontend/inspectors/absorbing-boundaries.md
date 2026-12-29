@@ -58,7 +58,12 @@ Two free planes on the same strip. The band near the end and the band inside the
 
 ## Choose a width and a profile
 
-Measure the inward distance $d$ from the chosen face or surface, in metres. Let $W$ be **Total width**, $L$ be **Ramp width**, and $A$ be **Maximum damping**. Set $0<L\le W$ and $A\ge0$. Inside the band ($0\le d\le W$), the ramp coordinate is $u=\min(1,(W-d)/L)$. The first $W-L$ metres next to the boundary form a plateau at $A$. Setting $W=L$ gives a pure ramp. Outside the band the contribution is zero.
+Measure the inward distance $d$ from the chosen face or surface, in metres.
+Let $W$ be **Total width**, $L$ be **Ramp width**, and $A$ be the maximum
+damping increment. Set $0<L\le W$ and $A\ge0$. Inside the band
+($0\le d\le W$), $u=\min(1,(W-d)/L)$ increases from the inner edge toward
+the boundary. The first $W-L$ metres next to the boundary form a plateau at
+$A$. Setting $W=L$ gives a pure ramp. Outside the band the contribution is zero.
 
 | Profile in Python | Weight $p(u)$ | Shape |
 |---|---|---|

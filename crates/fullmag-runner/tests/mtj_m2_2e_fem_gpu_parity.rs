@@ -719,6 +719,7 @@ fn attach_split_two_layer_prism_airbox_v3_mesh(
     let cell_count = cell_types.len();
     let facet_count = facet_types.len();
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fem-m22e-split-airbox".to_string(),
         nodes,
         cells: FemConnectivityIR {
@@ -1096,6 +1097,7 @@ fn attach_split_two_layer_prism_v3_mesh(
     };
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fem-m22e-split-two-layer".to_string(),
         nodes,
         cells,
@@ -1461,6 +1463,7 @@ fn attach_vortex_axisymmetric_split_two_layer_v3_mesh(
 
     let facet_count = facet_types.len();
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: mesh_name.to_string(),
         nodes,
         cells: FemConnectivityIR {
@@ -2435,11 +2438,15 @@ fn fem_gpu_electrical_hysteresis_with_split_demag_parity() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: true,
         per_layer_magnetization: true,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,

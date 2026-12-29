@@ -8293,15 +8293,14 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
         : static_cast<PetscInt>(2 * requested_mode_count);
     // The default Krylov subspace can be too narrow for the clustered
     // interior spectrum produced by the Floquet Schur pencil. Use a bounded
-    // 32-vector floor for the current small-mode path, while preserving the
-    // usual >= 2*nev relation and never exceeding the operator dimension.
-    // This is a solver-convergence experiment; original-pencil residual gates
-    // remain unchanged and decide physical acceptance.
-    const PetscInt doubled_nev = initial_nev > split_dimension / 2
+    // 32-vector floor for small mode counts and a 4*initial_nev cap for dense
+    // high-frequency subwindows so fixed-NCV refill has headroom for two full
+    // NEV doublings without starving Krylov-Schur to a single search vector.
+    const PetscInt quadrupled_nev = initial_nev > split_dimension / 4
         ? split_dimension
-        : static_cast<PetscInt>(2 * initial_nev);
+        : static_cast<PetscInt>(4 * initial_nev);
     const PetscInt ncv = std::min<PetscInt>(
-        split_dimension, std::max<PetscInt>(32, doubled_nev));
+        split_dimension, std::max<PetscInt>(32, quadrupled_nev));
     const PetscInt legal_nev_cap = std::min<PetscInt>(
         initial_nev_cap,
         std::max<PetscInt>(1, ncv - 1));

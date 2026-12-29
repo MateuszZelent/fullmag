@@ -12,8 +12,7 @@ owner: fullmag-public-docs
 (python-api-outputs-quantities-problem-statement)=
 ## Contract
 
-Use `fm.SaveQuantity` to sample a quantity by name. Select a component
-or request a reduction when you only need one value per sample.
+Use `fm.SaveQuantity` to sample a quantity by name. Select a component or reduction to save one value per sample. For a spatial map, use `fm.SaveField`.
 
 (python-api-outputs-quantities-governing-equations)=
 ## Governing equations

@@ -14,9 +14,7 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (numerical-methods-fdm-to-fem-problem-statement)=
 ## Scope and purpose
 
-This transfer resamples magnetization from cell centres on an FDM grid to nodes on a FEM mesh. It
-uses trilinear interpolation, renormalizes each vector and records provenance. It does not transfer
-solver operators or derived fields between discretizations.
+This page describes how to sample cell-centred FDM magnetization at FEM nodes using trilinear interpolation. The CLI currently rejects FDM-to-FEM continuation. The interpolation formula describes the mathematical method; it does not establish a working runtime path.
 
 (numerical-methods-fdm-to-fem-governing-equations)=
 ## Scientific and numerical model
@@ -33,8 +31,7 @@ interpolation with weights $w_{abc}$ evaluates
 \sum_{a,b,c}w_{abc}=1.
 ```
 
-The interpolated magnetization is evaluated on the target FEM topology and renormalized onto the
-unit sphere $\mathbb{S}^2$ wherever $\|\mathbf m_{\mathrm{FEM}}(\mathbf x)\|_2 > 0$.
+The indices $a,b,c$ select one of the eight surrounding cell centres. The weights give a weighted average, so they reproduce a constant field. A nonzero interpolated vector can be divided by its length to put it on the unit sphere $\mathbb{S}^2$. This changes the average and becomes sensitive to roundoff when the vector is nearly zero.
 
 (numerical-methods-fdm-to-fem-symbols-and-si-units)=
 ### Symbols and SI units
@@ -61,31 +58,29 @@ unit sphere $\mathbb{S}^2$ wherever $\|\mathbf m_{\mathrm{FEM}}(\mathbf x)\|_2 >
 
 | Solver | Device | Status | Realization |
 |---|---|---|---|
-| FDM | CPU | `source-backed` | Cartesian source grid (`resample_continuation_if_cross_backend`). |
-| FDM | GPU | `partial` | Exported host-validated continuation artifact from GPU state before transfer. |
-| FEM | CPU | `source-backed` | Target FEM topology and nodal field initialization (`transfer_vector_field`). |
-| FEM | GPU | `partial` | Target GPU runtime uploads the validated host-interpolated state artifact. |
+| FDM | CPU | `unsupported` | The CLI rejects FDM-to-FEM continuation. |
+| FDM | GPU | `unsupported` | The same rejection applies to an FDM source state. |
+| FEM | CPU | `unsupported` | No CLI route initializes the FEM target from an FDM state. |
+| FEM | GPU | `unsupported` | No CLI route initializes the FEM target from an FDM state. |
 
 (numerical-methods-fdm-to-fem-implementation-mapping)=
 ### Implementation mapping
 
-Cross-backend continuation dispatch in the CLI orchestrator (`resample_continuation_if_cross_backend`)
-and vector-field interpolation in `fullmag-engine` (`transfer_vector_field`) are indexed in
-{ref}`numerical-methods-fdm-to-fem-source-code-index`.
+The CLI dispatcher `resample_continuation_if_cross_backend` rejects this direction. The engine function `transfer_vector_field` interpolates between two FEM meshes and does not implement FDM-to-FEM transfer. The source-code index lists both boundaries.
 
 (numerical-methods-fdm-to-fem-problem-ir)=
 ## Parameters
 
-There is no separate public transfer constructor; the resolved parameters are the source FDM grid
-metadata, target FEM mesh digest, outside-domain coverage policy, and unit-vector normalization
-policy recorded in runtime continuation metadata.
+There is no public constructor for this transfer. A future implementation would need the source grid metadata, target mesh identity, coverage policy, and normalization policy. The current CLI rejects the transition before it can record transfer results.
 
 | Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `FDM → FEM continuation` | automatic runtime operation | automatic | $1$ | source grid and target FEM topology required | evaluates FDM state on FEM target | FDM source → FEM target | runtime continuation metadata |
+| `FDM → FEM continuation` | unsupported runtime operation | unavailable | $1$ | CLI rejects this direction | would evaluate FDM state on FEM target | unsupported | no transfer result |
 
 (numerical-methods-fdm-to-fem-python-api)=
 ## Python API
+
+This example configures a target FEM study. It does not transfer an FDM state.
 
 ```python
 # %% Stage-first target FEM continuation
@@ -107,41 +102,29 @@ study.stages.add_relax(stage_id="continue", algorithm="projected_gradient_bb", t
 
 ### Provenance and `ProblemIR` boundary
 
-Continuation provenance records source FDM grid metadata, target FEM mesh digest, interpolated and
-outside-domain counts, normalization statistics, and source/target backend identities without
-mutating the requested physics terms in `ProblemIR`.
+The target study’s `ProblemIR` describes its requested physics. A working transfer would also need to record source and target identities, coverage, and normalization statistics. The CLI does not currently produce that FDM-to-FEM record.
 
 ## Control Room workflow
 
-Author the target FEM stage in Control Room and inspect the resolved continuation resource before
-execution. Transfer counters and artifact digests are displayed as runtime provenance.
+The target FEM stage can be authored in Control Room. FDM-to-FEM continuation remains unavailable through the CLI. A target-stage configuration therefore does not produce a transferred state.
 
 (numerical-methods-fdm-to-fem-round-trip-and-failure-semantics)=
 ## Diagnostics and failure semantics
 
-- **Requested intent vs resolved execution**: Requested intent (stage backend transitions) is stored
-  separately from resolved execution (transfer counters, outside-domain counts, and
-  pre-normalization norm diagnostics).
-- **Validation errors and unsupported combinations**: Validation errors include missing source grid
-  metadata, target topology mismatch, and uncovered target points without an explicit policy;
-  unsupported combinations are rejected explicitly rather than applying silent nearest-neighbour or
-  extrapolation fallbacks.
+- **Requested intent and resolved execution**: The stage can request a change of backend. The CLI rejects FDM-to-FEM continuation before transfer.
+- **Validation errors and unsupported combinations**: A transfer implementation would need explicit handling for missing grid metadata, uncovered targets, and nearly zero interpolated vectors.
 
 (numerical-methods-fdm-to-fem-validation)=
 ## Validation
 
-Validate constant and affine vector fields, grid coverage, target mesh coverage, pre- and
-post-normalization unit-vector norms, and first-stage energy/torque continuity on the target FEM
-backend.
+The existing CLI test `test_resample_fdm_to_fem_fails_closed` checks rejection. To qualify an implementation, test constant and affine fields, target coverage, vector lengths before and after normalization, and the initial target energy and torque.
 
 (numerical-methods-fdm-to-fem-limitations)=
 ## Limitations
 
 - Pointwise trilinear interpolation is not a conservative $L^2$ projection and does not preserve
   discrete energy, topological charge, or auxiliary fields across discretizations.
-- The underlying FEM-side transfer primitive (`crates/fullmag-engine/src/fem_solution_transfer.rs`)
-  targets tetrahedral (`tet4`) topologies; mixed prism–pyramid–tet and `pure_prism_p2` meshes are
-  outside that tetrahedral transfer primitive.
+- The FEM-to-FEM primitive `transfer_vector_field` uses tetrahedral (`tet4`) topology. It does not provide an FDM-to-FEM route.
 
 (numerical-methods-fdm-to-fem-scientific-bibliography)=
 ## Scientific bibliography
@@ -154,5 +137,5 @@ backend.
 
 | Claim | Repository path | Stable symbol | Responsibility | Evidence |
 |---|---|---|---|---|
-| Runtime routing | [`crates/fullmag-cli/src/step_utils.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-cli/src/step_utils.rs#L1284) | [`resample_continuation_if_cross_backend`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-cli/src/step_utils.rs#L1284) | cross-backend transfer selection and counters | CLI tests |
-| Vector transfer | [`crates/fullmag-engine/src/fem_solution_transfer.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fem_solution_transfer.rs#L284) | [`transfer_vector_field`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fem_solution_transfer.rs#L284) | vector-field interpolation primitive | engine unit tests |
+| Runtime routing | [`crates/fullmag-cli/src/step_utils.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-cli/src/step_utils.rs#L1445) | [`resample_continuation_if_cross_backend`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-cli/src/step_utils.rs#L1445) | Rejects FDM-to-FEM continuation | `test_resample_fdm_to_fem_fails_closed` |
+| FEM-to-FEM transfer | [`crates/fullmag-engine/src/fem_solution_transfer.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fem_solution_transfer.rs#L284) | [`transfer_vector_field`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-engine/src/fem_solution_transfer.rs#L284) | Interpolates between FEM meshes | `transfer_vector_field_preserves_linear` |

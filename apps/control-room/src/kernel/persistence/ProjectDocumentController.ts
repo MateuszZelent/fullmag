@@ -70,6 +70,7 @@ export interface ProjectSaveToServerOptions {
 }
 
 export interface ProjectDocumentControllerOptions {
+  readonly captureWorkspace?: () => Record<string, unknown>;
   /**
    * Fail-closed desktop filesystem gate supplied by `KernelProvider` from
    * `canUseLocalDesktopFs(runtimeContext.getSnapshot())`. When omitted (e.g.
@@ -241,12 +242,14 @@ export class ProjectDocumentController {
   private unknownSessionCreateGeneration: number | null = null;
   private pendingServerSceneDocument: Record<string, unknown> | null = null;
   private pendingServerAppliedSource: string | null | undefined = undefined;
+  private readonly captureWorkspace?: () => Record<string, unknown>;
   private readonly canUseLocalDesktopFsGate: () => boolean;
 
   constructor(
     private readonly api: ProjectDocumentApi | ControlRoomApi,
     options?: ProjectDocumentControllerOptions,
   ) {
+    this.captureWorkspace = options?.captureWorkspace;
     this.canUseLocalDesktopFsGate =
       options?.canUseLocalDesktopFs ?? (() => Boolean(tauriInvoke()));
   }
@@ -393,10 +396,8 @@ export class ProjectDocumentController {
         },
       });
       const { script_import: scriptImport, scene_document: _sceneDocument, ...project } = response;
-      this.pendingOutcomes = [];
-      this.authoringSessionBinding = null;
-      this.clearPendingServerAuthoring();
-      this.scriptImportNotice = {
+      const nextFileName = projectFileName(project.name);
+      const nextNotice: ScriptImportNotice = {
         projectId: project.project_id,
         projectName: project.name,
         scriptName: scriptImport.name,
@@ -404,8 +405,17 @@ export class ProjectDocumentController {
         origin: scriptImport.origin,
         fidelity: scriptImport.fidelity,
       };
-      this.setReady(project, projectFileName(project.name), null);
+      this.pendingOutcomes = [];
+      this.authoringSessionBinding = null;
+      this.clearPendingServerAuthoring();
       if (activate) {
+        // Keep the document in "loading" (while retaining the exported archive
+        // in snapshot.resource for error recovery) until scene activation and
+        // pending-form finalization complete. Publishing "ready" before
+        // activate() mounts UnifiedWorkspaceShell prematurely and trips the
+        // PendingFormRegistry transition guard.
+        this.scriptImportNotice = null;
+        this.setLoading(nextFileName, null, project);
         activationGuard?.assertCurrent();
         const binding = await activate(response,
           () => { assertOwner(); activationGuard?.assertCurrent(); this.unknownSessionCreateGeneration = generation; },
@@ -417,6 +427,11 @@ export class ProjectDocumentController {
         // Finalization is synchronous; no later await may clear newly registered drafts.
         activationGuard?.finalize();
         this.authoringSessionBinding = Object.freeze(binding);
+        this.scriptImportNotice = nextNotice;
+        this.setReady(project, nextFileName, null);
+      } else {
+        this.scriptImportNotice = nextNotice;
+        this.setReady(project, nextFileName, null);
       }
       return response;
     } catch (error) {
@@ -451,16 +466,13 @@ export class ProjectDocumentController {
         display_name: source.fileName,
       };
       const resource = validateProjectDocumentResource(await this.api.persistence.projects.open(request));
+      const nextFileName = projectFileName(source.fileName || resource.name);
       this.pendingOutcomes = [];
       this.authoringSessionBinding = null;
       this.scriptImportNotice = null;
       this.clearPendingServerAuthoring();
-      this.setReady(
-        resource,
-        projectFileName(source.fileName || resource.name),
-        localLocation,
-      );
       if (activate && resource.authoring_scene_document) {
+        this.setLoading(nextFileName, localLocation, resource);
         if (this.unknownSessionCreateGeneration !== null) {
           throw new Error("A workspace creation outcome is unknown. Reconcile that attempt before another activation; it will not be retried.");
         }
@@ -474,6 +486,9 @@ export class ProjectDocumentController {
         if (binding.projectId !== resource.project_id) throw new Error("The activated workspace belongs to another project.");
         activationGuard?.finalize();
         this.authoringSessionBinding = Object.freeze(binding);
+        this.setReady(resource, nextFileName, localLocation);
+      } else {
+        this.setReady(resource, nextFileName, localLocation);
       }
       return resource;
     } catch (error) {
@@ -639,9 +654,9 @@ export class ProjectDocumentController {
     this.authoringSessionBinding = null;
     this.scriptImportNotice = null;
     this.clearPendingServerAuthoring();
-    this.setReady(resource, resolvedFileName, location);
 
     if (activate && resource.authoring_scene_document) {
+      this.setLoading(resolvedFileName, location, resource);
       if (this.unknownSessionCreateGeneration !== null) {
         throw new Error(
           "A workspace creation outcome is unknown. Reconcile that attempt before another activation; it will not be retried.",
@@ -672,6 +687,9 @@ export class ProjectDocumentController {
       }
       activationGuard?.finalize();
       this.authoringSessionBinding = Object.freeze(binding);
+      this.setReady(resource, resolvedFileName, location);
+    } else {
+      this.setReady(resource, resolvedFileName, location);
     }
     return resource;
   }
@@ -1095,6 +1113,7 @@ export class ProjectDocumentController {
     if (!captured || captured.resource.project_id !== binding.projectId) {
       throw new Error("The bound project document is no longer current.");
     }
+    const workspace = this.captureWorkspace?.();
     const sceneDocument = await binding.readSceneDocument();
     if (
       this.authoringSessionBinding !== binding ||
@@ -1104,7 +1123,15 @@ export class ProjectDocumentController {
         "The project changed while reading its workspace. Save was stopped.",
       );
     }
-    await this.synchronizeAuthoring(sceneDocument, () => binding.verifyCurrent());
+    if (workspace) {
+      const appliedSource = this.appliedSourceProvider
+        ? this.appliedSourceProvider(sceneDocument)
+        : resolveSyncedAppliedScriptSource(sceneDocument);
+      const editor = { ...(sceneDocument.editor as Record<string, unknown>), workspace_ui: workspace };
+      await this.synchronizeAuthoring({ ...sceneDocument, editor }, () => binding.verifyCurrent(), { appliedSource });
+    } else {
+      await this.synchronizeAuthoring(sceneDocument, () => binding.verifyCurrent());
+    }
     await binding.verifyCurrent();
     if (
       this.authoringSessionBinding !== binding ||
@@ -1344,6 +1371,7 @@ export class ProjectDocumentController {
   private setLoading(
     fileName: string | null = null,
     storageLocation: ProjectStorageLocation = null,
+    resource: ManagedProjectDocumentResource | null = this.snapshot.resource,
   ): void {
     const previous = this.snapshot;
     const nextLocation = storageLocation ?? previous.storageLocation;
@@ -1351,7 +1379,7 @@ export class ProjectDocumentController {
       error: null,
       fileName: fileName ?? previous.fileName,
       hostPath: localHostPathFromLocation(nextLocation),
-      resource: previous.resource,
+      resource,
       state: "loading",
       storageLocation: nextLocation,
     };

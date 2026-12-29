@@ -58,7 +58,8 @@ pub use fdm::{
 pub use fdm::{
     compute_newell_kernel_spectra, compute_newell_kernel_spectra_thin_film_2d,
     compute_periodic_newell_kernel_spectra, run_reference_exchange_demo,
-    try_compute_periodic_newell_kernel_spectra, Abm3CheckpointHistoryV1,
+    try_compute_newell_kernel_spectra, try_compute_periodic_newell_kernel_spectra,
+    Abm3CheckpointHistoryV1,
     Abm3StepTelemetry, AbmHistory, AbmHistorySoA, AdaptiveAttemptDecision, AdaptiveAttemptReason,
     AdaptiveAttemptRecord, AdaptiveStepConfig, AdaptiveStepController, AdaptiveStepDecision,
     AxisBoundary, CellSize, CoupledImexArk2Stage, CoupledImexArk2Tableau, CubicAnisotropyConfig,
@@ -1297,14 +1298,9 @@ mod tests {
     #[test]
     fn fdm_dmi_face_energy_matches_field_directional_derivative_on_open_and_mask_boundaries() {
         let grid = GridShape::new(3, 2, 2).expect("valid grid");
-        let masks = [
-            None,
-            Some(
-                (0..grid.cell_count())
-                    .map(|flat| flat % grid.nx != 1 || flat / grid.nx != 0)
-                    .collect::<Vec<_>>(),
-            ),
-        ];
+        let cutout = (0..grid.cell_count())
+            .map(|flat| flat % grid.nx != 1 || flat / grid.nx != 0)
+            .collect::<Vec<_>>();
         let dmi_values = [
             (0.7 * MU0, 0.0, 0.0),
             (-0.7 * MU0, 0.0, 0.0),
@@ -1314,9 +1310,9 @@ mod tests {
             (0.0, 0.0, -0.9 * MU0),
         ];
 
-        for mask in masks {
+        for (mask, periodic_x) in [(None, false), (Some(cutout), false), (None, true)] {
             for (interfacial_dmi, rotated_interfacial_dmi, bulk_dmi) in dmi_values {
-                let problem = ExchangeLlgProblem::with_terms_and_mask(
+                let mut problem = ExchangeLlgProblem::with_terms_and_mask(
                     grid,
                     CellSize::new(1.0, 1.5, 0.75).expect("valid cell size"),
                     MaterialParameters::new(2.0, 0.8 * MU0, 0.2).expect("valid material"),
@@ -1332,6 +1328,9 @@ mod tests {
                     mask.clone(),
                 )
                 .expect("DMI problem should build");
+                if periodic_x {
+                    problem.boundary_policy.x = AxisBoundary::Periodic;
+                }
                 let magnetization = (0..grid.cell_count())
                     .map(|flat| {
                         let x = flat % grid.nx;

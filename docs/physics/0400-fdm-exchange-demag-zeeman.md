@@ -856,6 +856,142 @@ mesh/grid representations.
 That is a planner/backend concern, not a shared-physics change.
 
 (implementation-mapping)=
+### Obwiednia walca i pole odmagnesowujące FDM w trybie T0
+
+W uzupełnieniu do noty 0550 zakres obejmuje istniejący planer FDM i
+jednosiatkowe FDM CUDA FP64. Korekta nie zmienia wyboru backendu,
+trasy importu geometrii ani domyślnej maski binarnej. Nie kwalifikuje
+T1, CPU dla T0, CUDA FP32 dla T0, układów wielowarstwowych dla T0,
+szumu w komórkach częściowych ani żadnego wariantu FEM.
+
+Dla walca o środku $\mathbf c$ [m], promieniu $r$ [m], wysokości
+$h$ [m] oraz jednostkowej osi $\mathbf u$ [1] połówka rozpiętości
+wzdłuż osi kartezjańskiej $i$ wynosi w metrach
+
+```{math}
+:label: fdm-cylinder-projection-width
+
+b_i=\frac h2 |u_i| + r\sqrt{u_j^2+u_k^2},\qquad
+\{i,j,k\}=\{x,y,z\},\qquad x_i\in[c_i-b_i,c_i+b_i].
+```
+
+Każdy punkt można zapisać jako $\mathbf c+s\mathbf u+\mathbf q$,
+gdzie $|s|\le h/2$, $\mathbf q\perp\mathbf u$ i $|\mathbf q|\le r$.
+Maksima obu niezależnych składników dodają się na obrzeżu podstawy.
+Długość rzutu kierunku $i$ na płaszczyznę podstawy można obliczyć
+z dwóch pozostałych składowych osi przez `hypot`, bez odejmowania
+bliskich liczb przy osi niemal współliniowej z $i$. Ten sam wzór
+obowiązuje dla obwiedni używanej przez złożenia i dla bezpośredniej
+wokselizacji walca. Pozostaje dotychczasowe zaokrąglanie liczby komórek
+oraz sprawdzanie ich środków. Zmiana rozpiętości może zmienić początek
+siatki, liczbę komórek, nakładanie obiektów i identyfikatory geometrii.
+Należy wtedy odbudować plan wraz z danymi zależnymi od siatki.
+
+Dla aktywności $\chi_j\in\{0,1\}$, ułamka objętości
+$\varphi_j\in[0,1]$, magnetyzacji nasycenia $M_{s,j}$ [A/m] i
+kierunku $\mathbf m_j$ [1] źródłem T0 w splocie jest
+
+```{math}
+:label: fdm-masked-fft-t0
+
+\mathbf M_j^{(0)}=\chi_j\varphi_j M_{s,j}\mathbf m_j,\qquad
+\mathbf H^{(0)}_{d,i}=-\sum_j N^{\rm coarse}_{ij}\mathbf M_j^{(0)} .
+```
+
+Tensor Newella $N^{\rm coarse}_{ij}$ jest bezwymiarowy, a oba
+pola mają jednostkę A/m. Maska wyłącza próżnię jako źródło także
+przy niezerowej zawartości wektora magazynowanego poza magnesem.
+Pole wizualne w próżni pozostaje mierzalne. Energia komórki aktywnej
+ma wagę $-\mu_0\varphi_i M_{s,i}\Delta V\,\mathbf m_i\cdot
+\mathbf H^{(0)}_{d,i}/2$ [J], gdzie $\Delta V=\Delta x\Delta y\Delta z$
+[m³]. Wymiana korzysta z istniejących udziałów powierzchni $f_{ij}$
+[1] i progu $\varphi_{\min}$ z sekcji 3.1 noty 0550. Próg wymiany nie
+powiększa momentu dipolowego.
+
+W T0 wystarcza pełny splot z siatki zgrubnej. W sekcji 3.2.2 zastrzeżono
+dla przyszłego T1 różnicę między osobno obliczonym polem na
+podkomórkach a polem siatki zgrubnej. Dawny czynnik
+$(\varphi_i\varphi_j-1)N^{\rm coarse}_{ij}$ nie oblicza pierwszego
+składnika. Dla pary z $\varphi_i=\varphi_j=1/2$ i składowej $xx$
+łącznie z FFT dawał tylko $1/4$ oczekiwanego pola T0. Dla pojedynczego
+źródła z $N_{xx}=1/3$, $M_s=600\,000$ A/m, $m_x=1$ wynikiem T0 jest
+$-100\,000$ A/m, a błędnym wynikiem $-25\,000$ A/m. Dodatkowo dawny
+producent zapisywał `xx, yy, zz, xy, xz, yz`, a kernel interpretował
+`xx, xy, xz, yy, yz, zz`. Sama permutacja nie przywraca zgodności.
+
+#### Python, IR i wykonanie
+
+`Cylinder(radius=..., height=..., axis=...)` przekazuje długości w SI
+oraz bezwymiarowy kierunek do `GeometryEntryIR::Cylinder`. Planer
+normalizuje oś i odrzuca zera oraz wartości nieskończone i NaN.
+Jawne `boundary_correction("volume")` lub alias `"T0"` ustawia
+`backend_policy.discretization_hints.fdm.boundary_correction` na
+`"volume"`. Brak wartości lub `"none"` zachowuje tryb binarny.
+Odpowiednie dane w `FdmPlanIR.boundary_geometry` to $\varphi$ oraz
+sześć kierunkowych $f$. T0 nie produkuje ani nie wysyła tablic
+$\Delta N$. Pola historyczne pozostają w formacie IR i w ABI dla
+zgodności odczytu. Plan z żądaniem dawnej korekty wymaga przebudowy
+przed uruchomieniem. Żądanie `"full"` pozostaje jawne i nie wykonuje
+się jako T0. Powód odrzucenia T1 podano w analizie zgodności tego schematu.
+
+#### Dowody liczbowe i warunki walidacji
+
+- Dla $r=h/2=20$ nm i osi $(1,0,1)/\sqrt2$ otrzymujemy
+  $(28{,}284271,\ 20,\ 28{,}284271)$ nm. Dawna obwiednia o połówkach
+  $(20,20,20)$ nm pozostawiała ułamek
+  $\frac4\pi\int_0^1\min(1,\sqrt2-t)\sqrt{1-t^2}\,dt=0{,}88216351$
+  objętości. Tutaj $t$ jest bezwzględną współrzędną poprzeczną w
+  płaszczyźnie $xz$, podzieloną przez promień. Niezależne całkowanie
+  metodą prostokątów w 200 000 środkach i zliczenie środków wokseli
+  przy kroku 1 nm dały odpowiednio tę wartość oraz $49\,840$
+  aktywnych komórek w poprawionej obwiedni $57\times40\times57$.
+- Dla kuli o średnicy 8 komórek, w pudełku $8^3$ i przy $4^3$
+  podpróbkach w każdej komórce, niezależne zliczenie daje w stosunku
+  do objętości kuli $1{,}044454$ dla maski środkowej, $1{,}005754$
+  dla samych $\varphi$ i $0{,}942340$ dla $\chi\varphi$. Przy $8^3$
+  podpróbkach ostatnia liczba wynosi $0{,}937619$. Zagęszczenie samego
+  próbkowania nie przywraca momentu w pominiętych komórkach. Zmiana
+  zbioru aktywnego wymaga osobnego sprawdzenia wymiany, masek regionów,
+  warunków brzegowych, energii i stabilności. Ta korekta pozostawia
+  definicję zbioru aktywnego bez zmian.
+- Szum Browna obecnie korzysta z pełnego $\Delta V$. Gdyby efektywny
+  moment termiczny miał objętość $\varphi_i\Delta V$, odchylenie
+  standardowe szumu musiałoby wzrosnąć o $1/\sqrt{\varphi_i}$
+  przy stałych pozostałych parametrach. Dla $\varphi_i=1/4$
+  oznaczałoby to dwukrotną zmianę amplitudy. Szczegóły dyskretyzacji
+  stochastycznej należą do noty 0406. Nie zmieniono szumu ani progów.
+- Dla dwukomórkowej próby z maską $(1,0)$, $\varphi=(1/2,1/4)$,
+  $m_x=(1,1)$, $M_s=600\,000$ A/m i syntetycznym symbolem
+  $N_{xx}=(1-\cos k_x)/3$ niezależna czteropunktowa DFT po dopełnieniu
+  zerami daje $H_x=(-100\,000,\ 50\,000)$ A/m na aktywnej komórce
+  i w próżni. Dopuszczenie drugiego źródła dałoby $(-75\,000,0)$ A/m.
+  Przy kroku $2$ nm energia pierwszej komórki wynosi
+  $\mu_0\Delta V M_s^2\varphi_0^2/6=1{,}50796447\cdot10^{-22}$ J.
+  Jest to kontrola pakowania, maski i energii przy zadanym widmie,
+  niezależna od jakości samego przybliżenia Newella.
+- Testy regresji muszą sprawdzić maskę końców pochylonego walca z obiema
+  orientacjami osi, brak tablic korekcji w planie, odmowę starych
+  deskryptorów, zachowanie odmowy T1 oraz pole T0 przez publiczne
+  ABI dla źródła częściowego i nieaktywnego. Powyższe rachunki są
+  niezależnymi kontrolami liczbowymi. Kompilacja, testy natywne i
+  kwalifikacja GPU wymagają odrębnego dowodu.
+
+| Symbol | Znaczenie | SI |
+|---|---|---|
+| $\mathbf c$ | środek walca | m |
+| $r$ | promień walca | m |
+| $h$ | wysokość walca | m |
+| $\mathbf u$ | jednostkowy kierunek osi walca | 1 |
+| $b_i$ | połowa szerokości obwiedni | m |
+| $x_i$ | współrzędna punktu walca | m |
+| $\chi_j$ | wskaźnik aktywności magnetycznej | 1 |
+| $\varphi_j$ | udział objętości komórki | 1 |
+| $M_{s,j}$ | magnetyzacja nasycenia | A/m |
+| $\mathbf m_j$ | kierunek magnetyzacji | 1 |
+| $\mathbf M_j^{(0)}$ | średnia magnetyzacja źródłowa | A/m |
+| $\mathbf H^{(0)}_{d,i}$ | pole odmagnesowujące | A/m |
+| $N^{\rm coarse}_{ij}$ | tensor odmagnesowania w siatce FDM | 1 |
+
 ## 4. API, IR, and planner impact
 
 (python-api)=
@@ -1051,6 +1187,17 @@ For this topic, `Exchange + Demag + Zeeman` are now executable in the public FDM
 
 | Claim | Path | Symbol | Responsibility | Lane | Evidence status |
 |---|---|---|---|---|---|
+| t0_plan_0 | `packages/fullmag-py/src/fullmag/model/geometry.py` | `class Cylinder` | długości i kierunek | Python | kontrakt źródłowy |
+| t0_plan_1 | `crates/fullmag-plan/src/geometry.rs` | `cylinder_half_extents` | normalizacja i obwiednia | FDM CPU i GPU | kontrakt źródłowy |
+| t0_plan_2 | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | jawny tryb | Python | kontrakt źródłowy |
+| t0_plan_3 | `crates/fullmag-plan/src/boundary_geometry.rs` | `compute_boundary_geometry_periodic` | próbkowanie SDF | planer FDM | kontrakt źródłowy |
+| t0_plan_4 | `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `ensure_cuda_boundary_correction_supported` | kontrola planu | FDM GPU | próba zarządzana wymagana |
+| t0_plan_5 | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_create` | odmowa niewspieranych danych | FDM GPU | próba zarządzana wymagana |
+| t0_plan_6 | `backends/fdm/gpu/cuda/interactions/demag_fp64.cu` | `pack_magnetization_fft_fp64_kernel` | źródła i splot | FDM GPU FP64 | próba zarządzana wymagana |
+| t0_plan_7 | `backends/fdm/gpu/cuda/interactions/demag_fp64.cu` | `launch_demag_field_fp64` | źródła i splot | FDM GPU FP64 | próba zarządzana wymagana |
+| t0_plan_8 | `crates/fullmag-plan/src/tests.rs` | `tilted_cylinder_bounds_and_voxels_include_the_cap_rims` | obwiednia i brak korekty w planie | Rust | kontrakt źródłowy |
+| t0_plan_9 | `crates/fullmag-plan/src/tests.rs` | `fdm_t0_plans_volume_and_links_without_sparse_demag` | obwiednia i brak korekty w planie | Rust | kontrakt źródłowy |
+| t0_plan_10 | `backends/fdm/tests/exchange_fp64_parity.cu` | `main` | jawna próba przez ABI i odmowa niezgodnych planów | FDM GPU FP64 | próba zarządzana wymagana |
 | Exchange interaction | `packages/fullmag-py/src/fullmag/model/energy.py` | `class Exchange` | Public exchange-term authoring and IR lowering. | Python/FDM/FEM | executable authoring contract |
 | Demagnetization interaction | `packages/fullmag-py/src/fullmag/model/energy.py` | `class Demag` | Public demagnetization realization request. | Python/FDM/FEM | executable authoring contract |
 | Zeeman interaction | `packages/fullmag-py/src/fullmag/model/energy.py` | `class Zeeman` | Transitional external-field authoring contract. | Python/FDM/FEM | executable authoring contract; unit normalization gated |

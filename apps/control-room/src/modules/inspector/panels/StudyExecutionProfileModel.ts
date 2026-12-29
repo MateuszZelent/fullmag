@@ -269,6 +269,28 @@ function updateStudyLayer(
     else delete request[sceneKey];
   }
 
+  if (touched.includes("device")) {
+    const nextDevice = overrides.device.trim().toLowerCase();
+    const resourcesValue = request.resources;
+    if (nextDevice === "cpu") {
+      if (resourcesValue !== undefined && !isJsonObject(resourcesValue)) {
+        throw new Error(
+          "The existing Study layer has non-object resource settings. Its GPU resource selection could not be cleared for CPU execution.",
+        );
+      }
+      const resources = isJsonObject(resourcesValue)
+        ? cloneJsonRecord(resourcesValue)
+        : {};
+      resources.gpu = null;
+      request.resources = resources;
+    } else if (isJsonObject(resourcesValue) && resourcesValue.gpu === null) {
+      const resources = cloneJsonRecord(resourcesValue);
+      delete resources.gpu;
+      if (Object.keys(resources).length > 0) request.resources = resources;
+      else delete request.resources;
+    }
+  }
+
   if (touched.includes("cpuThreads")) {
     const resourcesValue = request.resources;
     if (resourcesValue !== undefined && !isJsonObject(resourcesValue)) {

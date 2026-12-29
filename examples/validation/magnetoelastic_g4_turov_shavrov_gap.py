@@ -39,6 +39,11 @@ sys.path.insert(0, str(REPO_ROOT / "packages" / "fullmag-py" / "src"))
 import fullmag as fm  # noqa: E402
 
 if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
+if __package__:
     from ._mechanical_run_evidence import require_single_coupled_step
 else:
     from _mechanical_run_evidence import require_single_coupled_step
@@ -201,7 +206,7 @@ def load_field(out_dir: Path, name: str, *, index: int = -1) -> np.ndarray:
             idx = index if index >= 0 else n_frames + index
             default_cc = 6 if name in ("eps", "sigma") else 3
             cc = int(zattrs.get("component_count", default_cc))
-            arr = np.frombuffer((fdir / f"{idx}.0").read_bytes(), dtype="<f8")
+            arr = zarr_row(fdir, idx)
             return arr.reshape(-1) if cc == 1 else arr.reshape(-1, cc)
     raise AssertionError(f"Missing field {name!r} in {out_dir}")
 
@@ -571,7 +576,7 @@ def _verify_demag_disabled_uniform_cube_td_fmr(work_dir: Path) -> dict[str, Any]
         mx_t = np.zeros(n_fr)
         my_t = np.zeros(n_fr)
         for i in range(n_fr):
-            v = np.frombuffer((fdir / f"{i}.0").read_bytes(), dtype="<f8").reshape(-1, 3)
+            v = zarr_row(fdir, i).reshape(-1, 3)
             mx_t[i] = float(np.mean(v[:, 0]))
             my_t[i] = float(np.mean(v[:, 1]))
         ts = np.arange(n_fr) * save_dt

@@ -44,6 +44,8 @@ complex magnetization and magnetostatic scalar potential amplitudes satisfy:
 \widehat{\mathbf q}_{\mathrm{full}} = C(\mathbf k)\,\widehat{\mathbf q},
 ```
 
+The phase multiplies both amplitudes when moving between matching faces. The matrix $C(\mathbf k)$ restores the full set of nodal values from the independent ones.
+
 where the sign in the exponent follows `FloquetBC.phase_convention` (default
 `"exp_minus_i_k_dot_delta_r"`) and $C(\mathbf k)$ is the complex boundary-prolongation
 matrix mapping reduced master degrees of freedom $\widehat{\mathbf q}$ to full mesh degrees of
@@ -66,8 +68,9 @@ the $\mathbf k$- and $\omega$-parameterized linear system:
 D_{\mathbf k} = \nabla_\perp - \mathrm i k\,\hat{\mathbf z}.
 ```
 
-Because $C(\mathbf k)$ is complex for $\mathbf k\cdot\Delta\mathbf r \notin \pi\mathbb Z$,
-$\mathsf K(\mathbf k)$ is complex Hermitian rather than real symmetric, and
+The factor $C^H$ is the conjugate transpose. If the full stiffness is Hermitian, this projection preserves that property. In the waveguide form, the axial derivative contributes $-\mathrm i k$ to the gradient.
+
+For $\mathbf k\cdot\Delta\mathbf r \notin \pi\mathbb Z$, the phase is generally complex. A Hermitian full stiffness therefore gives a Hermitian reduced stiffness, which can have complex entries, and
 `build_floquet_dynamic_demag_k_real_split` / `build_floquet_waveguide_demag_k_real_split` assemble
 its real-split $2\times 2$ block representation.
 

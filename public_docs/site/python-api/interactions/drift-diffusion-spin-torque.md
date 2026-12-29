@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-interactions-drift-diffusion-spin-torque-problem-statement)=
 ## Problem statement
 
-Self-consistent spin drift-diffusion links an authored charge-current transport module, per-region spin transport materials, interface/boundary contracts, and a torque coupling record into the LLG effective field.
+Spin drift-diffusion calculates how a charge current generates and transports spin accumulation through a multilayer. Register `fm.SpinDriftDiffusion` with `study.spin_transport(...)`, then link its solve ID to a magnetic region with `fm.DriftDiffusionSpinTorque` and `study.spin_torque(...)`. The material, interface and boundary objects define the transport problem. Their validated records are serialized as `spin_transport.v1` and `drift_diffusion_spin_torque.v1`.
 
 This page documents the Python authoring contract for `fm.SpinDriftDiffusion`, its companion LLG torque binder `fm.DriftDiffusionSpinTorque`, study registration via `study.spin_transport(...)` and `study.spin_torque(...)`, and all typed material, interface, boundary, solver, and execution helpers. Construction validates region assignments, constitutive parameters, interface orientation, and regime constraints in Python, while `to_ir()` and `to_ir_module()` emit canonical `spin_transport.v1` and `drift_diffusion_spin_torque.v1` `ProblemIR` records before solver planning.
 
 (python-api-interactions-drift-diffusion-spin-torque-governing-equations)=
 ## Governing equations
 
-Self-consistent spin drift-diffusion couples charge current continuity $\nabla\cdot\mathbf{J}_c = 0$ with spin-accumulation balance $\nabla\cdot\mathbf{J}_s = -\mathbf{S}(\mathbf{m}, \boldsymbol{\mu}_s)$ (or $C_s\,\partial_t \boldsymbol{\mu}_s + \nabla\cdot\mathbf{J}_s = -\mathbf{S}$ in `"transient"` mode) across multilayer domains and spin-mixing interfaces, producing a local angular-momentum transfer torque $\mathbf{T}_{\mathrm{SDD}} \propto \mathbf{m}\times\boldsymbol{\mu}_s$. Constitutive relations, magnetoelectronic circuit theory interface closures, spin-memory-loss reservoirs, and transient closures are documented in {doc}`../../physics/interactions/drift-diffusion-spin-torque/index`.
+Charge conservation gives $\nabla\cdot\mathbf{J}_c=0$, where $\mathbf{J}_c$ is the charge-current density. In steady state, $\nabla\cdot\mathbf{J}_s=-\mathbf{S}(\mathbf{m},\boldsymbol{\mu}_s)$ balances the divergence of spin current against local spin relaxation and exchange. Transient mode adds $C_s\,\partial_t\boldsymbol{\mu}_s$ on the left. The spin accumulation $\boldsymbol{\mu}_s$ can exert a torque proportional to $\mathbf{m}\times\boldsymbol{\mu}_s$ on the magnetization. The constitutive laws and interface fluxes determine the proportionality and boundary conditions. See {doc}`../../physics/interactions/drift-diffusion-spin-torque/index`.
 
 (python-api-interactions-drift-diffusion-spin-torque-symbols-and-si-units)=
 ## Symbols and SI units
@@ -148,7 +148,7 @@ torque_ir = torque.to_ir_module()
 (python-api-interactions-drift-diffusion-spin-torque-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves region assignments, constitutive materials, interface conditions, boundary conditions, solver policies, and `requested_execution` independently of `resolved execution`. `Validation errors` reject empty identifiers, out-of-range polarizations, unpaired mixing-conductance surfaces, or `"transient"` configurations lacking physical capacitance metadata. `Unsupported combinations` fail closed when a backend lacks a coupled drift-diffusion runtime for the requested regime or discretization.
+ProblemIR records the requested intent, including region assignments, constitutive materials, interface conditions, boundary conditions, solver policies, and `requested_execution`. The resolved execution is recorded separately. Validation errors identify empty identifiers, out-of-range polarizations, unpaired mixing-conductance surfaces, or `"transient"` configurations lacking physical capacitance metadata. The planner rejects unsupported combinations when a backend lacks a coupled drift-diffusion runtime for the requested regime or discretization.
 
 (python-api-interactions-drift-diffusion-spin-torque-discrete-realization)=
 ## Discrete realization

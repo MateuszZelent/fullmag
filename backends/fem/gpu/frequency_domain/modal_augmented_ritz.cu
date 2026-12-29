@@ -706,9 +706,10 @@ __global__ void pre_normalize_krylov_columns(
     }
     const double norm_val = sqrt(s_local[0]);
     const double ref_norm = orig_ptr != nullptr ? sqrt(s_orig[0]) : 1.0;
-    // Deflate post-DGKS residuals below 1e-4 * ||orig|| so converged directions
-    // cannot amplify O(eps) cuDSS Poisson roundoff into M_H = V^H H V.
-    const double threshold = orig_ptr != nullptr ? fmax(1.0e-4 * ref_norm, 1.0e-300) : 1.0e-300;
+    // Deflate post-DGKS residuals below 1e-6 * ||orig|| so converged directions
+    // cannot amplify O(eps) cuDSS Poisson roundoff into M_H = V^H H V while
+    // retaining high-frequency clustered companions next to a dominant pole.
+    const double threshold = orig_ptr != nullptr ? fmax(1.0e-6 * ref_norm, 1.0e-300) : 1.0e-300;
     const bool keep = isfinite(norm_val) && norm_val > threshold && isfinite(1.0 / norm_val);
     const double inv_norm = keep ? (1.0 / norm_val) : 0.0;
     for (int row = lane; row < n; row += blockDim.x) {

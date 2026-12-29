@@ -12,10 +12,7 @@ owner: fullmag-public-docs
 (python-api-runtime-provenance-problem-statement)=
 ## Contract
 
-Check `problem_meta.runtime_metadata.runtime_selection` for the engine,
-device, precision and resources requested in Python. Use the run record
-to find out which settings the solver used. Keep both records when
-comparing results across machines.
+Find the requested engine, device, precision and resources in `problem_meta.runtime_metadata.runtime_selection`. The run record identifies the settings the solver used. Keep both when comparing results across machines.
 
 (python-api-runtime-provenance-governing-equations)=
 ## Governing equations

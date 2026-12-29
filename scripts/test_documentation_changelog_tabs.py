@@ -130,7 +130,7 @@ class DocumentationChangelogTabsContractTests(unittest.TestCase):
 
     def test_workflow_verifies_both_panels_and_directory_report(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("VERSION_CHANGES_URL: https://fullmag.mzelent.pl/version-changes/index.html", workflow)
+        self.assertIn("VERSION_CHANGES_URL: https://docs.fullmag.mzelent.pl/version-changes/index.html", workflow)
         for required in (
             "fm-changelog-tab-panel--documentation",
             "fm-changelog-tab-panel--code",

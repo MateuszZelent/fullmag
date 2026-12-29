@@ -5,6 +5,7 @@ import type { InspectorNotice } from "../../../template";
 import {
   createDefaultStudyStageDraft,
   isFloquetSpinWaveBc,
+  usesCoupledPoissonWorkspace,
   validateStudyStageDraft,
   type StudyStageDraft,
 } from "../../../panels/StudyStageAuthoringModel";
@@ -351,6 +352,7 @@ export function deriveEigenmodesFieldPatch<K extends keyof EigenmodesStageSpecDr
 
 export interface FrequencyResponseStageSpecDraft {
   preservedMechanics?: StudyStageDraft["preservedMechanics"];
+  preservedFrequencyFields?: StudyStageDraft["preservedFrequencyFields"];
   stageId: string;
   stageEnabled: boolean;
   calculationMode: "fmr_response" | "response_map";
@@ -358,7 +360,7 @@ export interface FrequencyResponseStageSpecDraft {
   equilibriumArtifact: string;
   includeDemag: boolean;
   dampingPolicy: "ignore" | "include";
-  lateralBc: "free" | "pinned" | "periodic_1d" | "periodic_2d" | "custom";
+  lateralBc: "free" | "pinned" | "periodic" | "floquet" | "custom";
   customBcText: string;
   magnetostaticBc: "open" | "periodic_airbox_k0" | "floquet_airbox";
   excitationFieldApm: readonly [number, number, number];
@@ -373,12 +375,15 @@ export interface FrequencyResponseStageSpecDraft {
   kGridMaxRadPerM: number;
   kSamplingJson: string;
   solverMethod: FrequencyResponseSolverMethod;
+  solverPreconditioner?: string;
+  solverPreconditionerWorkspaceBytes?: string;
   normalization: "unit_l2" | "unit_max_amplitude";
   observable:
-    | "spatial_average_m"
-    | "absorbed_power"
     | "susceptibility_tensor"
-    | "port_impedance"
+    | "m_complex"
+    | "absorbed_power_density"
+    | "response_amplitude"
+    | "response_phase"
     | "custom";
   customObservableKey: string;
   stageMagnetizationAssignments: JsonValue | undefined;
@@ -392,16 +397,13 @@ export function toFrequencyResponseStudyStageDraft(
   base?: StudyStageDraft,
 ): StudyStageDraft {
   const seed = base ?? createDefaultStudyStageDraft("frequency_response", 0);
-  const resolvedKSampling =
-    draft.calculationMode === "response_map"
-      ? buildKGridSamplingJson(
-          draft.kSamplingJson,
-          draft.kGridCountX,
-          draft.kGridMaxRadPerM,
-        )
-      : "";
+  const preserveDirect = seed.solverMethod === "lagrange_direct_fp32";
+  const isFloquetBc =
+    draft.lateralBc === "floquet" ||
+    (draft.lateralBc === "custom" && isFloquetSpinWaveBc(draft.customBcText));
+  const resolvedKSampling = "";
   const resolvedKVector =
-    draft.calculationMode === "response_map"
+    isFloquetBc || draft.kVectorRadPerM.some((c) => c !== 0)
       ? draft.kVectorRadPerM.join(", ")
       : "";
   const frequenciesHz =
@@ -419,10 +421,12 @@ export function toFrequencyResponseStudyStageDraft(
   return {
     ...seed,
     preservedMechanics: draft.preservedMechanics ?? seed.preservedMechanics,
+    preservedFrequencyFields:
+      draft.preservedFrequencyFields ?? seed.preservedFrequencyFields,
     kind: "frequency_response",
     stageId: draft.stageId,
     stageEnabled: serializeStageEnabled(draft.stageEnabled, base),
-    calculationMode: draft.calculationMode,
+    calculationMode: "fmr_response",
     equilibriumSource: draft.equilibriumSource,
     equilibriumArtifact:
       draft.equilibriumSource === "artifact" ? draft.equilibriumArtifact : "",
@@ -435,11 +439,18 @@ export function toFrequencyResponseStudyStageDraft(
     excitationField: draft.excitationFieldApm.join(", "),
     excitationPhaseRad: String(draft.excitationPhaseRad),
     frequenciesHz,
-    solverMethod: draft.solverMethod,
+    // Direct P2 has no editable preconditioner. Preserve the script's policy on save.
+    solverMethod: preserveDirect ? seed.solverMethod : draft.solverMethod,
+    solverPreconditioner: preserveDirect
+      ? seed.solverPreconditioner
+      : draft.solverPreconditioner ?? seed.solverPreconditioner,
+    solverPreconditionerWorkspaceBytes: preserveDirect
+      ? seed.solverPreconditionerWorkspaceBytes
+      : draft.solverPreconditionerWorkspaceBytes ?? seed.solverPreconditionerWorkspaceBytes,
     normalization: draft.normalization,
     observable:
       draft.observable === "custom"
-        ? draft.customObservableKey || "spatial_average_m"
+        ? draft.customObservableKey || "susceptibility_tensor"
         : draft.observable,
     stageMagnetizationAssignments: draft.stageMagnetizationAssignments,
   };
@@ -485,24 +496,35 @@ export function buildHydratedFrequencyResponseBaseline({
     ).includes(d.solverMethod ?? "")
       ? (d.solverMethod as FrequencyResponseSolverMethod)
       : "auto";
+    const rawBc = d.bc?.trim() ?? "";
+    const migratedBc =
+      rawBc === "periodic_1d" || rawBc === "periodic_2d" ? "periodic" : rawBc;
     const knownBc =
-      d.bc === "free" ||
-      d.bc === "pinned" ||
-      d.bc === "periodic_1d" ||
-      d.bc === "periodic_2d" ||
-      !d.bc?.trim();
+      migratedBc === "free" ||
+      migratedBc === "pinned" ||
+      migratedBc === "periodic" ||
+      migratedBc === "floquet" ||
+      !migratedBc;
+    const rawObs = d.observable?.trim() ?? "";
+    const migratedObs =
+      rawObs === "spatial_average_m"
+        ? "m_complex"
+        : rawObs === "absorbed_power"
+          ? "absorbed_power_density"
+          : rawObs;
     const knownObs =
-      d.observable === "spatial_average_m" ||
-      d.observable === "absorbed_power" ||
-      d.observable === "susceptibility_tensor" ||
-      d.observable === "port_impedance" ||
-      !d.observable?.trim();
+      migratedObs === "susceptibility_tensor" ||
+      migratedObs === "m_complex" ||
+      migratedObs === "absorbed_power_density" ||
+      migratedObs === "response_amplitude" ||
+      migratedObs === "response_phase" ||
+      !migratedObs;
     return {
       stageId,
       stageEnabled: d.stageEnabled ?? true,
       preservedMechanics: d.preservedMechanics,
-      calculationMode:
-        d.calculationMode === "response_map" ? "response_map" : "fmr_response",
+      preservedFrequencyFields: d.preservedFrequencyFields,
+      calculationMode: "fmr_response",
       equilibriumSource:
         d.equilibriumSource === "relax"
           ? "relax"
@@ -513,7 +535,7 @@ export function buildHydratedFrequencyResponseBaseline({
       includeDemag: d.includeDemag ?? true,
       dampingPolicy: d.dampingPolicy === "ignore" ? "ignore" : "include",
       lateralBc: knownBc
-        ? ((d.bc as FrequencyResponseStageSpecDraft["lateralBc"] | undefined) || "free")
+        ? ((migratedBc as FrequencyResponseStageSpecDraft["lateralBc"] | undefined) || "free")
         : "custom",
       customBcText: knownBc ? "" : d.bc ?? "",
       magnetostaticBc:
@@ -536,11 +558,13 @@ export function buildHydratedFrequencyResponseBaseline({
       kGridMaxRadPerM: kGridMeta.maxRadPerM,
       kSamplingJson: d.kSampling ?? "",
       solverMethod,
+      solverPreconditioner: d.solverPreconditioner ?? "",
+      solverPreconditionerWorkspaceBytes: d.solverPreconditionerWorkspaceBytes ?? "",
       normalization:
         d.normalization === "unit_l2" ? "unit_l2" : "unit_max_amplitude",
       observable: knownObs
-        ? ((d.observable as FrequencyResponseStageSpecDraft["observable"] | undefined) ||
-          "spatial_average_m")
+        ? ((migratedObs as FrequencyResponseStageSpecDraft["observable"] | undefined) ||
+          "susceptibility_tensor")
         : "custom",
       customObservableKey: knownObs ? "" : d.observable ?? "",
       stageMagnetizationAssignments: d.stageMagnetizationAssignments,
@@ -577,8 +601,10 @@ export function createFallbackFrequencyResponseBaseline(
       kGridMaxRadPerM: 25e6,
       kSamplingJson: "",
       solverMethod: "auto",
+      solverPreconditioner: "",
+      solverPreconditionerWorkspaceBytes: "",
       normalization: "unit_max_amplitude",
-      observable: "spatial_average_m",
+      observable: "susceptibility_tensor",
       customObservableKey: "",
       stageMagnetizationAssignments: undefined,
       resolvedDeviceLabel: testSnapshot?.resolvedDeviceLabel ?? "Auto → GPU (CUDA)",
@@ -594,6 +620,9 @@ export function deriveFrequencyResponseFieldPatch<
   value: FrequencyResponseStageSpecDraft[K],
   nextDraft: FrequencyResponseStageSpecDraft,
 ): Partial<FrequencyResponseStageSpecDraft> | null {
+        if (key === "solverPreconditioner" && !usesCoupledPoissonWorkspace(String(value ?? ""))) {
+          return { solverPreconditionerWorkspaceBytes: "" };
+        }
         if (key === "kGridCountX" || key === "kGridMaxRadPerM") {
           return {
             kSamplingJson: buildKGridSamplingJson(

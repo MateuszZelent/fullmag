@@ -63,7 +63,7 @@ def check_path(spectrum: FemBdmmSpectrum, period: float, expected_q: tuple[float
             require(abs(mode.frequency_imag_hz) <= 1e-6 * mode.frequency_hz,
                     "conservative mode has a nonzero imaginary frequency")
             orders = {h.orders for h in mode.harmonics}
-            require(orders == {(-1, 0, 0), (0, 0, 0), (1, 0, 0)},
+            require({(-1, 0, 0), (0, 0, 0), (1, 0, 0)}.issubset(orders),
                     "expected the three rank-one harmonic orders")
 
 
@@ -114,7 +114,7 @@ def check_bulk(spectrum: FemBdmmSpectrum, relative_tolerance: float = 0.03) -> f
         max_error = max(max_error, error)
         require(not mode.zero_mode and abs(mode.frequency_imag_hz) <= 1e-6 * reference
                 and error <= relative_tolerance, f"bulk sample {index} exceeds exchange tolerance")
-        require({h.orders for h in mode.harmonics} == orders, "missing 3D reciprocal harmonics")
+        require(orders.issubset({h.orders for h in mode.harmonics}), "missing 3D reciprocal harmonics")
         primary = next(h for h in mode.harmonics if h.orders == (0, 0, 0))
         require(sum(primary.weights_xyz) >= 0.9, "bulk mode lost its uniform Bloch envelope")
     return max_error

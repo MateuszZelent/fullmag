@@ -46,6 +46,44 @@ test("ignores expected API literals in test and spec files", async () => {
   );
 });
 
+test("pure-Node fallback enforces the same rules and canonical preview allowlist without rg", async () => {
+  await withFixture(
+    {
+      "src/kernel/api/apiPaths.ts":
+        'export const PLATFORM_COMPUTE_PREVIEW_PATH = openApiV2Path("/v2/platform/compute/preview");\n',
+      "src/modules/viewport3dResources.test.ts":
+        'expect(fetch("/v2/sessions/current/data/fields/m")).toBeDefined();\n',
+      "src/production.ts":
+        'export const load = () => fetch("/v2/sessions/current/status");\n',
+      "src/legacy.ts":
+        'export const bad = "/v1/live/current/preview";\n',
+    },
+    (root) => {
+      const failures = findApiHygieneFailures(root, { forceNodeFallback: true });
+
+      assert.deepEqual(
+        failures.map(({ kind, label }) => ({ kind, label })),
+        [
+          {
+            kind: "failure",
+            label: "direct fetch outside kernel API",
+          },
+          {
+            kind: "failure",
+            label: "hand-built v2 endpoint strings outside API/generated",
+          },
+          {
+            kind: "failure",
+            label: "legacy live/bootstrap/poll/preview path",
+          },
+        ],
+      );
+      assert.doesNotMatch(failures[2].output, /PLATFORM_COMPUTE_PREVIEW_PATH/);
+      assert.match(failures[2].output, /src\/legacy\.ts:1:/);
+    },
+  );
+});
+
 async function withFixture(files, callback) {
   const root = await mkdtemp(join(tmpdir(), "fullmag-api-hygiene-"));
 

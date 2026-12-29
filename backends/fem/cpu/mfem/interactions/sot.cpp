@@ -78,7 +78,8 @@ bool finite_time_points(const fullmag_fem_sot_envelope_desc &descriptor, std::st
 double evaluate_sot_envelope(
     const SotRuntimeState &sot,
     double evaluation_time_s,
-    double stage_start_time_s)
+    double stage_start_time_s,
+    bool incoming)
 {
     const double time_s = sot.envelope_time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
         ? evaluation_time_s - stage_start_time_s
@@ -89,10 +90,15 @@ double evaluate_sot_envelope(
     case FULLMAG_FEM_TIME_SINUSOIDAL:
         return sot.envelope_offset + sot.envelope_amplitude * std::sin(
             2.0 * M_PI * sot.envelope_frequency_hz * time_s + sot.envelope_phase_rad);
-    case FULLMAG_FEM_TIME_PULSE:
-        return time_s >= sot.envelope_t_on_s && time_s < sot.envelope_t_off_s
-            ? sot.envelope_amplitude
-            : 0.0;
+    case FULLMAG_FEM_TIME_PULSE: {
+        const double origin = sot.envelope_time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
+            ? stage_start_time_s : 0.0;
+        const double on = origin + sot.envelope_t_on_s;
+        const double off = origin + sot.envelope_t_off_s;
+        const bool active = incoming ? evaluation_time_s > on && evaluation_time_s <= off
+                                     : evaluation_time_s >= on && evaluation_time_s < off;
+        return active ? sot.envelope_amplitude : 0.0;
+    }
     case FULLMAG_FEM_TIME_PIECEWISE_LINEAR: {
         if (sot.envelope_point_times_s.empty()) {
             return 0.0;
@@ -145,44 +151,14 @@ bool next_sot_envelope_event_time(
     if (!std::isfinite(horizon_time_s)) {
         return false;
     }
-    double time_scale = std::max({
-        1.0,
-        std::abs(current_time_s),
-        std::abs(horizon_time_s),
-    });
-    if (stage_local) {
-        time_scale = std::max(time_scale, std::abs(stage_start_time_s));
-    }
-    const double tolerance_s = 32.0 * std::numeric_limits<double>::epsilon() * time_scale;
-    const double local_current_s = stage_local
-        ? current_time_s - stage_start_time_s
-        : current_time_s;
-    const double local_horizon_s = stage_local
-        ? horizon_time_s - stage_start_time_s
-        : horizon_time_s;
-    if (!std::isfinite(local_current_s) || !std::isfinite(local_horizon_s)) {
-        return false;
-    }
-    const double local_scale = std::max({
-        1.0,
-        std::abs(local_current_s),
-        std::abs(local_horizon_s),
-    });
-    const double local_tolerance_s =
-        32.0 * std::numeric_limits<double>::epsilon() * local_scale;
-
+    const double origin = stage_local ? stage_start_time_s : 0.0;
     bool found = false;
     double candidate_time_s = 0.0;
     const auto consider_local_knot = [&](double local_knot_s) {
-        if (!std::isfinite(local_knot_s)) {
-            return;
-        }
-        const double absolute_knot_s = stage_local
-            ? stage_start_time_s + local_knot_s
-            : local_knot_s;
+        const double absolute_knot_s = origin + local_knot_s;
         if (!std::isfinite(absolute_knot_s) ||
-            !(absolute_knot_s > current_time_s + tolerance_s) ||
-            absolute_knot_s > horizon_time_s + tolerance_s) {
+            !(absolute_knot_s > current_time_s) ||
+            absolute_knot_s - current_time_s > requested_dt_s) {
             return;
         }
         if (!found || absolute_knot_s < candidate_time_s) {
@@ -194,16 +170,15 @@ bool next_sot_envelope_event_time(
     if (sot.envelope_kind == FULLMAG_FEM_TIME_PULSE) {
         consider_local_knot(sot.envelope_t_on_s);
         consider_local_knot(sot.envelope_t_off_s);
-    } else if (!sot.envelope_point_times_s.empty()) {
+    } else {
+        // Compare in the same absolute clock used by RK and event publication.
         const auto first_future = std::upper_bound(
-            sot.envelope_point_times_s.begin(),
-            sot.envelope_point_times_s.end(),
-            local_current_s + local_tolerance_s);
-        for (auto it = first_future; it != sot.envelope_point_times_s.end(); ++it) {
-            if (*it > local_horizon_s + local_tolerance_s) {
-                break;
-            }
-            consider_local_knot(*it);
+            sot.envelope_point_times_s.begin(), sot.envelope_point_times_s.end(),
+            current_time_s, [origin](double current, double knot) {
+                return current < origin + knot;
+            });
+        if (first_future != sot.envelope_point_times_s.end()) {
+            consider_local_knot(*first_future);
         }
     }
 
@@ -354,7 +329,8 @@ void add_sot_rhs_aos(
     std::vector<double> &rhs_xyz,
     double &max_rhs,
     double evaluation_time_s,
-    double stage_start_time_s)
+    double stage_start_time_s,
+    bool incoming)
 {
     if (!ctx.sot.enabled) {
         return;
@@ -362,7 +338,7 @@ void add_sot_rhs_aos(
 
     const Vec3 sigma = ctx.sot.sigma;
     const double envelope_value = evaluate_sot_envelope(
-        ctx.sot, evaluation_time_s, stage_start_time_s);
+        ctx.sot, evaluation_time_s, stage_start_time_s, incoming);
     if (!std::isfinite(envelope_value)) {
         return;
     }

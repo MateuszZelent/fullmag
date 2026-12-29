@@ -27,7 +27,9 @@ import type {
   CampaignDagNodeRecord,
   ComparisonCampaignRecord,
   EnvironmentRecord,
+  NodeBuildInventorySnapshot,
   ProvisionerCheckoutInfo,
+  ProvisionSlotRecord,
   RunnerNodeRecord,
   ScenarioAssertion,
   ScenarioDetailRecord,
@@ -55,6 +57,8 @@ import {
   type TargetRevisionSelection,
 } from "../model/v2Helpers";
 import { isPhysicalSolverStudy } from "../model/v3Helpers";
+import { evaluateBuildReadiness, resolveTargetCommitSha } from "../model/buildReadiness";
+import { BuildReadinessPill } from "./BuildReadinessPill";
 import { ConfirmDialog } from "./ConfirmDialog";
 import type { StudyRuns } from "./StudyRunPages";
 import { FreshnessBadge } from "./FreshnessBadge";
@@ -131,6 +135,8 @@ export interface ScenarioCardProps {
   readonly selectedEnvironmentId?: string;
   readonly onSelectEnvironment?: (envId: string) => void;
   readonly checkouts?: readonly ProvisionerCheckoutInfo[];
+  readonly provisionSlots?: readonly ProvisionSlotRecord[];
+  readonly buildInventories?: readonly NodeBuildInventorySnapshot[];
   readonly provisionMode?: "reuse_or_build" | "rebuild";
   readonly onSelectProvisionMode?: (mode: "reuse_or_build" | "rebuild") => void;
 }
@@ -322,6 +328,22 @@ export function ScenarioCard(props: ScenarioCardProps) {
     deps: [tabs.length, activeKey],
   });
 
+  const resolvedTarget = resolveTargetCommitSha(
+    props.targetRevision,
+    props.remoteStatus,
+    props.checkouts ?? [],
+  );
+  const headerBuildReadiness = evaluateBuildReadiness(
+    resolvedTarget.commitSha,
+    props.provisionSlots,
+    props.buildInventories,
+    {
+      needsUi: scenario.mode === "ui",
+      nodeId: resolvedTarget.nodeId,
+      dirty: resolvedTarget.dirty,
+    },
+  );
+
   return (
     <div className="tl-study-stage" data-testid="scenario-card" data-scenario-id={scenario.scenario_id}>
       <header className="tl-studio-header" data-testid={isPhysical ? "physical-study-header" : "scenario-header"}>
@@ -370,6 +392,13 @@ export function ScenarioCard(props: ScenarioCardProps) {
               <ChevronDown size={14} aria-hidden="true" />
             </button>
           )}
+          {headerBuildReadiness.status !== "unknown" && (
+            <BuildReadinessPill
+              readiness={headerBuildReadiness}
+              compact
+              testId="scenario-header-build-readiness"
+            />
+          )}
           <span data-testid="scenario-qualification-badge" className={`tl-pill ${
             version.qualification_status === "qualified" ? "tl-pill--ok" :
               version.qualification_status === "rejected" ? "tl-pill--danger" : ""
@@ -383,7 +412,8 @@ export function ScenarioCard(props: ScenarioCardProps) {
             <TargetRevisionBar
               value={props.targetRevision} onChange={props.onChangeTargetRevision} remoteStatus={props.remoteStatus}
               syncingRemote={props.syncingRemote} onSyncRemote={props.onSyncRemote} nodes={props.nodes}
-              checkouts={props.checkouts ?? []} environments={props.environments}
+              checkouts={props.checkouts ?? []} provisionSlots={props.provisionSlots}
+              buildInventories={props.buildInventories} environments={props.environments}
               selectedEnvironmentId={props.selectedEnvironmentId} onSelectEnvironment={props.onSelectEnvironment}
               filterMode={scenario.mode} showLaneSelector={showLaneSelector} provisionMode={props.provisionMode}
               onSelectProvisionMode={props.onSelectProvisionMode} hideExecutionControls={isPhysical} compact

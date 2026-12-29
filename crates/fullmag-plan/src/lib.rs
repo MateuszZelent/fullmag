@@ -33,6 +33,10 @@ mod fdm;
 mod fem;
 pub mod fem_bdmm;
 mod geometry;
+mod iec_spacer;
+mod iec_spatial;
+pub mod hysteresis_auto;
+pub mod hysteresis_supervisor;
 mod magnetization_textures;
 mod mask_field;
 mod magnetization_textures_v2;
@@ -40,6 +44,7 @@ mod material;
 mod material_transition;
 mod mechanics;
 mod mesh;
+pub use mesh::{pack_geometry_only_domain_with_object_regions, rebind_ranked_cells};
 pub mod mtj;
 mod nonlinear_waveguide;
 mod oersted;
@@ -56,6 +61,7 @@ mod spin_torque;
 mod spin_transport;
 pub mod study_catalog;
 pub mod study_lowering;
+pub mod sweep_invalidation;
 mod surface_normal;
 mod surface_selectors;
 mod util;
@@ -104,6 +110,11 @@ pub use geometry::{
     checked_fdm_grid_cost, FdmGridCost, FDM_GRID_ESTIMATED_BYTES_PER_CELL, FDM_GRID_MAX_BYTES,
     FDM_GRID_MAX_CELLS,
 };
+pub use hysteresis_supervisor::{
+    resolve_and_lower_hysteresis_supervisor, PlannedHysteresisSupervisor,
+    ResolvedSupervisorLowering,
+};
+pub use fullmag_ir::PlannedHysteresisSupervisorIR;
 pub use magnetization_textures::{sample_preset_texture, TextureSamplePoint};
 pub use magnetization_textures_v2::{
     resolve_default_tile_period, sample_preset_texture_versioned,
@@ -129,9 +140,11 @@ pub use quantities::{
     QuantityCapability,
 };
 pub use sampling::{
-    resolve_auto_sampling_for_stage, validate_continuous_autosave_targets,
-    validate_stage_autosave_capabilities, ResolvedAutosaveClock, ResolvedStageAutosave,
+    resolve_auto_sampling_for_stage, resolve_texture_monitors,
+    validate_continuous_autosave_targets, validate_stage_autosave_capabilities,
+    ResolvedAutosaveClock, ResolvedStageAutosave, ResolvedTextureMonitorPlan,
     SamplingResolutionIR, SAMPLING_RESOLUTION_SCHEMA_VERSION,
+    TEXTURE_MONITOR_PLAN_SCHEMA_VERSION,
 };
 pub use selection::geometry::{
     evaluate_geometry_predicate, object_region_bounds_in_object_space,
@@ -154,6 +167,11 @@ pub use study_lowering::{
     lower_study_plan, StudyExecutionPlan, StudyLoweringError, StudyStepExecutionPlan,
     StudyStepLoweringStatus, STUDY_EXECUTION_PLAN_SCHEMA, STUDY_EXECUTION_PLAN_SCHEMA_V1,
     STUDY_EXECUTION_PLAN_SCHEMA_V2,
+};
+pub use sweep_invalidation::{
+    classify_sweep_invalidation_scope, expand_sweep_execution_dag, ExpandedSweepCase,
+    ExpandedSweepDag, SweepDagStageNode, SweepPlanError, MAX_SWEEP_NESTING_DEPTH,
+    MAX_SWEEP_TOTAL_CASES, PURE_CONTINUATION_CLAMPING_REASON,
 };
 pub use surface_selectors::{resolve_fem_surface_selector, ResolvedFemSurfaceSelector};
 pub use util::generate_random_unit_vectors;
@@ -198,6 +216,13 @@ pub fn pack_geometry_only_shared_domain_mesh(
 /// - executable multilayer FDM for stacked multi-body cases,
 /// - executable FEM / FEM eigen with precomputed mesh assets.
 pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
+    if problem.backend_policy.requested_backend != BackendTarget::Fem
+        && fem::p2::requested(problem)
+    {
+        return Err(PlanError {
+            reasons: vec!["P2 magnetization requires an explicit FEM backend".into()],
+        });
+    }
     execution_profile_guard::validate_bound_intent(problem).map_err(|reason| PlanError {
         reasons: vec![reason],
     })?;
@@ -233,6 +258,7 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             reasons: validation_errors,
         });
     }
+    let _ = sampling::resolve_texture_monitors(problem)?;
     mechanics::validate_legacy_loads(problem)?;
     if let Err(graph_errors) = resolve_physics_graph(problem) {
         return Err(PlanError {
@@ -342,6 +368,9 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             .is_some_and(|automatic| !automatic.is_null())
     {
         errors.push("automatic mesh preparation requires FEM execution".to_string());
+    }
+    if resolved_backend != BackendTarget::Fem && validate::has_local_mesh_rules(problem) {
+        errors.push("LocalRule size fields require FEM execution".to_string());
     }
 
     let tw_bloch_floquet = matches!(
@@ -454,6 +483,24 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
     if problem.validation_profile.execution_mode == ExecutionMode::Hybrid {
         errors.push("execution_mode='hybrid' is not supported by the current planner".to_string());
     }
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+    let is_multilayer_fdm = resolved_backend == BackendTarget::Fdm && routes_to_fdm_multilayer(problem);
+    let resolved_supervisor = hysteresis_supervisor::resolve_and_lower_hysteresis_supervisor(
+        problem,
+        resolved_backend,
+        is_multilayer_fdm,
+    )?;
+    let effective_problem: std::borrow::Cow<'_, ProblemIR> = match resolved_supervisor
+        .as_ref()
+        .and_then(|resolved| resolved.lowered_problem.as_ref())
+    {
+        Some(lowered) => std::borrow::Cow::Owned(lowered.clone()),
+        None => std::borrow::Cow::Borrowed(problem),
+    };
+    let problem: &ProblemIR = effective_problem.as_ref();
+
     validate::validate_region_owned_planning(problem, resolved_backend, &mut errors);
 
     if !errors.is_empty() {
@@ -707,6 +754,9 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
                 "Auto-oscillator source: signed_J_A_per_m2={expected_j:.17e}, torque_kind={torque_kind:?}, exchange_mass=lumped"
             ));
         }
+    }
+    if let Some(resolved) = resolved_supervisor {
+        hysteresis_supervisor::attach_hysteresis_supervisor_plan(&mut execution_plan, resolved);
     }
     finalize_execution_plan(problem, parsed_compute_resources.as_ref(), execution_plan)
 }
@@ -1151,6 +1201,20 @@ fn finalize_execution_plan(
     compute_resources: Option<&fullmag_ir::ComputeResourcesIR>,
     mut execution_plan: ExecutionPlanIR,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    if let Some(formulation) = problem.backend_policy.discretization_hints.as_ref()
+        .and_then(|hints| hints.fem.as_ref())
+        .and_then(|fem| fem.p2_formulation)
+    {
+        execution_plan.provenance.notes.push(format!(
+            "fem.p2_formulation={}", formulation.as_str()
+        ));
+    }
+    for monitor_plan in sampling::resolve_texture_monitors(problem)? {
+        execution_plan
+            .provenance
+            .notes
+            .push(monitor_plan.provenance_note());
+    }
     execution_plan
         .provenance
         .notes

@@ -1350,6 +1350,29 @@ def _helper_ids(operation: Mapping[str, Any]) -> set[str]:
     return result
 
 
+def _empty_group_intents_guard(control):
+    # The guest makes this directory before taking .gc.lock. Even a hidden
+    # temporary file means we can no longer prove that no intent was started.
+    path = shlex.quote(control.path("cache-retirement/group-intents"))
+    parent = shlex.quote(control.path("cache-retirement"))
+    return "; ".join([
+        f'test -d {path}; test ! -L {path}; test "$(readlink -f {path})" = {path}',
+        f'test "$(stat -c %d:%u:%g {path})" = "$(stat -c %d {parent}):$(id -u):$(id -g)"',
+        f'before=$(stat -c %d:%i {path})',
+        f'entry=$(find {path} -mindepth 1 -maxdepth 1 -printf x -quit)',
+        f'test -z "$entry"; test "$(stat -c %d:%i {path})" = "$before"',
+    ])
+
+
+def _recheck_empty_group_intents(control, operation, docker):
+    # A client may have exited after terminal publication. Verify the archive
+    # again under the new lease before any package helper can adopt an intent.
+    helper_id = control._assert_live_operation_helper(operation)
+    _run(("exec", "--user", "65532:65532", helper_id, "/bin/bash", "-euo", "pipefail",
+          "-c", control._namespace_guard(_empty_group_intents_guard(control))), docker)
+    control._assert_live_operation_helper(operation)
+
+
 def _publish_interrupted_terminal(control, helper_id, attempt, terminal_path, terminal, pins, docker):
     checks = []
     for relative, raw in pins.items():
@@ -1358,7 +1381,12 @@ def _publish_interrupted_terminal(control, helper_id, attempt, terminal_path, te
         checks.append(f'test -f {path}; test "$(readlink -f {path})" = {path}; '
                       f'test "$(stat -c %h {path})" = 1; '
                       f'test "$(sha256sum {path} | cut -d " " -f1)" = {digest}')
-    for relative in (terminal_path, NAMESPACE_RESULT_PATH, RESULT_PATH, "cache-retirement/group-intents"):
+    absent = [terminal_path, NAMESPACE_RESULT_PATH, RESULT_PATH]
+    if "group_store_busy_recovery" in terminal:
+        checks.append(_empty_group_intents_guard(control))
+    else:
+        absent.append("cache-retirement/group-intents")
+    for relative in absent:
         path = shlex.quote(control.path(relative))
         checks.append(f'test ! -e {path}; test ! -L {path}')
     lock = shlex.quote(control.path("operation.lock"))
@@ -1405,8 +1433,38 @@ def _legacy_group_preflight_helper(receipt: Mapping[str, Any]) -> str | None:
     return match[1] if match else None
 
 
+def _group_store_busy_helper(receipt: Mapping[str, Any]) -> str | None:
+    """Accept only the installed guest's failed shared lock before the unit loop."""
+    error = receipt.get("error")
+    if receipt["state"] != "outcome-unknown-resources-retained" or not isinstance(error, str):
+        return None
+    trace = textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "/opt/fullmag/backend_shared_store.py", line 84, in locked
+            fcntl.flock(descriptor, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        BlockingIOError: [Errno 11] Resource temporarily unavailable
+
+        During handling of the above exception, another exception occurred:
+
+        Traceback (most recent call last):
+          File "<string>", line 14, in <module>
+          File "/opt/fullmag/backend_group_retirement.py", line 36, in retire
+            with locked(root / '.gc.lock', exclusive=False, timeout=0):
+          File "/usr/local/lib/python3.10/contextlib.py", line 135, in __enter__
+            return next(self.gen)
+          File "/opt/fullmag/backend_shared_store.py", line 88, in locked
+            raise StoreBusy("shared cache is busy; lock wait expired")
+        backend_shared_store.StoreBusy: shared cache is busy; lock wait expired
+        """)
+    match = re.fullmatch(
+        r"Group retirement did not confirm completion; preserve plan and retry after inspecting helper "
+        r"(fullmag-group-retirement-[a-f0-9]{32}): " + re.escape(trace), error,
+    )
+    return match[1] if match else None
+
+
 def _reconcile_private_cleanup(control, identity, plan, closing, inputs, resume, docker):
-    """Reconcile private cleanup or a proven pre-intent read failure under the original lease."""
+    """Return private receipt bytes and the recovery kind proven under the original lease."""
     if re.fullmatch(r"[0-9a-f]{32}@[0-9a-f]{64}", resume) is None:
         raise CacheRetirementError("Retirement resume pin must be an exact attempt@receipt_sha256")
     attempt, receipt_sha = resume.split("@")
@@ -1425,6 +1483,7 @@ def _reconcile_private_cleanup(control, identity, plan, closing, inputs, resume,
         expected.update(control_namespace=control.namespace,
                         namespace_registry_sha256=control.namespace_registry_sha256)
     if (any(receipt.get(key) != value for key, value in expected.items())
+            or {"private_cleanup_recovery", "group_preflight_recovery", "group_store_busy_recovery"} & receipt.keys()
             or receipt.get("state") not in {"starting", "outcome-unknown-resources-retained"}):
         raise CacheRetirementError("Retirement attempt is not the interrupted operation for this plan")
 
@@ -1437,14 +1496,16 @@ def _reconcile_private_cleanup(control, identity, plan, closing, inputs, resume,
     }
     if "attempt" in private or receipt["state"] == "starting":
         private_expected["attempt"] = attempt
-    failed_helper = _legacy_group_preflight_helper(receipt)
+    busy_helper = _group_store_busy_helper(receipt)
+    failed_helper = busy_helper or _legacy_group_preflight_helper(receipt)
     if failed_helper is not None:
         if (not plan["shared_package_volume"] or group["unit_key"] not in plan["namespaces_pending"]
                 or not _valid_private_group_cleanup_receipt(private, group, inputs["plan_sha256"])):
             raise CacheRetirementError("Group preflight recovery requires a completed private cleanup for this plan")
-        recovery_key = "group_preflight_recovery"
+        recovery_key = "group_store_busy_recovery" if busy_helper else "group_preflight_recovery"
         recovery_fields = {
-            "schema": "fullmag.interrupted-group-retirement-preflight.v1",
+            "schema": ("fullmag.interrupted-group-retirement-store-busy.v1" if busy_helper
+                       else "fullmag.interrupted-group-retirement-preflight.v1"),
             "failed_group_helper": failed_helper,
             "completed_private_receipt_sha256": hashlib.sha256(private_raw).hexdigest(),
         }
@@ -1528,7 +1589,7 @@ def _reconcile_private_cleanup(control, identity, plan, closing, inputs, resume,
     while time.monotonic() < deadline:
         active = control.read_bytes("active", optional=True)
         if active is None and all(doc["Id"] != helper_id for doc in _container_inventory(docker)):
-            return private_raw
+            return private_raw, recovery_key
         if active not in (None, (attempt + "\n").encode()):
             raise CacheRetirementError("A different lease appeared after retirement reconciliation")
         time.sleep(0.25)
@@ -1645,11 +1706,12 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
 
     operation_inputs = {"task_id": task_id, "owner": owner, **identity, "plan_sha256": plan_sha256}
     resumed_private_raw = None
+    recovery_key = None
     if resume is not None:
         if previous_plan is None or previous_closing is None or private_group is None or previous_namespace is not None:
             raise CacheRetirementError("Resume requires a durable plan interrupted before package retirement")
         _recheck_inventory(control, layout, identity, current_plan, previous_plan, docker)
-        resumed_private_raw = _reconcile_private_cleanup(
+        resumed_private_raw, recovery_key = _reconcile_private_cleanup(
             control, identity, current_plan, closing, operation_inputs, resume, docker
         )
         _check_group_empty(_container_inventory(docker), identity)
@@ -1681,6 +1743,8 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
 
         namespace_receipt = None
         if current_plan["shared_package_volume"] is not None and previous_namespace is None:
+            if recovery_key == "group_store_busy_recovery":
+                _recheck_empty_group_intents(control, operation, docker)
             operation["daemon_pending"] = True
             namespace_receipt = retire_namespaces(list(unit_keys), operation)
             operation["daemon_pending"] = False

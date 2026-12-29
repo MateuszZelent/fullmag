@@ -20,7 +20,9 @@ import type {
   AnalyzeSpatialVisualizationState,
   AnalyzeSplitMode,
   AnalyzeViewSurface,
+  TextureSelectionState,
 } from "./analysisContextTypes";
+import type { TextureOverlaySpec } from "@/shared/domain/analysis/textureOverlay";
 
 export const MAX_PINNED_COMPARE_SOURCES = 4;
 export const ANALYZE_SPATIAL_INSPECTOR_TOOL_ID = "__analyze-spatial-visualization__";
@@ -72,12 +74,15 @@ export const DEFAULT_ANALYSIS_CONTEXT_STATE: AnalysisContextState = {
   viewSurface: "charts",
   splitMode: "solo",
   activeDerivedDatasetId: null,
+  parametricCubeDatasetId: null,
   activeResultFieldRef: null,
   secondaryResultFieldRef: null,
   focus: null,
   activeRightToolIdByModule: {},
   availableSpatialQuantities: [],
   spatialVisualization: { ...DEFAULT_ANALYZE_SPATIAL_VISUALIZATION },
+  spatialOverlay: null,
+  textureSelection: null,
   analyticOverlayEnabled: true,
   analyticOnlyNotice: false,
   analyticOnlyNoticeMessage: null,
@@ -93,12 +98,15 @@ export interface ApplyOpenTargetInput {
   readonly source: AnalysisSource;
   readonly moduleId: AnalyzeModuleId;
   readonly derivedDatasetId?: string | null;
+  readonly parametricCubeDatasetId?: string | null;
   readonly focus?: AnalysisFocus | null;
   readonly viewSurface?: AnalyzeViewSurface;
   readonly splitMode?: AnalyzeSplitMode;
   readonly rightToolId?: string;
   readonly activeResultFieldRef?: ActiveResultFieldRef | null;
   readonly availableSpatialQuantities?: readonly AnalyzeSpatialQuantityOption[];
+  readonly spatialOverlay?: TextureOverlaySpec | null;
+  readonly textureSelection?: TextureSelectionState | null;
 }
 
 type AnalysisContextListener = () => void;
@@ -227,12 +235,16 @@ export class AnalysisContextStore {
     this.commit({
       ...this.state,
       activeSource: source,
-      ...(sourceChanged && !options.preserveDerived ? { activeDerivedDatasetId: null } : {}),
+      ...(sourceChanged && !options.preserveDerived
+        ? { activeDerivedDatasetId: null, parametricCubeDatasetId: null }
+        : {}),
       ...(sourceChanged && !options.preserveField
         ? {
             activeResultFieldRef: null,
             secondaryResultFieldRef: null,
             availableSpatialQuantities: [],
+            spatialOverlay: null,
+            textureSelection: null,
             spatialVisualization: {
               ...this.state.spatialVisualization,
               selectedQuantityId: null,
@@ -300,6 +312,12 @@ export class AnalysisContextStore {
     this.commit({ ...this.state, activeDerivedDatasetId });
   }
 
+  setParametricCubeDatasetId(parametricCubeDatasetId: string | null): void {
+    const normalized = parametricCubeDatasetId?.trim() || null;
+    if ((this.state.parametricCubeDatasetId ?? null) === normalized) return;
+    this.commit({ ...this.state, parametricCubeDatasetId: normalized });
+  }
+
   setActiveResultFieldRef(activeResultFieldRef: ActiveResultFieldRef | null): void {
     this.commit({
       ...this.state,
@@ -312,6 +330,27 @@ export class AnalysisContextStore {
 
   setSecondaryResultFieldRef(secondaryResultFieldRef: ActiveResultFieldRef | null): void {
     this.commit({ ...this.state, secondaryResultFieldRef });
+  }
+
+  setSpatialOverlay(spatialOverlay: TextureOverlaySpec | null): void {
+    if (this.state.spatialOverlay === spatialOverlay) return;
+    this.commit({ ...this.state, spatialOverlay });
+  }
+
+  setTextureSelection(textureSelection: TextureSelectionState | null): void {
+    if (this.state.textureSelection === textureSelection) return;
+    this.commit({ ...this.state, textureSelection });
+  }
+
+  patchTextureSelection(patch: Partial<TextureSelectionState>): void {
+    if (!this.state.textureSelection) return;
+    this.commit({
+      ...this.state,
+      textureSelection: {
+        ...this.state.textureSelection,
+        ...patch,
+      },
+    });
   }
 
   setComparisonFieldRefs(
@@ -492,6 +531,12 @@ export class AnalysisContextStore {
           : sourceChanged
             ? null
             : this.state.activeDerivedDatasetId,
+      parametricCubeDatasetId:
+        input.parametricCubeDatasetId !== undefined
+          ? input.parametricCubeDatasetId
+          : sourceChanged
+            ? null
+            : (this.state.parametricCubeDatasetId ?? null),
       focus:
         input.focus !== undefined
           ? input.focus
@@ -505,6 +550,18 @@ export class AnalysisContextStore {
         ...this.state.spatialVisualization,
         selectedQuantityId: nextSelectedQty,
       },
+      spatialOverlay:
+        input.spatialOverlay !== undefined
+          ? input.spatialOverlay
+          : sourceChanged
+            ? null
+            : (this.state.spatialOverlay ?? null),
+      textureSelection:
+        input.textureSelection !== undefined
+          ? input.textureSelection
+          : sourceChanged
+            ? null
+            : (this.state.textureSelection ?? null),
       ...(sourceChanged || input.activeResultFieldRef !== undefined
         ? {
             secondaryResultFieldRef: null,

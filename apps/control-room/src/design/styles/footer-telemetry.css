@@ -308,7 +308,7 @@
   gap: var(--fm-space-1-5);
   margin: 0;
   min-inline-size: 0;
-  color: var(--fm-text-muted);
+  color: var(--fm-text-secondary);
   font-size: var(--fm-font-size-help);
   font-weight: var(--fm-font-weight-semibold);
   white-space: nowrap;
@@ -827,7 +827,7 @@
 }
 
 .fm-footer-telemetry__hero-unit {
-  color: var(--fm-text-muted);
+  color: var(--fm-text-secondary);
   font-size: var(--fm-font-size-xs);
   white-space: nowrap;
 }
@@ -1381,8 +1381,8 @@
   }
 
   .fm-footer-telemetry__group {
-    --fm-telemetry-row-min: 14px;
-    --fm-telemetry-row-max: 19px;
+    --fm-telemetry-row-min: 24px;
+    --fm-telemetry-row-max: 24px;
     --fm-telemetry-chrome: 26px;
     gap: 2px;
     padding: 3px var(--fm-space-3);
@@ -1390,12 +1390,10 @@
 
   .fm-footer-telemetry__group[data-card="run"] {
     --fm-telemetry-chrome: 56px;
-    --fm-telemetry-row-max: 18px;
   }
 
   .fm-footer-telemetry__group[data-card="energy"] {
     --fm-telemetry-chrome: 52px;
-    --fm-telemetry-row-max: 18px;
   }
 
   .fm-footer-telemetry__group-head {
@@ -1413,7 +1411,7 @@
   }
 
   .fm-footer-telemetry__hero {
-    min-block-size: 16px;
+    min-block-size: 24px;
     padding-block: 0;
   }
 
@@ -1471,7 +1469,7 @@
   }
 
   .fm-footer-telemetry__energy-value-btn {
-    min-block-size: 18px;
+    min-block-size: 24px;
     padding-block: 0;
   }
 

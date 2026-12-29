@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { ControlRoomApiError } from "../api/ControlRoomApi";
+import { CommandRegistry } from "../commands/CommandRegistry";
 import type { CommandContext } from "../commands/commandTypes";
 import { PendingFormRegistry } from "../authoring/PendingFormRegistry";
 import { EventBus } from "../events/EventBus";
@@ -474,6 +476,28 @@ describe("SHELL_COMMANDS", () => {
     expect(layout.get().activeViewportMainModuleId).toBe("script-editor");
     expect(layout.get().focusedSlot).toBe("viewport-main");
     expect(scriptView?.isActive?.(ctx)).toBe(true);
+  });
+
+  it("preserves server session import recovery through the command registry", async () => {
+    const registry = new CommandRegistry();
+    registry.register(SHELL_COMMANDS.find((command) => command.id === "workspace.open-project")!);
+    const projectDocument = {
+      getSnapshot: () => ({ state: "empty", resource: null }),
+      openFromServerPath: vi.fn().mockRejectedValue(new ControlRoomApiError(
+        "Import as a session.", 422, "request-id", "session_archive_requires_import",
+        { archive_kind: "session", server_path: "/scratch/session.fms", staged_import_token: "staged" },
+      )),
+    } as unknown as CommandContext["projectDocument"];
+    const result = await registry.execute("workspace.open-project", {
+      source: "test",
+      input: { path: "/scratch/session.fms" },
+      projectDocument,
+    });
+    expect(result).toMatchObject({
+      status: "failed",
+      message: "Import as a session.",
+      sessionArchiveImport: { serverPath: "/scratch/session.fms", stagedImportToken: "staged" },
+    });
   });
 
   it("routes workspace.open-project, workspace.save-project, and workspace.save-project-as through requestServerFileBrowser when mounted", async () => {

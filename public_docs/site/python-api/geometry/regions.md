@@ -14,22 +14,12 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-geometry-regions-problem-statement)=
 ## Problem statement
 
-Regions are owner-scoped typed subvolumes (`Region`, `ObjectRegion`, `RegionRef`) carrying optional
-mesh policies, material overrides (`RegionMaterialOverride`), boundary transition specs, texture
-overrides (`RegionTextureOverride`), and frozen-spin constraints (`ObjectRegion.freeze_spins`).
-Composable spatial/logical selection expressions (`Selection`, `SelectionDefinition`,
-`SelectionScalar`, and the `fm.select` module) complement object regions for constraints, drives,
-and diagnostics.
+A region selects part of an owning object. Use `fm.ObjectRegion` or the magnet's region methods to assign material, mesh or texture overrides and frozen-spin constraints. A `fm.RegionRef` identifies the region in other modules. For selections combining geometry with logical or coordinate conditions, use `fm.Selection` and the helpers in `fm.select`.
 
 (python-api-geometry-regions-governing-equations)=
 ## Governing equations
 
-An object-owned region $\Omega_r \subseteq \Omega_{\mathrm{owner}}$ selects a subvolume using a
-typed geometric `shape` (evaluated in the owning object's frame or world coordinates) and resolves
-overlaps by descending integer `priority` (equal highest priorities fail closed). Region
-partitioning, material override precedence, and texture clipping are documented in
-{doc}`../../physics/geometry-and-materials`, {doc}`../materials/spatial-parameter-fields`, and
-{doc}`../magnets-and-textures/preset-textures`.
+A region $\Omega_r\subseteq\Omega_{\mathrm{owner}}$ selects the intersection of its shape with the owning object. The shape can use object or world coordinates. When regions overlap, the higher integer `priority` wins. An unresolved tie between the highest-priority regions is rejected. See {doc}`../../physics/geometry-and-materials`, {doc}`../materials/spatial-parameter-fields` and {doc}`../magnets-and-textures/preset-textures` for partitioning and override rules.
 
 (python-api-geometry-regions-symbols-and-si-units)=
 ## Symbols and SI units
@@ -144,10 +134,10 @@ Named `SelectionDefinition` records lower into `selections[]`.
 (python-api-geometry-regions-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves region ownership, priority ordering, coordinate frame, realization
-policy, overrides, and selection ASTs in `ProblemIR` independently of `resolved execution`.
-`Validation errors` reject empty names, invalid frames, cyclic selections, and equal-priority
-overlaps, while `unsupported combinations` fail closed when a backend cannot realize a region
+ProblemIR records the requested intent, including region ownership, priority ordering, coordinate frame, realization
+policy, overrides, and selection ASTs in `ProblemIR`. The resolved execution is recorded separately.
+Validation errors identify empty names, invalid frames, cyclic selections, and equal-priority
+overlaps, while unsupported combinations are rejected when a backend cannot realize a region
 policy.
 
 (python-api-geometry-regions-discrete-realization)=

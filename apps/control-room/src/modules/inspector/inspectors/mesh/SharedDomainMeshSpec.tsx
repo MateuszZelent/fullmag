@@ -23,12 +23,14 @@ import {
 } from "@/modules/inspector/shared";
 import { resolveMeshEditorCapabilities } from "@/shared/domain/mesh/meshEditorCapabilityModel";
 import { extractSceneAutomaticMesh } from "@/shared/domain/mesh/meshPreflightChecks";
-import { normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStatistics";
+import { normalizeMeshGeometryDiagnostics, normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStatistics";
+import { currentQualityGeneration } from "@/shared/domain/mesh/meshQualityRefinement";
 import { Button } from "@/shared/ui/Button";
 
 import {
   formatCountClean,
   MeshEditorCapabilitiesSpecView,
+  MeshGeometryDiagnosticsView,
   MixedTopologyProvenanceSpecView,
   sanitizeMeshDisplayText,
 } from "../../panels/mesh-details/MeshQualityAndHistorySpecViews";
@@ -125,6 +127,13 @@ export function MeshSharedDomainInspectorSpecPanel({
     asRecord(asRecord(semantics.data)?.mesh_build_diagnostics)?.mesh_statistics ??
     asRecord(asRecord(sharedReport.data)?.report)?.mesh_statistics ??
     null;
+  const currentGeneration = currentQualityGeneration(
+    sessionStatusData, manifest.status === "ready" && !manifest.refreshError ? manifest.data : null,
+  );
+  const geometry = useMemo(
+    () => normalizeMeshGeometryDiagnostics(meshStatistics, currentGeneration),
+    [meshStatistics, currentGeneration],
+  );
   const qualityStats = useMemo(
     () => normalizeMeshQualityStatistics(meshStatistics),
     [meshStatistics],
@@ -505,6 +514,18 @@ export function MeshSharedDomainInspectorSpecPanel({
         },
         {
           defaultOpen: true,
+          icon: Box,
+          id: "mesh-geometry",
+          rows: [{
+            render: () => geometry && <MeshGeometryDiagnosticsView geometry={geometry} />,
+            type: "custom",
+            wide: true,
+          }],
+          showWhen: () => geometry !== null,
+          title: "Geometry mapping",
+        },
+        {
+          defaultOpen: true,
           icon: Activity,
           id: "mixed-topology-provenance",
           rows: [
@@ -622,6 +643,7 @@ export function MeshSharedDomainInspectorSpecPanel({
     counts,
     editorCapabilities,
     executeBuildSharedDomain,
+    geometry,
     kernel,
     manifest.data,
     manifest.status,

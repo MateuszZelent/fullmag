@@ -328,7 +328,9 @@ def commit_script(control, root, request, journal_relative, result_sha, current_
                         and schema == recovery_failure_schema)
     resume_preflight = phase == "resume" and publish_verified is False and schema == resume_preflight_schema
     gsg_prestart = phase == "gsg-mesh-preparation" and publish_verified is False and schema == gsg_prestart_schema
-    require(activation or toolchain or resume_failure or recovery_failure or resume_preflight or gsg_prestart
+    pending_start = (phase == "development" and publish_verified is True
+                     and schema == "fullmag.docker-development-observe-pending.v1")
+    require(pending_start or activation or toolchain or resume_failure or recovery_failure or resume_preflight or gsg_prestart
             or (phase, publish_verified) in (("iteration", True), ("iteration", False), ("boris-reference", False)),
             "Closed reconciliation phase required")
     iteration_failures = (FAILED_BUILD_SCHEMA, PRESTART_SCHEMA, TERMINAL_PRESTART_SCHEMA,

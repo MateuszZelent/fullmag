@@ -52,7 +52,12 @@ import {
   useFrequencyDomainExportsSummary,
 } from "./frequencyDomainEigenFmrSummaries";
 import { frequencyDomainVisualizationReadiness, frequencyResponseSweepStatusSummary, record, finiteNumber, stringValue, eigenDiagnosticTransportSummary, responseExecutionLaneFromManifest, formatNumber, formatNumberOrUnavailable, formatQuantity, meanFinite, maxFinite, formatFrequencyRange, formatNumberRange, formatFrequency, normalizedAnalysisFieldViewOptions } from "./frequencyDomainResultFormatting";
-import { type FrequencyResponsePointResidualSummary, buildFrequencyResponsePointResidualSummary, countResidualEvidencePoints } from "./frequencyDomainResponseSummaries.model";
+import {
+  type FrequencyResponsePointResidualSummary,
+  buildFrequencyResponsePointResidualSummary,
+  buildFrequencyResponseSolverDiagnosticsSummary,
+  countResidualEvidencePoints,
+} from "./frequencyDomainResponseSummaries.model";
 
 export function FrequencyResponsePointResidualFields({
   residuals,
@@ -430,6 +435,10 @@ export function useFrequencyResponseDiagnosticsSummary() {
   const krylovPreconditionerVariant = stringValue(
     diagnosticsPayload?.krylov_preconditioner_variant,
   );
+  const solverDiagnostics = buildFrequencyResponseSolverDiagnosticsSummary(
+    diagnosticsPayload,
+    responseModel.points,
+  );
 
   return {
     badge:
@@ -440,17 +449,21 @@ export function useFrequencyResponseDiagnosticsSummary() {
       ? `${cancelRequested.data.status}; ${cancelRequested.data.completed_frequency_points}/${cancelRequested.data.total_frequency_points}`
       : "not requested",
     capabilitySummary: `frequency_sweep: ${capabilityStatus(responseCapabilities?.frequency_sweep)}; magnetic_cpu: ${capabilityStatus(responseCapabilities?.magnetic_cpu)}`,
+    convergenceStatus: solverDiagnostics.convergenceStatus,
     drivenAvailability: `${studyKind}: ${response?.status ?? "missing"}; driven=${String(
       response?.driven_response_available ?? false,
     )}; static_periodic=${String(
       response?.static_periodic_response_available ?? false,
     )}; gpu=${String(response?.gpu_available ?? false)}`,
+    fallbackStatus: solverDiagnostics.fallbackStatus,
     krylovPreconditioner: krylovPreconditionerVariant
       ? `${krylovPreconditionerVariant}${krylovPreconditionerKind ? ` (${krylovPreconditionerKind})` : ""}`
       : (krylovPreconditionerKind ?? "not reported"),
+    maxRelativeResidual: solverDiagnostics.maxRelativeResidual,
     residualCoverage: `${residualCount}/${responseModel.points.length} point(s)`,
     responseArtifact: responseSweep.data?.artifact_path ?? "not available",
     responseFields: `${manifestFieldCount} manifest field(s), ${sweepFieldCount} sweep field(s)`,
+    solverAlgorithm: solverDiagnostics.solverAlgorithm,
     sweepProgress: progress.data
       ? `${progress.data.status}; ${progress.data.completed_frequency_points}/${progress.data.total_frequency_points}`
       : "not available",

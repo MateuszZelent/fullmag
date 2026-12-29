@@ -9,11 +9,13 @@ owner: fullmag-public-docs
 (public-docs-tutorials-control-room-magnonic-crystal-fmr)=
 # Magnonic Crystal FMR Modes — FDM Time-Domain vs FEM Time-Domain vs FEM k=0 Eigensolve
 
-This tutorial compares time-domain ferromagnetic resonance (FMR) spectra with linear eigenmodes
-in a **2D periodic $1\,\mu\mathrm{m} \times 1\,\mu\mathrm{m} \times 20\,\mathrm{nm}$ Permalloy
-($\mathrm{Ni}_{80}\mathrm{Fe}_{20}$) antidot crystal**. It uses FDM and FEM workflows in Control
-Room to compare frequencies, mode profiles, and solver costs. For a shorter introduction to
-eigensolve setup and mode inspection, see {doc}`eigensolve`.
+A periodic array of holes changes the magnetic field inside a film. Some resonances
+concentrate near the holes, while others extend through the film. This tutorial compares
+those modes in a Permalloy ($\mathrm{Ni}_{80}\mathrm{Fe}_{20}$) film with a
+$1\,\mu\mathrm{m}\times1\,\mu\mathrm{m}\times20\,\mathrm{nm}$ periodic unit cell.
+The hole is called an *antidot*. Two time-domain runs measure ferromagnetic resonance (FMR);
+a third calculation finds linear eigenmodes at the centre of the Brillouin zone,
+$\Gamma$ ($k=0$). For a shorter introduction to mode inspection, see {doc}`eigensolve`.
 
 1. **Part 1 — FDM Time-Domain FMR & Mode Imaging (`GPU · CUDA · f64`):** structured
    $100 \times 100 \times 1$ grid ($\Delta z = 20\,\mathrm{nm}$, 1 cell through thickness),
@@ -43,7 +45,7 @@ device selection.
 | Study parameter | Value | Physical / numerical role |
 | --- | --- | --- |
 | Lattice unit cell | $a_x \times a_y \times d = 1000 \times 1000 \times 20\ \mathrm{nm}^3$ | 2D periodic square antidot magnonic crystal |
-| Circular antidot hole | Radius $R = 200\ \mathrm{nm}$ ($D = 400\ \mathrm{nm}$), height $20\ \mathrm{nm}$ | Ligament width $300\ \mathrm{nm}$; analytical fill fraction $87.434\%$ |
+| Circular antidot hole | Radius $R = 200\ \mathrm{nm}$ ($D = 400\ \mathrm{nm}$), height $20\ \mathrm{nm}$ | $300\ \mathrm{nm}$ from rim to cell boundary, $600\ \mathrm{nm}$ between adjacent holes; magnetic fill fraction $87.434\%$ |
 | Lateral periodicity | 2D periodic in $X$ and $Y$; open in $Z$ | Infinite square antidot lattice probed at $\Gamma$ ($k = 0$) |
 | Through-thickness resolution | **1 cell / element layer** through $d = 20\ \mathrm{nm}$ | Uniform thickness profile ($p = 0$ in-plane magnonic modes) |
 | Material (Permalloy) | $M_s = 800\ \mathrm{kA/m}$ ($\mu_0 M_s = 1.00531\ \mathrm{T}$), $A_{\mathrm{ex}} = 13\ \mathrm{pJ/m}$ | $l_{\mathrm{ex}} = 5.69\ \mathrm{nm}$, zero anisotropy/DMI |
@@ -68,15 +70,23 @@ When an in-plane static bias field $\mathbf{B}_0 = 100\ \mathrm{mT}\,\hat{\mathb
 the antidot crystal, magnetic surface charges $\sigma_m = \mathbf{M}_0 \cdot \hat{\mathbf{n}}$
 accumulate on the circular hole walls facing $\pm\hat{\mathbf{x}}$ ($x = \pm R,\ y \approx 0$).
 Those dipolar charges deform the equilibrium magnetization into a symmetric **four-lobe flower/leaf
-state** ($\max|m_y| \approx 0.56\text{–}0.67$) and split the internal static field
-$B_{\mathrm{int},x}(x, y) = B_0 + \mu_0 H_{\mathrm{demag},x}(x, y)$ into three distinct potential
-regions:
+state** ($\max|m_y| \approx 0.56\text{–}0.67$) and split the internal static field into three regions. The $x$ component is
+
+$$B_{\mathrm{int},x}(x,y)=B_0+\mu_0H_{\mathrm{demag},x}(x,y).$$
+
+Here $H_{\mathrm{demag},x}$ is the field produced by the magnetization itself.
+The sum shows where this field raises or lowers the applied bias.
 
 1. **Localized $\pm X$ hole-edge wells ($x \approx \pm R,\ y \approx 0$):** opposing demagnetizing
    charges depress $B_{\mathrm{int},x}$ far below $100\ \mathrm{mT}$, forming deep potential wells
-   that trap **localized edge modes** well below the unpatterned Kittel frequency
-   $f_{\mathrm{K}} = \frac{\gamma}{2\pi}\sqrt{B_0(B_0 + \mu_0 M_s)} = 9.317\ \mathrm{GHz}$
-   (here around $3.05\text{–}5.27\ \mathrm{GHz}$ depending on rim discretization).
+   that trap **localized edge modes** below the unpatterned Kittel frequency. For a
+   uniformly magnetized film, the reference is
+
+   $$f_{\mathrm K}=\frac{\gamma}{2\pi}\sqrt{B_0(B_0+\mu_0M_s)}.$$
+
+   Here $\gamma$ is the gyromagnetic ratio in $\mathrm{rad\,s^{-1}\,T^{-1}}$.
+   The reference is $9.317\ \mathrm{GHz}$ and the edge modes lie around
+   $3.05\text{–}5.27\ \mathrm{GHz}$, depending on how the rim is discretized.
 2. **Extended bulk / vertical-corridor matrix ($|x| > R$):** modest demagnetizing reduction between
    periodic hole columns supports the **dominant fundamental bulk FMR mode** just below
    $f_{\mathrm{K}}$ (converging across all three solvers around $8.83\text{–}8.89\ \mathrm{GHz}$),
@@ -93,16 +103,24 @@ Both discretizations intentionally use **one cell/element layer through the $d =
 film thickness** ($\Delta z = 20\ \mathrm{nm}$ in FDM; `through_thickness_elements = 1` with two
 nodal $z$-planes at $z = \pm 10\ \mathrm{nm}$ in FEM). In a $20\ \mathrm{nm}$ Permalloy film
 ($l_{\mathrm{ex}} = 5.69\ \mathrm{nm}$), the first perpendicular standing spin-wave (PSSW,
-$p = 1$, $k_z = \pi/d$) mode lies near $16\text{–}18\ \mathrm{GHz}$, so restricting to one
-   through-thickness layer isolates the fundamental ($p = 0$) in-plane magnonic crystal spectrum
-while keeping both 3D FEM and GPU FDM runs fast.
+$p = 1$, $k_z = \pi/d$) mode varies across the film thickness. One layer approximates the fundamental
+($p=0$) profile and cannot resolve higher thickness modes. A calculation intended to study
+those modes needs additional layers and a convergence check.
 
-In **time-domain studies (Parts 1 and 2)**, the unit magnetization $\mathbf{m}(\mathbf{r}, t)$
-evolves under the LLG equation ({doc}`/physics/foundations/llg-equation`):
+In the time-domain studies, the unit magnetization $\mathbf{m}=\mathbf{M}/M_s$ evolves
+under the Landau–Lifshitz–Gilbert (LLG) equation
+({doc}`/physics/foundations/llg-equation`):
 
 $$\frac{\partial \mathbf{m}}{\partial t} = -\frac{\gamma_0}{1 + \alpha^2} \left( \mathbf{m} \times \mathbf{H}_{\mathrm{eff}} + \alpha\, \mathbf{m} \times (\mathbf{m} \times \mathbf{H}_{\mathrm{eff}}) \right),$$
 
 $$\mathbf{H}_{\mathrm{eff}}(\mathbf{r}, t) = \frac{2 A_{\mathrm{ex}}}{\mu_0 M_s}\nabla^2 \mathbf{m} + \mathbf{H}_{\mathrm{demag}}^{\mathrm{PBC}}[\mathbf{m}] + \frac{\mathbf{B}_0}{\mu_0} + \frac{B_0^{\mathrm{rf}}}{\mu_0}\,\operatorname{sinc}\!\left(2\pi f_c (t - t_0)\right)\hat{\mathbf{e}}_z.$$
+
+The first torque makes the magnetization precess around the effective field
+$\mathbf{H}_{\mathrm{eff}}$ in $\mathrm{A/m}$. The second, weighted by the dimensionless
+Gilbert damping $\alpha$, drives it toward the field. Here $\gamma_0=\mu_0\gamma$,
+where $\gamma$ is the gyromagnetic ratio in $\mathrm{rad\,s^{-1}\,T^{-1}}$.
+The effective field combines exchange, the periodic demagnetizing field, the static bias,
+and the RF pulse. The cutoff $f_c$ sets the ideal pulse bandwidth and $t_0$ is its centre time.
 
 **FDM** and **FEM** implement 2D periodic demagnetization with different operators
 ({doc}`/numerical-methods/demag-solvers/periodic-demag`):
@@ -131,15 +149,26 @@ $$\begin{bmatrix} A_{qq} & A_{q\phi} \\ A_{\phi q} & P_{\phi} \end{bmatrix}
 \begin{bmatrix} \mathbf{q}_n \\ \boldsymbol\phi_n \end{bmatrix},
 \qquad f_n = \frac{\omega_n}{2\pi}.$$
 
+In this equation, $\mathbf{q}_n$ contains the two transverse components of mode $n$ in
+the local tangent basis, and $\boldsymbol\phi_n$ is its dynamic magnetostatic scalar
+potential. The $A$ blocks describe the linearized field and its coupling to the potential.
+$P_{\phi}$ is the magnetostatic block, and $B_{qq}$ represents the magnetic precession
+term. The angular frequency $\omega_n$ is in $\mathrm{rad/s}$, with
+$f_n=\omega_n/(2\pi)$ in hertz.
+
 Eliminating the dynamic magnetostatic scalar potential $\boldsymbol\phi_n = -P_{\phi}^{-1} A_{\phi q}\mathbf{q}_n$
 yields the periodic Schur-complement generalized eigenvalue problem solved via SLEPc Krylov–Schur
-(`STSINVERT` + MUMPS) and certified against the unreduced coupled block residual $\varepsilon_{\mathrm{eig},n}$.
+(`STSINVERT` + MUMPS). The reduced magnetic block is
+$A_{qq}-A_{q\phi}P_{\phi}^{-1}A_{\phi q}$, with the potential gauge fixed before
+solving for $\boldsymbol\phi_n$. The resulting mode is checked against the original
+coupled equations using the residual $\varepsilon_{\mathrm{eig},n}$. A small
+residual confirms that the discretized equations are satisfied.
 
-Because the square antidot unit cell magnetized along $+\hat{\mathbf{x}}$ possesses $D_{2h}$
-reflection symmetry ($x \to -x$, $y \to -y$), every $\Gamma$-point eigenmode carries definite
-spatial parity under $(x, y)$ reflections:
+The square cell and its equilibrium state admit reflection symmetries. In the symmetric
+case, the parity of the driven magnetization component helps explain which modes appear in
+the uniform RF spectrum:
 
-- **FMR-active ("bright") modes** have `(even, even)` parity and a nonzero spatially averaged
+- **FMR-active ("bright") modes** can have even parity in both directions and a nonzero spatially averaged
   dynamic moment $\int_{\Omega_m} \delta m_z\,dV \neq 0$, coupling directly to the spatially uniform
   RF pulse $\mathbf{B}_{\mathrm{rf}}(t) \parallel +\hat{\mathbf{z}}$ in Parts 1 and 2.
 - **FMR-inactive ("dark") modes** carry odd parity along $x$ or $y$ (or strong internal phase
@@ -185,7 +214,8 @@ spatial parity under $(x, y)$ reflections:
 :width: 100%
 
 `Py_Antidot` unit cell constructed by **Boolean Difference** (`Box 1 × 1 × 0.02 µm`
-minus centered `Cylinder R = 200 nm, H = 20 nm`), leaving a `300 nm` inter-hole ligament width.
+minus centered `Cylinder R = 200 nm, H = 20 nm`). The rim lies `300 nm` from each
+cell boundary, so adjacent holes are `600 nm` apart at their closest points.
 ```
 
 ### 2.2 Assign Permalloy material, uniform `+X` texture, 2D PBC, and broadband `sinc` drive
@@ -236,7 +266,7 @@ $l_{\mathrm{ex}} = 5.69\ \mathrm{nm}$).
    | Regional field drive field | Value | Purpose |
    | --- | ---: | --- |
    | Name | `Uniform sinc pulse` | Spatially uniform $\Gamma$-point ($k = 0$) excitation |
-   | Spatial profile / Target | **Uniform** / **Global** | Excites all `(even, even)` $k = 0$ FMR modes simultaneously |
+   | Spatial profile / Target | **Uniform** / **Global** | Can excite $k=0$ modes with a nonzero net moment along the drive |
    | Amplitude ($B_0$) & Direction ($\hat{\mathbf{e}}_B$) | `1 mT` along `(0, 0, 1)` ($+\hat{\mathbf{z}}$) | Strictly linear regime, orthogonal to $\mathbf{M}_0 \parallel +\hat{\mathbf{x}}$ |
    | Time origin | **Stage local** | Active only during `Run 2` (off during `Relax 1`) |
    | Waveform / Cutoff ($f_c$) / Center ($t_0$) | **Sinc pulse** · `20 GHz` · `0.25 ns` | Flat spectral bandwidth across $0\text{–}20\ \mathrm{GHz}$ |
@@ -268,7 +298,7 @@ $t_0 = 0.25\ \mathrm{ns}$, **Stage local**) with its live temporal waveform prev
 transparently flags that $\Delta x = \Delta y = 10\ \mathrm{nm}$ exceeds Permalloy's exchange length
 $l_{\mathrm{ex}} = 5.69\ \mathrm{nm}$. For extended long-wavelength magnonic modes
    ($\lambda \gtrsim 200\ \mathrm{nm}$), $10\ \mathrm{nm}$ in-plane spacing keeps this GPU run
-fast and accurate to $< 1\%$; however, the staircased $10\ \mathrm{nm}$ pixel boundary around the
+efficient for an initial comparison. The staircased $10\ \mathrm{nm}$ pixel boundary around the
 curved $R = 200\ \mathrm{nm}$ antidot introduces strong artificial corner pinning on localized edge
 modes. Part 4 compares this effect with smooth FEM.
 ```
@@ -804,9 +834,8 @@ The comparison highlights three effects:
    $\sqrt{2}$). A smaller secondary contribution (`~76–82 MHz` at `h_edge = 30 nm`, `~43 MHz` at
    `h_edge = 10 nm`) arises from static-exchange mass consistency and is eliminated directly by
    FullMag's exact discrete static-exchange restoring term (`CONSISTENT_STATIC_EXCHANGE`, R-2).
-   Whenever a mode spans many elements—as every extended bulk mode (`M2–M3b`) does—both mass
-   formulations already agree to **`< 0.5%`** (`9–42 MHz`), and refining the hole rim to
-   $h_{\mathrm{edge}} \lesssim 6\text{–}10\ \mathrm{nm}$ collapses the `M1` gap rapidly (Section 5.3).
+   The extended modes in this comparison show smaller frequency differences than the localized
+   rim mode. The reported mesh refinements in Section 5.3 illustrate the remaining sensitivity.
 
 ### 5.3 Mesh, periodic-image, and operator convergence audit
 
@@ -829,12 +858,14 @@ operator (`RTX 4080 SUPER` + `SLEPc/MUMPS`, `f64`):
 
 The sweep shows:
 
-- **Monotonic three-way convergence to the same physical spectrum:** As the rim mesh and periodic
-  images are refined, FDM climbs monotonically toward `M1` (`3.050 → 3.541 → 3.961 GHz`), FEM-TD
+- **Sensitivity of the localized mode:** As the rim mesh and periodic images are refined,
+  the reported FDM frequency rises for `M1` (`3.050 → 3.541 → 3.961 GHz`), FEM-TD
   climbs from `3.871 → 4.257 GHz` (while eliminating the coarse-mesh spurious rim band in
   `5.5–7.5 GHz`, which drops from `-13.06 dB` inc / `-25.57 dB` coh down to `-17.75 dB` inc /
   `-35.26 dB` coh), and FEM $k = 0$ Eigensolve descends from `5.414 / 5.436` → `4.663 / 4.695` →
-  `4.509 / 4.526 GHz`—bracketing the continuum hole-edge frequency around **`4.25–4.35 GHz`**.
+  `4.509 / 4.526 GHz`.
+  These runs show sensitivity to discretization and operator choice. They do not establish a
+  continuum frequency for the localized mode.
   Meanwhile, `M2` converges to **`8.484–8.485 GHz`** (1 MHz agreement), `M3` stays locked at
   **`8.83–8.91 GHz`**. The high-frequency $\pm Y$ constriction mode `M7` appears in rim-refined
   FEM-TD at **`13.370 GHz`**, close to `2.5 nm` FDM (**`13.372 GHz`**) by **`2 MHz` (`0.015%`)**.
@@ -851,11 +882,11 @@ The sweep shows:
   `M2: 7.958/7.966 → 7.964/7.965 GHz`), confirming `Z = 600 nm` is already converged. Doubling
   through-thickness resolution from `1` to `2` layers shifts FDM (`5 nm`) by only `+27 MHz` on `M1`
   (`3.531 → 3.558 GHz`) and `-29 MHz` on `M4` (`10.493 → 10.464 GHz`).
-- **Recommended production benchmark settings:** For quantitative cross-solver FMR benchmarking of
+- **Starting points for convergence studies:** For cross-solver FMR benchmarking of
   curved antidot magnonic crystals, use **FDM $\Delta x = \Delta y \le 5\ \mathrm{nm}$ ($\le 2.5\ \mathrm{nm}$
   for localized rim modes) with `images >= (32, 32, 0)`** and **FEM `edge_maximum_element_size <= 8–10 nm`
-  ($\le 6\ \mathrm{nm}$ for sub-$5\%$ rim-mode parity between lumped FEM-TD and consistent-mass FEM
-  Eigensolve)**.
+  (test finer meshes for localized rim modes). Check the frequency and mode profile under
+  further refinement before interpreting agreement between lumped and consistent mass formulations.
 
 ### 5.4 Discretization, DOF, and wall-clock performance comparison
 
@@ -1073,6 +1104,13 @@ study.stages.add_eigenmodes(
 4. M. Krawczyk and D. Grundler, *Review and prospects of magnonic crystals and devices with reprogrammable band structure*, J. Phys.: Condens. Matter **26**, 123202 (2014).
 5. M. d'Aquino, C. Serpico, G. Miano, and C. Forestiere, *A novel formulation for the numerical computation of magnetization modes in complex micromagnetic systems*, J. Comput. Phys. **228**, 6130–6149 (2009).
 6. G. Strang and G. Fix, *An Analysis of the Finite Element Method*, 2nd ed., Wellesley–Cambridge Press (2008) — consistent vs. lumped linear mass-matrix dispersion analysis.
+
+For the finite-element magnetostatic approach, see C. Abert et al.,
+*magnum.fe: A micromagnetic finite-element simulation code based on FEniCS*,
+J. Magn. Magn. Mater. **345**, 29–35 (2013),
+[DOI](https://doi.org/10.1016/j.jmmm.2013.05.051). P. Pirro et al. discuss the broader
+context in *Advances in coherent magnonics*
+([DOI](https://doi.org/10.1038/s41578-021-00332-w)).
 
 **Related FullMag documentation:**
 

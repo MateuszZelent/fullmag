@@ -58,9 +58,7 @@ $$
 h_{\perp} = \frac{t_{\mathrm{film}}}{N_{\mathrm{layers}}},
 $$
 
-in contrast to tetrahedral mode, where $h_\perp$ is only a target. Discretization
-of normal derivatives (e.g. interlayer exchange energy) therefore has a constant,
-known step $\Delta z = h_\perp$.
+For a uniform sweep, $h_\perp$ is the known step $\Delta z$ used to resolve variation across the film. In tetrahedral mode, the same value is a size target and the node planes can be irregular.
 
 | Symbol | Meaning | SI unit |
 |---|---|---|

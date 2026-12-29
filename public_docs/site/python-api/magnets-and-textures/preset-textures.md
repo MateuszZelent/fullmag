@@ -80,6 +80,8 @@ inverse texture transform:
 \right).
 ```
 
+The inverse map subtracts the translation and pivot, undoes the rotation and scale, then restores the pivot. This locates the sample in the analytic texture before its magnetization is evaluated.
+
 Here `translation` and `pivot` are lengths, `scale` is dimensionless and component-wise, and the
 quaternion is normalized before use. Every scale component and the quaternion norm must exceed
 $10^{-14}$ in the canonical Rust v2 evaluator. The planner validates the descriptor once and
@@ -137,6 +139,8 @@ r=\sqrt{u^2+v^2},
 \qquad
 \phi=\operatorname{atan2}(v,u).
 ```
+
+The projections $u$ and $v$ give position in the selected plane. Their length $r$ and angle $\phi$ enter the radial and azimuthal profiles. The frame table fixes the orientation of the plane normal.
 
 An explicit preset `plane` and a planar mapping projection must identify the same plane; version 2
 rejects a conflict. In the canonical Rust v2 sampler, planar projection is applied to the metric
@@ -212,6 +216,8 @@ p g
 \end{pmatrix}.
 ```
 
+The Gaussian $g$ sets the normal component near the core. The factor $\sqrt{1-g^2}$ gives the remaining in-plane magnitude. The winding $Q_\mathrm v$ and circulation $c$ set the in-plane direction.
+
 The square-root argument is evaluated as `max(0, 1 - g*g)` to suppress a negative value caused by
 roundoff at the core. `circulation` is $c\in\{-1,+1\}$, `core_polarity` is
 $p\in\{-1,+1\}$, and an omitted `core_radius` is evaluated as
@@ -244,6 +250,8 @@ The overflow-resistant version-2 radial profile is equivalent to
 \end{pmatrix}.
 ```
 
+The angle $\theta$ changes from $\pi$ at the centre to zero far away. The helicity $\gamma(c)$ sets the in-plane direction relative to the radial direction. The polarity $p$ determines the sign of the central normal component.
+
 The implementation returns $\theta=\pi$ directly for $r\le 10^{-14}\,\mathrm{m}$, evaluates the
 hyperbolic-sine ratio in logarithmic form elsewhere, and saturates the logarithmic ratio outside
 $[-40,40]$. The chirality convention is now explicit via `wall_helicity(wall_type, chirality)`:
@@ -253,9 +261,7 @@ version 2, `core_polarity=p` is the actual sign of the normal component at $r=0$
 
 ### Bimeron: implemented field, topology, and exact core geometry
 
-A bimeron is commonly interpreted as an in-plane skyrmion analogue composed of two merons.
-Fullmag uses that physical interpretation but implements a specific analytic initializer; it is not
-claimed to be an exact minimizer for a particular Hamiltonian.
+A bimeron is an in-plane analogue of a skyrmion, often described as a pair of merons. The following analytic profile specifies the initial magnetization. Its stability depends on the energy model and geometry used in the simulation.
 
 With $Q_\mathrm v\in\{-1,+1\}$, helicity $\eta$, and
 $s_\mathrm{bg}\in\{-1,+1\}$, the exact version-2 local field is
@@ -284,6 +290,8 @@ $s_\mathrm{bg}\in\{-1,+1\}$, the exact version-2 local field is
 \sin\theta\cos\chi
 \end{pmatrix}.
 ```
+
+The two radial terms set the rotation angle $\theta$. The phase $\chi$ winds around the centre with sign $Q_\mathrm v$ and offset $\eta$. The components in the vector are expressed in the local $(u,v,n)$ frame.
 
 This field is analytically normalized because
 $\cos^2\theta+\sin^2\theta(\sin^2\chi+\cos^2\chi)=1$. At the origin,
@@ -319,8 +327,7 @@ Q
 s_\mathrm{bg}Q_\mathrm v,
 ```
 
-provided that the continuum plane reaches the uniform far field. On a finite or coarsely discretized
-sample, a numerically integrated charge need not be exactly integer.
+This charge measures the winding of the magnetization over the oriented plane. The result $s_\mathrm{bg}Q_\mathrm v$ assumes that the field reaches its uniform limit at infinity. A finite sample or coarse mesh can give a noninteger numerical integral.
 
 A crucial implementation detail is that `radius=R` is a **nominal profile scale**, not generally the
 exact radius of the two points with $|m_n|=1$. Those points satisfy $\theta=\pi/2$, hence
@@ -336,11 +343,21 @@ r_\mathrm{core}
 \right].
 ```
 
-The result follows by rewriting each profile term as
-$\arcsin[\tanh((r\pm R)/\Delta)]=2\arctan\{\exp[(r\pm R)/\Delta]\}-\pi/2$.
-Setting $\theta=\pi/2$ then reduces the profile equation to
-$\sinh(r_\mathrm{core}/\Delta)=\cosh(R/\Delta)$.
-For $R/\Delta\gg1$, $r_\mathrm{core}\simeq R$; otherwise the difference is material:
+The radius is the distance from the centre at which the two meron cores reach full normal magnetization. It can differ appreciably from the nominal profile scale $R$.
+
+To obtain the core radius, write each profile term using the dimensionless coordinate $s_\pm$.
+
+```{math}
+:label: preset-texture-bimeron-profile-identity
+
+\begin{aligned}
+s_\pm &= \frac{r\pm R}{\Delta},\\
+\arcsin[\tanh(s_\pm)] &=
+2\arctan\{\exp(s_\pm)\}-\frac{\pi}{2}.
+\end{aligned}
+```
+
+Setting $\theta=\pi/2$ then gives $\sinh(r_\mathrm{core}/\Delta)=\cosh(R/\Delta)$. For $R/\Delta\gg1$, $r_\mathrm{core}\simeq R$. The difference at smaller ratios is shown below.
 
 | $R/\Delta$ | $r_\mathrm{core}/\Delta$ | Relative offset from $R$ |
 |---:|---:|---:|
@@ -548,8 +565,7 @@ $$
 \mathbf m=-s_\mathrm{bg}\,\mathcal R_z(\varphi_0)\mathbf h.
 $$
 
-The field is normalized analytically and renormalized once numerically to suppress roundoff.
-`hopf_charge=-1` reflects the second stereographic coordinate and reverses the texture orientation.
+The complex coordinates satisfy $|z_1|^2+|z_2|^2=1$. The Hopf map forms the three components of $\mathbf h$ from them. Rotation by $\varphi_0$ sets the transverse phase, and $s_\mathrm{bg}$ sets the far-field sign. The implementation normalizes the vector once to suppress roundoff. `hopf_charge=-1` reflects the second spatial coordinate and reverses the texture orientation.
 The profile requires `mapping.projection="object_local"`; orient it in space with the texture
 quaternion transform.
 
@@ -707,6 +723,7 @@ of version 2.
 | $s_{\mathrm{bg}}$ | bimeron background-orientation sign | $1$ |
 | $Q$ | continuum topological charge in the oriented local plane | $1$ |
 | $r_{\mathrm{core}}$ | exact radius of the two fully normal bimeron cores | $\mathrm{m}$ |
+| $s_\pm$ | dimensionless radial arguments of the bimeron profile | $1$ |
 | $s$ | coordinate along the selected wall-normal axis | $\mathrm{m}$ |
 | $s_0$ | domain-wall centre offset | $\mathrm{m}$ |
 | $w$ | domain-wall or smooth two-domain width | $\mathrm{m}$ |

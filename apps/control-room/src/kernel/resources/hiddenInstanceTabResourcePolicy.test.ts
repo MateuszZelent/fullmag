@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { DIAGNOSTICS_GPU_PATH, PLATFORM_GPUS_PATH } from "@/kernel/api/apiPaths";
 import { instanceTabVisibility } from "@/kernel/layout/instanceTabVisibility";
 
 import {
   createHiddenDocumentResourcePauseController,
   createHiddenInstanceTabResourcePauseController,
+  isHiddenDocumentResourceKey,
   isSessionDataPlaneResourceKey,
 } from "./hiddenInstanceTabResourcePolicy";
+import { resourceRuntimeKeyForClientScope } from "./resourceClientScope";
 import { ResourceRuntimeStore } from "./ResourceRuntimeStore";
 
 afterEach(() => instanceTabVisibility.resetForTests());
@@ -80,7 +83,7 @@ class FakeDocumentVisibility {
 }
 
 describe("createHiddenDocumentResourcePauseController", () => {
-  it("pauses only data-plane resources while the browser tab is hidden", () => {
+  it("pauses data-plane resources and GPU readings while the browser tab is hidden", () => {
     expect(isSessionDataPlaneResourceKey("/v2/sessions/current/status")).toBe(false);
     expect(
       isSessionDataPlaneResourceKey(
@@ -102,13 +105,42 @@ describe("createHiddenDocumentResourcePauseController", () => {
 
     visibility.setHidden(true);
     visibility.setHidden(true);
-    expect(beginPauseMatching).toHaveBeenCalledWith(isSessionDataPlaneResourceKey);
+    expect(beginPauseMatching).toHaveBeenCalledWith(isHiddenDocumentResourceKey);
     expect(beginPauseMatching).toHaveBeenCalledTimes(1);
 
     visibility.setHidden(false);
     expect(release).toHaveBeenCalledTimes(1);
     stop();
   });
+
+  it.each([
+    DIAGNOSTICS_GPU_PATH,
+    PLATFORM_GPUS_PATH,
+    resourceRuntimeKeyForClientScope(DIAGNOSTICS_GPU_PATH, "remote GPU"),
+    resourceRuntimeKeyForClientScope(PLATFORM_GPUS_PATH, "remote GPU"),
+  ])(
+    "coalesces repeated requests to %s in the background without blocking control",
+    async (resourceKey) => {
+      const visibility = new FakeDocumentVisibility();
+      visibility.setHidden(true);
+      const store = new ResourceRuntimeStore<string>();
+      const stop = createHiddenDocumentResourcePauseController({ runtimeStore: store, visibility });
+      const load = vi.fn(async () => "gpu");
+      for (let revision = 1; revision <= 50; revision += 1) {
+        await store.ensureLoad({ externalRevision: revision, load, resolveRevision: () => revision, resourceKey });
+      }
+      const status = vi.fn(async () => "status");
+      await store.ensureLoad({
+        externalRevision: 1, load: status, resolveRevision: () => 1, resourceKey: "/v2/sessions/current/status",
+      });
+      expect(status).toHaveBeenCalledTimes(1);
+      expect(load).not.toHaveBeenCalled();
+      visibility.setHidden(false);
+      await vi.waitFor(() => expect(store.getSnapshot(resourceKey)).toMatchObject({ revision: 50 }));
+      expect(load).toHaveBeenCalledTimes(1);
+      stop();
+    },
+  );
 
   it("replays a data-plane load interrupted by hiding the tab", async () => {
     const visibility = new FakeDocumentVisibility();

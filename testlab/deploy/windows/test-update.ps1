@@ -653,7 +653,36 @@ Start-Sleep -Seconds 60
     }
     Assert-True $script:RollbackVerified "Incorrect release did not roll back"
     Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Incorrect release survived rollback"
-    Write-Host "PASS: Windows Hub swap, health, lock ownership, junction cleanup and rollback"
+
+    # Validate Resolve-HubDepsRoot defaults, safety boundaries, and ReparsePoint rejection.
+    $defaultDeps = Resolve-HubDepsRoot -RootPath $DataRoot -EnvMap @{}
+    Assert-True ($defaultDeps -eq (Join-Path $DataRoot "deps")) "Default deps root mismatch"
+    $customDeps = Resolve-HubDepsRoot -RootPath $DataRoot -EnvMap @{ FULLMAGVALID_DEPS_ROOT = "C:\FullMagValid-Deps\" }
+    Assert-True ($customDeps -eq "C:\FullMagValid-Deps") "Custom deps root was not normalized"
+    $parentOfDataRoot = Split-Path -Parent $DataRoot
+    foreach ($badPath in @("relative\deps", "F:\", "C:\", $parentOfDataRoot, (Join-Path $DataRoot "app\deps"), (Join-Path $DataRoot "staging"), (Join-Path $DataRoot "data"), $DataRoot)) {
+        try {
+            [void](Resolve-HubDepsRoot -RootPath $DataRoot -EnvMap @{ FULLMAGVALID_DEPS_ROOT = $badPath })
+            throw "Accepted unsafe FULLMAGVALID_DEPS_ROOT: $badPath"
+        } catch {
+            if ($_.Exception.Message -notmatch "FULLMAGVALID_DEPS_ROOT") { throw }
+        }
+    }
+    $junctionDeps = Join-Path $DataRoot "deps-junction"
+    $junctionTarget = Join-Path $DataRoot "deps-target"
+    [void][IO.Directory]::CreateDirectory($junctionTarget)
+    & $nodeExe -e "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')" $junctionTarget $junctionDeps
+    if ($LASTEXITCODE) { throw "Failed to create test junction for Ensure-SecureHubDepsRoot" }
+    try {
+        Ensure-SecureHubDepsRoot -DepsRoot $junctionDeps -RootPath $DataRoot
+        throw "Accepted ReparsePoint as FULLMAGVALID_DEPS_ROOT"
+    } catch {
+        if ($_.Exception.Message -notmatch "real directory") { throw }
+    }
+    $jsonOut = Invoke-HubNodeJson -Arguments @("-e", "process.stderr.write('noise on stderr\n'); process.stdout.write(JSON.stringify({ ok: true, path: process.argv[1] }))", $DataRoot) -FailureMessage "Invoke-HubNodeJson failed"
+    Assert-True ([bool]$jsonOut.ok -and $jsonOut.path -eq $DataRoot) "Invoke-HubNodeJson lost stdout or spaces in path"
+
+    Write-Host "PASS: Windows Hub swap, health, lock ownership, deps cache, junction cleanup and rollback"
 } finally {
     Stop-HubServerProcess -RootPath $DataRoot
     & $nodeExe -e "require('node:fs').rmSync(process.argv[1],{recursive:true,force:true,maxRetries:5})" $DataRoot

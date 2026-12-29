@@ -870,7 +870,8 @@ typedef struct {
     const double              *delta_zp;
     const double              *delta_zm;
 
-    /* Sparse demag boundary correction (precomputed correction tensors) */
+    /* Reserved for a future qualified T1 near-field operator. T0 uses
+     * only volume-weighted FFT sources. Leave these fields zero/null. */
     int                        has_demag_boundary_corr;
     const int32_t             *demag_corr_target_idx; /* int32[target_count] */
     const int32_t             *demag_corr_source_idx; /* int32[target_count × stencil_size] */
@@ -1415,6 +1416,7 @@ typedef enum {
 
 typedef enum {
     FULLMAG_FDM_NORM_DEFECT_POST_PROJECTION_ABS_UNIT = 1,
+    FULLMAG_FDM_NORM_DEFECT_PRE_PROJECTION_ABS_UNIT = 2,
 } fullmag_fdm_norm_defect_semantics_v1;
 
 typedef enum {
@@ -1783,6 +1785,22 @@ int fullmag_fdm_backend_set_multilayer_mtj_v1(
     const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
     uint32_t ipma_count);
 
+/** Per-overlap IEC in descriptor-major, pair-major order. Both host arrays
+ * contain exactly sum(iecs[i].base.pair_count) finite entries. The scalar
+ * coefficients are replaced on every pair. Non-IEC terms retain v1 semantics.
+ */
+int fullmag_fdm_backend_set_multilayer_mtj_v2(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count,
+    uint64_t iec_pair_count,
+    const double *iec_j1_j_per_m2,
+    const double *iec_j2_j_per_m2);
+
 /**
  * Configure multilayer MTJ FVM charge transport, MgO Robin tunnel barrier(s),
  * live VCMA bindings, InterfaceCppSTT, and dynamic multilayer Oersted kernels
@@ -1914,14 +1932,102 @@ int fullmag_fdm_backend_set_static_external_field_f64(
     uint64_t field_len);
 
 /* Reconfigure uniform H_ext, precession, and stage/adaptive timestep controls
- * on a persistent single-grid handle between hysteresis field points / settle
- * steps without tearing down CUDA allocations, cuFFT plans, or demag kernels.
- * Invalidates FSAL, BB, integrator, and observable caches while keeping the
- * resident device magnetization `m` intact.
+ * on a persistent single-grid or non-circuit multilayer v2 handle between
+ * hysteresis field points / settle steps without tearing down CUDA allocations,
+ * cuFFT plans, or demag kernels. Invalidates FSAL, BB, integrator, and
+ * observable caches while keeping the resident device magnetization `m` intact.
  */
 int fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_hysteresis_stage_config_v1 *config);
+
+/* Update uniform Gilbert damping `alpha` in-place on a persistent single-grid
+ * handle without tearing down CUDA allocations or cuFFT plans. Rejects handles
+ * configured with a per-cell `alpha_field`. No-op when `alpha` is unchanged.
+ */
+int fullmag_fdm_backend_set_uniform_damping_v1(
+    fullmag_fdm_backend *handle,
+    double alpha);
+
+/* Update per-layer uniform Gilbert damping `alphas[0..layer_count]` in-place on
+ * a persistent multilayer v2 handle without tearing down CUDA allocations or
+ * cuFFT plans. Rejects layers configured with a per-cell `alpha_field`.
+ */
+int fullmag_fdm_backend_set_multilayer_layer_damping_v1(
+    fullmag_fdm_backend *handle,
+    const double *alphas,
+    uint32_t layer_count);
+
+/* ── Hysteresis Supervisor (Zero-Rebuild GPU Ring Buffer, Perturbation & Thermal Toggle) ── */
+
+#define FULLMAG_FDM_SUPERVISOR_MAX_RING_SLOTS 5u
+#define FULLMAG_FDM_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE (1u << 0)
+#define FULLMAG_FDM_SUPERVISOR_PERTURB_LOW_K_PERIODIC    (1u << 1)
+
+/* Pre-allocate `slot_count` device ring-buffer slots ONCE during session setup
+ * (0..=FULLMAG_FDM_SUPERVISOR_MAX_RING_SLOTS; 0 is a clean no-op). Supports
+ * both single-grid (FP32/FP64) and multilayer v2 handles. Counts allocated
+ * VRAM under setup allocations so step_device_allocation_count stays 0.
+ */
+int fullmag_fdm_backend_supervisor_alloc_ring_v1(
+    fullmag_fdm_backend *handle,
+    uint32_t slot_count);
+
+/* Async D2D copy of current device magnetization `d_m` into `ring[slot]`
+ * (single-grid or all layers of a multilayer v2 handle). Zero host transfers.
+ */
+int fullmag_fdm_backend_supervisor_save_slot_v1(
+    fullmag_fdm_backend *handle,
+    uint32_t slot);
+
+/* Async D2D copy of `ring[slot]` back into `d_m`, resetting BB/FSAL/ABM/adaptive
+ * integrator history and invalidating cached endpoint/observable state.
+ */
+int fullmag_fdm_backend_supervisor_restore_slot_v1(
+    fullmag_fdm_backend *handle,
+    uint32_t slot);
+
+/* Fused in-place CUDA kernel applying deterministic Philox-4x32-10 transverse
+ * perturbation `(e1, e2) ⊥ m` (mode_flags & 1) and/or low-k PBC-compatible
+ * spatial modes (mode_flags & 2) directly on `d_m`. Strictly skips inactive
+ * (`active_mask == 0`), zero-Ms, and frozen (`frozen_mask != 0`) cells, then
+ * re-normalizes `m` in matching storage precision and invalidates caches.
+ */
+int fullmag_fdm_backend_supervisor_perturb_v1(
+    fullmag_fdm_backend *handle,
+    double angle_rad,
+    uint32_t mode_flags,
+    uint64_t seed);
+
+/* Pre-allocate `thermal_noise` device buffer(s) ONCE during setup while keeping
+ * `temperature == 0.0`, so subsequent runtime `set_thermal_v1` toggles perform
+ * zero device allocations inside the hysteresis sweep.
+ */
+int fullmag_fdm_backend_supervisor_prepare_thermal_v1(
+    fullmag_fdm_backend *handle);
+
+/* In-place runtime thermal bath toggle (single-grid FP32/FP64 & multilayer FP64).
+ * `temperature_k == 0.0` disables thermal kernel launches with 0 runtime cost
+ * while retaining pre-allocated buffers. `temperature_k > 0.0` activates Brown
+ * noise on the pre-allocated buffer(s) with `thermal_seed` (zero allocations).
+ */
+int fullmag_fdm_backend_set_thermal_v1(
+    fullmag_fdm_backend *handle,
+    double temperature_k,
+    uint64_t thermal_seed);
+
+/* Bind the first thermal interval before stepping, independently of local time. */
+int fullmag_fdm_backend_set_thermal_interval_offset_v1(
+    fullmag_fdm_backend *handle, uint64_t interval_offset);
+
+/* In-place integrator switch without reallocating stage buffers or cuFFT plans.
+ * Always permits switching to FULLMAG_FDM_INTEGRATOR_HEUN (for fixed-step sLLG
+ * thermal kicks) or to any integrator whose stage buffers were pre-allocated
+ * during session creation. Resets integrator/FSAL/BB history and caches.
+ */
+int fullmag_fdm_backend_set_integrator_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_fdm_integrator integrator);
 
 /* Upload resolved cell-wise regional H-field bases and their time envelopes.
  * The operation is valid before the first solver step and owns device copies

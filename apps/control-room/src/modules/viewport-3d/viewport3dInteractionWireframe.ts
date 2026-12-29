@@ -1,11 +1,25 @@
 import type { BufferGeometry, LineSegments } from "three";
 
-import {
-  viewport3DCameraGestureActive,
-  type Viewport3DCameraGestureRef,
-} from "./layers/viewport3DCameraGesture";
-
 export const VIEWPORT_3D_INTERACTION_WIREFRAME_SEGMENTS = 12_000;
+export const VIEWPORT_3D_INTERACTION_WIREFRAME_CELLS = 4_096;
+
+const MATRIX_COMPONENTS = 16;
+
+export function sampleViewport3DWireframeMatrices(
+  source: Float32Array,
+  target: Float32Array,
+): void {
+  const count = target.length / MATRIX_COMPONENTS;
+  const sourceCount = source.length / MATRIX_COMPONENTS;
+  for (let index = 0; index < count; index += 1) {
+    const sourceOffset = sampleOrdinal(index, count, sourceCount) * MATRIX_COMPONENTS;
+    target.set(source.subarray(sourceOffset, sourceOffset + MATRIX_COMPONENTS), index * MATRIX_COMPONENTS);
+  }
+}
+
+function sampleOrdinal(index: number, count: number, sourceCount: number): number {
+  return count === 1 ? 0 : Math.round(index * (sourceCount - 1) / (count - 1));
+}
 
 /** Uniform edge sampling keeps the moving preview spread across the whole mesh. */
 export function sampleViewport3DWireframeEdges(
@@ -18,7 +32,7 @@ export function sampleViewport3DWireframeEdges(
   if (count === segmentCount && indices instanceof Uint32Array) return indices;
   const sampled = new Uint32Array(count * 2);
   for (let index = 0; index < count; index += 1) {
-    const source = (count === 1 ? 0 : Math.round(index * (segmentCount - 1) / (count - 1))) * 2;
+    const source = sampleOrdinal(index, count, segmentCount) * 2;
     sampled[index * 2] = indices[source];
     sampled[index * 2 + 1] = indices[source + 1];
   }
@@ -30,7 +44,7 @@ export function updateViewport3DInteractionWireframe(
   line: LineSegments | null,
   full: BufferGeometry,
   interaction: BufferGeometry | null,
-  gesture: Viewport3DCameraGestureRef | null | undefined,
+  simplified: boolean,
 ): void {
-  if (line) line.geometry = viewport3DCameraGestureActive(gesture) && interaction ? interaction : full;
+  if (line) line.geometry = simplified && interaction ? interaction : full;
 }

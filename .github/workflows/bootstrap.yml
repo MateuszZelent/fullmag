@@ -9,6 +9,8 @@ on:
         default: false
   push:
     branches: [master, main]
+  schedule:
+    - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
       contract_scope:
@@ -64,6 +66,11 @@ jobs:
           g++ -std=c++17 -UNDEBUG -Ibackends/fdm/include -Inative/include backends/fdm/tests/magnetic_overlap_quadrature.cpp -o "$RUNNER_TEMP/fullmag-fdm-magnetic-overlap"
           "$RUNNER_TEMP/fullmag-fdm-magnetic-overlap"
 
+      - name: Check FEM GPU periodic exchange reduction at a two-material interface
+        run: |
+          g++ -std=c++17 -UNDEBUG -Ibackends/fem -Ibackends/fem/include -Inative/include backends/fem/tests/exchange_operator_contract.cpp backends/fem/gpu/cuda/exchange/exchange_operator.cpp -o "$RUNNER_TEMP/fullmag-fem-exchange-operator"
+          "$RUNNER_TEMP/fullmag-fem-exchange-operator"
+
       - name: Compile and run dependency-free native modal ABI contract
         run: python -B scripts/ci/run_modal_cabi_contract.py
 
@@ -82,7 +89,7 @@ jobs:
     uses: ./.github/workflows/bootstrap-rust.yml
 
   bias-field-artifact-contracts:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'bias-field-artifacts')) }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'bias-field-artifacts')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -271,6 +278,9 @@ jobs:
       - name: Check control-room architecture hygiene
         run: pnpm --dir apps/control-room check:architecture-hygiene
 
+      - name: Check control-room design tokens and typography
+        run: pnpm --dir apps/control-room check:design
+
       - name: Check control-room idle performance
         run: pnpm --dir apps/control-room audit:idle-performance
 
@@ -404,6 +414,9 @@ jobs:
           pnpm --dir apps/control-room run smoke:inspector
           CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY=1 \
             CONTROL_ROOM_INSPECTOR_REPORT_DIR="$CONTROL_ROOM_INSPECTOR_REPORT_DIR/stage-recovery" \
+            pnpm --dir apps/control-room run smoke:inspector
+          CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY=preparation \
+            CONTROL_ROOM_INSPECTOR_REPORT_DIR="$CONTROL_ROOM_INSPECTOR_REPORT_DIR/preparation-recovery" \
             pnpm --dir apps/control-room run smoke:inspector
           CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY=1 CONTROL_ROOM_INSPECTOR_RESUME_STEP=1 \
             CONTROL_ROOM_INSPECTOR_REPORT_DIR="$CONTROL_ROOM_INSPECTOR_REPORT_DIR/step-resume" \
@@ -604,13 +617,13 @@ jobs:
         run: python scripts/test_windows_volatile_build_storage.py -v
 
   fem-positive-mass-contract:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'positive-mass')) }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'positive-mass')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
 
   fem-accepted-control-cpu-contract:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'accepted-control-cpu')) }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'accepted-control-cpu')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
@@ -618,7 +631,7 @@ jobs:
       contract_profile: accepted-control-cpu
 
   fem-floquet-source-moments-contract:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'floquet-source-moments')) }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'floquet-source-moments')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
@@ -626,14 +639,14 @@ jobs:
       contract_profile: floquet-source-moments
 
   fem-floquet-modal-slepc-contract:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'floquet-modal-slepc')) }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'floquet-modal-slepc')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
     with:
       contract_profile: floquet-modal-slepc
   fem-generic-modal-slepc-contract:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'generic-modal-slepc')) }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'generic-modal-slepc')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
@@ -641,7 +654,7 @@ jobs:
       contract_profile: generic-modal-slepc
 
   fem-modal-phase-slepc-contract:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'modal-phase-slepc')) }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'modal-phase-slepc')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
@@ -649,7 +662,7 @@ jobs:
       contract_profile: modal-phase-slepc
 
   fem-floquet-count-slepc-contract:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'floquet-count-slepc')) }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'floquet-count-slepc')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
@@ -657,7 +670,7 @@ jobs:
       contract_profile: floquet-count-slepc
 
   runner-retention-contracts:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'retention')) }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'retention')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -721,19 +734,19 @@ jobs:
         run: python -B scripts/test_local_runner_docker_logs.py -v
 
   native-receipt-contracts:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'native-receipt')) }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'native-receipt')) }}
     uses: ./.github/workflows/eigensolve-native-receipt-contracts.yml
 
   eigensolve-api-source-contracts:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
     uses: ./.github/workflows/eigensolve-api-source-contracts.yml
 
   eigensolve-authoring-policy-contracts:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
     uses: ./.github/workflows/eigensolve-authoring-policy-contracts.yml
 
   eigensolve-spectrum-scope-contracts:
-    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
+    if: ${{ inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
     uses: ./.github/workflows/eigensolve-spectrum-scope-contracts.yml
 
   automatic-results:
@@ -761,7 +774,7 @@ jobs:
           jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
 
   qualification-results:
-    if: ${{ always() && (inputs.qualification || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full')) }}
+    if: ${{ always() && (inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs:

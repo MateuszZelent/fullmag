@@ -72,15 +72,20 @@ FrequencyDomainStatus build_uniaxial_anisotropy_tangent_blocks(
     double max_abs_block_coeff = 0.0;
     for (std::uint64_t node_index = 0; node_index < node_count; ++node_index) {
         const TangentFrameNode &node = nodes[node_index];
+        const double u_m = dot3(unit_axis, node.m);
         const double u1 = dot3(unit_axis, node.e1);
         const double u2 = dot3(unit_axis, node.e2);
+        const double static_restoring = anisotropy_field_a_per_m * u_m * u_m;
 
         TangentOperatorLocalBlock &block = out_blocks[node_index];
         block.kind = FrequencyDomainOperatorTermKind::local_anisotropy;
-        block.a00 = anisotropy_field_a_per_m * u1 * u1;
+        // Full second variation of uniaxial energy E_ani = -Ku (u.m)^2 in the
+        // tangent basis: delta_H_ani - (m0 . H_ani0) delta_m =
+        // H_K [ (u_a u_b) - (u.m0)^2 delta_{ab} ] q_b.
+        block.a00 = anisotropy_field_a_per_m * u1 * u1 - static_restoring;
         block.a01 = anisotropy_field_a_per_m * u1 * u2;
         block.a10 = anisotropy_field_a_per_m * u2 * u1;
-        block.a11 = anisotropy_field_a_per_m * u2 * u2;
+        block.a11 = anisotropy_field_a_per_m * u2 * u2 - static_restoring;
 
         max_abs_axis_tangent = std::max(max_abs_axis_tangent, std::abs(u1));
         max_abs_axis_tangent = std::max(max_abs_axis_tangent, std::abs(u2));

@@ -16,7 +16,7 @@
 //! └── recovery/        // crash recovery snapshots
 //! ```
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -145,6 +145,20 @@ fn retry_windows_folder_observation_with<T>(
             }
         }
     }
+}
+
+/// Only published process records participate in a catalog snapshot. An
+/// atomic rename may remove the UUID staging name between readdir and stat.
+fn is_published_process_record(entry: &fs::DirEntry, label: &str) -> Result<bool> {
+    let staging = is_atomic_write_staging_filename(&entry.file_name());
+    let kind = match entry.file_type() {
+        Err(error) if staging && error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    if kind.is_symlink() || !kind.is_file() {
+        anyhow::bail!("unsafe {label} entry `{}`", entry.path().display());
+    }
+    Ok(!staging)
 }
 
 fn read_present_directory(root: &Path, relative: &str, label: &str) -> Result<Option<PathBuf>> {
@@ -498,6 +512,16 @@ impl SessionStore {
     /// Fence a consistent read without creating files or changing writer ownership.
     pub fn read_transaction(&self) -> Result<ReadTransaction> {
         ReadTransaction::acquire(&self.root)
+    }
+
+    /// Run an observation under a validated shared transaction. A caller that
+    /// already owns this handle's writer on this thread receives None and keeps
+    /// that exact writer pinned. A shared observer must never acquire a writer.
+    pub fn with_read_transaction<T>(
+        &self,
+        observe: impl FnOnce(Option<&ReadTransaction>) -> Result<T>,
+    ) -> Result<T> {
+        self.writer.with_read_transaction(observe)
     }
 
     // ── Sessions ───────────────────────────────────────────────────────
@@ -980,7 +1004,7 @@ impl SessionStore {
     /// key for another payload fails closed.  The application/coordinator
     /// remains responsible for creating the run manifest and scheduling work.
     pub fn commit_run_intent(&self, intent: &FmsRunIntent) -> Result<RunIntentCommitDisposition> {
-        self.commit_run_intent_with_optional_backlog_limit(intent, None)
+        self.commit_run_intent_with_optional_backlog_limit(intent, None, false)
     }
 
     /// Publish an accepted Submit intent while enforcing a durable bound on
@@ -991,13 +1015,38 @@ impl SessionStore {
         intent: &FmsRunIntent,
         limit: std::num::NonZeroUsize,
     ) -> Result<RunIntentCommitDisposition> {
-        self.commit_run_intent_with_optional_backlog_limit(intent, Some(limit))
+        self.commit_run_intent_with_optional_backlog_limit(intent, Some(limit), false)
+    }
+
+    /// Store the exact immutable input batch and publish its RunIntent under
+    /// the same writer. The batch verifies every object, so publication can
+    /// use that proof without reading the data back under the lease.
+    pub fn commit_run_intent_with_payloads(
+        &self,
+        intent: &FmsRunIntent,
+        payloads: &[&[u8]],
+        backlog_limit: Option<std::num::NonZeroUsize>,
+    ) -> Result<RunIntentCommitDisposition> {
+        intent.validate()?;
+        let _lease = self.write_transaction()?;
+        let expected = intent.definition_object_ref.iter()
+            .chain(&intent.study_object_ref)
+            .chain(&intent.study_catalog_object_ref)
+            .chain(intent.asset_object_refs.values())
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        let stored = self.cas.put_batch_for_run_intent(payloads)?;
+        if stored.iter().map(String::as_str).collect::<BTreeSet<_>>() != expected {
+            anyhow::bail!("stored batch does not match the run intent object references");
+        }
+        self.commit_run_intent_with_optional_backlog_limit(intent, backlog_limit, true)
     }
 
     fn commit_run_intent_with_optional_backlog_limit(
         &self,
         intent: &FmsRunIntent,
         limit: Option<std::num::NonZeroUsize>,
+        batch_verified: bool,
     ) -> Result<RunIntentCommitDisposition> {
         intent.validate()?;
         let json = serde_json::to_vec_pretty(intent)?;
@@ -1005,25 +1054,27 @@ impl SessionStore {
             anyhow::bail!("run intent exceeds metadata budget");
         }
         let _lease = self.write_transaction()?;
-        if let Some(object_ref) = intent.definition_object_ref.as_deref() {
-            self.cas
-                .get(object_ref)?
-                .with_context(|| format!("run definition object `{object_ref}` is missing"))?;
-        }
-        if let Some(object_ref) = intent.study_object_ref.as_deref() {
-            self.cas
-                .get(object_ref)?
-                .with_context(|| format!("run study object `{object_ref}` is missing"))?;
-        }
-        if let Some(object_ref) = intent.study_catalog_object_ref.as_deref() {
-            self.cas
-                .get(object_ref)?
-                .with_context(|| format!("run study catalog object `{object_ref}` is missing"))?;
-        }
-        for object_ref in intent.asset_object_refs.values() {
-            self.cas
-                .get(object_ref)?
-                .with_context(|| format!("run asset object `{object_ref}` is missing"))?;
+        if !batch_verified {
+            if let Some(object_ref) = intent.definition_object_ref.as_deref() {
+                self.cas
+                    .verified_length(object_ref)?
+                    .with_context(|| format!("run definition object `{object_ref}` is missing"))?;
+            }
+            if let Some(object_ref) = intent.study_object_ref.as_deref() {
+                self.cas
+                    .verified_length(object_ref)?
+                    .with_context(|| format!("run study object `{object_ref}` is missing"))?;
+            }
+            if let Some(object_ref) = intent.study_catalog_object_ref.as_deref() {
+                self.cas
+                    .verified_length(object_ref)?
+                    .with_context(|| format!("run study catalog object `{object_ref}` is missing"))?;
+            }
+            for object_ref in intent.asset_object_refs.values() {
+                self.cas
+                    .verified_length(object_ref)?
+                    .with_context(|| format!("run asset object `{object_ref}` is missing"))?;
+            }
         }
         if let Some(existing) = self.find_run_intent_unlocked(&intent.idempotency_key)? {
             if existing.payload_sha256 == intent.payload_sha256
@@ -1971,6 +2022,32 @@ impl SessionStore {
         receipt: &FmsAcceptedStagePreparationReceipt,
     ) -> Result<PreparationReceiptCommitDisposition> {
         receipt.validate()?;
+        let observed = self.with_read_transaction(|read| {
+            if read.is_none() {
+                // This thread already owns the writer. Keep its exact lease.
+                return self
+                    .commit_accepted_stage_preparation_receipt_unlocked(receipt)
+                    .map(Some);
+            }
+            // The reader validates the pointer against its immutable task,
+            // run catalog and intent. A malformed record is never a miss.
+            let Some(existing) = self.read_accepted_stage_preparation_receipt(
+                &receipt.run_id, &receipt.step_id,
+            )? else {
+                return Ok(None);
+            };
+            if !existing.same_immutable_payload(receipt) {
+                anyhow::bail!(
+                    "accepted stage receipt does not match the immutable task preparation receipt"
+                );
+            }
+            Ok(Some(PreparationReceiptCommitDisposition::Replayed))
+        })?;
+        if let Some(disposition) = observed {
+            return Ok(disposition);
+        }
+        // Never upgrade a reader. After a miss, start over under the writer:
+        // another publisher may have won the race or the task may have changed.
         let _lease = self.write_transaction()?;
         self.commit_accepted_stage_preparation_receipt_unlocked(receipt)
     }
@@ -1989,7 +2066,7 @@ impl SessionStore {
         }
         let relative = receipt.relative_path()?;
         let path = checked_path(&self.root, &relative)?;
-        if path.exists() {
+        if path.try_exists().with_context(|| format!("checking {relative}"))? {
             let data = crate::repository_path::read_bounded_regular_file(
                 &self.root,
                 &relative,
@@ -2456,12 +2533,8 @@ impl SessionStore {
         let mut receipts = Vec::new();
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            let metadata = entry.file_type()?;
-            if metadata.is_symlink() || !metadata.is_file() {
-                anyhow::bail!(
-                    "unsafe worker process exit receipt entry `{}`",
-                    entry.path().display()
-                );
+            if !is_published_process_record(&entry, "worker process exit receipt")? {
+                continue;
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let receipt_id = file_name
@@ -2622,12 +2695,8 @@ impl SessionStore {
         let mut launches = Vec::new();
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            let metadata = entry.file_type()?;
-            if metadata.is_symlink() || !metadata.is_file() {
-                anyhow::bail!(
-                    "unsafe preparation process launch entry `{}`",
-                    entry.path().display()
-                );
+            if !is_published_process_record(&entry, "preparation process launch")? {
+                continue;
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let launch_id = file_name
@@ -2765,12 +2834,8 @@ impl SessionStore {
         let mut receipts = Vec::new();
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            let metadata = entry.file_type()?;
-            if metadata.is_symlink() || !metadata.is_file() {
-                anyhow::bail!(
-                    "unsafe preparation process exit receipt entry `{}`",
-                    entry.path().display()
-                );
+            if !is_published_process_record(&entry, "preparation process exit receipt")? {
+                continue;
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let receipt_id = file_name
@@ -3127,8 +3192,9 @@ impl SessionStore {
     ) -> Result<Option<u32>> {
         validate_store_id(run_id)?;
         validate_store_id(task_id)?;
-        let _writer_lease = self.write_transaction()?;
-        self.preparation_attempt_authorization_sequence_unlocked(run_id, task_id)
+        self.writer.with_read_fence(|| {
+            self.preparation_attempt_authorization_sequence_unlocked(run_id, task_id)
+        })
     }
 
     fn preparation_attempt_authorization_sequence_unlocked(
@@ -3295,6 +3361,21 @@ impl SessionStore {
         &self,
         entry: &FmsCoordinatorJournalEntry,
     ) -> Result<CoordinatorJournalCommitDisposition> {
+        self.commit_coordinator_journal_entry_with_history(entry)
+            .map(|(disposition, _)| disposition)
+    }
+
+    /// Return the verified history used to append a fresh entry, including
+    /// the new durable record. A caller projecting it must hold the same
+    /// store writer across both operations. Replay still confirms the entry's
+    /// publication and lets the caller load the latest history for recovery.
+    pub fn commit_coordinator_journal_entry_with_history(
+        &self,
+        entry: &FmsCoordinatorJournalEntry,
+    ) -> Result<(
+        CoordinatorJournalCommitDisposition,
+        Option<Vec<FmsCoordinatorJournalEntry>>,
+    )> {
         entry.validate()?;
         let _lease = self.write_transaction()?;
         let catalog = self
@@ -3322,7 +3403,7 @@ impl SessionStore {
             }
             if existing == *entry {
                 confirm_publication(&path)?;
-                return Ok(CoordinatorJournalCommitDisposition::Replayed);
+                return Ok((CoordinatorJournalCommitDisposition::Replayed, None));
             }
             anyhow::bail!(
                 "coordinator journal entry `{}` conflicts with the durable payload",
@@ -3349,7 +3430,9 @@ impl SessionStore {
 
         let mut command_watermark = 0_u64;
         let mut event_watermark = 0_u64;
-        for existing in self.read_coordinator_journal(&entry.run_id)? {
+        let mut history = self.read_coordinator_journal(&entry.run_id)?;
+        let mut stream_terminal = false;
+        for existing in &history {
             if existing.task_id != entry.task_id
                 || existing.attempt_id != entry.attempt_id
                 || existing.ownership_epoch != entry.ownership_epoch
@@ -3358,6 +3441,9 @@ impl SessionStore {
             }
             if existing.lease_token != entry.lease_token {
                 anyhow::bail!("coordinator journal lease token changed within one task attempt");
+            }
+            if existing.direction == entry.direction {
+                stream_terminal |= existing.terminal;
             }
             match existing.direction {
                 FmsCoordinatorJournalDirection::Command => {
@@ -3393,73 +3479,17 @@ impl SessionStore {
             );
         }
 
-        let stream_root = checked_path(
-            &self.root,
-            &format!(
-                "runs/{}/coordinator_journal/{}",
-                entry.run_id,
-                entry.direction.as_str()
-            ),
-        )?;
-        let mut last_sequence = 0_u64;
-        let mut terminal = false;
-        if stream_root.exists() {
-            if !stream_root.is_dir() {
-                anyhow::bail!("coordinator journal stream is not a directory");
-            }
-            for journal_entry in fs::read_dir(&stream_root)? {
-                let journal_entry = journal_entry?;
-                reject_link(&journal_entry.path())?;
-                if !journal_entry.file_type()?.is_file() {
-                    anyhow::bail!("coordinator journal entry is not a file");
-                }
-                let file_name = journal_entry.file_name().to_string_lossy().into_owned();
-                let Some(existing_id) = file_name.strip_suffix(".json") else {
-                    anyhow::bail!("coordinator journal entry must be JSON");
-                };
-                validate_store_id(existing_id)?;
-                let data = fs::read(journal_entry.path())?;
-                let existing: FmsCoordinatorJournalEntry = serde_json::from_slice(&data)?;
-                existing.validate()?;
-                if existing.run_id != entry.run_id
-                    || existing.direction != entry.direction
-                    || existing.entry_id != existing_id
-                {
-                    anyhow::bail!("coordinator journal path identity mismatch");
-                }
-                // Sequence and terminal fences belong to one task attempt,
-                // not all tasks and historical attempts in the run directory.
-                if existing.task_id != entry.task_id
-                    || existing.attempt_id != entry.attempt_id
-                    || existing.ownership_epoch != entry.ownership_epoch
-                {
-                    continue;
-                }
-                if existing.lease_token != entry.lease_token {
-                    anyhow::bail!(
-                        "coordinator journal lease token changed within one task attempt"
-                    );
-                }
-                if existing.sequence == entry.sequence {
-                    anyhow::bail!(
-                        "coordinator journal sequence {} conflicts with an existing entry",
-                        entry.sequence
-                    );
-                }
-                last_sequence = last_sequence.max(existing.sequence);
-                terminal |= existing.terminal;
-            }
-        }
-        if terminal {
+        if stream_terminal {
             anyhow::bail!("coordinator journal stream is already terminal");
         }
-        let expected = last_sequence
-            .checked_add(1)
-            .context("coordinator journal sequence exhausted")?;
-        if entry.sequence != expected {
+        let expected_sequence = match entry.direction {
+            FmsCoordinatorJournalDirection::Command => expected.0,
+            FmsCoordinatorJournalDirection::Event => expected.1,
+        };
+        if entry.sequence != expected_sequence {
             anyhow::bail!(
                 "coordinator journal sequence must advance contiguously (expected {}, received {})",
-                expected,
+                expected_sequence,
                 entry.sequence
             );
         }
@@ -3469,11 +3499,16 @@ impl SessionStore {
             entry.direction.as_str(),
             entry.entry_id
         );
-        atomic_write(
-            &create_parent(&self.root, &relative)?,
-            &serde_json::to_vec_pretty(entry)?,
-        )?;
-        Ok(CoordinatorJournalCommitDisposition::Accepted)
+        let bytes = serde_json::to_vec_pretty(entry)?;
+        if bytes.len() as u64 > crate::archive_document::MAX_CONTROL_DOCUMENT_BYTES {
+            anyhow::bail!("coordinator journal entry exceeds the control document size limit");
+        }
+        // Project the same bounded representation that cold recovery reads.
+        let persisted_entry: FmsCoordinatorJournalEntry = serde_json::from_slice(&bytes)?;
+        persisted_entry.validate()?;
+        atomic_write(&create_parent(&self.root, &relative)?, &bytes)?;
+        history.push(persisted_entry);
+        Ok((CoordinatorJournalCommitDisposition::Accepted, Some(history)))
     }
 
     /// Read one durable coordinator journal entry by its stream identity.
@@ -3514,8 +3549,8 @@ impl SessionStore {
         run_id: &str,
     ) -> Result<Vec<FmsCoordinatorJournalEntry>> {
         validate_store_id(run_id)?;
-        let _lease = self.write_transaction()?;
-        self.read_coordinator_journal_unlocked(run_id)
+        self.writer
+            .with_read_fence(|| self.read_coordinator_journal_unlocked(run_id))
     }
 
     /// Read under the caller's shared fence, including nested cold integrity checks.
@@ -6307,15 +6342,16 @@ impl SessionStore {
     }
 
     /// Read the active lease for a task whose ownership is already recorded in
-    /// the run catalog. The catalog binding and lease are checked while the
-    /// store writer is held; absent or unclaimed tasks return `None`.
+    /// the run catalog. A single shared read or the caller's existing write
+    /// transaction protects the binding. Unclaimed tasks return `None`.
     pub fn read_active_resource_lease_for_task(
         &self,
         run_id: &str,
         task_id: &str,
     ) -> Result<Option<FmsResourceLease>> {
-        let _writer_lease = self.write_transaction()?;
-        self.read_active_resource_lease_for_task_fenced(run_id, task_id)
+        self.writer.with_read_fence(|| {
+            self.read_active_resource_lease_for_task_fenced(run_id, task_id)
+        })
     }
 
     /// Read the same exact active lease under an existing shared store fence.
@@ -6368,6 +6404,12 @@ impl SessionStore {
             || lease.ownership_epoch != ownership_epoch
         {
             anyhow::bail!("active resource lease does not match the durable task claim");
+        }
+        // Verify the canonical token path and the exact heartbeat in this same
+        // observation. A renewal between two independent transactions is legal.
+        let canonical = self.read_resource_lease(run_id, resource_id, &lease.lease_token)?;
+        if canonical.as_ref() != Some(&lease) {
+            anyhow::bail!("active resource lease ownership fence rejected");
         }
         Ok(Some(lease))
     }
@@ -7951,6 +7993,48 @@ mod tests {
     use chrono::Utc;
 
     #[test]
+    fn cancelled_preparation_ignores_only_regular_atomic_staging_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("store");
+        let store = SessionStore::open(&root).unwrap();
+        let run = "run-staging";
+        for kind in [
+            "preparation_process_launches",
+            "preparation_process_exit_receipts",
+            "worker_process_exit_receipts",
+        ] {
+            let folder = root.join("runs").join(run).join(kind);
+            fs::create_dir_all(&folder).unwrap();
+            let list = || match kind {
+                "preparation_process_launches" => {
+                    store.list_preparation_process_launches(run).map(|v| v.len())
+                }
+                "preparation_process_exit_receipts" => store
+                    .list_preparation_process_exit_receipts(run)
+                    .map(|v| v.len()),
+                _ => store.list_worker_process_exit_receipts(run).map(|v| v.len()),
+            };
+            let staging = folder.join(".95d3fb64-6dac-4ed1-83f8-c17f891371ee.part");
+            fs::write(&staging, b"{").unwrap();
+            assert_eq!(list().unwrap(), 0);
+            let malformed = folder.join(".unknown.part");
+            fs::rename(&staging, &malformed).unwrap();
+            assert!(list().is_err());
+            fs::rename(&malformed, folder.join("bad.json")).unwrap();
+            assert!(list().is_err());
+            fs::remove_file(folder.join("bad.json")).unwrap();
+            fs::create_dir(&staging).unwrap();
+            assert!(list().is_err());
+            #[cfg(unix)]
+            {
+                fs::remove_dir(&staging).unwrap();
+                std::os::unix::fs::symlink("missing", &staging).unwrap();
+                assert!(list().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn optional_reads_treat_a_file_removed_after_the_check_as_absent() {
         let removed = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound))
             .context("opening resource lease");
@@ -8380,6 +8464,40 @@ mod tests {
             .insert("asset-1".into(), "d".repeat(64));
         assert!(store.commit_run_intent(&missing_asset).is_err());
         assert!(store.read_run_intent("run-7").unwrap().is_none());
+    }
+
+    #[test]
+    fn run_intent_batch_requires_exact_objects_and_preserves_idempotent_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(temp.path()).unwrap();
+        let bytes = b"packed runtime";
+        let hash = crate::cas::hex_sha256(bytes);
+        let mut intent = FmsRunIntent::new(
+            "run-packed",
+            "submit-packed",
+            serde_json::json!({
+                "run_id": "run-packed",
+                "immutable_assets": [{"asset_id": "runtime", "content_sha256": hash}]
+            }),
+        );
+        intent.asset_object_refs.insert("runtime".into(), hash.clone());
+        assert!(store.commit_run_intent_with_payloads(&intent, &[b"wrong"], None).is_err());
+        assert!(store.read_run_intent("run-packed").unwrap().is_none());
+        crate::durability::fail_publication_after(1);
+        assert!(store.commit_run_intent_with_payloads(&intent, &[bytes], None).is_err());
+        assert!(store.read_run_intent("run-packed").unwrap().is_none());
+        assert_eq!(store.cas().get(&hash).unwrap().as_deref(), Some(bytes.as_slice()));
+        assert!(store.cas().pinned_refs().unwrap().is_empty());
+        assert_eq!(
+            store.commit_run_intent_with_payloads(&intent, &[bytes], None).unwrap(),
+            RunIntentCommitDisposition::Accepted,
+        );
+        assert_eq!(
+            store.commit_run_intent_with_payloads(&intent, &[bytes], None).unwrap(),
+            RunIntentCommitDisposition::Replayed { run_id: "run-packed".into() },
+        );
+        std::fs::write(temp.path().join("objects/sha256").join(hash), b"corrupt bytes!").unwrap();
+        assert!(store.commit_run_intent_with_payloads(&intent, &[bytes], None).is_err());
     }
 
     #[test]
@@ -8966,12 +9084,17 @@ mod tests {
             store.commit_preparation_retry_decision(&replay).unwrap(),
             PreparationRetryDecisionCommitDisposition::Replayed
         );
+        let reader = store.read_transaction().unwrap();
+        let owner_record = store.root().join("WRITER.owner.json");
+        let before = fs::read(&owner_record).unwrap();
         assert_eq!(
             store
                 .preparation_attempt_authorization_sequence(run_id, task_id)
                 .unwrap(),
             Some(1)
         );
+        assert_eq!(fs::read(owner_record).unwrap(), before);
+        drop(reader);
 
         let second_now = Utc::now();
         let second_lease = FmsPreparationResourceLease {
@@ -9538,13 +9661,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn accepted_stage_receipt_rejects_fifo_and_symlink_task_sources() {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::symlink;
-
+    fn accepted_stage_fixture() -> (tempfile::TempDir, SessionStore, FmsTaskPreparationReceipt) {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path().join("session-store")).unwrap();
         let run_id = "run-stage-reader";
@@ -9602,6 +9719,91 @@ mod tests {
         )
         .unwrap();
         store.commit_task_preparation_receipt(&receipt).unwrap();
+        (dir, store, receipt)
+    }
+
+    #[test]
+    fn accepted_stage_replay_uses_shared_fence_but_first_publish_requires_writer() {
+        let (_dir, store, task) = accepted_stage_fixture();
+        let stage = FmsAcceptedStagePreparationReceipt::from_task_receipt(&task).unwrap();
+        let path = store.root().join(stage.relative_path().unwrap());
+        let peer = SessionStore::open_existing(store.root()).unwrap();
+        let owner = store.root().join("WRITER.owner.json");
+        let before = fs::read(&owner).unwrap();
+        let shared = peer.read_transaction().unwrap();
+        let error = store.commit_accepted_stage_preparation_receipt(&stage).unwrap_err();
+        assert!(error.is::<crate::StoreWriterBusy>(), "{error:#}");
+        assert!(!path.exists());
+        assert_eq!(fs::read(&owner).unwrap(), before);
+        drop(shared);
+
+        assert_eq!(
+            store.commit_accepted_stage_preparation_receipt(&stage).unwrap(),
+            PreparationReceiptCommitDisposition::Accepted,
+        );
+        let replay = || {
+            let before = fs::read(&owner).unwrap();
+            assert_eq!(
+                store.commit_accepted_stage_preparation_receipt(&stage).unwrap(),
+                PreparationReceiptCommitDisposition::Replayed,
+            );
+            let mut impostor = stage.clone();
+            impostor.input_fingerprint = "d".repeat(64);
+            let mismatch = store.commit_accepted_stage_preparation_receipt(&impostor).unwrap_err();
+            assert!(mismatch.to_string().contains("immutable task preparation receipt"), "{mismatch:#}");
+            assert_eq!(fs::read(&owner).unwrap(), before);
+        };
+        let shared = peer.read_transaction().unwrap();
+        replay();
+        drop(shared);
+        let _writer = store.write_transaction().unwrap();
+        replay();
+        assert!(peer.read_transaction().is_err());
+    }
+
+    #[test]
+    fn accepted_stage_replay_rejects_corrupt_pointer_and_task_under_shared_fence() {
+        let (_dir, store, task) = accepted_stage_fixture();
+        let stage = FmsAcceptedStagePreparationReceipt::from_task_receipt(&task).unwrap();
+        store.commit_accepted_stage_preparation_receipt(&stage).unwrap();
+        let peer = SessionStore::open_existing(store.root()).unwrap();
+        for (relative, diagnostic) in [
+            (stage.relative_path().unwrap(), "parsing accepted stage receipt"),
+            (task.relative_path().unwrap(), "parsing task preparation receipt"),
+        ] {
+            let path = store.root().join(relative);
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, b"broken").unwrap();
+            let shared = peer.read_transaction().unwrap();
+            let error = store.commit_accepted_stage_preparation_receipt(&stage).unwrap_err();
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+            assert_eq!(fs::read(&path).unwrap().as_slice(), b"broken");
+            drop(shared);
+            fs::write(path, original).unwrap();
+        }
+    }
+
+    #[test]
+    fn accepted_stage_first_publish_preserves_uncertain_directory_barrier() {
+        let (_dir, store, task) = accepted_stage_fixture();
+        let stage = FmsAcceptedStagePreparationReceipt::from_task_receipt(&task).unwrap();
+        let path = store.root().join(stage.relative_path().unwrap());
+        crate::durability::fail_directory_barrier_for(&path);
+        let error = store.commit_accepted_stage_preparation_receipt(&stage).unwrap_err();
+        assert!(error.is::<crate::PublicationUncertain>(), "{error:#}");
+        assert!(path.is_file(), "the rename succeeded before the barrier failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepted_stage_receipt_rejects_fifo_and_symlink_task_sources() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let (dir, store, receipt) = accepted_stage_fixture();
+        let run_id = receipt.run_id.as_str();
+        let step_id = receipt.step_id.as_str();
         let stage_receipt =
             FmsAcceptedStagePreparationReceipt::from_task_receipt(&receipt).unwrap();
         store
@@ -9873,6 +10075,33 @@ mod tests {
         store.heartbeat_resource_lease(&heartbeat).unwrap();
         assert!(store.heartbeat_resource_lease(&lease).is_err());
 
+        let observer = SessionStore::open_existing(store.root()).unwrap();
+        let lookup = |source: &SessionStore| {
+            source.read_active_resource_lease_for_task(&lease.run_id, &lease.task_id)
+        };
+        let owner_record = store.root().join("WRITER.owner.json");
+        let before = fs::read(&owner_record).unwrap();
+        let read = observer.read_transaction().unwrap();
+        assert_eq!(lookup(&store).unwrap().as_ref(), Some(&heartbeat));
+        assert!(store.release_resource_lease(&heartbeat).unwrap_err().is::<crate::StoreWriterBusy>());
+        drop(read);
+        assert_eq!(fs::read(&owner_record).unwrap(), before);
+        let write = store.write_transaction().unwrap();
+        let owned = fs::read(&owner_record).unwrap();
+        assert_eq!(lookup(&store).unwrap().as_ref(), Some(&heartbeat));
+        assert_eq!(fs::read(&owner_record).unwrap(), owned);
+        assert!(lookup(&observer).unwrap_err().is::<crate::StoreWriterBusy>());
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(lookup(&store).unwrap_err().is::<crate::StoreWriterBusy>()));
+        });
+        drop(write);
+
+        // A lookup by resource ID alone must not accept a mismatched token path.
+        let canonical = store.resource_lease_path(&heartbeat).unwrap();
+        let wrong = canonical.with_file_name("other-token.json");
+        fs::rename(&canonical, &wrong).unwrap();
+        assert!(lookup(&store).is_err());
+        fs::rename(&wrong, &canonical).unwrap();
         store.release_resource_lease(&heartbeat).unwrap();
         let mut next = lease;
         next.lease_token = "lease-two".into();
@@ -10558,8 +10787,8 @@ mod tests {
         let uncertain = store.commit_coordinator_journal_entry(&entry).unwrap_err();
         assert!(uncertain.is::<crate::PublicationUncertain>());
         assert_eq!(
-            store.commit_coordinator_journal_entry(&entry).unwrap(),
-            CoordinatorJournalCommitDisposition::Replayed
+            store.commit_coordinator_journal_entry_with_history(&entry).unwrap(),
+            (CoordinatorJournalCommitDisposition::Replayed, None)
         );
 
         let terminal_payload = serde_json::json!({
@@ -10574,7 +10803,22 @@ mod tests {
             payload: terminal_payload,
             ..entry.clone()
         };
-        store.commit_coordinator_journal_entry(&terminal).unwrap();
+        let mut oversized = terminal.clone();
+        oversized.payload["status"] = serde_json::Value::String(
+            "x".repeat(crate::archive_document::MAX_CONTROL_DOCUMENT_BYTES as usize),
+        );
+        oversized.payload_sha256 = canonical_json_sha256(&oversized.payload);
+        let error = store.commit_coordinator_journal_entry(&oversized).unwrap_err();
+        assert!(error.to_string().contains("control document size limit"));
+        assert!(!store.coordinator_journal_path(&oversized).unwrap().exists());
+
+        let transaction = store.write_transaction().unwrap();
+        let (disposition, history) = store
+            .commit_coordinator_journal_entry_with_history(&terminal)
+            .unwrap();
+        assert_eq!(disposition, CoordinatorJournalCommitDisposition::Accepted);
+        assert_eq!(history.unwrap(), vec![entry.clone(), terminal.clone()]);
+        drop(transaction);
 
         let after_terminal_payload = serde_json::json!({
             "status": "late",
@@ -12202,6 +12446,16 @@ mod admission_tests {
             observed_at: now,
         };
         store.commit_preparation_process_exit_receipt(&exit).unwrap();
+        let staging = store.root()
+            .join("runs")
+            .join(run_id)
+            .join("preparation_process_exit_receipts")
+            .join(".95d3fb64-6dac-4ed1-83f8-c17f891371ee.part");
+        fs::write(&staging, b"{").unwrap();
+        let listed = store.list_preparation_process_exit_receipts(run_id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].receipt_id, exit.receipt_id);
+        fs::remove_file(staging).unwrap();
         assert_eq!(
             store.finalize_preparation_process_exit(&exit).unwrap(),
             PreparationProcessFinalizationDisposition::Failed
@@ -12439,6 +12693,29 @@ mod read_transaction_tests {
             fs::write(root.join(format!("event-{sequence}.json")), serde_json::to_vec(&entry).unwrap()).unwrap();
         }
         (directory, store, catalog)
+    }
+
+    #[test]
+    fn journal_snapshot_shares_readers_and_pins_the_existing_writer_without_heartbeat() {
+        let (_directory, store, catalog) = journal_fixture(&[1, 2]);
+        let peer = SessionStore::open_existing(store.root()).unwrap();
+        let owner = store.root().join("WRITER.owner.json");
+        let shared = peer.read_transaction().unwrap();
+        let expected = peer.read_coordinator_journal_readonly(&catalog.run_id, &shared).unwrap();
+        assert_eq!(expected.len(), 2);
+        let check = || {
+            let before = fs::read(&owner).unwrap();
+            assert_eq!(store.read_coordinator_journal(&catalog.run_id).unwrap(), expected);
+            assert_eq!(fs::read(&owner).unwrap(), before);
+        };
+        check();
+        drop(shared);
+        let writer = store.write_transaction().unwrap();
+        check();
+        let error = peer.read_coordinator_journal(&catalog.run_id).unwrap_err();
+        assert!(error.is::<crate::StoreWriterBusy>(), "{error:#}");
+        drop(writer);
+        check();
     }
 
     #[test]

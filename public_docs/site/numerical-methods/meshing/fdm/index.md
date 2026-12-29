@@ -14,7 +14,7 @@ source_of_truth: "FDM execution plan, structured grid descriptors, mask resource
 (public-docs-numerical-methods-meshing-fdm-index)=
 # Finite-difference meshing
 
-FDM stores magnetization on a structured Cartesian grid. The build records active magnetic cells, region metadata and a grid fingerprint.
+FDM stores magnetization on a structured Cartesian grid. The grid record identifies active magnetic cells and their regions. Its fingerprint distinguishes grids that have the same number of cells but different geometry.
 
 ::::{admonition} Implementation status
 :class: important
@@ -30,7 +30,7 @@ Use these pages to configure Cartesian cells, boundary correction, multi-magnet 
 
 ### Scientific invariants
 
-An FDM grid stores magnetization on a Cartesian lattice with cell dimensions $\Delta x$, $\Delta y$, and $\Delta z$. Cell centers are
+For cell indices $(i,j,k)$, the centre is half a cell beyond the lower corner in each axis. With origin $\mathbf r_0$ and cell dimensions $(\Delta x,\Delta y,\Delta z)$,
 
 ```{math}
 :label: eq-meshing-fdm-cell-centres-fdm-index
@@ -46,7 +46,7 @@ The cell size simultaneously controls geometry voxelization, finite-difference e
 \ell_{\mathrm{ex}}=\sqrt{\frac{2A}{\mu_0 M_s^2}}
 ```
 
-is a useful initial guide, but final values require a grid-refinement study. A one-cell film thickness is a thickness-averaged discretization and cannot resolve nonuniform through-thickness modes.
+compares exchange stiffness $A$ with the magnetostatic scale set by $M_s$ and $\mu_0$. Use it as an initial spacing guide, then check convergence. One cell through a film averages over its thickness and cannot resolve a mode that varies in that direction.
 
 FDM topology is implicit in `(origin, spacing, shape)` and the active-cell/region arrays. A valid realization requires all resources to share one grid fingerprint; an array with matching length but a different origin or shape is incompatible.
 
@@ -156,7 +156,7 @@ A production result should include at least three grid levels. Refine cell spaci
 \qquad \rho>1,
 ```
 
-with a documented normalization floor $Q_{\mathrm{scale}}$ for observables that can cross zero. For dynamics compare resonance frequency, linewidth, and mode profile; for relaxation compare total energy and magnetization texture; for periodic truncated-image demagnetization converge image counts independently from cell size.
+Here $\rho$ is the refinement ratio. Choose and report a positive floor $Q_{\mathrm{scale}}$ when the observable can cross zero. For dynamics compare resonance frequency, linewidth, and mode profile; for relaxation compare total energy and magnetization texture; for periodic truncated-image demagnetization converge image counts independently from cell size.
 
 ## Diagnostics and failure semantics
 

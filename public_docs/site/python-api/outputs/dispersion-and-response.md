@@ -22,11 +22,7 @@ to choose a calculation.
 (python-api-outputs-dispersion-and-response-governing-equations)=
 ## 2. Governing equations
 
-Response and dispersion definitions belong to {doc}`../../numerical-methods/frequency-domain/index`
-and {doc}`../../numerical-methods/eigensolvers/index`. `SaveDispersion` publishes $\omega_b(\mathbf k_s)$
-and tracked branch tables (`eigen/branches.v2.json` and `eigen/dispersion.csv`), while
-`SaveResponse` publishes steady-state dynamic susceptibility and complex response fields
-$\delta\mathbf m(\omega)$.
+`fm.SaveDispersion` records the angular frequency $\omega_b$ of branch $b$ at each sampled wave vector $\mathbf k_s$. The branch tables are written to `eigen/branches.v2.json` and `eigen/dispersion.csv`. `fm.SaveResponse` records the steady-state dynamic susceptibility and complex magnetization response $\delta\mathbf m(\omega)$ to a drive. See {doc}`../../numerical-methods/frequency-domain/index` and {doc}`../../numerical-methods/eigensolvers/index` for the definitions.
 
 (python-api-outputs-dispersion-and-response-symbols-and-si-units)=
 ## 3. Symbols and SI units
@@ -52,6 +48,10 @@ checked for stage compatibility during planning (`validate_eigen_outputs`).
 Supported response observables: `susceptibility_tensor`, `m_complex`, `u_complex`,
 `strain_complex`, `stress_complex`, `absorbed_power_density`, `response_amplitude`,
 `response_phase`, and `mode_hybridization_index`.
+
+The native observable `absorbed_power_density` reports a drive-projected absorption proxy. Its
+provenance records the reduction and sets `physical_power_density=false`. See the {doc}`response solver <../../numerical-methods/frequency-domain/response-solver>` for the physical power-density
+expression and the distinction between the two quantities.
 
 ### Time-domain FFT response analysis descriptors
 

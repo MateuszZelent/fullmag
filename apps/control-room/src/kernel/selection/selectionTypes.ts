@@ -473,6 +473,8 @@ export type SelectionRef =
       elementFamily?: MeshElementFamily | null;
       globalCellOrdinal?: string | null;
       kind: ObjectSelectionKind;
+      initialMeshTab?: "refinement";
+      cadRequest?: string;
       nodeId: string;
       objectId: string;
       objectRole?: SceneObjectPresentationRole;
@@ -812,7 +814,9 @@ export type SelectionRef =
         | "study.stage.run"
         | "study.stage.table_autosave"
         | "study.stage.change_device"
-        | "study.stage.save_state";
+        | "study.stage.save_state"
+        | "study.stage.set_field"
+        | "study.stage.sweep_loop";
       hysteresisExecutionNodeId?: string;
       hysteresisExecutionNodeKind?: string;
       hysteresisPointId?: number;
@@ -1291,6 +1295,8 @@ export function selectionRefEquals(
     case "scene-object":
       return (
         right.type === "scene-object" &&
+        left.initialMeshTab === right.initialMeshTab &&
+        left.cadRequest === right.cadRequest &&
         left.kind === right.kind &&
         left.nodeId === right.nodeId &&
         left.objectId === right.objectId &&

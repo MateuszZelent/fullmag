@@ -9,9 +9,7 @@ owner: fullmag-public-docs
 (public-docs-python-api-outputs-root)=
 # Outputs
 
-Decide what you will need after the run. A scalar trace is enough to
-plot energy against time. To inspect a vortex core or a mode profile,
-save the spatial field as well.
+Choose outputs for the questions you want to answer. A scalar trace is enough to plot energy against time. To inspect a vortex core or mode profile, save the spatial field as well.
 
 | Goal | Request |
 |---|---|
@@ -22,7 +20,9 @@ save the spatial field as well.
 | Inspect a plane | Use a {doc}`snapshot or monitor <snapshots>` to record a slice, slab average or projection. |
 
 Use `study.storage(...)` to choose the output directory and how to handle
-existing data. See {doc}`../runtime/artifacts` for the files on disk.
+existing data. On its own it saves nothing: request a field with `study.save(...)`,
+a table with `study.tableautosave(...)`, or set an {doc}`autosave` policy.
+See {doc}`../runtime/artifacts` for the files on disk.
 
 ## Analyse or export a result
 

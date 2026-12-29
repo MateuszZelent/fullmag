@@ -217,6 +217,27 @@ describe("evaluateFemMeshReadinessGuide", () => {
     expect(guide.steps.every((s) => s.status === "ready")).toBe(true);
   });
 
+  it("keeps passing corner checks separate from Tet10 orientation evidence", () => {
+    const guide = evaluateFemMeshReadinessGuide({
+      geometryValidation: { valid: true },
+      manifest: { generation_id: "g", mesh_id: "m", source_scene_revision: 5 },
+      meshSummary: { revision: 2 },
+      qualityGates: {
+        gates: {
+          geometry_order: 2, tet10_jacobian_status: "unavailable",
+          corner_gates: { checks: [{ id: "min_gamma", status: "pass" }] },
+        },
+      },
+      scene: {
+        objects: [{ geometry: { kind: "box" }, id: "wg_1", material_ref: "yig", name: "Film" }],
+        revision: 5,
+      },
+    });
+    const quality = guide.steps.find(step => step.id === "quality-gates");
+    expect(quality?.status).toBe("recommended");
+    expect(quality?.detail).toContain("Tet10 Jacobian bounds are unavailable");
+  });
+
   it("surfaces quality-warning when a quality gate fails on a current mesh", () => {
     const guide = evaluateFemMeshReadinessGuide({
       geometryValidation: { valid: true },

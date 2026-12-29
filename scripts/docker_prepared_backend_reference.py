@@ -38,6 +38,8 @@ class PreparedBackendReference:
             "old_container_ids": list(self._old_ids),
             "compose_config_sha256": self._authorization["compose_config_sha256"],
             "docker_engine_id_sha256": self._engine_sha,
+            **({"network_failure": copy.deepcopy(transition["network_failure"])}
+               if "network_failure" in transition else {}),
             **{key: transition[key] for key in (
                 "prepared_sha", "absence_sha", "request_sha", "manifest_sha", "network_state",
             )},
@@ -56,6 +58,7 @@ class PreparedBackendReference:
             raise BuildControlError("Prepared backend reference Compose or engine changed")
         current = _load_recovery_transition(
             self.control, self._authorization, self.control.project, compose,
+            **({"network_failure": self._pins["network_failure"]} if "network_failure" in self._pins else {}),
         )
         if self._transition_pins(current) != self._pins:
             raise BuildControlError("Prepared backend reference transition changed")

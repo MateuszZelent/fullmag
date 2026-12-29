@@ -4,6 +4,7 @@
 
 #include "context.hpp"
 #include "cpu/mfem/interactions/demag_fem_bem.hpp"
+#include "cpu/mfem/interactions/demag_fem_bem_boundary_values.hpp"
 #include "cpu/mfem/interactions/demag_fem_bem_linear_solve.hpp"
 #include "cpu/mfem/interactions/demag_poisson_energy.hpp"
 #include "fullmag_fem.h"
@@ -45,6 +46,43 @@ void check_near(double actual, double expected, double tol, const char *msg) {
 }
 
 #if FULLMAG_HAS_MFEM_STACK
+#ifdef MFEM_USE_MPI
+void fem_bem_accepts_exact_initial_dirichlet_solution() {
+    // Isolate the exact-initial-guess behavior with A = I and x = b != 0.
+    // The test below for the Dirichlet lift exercises boundary assembly.
+    fullmag::fem::Context ctx;
+    ctx.demag.solver.solver = FULLMAG_FEM_LINEAR_SOLVER_GMRES;
+    ctx.demag.solver.preconditioner = FULLMAG_FEM_PRECONDITIONER_JACOBI;
+    ctx.demag.solver.relative_tolerance = 1.0e-10;
+    ctx.demag.solver.has_absolute_tolerance = 1;
+    ctx.demag.solver.absolute_tolerance = 1.0e-14;
+    ctx.demag.solver.max_iterations = 500;
+    mfem::SparseMatrix op(4, 4);
+    mfem::Vector rhs(4);
+    for (int i = 0; i < 4; ++i) {
+        op.Add(i, i, 1.0);
+        rhs(i) = std::ldexp(i % 2 == 0 ? 1.0 : -1.0, i - 12);
+    }
+    op.Finalize();
+    mfem::Vector solution(rhs);
+    fullmag::fem::FemBemHypreCache *cache = nullptr;
+    int iterations = -1;
+    double residual = -1.0;
+    std::string error;
+    setenv("FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER", "hypre", 1);
+    const bool ok = fullmag::fem::solve_demag_fem_bem_sparse_system(
+        ctx, op, rhs, solution, iterations, residual, cache, error);
+    unsetenv("FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER");
+    fullmag::fem::destroy_fem_bem_hypre_cache(cache);
+    check(ok, error.c_str());
+    check(iterations == 0 && residual == 0.0,
+          "exact FK Dirichlet data must be certified without an iteration");
+    for (int i = 0; i < 4; ++i) {
+        check(solution(i) == rhs(i), "exact FK Dirichlet data must stay unchanged");
+    }
+}
+#endif
+
 void fem_bem_rejects_one_iteration_candidate_without_publishing_it() {
     fullmag::fem::Context ctx;
     ctx.demag.solver.solver = FULLMAG_FEM_LINEAR_SOLVER_CG;
@@ -84,14 +122,171 @@ void fem_bem_rejects_one_iteration_candidate_without_publishing_it() {
         check(solution(i) == original(i),
               "failed FEM/BEM demag must not publish the candidate solution");
     }
-    check(error.find("solver_kind=") != std::string::npos, "FEM/BEM failure includes solver kind");
-    check(error.find("iterations=1") != std::string::npos, "FEM/BEM failure includes iterations");
+    const std::string failure_message =
+        "FEM/BEM rejection must report the solver and its single iteration: " + error;
+    check(error.find("solver_kind=") != std::string::npos &&
+              error.find("iterations=1") != std::string::npos,
+          failure_message.c_str());
     check(error.find("residual=") != std::string::npos, "FEM/BEM failure includes residual");
     check(error.find("relative_tolerance=") != std::string::npos,
           "FEM/BEM failure includes tolerance");
     check(error.find("max_iterations=1") != std::string::npos,
           "FEM/BEM failure includes maximum iterations");
     fullmag::fem::destroy_fem_bem_hypre_cache(cache);
+}
+
+// Rows with strongly different diagonals make the preconditioned norm and the
+// Euclidean norm of the same residual disagree. A solver that stops in the
+// preconditioned norm fails this case.
+void fem_bem_solvers_certify_the_euclidean_residual() {
+    constexpr int size = 400;
+    mfem::SparseMatrix op(size, size);
+    std::vector<double> scale(size);
+    for (int i = 0; i < size; ++i) {
+        scale[static_cast<size_t>(i)] = std::pow(10.0, 1.5 * std::sin(0.7 * i));
+    }
+    for (int i = 0; i < size; ++i) {
+        const double s = scale[static_cast<size_t>(i)];
+        op.Add(i, i, 2.001 * s * s);
+        if (i + 1 < size) {
+            const double off = -s * scale[static_cast<size_t>(i + 1)];
+            op.Add(i, i + 1, off);
+            op.Add(i + 1, i, off);
+        }
+    }
+    op.Finalize();
+    mfem::Vector rhs(size);
+    for (int i = 0; i < size; ++i) {
+        rhs(i) = std::cos(0.3 * i);
+    }
+    for (const char *solver : {"hypre", "serial"}) {
+        fullmag::fem::Context ctx;
+        ctx.demag.solver.solver = FULLMAG_FEM_LINEAR_SOLVER_CG;
+        ctx.demag.solver.preconditioner = FULLMAG_FEM_PRECONDITIONER_JACOBI;
+        ctx.demag.solver.relative_tolerance = 1.0e-8;
+        ctx.demag.solver.has_absolute_tolerance = 0;
+        ctx.demag.solver.max_iterations = 5000;
+        ctx.demag.solver.print_level = 0;
+        mfem::Vector solution(size);
+        solution = 0.0;
+        int iterations = 0;
+        double residual = -1.0;
+        fullmag::fem::FemBemHypreCache *cache = nullptr;
+        std::string error;
+        setenv("FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER", solver, 1);
+        const bool ok = fullmag::fem::solve_demag_fem_bem_sparse_system(
+            ctx, op, rhs, solution, iterations, residual, cache, error);
+        unsetenv("FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER");
+        fullmag::fem::destroy_fem_bem_hypre_cache(cache);
+        check(ok, error.c_str());
+        mfem::Vector check_residual(size);
+        op.Mult(solution, check_residual);
+        check_residual -= rhs;
+        check(check_residual.Norml2() <= 1.0e-8 * rhs.Norml2(),
+              "FEM/BEM solve must meet the tolerance in the Euclidean norm");
+    }
+}
+
+// A refresh at an unchanged state keeps the stored solution bit for bit. A guess
+// that misses the solver tolerance, or a zero RHS, still goes to the solver.
+void fem_bem_refresh_keeps_a_converged_initial_guess() {
+    constexpr int size = 64;
+    mfem::SparseMatrix op(size, size);
+    mfem::Vector rhs(size);
+    for (int i = 0; i < size; ++i) {
+        op.Add(i, i, 2.01);
+        if (i + 1 < size) {
+            op.Add(i, i + 1, -1.0);
+            op.Add(i + 1, i, -1.0);
+        }
+        rhs(i) = std::cos(0.3 * i);
+    }
+    op.Finalize();
+    for (const char *solver : {"hypre", "serial"}) {
+        fullmag::fem::Context ctx;
+        ctx.demag.solver.solver = FULLMAG_FEM_LINEAR_SOLVER_CG;
+        ctx.demag.solver.preconditioner = FULLMAG_FEM_PRECONDITIONER_JACOBI;
+        ctx.demag.solver.relative_tolerance = 1.0e-8;
+        ctx.demag.solver.has_absolute_tolerance = 0;
+        ctx.demag.solver.max_iterations = 5000;
+        ctx.demag.solver.print_level = 0;
+        fullmag::fem::FemBemHypreCache *cache = nullptr;
+        mfem::Vector solution(size);
+        solution = 0.0;
+        int iterations = -1;
+        double residual = -1.0;
+        std::string error;
+        const auto solve = [&](const mfem::Vector &b) {
+            setenv("FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER", solver, 1);
+            const bool ok = fullmag::fem::solve_demag_fem_bem_sparse_system(
+                ctx, op, b, solution, iterations, residual, cache, error,
+                /*accept_converged_initial_guess=*/true);
+            unsetenv("FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER");
+            check(ok, error.c_str());
+        };
+        solve(rhs);
+        check(iterations > 0, "a zero FEM/BEM guess must run the solver");
+        // The true residual can end slightly above the recursive one that stopped
+        // the solver, so the refresh runs with a looser tolerance.
+        ctx.demag.solver.relative_tolerance = 1.0e-6;
+        const mfem::Vector accepted(solution);
+        solve(rhs);
+        check(iterations == 0 && residual > 0.0 && residual <= 1.0e-7,
+              "a converged FEM/BEM guess must be certified without an iteration");
+        for (int i = 0; i < size; ++i) {
+            check(solution(i) == accepted(i),
+                  "a FEM/BEM refresh must keep the accepted solution unchanged");
+        }
+        mfem::Vector changed(rhs);
+        changed(0) += 1.0;
+        solve(changed);
+        check(iterations > 0, "a changed FEM/BEM RHS must run the solver");
+        fullmag::fem::destroy_fem_bem_hypre_cache(cache);
+    }
+}
+
+void fem_bem_dirichlet_rhs_excludes_boundary_potentials() {
+    // A nanometre-scale mesh reproduces the unit-diagonal versus stiffness mismatch.
+    mfem::Mesh mesh = mfem::Mesh::MakeCartesian3D(
+        2, 2, 2, mfem::Element::TETRAHEDRON, 5.0e-9, 5.0e-9, 5.0e-9);
+    mfem::H1_FECollection fec(1, 3);
+    mfem::FiniteElementSpace fes(&mesh, &fec);
+    mfem::BilinearForm stiffness(&fes);
+    stiffness.AddDomainIntegrator(new mfem::DiffusionIntegrator());
+    stiffness.Assemble();
+    stiffness.Finalize();
+
+    std::vector<int> boundary_tdofs;
+    std::vector<double> boundary_values;
+    for (int i = 0; i < mesh.GetNV(); ++i) {
+        const double *x = mesh.GetVertex(i);
+        const bool interior = x[0] > 1.0e-9 && x[0] < 4.0e-9 && x[1] > 1.0e-9 &&
+            x[1] < 4.0e-9 && x[2] > 1.0e-9 && x[2] < 4.0e-9;
+        if (!interior) {
+            boundary_tdofs.push_back(i);
+            boundary_values.push_back(1.0 + x[2] / 5.0e-9);
+        }
+    }
+    mfem::Vector global(fes.GetTrueVSize());
+    mfem::Vector rhs(fes.GetTrueVSize());
+    mfem::Vector u2(fes.GetTrueVSize());
+    u2 = 7.0;
+    std::string error;
+    check(fullmag::fem::prepare_demag_fem_bem_dirichlet_rhs(
+              boundary_tdofs, boundary_values, stiffness, global, rhs, u2, error),
+          error.c_str());
+    for (int tdof : boundary_tdofs) {
+        check_near(rhs(tdof), 0.0, 0.0, "lifted Dirichlet RHS is zero on the boundary");
+        check_near(u2(tdof), 0.0, 0.0, "lifted Dirichlet guess is zero on the boundary");
+    }
+    check(rhs.Norml2() > 0.0, "lifted Dirichlet RHS keeps the interior load");
+    check(fullmag::fem::apply_demag_fem_bem_dirichlet_values(
+              boundary_tdofs, global, u2, error),
+          error.c_str());
+    for (size_t i = 0; i < boundary_tdofs.size(); ++i) {
+        check_near(u2(boundary_tdofs[i]), boundary_values[i], 0.0,
+                   "Dirichlet values are restored after the solve");
+    }
 }
 
 void fem_bem_neumann_rhs_zeros_every_gauge_dof() {
@@ -856,6 +1051,7 @@ void fem_bem_compute_wrapper_is_owned_by_solve_module() {
         "extract_demag_fem_bem_boundary_trace(",
         "workspace->boundary_operator.apply(",
         "prepare_demag_fem_bem_dirichlet_rhs(",
+        "apply_demag_fem_bem_dirichlet_values(",
         "combine_demag_fem_bem_total_potential(",
         "recover_demag_poisson_field(",
         "publish_demag_fem_bem_solver_stats(",
@@ -965,7 +1161,8 @@ void fem_bem_boundary_value_rhs_is_owned_by_boundary_values_module() {
         "global_data[tdof] = boundary_values[i]",
         "stiffness_form.SpMat().Mult(",
         "laplace_rhs *= -1.0",
-        "laplace_data[tdof] = global_data[tdof]",
+        "laplace_data[tdof] = 0.0",
+        "bool apply_demag_fem_bem_dirichlet_values(",
         "u2_data[tdof] = global_data[tdof]",
     };
     for (const char *symbol : symbols) {
@@ -1231,7 +1428,13 @@ void fem_bem_linear_solve_initializes_mpi_before_checking_mpi_initialized() {
 
 int main() {
 #if FULLMAG_HAS_MFEM_STACK
+#ifdef MFEM_USE_MPI
+    fem_bem_accepts_exact_initial_dirichlet_solution();
+#endif
     fem_bem_rejects_one_iteration_candidate_without_publishing_it();
+    fem_bem_solvers_certify_the_euclidean_residual();
+    fem_bem_refresh_keeps_a_converged_initial_guess();
+    fem_bem_dirichlet_rhs_excludes_boundary_potentials();
     fem_bem_neumann_rhs_zeros_every_gauge_dof();
     fem_bem_neumann_rhs_rejects_invalid_gauge_lists();
     fem_bem_workspace_pins_one_gauge_per_disconnected_component();
@@ -1268,5 +1471,8 @@ int main() {
     fem_bem_neumann_rhs_is_owned_by_rhs_module();
     fem_bem_gpu_solver_helpers_are_guarded_from_cpu_builds();
     fem_bem_linear_solve_initializes_mpi_before_checking_mpi_initialized();
+#if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+    std::puts("PASS: fem_demag_fem_bem_contract exact initial Dirichlet residual");
+#endif
     return 0;
 }

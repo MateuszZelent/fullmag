@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Cpu,
   FileUp,
+  GitFork,
   Gpu,
   Layers,
   Sparkles,
@@ -36,6 +37,12 @@ import { Textarea } from "@/shared/ui/Textarea";
 import type { Catalog } from "./microLabActivity";
 import { partitions as listCatalogPartitions, validTime } from "./microLabPreferences";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
+import {
+  PCSS_DEFAULT_MEMORY_GB,
+  PCSS_DEFAULT_NUM_CPUS,
+  PCSS_MINIMUM_MEMORY_GB,
+  PCSS_MINIMUM_NUM_CPUS,
+} from "@/shared/compute/pcssResourceLimits";
 
 const DEFAULT_POOL_SCRIPT_TEMPLATE = `import fullmag as fm
 
@@ -91,6 +98,7 @@ export interface MicroLabPoolLaunchFormProps {
   readonly poolError: string | null;
   readonly onCreatePool: (req: MicroLabCreatePoolRequest) => Promise<MicroLabPoolDetail | null>;
   readonly onCreated: (detail: MicroLabPoolDetail) => void;
+  readonly onOpenComputeEngine?: () => void;
   readonly onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -100,6 +108,7 @@ export function MicroLabPoolLaunchForm({
   poolError,
   onCreatePool,
   onCreated,
+  onOpenComputeEngine,
   onDirtyChange,
 }: MicroLabPoolLaunchFormProps) {
   const projectPickerId = useId();
@@ -118,8 +127,8 @@ export function MicroLabPoolLaunchForm({
     hasProximaGpu ? "proxima" : (availablePartitions[0] ?? null),
   );
   const [maxWorkers, setMaxWorkers] = useState(4);
-  const [numCpus, setNumCpus] = useState(8);
-  const [memoryGb, setMemoryGb] = useState(32);
+  const [numCpus, setNumCpus] = useState(PCSS_DEFAULT_NUM_CPUS);
+  const [memoryGb, setMemoryGb] = useState(PCSS_DEFAULT_MEMORY_GB);
   const [timeLimit, setTimeLimit] = useState("02:00:00");
   const [failurePolicy, setFailurePolicy] =
     useState<MicroLabPoolFailurePolicy>("continue_independent");
@@ -131,10 +140,10 @@ export function MicroLabPoolLaunchForm({
   const [sharedFiles, setSharedFiles] = useState<MicroLabPoolInputFile[]>([]);
   const [attempted, setAttempted] = useState(false);
 
-  const isDirty =
-    name.trim() !== "B_ext Eigenmode Pool" ||
-    sharedFiles.length > 0 ||
-    scriptTemplate !== DEFAULT_POOL_SCRIPT_TEMPLATE;
+  const settings = { name, projectId, requestedDevice, partition, maxWorkers, numCpus, memoryGb, timeLimit, failurePolicy, bStart, bEnd, points };
+  const [initialSettings] = useState(settings);
+  const isDirty = sharedFiles.length > 0 || scriptTemplate !== DEFAULT_POOL_SCRIPT_TEMPLATE ||
+    (Object.keys(settings) as (keyof typeof settings)[]).some((key) => settings[key] !== initialSettings[key]);
 
   useEffect(() => {
     onDirtyChange?.(isDirty);
@@ -183,10 +192,10 @@ export function MicroLabPoolLaunchForm({
             ? "Forced GPU execution requires the Proxima GPU partition."
             : !Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 32
               ? "Parallel workers (N) must be between 1 and 32."
-              : !Number.isInteger(numCpus) || numCpus < 1 || numCpus > 128
-                ? "CPUs per worker must be between 1 and 128."
-                : !Number.isInteger(memoryGb) || memoryGb < 1 || memoryGb > 1024
-                  ? "RAM per worker must be between 1 and 1024 GB."
+              : !Number.isInteger(numCpus) || numCpus < PCSS_MINIMUM_NUM_CPUS || numCpus > 128
+                ? `CPUs per worker must be between ${PCSS_MINIMUM_NUM_CPUS} and 128.`
+                : !Number.isInteger(memoryGb) || memoryGb < PCSS_MINIMUM_MEMORY_GB || memoryGb > 1024
+                  ? `RAM per worker must be between ${PCSS_MINIMUM_MEMORY_GB} and 1024 GB.`
                   : !validTime(timeLimit)
                     ? "Use HH:MM:SS between 00:00:01 and 168:00:00."
                     : !Number.isFinite(parsedStart) || !Number.isFinite(parsedEnd)
@@ -232,7 +241,40 @@ export function MicroLabPoolLaunchForm({
   const effectiveWorkers = Math.max(1, Math.min(maxWorkers || 1, points || 1));
 
   return (
-    <form aria-busy={pending} className="fm-queue-form fm-ml-pool-form" onSubmit={(e) => void handleSubmit(e)}>
+    <div className="fm-ml-pool-launch-stack">
+      <section aria-label="Study Sweep DAG parallel pool" className="fm-ml-sweep-dag-callout">
+        <div className="fm-ml-sweep-dag-callout__head">
+          <div className="fm-ml-sweep-dag-callout__title">
+            <GitFork aria-hidden="true" size={16} />
+            <strong>Study Sweep DAG (recommended)</strong>
+          </div>
+          <Badge variant="accent">Simulation → Compute Engine</Badge>
+        </div>
+        <p className="fm-ml-hint">
+          Author a Sweep Loop directly in your Study tree, then open{" "}
+          <strong>Simulation → Compute Engine</strong> to preview worker parallelism, run Pilot (#0)
+          sizing, pin a shared mesh once, preserve Pipelined Continuation causality, and stream
+          results into a unified parametric Zarr cube.
+        </p>
+        {onOpenComputeEngine && (
+          <div className="fm-ml-sweep-dag-callout__actions">
+            <Button
+              disabled={pending}
+              onClick={onOpenComputeEngine}
+              size="sm"
+              type="button"
+              variant="primary"
+            >
+              Open Compute Engine
+              <ArrowRight aria-hidden="true" size={14} />
+            </Button>
+          </div>
+        )}
+      </section>
+
+      <details className="fm-ml-legacy-pool-details">
+        <summary>Advanced manual script template (legacy)</summary>
+        <form aria-busy={pending} className="fm-queue-form fm-ml-pool-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
       <fieldset disabled={pending}>
         <div className="fm-ml-line">
           <MicroLabProjectPicker
@@ -346,8 +388,9 @@ export function MicroLabPoolLaunchForm({
           <label className="fm-ml-field">
             CPUs / worker
             <Input
+              aria-invalid={attempted && (!Number.isInteger(numCpus) || numCpus < PCSS_MINIMUM_NUM_CPUS || numCpus > 128) ? "true" : undefined}
               max={128}
-              min={1}
+              min={PCSS_MINIMUM_NUM_CPUS}
               name="num_cpus"
               onChange={(event) => setNumCpus(Number(event.target.value))}
               required
@@ -358,8 +401,9 @@ export function MicroLabPoolLaunchForm({
           <label className="fm-ml-field">
             RAM (GB)
             <Input
+              aria-invalid={attempted && (!Number.isInteger(memoryGb) || memoryGb < PCSS_MINIMUM_MEMORY_GB || memoryGb > 1024) ? "true" : undefined}
               max={1024}
-              min={1}
+              min={PCSS_MINIMUM_MEMORY_GB}
               name="memory_gb"
               onChange={(event) => setMemoryGb(Number(event.target.value))}
               required
@@ -501,7 +545,7 @@ export function MicroLabPoolLaunchForm({
           </div>
         </div>
 
-        {attempted && validationError && <p role="alert">{validationError}</p>}
+        {attempted && validationError && <p id={`${projectPickerId}-validation`} role="alert">{validationError}</p>}
         {poolError && <p role="alert">{poolError}</p>}
       </fieldset>
 
@@ -514,6 +558,8 @@ export function MicroLabPoolLaunchForm({
           <ArrowRight aria-hidden="true" size={15} />
         </Button>
       </footer>
-    </form>
+        </form>
+      </details>
+    </div>
   );
 }

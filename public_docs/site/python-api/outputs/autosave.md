@@ -12,8 +12,7 @@ owner: fullmag-public-docs
 (python-api-outputs-autosave-problem-statement)=
 ## Contract
 
-Use `fm.TableAutosave` for a scalar table and `fm.FieldAutosave` for spatial fields.
-Group the two in `fm.StageAutosave` to choose what a particular stage writes.
+Use `fm.TableAutosave` for scalar columns and `fm.FieldAutosave` for spatial fields. Group them in `fm.StageAutosave` to select what a stage writes.
 
 (python-api-outputs-autosave-governing-equations)=
 ## Governing equations

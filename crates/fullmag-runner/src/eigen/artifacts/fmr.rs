@@ -444,7 +444,10 @@ pub fn build_fmr_peaks_artifact_with_progress(
             "FMR peak extraction requires at least one driven response point",
         ));
     }
-    if source.excitation_kind != "field" {
+    if !matches!(
+        source.excitation_kind,
+        "field" | "uniform_field" | "spatial_rf_profile"
+    ) {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "FMR peak extraction requires a field-driven response source",
@@ -560,38 +563,202 @@ pub fn build_fmr_peaks_artifact(
     )
 }
 
-fn local_quadratic_fit(
+struct ShiftedPeakFit {
+    model: &'static str,
+    fit_range_hz: [f64; 2],
+    coefficients: [f64; 3],
+    peak_frequency_hz: f64,
+    linewidth_hz: Option<f64>,
+    q_factor: Option<f64>,
+    conditioning: f64,
+    residual_l2: f64,
+}
+
+fn solve_3x3_symmetric(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut pivot_row = col;
+        let mut pivot_abs = a[col][col].abs();
+        for row in (col + 1)..3 {
+            let cand = a[row][col].abs();
+            if cand > pivot_abs {
+                pivot_abs = cand;
+                pivot_row = row;
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs <= 1.0e-30 {
+            return None;
+        }
+        if pivot_row != col {
+            a.swap(col, pivot_row);
+            b.swap(col, pivot_row);
+        }
+        let pivot = a[col][col];
+        for row in (col + 1)..3 {
+            let factor = a[row][col] / pivot;
+            for k in col..3 {
+                a[row][k] -= factor * a[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0_f64; 3];
+    for row in (0..3).rev() {
+        let mut sum = b[row];
+        for k in (row + 1)..3 {
+            sum -= a[row][k] * x[k];
+        }
+        let val = sum / a[row][row];
+        if !val.is_finite() {
+            return None;
+        }
+        x[row] = val;
+    }
+    Some(x)
+}
+
+fn shifted_local_quadratic_fit(
     frequencies: [f64; 3],
     amplitudes: [f64; 3],
-) -> Option<([f64; 3], f64, f64)> {
+) -> Option<ShiftedPeakFit> {
     let [x0, x1, x2] = frequencies;
     let [y0, y1, y2] = amplitudes;
-    let denominator = (x0 - x1) * (x0 - x2) * (x1 - x2);
-    if !denominator.is_finite() || denominator.abs() <= f64::EPSILON {
+    let scale = (x1 - x0).abs().max((x2 - x1).abs());
+    if !scale.is_finite() || scale <= f64::EPSILON {
         return None;
     }
-    let a = (y0 * (x1 - x2) + y1 * (x2 - x0) + y2 * (x0 - x1)) / denominator;
-    let b = (y0 * (x2 * x2 - x1 * x1) + y1 * (x0 * x0 - x2 * x2) + y2 * (x1 * x1 - x0 * x0))
-        / denominator;
-    let c = (y0 * x1 * x2 * (x1 - x2) + y1 * x2 * x0 * (x2 - x0) + y2 * x0 * x1 * (x0 - x1))
-        / denominator;
+    let u = [(x0 - x1) / scale, 0.0, (x2 - x1) / scale];
+    let denom = (u[0] - u[1]) * (u[0] - u[2]) * (u[1] - u[2]);
+    if !denom.is_finite() || denom.abs() <= f64::EPSILON {
+        return None;
+    }
+    // Lagrange interpolation in dimensionless shifted coordinate u = (f - f_p) / scale.
+    let a = (y0 * (u[1] - u[2]) + y1 * (u[2] - u[0]) + y2 * (u[0] - u[1])) / denom;
+    let b = (y0 * (u[2] * u[2] - u[1] * u[1])
+        + y1 * (u[0] * u[0] - u[2] * u[2])
+        + y2 * (u[1] * u[1] - u[0] * u[0]))
+        / denom;
+    let c = y1;
     if !a.is_finite() || !b.is_finite() || !c.is_finite() || a >= 0.0 {
         return None;
     }
-    let vertex = -b / (2.0 * a);
+    let u_vertex = -b / (2.0 * a);
+    let vertex = x1 + scale * u_vertex;
     if !vertex.is_finite() || vertex < x0.min(x2) || vertex > x0.max(x2) {
         return None;
     }
-    let residual_l2 = [x0, x1, x2]
+    let residual_l2 = u
         .into_iter()
         .zip([y0, y1, y2])
-        .map(|(x, y)| {
-            let error = a * x * x + b * x + c - y;
-            error * error
+        .map(|(ui, yi)| {
+            let err = a * ui * ui + b * ui + c - yi;
+            err * err
         })
         .sum::<f64>()
         .sqrt();
-    Some(([a, b, c], vertex, residual_l2))
+    Some(ShiftedPeakFit {
+        model: "quadratic_local_peak",
+        fit_range_hz: [x0.min(x2), x0.max(x2)],
+        coefficients: [a, b, c],
+        peak_frequency_hz: vertex,
+        linewidth_hz: None,
+        q_factor: None,
+        conditioning: (u[2] - u[0]).abs().max(f64::MIN_POSITIVE),
+        residual_l2,
+    })
+}
+
+/// Shifted-coordinate weighted Lorentzian amplitude-squared fit:
+///   1 / A(f)^2 = c2 * u^2 + c1 * u + c0,   u = (f - f_p) / scale
+/// weighted by A_k^4 (exact linear least squares for a Lorentzian envelope
+/// A(f) = A_0 / sqrt(1 + ((f - f_0) / (FWHM / 2))^2) without GHz-scale
+/// catastrophic cancellation).
+fn shifted_lorentzian_peak_fit(
+    frequencies: &[f64],
+    amplitudes: &[f64],
+    f_pivot: f64,
+) -> Option<ShiftedPeakFit> {
+    if frequencies.len() < 3 || frequencies.len() != amplitudes.len() {
+        return None;
+    }
+    if amplitudes.iter().any(|&a| !a.is_finite() || a <= 0.0) {
+        return None;
+    }
+    let f_min = frequencies
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let f_max = frequencies
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let scale = (f_pivot - f_min).abs().max((f_max - f_pivot).abs());
+    if !scale.is_finite() || scale <= f64::EPSILON {
+        return None;
+    }
+    let max_amp = amplitudes.iter().copied().fold(0.0_f64, f64::max);
+    if !max_amp.is_finite() || max_amp <= 0.0 {
+        return None;
+    }
+    // Normalize amplitudes by max_amp so weights and normal equations remain O(1).
+    let mut normal = [[0.0_f64; 3]; 3];
+    let mut rhs = [0.0_f64; 3];
+    for (&f, &amp) in frequencies.iter().zip(amplitudes.iter()) {
+        let u = (f - f_pivot) / scale;
+        let a_norm = amp / max_amp;
+        let y_inv_sq = 1.0 / (a_norm * a_norm);
+        let w = a_norm * a_norm * a_norm * a_norm;
+        let basis = [u * u, u, 1.0];
+        for r in 0..3 {
+            rhs[r] += w * basis[r] * y_inv_sq;
+            for c in 0..3 {
+                normal[r][c] += w * basis[r] * basis[c];
+            }
+        }
+    }
+    let [c2, c1, c0] = solve_3x3_symmetric(normal, rhs)?;
+    if !c2.is_finite() || !c1.is_finite() || !c0.is_finite() || c2 <= 0.0 {
+        return None;
+    }
+    let u_vertex = -c1 / (2.0 * c2);
+    let peak_frequency_hz = f_pivot + scale * u_vertex;
+    if !peak_frequency_hz.is_finite() || peak_frequency_hz < f_min || peak_frequency_hz > f_max {
+        return None;
+    }
+    let y_min = c0 - (c1 * c1) / (4.0 * c2);
+    if !y_min.is_finite() || y_min <= 0.0 {
+        return None;
+    }
+    let fwhm_hz = 2.0 * scale * (y_min / c2).sqrt();
+    if !fwhm_hz.is_finite() || fwhm_hz <= 0.0 {
+        return None;
+    }
+    let q_factor = peak_frequency_hz / fwhm_hz;
+    if !q_factor.is_finite() || q_factor <= 0.0 {
+        return None;
+    }
+    let mut residual_sq = 0.0_f64;
+    for (&f, &amp) in frequencies.iter().zip(amplitudes.iter()) {
+        let u = (f - f_pivot) / scale;
+        let y_hat = c2 * u * u + c1 * u + c0;
+        if !y_hat.is_finite() || y_hat <= 0.0 {
+            return None;
+        }
+        let amp_hat = max_amp / y_hat.sqrt();
+        let err = amp_hat - amp;
+        residual_sq += err * err;
+    }
+    let diag_max = normal[0][0].max(normal[1][1]).max(normal[2][2]);
+    let diag_min = normal[0][0].min(normal[1][1]).min(normal[2][2]).max(f64::MIN_POSITIVE);
+    Some(ShiftedPeakFit {
+        model: "lorentzian_local_peak",
+        fit_range_hz: [f_min, f_max],
+        coefficients: [c2, c1, c0],
+        peak_frequency_hz,
+        linewidth_hz: Some(fwhm_hz),
+        q_factor: Some(q_factor),
+        conditioning: diag_max / diag_min,
+        residual_l2: residual_sq.sqrt(),
+    })
 }
 
 pub fn build_resonance_fits_artifact(
@@ -599,6 +766,7 @@ pub fn build_resonance_fits_artifact(
     source: &FieldDrivenResponseSweepArtifact,
 ) -> std::io::Result<ResonanceFitsArtifact> {
     let mut fits = Vec::new();
+    let mut any_lorentzian = false;
     for peak in peaks.peaks.iter().filter(|peak| peak.bracketed) {
         let index = peak.source_frequency_index;
         let Some(left) = source.points.get(index.saturating_sub(1)) else {
@@ -610,31 +778,59 @@ pub fn build_resonance_fits_artifact(
         let Some(right) = source.points.get(index + 1) else {
             continue;
         };
-        let y = [
+        let y3 = [
             response_point_amplitude(left)?,
             response_point_amplitude(center)?,
             response_point_amplitude(right)?,
         ];
-        let x = [left.frequency_hz, center.frequency_hz, right.frequency_hz];
-        let Some((coefficients, fitted_frequency_hz, residual_l2)) = local_quadratic_fit(x, y)
-        else {
+        let x3 = [left.frequency_hz, center.frequency_hz, right.frequency_hz];
+        // Extend to a 5-point window around the peak when immediate outer wings
+        // are strictly positive and monotonically below the inner bracket points.
+        let mut win_x = Vec::with_capacity(5);
+        let mut win_y = Vec::with_capacity(5);
+        if index >= 2 {
+            if let Some(far_left) = source.points.get(index - 2) {
+                let amp_fl = response_point_amplitude(far_left)?;
+                if amp_fl.is_finite() && amp_fl > 0.0 && amp_fl < y3[0] {
+                    win_x.push(far_left.frequency_hz);
+                    win_y.push(amp_fl);
+                }
+            }
+        }
+        win_x.extend_from_slice(&x3);
+        win_y.extend_from_slice(&y3);
+        if let Some(far_right) = source.points.get(index + 2) {
+            let amp_fr = response_point_amplitude(far_right)?;
+            if amp_fr.is_finite() && amp_fr > 0.0 && amp_fr < y3[2] {
+                win_x.push(far_right.frequency_hz);
+                win_y.push(amp_fr);
+            }
+        }
+        let fit = shifted_lorentzian_peak_fit(&win_x, &win_y, center.frequency_hz)
+            .or_else(|| shifted_lorentzian_peak_fit(&x3, &y3, center.frequency_hz))
+            .or_else(|| shifted_local_quadratic_fit(x3, y3));
+        let Some(fit) = fit else {
             continue;
         };
+        if fit.model == "lorentzian_local_peak" {
+            any_lorentzian = true;
+        }
+        let fit_range_hz = fit.fit_range_hz;
         fits.push(ResonanceFitArtifact {
             fit_id: format!("resonance-fit-{index:04}"),
             peak_id: Some(peak.peak_id.clone()),
             source_peak_revision: peaks.revision.clone(),
-            model: "quadratic_local_peak".to_string(),
-            fit_range_hz: [x[0], x[2]],
-            baseline: y[0].min(y[2]),
+            model: fit.model.to_string(),
+            fit_range_hz,
+            baseline: y3[0].min(y3[2]),
             weights: None,
-            peak_frequency_hz: Some(fitted_frequency_hz),
-            linewidth_hz: None,
-            q_factor: None,
-            coefficients: Some(coefficients),
+            peak_frequency_hz: Some(fit.peak_frequency_hz),
+            linewidth_hz: fit.linewidth_hz,
+            q_factor: fit.q_factor,
+            coefficients: Some(fit.coefficients),
             covariance: None,
-            conditioning: Some(1.0 / ((x[0] - x[2]).abs().max(f64::MIN_POSITIVE))),
-            residual_l2: Some(residual_l2),
+            conditioning: Some(fit.conditioning),
+            residual_l2: Some(fit.residual_l2),
             uncertainty: fmr_peak_uncertainty(),
             status: ServerArtifactStatus::Partial,
         });
@@ -670,7 +866,11 @@ pub fn build_resonance_fits_artifact(
         } else {
             Some("covariance_not_estimated".to_string())
         },
-        algorithm: "quadratic_local_peak_without_statistical_covariance".to_string(),
+        algorithm: if any_lorentzian {
+            "shifted_lorentzian_local_peak_without_statistical_covariance".to_string()
+        } else {
+            "shifted_quadratic_local_peak_without_statistical_covariance".to_string()
+        },
         units: server_artifact_units_response(&source.si_units),
         topology: fmr_artifact_topology(),
         requested_execution: execution.clone(),
@@ -706,6 +906,168 @@ pub fn write_fmr_analysis_artifacts(
     write_json_atomic(&fmr_dir.join("peaks.v1.json"), &peaks)?;
     write_json_atomic(&fmr_dir.join("resonance_fits.v1.json"), &fits)?;
     Ok(())
+}
+
+/// Extract and write `fmr/peaks.v1.json` and `fmr/resonance_fits.v1.json` from a completed
+/// or interrupted native C++/coupled `response/magnetic_response_sweep.v1.json` (or `.v2.json`).
+pub fn write_fmr_analysis_artifacts_from_native_sweep_json(
+    base_dir: &Path,
+    requested_point_count: usize,
+    interrupted: bool,
+) -> std::io::Result<bool> {
+    use crate::eigen::response_block_real::{
+        BlockRealSweepReuseProvenance, FieldDrivenResponseSweepPointArtifact,
+        ResponseExcitationProvenanceArtifact, TangentLeakageDiagnosticArtifact,
+    };
+    let v1_path = base_dir.join("response/magnetic_response_sweep.v1.json");
+    let v2_path = base_dir.join("response/magnetic_response_sweep.v2.json");
+    let raw_bytes = if v1_path.is_file() {
+        fs::read(&v1_path)?
+    } else if v2_path.is_file() {
+        fs::read(&v2_path)?
+    } else {
+        return Ok(false);
+    };
+    let root: serde_json::Value = serde_json::from_slice(&raw_bytes)
+        .map_err(|err| Error::new(ErrorKind::InvalidData, format!("invalid native sweep JSON: {err}")))?;
+    let Some(raw_points) = root.get("points").and_then(serde_json::Value::as_array) else {
+        return Ok(false);
+    };
+    if raw_points.is_empty() {
+        return Ok(false);
+    }
+    let excitation_kind_static: &'static str = match root
+        .get("excitation_kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("uniform_field")
+    {
+        "spatial_rf_profile" => "spatial_rf_profile",
+        "field" => "field",
+        "uniform_field" => "uniform_field",
+        _ => return Ok(false),
+    };
+    let mut points = Vec::with_capacity(raw_points.len());
+    for (idx, pt) in raw_points.iter().enumerate() {
+        let frequency_hz = pt
+            .get("frequency_hz")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(f64::NAN);
+        let angular_frequency_rad_per_s = pt
+            .get("angular_frequency_rad_per_s")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(2.0 * std::f64::consts::PI * frequency_hz);
+        let max_amp = pt
+            .get("max_response_amplitude")
+            .and_then(serde_json::Value::as_f64)
+            .or_else(|| {
+                pt.get("response_amplitude")
+                    .and_then(serde_json::Value::as_f64)
+            })
+            .or_else(|| {
+                pt.get("response_amplitude")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .reduce(f64::max)
+                    })
+            })
+            .or_else(|| {
+                pt.get("component_response_amplitude")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .reduce(f64::max)
+                    })
+            });
+        let Some(amp) = max_amp.filter(|v| v.is_finite() && *v >= 0.0) else {
+            return Ok(false);
+        };
+        let phase_rad = pt
+            .get("phase_rad")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let absorbed_power_density = pt
+            .get("absorbed_power_density")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let residual_l2_norm = pt
+            .get("residual_l2_norm")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let relative_residual_l2_norm = pt
+            .get("relative_residual_l2_norm")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        points.push(FieldDrivenResponseSweepPointArtifact {
+            point_id: pt
+                .get("point_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("frequency-point-{idx:04}")),
+            frequency_hz,
+            angular_frequency_rad_per_s,
+            m_complex: Vec::new(),
+            response_amplitude: vec![amp],
+            response_phase: vec![phase_rad],
+            susceptibility_tensor: Vec::new(),
+            absorbed_power_density,
+            residual_l2_norm,
+            relative_residual_l2_norm,
+            tangent_leakage: TangentLeakageDiagnosticArtifact {
+                kind: "tangent_basis",
+                l2_norm: Some(0.0),
+            },
+            excitation_provenance: ResponseExcitationProvenanceArtifact {
+                kind: excitation_kind_static,
+                phase_rad: 0.0,
+            },
+            sweep_reuse: BlockRealSweepReuseProvenance {
+                operator_template_reused: true,
+                warm_start: None,
+            },
+        });
+    }
+    let si_units = BTreeMap::from([
+        ("frequency", "Hz"),
+        ("angular_frequency", "rad/s"),
+        ("response_amplitude", "1"),
+        ("phase", "rad"),
+        ("absorbed_power_density", "W/m^3"),
+    ]);
+    let artifact = FieldDrivenResponseSweepArtifact {
+        schema_version: "magnetic_response_sweep.v1",
+        backend_engine_id: root
+            .get("backend_engine_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("native_fem_mfem")
+            .to_string(),
+        solver_model: root
+            .get("solver_model")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("linearized_llg_tangent")
+            .to_string(),
+        damping_policy: root
+            .get("damping_policy")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("linearized_llg_tangent")
+            .to_string(),
+        lane_classification: root
+            .get("lane_classification")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("production_cpu")
+            .to_string(),
+        matrix_layout: "matrix_free_block_real",
+        excitation_kind: excitation_kind_static,
+        si_units,
+        point_count: points.len(),
+        points,
+    };
+    write_fmr_analysis_artifacts(base_dir, &artifact, requested_point_count, interrupted)?;
+    Ok(true)
 }
 
 pub fn write_response_sweep_artifact(
@@ -1191,7 +1553,7 @@ fn write_response_zarr_array_metadata(
         array_dir.join(".zattrs"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "quantity_id": "dynamic_response",
-            "unit": "A_per_m",
+            "unit": "dimensionless",
             "value_kind": "complex_spatial_vector",
             "component_basis": "global_xyz",
             "axes": ["spatial_sample", "component", "complex"],
@@ -1394,7 +1756,7 @@ fn write_frequency_domain_response_manifest(
             analysis_family: "magnetic_frequency_domain",
             llg_gamma0_si: None,
             llg_alpha: None,
-            phase_convention: "exp_minus_i_omega_t".to_string(),
+            phase_convention: "exp_plus_i_omega_t".to_string(),
             frequency_units: "Hz",
             field_units: "A/m",
             normalization: "unit_l2",
@@ -1505,4 +1867,68 @@ fn write_frequency_domain_response_manifest(
         serde_json::to_vec_pretty(&manifest).unwrap(),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shifted_lorentzian_peak_fit_recovers_exact_ghz_frequency_linewidth_and_q() {
+        let f0 = 10.0e9_f64;
+        let fwhm = 2.0e8_f64;
+        let half_width = 0.5 * fwhm;
+        let peak_amp = 42.5_f64;
+        // Sample asymmetrically around 10 GHz (where unshifted x^2 has ~1e20 conditioning).
+        let freqs = [
+            f0 - 1.4e8,
+            f0 - 0.6e8,
+            f0 + 0.2e8,
+            f0 + 1.0e8,
+            f0 + 1.8e8,
+        ];
+        let amps: Vec<f64> = freqs
+            .iter()
+            .map(|&f| {
+                let delta = (f - f0) / half_width;
+                peak_amp / (1.0 + delta * delta).sqrt()
+            })
+            .collect();
+
+        let fit = shifted_lorentzian_peak_fit(&freqs, &amps, freqs[2])
+            .expect("shifted Lorentzian fit must converge at 10 GHz");
+        assert_eq!(fit.model, "lorentzian_local_peak");
+        assert!(
+            (fit.peak_frequency_hz - f0).abs() / f0 < 1.0e-12,
+            "expected f0={f0}, got {}",
+            fit.peak_frequency_hz
+        );
+        let fitted_fwhm = fit.linewidth_hz.expect("linewidth_hz must be populated");
+        assert!(
+            (fitted_fwhm - fwhm).abs() / fwhm < 1.0e-12,
+            "expected fwhm={fwhm}, got {fitted_fwhm}"
+        );
+        let fitted_q = fit.q_factor.expect("q_factor must be populated");
+        assert!(
+            (fitted_q - f0 / fwhm).abs() / (f0 / fwhm) < 1.0e-12,
+            "expected Q={}, got {fitted_q}",
+            f0 / fwhm
+        );
+        assert!(fit.residual_l2 < 1.0e-10, "residual={}", fit.residual_l2);
+    }
+
+    #[test]
+    fn shifted_local_quadratic_fit_remains_accurate_at_ghz_frequencies() {
+        let f0 = 12.345e9_f64;
+        let df = 1.0e7_f64;
+        let freqs = [f0 - df, f0 + 0.25 * df, f0 + 1.5 * df];
+        let amps = freqs.map(|f| 10.0 - 2.0 * ((f - f0) / df).powi(2));
+        let fit = shifted_local_quadratic_fit(freqs, amps)
+            .expect("shifted quadratic fit must remain well-conditioned at 12 GHz");
+        assert!(
+            (fit.peak_frequency_hz - f0).abs() / f0 < 1.0e-12,
+            "expected f0={f0}, got {}",
+            fit.peak_frequency_hz
+        );
+    }
 }

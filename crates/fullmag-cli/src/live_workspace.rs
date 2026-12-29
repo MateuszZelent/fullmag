@@ -2385,6 +2385,7 @@ mod tests {
 
     fn fem_mesh(generation_id: &str) -> fullmag_runner::FemMeshPayload {
         fullmag_runner::FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "mesh".to_string(),
             mesh_id: "mesh-id".to_string(),
             nodes: vec![[0.0, 0.0, 0.0]],
@@ -2406,6 +2407,7 @@ mod tests {
 
     fn surface_preview_mesh() -> fullmag_runner::FemMeshPayload {
         fullmag_runner::FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "surface-preview".to_string(),
             mesh_id: "surface-preview-id".to_string(),
             nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],

@@ -7,6 +7,7 @@
 #include "cpu/mfem/interactions/anisotropy_uniaxial.hpp"
 
 #include "core/fem_element_quadrature_material.hpp"
+#include "cpu/mfem/interactions/curved_anisotropy.hpp"
 #include "context.hpp"
 #include "fem_common.hpp"
 
@@ -182,6 +183,16 @@ void compute_uniaxial_anisotropy_field(
         return;
     }
 
+#if FULLMAG_HAS_MFEM_STACK
+    if (curved_dg0_anisotropy(ctx)) {
+        const double energy = curved_anisotropy_integral(
+            curved_anisotropy_material(ctx), m_xyz, curved_anisotropy_law(ctx, false),
+            nullptr, &h_ani_xyz);
+        if (anisotropy_energy) *anisotropy_energy = energy;
+        return;
+    }
+#endif
+
     const bool use_axis_field =
         !ctx.anisotropy.uniaxial_axis_x_field.empty() &&
         !ctx.anisotropy.uniaxial_axis_y_field.empty() &&
@@ -295,6 +306,12 @@ double uniaxial_anisotropy_energy_from_material_realization(
         throw std::invalid_argument("sharp uniaxial material realization requires element_dg0 Ms");
     }
 
+#if FULLMAG_HAS_MFEM_STACK
+    if (material.has_mixed_topology()) {
+        const CurvedAnisotropyLaw law{false, ku1_j_per_m3, ku2_j_per_m3, ku2_j_per_m3, {}, axis, {}};
+        return curved_anisotropy_integral(material, m_xyz, law);
+    }
+#endif
     double energy_j = 0.0;
     for (const std::size_t ordinal : material.active_element_ordinals()) {
         const P1TetrahedronMaterialTopology &element = material.element_topology(ordinal);
@@ -341,6 +358,12 @@ double uniaxial_anisotropy_directional_derivative_from_material_realization(
         throw std::invalid_argument("sharp uniaxial material realization requires element_dg0 Ms");
     }
 
+#if FULLMAG_HAS_MFEM_STACK
+    if (material.has_mixed_topology()) {
+        const CurvedAnisotropyLaw law{false, ku1_j_per_m3, ku2_j_per_m3, ku2_j_per_m3, {}, axis, {}};
+        return curved_anisotropy_integral(material, m_xyz, law, &p_xyz);
+    }
+#endif
     double derivative_j = 0.0;
     for (const std::size_t ordinal : material.active_element_ordinals()) {
         const P1TetrahedronMaterialTopology &element = material.element_topology(ordinal);
@@ -382,6 +405,38 @@ relaxation::EnergyDifference uniaxial_anisotropy_energy_difference(
         return result;
     }
     const size_t nodes = current_m_xyz.size() / 3u;
+#if FULLMAG_HAS_MFEM_STACK
+    if (ctx.anisotropy.uniaxial_enabled && curved_dg0_anisotropy(ctx)) {
+        const auto &material = curved_anisotropy_material(ctx);
+        const auto law = curved_anisotropy_law(ctx, false);
+        // dE/dt is cubic on the straight chord. The two-point line rule is
+        // exact and avoids subtracting two extensive anisotropy energies.
+        std::vector<double> step(current_m_xyz.size()), state(step.size());
+        for (std::size_t j = 0; j < step.size(); ++j) step[j] = trial_m_xyz[j] - current_m_xyz[j];
+        long double scale = 0.;
+        for (const double sign : {-1., 1.}) {
+            const double t = .5 + sign / std::sqrt(12.);
+            for (std::size_t j = 0; j < state.size(); ++j)
+                state[j] = std::fma(t, step[j], current_m_xyz[j]);
+            result.delta_joules += .5 * curved_anisotropy_integral(
+                material, state, law, &step, nullptr, &scale);
+        }
+        // Cover input interpolation, the local uniaxial polynomial and
+        // positive Bernstein contraction, then the long-double reduction.
+        const long double points = 2.L*material.active_determinants().size()*
+            curved_anisotropy_points<6>().size();
+        const long double limit = 1024.L*std::numeric_limits<double>::epsilon() +
+            points*std::numeric_limits<long double>::epsilon();
+        result.absolute_term_sum_joules = std::nextafter(
+            static_cast<double>(.5L*scale), std::numeric_limits<double>::infinity());
+        result.roundoff_bound_joules = limit < 1.L
+            ? std::nextafter(static_cast<double>(.5L*scale*limit/(1.L-limit)
+                + points*1024.L*std::numeric_limits<double>::denorm_min()),
+                std::numeric_limits<double>::infinity())
+            : std::numeric_limits<double>::infinity();
+        return result;
+    }
+#endif
     if (!ctx.anisotropy.uniaxial_enabled ||
         ctx.integration_weights.mfem_lumped_mass.size() < nodes) {
         return result;

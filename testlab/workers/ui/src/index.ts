@@ -1,15 +1,18 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -488,6 +491,36 @@ export function selectUiTargetObserverAdapter(options: {
   });
 }
 
+export type UiVideoRecordingMode = "on" | "retain-on-failure" | "off";
+
+export const DEFAULT_UI_VIDEO_SIZE = { width: 960, height: 540 } as const;
+export const DEFAULT_UI_VIDEO_FPS = 8;
+export const DEFAULT_UI_VIDEO_CRF = 38;
+export const DEFAULT_UI_VIDEO_MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+const DEFAULT_UI_VIDEO_COMPRESS_MIN_BYTES = 32 * 1024;
+const DEFAULT_UI_VIDEO_COMPRESS_TIMEOUT_MS = 90_000;
+
+export function resolveUiVideoMode(
+  env: NodeJS.ProcessEnv = process.env,
+): UiVideoRecordingMode {
+  const raw = (env.TESTLAB_UI_VIDEO_MODE ?? "").trim().toLowerCase();
+  if (raw === "off" || raw === "0" || raw === "false") return "off";
+  if (raw === "retain-on-failure") return "retain-on-failure";
+  return "on";
+}
+
+function resolveBoundedIntEnv(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(parsed)));
+}
+
 export function buildPlaywrightConfigSource(options: {
   readonly packageDir: string;
   readonly timeoutMs: number;
@@ -496,8 +529,16 @@ export function buildPlaywrightConfigSource(options: {
   readonly liveReporterPath: string;
   readonly browserBaseUrl: string;
   readonly webglProfile?: WebGlProfile;
+  readonly videoMode?: UiVideoRecordingMode;
+  readonly videoSize?: { readonly width: number; readonly height: number };
 }): string {
   const chromiumArgs = buildWebGlChromiumArgs(options.webglProfile ?? "swiftshader");
+  const videoMode = options.videoMode ?? resolveUiVideoMode();
+  const videoSize = options.videoSize ?? DEFAULT_UI_VIDEO_SIZE;
+  const videoConfig =
+    videoMode === "off"
+      ? `"off"`
+      : `{ mode: ${JSON.stringify(videoMode)}, size: { width: ${Math.max(320, Math.trunc(videoSize.width))}, height: ${Math.max(180, Math.trunc(videoSize.height))} } }`;
   return `
 export default {
   testDir: ${JSON.stringify(options.packageDir)},
@@ -516,6 +557,7 @@ export default {
     headless: true,
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
+    video: ${videoConfig},
     viewport: { width: 1920, height: 1080 },
     launchOptions: {
       args: ${JSON.stringify(chromiumArgs)}
@@ -531,14 +573,272 @@ export default {
 `.trimStart();
 }
 
+export const DEFAULT_FRONTEND_WARMUP_TIMEOUT_MS = 15 * 60 * 1000;
+const UI_CLEANUP_TIMEOUT_MS = 120_000;
+const DEFAULT_FRONTEND_WARMUP_PROGRESS_INTERVAL_MS = 15_000;
+const DEFAULT_FRONTEND_WARMUP_RETRY_DELAY_MS = 2_000;
+
+export interface WarmUpFrontendRouteOptions {
+  readonly routes?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly progressIntervalMs?: number;
+  readonly retryDelayMs?: number;
+  readonly signal?: AbortSignal;
+  readonly onProgress?: (elapsedMs: number, route: string) => void;
+}
+
+export interface WarmUpFrontendRouteResult {
+  readonly route: string;
+  readonly status: number;
+  readonly elapsedMs: number;
+  readonly attempts: number;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("Aborted"));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("Aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function makeWarmupTimeoutError(message: string): Error {
+  return Object.assign(new Error(message), {
+    name: "TimeoutError",
+    code: "FRONTEND_WARMUP_TIMED_OUT",
+    nonRetryable: true,
+  });
+}
+
+function validateWarmupBaseUrl(targetUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    throw Object.assign(new Error(`Nieprawidłowy adres URL frontendu: '${targetUrl}'.`), {
+      nonRetryable: true,
+    });
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+    throw Object.assign(
+      new Error(`Oczekiwano adresu HTTP(S) frontendu bez osadzonych poświadczeń: '${targetUrl}'.`),
+      { nonRetryable: true },
+    );
+  }
+  return targetUrl.replace(/\/+$/, "");
+}
+
+function requestFrontendRouteOnce(
+  baseUrl: string,
+  route: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ status: number }> {
+  const normalizedRoute = route.startsWith("/") ? route : `/${route}`;
+  const url = new URL(`${baseUrl}${normalizedRoute}`);
+  const requestFn = url.protocol === "https:" ? https.request : http.request;
+
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("Frontend warmup aborted."));
+      return;
+    }
+
+    let settled = false;
+    let gotResponse = false;
+    const wallClockMs = Math.max(1, Math.trunc(timeoutMs));
+    let wallTimer: NodeJS.Timeout | undefined;
+    const finish = (err: unknown, value?: { status: number }) => {
+      if (settled) return;
+      settled = true;
+      if (wallTimer) clearTimeout(wallTimer);
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(value!);
+    };
+
+    const req = requestFn(url, {
+      method: "GET",
+      agent: false,
+      headers: {
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        Connection: "close",
+      },
+    });
+
+    const onAbort = () => {
+      const reason = signal?.reason ?? new Error("Frontend warmup aborted.");
+      req.destroy(reason instanceof Error ? reason : new Error(String(reason)));
+      finish(reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const onTimeout = () => {
+      const err = makeWarmupTimeoutError(
+        `Przekroczono czas odpowiedzi dla GET ${normalizedRoute} (${Math.round(wallClockMs / 1000)} s).`,
+      );
+      req.destroy(err);
+      finish(err);
+    };
+    wallTimer = setTimeout(onTimeout, wallClockMs);
+    wallTimer.unref?.();
+    req.setTimeout(wallClockMs, onTimeout);
+
+    req.on("error", (err) => finish(err));
+    req.once("close", () => {
+      if (!gotResponse) {
+        finish(new Error(`Połączenie dla GET ${normalizedRoute} zostało zamknięte bez odpowiedzi.`));
+      }
+    });
+    req.once("response", (res) => {
+      gotResponse = true;
+      const status = res.statusCode ?? 0;
+      res.on("error", (err) => finish(err));
+      res.once("close", () => {
+        if (!res.complete) {
+          finish(new Error(`Połączenie dla GET ${normalizedRoute} zostało przerwane przed końcem odpowiedzi.`));
+        }
+      });
+      res.once("end", () => finish(null, { status }));
+      res.resume();
+    });
+
+    req.end();
+  });
+}
+
+/**
+ * Warms up a Control Room frontend route (default `/workspace`, fallback `/home`) before launching
+ * Playwright so cold Next.js dev webpack compilation completes inside Stage 2 (`readiness`) instead
+ * of tripping Playwright's `page.goto` timeout.
+ */
+export async function warmUpFrontendRoute(
+  targetUrl: string,
+  options: WarmUpFrontendRouteOptions = {},
+): Promise<WarmUpFrontendRouteResult> {
+  const baseUrl = validateWarmupBaseUrl(targetUrl);
+  const routes = options.routes && options.routes.length > 0 ? options.routes : ["/workspace", "/home"];
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs >= 1
+      ? Math.trunc(options.timeoutMs)
+      : DEFAULT_FRONTEND_WARMUP_TIMEOUT_MS;
+  const progressIntervalMs =
+    typeof options.progressIntervalMs === "number" && Number.isFinite(options.progressIntervalMs)
+      ? Math.max(0, Math.trunc(options.progressIntervalMs))
+      : DEFAULT_FRONTEND_WARMUP_PROGRESS_INTERVAL_MS;
+  const retryDelayMs =
+    typeof options.retryDelayMs === "number" && Number.isFinite(options.retryDelayMs)
+      ? Math.max(0, Math.trunc(options.retryDelayMs))
+      : DEFAULT_FRONTEND_WARMUP_RETRY_DELAY_MS;
+
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  let activeRoute = routes[0] ?? "/workspace";
+  let attempts = 0;
+
+  const progressTimer =
+    progressIntervalMs > 0 && options.onProgress
+      ? setInterval(() => {
+          options.onProgress?.(Date.now() - startedAt, activeRoute);
+        }, progressIntervalMs)
+      : null;
+  progressTimer?.unref?.();
+
+  try {
+    let lastError: Error | null = null;
+    for (const route of routes) {
+      activeRoute = route;
+      let serverErrors = 0;
+      for (;;) {
+        options.signal?.throwIfAborted();
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          throw (
+            lastError ??
+            makeWarmupTimeoutError(
+              `Przekroczono czas rozgrzewania frontendu (${Math.round(timeoutMs / 1000)} s) dla ${baseUrl}${route}.`,
+            )
+          );
+        }
+
+        attempts += 1;
+        try {
+          const { status } = await requestFrontendRouteOnce(baseUrl, route, remainingMs, options.signal);
+          if (status >= 200 && status < 400) {
+            return {
+              route,
+              status,
+              elapsedMs: Date.now() - startedAt,
+              attempts,
+            };
+          }
+          if (status === 404) {
+            lastError = new Error(`Frontend ${targetUrl}${route} zwrócił HTTP 404.`);
+            break;
+          }
+          if (status >= 500) {
+            serverErrors += 1;
+            const err = new Error(`Frontend ${targetUrl}${route} zwrócił HTTP ${status}.`);
+            lastError = err;
+            if (serverErrors >= 3 || deadline - Date.now() <= retryDelayMs) {
+              throw Object.assign(err, { nonRetryable: true });
+            }
+            await sleepAbortable(retryDelayMs, options.signal);
+            continue;
+          }
+          throw Object.assign(
+            new Error(`Frontend ${targetUrl}${route} zwrócił nieoczekiwany status HTTP ${status}.`),
+            { nonRetryable: true },
+          );
+        } catch (err) {
+          options.signal?.throwIfAborted();
+          const errorObj = err instanceof Error ? err : new Error(String(err));
+          if ((errorObj as { nonRetryable?: boolean }).nonRetryable) {
+            throw errorObj;
+          }
+          lastError = errorObj;
+          const remainingAfterErr = deadline - Date.now();
+          if (remainingAfterErr <= retryDelayMs) {
+            throw errorObj;
+          }
+          await sleepAbortable(Math.min(retryDelayMs, remainingAfterErr), options.signal);
+        }
+      }
+    }
+    throw (
+      lastError ??
+      new Error(`Frontend pod adresem ${targetUrl} nie odpowiedział na żadną trasę rozgrzewania (${routes.join(", ")}).`)
+    );
+  } finally {
+    if (progressTimer) clearInterval(progressTimer);
+  }
+}
+
 export interface PlaywrightUiExecutorOptions {
   readonly observer?: UiTargetObserverAdapter;
   readonly overrideTargetUrl?: string;
+  readonly playwrightCommandOverride?: {
+    readonly command: string;
+    readonly args: readonly string[];
+  };
 }
 
 export interface CollectedPlaywrightGuardianOutcome {
   readonly traceArtifactPath: string | null;
   readonly traceArtifactSha: string | null;
+  readonly videoArtifactPath: string | null;
   readonly guardianReport: GuardianReport | null;
   readonly guardianSummary: Record<string, unknown> | null;
   readonly visualHygiene: VisualHygieneVerdict;
@@ -734,6 +1034,288 @@ export function buildCompactGuardianSummary(
   };
 }
 
+export interface CompressedVideoResult {
+  readonly filePath: string;
+  readonly compressed: boolean;
+  readonly originalBytes: number;
+  readonly finalBytes: number;
+  readonly durationMs: number;
+  readonly reason?: string;
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function findPlaywrightFfmpegBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  extraRoots: readonly string[] = [],
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const explicit = (env.TESTLAB_FFMPEG_BIN ?? "").trim();
+  if (explicit && isRegularFile(explicit)) {
+    return explicit;
+  }
+
+  const platformRoots: string[] = [];
+  if (platform === "win32") {
+    const localAppData = (env.LOCALAPPDATA ?? "").trim();
+    if (localAppData) {
+      platformRoots.push(path.join(localAppData, "ms-playwright"));
+    }
+    platformRoots.push(path.join(os.homedir(), "AppData", "Local", "ms-playwright"));
+  } else if (platform === "darwin") {
+    platformRoots.push(path.join(os.homedir(), "Library", "Caches", "ms-playwright"));
+  } else {
+    platformRoots.push("/ms-playwright", path.join(os.homedir(), ".cache", "ms-playwright"));
+  }
+
+  const candidateRoots = Array.from(
+    new Set(
+      [...extraRoots, env.PLAYWRIGHT_BROWSERS_PATH, ...platformRoots]
+        .map((p) => (p ?? "").trim())
+        .filter(Boolean),
+    ),
+  );
+  const binNames =
+    platform === "win32"
+      ? ["ffmpeg-win64.exe", "ffmpeg.exe", "ffmpeg"]
+      : platform === "darwin"
+        ? ["ffmpeg-mac", "ffmpeg"]
+        : ["ffmpeg-linux", "ffmpeg"];
+
+  for (const root of candidateRoots) {
+    if (!existsSync(root)) continue;
+    try {
+      const dirs = readdirSync(root, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && e.name.startsWith("ffmpeg-"))
+        .map((e) => e.name)
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      for (const dir of dirs) {
+        for (const binName of binNames) {
+          const full = path.join(root, dir, binName);
+          if (isRegularFile(full)) return full;
+        }
+      }
+    } catch {
+      // Continue scanning fallback roots.
+    }
+  }
+  return null;
+}
+
+export async function compressPlaywrightVideo(options: {
+  readonly inputPath: string;
+  readonly outputPath: string;
+  readonly ffmpegBin?: string | null;
+  readonly fps?: number;
+  readonly crf?: number;
+  readonly timeoutMs?: number;
+  readonly minBytesToCompress?: number;
+  readonly signal?: AbortSignal;
+}): Promise<CompressedVideoResult> {
+  const startedAt = Date.now();
+  const originalBytes = isRegularFile(options.inputPath) ? statSync(options.inputPath).size : 0;
+  const minBytes = options.minBytesToCompress ?? DEFAULT_UI_VIDEO_COMPRESS_MIN_BYTES;
+  if (originalBytes <= 0 || originalBytes < minBytes) {
+    return {
+      filePath: options.inputPath,
+      compressed: false,
+      originalBytes,
+      finalBytes: originalBytes,
+      durationMs: Date.now() - startedAt,
+      reason: "below_threshold",
+    };
+  }
+  if (options.signal?.aborted) {
+    return {
+      filePath: options.inputPath,
+      compressed: false,
+      originalBytes,
+      finalBytes: originalBytes,
+      durationMs: Date.now() - startedAt,
+      reason: "aborted",
+    };
+  }
+
+  const ffmpegBin =
+    options.ffmpegBin !== undefined ? options.ffmpegBin : findPlaywrightFfmpegBinary();
+  if (!ffmpegBin) {
+    return {
+      filePath: options.inputPath,
+      compressed: false,
+      originalBytes,
+      finalBytes: originalBytes,
+      durationMs: Date.now() - startedAt,
+      reason: "ffmpeg_unavailable",
+    };
+  }
+
+  const fps = Math.max(
+    2,
+    Math.min(
+      30,
+      Math.trunc(
+        options.fps ??
+          resolveBoundedIntEnv(process.env.TESTLAB_UI_VIDEO_FPS, DEFAULT_UI_VIDEO_FPS, 2, 30),
+      ),
+    ),
+  );
+  const crf = Math.max(
+    24,
+    Math.min(
+      50,
+      Math.trunc(
+        options.crf ??
+          resolveBoundedIntEnv(process.env.TESTLAB_UI_VIDEO_CRF, DEFAULT_UI_VIDEO_CRF, 24, 50),
+      ),
+    ),
+  );
+  const timeoutMs = Math.max(200, Math.trunc(options.timeoutMs ?? DEFAULT_UI_VIDEO_COMPRESS_TIMEOUT_MS));
+
+  const args = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-i",
+    options.inputPath,
+    "-an",
+    "-r",
+    String(fps),
+    "-c:v",
+    "libvpx-vp9",
+    "-tune-content",
+    "screen",
+    "-crf",
+    String(crf),
+    "-b:v",
+    "0",
+    "-deadline",
+    "good",
+    "-cpu-used",
+    "5",
+    "-row-mt",
+    "1",
+    "-pix_fmt",
+    "yuv420p",
+    "-f",
+    "webm",
+    options.outputPath,
+  ];
+
+  const exitResult = await new Promise<{ ok: boolean; reason?: string }>((resolve) => {
+    let settled = false;
+    let terminatedReason: string | null = null;
+    let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+    let hardEscapeTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const child = spawn(ffmpegBin, args, {
+      stdio: ["ignore", "ignore", "pipe"],
+      detached: process.platform !== "win32",
+    });
+    const stderrChunks: Buffer[] = [];
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrChunks.length < 16) stderrChunks.push(chunk);
+    });
+
+    const cleanupTimers = () => {
+      clearTimeout(timeoutTimer);
+      if (sigkillTimer !== undefined) clearTimeout(sigkillTimer);
+      if (hardEscapeTimer !== undefined) clearTimeout(hardEscapeTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (res: { ok: boolean; reason?: string }) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      resolve(res);
+    };
+
+    const terminateChild = (reason: string) => {
+      if (terminatedReason !== null || settled) return;
+      terminatedReason = reason;
+      killProcessGroup(child.pid, "SIGTERM");
+      // Wait for child close before resolving so outputPath unlink never races an active ffmpeg writer.
+      sigkillTimer = setTimeout(() => {
+        killProcessGroup(child.pid, "SIGKILL");
+      }, 1_500);
+      sigkillTimer.unref();
+      hardEscapeTimer = setTimeout(() => {
+        finish({ ok: false, reason });
+      }, 4_000);
+      hardEscapeTimer.unref();
+    };
+
+    const onAbort = () => terminateChild("aborted");
+    const timeoutTimer = setTimeout(() => terminateChild("timeout"), timeoutMs);
+    timeoutTimer.unref();
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    child.on("error", (err) => finish({ ok: false, reason: err.message }));
+    child.on("close", (code) => {
+      if (terminatedReason !== null) {
+        finish({ ok: false, reason: terminatedReason });
+        return;
+      }
+      if (code === 0) {
+        finish({ ok: true });
+      } else {
+        const stderr = Buffer.concat(stderrChunks).toString("utf8").trim().slice(0, 160);
+        finish({ ok: false, reason: stderr || `exit_${String(code)}` });
+      }
+    });
+  });
+
+  if (exitResult.ok && isRegularFile(options.outputPath)) {
+    const compressedBytes = statSync(options.outputPath).size;
+    if (compressedBytes > 0 && compressedBytes < originalBytes) {
+      return {
+        filePath: options.outputPath,
+        compressed: true,
+        originalBytes,
+        finalBytes: compressedBytes,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+  }
+
+  try {
+    if (existsSync(options.outputPath)) {
+      rmSync(options.outputPath, { force: true });
+    }
+  } catch {
+    // Best-effort cleanup of unused compressed output.
+  }
+
+  return {
+    filePath: options.inputPath,
+    compressed: false,
+    originalBytes,
+    finalBytes: originalBytes,
+    durationMs: Date.now() - startedAt,
+    reason: exitResult.ok ? "not_smaller" : exitResult.reason,
+  };
+}
+
+function formatCompactBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
 export async function collectPlaywrightOutputArtifactsAndGuardianVerdict(options: {
   readonly pwOutputDir: string;
   readonly pwReportPath: string;
@@ -741,13 +1323,28 @@ export async function collectPlaywrightOutputArtifactsAndGuardianVerdict(options
   readonly uploadFile: AttemptExecutionContext["uploadFile"];
   readonly uploadArtifact: AttemptExecutionContext["uploadArtifact"];
   readonly appendLog?: AttemptExecutionContext["appendLog"];
+  readonly ffmpegBin?: string | null;
+  readonly maxVideoUploadBytes?: number;
+  readonly minBytesToCompress?: number;
+  readonly signal?: AbortSignal;
+  readonly skipVideoCompression?: boolean;
 }): Promise<CollectedPlaywrightGuardianOutcome> {
   let traceArtifactPath: string | null = null;
   let traceArtifactSha: string | null = null;
+  let videoArtifactPath: string | null = null;
   const pwFiles = [...walkFiles(options.pwOutputDir)].sort((a, b) => a.localeCompare(b));
   const parsedGuardianReports: GuardianReport[] = [];
   const uploadedGuardianPngNames = new Set<string>();
   let screenshotIdx = 0;
+  let videoIdx = 0;
+  const maxVideoUploadBytes =
+    options.maxVideoUploadBytes ??
+    resolveBoundedIntEnv(
+      process.env.TESTLAB_UI_VIDEO_MAX_BYTES,
+      DEFAULT_UI_VIDEO_MAX_UPLOAD_BYTES,
+      1024 * 1024,
+      128 * 1024 * 1024,
+    );
 
   for (const fullFile of pwFiles) {
     const origBase = path.basename(fullFile);
@@ -760,6 +1357,86 @@ export async function collectPlaywrightOutputArtifactsAndGuardianVerdict(options
       } catch (traceErr) {
         const msg = traceErr instanceof Error ? traceErr.message : String(traceErr);
         options.appendLog?.("execution", `Ostrzeżenie: pominięto upload trace.zip (${msg}).`, "stderr");
+      }
+    } else if (base.endsWith(".webm")) {
+      videoIdx += 1;
+      const targetRelPath = videoIdx === 1 ? "recording.webm" : `recordings/recording-${videoIdx}.webm`;
+      const compressedTempPath = path.join(
+        os.tmpdir(),
+        `fmv-vp9-${process.pid}-${randomUUID()}.webm`,
+      );
+      try {
+        const rawBytes = isRegularFile(fullFile) ? statSync(fullFile).size : 0;
+        const comp: CompressedVideoResult = options.skipVideoCompression
+          ? {
+              filePath: fullFile,
+              compressed: false,
+              originalBytes: rawBytes,
+              finalBytes: rawBytes,
+              durationMs: 0,
+              reason: "skipped_after_abort",
+            }
+          : await compressPlaywrightVideo({
+              inputPath: fullFile,
+              outputPath: compressedTempPath,
+              ffmpegBin: options.ffmpegBin,
+              minBytesToCompress: options.minBytesToCompress,
+              signal: options.signal,
+            });
+        if (comp.finalBytes <= 0) {
+          options.appendLog?.(
+            "execution",
+            `Ostrzeżenie: pominięto puste nagranie wideo (${origBase}).`,
+            "stderr",
+          );
+        } else if (comp.finalBytes > maxVideoUploadBytes) {
+          options.appendLog?.(
+            "execution",
+            `Ostrzeżenie: nagranie ${targetRelPath} przekracza limit ${formatCompactBytes(maxVideoUploadBytes)} (${formatCompactBytes(comp.finalBytes)}); pominięto upload.`,
+            "stderr",
+          );
+        } else {
+          const uploaded = await options.uploadFile(targetRelPath, comp.filePath, "video/webm", "observer");
+          if (!videoArtifactPath) {
+            videoArtifactPath = uploaded.relative_path;
+          }
+          if (comp.compressed) {
+            const savedPct = Math.max(
+              0,
+              Math.round((1 - comp.finalBytes / Math.max(1, comp.originalBytes)) * 100),
+            );
+            options.appendLog?.(
+              "execution",
+              `Nagranie testu zapisano jako ${targetRelPath} (VP9 screen, ${formatCompactBytes(comp.originalBytes)} → ${formatCompactBytes(comp.finalBytes)}, -${savedPct}%, ${(comp.durationMs / 1000).toFixed(1)} s).`,
+              "system",
+            );
+          } else {
+            const reasonNote =
+              comp.reason && comp.reason !== "below_threshold"
+                ? ` — użyto oryginalnego WebM (${comp.reason})`
+                : "";
+            options.appendLog?.(
+              "execution",
+              `Nagranie testu zapisano jako ${targetRelPath} (${formatCompactBytes(comp.finalBytes)}${reasonNote}).`,
+              "system",
+            );
+          }
+        }
+      } catch (videoErr) {
+        const msg = videoErr instanceof Error ? videoErr.message : String(videoErr);
+        options.appendLog?.(
+          "execution",
+          `Ostrzeżenie: pominięto upload nagrania ${targetRelPath} (${msg}).`,
+          "stderr",
+        );
+      } finally {
+        try {
+          if (existsSync(compressedTempPath)) {
+            rmSync(compressedTempPath, { force: true });
+          }
+        } catch {
+          // Best-effort temp cleanup.
+        }
       }
     } else if (base === "guardian-report.json") {
       try {
@@ -836,6 +1513,7 @@ export async function collectPlaywrightOutputArtifactsAndGuardianVerdict(options
   return {
     traceArtifactPath,
     traceArtifactSha,
+    videoArtifactPath,
     guardianReport: mergedReport,
     guardianSummary,
     visualHygiene,
@@ -847,10 +1525,15 @@ export async function collectPlaywrightOutputArtifactsAndGuardianVerdict(options
 export class PlaywrightUiExecutor {
   private readonly explicitObserver?: UiTargetObserverAdapter;
   private readonly overrideTargetUrl?: string;
+  private readonly playwrightCommandOverride?: {
+    readonly command: string;
+    readonly args: readonly string[];
+  };
 
   constructor(options: PlaywrightUiExecutorOptions = {}) {
     this.explicitObserver = options.observer;
     this.overrideTargetUrl = options.overrideTargetUrl;
+    this.playwrightCommandOverride = options.playwrightCommandOverride;
   }
 
   async executeAttempt(ctx: AttemptExecutionContext): Promise<AttemptExecutionResult> {
@@ -921,6 +1604,7 @@ export class PlaywrightUiExecutor {
           attachedNetwork: targetNetwork,
           attachedContainer: targetRunnerContainer,
           stageKey: "execution",
+          timeoutMs: UI_CLEANUP_TIMEOUT_MS,
         });
       } catch (cleanupErr) {
         const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
@@ -937,6 +1621,8 @@ export class PlaywrightUiExecutor {
       Boolean(assignment.target_checkout) ||
       assignment.environment.capabilities.includes("fullmag-checkout-provision");
 
+    let loopbackProxy: LoopbackTargetProxy | null = null;
+    try {
     if (wantsFullmagProvision && !this.overrideTargetUrl) {
       const checkoutId = assignment.target_checkout || "master";
       const provMode =
@@ -1113,6 +1799,72 @@ export class PlaywrightUiExecutor {
       await attemptObserver.beforeScenario(apiTargetUrl);
     }
 
+    const shouldWarmUpFrontend = !this.explicitObserver && targetKey.startsWith("fullmag-");
+    if (shouldWarmUpFrontend) {
+      ctx.appendLog(
+        "readiness",
+        `Rozgrzewanie frontendu Control Room (${targetUrl}/workspace) przed startem Playwright...`,
+        "system",
+      );
+      await ctx.flushLogs();
+      try {
+        const executeWarmup = (warmupSignal: AbortSignal) =>
+          warmUpFrontendRoute(targetUrl, {
+            routes: ["/workspace", "/home"],
+            timeoutMs: DEFAULT_FRONTEND_WARMUP_TIMEOUT_MS,
+            progressIntervalMs: DEFAULT_FRONTEND_WARMUP_PROGRESS_INTERVAL_MS,
+            signal: warmupSignal,
+            onProgress: (elapsedMs, route) => {
+              const sec = Math.max(1, Math.round(elapsedMs / 1000));
+              ctx.appendLog(
+                "readiness",
+                `Trwa kompilacja / rozgrzewanie frontendu Control Room (${route})... (${sec} s)`,
+                "system",
+              );
+              void ctx.flushLogs();
+            },
+          });
+        const warmupResult = ctx.runWithWarmupBudget
+          ? await ctx.runWithWarmupBudget(executeWarmup, DEFAULT_FRONTEND_WARMUP_TIMEOUT_MS)
+          : await executeWarmup(ctx.signal);
+        ctx.appendLog(
+          "readiness",
+          `Frontend Control Room gotowy: GET ${warmupResult.route} → HTTP ${warmupResult.status} (${(warmupResult.elapsedMs / 1000).toFixed(1)} s)`,
+          "system",
+        );
+      } catch (warmupErr) {
+        const detail = warmupErr instanceof Error ? warmupErr.message : String(warmupErr);
+        const isWarmupTimeout =
+          ctx.isTimedOut() ||
+          (warmupErr instanceof Error &&
+            (warmupErr.name === "TimeoutError" ||
+              (warmupErr as { code?: unknown }).code === "FRONTEND_WARMUP_TIMED_OUT"));
+        ctx.appendLog(
+          "readiness",
+          `Niepowodzenie rozgrzewania frontendu Control Room (${targetUrl}): ${detail}`,
+          "stderr",
+        );
+        await cleanupEphemeralIfAllocated();
+        await ctx.updateStage("readiness", ctx.isCancelled() ? "cancelled" : "failed", {
+          summary: detail.slice(0, 240),
+        });
+        await ctx.updateStage("execution", "skipped", {
+          summary: "Pominięto — frontend Control Room nie ukończył rozgrzewania.",
+        });
+        await ctx.flushLogs();
+        return {
+          status: ctx.isCancelled() ? "cancelled" : "failed",
+          verdict: ctx.isCancelled()
+            ? "cancelled"
+            : isWarmupTimeout
+              ? "timed_out"
+              : "infra_error",
+          verifyArtifacts: true,
+          message: `Nie udało się rozgrzać frontendu Control Room (${targetUrl}): ${detail}`,
+        };
+      }
+    }
+
     ctx.appendLog(
       "readiness",
       `Cel gotowy: ${targetUrl} · wykryta wersja oprogramowania: ${effectiveSoftwareVersion}`,
@@ -1190,7 +1942,7 @@ export default class TestLabLiveReporter {
 
     // Start local 127.0.0.1 loopback HTTP+WS proxy when target is a Docker bridge IP so Next.js
     // `allowedDevOrigins` and Chromium Secure Context (`crypto.subtle`, WebGL, HMR, WS) work natively.
-    const loopbackProxy = await startLoopbackTargetProxy(targetUrl);
+    loopbackProxy = await startLoopbackTargetProxy(targetUrl);
     const browserBaseUrl = loopbackProxy ? loopbackProxy.baseUrl : targetUrl;
     if (loopbackProxy) {
       ctx.appendLog(
@@ -1218,16 +1970,25 @@ export default class TestLabLiveReporter {
       `Uruchamianie Playwright Chromium (test=${assignment.scenario_id}, baseURL=${targetUrl}, zakres=${assignment.ui_scope})...`,
       "system",
     );
-    await ctx.emitEvent({
-      event_type: "ui.playwright_started",
-      message: `Uruchomiono Playwright Chromium dla ${assignment.version_id} przeciwko ${targetUrl} (zakres=${assignment.ui_scope}).`,
-      payload: {
-        target_url: targetUrl,
-        ui_scope: assignment.ui_scope,
-        session_id: sessionId,
-        target_software_version: effectiveSoftwareVersion,
-      },
-    });
+    try {
+      await ctx.emitEvent({
+        event_type: "ui.playwright_started",
+        message: `Uruchomiono Playwright Chromium dla ${assignment.version_id} przeciwko ${targetUrl} (zakres=${assignment.ui_scope}).`,
+        payload: {
+          target_url: targetUrl,
+          ui_scope: assignment.ui_scope,
+          session_id: sessionId,
+          target_software_version: effectiveSoftwareVersion,
+        },
+      });
+    } catch (evtErr) {
+      const detail = evtErr instanceof Error ? evtErr.message : String(evtErr);
+      ctx.appendLog(
+        "execution",
+        `[WARN] Nie udało się wysłać zdarzenia ui.playwright_started (kontynuuję test): ${detail}`,
+        "system",
+      );
+    }
 
     // Stripped environment: never expose TESTLAB_WORKER_TOKEN or portal credentials to spec code.
     const childEnv: NodeJS.ProcessEnv = {
@@ -1245,6 +2006,7 @@ export default class TestLabLiveReporter {
       TESTLAB_TARGET_OBSERVER_URL: apiTargetUrl,
       TESTLAB_WEBGL_PROFILE: webglProfile,
       TESTLAB_ASSERTION_TIMEOUT_MS: String(Math.min(15_000, assignment.timeout_s * 500)),
+      TESTLAB_SCENARIO_TIMEOUT_MS: String(assignment.timeout_s * 1000),
       ...(assignment.allocated_gpu?.model
         ? { TESTLAB_ALLOCATED_GPU_MODEL: assignment.allocated_gpu.model }
         : {}),
@@ -1338,9 +2100,16 @@ export default class TestLabLiveReporter {
     let exitCode: number | null = null;
     try {
       exitCode = await new Promise<number | null>((resolve, reject) => {
+        const spawnCmd = this.playwrightCommandOverride?.command ?? process.execPath;
+        const spawnArgs = this.playwrightCommandOverride?.args ?? [
+          playwrightCli,
+          "test",
+          "--config",
+          pwConfigPath,
+        ];
         const child = spawn(
-          process.execPath,
-          [playwrightCli, "test", "--config", pwConfigPath],
+          spawnCmd,
+          [...spawnArgs],
           {
             cwd: ctx.workDir,
             env: childEnv,
@@ -1397,10 +2166,13 @@ export default class TestLabLiveReporter {
       drainLiveActions();
       pollLiveFrame();
       if (loopbackProxy) {
-        await loopbackProxy.close().catch(() => {});
+        const proxyToClose = loopbackProxy;
+        loopbackProxy = null;
+        await proxyToClose.close().catch(() => {});
       }
-      // ALWAYS remove the Fullmag isolated test directory on disk, regardless of pass/fail/abort.
-      await cleanupEphemeralIfAllocated();
+      // Defer cleanupEphemeralIfAllocated() until after interface_and_solver
+      // calls attemptObserver.resolveSolverExecutionLink() against the slot
+      // backend; the outer finally block guarantees cleanup on every exit path.
       await ctx.flushLogs();
     }
 
@@ -1429,7 +2201,7 @@ export default class TestLabLiveReporter {
       await ctx.uploadFile("playwright-report.json", pwReportPath, "application/json; charset=utf-8", "observer");
     }
 
-    // Collect trace.zip, GuardianSuite reports/heatmaps, and failure screenshots produced by Playwright
+    // Collect trace.zip, compressed recording.webm, GuardianSuite reports/heatmaps, and failure screenshots
     const collectedGuardian = await collectPlaywrightOutputArtifactsAndGuardianVerdict({
       pwOutputDir,
       pwReportPath,
@@ -1437,10 +2209,13 @@ export default class TestLabLiveReporter {
       uploadFile: ctx.uploadFile,
       uploadArtifact: ctx.uploadArtifact,
       appendLog: ctx.appendLog,
+      signal: ctx.signal,
+      skipVideoCompression: ctx.isCancelled() || ctx.isTimedOut(),
     });
     const {
       traceArtifactPath,
       traceArtifactSha,
+      videoArtifactPath,
       guardianSummary,
       visualHygiene,
       functionalVerdict,
@@ -1488,7 +2263,7 @@ export default class TestLabLiveReporter {
     let fdmGpuReceipt: FdmGpuExecutionReceiptV2 | null = null;
     let telemetrySummary: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null = null;
 
-    if (assignment.ui_scope === "interface_and_solver") {
+    if (assignment.ui_scope === "interface_and_solver" && !ctx.isCancelled() && !ctx.isTimedOut()) {
       const linked = await attemptObserver.resolveSolverExecutionLink(assignment, sessionId);
       targetExecutionId = linked.targetExecutionId;
       solverCompleted = linked.status === "completed" && Boolean(targetExecutionId);
@@ -1524,33 +2299,55 @@ export default class TestLabLiveReporter {
       telemetrySummary = linked.telemetrySummary;
     }
 
-    await ctx.emitEvent({
-      level: exitCode === 0 ? "info" : "warn",
-      event_type: "ui.playwright_finished",
-      message: `Zakończono Playwright Chromium (exit=${String(exitCode)}, zaobserwowanych asercji=${evidence.length}, trace=${traceArtifactPath ? "tak" : "nie"}, target_execution_id=${targetExecutionId ?? "brak"}).`,
-      payload: {
-        exit_code: exitCode,
-        observed_assertions: evidence.map((e) => ({ id: e.assertion_id, passed: e.passed })),
-        trace_artifact: traceArtifactPath,
-        target_execution_id: targetExecutionId,
-      },
-    });
+    // Release ephemeral test directory and detach slot network now that observer queries are done.
+    await cleanupEphemeralIfAllocated();
+
+    try {
+      await ctx.emitEvent({
+        level: exitCode === 0 ? "info" : "warn",
+        event_type: "ui.playwright_finished",
+        message: `Zakończono Playwright Chromium (exit=${String(exitCode)}, zaobserwowanych asercji=${evidence.length}, trace=${traceArtifactPath ? "tak" : "nie"}, wideo=${videoArtifactPath ? "tak" : "nie"}, target_execution_id=${targetExecutionId ?? "brak"}).`,
+        payload: {
+          exit_code: exitCode,
+          observed_assertions: evidence.map((e) => ({ id: e.assertion_id, passed: e.passed })),
+          trace_artifact: traceArtifactPath,
+          video_artifact: videoArtifactPath,
+          target_execution_id: targetExecutionId,
+        },
+      });
+    } catch (evtErr) {
+      const detail = evtErr instanceof Error ? evtErr.message : String(evtErr);
+      ctx.appendLog(
+        "execution",
+        `[WARN] Nie udało się wysłać zdarzenia ui.playwright_finished (kontynuuję raportowanie wyniku): ${detail}`,
+        "system",
+      );
+    }
 
     const ok = exitCode === 0;
     const executionSucceeded = ok || onlyGuardianSoftCheckFailed;
-    await ctx.updateStage(
-      "execution",
-      ctx.isCancelled() ? "cancelled" : executionSucceeded ? "completed" : "failed",
-      {
-        summary: ctx.isCancelled()
-          ? "Anulowano przez operatora"
-          : ok
-            ? `Playwright zakończony sukcesem (${evidence.length} zaobserwowanych asercji, visual_hygiene=${visualHygiene})`
-            : onlyGuardianSoftCheckFailed
-              ? `Kroki funkcjonalne UI ukończone; GuardianSuite zgłosił naruszenia wizualne (visual_hygiene=${visualHygiene})`
-              : `Playwright zakończony błędem (exit=${String(exitCode)})`,
-      },
-    );
+    try {
+      await ctx.updateStage(
+        "execution",
+        ctx.isCancelled() ? "cancelled" : executionSucceeded ? "completed" : "failed",
+        {
+          summary: ctx.isCancelled()
+            ? "Anulowano przez operatora"
+            : ok
+              ? `Playwright zakończony sukcesem (${evidence.length} zaobserwowanych asercji, visual_hygiene=${visualHygiene})`
+              : onlyGuardianSoftCheckFailed
+                ? `Kroki funkcjonalne UI ukończone; GuardianSuite zgłosił naruszenia wizualne (visual_hygiene=${visualHygiene})`
+                : `Playwright zakończony błędem (exit=${String(exitCode)})`,
+        },
+      );
+    } catch (stageErr) {
+      const detail = stageErr instanceof Error ? stageErr.message : String(stageErr);
+      ctx.appendLog(
+        "execution",
+        `[WARN] Nie udało się zaktualizować końcowego statusu etapu execution (kontynuuję finalizację próby): ${detail}`,
+        "system",
+      );
+    }
 
     if (ctx.isCancelled()) {
       return {
@@ -1614,6 +2411,14 @@ export default class TestLabLiveReporter {
           ? `Test funkcjonalny UI ukończony, lecz GuardianSuite zgłosił defekty wizualne (visual_hygiene=${visualHygiene}).`
           : `Test Playwright zakończył się błędem (kod wyjścia ${String(exitCode)}).`,
     };
+    } finally {
+      if (loopbackProxy) {
+        const proxyToClose = loopbackProxy;
+        loopbackProxy = null;
+        await proxyToClose.close().catch(() => {});
+      }
+      await cleanupEphemeralIfAllocated();
+    }
   }
 }
 

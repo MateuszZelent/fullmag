@@ -46,6 +46,7 @@ import type {
 } from "../../panels/StudyExecutionProfileModel";
 import {
   type StudyGlobalDraft,
+  hasNonlinearFemMeshOrder,
   validateAdaptiveWorkflow,
 } from "../../panels/StudyGlobalAuthoringModel";
 import { rawStudyStages } from "../../panels/studyInspectorShared";
@@ -75,6 +76,8 @@ import {
 } from "./StudyExecutionProfileCard";
 import {
   applyStudyExecutionDraftToGlobal,
+  buildExecutionDeviceRows,
+  buildFemGeometryNotices,
   buildHydratedStudyExecutionBaseline,
   buildStudyDefaultSolverSection,
   buildStudyExecutionRunsBatchesSection,
@@ -246,11 +249,12 @@ function ConnectedStudyExecutionInspectorPanel({
       stageDrafts={stageDrafts}
       onApplyFdmGrid={handleApplyFdmGrid}
       onApplyProfile={commitExecutionProfile}
-      onCommitExecution={(draft) =>
+      onCommitExecution={(draft, appliedBaseline) =>
         applyStudyExecutionDraftToGlobal(
           draft,
           sessionDiscretization,
           commitGlobalDraft,
+          appliedBaseline,
         )
       }
       onReleaseSessionGpu={handleReleaseSessionGpu}
@@ -290,7 +294,7 @@ function StudyExecutionInspectorPanelView({
   lastAuthoringError?: string | null;
   onApplyFdmGrid?: () => Promise<void>;
   onApplyProfile?: (assignment: StudyExecutionProfileAssignment) => Promise<boolean>;
-  onCommitExecution?: (draft: StudyExecutionDraft) => Promise<boolean>;
+  onCommitExecution?: (draft: StudyExecutionDraft, baseline: StudyExecutionDraft) => Promise<boolean>;
   onReleaseSessionGpu?: () => Promise<void>;
   onReserveSessionGpu?: (draft: GpuSelectionDraft) => Promise<void>;
   sceneData?: SceneResource | null;
@@ -311,6 +315,7 @@ function StudyExecutionInspectorPanelView({
 
   const requestedBackendHint =
     globalDraftForPreview?.requestedBackend?.trim().toLowerCase() ?? null;
+  const incompatibleMeshOrder = useMemo(() => hasNonlinearFemMeshOrder(sceneData), [sceneData]);
 
   const formatDiscretizationFact = useCallback(
     (draft: StudyExecutionDraft): string => {
@@ -346,6 +351,12 @@ function StudyExecutionInspectorPanelView({
           const resolved = resolveEffectiveDeviceDisplay(draft);
           if (resolved.blockedGpu) {
             return { tone: "err", label: "GPU unavailable" };
+          }
+          if (draft.femMagnetizationOrder === "2") {
+            return { tone: "info", label: "P2 requested" };
+          }
+          if (draft.femGeometryOrder === "quadratic" && resolveLockedSessionDiscretization(draft) === "fem") {
+            return { tone: "info", label: "Quadratic geometry requested" };
           }
           if (draft.requestedDevice === "auto") {
             return { tone: "info", label: "Auto-resolved" };
@@ -386,7 +397,7 @@ function StudyExecutionInspectorPanelView({
         { id: "physics", label: "Global Physics & Solver" },
       ],
       notices: (draft): readonly InspectorNotice<StudyExecutionDraft>[] => {
-        const list: InspectorNotice<StudyExecutionDraft>[] = [];
+        const list = buildFemGeometryNotices(draft, baseline.femGeometryOrder, incompatibleMeshOrder);
         if (lastAuthoringError) {
           list.push({
             id: "exec-authoring-err",
@@ -516,31 +527,11 @@ function StudyExecutionInspectorPanelView({
               hint: "Assigned by the session simulation mode",
               format: (d) => `${formatDiscretizationFact(d)} (Session)`,
             },
-            {
-              key: "requestedDevice",
-              label: "Device",
-              type: "segmented",
-              structural: true,
-              disabledReason: (d) =>
-                d.executionProfileBound
-                  ? "Managed by bound execution profile."
-                  : null,
-              validate: (val, d) =>
-                val === "gpu" && !d.cudaAvailable
-                  ? "No CUDA GPU detected; explicit GPU never falls back to CPU."
-                  : null,
-              options: [
-                { value: "auto", label: "Auto" },
-                { value: "gpu", label: "GPU (CUDA)" },
-                { value: "cpu", label: "CPU" },
-              ],
-            },
-            {
-              label: "Resolved device",
-              type: "readonly",
-              showWhen: (d) => d.requestedDevice === "auto" || d.requestedDevice === "gpu",
-              format: (d) => resolveEffectiveDeviceDisplay(d).readoutValue,
-            },
+            ...buildExecutionDeviceRows({
+              incompatibleMeshOrder,
+              requestedBackendHint,
+              hasAuthoredOrder: globalDraftForPreview?.femMagnetizationOrder !== undefined,
+            }),
             {
               type: "custom",
               wide: true,
@@ -902,9 +893,9 @@ function StudyExecutionInspectorPanelView({
         mode: "staged",
         lockReason: (draft) =>
           draft.parallelMode === "adaptive" ? adaptiveWorkflowError : null,
-        onApply: async (draft) => {
+        onApply: async (draft, appliedBaseline) => {
           if (onCommitExecution) {
-            return onCommitExecution(draft);
+            return onCommitExecution(draft, appliedBaseline);
           }
           return true;
         },
@@ -914,6 +905,7 @@ function StudyExecutionInspectorPanelView({
       activeGpuReservation,
       adaptiveWorkflowError,
       baseline.executionProfileBound,
+      baseline.femGeometryOrder,
       baseline.sessionDiscretization,
       canSubscribeResources,
       currentSessionId,
@@ -923,12 +915,14 @@ function StudyExecutionInspectorPanelView({
       gpuInventoryLoading,
       gpuReservationBusy,
       gpuReservationError,
+      incompatibleMeshOrder,
       lastAuthoringError,
       onApplyFdmGrid,
       onApplyProfile,
       onCommitExecution,
       onReleaseSessionGpu,
       onReserveSessionGpu,
+      requestedBackendHint,
       sceneData,
       stageDrafts,
       testSnapshot,

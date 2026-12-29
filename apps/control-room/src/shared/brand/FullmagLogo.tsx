@@ -1,104 +1,256 @@
 "use client";
 
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+
 import { cn } from "@/shared/utils/className";
-import React, { useState } from "react";
-import { createPortal } from "react-dom";
-import { FullmagLogoVector } from "./FullmagLogoVector";
+import type { BrandLogoTheme } from "./fullmagLogoGeometry";
+import { FullmagLogoShowcase } from "./FullmagLogoShowcase";
+import { FullmagLogoVector, type BrandLogoVariant } from "./FullmagLogoVector";
 
 /* ────────────────────────────────────────────────────────────
-   FullmagLogo — High-Fidelity Infinity Loop Vector Mark
-   
-   Using the highly optimized, auto-traced SVG wrapped as a TSX component
-   to allow for future animations and raw DOM access.
+   FullmagLogo — Theme-Adaptive Pure-Vector Mark + Native <dialog> 3D Showcase
+   Uses native <dialog closedby="any"> + showModal() with Modern Web Guidance
+   light-dismiss and top-layer exit animation fallbacks.
    ────────────────────────────────────────────────────────── */
 
-interface FullmagLogoProps {
-  size?: number;
-  animate?: boolean;
-  spin?: boolean;
-  className?: string;
+let cachedDisplayTransitionSupport: boolean | undefined;
+
+function canTransitionDisplay(): boolean {
+  if (cachedDisplayTransitionSupport !== undefined) return cachedDisplayTransitionSupport;
+  if (
+    typeof window === "undefined" ||
+    !window.CSS?.supports?.("transition-behavior", "allow-discrete") ||
+    !document.body
+  ) {
+    return false;
+  }
+  const probe = document.createElement("div");
+  probe.style.cssText = "transition: display 1s allow-discrete !important; display: block;";
+  document.body.appendChild(probe);
+  const before = window.getComputedStyle(probe).display;
+  probe.style.display = "none";
+  cachedDisplayTransitionSupport =
+    before === "block" && window.getComputedStyle(probe).display === "block";
+  probe.remove();
+  return cachedDisplayTransitionSupport;
 }
 
-function FullmagLogo({
+function supportsTopLayerExit(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean(window.CSS?.supports?.("overlay", "auto")) &&
+    canTransitionDisplay()
+  );
+}
+
+function readDocumentTheme(): BrandLogoTheme {
+  if (typeof document === "undefined") return "dark";
+  const attr = document.documentElement.dataset.theme;
+  if (attr === "light" || attr === "dark") return attr;
+  if (typeof window !== "undefined" && window.matchMedia) {
+    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  }
+  return "dark";
+}
+
+function useResolvedBrandTheme(): BrandLogoTheme {
+  const [theme, setTheme] = useState<BrandLogoTheme>("dark");
+
+  useEffect(() => {
+    const sync = () => setTheme(readDocumentTheme());
+    sync();
+
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const handleMedia = () => sync();
+    mq?.addEventListener("change", handleMedia);
+
+    return () => {
+      observer.disconnect();
+      mq?.removeEventListener("change", handleMedia);
+    };
+  }, []);
+
+  return theme;
+}
+
+interface FullmagLogoProps {
+  readonly size?: number;
+  readonly animate?: boolean;
+  readonly spin?: boolean;
+  readonly variant?: BrandLogoVariant;
+  readonly className?: string;
+}
+
+export function FullmagLogo({
   size = 64,
   animate: _animate = false,
   spin = false,
+  variant,
   className,
 }: FullmagLogoProps) {
   void _animate;
-  const [zoomed, setZoomed] = useState(false);
-  const mounted = typeof document !== "undefined";
-  const openZoom = () => setZoomed(true);
-  const closeZoom = () => setZoomed(false);
+  const theme = useResolvedBrandTheme();
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
+
+  const closeDialog = useCallback(async () => {
+    const dialog = dialogRef.current;
+    if (!dialog || !dialog.open) return;
+
+    if (!supportsTopLayerExit()) {
+      dialog.setAttribute("data-closing", "");
+      const animations = dialog.getAnimations?.({ subtree: true }) ?? [];
+      if (animations.length > 0) {
+        await Promise.race([
+          Promise.allSettled(animations.map((animation) => animation.finished)),
+          new Promise((resolve) => window.setTimeout(resolve, 600)),
+        ]);
+      }
+      if (!dialog.hasAttribute("data-closing")) return;
+      dialog.removeAttribute("data-closing");
+    }
+
+    dialog.close();
+  }, []);
+
+  const openDialog = useCallback(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    dialog.removeAttribute("data-closing");
+    setDialogOpen(true);
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+  }, []);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const handleCancel = (event: Event) => {
+      event.preventDefault();
+      void closeDialog();
+    };
+    const handleClose = () => {
+      dialog.returnValue = "";
+      setDialogOpen(false);
+    };
+
+    dialog.addEventListener("cancel", handleCancel);
+    dialog.addEventListener("close", handleClose);
+
+    // Progressive enhancement fallback for browsers without native <dialog closedby="any">
+    const needsOutsideFallback =
+      typeof HTMLDialogElement !== "undefined" && !("closedBy" in HTMLDialogElement.prototype);
+    const isOutside = (event: PointerEvent) => {
+      const rect = dialog.getBoundingClientRect();
+      return (
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom
+      );
+    };
+    let pressedOutside = false;
+    const onPointerDown = (event: PointerEvent) => {
+      pressedOutside = isOutside(event);
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      if (pressedOutside && isOutside(event)) {
+        void closeDialog();
+      }
+      pressedOutside = false;
+    };
+    if (needsOutsideFallback) {
+      dialog.addEventListener("pointerdown", onPointerDown);
+      dialog.addEventListener("pointerup", onPointerUp);
+    }
+
+    return () => {
+      dialog.removeEventListener("cancel", handleCancel);
+      dialog.removeEventListener("close", handleClose);
+      if (needsOutsideFallback) {
+        dialog.removeEventListener("pointerdown", onPointerDown);
+        dialog.removeEventListener("pointerup", onPointerUp);
+      }
+    };
+  }, [closeDialog]);
+
+  const resolvedVariant: BrandLogoVariant = variant ?? (size <= 20 ? "compact" : "mark");
 
   return (
     <>
-      {/* ── Standard UI Render ── */}
-      <FullmagLogoVector
-        width={size}
-        height={size} // The SVG viewbox is 626x635, roughly 1:1 aspect ratio
-        className={cn(
-          "select-none cursor-pointer transition-opacity hover:opacity-80",
-          spin && "animate-[spin_4s_linear_infinite]",
-          className
-        )}
-        aria-label="Open Fullmag logo preview"
-        role="button"
-        tabIndex={0}
-        onClick={openZoom}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            openZoom();
-          }
-        }}
-      />
+      <button
+        type="button"
+        className={cn("fm-brand-trigger", className)}
+        style={{ width: size, height: size }}
+        aria-label="Open Fullmag 3D vector logo preview"
+        onClick={openDialog}
+      >
+        <FullmagLogoVector
+          theme={theme}
+          variant={resolvedVariant}
+          width={size}
+          height={size}
+          aria-hidden="true"
+          className={cn(
+            "select-none w-full h-full",
+            spin && "animate-[spin_4s_linear_infinite]",
+          )}
+        />
+      </button>
 
-      {/* ── Zoom Modal Render ── */}
-      {zoomed && mounted && createPortal(
-        <div
-          className="fixed inset-0 z-[99999] p-4 sm:p-8 flex items-center justify-center bg-background/90 backdrop-blur-xl cursor-zoom-out transition-opacity animate-in fade-in duration-200"
-          aria-label="Close Fullmag logo preview"
-          role="button"
-          tabIndex={0}
-          onClick={(event) => {
-            if (event.target === event.currentTarget) closeZoom();
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Escape" || event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              closeZoom();
-            }
-          }}
-        >
-          <div
-            className="relative flex items-center justify-center w-full h-full max-w-[90vw] max-h-[90vh] sm:max-w-[70vw] sm:max-h-[70vh] p-8 sm:p-16 rounded-3xl bg-black/20 shadow-2xl transition-transform animate-in zoom-in-95 duration-300 cursor-default"
-          >
-            <div className="absolute inset-0 bg-primary/10 rounded-3xl blur-3xl pointer-events-none" />
-            <FullmagLogoVector
-              className="w-full h-full object-contain drop-shadow-[0_0_80px_rgba(203,166,247,0.3)] relative z-10 pointer-events-none"
-            />
+      <dialog
+        ref={dialogRef}
+        className="fm-brand-dialog"
+        aria-labelledby={titleId}
+        {...({ closedby: "any" } as React.DialogHTMLAttributes<HTMLDialogElement>)}
+      >
+        <header className="fm-brand-dialog__header">
+          <div>
+            <h1 id={titleId} className="fm-brand-dialog__title">
+              FullMag — Hybrid FDM &amp; Delaunay FEM Vector Identity
+            </h1>
+            <p className="fm-brand-dialog__subtitle">
+              Watertight 148 FDM quads ↔ 116 3D Delaunay FEM tetrahedra · 6-layer CAD inspection
+            </p>
           </div>
-        </div>,
-        document.body
-      )}
+          <button
+            type="button"
+            className="fm-brand-dialog__close"
+            onClick={() => void closeDialog()}
+          >
+            Close
+          </button>
+        </header>
+        <div className="fm-brand-dialog__body">
+          {dialogOpen && <FullmagLogoShowcase initialTheme={theme} />}
+        </div>
+      </dialog>
     </>
   );
 }
 
 /* ────────────────────────────────────────────────────────────
-   Compact Mark Variant (for badges/icons without the text mark)
+   Compact Static Mark Variant (AppMenuBar / Header Brand Slot)
    ────────────────────────────────────────────────────────── */
 export function FullmagMark({
   size = 32,
   className,
-}: { size?: number; className?: string }) {
+}: {
+  readonly size?: number;
+  readonly className?: string;
+}) {
   return (
-    <div
-      className={cn("inline-flex items-center justify-center filter drop-shadow-md", className)}
-      style={{ width: size, height: size }}
-    >
-      <FullmagLogo size={size * 1.5} className="!w-full !h-full" />
+    <div className={cn("fm-brand-mark", className)} style={{ width: size, height: size }}>
+      <FullmagLogo size={size} className="!w-full !h-full" />
     </div>
   );
 }

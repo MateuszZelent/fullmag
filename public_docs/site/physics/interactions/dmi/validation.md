@@ -32,10 +32,14 @@ w_{\mathrm i}=D\left[m_n\nabla\cdot\mathbf m-\mathbf m\cdot\nabla m_n\right],
 m_n=\mathbf m\cdot\hat{\mathbf n}.
 ```
 
+For the fixed interface normal, $m_n$ is the magnetization component along that normal. The density changes sign when the chirality or $D$ is reversed.
+
 ```{math}
 :label: eq-dmi-validation-bulk-energy
 w_{\mathrm b}=D\,\mathbf m\cdot(\nabla\times\mathbf m).
 ```
+
+The bulk density measures the component of the magnetization along its curl. Tests must use the same sign convention as the bulk DMI model.
 
 ```{figure} /_static/diagrams/dmi-three-variants-chirality.svg
 :alt: Three-panel DMI comparison across interfacial DMI, isotropic bulk DMI, and rotated interfacial DMI, summarizing the chiral textures, signs, and planner gates validated across Fullmag lanes.
@@ -43,6 +47,8 @@ w_{\mathrm b}=D\,\mathbf m\cdot(\nabla\times\mathbf m).
 :name: fig-dmi-validation-variants-overview
 :figclass: fm-physics-figure
 
+The figure's bulk-DMI label records the earlier all-axis periodic FDM restriction.
+The current open-face single-grid FP64 scope is described on {doc}`bulk`.
 Overview of Fullmag's three DMI variants and their target chiral textures—1D Néel cycloid and 2D Néel skyrmion (a), 1D Bloch helix and 2D Bloch skyrmion (b), and Göbel 2019 in-plane bimeron (c)—used to structure sign-reversal, derivative, and benchmark validation gates (Rohart & Thiaville 2013; Cortés-Ortuño et al. 2018; Göbel et al. 2019).
 ```
 
@@ -72,11 +78,7 @@ without executed-device identity remain capability evidence, not GPU qualificati
 (dmi-validation-python-api)=
 ## Python API test request
 
-The following complete stage-first scenario is the executable authoring fixture for the
-interfacial-DMI zero-field test. A uniform state makes every spatial derivative vanish; the saved
-`H_dmi` field and `e_dmi` scalar must therefore be zero to the tolerance declared by the validation
-artifact. This Python example defines the request but does not itself promote a backend lane to
-qualified status.
+This stage-first example requests an interfacial-DMI calculation from a uniform state. The continuum volume derivatives vanish in the interior. The FDM implementation also applies a chiral correction at open faces, so the example does not establish a zero field there. To test a zero field throughout the grid, use a periodic configuration and check the recorded boundary policy. The Python example alone does not qualify a solver lane.
 
 ```python
 # %% Imports and units
@@ -246,12 +248,14 @@ The key analytic checks for interfacial DMI:
 Bulk DMI tests follow the same structure with the appropriate energy density
 $w_{\mathrm b} = D\,\mathbf{m}\cdot(\nabla\times\mathbf{m})$:
 
-1. **Uniform $\mathbf{m}$**: zero field and energy.
+1. **Uniform $\mathbf{m}$**: zero curl and energy. The field vanishes on a periodic grid;
+   open faces retain the exchange-coupled DMI correction.
 2. **Transverse Bloch helix**: for the transverse Bloch helix propagating along $x$,
    $\mathbf{m}(x)=(0,\sin kx,\cos kx)$, the curl satisfies
    $\nabla\times\mathbf{m}=(0,+k\sin kx,+k\cos kx)=+k\mathbf{m}$, giving uniform bulk DMI energy
    density $w_{\mathrm b}=+Dk$ and analytic effective field
-   $\mathbf{H}_{\mathrm b}=-\frac{2Dk}{\mu_0 M_s}\mathbf{m}$. (By contrast, a cycloidal texture
+   $\mathbf{H}_{\mathrm b}=-\frac{2Dk}{\mu_0 M_s}\mathbf{m}$ in the bulk or on a
+   compatible periodic grid. (By contrast, a cycloidal texture
    with $\mathbf{m}$ rotating in the plane containing the propagation vector, such as
    $(\cos kx,\sin kx,0)$, has $\nabla\times\mathbf{m}=(0,0,k\cos kx)\perp\mathbf{m}$ and zero
    bulk DMI density.)
