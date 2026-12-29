@@ -608,7 +608,7 @@ function formatBuildQualitySummary(entry: MeshBuildHistoryEntry): string {
     entry.gammaMin === null ? null : `gamma min ${formatValue(entry.gammaMin)}`,
     entry.avgQuality === null ? null : `avg ${formatValue(entry.avgQuality)}`,
   ].filter(Boolean);
-  return parts.join(" / ") || "quality metrics pending";
+  return parts.join(" / ") || "no quality summary";
 }
 
 export function MeshBuildComparisonTableView({
@@ -720,6 +720,12 @@ export function MeshBuildHistorySpecView({
                 {formatBuildQualitySummary(entry)}
                 {entry.qualityDataAvailable ? " · FMMQ" : ""}
               </small>
+              {entry.sourceSha256 && (
+                <details>
+                  <summary>Mesh file SHA-256</summary>
+                  <code className="select-all break-all text-xs">{entry.sourceSha256}</code>
+                </details>
+              )}
               {entry.geometry && (
                 <details>
                   <summary>Geometry order {entry.geometry.order}</summary>
