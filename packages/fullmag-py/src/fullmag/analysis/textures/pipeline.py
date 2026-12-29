@@ -37,6 +37,7 @@ from .sources import (
 )
 from .storage import (
     IncrementalTextureStore,
+    texture_frame_input_fingerprint,
     load_texture_result,
     resolve_textures_output_path,
 )
@@ -354,11 +355,14 @@ def track_textures(
             c_tracks: list[TextureTrackSampleV1] = []
             c_events: list[TextureEventV1] = []
             c_gaps: list[dict[str, Any]] = []
+            c_input_hashes: dict[str, str] = {}
 
             interrupted = False
             for frm in chunk:
                 if skip_up_to_seq is not None and frm.sequence <= skip_up_to_seq:
-                    if committed_ids.get(frm.sequence) != frm.frame_id:
+                    if (committed_ids.get(frm.sequence) != frm.frame_id
+                            or writer is None
+                            or writer.frame_input_hashes.get(str(frm.sequence)) != texture_frame_input_fingerprint(frm)):
                         raise ValueError(f"Source frame {frm.sequence} changed; refusing stale checkpoint")
                     seen_committed.add(frm.sequence)
                     continue
@@ -370,6 +374,8 @@ def track_textures(
                     raise ValueError(
                         f"Frame source_id changed mid-stream ({frm.source_id!r} != {resolved_source.source_id!r})"
                     )
+                if writer is not None:
+                    c_input_hashes[str(frm.sequence)] = texture_frame_input_fingerprint(frm)
                 step_out = tracker.step(frm, curr_state)
                 curr_state = step_out.next_state
                 c_summaries.append(step_out.frame_result)
@@ -403,6 +409,7 @@ def track_textures(
                         events=c_events,
                         gaps=c_gaps,
                         tracker_state=curr_state,
+                        frame_input_hashes=c_input_hashes,
                     )
 
             if interrupted:

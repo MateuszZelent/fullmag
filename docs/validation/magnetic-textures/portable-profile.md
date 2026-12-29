@@ -39,6 +39,24 @@ zawierać lokalne ścieżki i metadane źródła. Przed udostępnieniem sprawdź
 zawartość. Zapisane sesje i wyniki Study zachowują własne zasady tożsamości.
 Opcja przenośna dotyczy obecnie pól FDM w Zarr.
 
+## Co chroni wznowienie
+
+Każdy ukończony fragment zapisuje odcisk próbek wejściowych. Sprawdzane są
+również jakość i powody odrzucenia, energia, jednostki, geometria i rzeczywista
+magnetyzacja. Sama zgodność numerów klatek i czasu nie wystarcza do wznowienia.
+Starszy nieukończony checkpoint bez tych informacji wymaga nowej analizy
+w osobnym katalogu. Zapisany pełny wynik nadal można otworzyć.
+
+Nowe archiwa wiążą kompletność i zakres wyniku z manifestem. Dodatkowe sumy
+obejmują topologię, kontury, luki i pochodzenie. Starsze archiwa v1 nie mają
+dowodu integralności geometrii. Sumy wykrywają niezgodność danych z zapisanym
+manifestem. Nie potwierdzają autorstwa pliku.
+
+Ponowny pomiar na przeniesionej kopii źródła pary po zmianie formatu
+checkpointu odtworzył pełny wynik po przerwaniu na pięciu klatkach.
+Zmiana identyfikatora, recepty, pierwszej próbki lub usunięcie obiektu
+zablokowały odczyt bądź wznowienie.
+
 ## Zakres izolacji
 
 Proces analizy działa z nowym `HOME` i katalogiem roboczym utworzonymi przez

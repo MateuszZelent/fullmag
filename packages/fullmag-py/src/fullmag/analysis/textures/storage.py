@@ -27,11 +27,13 @@ from .models import (
     TextureConfigV1,
     TextureDetectionV1,
     TextureEventV1,
+    TextureFrameV1,
     TextureFrameResultV1,
     TextureResultV1,
     TextureSourceV1,
     TextureSupportV1,
     TextureTrackSampleV1,
+    array_sha256,
     canonical_sha256,
 )
 from .tracking import TextureTrackerState
@@ -219,6 +221,26 @@ def _pack_contours(
     return np.asarray(offsets, dtype=np.int64), pts_all
 
 
+def _topology_sha256(arrays: Mapping[str, Any]) -> str:
+    """Hash optional topology blocks with their canonical storage dtypes."""
+    dtypes = {"active_mask": np.bool_, "vertices_uv_m": np.float64,
+              "vertices_xyz_m": np.float64, "triangles": np.int64}
+    return canonical_sha256({
+        name: array_sha256(np.asarray(arrays[name], dtype=dtype))
+        if arrays.get(name) is not None else None
+        for name, dtype in dtypes.items()
+    })
+
+
+def _contours_sha256(c_off: Any, c_pts: Any, ic_off: Any, ic_pts: Any) -> str:
+    return canonical_sha256(
+        array_sha256(np.asarray(c_off, dtype=np.int64)),
+        array_sha256(np.asarray(c_pts, dtype=np.float64)),
+        array_sha256(np.asarray(ic_off, dtype=np.int64)),
+        array_sha256(np.asarray(ic_pts, dtype=np.float64)),
+    )
+
+
 def _write_bytes_dataset(group: Any, name: str, raw: bytes) -> str:
     digest = _sha256_bytes(raw)
     arr = np.frombuffer(raw, dtype=np.uint8)
@@ -246,6 +268,21 @@ def _read_verified_bytes_dataset(group: Any, name: str, *, label: str) -> bytes:
             f"Corrupted texture block '{name}' in {label}: SHA-256 checksum mismatch"
         )
     return raw
+
+
+def texture_frame_input_fingerprint(frame: TextureFrameV1) -> str:
+    """Bind every input used by the detector to a resumable checkpoint."""
+    values_hash = (None if frame.magnetization is None else
+                   array_sha256(np.asarray(frame.magnetization, dtype=np.float64)))
+    xyz_hash = (None if frame.support.vertices_xyz_m is None else
+                array_sha256(np.asarray(frame.support.vertices_xyz_m, dtype=np.float64)))
+    return canonical_sha256(
+        "texture-frame-input.v1", frame.frame_id, frame.sequence, frame.source_id,
+        frame.source_step, frame.source_time_s, frame.time_kind, frame.field_revision,
+        frame.mesh_revision, frame.storage_index, frame.units, frame.quality,
+        frame.reason_codes, frame.energy_J, values_hash, frame.support.space_fingerprint(),
+        frame.support.to_dict(include_geometry=False), xyz_hash,
+    )
 
 
 class IncrementalTextureStore:
@@ -297,6 +334,7 @@ class IncrementalTextureStore:
         self.events: list[TextureEventV1] = []
         self.gaps: list[dict[str, Any]] = []
         self.resumed_state: TextureTrackerState | None = None
+        self.frame_input_hashes: dict[str, str] = {}
 
         self._work_path = self.final_path.parent / f".{self.final_path.name}.staging.{uuid4().hex}"
         self._using_staging = True
@@ -377,6 +415,15 @@ class IncrementalTextureStore:
 
         portable_version = self.source.manifest_meta.get("portable_identity_version")
         stored_version = stored_src.manifest_meta.get("portable_identity_version")
+        if portable_version is None and stored_version is None:
+            identity_fields = ("source_kind", "run_id", "case_id", "stage_id", "task_id", "attempt_id",
+                               "ownership_epoch", "session_generation", "dataset_id", "dataset_revision")
+            if any(getattr(self.source, field) != getattr(stored_src, field) for field in identity_fields):
+                raise ValueError("Source identity changed; refusing stale checkpoint")
+            for key in ("source_execution_provenance", "physics_sha256"):
+                if self.source.manifest_meta.get(key) != stored_src.manifest_meta.get(key):
+                    raise ValueError("Source execution provenance changed; refusing stale checkpoint")
+
         if portable_version is not None or stored_version is not None:
             if portable_version != "zarr-content.v1" or stored_version != portable_version:
                 raise ValueError("Portable source identity version changed; refusing stale checkpoint")
@@ -407,6 +454,13 @@ class IncrementalTextureStore:
         self.analysis_id = self.resumed_state.analysis_id
 
         partial_res = _read_store_records(root, store_path=self._work_path)
+        hashes = ckpt_obj.get("frame_input_hashes")
+        expected_keys = {str(f.sequence) for f in partial_res.frame_summaries}
+        if (not isinstance(hashes, dict) or set(hashes) != expected_keys
+                or any(not isinstance(v, str) or len(v) != 64
+                       or any(c not in "0123456789abcdef" for c in v) for v in hashes.values())):
+            raise ValueError("Checkpoint lacks verified frame inputs; refusing stale checkpoint")
+        self.frame_input_hashes = dict(hashes)
         self.frame_summaries = list(partial_res.frame_summaries)
         self.detections = list(partial_res.detections)
         self.tracks = list(partial_res.tracks)
@@ -422,8 +476,12 @@ class IncrementalTextureStore:
         events: Sequence[TextureEventV1],
         gaps: Sequence[Mapping[str, Any]],
         tracker_state: TextureTrackerState,
+        frame_input_hashes: Mapping[str, str],
     ) -> None:
         """Persist an incremental chunk and update the verified checkpoint atomically."""
+        if set(frame_input_hashes) != {str(f.sequence) for f in frame_summaries}:
+            raise ValueError("Checkpoint input hashes do not match the committed frames")
+        self.frame_input_hashes.update(frame_input_hashes)
         self.frame_summaries.extend(frame_summaries)
         self.detections.extend(detections)
         self.tracks.extend(tracks)
@@ -602,6 +660,7 @@ class IncrementalTextureStore:
                     "committed_frames": n_f,
                     "last_sequence": tracker_state.last_sequence,
                     "tracker_state": tracker_state.to_dict(),
+                    "frame_input_hashes": self.frame_input_hashes,
                 },
                 separators=(",", ":"),
                 allow_nan=False,
@@ -625,6 +684,15 @@ class IncrementalTextureStore:
             "tracks_sha256": tracks_sha,
             "events_sha256": events_sha,
         }
+        geometry_hashes = {
+            "contours_sha256": _contours_sha256(c_off, c_pts, ic_off, ic_pts),
+            "topology_sha256": _topology_sha256({
+                "active_mask": self.support.active_mask,
+                "vertices_uv_m": self.support.vertices_uv_m,
+                "vertices_xyz_m": self.support.vertices_xyz_m,
+                "triangles": self.support.triangles,
+            }),
+        }
         manifest_sha = canonical_sha256(
             TEXTURE_SCHEMA_V1,
             ALGORITHM_VERSION_V1,
@@ -644,6 +712,10 @@ class IncrementalTextureStore:
                 "complete": bool(complete),
                 "committed_frames": n_f,
                 "manifest_sha256": manifest_sha,
+                "geometry_hashes": geometry_hashes,
+                "manifest_extended_sha256": canonical_sha256(
+                    manifest_sha, n_f, self.provenance, self.gaps, geometry_hashes
+                ),
                 "source": self.source.to_dict(),
                 "support": self.support.to_dict(include_geometry=False),
                 "config": self.config.to_dict(),
@@ -702,14 +774,39 @@ def _read_store_records(root: Any, *, store_path: Path) -> TextureResultV1:
         if expected is not None and _sha256_bytes(actual_raw) != expected:
             raise ValueError(f"Manifest hash mismatch for '{key}' in {label}")
 
+    manifest_sha = canonical_sha256(
+        root.attrs.get("schema"), root.attrs.get("algorithm_version"),
+        root.attrs.get("analysis_id"), root.attrs.get("source"),
+        root.attrs.get("support"), root.attrs.get("config"), data_hashes,
+        root.attrs.get("coverage"), root.attrs.get("complete"),
+    )
+    if root.attrs.get("manifest_sha256") != manifest_sha:
+        raise ValueError(f"Manifest hash mismatch in {label}")
+    extended_sha = root.attrs.get("manifest_extended_sha256")
+    if extended_sha is None and root.attrs.get("geometry_hashes") is not None:
+        raise ValueError(f"Missing extended manifest hash in {label}")
+    if extended_sha is not None and extended_sha != canonical_sha256(
+        manifest_sha, root.attrs.get("committed_frames"),
+        root.attrs.get("provenance"), root.attrs.get("gaps"), root.attrs.get("geometry_hashes"),
+    ):
+        raise ValueError(f"Extended manifest hash mismatch in {label}")
+
     c_off = np.asarray(d_grp["contour_offsets"][...], dtype=np.int64)
     c_pts = np.asarray(d_grp["contour_points"][...], dtype=np.float64)
     ic_off = np.asarray(d_grp["inner_contour_offsets"][...], dtype=np.int64)
     ic_pts = np.asarray(d_grp["inner_contour_points"][...], dtype=np.float64)
 
+    geometry_hashes = dict(root.attrs.get("geometry_hashes") or {})
+    if ("contours_sha256" in geometry_hashes and
+        geometry_hashes["contours_sha256"] != _contours_sha256(c_off, c_pts, ic_off, ic_pts)):
+        raise ValueError(f"Contour hash mismatch in {label}")
     det_dicts = json.loads(dets_raw.decode("utf-8"))
-    if len(c_off) != len(det_dicts) + 1 or len(ic_off) != len(det_dicts) + 1:
-        raise ValueError(f"Corrupted contour offset index in {label}")
+    for offsets, points in ((c_off, c_pts), (ic_off, ic_pts)):
+        if (offsets.ndim != 1 or len(offsets) != len(det_dicts) + 1
+                or points.ndim != 2 or points.shape[1] != 2
+                or offsets[0] != 0 or offsets[-1] != len(points)
+                or np.any(np.diff(offsets) < 0)):
+            raise ValueError(f"Corrupted contour offset index in {label}")
 
     detections: list[TextureDetectionV1] = []
     for i, dd in enumerate(det_dicts):
@@ -731,6 +828,10 @@ def _read_store_records(root: Any, *, store_path: Path) -> TextureResultV1:
             sup_dict["vertices_xyz_m"] = np.asarray(topo["vertices_xyz_m"][...], dtype=np.float64)
         if "triangles" in topo:
             sup_dict["triangles"] = np.asarray(topo["triangles"][...], dtype=np.int64)
+
+    if ("topology_sha256" in geometry_hashes and
+        geometry_hashes["topology_sha256"] != _topology_sha256(sup_dict)):
+        raise ValueError(f"Topology hash mismatch in {label}")
 
     frame_summaries = tuple(
         TextureFrameResultV1.summary_from_dict(item)
