@@ -862,7 +862,10 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              'accepted_fem_preparer::tests'),
         ),
         FEM_LAGRANGE_CPU_SCOPE: (
-            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+            # Test outputs live in the private verification volume, outside the
+            # operator's session storage and its managed ACL contract.
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
              '-p', 'fullmag-runner', '--features', 'fem-native', '--lib', '--',

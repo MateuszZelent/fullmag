@@ -35,6 +35,7 @@ class FemLagrangeCpuScopeTests(unittest.TestCase):
                         mock.patch('builtins.print'):
                     self.assertEqual(authoring.run(control, Path('.'), {}, scope=scope), int(missing is not None))
                 command = execute.call_args.args
+                self.assertEqual(command[command.index('-u') + 1], 'FULLMAG_SESSION_STORAGE_PROFILE')
                 self.assertIn('fem-native', command)
                 self.assertNotIn('fem-gpu', command)
                 self.assertNotIn('cuda', command)
