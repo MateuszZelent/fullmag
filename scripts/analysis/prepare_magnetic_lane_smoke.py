@@ -15,6 +15,9 @@ LANES = {"fdm_gpu": ("fdm", "gpu"), "fem_cpu": ("fem", "cpu"), "fem_gpu": ("fem"
 DT_S = 2.0e-15
 STEPS = 8
 SAMPLE_STEPS = 2
+FILM_SIZE_M = (90e-9, 90e-9, 6e-9)
+FEM_DOMAIN_SIZE_M = (120e-9, 120e-9, 18e-9)
+SLICE_Z_M = -1.5e-9
 
 
 def render(lane: str, results_dir: Path) -> str:
@@ -39,20 +42,28 @@ from fullmag.model.texture_monitor import TextureMonitorConfig, TextureSupportSp
 DT_S = {DT_S!r}
 STEPS = {STEPS}
 SAMPLE_STEPS = {SAMPLE_STEPS}
-SIZE_M = (90e-9, 90e-9, 6e-9)
+FILM_SIZE_M = {FILM_SIZE_M!r}
+DOMAIN_SIZE_M = {repr(FEM_DOMAIN_SIZE_M) if engine == "fem" else "FILM_SIZE_M"}
+SLICE_Z_M = {SLICE_Z_M!r}
 
 study = fm.study({study_name!r})
 study.engine({engine!r})
 study.device({device!r}, precision="double")
 study.mode("strict")
 study.storage(output_dir={str(results_dir / (lane + ".zarr"))!r}, data_format="zarr", existing_output="error")
-study.universe(mode="manual", size=SIZE_M, center=(0.0, 0.0, 0.0), padding=(0.0, 0.0, 0.0))
+study.universe(mode="manual", size=DOMAIN_SIZE_M, center=(0.0, 0.0, 0.0), padding=(0.0, 0.0, 0.0))
+'''
+    if engine == "fem":
+        # The shared FEM domain must strictly contain the film on every face.
+        source += '''study.universe.mesh(
+    maximum_element_size=12e-9, maximum_element_growth_rate=1.5, grading="geometric"
+)
 '''
     if mesh_location == "before_geometry":
         source += mesh
     source += '''
 film = study.geometry(
-    fm.Box(size=SIZE_M, name="film_shape"), name="film", object_id="film"
+    fm.Box(size=FILM_SIZE_M, name="film_shape"), name="film", object_id="film"
 )
 film.Ms = 580e3
 film.Aex = 15e-12
@@ -73,7 +84,7 @@ study.solver(integrator="rk4", fix_dt=DT_S, gamma=221_100.0)
 study.monitors.add_textures(
     monitor_id={monitor!r}, name={monitor!r}, stage_id="dynamics",
     support=TextureSupportSpec(
-        plane="xy", slice_mode="coordinate", slice_coordinate_m=-1.5e-9, object_id="film"
+        plane="xy", slice_mode="coordinate", slice_coordinate_m=SLICE_Z_M, object_id="film"
     ),
     every_s=SAMPLE_STEPS * DT_S,
     storage="replayable",
@@ -96,6 +107,8 @@ def manifest(results_dir: Path) -> dict:
     return {
         "notes": [
             "Run each generated script through the managed Fullmag solver.",
+            "The FEM domain is 120 x 120 x 18 nm around a 90 x 90 x 6 nm film, centered at the origin.",
+            "The xy slice is at z = -1.5 nm, spanning x and y from -45 to 45 nm.",
             "The FEM lanes request linear tetrahedral elements. Check the realized mesh before comparing.",
             "Compare accepted live source times and track identities with the saved magnetization frames.",
             "These short runs do not establish equilibrium, drift speed or scientific convergence.",
@@ -106,6 +119,13 @@ def manifest(results_dir: Path) -> dict:
                 "engine": engine, "device": device, "analysis_device": "cpu",
                 "monitor_id": f"magnetic-lane-{lane.replace('_', '-')}", "stage_id": "dynamics",
                 "object_id": "film", "results_dir": str(results_dir / (lane + ".zarr")),
+                "film_size_m": list(FILM_SIZE_M),
+                "domain_size_m": list(FEM_DOMAIN_SIZE_M if engine == "fem" else FILM_SIZE_M),
+                "slice_plane": "xy", "slice_coordinate_m": SLICE_Z_M,
+                "slice_bounds_uv_m": [
+                    -FILM_SIZE_M[0] / 2, FILM_SIZE_M[0] / 2,
+                    -FILM_SIZE_M[1] / 2, FILM_SIZE_M[1] / 2,
+                ],
             }
             for lane, (engine, device) in LANES.items()
         },

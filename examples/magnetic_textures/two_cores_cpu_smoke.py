@@ -15,7 +15,7 @@ LENGTH_M = 160.0e-9
 WIDTH_M = 80.0e-9
 THICKNESS_M = 2.0e-9
 CELL_M = (2.0e-9, 2.0e-9, 2.0e-9)
-CURRENT_DENSITY_A_M2 = 6.0e10
+DRIVE_FIELD_T = 8.0e-3
 RUN_DURATION_S = 64 * 1.0e-13
 SAMPLE_PERIOD_S = 4 * 1.0e-13
 
@@ -83,45 +83,21 @@ right_seed.texture = (
     .translate(35.0e-9, 0.0, 0.0)
 )
 
-left_drive_half = track.add_region(
-    "left_drive_half",
-    fm.Box(size=(0.5 * LENGTH_M, WIDTH_M, THICKNESS_M), name="left_half_box").translate(
-        (-0.25 * LENGTH_M, 0.0, 0.0)
-    ),
-    region_id="left-drive-half",
-    priority=1,
-)
-right_drive_half = track.add_region(
-    "right_drive_half",
-    fm.Box(size=(0.5 * LENGTH_M, WIDTH_M, THICKNESS_M), name="right_half_box").translate(
-        (0.25 * LENGTH_M, 0.0, 0.0)
-    ),
-    region_id="right-drive-half",
-    priority=2,
-)
-
-study.spin_torque(
-    fm.ZhangLiSTT(
-        current_density=(-CURRENT_DENSITY_A_M2, 0.0, 0.0),
-        degree=0.7,
-        beta=0.10,
-        id="stt_left_inward",
-        target=fm.RegionRef("nanotrack", "left-drive-half"),
-        lande_g=2.0,
-        operator_version="zl_mumax3_central_v1",
+# Drive disjoint disks. Both fields share the stage clock and switch on together.
+for seed, sign in ((left_seed, 1.0), (right_seed, -1.0)):
+    study.field_drives.add(
+        fm.RegionalFieldDrive(
+            id=f"opposing-{seed.region_id}",
+            name=f"Opposing drive on {seed.region_id}",
+            target=fm.FieldTarget.region(seed.owner_object, seed.region_id),
+            amplitude_B_T=DRIVE_FIELD_T,
+            direction=(sign, 0.0, 0.0),
+            spatial_profile=fm.UniformFieldProfile(),
+            waveform=fm.Constant(),
+            time_origin="stage_local",
+            activation=fm.DriveActivation.stage_ids(["drive_opposing"]),
+        )
     )
-)
-study.spin_torque(
-    fm.ZhangLiSTT(
-        current_density=(CURRENT_DENSITY_A_M2, 0.0, 0.0),
-        degree=0.7,
-        beta=0.10,
-        id="stt_right_inward",
-        target=fm.RegionRef("nanotrack", "right-drive-half"),
-        lande_g=2.0,
-        operator_version="zl_mumax3_central_v1",
-    )
-)
 
 study.solver(
     integrator="rk4",
@@ -133,7 +109,7 @@ study.runtime_metadata(
     {
         "scenario": "two_cores",
         "expected_core_count": 2,
-        "opposing_drive_current_A_m2": CURRENT_DENSITY_A_M2,
+        "opposing_drive_field_T": DRIVE_FIELD_T,
     },
 )
 

@@ -32,12 +32,57 @@ class MagneticLaneSmokePreparationTests(unittest.TestCase):
             self.assertIn('storage="replayable"', source)
             self.assertIn('fix_dt=DT_S', source)
             self.assertIn('FieldAutosave("m"', source)
-            self.assertIn('slice_coordinate_m=-1.5e-9', source)
+            self.assertIn('slice_coordinate_m=SLICE_Z_M', source)
             if engine == "fem":
                 self.assertIn('topology="tetrahedral", order=1', source)
                 self.assertNotIn('topology="prismatic"', source)
             self.assertEqual(info["lanes"][lane]["device"], device)
         self.assertGreaterEqual(MODULE.STEPS // MODULE.SAMPLE_STEPS, 3)
+
+    def test_domains_contain_film_and_slice_is_inside_first_layer(self):
+        for lane, (engine, _) in MODULE.LANES.items():
+            with self.subTest(lane=lane):
+                tree = ast.parse(MODULE.render(lane, Path("/tmp/magnetic-lane-test-results")))
+                assignments = {
+                    node.targets[0].id: node.value
+                    for node in tree.body
+                    if isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                }
+                film = ast.literal_eval(assignments["FILM_SIZE_M"])
+                domain_node = assignments["DOMAIN_SIZE_M"]
+                domain = film if isinstance(domain_node, ast.Name) else ast.literal_eval(domain_node)
+                z = ast.literal_eval(assignments["SLICE_Z_M"])
+                calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+                universe = next(node for node in calls if isinstance(node.func, ast.Attribute)
+                                and node.func.attr == "universe")
+                box = next(node for node in calls if isinstance(node.func, ast.Attribute)
+                           and node.func.attr == "Box")
+                self.assertEqual(next(kw.value.id for kw in universe.keywords if kw.arg == "size"), "DOMAIN_SIZE_M")
+                self.assertEqual(next(kw.value.id for kw in box.keywords if kw.arg == "size"), "FILM_SIZE_M")
+                self.assertEqual(film, MODULE.FILM_SIZE_M)
+                self.assertAlmostEqual(z / film[2], -0.25)
+                mesh_calls = [
+                    node for node in calls if isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "mesh" and isinstance(node.func.value, ast.Attribute)
+                    and node.func.value.attr == "universe"
+                ]
+                if engine == "fem":
+                    self.assertTrue(all(outer > inner for outer, inner in zip(domain, film)))
+                    self.assertEqual(domain, MODULE.FEM_DOMAIN_SIZE_M)
+                    self.assertEqual(len(mesh_calls), 1)
+                    self.assertEqual(
+                        next(ast.literal_eval(kw.value) for kw in mesh_calls[0].keywords if kw.arg == "grading"),
+                        "geometric",
+                    )
+                else:
+                    self.assertEqual(domain, film)
+                    self.assertFalse(mesh_calls)
+                entry = MODULE.manifest(Path("/tmp/magnetic-lane-test-results"))["lanes"][lane]
+                self.assertEqual(entry["domain_size_m"], list(domain))
+                self.assertEqual(entry["film_size_m"], list(film))
+                self.assertEqual(entry["slice_coordinate_m"], z)
+                self.assertEqual(entry["slice_bounds_uv_m"], [-film[0]/2, film[0]/2, -film[1]/2, film[1]/2])
 
     def test_cli_writes_only_in_temporary_directory_and_refuses_overwrite(self):
         with tempfile.TemporaryDirectory(prefix="magnetic-lane-smoke-", dir="/tmp") as tmp:
