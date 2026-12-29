@@ -44,6 +44,64 @@ Przy `auto` manifest zachowuje preferencję i faktyczne urządzenie.
 | **Keep reserved** | Po **Apply & reserve** | Użytkownik może zwolnić rezerwację, ustawić limit bezczynności lub poczekać na limit Slurma. |
 | **Shared runner** | Po **Reserve runner** w HOME. Wybór w symulacji używa tego samego przydziału. | Ręczne **Drain & release**, limit bezczynności lub czasu zadania. |
 
+### Planowanie jednego obliczenia CPU na dwóch lub trzech węzłach
+
+Funkcja `fm.plan_microlab_cpu_mpi` pozwala policzyć zasoby przed rezerwacją.
+Wymaga uruchomionego lokalnego API Fullmaga, sesji MicroLaba w zmiennej
+`FULLMAG_MICROLAB_SESSION` albo w argumencie `session_handle` oraz wersji obu
+aplikacji obsługującej `plan_cpu_mpi`. Poniższy przykład dotyczy osobistego
+Shared Runnera. Identyfikator puli jest przykładowy. Planowanie nie zajmuje
+żadnych węzłów i nie nadaje uprawnień do korzystania z puli.
+
+```python
+import fullmag as fm
+
+resources = fm.ComputeResources(
+    target=fm.ComputeTarget(kind="pool", id="example-cpu-pool"),
+    cpu=fm.CpuResources(threads=8),
+    parallelism=fm.DistributedResources(ranks=4, ranks_per_node=2, threads_per_rank=8),
+)
+plan = fm.plan_microlab_cpu_mpi(
+    resources, mode="pcss_runner", partition="standard", memory_mib_per_node=65536,
+)
+print(plan["budget"], plan["can_submit"], plan["reasons"])
+```
+
+Dla trzech węzłów należy podać `ranks=6`. Przy dwóch procesach na węzeł
+i ośmiu wątkach na proces solver potrzebuje odpowiednio 32 lub 48 CPU.
+Wersja v1 rezerwuje ponadto 4 CPU na każdym węźle na obsługę zadania.
+Wynik to 40 lub 60 CPU oraz 128 lub 192 GiB pamięci. Rozłożenie procesów
+i odseparowanie CPU obsługi trzeba potwierdzić na klastrze.
+
+Lokalne `POST /v2/platform/microlab/queue` przekazuje tylko rozpoznane polecenie
+`plan_cpu_mpi` na `POST /api/v1/tasks/fullmag`. Klient i API sprawdzają
+identyczność topologii, trybu, partycji, projektu i budżetu. Zobacz dokładne
+pary żądanie–odpowiedź dla [dwóch węzłów](fixtures/microlab/cpu_mpi_2x2.json)
+oraz [trzech węzłów](fixtures/microlab/cpu_mpi_3x2.json).
+Pole `allocation_sha256` to SHA-256 samego obiektu `allocation` w UTF-8
+z kluczami posortowanymi alfabetycznie, bez dodatkowych odstępów i końcowego
+znaku nowej linii. Wszystkie wartości tekstowe v1 należą do zamkniętego
+zbioru ASCII. Skrót służy wyłącznie do porównania kształtu przydziału.
+
+| Tryb | Zakres wyliczenia |
+|---|---|
+| `pcss_runner` | Jeden Shared Runner. Tylko dla rezerwacji osobistej można pominąć `project_id`. |
+| `pcss_reserved`, `pcss_per_compute` | Jeden przydział stały lub na żądanie. |
+| `headless`, `remote-controlled`, `remote` | Jeden skrypt, jedna sesja zdalna albo jeden kontener WebUI. |
+| `pool` | Jeden solver na pracownika. `concurrent_nodes` uwzględnia wszystkich pracowników. |
+
+Dozwolone są `standard` i `proxima-cpu`, 1 lub 2 procesy na węzeł oraz całe
+GiB w polu `memory_mib_per_node`. Serwer ogranicza węzeł do 10–128 CPU
+i 24–1024 GiB, dla WebUI do 48 CPU i 700 GiB. To limity formularza.
+Dostępność fizycznych rdzeni, pamięci i InfiniBand pozostaje do sprawdzenia.
+Liczba niezależnych pracowników ma zakres 1–32 wyłącznie w trybie `pool`.
+
+**Obecny wynik** to `can_submit=false` i `MPI_RUNTIME_UNQUALIFIED`. Wersja v1
+sprawdza rozmiar i prawa do projektu. Nie potwierdza dopasowania identyfikatora puli,
+metody, etapu, czasu pracy ani limitów konta. Próba wykonania przy braku
+obsługi po dowolnej stronie kończy się błędem bez ponowienia na jednym węźle.
+Dla zwykłych zadań pole `allocation` pozostaje pominięte.
+
 ### Wybór solvera na wspólnym węźle
 
 W HOME rezerwujesz zasoby węzła. W każdej symulacji wybierasz metodę
