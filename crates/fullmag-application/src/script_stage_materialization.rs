@@ -2729,6 +2729,15 @@ fn time_domain_sampling_from(base: &fullmag_ir::SamplingIR) -> fullmag_ir::Sampl
     }
 }
 
+/// Preserve physical-time texture monitors only on Run stages.
+fn time_evolution_sampling_from(base: &fullmag_ir::SamplingIR) -> fullmag_ir::SamplingIR {
+    let mut sampling = time_domain_sampling_from(base);
+    sampling.outputs.extend(base.outputs.iter().filter(|output| {
+        matches!(output, fullmag_ir::OutputIR::TextureMonitor(_))
+    }).cloned());
+    sampling
+}
+
 fn eigen_sampling_from(base: &fullmag_ir::SamplingIR, mode_count: u32) -> fullmag_ir::SamplingIR {
     let mut outputs: Vec<fullmag_ir::OutputIR> = base
         .outputs
@@ -2797,14 +2806,24 @@ fn frequency_response_sampling_from(base: &fullmag_ir::SamplingIR) -> fullmag_ir
 }
 
 fn normalize_stage_sampling(ir: &mut ProblemIR) {
+    let active_stage = ir.problem_meta.runtime_metadata.get("active_stage_id")
+        .and_then(Value::as_str).map(str::to_owned);
     match &mut ir.study {
         fullmag_ir::StudyIR::FieldOnly { .. } => {}
         fullmag_ir::StudyIR::AntennaFieldSolve { .. }
         | fullmag_ir::StudyIR::NonlinearDispersion { .. }
         | fullmag_ir::StudyIR::FloquetStability { .. }
         | fullmag_ir::StudyIR::DispersiveNep { .. } => {}
-        fullmag_ir::StudyIR::TimeEvolution { sampling, .. }
-        | fullmag_ir::StudyIR::Relaxation { sampling, .. }
+        fullmag_ir::StudyIR::TimeEvolution { sampling, .. } => {
+            *sampling = time_evolution_sampling_from(sampling);
+            if let Some(stage) = active_stage.as_deref() {
+                sampling.outputs.retain(|output| !matches!(output,
+                    fullmag_ir::OutputIR::TextureMonitor(m)
+                        if m.stage_id.as_deref().is_some_and(|id| id != stage)
+                ));
+            }
+        }
+        fullmag_ir::StudyIR::Relaxation { sampling, .. }
         | fullmag_ir::StudyIR::Hysteresis { sampling, .. }
         | fullmag_ir::StudyIR::IvSweep { sampling, .. }
         | fullmag_ir::StudyIR::BiasCurrentSweep { sampling, .. }
@@ -2883,7 +2902,7 @@ fn materialize_pipeline_run(
 ) -> Result<ResolvedScriptStage> {
     let mut ir = base_ir.clone();
     let dynamics = required_study_dynamics(&ir.study, "run pipeline stage")?;
-    let sampling = time_domain_sampling_from(ir.study.sampling());
+    let sampling = time_evolution_sampling_from(ir.study.sampling());
     let entrypoint_kind = payload_string(payload, "entrypoint_kind")
         .unwrap_or_else(|| "study_pipeline_run".to_string());
     let mechanics = ir.study.mechanics().cloned();
@@ -2918,6 +2937,35 @@ fn materialize_pipeline_run(
         until_seconds,
         entrypoint_kind,
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn run_materialization_preserves_texture_monitors_in_native_and_imported_sampling() {
+    let monitor: fullmag_ir::OutputIR = serde_json::from_value(serde_json::json!({
+        "kind": "texture_monitor", "monitor_id": "texture-run", "name": "texture-run",
+        "stage_id": "dynamics", "every_s": 4e-15, "support": {"plane": "xy"},
+        "storage_policy": "replayable", "texture_family": "skyrmion", "analysis_device": "cpu"
+    })).unwrap();
+    let mut base = ProblemIR::bootstrap_example();
+    base.study.sampling_mut().outputs.push(monitor.clone());
+    let payload: BTreeMap<String, Value> = serde_json::from_value(serde_json::json!({
+        "until_seconds": 8e-12
+    })).unwrap();
+    let mut native = materialize_pipeline_run(&base, &payload, None).unwrap().ir;
+    normalize_stage_sampling(&mut native);
+    assert!(native.study.sampling().outputs.iter().any(|o|
+        matches!(o, fullmag_ir::OutputIR::TextureMonitor(m) if m.monitor_id == "texture-run")));
+
+    let mut imported = materialize_pipeline_run(&ProblemIR::bootstrap_example(), &payload, None).unwrap().ir;
+    let captured = serde_json::json!({"outputs": [monitor]});
+    let imported_payload = BTreeMap::from([("sampling".into(), captured)]);
+    apply_imported_run_capture(&mut imported, &imported_payload).unwrap();
+    normalize_stage_sampling(&mut imported);
+    assert!(imported.study.sampling().outputs.iter().any(|o|
+        matches!(o, fullmag_ir::OutputIR::TextureMonitor(m) if m.monitor_id == "texture-run")));
+    assert!(!time_domain_sampling_from(native.study.sampling()).outputs.iter()
+        .any(|o| matches!(o, fullmag_ir::OutputIR::TextureMonitor(_))));
 }
 
 #[cfg(test)]
@@ -3273,7 +3321,7 @@ fn apply_imported_run_capture(ir: &mut ProblemIR, payload: &BTreeMap<String, Val
         let mut captured: fullmag_ir::SamplingIR = serde_json::from_value(value.clone())
             .context("script-imported Run sampling is invalid")?;
         captured.stage_autosave = sampling.stage_autosave.clone();
-        *sampling = time_domain_sampling_from(&captured);
+        *sampling = time_evolution_sampling_from(&captured);
     }
     if let Some(value) = payload.get("spin_wave_response") {
         let metadata = &mut ir.problem_meta.runtime_metadata;

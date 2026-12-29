@@ -436,7 +436,7 @@ fn execute_resident_projected_gradient_bb(
                 .as_ref()
                 .is_some_and(display_is_global_scalar);
             let heavy_payload_due = current_stats.step > 0
-                && live.field_cadence.heavy_payload_due(current_stats.step);
+                && live.field_cadence.heavy_payload_due_at(current_stats.step, None);
             let full_fields_due =
                 heavy_payload_due && live.field_cadence.publishes_full_catalog();
             if display_selection.is_some() || heavy_payload_due {
@@ -868,7 +868,7 @@ fn execute_resident_nonlinear_cg(
                 .as_ref()
                 .is_some_and(display_is_global_scalar);
             let heavy_payload_due = current_stats.step > 0
-                && live.field_cadence.heavy_payload_due(current_stats.step);
+                && live.field_cadence.heavy_payload_due_at(current_stats.step, None);
             let full_fields_due =
                 heavy_payload_due && live.field_cadence.publishes_full_catalog();
             if display_selection.is_some() || heavy_payload_due {
@@ -1401,7 +1401,7 @@ pub(crate) fn execute_direct_minimizer(
                 .as_ref()
                 .is_some_and(display_is_global_scalar);
             let heavy_payload_due = current_stats.step > 0
-                && live.field_cadence.heavy_payload_due(current_stats.step);
+                && live.field_cadence.heavy_payload_due_at(current_stats.step, None);
             let full_fields_due =
                 heavy_payload_due && live.field_cadence.publishes_full_catalog();
             if display_selection.is_some() || heavy_payload_due {

@@ -1349,7 +1349,11 @@ impl StageAutosaveRuntime {
         self.writer.update_provenance(provenance)
     }
 
-    fn new(output_dir: &Path, config: StageAutosavePipelineConfig) -> Result<Self, String> {
+    fn new(
+        output_dir: &Path,
+        config: StageAutosavePipelineConfig,
+        fdm_texture_layout: Option<serde_json::Value>,
+    ) -> Result<Self, String> {
         let policy = config.policy;
         let writer = match policy.format {
             fullmag_ir::AutosaveFormatIR::Txt => {
@@ -1358,7 +1362,8 @@ impl StageAutosaveRuntime {
             fullmag_ir::AutosaveFormatIR::Zarr => {
                 StageAutosaveWriter::Zarr(
                     crate::autosave_zarr::ZarrAutosaveWriter::new(output_dir)
-                        .with_fem_mesh(config.mesh),
+                        .with_fem_mesh(config.mesh)
+                        .with_fdm_texture_layout(fdm_texture_layout),
                 )
             }
             fullmag_ir::AutosaveFormatIR::Hdf5 => {
@@ -2684,7 +2689,10 @@ fn writer_loop(
             .map(|config| config.stage_id.clone()),
     );
     let mut stage_autosave = stage_autosave_config
-        .map(|config| StageAutosaveRuntime::new(autosave_root, config))
+        .map(|config| {
+            let layout = crate::artifacts::compact_fdm_texture_layout(&field_context.layout);
+            StageAutosaveRuntime::new(autosave_root, config, layout)
+        })
         .transpose()?;
     let store_fields = stage_autosave.as_ref().map(|runtime| {
         relative_location(output_dir, autosave_root, &runtime.fields_location)
@@ -5039,7 +5047,7 @@ mod tests {
         let output = tempfile::tempdir().expect("temporary field autosave");
         let period = 10e-12;
         let tolerance = crate::schedules::OUTPUT_TIME_TOLERANCE;
-        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
+        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period), None)
             .expect("start autosave");
         let dt = 0.4e-12;
         let early = period - 2.0 * tolerance;
@@ -5077,7 +5085,7 @@ mod tests {
     fn only_copy_keeps_the_final_sample_off_the_cadence() {
         let output = tempfile::tempdir().expect("temporary field autosave");
         let period = 10e-12;
-        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
+        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period), None)
             .expect("start autosave");
         // The producer already applied the cadence; the last state repeats step 3.
         for (step, time) in [(0, 0.0), (1, period), (3, 1.3 * period), (3, 1.3 * period)] {
@@ -5096,7 +5104,7 @@ mod tests {
     fn duplicate_mechanical_initial_field_does_not_consume_the_next_deadline() {
         let output = tempfile::tempdir().expect("temporary field autosave");
         let period = 1e-18;
-        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
+        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period), None)
             .expect("start autosave");
         runtime.field_clock = FieldScheduleClock::Mechanics(0.0);
         for (step, time) in [(0, 0.0), (0, 0.0), (1, period), (1, period)] {

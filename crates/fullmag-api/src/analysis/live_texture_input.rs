@@ -1,0 +1,358 @@
+//! Resolve physical, object-scoped live samples from the published session authority.
+//! Missing topology is an error. Grid dimensions and magnetization alone cannot
+//! determine an object mask or a physical coordinate system.
+
+use serde_json::{json, Value};
+
+use crate::{
+    error::ApiError, schemas::magnetic_textures::TextureSupportRequestV2,
+    types::SessionStateResponse,
+};
+
+fn invalid(message: impl Into<String>) -> ApiError {
+    ApiError::unprocessable_with_code("texture_live_geometry_unavailable", message.into())
+}
+
+/// Single-grid FDM has one magnetic object. Region zero means no authored
+/// material region and can still be an active cell of that object.
+fn fdm_object_mask(
+    certificate: &fullmag_ir::FdmGridCertificateIR,
+    region_mask: &[u32],
+    active_mask: Option<&[bool]>,
+    object_id: &str,
+    region_id: Option<&str>,
+) -> Result<Vec<bool>, ApiError> {
+    certificate.validate_against_masks(active_mask, region_mask)
+        .map_err(|e| invalid(format!("FDM topology certificate mismatch: {e}")))?;
+    // The object list may contain nonmagnetic transport objects, even when
+    // it has one entry. Only the explicit magnetic identity is authoritative.
+    let magnetic_object = certificate.magnetic_object_id.as_deref();
+    if magnetic_object != Some(object_id) {
+        return Err(invalid("FDM grid does not certify the requested magnetic object"));
+    }
+    let count = certificate.counts.iter().try_fold(1usize, |n, &x| n.checked_mul(x as usize))
+        .ok_or_else(|| invalid("FDM grid is too large"))?;
+    if (!region_mask.is_empty() && region_mask.len() != count)
+        || active_mask.is_some_and(|mask| mask.len() != count)
+    {
+        return Err(invalid("FDM membership mask does not match grid"));
+    }
+    let region_numeric = match region_id {
+        None => None,
+        Some(id) => {
+            if region_mask.len() != count {
+                return Err(invalid("FDM region selection requires a complete region mask"));
+            }
+            let ids = certificate.region_legend.iter()
+                .filter(|entry| entry.object_id == object_id && entry.region_id == id)
+                .map(|entry| entry.numeric_id).collect::<Vec<_>>();
+            if ids.len() != 1 { return Err(invalid("FDM region identity is missing or ambiguous")); }
+            Some(ids[0])
+        }
+    };
+    let selected = (0..count).map(|i| {
+        active_mask.is_none_or(|mask| mask[i])
+            && region_numeric.is_none_or(|id| region_mask[i] == id)
+    }).collect::<Vec<_>>();
+    if !selected.iter().any(|&active| active) { return Err(invalid("Target object has no active FDM cells")); }
+    Ok(selected)
+}
+
+/// Produce the same physical input consumed by the offline texture worker.
+/// The execution plan owns FDM membership and the mesh owns FEM membership.
+pub(crate) fn resolve_live_texture_input(
+    snapshot: &SessionStateResponse,
+    object_id: &str,
+    support: &TextureSupportRequestV2,
+) -> Result<Value, ApiError> {
+    let (values, grid, _) = crate::session::qualified_live_magnetization(snapshot)
+        .ok_or_else(|| invalid("No qualified physical magnetization frame is available"))?;
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("Live magnetization contains non-finite values"));
+    }
+    let step = &snapshot
+        .live_state
+        .as_ref()
+        .ok_or_else(|| invalid("No live frame"))?
+        .latest_step;
+    let plane = serde_json::to_value(support.plane).map_err(|e| invalid(e.to_string()))?;
+    if support.mask_id.is_some()
+        || support.slab_thickness_m.is_some()
+        || matches!(
+            support.slice_mode,
+            crate::schemas::magnetic_textures::TextureSliceModeV2::SlabAverage
+                | crate::schemas::magnetic_textures::TextureSliceModeV2::DepthProfile
+        )
+    {
+        return Err(invalid(
+            "Live texture analysis requires a single plane and an object or region mask",
+        ));
+    }
+    let common = json!({
+        "object_id": object_id, "plane": plane, "layer": support.layer_index,
+        "step": step.step, "flip_normal": support.flip_normal,
+        "roi_bounds_uv_m": support.roi_bounds_m.map(|b| [b.u_min_m, b.u_max_m, b.v_min_m, b.v_max_m]),
+        "slice_coordinate_m": support.slice_coordinate_m, "time_s": step.time,
+        "time_kind": "physical_s", "field_revision": crate::router_v2::handlers::sessions::status::field_quantity_revision(snapshot, "m").max(1),
+        "latest_magnetization": values,
+    });
+    let mut result = common
+        .as_object()
+        .cloned()
+        .ok_or_else(|| invalid("Invalid live frame"))?;
+    if crate::router_v2::handlers::data::field_resolution::is_fdm_snapshot(snapshot) {
+        let plan = snapshot
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("execution_plan"))
+            .and_then(|p| p.get("backend_plan"))
+            .filter(|p| p.get("kind").and_then(Value::as_str) == Some("fdm"))
+            .ok_or_else(|| invalid("A single-grid resolved FDM execution plan is required"))?;
+        let certificate: fullmag_ir::FdmGridCertificateIR = serde_json::from_value(
+            plan.get("grid_certificate")
+                .cloned()
+                .ok_or_else(|| invalid("Missing FDM grid certificate"))?,
+        )
+        .map_err(|e| invalid(format!("Invalid FDM grid certificate: {e}")))?;
+        let region_mask: Vec<u32> = serde_json::from_value(
+            plan.get("region_mask")
+                .cloned()
+                .ok_or_else(|| invalid("Missing FDM region mask"))?,
+        )
+        .map_err(|e| invalid(format!("Invalid FDM region mask: {e}")))?;
+        let active_mask: Option<Vec<bool>> =
+            serde_json::from_value(plan.get("active_mask").cloned().unwrap_or(Value::Null))
+                .map_err(|e| invalid(format!("Invalid FDM active mask: {e}")))?;
+        let selected = fdm_object_mask(
+            &certificate, &region_mask, active_mask.as_deref(), object_id, support.region_id.as_deref(),
+        )?;
+        let count = grid.iter().try_fold(1usize, |n, &x| n.checked_mul(x as usize))
+            .ok_or_else(|| invalid("FDM grid is too large"))?;
+        if selected.len() != count || certificate.counts != grid {
+            return Err(invalid("FDM frame shape does not match certified grid"));
+        }
+        let periodic: [bool; 3] = match plan.get("periodicity").and_then(|p| p.get("axes")) {
+            Some(axes) => {
+                let a: [fullmag_ir::AxisBoundary; 3] = serde_json::from_value(axes.clone())
+                    .map_err(|e| invalid(format!("Invalid FDM periodicity: {e}")))?;
+                a.map(|axis| axis == fullmag_ir::AxisBoundary::Periodic)
+            }
+            None => [false; 3],
+        };
+        let plane_name = plane.as_str().unwrap_or("auto");
+        let plane_name = if plane_name == "auto" {
+            let spans = [0, 1, 2].map(|i| grid[i] as f64 * certificate.cell_m[i]);
+            if spans[0] <= spans[1] && spans[0] < spans[2] {
+                "yz"
+            } else if spans[1] < spans[0] && spans[1] < spans[2] {
+                "xz"
+            } else {
+                "xy"
+            }
+        } else {
+            plane_name
+        };
+        let axes = match plane_name {
+            "xy" => [periodic[0], periodic[1]],
+            "xz" => [periodic[0], periodic[2]],
+            "yz" => [periodic[1], periodic[2]],
+            _ => return Err(invalid("Unsupported texture plane")),
+        };
+        let (u, v, normal) = match plane_name {
+            "xy" => (0usize, 1usize, 2usize),
+            "xz" => (0, 2, 1),
+            _ => (1, 2, 0),
+        };
+        let layer = if let Some(coordinate) = support.slice_coordinate_m {
+            let value = (coordinate - certificate.origin_m[normal]) / certificate.cell_m[normal];
+            if !value.is_finite() || value < 0.0 || value >= grid[normal] as f64 {
+                return Err(invalid(
+                    "Texture slice coordinate lies outside the FDM grid",
+                ));
+            }
+            value.floor() as u32
+        } else {
+            support.layer_index.unwrap_or((grid[normal] - 1) / 2)
+        };
+        if layer >= grid[normal] {
+            return Err(invalid("Texture layer lies outside the FDM grid"));
+        }
+        result.insert("layer".into(), json!(layer));
+        result.insert(
+            "period_vectors_uv_m".into(),
+            json!([
+                axes[0].then_some([grid[u] as f64 * certificate.cell_m[u], 0.0]),
+                axes[1].then_some([0.0, grid[v] as f64 * certificate.cell_m[v]])
+            ]),
+        );
+        result.insert("kind".into(), json!("active_session_snapshot"));
+        result.insert(
+            "grid".into(),
+            json!({"nx":grid[0], "ny":grid[1], "nz":grid[2]}),
+        );
+        result.insert("origin_m".into(), json!(certificate.origin_m));
+        result.insert("cell_size_m".into(), json!(certificate.cell_m));
+        result.insert("active_mask".into(), json!(selected));
+        result.insert("plane".into(), json!(plane_name));
+        result.insert("periodic_axes".into(), json!(axes));
+    } else {
+        let mesh = snapshot
+            .fem_mesh
+            .as_ref()
+            .ok_or_else(|| invalid("FEM mesh is unavailable"))?;
+        let elements = mesh
+            .cells
+            .require_tet4()
+            .map_err(|e| invalid(format!("Texture cuts require P1 Tet4 elements: {e}")))?;
+        let mut owners: Vec<Option<&str>> = vec![None; elements.len()];
+        for segment in &mesh.object_segments {
+            let start = segment.element_start as usize;
+            let end = start
+                .checked_add(segment.element_count as usize)
+                .ok_or_else(|| invalid("Invalid FEM object segment"))?;
+            if end > owners.len() || owners[start..end].iter().any(Option::is_some) {
+                return Err(invalid("Overlapping or invalid FEM object segments"));
+            }
+            owners[start..end].fill(Some(segment.object_id.as_str()));
+        }
+        if !owners.contains(&Some(object_id)) {
+            return Err(invalid("Target object has no certified FEM elements"));
+        }
+        if values.len() != mesh.nodes.len().saturating_mul(3) {
+            return Err(invalid("FEM P1 values do not match mesh nodes"));
+        }
+        if support.region_id.is_some() {
+            return Err(invalid(
+                "FEM region selection requires a certified region-to-object mapping",
+            ));
+        }
+        let bounds = [0usize, 1, 2].map(|axis| {
+            let lo = mesh
+                .nodes
+                .iter()
+                .map(|p| p[axis])
+                .fold(f64::INFINITY, f64::min);
+            let hi = mesh
+                .nodes
+                .iter()
+                .map(|p| p[axis])
+                .fold(f64::NEG_INFINITY, f64::max);
+            hi - lo
+        });
+        let resolved =
+            crate::analysis::texture_support::resolve_oriented_plane(support.plane, Some(bounds));
+        let plane_name = match resolved {
+            fullmag_runner::texture_support::OrientedSupportPlane::Xy => "xy",
+            fullmag_runner::texture_support::OrientedSupportPlane::Xz => "xz",
+            fullmag_runner::texture_support::OrientedSupportPlane::Yz => "yz",
+        };
+        result.insert("plane".into(), json!(plane_name));
+        result.insert("kind".into(), json!("active_fem_snapshot"));
+        result.insert("nodes_world_m".into(), json!(mesh.nodes));
+        result.insert("elements".into(), json!(elements));
+        result.insert("element_object_ids".into(), json!(owners));
+        result.insert(
+            "magnetization".into(),
+            json!(values
+                .chunks_exact(3)
+                .map(|v| [v[0], v[1], v[2]])
+                .collect::<Vec<_>>()),
+        );
+        let (u, v, normal) = match plane_name {
+            "xy" => (0usize, 1usize, 2usize),
+            "xz" => (0, 2, 1),
+            _ => (1, 2, 0),
+        };
+        let mut periods: [Option<[f64; 2]>; 2] = [None, None];
+        let mut pair_ids = std::collections::BTreeSet::new();
+        for nodes in &mesh.periodic_node_pairs {
+            if nodes.node_a as usize >= mesh.nodes.len()
+                || nodes.node_b as usize >= mesh.nodes.len()
+            {
+                return Err(invalid("FEM periodic node pair is outside the mesh"));
+            }
+            pair_ids.insert(nodes.pair_id.as_str());
+        }
+        for pair in &mesh.periodic_boundary_pairs {
+            if !pair_ids.contains(pair.pair_id.as_str()) {
+                continue;
+            }
+            let t = pair
+                .translation
+                .ok_or_else(|| invalid("FEM periodic pair lacks a physical translation"))?;
+            if !t.iter().all(|v| v.is_finite()) {
+                return Err(invalid("Invalid FEM periodic translation"));
+            }
+            let scale = t.iter().map(|v| v.abs()).fold(0.0, f64::max);
+            let eps = (scale * 1.0e-8).max(1.0e-18);
+            if t[normal].abs() > eps {
+                continue;
+            }
+            let axis = if t[u].abs() > eps && t[v].abs() <= eps {
+                0
+            } else if t[v].abs() > eps && t[u].abs() <= eps {
+                1
+            } else {
+                return Err(invalid(
+                    "Texture cuts require axis-aligned FEM periodic translations",
+                ));
+            };
+            let vector = if axis == 0 {
+                [t[u].abs(), 0.0]
+            } else {
+                [0.0, t[v].abs()]
+            };
+            if periods[axis].is_some_and(|p| (p[axis] - vector[axis]).abs() > eps) {
+                return Err(invalid("FEM periodic pairs disagree on the plane period"));
+            }
+            periods[axis] = Some(vector);
+        }
+        if pair_ids.iter().any(|id| {
+            !mesh
+                .periodic_boundary_pairs
+                .iter()
+                .any(|p| p.pair_id == *id)
+        }) {
+            return Err(invalid(
+                "FEM periodic node pair lacks a boundary translation",
+            ));
+        }
+        result.insert(
+            "periodic_axes".into(),
+            json!([periods[0].is_some(), periods[1].is_some()]),
+        );
+        result.insert("period_vectors_uv_m".into(), json!(periods));
+    }
+    Ok(Value::Object(result))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_cells_outside_authored_regions_belong_to_the_certified_object() {
+        let mask = [true, true, false, true];
+        let regions = [0, 1, 0, 1];
+        let mut cert = fullmag_ir::FdmGridCertificateIR::new_with_masks(
+            [0.0; 3], [4, 1, 1], [1e-9; 3], 3, 1024, Some(&mask), &regions,
+        ).unwrap()
+            .with_object_ids(vec!["film".into(), "metal".into()])
+            .with_region_legend(vec![fullmag_ir::FdmRegionLegendEntryIR {
+                numeric_id: 1, object_id: "film".into(), region_id: "rim".into(), priority: 1,
+            }]);
+        cert.magnetic_object_id = Some("film".into());
+        assert_eq!(fdm_object_mask(&cert, &regions, Some(&mask), "film", None).unwrap(),
+            vec![true, true, false, true]);
+        assert_eq!(fdm_object_mask(&cert, &regions, Some(&mask), "film", Some("rim")).unwrap(),
+            vec![false, true, false, true]);
+        assert!(fdm_object_mask(&cert, &regions, Some(&mask), "metal", None).is_err());
+        let mut legacy = cert.clone();
+        legacy.magnetic_object_id = None;
+        assert!(fdm_object_mask(&legacy, &regions, Some(&mask), "film", None).is_err());
+        legacy.object_ids = vec!["film".into()];
+        assert!(fdm_object_mask(&legacy, &regions, Some(&mask), "film", None).is_err());
+        assert!(fdm_object_mask(&cert, &regions, Some(&mask), "film", Some("missing")).is_err());
+    }
+}

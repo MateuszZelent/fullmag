@@ -17,7 +17,30 @@
 //! accepted state when its loop ends (pause, stop or completion) and the
 //! displayed magnetization never lags behind the final step.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Physical time of the next accepted texture sample. Infinity disables capture.
+/// The worker updates this after each sample and whenever demand changes.
+static LIVE_TEXTURE_DEADLINE: AtomicU64 = AtomicU64::new(f64::INFINITY.to_bits());
+
+pub fn set_live_texture_deadline(deadline_s: Option<f64>) {
+    let deadline = deadline_s
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(f64::INFINITY);
+    LIVE_TEXTURE_DEADLINE.store(deadline.to_bits(), Ordering::Release);
+}
+
+fn deadline_is_due(deadline_s: f64, time_s: Option<f64>) -> bool {
+    time_s.is_some_and(|time| time.is_finite() && time >= 0.0 && time >= deadline_s)
+}
+
+pub(crate) fn live_texture_due_at(time_s: Option<f64>) -> bool {
+    deadline_is_due(
+        f64::from_bits(LIVE_TEXTURE_DEADLINE.load(Ordering::Acquire)),
+        time_s,
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct LiveFieldCadence {
@@ -26,6 +49,7 @@ pub struct LiveFieldCadence {
     last_admitted_at: Option<Instant>,
     deferred_step: Option<u64>,
     suppress_full_catalog: bool,
+    texture_only_step: Option<u64>,
 }
 
 impl LiveFieldCadence {
@@ -37,6 +61,7 @@ impl LiveFieldCadence {
             last_admitted_at: None,
             deferred_step: None,
             suppress_full_catalog: false,
+            texture_only_step: None,
         }
     }
 
@@ -44,7 +69,7 @@ impl LiveFieldCadence {
     /// preserving live magnetization cadence. Used by nested hysteresis settle
     /// steps whose local step counters do not correspond to the outer stage
     /// observation timeline.
-    pub(crate) fn without_full_catalog(mut self) -> Self {
+    pub fn without_full_catalog(mut self) -> Self {
         self.suppress_full_catalog = true;
         self
     }
@@ -72,7 +97,7 @@ impl LiveFieldCadence {
     /// for the whole run whenever the worker chose a coarser stride. The
     /// worker still drops any single field that exceeds its byte budget.
     pub(crate) fn publishes_full_catalog(&self) -> bool {
-        !self.suppress_full_catalog && self.every_n != u64::MAX
+        !self.suppress_full_catalog && self.every_n != u64::MAX && self.texture_only_step.is_none()
     }
 
     /// Step gate only. Used for decisions that must not depend on wall time,
@@ -83,16 +108,39 @@ impl LiveFieldCadence {
 
     /// Admit or skip the heavy payload of one accepted single-grid step.
     /// Call at most once per accepted step: an admission starts a new interval.
-    pub(crate) fn heavy_payload_due(&mut self, step: u64) -> bool {
-        let step_due = self.step_due(step);
-        self.admit(step, step_due)
+    pub(crate) fn heavy_payload_due_at(&mut self, step: u64, physical_time_s: Option<f64>) -> bool {
+        self.heavy_payload_due_with_texture(step, live_texture_due_at(physical_time_s))
     }
 
-    /// Multilayer variant: the multilayer step gate also skips step 0 and a
-    /// disabled cadence.
-    pub(crate) fn multilayer_field_due(&mut self, step: u64) -> bool {
-        let step_due = crate::types::fdm_multilayer_live_field_due(step, self.every_n);
-        self.admit(step, step_due)
+    fn heavy_payload_due_with_texture(&mut self, step: u64, texture_due: bool) -> bool {
+        let normal_due = self.admit(step, self.step_due(step));
+        self.texture_only_step = (texture_due && !normal_due).then_some(step);
+        normal_due || texture_due
+    }
+
+    /// Multilayer variant: the normal step gate skips step 0.
+    pub(crate) fn multilayer_field_due_at(
+        &mut self,
+        step: u64,
+        physical_time_s: Option<f64>,
+    ) -> bool {
+        let normal_due = self.admit(
+            step,
+            crate::types::fdm_multilayer_live_field_due(step, self.every_n),
+        );
+        let texture_due = step > 0 && live_texture_due_at(physical_time_s);
+        self.texture_only_step = (texture_due && !normal_due).then_some(step);
+        normal_due || texture_due
+    }
+
+    #[cfg(test)]
+    fn heavy_payload_due(&mut self, step: u64) -> bool {
+        self.heavy_payload_due_at(step, None)
+    }
+
+    #[cfg(test)]
+    fn multilayer_field_due(&mut self, step: u64) -> bool {
+        self.multilayer_field_due_at(step, None)
     }
 
     /// The accepted step whose payload the wall-clock gate skipped, when no
@@ -155,6 +203,21 @@ pub(crate) fn deferred_magnetization_update(
 mod tests {
     use super::LiveFieldCadence;
     use std::time::Duration;
+
+    #[test]
+    fn physical_texture_deadlines_do_not_request_derived_fields() {
+        assert!(!super::deadline_is_due(4.0e-12, Some(3.0e-12)));
+        assert!(super::deadline_is_due(4.0e-12, Some(4.0e-12)));
+        assert!(!super::deadline_is_due(4.0e-12, None));
+        assert!(!super::deadline_is_due(f64::INFINITY, Some(1.0)));
+        assert!(!super::deadline_is_due(0.0, Some(f64::NAN)));
+        let mut cadence = LiveFieldCadence::every_n_steps(10);
+        assert!(cadence.heavy_payload_due_with_texture(1, true));
+        assert!(!cadence.publishes_full_catalog());
+        assert!(!cadence.heavy_payload_due_with_texture(2, false));
+        assert!(cadence.heavy_payload_due_with_texture(10, true));
+        assert!(cadence.publishes_full_catalog());
+    }
 
     #[test]
     fn step_only_cadence_keeps_the_historical_stride() {

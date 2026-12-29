@@ -180,11 +180,23 @@ fn stage_endpoint_roundoff(stage_end_time_s: f64, dt_s: f64) -> f64 {
             .max(f64::MIN_POSITIVE)
 }
 
-fn stage_endpoint_reached(current_time_s: f64, stage_end_time_s: f64, dt_s: f64) -> bool {
+fn stage_endpoint_reached(
+    current_time_s: f64,
+    stage_end_time_s: f64,
+    dt_s: f64,
+    fixed_solver_clock: bool,
+) -> bool {
     // A resumed stage may itself span only one ULP of its absolute start.
     // Keep the relative tolerance for accumulated arithmetic error bounded
     // by the step being tested, including a clipped first step.
-    let tol = stage_endpoint_roundoff(stage_end_time_s, dt_s).min(dt_s.abs() * 1.0e-9);
+    let roundoff = if fixed_solver_clock {
+        // Match the CUDA fixed-step clock after long sequences of additions.
+        // Do not advance or relabel the state to absorb the remainder.
+        (stage_end_time_s.abs() * 1.0e-12).min(crate::schedules::OUTPUT_TIME_TOLERANCE)
+    } else {
+        stage_endpoint_roundoff(stage_end_time_s, dt_s)
+    };
+    let tol = roundoff.min(dt_s.abs() * 1.0e-9);
     current_time_s >= stage_end_time_s || stage_end_time_s - current_time_s <= tol
 }
 
@@ -2662,7 +2674,12 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             && if spin_transport.is_some() || mechanical_clock {
                 state.time_seconds < stage_end_time_s
             } else {
-                !stage_endpoint_reached(state.time_seconds, stage_end_time_s, dt.min(until_seconds))
+                !stage_endpoint_reached(
+                    state.time_seconds,
+                    stage_end_time_s,
+                    dt.min(until_seconds),
+                    plan.fixed_timestep.is_some(),
+                )
             }
         {
             if live
@@ -2850,6 +2867,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             // The final scalar row also needs the energy when only fields were requested.
             let step_evaluation = if stage_endpoint_reached(
                 proposed_end, stage_end_time_s, dt_step,
+                plan.fixed_timestep.is_some() && spin_transport.is_none() && !mechanical_clock,
             ) {
                 EvaluationRequest::Full
             } else {
@@ -3297,7 +3315,8 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                 let preview_targets_global_scalar = display_selection
                     .as_ref()
                     .is_some_and(display_is_global_scalar);
-                let heavy_payload_due = live.field_cadence.heavy_payload_due(step_count);
+                let heavy_payload_due = live.field_cadence.heavy_payload_due_at(step_count, (plan.relaxation.is_none()
+                    && latest_stats.is_physical_observation()).then_some(latest_stats.time));
                 let mut preview_field = None;
                 let direct_preview_satisfied = if preview_due && !preview_targets_global_scalar {
                     let selection = display_selection.as_ref().expect("checked preview_due");
@@ -7203,6 +7222,19 @@ mod tests {
         assert!(execute_reference_fdm(&plan, h / 4.0, &[], None, None).is_err());
         plan.fixed_timestep = Some(h / 4.0);
         assert!(execute_reference_fdm(&plan, h, &[], None, None).is_err());
+    }
+
+    #[test]
+    fn fixed_step_endpoint_roundoff_respects_long_sampling_clocks_and_short_stages() {
+        let dt = 1.0e-13;
+        let endpoint = 3200.0 * dt;
+        let accumulated = (0..3200).fold(0.0, |time, _| time + dt);
+        assert!(accumulated < endpoint);
+        assert!(super::stage_endpoint_reached(accumulated, endpoint, dt, true));
+        assert!(!super::stage_endpoint_reached(accumulated, endpoint, dt, false));
+        assert!(!super::stage_endpoint_reached(endpoint - dt * 1.0e-7, endpoint, dt, true));
+        let one_ulp = f64::from_bits(endpoint.to_bits() + 1);
+        assert!(!super::stage_endpoint_reached(endpoint, one_ulp, one_ulp - endpoint, true));
     }
 
     #[test]

@@ -627,6 +627,7 @@ fn validate_scene_document_with_mode(
     }
     validate_scene_field_drives(scene, &object_ids)?;
     validate_scene_planar_monitors(scene, &object_ids)?;
+    validate_scene_texture_monitors(scene, &object_ids)?;
     validate_scene_postprocessing_definitions(scene)?;
     validate_scene_magnetization_constraints(scene, &object_ids)?;
 
@@ -1403,6 +1404,42 @@ fn validate_scene_planar_monitors(
                     )));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_scene_texture_monitors(
+    scene: &SceneDocument,
+    object_ids: &BTreeSet<String>,
+) -> Result<(), SceneDocumentValidationError> {
+    let mut ids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for (index, monitor) in scene.monitors.textures.iter().enumerate() {
+        let label = format!("monitors.textures[{index}]");
+        let mut errors = Vec::new();
+        monitor.validate_structural(&label, &mut errors);
+        if !ids.insert(monitor.monitor_id.as_str()) || !names.insert(monitor.name.as_str()) {
+            errors.push(format!("{label} id and name must be unique"));
+        }
+        if let Some(object_id) = &monitor.object_id {
+            if !object_ids.contains(object_id) {
+                errors.push(format!("{label} target object '{object_id}' does not exist"));
+            }
+            if let Some(region_id) = &monitor.support.region_id {
+                let found = scene.objects.iter().any(|object| {
+                    object.id == *object_id
+                        && object.regions.iter().any(|region| region.region_id == *region_id)
+                });
+                if !found {
+                    errors.push(format!("{label} target region '{object_id}/{region_id}' does not exist"));
+                }
+            }
+        } else if monitor.support.region_id.is_some() {
+            errors.push(format!("{label} support.region_id requires object_id"));
+        }
+        if !errors.is_empty() {
+            return Err(SceneDocumentValidationError::new(errors.join("; ")));
         }
     }
     Ok(())

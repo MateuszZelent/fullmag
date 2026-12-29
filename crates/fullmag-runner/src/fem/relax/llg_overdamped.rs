@@ -1007,7 +1007,10 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             )?;
         }
         if let Some(live) = live.as_mut() {
-            let heavy_payload_due = live.field_cadence.heavy_payload_due(stats.step);
+            let physical_time = plan.relaxation.is_none()
+                .then_some(&stats).filter(|s| s.is_physical_observation()).map(|s| s.time);
+            let texture_sample_due = crate::live_field_cadence::live_texture_due_at(physical_time);
+            let heavy_payload_due = live.field_cadence.heavy_payload_due_at(stats.step, physical_time);
             // The full catalog carries a synchronous m of this step. An extra
             // asynchronous copy would surface on a later, skipped step as an
             // m-only generation without its fields.
@@ -1031,14 +1034,18 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             preview_handoff.reset_timings();
             let preview_start = std::time::Instant::now();
             let magnetization = if heavy_payload_due && !full_catalog_due {
-                preview_handoff.request_magnetization(
-                    backend,
-                    node_count,
-                    stats.step,
-                    stats.time,
-                    stats.dt,
-                    fem_mesh_generation_id.as_deref(),
-                )?
+                if texture_sample_due {
+                    None
+                } else {
+                    preview_handoff.request_magnetization(
+                        backend,
+                        node_count,
+                        stats.step,
+                        stats.time,
+                        stats.dt,
+                        fem_mesh_generation_id.as_deref(),
+                    )?
+                }
             } else {
                 preview_handoff.poll_magnetization()?
             };
@@ -1159,6 +1166,10 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
                 if let Err(error) = super::preview::capture_native_fem_observables(
                     backend, engine, plan, fem_mesh_generation_id.as_deref(), &mut update,
                 ) { eprintln!("[fullmag-runner] native FEM observation: {}", error.message); }
+            } else if texture_sample_due {
+                if let Err(error) = super::preview::capture_native_fem_magnetization(
+                    backend, engine, plan, fem_mesh_generation_id.as_deref(), &mut update,
+                ) { eprintln!("[fullmag-runner] native FEM texture capture: {}", error.message); }
             }
             let action = (live.on_step)(update);
             if preview_due {
@@ -1506,6 +1517,15 @@ mod tests {
                 && !source.contains("backend.step_interruptible(dt_step, interrupt_requested)? else {\n            continue;"),
             "FEM LLG must not continue without advancing time when the native step reports interruption"
         );
+    }
+
+    #[test]
+    fn llg_texture_capture_uses_physical_time_and_synchronous_magnetization() {
+        let source = include_str!("llg_overdamped.rs");
+        let prod = source.split("#[cfg(test)]").next().unwrap();
+        assert!(prod.contains("heavy_payload_due_at(stats.step, physical_time)"));
+        assert!(prod.contains("else if texture_sample_due"));
+        assert!(prod.contains("capture_native_fem_magnetization("));
     }
 
     #[test]

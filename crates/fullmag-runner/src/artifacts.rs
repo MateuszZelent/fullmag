@@ -365,6 +365,80 @@ fn fdm_multilayer_transfer_realization(
     }))
 }
 
+/// Pack a cell mask once, in x-fast order. The digest covers the packed bytes.
+fn packed_fdm_mask(mask: &[bool]) -> serde_json::Value {
+    let mut bytes = vec![0u8; mask.len().div_ceil(8)];
+    for (index, active) in mask.iter().enumerate() {
+        if *active {
+            bytes[index / 8] |= 1 << (index % 8);
+        }
+    }
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    serde_json::json!({
+        "encoding": "lsb0_hex_v1", "cell_count": mask.len(),
+        "bytes_hex": hex, "sha256": format!("{:x}", Sha256::digest(&bytes)),
+    })
+}
+
+/// Sparse runs of nonzero region labels, in x-fast native grid order.
+fn fdm_region_runs(mask: &[u32]) -> Vec<[u64; 3]> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start < mask.len() {
+        let id = mask[start];
+        let mut end = start + 1;
+        while end < mask.len() && mask[end] == id { end += 1; }
+        if id != 0 { runs.push([start as u64, (end - start) as u64, u64::from(id)]); }
+        start = end;
+    }
+    runs
+}
+
+/// A self-contained, compact support description for stage-autosave provenance.
+/// Numerical field values remain in the Zarr array.
+pub(crate) fn compact_fdm_texture_layout(layout: &serde_json::Value) -> Option<serde_json::Value> {
+    match layout.get("backend")?.as_str()? {
+        "fdm" => {
+            let active = match layout.get("active_mask_present")?.as_bool()? {
+                false => serde_json::Value::Null,
+                true => {
+                    let raw = layout.get("active_mask")?.as_array()?;
+                    let mask = raw.iter().map(serde_json::Value::as_bool).collect::<Option<Vec<_>>>()?;
+                    packed_fdm_mask(&mask)
+                }
+            };
+            Some(serde_json::json!({
+                "backend": "fdm", "grid_cells": layout.get("grid_cells")?,
+                "cell_size": layout.get("cell_size")?, "origin_m": layout.get("origin_m")?,
+                "periodic_axes": layout.get("periodic_axes")?,
+                "magnetic_object_id": layout.get("magnetic_object_id"),
+                "object_ids": layout.get("object_ids"),
+                "grid_fingerprint": layout.get("grid_fingerprint"),
+                "active_mask_lsb0": active, "region_mask_runs": layout.get("region_mask_runs"),
+                "region_legend": layout.get("region_legend"),
+            }))
+        }
+        "fdm_multilayer" => {
+            let layers = layout.get("layers")?.as_array()?.iter().map(|layer| {
+                Some(serde_json::json!({
+                    "layer_id": layer.get("layer_id")?, "object_id": layer.get("object_id")?,
+                    "native_grid": layer.get("native_grid")?,
+                    "native_cell_size": layer.get("native_cell_size")?,
+                    "native_origin": layer.get("native_origin")?,
+                    "native_grid_fingerprint": layer.get("native_grid_fingerprint")?,
+                    "native_active_mask_lsb0": layer.get("native_active_mask_lsb0"),
+                    "native_region_mask_runs": layer.get("native_region_mask_runs"),
+                    "native_region_legend": layer.get("native_region_legend"),
+                    "value_offset": layer.get("value_offset")?, "value_count": layer.get("value_count")?,
+                }))
+            }).collect::<Option<Vec<_>>>()?;
+            Some(serde_json::json!({"backend": "fdm_multilayer",
+                "periodic_axes": layout.get("periodic_axes")?, "layers": layers}))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn artifact_provenance_json(
     context: &FieldArtifactContext,
     provenance: &crate::types::ExecutionProvenance,
@@ -390,6 +464,9 @@ pub(crate) fn artifact_provenance_json(
         serde_json::to_value(context.execution_mode).expect("execution mode must serialize"),
     );
     object.insert("build_identity".to_string(), build_identity_json());
+    if let Some(layout) = compact_fdm_texture_layout(&context.layout) {
+        object.insert("layout".to_string(), layout);
+    }
     if let Some(resolution) = context.execution_resolution.as_ref() {
         object.insert(
             "execution_resolution".to_string(),
@@ -4336,6 +4413,8 @@ fn fdm_multilayer_layer_artifact_descriptor(
         "transfer_kind": layer.transfer_kind,
         "total_cell_count": total_cells,
         "active_mask_present": layer.native_active_mask.is_some(),
+        "native_active_mask_lsb0": layer.native_active_mask.as_deref().map(packed_fdm_mask),
+        "native_region_mask_runs": layer.native_region_mask.as_deref().map(fdm_region_runs),
         "active_cell_count": active_cell_count,
         "inactive_cell_count": total_cells.saturating_sub(active_cell_count),
         "value_offset": value_offset,
@@ -7334,6 +7413,13 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                 "total_cell_count": total_cells,
                 "active_mask_present": fdm.active_mask.is_some(),
                 "active_mask": fdm.active_mask.as_ref().map(|mask| mask.as_slice()),
+                "magnetic_object_id": fdm.grid_certificate.as_ref().and_then(|c| c.magnetic_object_id.as_ref()),
+                "object_ids": fdm.grid_certificate.as_ref().map(|c| &c.object_ids),
+                "periodic_axes": fdm.periodicity.as_ref()
+                    .map(|pbc| pbc.axes.map(|axis| matches!(axis, fullmag_ir::AxisBoundary::Periodic)))
+                    .unwrap_or([false; 3]),
+                "region_mask_runs": fdm_region_runs(&fdm.region_mask),
+                "region_legend": fdm.grid_certificate.as_ref().map(|c| &c.region_legend),
                 "active_cell_count": active_cell_count,
                 "inactive_cell_count": inactive_cell_count,
                 "active_fraction": if total_cells > 0 {
@@ -7394,6 +7480,9 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                     "mode": ml.mode,
                     "common_cells": ml.common_cells,
                     "layer_count": ml.layers.len(),
+                    "periodic_axes": ml.periodicity.as_ref()
+                        .map(|pbc| pbc.axes.map(|axis| matches!(axis, fullmag_ir::AxisBoundary::Periodic)))
+                        .unwrap_or([false; 3]),
                     "layers": layers,
                     "planner_summary": ml.planner_summary,
                 }),
@@ -13846,6 +13935,28 @@ mod tests {
         assert_eq!(layout["active_cell_count"], 4);
         assert_eq!(layout["inactive_cell_count"], 4);
         assert_eq!(layout["active_fraction"], serde_json::json!(0.5));
+    }
+
+    #[test]
+    fn fdm_texture_layout_preserves_magnetic_owner_mask_and_periodicity() {
+        let mut plan = test_execution_plan(Some(vec![true, false, true, true, false, false, false, true]));
+        let BackendPlanIR::Fdm(fdm) = &mut plan.backend_plan else { panic!("FDM fixture") };
+        let certificate = fdm.grid_certificate.as_mut().unwrap();
+        certificate.object_ids = vec!["conductor".into(), "film".into()];
+        certificate.magnetic_object_id = Some("film".into());
+        fdm.region_mask = vec![1, 0, 0, 1, 0, 0, 0, 0];
+        fdm.periodicity = Some(fullmag_ir::FdmPeriodicityIR {
+            axes: [fullmag_ir::AxisBoundary::Periodic, fullmag_ir::AxisBoundary::Open, fullmag_ir::AxisBoundary::Open],
+            demag: fullmag_ir::FdmDemagPeriodicityIR::Open,
+            image_counts: None,
+        });
+        let layout = field_layout(&plan);
+        let compact = compact_fdm_texture_layout(&layout).unwrap();
+        assert_eq!(compact["magnetic_object_id"], "film");
+        assert_eq!(compact["periodic_axes"], serde_json::json!([true, false, false]));
+        assert_eq!(compact["active_mask_lsb0"]["bytes_hex"], "8d");
+        assert_eq!(compact["region_mask_runs"], serde_json::json!([[0, 1, 1], [3, 1, 1]]));
+        assert!(compact.get("active_mask").is_none());
     }
 
     #[test]

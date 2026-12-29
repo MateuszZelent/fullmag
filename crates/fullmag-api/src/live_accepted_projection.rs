@@ -1185,7 +1185,12 @@ async fn poll_once(
             }
         }
     }
+    // Register the exact attempt only after its projection passes the publication fence.
+    let texture_stream = projection.preferred_live_observation().map(|o| o.header.clone());
     observe_projection_phase("apply", apply_projection(state, &context, projection)).await?;
+    if let (Some(root), Some(header)) = (state.submit_store_root.as_deref(), texture_stream) {
+        state.live_textures.register_accepted_stream(&context.session_id, context.session_epoch, root, header);
+    }
     *cursor = Some(next_cursor);
     Ok(())
 }

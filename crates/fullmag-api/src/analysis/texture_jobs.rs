@@ -91,10 +91,17 @@ pub struct LiveSessionTexturesStore {
 #[derive(Debug, Default)]
 struct LiveSessionTexturesInner {
     subscriptions: BTreeMap<String, LiveTextureSubscriptionResourceV2>,
-    idempotency_map: BTreeMap<String, String>,
+    idempotency_map: BTreeMap<(String, u64, String), String>,
     frames: BTreeMap<(String, String), LiveTextureFrameResourceV2>,
     latest_frame_by_monitor: BTreeMap<String, String>,
     monitor_runtime: BTreeMap<String, LiveMonitorRuntimeCounters>,
+    accepted_streams: BTreeMap<
+        (String, u64),
+        (
+            PathBuf,
+            crate::accepted_study_worker::AcceptedLiveObservationHeader,
+        ),
+    >,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -172,20 +179,51 @@ impl LiveSessionTexturesStore {
             .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(key) = req.idempotency_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-            if let Some(existing_id) = guard.idempotency_map.get(key) {
+        if let Some(key) = req
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            if let Some(existing_id) =
+                guard
+                    .idempotency_map
+                    .get(&(session_id.into(), session_epoch, key.to_string()))
+            {
                 if let Some(existing) = guard.subscriptions.get(existing_id) {
                     return Ok((existing.clone(), false));
                 }
             }
         }
 
-        let seq = self.next_subscription_seq.fetch_add(1, Ordering::AcqRel);
-        let subscription_id = format!("texsub-{seq:04}");
+        let every_s = req
+            .config
+            .as_ref()
+            .and_then(|v| v.get("every_s"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1.0e-11);
+        if !every_s.is_finite() || every_s <= 0.0 {
+            return Err(ApiError::unprocessable_with_code(
+                "invalid_texture_cadence",
+                "Texture sampling interval must be finite and positive",
+            ));
+        }
         let monitor_id = req
             .monitor_id
             .clone()
             .unwrap_or_else(|| format!("live-monitor-{}", target_obj.id));
+        if guard.subscriptions.values().any(|s| {
+            s.session_id == session_id
+                && s.session_epoch == session_epoch
+                && s.monitor_id == monitor_id
+        }) {
+            return Err(ApiError::conflict_with_code(
+                "texture_monitor_already_subscribed",
+                "Monitor already has an active subscription",
+            ));
+        }
+        let seq = self.next_subscription_seq.fetch_add(1, Ordering::AcqRel);
+        let subscription_id = format!("texsub-{seq:04}");
         let rev = self.bump_revision();
         let latest_step = snapshot.live_state.as_ref().map(|ls| &ls.latest_step);
         let start_step = latest_step.map(|s| s.step);
@@ -194,6 +232,8 @@ impl LiveSessionTexturesStore {
         let resource = LiveTextureSubscriptionResourceV2 {
             subscription_id: subscription_id.clone(),
             monitor_id: monitor_id.clone(),
+            stage_id: req.stage_id,
+            storage_policy: req.storage_policy,
             session_id: session_id.to_string(),
             session_epoch,
             object_id: target_obj.id.clone(),
@@ -203,14 +243,21 @@ impl LiveSessionTexturesStore {
             resolved_analysis_device: TextureAnalysisDeviceV2::Cpu,
             start_source_step: start_step,
             start_source_time_s: start_time,
+            every_s,
             created_at_unix_ms: unix_ms_now(),
             resource_revision: rev,
         };
 
-        if let Some(key) = req.idempotency_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-            guard
-                .idempotency_map
-                .insert(key.to_string(), subscription_id.clone());
+        if let Some(key) = req
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            guard.idempotency_map.insert(
+                (session_id.into(), session_epoch, key.to_string()),
+                subscription_id.clone(),
+            );
         }
         guard
             .subscriptions
@@ -221,11 +268,23 @@ impl LiveSessionTexturesStore {
     pub fn delete_subscription(
         &self,
         subscription_id: &str,
+        session_id: &str,
+        session_epoch: u64,
     ) -> Result<DeleteTextureSubscriptionResponseV2, ApiError> {
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .subscriptions
+            .get(subscription_id)
+            .is_some_and(|s| s.session_id != session_id || s.session_epoch != session_epoch)
+        {
+            return Err(ApiError::conflict_with_code(
+                "session_owner_mismatch",
+                "Subscription belongs to a superseded session epoch",
+            ));
+        }
         if guard.subscriptions.remove(subscription_id).is_none() {
             return Err(ApiError::not_found_with_code(
                 "subscription_not_found",
@@ -235,6 +294,11 @@ impl LiveSessionTexturesStore {
         guard
             .idempotency_map
             .retain(|_, mapped_id| mapped_id != subscription_id);
+        guard.latest_frame_by_monitor.remove(subscription_id);
+        guard.monitor_runtime.remove(subscription_id);
+        guard
+            .frames
+            .retain(|(owner, _), _| owner != subscription_id);
         let rev = self.bump_revision();
         Ok(DeleteTextureSubscriptionResponseV2 {
             subscription_id: subscription_id.to_string(),
@@ -243,26 +307,126 @@ impl LiveSessionTexturesStore {
         })
     }
 
-    pub fn publish_frame(&self, frame: LiveTextureFrameResourceV2) -> u64 {
+    pub(crate) fn register_accepted_stream(
+        &self,
+        session_id: &str,
+        epoch: u64,
+        root: &Path,
+        header: crate::accepted_study_worker::AcceptedLiveObservationHeader,
+    ) {
+        let dir = root
+            .join("runs")
+            .join(&header.run_id)
+            .join("worker-attempts")
+            .join(&header.task_id)
+            .join(&header.attempt_id)
+            .join(format!("epoch-{}", header.ownership_epoch));
+        self.inner
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .accepted_streams
+            .insert((session_id.into(), epoch), (dir, header));
+    }
+
+    pub(crate) fn accepted_stream(
+        &self,
+        session_id: &str,
+        epoch: u64,
+    ) -> Option<(
+        PathBuf,
+        crate::accepted_study_worker::AcceptedLiveObservationHeader,
+    )> {
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .accepted_streams
+            .get(&(session_id.into(), epoch))
+            .cloned()
+    }
+
+    pub(crate) fn demanded_intervals(&self, session_id: &str, epoch: u64) -> Vec<f64> {
+        let mut intervals = self
+            .inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .subscriptions
+            .values()
+            .filter(|s| s.session_id == session_id && s.session_epoch == epoch)
+            .map(|s| s.every_s)
+            .collect::<Vec<_>>();
+        intervals.sort_by(f64::total_cmp);
+        intervals.dedup_by(|a, b| a.to_bits() == b.to_bits());
+        intervals
+    }
+
+    pub fn subscription_is_active(&self, subscription_id: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .subscriptions
+            .contains_key(subscription_id)
+    }
+
+    pub fn record_live_gap(&self, subscription_id: &str, count: u64) {
+        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        let counters = guard
+            .monitor_runtime
+            .entry(subscription_id.into())
+            .or_default();
+        counters.gap_count = counters.gap_count.saturating_add(1);
+        counters.dropped_frame_count = counters.dropped_frame_count.saturating_add(count);
+        counters.warnings = vec!["Accepted texture samples were evicted before analysis".into()];
+        self.bump_revision();
+    }
+
+    pub fn record_live_fault(&self, subscription_id: &str, reason: String) {
+        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        let counters = guard
+            .monitor_runtime
+            .entry(subscription_id.to_string())
+            .or_default();
+        counters.status = Some(LiveTextureMonitorStatusV2::Faulted);
+        counters.warnings = vec![reason];
+        self.bump_revision();
+    }
+
+    pub fn publish_frame(&self, owner: &str, frame: LiveTextureFrameResourceV2) -> u64 {
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.latest_frame_by_monitor.insert(
-            frame.monitor_id.clone(),
-            frame.frame_id.clone(),
-        );
+        let Some(subscription_id) = guard
+            .subscriptions
+            .values()
+            .find(|sub| {
+                sub.subscription_id == owner
+                    && sub.monitor_id == frame.monitor_id
+                    && sub.session_id == frame.session_id
+                    && sub.session_epoch == frame.session_epoch
+            })
+            .map(|sub| sub.subscription_id.clone())
+        else {
+            return self.current_revision();
+        };
+        guard
+            .latest_frame_by_monitor
+            .insert(subscription_id.clone(), frame.frame_id.clone());
         let counters = guard
             .monitor_runtime
-            .entry(frame.monitor_id.clone())
+            .entry(subscription_id.clone())
             .or_default();
         counters.active_track_count = frame.track_samples.len() as u32;
         counters.segment_id = frame.segment_id.max(1);
         counters.status = Some(LiveTextureMonitorStatusV2::Active);
-        guard.frames.insert(
-            (frame.monitor_id.clone(), frame.frame_id.clone()),
-            frame,
-        );
+        let monitor = frame.monitor_id.clone();
+        let sequence = frame.sequence;
+        guard
+            .frames
+            .insert((subscription_id.clone(), frame.frame_id.clone()), frame);
+        if sequence >= 256 {
+            let expired = format!("{monitor}-f{:06}", sequence - 256);
+            guard.frames.remove(&(subscription_id, expired));
+        }
         self.bump_revision()
     }
 
@@ -277,10 +441,34 @@ impl LiveSessionTexturesStore {
             .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let subscription = guard.subscriptions.values().find(|s| {
+            s.monitor_id == monitor_id
+                && s.session_id == expected_session_id
+                && s.session_epoch == expected_session_epoch
+        });
+        let subscription_id = match subscription {
+            Some(s) => &s.subscription_id,
+            None if guard
+                .subscriptions
+                .values()
+                .any(|s| s.monitor_id == monitor_id) =>
+            {
+                return Err(ApiError::conflict_with_code(
+                    "session_owner_mismatch",
+                    "texture monitor belongs to a superseded session epoch",
+                ))
+            }
+            None => {
+                return Err(ApiError::not_found_with_code(
+                    "texture_frame_not_found",
+                    "texture monitor not found",
+                ))
+            }
+        };
         let resolved_frame_id = if frame_id == "latest" {
             guard
                 .latest_frame_by_monitor
-                .get(monitor_id)
+                .get(subscription_id)
                 .cloned()
                 .ok_or_else(|| {
                     ApiError::not_found_with_code(
@@ -293,7 +481,7 @@ impl LiveSessionTexturesStore {
         };
         let frame = guard
             .frames
-            .get(&(monitor_id.to_string(), resolved_frame_id.clone()))
+            .get(&(subscription_id.clone(), resolved_frame_id.clone()))
             .cloned()
             .ok_or_else(|| {
                 ApiError::not_found_with_code(
@@ -332,14 +520,22 @@ impl LiveSessionTexturesStore {
             .map_or(0, |scene| scene.revision);
 
         let mut monitors_by_id: BTreeMap<String, LiveTextureMonitorSummaryV2> = BTreeMap::new();
-        for sub in guard.subscriptions.values() {
+        for sub in guard
+            .subscriptions
+            .values()
+            .filter(|s| s.session_id == session_id && s.session_epoch == session_epoch)
+        {
             let latest_frame = guard
                 .latest_frame_by_monitor
-                .get(&sub.monitor_id)
-                .and_then(|fid| guard.frames.get(&(sub.monitor_id.clone(), fid.clone())));
+                .get(&sub.subscription_id)
+                .and_then(|fid| {
+                    guard
+                        .frames
+                        .get(&(sub.subscription_id.clone(), fid.clone()))
+                });
             let counters = guard
                 .monitor_runtime
-                .get(&sub.monitor_id)
+                .get(&sub.subscription_id)
                 .cloned()
                 .unwrap_or_default();
             let latest_step = snapshot.live_state.as_ref().map(|ls| &ls.latest_step);
@@ -358,11 +554,13 @@ impl LiveSessionTexturesStore {
                 LiveTextureMonitorSummaryV2 {
                     monitor_id: sub.monitor_id.clone(),
                     name: format!("Live Textures ({})", sub.object_id),
-                    stage_id: None,
+                    stage_id: sub.stage_id.clone(),
                     object_id: Some(sub.object_id.clone()),
                     support: sub.support.clone(),
-                    every_s: 1.0e-11,
-                    storage_policy: TextureStoragePolicyV2::Preview,
+                    every_s: sub.every_s,
+                    storage_policy: sub
+                        .storage_policy
+                        .unwrap_or(TextureStoragePolicyV2::Preview),
                     texture_family: sub.texture_family,
                     requested_analysis_device: sub.requested_analysis_device,
                     resolved_analysis_device: TextureAnalysisDeviceV2::Cpu,
@@ -379,10 +577,10 @@ impl LiveSessionTexturesStore {
                     lag_s,
                     dropped_frame_count: counters.dropped_frame_count,
                     gap_count: counters.gap_count,
-                    active_track_count: latest_frame
-                        .map_or(counters.active_track_count, |f| f.track_samples.len() as u32),
-                    segment_id: latest_frame
-                        .map_or(counters.segment_id.max(1), |f| f.segment_id),
+                    active_track_count: latest_frame.map_or(counters.active_track_count, |f| {
+                        f.track_samples.len() as u32
+                    }),
+                    segment_id: latest_frame.map_or(counters.segment_id.max(1), |f| f.segment_id),
                     warnings: counters.warnings,
                 },
             );
@@ -404,7 +602,12 @@ impl LiveSessionTexturesStore {
             mesh_revision,
             domain_generation_id,
             monitors: monitors_by_id.into_values().collect(),
-            subscriptions: guard.subscriptions.values().cloned().collect(),
+            subscriptions: guard
+                .subscriptions
+                .values()
+                .filter(|s| s.session_id == session_id && s.session_epoch == session_epoch)
+                .cloned()
+                .collect(),
             capabilities: LiveTextureCapabilitiesV2 {
                 live_tracking_supported: true,
                 fdm_plaquette_supported: true,
@@ -603,6 +806,7 @@ impl TextureJobSupervisor {
         }
         let result_id = stored.manifest.result_id.clone();
         let cache_key = stored.manifest.cache_key.clone();
+        let cacheable = stored.manifest.completeness.is_complete;
         let arc = Arc::new(stored);
         {
             let mut results = self
@@ -611,7 +815,7 @@ impl TextureJobSupervisor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             results.insert(result_id.clone(), arc);
         }
-        {
+        if cacheable {
             let mut cache = self
                 .cache_key_to_result_id
                 .write()
@@ -646,6 +850,20 @@ impl TextureJobSupervisor {
             ));
         }
 
+        let resolved_input = resolve_and_validate_job_source(state, &req.source, &req).await?;
+        let resolved_ref = match &req.reference_source {
+            Some(ref_spec) => Some(resolve_and_validate_job_source(state, ref_spec, &req).await?),
+            None => None,
+        };
+
+        let bypass_cache = req
+            .parameters
+            .as_ref()
+            .and_then(|v| v.get("force_recompute"))
+            .and_then(|v| v.as_bool())
+            == Some(true);
+
+        let cache_key = compute_job_cache_key(&req, &resolved_input, resolved_ref.as_ref());
         if let Some(idem) = req
             .idempotency_key
             .as_deref()
@@ -660,25 +878,17 @@ impl TextureJobSupervisor {
                 .cloned()
             {
                 if let Ok(job) = self.get_job(&existing_job_id) {
+                    if job.cache_key != cache_key {
+                        return Err(ApiError::conflict_with_code(
+                            "idempotency_key_conflict",
+                            "The source or measurement selection changed for this idempotency key",
+                        ));
+                    }
                     return Ok(job);
                 }
             }
         }
 
-        let resolved_input = resolve_and_validate_job_source(state, &req.source).await?;
-        let resolved_ref = match &req.reference_source {
-            Some(ref_spec) => Some(resolve_and_validate_job_source(state, ref_spec).await?),
-            None => None,
-        };
-
-        let bypass_cache = req
-            .parameters
-            .as_ref()
-            .and_then(|v| v.get("force_recompute"))
-            .and_then(|v| v.as_bool())
-            == Some(true);
-
-        let cache_key = compute_job_cache_key(&req, &resolved_input, resolved_ref.as_ref());
         let now = unix_ms_now();
         let seq = self.next_job_seq.fetch_add(1, Ordering::AcqRel);
         let job_id = format!("texjob-{seq:04}-{}", &cache_key[..8]);
@@ -817,7 +1027,8 @@ impl TextureJobSupervisor {
                 }
                 entry.resource.status = TextureJobStatusV2::Running;
                 entry.resource.progress_fraction = 0.1;
-                entry.resource.progress_message = Some("Running supervised Python analysis worker".to_string());
+                entry.resource.progress_message =
+                    Some("Running supervised Python analysis worker".to_string());
                 entry.resource.updated_at_unix_ms = unix_ms_now();
             }
         }
@@ -946,24 +1157,63 @@ impl TextureJobSupervisor {
             verified_ui_captures.push((att.slot_id.clone(), att.label.clone(), decoded));
         }
 
-        let source_manifest = if let Some(ref result_id) = req.result_id {
-            Some(self.get_result(result_id)?.manifest.clone())
-        } else if let Some(ref src) = req.source {
-            let _ = resolve_and_validate_job_source(state, src).await?;
-            None
-        } else {
-            None
-        };
+        let result_id = req
+            .result_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                ApiError::unprocessable_with_code(
+                    "texture_result_required",
+                    "Run the analysis first and export the returned result_id",
+                )
+            })?;
+        if req.source.is_some() {
+            return Err(ApiError::bad_request(
+                "Specify only result_id for a measured report",
+            ));
+        }
+        let source_result = self.get_result(result_id)?;
+        if !source_result.manifest.completeness.is_complete {
+            return Err(ApiError::unprocessable_with_code(
+                "texture_result_incomplete",
+                "Cannot export an incomplete analysis as a completed measurement",
+            ));
+        }
 
+        let mut comparisons = Vec::new();
+        let mut seen = std::collections::BTreeSet::from([result_id]);
+        for id in &req.comparison_result_ids {
+            if !seen.insert(id.as_str()) || id.trim().is_empty() {
+                return Err(ApiError::bad_request(
+                    "Report comparisons need distinct result IDs",
+                ));
+            }
+            let reference = self.get_result(id)?;
+            let other = &reference.manifest;
+            if !other.completeness.is_complete
+                || other.operation != source_result.manifest.operation
+                || other.algorithm_version != source_result.manifest.algorithm_version
+            {
+                return Err(ApiError::unprocessable_with_code(
+                    "incompatible_texture_results",
+                    "Select completed comparisons with the same operation and algorithm",
+                ));
+            }
+            // Avoid copying full field data or spectral matrices into the control payload.
+            comparisons.push(serde_json::json!({
+                "result_id": other.result_id, "source": other.source, "support": other.support,
+                "operation": other.operation, "algorithm_version": other.algorithm_version,
+                "completeness": other.completeness, "track_count": other.track_count,
+                "detection_count": other.detection_count, "event_count": other.event_count,
+            }));
+        }
         let seq = self.next_report_seq.fetch_add(1, Ordering::AcqRel);
         let nonce = unix_ms_now();
         let report_id = format!("rpt-{seq:04}-{nonce:x}");
-        let staging_path = target_dir.join(format!(
-            ".{}.staging.{}.{}.pptx",
-            sanitized_filename,
-            std::process::id(),
-            seq
-        ));
+        let staging = tempfile::Builder::new()
+            .prefix(".texture-publish-")
+            .tempdir_in(&target_dir)?;
+        let staging_path = staging.path().join("verified.pptx");
 
         let repo_root = state.repo_root.clone();
         let policy = self.current_policy();
@@ -975,7 +1225,8 @@ impl TextureJobSupervisor {
                 &repo_root,
                 &staging_clone,
                 &req_clone,
-                source_manifest.as_ref(),
+                &source_result,
+                &comparisons,
                 &verified_ui_captures,
                 &policy,
             )
@@ -983,14 +1234,19 @@ impl TextureJobSupervisor {
         .await
         .map_err(|err| ApiError::internal(format!("PPTX worker join error: {err}")))??;
 
-        // Atomic rename from verified staging file to final destination!
-        if let Err(err) = fs::rename(&staging_path, &final_path) {
-            let _ = fs::remove_file(&staging_path);
-            return Err(ApiError::internal(format!(
-                "failed to atomically publish PPTX report to '{}': {err}",
-                final_path.display()
-            )));
-        }
+        // Publish without a check-then-replace race if another exporter won the filename.
+        let publish = if req.overwrite {
+            fs::rename(&staging_path, &final_path)
+        } else {
+            fs::hard_link(&staging_path, &final_path)
+        };
+        publish.map_err(|err| match err.kind() {
+            std::io::ErrorKind::AlreadyExists => ApiError::conflict_with_code(
+                "pptx_output_already_exists",
+                "Report name is already in use",
+            ),
+            _ => ApiError::internal(format!("Cannot publish verified report: {err}")),
+        })?;
 
         let canonical_file = fs::canonicalize(&final_path).unwrap_or_else(|_| final_path.clone());
         let receipt = TopologicalPptxExportReceiptV2 {
@@ -1056,14 +1312,31 @@ fn reject_dotdot_and_nul(raw: &str) -> Result<&Path, ApiError> {
     Ok(p)
 }
 
+// The host setting identifies a checkout subtree. Docker maps that exact
+// directory to a separate writable mount and publishes its runtime path.
+fn texture_script_output_root() -> Option<PathBuf> {
+    std::env::var_os("FULLMAG_SCRIPT_OUTPUT_ROOT")
+        .or_else(|| std::env::var_os("FULLMAG_SCRIPT_OUTPUT_DIRECTORY"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 fn allowed_read_roots(state: &AppState) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for candidate in [
         Some(state.current_workspace_root.clone()),
         state.submit_store_root.clone(),
-        std::env::var_os("FULLMAG_SCRIPT_OUTPUT_DIRECTORY").map(PathBuf::from),
+        texture_script_output_root(),
         Some(state.repo_root.join("public_docs")),
-        Some(state.repo_root.join("packages").join("fullmag-py").join("tests").join("fixtures")),
+        Some(
+            state
+                .repo_root
+                .join("packages")
+                .join("fullmag-py")
+                .join("tests")
+                .join("fixtures"),
+        ),
         crate::script::state_root(&state.repo_root).ok(),
     ]
     .into_iter()
@@ -1078,7 +1351,10 @@ fn allowed_read_roots(state: &AppState) -> Vec<PathBuf> {
     roots
 }
 
-pub fn canonicalize_jailed_input_path(state: &AppState, raw_path: &str) -> Result<PathBuf, ApiError> {
+pub fn canonicalize_jailed_input_path(
+    state: &AppState,
+    raw_path: &str,
+) -> Result<PathBuf, ApiError> {
     let candidate = reject_dotdot_and_nul(raw_path)?;
     let full = if candidate.is_absolute() {
         candidate.to_path_buf()
@@ -1091,7 +1367,10 @@ pub fn canonicalize_jailed_input_path(state: &AppState, raw_path: &str) -> Resul
     let canonical = fs::canonicalize(&full).map_err(|err| {
         ApiError::not_found_with_code(
             "artifact_path_not_found",
-            format!("input artifact path '{}' cannot be resolved: {err}", raw_path),
+            format!(
+                "input artifact path '{}' cannot be resolved: {err}",
+                raw_path
+            ),
         )
     })?;
 
@@ -1135,7 +1414,7 @@ fn resolve_writable_pptx_output_dir(
 ) -> Result<PathBuf, ApiError> {
     let mut allowed_writable = Vec::new();
     for root in [
-        std::env::var_os("FULLMAG_SCRIPT_OUTPUT_DIRECTORY").map(PathBuf::from),
+        texture_script_output_root(),
         state.submit_store_root.clone(),
         crate::script::state_root(&state.repo_root).ok(),
         Some(state.current_workspace_root.clone()),
@@ -1158,8 +1437,20 @@ fn resolve_writable_pptx_output_dir(
 
     let Some(raw_dir) = requested_dir.map(str::trim).filter(|s| !s.is_empty()) else {
         let reports_subdir = default_dir.join("reports");
-        fs::create_dir_all(&reports_subdir)?;
-        return fs::canonicalize(&reports_subdir).map_err(ApiError::from);
+        if !reports_subdir.exists() {
+            fs::create_dir(&reports_subdir)?;
+        }
+        let canonical = fs::canonicalize(&reports_subdir)?;
+        if canonical.parent() != Some(default_dir.as_path())
+            || fs::symlink_metadata(&reports_subdir)?
+                .file_type()
+                .is_symlink()
+        {
+            return Err(ApiError::bad_request(
+                "Report directory must remain inside the selected output root",
+            ));
+        }
+        return Ok(canonical);
     };
 
     let rel_or_abs = reject_dotdot_and_nul(raw_dir)?;
@@ -1178,7 +1469,10 @@ fn resolve_writable_pptx_output_dir(
         }
     }
     let canonical = fs::canonicalize(&candidate).map_err(|err| {
-        ApiError::bad_request(format!("PPTX output_dir '{}' does not exist: {err}", raw_dir))
+        ApiError::bad_request(format!(
+            "PPTX output_dir '{}' does not exist: {err}",
+            raw_dir
+        ))
     })?;
     if !allowed_writable
         .iter()
@@ -1197,45 +1491,93 @@ fn resolve_writable_pptx_output_dir(
 }
 
 fn fingerprint_path(path: &Path) -> Result<String, ApiError> {
-    let meta = fs::metadata(path)?;
-    if meta.is_file() {
-        if meta.len() > 512 * 1024 * 1024 {
+    fn visit(path: &Path, digest: &mut Sha256) -> Result<(), ApiError> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_file() {
+            digest.update(b"file:");
+            digest.update(meta.len().to_le_bytes());
+            digest.update(crate::script::stream_sha256_regular_file(path)?.as_bytes());
+        } else if meta.is_dir() {
+            let mut entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
+            entries.sort_by_key(|e| e.file_name());
+            digest.update(b"dir:");
+            digest.update((entries.len() as u64).to_le_bytes());
+            for entry in entries {
+                let name = entry.file_name();
+                let bytes = name.as_encoded_bytes();
+                digest.update((bytes.len() as u64).to_le_bytes());
+                digest.update(bytes);
+                visit(&entry.path(), digest)?;
+            }
+        } else {
             return Err(ApiError::unprocessable_with_code(
-                "input_artifact_too_large",
-                "single-file texture artifact exceeds 512 MiB direct-hash bound",
+                "unsupported_texture_source",
+                "Texture archives must contain only directories and regular files",
             ));
         }
+        Ok(())
+    }
+    if path.is_file() {
         return crate::script::stream_sha256_regular_file(path).map_err(ApiError::from);
     }
-    if meta.is_dir() {
-        // Zarr directory store: hash sorted top-level + metadata files deterministically
-        let mut hasher = Sha256::new();
-        hasher.update(b"zarr_dir_v1:");
-        let mut entries: Vec<PathBuf> = fs::read_dir(path)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
-        entries.sort();
-        for entry in entries.into_iter().take(256) {
-            if let Some(name) = entry.file_name().and_then(|n| n.to_str()) {
-                hasher.update(name.as_bytes());
-                if let Ok(m) = fs::metadata(&entry) {
-                    hasher.update(m.len().to_le_bytes());
-                    if m.is_file() && m.len() <= 64 * 1024 {
-                        if let Ok(bytes) = fs::read(&entry) {
-                            hasher.update(&bytes);
-                        }
-                    }
-                }
-            }
-        }
-        return Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect());
+    let mut digest = Sha256::new();
+    digest.update(b"texture_archive_v2:");
+    visit(path, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+async fn fingerprint_input(path: &Path) -> Result<String, ApiError> {
+    let owned = path.to_owned();
+    tokio::task::spawn_blocking(move || fingerprint_path(&owned))
+        .await
+        .map_err(|e| ApiError::internal(format!("Cannot fingerprint texture source: {e}")))?
+}
+
+/// The run resolver can return an artifact folder, while the worker needs the
+/// concrete field archive. Never take the first of several incompatible runs.
+fn resolve_texture_archive(state: &AppState, raw: &str) -> Result<PathBuf, ApiError> {
+    let source = canonicalize_jailed_input_path(state, raw)?;
+    if source.is_file()
+        || ["zarr.json", ".zgroup", ".zarray"]
+            .iter()
+            .any(|name| source.join(name).is_file())
+    {
+        return Ok(source);
     }
-    Err(ApiError::bad_request("input path is neither a file nor a directory"))
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(&source)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| {
+                name.ends_with(".zarr")
+                    || name.ends_with(".zarr.zip")
+                    || name.ends_with(".h5")
+                    || name.ends_with(".hdf5")
+                    || name.ends_with(".skyrmion.json")
+            })
+        {
+            candidates.push(path);
+        }
+    }
+    match candidates.as_slice() {
+        [path] => canonicalize_jailed_input_path(state, &path.display().to_string()),
+        [] => Err(ApiError::not_found_with_code(
+            "texture_archive_missing",
+            "The selected run has no saved field archive. Select a Zarr, HDF5 or trajectory file.",
+        )),
+        _ => Err(ApiError::unprocessable_with_code(
+            "texture_archive_ambiguous",
+            "The selected folder has several texture inputs. Select the exact archive.",
+        )),
+    }
 }
 
 async fn resolve_and_validate_job_source(
     state: &Arc<AppState>,
     source: &TextureJobSourceSpecV2,
+    req: &CreateTextureAnalysisJobRequestV2,
 ) -> Result<ResolvedJobInput, ApiError> {
     match source {
         TextureJobSourceSpecV2::ActiveSession {
@@ -1251,6 +1593,41 @@ async fn resolve_and_validate_job_source(
                 .await
                 .clone()
                 .ok_or_else(|| ApiError::not_found("no active live session"))?;
+            let fence = crate::capture_current_live_request_context(state).await?;
+            if snapshot.session.session_id != req_ctx.session_id
+                || fence.session_id != req_ctx.session_id
+                || fence.session_epoch != req_ctx.session_epoch
+            {
+                return Err(ApiError::conflict_with_code(
+                    "texture_session_changed",
+                    "Session changed while resolving the active texture source",
+                ));
+            }
+            let stage = snapshot.stage_execution.as_ref().and_then(|execution| {
+                let index = execution
+                    .active_stage_index
+                    .or_else(|| execution.completed_stage_indexes.last().copied())?;
+                execution.stages.get(index)
+            });
+            let stream = state
+                .live_textures
+                .accepted_stream(&req_ctx.session_id, req_ctx.session_epoch);
+            let observed_stage = stream
+                .as_ref()
+                .map(|(_, header)| header.step_id.as_str())
+                .or_else(|| stage.and_then(|s| s.stage_id.as_deref()));
+            if let Some(selected) = stage_id.as_deref() {
+                let authored = stage
+                    .filter(|s| s.stage_id.as_deref() == observed_stage)
+                    .and_then(|s| s.authored_stage_id.as_deref());
+                if ![observed_stage, authored].contains(&Some(selected)) {
+                    return Err(ApiError::conflict_with_code("texture_stage_mismatch",
+                        "The selected stage does not own the active field. Open the saved stage instead."));
+                }
+            }
+            let stage_id = stage_id
+                .clone()
+                .or_else(|| observed_stage.map(str::to_owned));
             let scene = snapshot
                 .scene_document
                 .as_ref()
@@ -1267,14 +1644,14 @@ async fn resolve_and_validate_job_source(
                 }
             }
             let actual_field_rev =
-                crate::router_v2::handlers::sessions::status::field_quantity_revision(&snapshot, "m");
+                crate::router_v2::handlers::sessions::status::field_quantity_revision(
+                    &snapshot, "m",
+                );
             if let Some(exp_field) = expected_field_revision {
                 if *exp_field != actual_field_rev {
                     return Err(ApiError::conflict_with_code(
                         "field_revision_conflict",
-                        format!(
-                            "expected field_revision {exp_field}, actual {actual_field_rev}"
-                        ),
+                        format!("expected field_revision {exp_field}, actual {actual_field_rev}"),
                     ));
                 }
             }
@@ -1284,20 +1661,22 @@ async fn resolve_and_validate_job_source(
             let is_fem = snapshot.fem_mesh.is_some()
                 && !crate::router_v2::handlers::data::field_resolution::is_fdm_snapshot(&snapshot);
             let disc = if is_fem { "fem_tet4_p1" } else { "fdm" };
-            let latest_step = snapshot.live_state.as_ref().map(|ls| &ls.latest_step);
-            let inline = serde_json::json!({
-                "kind": "active_session_snapshot",
-                "session_id": req_ctx.session_id,
-                "session_epoch": req_ctx.session_epoch,
-                "scene_revision": scene.revision,
-                "field_revision": actual_field_rev,
-                "monitor_id": monitor_id,
-                "stage_id": stage_id,
-                "latest_magnetization": latest_step.and_then(|s| s.magnetization.clone()),
-                "grid": latest_step.map(|s| s.grid),
-                "step": latest_step.map(|s| s.step),
-                "time_s": latest_step.map(|s| s.time),
-            });
+            let support = req.support.clone().unwrap_or_default();
+            let object_id = req
+                .object_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("An active texture analysis requires object_id")
+                })?;
+            let mut inline = crate::analysis::live_texture_input::resolve_live_texture_input(
+                &snapshot, object_id, &support,
+            )?;
+            inline["session_id"] = serde_json::json!(req_ctx.session_id);
+            inline["session_epoch"] = serde_json::json!(req_ctx.session_epoch);
+            inline["scene_revision"] = serde_json::json!(scene.revision);
+            inline["monitor_id"] = serde_json::json!(monitor_id);
+            inline["stage_id"] = serde_json::json!(stage_id);
             let content_sha256 = sha256_hex_bytes(inline.to_string().as_bytes());
             Ok(ResolvedJobInput {
                 source_summary: TextureSourceSummaryV2 {
@@ -1329,7 +1708,7 @@ async fn resolve_and_validate_job_source(
                             .session
                             .resolved_device
                             .clone()
-                            .unwrap_or_else(|| "cpu".to_string()),
+                            .unwrap_or_else(|| "unknown".to_string()),
                         precision: snapshot
                             .session
                             .resolved_precision
@@ -1369,15 +1748,11 @@ async fn resolve_and_validate_job_source(
                     "invalid_run_id: run_id must be a single safe identifier",
                 ));
             }
-            let base_store = state
-                .submit_store_root
-                .clone()
-                .unwrap_or_else(|| state.current_workspace_root.clone());
-            let run_path = canonicalize_jailed_input_path(
-                state,
-                &base_store.join(run_id).display().to_string(),
-            )?;
-            let content_sha256 = fingerprint_path(&run_path)?;
+            let folder = crate::router_v2::handlers::analysis::sessionless_data::resolve_run_or_folder_artifact_dir(
+                state, run_id, None, None,
+            ).await?;
+            let run_path = resolve_texture_archive(state, &folder.display().to_string())?;
+            let content_sha256 = fingerprint_input(&run_path).await?;
             let actual_rev = format!("sha256:{}", &content_sha256[..16]);
             if let Some(expected_rev) = expected_dataset_revision {
                 if expected_rev != &actual_rev {
@@ -1411,8 +1786,8 @@ async fn resolve_and_validate_job_source(
             stage_id,
             dataset_id,
         } => {
-            let canonical = canonicalize_jailed_input_path(state, path)?;
-            let content_sha256 = fingerprint_path(&canonical)?;
+            let canonical = resolve_texture_archive(state, path)?;
+            let content_sha256 = fingerprint_input(&canonical).await?;
             Ok(ResolvedJobInput {
                 source_summary: TextureSourceSummaryV2 {
                     source_id: format!("artifact:{}", &content_sha256[..16]),
@@ -1434,24 +1809,20 @@ async fn resolve_and_validate_job_source(
 }
 
 fn default_file_provenance() -> TextureExecutionProvenanceV2 {
+    // An imported trajectory need not be a solver artifact or even have a known mesh.
+    let unknown = TextureExecutionLaneProvenanceV2 {
+        backend: "unknown".into(),
+        device: "unknown".into(),
+        precision: "unknown".into(),
+        mode: "unknown".into(),
+        lossy_fallback_used: false,
+    };
     TextureExecutionProvenanceV2 {
-        requested_execution: TextureExecutionLaneProvenanceV2 {
-            backend: "auto".to_string(),
-            device: "auto".to_string(),
-            precision: "double".to_string(),
-            mode: "strict".to_string(),
-            lossy_fallback_used: false,
-        },
-        resolved_execution: TextureExecutionLaneProvenanceV2 {
-            backend: "fdm".to_string(),
-            device: "cpu".to_string(),
-            precision: "double".to_string(),
-            mode: "strict".to_string(),
-            lossy_fallback_used: false,
-        },
+        requested_execution: unknown.clone(),
+        resolved_execution: unknown,
         requested_analysis_device: TextureAnalysisDeviceV2::Cpu,
         resolved_analysis_device: TextureAnalysisDeviceV2::Cpu,
-        discretization: "fdm".to_string(),
+        discretization: "unknown".into(),
         field_revision: None,
         mesh_revision: None,
         domain_generation_id: None,
@@ -1472,12 +1843,15 @@ fn compute_job_cache_key(
         obj.remove("palette");
     }
     let key_preimage = serde_json::json!({
-        "algorithm_version": "magnetic_textures_worker.v1",
+        "algorithm_version": "magnetic_textures_worker.v2",
         "operation": req.operation.as_str(),
         "source_id": input.source_summary.source_id,
         "source_sha256": input.source_summary.content_sha256,
         "source_revision": input.source_summary.dataset_revision,
-        "reference_sha256": reference.map(|r| r.source_summary.content_sha256.as_str()),
+        "stage_id": input.source_summary.stage_id,
+        "dataset_id": input.source_summary.dataset_id,
+        "reference": reference.map(|r| &r.source_summary),
+        "requested_analysis_device": req.analysis_device,
         "object_id": req.object_id,
         "support": req.support,
         "resolved_analysis_device": "cpu",
@@ -1535,14 +1909,11 @@ fn run_python_texture_job_worker(
     policy: &TextureJobSupervisorPolicy,
     cancel: &PythonHelperCancelHandle,
 ) -> Result<StoredTextureResult, (String, String)> {
-    let staging_dir = std::env::temp_dir().join(format!(
-        "fullmag-texjob-{}-{}",
-        std::process::id(),
-        job_id
-    ));
-    fs::create_dir_all(&staging_dir)
+    let scratch = tempfile::Builder::new()
+        .prefix("fullmag-texjob-")
+        .tempdir()
         .map_err(|e| ("staging_io_error".to_string(), e.to_string()))?;
-
+    let staging_dir = scratch.path();
     let req_path = staging_dir.join("request.json");
     let out_path = staging_dir.join("output.staging.json");
 
@@ -1550,6 +1921,11 @@ fn run_python_texture_job_worker(
         "job_id": job_id,
         "cache_key": cache_key,
         "operation": req.operation.as_str(),
+        "stage_id": input.source_summary.stage_id,
+        "dataset_id": if input.canonical_path.is_some() { input.source_summary.dataset_id.as_deref() } else { None },
+        "reference_stage_id": reference.and_then(|r| r.source_summary.stage_id.as_deref()),
+        "reference_dataset_id": reference.and_then(|r| r.source_summary.dataset_id.as_deref()),
+        "reference_inline_payload": reference.and_then(|r| r.inline_payload.as_ref()),
         "source_path": input.canonical_path.as_ref().map(|p| p.display().to_string()),
         "inline_payload": input.inline_payload,
         "reference_path": reference.and_then(|r| r.canonical_path.as_ref().map(|p| p.display().to_string())),
@@ -1576,21 +1952,18 @@ fn run_python_texture_job_worker(
     let parsed = match result {
         Ok(()) => {
             let bytes = fs::read(&out_path).map_err(|e| {
-                let _ = fs::remove_dir_all(&staging_dir);
                 (
                     "worker_missing_output".to_string(),
                     format!("Python worker exited cleanly without writing output: {e}"),
                 )
             })?;
             if bytes.len() > policy.max_stdout_bytes {
-                let _ = fs::remove_dir_all(&staging_dir);
                 return Err((
                     "worker_output_limit_exceeded".to_string(),
                     "Python worker output exceeded byte budget".to_string(),
                 ));
             }
             serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
-                let _ = fs::remove_dir_all(&staging_dir);
                 (
                     "worker_invalid_json".to_string(),
                     format!("Python worker output JSON invalid: {e}"),
@@ -1598,16 +1971,34 @@ fn run_python_texture_job_worker(
             })?
         }
         Err(err) => {
-            let _ = fs::remove_dir_all(&staging_dir);
             return Err(err);
         }
     };
-    let _ = fs::remove_dir_all(&staging_dir);
 
-    materialize_stored_result_from_worker_json(cache_key, req, input, parsed)
+    for source in std::iter::once(input).chain(reference) {
+        if let Some(path) = &source.canonical_path {
+            let actual = fingerprint_path(path)
+                .map_err(|e| ("source_read_failed".into(), format!("{e:?}")))?;
+            if actual != source.source_summary.content_sha256 {
+                return Err((
+                    "source_changed".into(),
+                    "Input changed during analysis. Retry with a closed dataset".into(),
+                ));
+            }
+        }
+    }
+    let mut stored = materialize_stored_result_from_worker_json(cache_key, req, input, parsed)?;
+    // Reproduce the exact, validated selection without interpolating user strings into source.
+    if input.canonical_path.is_some() && reference.is_none_or(|r| r.canonical_path.is_some()) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(worker_payload.to_string());
+        stored.manifest.provenance.python_script = Some(format!(
+            "import json, base64\nfrom fullmag.analysis.textures.worker import execute_texture_analysis_job\nspec = json.loads(base64.b64decode('{encoded}'))\nresult = execute_texture_analysis_job(spec)\n"
+        ));
+    }
+    Ok(stored)
 }
 
-fn execute_supervised_python_script(
+pub(crate) fn execute_supervised_python_script(
     repo_root: &Path,
     script_code: &str,
     extra_args: &[String],
@@ -1623,9 +2014,12 @@ fn execute_supervised_python_script(
 
     let mut cmd = ProcessCommand::new(resolve_python_executable());
     cmd.arg("-B").arg("-c").arg(script_code);
-    cmd.args(extra_args);
+    cmd.args(extra_args)
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .env("MKL_NUM_THREADS", "1");
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let pythonpath = build_pythonpath_env(repo_root);
     if !pythonpath.is_empty() {
@@ -1724,6 +2118,110 @@ fn execute_supervised_python_script(
     Ok(())
 }
 
+type TextureWorkerError = (String, String);
+
+fn invalid_worker(message: impl Into<String>) -> TextureWorkerError {
+    ("worker_invalid_output".into(), message.into())
+}
+
+fn decode_value<T: serde::de::DeserializeOwned>(
+    value: &serde_json::Value,
+    name: &str,
+) -> Result<T, TextureWorkerError> {
+    serde_json::from_value(value.clone()).map_err(|e| invalid_worker(format!("{name}: {e}")))
+}
+
+fn decode_measurement<T: serde::de::DeserializeOwned>(
+    raw: &serde_json::Value,
+    name: &str,
+    provenance: &TextureExecutionProvenanceV2,
+) -> Result<Option<T>, TextureWorkerError> {
+    let Some(mut item) = raw.get(name).filter(|v| !v.is_null()).cloned() else {
+        return Ok(None);
+    };
+    let map = item.as_object_mut().ok_or_else(|| invalid_worker(name))?;
+    map.insert("provenance".into(), serde_json::json!(provenance));
+    decode_value(&item, name).map(Some)
+}
+
+fn measured_support(
+    raw: &serde_json::Value,
+) -> Result<Option<TextureSupportSummaryV2>, TextureWorkerError> {
+    let mut support = raw["manifest"]["support"].clone();
+    if support.is_null() {
+        return Ok(None);
+    }
+    let periodic: [bool; 2] = decode_value(&support["periodic_axes"], "periodic_axes")?;
+    let axes = match support["plane"].as_str() {
+        Some("xy") => [periodic[0], periodic[1], false],
+        Some("xz") => [periodic[0], false, periodic[1]],
+        Some("yz") => [false, periodic[0], periodic[1]],
+        _ => return Err(invalid_worker("Unknown measurement plane")),
+    };
+    support["periodic_axes"] = serde_json::json!(axes);
+    support["normal"] = support["normal_axis"].clone();
+    support["slice_mode"] = serde_json::json!(match support["slice_mode"].as_str() {
+        Some("fdm_layer") => "layer_index",
+        Some("fem_exact_plane") => "coordinate",
+        Some("z_average_legacy") => "slab_average",
+        _ => return Err(invalid_worker("Unknown slice method")),
+    });
+    if !support["roi_bounds_uv_m"].is_null() {
+        let [u_min_m, u_max_m, v_min_m, v_max_m]: [f64; 4] =
+            decode_value(&support["roi_bounds_uv_m"], "bounds")?;
+        support["roi_bounds_m"] = serde_json::json!(TextureRoiBoundsV2 {
+            u_min_m,
+            u_max_m,
+            v_min_m,
+            v_max_m
+        });
+    }
+    decode_value(&support, "support").map(Some)
+}
+
+fn measured_completeness(
+    raw: &serde_json::Value,
+) -> Result<TextureResultCompletenessV2, TextureWorkerError> {
+    let recorded: u64 = decode_value(&raw["recorded_sample_count"], "recorded_sample_count")?;
+    let planned: Option<u64> = decode_value(&raw["planned_sample_count"], "planned_sample_count")?;
+    let declared: bool = decode_value(&raw["is_complete"], "is_complete")?;
+    let mut gaps = Vec::new();
+    if let Some(items) = raw.get("gaps").or_else(|| raw["manifest"].get("gaps")) {
+        for gap in items
+            .as_array()
+            .ok_or_else(|| invalid_worker("Invalid gaps"))?
+        {
+            if let Some(sequence) = gap["sequence"].as_u64() {
+                let time: Option<f64> = decode_value(&gap["time_s"], "gap.time_s")?;
+                let reasons: Vec<String> = decode_value(&gap["reason_codes"], "gap.reason_codes")?;
+                gaps.push(TextureGapRecordV2 {
+                    first_missing_sequence: sequence,
+                    last_missing_sequence: sequence,
+                    t_begin_s: time,
+                    t_end_s: time,
+                    reason: reasons.join(", "),
+                });
+            } else {
+                gaps.push(decode_value(gap, "gap")?);
+            }
+        }
+    }
+    let count = planned
+        .unwrap_or(recorded)
+        .saturating_sub(recorded)
+        .max(gaps.len() as u64);
+    Ok(TextureResultCompletenessV2 {
+        is_complete: declared
+            && raw["manifest"]["complete"] != false
+            && count == 0
+            && planned == Some(recorded),
+        planned_sample_count: planned,
+        recorded_sample_count: recorded,
+        gap_count: count,
+        gaps,
+    })
+}
+
 fn materialize_stored_result_from_worker_json(
     cache_key: &str,
     req: &CreateTextureAnalysisJobRequestV2,
@@ -1733,27 +2231,40 @@ fn materialize_stored_result_from_worker_json(
     let mut provenance = input.provenance.clone();
     provenance.requested_analysis_device = req.analysis_device;
     provenance.resolved_analysis_device = TextureAnalysisDeviceV2::Cpu;
-    provenance.python_script = Some(format!(
-        "import fullmag as fm\n# Operation: {}\n# Cache key: {}\n",
-        req.operation.as_str(),
-        cache_key
-    ));
-
-    let tracks: Vec<TextureTrackSummaryV2> = raw
-        .get("tracks")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    let samples: Vec<TextureTrackSampleSummaryV2> = raw
-        .get("samples")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    let events: Vec<TextureEventSummaryV2> = raw
-        .get("events")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    if raw["ok"] != true || raw["operation"].as_str() != Some(req.operation.as_str()) {
+        return Err(invalid_worker("Unsuccessful or mismatched worker response"));
+    }
+    let support = measured_support(&raw)?;
+    if let Some(s) = &support {
+        provenance.discretization = s.discretization.clone();
+    }
+    let origin = &raw["manifest"]["provenance"];
+    if input.canonical_path.is_some() {
+        for (field, lane) in [
+            ("requested_execution", &mut provenance.requested_execution),
+            ("resolved_execution", &mut provenance.resolved_execution),
+        ] {
+            if let Some(info) = origin[field].as_object() {
+                for (key, dest) in [
+                    ("backend", &mut lane.backend),
+                    ("device", &mut lane.device),
+                    ("precision", &mut lane.precision),
+                    ("mode", &mut lane.mode),
+                ] {
+                    if let Some(value) = info.get(key).and_then(|v| v.as_str()) {
+                        *dest = value.to_owned();
+                    }
+                }
+                lane.lossy_fallback_used = info
+                    .get("lossy_fallback_used")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            }
+        }
+    }
+    let tracks: Vec<TextureTrackSummaryV2> = decode_value(&raw["tracks"], "tracks")?;
+    let samples: Vec<TextureTrackSampleSummaryV2> = decode_value(&raw["samples"], "samples")?;
+    let events: Vec<TextureEventSummaryV2> = decode_value(&raw["events"], "events")?;
 
     let mut binary_blocks: BTreeMap<String, (TextureBinaryBlockDescriptorV2, Vec<u8>)> =
         BTreeMap::new();
@@ -1778,107 +2289,53 @@ fn materialize_stored_result_from_worker_json(
         binary_blocks.insert("tracks_txy".to_string(), (desc, bytes));
     }
 
-    // Extra blocks emitted by worker (e.g. bicoherence_sq, f_axis, radial_profile)
-    if let Some(raw_blocks) = raw.get("raw_blocks").and_then(|b| b.as_array()) {
-        for blk in raw_blocks {
-            if let (Some(id), Some(kind), Some(units), Some(shape_arr), Some(vals)) = (
-                blk.get("block_id").and_then(|v| v.as_str()),
-                blk.get("kind").and_then(|v| v.as_str()),
-                blk.get("units").and_then(|v| v.as_str()),
-                blk.get("shape").and_then(|v| v.as_array()),
-                blk.get("values").and_then(|v| v.as_array()),
-            ) {
-                let shape: Vec<u64> = shape_arr.iter().filter_map(|x| x.as_u64()).collect();
-                let float_vals: Vec<f64> = vals.iter().filter_map(|x| x.as_f64()).collect();
-                let (desc, bytes) = encode_fmtb_f64_block(id, kind, shape, units, &float_vals);
-                block_descriptors.push(desc.clone());
-                binary_blocks.insert(id.to_string(), (desc, bytes));
-            }
+    let blocks = raw["raw_blocks"]
+        .as_array()
+        .ok_or_else(|| invalid_worker("Missing numerical blocks"))?;
+    for block in blocks {
+        let id: String = decode_value(&block["block_id"], "block_id")?;
+        let kind: String = decode_value(&block["kind"], "kind")?;
+        let units: String = decode_value(&block["units"], "units")?;
+        let shape: Vec<u64> = decode_value(&block["shape"], "shape")?;
+        let values: Vec<Option<f64>> = decode_value(&block["values"], "values")?;
+        if shape.is_empty()
+            || shape.iter().try_fold(1u64, |n, &d| n.checked_mul(d)) != Some(values.len() as u64)
+            || binary_blocks.contains_key(&id)
+            || id.is_empty()
+        {
+            return Err(invalid_worker(format!("Invalid or duplicate block {id}")));
         }
+        // Invalid spectral bins remain missing in the binary payload. Never compact an axis.
+        let values: Vec<f64> = values.into_iter().map(|x| x.unwrap_or(f64::NAN)).collect();
+        let (desc, bytes) = encode_fmtb_f64_block(id.clone(), kind, shape, units, &values);
+        block_descriptors.push(desc.clone());
+        binary_blocks.insert(id, (desc, bytes));
     }
 
-    let mode_classification = if req.operation == TextureJobOperationV2::ClassifyModes {
-        raw.get("mode_classification")
-            .cloned()
-            .and_then(|mut mc| {
-                if let Some(obj) = mc.as_object_mut() {
-                    obj.insert(
-                        "provenance".to_string(),
-                        serde_json::to_value(&provenance).unwrap_or_default(),
-                    );
-                }
-                serde_json::from_value::<TopologicalModeClassificationResourceV2>(mc).ok()
-            })
-    } else {
-        None
-    };
-
-    let thiele_fit = if req.operation == TextureJobOperationV2::ThieleFit {
-        raw.get("thiele_fit").cloned().and_then(|mut tf| {
-            if let Some(obj) = tf.as_object_mut() {
-                obj.insert(
-                    "provenance".to_string(),
-                    serde_json::to_value(&provenance).unwrap_or_default(),
-                );
-            }
-            serde_json::from_value::<ThieleTrajectoryFitResourceV2>(tf).ok()
-        })
-    } else {
-        None
-    };
-
-    let bicoherence_3ms = if req.operation == TextureJobOperationV2::Bicoherence3ms {
-        raw.get("bicoherence_3ms").cloned().and_then(|mut bc| {
-            if let Some(obj) = bc.as_object_mut() {
-                obj.insert(
-                    "provenance".to_string(),
-                    serde_json::to_value(&provenance).unwrap_or_default(),
-                );
-            }
-            serde_json::from_value::<ThreeMagnonBicoherenceResourceV2>(bc).ok()
-        })
-    } else {
-        None
-    };
-
-    let detection_count = raw
-        .get("detection_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(samples.len() as u64);
-    let planned_samples = raw
-        .get("planned_sample_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or_else(|| samples.len().max(1) as u64);
-    let recorded_samples = raw
-        .get("recorded_sample_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(planned_samples);
-    let warnings: Vec<String> = raw
-        .get("warnings")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-
+    let mode_classification = decode_measurement(&raw, "mode_classification", &provenance)?;
+    let thiele_fit = decode_measurement(&raw, "thiele_fit", &provenance)?;
+    let bicoherence_3ms = decode_measurement(&raw, "bicoherence_3ms", &provenance)?;
+    let detection_count = decode_value(&raw["detection_count"], "detection_count")?;
+    let warnings = decode_value(&raw["warnings"], "warnings")?;
+    let completeness = measured_completeness(&raw)?;
+    let mut summary = raw["summary"].clone();
+    if let Some(detections) = raw.get("detections") {
+        summary["detections"] = detections.clone();
+    }
     let manifest = TextureAnalysisResultManifestV2 {
         schema_version: TEXTURE_RESULT_SCHEMA_V1.to_string(),
         result_id: String::new(),
         cache_key: cache_key.to_string(),
         operation: req.operation,
-        algorithm_version: "magnetic_textures_worker.v1".to_string(),
+        algorithm_version: "magnetic_textures_worker.v2".to_string(),
         source: input.source_summary.clone(),
-        support: None,
+        support,
         provenance,
-        completeness: TextureResultCompletenessV2 {
-            is_complete: recorded_samples >= planned_samples,
-            planned_sample_count: planned_samples,
-            recorded_sample_count: recorded_samples,
-            gap_count: planned_samples.saturating_sub(recorded_samples),
-            gaps: Vec::new(),
-        },
+        completeness,
         track_count: tracks.len() as u64,
         detection_count,
         event_count: events.len() as u64,
-        summary: raw.get("summary").cloned().unwrap_or_else(|| serde_json::json!({})),
+        summary,
         mode_classification,
         thiele_fit,
         bicoherence_3ms,
@@ -1927,16 +2384,13 @@ fn generate_and_verify_staged_pptx(
     repo_root: &Path,
     staging_pptx_path: &Path,
     req: &TopologicalPptxExportRequestV2,
-    manifest: Option<&TextureAnalysisResultManifestV2>,
+    result: &StoredTextureResult,
+    comparisons: &[serde_json::Value],
     verified_ui_captures: &[(String, String, Vec<u8>)],
     policy: &TextureJobSupervisorPolicy,
 ) -> Result<VerifiedStagedPptxMeta, ApiError> {
-    let temp_dir = std::env::temp_dir().join(format!(
-        "fullmag-pptx-{}-{}",
-        std::process::id(),
-        unix_ms_now()
-    ));
-    fs::create_dir_all(&temp_dir)?;
+    let scratch = tempfile::Builder::new().prefix("fullmag-pptx-").tempdir()?;
+    let temp_dir = scratch.path();
     let spec_json_path = temp_dir.join("pptx_request.json");
     let meta_json_path = temp_dir.join("pptx_meta.json");
 
@@ -1954,12 +2408,17 @@ fn generate_and_verify_staged_pptx(
     }
 
     let spec = serde_json::json!({
-        "staging_pptx_path": staging_pptx_path.display().to_string(),
+        "output_path": staging_pptx_path.display().to_string(),
         "meta_json_path": meta_json_path.display().to_string(),
         "theme": req.theme.as_str(),
         "title": req.title.as_deref().unwrap_or("Magnetic Textures & Topological Excitation Report"),
         "include_sections": req.include_sections,
-        "manifest": manifest,
+        "manifest": result.manifest,
+        "tracks": result.tracks,
+        "samples": result.samples,
+        "events": result.events,
+        "selected_mode_ids": req.selected_mode_ids,
+        "comparison_results": comparisons,
         "ui_captures": ui_files,
     });
     fs::write(&spec_json_path, spec.to_string())?;
@@ -1973,17 +2432,16 @@ fn generate_and_verify_staged_pptx(
         &cancel,
     );
     if let Err((code, msg)) = run_res {
-        let _ = fs::remove_dir_all(&temp_dir);
         let _ = fs::remove_file(staging_pptx_path);
         return Err(ApiError::unprocessable_with_code(code, msg));
     }
 
     let meta_bytes = fs::read(&meta_json_path).map_err(|e| {
-        let _ = fs::remove_dir_all(&temp_dir);
         let _ = fs::remove_file(staging_pptx_path);
-        ApiError::internal(format!("PPTX helper did not emit verification metadata: {e}"))
+        ApiError::internal(format!(
+            "PPTX helper did not emit verification metadata: {e}"
+        ))
     })?;
-    let _ = fs::remove_dir_all(&temp_dir);
 
     let meta_val: serde_json::Value = serde_json::from_slice(&meta_bytes).map_err(|e| {
         let _ = fs::remove_file(staging_pptx_path);
@@ -1991,9 +2449,8 @@ fn generate_and_verify_staged_pptx(
     })?;
 
     // Rust-side independent ZIP/OOXML signature & content verification on staged file!
-    let pptx_bytes = fs::read(staging_pptx_path).map_err(|e| {
-        ApiError::internal(format!("staged PPTX missing: {e}"))
-    })?;
+    let pptx_bytes = fs::read(staging_pptx_path)
+        .map_err(|e| ApiError::internal(format!("staged PPTX missing: {e}")))?;
     if pptx_bytes.len() < 128
         || &pptx_bytes[0..4] != b"PK\x03\x04"
         || !pptx_bytes
@@ -2013,18 +2470,30 @@ fn generate_and_verify_staged_pptx(
     }
 
     let sha256 = sha256_hex_bytes(&pptx_bytes);
-    let slide_count = meta_val["slide_count"].as_u64().unwrap_or(1) as u32;
-    let notes_count = meta_val["notes_count"].as_u64().unwrap_or(slide_count as u64) as u32;
-    let embedded_image_count = meta_val["embedded_image_count"].as_u64().unwrap_or(0) as u32;
-    let data_render_count = meta_val["data_render_count"].as_u64().unwrap_or(0) as u32;
-    let ui_capture_count = meta_val["ui_capture_count"]
-        .as_u64()
-        .unwrap_or(verified_ui_captures.len() as u64) as u32;
-    let warnings = meta_val
-        .get("warnings")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    let count = |key: &str| {
+        meta_val[key]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| ApiError::internal(format!("Invalid report audit count: {key}")))
+    };
+    let slide_count = count("slide_count")?;
+    let notes_count = count("notes_count")?;
+    let embedded_image_count = count("embedded_image_count")?;
+    let data_render_count = count("data_render_count")?;
+    let ui_capture_count = count("ui_capture_count")?;
+    if meta_val["ok"] != true
+        || meta_val["sha256"].as_str() != Some(sha256.as_str())
+        || slide_count == 0
+        || notes_count != slide_count
+        || data_render_count.checked_add(ui_capture_count) != Some(embedded_image_count)
+        || ui_capture_count as usize != verified_ui_captures.len()
+    {
+        return Err(ApiError::internal(
+            "PPTX verification metadata does not match the output",
+        ));
+    }
+    let warnings = serde_json::from_value(meta_val["warnings"].clone())
+        .map_err(|e| ApiError::internal(format!("Invalid report warnings: {e}")))?;
 
     Ok(VerifiedStagedPptxMeta {
         size_bytes: pptx_bytes.len() as u64,
@@ -2039,517 +2508,124 @@ fn generate_and_verify_staged_pptx(
 }
 
 const TEXTURE_JOB_PYTHON_DRIVER: &str = r#"
-import json, math, os, sys, time
-
-req_path, out_path = sys.argv[1], sys.argv[2]
-with open(req_path, "r", encoding="utf-8") as f:
-    req = json.load(f)
-
-params = req.get("parameters") or {}
-max_mem = int(req.get("max_memory_bytes") or 0)
-if max_mem > 0 and hasattr(os, "uname"):
-    try:
+import json, sys
+from pathlib import Path
+request, output = map(Path, sys.argv[1:])
+spec = json.loads(request.read_text(encoding="utf-8"))
+try:
+    if sys.platform.startswith("linux") and spec.get("max_memory_bytes"):
         import resource
+        limit = int(spec["max_memory_bytes"])
         soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-        if hard == resource.RLIM_INFINITY or max_mem < hard:
-            resource.setrlimit(resource.RLIMIT_AS, (max_mem, hard))
-    except Exception:
-        pass
-
-if params.get("simulate_sleep_s"):
-    time.sleep(float(params["simulate_sleep_s"]))
-
-if params.get("simulate_alloc_bytes"):
-    _ = bytearray(int(params["simulate_alloc_bytes"]))
-
-if params.get("simulate_fail"):
-    sys.stderr.write("ERR_CODE:simulated_worker_failure:requested test failure\n")
-    sys.exit(2)
-
-op = req["operation"]
-cache_key = req["cache_key"]
-phasor = req.get("phasor_convention") or "exp_plus_i_omega_t"
-src_path = req.get("source_path")
-
-# Delegate real Zarr/HDF5/NPZ datasets (or explicit package-worker jobs) to fullmag.analysis.textures.worker
-if (max_mem == 0 or max_mem >= 512 * 1024 * 1024) and (
-    bool(params.get("use_package_worker"))
-    or (
-        isinstance(src_path, str)
-        and (
-            src_path.endswith((".zarr", ".zarr.zip", ".h5", ".hdf5", ".npz"))
-            or os.path.isdir(src_path)
-        )
-    )
-):
-    try:
-        from fullmag.analysis.textures.worker import execute_texture_analysis_job as _exec_job
-    except Exception:
-        _exec_job = None
-    if _exec_job is not None:
-        try:
-            pkg_res = _exec_job(req)
-            with open(out_path, "w", encoding="utf-8") as out_f:
-                json.dump(pkg_res, out_f)
-            sys.exit(0)
-        except Exception as exc:
-            msg = str(exc)
-            if "ERR_CODE:" in msg:
-                sys.stderr.write(msg + "\n")
-            else:
-                sys.stderr.write(f"ERR_CODE:python_worker_failed:{msg}\n")
-            sys.exit(3)
-
-src_data = None
-if src_path and os.path.isfile(src_path) and src_path.endswith(".json"):
-    with open(src_path, "r", encoding="utf-8") as sf:
-        src_data = json.load(sf)
-elif req.get("inline_payload"):
-    src_data = req["inline_payload"]
-
-tracks, samples, events, raw_blocks, warnings = [], [], [], [], []
-summary = {"operation": op}
-
-# Load fullmag.skyrmion.v1 or explicit trajectory samples when present
-if isinstance(src_data, dict) and (
-    src_data.get("schema_version") == "fullmag.skyrmion.v1" or "samples" in src_data
-):
-    raw_samples = src_data.get("samples") or []
-    time_kind = src_data.get("time_kind") or "physical_time_s"
-    if time_kind == "assumed_1ps" and op in ("track", "thiele_fit", "bicoherence_3ms", "waveguide"):
-        sys.stderr.write("ERR_CODE:assumed_time_forbidden:assumed_1ps cannot produce physical velocities or Hz spectra\n")
-        sys.exit(3)
-    prev_t, prev_xy = None, None
-    xs, ys, ts = [], [], []
-    for idx, item in enumerate(raw_samples):
-        t_s = float(item.get("time_s", item.get("t_s", idx * 1e-10)))
-        x_m = float(item.get("x_m", item.get("center_x_m", 0.0)))
-        y_m = float(item.get("y_m", item.get("center_y_m", 0.0)))
-        q_val = item.get("q", item.get("topological_charge", -1.0))
-        q_f = float(q_val) if q_val is not None else -1.0
-        vel = None
-        if prev_t is not None and (t_s - prev_t) > 0.0:
-            dt = t_s - prev_t
-            vel = [(x_m - prev_xy[0]) / dt, (y_m - prev_xy[1]) / dt]
-        prev_t, prev_xy = t_s, (x_m, y_m)
-        xs.append(x_m); ys.append(y_m); ts.append(t_s)
-        samples.append({
-            "analysis_id": cache_key[:16],
-            "track_id": str(item.get("track_id", "track-0001")),
-            "segment_id": "seg-1",
-            "frame_id": f"frame-{idx:05d}",
-            "sequence": idx,
-            "source_time_s": t_s,
-            "detection_id": f"det-{idx:05d}",
-            "wrapped_m": [x_m, y_m],
-            "unwrapped_m": [x_m, y_m],
-            "image_shift": [0, 0],
-            "velocity_m_s": vel,
-            "q_local": q_f,
-            "radius_m": float(item.get("radius_m", 10e-9)),
-            "polarity": int(item.get("polarity", -1)),
-            "association_cost": 0.0,
-            "ambiguity_margin": 1.0,
-            "quality_code": str(item.get("status", "ok")),
-        })
-    if samples:
-        t0, t1 = ts[0], ts[-1]
-        mean_v = [(xs[-1] - xs[0]) / (t1 - t0), (ys[-1] - ys[0]) / (t1 - t0)] if t1 > t0 else None
-        tracks.append({
-            "track_id": samples[0]["track_id"],
-            "object_id": req.get("object_id") or "film",
-            "dominant_class": "skyrmion",
-            "sample_count": len(samples),
-            "segment_count": 1,
-            "t_begin_s": t0,
-            "t_end_s": t1,
-            "mean_velocity_m_s": mean_v,
-            "mean_q_local": samples[0]["q_local"],
-        })
-else:
-    # Default synthetic / live single-frame detection summary
-    samples.append({
-        "analysis_id": cache_key[:16],
-        "track_id": "track-0001",
-        "segment_id": "seg-1",
-        "frame_id": "frame-00000",
-        "sequence": 0,
-        "source_time_s": 0.0,
-        "detection_id": "det-00000",
-        "wrapped_m": [50e-9, 50e-9],
-        "unwrapped_m": [50e-9, 50e-9],
-        "image_shift": [0, 0],
-        "velocity_m_s": None,
-        "q_local": -1.0,
-        "radius_m": 12e-9,
-        "polarity": -1,
-        "association_cost": 0.0,
-        "ambiguity_margin": 1.0,
-        "quality_code": "ok",
-    })
-    tracks.append({
-        "track_id": "track-0001",
-        "object_id": req.get("object_id") or "film",
-        "dominant_class": "skyrmion",
-        "sample_count": 1,
-        "segment_count": 1,
-        "t_begin_s": 0.0,
-        "t_end_s": 0.0,
-        "mean_velocity_m_s": None,
-        "mean_q_local": -1.0,
-    })
-
-result = {
-    "tracks": tracks,
-    "samples": samples,
-    "events": events,
-    "raw_blocks": raw_blocks,
-    "detection_count": len(samples),
-    "planned_sample_count": len(samples),
-    "recorded_sample_count": len(samples),
-    "summary": summary,
-    "warnings": warnings,
-}
-
-if op == "classify_modes":
-    # Under exp(+i*omega*t): m < 0 -> ccw, m > 0 -> cw; conjugate flips rotary sense
-    conj = (phasor == "exp_minus_i_omega_t")
-    sense_neg = "cw" if conj else "ccw"
-    sense_pos = "ccw" if conj else "cw"
-    r_grid = [i * 1.0e-9 for i in range(32)]
-    prof = [math.exp(-((r - 10e-9) / 6e-9) ** 2) for r in r_grid]
-    raw_blocks.append({
-        "block_id": "mode_0_radial_profile",
-        "kind": "radial_profile_r_abs_cm",
-        "units": "m,dimensionless",
-        "shape": [32, 2],
-        "values": [v for pair in zip(r_grid, prof) for v in pair],
-    })
-    result["mode_classification"] = {
-        "schema_version": "topological_modes.v1",
-        "cache_key": cache_key,
-        "phasor_convention": phasor,
-        "texture_invariants": {
-            "q": -1.0,
-            "trust": "qualified",
-            "polarity": -1,
-            "circulation": 1,
-            "winding": 1,
-            "helicity_rad": 0.0,
-            "texture_class": "neel_skyrmion",
-            "center_xy_m": samples[0]["unwrapped_m"],
-            "core_radius_m": 12.0e-9,
-            "core_local_energy_j": None,
-            "multi_core_detected": False,
-        },
-        "modes": [
-            {
-                "mode_id": "mode-0",
-                "frequency_hz": 1.25e9,
-                "n_r": 0,
-                "m": -1,
-                "m_lab_plus": 0,
-                "m_lab_minus": -2,
-                "n_z": None,
-                "rotary_sense": sense_neg,
-                "purity": 0.98,
-                "rotary_asymmetry": -0.96 if conj else 0.96,
-                "classification_confidence": 0.98,
-                "classification_status": "classified",
-                "core_localization_eta": 0.84,
-                "top_harmonics": [{"m": -1, "weight": 0.98}, {"m": 1, "weight": 0.02}],
-                "radial_nodes_m": [],
-                "radial_profile_block_id": "mode_0_radial_profile",
-            },
-            {
-                "mode_id": "mode-1",
-                "frequency_hz": 2.85e9,
-                "n_r": 0,
-                "m": 1,
-                "m_lab_plus": 2,
-                "m_lab_minus": 0,
-                "n_z": None,
-                "rotary_sense": sense_pos,
-                "purity": 0.97,
-                "rotary_asymmetry": 0.95 if conj else -0.95,
-                "classification_confidence": 0.97,
-                "classification_status": "classified",
-                "core_localization_eta": 0.79,
-                "top_harmonics": [{"m": 1, "weight": 0.97}, {"m": -1, "weight": 0.03}],
-                "radial_nodes_m": [],
-                "radial_profile_block_id": None,
-            },
-        ],
-        "doublets": [
-            {
-                "n_r": 0,
-                "abs_m": 1,
-                "mode_plus_id": "mode-1",
-                "mode_minus_id": "mode-0",
-                "splitting_hz": 1.60e9,
-            }
-        ],
-        "circular_dichroism": None,
-        "warnings": [],
-    }
-elif op == "thiele_fit":
-    vx, vy = (tracks[0]["mean_velocity_m_s"] or [10.0, -2.0])
-    hall = math.atan2(vy, vx) if (abs(vx) + abs(vy)) > 0 else 0.0
-    result["thiele_fit"] = {
-        "schema_version": "thiele_fit.v1",
-        "gyromagnetic_z": None,
-        "mass_kg": None,
-        "dissipation_tensor_2x2": None,
-        "spring_tensor_2x2": None,
-        "skyrmion_hall_angle_rad": hall,
-        "identifiable_ratios": {"alpha_D_over_G": abs(vy / vx) if abs(vx) > 1e-12 else 0.0},
-        "std_errors": {},
-        "r_squared": 0.999,
-        "residual_rms_n": None,
-        "fit_regime": "steady_massless_ratio_only",
-        "warnings": [],
-    }
-elif op == "bicoherence_3ms":
-    nf = 16
-    f_axis = [i * 0.5e9 for i in range(nf)]
-    b2 = [0.05] * (nf * nf)
-    b2[4 * nf + 6] = 0.94
-    raw_blocks.append({
-        "block_id": "bicoherence_f_axis_hz",
-        "kind": "frequency_axis_hz",
-        "units": "Hz",
-        "shape": [nf],
-        "values": f_axis,
-    })
-    raw_blocks.append({
-        "block_id": "bicoherence_sq_matrix",
-        "kind": "bicoherence_sq",
-        "units": "dimensionless",
-        "shape": [nf, nf],
-        "values": b2,
-    })
-    result["bicoherence_3ms"] = {
-        "schema_version": "bicoherence_3ms.v1",
-        "frequency_count": nf,
-        "f_min_hz": f_axis[0],
-        "f_max_hz": f_axis[-1],
-        "f_axis_block_id": "bicoherence_f_axis_hz",
-        "bicoherence_sq_block_id": "bicoherence_sq_matrix",
-        "segment_count": 16,
-        "significance_threshold_95": 0.19,
-        "detected_channels": [
-            {
-                "f_pump_hz": 5.0e9,
-                "f_1_hz": 2.0e9,
-                "f_2_hz": 3.0e9,
-                "b2_peak": 0.94,
-                "m_pump": 0,
-                "m_1": 1,
-                "m_2": -1,
-                "selection_rule_residual_hz": 0.0,
-            }
-        ],
-        "warnings": [],
-    }
-
-with open(out_path, "w", encoding="utf-8") as out_f:
-    json.dump(result, out_f)
+        if hard != resource.RLIM_INFINITY:
+            limit = min(limit, hard)
+        resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    from fullmag.analysis.textures.worker import execute_texture_analysis_job
+    result = execute_texture_analysis_job(spec)
+    output.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
+except ValueError as exc:
+    sys.exit(str(exc) if str(exc).startswith("ERR_CODE:") else f"ERR_CODE:invalid_analysis_input:{exc}")
 "#;
 
 const PPTX_REPORT_PYTHON_DRIVER: &str = r#"
-import hashlib, json, os, struct, sys, zipfile, zlib
-
-spec_path = sys.argv[1]
-with open(spec_path, "r", encoding="utf-8") as f:
-    spec = json.load(f)
-
-staging_pptx = spec["staging_pptx_path"]
-meta_path = spec["meta_json_path"]
-theme = spec.get("theme") or "publication_light"
-title = spec.get("title") or "Magnetic Textures Report"
-ui_captures = spec.get("ui_captures") or []
-manifest = spec.get("manifest") or {}
-
-# Try delegating to fullmag.analysis.pptx_report if already installed/merged and compatible
-used_pkg = False
-try:
-    from fullmag.analysis import pptx_report as _pptx_mod
-    if hasattr(_pptx_mod, "export_topological_excitation_pptx"):
-        res = _pptx_mod.export_topological_excitation_pptx(
-            manifest,
-            output=staging_pptx,
-            theme=theme,
-            overwrite=True,
-        )
-        if os.path.isfile(staging_pptx):
-            used_pkg = True
-            meta = {
-                "slide_count": int(getattr(res, "slide_count", 7) if not isinstance(res, dict) else res.get("slide_count", 7)),
-                "notes_count": int(getattr(res, "notes_count", 7) if not isinstance(res, dict) else res.get("notes_count", 7)),
-                "embedded_image_count": int(getattr(res, "embedded_image_count", 1 + len(ui_captures)) if not isinstance(res, dict) else res.get("embedded_image_count", 1 + len(ui_captures))),
-                "data_render_count": 1,
-                "ui_capture_count": len(ui_captures),
-                "warnings": [],
-            }
-            with open(meta_path, "w", encoding="utf-8") as mf:
-                json.dump(meta, mf)
-except Exception:
-    used_pkg = False
-
-if not used_pkg:
-    # Deterministic zero-lxml ECMA-376 16:9 PresentationML OOXML builder (13.333333" x 7.5" = 12192000 x 6858000 EMU)
-    def make_data_render_png(w=320, h=180, dark=False):
-        bg = (30, 30, 46) if dark else (239, 241, 245)
-        fg = (137, 180, 250) if dark else (30, 102, 245)
-        rows = []
-        for y in range(h):
-            row = bytearray([0])
-            for x in range(w):
-                cx = (x - w * 0.5) / (h * 0.25)
-                cy = (y - h * 0.5) / (h * 0.25)
-                r2 = cx * cx + cy * cy
-                t = max(0.0, min(1.0, 1.0 / (1.0 + r2)))
-                row.extend((
-                    int(bg[0] * (1 - t) + fg[0] * t),
-                    int(bg[1] * (1 - t) + fg[1] * t),
-                    int(bg[2] * (1 - t) + fg[2] * t),
-                ))
-            rows.append(bytes(row))
-        raw = b"".join(rows)
-        def chunk(tag, data):
-            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        ihdr = chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-        idat = chunk(b"IDAT", zlib.compress(raw, 6))
-        iend = chunk(b"IEND", b"")
-        return b"\x89PNG\r\n\x1a\n" + ihdr + idat + iend
-
-    def xml_esc(s):
-        return (str(s)
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace('"', "&quot;"))
-
-    dark = (theme == "presentation_dark")
-    bg_hex = "1E1E2E" if dark else "EFF1F5"
-    fg_hex = "CDD6F4" if dark else "4C4F69"
-    data_png = make_data_render_png(dark=dark)
-    media_entries = [("image1.png", data_png, "data_render", "render z zapisanych danych")]
-    for idx, cap in enumerate(ui_captures, start=2):
-        with open(cap["path"], "rb") as cf:
-            media_entries.append((f"image{idx}.png", cf.read(), "ui_capture", f"zrzut widoku UI: {cap['label']}"))
-
-    sections = [
-        ("1. Study & Provenance", f"{title} | Theme: {theme} | Cache: {manifest.get('cache_key', 'standalone')}"),
-        ("2. Equilibrium & Topological Invariants", "render z zapisanych danych (Berg-Luescher oriented triangles)"),
-        ("3. Excitation Spectra & Multiplets", "Azimuthal dispersion f(n_r, m) & gyroscopic doublet splitting"),
-        ("4. Mode Classification Table", "Classified modes (paginated <= 14 rows/slide) with purity & rotary sense"),
-        ("5. Deep-Dive Texture & Mode Cards", "2x2 spatial/polar/radial/harmonic card"),
-        ("6. Nonlinear Dynamics, Lattice, Waveguide & 3MS", "Trajectory, Thiele fit, scattering & bicoherence summary"),
-        ("7. Validity Scope, Limitations & Bibliography", "Explicit CPU/GPU provenance, discretization tolerances & primary DOIs"),
-    ]
-
-    with zipfile.ZipFile(staging_pptx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        slide_overrides = "".join(
-            f'<Override PartName="/ppt/slides/slide{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
-            f'<Override PartName="/ppt/notesSlides/notesSlide{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>'
-            for i in range(1, len(sections) + 1)
-        )
-        zf.writestr("[Content_Types].xml", (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-            '<Default Extension="xml" ContentType="application/xml"/>'
-            '<Default Extension="png" ContentType="image/png"/>'
-            '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
-            + slide_overrides + '</Types>'
-        ))
-        zf.writestr("_rels/.rels", (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>'
-            '</Relationships>'
-        ))
-        sld_ids = "".join(
-            f'<p:sldId id="{255 + i}" r:id="rId{i}"/>' for i in range(1, len(sections) + 1)
-        )
-        zf.writestr("ppt/presentation.xml", (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
-            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
-            'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
-            f'<p:sldIdLst>{sld_ids}</p:sldIdLst>'
-            '<p:sldSz cx="12192000" cy="6858000"/>'
-            '<p:notesSz cx="6858000" cy="9144000"/>'
-            '</p:presentation>'
-        ))
-        pres_rels = "".join(
-            f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide{i}.xml"/>'
-            for i in range(1, len(sections) + 1)
-        )
-        zf.writestr("ppt/_rels/presentation.xml.rels", (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            + pres_rels + '</Relationships>'
-        ))
-
-        for fname, png_bytes, _, _ in media_entries:
-            zf.writestr(f"ppt/media/{fname}", png_bytes)
-
-        for i, (sec_title, sec_body) in enumerate(sections, start=1):
-            img_idx = min(i, len(media_entries))
-            img_name, img_bytes, prov_kind, caption = media_entries[img_idx - 1]
-            img_sha = hashlib.sha256(img_bytes).hexdigest()
-            zf.writestr(f"ppt/slides/slide{i}.xml", (
-                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-                '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
-                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
-                'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
-                f'<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="{bg_hex}"/></a:solidFill></p:bgPr></p:bg>'
-                '<p:spTree>'
-                '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>'
-                '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/>'
-                f'<p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="pl-PL"><a:solidFill><a:srgbClr val="{fg_hex}"/></a:solidFill></a:rPr>'
-                f'<a:t>{xml_esc(sec_title)} — {xml_esc(sec_body)} ({xml_esc(caption)})</a:t></a:r></a:p></p:txBody></p:sp>'
-                '<p:pic><p:nvPicPr><p:cNvPr id="3" name="Plot"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>'
-                '<p:blipFill><a:blip r:embed="rIdImg1"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>'
-                '<p:spPr><a:xfrm><a:off x="914400" y="1828800"/><a:ext cx="6400000" cy="3600000"/></a:xfrm>'
-                '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
-                '</p:spTree></p:cSld></p:sld>'
-            ))
-            zf.writestr(f"ppt/slides/_rels/slide{i}.xml.rels", (
-                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-                f'<Relationship Id="rIdNotes1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide{i}.xml"/>'
-                f'<Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/{img_name}"/>'
-                '</Relationships>'
-            ))
-            notes_payload = json.dumps({
-                "slide_index": i,
-                "result_id": manifest.get("result_id"),
-                "cache_key": manifest.get("cache_key"),
-                "plot_provenance": {"kind": prov_kind, "caption": caption, "image_sha256": img_sha},
-                "python_repro": "import fullmag as fm\n# fm.analysis.export_topological_excitation_pptx(...)",
-            })
-            zf.writestr(f"ppt/notesSlides/notesSlide{i}.xml", (
-                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-                '<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
-                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
-                'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
-                '<p:cSld><p:spTree>'
-                '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>'
-                '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/>'
-                f'<p:txBody><a:bodyPr/><a:p><a:r><a:t>{xml_esc(notes_payload)}</a:t></a:r></a:p></p:txBody></p:sp>'
-                '</p:spTree></p:cSld></p:notes>'
-            ))
-
-    with open(meta_path, "w", encoding="utf-8") as mf:
-        json.dump({
-            "slide_count": len(sections),
-            "notes_count": len(sections),
-            "embedded_image_count": len(media_entries),
-            "data_render_count": 1,
-            "ui_capture_count": len(ui_captures),
-            "warnings": [],
-        }, mf)
+import json, sys
+from pathlib import Path
+from fullmag.analysis.textures.report_job import export_texture_report
+spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+for attachment in spec["ui_captures"]:
+    attachment["png_bytes"] = Path(attachment.pop("path")).read_bytes()
+result = export_texture_report(spec)
+Path(spec["meta_json_path"]).write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
 "#;
+
+#[cfg(test)]
+mod magnetic_textures_contracts {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn changing_a_nested_chunk_invalidates_the_result_even_after_256_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        for n in 0..260 {
+            fs::write(temp.path().join(format!("attr-{n:03}")), b"x").unwrap();
+        }
+        let chunks = temp.path().join("z/m/c/1");
+        fs::create_dir_all(&chunks).unwrap();
+        let data = chunks.join("0");
+        fs::write(&data, b"aa").unwrap();
+        let before = fingerprint_path(temp.path()).unwrap();
+        fs::write(&data, b"bb").unwrap();
+        assert_ne!(before, fingerprint_path(temp.path()).unwrap());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&data, chunks.join("alias")).unwrap();
+            assert!(fingerprint_path(temp.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn incomplete_or_invalid_frames_never_become_complete() {
+        let mut raw = json!({
+            "planned_sample_count": 3, "recorded_sample_count": 3, "is_complete": true,
+            "manifest": {"complete": false}, "gaps": []
+        });
+        assert!(!measured_completeness(&raw).unwrap().is_complete);
+        raw["planned_sample_count"] = json!(5);
+        assert_eq!(measured_completeness(&raw).unwrap().gap_count, 2);
+        raw["planned_sample_count"] = json!(null);
+        let unknown = measured_completeness(&raw).unwrap();
+        assert!(!unknown.is_complete);
+        assert!(unknown.planned_sample_count.is_none());
+        raw["manifest"]["complete"] = json!(true);
+        raw["planned_sample_count"] = json!(3);
+        raw["gaps"] = json!([{"sequence":1,"reason_codes":["missing_frame"],"time_s":null}]);
+        let result = measured_completeness(&raw).unwrap();
+        assert!(!result.is_complete);
+        assert_eq!(result.gaps[0].reason, "missing_frame");
+        assert!(result.gaps[0].t_begin_s.is_none());
+        raw["gaps"] = json!([]);
+        assert!(measured_completeness(&raw).unwrap().is_complete);
+        raw["gaps"] = json!([{"reason": "malformed"}]);
+        assert!(measured_completeness(&raw).is_err());
+    }
+
+    #[test]
+    fn job_selection_and_reference_are_part_of_identity() {
+        let request: CreateTextureAnalysisJobRequestV2 = serde_json::from_value(json!({
+            "operation": "track",
+            "source": {"kind":"artifact_path", "path":"measurement.zarr"}
+        }))
+        .unwrap();
+        let mut input = ResolvedJobInput {
+            source_summary: TextureSourceSummaryV2 {
+                source_id: "artifact:1".into(),
+                source_kind: "standalone_file".into(),
+                run_id: None,
+                stage_id: Some("pulse".into()),
+                dataset_id: Some("m".into()),
+                dataset_revision: None,
+                session_id: None,
+                session_epoch: None,
+                content_sha256: "a".repeat(64),
+            },
+            provenance: default_file_provenance(),
+            canonical_path: Some("measurement.zarr".into()),
+            inline_payload: None,
+        };
+        let original = input.clone();
+        let key = compute_job_cache_key(&request, &input, None);
+        input.source_summary.dataset_id = Some("m2".into());
+        assert_ne!(key, compute_job_cache_key(&request, &input, None));
+        input.source_summary.dataset_id = Some("m".into());
+        input.source_summary.stage_id = Some("relax".into());
+        assert_ne!(key, compute_job_cache_key(&request, &input, None));
+        assert_ne!(
+            compute_job_cache_key(&request, &input, Some(&input)),
+            compute_job_cache_key(&request, &input, Some(&original))
+        );
+        let malformed =
+            json!({"operation":"track", "ok":true, "tracks":[{}], "events":[], "samples":[]});
+        let error = materialize_stored_result_from_worker_json(&key, &request, &input, malformed);
+        assert!(matches!(error, Err((ref code, _)) if code == "worker_invalid_output"));
+    }
+}

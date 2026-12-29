@@ -299,6 +299,14 @@ tracking_config_spec = {
 | `TextureDetectionConfig.iso_level` | `float` | `0.0` | $1$ | `-1.0 < iso_level < 1.0` | Poziom składowej normalnej $m_n$ definiujący zamknięty izokontur | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.textures.detection.iso_level` |
 | `TextureTrackingConfig.max_speed_m_per_s` | `float` | `500.0` | $\mathrm{m\,s^{-1}}$ | `max_speed_m_per_s > 0.0` | Maksymalna fizyczna prędkość rdzenia wyznaczająca promień bramki $\sigma_{\mathrm{gate}}$ | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.textures.tracking.max_speed_m_per_s` |
 | `TextureTrackingConfig.ambiguity_margin_min` | `float` | `0.20` | $1$ | `ambiguity_margin_min >= 0.0` | Minimalny margines kosztu $\Delta C_{\mathrm{amb}}$ dla zachowania `track_id` | FDM/FEM CPU/GPU (postprocess) | `postprocess_only:analysis.textures.tracking.ambiguity_margin_min` |
+| `TextureMonitorConfig.min_abs_mz` | `float` | `0.5` | $1$ | Skończone, $0 \leq \text{min\_abs\_mz} \leq 1$ | Minimalna amplituda magnetyzacji normalnej w rdzeniu | FDM/FEM CPU/GPU (źródło), CPU (analiza) | `study.sampling.outputs[].texture_monitor.config.min_abs_mz` |
+| `TextureMonitorConfig.charge_threshold` | `float` | `0.25` | $1$ | Skończone, $0 < \text{charge\_threshold} \leq 2$ | Minimalny moduł ładunku basenu | FDM/FEM CPU/GPU (źródło), CPU (analiza) | `study.sampling.outputs[].texture_monitor.config.charge_threshold` |
+| `TextureMonitorConfig.max_cores` | `int albo None` | `None` | $1$ | Liczba całkowita co najmniej 1 lub `None` | Maksymalna liczba basenów przed parowaniem | FDM/FEM CPU/GPU (źródło), CPU (analiza) | `study.sampling.outputs[].texture_monitor.config.max_cores` |
+| `TextureMonitorConfig.power` | `float` | `4.0` | $1$ | Skończone i dodatnie | Wykładnik wagi dopasowania rdzenia wiru | FDM/FEM CPU/GPU (źródło), CPU (analiza) | `study.sampling.outputs[].texture_monitor.config.power` |
+
+Konfigurację monitora można przekazać do postprocessingu jako wynik `monitor.config.to_ir()` w argumencie `config`. `TextureConfigV1.from_dict` mapuje próg amplitudy na `min_core_abs_mn` i próg wiru `vortex_min_abs_mn`, próg ładunku na `min_local_charge`, a wykładnik na `vortex_weight_power`. Limit `max_cores` zachowuje baseny o największym module ładunku. Remisy rozstrzyga położenie rdzenia w porządku leksykograficznym. Wartość graniczna progu jest przyjmowana. Basen bez skończonego ładunku nie bierze udziału w wyborze. Jeżeli nie da się obliczyć ładunku całego przekroju, detektor zwraca wynik o nieidentyfikowalnej jakości bez detekcji. Ładunek odrzuconych basenów pozostaje w reszcie bilansu.
+
+Wykładnik `power` wpływa na wagi lokalnego dopasowania wiru i zastępczego centroidu. Dla skyrmionu środek nadal wynika z momentu ładunku. Podgląd FDM korzysta z pełnego detektora, gdy wybór progowy lub limit wymaga odrzucenia rdzeni. Konfiguracja live jest częścią checkpointu i jej zmiana przerywa kontynuację segmentu. Regresje wyboru i zgodności konfiguracji obejmuje `test_core_limit_rejects_missing_charge_and_breaks_ties_spatially` oraz `test_monitor_configuration_matches_replay_and_survives_checkpoint` w `packages/fullmag-py/tests/test_texture_live.py`.
 
 ---
 
@@ -422,6 +430,10 @@ Włączenie analizy na istniejącym pliku `.zarr`/`.h5` lub włączenie nakładk
 
 | Plik | Symbol / Kotwica | Odpowiedzialność | Status |
 |---|---|---|---|
+| `packages/fullmag-py/src/fullmag/analysis/textures/models.py` | `class TextureConfigV1` | Mapowanie i walidacja parametrów monitora oraz postprocessingu. | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/detectors.py` | `_qualify_core_candidates` | Progi i deterministyczny limit liczby basenów. | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/morphology.py` | `fit_vortex_core_subpixel` | Ważone dopasowanie i centroid zastępczy rdzenia wiru. | Zaimplementowane |
+| `packages/fullmag-py/tests/test_texture_live.py` | `test_core_limit_rejects_missing_charge_and_breaks_ties_spatially` | Regresja limitu, braku ładunku i remisów. | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/skyrmion.py` | `track_skyrmion` | Referencyjny moment ładunku ze znakiem na pojedynczej warstwie FDM (`fullmag.skyrmion.v1`) | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/vortex.py` | `extract_vortex_core_state` | Ekstrakcja stanu pojedynczego rdzenia vorteksu `(x_m, y_m, P, C, r_core)` | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/vortex_fit.py` | `track_vortex_core_subpixel` | Subpikselowe dopasowanie lokalnego profilu rdzenia vorteksu | Istnieje |

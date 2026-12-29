@@ -252,6 +252,10 @@ pub struct LiveTextureMonitorSummaryV2 {
 pub struct CreateTextureSubscriptionRequestV2 {
     #[serde(default)]
     pub monitor_id: Option<String>,
+    #[serde(default)]
+    pub stage_id: Option<String>,
+    #[serde(default)]
+    pub storage_policy: Option<TextureStoragePolicyV2>,
     pub object_id: String,
     #[serde(default)]
     pub support: TextureSupportRequestV2,
@@ -271,8 +275,12 @@ pub struct CreateTextureSubscriptionRequestV2 {
 pub struct LiveTextureSubscriptionResourceV2 {
     pub subscription_id: String,
     pub monitor_id: String,
+    #[serde(default)]
+    pub stage_id: Option<String>,
     pub session_id: String,
     pub session_epoch: u64,
+    #[serde(default)]
+    pub storage_policy: Option<TextureStoragePolicyV2>,
     pub object_id: String,
     pub support: TextureSupportRequestV2,
     pub texture_family: TextureFamilyV2,
@@ -282,6 +290,7 @@ pub struct LiveTextureSubscriptionResourceV2 {
     pub start_source_step: Option<u64>,
     #[serde(default)]
     pub start_source_time_s: Option<f64>,
+    pub every_s: f64,
     pub created_at_unix_ms: u64,
     pub resource_revision: u64,
 }
@@ -575,15 +584,15 @@ pub struct TextureSourceSummaryV2 {
 pub struct TextureGapRecordV2 {
     pub first_missing_sequence: u64,
     pub last_missing_sequence: u64,
-    pub t_begin_s: f64,
-    pub t_end_s: f64,
+    pub t_begin_s: Option<f64>,
+    pub t_end_s: Option<f64>,
     pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct TextureResultCompletenessV2 {
     pub is_complete: bool,
-    pub planned_sample_count: u64,
+    pub planned_sample_count: Option<u64>,
     pub recorded_sample_count: u64,
     pub gap_count: u64,
     #[serde(default)]
@@ -702,6 +711,8 @@ pub struct ThieleTrajectoryFitResourceV2 {
     #[serde(default)]
     pub skyrmion_hall_angle_rad: Option<f64>,
     #[serde(default)]
+    pub hall_angle_qualified: bool,
+    #[serde(default)]
     pub identifiable_ratios: BTreeMap<String, f64>,
     #[serde(default)]
     pub std_errors: BTreeMap<String, f64>,
@@ -728,6 +739,9 @@ pub struct ThreeMagnonChannelCandidateV2 {
     #[serde(default)]
     pub m_2: Option<i16>,
     pub selection_rule_residual_hz: f64,
+    pub angular_momentum_conserved: Option<bool>,
+    pub channel_kind: String,
+    pub confirmed_3ms: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -871,6 +885,10 @@ pub struct TopologicalPptxExportRequestV2 {
     pub overwrite: bool,
     #[serde(default)]
     pub include_sections: Vec<String>,
+    #[serde(default)]
+    pub selected_mode_ids: Vec<String>,
+    #[serde(default)]
+    pub comparison_result_ids: Vec<String>,
     #[serde(default)]
     pub ui_capture_attachments: Vec<PptxUiCaptureAttachmentV2>,
     #[serde(default)]

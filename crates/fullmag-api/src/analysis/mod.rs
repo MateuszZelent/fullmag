@@ -1,3 +1,6 @@
+pub mod live_texture_input;
+mod live_texture_process;
+pub mod live_texture_worker;
 pub mod mfm_lift_scan;
 pub mod skyrmion_trajectory;
 pub mod texture_jobs;

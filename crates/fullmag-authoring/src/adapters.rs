@@ -65,6 +65,7 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
         },
         monitors: crate::SceneMonitorState {
             planar: builder.planar_monitors.clone(),
+            textures: builder.texture_monitors.clone(),
         },
         selections: Vec::new(),
         magnetization_constraints: Vec::new(),
@@ -329,6 +330,7 @@ pub fn scene_document_to_script_builder(
         field_drives: normalized_scene.field_drives.drives.clone(),
         mask_field_drives: normalized_scene.field_drives.mask_drives.clone(),
         planar_monitors: normalized_scene.monitors.planar.clone(),
+        texture_monitors: normalized_scene.monitors.textures.clone(),
         current_modules: normalized_scene.current_modules.modules.clone(),
         current_transports: normalized_scene.current_transports.clone(),
         spin_transports: normalized_scene.spin_transports.clone(),
@@ -1129,6 +1131,7 @@ pub fn scene_document_to_script_builder_overrides(
             .map(|coupling| serde_json::to_value(coupling).unwrap_or(Value::Null))
             .collect::<Vec<_>>(),
         "planar_monitors": builder.planar_monitors,
+        "texture_monitors": builder.texture_monitors,
         "selections": scene.selections,
         "magnetization_constraints": scene.magnetization_constraints,
         "current_modules": builder.current_modules.iter().map(|module| serde_json::json!({
@@ -3228,6 +3231,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn texture_monitors_survive_scene_and_builder_overrides() {
+        let mut builder = sample_builder();
+        let monitor: fullmag_ir::TextureMonitorIR = serde_json::from_value(serde_json::json!({
+            "monitor_id": "tracks-1", "name": "vortex", "stage_id": "drive",
+            "every_s": 5e-12, "storage_policy": "replayable", "texture_family": "vortex",
+            "analysis_device": "auto", "support": {
+                "plane": "xy", "slice_mode": "midplane",
+                "roi_bounds_m": [-4e-8, 4e-8, -3e-8, 3e-8]
+            },
+            "config": {"texture_family": "vortex", "min_abs_mz": 0.4}
+        })).unwrap();
+        builder.texture_monitors.push(monitor.clone());
+        let scene = scene_document_from_script_builder(&builder);
+        let scene: SceneDocument = serde_json::from_value(serde_json::to_value(scene).unwrap()).unwrap();
+        let restored = scene_document_to_script_builder(&scene).unwrap();
+        let overrides = scene_document_to_script_builder_overrides(&scene).unwrap();
+        assert_eq!(scene.monitors.textures, vec![monitor.clone()]);
+        assert_eq!(restored.texture_monitors, vec![monitor]);
+        assert_eq!(overrides["texture_monitors"][0]["monitor_id"], "tracks-1");
+    }
+
+    #[test]
     fn bdmm_basis_survives_scene_and_builder_overrides() {
         let mut builder = sample_builder();
         builder.stages[0].kind = "eigenmodes".to_string();
@@ -3968,6 +3993,7 @@ mod tests {
             field_drives: Vec::new(),
             mask_field_drives: Vec::new(),
             planar_monitors: Vec::new(),
+            texture_monitors: Vec::new(),
             current_modules: vec![ScriptBuilderCurrentModuleState {
                 kind: "antenna_field_source".to_string(),
                 name: "cpw_1".to_string(),

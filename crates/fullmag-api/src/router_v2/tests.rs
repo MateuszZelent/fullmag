@@ -194,6 +194,7 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
         field_drives: Vec::new(),
         mask_field_drives: Vec::new(),
         planar_monitors: Vec::new(),
+        texture_monitors: Vec::new(),
         current_modules: Vec::new(),
         current_transports: Vec::new(),
         spin_transports: Vec::new(),

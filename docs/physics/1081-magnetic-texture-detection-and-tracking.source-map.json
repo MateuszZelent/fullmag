@@ -131,6 +131,10 @@
     {"id": "C_i1", "latex": "$C_{i,(1)}$", "meaning": "Koszt najlepszej hipotezy przypisania dla śladu $i$", "si_unit": "$1$"}
   ],
   "sources": [
+    {"id": "src-py-texture-config", "path": "packages/fullmag-py/src/fullmag/analysis/textures/models.py", "symbol": "class TextureConfigV1", "responsibility": "Mapowanie i walidacja parametrów monitora oraz postprocessingu.", "evidence_status": "implemented"},
+    {"id": "src-py-core-selection", "path": "packages/fullmag-py/src/fullmag/analysis/textures/detectors.py", "symbol": "_qualify_core_candidates", "responsibility": "Progi i deterministyczny limit liczby basenów.", "evidence_status": "implemented"},
+    {"id": "src-py-core-fit", "path": "packages/fullmag-py/src/fullmag/analysis/textures/morphology.py", "symbol": "fit_vortex_core_subpixel", "responsibility": "Ważone dopasowanie i centroid zastępczy rdzenia wiru.", "evidence_status": "implemented"},
+    {"id": "src-py-core-config-test", "path": "packages/fullmag-py/tests/test_texture_live.py", "symbol": "test_core_limit_rejects_missing_charge_and_breaks_ties_spatially", "responsibility": "Regresja limitu, braku ładunku i remisów.", "evidence_status": "implemented"},
     {"id": "src-skyrmion", "path": "packages/fullmag-py/src/fullmag/analysis/skyrmion.py", "symbol": "track_skyrmion", "responsibility": "Referencyjny moment ladunku ze znakiem na pojedynczej warstwie FDM (fullmag.skyrmion.v1)."},
     {"id": "src-vortex", "path": "packages/fullmag-py/src/fullmag/analysis/vortex.py", "symbol": "extract_vortex_core_state", "responsibility": "Ekstrakcja stanu pojedynczego rdzenia vorteksu (x_m, y_m, P, C, r_core)."},
     {"id": "src-vortex-subpixel", "path": "packages/fullmag-py/src/fullmag/analysis/vortex_fit.py", "symbol": "track_vortex_core_subpixel", "responsibility": "Subpikselowe dopasowanie lokalnego profilu rdzenia vorteksu."},
@@ -261,7 +265,11 @@
         "meaning": "Minimalny margines kosztu $\\Delta C_{\\mathrm{amb}}$ dla zachowania `track_id`",
         "backend_support": "FDM/FEM CPU/GPU (postprocess)",
         "problem_ir": "`postprocess_only:analysis.textures.tracking.ambiguity_margin_min`"
-      }
+      },
+      {"python": "`TextureMonitorConfig.min_abs_mz`", "type": "`float`", "default": "`0.5`", "si_unit": "$1$", "validation": "Skończone, $0 \\leq \\text{min\\_abs\\_mz} \\leq 1$", "meaning": "Minimalna amplituda magnetyzacji normalnej w rdzeniu", "backend_support": "FDM/FEM CPU/GPU (źródło), CPU (analiza)", "problem_ir": "`study.sampling.outputs[].texture_monitor.config.min_abs_mz`"},
+      {"python": "`TextureMonitorConfig.charge_threshold`", "type": "`float`", "default": "`0.25`", "si_unit": "$1$", "validation": "Skończone, $0 < \\text{charge\\_threshold} \\leq 2$", "meaning": "Minimalny moduł ładunku basenu", "backend_support": "FDM/FEM CPU/GPU (źródło), CPU (analiza)", "problem_ir": "`study.sampling.outputs[].texture_monitor.config.charge_threshold`"},
+      {"python": "`TextureMonitorConfig.max_cores`", "type": "`int albo None`", "default": "`None`", "si_unit": "$1$", "validation": "Liczba całkowita co najmniej 1 lub `None`", "meaning": "Maksymalna liczba basenów przed parowaniem", "backend_support": "FDM/FEM CPU/GPU (źródło), CPU (analiza)", "problem_ir": "`study.sampling.outputs[].texture_monitor.config.max_cores`"},
+      {"python": "`TextureMonitorConfig.power`", "type": "`float`", "default": "`4.0`", "si_unit": "$1$", "validation": "Skończone i dodatnie", "meaning": "Wykładnik wagi dopasowania rdzenia wiru", "backend_support": "FDM/FEM CPU/GPU (źródło), CPU (analiza)", "problem_ir": "`study.sampling.outputs[].texture_monitor.config.power`"}
     ]
   }
 }

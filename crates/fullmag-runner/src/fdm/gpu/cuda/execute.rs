@@ -2846,6 +2846,40 @@ fn execute_cuda_fdm_impl(
         &mut steps,
         &mut artifacts,
     )?;
+    // The initial state is already resident on the native backend. Publish
+    // it before advancing so a pre-registered monitor sees the same t=0
+    // state as the scientific field writer.
+    if live.as_ref().is_some_and(|consumer| consumer.initial_snapshot) {
+        let values = if initial_magnetization.is_empty() {
+            backend.copy_m(cell_count)?
+        } else {
+            initial_magnetization.clone()
+        };
+        let stats = super::canonical_fdm_publication_stats(plan, initial_scalar_stats.clone());
+        let update = StepUpdate {
+            stats,
+            coupled_checkpoint: None,
+            grid: plan.grid.cells,
+            fem_mesh_generation_id: None,
+            magnetization: Some(flatten_vectors(&values)),
+            magnetization_carrier: None,
+            preview_field: None,
+            cached_preview_fields: None,
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: false,
+            terminal_field_snapshot: false,
+            finished: false,
+        };
+        if let Some(consumer) = live.as_mut() {
+            if (consumer.on_step)(update) != StepAction::Continue {
+                cancelled = true;
+            }
+        }
+    }
     let mut live_observations = live
         .as_ref()
         .filter(|_| enable_async_preview_pool)
@@ -2907,7 +2941,7 @@ fn execute_cuda_fdm_impl(
             .expect("LLG execution requires a resolved timestep policy");
         let mut last_live_stats_snapshot: Option<Instant> = None;
         let mut prev_fsal_saved = backend.fsal_rhs_evaluations_saved();
-        while current_time < until_seconds {
+        while current_time < until_seconds && !cancelled {
             let reached_end = match output_clock {
                 // Only an accepted step can round to a mechanical endpoint.
                 FieldScheduleClock::Mechanics(_) => false,
@@ -3257,7 +3291,8 @@ fn execute_cuda_fdm_impl(
                 }
             }
             if let Some(live) = live.as_mut() {
-                let heavy_payload_due = live.field_cadence.heavy_payload_due(stats.step);
+                let heavy_payload_due = live.field_cadence.heavy_payload_due_at(stats.step, (plan.relaxation.is_none()
+                    && stats.is_physical_observation()).then(|| super::canonical_fdm_publication_time(plan, stats.time)));
                 if heavy_payload_due && !due_scalar_row {
                     let magnetization = magnetization_cache
                         .get_or_load_for_step(stats.step, || backend.copy_m(cell_count))?;
@@ -3283,7 +3318,16 @@ fn execute_cuda_fdm_impl(
                 let preview_targets_global_scalar = display_selection
                     .as_ref()
                     .is_some_and(display_is_global_scalar);
-                if preview_due && preview_targets_global_scalar && !native_relaxation_control {
+                // A texture sample needs a qualified physical observation even
+                // when the UI's normal statistics snapshot is wall-throttled.
+                let texture_sample_due = heavy_payload_due
+                    && crate::live_field_cadence::live_texture_due_at(
+                        (plan.relaxation.is_none() && stats.is_physical_observation())
+                            .then(|| super::canonical_fdm_publication_time(plan, stats.time))
+                    );
+                if ((preview_due && preview_targets_global_scalar) || texture_sample_due)
+                    && !native_relaxation_control
+                {
                     if !full_stats_snapshotted_this_step {
                         let needs_full_live_policy =
                             !native_policy_populates_full_stats(observation_policy.native);
@@ -3299,6 +3343,7 @@ fn execute_cuda_fdm_impl(
                         full_stats_snapshotted_this_step = true;
                         last_policy_snapshot_step = Some(stats.step);
                         last_full_snapshot_step = Some(stats.step);
+                        last_live_stats_snapshot = Some(Instant::now());
                         ensure_single_object_scalars(&mut stats, "free");
                         sampled_stats = stats.clone();
                         latest_stats = Some(stats.clone());

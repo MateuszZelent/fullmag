@@ -50,6 +50,7 @@ mod accepted_antenna_inspection_worker;
 use accepted_study_worker::accepted_solver_profile;
 mod accepted_study_worker;
 mod accepted_live_demand;
+mod accepted_texture_spool;
 mod accepted_run_performance;
 mod accepted_observation_spool;
 mod live_field_demand;
