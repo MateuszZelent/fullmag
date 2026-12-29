@@ -3,8 +3,8 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from fullmag.meshing import _gmsh_generators as generators
-from fullmag.meshing._gmsh_types import MeshData, MeshOptions, MeshQualityReport
+from fullmag.meshing import _gmsh_airbox, _gmsh_generators as generators
+from fullmag.meshing._gmsh_types import AirboxOptions, MeshData, MeshOptions, MeshQualityReport
 
 
 def test_known_component_size_fields_can_use_micrometre_work_coordinates():
@@ -13,6 +13,21 @@ def test_known_component_size_fields_can_use_micrometre_work_coordinates():
     }])
     assert generators._stl_work_coordinate_scale(options) == 1e6
     assert options.size_fields[0]["params"]["VIn"] == 32e-9
+
+
+def test_air_grading_uses_the_study_target_in_stl_work_coordinates(monkeypatch):
+    options = MeshOptions(_airbox_body_sizes=(("body", 16e-9),))
+    grading = Mock(return_value=1)
+    monkeypatch.setattr(_gmsh_airbox, "_add_airbox_grading_field", grading)
+    for scale in (1.0, generators._stl_work_coordinate_scale(options)):
+        hmax = 64e-9 * scale
+        _gmsh_airbox._add_airbox_geo_grading_field(
+            Mock(), AirboxOptions(), hmax, h_outer=hmax,
+            body_surf_tags=[1], component_surface_groups={"body": [1]},
+            component_volume_groups=None, mesh_options=options, hscale=scale,
+            bounds=((-0.5,) * 3, (0.5,) * 3), airbox_bounds=((-1.,) * 3, (1.,) * 3),
+        )
+        assert grading.call_args.kwargs["h_inner"] == 16e-9 * scale
 
 
 def test_uninterpreted_field_expressions_keep_their_existing_coordinate_frame():

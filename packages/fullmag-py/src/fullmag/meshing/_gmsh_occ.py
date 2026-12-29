@@ -44,6 +44,7 @@ from ._airbox_feature_fields import add_airbox_feature_fields
 from ._airbox_grading import (
     _add_airbox_grading_field,
     _airbox_boundary_distance_from_bbox,
+    _component_interface_size_targets,
 )
 from .gmsh_bridge import AirboxOptions, MeshOptions, _import_gmsh
 
@@ -51,30 +52,6 @@ from .gmsh_bridge import AirboxOptions, MeshOptions, _import_gmsh
 def _region_uses_conformal_occ_realization(region: dict[str, object]) -> bool:
     policy = region.get("realization_policy")
     return policy == "conformal"
-
-
-def _component_interface_size_targets(options: MeshOptions) -> dict[str, float]:
-    targets: dict[str, float] = {}
-    for field in options.size_fields:
-        if not isinstance(field, dict):
-            continue
-        kind = field.get("kind")
-        params = field.get("params", {})
-        if not isinstance(params, dict):
-            continue
-        geometry_name = params.get("GeometryName")
-        if not isinstance(geometry_name, str) or not geometry_name.strip():
-            continue
-        value = None
-        if kind in {"SurfaceDistanceThreshold", "InterfaceShellThreshold"}:
-            value = params.get("SizeMin")
-        if not isinstance(value, (int, float)) or value <= 0.0:
-            continue
-        previous = targets.get(geometry_name)
-        targets[geometry_name] = (
-            float(value) if previous is None else min(previous, float(value))
-        )
-    return targets
 
 
 def _airbox_interface_dist_max(
@@ -928,7 +905,7 @@ def generate_shared_domain_mesh_via_occ(
             default_h_inner = (
                 airbox_scaled.minimum_element_size
                 if airbox_scaled.minimum_element_size is not None
-                else hmax * SCALE
+                else min(hmax * SCALE, h_outer)
             )
             d_outer = _airbox_boundary_distance_from_bbox(
                 object_bounds_min=(xmin, ymin, zmin),

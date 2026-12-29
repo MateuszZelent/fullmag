@@ -2,7 +2,34 @@ from __future__ import annotations
 
 import itertools
 import math
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
+
+if TYPE_CHECKING:
+    from ._gmsh_types import MeshOptions
+
+
+def _component_interface_size_targets(options: MeshOptions | None) -> dict[str, float]:
+    """Return air grading targets in metres, including smaller interface sizes."""
+    if options is None:
+        return {}
+    targets = dict(options._airbox_body_sizes)
+    for field in options.size_fields:
+        if not isinstance(field, dict):
+            continue
+        kind = field.get("kind")
+        params = field.get("params")
+        if not isinstance(params, dict):
+            continue
+        name = params.get("GeometryName")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if kind in {"SurfaceDistanceThreshold", "InterfaceShellThreshold"}:
+            size = params.get("SizeMin")
+        else:
+            continue
+        if isinstance(size, (int, float)) and math.isfinite(size) and size > 0.0:
+            targets[name] = min(targets.get(name, math.inf), float(size))
+    return targets
 
 
 def _math_number(value: float) -> str:

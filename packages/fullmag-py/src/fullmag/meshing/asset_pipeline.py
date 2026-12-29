@@ -1977,7 +1977,7 @@ def _study_universe_airbox_options(
 
 def _warn_if_air_cannot_grow(airbox: AirboxOptions, hmax: float, options: MeshOptions) -> None:
     """Warn when the growth rate changes nothing: the air is at its outer size at every interface."""
-    from ._gmsh_occ import _component_interface_size_targets
+    from ._airbox_grading import _component_interface_size_targets
 
     outer = airbox.maximum_element_size or hmax * airbox.grading_ratio**4
     inner = min(
@@ -1989,8 +1989,8 @@ def _warn_if_air_cannot_grow(airbox: AirboxOptions, hmax: float, options: MeshOp
         return
     message = (
         f"the airbox growth rate {airbox.grading_ratio:g} has no effect, because the air mesh "
-        "starts at the magnet with its maximum element size. Set minimum_element_size in "
-        "study.universe.mesh(...), for example to the element size of the magnet"
+        "starts at its maximum size. Use a smaller minimum_element_size or a larger "
+        "maximum_element_size in study.universe.mesh(...)"
     )
     # The CLI and the Control Room show progress lines, plain Python shows the warning.
     emit_progress(f"Gmsh: warning - {message}")
@@ -4108,6 +4108,22 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             planned_build_mode = "component_aware"
         if planned_build_mode in _AIRBOX_FEATURE_UNSUPPORTED_BUILD_MODES:
             require_no_airbox_feature_refinement(airbox, route=planned_build_mode)
+        if (
+            airbox is not None
+            and airbox.minimum_element_size is None
+            and not (mesh_workflow or {}).get("automatic")
+            and planned_build_mode in {"conformal_occ", "single_geometry_occ", "component_aware"}
+        ):
+            # Resolve the grading start before the air policy raises the background size.
+            # Do not impose a new lower bound on local refinement or on the body.
+            mesh_options = _dc_replace(
+                mesh_options,
+                _airbox_body_sizes=tuple(
+                    (name, float(target["hmax"]))
+                    for name, target in effective_per_object_targets.items()
+                    if target["hmax"] is not None
+                ),
+            )
         if planned_build_mode in {"conformal_occ", "single_geometry_occ"}:
             body_clamp_fields = _study_default_body_clamp_fields(
                 geometries,

@@ -1233,6 +1233,47 @@ class MeshScaffoldTests(unittest.TestCase):
             {"layer": 3e-9},
         )
 
+    def test_air_grading_uses_each_body_target_only_for_an_implicit_minimum(self) -> None:
+        options = MeshOptions(size_fields=[
+            {"kind": "ComponentVolumeConstant", "params": {"GeometryName": "left", "VIn": 4e-9}},
+            {"kind": "ComponentVolumeConstant", "params": {"GeometryName": "right", "VIn": 8e-9}},
+            {"kind": "InterfaceShellThreshold", "params": {"GeometryName": "tip", "SizeMin": 2e-9}},
+            {"kind": "ComponentVolumeConstant", "params": {"GeometryName": "tip", "VIn": 6e-9}},
+        ])
+        implicit = MeshOptions(
+            size_fields=options.size_fields,
+            _airbox_body_sizes=(("left", 4e-9), ("right", 8e-9), ("tip", 6e-9), ("other", 12e-9)),
+        )
+        for targets in (_occ_component_interface_size_targets, _geo_component_interface_size_targets):
+            self.assertEqual(targets(options), {"tip": 2e-9})
+            self.assertEqual(
+                targets(implicit),
+                {"left": 4e-9, "right": 8e-9, "tip": 2e-9, "other": 12e-9},
+            )
+
+    def test_air_grading_rejects_the_previous_shared_domain_cache_key(self) -> None:
+        from fullmag.meshing.persistence import _document_sha256
+
+        body = fm.Box((64e-9, 32e-9, 16e-9), name="body")
+        hints = fm.FEM(order=1, hmax=16e-9)
+
+        air = {"size": [256e-9, 192e-9, 128e-9], "airbox_hmax": 64e-9, "airbox_growth_rate": 1.2}
+        for universe, workflow, changed in (
+            (air, None, True),
+            ({"padding": [0.0, 0.0, 64e-9]}, None, True),
+            ({**air, "airbox_hmin": 16e-9}, None, False),
+            (air, {"automatic": True}, False),
+            ({"padding": [0.0] * 3}, None, False),
+            (None, None, False),
+        ):
+            with self.subTest(universe=universe, workflow=workflow):
+                key, document = problem_model._fem_shared_domain_cache_document(
+                    [body], hints, study_universe=universe, mesh_workflow=workflow,
+                    per_object_recipes=None, object_regions=None,
+                )
+                document.pop("air_grading_policy", None)
+                self.assertEqual(key != _document_sha256(document), changed)
+
     def test_meshio_cell_markers_preserve_physical_air_marker(self) -> None:
         mesh = SimpleNamespace(
             cells=[
@@ -12837,7 +12878,7 @@ class FieldStackAcceptanceTests(unittest.TestCase):
         except ImportError:
             self.skipTest("gmsh not available")
 
-        def build(*, interface: dict[str, object] | None = None, **air: float):
+        def build(*, interface: dict[str, object] | None = None, direct: bool = False, **air: float):
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 mesh, _ = realize_fem_domain_mesh_asset(
@@ -12847,27 +12888,34 @@ class FieldStackAcceptanceTests(unittest.TestCase):
                         "mode": "manual", "size": [256e-9, 192e-9, 128e-9],
                         "center": [0.0, 0.0, 0.0], "airbox_hmax": 64e-9, **air,
                     },
-                    mesh_workflow={"per_geometry": [interface]} if interface else None,
+                    mesh_workflow={
+                        "per_geometry": [interface] if interface else [],
+                        "single_geometry_occ_direct": direct,
+                    },
                 )
             return mesh, sum("has no effect" in str(w.message) for w in caught)
 
-        # The warning is true: without an inner size the rate changes no node and no cell.
-        flat, warned = build(airbox_growth_rate=1.2)
-        self.assertEqual(warned, 1)
-        other, warned = build(airbox_growth_rate=1.7)
-        self.assertEqual(warned, 1)
-        np.testing.assert_array_equal(other.nodes, flat.nodes)
-        np.testing.assert_array_equal(other.cell_nodes, flat.cell_nodes)
-        # A script that sets no rate has no setting to warn about.
-        self.assertEqual(build()[1], 0)
+        sizes = []
+        for rate in (1.2, 1.7):
+            with self.subTest(rate=rate):
+                implicit, warned = build(airbox_growth_rate=rate)
+                sizes.append(implicit.n_nodes)
+                self.assertEqual(warned, 0)
+                explicit, warned = build(airbox_growth_rate=rate, airbox_hmin=16e-9)
+                self.assertEqual(warned, 0)
+                np.testing.assert_array_equal(implicit.nodes, explicit.nodes)
+                np.testing.assert_array_equal(implicit.cell_nodes, explicit.cell_nodes)
 
-        slow, warned = build(airbox_growth_rate=1.2, airbox_hmin=16e-9)
-        self.assertEqual(warned, 0)
-        fast, warned = build(airbox_growth_rate=1.7, airbox_hmin=16e-9)
-        self.assertEqual(warned, 0)
-        self.assertGreater(slow.n_nodes, fast.n_nodes)
-        self.assertGreater(fast.n_nodes, flat.n_nodes)
-        # The interface size of the magnet and curvature refinement also let the air grow.
+        self.assertGreater(sizes[0], sizes[1])
+        direct, _ = build(airbox_growth_rate=1.7, direct=True)
+        reference, _ = build(airbox_growth_rate=1.7, direct=True, airbox_hmin=16e-9)
+        np.testing.assert_array_equal(direct.nodes, reference.nodes)
+        np.testing.assert_array_equal(direct.cell_nodes, reference.cell_nodes)
+        flat, warned = build(airbox_growth_rate=1.2, airbox_hmin=64e-9)
+        self.assertEqual(warned, 1)
+        self.assertGreater(sizes[1], flat.n_nodes)
+        self.assertEqual(build(airbox_hmin=64e-9)[1], 0)
+        self.assertEqual(build(airbox_growth_rate=1.2, airbox_hmax=16e-9)[1], 1)
         shell = {"geometry": "body", "mode": "custom", "hmax": 16e-9, "interface_hmax": 8e-9}
         self.assertEqual(build(airbox_growth_rate=1.2, interface=shell)[1], 0)
         self.assertEqual(build(airbox_growth_rate=1.2, airbox_curvature_factor=0.3)[1], 0)

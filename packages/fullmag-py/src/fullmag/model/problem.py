@@ -166,6 +166,22 @@ def _fem_verified_source_snapshot_sha256() -> str | None:
     return raw if _SHA256_RE.fullmatch(raw) is not None else None
 
 
+def _air_grading_cache_contract(
+    universe: Mapping[str, object] | None,
+    workflow: Mapping[str, object] | None,
+) -> dict[str, str]:
+    # Match live_geometry_mesh_build::mesh_input_sha256. Older air domains could
+    # start at the outer size even when the adjacent body had a finer target.
+    if not universe or universe.get("airbox_hmin") is not None or (workflow or {}).get("automatic"):
+        return {}
+    padding = universe.get("padding")
+    if universe.get("size") is not None or (
+        isinstance(padding, (tuple, list)) and any(float(value) > 0.0 for value in padding)
+    ):
+        return {"air_grading_policy": "body_target.v1"}
+    return {}
+
+
 def _region_geometry_cache_contract(
     regions: Sequence[Mapping[str, object]] | None,
 ) -> dict[str, str]:
@@ -217,6 +233,7 @@ def _fem_resolved_mesh_policy_sha256(
         },
         "object_regions": [dict(region) for region in (object_regions or [])],
         **_region_geometry_cache_contract(object_regions),
+        **_air_grading_cache_contract(study_universe, mesh_workflow),
         "gmsh_version": MIXED_SHARED_GMSH_VERSION,
         "gmsh_threads": 1,
         "repair_algorithm_id": MIXED_REPAIR_ALGORITHM,
@@ -919,6 +936,7 @@ def _fem_mesh_cache_key(
         "study_universe": study_universe,
         "mesh_workflow": mesh_workflow,
         "owner_geometry_names": resolved_owner_geometry_names,
+        **_air_grading_cache_contract(study_universe, mesh_workflow),
         "per_object_recipes": {
             str(name): recipe.to_ir()
             for name, recipe in (per_object_recipes or {}).items()
@@ -1064,6 +1082,7 @@ def _fem_shared_domain_cache_document(
         },
         "object_regions": [dict(region) for region in (object_regions or [])],
         **_region_geometry_cache_contract(object_regions),
+        **_air_grading_cache_contract(study_universe, mesh_workflow),
         "geometry_object_ids": {
             str(name): str(oid)
             for name, oid in sorted((geometry_object_ids or {}).items())
