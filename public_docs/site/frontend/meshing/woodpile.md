@@ -408,6 +408,14 @@ In a FEM session, choose **Files → Upload files**, **Bind script** and
    **Build All**. Check the cap settings, region order and applied
    counts. The script calls `body.mesh.woodpile_shell(...)` followed
    by one `body.mesh.refine_region(...)` per row.
+9. After **Compute**, reopen **Refinement & Fields** and select each
+   pass. In the two-rod example with 25 box splits, the cap sizing
+   pass produced 35,835 domain cells, followed by 35,853 and 35,976
+   cells. Compare your numbers with the report for your mesh.
+   A new mesh revision may appear after Compute. Fullmag checks that
+   the results belong to the selected magnetic volume and the current
+   mesh. If it cannot confirm the match, inspect **Mesh Jobs** and the
+   current object settings before rebuilding.
 
 **Revert** discards edits before Apply. **Remove shell and regions**
 stages removal of the profile and all passes together.

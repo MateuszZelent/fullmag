@@ -3,7 +3,7 @@
 import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
-import { useMeshBuildCurrent, useMeshSharedDomainReportResource } from "@/kernel/resources/geometryLifecycleResources";
+import { useMeshBuildCurrent, useMeshSharedDomainManifestResource, useMeshSharedDomainReportResource } from "@/kernel/resources/geometryLifecycleResources";
 import { meshPipelineStatusIsActive, normalizeMeshPipelineStatus, resolveMeshBuildStatusLabel } from "@/shared/domain/mesh/buildPipeline";
 import { useKernel } from "@/kernel/KernelContext";
 import type { SceneGeometryBoundsMeters } from "@/shared/domain/geometry/sceneGeometryBounds";
@@ -138,9 +138,45 @@ function AddShell({ config, extent, disabled, onChange }: {
   </div>;
 }
 
-function matchingOperations(report: ReturnType<typeof asRecord>, objectId: string, recipe: ShellRecipe) {
-  const rows = Array.isArray(report?.operation_statuses) ? report.operation_statuses.map(asRecord).filter(row =>
-    row?.scope === objectId && (row.kind === "woodpile_shell" || row.kind === "refine_region")) : [];
+function shellOperations(report: ReturnType<typeof asRecord>) {
+  return Array.isArray(report?.operation_statuses) ? report.operation_statuses.map(asRecord).filter(row =>
+    row?.kind === "woodpile_shell" || row?.kind === "refine_region") : [];
+}
+
+// Build All keys operations by object id. Python Compute keys them by
+// geometry id and can publish the scene revision only on the manifest.
+function useShellOwner(rows: ReturnType<typeof shellOperations>, publication: Publication,
+  objectId: string, source: unknown) {
+  const { saved, generation, meshRevision, binding } = publication;
+  const direct = rows.some(row => row?.scope === objectId);
+  const needsManifest = !direct || (source == null && binding !== "current");
+  const manifest = useMeshSharedDomainManifestResource({
+    enabled: saved && !!generation && binding !== "stale" && needsManifest && rows.length > 0,
+  });
+  if (!needsManifest) return { scope: objectId, source };
+  const data = manifest.data;
+  if (manifest.status === "loading") return "Loading mesh ownership…";
+  if (manifest.status !== "ready" || manifest.refreshError || !data) return "Mesh ownership is unavailable.";
+  if (!generation || data.generation_id !== generation || data.revision !== meshRevision) {
+    return "Mesh ownership belongs to a different publication. Check Mesh Jobs.";
+  }
+  // Interfaces also carry the owner id. Only volume parts own shell operations.
+  const parts = (data.mesh_parts ?? []).filter(part => part.role === "magnetic_object" || part.role === "magnetic");
+  const owned = parts.filter(part => part.object_id === objectId);
+  if (owned.length !== 1) return "Expected one magnetic volume for this object. Found " + owned.length + ".";
+  const id = owned[0].geometry_id;
+  if (!id || !id.trim()) return "The magnetic volume has no geometry identifier.";
+  if (parts.some(part => part.object_id !== objectId && (part.geometry_id === id || part.object_id === id))) {
+    return "Multiple objects share the same shell identifier.";
+  }
+  return {
+    scope: direct ? objectId : id,
+    source: data.validated_for_scene_revision ?? source ?? data.source_scene_revision,
+  };
+}
+
+function matchingOperations(operations: ReturnType<typeof shellOperations>, scope: string, recipe: ShellRecipe) {
+  const rows = operations.filter(row => row?.scope === scope);
   if (rows.length !== recipe.regions.length + 1 || rows.some((row, i) => row?.status !== "applied" ||
         row.kind !== (i ? "refine_region" : "woodpile_shell") ||
         (i > 0 && asRecord(row.details)?.splits !== recipe.regions[i - 1].splits))) return [];
@@ -157,18 +193,30 @@ function ShellBuildResult({ publication, objectId, index, recipe }: {
       normalizeMeshPipelineStatus(build.data?.mesh_pipeline_status).filter(step => step.id.toLowerCase() !== "ready")),
   );
   const resource = useMeshSharedDomainReportResource({ enabled: saved && !!generation && !running });
-  if (!saved) return <p>Draft · Apply and rebuild to verify the changes.</p>;
-  if (running) return <p role="status">Mesh build in progress. Follow Mesh Jobs for details.</p>;
   const report = asRecord(resource.data?.report);
+  const rows = shellOperations(report);
+
   const summary = asRecord(report?.last_build_summary);
   const source = summary?.source_scene_revision ?? asRecord(summary?.geometry_realization)?.source_scene_revision ??
     report?.source_scene_revision;
-  const details = asRecord(matchingOperations(report, objectId, recipe)[index]?.details);
-  if (resource.status !== "ready" || resource.refreshError || !generation || generation !== report?.mesh_generation_id ||
-      meshRevision == null || meshRevision !== resource.data?.revision || sceneRevision == null ||
-      publication.binding === "stale" || (sceneRevision !== source && publication.binding !== "current") ||
-      typeof details?.cells_after !== "number") {
-    return <p>Current shell report unavailable. Use Build All after applying.</p>;
+  const owner = useShellOwner(rows, publication, objectId, source);
+  if (!saved) return <p>Draft · Apply and rebuild to verify the changes.</p>;
+  if (running) return <p role="status">Mesh build in progress. Follow Mesh Jobs for details.</p>;
+  if (!generation) return <p>No published mesh. Use Build All after applying.</p>;
+  if (resource.status === "loading") return <p role="status">Loading shell report…</p>;
+  if (resource.status !== "ready" || resource.refreshError || !report) return <p>Shell report unavailable.</p>;
+  if (generation !== report.mesh_generation_id || meshRevision == null || meshRevision !== resource.data?.revision) {
+    return <p>Shell report belongs to a different mesh. Check Mesh Jobs.</p>;
+  }
+  if (publication.binding === "stale") return <p>Mesh inputs changed. Use Build All to update the shell.</p>;
+  if (!rows.length) return <p>The published mesh has no shell report. Check Mesh Jobs.</p>;
+  if (typeof owner === "string") return <p role="status">{owner}</p>;
+  if (sceneRevision == null || (sceneRevision !== owner.source && publication.binding !== "current")) {
+    return <p>Cannot verify the shell report for the current scene. Check Mesh Jobs.</p>;
+  }
+  const details = asRecord(matchingOperations(rows, owner.scope, recipe)[index]?.details);
+  if (typeof details?.cells_after !== "number") {
+    return <p>No matching applied shell operation. Check the region order and split counts.</p>;
   }
   return <div className="space-y-1" role="status">
     <p>Build · {details.cells_after.toLocaleString("en-US")} domain cells after {index ? "region " + index : "cap sizing"}</p>

@@ -66,6 +66,7 @@ const mocks = vi.hoisted(() => ({
   useWoodpile: false,
   useShell: false,
   activeShellBuild: false,
+  shellManifest: null as Record<string, unknown> | null,
   shellRole: "magnet",
   useStl: false,
   addGrains: false,
@@ -340,7 +341,7 @@ vi.mock(
         revision: 2,
       }),
     useMeshSharedDomainManifestResource: () =>
-      ready({
+      ready(mocks.shellManifest ?? {
         domain_mesh_mode: "shared_domain",
         generation_id: "gen-fem-2",
         geometry_realization_revision: 3,
@@ -490,7 +491,7 @@ vi.mock(
         ],
         objects: [
           {
-            geometry: mocks.useShell ? { geometry_kind: "Difference", geometry_params: {
+            geometry: mocks.useShell ? { geometry_name: "Ni", geometry_kind: "Difference", geometry_params: {
               base: { geometry_kind: "Woodpile", geometry_params: {
                 length: 4.31e-6, layers: 1, rods_per_layer: 1, radius: 155e-9, half_height: 380e-9,
               } },
@@ -561,6 +562,7 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     mocks.useWoodpile = false;
     mocks.useShell = false;
     mocks.activeShellBuild = false;
+    mocks.shellManifest = null;
     mocks.shellRole = "magnet";
     mocks.useStl = false;
     mocks.addGrains = false;
@@ -1173,6 +1175,51 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     await showRulePanel("open-edge");
     expect(harness.container.textContent).toContain("Expected woodpile_shell");
     expect(harness.container.textContent).toContain("ordered refinement regions");
+  });
+
+  it("binds a Compute report by the published mesh part, never by a matching name alone", async () => {
+    shellPolicy([shell, caps]);
+    mocks.objectFieldReport = { object_id: "wg-1", revision: 2 };
+    mocks.automaticReport = { revision: 2, report: {
+      mesh_generation_id: "g1",
+      operation_statuses: [
+        { kind: "woodpile_shell", scope: "Ni", status: "applied", details: { cells_after: 35835 } },
+        { kind: "refine_region", scope: "Ni", status: "applied",
+          details: { cells_after: 35853, splits: 14500, rejected: 0 } },
+      ],
+    } };
+    const part = { object_id: "wg-1", geometry_id: "Ni", role: "magnetic_object" };
+    const boundary = { object_id: "wg-1", geometry_id: "wg-1", role: "interface" };
+    const manifest = { generation_id: "g1", revision: 2, source_scene_revision: 4, mesh_parts: [part, boundary] };
+    for (const invalid of [
+      { generation_id: "previous" }, { revision: 1 }, { source_scene_revision: 3 }, { source_scene_revision: null },
+      { mesh_parts: [] }, { mesh_parts: [boundary] }, { mesh_parts: [{ ...part, role: "interface" }] },
+      { mesh_parts: [part, { ...part, geometry_id: "duplicate" }] },
+      { mesh_parts: [{ ...part, object_id: "wg-2" }] },
+      { mesh_parts: [{ ...part, geometry_id: "other" }] },
+      { mesh_parts: [part, { ...part, object_id: "wg-2" }] },
+    ]) {
+      mocks.shellManifest = { ...manifest, ...invalid };
+      await showRulePanel();
+      expect(harness.container.textContent).not.toContain("35,835");
+    }
+    mocks.shellManifest = manifest;
+    await showRulePanel();
+    expect(harness.container.textContent).toContain("35,835");
+    await clickRuleAction("Preview region 1");
+    expect(harness.container.textContent).toContain("35,853");
+    mocks.shellManifest = { ...manifest, validated_for_scene_revision: 3 };
+    await showRulePanel();
+    expect(harness.container.textContent).not.toContain("35,853");
+    mocks.shellManifest = { ...manifest, source_scene_revision: 3, validated_for_scene_revision: 4 };
+    await showRulePanel();
+    expect(harness.container.textContent).toContain("35,853");
+    mocks.objectFieldReport = { object_id: "wg-1", revision: 2, size_field: {
+      realization_summary: { status: "stale", mesh_generation_id: "g1" },
+    } };
+    await showRulePanel();
+    expect(harness.container.textContent).not.toContain("35,853");
+    expect(harness.container.textContent).toContain("Mesh inputs changed");
   });
 
   it("shows shell results only for the published generation, owner and saved draft", async () => {
