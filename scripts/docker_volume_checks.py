@@ -235,6 +235,14 @@ print(json.dumps({'exit_code':result.returncode if before==after else 2,'source_
 
 FRONTEND_APP = '/state/development/workspace/apps/control-room'
 IMPORT_FILES = (
+    'src/modules/inspector/inspectors/mesh/meshShared.ts',
+    'src/modules/inspector/inspectors/mesh/MeshPartSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshRegionsSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/SharedDomainMeshSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshBuildHistorySpec.tsx',
+    'src/modules/inspector/panels/mesh-details/MeshQualityAndHistorySpecViews.tsx',
+    'src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx',
     'src/kernel/persistence/ScriptProjectActivation.ts',
     'src/kernel/persistence/ScriptProjectActivation.test.ts',
     'src/kernel/persistence/ProjectDocumentController.ts',
@@ -253,6 +261,11 @@ IMPORT_FILES = (
     'src/kernel/layout/shellCommands.test.ts',
     'src/modules/explorer/session-files/SessionFilesPanel.tsx',
     'src/modules/explorer/session-files/useSessionFilesResource.ts',
+    'src/modules/script-editor/scriptAuthoringBridgeActions.ts',
+    'src/modules/script-editor/scriptEditorHostActions.ts',
+    'src/modules/script-editor/ScriptAuthoringSessionBridge.tsx',
+    'src/modules/script-editor/ScriptAuthoringSessionBridge.test.tsx',
+    'src/modules/script-editor/public.ts',
     'src/modules/explorer/session-files/SessionFilesPanel.test.tsx',
     'src/shared/domain/mesh/meshBuildHistory.test.ts',
     'next.config.ts',
@@ -267,6 +280,8 @@ IMPORT_TESTS = (
     'src/modules/start/ui/CreateProjectAction.test.tsx',
     'src/kernel/layout/shellCommands.test.ts',
     'src/modules/explorer/session-files/SessionFilesPanel.test.tsx',
+    'src/modules/script-editor/ScriptAuthoringSessionBridge.test.tsx',
+    'src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx',
     'src/shared/domain/mesh/meshBuildHistory.test.ts',
     'next.config.test.ts',
 )

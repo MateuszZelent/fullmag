@@ -22,6 +22,7 @@ import {
   asNumber,
   asRecord,
   asString,
+  meshPartAssignment,
   useSafeMeshBuildLatestSuccessful,
 } from "./meshShared";
 
@@ -65,9 +66,8 @@ export function MeshRegionsInspectorSpecPanel({
         elementCount: asNumber(p.element_count) ?? 0,
         id: asString(p.part_id) ?? asString(p.id) ?? `part-${idx}`,
         label: asString(p.label) ?? asString(p.name) ?? `Part ${idx + 1}`,
-        ownerId: asString(p.owner_object_id),
+        ...meshPartAssignment(p),
         regionId: asString(p.region_id),
-        role: asString(p.role),
       };
     });
   }, [manifest.data]);
@@ -159,7 +159,7 @@ export function MeshRegionsInspectorSpecPanel({
         elementsText: part.elementCount.toLocaleString("en-US"),
         id: `ext:${part.id}`,
         jumpSelection:
-          part.role === "airbox"
+          part.air
             ? {
                 kind: "airbox.mesh",
                 label: "Airbox Mesh",
@@ -174,7 +174,7 @@ export function MeshRegionsInspectorSpecPanel({
                 objectId: null,
                 ref: null,
               },
-        kindLabel: part.role === "airbox" ? "Airbox" : "Unassigned part",
+        kindLabel: part.air ? "Airbox" : "Unassigned part",
         label: part.label,
       });
     }

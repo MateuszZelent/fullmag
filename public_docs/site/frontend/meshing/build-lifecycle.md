@@ -43,6 +43,13 @@ A revision number alone does not establish that it has been published.
 For a script that attaches a native archive with `study.domain_mesh(...)`,
 keep the `.fullmag-mesh` file beside the script or in a subdirectory.
 
+In a local FEM session, open **Files → Upload files…** and select the
+script and its archive together if both belong in the same folder.
+Choose **Bind script** on the Python file. Check the contents in **Code**
+before choosing **Apply to Scene**. Binding opens the file for review.
+If the file changed during the operation, keep a copy of any edits, then
+bind the file again.
+
 1. Choose **Mesh → Build All**. The build reads the saved cells, material
    markers and any quadratic edge points. It does not need a body
    `h_max` or start a solve.

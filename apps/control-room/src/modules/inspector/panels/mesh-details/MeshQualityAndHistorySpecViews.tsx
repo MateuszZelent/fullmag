@@ -608,7 +608,7 @@ function formatBuildQualitySummary(entry: MeshBuildHistoryEntry): string {
     entry.gammaMin === null ? null : `gamma min ${formatValue(entry.gammaMin)}`,
     entry.avgQuality === null ? null : `avg ${formatValue(entry.avgQuality)}`,
   ].filter(Boolean);
-  return parts.join(" / ") || "quality metrics pending";
+  return parts.join(" / ") || "no quality summary";
 }
 
 export function MeshBuildComparisonTableView({

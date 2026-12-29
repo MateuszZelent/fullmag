@@ -27,6 +27,7 @@ import {
   type ResolvedRuntimeContext,
 } from "@/kernel/runtime/runtimeContext";
 import type { KernelApi } from "@/kernel/types";
+import { registerScriptEditorHostActions } from "@/modules/script-editor/public";
 import { EXPLORER_TABS } from "../explorerTabs";
 import { explorerManifest } from "../manifest";
 import { explorerStore } from "../explorerStore";
@@ -324,9 +325,10 @@ describe("SessionFilesPanel UI & ADR 0039 invariants", () => {
     });
   });
 
-  it.each(["sess-live-1", "stale-session"])(
-    "binds a script only in the session that listed it (%s)",
-    async (listedSession) => {
+  it.each(["valid", "stale"])(
+    "opens a complete session script for review without applying it (%s)",
+    async (scenario) => {
+      const listedSession = scenario === "stale" ? "stale-session" : "sess-live-1";
       (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
       const folder = `/scratch/sessions/${listedSession}`;
       const { kernel, clientScope } = createMockKernel({
@@ -350,6 +352,8 @@ describe("SessionFilesPanel UI & ADR 0039 invariants", () => {
           total_bytes: 4096,
         },
       });
+      const bindSessionScript = vi.fn(async () => ({ status: "completed" as const }));
+      const unregister = registerScriptEditorHostActions({ bindSessionScript });
       seedLiveSessionInStore(clientScope);
       const container = document.createElement("div");
       document.body.appendChild(container);
@@ -368,17 +372,19 @@ describe("SessionFilesPanel UI & ADR 0039 invariants", () => {
         const bind = container.querySelector<HTMLButtonElement>('[aria-label="Bind script: model.py"]');
         expect(bind).not.toBeNull();
         await act(async () => { bind!.click(); });
-        if (listedSession === "sess-live-1") {
-          expect(kernel.api.model.bindScript).toHaveBeenCalledWith(
-            { server_path: `${folder}/model.py` },
-            { sessionScopeKey: "session=sess-live-1&epoch=e1&request_scope_epoch=r1" },
+        if (scenario === "valid") {
+          expect(bindSessionScript).toHaveBeenCalledWith(
+            expect.objectContaining({ absolute_path: `${folder}/model.py`, relative_path: "model.py" }),
+            "sess-live-1",
+            "session=sess-live-1&epoch=e1&request_scope_epoch=r1",
           );
         } else {
-          expect(kernel.api.model.bindScript).not.toHaveBeenCalled();
+          expect(bindSessionScript).not.toHaveBeenCalled();
           expect(container.textContent).toContain("Refresh the session files");
         }
       } finally {
         await act(async () => { root.unmount(); });
+        unregister();
       }
     },
   );

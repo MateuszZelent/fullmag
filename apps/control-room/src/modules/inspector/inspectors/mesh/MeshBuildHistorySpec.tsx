@@ -20,6 +20,7 @@ import {
   normalizeMeshBuildHistory,
   type MeshBuildHistoryEntry,
 } from "@/shared/domain/mesh/meshBuildHistory";
+import { hasExplicitDomainMesh } from "@/shared/domain/mesh/meshPreflightChecks";
 import { Button } from "@/shared/ui/Button";
 
 import {
@@ -90,6 +91,11 @@ export function MeshBuildsInspectorSpecPanel({
       rec?.history ?? rec?.entries ?? rec?.builds ?? historyRes.data,
     );
   }, [historyRes.data]);
+
+  const latest = historyEntries.at(-1);
+  const imported = latest
+    ? latest.meshReason === "explicit_mesh_import" || latest.generationMode === "explicit_shared_domain_mesh"
+    : hasExplicitDomainMesh(sceneRes.data);
 
   const baseline = useMemo<MeshBuildsDraft>(
     () => ({
@@ -333,7 +339,8 @@ export function MeshBuildsInspectorSpecPanel({
         entityId: "model:mesh:builds",
         icon: History,
         kindLabel:
-          activeLane === "fdm" ? "FDM voxelization provenance" : "FEM Gmsh build pipeline",
+          activeLane === "fdm" ? "FDM voxelization provenance"
+            : imported ? "FEM mesh import" : "FEM Gmsh build pipeline",
         statePill: () => {
           if (retainedArtifact?.state === "retained") return { label: "Retained after failure", tone: "warn" };
           if (lastBuildError) return { label: "Build failed", tone: "err" };
@@ -345,8 +352,8 @@ export function MeshBuildsInspectorSpecPanel({
       facts: () => [
         {
           id: "engine",
-          label: "Engine",
-          value: activeLane === "fdm" ? "FDM Voxelizer" : "Gmsh OCC",
+          label: activeLane === "fem" && imported ? "Source" : "Engine",
+          value: activeLane === "fdm" ? "FDM Voxelizer" : imported ? "Mesh file" : "Gmsh OCC",
         },
         {
           id: "retained",
@@ -559,6 +566,7 @@ export function MeshBuildsInspectorSpecPanel({
       freshness,
       handleRestoreEntry,
       historyEntries,
+      imported,
       historyRes.data,
       isAlreadyMaterialized,
       lastBuildError,

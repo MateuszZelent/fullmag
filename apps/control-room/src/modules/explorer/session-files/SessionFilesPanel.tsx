@@ -44,6 +44,7 @@ import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
 import type { KernelApi } from "@/kernel/types";
+import { focusOrOpenScriptEditor, getScriptEditorHostActions } from "@/modules/script-editor/public";
 import {
   formatByteSize,
   splitFileNameForDisplay,
@@ -559,15 +560,16 @@ export function SessionFilesPanel({ kernel }: { readonly kernel: KernelApi }) {
           return;
         }
         if (action.kind === "bind-script") {
-          if (!sessionScopeKey || resource.data?.session_id !== sessionId) {
+          if (!sessionId || !sessionScopeKey || resource.data?.session_id !== sessionId) {
             setActionError("Refresh the session files before binding a script.");
             return;
           }
-          await kernel.api.model.bindScript(
-            { server_path: entry.absolute_path },
-            { sessionScopeKey },
-          );
-          toast.success("Bound session script", entry.relative_path);
+          const bind = getScriptEditorHostActions().bindSessionScript;
+          if (!bind) throw new Error("Wait for the script editor to connect.");
+          const result = await bind(entry, sessionId, sessionScopeKey);
+          if (result.status !== "completed") throw new Error(result.message ?? "Could not open the script.");
+          focusOrOpenScriptEditor(kernel.layout);
+          toast.success("Script opened", "Review the code and choose Apply to Scene.");
           return;
         }
         if (action.kind === "open-project") {
