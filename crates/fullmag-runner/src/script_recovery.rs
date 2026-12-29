@@ -40,7 +40,10 @@ pub(crate) fn check_outputs(
             _ => true,
         })
     {
-        return Err(RunError{message:"script continuation supports physical-time Zarr tables and magnetization fields only".into()});
+        return Err(RunError {
+            message: "script continuation supports physical-time Zarr tables and magnetization fields only"
+                .into(),
+        });
     }
     Ok(())
 }

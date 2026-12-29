@@ -13652,9 +13652,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         let mut omitted = fullmag_runner::OmittedStepCounts::default();
         let stage_execution_result = if let Some(completed) = restored_relaxation {
             Ok(completed)
-        }else if let Some(source_directory) =
-            floquet_source_directory.as_deref()
-        {
+        } else if let Some(source_directory) = floquet_source_directory.as_deref() {
             fullmag_runner::run_planned_floquet_stability(
                 &stage.ir,
                 &execution_plan,
