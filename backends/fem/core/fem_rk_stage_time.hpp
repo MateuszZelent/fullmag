@@ -1,6 +1,7 @@
 #pragma once
 
 #include "context.hpp"
+#include "cpu/mfem/interactions/sot.hpp"
 
 namespace fullmag::fem {
 
@@ -12,6 +13,12 @@ inline double rk_stage_time(const Context &ctx, double dt, double c = 1.0)
 {
     const double start = ctx.state.current_time;
     if (c == 1.0 && dt > 0.0) {
+        double sot_event = 0.0;
+        if (ctx.sot.enabled &&
+            next_sot_envelope_event_time(ctx.sot, start, dt, ctx.zeeman.stage_start_time_s, sot_event) &&
+            dt == sot_event - start) {
+            return sot_event;
+        }
         for (const auto &drive : ctx.zeeman.regional_drives) {
             if (drive.waveform.kind != FULLMAG_FEM_TIME_PULSE) continue;
             const double origin = drive.time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
@@ -23,7 +30,11 @@ inline double rk_stage_time(const Context &ctx, double dt, double c = 1.0)
             if (off > start && dt == off - start) return off;
         }
     }
-    return start + c * dt;
+    const double evaluation = start + c * dt;
+    if (c > 0.0 && c < 1.0 && evaluation > start && evaluation == start + dt) {
+        return rk_stage_time(ctx, dt);
+    }
+    return evaluation;
 }
 
 // Only interior RHS samples need this extra check. For a one-ULP
@@ -31,7 +42,7 @@ inline double rk_stage_time(const Context &ctx, double dt, double c = 1.0)
 inline bool rk_incoming_stage(const Context &ctx, double dt, double c)
 {
     if (c == 1.0) return true;
-    if (ctx.zeeman.regional_drives.empty()) return false;
+    if (ctx.zeeman.regional_drives.empty() && !ctx.sot.enabled) return false;
     const double start = ctx.state.current_time;
     const double evaluation = start + c * dt;
     return evaluation > start && evaluation == start + dt;
