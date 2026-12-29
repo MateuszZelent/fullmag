@@ -22798,7 +22798,7 @@
           "name": "existing_output",
           "problem_ir": "`output_storage.existing_output`",
           "required": false,
-          "validation": "`\"timestamp\"`, `\"overwrite\"`, or `\"fail\"`"
+          "validation": "`\"timestamp\"`, `\"error\"`, or `\"continue\"`"
         }
       ],
       "summary": "Policy for run results and private temporary data.",
@@ -57659,6 +57659,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "fc18b10bfc955f27cf2c6cc7b6a9e6e647be73af3a1e8fb70e63bcc11f4e3058",
+  "schema_sha256": "b02b823b3687f841ed298bf9a1b897bc1ea285f5ef1d1088254bd42288eb9859",
   "schema_version": "dsl_schema.v1"
 }
