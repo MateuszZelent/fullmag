@@ -19,7 +19,9 @@ Input (``--payload-json <path>`` or stdin JSON)::
       "geometry_order": "auto" | "linear" | "quadratic",  # optional
       "mesh_name": str,
       "mesh_options": {...},                     # shared-domain policy + per_geometry
-      "automatic_scene": {...}                   # optional, only when study.automatic_mesh is active
+      "automatic_scene": {...},                  # optional, only when study.automatic_mesh is active
+      "shared_domain_mesh_source": {...},       # explicit domain instead of a generated mesh
+      "source_root": str                         # script asset parent, supplied by the API
     }
 
 Output (stdout JSON): ``mesh`` in the canonical ``MeshIR`` layout plus the
@@ -389,10 +391,97 @@ def _build_automatic_scene_mesh(payload: Mapping[str, Any], automatic_scene: Map
     )
 
 
+def _explicit_mesh_result(payload: Mapping[str, Any], geometry_order: str | None) -> dict[str, Any]:
+    """Publish a verified archive through the same topology and statistics path as Build."""
+    from ..runtime.domain_mesh_source import _resolve_owner, normalize_shared_domain_mesh_source
+    from ..runtime.script_builder.authoring_doc import validate_fem_domain_mesh_reference
+    from ..runtime.script_builder.direct_problem import resolve_pinned_fem_mesh_source
+    from .persistence import load_mesh_artifact
+
+    root = payload.get("source_root")
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        raise GeometryMeshBuildError("Explicit mesh requires the script asset root.")
+    try:
+        source = normalize_shared_domain_mesh_source(payload["shared_domain_mesh_source"])
+        if source["kind"] != "explicit":
+            raise GeometryMeshBuildError("Missing explicit mesh declaration.")
+        path = resolve_pinned_fem_mesh_source(source, source_root=root)
+        if path.suffix != ".fullmag-mesh":
+            raise GeometryMeshBuildError("For an explicit solver mesh, Build requires a .fullmag-mesh file.")
+        if not path.is_file():
+            raise GeometryMeshBuildError("The explicit mesh file is unavailable under the script root.")
+        digest = None
+        if payload.get("fem_domain_mesh") is not None:
+            pin = validate_fem_domain_mesh_reference(payload["fem_domain_mesh"])
+            if resolve_pinned_fem_mesh_source(pin, source_root=root) != path:
+                raise GeometryMeshBuildError("The explicit and pinned mesh sources disagree.")
+            digest = pin["sha256"]
+        artifact = load_mesh_artifact(path, expected_sha256=digest, _include_source_sha256=True)
+    except GeometryMeshBuildError:
+        raise
+    except OSError as exc:
+        raise GeometryMeshBuildError("The explicit mesh file is unavailable under the script root.") from exc
+    except ValueError as exc:
+        raise GeometryMeshBuildError(str(exc)) from exc
+
+    if (artifact.region_markers != source["region_markers"] or
+            ("object_region_markers" in source and
+             artifact.object_region_markers != source["object_region_markers"])):
+        raise GeometryMeshBuildError("Explicit mesh markers do not match the saved artifact.")
+    # Compute inherits a missing subregion table from the archive. Resolve
+    # its names using the same ID-first, unique enabled owner rule as Apply.
+    root_ids = set(payload["geometry_object_ids"].values())
+    if "object_region_markers" not in source and artifact.object_region_markers:
+        geometries = list(payload["geometry_object_ids"].items())
+        try:
+            source["object_region_markers"] = artifact.object_region_markers
+            for row in artifact.object_region_markers:
+                target = _resolve_owner("object_region_markers", row["geometry_name"],
+                                        geometries, payload.get("object_regions", []))
+                source["marker_owners"].append({
+                    **row, "table": "object_region_markers", "target": target,
+                })
+            source = normalize_shared_domain_mesh_source(source)
+        except ValueError as exc:
+            raise GeometryMeshBuildError(str(exc)) from exc
+
+    # Only the viewport projection addresses objects by their immutable IDs.
+    markers = {"region_markers": [], "object_region_markers": []}
+    for owner in source["marker_owners"]:
+        target = owner["target"]
+        if target["object_id"] not in root_ids:
+            raise GeometryMeshBuildError("Explicit mesh marker owner is missing from the scene.")
+        markers[owner["table"]].append({
+            "geometry_name": target.get("region_id", target["object_id"]), "marker": owner["marker"],
+        })
+    if {row["geometry_name"] for row in markers["region_markers"]} != root_ids:
+        raise GeometryMeshBuildError("Explicit mesh does not cover all solver object owners.")
+    mesh = artifact.mesh
+    mapped = mesh.quadratic_geometry is not None
+    if geometry_order in ("quadratic", "linear") and mapped != (geometry_order == "quadratic"):
+        raise GeometryMeshBuildError("Explicit mesh conflicts with requested geometry_order.")
+    return _mesh_result_payload(
+        mesh, mesh_name=artifact.mesh_name, generation_mode="explicit_shared_domain_mesh",
+        mesh_provenance={
+            "geometry_kind": "shared_domain",
+            "geometry_order": geometry_order,
+            "resolved_geometry_order": 2 if mapped else 1,
+            "shared_domain_build_mode": "explicit",
+            "source_sha256": artifact.source_sha256,
+            "source_topology_fingerprint": artifact.topology_fingerprint,
+        },
+        region_markers=markers["region_markers"],
+        object_region_markers=markers["object_region_markers"],
+        inline_topology_max_bytes=sys.maxsize,
+    )
+
+
 def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
     geometry_order = payload.get("geometry_order")
     if geometry_order is not None:
         geometry_order = validate_fem_geometry_order(geometry_order)
+    if payload.get("shared_domain_mesh_source") is not None:
+        return _geometry_mesh_output(_explicit_mesh_result(payload, geometry_order))
     mesh_name = str(payload.get("mesh_name") or "study_domain")
     raw_options = payload.get("mesh_options")
     mesh_options = dict(raw_options) if isinstance(raw_options, Mapping) else {}
@@ -464,6 +553,10 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
         # need its own ownership and cleanup contract.
         inline_topology_max_bytes=sys.maxsize,
     )
+    return _geometry_mesh_output(result)
+
+
+def _geometry_mesh_output(result: dict[str, Any]) -> dict[str, Any]:
     mesh: dict[str, Any] = {
         "mesh_name": result.pop("mesh_name"),
         "nodes": result.pop("nodes"),
@@ -472,7 +565,7 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
         "facets": {target: result.pop(source) for source, target in _FACET_KEYS.items()},
         "boundary_markers": result.pop("boundary_markers"),
     }
-    if mapped:
+    if "quadratic_geometry" in result:
         mesh["quadratic_geometry"] = result.pop("quadratic_geometry")
     for key in ("periodic_boundary_pairs", "periodic_node_pairs"):
         pairs = result.pop(key)
@@ -542,7 +635,8 @@ def matches_solver_geometry_reuse(payload: Mapping[str, Any], recipes: list[dict
     )
 
     try:
-        if (payload.get("automatic_scene") is not None or payload.get("object_regions")
+        if (payload.get("shared_domain_mesh_source") is not None
+                or payload.get("automatic_scene") is not None or payload.get("object_regions")
                 or payload.get("mesh_interfaces")):
             return False
         geometries, universe, hmax, order = _validated_payload(payload)
