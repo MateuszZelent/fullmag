@@ -773,6 +773,9 @@ try {
       viewportAfterPanelHide.width >= viewportBeforePanelToggle.width,
     "Hiding Inspector did not preserve or expand the viewport.",
   );
+  // The object-move reload retains Geometry. Panel belongs to Workspace.
+  await page.locator("#fm-ribbon-tab-home").click();
+  await page.locator('#fm-ribbon-tab-home[aria-selected="true"]').waitFor({ state: "visible" });
   const panelAction = page.locator('[data-action-id="ws-panel"]').first();
   assert(await panelAction.count() === 1, "Ribbon Panel action is unavailable.");
   await panelAction.click();
@@ -2644,8 +2647,14 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
   fixture.geometryPatchDelayMs = 0;
   fixture.geometryMutationBodies.length = 0;
   fixture.requestCounts.clear();
+  const geometryTab = page.locator('#fm-ribbon-tab-geometry[aria-selected="true"]');
+  await geometryTab.waitFor({ state: "visible", timeout: 30_000 });
+  await page.waitForURL((url) => url.searchParams.get("context") === "geometry");
   await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
   await waitForPresentedWorkspace(page);
+  await geometryTab.waitFor({ state: "visible", timeout: 30_000 });
+  assert(new URL(page.url()).searchParams.get("context") === "geometry",
+    "Object move reload lost the Geometry ribbon tab address.");
   await inspector.waitFor({ state: "visible", timeout: 30_000 });
   return proof;
 }
