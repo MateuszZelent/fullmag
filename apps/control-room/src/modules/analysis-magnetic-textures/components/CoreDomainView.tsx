@@ -37,7 +37,7 @@ const CORE_SERIES_TABS: readonly { readonly id: CoreDynamicsSeriesId; readonly l
   { id: "velocity", label: "Velocity vₓ, vᵧ (m/s)" },
   { id: "charge", label: "Topological Charge Q" },
   { id: "radius", label: "Core Radius r_core (nm)" },
-  { id: "energy", label: "Core Energy E_core (aJ)" },
+  { id: "energy", label: "Energy (aJ)" },
 ];
 
 const TRACK_TABLE_LABELS = {

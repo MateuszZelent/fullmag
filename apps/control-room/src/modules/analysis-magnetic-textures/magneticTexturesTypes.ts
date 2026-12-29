@@ -79,6 +79,9 @@ export interface MagneticTextureTrackSeries {
   readonly label: string;
   readonly objectId: string;
   readonly textureClass: string;
+  /** Scope declared by the importer. An unlabelled scalar report has no local-energy definition. */
+  readonly energyScope?: "sample_total" | "unspecified";
+  readonly energySource?: string;
   readonly points: readonly MagneticTextureTrackPoint[];
 }
 

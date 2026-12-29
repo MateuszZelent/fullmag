@@ -1395,7 +1395,9 @@ export class MagneticTexturesModuleStore {
         helicityRad: inv.helicity_rad, textureClass: (["Vortex","Antivortex","Néel Skyrmion","Bloch Skyrmion","Antiskyrmion",
           "Skyrmionium","Bimeron","Multi-Core / Hybrid","Uniform / Unresolved"].includes(inv.texture_class)
           ? inv.texture_class : "Uniform / Unresolved") as MagneticTextureClass, centerXyM: inv.center_xy_m,
-        coreRadiusM: inv.core_radius_m, coreLocalEnergyJ: inv.core_local_energy_j, multiCoreDetected: inv.multi_core_detected }} : {}),
+        coreRadiusM: inv.core_radius_m,
+        // Core energy requires the aperture and source in the qualified measurement panel.
+        coreLocalEnergyJ: null, multiCoreDetected: inv.multi_core_detected }} : {}),
       spectroscopy: { ...this.snapshot.spectroscopy,
         ...(operation === "thiele_fit" ? {thieleFit:manifest.thiele_fit ?? createInitialBundle().state.spectroscopy.thieleFit,
           hasThieleFit:!!manifest.thiele_fit} : {}),
@@ -1630,17 +1632,17 @@ export class MagneticTexturesModuleStore {
 
   loadReferenceFeGeSkyrmionSample(analysisContext?: AnalysisContextStore): SkyrmionReport {
     const report = buildEmbeddedFeGeSkyrmionReport();
-    this.applySkyrmionReport(report, analysisContext);
+    this.applySkyrmionReport(report, analysisContext, "sample_total");
     return report;
   }
 
   private applySkyrmionReport(
     report: SkyrmionReport,
     analysisContext?: AnalysisContextStore,
+    energyScope: "sample_total" | "unspecified" = "unspecified",
   ): void {
-    const converted = convertSkyrmionReportToTrackSeries(report);
+    const converted = convertSkyrmionReportToTrackSeries(report, energyScope);
     const firstValidQ = report.samples.find((s) => s.q !== null)?.q ?? null;
-    const firstValidE = report.samples.find((s) => s.energy_J !== null)?.energy_J ?? null;
     const firstValidPos = report.samples.find((s) => s.x_m !== null && s.y_m !== null);
 
     this.source = null;
@@ -1668,7 +1670,7 @@ export class MagneticTexturesModuleStore {
             ? [firstValidPos.x_m, firstValidPos.y_m]
             : null,
         coreRadiusM: null,
-        coreLocalEnergyJ: firstValidE,
+        coreLocalEnergyJ: null,
         multiCoreDetected: false,
       },
       statusMessage: `Loaded ${report.schema} "${converted.sourceLabel}" (${report.samples.length} samples; scalar report only — magnetization field frames unavailable).`,

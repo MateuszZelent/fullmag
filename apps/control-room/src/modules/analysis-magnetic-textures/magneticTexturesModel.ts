@@ -117,7 +117,9 @@ export function evaluateAnalyticBesselProfile(
 }
 
 /** Converts a portable `fullmag.skyrmion.v1` JSON report into `MagneticTextureTrackSeries[]` (preserving null velocities and no-field flag). */
-export function convertSkyrmionReportToTrackSeries(report: SkyrmionReport): {
+export function convertSkyrmionReportToTrackSeries(
+  report: SkyrmionReport, energyScope: "sample_total" | "unspecified" = "unspecified",
+): {
   readonly tracks: readonly MagneticTextureTrackSeries[];
   readonly events: readonly TextureEventWireV2[];
   readonly sourceLabel: string;
@@ -176,6 +178,8 @@ export function convertSkyrmionReportToTrackSeries(report: SkyrmionReport): {
         label: `Portable texture (layer ${report.layer})`,
         objectId: report.source,
         textureClass: "Unresolved",
+        energyScope,
+        energySource: report.source,
         points,
       },
     ],
@@ -287,7 +291,7 @@ export function buildCoreTracksChartOption(
             ? "Local topological charge Q"
             : view === "radius"
               ? "Core radius r_core (nm)"
-              : "Local core energy (aJ)";
+              : "Energy (aJ)";
 
   const series: LineSeriesOption[] = [];
   const selectedIds = new Set(selectedTrackIds);
@@ -385,7 +389,7 @@ export function buildCoreTracksChartOption(
     } else {
       series.push({
         id: `${track.trackId}:e`,
-        name: `${track.label} · E_core`,
+        name: `${track.label} · ${track.energyScope === "sample_total" ? "Sample total energy" : "Report energy (scope unspecified)"}`,
         type: "line",
         connectNulls: false,
         showSymbol: track.points.length <= 40,
@@ -856,6 +860,8 @@ export function exportTracksToCsv(tracks: readonly MagneticTextureTrackSeries[],
     "radius_m",
     "energy_J",
     "quality_code",
+    "energy_scope",
+    "energy_source",
     ...(support !== undefined ? ["support_json"] : []),
   ].join(",");
 
@@ -885,6 +891,8 @@ export function exportTracksToCsv(tracks: readonly MagneticTextureTrackSeries[],
           cell(pt.radiusM),
           cell(pt.energyJ),
           cell(pt.qualityCode),
+          cell(track.energyScope ?? (pt.energyJ === null ? null : "unspecified")),
+          cell(track.energySource),
           ...(support !== undefined ? [cell(support ? JSON.stringify(support) : null)] : []),
         ].join(","),
       );
