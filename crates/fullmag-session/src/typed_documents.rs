@@ -1419,11 +1419,73 @@ fn exempt_scene_postprocessing_data_refs(
                 return Err(format!("{context}.settings is not an object or null"));
             }
         }
-        let data_ref = definition
-            .get("data_ref")
-            .ok_or_else(|| format!("{context}.data_ref is missing"))?;
-        validate_scene_postprocessing_data_ref(data_ref, &context)?;
-        definition.remove("data_ref");
+        if let Some(record_role) = definition.get("record_role") {
+            if !record_role.is_null()
+                && !matches!(
+                    record_role.as_str(),
+                    Some("analysis_instance" | "analytical_model_instance" | "analysis_folder")
+                )
+            {
+                return Err(format!(
+                    "{context}.record_role must be analysis_instance, analytical_model_instance, analysis_folder, or null"
+                ));
+            }
+        }
+        if let Some(folder_id) = definition.get("folder_id") {
+            if !folder_id.is_null()
+                && !folder_id.as_str().is_some_and(|v| !v.trim().is_empty())
+            {
+                return Err(format!("{context}.folder_id is not a non-empty string or null"));
+            }
+        }
+        if let Some(sort_order) = definition.get("sort_order") {
+            if !sort_order.is_null() && sort_order.as_i64().is_none() {
+                return Err(format!("{context}.sort_order is not an integer or null"));
+            }
+        }
+        if let Some(input_refs) = definition.get("input_refs") {
+            let items = input_refs
+                .as_array()
+                .ok_or_else(|| format!("{context}.input_refs is not an array"))?;
+            for (input_idx, item) in items.iter().enumerate() {
+                serde_json::from_value::<fullmag_authoring::SceneAnalysisInputRef>(item.clone())
+                    .map_err(|err| format!("{context}.input_refs[{input_idx}] invalid: {err}"))?;
+            }
+            definition.remove("input_refs");
+        }
+        if let Some(analytical_refs) = definition.get("analytical_refs") {
+            let items = analytical_refs
+                .as_array()
+                .ok_or_else(|| format!("{context}.analytical_refs is not an array"))?;
+            for (ref_idx, item) in items.iter().enumerate() {
+                serde_json::from_value::<fullmag_authoring::SceneAnalyticalReferenceBinding>(
+                    item.clone(),
+                )
+                .map_err(|err| format!("{context}.analytical_refs[{ref_idx}] invalid: {err}"))?;
+            }
+            definition.remove("analytical_refs");
+        }
+        let has_v2_role = definition
+            .get("record_role")
+            .and_then(Value::as_str)
+            .is_some();
+        match definition.get("data_ref") {
+            Some(data_ref) if !data_ref.is_null() => {
+                validate_scene_postprocessing_data_ref(data_ref, &context)?;
+                definition.remove("data_ref");
+            }
+            Some(_) => {
+                if !has_v2_role {
+                    return Err(format!("{context}.data_ref is null without record_role"));
+                }
+                definition.remove("data_ref");
+            }
+            None => {
+                if !has_v2_role {
+                    return Err(format!("{context}.data_ref is missing"));
+                }
+            }
+        }
     }
     Ok(())
 }

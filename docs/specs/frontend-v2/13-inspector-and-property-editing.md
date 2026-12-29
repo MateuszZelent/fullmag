@@ -284,6 +284,15 @@ When the user works in the `Script` center tab (`script-editor`), cursor context
 - Expressions classified as `complex_expr`, `env_read`, `dict_lookup`, `loop_generated`, `unpacked_kwargs`, `branch_bound`, or `helper_indirected` are never silently overwritten; the Inspector displays the evaluated SI value, a line-jump button, and an explicit opt-in override action only.
 - Paired undo (`AuthoringHistoryController`, bounded to 50 entries) records `{ scene_before, scene_after, script_before, script_after, source }` so undo restores both `replace_scene` and byte-exact `script_before`.
 
+### 7.6 Analyze Instance & Analytical Model Inspectors (ADR 0096)
+
+Every `AnalysisInstance` and `AnalyticalModelInstance` selected in `Analyze Tree` renders inside the shared 8-slot `InspectorTemplate` (while keeping `Model Builder` `Selection` mounted via `forceMount + hidden + inert`):
+
+- **Shared `Target` section (`AnalysisTargetScopeSection`):** `Entire magnetic domain | Ferromagnet | Region | Spatial ROI | Custom selection` backed by `.zarr` `target_domains.json` / `fem_mesh.json`.
+- **Auto-generated `Analytical Model` Inspector:** generated directly from the backend `AnalyticalModelManifest` (`Formulation`, composable `Physical effects` with live combination legality checks, SI parameters with `Import from Ferromagnet/Region`, and `Evaluate | Fit | Validate` modes).
+- **Shared `Analytical Models` reference section:** automatically mounted on every `Analyze` module whose `acceptedReferenceQuantities` intersect library model outputs; supports `Link existing model`, `Create independent copy`, and `Pin current result`, display-only toggles (never marking the host analysis `Stale`), and explicit `Applicability Status` (`Compatible | Approximation | Outside validity range | Incompatible | Unknown`) separated from model `Validation Status`.
+- **Explicit `Compute` footer:** editing parameters transitions the instance (and downstream computational dependents) to `Stale` without discarding the last computed plot; nothing computes implicitly on view clicks.
+
 ## 8. Tests
 
 Required tests:

@@ -1,8 +1,8 @@
 # 32 — Moduły analizy wyników (Results analysis feature modules — Hybryda A+B)
 
-- **Status:** Wdrożony kontrakt modularny (Hybryda A+B — **zastępuje ADR 0054 `kernel/analysis-modules/`**; kwalifikacja przeglądarkowa w Docker DEV w toku)
-- **Data:** 2026-11-26
-- **Specyfikacja nadrzędna:** [2026-11-26-whole-app-analyze-integration-design.md](../../superpowers/specs/2026-11-26-whole-app-analyze-integration-design.md)
+- **Status:** Wdrożony kontrakt modularny (Hybryda A+B); **ewolucja do wieloinstancyjnego `Analyze Studio` i `Analytical Model Library` (ADR 0096, Etap 1A–1F w realizacji)**
+- **Data:** 2026-12-29
+- **Specyfikacja nadrzędna:** [2026-11-26-whole-app-analyze-integration-design.md](../../superpowers/specs/2026-11-26-whole-app-analyze-integration-design.md) oraz [ADR 0096](../../adr/0096-modular-analyze-studio-and-analytical-model-library.md)
 - **Plan wdrożenia:** [2026-11-26-whole-app-analyze-integration.md](../../superpowers/plans/2026-11-26-whole-app-analyze-integration.md)
 - **Powiązane:** [11 — Explorer](11-explorer-view.md), [13 — Inspector](13-inspector-and-property-editing.md), [16 — Charts/Analysis](16-charts-analysis-module.md), [19 — Module lifecycle](19-feature-flags-module-lifecycle.md), ADR 0011, ADR 0013, ADR 0016, ADR 0022, ADR 0029. **Zastępuje:** ADR 0054.
 

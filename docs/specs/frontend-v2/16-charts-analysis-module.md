@@ -1,8 +1,8 @@
 # Frontend v2 — Live Charts, Analysis, and Quick Chart
 
-**Status:** Implemented ownership contract; pure shadcn/ui Live Charts redesign, unified data plane, and Hybrid A+B Modular Analyze Studio implemented (browser qualification in Docker DEV pending)
+**Status:** Implemented ownership contract; pure shadcn/ui Live Charts redesign, unified data plane, Hybrid A+B Modular Analyze Studio, and ADR 0096 multi-instance Analyze + Analytical Model Library (Stage 1A–1F in progress)
 
-**Date:** 2026-11-26
+**Date:** 2026-12-29
 
 **Phase:** 6 — modules/parity; this document does not declare global cutover
 

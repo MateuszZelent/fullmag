@@ -1021,7 +1021,7 @@ export function withPinnedAnalysisDefinitions(
         (definition) =>
           definition.module_id === moduleId &&
           definition.node_kind === `${moduleId}.mode_visualization` &&
-          definition.data_ref.run_id === resultsRoot.analysisRunId,
+          definition.data_ref?.run_id === resultsRoot.analysisRunId,
       );
       if (owned.length === 0) return family;
       const groupId = `${family.id}:pinned`;
@@ -1058,20 +1058,26 @@ export function withPinnedAnalysisDefinitions(
       const pinned = owned.map((definition): ExplorerNode => {
         const id = `${groupId}:${key(definition.definition_id)}`;
         const dataRef = definition.data_ref;
-        const baseIdentity: ModeVisualizationOwnerIdentity = {
-          moduleId,
-          runId: dataRef.run_id,
-          datasetId: dataRef.dataset_id,
-          datasetRevision: dataRef.dataset_revision,
-          fieldId: dataRef.field_id ?? null,
-        };
-        const candidates = dataRef.field_id
-          ? publishedByBaseOwner.get(modeVisualizationBaseOwnerKey(baseIdentity)) ?? []
+        const baseIdentity: ModeVisualizationOwnerIdentity | null = dataRef
+          ? {
+              moduleId,
+              runId: dataRef.run_id,
+              datasetId: dataRef.dataset_id,
+              datasetRevision: dataRef.dataset_revision,
+              fieldId: dataRef.field_id ?? null,
+            }
+          : null;
+        const candidates =
+          baseIdentity && dataRef?.field_id
+            ? publishedByBaseOwner.get(modeVisualizationBaseOwnerKey(baseIdentity)) ?? []
+            : [];
+        const matching = dataRef
+          ? candidates.filter(
+              ({ identity }) =>
+                (dataRef.sample_id == null || dataRef.sample_id === identity.sampleId) &&
+                (dataRef.item_id == null || dataRef.item_id === identity.itemId),
+            )
           : [];
-        const matching = candidates.filter(({ identity }) =>
-          (dataRef.sample_id == null || dataRef.sample_id === identity.sampleId) &&
-          (dataRef.item_id == null || dataRef.item_id === identity.itemId),
-        );
         // Legacy definitions without optional IDs remain usable when their
         // mandatory identity resolves to exactly one published mode.
         const published = matching.length === 1 ? matching[0].node : undefined;
@@ -1156,7 +1162,7 @@ export function withCatalogAnalysisFamilies(
     const references = definitions.filter(
       (definition) =>
         definition.node_kind === "analysis.dispersion.reference" &&
-        definition.data_ref.run_id === resultsRoot.analysisRunId,
+        definition.data_ref?.run_id === resultsRoot.analysisRunId,
     );
     if (
       (runDatasets.length > 1 || references.length > 0) &&

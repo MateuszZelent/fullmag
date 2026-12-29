@@ -186,4 +186,110 @@ describe("AnalysisPersistenceAdapter", () => {
     const listed501 = await adapter501.listRecords(FOLDER_SOURCE);
     expect(listed501).toHaveLength(1);
   });
+
+  it("persists v2 sourceless analytical models, multi-input instances, and folders without fabricating data_ref", async () => {
+    let sceneRevision = 10;
+    const definitions: PostprocessingDefinition[] = [];
+    const crud: PostprocessingDefinitionsCrudLike = {
+      list: vi.fn(async () => ({
+        count: definitions.length,
+        definitions: [...definitions],
+        scene_revision: sceneRevision,
+      })),
+      create: vi.fn(async (req) => {
+        sceneRevision += 1;
+        definitions.push(req.definition);
+        return { definition: req.definition, scene_revision: sceneRevision };
+      }),
+      patch: vi.fn(async (id, req) => {
+        sceneRevision += 1;
+        const idx = definitions.findIndex((d) => d.definition_id === id);
+        if (idx >= 0) definitions[idx] = req.definition;
+        return { definition: req.definition, scene_revision: sceneRevision };
+      }),
+      remove: vi.fn(async (id) => {
+        sceneRevision += 1;
+        const idx = definitions.findIndex((d) => d.definition_id === id);
+        if (idx >= 0) definitions.splice(idx, 1);
+        return { count: definitions.length, definitions: [...definitions], scene_revision: sceneRevision };
+      }),
+    };
+
+    const adapter = createAnalysisPersistenceAdapter("live-scene", {
+      postprocessingDefinitions: crud,
+      storage: createMemoryStorage(),
+    });
+
+    await adapter.saveRecord(LIVE_SOURCE, {
+      recordId: "amodel:kittel-1",
+      kind: "reference-overlay",
+      sourceId: LIVE_SOURCE.id,
+      moduleId: "analysis.analytical-model",
+      label: "Kittel · YIG",
+      schemaVersion: "analysis.workspace.analytical_model.v2",
+      updatedAtIso: "2026-12-29T12:00:00.000Z",
+      payload: {
+        record_role: "analytical_model_instance",
+        node_kind: "analysis.analytical-model.instance",
+        sort_order: 0,
+      },
+    });
+
+    await adapter.saveRecord(LIVE_SOURCE, {
+      recordId: "instance:cmp-1",
+      kind: "postprocess-recipe",
+      sourceId: LIVE_SOURCE.id,
+      moduleId: "analysis.comparison",
+      label: "FDM vs Kittel",
+      schemaVersion: "analysis.workspace.instance.v2",
+      updatedAtIso: "2026-12-29T12:01:00.000Z",
+      payload: {
+        record_role: "analysis_instance",
+        node_kind: "analysis.comparison.instance",
+        folder_id: "folder-fmr",
+        sort_order: 1,
+        input_refs: [
+          {
+            kind: "instance_output",
+            instanceId: "fft-1",
+            outputId: "spectrum",
+            outputRevision: "2",
+          },
+          {
+            kind: "analytical_model",
+            modelInstanceId: "kittel-1",
+            modelRevision: "1",
+            quantityId: "f_of_H",
+          },
+        ],
+        analytical_refs: [
+          {
+            referenceId: "ref-1",
+            bindingMode: "link",
+            targetModelInstanceId: "kittel-1",
+            presentation: { visible: true, colorToken: "var(--fm-series-1)", lineStyle: "dashed" },
+          },
+        ],
+      },
+    });
+
+    expect(definitions).toHaveLength(2);
+    expect(definitions[0]?.data_ref).toBeUndefined();
+    expect(definitions[0]?.record_role).toBe("analytical_model_instance");
+    expect(definitions[1]?.data_ref).toBeUndefined();
+    expect(definitions[1]?.folder_id).toBe("folder-fmr");
+    expect(definitions[1]?.input_refs).toHaveLength(2);
+    expect(definitions[1]?.input_refs?.[0]).toMatchObject({
+      kind: "instance_output",
+      instance_id: "fft-1",
+      output_id: "spectrum",
+      output_revision: "2",
+    });
+    expect(definitions[1]?.analytical_refs?.[0]).toMatchObject({
+      reference_id: "ref-1",
+      binding_mode: "link",
+      target_model_instance_id: "kittel-1",
+      presentation: { visible: true, color_token: "var(--fm-series-1)", line_style: "dashed" },
+    });
+  });
 });
