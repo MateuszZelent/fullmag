@@ -42,7 +42,11 @@ def _write_native(path: Path, case: str, *, v3: bool = False) -> None:
     attrs = {"dimension_order": ["sample", "value"], "storage_layout": "soa_component_major",
              "component_count": 3, "component_order": ["x", "y", "z"],
              "grid_cells": [nx, ny, nz], "cell_size_m": [dx, dy, dz], "origin_m": [0., 0., 0.],
-             "time_s": times, "time_kind": "physical_s", "stage_id": "propagate"}
+             "time_s": times, "time_kind": "physical_s", "stage_id": "propagate",
+             "provenance": {"layout": {"backend": "fdm", "grid_cells": [nx, ny, nz],
+                 "cell_size": [dx, dy, dz], "origin_m": [0., 0., 0.],
+                 "magnetic_object_id": "film", "periodic_axes": [False, False, False],
+                 "active_mask_lsb0": None}}}
     if not v3:
         root = zarr.open_group(str(path), mode="w")
         arr = root.create_dataset("stages/propagate/fields/m", data=data, chunks=(1, data.shape[1]))
@@ -131,3 +135,20 @@ def test_polyline_sections_and_reference_guards(tmp_path: Path) -> None:
     job["reference_path"] = "../outside.zarr"
     with pytest.raises(ValueError, match="authorized"):
         execute_texture_analysis_job(job)
+
+
+def test_reversed_incidence_keeps_lab_axis_and_uses_right_port(tmp_path: Path) -> None:
+    paths = {case: tmp_path / f"{case}.zarr" for case in ("W0", "W1", "W2", "W5")}
+    for case, path in paths.items():
+        _write_native(path, case)
+    reversed_run = execute_texture_analysis_job(_job(paths["W5"], paths["W2"], "W5", "W2"))["summary"]
+    measured = reversed_run["protocol_provenance"]
+    assert measured["incident_port"] == "right"
+    assert measured["incident_probe_s_m"] == 190e-9
+    aligned = reversed_run["control_alignment"]
+    assert aligned["net_wave_displacement_s_m"][-1] < -1e-9
+    assert not aligned["magnonic_force_attributed"]
+    baseline = execute_texture_analysis_job(_job(paths["W1"], paths["W0"], "W1", "W0"))["summary"]
+    assert baseline["protocol_provenance"]["incident_probe_s_m"] == 50e-9
+    assert baseline["control_alignment"]["present_cases"] == ["W0", "W1"]
+    assert np.ptp(baseline["control_alignment"]["background_subtracted_incident"]) > 0

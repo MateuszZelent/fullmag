@@ -14,7 +14,9 @@ from fullmag.init.zarr_layouts import (
 )
 
 from .probes import CrossSectionProbeV1, project_transverse_modes, subtract_probe_equilibrium
-from .sources import _extract_times_and_kind_from_attrs, _open_zarr_root_and_closer
+from .sources import (
+    _extract_times_and_kind_from_attrs, _native_layout, _open_zarr_root_and_closer, _select_native_fdm,
+)
 from .transport import PolylineWaveguide, StraightWaveguide
 
 
@@ -101,11 +103,26 @@ def read_waveguide_sections(source: Any, support: Any, guide: Any, settings: Map
             raise ValueError(f"{eq_key} must identify the measured equilibrium frame")
         first = read_structured_zarr_state(target, array_attrs=array_attrs, store_attrs=store_attrs,
                                            sample=eq_index, label=str(dataset))
-        if first.grid_shape is None or first.grid_spacing is None or first.grid_origin is None or not first.origin_explicit:
-            raise ValueError("Waveguide probes require explicit FDM grid origin and spacing")
-        nx, ny, nz = first.grid_shape
-        dx, dy, dz = first.grid_spacing
-        ox, oy, oz = first.grid_origin
+        # Continuous stores have one physical grid per stage. For multilayer
+        # FDM the saved row concatenates native layer grids, not the common
+        # convolution grid. Resolve exactly the same owner used by tracking.
+        native_attrs = array_attrs if dataset and dataset.strip("/").startswith("stages/") else {**store_attrs, **array_attrs}
+        native_layout = _native_layout(native_attrs)
+        native = None
+        if native_layout is not None:
+            native = _select_native_fdm(
+                native_layout, requested_object=support.object_id, supplied_mask=None,
+                supplied_periodic=tuple(support.periodic_axes), plane="xy",
+                orientation_sign=1, total_values=len(first.values),
+            )
+            grid, spacing, origin = native.grid, native.spacing, native.origin
+        else:
+            if first.grid_shape is None or first.grid_spacing is None or first.grid_origin is None or not first.origin_explicit:
+                raise ValueError("Waveguide probes require explicit FDM grid origin and spacing")
+            grid, spacing, origin = first.grid_shape, first.grid_spacing, first.grid_origin
+        nx, ny, nz = grid
+        dx, dy, dz = spacing
+        ox, oy, oz = origin
         layer = int(support.layer_index)
         if not 0 <= layer < nz:
             raise ValueError("Waveguide probe layer is outside the grid")
@@ -116,19 +133,35 @@ def read_waveguide_sections(source: Any, support: Any, guide: Any, settings: Map
         if nt * len(positions) * count * 3 > 30_000_000:
             raise ValueError("Requested probe series exceeds the worker memory limit")
         coords = np.stack((np.clip(y_index, 0, ny - 1), np.clip(x_index, 0, nx - 1)))
+        if support.active_mask is not None:
+            mask = np.asarray(support.active_mask, dtype=float)
+            if mask.shape != (ny, nx):
+                raise ValueError("Waveguide support mask differs from the native grid")
+            sampled_mask = map_coordinates(mask, coords, order=1, mode="nearest")
+            if np.any(sampled_mask < 1.0 - 1e-12):
+                raise ValueError("Waveguide sections cross inactive or unowned cells")
+        if support.roi_bounds_uv_m is not None:
+            u_min, u_max, v_min, v_max = support.roi_bounds_uv_m
+            if (np.any(xy[..., 0] < u_min) or np.any(xy[..., 0] > u_max)
+                    or np.any(xy[..., 1] < v_min) or np.any(xy[..., 1] > v_max)):
+                raise ValueError("Waveguide sections extend outside the selected ROI")
         values = np.empty((nt, len(positions), count, 3), dtype=np.float64)
         for i in range(nt):
             state = first if i == eq_index else read_structured_zarr_state(
                 target, array_attrs=array_attrs, store_attrs=store_attrs, sample=i, label=str(dataset))
             if state.grid_shape != first.grid_shape or state.grid_spacing != first.grid_spacing or state.grid_origin != first.grid_origin:
                 raise ValueError("Waveguide grid changed during the measured series")
-            volume = np.asarray(state.values, dtype=float).reshape(nz, ny, nx, 3)[layer]
+            raw_values = np.asarray(state.values, dtype=float)
+            if native is not None:
+                raw_values = raw_values[native.offset:native.offset + native.count]
+            volume = raw_values.reshape(nz, ny, nx, 3)[layer]
             for component in range(3):
                 values[i, :, :, component] = map_coordinates(volume[..., component], coords, order=1, mode="nearest")
         if not np.all(np.isfinite(values)) or np.any(np.linalg.norm(values[eq_index], axis=-1) < 0.5):
             raise ValueError("Waveguide sections contain invalid or nonmagnetic equilibrium cells")
-        geometry = {"grid_shape": list(first.grid_shape), "spacing_m": list(first.grid_spacing),
-                    "origin_m": list(first.grid_origin), "layer_index": layer}
+        geometry = {"grid_shape": list(grid), "spacing_m": list(spacing),
+                    "origin_m": list(origin), "layer_index": layer, "object_id": support.object_id,
+                    "periodic_axes": list(support.periodic_axes)}
     finally:
         close()
 

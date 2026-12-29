@@ -428,6 +428,203 @@ def _is_zarr_v3_path(path: Path) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _NativeFdmSelection:
+    grid: tuple[int, int, int]
+    spacing: tuple[float, float, float]
+    origin: tuple[float, float, float]
+    object_id: str
+    mask: NDArray[np.bool_] | None
+    periodic_axes: tuple[bool, bool, bool]
+    offset: int
+    count: int
+    evidence: Mapping[str, Any]
+
+
+def _native_layout(attrs: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    layout = attrs.get("layout")
+    if not isinstance(layout, Mapping):
+        provenance = attrs.get("provenance")
+        if isinstance(provenance, str):
+            try:
+                provenance = json.loads(provenance)
+            except ValueError:
+                provenance = None
+        layout = provenance.get("layout") if isinstance(provenance, Mapping) else None
+    if isinstance(layout, Mapping) and layout.get("backend") in ("fdm", "fdm_multilayer"):
+        return layout
+    # Older stage writers stored the geometry directly on the array. This does
+    # not establish ownership, mask or periodicity. The caller must provide
+    # any missing support explicitly.
+    if "grid_cells" in attrs and "cell_size_m" in attrs:
+        return {"backend": "fdm", "grid_cells": attrs["grid_cells"],
+                "cell_size": attrs["cell_size_m"], "origin_m": attrs.get("origin_m", (0., 0., 0.)),
+                **{k: attrs[k] for k in ("magnetic_object_id", "object_ids", "active_mask",
+                   "active_mask_lsb0", "periodic_axes", "region_legend", "region_mask_runs") if k in attrs}}
+    return None
+
+
+def _unpack_fdm_mask(raw: object, count: int) -> NDArray[np.bool_]:
+    if not isinstance(raw, Mapping) or raw.get("encoding") != "lsb0_hex_v1" or raw.get("cell_count") != count:
+        raise ValueError("ERR_CODE:invalid_support: invalid native FDM mask descriptor")
+    encoded = raw.get("bytes_hex")
+    if not isinstance(encoded, str) or len(encoded) != 2 * ((count + 7) // 8):
+        raise ValueError("ERR_CODE:invalid_support: native FDM mask length mismatch")
+    try:
+        data = bytes.fromhex(encoded)
+    except ValueError as exc:
+        raise ValueError("ERR_CODE:invalid_support: invalid native FDM mask hex") from exc
+    if hashlib.sha256(data).hexdigest() != raw.get("sha256"):
+        raise ValueError("ERR_CODE:invalid_support: native FDM mask digest mismatch")
+    bits = np.unpackbits(np.frombuffer(data, dtype=np.uint8), bitorder="little")
+    if np.any(bits[count:]):
+        raise ValueError("ERR_CODE:invalid_support: nonzero FDM mask padding")
+    return bits[:count].astype(bool)
+
+
+def _select_native_fdm(
+    layout: Mapping[str, Any], *, requested_object: str | None,
+    supplied_mask: NDArray[np.bool_] | None, supplied_periodic: tuple[bool, bool] | None,
+    plane: str, orientation_sign: int, total_values: int,
+) -> _NativeFdmSelection:
+    """Resolve the magnetic owner independently of region and transport IDs."""
+    def grid3(raw: object) -> tuple[int, int, int]:
+        if isinstance(raw, np.ndarray):
+            raw = raw.tolist()
+        if not isinstance(raw, (list, tuple)) or len(raw) != 3 or any(
+            isinstance(x, bool) or not isinstance(x, (int, np.integer)) or x <= 0 for x in raw
+        ):
+            raise ValueError("ERR_CODE:invalid_support: invalid native FDM grid")
+        return tuple(int(x) for x in raw)  # type: ignore[return-value]
+
+    def vec3(raw: object, positive: bool = False) -> tuple[float, float, float]:
+        if isinstance(raw, np.ndarray):
+            raw = raw.tolist()
+        if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+            raise ValueError("ERR_CODE:invalid_support: native FDM geometry is missing")
+        values = tuple(float(x) for x in raw)
+        if not all(math.isfinite(x) and (not positive or x > 0) for x in values):
+            raise ValueError("ERR_CODE:invalid_support: invalid native FDM geometry")
+        return values  # type: ignore[return-value]
+
+    offset = 0
+    raw_mask = None
+    layer = None
+    if requested_object is not None and (not isinstance(requested_object, str) or not requested_object.strip()):
+        raise ValueError("ERR_CODE:ambiguous_object: object_id must be nonempty")
+    if layout.get("backend") == "fdm_multilayer":
+        layers = layout.get("layers")
+        if not isinstance(layers, list) or not layers or any(not isinstance(x, Mapping) for x in layers):
+            raise ValueError("ERR_CODE:invalid_support: native FDM layers are missing")
+        candidates = [x for x in layers if x.get("object_id") == requested_object] if requested_object else layers
+        if (len(candidates) != 1 or not isinstance(candidates[0].get("object_id"), str)
+                or not candidates[0]["object_id"].strip()):
+            raise ValueError("ERR_CODE:ambiguous_object: select one native FDM layer object_id")
+        layer = candidates[0]
+        object_id = str(layer["object_id"])
+        grid = grid3(layer.get("native_grid"))
+        spacing = vec3(layer.get("native_cell_size"), True)
+        origin = vec3(layer.get("native_origin"))
+        raw_offset = layer.get("value_offset")
+        raw_count = layer.get("value_count")
+        if type(raw_offset) is not int or type(raw_count) is not int:
+            raise ValueError("ERR_CODE:invalid_support: native FDM layer range is invalid")
+        offset = raw_offset
+        count = math.prod(grid)
+        if offset < 0 or raw_count != count or offset + count > total_values:
+            raise ValueError("ERR_CODE:invalid_support: native FDM layer range is invalid")
+        packed = layer.get("native_active_mask_lsb0")
+        mask_known = "native_active_mask_lsb0" in layer
+        if mask_known and packed is None and layer.get("active_mask_present") is True:
+            raise ValueError("ERR_CODE:invalid_support: native FDM layer mask is missing")
+        owner_evidence = "source"
+    else:
+        grid = grid3(layout.get("grid_cells"))
+        spacing = vec3(layout.get("cell_size"), True)
+        origin = vec3(layout.get("origin_m"))
+        count = math.prod(grid)
+        if count != total_values:
+            raise ValueError("ERR_CODE:invalid_support: native FDM grid size differs from field")
+        owner = layout.get("magnetic_object_id")
+        # object_ids also contains transport objects and cannot prove ownership.
+        if not isinstance(owner, str) or not owner.strip():
+            owner = None
+        owner_evidence = "source"
+        if owner is None:
+            if not requested_object or supplied_mask is None:
+                raise ValueError("ERR_CODE:ambiguous_object: legacy FDM requires an explicit object_id and mask")
+            owner = requested_object
+            owner_evidence = "operator_declared"
+        if requested_object is not None and requested_object != owner:
+            raise ValueError("ERR_CODE:object_mismatch: requested object does not own native FDM magnetization")
+        object_id = str(owner)
+        packed = layout.get("active_mask_lsb0")
+        if layout.get("active_mask_present") is True and packed is None and layout.get("active_mask") is None:
+            raise ValueError("ERR_CODE:invalid_support: native FDM active mask is missing")
+        mask_known = "active_mask_lsb0" in layout or "active_mask" in layout
+        if "active_mask" in layout:
+            raw = layout.get("active_mask")
+            if raw is not None:
+                raw_mask = np.asarray(raw)
+                if raw_mask.shape != (count,) or raw_mask.dtype != np.bool_:
+                    raise ValueError("ERR_CODE:invalid_support: invalid native FDM active mask")
+            else:
+                raw_mask = None
+            if layout.get("active_mask_present") is True and raw_mask is None:
+                raise ValueError("ERR_CODE:invalid_support: native FDM active mask is missing")
+        else:
+            raw_mask = None
+    resolved_plane, _, _, _, _ = canonical_plane_frame(
+        plane, extents_xyz_m=tuple(grid[i] * spacing[i] for i in range(3)), orientation_sign=orientation_sign
+    )
+    uv = {"xy": (0, 1), "xz": (0, 2), "yz": (1, 2)}[resolved_plane]
+    if orientation_sign == -1:
+        uv = (uv[1], uv[0])
+    axes = layout.get("periodic_axes")
+    if not isinstance(axes, (list, tuple)) or len(axes) != 3 or any(type(x) is not bool for x in axes):
+        axes = None
+    if axes is None:
+        if supplied_periodic is None:
+            raise ValueError("ERR_CODE:missing_pbc: native FDM periodicity is unknown")
+        axes = [False, False, False]
+        axes[uv[0]], axes[uv[1]] = supplied_periodic
+        pbc_evidence = "operator_declared"
+    else:
+        pbc_evidence = "source"
+    if supplied_periodic is not None and tuple(axes[i] for i in uv) != tuple(supplied_periodic):
+        raise ValueError("ERR_CODE:support_mismatch: requested periodicity differs from native FDM")
+
+    mask = _unpack_fdm_mask(packed, count) if packed is not None else raw_mask
+    mask_evidence = "source"
+    if not mask_known:
+        if supplied_mask is None:
+            raise ValueError("ERR_CODE:missing_mask: legacy FDM requires an explicit active mask")
+        mask = np.asarray(supplied_mask, dtype=bool).reshape(-1)
+        mask_evidence = "operator_declared"
+    if supplied_mask is not None:
+        supplied = np.asarray(supplied_mask, dtype=bool).reshape(-1)
+        if supplied.size != count or (mask is not None and not np.array_equal(mask, supplied)) or (
+            mask is None and not np.all(supplied)
+        ):
+            raise ValueError("ERR_CODE:support_mismatch: supplied mask differs from native FDM")
+    if mask is not None and mask.size != count:
+        raise ValueError("ERR_CODE:invalid_support: native FDM mask size differs from grid")
+    if mask is not None:
+        mask = mask.reshape((grid[2], grid[1], grid[0]))
+    regions = layer.get("native_region_mask_runs") if layer is not None else layout.get("region_mask_runs")
+    evidence_axes: list[bool | None] = list(axes)
+    if pbc_evidence == "operator_declared":
+        evidence_axes[next(i for i in range(3) if i not in uv)] = None
+    evidence = {"object_id": object_id, "ownership": owner_evidence, "periodicity": pbc_evidence,
+                "periodic_axes": evidence_axes, "mask": mask_evidence,
+                "grid_fingerprint": layer.get("native_grid_fingerprint") if layer is not None else layout.get("grid_fingerprint"),
+                "layer_offset": offset, "layer_cell_count": count,
+                "active_mask_sha256": array_sha256(mask) if mask is not None else None,
+                "region_mask_sha256": canonical_sha256(regions) if regions is not None else None,
+                "region_legend": layer.get("native_region_legend") if layer is not None else layout.get("region_legend")}
+    return _NativeFdmSelection(grid, spacing, origin, object_id, mask, tuple(axes), offset, count, evidence)
+
+
 def _build_fdm_support_metadata(
     *,
     grid_shape_xyz: tuple[int, int, int],
@@ -1064,9 +1261,27 @@ def open_texture_frames_from_zarr(
                 times=times_list, resolved_time_kind=resolved_time_kind,
                 manifest_meta=_source_manifest_meta(root, ds_path, layout=layout, shape=shape),
             )
-        grid_shape = first_state.grid_shape
-        spacing = tuple(float(v) for v in cell_size_m) if cell_size_m is not None else first_state.grid_spacing  # type: ignore[assignment]
-        origin = tuple(float(v) for v in origin_m) if origin_m is not None else (first_state.grid_origin or (0.0, 0.0, 0.0))  # type: ignore[assignment]
+        # A continuous store's root describes the most recently written stage.
+        # It cannot establish the support of an individual stage's field.
+        native_attrs = array_attrs if ds_path.strip("/").startswith("stages/") else merged_attrs
+        native_layout = _native_layout(native_attrs)
+        native = None
+        if native_layout is not None:
+            native = _select_native_fdm(
+                native_layout, requested_object=object_id, supplied_mask=active_mask,
+                supplied_periodic=periodic_axes, plane=plane, orientation_sign=orientation_sign,
+                total_values=len(first_state.values),
+            )
+            if cell_size_m is not None and tuple(cell_size_m) != native.spacing:
+                raise ValueError("ERR_CODE:support_mismatch: cannot override native FDM cell size")
+            if origin_m is not None and tuple(origin_m) != native.origin:
+                raise ValueError("ERR_CODE:support_mismatch: cannot override native FDM origin")
+            object_id, active_mask = native.object_id, native.mask
+        elif layout in (LAYOUT_FULLMAG_STAGE_AUTOSAVE, LAYOUT_FULLMAG_FIELD_SERIES):
+            raise ValueError("ERR_CODE:missing_support: native field has no certified FDM layout")
+        grid_shape = native.grid if native else first_state.grid_shape
+        spacing = native.spacing if native else (tuple(float(v) for v in cell_size_m) if cell_size_m is not None else first_state.grid_spacing)  # type: ignore[assignment]
+        origin = native.origin if native else (tuple(float(v) for v in origin_m) if origin_m is not None else (first_state.grid_origin or (0.0, 0.0, 0.0)))  # type: ignore[assignment]
         if grid_shape is None or spacing is None:
             raise ValueError(
                 f"Zarr dataset {ds_path!r} in {resolved_path} does not specify FDM grid_shape and cell_size_m"
@@ -1101,10 +1316,12 @@ def open_texture_frames_from_zarr(
         res_plane, _, _, _, _ = canonical_plane_frame(
             plane, extents_xyz_m=extents, orientation_sign=orientation_sign
         )
+        uv_axes = {"xy": (0, 1), "xz": (0, 2), "yz": (1, 2)}[res_plane]
+        if orientation_sign == -1:
+            uv_axes = (uv_axes[1], uv_axes[0])
         resolved_pbc = (
-            periodic_axes
-            if periodic_axes is not None
-            else _extract_periodic_from_attrs(merged_attrs, res_plane)
+            tuple(native.periodic_axes[i] for i in uv_axes) if native else
+            (periodic_axes if periodic_axes is not None else _extract_periodic_from_attrs(merged_attrs, res_plane))
         )
 
         support, resolved_layer = _build_fdm_support_metadata(
@@ -1128,7 +1345,7 @@ def open_texture_frames_from_zarr(
             shape,
             _field_series_digest(target, array_attrs=array_attrs, store_attrs=store_attrs,
                                  frame_count=frame_count, label=str(ds_path)),
-            times_list,
+            times_list, support.space_fingerprint(),
         )
         src = TextureSourceV1.create_standalone(
             source_kind=source_kind,
@@ -1138,10 +1355,11 @@ def open_texture_frames_from_zarr(
             dataset_id=ds_path or "root",
             run_id=merged_attrs.get("run_id"),
             path=str(resolved_path),
-            manifest_meta=_source_manifest_meta(root, ds_path, layout=layout, shape=shape),
+            manifest_meta={**_source_manifest_meta(root, ds_path, layout=layout, shape=shape),
+                           **({"fdm_support": dict(native.evidence)} if native else {})},
         )
         src = replace(src, source_id=deterministic_id(
-            "src", source_kind, str(resolved_path), ds_path, src.run_id, src.stage_id,
+            "src", source_kind, str(resolved_path), ds_path, src.run_id, src.stage_id, support.space_fingerprint(),
         ))
     finally:
         closer()
@@ -1159,7 +1377,10 @@ def open_texture_frames_from_zarr(
                     sample=idx,
                     label=str(ds_path or resolved_path.name),
                 )
-                vol = np.asarray(decoded.values, dtype=np.float64).reshape((nz, ny, nx, 3))
+                values = np.asarray(decoded.values, dtype=np.float64)
+                if native is not None:
+                    values = values[native.offset:native.offset + native.count]
+                vol = values.reshape((nz, ny, nx, 3))
                 plane_arr = _extract_fdm_plane_from_zyxc(vol, support, resolved_layer)
                 yield TextureFrameV1.build(
                     sequence=idx,
@@ -1186,7 +1407,7 @@ def open_texture_frames_from_hdf5(
     plane: str = "xy",
     layer: int | None = None,
     slice_coordinate_m: float | None = None,
-    object_id: str = "default",
+    object_id: str | None = None,
     cell_size_m: Sequence[float] | None = None,
     origin_m: Sequence[float] | None = None,
     active_mask: NDArray[np.bool_] | None = None,
@@ -1239,9 +1460,27 @@ def open_texture_frames_from_hdf5(
             sample=0,
             label=str(ds_path),
         )
-        grid_shape = first_state.grid_shape
-        spacing = tuple(float(v) for v in cell_size_m) if cell_size_m is not None else first_state.grid_spacing  # type: ignore[assignment]
-        origin = tuple(float(v) for v in origin_m) if origin_m is not None else (first_state.grid_origin or (0.0, 0.0, 0.0))  # type: ignore[assignment]
+        # A continuous store's root describes the most recently written stage.
+        # It cannot establish the support of an individual stage's field.
+        native_attrs = array_attrs if ds_path.strip("/").startswith("stages/") else merged_attrs
+        native_layout = _native_layout(native_attrs)
+        native = None
+        if native_layout is not None:
+            native = _select_native_fdm(
+                native_layout, requested_object=object_id, supplied_mask=active_mask,
+                supplied_periodic=periodic_axes, plane=plane, orientation_sign=orientation_sign,
+                total_values=len(first_state.values),
+            )
+            if cell_size_m is not None and tuple(cell_size_m) != native.spacing:
+                raise ValueError("ERR_CODE:support_mismatch: cannot override native FDM cell size")
+            if origin_m is not None and tuple(origin_m) != native.origin:
+                raise ValueError("ERR_CODE:support_mismatch: cannot override native FDM origin")
+            object_id, active_mask = native.object_id, native.mask
+        elif layout in (LAYOUT_FULLMAG_STAGE_AUTOSAVE, LAYOUT_FULLMAG_FIELD_SERIES):
+            raise ValueError("ERR_CODE:missing_support: native field has no certified FDM layout")
+        grid_shape = native.grid if native else first_state.grid_shape
+        spacing = native.spacing if native else (tuple(float(v) for v in cell_size_m) if cell_size_m is not None else first_state.grid_spacing)  # type: ignore[assignment]
+        origin = native.origin if native else (tuple(float(v) for v in origin_m) if origin_m is not None else (first_state.grid_origin or (0.0, 0.0, 0.0)))  # type: ignore[assignment]
         if grid_shape is None or spacing is None:
             raise ValueError(
                 f"HDF5 dataset {ds_path!r} in {resolved_path} does not specify FDM grid_shape and cell_size_m"
@@ -1275,10 +1514,12 @@ def open_texture_frames_from_hdf5(
         res_plane, _, _, _, _ = canonical_plane_frame(
             plane, extents_xyz_m=extents, orientation_sign=orientation_sign
         )
+        uv_axes = {"xy": (0, 1), "xz": (0, 2), "yz": (1, 2)}[res_plane]
+        if orientation_sign == -1:
+            uv_axes = (uv_axes[1], uv_axes[0])
         resolved_pbc = (
-            periodic_axes
-            if periodic_axes is not None
-            else _extract_periodic_from_attrs(merged_attrs, res_plane)
+            tuple(native.periodic_axes[i] for i in uv_axes) if native else
+            (periodic_axes if periodic_axes is not None else _extract_periodic_from_attrs(merged_attrs, res_plane))
         )
 
         support, resolved_layer = _build_fdm_support_metadata(
@@ -1288,7 +1529,7 @@ def open_texture_frames_from_hdf5(
             plane=plane,
             layer=layer,
             slice_coordinate_m=slice_coordinate_m,
-            object_id=object_id,
+            object_id=object_id or "default",
             active_mask=active_mask,
             periodic_axes=resolved_pbc,
             period_vectors_uv_m=period_vectors_uv_m,
@@ -1302,7 +1543,7 @@ def open_texture_frames_from_hdf5(
             shape,
             _field_series_digest(dset, array_attrs=array_attrs, store_attrs=store_attrs,
                                  frame_count=frame_count, label=str(ds_path)),
-            times_list,
+            times_list, support.space_fingerprint(),
         )
         src = TextureSourceV1.create_standalone(
             source_kind="hdf5",
@@ -1312,10 +1553,11 @@ def open_texture_frames_from_hdf5(
             dataset_id=ds_path,
             run_id=merged_attrs.get("run_id"),
             path=str(resolved_path),
-            manifest_meta=_source_manifest_meta(handle, ds_path, layout=layout, shape=shape),
+            manifest_meta={**_source_manifest_meta(handle, ds_path, layout=layout, shape=shape),
+                           **({"fdm_support": dict(native.evidence)} if native else {})},
         )
         src = replace(src, source_id=deterministic_id(
-            "src", "hdf5", str(resolved_path), ds_path, src.run_id, src.stage_id,
+            "src", "hdf5", str(resolved_path), ds_path, src.run_id, src.stage_id, support.space_fingerprint(),
         ))
 
     def _iter() -> Iterator[TextureFrameV1]:
@@ -1330,7 +1572,10 @@ def open_texture_frames_from_hdf5(
                     sample=idx,
                     label=str(ds_path),
                 )
-                vol = np.asarray(decoded.values, dtype=np.float64).reshape((nz, ny, nx, 3))
+                values = np.asarray(decoded.values, dtype=np.float64)
+                if native is not None:
+                    values = values[native.offset:native.offset + native.count]
+                vol = values.reshape((nz, ny, nx, 3))
                 plane_arr = _extract_fdm_plane_from_zyxc(vol, support, resolved_layer)
                 yield TextureFrameV1.build(
                     sequence=idx,

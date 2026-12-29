@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from itertools import chain
 import json
 from pathlib import Path
 from typing import Any
@@ -63,8 +64,9 @@ def open_multistage_zarr_frames(
     stage_ids: Sequence[str] | None = None,
     plane: str = "xy",
     layer: int | None = None,
-    object_id: str = "default",
+    object_id: str | None = None,
     periodic_axes: tuple[bool, bool] | None = None,
+    **source_options: Any,
 ) -> TextureFrameStream:
     """Stream frames across completed stages of a Fullmag ``main.zarr/stages/*`` study directory.
 
@@ -108,18 +110,24 @@ def open_multistage_zarr_frames(
             missing = [s for s in stage_ids if s not in seen_stage_ids]
             raise ValueError(f"Missing requested stages: {missing}")
 
-    stage_streams = [
-        open_texture_frames_from_zarr(
-            st_dir,
-            dataset="fields/m",
-            stage_id=sid,
-            plane=plane,
-            layer=layer,
-            object_id=object_id,
-            periodic_axes=periodic_axes,
+    if not selected_stages:
+        raise ValueError("A study requires at least one selected stage")
+
+    def open_stage(sid: str, directory: Path) -> TextureFrameStream:
+        # Keep the canonical store and dataset address for paired measurements.
+        # Older studies only created Zarr groups inside individual stages.
+        store = directory.parents[1]
+        grouped = any((store / key).is_file() for key in (".zgroup", "zarr.json"))
+        return open_texture_frames_from_zarr(
+            store if grouped else directory,
+            dataset=f"stages/{directory.name}/fields/m" if grouped else "fields/m",
+            stage_id=sid, plane=plane, layer=layer, object_id=object_id,
+            periodic_axes=periodic_axes, **source_options,
         )
-        for sid, st_dir in selected_stages
-    ]
+
+    stage_streams = [open_stage(sid, directory) for sid, directory in selected_stages]
+    if len(stage_streams) == 1:
+        return stage_streams[0]
     base_sup = stage_streams[0].support
     base_fp = base_sup.space_fingerprint()
     for s_idx, st_stream in enumerate(stage_streams[1:], start=1):
@@ -137,7 +145,10 @@ def open_multistage_zarr_frames(
         dataset_id="stages/*/fields/m",
         run_id=stage_streams[0].source.run_id or str(next(iter(owners)).name),
         path=str(root_path),
-        manifest_meta={"stages": [sid for sid, _ in selected_stages]},
+        manifest_meta={
+            "stages": [sid for sid, _ in selected_stages],
+            "sources": [stream.source.to_dict() for stream in stage_streams],
+        },
     )
 
     def _iter() -> Iterator[TextureFrameV1]:
@@ -147,10 +158,11 @@ def open_multistage_zarr_frames(
         origin_t0: float | None = None
 
         for st_idx, st_stream in enumerate(stage_streams):
-            st_frames = list(st_stream)
-            if not st_frames:
+            st_frames = iter(st_stream)
+            first = next(st_frames, None)
+            if first is None:
                 continue
-            first_t = st_frames[0].source_time_s
+            first_t = first.source_time_s
             if st_idx == 0 and first_t is not None:
                 origin_t0 = first_t
             # Handle stage clock reset to 0.0 on subsequent stages
@@ -168,7 +180,7 @@ def open_multistage_zarr_frames(
             elif origin_t0 is not None and first_t is not None and first_t >= (last_elapsed or 0.0) + origin_t0 - 1.0e-18:
                 time_offset = -origin_t0
 
-            for local_i, frm in enumerate(st_frames):
+            for local_i, frm in enumerate(chain((first,), st_frames)):
                 elapsed = (
                     float(frm.source_time_s + time_offset)
                     if frm.source_time_s is not None
@@ -184,7 +196,6 @@ def open_multistage_zarr_frames(
                             raise ValueError(
                                 f"Discontinuous magnetization at stage boundary handoff t={elapsed} s"
                             )
-                        # Deduplicate verified switch-off boundary point!
                         continue
                     if elapsed < last_elapsed:
                         raise ValueError(

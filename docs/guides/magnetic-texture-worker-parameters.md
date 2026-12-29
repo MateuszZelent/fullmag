@@ -130,10 +130,12 @@ zakrzywionego. Różnica ruchu `W4/W2` sama nie wyznacza siły magnonowej.
 
 ## Krótki eksperyment FDM
 
-Generator przygotowuje cztery niezależne skrypty i żądania porównania. Korzysta
+Generator przygotowuje siedem niezależnych skryptów i żądania porównania. Korzysta
 z modelu `examples/magnetic_textures/waveguide_controls.py`. Skraca długość
 falowodu do 800 nm, ogranicza relaksację do 2000 kroków i zapisuje próbki co
-2 ps przez 0,4 ns. W1 ma taką samą pułapkę jak W3. W2 i W4 nie mają pułapki.
+2 ps przez 0,4 ns. Porównaj W1 z W0 dla pustego toru, a W3 z W1_trap dla tej samej pułapki.
+Dla W4 i W5 odejmij ruch bez fali z W2. W5 pobudza falę od prawej strony.
+Oś położenia zachowuje kierunek, zmienia się sonda wejściowa.
 
 ```bash
 python3 -B scripts/analysis/prepare_magnetic_waveguide_smoke.py \
@@ -143,7 +145,7 @@ python3 -B scripts/analysis/prepare_magnetic_waveguide_smoke.py \
 
 Wskaż katalogi dostępne w wybranej grupie. Katalog wyników musi być dostępny
 dla zapisu solvera i odczytu API. Generator nie uruchamia symulacji i nie
-nadpisuje istniejących plików. W Control Room uruchom kolejno cztery skrypty,
+nadpisuje istniejących plików. W Control Room uruchom kolejno siedem skryptów,
 obserwując ślady w viewporcie. Po zakończeniu rozwiąż rzeczywiste ścieżki
 wyników i przygotuj żądania.
 
@@ -151,10 +153,11 @@ wyników i przygotuj żądania.
 python3 -B scripts/analysis/prepare_magnetic_waveguide_smoke.py \
   --output-dir <zapisywalny-katalog-skryptów> \
   --results-dir <absolutny-katalog-wyników-widoczny-dla-API> \
+  --local-results-dir <ten-sam-katalog-widoczny-z-WSL> \
   --resolve-results
 ```
 
-Plik `analysis-requests.resolved.json` zawiera dwa osobne żądania do
+Plik `analysis-requests.resolved.json` zawiera cztery osobne żądania do
 `POST /v2/analysis/textures/jobs`. Sprawdź kompletność śladów i wybór klatki
 równowagi. Krótki eksperyment sprawdza przepływ danych. Nie potwierdza
 zbieżności relaksacji, stanu ustalonego ani wartości siły. Rozpraszanie wymaga

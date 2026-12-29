@@ -248,6 +248,12 @@ def test_multistage_study_joining_deduplicates_handoff_and_rejects_mismatch(tmp_
                 "grid_cells": [120, 80, 1],
                 "cell_size_m": [1e-9, 1e-9, 1e-9],
                 "time_s": times_list,
+                "provenance": {"layout": {
+                    "backend": "fdm", "grid_cells": [120, 80, 1],
+                    "cell_size": [1e-9, 1e-9, 1e-9], "origin_m": [0., 0., 0.],
+                    "magnetic_object_id": "film", "periodic_axes": [False, False, False],
+                    "active_mask_lsb0": None,
+                }},
             }
         )
         return st_dir
@@ -257,11 +263,23 @@ def test_multistage_study_joining_deduplicates_handoff_and_rejects_mismatch(tmp_
     st_free = _write_stage(tmp_path, 1, "free", [0.0, 1.0e-9], [plane1, plane2])
 
     joined = open_textures(tmp_path)
+    assert joined.support.object_id == "film"
+    assert len(joined.source.manifest_meta["sources"]) == 2
     assert len(joined.frame_summaries) == 3
     assert [f.time_s for f in joined.frame_summaries] == pytest.approx([0.0, 1.0e-9, 2.0e-9])
     assert len(joined.tracks) == 3
     assert joined.tracks[1].vx_m_s == pytest.approx(10.0, abs=0.3)
     assert joined.tracks[2].vx_m_s == pytest.approx(10.0, abs=0.3)
+
+    zarr.open_group(str(tmp_path / "main.zarr"), mode="a").require_group("stages")
+    field = zarr.open_array(str(st_free / "fields/m"), mode="r+")
+    field.attrs["time_s"] = [5e-9, 6e-9]
+    selected = open_textures(tmp_path, stage_id="free", orientation_sign=-1)
+    assert selected.source.path == str(tmp_path / "main.zarr")
+    assert selected.source.dataset_id == "stages/stage_0001_free/fields/m"
+    assert selected.support.orientation_sign == -1
+    assert selected.frame_summaries[0].time_s == pytest.approx(5e-9, abs=1e-21)
+    field.attrs["time_s"] = [0.0, 1e-9]
 
     # Discontinuous switch-off frame raises ValueError
     zarr.open_array(str(st_free / "fields/m"), mode="r+")[0, 0] = -0.99

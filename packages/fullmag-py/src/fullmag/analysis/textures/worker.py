@@ -222,6 +222,17 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def _finish_job_payload(base: dict[str, Any]) -> Any:
+    """Keep native support evidence in the public summary for every operation."""
+    source = base.get("manifest", {}).get("source", {})
+    fdm_support = source.get("manifest_meta", {}).get("fdm_support")
+    if fdm_support is not None:
+        base["summary"]["fdm_support"] = fdm_support
+        if any(fdm_support.get(k) == "operator_declared" for k in ("ownership", "mask", "periodicity")):
+            base["warnings"].append("Native FDM support includes operator-declared ownership, mask or periodicity.")
+    return _json_safe(base)
+
+
 def _source_options(spec: Mapping[str, Any], src_input: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     """Resolve the public support request or fail if the source cannot honor it."""
     support = spec.get("support") or {}
@@ -456,7 +467,9 @@ def _protocol_from_sources(spec: Mapping[str, Any], params: Mapping[str, Any], r
         source_sections = read_waveguide_sections(result.source, support, guide, settings)
         reference_sections = read_waveguide_sections(ref_stream.source, ref_support, guide, settings, reference=True)
         for case, sections in ((source_case, source_sections), (reference_case, reference_sections)):
-            upstream = sections["left_branch_signals"][:, -1, 0]
+            # Keep laboratory s fixed. The incident port changes when the antenna moves.
+            upstream = (sections["right_branch_signals"][:, 0, 0] if source_case == "W5"
+                        else sections["left_branch_signals"][:, -1, 0])
             if case in runs:
                 run = runs[case]
                 if (run.times_s[0] < sections["times_s"][0] or run.times_s[-1] > sections["times_s"][-1]):
@@ -526,6 +539,10 @@ def _protocol_from_sources(spec: Mapping[str, Any], params: Mapping[str, Any], r
     return {"control_alignment": alignment, "scattering": scattering, "warnings": warnings,
             "protocol_provenance": {
                 "source_case": source_case, "reference_case": reference_case,
+                "incident_port": "right" if source_case == "W5" else "left",
+                "incident_probe_s_m": (None if source_sections is None else float(
+                    source_sections["right_planes_m"][0] if source_case == "W5"
+                    else source_sections["left_planes_m"][-1])),
                 "case_labels": "operator_declared", "source_id": result.source.source_id,
                 "source_stage_id": result.source.stage_id, "source_dataset_id": result.source.dataset_id,
                 "source_content_hash": result.source.content_hash,
@@ -822,13 +839,21 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
         stream = open_texture_source(src_input, stage_id=stage_id, dataset=dataset_id, **source_kwargs)
         _validate_resolved_support(stream.support, requested_support, spec.get("object_id"))
         f_res = detect_textures(next(iter(stream)), config=cfg)
+        fdm_support = stream.source.manifest_meta.get("fdm_support")
+        detection_summary = f_res.to_summary_dict()
+        if fdm_support is not None:
+            detection_summary["fdm_support"] = fdm_support
+        support_warnings = (["Native FDM support includes operator-declared ownership, mask or periodicity."]
+                            if fdm_support and any(fdm_support.get(k) == "operator_declared"
+                            for k in ("ownership", "mask", "periodicity")) else [])
         return _json_safe({"ok": True, "op": "run_job", "job_kind": op, "operation": op,
                            "frame_summary": f_res.to_summary_dict(),
                            "detections": [d.to_dict(include_contours=True) for d in f_res.detections],
                            "detection_count": len(f_res.detections), "tracks": [], "samples": [],
-                           "events": [], "raw_blocks": [], "summary": f_res.to_summary_dict(), "warnings": [],
+                           "events": [], "raw_blocks": [], "summary": detection_summary, "warnings": support_warnings,
                            "planned_sample_count": 1, "recorded_sample_count": 1, "is_complete": True,
-                           "gaps": [], "manifest": {"support": stream.support.to_dict()}})
+                           "gaps": [], "manifest": {"support": stream.support.to_dict(),
+                                                    "source": stream.source.to_dict()}})
 
     # Legacy trajectory reports have no field support to reslice. The caller may
     # assign their object identity when importing, while the original file hash
@@ -892,7 +917,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
     if not tex_res.complete:
         base["warnings"].append("Analysis source is incomplete; derived results may cover only recorded samples.")
     if op == "track":
-        return _json_safe(base)
+        return _finish_job_payload(base)
 
     if op == "lattice":
         from .lattice import analyze_lattice
@@ -918,7 +943,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
                                       "displacement_m": b.displacement_m, "distance_m": b.distance_m,
                                       "image_shift": b.image_shift} for row in lat.neighbors for b in row],
                            "neighbors": [[b.target_id for b in row] for row in lat.neighbors]}
-        return _json_safe(base)
+        return _finish_job_payload(base)
 
     if op == "collective":
         from .collective import CollectiveSpectrumConfig, analyze_collective_modes, decompose_population_motion
@@ -945,7 +970,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
                 summary["peak"] = {"track_ids": peak.track_ids, "amplitudes": peak.amplitudes,
                                    "phases_rad": peak.phases_rad, "phasors": peak.phasors}
         base["summary"] = summary
-        return _json_safe(base)
+        return _finish_job_payload(base)
 
     if op == "waveguide":
         from .transport import analyze_skyrmion_hall_angle_v1, project_trajectory_to_waveguide
@@ -980,7 +1005,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
                 raise ValueError("Select measured protocol sources or explicit measurements, not both")
             summary.update(measured)
         base["summary"] = summary
-        return _json_safe(base)
+        return _finish_job_payload(base)
 
     if op == "classify_modes":
         classification = _classify_modes(params, tex_res, phasor, cache_key)
@@ -996,7 +1021,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
             mode_params["driven_response"] = {"frequencies_hz": params["frequencies_hz"],
                                                "susceptibility_tensor": params["susceptibility_tensor"]}
         base["summary"].update(_driven_mode_analysis(mode_params, classification, phasor))
-        return _json_safe(base)
+        return _finish_job_payload(base)
 
     if op in ("thiele_fit", "bicoherence_3ms"):
         if op == "bicoherence_3ms" and params.get("driven_frc") is not None:
@@ -1006,7 +1031,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
         if op == "bicoherence_3ms" and params.get("compute_bicoherence") is False and params.get("hilbert") is None:
             if params.get("driven_frc") is None:
                 raise ValueError("Select at least one of bicoherence, hilbert or driven_frc")
-            return _json_safe(base)
+            return _finish_job_payload(base)
         tid, track = _selected_track(tex_res, params)
         if any(s.time_s is None or s.unwrapped_m is None for s in track):
             raise ValueError("ERR_CODE:incomplete_track: physical positions and times required")
@@ -1112,7 +1137,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
                 base["summary"]["hilbert"] = hilbert_result
             if params.get("compute_bicoherence") is False:
                 base["summary"]["selected_track_id"] = tid
-                return _json_safe(base)
+                return _finish_job_payload(base)
             mode_map = params.get("mode_m_by_frequency_hz")
             if mode_map is not None:
                 mode_map = {float(k): int(v) for k, v in mode_map.items()}
@@ -1145,7 +1170,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
                     "angular_momentum_conserved": c.angular_momentum_conserved, "channel_kind": c.channel_kind,
                     "confirmed_3ms": c.confirmed_3ms} for c in bic.detected_channels], "warnings": bic_warnings}
         base["summary"]["selected_track_id"] = tid
-        return _json_safe(base)
+        return _finish_job_payload(base)
     raise AssertionError(f"Unhandled operation {op}")
 
 
