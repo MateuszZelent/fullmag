@@ -19,6 +19,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from export_magnetic_texture_project import monitor_declarations
+from verify_magnetic_texture_session import release_prepared_run
 
 LIVE = "/sessions/current/analysis/textures"
 
@@ -45,7 +46,15 @@ class SessionAPI:
                 return json.load(response)
         except (HTTPError, URLError) as exc:
             detail = exc.read(2048).decode(errors="replace") if isinstance(exc, HTTPError) else str(exc)
-            raise RuntimeError(f"{method} {path}: {detail}") from exc
+            error = RuntimeError(f"{method} {path}: {detail}")
+            if isinstance(exc, HTTPError):
+                try:
+                    payload = json.loads(detail)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict):
+                    error.api_code = payload.get("code")
+            raise error from exc
 
     def identity(self):
         session = self.request("/sessions/current/status")["session"]
@@ -104,7 +113,8 @@ def validate_frame(frame: dict, monitor: dict, session: dict, previous: dict | N
         raise ValueError(f"Unexpected solver execution {execution}")
 
 
-def capture(api, source: bytes, monitors: list[dict], timeout: float, min_frames: int) -> dict:
+def capture(api, source: bytes, monitors: list[dict], timeout: float, min_frames: int,
+            *, script_path: Path) -> dict:
     if b".wait_for_solve(True)" not in source:
         raise ValueError("The selected script must explicitly hold the solve")
     session = api.identity()
@@ -113,7 +123,8 @@ def capture(api, source: bytes, monitors: list[dict], timeout: float, min_frames
     if (stored.get("source_sha256") != hashlib.sha256(source).hexdigest()
             or stored.get("source", "").encode() != source):
         raise ValueError("Selected script is not the active held model")
-    if api.request("/sessions/current/simulation/solver/status").get("is_busy"):
+    held = api.request("/sessions/current/simulation/solver/status")
+    if held.get("is_busy") or not held.get("run_id"):
         raise ValueError("Refusing to start a second solve")
     summary = api.request(LIVE)
     # LiveStatus owns the scientific epoch. Monitor ownership uses a separate numeric fence.
@@ -140,11 +151,10 @@ def capture(api, source: bytes, monitors: list[dict], timeout: float, min_frames
                 raise ValueError("Subscription ownership changed")
             subscriptions.append(sub)
             evidence[monitor["object_id"]] = dict(session=session, monitor=monitor, frames=[], observations=[])
-        command = api.request("/sessions/current/simulation/commands", "POST", {
-            "client_intent_id": "magnetic-array-" + uuid4().hex, "kind": "solve",
-            "requested_at_unix_ms": int(time.time() * 1000),
-            "reason": "magnetic_array_verification", "target": {"kind": "study"},
-        })
+        command = release_prepared_run(
+            api.request, api.identity, session, held["run_id"], script_path,
+            stored["source_sha256"], deadline,
+        )
         if not command.get("accepted"):
             raise RuntimeError(f"Solve was rejected {command}")
         while True:
@@ -215,7 +225,8 @@ def main():
     paths = {m["object_id"]: args.evidence_dir / (m["object_id"] + ".live.json") for m in monitors}
     if any(p.exists() for p in paths.values()):
         parser.error("Evidence files already exist; select a new directory")
-    records = capture(SessionAPI(args.port), source, monitors, args.timeout, args.min_frames)
+    records = capture(SessionAPI(args.port), source, monitors, args.timeout, args.min_frames,
+                      script_path=args.start_held_run)
     for object_id, record in records.items():
         with paths[object_id].open("x", encoding="utf-8") as handle:
             json.dump(record, handle, indent=2, allow_nan=False)

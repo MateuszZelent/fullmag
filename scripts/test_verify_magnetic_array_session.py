@@ -5,6 +5,8 @@ import hashlib
 from pathlib import Path
 import sys
 import unittest
+import tempfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/analysis"))
@@ -35,7 +37,7 @@ class FakeAPI:
         if path == "/sessions/current/simulation/solver/status":
             if self.started:
                 self.polls += 1
-            return dict(is_busy=self.started and self.polls < 2, run_id="run")
+            return dict(is_busy=self.started and self.polls < 2, run_id="run", can_accept_commands=True)
         if path == probe.LIVE:
             return dict(session_id="test", session_epoch=3, subscriptions=[], monitors=[
                 dict(monitor_id=m["monitor_id"], latest_sequence=self.polls - 1,
@@ -67,6 +69,39 @@ class ArrayProbeTests(unittest.TestCase):
     def setUp(self):
         self.source = prepare.render("vortex_array_multimagnet_control", Path("/opt/fullmag/script-output/results")).encode()
         self.monitors = probe.declared_monitors(self.source)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.script = Path(directory.name) / "array.py"
+        self.script.write_bytes(self.source)
+
+    def test_existing_output_prevents_compute_and_releases_subscriptions(self):
+        api = FakeAPI(self.source, self.monitors)
+        self.script.with_suffix(".zarr").mkdir()
+        with self.assertRaisesRegex(ValueError, "changed before Compute"):
+            probe.capture(api, self.source, self.monitors, 5, 2, script_path=self.script)
+        self.assertFalse(api.started)
+        self.assertEqual(len([m for m, _ in api.calls if m == "DELETE"]), len(self.monitors))
+
+    def test_retry_after_confirmed_pending_reuses_intent_and_keeps_subscriptions(self):
+        api = FakeAPI(self.source, self.monitors)
+        request = api.request
+        intents = []
+
+        def observed(path, method="GET", body=None):
+            if path.endswith("/simulation/commands"):
+                intents.append(body["client_intent_id"])
+                if len(intents) == 1:
+                    error = RuntimeError("Not dispatched")
+                    error.api_code = "accepted_preparation_pending"
+                    raise error from probe.HTTPError("http://localhost", 503, "Pending", {}, None)
+            return request(path, method, body)
+
+        api.request = observed
+        with patch("time.sleep"):
+            probe.capture(api, self.source, self.monitors, 5, 2, script_path=self.script)
+        self.assertEqual(len(intents), 2)
+        self.assertEqual(intents[0], intents[1])
+        self.assertEqual(api.calls.count(("POST", probe.LIVE + "/subscriptions")), len(self.monitors))
 
     def test_evidence_names_stay_under_the_selected_directory(self):
         object_id = self.monitors[0]["object_id"].encode()
@@ -75,7 +110,7 @@ class ArrayProbeTests(unittest.TestCase):
 
     def test_all_subscriptions_precede_one_solve(self):
         api = FakeAPI(self.source, self.monitors)
-        evidence = probe.capture(api, self.source, self.monitors, 5, 2)
+        evidence = probe.capture(api, self.source, self.monitors, 5, 2, script_path=self.script)
         self.assertEqual(len(evidence), 4)
         self.assertTrue(all(len(item["frames"]) == 2 for item in evidence.values()))
         posts = [i for i, (method, path) in enumerate(api.calls)
@@ -89,14 +124,14 @@ class ArrayProbeTests(unittest.TestCase):
     def test_failure_releases_only_owned_subscriptions(self):
         api = FakeAPI(self.source, self.monitors, bad_frame=True)
         with self.assertRaisesRegex(ValueError, "another session or object"):
-            probe.capture(api, self.source, self.monitors, 5, 2)
+            probe.capture(api, self.source, self.monitors, 5, 2, script_path=self.script)
         self.assertEqual(sum(method == "DELETE" for method, _ in api.calls), 4)
 
     def test_script_identity_and_result_root(self):
         self.assertIn(b"/opt/fullmag/script-output/results/vortex_array_multimagnet_control.zarr", self.source)
         api = FakeAPI(self.source, self.monitors)
         with self.assertRaisesRegex(ValueError, "not the active held model"):
-            probe.capture(api, self.source + b"\\n", self.monitors, 5, 2)
+            probe.capture(api, self.source + b"\\n", self.monitors, 5, 2, script_path=self.script)
         self.assertFalse(api.started)
 
 
