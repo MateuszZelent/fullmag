@@ -50,6 +50,8 @@ struct Header {
     step: u64,
     time_s: f64,
     binary_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script_slot: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,7 +88,7 @@ pub struct StepRecovery {
     source: Option<CheckpointSource>,
     restored: Arc<OnceLock<ResumeProvenance>>,
     cadence: Arc<CheckpointCadence>,
-    script_outputs: bool,
+    next_script_slot: Option<Arc<Mutex<usize>>>,
 }
 
 #[derive(Debug)]
@@ -240,7 +242,7 @@ fn verified_slot(
     let header: Header = serde_json::from_slice(&bytes).map_err(error)?;
     validate_clock(header.step, header.time_s)?;
     if header.owner != *owner
-        || header.step % 2 != slot as u64
+        || header.script_slot.unwrap_or((header.step % 2) as usize) != slot
         || header.build_sha256 != build_hash()
     {
         return Err(error("checkpoint identity, generation or build changed"));
@@ -368,7 +370,7 @@ impl StepRecovery {
             max_bytes: storage_bytes / 3,
             source,
             restored: Arc::default(),
-            script_outputs: false,
+            next_script_slot: None,
             cadence: CheckpointCadence::new(MIN_CHECKPOINT_INTERVAL),
         })
     }
@@ -382,12 +384,12 @@ impl StepRecovery {
     /// Only a standalone script owns a replayable output prefix. Worker
     /// attempts keep their own output and recovery policies.
     pub fn with_script_outputs(mut self) -> Self {
-        self.script_outputs = true;
+        self.next_script_slot = Some(Arc::new(Mutex::new(1)));
         self
     }
 
     pub(crate) fn script_outputs(&self) -> bool {
-        self.script_outputs
+        self.next_script_slot.is_some()
     }
 
     #[cfg(feature = "fem-native")]
@@ -452,7 +454,17 @@ impl StepRecovery {
         binary: &[u8],
     ) -> Result<(), RunError> {
         validate_clock(step, time_s)?;
-        let destination = checked_slot(&self.directory, SLOTS[(step % 2) as usize])?;
+        // Two minute-spaced saves can have the same step parity. Alternate
+        // script generations only after publication. Keep the worker format.
+        let next = self
+            .next_script_slot
+            .as_ref()
+            .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner));
+        let script_slot = next.as_deref().copied();
+        let destination = checked_slot(
+            &self.directory,
+            SLOTS[script_slot.unwrap_or((step % 2) as usize)],
+        )?;
         let header = serde_json::to_vec(&Header {
             owner: self.owner.clone(),
             execution_sha256: self.execution_sha256.clone(),
@@ -460,6 +472,7 @@ impl StepRecovery {
             step,
             time_s,
             binary_bytes: binary.len() as u64,
+            script_slot,
         })
         .map_err(error)?;
         if header.len() > HEADER_LIMIT {
@@ -491,6 +504,9 @@ impl StepRecovery {
         File::open(&self.directory)
             .and_then(|f| f.sync_all())
             .map_err(error)?;
+        if let Some(mut slot) = next {
+            *slot ^= 1;
+        }
         self.cadence.restart();
         Ok(())
     }
@@ -558,7 +574,7 @@ impl StepRecovery {
             checkpoint_sha256: record.sha256.clone(),
             step: record.header.step,
             time_s: record.header.time_s,
-            earlier_samples_included: self.script_outputs,
+            earlier_samples_included: self.script_outputs(),
         });
         Ok(Some((
             record.header.step,
@@ -583,7 +599,7 @@ impl StepRecovery {
             max_bytes: 256 * 1024 * 1024,
             source: None,
             restored: Arc::default(),
-            script_outputs: false,
+            next_script_slot: None,
             cadence: CheckpointCadence::new(Duration::ZERO),
         }
     }

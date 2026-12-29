@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn sparse_script_saves_keep_the_previous_generation_at_equal_step_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = StepRecovery::for_test(dir.path()).with_script_outputs();
+    writer.save(1, 1e-13, &[1_u64]).unwrap();
+    writer.clone().save(701, 7.01e-11, &[2_u64]).unwrap();
+    writer.save(905, 9.05e-11, &[3_u64]).unwrap();
+    let pinned = writer.resume_for_test();
+    assert_eq!(pinned.restore::<Vec<u64>>().unwrap().unwrap().0, 905);
+    fs::write(dir.path().join(SLOTS[1]), b"torn").unwrap();
+    assert!(pinned.restore::<Vec<u64>>().is_err());
+    let previous = writer.resume_for_test();
+    assert_eq!(previous.restore::<Vec<u64>>().unwrap().unwrap().0, 701);
+    assert!(
+        previous
+            .resume_provenance()
+            .unwrap()
+            .unwrap()
+            .earlier_samples_included
+    );
+}
+
+#[test]
 fn partial_latest_generation_falls_back_but_pinned_resume_never_switches() {
     let dir = tempfile::tempdir().unwrap();
     let writer = StepRecovery::for_test(dir.path());
