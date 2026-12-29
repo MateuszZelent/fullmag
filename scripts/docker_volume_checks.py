@@ -987,12 +987,18 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     texture_files = tuple(sorted(str(f.relative_to(selected / 'apps/control-room'))
                                  for f in module.rglob('*') if f.suffix in ('.tsx', '.ts', '.json')))
     texture_files += ('src/kernel/resources/textureResources.ts', 'src/kernel/resources/textureResources.test.ts',
+                      'src/kernel/realtime/RealtimeInvalidationBridge.ts', 'src/kernel/realtime/RealtimeInvalidationBridge.test.ts',
                       'src/kernel/api/ControlRoomApi.ts', 'src/kernel/api/apiTypes.ts',
-                      'src/shared/domain/analysis/textureOverlay.ts')
+                      'src/shared/domain/analysis/textureOverlay.ts', 'src/kernel/resources/useSessionStatus.ts',
+                      'src/modules/start/sections/AnalyzeSection.usePreview.ts',
+                      'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx')
     texture_commands = (*FRONTEND_COMMANDS[:2],
         ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
                     'src/modules/analysis-magnetic-textures', 'src/kernel/resources/textureResources.test.ts',
-                    'src/shared/domain/analysis/textureOverlay', '--pool=threads', '--maxWorkers=1')),
+                    'src/kernel/realtime/RealtimeInvalidationBridge.test.ts',
+                    'src/shared/domain/analysis/textureOverlay', 'src/kernel/resources/useSessionStatus',
+                    'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx',
+                    '--pool=threads', '--maxWorkers=1')),
         ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint',
                     *(name for name in texture_files if not name.endswith('.json')), '--max-warnings=0')))
     if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):

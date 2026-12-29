@@ -390,8 +390,21 @@ async function runMagneticTexturesBrowserQa(page, session) {
   let capturedBytes = 0;
   const oldTabs = await page.locator('[data-tab-kind="analyze"]').evaluateAll(tabs => tabs.map(t=>t.dataset.analyzeTabId));
   const newTab = page.getByRole("button", {name:"New Analyze Studio tab"});
-  if (await newTab.isVisible()) await newTab.click();
-  else await page.keyboard.press("Control+Shift+A");
+  if (await newTab.isVisible()) {
+    await newTab.click({timeout});
+  } else {
+    // The launcher shortcut is scoped to Home. On the first visit there
+    // are no analysis tabs and the tab-strip plus button is not mounted.
+    await page.getByRole("tab", {name:"Home", exact:true}).click({timeout});
+    const home = page.locator('.fm-home-overlay[data-state="home-overlay"]');
+    await home.waitFor({state:"visible", timeout});
+    const empty = home.locator('[data-start-open-analyze-empty="true"]');
+    if (!await empty.isVisible()) {
+      await home.locator('[data-command-id="start.analyze"]').first().click({timeout});
+    }
+    await empty.click({timeout});
+    await home.waitFor({state:"hidden", timeout});
+  }
   await page.waitForFunction(old => [...document.querySelectorAll('[data-tab-kind="analyze"]')]
     .some(t=>!old.includes(t.dataset.analyzeTabId)), oldTabs, {timeout});
   const tabId = await page.locator('[data-tab-kind="analyze"]').evaluateAll(
@@ -399,11 +412,29 @@ async function runMagneticTexturesBrowserQa(page, session) {
   if (!tabId) throw new Error("Could not identify the new Analyze Studio tab.");
   const analyzeTab = page.locator('[data-tab-kind="analyze"][data-analyze-tab-id="' + await page.evaluate(v=>CSS.escape(v),tabId) + '"]');
   const summary = page.getByTestId("magtex-measurement-summary");
+  const textureRequests = [];
+  const recordResponse = response => {
+    const path = new URL(response.url()).pathname;
+    if (path.includes("/analysis/textures/") || path.endsWith("/analysis/textures")) {
+      textureRequests.push(response.request().method() + " " + path + " " + response.status());
+      if (textureRequests.length > 12) textureRequests.shift();
+    }
+  };
+  page.on("response",recordResponse);
   const waitForTracks = async (needsResult) => {
     await page.waitForFunction(({needsResult}) => {
       const el = document.querySelector('[data-testid="magtex-measurement-summary"]');
       return Number(el?.dataset.trackCount ?? 0) > 0 && (!needsResult || Boolean(el?.dataset.resultId));
-    }, {needsResult}, {timeout});
+    }, {needsResult}, {timeout}).catch(async cause => {
+      const probe = await page.evaluate(() => ({
+        summary:document.querySelector('[data-testid="magtex-measurement-summary"]')?.textContent,
+        message:document.querySelector('[data-testid="magtex-status-banner"]')?.textContent?.slice(0,320),
+        monitor:document.querySelector('section[aria-label="Texture source and analysis"] label select option:checked')?.textContent,
+        source:document.querySelector('section[aria-label="Texture source and analysis"] p')?.textContent?.slice(0,150),
+      }));
+      throw new Error("Missing " + (needsResult ? "replay" : "live") + " tracks " +
+        JSON.stringify({probe,requests:textureRequests}), {cause});
+    });
     return {count:Number(await summary.getAttribute("data-track-count")), resultId:await summary.getAttribute("data-result-id")};
   };
   const capture = async (locator, label) => {
@@ -433,6 +464,10 @@ async function runMagneticTexturesBrowserQa(page, session) {
     await page.keyboard.press("Control+Shift+T");
     await page.waitForFunction(value => document.documentElement.dataset.theme === value, theme, {timeout:5000});
   };
+  // Choosing the live source activates the session's workspace. The
+  // independent Analyze tab in the tab strip keeps its previous source.
+  const sceneTab = page.locator('[data-viewport-tab-id="viewport-3d"]');
+  const studioTab = page.locator('[data-viewport-tab-id="analysis-plots"]');
   let subscriptionStarted = false;
   try {
     await page.locator('[data-rail-item="analysis.magnetic-textures"]').click({timeout});
@@ -458,7 +493,7 @@ async function runMagneticTexturesBrowserQa(page, session) {
     if (jobRequests !== 0) throw new Error("Live monitoring unexpectedly submitted an analysis job.");
     const chart = page.getByTestId("magtex-core-chart").locator("canvas").first();
     const liveChart = await capture(chart, "live 2D texture chart");
-    await selectSessionTab(page, session);
+    await sceneTab.click({timeout});
     const liveCanvas = await assertCanvas(page, "magnetic live viewport");
     const liveViewport = await capture(page.locator(".fm-viewport-3d canvas").first(), "live 3D viewport");
     // Observe the actual canvas context across workspace navigation and domain changes.
@@ -471,12 +506,12 @@ async function runMagneticTexturesBrowserQa(page, session) {
       canvas.addEventListener("webglcontextlost", state.onLost);
       return state;
     });
-    await analyzeTab.click({timeout});
+    await studioTab.click({timeout});
     await page.getByTestId("magnetic-textures-workspace").waitFor({state:"visible",timeout});
     await page.getByText("Open a trajectory",{exact:true}).click();
     await page.getByLabel("Trajectory path",{exact:true}).fill(sourcePath);
     await page.getByRole("button",{name:"Open trajectory",exact:true}).click();
-    await page.getByLabel("Object ID",{exact:true}).fill("");
+    await page.getByLabel("Object ID",{exact:true}).fill(objectId);
     await page.getByRole("button",{name:"Load tracks",exact:true}).click({timeout});
     const replay = await waitForTracks(true);
     const replayChart = await capture(page.getByTestId("magtex-core-chart").locator("canvas").first(), "replay 2D texture chart");
@@ -557,30 +592,45 @@ async function runMagneticTexturesBrowserQa(page, session) {
             await summary.getAttribute("data-result-id") !== replay.resultId) {
           throw new Error("The measured replay was not visible and unchanged at " + width + "x" + height + " " + theme);
         }
-        layouts.push({viewport_width:width,viewport_height:height,...geometry});
+        const screenshot = await capture(workspace, "measured replay at " + width + "x" + height + " " + theme);
+        layouts.push({viewport_width:width,viewport_height:height,...geometry,screenshot});
       }
     }
     const coreTab = page.getByTestId("magtex-domain-tab-core");
     const latticeTab = page.getByTestId("magtex-domain-tab-lattice");
     let switches = 0;
-    for (let i=0; i<30; i++) {
-      const tab = i % 2 === 0 ? latticeTab : coreTab;
-      if (i % 2 === 0) { await tab.focus(); await page.keyboard.press("Enter"); }
-      else await tab.click({timeout});
-      if (await tab.getAttribute("aria-selected") !== "true") throw new Error("Domain switch did not activate.");
-      switches++;
-    }
+    const memorySamples = [];
+    const metrics = await page.context().newCDPSession(page);
+    try {
+      await metrics.send("Performance.enable");
+      for (let i=0; i<30; i++) {
+        const tab = i % 2 === 0 ? latticeTab : coreTab;
+        if (i % 2 === 0) { await tab.focus(); await page.keyboard.press("Enter"); }
+        else await tab.click({timeout});
+        if (await tab.getAttribute("aria-selected") !== "true") throw new Error("Domain switch did not activate.");
+        switches++;
+        if (switches % 6 === 0) {
+          // Sample the same domain after paint and garbage collection.
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          await metrics.send("HeapProfiler.collectGarbage");
+          const {metrics:values} = await metrics.send("Performance.getMetrics");
+          const sample = Object.fromEntries(values.filter(v => ["JSHeapUsedSize","Nodes","Documents"].includes(v.name))
+            .map(({name,value}) => [name,value]));
+          memorySamples.push({switches,...sample});
+        }
+      }
+    } finally { await metrics.detach(); }
     if (jobRequests !== replayJobs || await summary.getAttribute("data-result-id") !== replay.resultId) {
       throw new Error("Domain navigation changed the result or submitted another analysis job.");
     }
-    await selectSessionTab(page,session);
+    await sceneTab.click({timeout});
     const canvasAfter = await assertCanvas(page,"magnetic viewport after domain switches");
     const webgl = await probe.evaluate(state => ({
       context_loss_events:state.losses,old_context_lost:state.context.isContextLost(),
       same_canvas:state.canvas === document.querySelector(".fm-viewport-3d canvas"),
     }));
     if (webgl.context_loss_events || webgl.old_context_lost) throw new Error("WebGL context was lost during navigation.");
-    await analyzeTab.click({timeout});
+    await studioTab.click({timeout});
     await page.getByTestId("magnetic-textures-workspace").waitFor({state:"visible",timeout});
     const resumed = await startMeasured();
     await stop.click({timeout});
@@ -594,11 +644,13 @@ async function runMagneticTexturesBrowserQa(page, session) {
     return {object_id:objectId,source_path:sourcePath,live_core_count:live.count,replay_core_count:replay.count,
       result_id:replay.resultId,run_id:solutionBefore.run_id,returned_live_core_count:resumed.count,session_unchanged:unchanged,
       live_canvas:liveCanvas,live_chart:liveChart,live_viewport:liveViewport,replay_chart:replayChart,
-      interactions,layouts,domain_switches:switches,additional_analysis_jobs:jobRequests - replayJobs,
+      interactions,layouts,domain_switches:switches,memory_samples:memorySamples,additional_analysis_jobs:jobRequests - replayJobs,
+      auto_device_login:"disabled_for_local_qa",
       webgl_after:canvasAfter,webgl_continuity:webgl,
       ...(webgl.same_canvas ? {} : {webgl_continuity_note:"Canvas was replaced; continuous identity could not be verified."})};
   } finally {
     page.off("request", observeJob);
+    page.off("response", recordResponse);
     if (probe) {
       await probe.evaluate(state => state.canvas.removeEventListener("webglcontextlost",state.onLost)).catch(()=>{});
       await probe.dispose().catch(()=>{});
@@ -606,12 +658,13 @@ async function runMagneticTexturesBrowserQa(page, session) {
     if (originalViewport) await page.setViewportSize(originalViewport).catch(()=>{});
     if (["light","dark"].includes(originalTheme)) await setTheme(originalTheme).catch(()=>{});
     if (subscriptionStarted) {
-      await analyzeTab.click({timeout}).catch(()=>undefined);
+      await studioTab.click({timeout:3000}).catch(()=>undefined);
       await page.getByRole("button",{name:"Stop live",exact:true}).click({timeout}).catch(()=>undefined);
     }
     const close = analyzeTab.locator("..").getByRole("button",{name:/Close Analyze tab/});
     await close.click({timeout}).catch(()=>undefined);
     await selectSessionTab(page,session).catch(()=>undefined);
+    await sceneTab.click({timeout:3000}).catch(()=>undefined);
   }
 }
 
@@ -2500,7 +2553,18 @@ const main = async () => {
         const request = route.request();
         const url = new URL(request.url());
         const method = request.method();
+        // This isolated browser must never re-use credentials from the host.
+        // Opt out of automatic device sign-in only. Manual logins remain blocked.
+        if (url.origin === loopbackProxy.origin && method === "POST" && url.pathname === "/v2/platform/microlab/session") {
+          const body = request.postDataJSON();
+          if (body?.device_login === true && Object.keys(body).length === 1) return route.fulfill({status:204});
+        }
+        // The regular workspace saves its thumbnail, records local diagnostics
+        // and statically parses the open script. None of these schedules a solve.
         const allowed = ["GET","HEAD","OPTIONS"].includes(method) ||
+          (method === "PUT" && url.pathname === "/v2/sessions/current/thumbnail") ||
+          (method === "POST" && url.pathname === "/v2/sessions/current/diagnostics/session-errors") ||
+          (method === "POST" && url.pathname === "/v2/sessions/current/model/script/analyze") ||
           (method === "PATCH" && url.pathname === "/v2/sessions/current/visualization/state") ||
           (method === "POST" && url.pathname === "/v2/sessions/current/visualization/client-acks") ||
           (method === "POST" && url.pathname === "/v2/sessions/current/analysis/textures/subscriptions") ||

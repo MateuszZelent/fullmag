@@ -1376,11 +1376,41 @@ def _check_magnetic_observation(payload, object_id, source_path):
                    for k in ("live_core_count", "replay_core_count", "returned_live_core_count"))):
         raise BuildControlError("Magnetic Textures QA did not identify live and replay samples for the selected source")
     _validate_canvas_result(obs.get("live_canvas"), "magnetic texture viewport")
-    for slot in ("live_chart", "live_viewport", "replay_chart"):
-        shot = obs.get(slot)
+    _validate_canvas_result(obs.get("webgl_after"), "magnetic texture viewport after navigation")
+    continuity = obs.get("webgl_continuity")
+    if (not isinstance(continuity, dict) or continuity.get("old_context_lost") is not False
+            or continuity.get("context_loss_events") != 0
+            or obs.get("domain_switches") != 30 or obs.get("additional_analysis_jobs") != 0):
+        raise BuildControlError("Texture navigation lost WebGL, repeated analysis or missed a switch")
+
+    def check_image(shot, slot):
         if not isinstance(shot, dict):
             raise BuildControlError(f"Missing magnetic texture image {slot}")
         _validate_canvas_screenshot({**shot, "state": "captured"})
+        if hashlib.sha256(base64.b64decode(shot["png_base64"], validate=True)).hexdigest() != shot.get("sha256"):
+            raise BuildControlError(f"Magnetic texture image checksum differs for {slot}")
+
+    for slot in ("live_chart", "live_viewport", "replay_chart"):
+        check_image(obs.get(slot), slot)
+    layouts = obs.get("layouts")
+    required = {(w, h, theme) for w, h in ((1440, 900), (1280, 800), (900, 800)) for theme in ("light", "dark")}
+    if not isinstance(layouts, list) or len(layouts) != len(required):
+        raise BuildControlError("Missing magnetic texture viewport or theme")
+    for item in layouts:
+        if (not isinstance(item, dict) or type(item.get("viewport_width")) is not int
+                or type(item.get("viewport_height")) is not int or not isinstance(item.get("theme"), str)):
+            raise BuildControlError("Malformed magnetic texture layout")
+        key = (item["viewport_width"], item["viewport_height"], item["theme"])
+        if key not in required:
+            raise BuildControlError("Duplicate or unknown magnetic texture layout")
+        required.remove(key)
+        check_image(item.get("screenshot"), key)
+    if obs["replay_core_count"] >= 2:
+        interactions = obs.get("interactions")
+        if not isinstance(interactions, dict) or any(
+                not isinstance(interactions.get(k), dict) or interactions[k].get("state") != "passed"
+                for k in ("track_selection", "time_selection")):
+            raise BuildControlError("Multi-core replay requires verified track and time selection")
 
 
 

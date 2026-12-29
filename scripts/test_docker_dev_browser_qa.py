@@ -669,14 +669,25 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
                     byte_length=len(png), png_base64=base64.b64encode(png).decode())
         canvas = dict(rect=dict(width=10, height=10), width=10, height=10,
                       drawing_buffer_width=10, drawing_buffer_height=10, context_lost=False, context_type="webgl2")
+        shot["sha256"] = hashlib.sha256(png).hexdigest()
+        layouts = [dict(viewport_width=w, viewport_height=h, theme=theme, screenshot=shot)
+                   for w, h in ((1440, 900), (1280, 800), (900, 800)) for theme in ("light", "dark")]
         observation = dict(object_id="nanotrack", source_path=zarr, result_id="r",
                            live_chart=shot, live_viewport=shot, replay_chart=shot, live_canvas=canvas,
+                           webgl_after=canvas, layouts=layouts, domain_switches=30, additional_analysis_jobs=0,
+                           interactions=dict(track_selection=dict(state="passed"), time_selection=dict(state="passed")),
+                           webgl_continuity=dict(old_context_lost=False, context_loss_events=0),
                            returned_live_core_count=2,
                            live_core_count=2, replay_core_count=2, session_unchanged=True)
         proof = {"magnetic_textures_observation": observation}
         qa._check_magnetic_observation(proof, "nanotrack", zarr)
         for key, invalid in (("returned_live_core_count", 0), ("live_core_count", 0), ("replay_core_count", True),
                              ("live_canvas", {}), ("live_viewport", {}), ("live_chart", None),
+                             ("replay_chart", {**shot, "sha256": "0" * 64}), ("layouts", layouts[:-1]),
+                             ("layouts", [layouts[0]] * 6), ("domain_switches", 29),
+                             ("interactions", {}), ("additional_analysis_jobs", 1),
+                             ("webgl_continuity", dict(old_context_lost=False, context_loss_events=1)),
+                             ("webgl_after", {**canvas, "context_lost": True}),
                              ("object_id", "other"), ("source_path", None),
                              ("session_unchanged", False), ("result_id", "")):
             with self.assertRaises(qa.BuildControlError):
