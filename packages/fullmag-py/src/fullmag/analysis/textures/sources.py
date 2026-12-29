@@ -1071,10 +1071,63 @@ def _stage_identity(name: str, node: Any, directory: Path) -> str:
 
 def _dataset_stage_identity(root: Any, path: Path, dataset_path: str) -> str | None:
     parts = dataset_path.strip("/").split("/")
-    if len(parts) >= 2 and parts[0] == "stages":
-        name = parts[1]
-        return _stage_identity(name, root[f"stages/{name}"], path / "stages" / name)
+    if "stages" in parts:
+        pos = parts.index("stages")
+        if len(parts) > pos + 1 and (pos == 0 or parts[pos - 1] == "main.zarr"):
+            key = "/".join(parts[:pos + 2])
+            return _stage_identity(parts[pos + 1], root[key], path / key)
     return attrs_to_dict(getattr(root, "attrs", {})).get("stage_id")
+
+
+def _accepted_stage_field(path: Path, stage_id: str | None, dataset: str | None) -> str | None:
+    """Select a complete physical stage inside a managed script output bundle."""
+    if not path.is_dir() or (path / "stages").is_dir():
+        return None
+    requested = (dataset or "fields/m").strip("/")
+    if ".." in requested.split("/"):
+        raise ValueError("Unsafe dataset selection")
+    runs = [p for p in path.glob("run-live-*") if p.is_dir()]
+    if runs:
+        if requested.startswith("run-live-"):
+            runs = [p for p in runs if p.name == requested.split("/")[0]]
+        if len(runs) != 1:
+            raise ValueError("Missing or ambiguous managed run. Select an exact run or dataset")
+        run = runs[0]
+    elif path.name.startswith("run-live-"):
+        run = path
+    elif (path / "main.zarr" / "stages").is_dir() and "-attempt-" in path.name:
+        run = path
+    else:
+        return None
+    attempts = [run] if run == path and (run / "main.zarr").is_dir() else run.glob("*-attempt-*")
+    matches = []
+    for attempt in attempts:
+        if run.is_symlink() or attempt.is_symlink():
+            raise ValueError("Linked run directories cannot identify a managed stage")
+        for manifest in (attempt / "main.zarr" / "stages").glob("*/manifest.json"):
+            manifest.resolve().relative_to(path.resolve())
+            meta = json.loads(manifest.read_bytes())
+            if stage_id is not None and meta.get("stage_id") != stage_id:
+                continue
+            prefix = manifest.parent.relative_to(path).as_posix()
+            if "stages" in requested.split("/"):
+                if not (requested.startswith(prefix + "/") or
+                        (requested.startswith("stages/") and
+                         requested.startswith("stages/" + manifest.parent.name + "/"))):
+                    continue
+                suffix = requested.split("/" + manifest.parent.name + "/", 1)[1]
+            else:
+                suffix = requested
+            field = manifest.parent / suffix
+            if not field.is_dir():
+                continue
+            field.resolve().relative_to(path.resolve())
+            if meta.get("complete") is not True:
+                raise ValueError(f"Incomplete managed stage {meta.get('stage_id')!r}")
+            matches.append(f"{prefix}/{suffix}")
+    if len(matches) != 1:
+        raise ValueError(f"Missing or ambiguous managed stage {stage_id!r}. Select an exact stage and attempt")
+    return matches[0]
 
 
 def _resolve_field_dataset(root: Any, path: Path, *, stage_id: str | None,
@@ -1197,7 +1250,9 @@ def open_texture_frames_from_zarr(
         if array_path is not None and dataset is not None and array_path.strip("/") != dataset.strip("/"):
             raise ValueError("The array path and dataset selection disagree")
         selected_dataset = array_path if array_path is not None else dataset
-        ds_path = _resolve_field_dataset(root, store_path, stage_id=stage_id, dataset=selected_dataset)
+        ds_path = _accepted_stage_field(store_path, stage_id, selected_dataset)
+        if ds_path is None:
+            ds_path = _resolve_field_dataset(root, store_path, stage_id=stage_id, dataset=selected_dataset)
 
         target = root[ds_path] if ds_path else root
         store_attrs = attrs_to_dict(getattr(root, "attrs", {}))
@@ -1263,7 +1318,7 @@ def open_texture_frames_from_zarr(
             )
         # A continuous store's root describes the most recently written stage.
         # It cannot establish the support of an individual stage's field.
-        native_attrs = array_attrs if ds_path.strip("/").startswith("stages/") else merged_attrs
+        native_attrs = array_attrs if "stages" in ds_path.split("/") else merged_attrs
         native_layout = _native_layout(native_attrs)
         native = None
         if native_layout is not None:
@@ -1353,7 +1408,8 @@ def open_texture_frames_from_zarr(
             content_hash=c_hash,
             stage_id=stage_id or _dataset_stage_identity(root, resolved_path, ds_path) or merged_attrs.get("stage_id"),
             dataset_id=ds_path or "root",
-            run_id=merged_attrs.get("run_id"),
+            run_id=next((x for x in (store_path.name, *ds_path.split("/"))
+                         if x.startswith("run-live-")), merged_attrs.get("run_id")),
             path=str(resolved_path),
             manifest_meta={**_source_manifest_meta(root, ds_path, layout=layout, shape=shape),
                            **({"fdm_support": dict(native.evidence)} if native else {})},
@@ -1462,7 +1518,7 @@ def open_texture_frames_from_hdf5(
         )
         # A continuous store's root describes the most recently written stage.
         # It cannot establish the support of an individual stage's field.
-        native_attrs = array_attrs if ds_path.strip("/").startswith("stages/") else merged_attrs
+        native_attrs = array_attrs if "stages" in ds_path.split("/") else merged_attrs
         native_layout = _native_layout(native_attrs)
         native = None
         if native_layout is not None:

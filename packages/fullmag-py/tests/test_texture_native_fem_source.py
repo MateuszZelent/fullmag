@@ -142,3 +142,16 @@ def test_native_fem_periodicity_requires_physical_vectors(tmp_path):
         open_texture_source(store, object_id="disk")
     with pytest.raises(ValueError, match="physical period vectors"):
         open_texture_source(store, object_id="disk", periodic_axes=(True, False))
+
+
+def test_managed_script_bundle_uses_mesh_inside_the_selected_attempt(tmp_path):
+    path = tmp_path / "model.zarr"
+    root = zarr.open_group(str(path), mode="w")
+    root.require_group("run-live-abc/drive-attempt-1")
+    store = path / "run-live-abc/drive-attempt-1/main.zarr"
+    write_store(tmp_path).rename(store)
+    (store / "stages/stage_0000_drive/manifest.json").write_text(
+        json.dumps({"stage_id": "drive", "complete": True}))
+    stream = open_texture_source(path, object_id="disk", stage_id="drive", slice_coordinate_m=0.5e-9)
+    assert stream.source.run_id == "run-live-abc"
+    assert [f.source_time_s for f in stream] == [0.0, 1e-12]

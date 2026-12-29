@@ -106,7 +106,7 @@ def read_waveguide_sections(source: Any, support: Any, guide: Any, settings: Map
         # Continuous stores have one physical grid per stage. For multilayer
         # FDM the saved row concatenates native layer grids, not the common
         # convolution grid. Resolve exactly the same owner used by tracking.
-        native_attrs = array_attrs if dataset and dataset.strip("/").startswith("stages/") else {**store_attrs, **array_attrs}
+        native_attrs = array_attrs if dataset and "stages" in dataset.split("/") else {**store_attrs, **array_attrs}
         native_layout = _native_layout(native_attrs)
         native = None
         if native_layout is not None:

@@ -19,7 +19,13 @@ from .support import build_fem_support_triangulation, cut_fem_p1_plane
 
 def _mesh_member(store: Path, dataset_path: str) -> dict[str, Any] | None:
     parts = dataset_path.strip("/").split("/")
-    member = f"stages/{parts[1]}/fem_mesh.json" if len(parts) >= 2 and parts[0] == "stages" else "fem_mesh.json"
+    if ".." in parts:
+        raise ValueError("Unsafe FEM mesh path")
+    member = "fem_mesh.json"
+    if "stages" in parts:
+        i = parts.index("stages")
+        if len(parts) > i + 1 and (i == 0 or parts[i - 1] == "main.zarr"):
+            member = "/".join([*parts[:i + 2], member])
     if store.is_dir():
         path = store / member
         if not path.is_file():
@@ -174,6 +180,7 @@ def open_native_fem_zarr(
     src = TextureSourceV1.create_standalone(
         source_kind=source_kind, label=store.name, content_hash=canonical_sha256(digest, mesh_hash),
         stage_id=stage_id, dataset_id=dataset_path, path=str(store),
+        run_id=next((x for x in (store.name, *dataset_path.split("/")) if x.startswith("run-live-")), None),
         manifest_meta={**manifest_meta, "discretization": "fem", "mesh_sha256": mesh_hash},
     )
     src = replace(src, source_id=deterministic_id("src", source_kind, str(store), dataset_path, stage_id, mesh_hash))

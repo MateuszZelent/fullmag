@@ -86,3 +86,35 @@ def test_legacy_physical_time_alias_requires_explicit_seconds():
         open_textures({**inline, "samples": bad})
     with pytest.raises(ValueError, match="explicit time_s"):
         import_skyrmion_v1_report({**payload, "samples": bad})
+
+
+def test_managed_root_resolves_only_one_exact_run_and_stage(tmp_path):
+    path = tmp_path / "model.zarr"
+    root = zarr.open_group(str(path), mode="w")
+    root.attrs.update(_attrs())
+
+    def stage(run, name):
+        key = f"{run}/{name}-attempt-1/main.zarr/stages/stage_0000_{name}"
+        root.create_dataset(key + "/fields/m", data=_field())
+        (path / key / "manifest.json").write_text(json.dumps({"stage_id": name, "complete": True}))
+        return key + "/fields/m"
+
+    key = stage("run-live-abc", "drive")
+    stream = open_texture_source(path, stage_id="drive")
+    assert stream.source.dataset_id == key
+    assert stream.source.run_id == "run-live-abc"
+    assert open_texture_source(path).source.stage_id == "drive"
+    stage("run-live-abc", "settle")
+    with pytest.raises(ValueError, match="ambiguous managed stage"):
+        open_texture_source(path)
+    with pytest.raises(ValueError, match="ambiguous managed stage"):
+        open_texture_source(path, stage_id="settle", dataset=key)
+    assert open_texture_source(path, stage_id="drive").source.dataset_id == key
+    stage("run-live-def", "drive")
+    with pytest.raises(ValueError, match="ambiguous managed run"):
+        open_texture_source(path, stage_id="drive")
+    assert open_texture_source(path, dataset=key).source.run_id == "run-live-abc"
+    (path / key).parents[1].joinpath("manifest.json").write_text(
+        json.dumps({"stage_id": "drive", "complete": False}))
+    with pytest.raises(ValueError, match="Incomplete managed stage"):
+        open_texture_source(path, dataset=key)
