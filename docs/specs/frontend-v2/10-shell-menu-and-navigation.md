@@ -154,7 +154,7 @@ Adres opisuje miejsce w interfejsie. Przykładowe adresy lokalnej instancji
 | `<id>~<slug>` | Dokładne ID sesji i etykieta z nazwy. Zmiana nazwy zachowuje cel. |
 | Widok środkowy | `3dview`, `2dview`, `live-charts`, `script` lub `analyze`. Bez wskazania widoku obowiązuje domyślny widok sesji. |
 | Zaznaczenie | `objects/<id>/…`, `airbox/…` lub `nodes/<id>`. Segmenty są kodowane osobno. Kolejne `selected` przechowują uporządkowany wybór wielu obiektów. |
-| Nawigacja | `context` wybiera kartę wstążki, `left` widoczną kartę Explorera, `tree` drzewo zaznaczenia, `run` przebieg, `rev` rewizję sceny dla identyfikatorów pozycyjnych. |
+| Nawigacja | `context` wybiera zwykłą kartę wstążki. `ribbonBaseFor` oznacza ręczny powrót z karty kontekstowej wskazanego modułu do zwykłej karty. `left` wybiera widoczną kartę Explorera, `tree` drzewo zaznaczenia, `run` przebieg, `rev` rewizję sceny dla identyfikatorów pozycyjnych. |
 | Inspector | `right` wybiera panel, `tab` zakładkę, a powtarzalne `section` i `closed` zmieniają domyślne rozwinięcie sekcji. `drawer`, `plugin` i `tool` dotyczą Analyze i Live Charts. |
 | Wykresy | `chart` i `pane` wybierają kartę i panel Live Charts. `chartTab`, `chartSection` oraz `chartClosed` opisują niezależny Inspector wykresu. W Analyze `surface` i `analysisSplit` działają w granicach możliwości wtyczki. |
 | Panele | `dock`, `collapsed` i `hide` ustawiają dolną kartę oraz widoczność paneli. `split`, `placement`, `focus` i `reversed` opisują podział środkowego widoku. |

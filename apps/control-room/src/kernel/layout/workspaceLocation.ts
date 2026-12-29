@@ -25,10 +25,11 @@ const PANELS = ["left", "right", "bottom"] as const;
 const OWNED = [
   "context", "left", "right", "tree", "rev", "run", "selected", "tab", "section", "closed", "dock",
   "split", "placement", "focus", "reversed", "hide", "collapsed", "drawer", "plugin", "tool",
-  "surface", "analysisSplit", "chart", "pane", "chartTab", "chartSection", "chartClosed",
+  "surface", "analysisSplit", "chart", "pane", "chartTab", "chartSection", "chartClosed", "ribbonBaseFor",
 ];
 
 export interface WorkspaceLocation {
+  readonly ribbonBaseFor: string | null;
   readonly panels: WorkspacePanels;
   readonly layout: LayoutState;
   readonly nodeId: string | null;
@@ -108,6 +109,7 @@ export function readWorkspaceLocation(pathname: string, search: string): Workspa
   return {
     nodeId,
     selected: nodeId ? ids("selected") : [],
+    ribbonBaseFor: id("ribbonBaseFor"),
     collapsed: params.get("collapsed") === "1",
     panels: primary === "analysis-plots" || primary === "live-charts" ? {
       drawer: id("drawer"), plugin: primary === "analysis-plots" ? id("plugin") : null, tool: id("tool"),
@@ -153,6 +155,7 @@ export function workspaceHref(base: string, location: WorkspaceLocation): string
     if (identifier(value) && value !== initial) params.append(key, value);
   };
   write("context", layout.activeModuleTab, DEFAULT_LAYOUT.activeModuleTab);
+  write("ribbonBaseFor", location.ribbonBaseFor);
   write("left", explorer.left, DEFAULT_EXPLORER.left);
   const suffix = nodePath(nodeId);
   if (suffix || explorer.left === "results") write("run", explorer.run);
@@ -203,6 +206,7 @@ export function workspaceHistoryKey(view?: WorkspaceLocation) {
   if (!view) return "";
   return JSON.stringify([
     view.layout.activeViewportMainModuleId, view.layout.viewportCompanion?.moduleId, view.layout.activeModuleTab,
+    view.ribbonBaseFor,
     view.nodeId, view.selected.length > 1 ? view.selected : [], view.explorer.left, view.explorer.run ?? null,
     view.panels.drawer, view.panels.plugin, view.panels.surface ?? "charts", view.panels.analysisSplit ?? "solo",
     view.panels.chart ?? "overview", view.panels.pane ?? "mag",

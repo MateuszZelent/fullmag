@@ -52,6 +52,15 @@ describe("Control Room addresses", () => {
     expect(readWorkspaceLocation(split.pathname, split.search)).toEqual(analysis);
   });
 
+  it("distinguishes the contextual analysis tab from an explicit return to Results", () => {
+    const path = "/session/S~x/analyze";
+    const query = "?context=results&ribbonBaseFor=analysis.resonance";
+    const regular = parseTabRoute(path, query);
+    if (regular.kind !== "session") throw new Error("Missing session route");
+    expect(tabRouteHref(regular, "")).toBe(path + query);
+    expect(tabRouteChangePushes(regular, parseTabRoute(path, "?context=results"), [])).toBe(true);
+  });
+
   it("never resolves an expired canonical session to its namesake", () => {
     const route = parseTabRoute("/session/A~disk/2dview", "");
     const context = { currentSessionName: "Disk", instances: [], localSessions: [{ name: "Disk", session_id: "B" }] };

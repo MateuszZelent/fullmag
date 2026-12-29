@@ -344,6 +344,7 @@ export function TabRouteSync() {
         workspace: {
           layout: layout.get(), nodeId: current.nodeId, selected: current.selectedObjectIds ?? [],
           explorer: state.explorer, inspector: state.inspector, panels: state.panels,
+          ribbonBaseFor: state.ribbonBaseFor,
           collapsed: !getBottomDockExpanded(),
         },
       };

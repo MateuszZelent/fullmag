@@ -23,7 +23,7 @@ const repeatableKeys = new Set(["section", "closed", "selected", "hide", "chartS
 const workspaceKeys = new Set([
   ...repeatableKeys, "context", "left", "right", "tab", "dock", "split", "placement", "focus",
   "reversed", "tree", "rev", "run", "collapsed", "drawer", "plugin", "tool",
-  "surface", "analysisSplit", "chart", "pane", "chartTab",
+  "surface", "analysisSplit", "chart", "pane", "chartTab", "ribbonBaseFor",
 ]);
 const fixtureRuntimePath = "/opt/fullmag/source/examples/interactive_study/fdm_cpu_three_relax_continue.py";
 const stageIds = ["relax-a", "relax-b", "relax-c"];

@@ -2470,7 +2470,7 @@ _WORKSPACE_REPEATABLE = {"section", "closed", "selected", "hide", "chartSection"
 _WORKSPACE_QUERY = _WORKSPACE_REPEATABLE | {
     "context", "left", "right", "tab", "dock", "split", "placement", "focus", "reversed",
     "tree", "rev", "run", "collapsed", "drawer", "plugin", "tool",
-    "surface", "analysisSplit", "chart", "pane", "chartTab",
+    "surface", "analysisSplit", "chart", "pane", "chartTab", "ribbonBaseFor",
 }
 
 

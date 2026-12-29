@@ -32,6 +32,7 @@ export interface InspectorNavigation {
 }
 
 interface NavigationTarget {
+  readonly ribbonBaseFor?: string | null;
   readonly panels?: WorkspacePanels;
   readonly selected?: readonly string[];
   readonly nodeId: string | null;
@@ -47,6 +48,7 @@ export interface ExplorerRestore extends ExplorerLocation {
 }
 
 interface NavigationSnapshot {
+  readonly ribbonBaseFor: string | null;
   readonly correctionId: number;
   readonly panels: WorkspacePanels;
   readonly restoreId: number;
@@ -66,6 +68,7 @@ function sameKeys(a: readonly string[], b: readonly string[]) {
 
 class WorkspaceNavigation {
   private state: NavigationSnapshot = {
+    ribbonBaseFor: null,
     correctionId: 0,
     restore: null, restoreId: 0, explorer: DEFAULT_EXPLORER, inspector: DEFAULT_INSPECTOR, panels: {},
   };
@@ -87,6 +90,7 @@ class WorkspaceNavigation {
     const id = ++this.sequence;
     this.update({
       restoreId: id,
+      ribbonBaseFor: target.ribbonBaseFor ?? null,
       panels: target.panels ?? {},
       explorer: target.explorer,
       inspector: target.inspector,
@@ -101,7 +105,12 @@ class WorkspaceNavigation {
 
   cancelRestore(id: number) {
     if (this.state.restore?.id !== id) return;
-    this.update({ restore: null, restoreId: 0, inspector: DEFAULT_INSPECTOR, panels: {} });
+    this.update({ restore: null, restoreId: 0, ribbonBaseFor: null, inspector: DEFAULT_INSPECTOR, panels: {} });
+  }
+
+  setRibbonBaseFor(moduleId: string | null, correction = false) {
+    if (this.state.ribbonBaseFor === moduleId) return;
+    this.update({ ribbonBaseFor: moduleId, correctionId: this.state.correctionId + Number(correction) });
   }
 
   publishExplorer(explorer: ExplorerLocation) {
