@@ -91,7 +91,9 @@ class MagneticLaneSmokePreparationTests(unittest.TestCase):
                 normal = MODULE.render(lane, root)
                 held = MODULE.render(lane, root, held=True)
                 self.assertNotIn(".wait_for_solve(True)", normal)
-                expected, dt_s = (80, 2e-15) if MODULE.LANES[lane][0] == "fem" else (40_000, 2e-16)
+                expected, dt_s = (1_600, 1e-16) if MODULE.LANES[lane][0] == "fem" else (40_000, 2e-16)
+                if MODULE.LANES[lane][0] == "fem":
+                    self.assertAlmostEqual(expected * dt_s, 160e-15, delta=1e-28)
                 expected_source = normal.replace("STEPS = 8\nSAMPLE_STEPS = 2",
                                                  f"STEPS = {expected}\nSAMPLE_STEPS = {expected // 4}")
                 expected_source = expected_source.replace("DT_S = 2e-15", f"DT_S = {dt_s!r}")

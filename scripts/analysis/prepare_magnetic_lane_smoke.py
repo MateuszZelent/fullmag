@@ -21,9 +21,9 @@ SLICE_Z_M = -1.5e-9
 
 
 def held_clock(engine: str) -> tuple[int, float]:
-    # The short CUDA case can finish before the first live IPC round trip.
-    # Retain five observations but keep the GPU busy long enough to verify them.
-    return (80, DT_S) if engine == "fem" else (40_000, 2e-16)
+    # Keep the five original observation times. Fast solvers can otherwise
+    # finish before the initial worker startup and live IPC round trip.
+    return (1_600, 1e-16) if engine == "fem" else (40_000, 2e-16)
 
 
 def render(lane: str, results_dir: Path, *, held: bool = False) -> str:
