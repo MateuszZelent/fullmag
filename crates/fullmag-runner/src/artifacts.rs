@@ -3470,21 +3470,13 @@ fn write_artifacts_with_modal_identity_and_thermal_state(
         )?;
     }
     write_table_autosave_artifacts(output_dir, problem, &executed.result.steps)?;
-    if let Some(trace) = streamed_trace {
-        write_solver_metadata(
-            output_dir,
-            plan,
-            execution_provenance.timestep_policy.as_ref(),
-            trace.step_count,
-            trace.attempt_count,
-        )?;
-    } else if should_write_solver_diagnostics(plan, execution_provenance.timestep_policy.as_ref()) {
-        write_solver_diagnostics_artifacts(
-            output_dir,
-            plan,
-            execution_provenance.timestep_policy.as_ref(),
-            accepted_steps,
-        )?;
+    if should_write_solver_diagnostics(plan, execution_provenance.timestep_policy.as_ref()) {
+        let policy = execution_provenance.timestep_policy.as_ref();
+        if let Some(trace) = streamed_trace {
+            write_solver_metadata(output_dir, plan, policy, trace.step_count, trace.attempt_count)?;
+        } else {
+            write_solver_diagnostics_artifacts(output_dir, plan, policy, accepted_steps)?;
+        }
     }
 
     let initial_time = if matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. }) {
