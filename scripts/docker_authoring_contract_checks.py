@@ -826,7 +826,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                 ('-p', 'fullmag-authoring', '--lib', 'texture_monitors_survive_scene_and_builder_overrides'),
                 ('-p', 'fullmag-ir', '--lib', 'texture_monitor'),
                 ('-p', 'fullmag-plan', '--test', 'texture_monitor'),
-                ('-p', 'fullmag-plan', '--lib', 'texture_stage_matches_only_its_verified_script_execution'),
+                ('-p', 'fullmag-plan', '--lib', '--', 'texture_stage_matches_only_its_verified_script_execution',
+                 'texture_probe_drives_the_certified_object_even_without_region_markers'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', '--',
                  '--test-threads=2', 'topological_charge', 'skyrmion_trajectory', 'core_tracking'),
             )
