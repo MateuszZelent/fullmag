@@ -1,4 +1,4 @@
-import { act, useRef } from "react";
+import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -51,14 +51,12 @@ function mount() {
 
   function Probe({ ready, revision, confirmed }: { ready: boolean; revision: string; confirmed: boolean }) {
     const activeTab = useExplorerStoreSelector((state) => state.activeTab);
-    const previous = useRef<string | null>(null);
     const route = useExplorerNavigation(kernel, activeTab, confirmed ? identity : null, scope);
     useExplorerSelectionNavigation(route, {
       baseNodes: route.treeTab === "model" ? model : route.treeTab === "results" ? history : [],
       resultContextRunId: route.treeTab === "results" ? "archive" : null,
       resultsRunId: "archive",
       loading: !ready,
-      previousSelectedNodeId: previous,
       sceneRevision: revision,
       selectedNodeId: selection.get().nodeId,
     });

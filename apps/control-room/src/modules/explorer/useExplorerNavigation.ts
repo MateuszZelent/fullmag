@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useSyncExternalStore, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 
 import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
 import { workspaceNavigation, type ExplorerRestore } from "@/kernel/layout/workspaceNavigation";
@@ -54,22 +54,17 @@ export function useExplorerNavigation(
   // While a background tree is needed for the Inspector, only build that tree.
   // Never publish that intermediate tree as a change of the visible left panel.
   const treeTab = request?.nodeId ? tab(request.tree) : left;
-  const applying = useRef(false);
 
   useEffect(() => {
     if (!request || nav.getSnapshot().restore?.id !== request.id) return;
     if (explorerStore.getSnapshot().activeTab !== left) setExplorerActiveTab(left);
-    const stopTab = explorerStore.subscribe(() => {
+    return explorerStore.subscribe(() => {
       if (explorerStore.getSnapshot().activeTab !== left) nav.cancelRestore(request.id);
     });
-    const stopSelection = kernel.selection.subscribe((next) => {
-      if (!applying.current && next.moduleSource !== "workspace") nav.cancelRestore(request.id);
-    });
-    return () => { stopTab(); stopSelection(); };
-  }, [kernel, left, nav, request]);
+  }, [left, nav, request]);
 
   return {
-    activeTab, applying, confirmed, kernel, left, nav, request, scopeKey, treeTab,
+    activeTab, confirmed, kernel, left, nav, request, scopeKey, treeTab,
     pending: live && target !== null,
   };
 }
@@ -116,7 +111,7 @@ function resolveTarget(
 interface ExplorerSelectionState {
   baseNodes: readonly ExplorerNode[];
   loading: boolean;
-  previousSelectedNodeId: RefObject<string | null>;
+  onSelectionRestored?: (nodeId: string | null) => void;
   sceneRevision: string | null;
   selectedNodeId: string | null;
   resultsRunId?: string | null;
@@ -126,12 +121,20 @@ interface ExplorerSelectionState {
 export function useExplorerSelectionNavigation(
   route: ReturnType<typeof useExplorerNavigation>,
   {
-    baseNodes, loading, previousSelectedNodeId, sceneRevision, selectedNodeId,
+    baseNodes, loading, onSelectionRestored, sceneRevision, selectedNodeId,
     resultsRunId = null, resultContextRunId = null,
   }: ExplorerSelectionState,
 ) {
-  const { activeTab, applying, confirmed, kernel, left, nav, request, scopeKey, treeTab } = route;
+  const { activeTab, confirmed, kernel, left, nav, request, scopeKey, treeTab } = route;
   const pinned = useRef<{ key: string; revision: string | null } | null>(null);
+  const applying = useRef(false);
+
+  useEffect(() => {
+    if (!request) return;
+    return kernel.selection.subscribe((next) => {
+      if (!applying.current && next.moduleSource !== "workspace") nav.cancelRestore(request.id);
+    });
+  }, [kernel, nav, request]);
 
   useEffect(() => {
     if (!confirmed || kernel.api.getSessionScopeKey() !== scopeKey ||
@@ -168,14 +171,14 @@ export function useExplorerSelectionNavigation(
       else expandExplorerNodes(treeTab, target.ancestors);
     }
     publishExplorerNodePath(baseNodes, nodeId);
-    previousSelectedNodeId.current = nodeId;
+    onSelectionRestored?.(nodeId);
     const revision = needsSceneRevision(nodeId) ? sceneRevision : null;
     pinned.current = { key: JSON.stringify([scopeKey, nodeId]), revision };
     const tree = target ? treeTab : "model";
     const run = tree === "results" || left === "results" ? resultContextRunId : null;
     nav.finishExplorer(request.id, { left, tree, revision, ...(run ? { run } : {}) });
   }, [
-    activeTab, applying, baseNodes, confirmed, kernel, left, loading, nav, previousSelectedNodeId,
+    activeTab, baseNodes, confirmed, kernel, left, loading, nav, onSelectionRestored,
     request, resultContextRunId, resultsRunId, sceneRevision, scopeKey, selectedNodeId, treeTab,
   ]);
 }

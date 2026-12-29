@@ -364,6 +364,9 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     (explorer) => explorer.resultContextRunId,
   );
   const previousSelectedNodeId = useRef<string | null>(null);
+  const rememberRestoredSelection = useCallback((nodeId: string | null) => {
+    previousSelectedNodeId.current = nodeId;
+  }, []);
   const lastRevealedSelectionPath = useRef<string | null>(null);
   const parentWithoutAbsorbingBoundary = useRef<string | null>(null);
   const previousCurrentRunId = useRef<string | null>(null);
@@ -572,10 +575,10 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
   const offPage = treeTab === "results" && framePages.hasMore && Boolean(focusFrameId) &&
     !framePages.data?.frames.some((frame) => frame.frame_id === focusFrameId);
   const linkedFrame = useObservationFrameResource(focusFrameId, { enabled: offPage });
-  const observationFrames = offPage ? {
+  const observationFrames = useMemo(() => offPage ? {
     ...framePages,
     data: withSelectedExplorerFrame(framePages.data, focusFrameId, linkedFrame.data),
-  } : framePages;
+  } : framePages, [focusFrameId, framePages, linkedFrame.data, offPage]);
   const resultContextRun = useResultContextRunResource(
     viewingHistoricalRun ? resolvedResultContextRunId : null,
     { enabled: resultsResourceActive },
@@ -1023,7 +1026,7 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
   useExplorerSelectionNavigation(navigation, {
     baseNodes,
     loading: loadingTarget,
-    previousSelectedNodeId,
+    onSelectionRestored: rememberRestoredSelection,
     resultContextRunId: effectiveResultsRunId,
     resultsRunId: resultOwner?.run_id,
     sceneRevision: revision === null ? null : String(revision),

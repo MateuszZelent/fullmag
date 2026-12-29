@@ -386,7 +386,7 @@ export function TabRouteSync() {
     lastShownLocalSessionRef.current = nextLocalSessionRecord;
     notifyTabRouteAddressChanged();
   }, [
-    activeSession?.session_id,
+    activeSession,
     activeSessionId,
     analyzeTabs.activeTabId,
     analyzeTabs.tabs,
