@@ -25,8 +25,9 @@ warunki wykonania oraz granice wniosków.
 - [Falowód i ruch rdzenia w seriach W0–W5](waveguide-series-comparison.md) obejmują
   obie strony wzbudzenia, trzy zestawy o różnych częstotliwościach lub amplitudach
   i przykłady odrzucenia wyniku po zaniku tekstury albo nieudanej kalibracji.
-- [Analiza modów](real-mode-inputs.md) rozróżnia pomiar lokalnego sygnału,
-  identyfikację modu i estymację odpowiedzi na zarejestrowane wymuszenie.
+- [Pomiary spektroskopowe](real-mode-inputs.md) obejmują profil 7,5 GHz w W4,
+  porównanie całej macierzy bikoherencji i sześć symulacji do wyznaczenia
+  odpowiedzi na impulsy 1 mT i 0,5 mT w dwóch kierunkach.
 - [Podgląd i odtwarzanie w przeglądarce](browser.md) obejmują zmianę toru,
   powrót do sceny, znaczniki 2D i 3D oraz pomiar pamięci po zmianie widoku.
 - [Kontrola prezentacji w PowerPoint](reports.md) obejmuje również przypadki,

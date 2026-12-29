@@ -301,7 +301,7 @@ Do rozdzielenia fal padających i odbitych potrzebne są odrębne pomiary sond.
 ### Profil zespolony z zapisanego pola
 
 W operacji `classify_modes` pole `parameters.recorded_modes` może wskazywać
-`{"frequencies_hz":[6.25e10],"equilibrium_frame_index":0}`. W tym samym
+`{"frequencies_hz":[7.5e9],"equilibrium_frame_index":0}`. W tym samym
 `parameters` przekaż identyfikatory toru, segmentu i klatki
 (`track_id`, `segment_id`, `frame_id`) odpowiadające wybranemu środkowi.
 Wybór częstości musi odpowiadać próbkowaniu i długości pomiaru.
@@ -315,6 +315,10 @@ dla tego przykładu tor, bloki mapy, maski i widma. Osobno dopasowuje
 fazory metodą QR do oryginalnego zapisu dla obu konwencji znaku i porównuje
 je z wynikiem zadań API. Wymaga pełnego katalogu W4 wraz z modelem i
 potwierdzeniem zakończenia symulacji w sąsiednim katalogu `activations`.
+W [pomiarze W4](../validation/magnetic-textures/real-mode-inputs.md) z całego
+pola składowa 7,5 GHz wyjaśniała 72,23% zmienności. Dla 62,5 GHz udział
+wyniósł tylko 0,286%. Ta częstość opisuje wymuszenie i pozostaje użyteczna
+w analizie fal w sondach. Nie wystarczyła do klasyfikacji całego pola.
 
 ## Krótki eksperyment FDM
 
