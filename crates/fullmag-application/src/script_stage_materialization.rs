@@ -740,6 +740,12 @@ fn materialize_script_stages_with_stage_limit(
                 .context("invalid output_storage metadata")
         })
         .transpose()?;
+    if let Some(document) = study_pipeline.as_ref() {
+        validate_texture_monitor_pipeline_targets(&document.nodes, &ir)?;
+        for stage in &stages {
+            validate_texture_monitor_pipeline_targets(&document.nodes, &stage.ir)?;
+        }
+    }
     if stages.is_empty() {
         if let Some(document) = study_pipeline {
             let mut materialized = materialize_study_pipeline(
@@ -1715,6 +1721,33 @@ fn materialize_study_pipeline(
     Ok(stages)
 }
 
+// A scoped monitor must name an authored Run, including the Run half of a
+// relax_run macro. Filtering per execution must never hide an invalid target.
+fn validate_texture_monitor_pipeline_targets(nodes: &[StudyPipelineNode], ir: &ProblemIR) -> Result<()> {
+    fn target_kind<'a>(nodes: &'a [StudyPipelineNode], target: &str) -> Option<&'a str> {
+        for node in nodes {
+            match node {
+                StudyPipelineNode::Primitive { id, stage_kind, .. } if id == target => return Some(stage_kind),
+                StudyPipelineNode::Macro { id, macro_kind, .. } if id == target => return Some(macro_kind),
+                StudyPipelineNode::Group { id, children, .. } => {
+                    if id == target { return Some("group"); }
+                    if let Some(kind) = target_kind(children, target) { return Some(kind); }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    for output in &ir.study.sampling().outputs {
+        let fullmag_ir::OutputIR::TextureMonitor(monitor) = output else { continue; };
+        let Some(target) = monitor.stage_id.as_deref() else { continue; };
+        if !matches!(target_kind(nodes, target), Some("run" | "relax_run")) {
+            bail!("texture_monitor '{}' targets missing or non-Run authored stage '{}'", monitor.monitor_id, target);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_pipeline_node_ids(
     nodes: &[StudyPipelineNode],
     seen: &mut BTreeSet<String>,
@@ -1811,6 +1844,7 @@ fn walk_study_pipeline_nodes(
                         .problem_meta
                         .runtime_metadata
                         .insert("active_stage_id".to_string(), Value::String(id.clone()));
+                    normalize_stage_sampling(&mut stage.ir);
                     resolve_stage_auto_sampling(&mut stage)?;
                     ensure_stage_capacity(expansion_budget.as_ref(), 1)?;
                     record_stage_count(expansion_budget, 1)?;
@@ -1851,6 +1885,7 @@ fn walk_study_pipeline_nodes(
                         .problem_meta
                         .runtime_metadata
                         .insert("active_stage_id".to_string(), Value::String(id.clone()));
+                    normalize_stage_sampling(&mut stage.ir);
                     resolve_stage_auto_sampling(stage)?;
                 }
                 record_stage_count(expansion_budget, stages.len())?;

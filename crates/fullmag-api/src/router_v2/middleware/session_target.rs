@@ -266,6 +266,30 @@ async fn dispatch_session_target(
     const PREFIX: &str = "/v2/sessions/";
     let path = req.uri().path().to_string();
 
+    // Analysis URLs retain their public spelling while resolving the same
+    // session context as the websocket and live resources.
+    if path == "/v2/analysis/textures" || path.starts_with("/v2/analysis/textures/") {
+        let (id, ctx) = match inspect_session_scope_header(req.headers()) {
+            ScopedHeaderLookup::Valid(scope) => {
+                match resolve_scoped_session_context(&dispatcher.root_state, &scope.session_id).await {
+                    Some(ctx) => (Some(scope.session_id), ctx),
+                    None => return stale_session_scope_response(req.headers()),
+                }
+            }
+            ScopedHeaderLookup::Invalid => {
+                return forward(dispatcher.root_router.clone(), req).await;
+            }
+            ScopedHeaderLookup::Absent => match dispatcher.root_state.current_live_session_entry() {
+                Some((id, ctx)) => (Some(id), ctx),
+                None => (None, dispatcher.root_state.bound_session.clone()),
+            },
+        };
+        let router = dispatcher.router_for_context(id.as_deref(), &ctx);
+        return REQUESTED_SESSION_TARGET
+            .scope(RequestedSessionTarget::Current, forward(router, req))
+            .await;
+    }
+
     if is_scoped_v1_internal_live_path(&path) {
         let router = match inspect_session_scope_header(req.headers()) {
             ScopedHeaderLookup::Valid(scope) => {

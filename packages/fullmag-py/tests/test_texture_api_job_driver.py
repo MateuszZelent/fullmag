@@ -64,6 +64,31 @@ def test_uniform_snapshot_is_empty_not_a_fitted_core(tmp_path, polarity):
     assert data["recorded_sample_count"] == 1 and data["is_complete"]
 
 
+def test_live_review_identity_survives_scene_metadata_but_not_field_changes(tmp_path):
+    field = make_multi_skyrmion_plane(
+        [(30e-9, 36e-9), (114e-9, 36e-9)], nu=72, nv=36,
+        du=2e-9, dv=2e-9, radius_m=11e-9, wall_width_m=3e-9)
+    original = dict(_snapshot(field), mesh_revision=3)
+
+    def identifiers(label, **overrides):
+        directory = tmp_path / label
+        directory.mkdir()
+        result = _invoke(directory, inline_payload={**original, **overrides},
+                         object_id="nanotrack", cache_key=label,
+                         support={"plane": "xy", "slice_mode": "layer_index", "layer_index": 0})
+        assert len(result["samples"]) == 2
+        return {(s["track_id"], s["segment_id"], s["frame_id"]) for s in result["samples"]}
+
+    first = identifiers("initial")
+    assert identifiers("save_review", scene_revision=6) == first
+    assert identifiers("new_field", field_revision=9) != first
+    assert identifiers("new_mesh", mesh_revision=4) != first
+    assert identifiers("new_session", session_epoch=13) != first
+    changed = field.copy()
+    changed[0, 0] = [0.0, 0.1, np.sqrt(0.99)]
+    assert identifiers("edited_field", latest_magnetization=changed.ravel().tolist()) != first
+
+
 def test_two_cores_at_physical_source_time(tmp_path):
     field = make_multi_skyrmion_plane(
         [(30e-9, 36e-9), (114e-9, 36e-9)], nu=72, nv=36,

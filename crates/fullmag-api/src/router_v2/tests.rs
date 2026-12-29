@@ -742,7 +742,7 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         request_scope_instance_id: "test-api-instance".to_string(),
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
-        texture_jobs: Arc::new(crate::analysis::texture_jobs::TextureJobSupervisor::new()),
+
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
@@ -3591,7 +3591,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         request_scope_instance_id: "test-api-instance".to_string(),
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
-        texture_jobs: Arc::new(crate::analysis::texture_jobs::TextureJobSupervisor::new()),
+
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
@@ -38691,6 +38691,7 @@ async fn asyncapi_document_matches_realtime_rust_schema_names() {
         script_revision: 1,
         session_files_revision: 1,
         visualization_state_revision: 1,
+        live_textures_revision: 1,
     })
     .expect("revision map should serialize")
     .as_object()
@@ -38729,6 +38730,7 @@ async fn asyncapi_document_matches_realtime_rust_schema_names() {
         RealtimeResourceName::SceneDocument,
         RealtimeResourceName::PlanarMonitors,
         RealtimeResourceName::PlanarFields,
+        RealtimeResourceName::LiveTextures,
         RealtimeResourceName::Events,
         RealtimeResourceName::Script,
         RealtimeResourceName::SessionFiles,

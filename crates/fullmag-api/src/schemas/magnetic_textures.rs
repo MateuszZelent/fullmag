@@ -162,6 +162,12 @@ pub struct TextureSupportSummaryV2 {
     #[serde(default)]
     pub periodic_axes: [bool; 3],
     #[serde(default)]
+    pub origin_m: Option<[f64; 3]>,
+    #[serde(default)]
+    pub cell_size_m: Option<[f64; 2]>,
+    #[serde(default)]
+    pub periodic_bounds_uv_m: Option<[f64; 4]>,
+    #[serde(default)]
     pub roi_bounds_m: Option<TextureRoiBoundsV2>,
 }
 
@@ -472,9 +478,26 @@ impl TextureJobOperationV2 {
     }
 }
 
+/// Immutable identity of a published Study result, including its producing attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TextureStudyResultIdentityV2 {
+    pub project_id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub step_id: String,
+    pub case_id: String,
+    pub attempt_id: String,
+    pub ownership_epoch: u64,
+    pub artifact_id: String,
+    pub artifact_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TextureJobSourceSpecV2 {
+    StudyResult {
+        identity: TextureStudyResultIdentityV2,
+    },
     ActiveSession {
         #[serde(default)]
         stage_id: Option<String>,
@@ -637,6 +660,9 @@ pub struct AzimuthalHarmonicWeightV2 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct TopologicalModeEntryV2 {
     pub mode_id: String,
+    /// Unavailable in older results. A response map does not imply an eigenmode.
+    #[serde(default)]
+    pub source_kind: Option<String>,
     pub frequency_hz: f64,
     pub n_r: u16,
     pub m: i16,

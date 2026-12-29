@@ -326,10 +326,21 @@ impl AcceptedLiveObservationWriter {
             domain.full_generation_bytes = (domain.sample_count as u64)
                 .saturating_mul(components.saturating_add(3)).saturating_mul(8);
         }
+        // Script compilation preserves authored stage IDs while accepted tasks
+        // use durable execution IDs. Verify the mapping, including expansion
+        // index, before associating a monitor with this attempt.
+        let authored_stage_id = accepted_step.problem.problem_meta.runtime_metadata
+            .get("active_stage_id").and_then(serde_json::Value::as_str)
+            .filter(|id| fullmag_plan::study_lowering::texture_monitor_targets_step(
+                &accepted_step.problem, id, &accepted_step.step_id,
+            ));
         let monitors = accepted_step.problem.study.sampling().outputs.iter().filter_map(|output| {
             match output {
                 fullmag_ir::OutputIR::TextureMonitor(m)
-                    if m.stage_id.as_deref().is_none_or(|id| id == accepted_step.step_id) => Some(m),
+                    if m.stage_id.as_deref().is_none_or(|id|
+                        fullmag_plan::study_lowering::texture_monitor_targets_step(
+                            &accepted_step.problem, id, &accepted_step.step_id,
+                        )) => Some(m),
                 _ => None,
             }
         }).collect::<Vec<_>>();
@@ -341,7 +352,7 @@ impl AcceptedLiveObservationWriter {
             authored_every_s, replayable, accepted_step.claim.lease.budget.storage_bytes / 4,
             monitors.into_iter().cloned().collect(),
             &accepted_step.step_id,
-        );
+        ).with_authored_stage_id(authored_stage_id);
         Self {
             attempt_output_dir: attempt_output_dir.to_path_buf(),
             run_id: accepted_step.claim.run_id.as_str().to_owned(),

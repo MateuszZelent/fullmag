@@ -86,33 +86,38 @@ fn resolve_live_texture_input_impl(
 ) -> Result<Value, ApiError> {
     let (values, grid, _) = crate::session::qualified_live_magnetization(snapshot)
         .ok_or_else(|| invalid("No qualified physical magnetization frame is available"))?;
-    if values.iter().any(|v| !v.is_finite()) {
-        return Err(invalid("Live magnetization contains non-finite values"));
+    let step = &snapshot.live_state.as_ref().ok_or_else(|| invalid("No live frame"))?.latest_step;
+    let fdm_plan = if crate::router_v2::handlers::data::field_resolution::is_fdm_snapshot(snapshot) {
+        Some(snapshot.metadata.as_ref()
+            .and_then(|m| m.get("execution_plan"))
+            .and_then(|p| p.get("backend_plan"))
+            .filter(|p| p.get("kind").and_then(Value::as_str) == Some("fdm"))
+            .ok_or_else(|| invalid("A single-grid resolved FDM execution plan is required"))?)
+    } else { None };
+    resolve_texture_input_from_parts(values, grid, fdm_plan, snapshot.fem_mesh.as_deref(),
+        object_id, support, step.step, step.time,
+        Some(crate::router_v2::handlers::sessions::status::field_quantity_revision(snapshot, "m").max(1)),
+        include_magnetization)
+}
+
+/// Resolve an already authenticated field with its pinned geometry. The caller
+/// must verify the ownership and spatial binding before passing these parts.
+pub(crate) fn resolve_texture_input_from_parts(
+    values: &[f64], grid: [u32; 3], fdm_plan: Option<&Value>,
+    fem_mesh: Option<&fullmag_runner::FemMeshPayload>, object_id: &str,
+    support: &TextureSupportRequestV2, step: u64, time_s: f64,
+    field_revision: Option<u64>, include_magnetization: bool,
+) -> Result<Value, ApiError> {
+    if values.iter().any(|v| !v.is_finite()) || !time_s.is_finite() || time_s < 0.0 {
+        return Err(invalid("Magnetization or physical time is invalid"));
     }
-    let step = &snapshot
-        .live_state
-        .as_ref()
-        .ok_or_else(|| invalid("No live frame"))?
-        .latest_step;
     let plane = serde_json::to_value(support.plane).map_err(|e| invalid(e.to_string()))?;
-    if support.mask_id.is_some()
-        || support.slab_thickness_m.is_some()
-        || matches!(
-            support.slice_mode,
-            crate::schemas::magnetic_textures::TextureSliceModeV2::SlabAverage
-                | crate::schemas::magnetic_textures::TextureSliceModeV2::DepthProfile
-        )
-    {
-        return Err(invalid(
-            "Live texture analysis requires a single plane and an object or region mask",
-        ));
-    }
     let common = json!({
-        "object_id": object_id, "plane": plane, "layer": support.layer_index,
-        "step": step.step, "flip_normal": support.flip_normal,
+        "object_id": object_id, "region_id": support.region_id, "plane": plane, "layer": support.layer_index,
+        "step": step, "flip_normal": support.flip_normal,
         "roi_bounds_uv_m": support.roi_bounds_m.map(|b| [b.u_min_m, b.u_max_m, b.v_min_m, b.v_max_m]),
-        "slice_coordinate_m": support.slice_coordinate_m, "time_s": step.time,
-        "time_kind": "physical_s", "field_revision": crate::router_v2::handlers::sessions::status::field_quantity_revision(snapshot, "m").max(1),
+        "slice_coordinate_m": support.slice_coordinate_m, "time_s": time_s,
+        "time_kind": "physical_s", "field_revision": field_revision,
     });
     let mut result = common
         .as_object()
@@ -121,14 +126,7 @@ fn resolve_live_texture_input_impl(
     if include_magnetization {
         result.insert("latest_magnetization".into(), json!(values));
     }
-    if crate::router_v2::handlers::data::field_resolution::is_fdm_snapshot(snapshot) {
-        let plan = snapshot
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("execution_plan"))
-            .and_then(|p| p.get("backend_plan"))
-            .filter(|p| p.get("kind").and_then(Value::as_str) == Some("fdm"))
-            .ok_or_else(|| invalid("A single-grid resolved FDM execution plan is required"))?;
+    if let Some(plan) = fdm_plan {
         let certificate: fullmag_ir::FdmGridCertificateIR = serde_json::from_value(
             plan.get("grid_certificate")
                 .cloned()
@@ -217,10 +215,7 @@ fn resolve_live_texture_input_impl(
         result.insert("plane".into(), json!(plane_name));
         result.insert("periodic_axes".into(), json!(axes));
     } else {
-        let mesh = snapshot
-            .fem_mesh
-            .as_ref()
-            .ok_or_else(|| invalid("FEM mesh is unavailable"))?;
+        let mesh = fem_mesh.ok_or_else(|| invalid("FEM mesh is unavailable"))?;
         let elements = mesh
             .cells
             .require_tet4()

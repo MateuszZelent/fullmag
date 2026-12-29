@@ -330,6 +330,7 @@ pub(crate) async fn current_live_realtime_state_from_snapshot(
             scene_revision: snapshot.scene_document.as_ref().map(|scene| scene.revision),
             script_revision: snapshot.script_revision,
             session_files_revision: snapshot.session_files_revision,
+            live_textures_revision: state.live_textures.current_revision(),
         },
     }
 }
@@ -379,6 +380,7 @@ fn current_live_realtime_changes(
     realtime_state: &CurrentLiveRealtimeState,
 ) -> Vec<RealtimeResourceChange> {
     let mut changes = vec![
+        crate::analysis::live_texture_realtime::texture_change(realtime_state.revisions.live_textures_revision),
         RealtimeResourceChange {
             resource: RealtimeResourceName::Display,
             revision: realtime_state.revisions.display_revision,
@@ -797,6 +799,9 @@ fn current_live_realtime_change_revision_changed(
         },
         RealtimeResourceName::SceneDocument => previous.scene_revision != Some(change.revision),
         RealtimeResourceName::PlanarMonitors => previous.scene_revision != Some(change.revision),
+        RealtimeResourceName::LiveTextures => previous.live_textures_revision != change.revision,
+        // Job changes carry independent per-job revisions and are published directly.
+        RealtimeResourceName::AnalysisTextureJobs => true,
         RealtimeResourceName::PlanarFields => match change.resource_id.as_deref() {
             Some("monitor") => previous.scene_revision != Some(change.revision),
             Some("mesh") => previous.mesh_revision != change.revision || domain_generation_changed,
@@ -844,7 +849,28 @@ mod realtime_change_tests {
             script_revision: 32,
             session_files_revision: 0,
             visualization_state_revision: 29,
+            live_textures_revision: 1,
         }
+    }
+
+    #[test]
+    fn realtime_texture_revision_is_reported_on_reconnect_only_when_changed() {
+        let previous = revisions();
+        let mut current = previous.clone();
+        current.live_textures_revision += 1;
+        let state = CurrentLiveRealtimeState {
+            session_id: "session-1".to_string(),
+            run_id: None,
+            revisions: current,
+            mesh_resource_fetches: Vec::new(),
+            runtime_active: false,
+            diagnostics_revision: 0,
+        };
+        let changes = current_live_realtime_changes_since(&state, Some(&previous));
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(changes[0].resource, RealtimeResourceName::LiveTextures));
+        assert_eq!(changes[0].revision, previous.live_textures_revision + 1);
+        assert!(current_live_realtime_changes_since(&state, Some(&state.revisions)).is_empty());
     }
 
     #[test]
@@ -5676,6 +5702,9 @@ fn current_live_frame_changes(
     next: &SessionStateResponse,
 ) -> Vec<RealtimeResourceChange> {
     let mut changes = current_live_realtime_changes_since(realtime_state, previous_revisions);
+    // Texture revisions have their own session-scoped listener, independent of
+    // solver frames. Avoid enqueuing a second notification in the lifecycle lane.
+    changes.retain(|change| !matches!(change.resource, RealtimeResourceName::LiveTextures));
     // Materializing a script can enable Compute without changing the command
     // ledger or the stage list. Notify the same resource that the toolbar reads.
     if previous.is_some_and(|prior| {
@@ -6415,7 +6444,7 @@ async fn serve_api() {
         request_scope_instance_id: router_v2::middleware::version::instance_id().to_string(),
         feature_flags,
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
-        texture_jobs: Arc::new(crate::analysis::texture_jobs::TextureJobSupervisor::new()),
+
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),

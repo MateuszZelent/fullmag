@@ -1807,10 +1807,16 @@ def _snapshot_identity(snapshot: Mapping[str, Any], support: TextureSupportV1,
         raise ValueError("Active snapshot requires session_id and session_epoch")
     selection = (session_id, epoch, snapshot.get("stage_id"), snapshot.get("monitor_id"),
                  support.object_id, support.plane, support.layer_index, support.slice_coordinate_m)
+    # Saving review annotations advances the scene without changing the
+    # measured field. The API still fences requests by scene revision. For
+    # measured IDs keep the field, mesh, ownership and full numeric payload.
+    identity = dict(snapshot)
+    if study is None and all(identity.get(k) is not None for k in ("field_revision", "mesh_revision")):
+        identity.pop("scene_revision", None)
     if arrays is None:
-        content = canonical_sha256(dict(snapshot), support.space_fingerprint())
+        content = canonical_sha256(identity, support.space_fingerprint())
     else:
-        metadata = {k: v for k, v in snapshot.items() if k not in arrays}
+        metadata = {k: v for k, v in identity.items() if k not in arrays}
         content = canonical_sha256(metadata, {k: _live_array_sha256(v) for k, v in arrays.items()},
                                    support.space_fingerprint())
     if study is not None:
@@ -1827,7 +1833,8 @@ def _snapshot_identity(snapshot: Mapping[str, Any], support: TextureSupportV1,
         source_kind="live_session", stage_id=snapshot.get("stage_id"),
         ownership_epoch=int(epoch), content_hash=content,
         dataset_revision=snapshot.get("field_revision"),
-        manifest_meta={"session_id": session_id, "monitor_id": snapshot.get("monitor_id")},
+        manifest_meta={"session_id": session_id, "monitor_id": snapshot.get("monitor_id"),
+                       "scene_revision": snapshot.get("scene_revision")},
     )
 
 

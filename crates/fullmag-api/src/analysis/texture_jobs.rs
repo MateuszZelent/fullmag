@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -84,6 +84,8 @@ pub fn encode_fmtb_f64_block(
 #[derive(Debug)]
 pub struct LiveSessionTexturesStore {
     revision: AtomicU64,
+    revision_tx: tokio::sync::watch::Sender<u64>,
+    realtime_started: AtomicBool,
     next_subscription_seq: AtomicU64,
     inner: RwLock<LiveSessionTexturesInner>,
 }
@@ -120,6 +122,8 @@ impl Default for LiveSessionTexturesStore {
     fn default() -> Self {
         Self {
             revision: AtomicU64::new(1),
+            revision_tx: tokio::sync::watch::channel(1).0,
+            realtime_started: AtomicBool::new(false),
             next_subscription_seq: AtomicU64::new(1),
             inner: RwLock::new(LiveSessionTexturesInner::default()),
         }
@@ -132,7 +136,28 @@ impl LiveSessionTexturesStore {
     }
 
     pub fn bump_revision(&self) -> u64 {
-        self.revision.fetch_add(1, Ordering::AcqRel) + 1
+        let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        // Concurrent writers may reach the notification channel out of order.
+        self.revision_tx.send_if_modified(|current| {
+            if *current >= revision {
+                return false;
+            }
+            *current = revision;
+            true
+        });
+        revision
+    }
+
+    pub(crate) fn subscribe_revisions(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revision_tx.subscribe()
+    }
+
+    pub(crate) fn claim_realtime_listener(&self) -> bool {
+        !self.realtime_started.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn release_realtime_listener(&self) {
+        self.realtime_started.store(false, Ordering::Release);
     }
 
     pub fn create_subscription(
@@ -628,11 +653,144 @@ impl LiveSessionTexturesStore {
 
 #[derive(Debug, Clone)]
 pub struct StoredTextureResult {
+    // Comparison settings exclude the per-result track identifier.
+    report_settings_sha256: String,
     pub manifest: TextureAnalysisResultManifestV2,
     pub tracks: Vec<TextureTrackSummaryV2>,
     pub samples: Vec<TextureTrackSampleSummaryV2>,
     pub events: Vec<TextureEventSummaryV2>,
     pub binary_blocks: BTreeMap<String, (TextureBinaryBlockDescriptorV2, Vec<u8>)>,
+}
+
+// Comparison payloads contain only bounded, derived measurements. The original
+// result remains the authority for source identity and scientific provenance.
+const REPORT_PREVIEW_POINTS: usize = 128;
+const REPORT_PREVIEW_MODES: usize = 64;
+const MAX_REPORT_COMPARISONS: usize = 16;
+
+fn report_settings_sha256(req: &CreateTextureAnalysisJobRequestV2) -> String {
+    let mut parameters = req.parameters.clone().unwrap_or(serde_json::Value::Null);
+    if let Some(map) = parameters.as_object_mut() {
+        for key in ["track_id", "force_recompute", "colormap", "palette"] {
+            map.remove(key);
+        }
+    }
+    let settings = serde_json::json!({
+        "parameters": parameters,
+        "analysis_device": req.analysis_device,
+        "phasor_convention": req.phasor_convention.unwrap_or_default().as_str(),
+        "has_reference": req.reference_source.is_some(),
+    });
+    sha256_hex_bytes(settings.to_string().as_bytes())
+}
+
+fn report_preview_indices(total: usize, limit: usize) -> Vec<usize> {
+    if total <= limit {
+        return (0..total).collect();
+    }
+    if limit < 2 {
+        return Vec::new();
+    }
+    (0..limit)
+        .map(|i| ((i as u128 * (total - 1) as u128) / (limit - 1) as u128) as usize)
+        .collect()
+}
+
+fn report_sources_compatible(a: &TextureSourceSummaryV2, b: &TextureSourceSummaryV2) -> bool {
+    let valid = |source: &TextureSourceSummaryV2| {
+        !source.source_id.trim().is_empty()
+            && !source.source_kind.trim().is_empty()
+            && source.content_sha256.len() == 64
+            && source.content_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let named_dataset = |source: &TextureSourceSummaryV2| {
+        source.stage_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && source.dataset_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+    };
+    valid(a) && valid(b) && a.source_kind == b.source_kind
+        && a.stage_id == b.stage_id && a.dataset_id == b.dataset_id
+        && (a.content_sha256.eq_ignore_ascii_case(&b.content_sha256)
+            || (named_dataset(a) && named_dataset(b)))
+}
+
+fn report_comparison_compatible(
+    primary: &TextureAnalysisResultManifestV2,
+    other: &TextureAnalysisResultManifestV2,
+) -> bool {
+    let support_valid = |support: &Option<TextureSupportSummaryV2>| {
+        support.as_ref().is_some_and(|s| {
+            !s.object_id.trim().is_empty()
+                && !s.discretization.trim().is_empty()
+                && !s.method_id.trim().is_empty()
+        })
+    };
+    primary.completeness.is_complete
+        && other.completeness.is_complete
+        && primary.result_id != other.result_id
+        && primary.operation == other.operation
+        && !primary.algorithm_version.trim().is_empty()
+        && primary.algorithm_version == other.algorithm_version
+        && report_sources_compatible(&primary.source, &other.source)
+        && support_valid(&primary.support)
+        && primary.support == other.support
+}
+
+fn report_preview(result: &StoredTextureResult, selected_modes: &[String]) -> serde_json::Value {
+    use serde_json::json;
+    let summary = &result.manifest.summary;
+    let track_indices = report_preview_indices(result.samples.len(), REPORT_PREVIEW_POINTS);
+    let tracks: Vec<_> = track_indices.iter().map(|&i| {
+        let p = &result.samples[i];
+        json!({"record_index": i, "track_id": p.track_id, "segment_id": p.segment_id,
+            "sequence": p.sequence, "time_s": p.source_time_s, "unwrapped_m": p.unwrapped_m})
+    }).collect();
+    let modes: Vec<_> = result.manifest.mode_classification.as_ref()
+        .into_iter().flat_map(|m| m.modes.iter())
+        .filter(|m| selected_modes.is_empty() || selected_modes.contains(&m.mode_id)).collect();
+    let mode_rows: Vec<_> = modes.iter().take(REPORT_PREVIEW_MODES).map(|m| {
+        json!({"mode_id": m.mode_id, "frequency_hz": m.frequency_hz, "m": m.m, "purity": m.purity})
+    }).collect();
+    let mut metrics = Vec::new();
+    for (key, label, unit) in [
+        ("mean_psi6_abs", "Mean local |psi6|", "1"),
+        ("global_psi6_abs", "Global |psi6|", "1"),
+        ("mean_psi4_abs", "Mean local |psi4|", "1"),
+        ("global_psi4_abs", "Global |psi4|", "1"),
+        ("bulk_defect_count", "Bulk defects", "count"),
+        ("dislocation_57_count", "5-7 dislocations", "count"),
+        ("hall_angle_deg", "Hall angle", "deg"),
+    ] {
+        if let Some(value) = summary.get(key).and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
+            metrics.push(json!({"key": key, "label": label, "unit": unit, "value": value}));
+        }
+    }
+    let mut series = Vec::new();
+    // Only named scalar observables are copied. Do not copy field or spectral matrices.
+    for (domain, x_key, x_unit, key, label, y_unit) in [
+        (summary, "times_s", "s", "s_m", "Along guide", "m"),
+        (summary, "times_s", "s", "u_m", "Across guide", "m"),
+        (summary.get("scattering").unwrap_or(&serde_json::Value::Null), "frequencies_hz", "Hz", "transmission_power", "Transmission power", "1"),
+        (summary.get("scattering").unwrap_or(&serde_json::Value::Null), "frequencies_hz", "Hz", "reflection_power", "Reflection power", "1"),
+        (summary.get("scattering").unwrap_or(&serde_json::Value::Null), "frequencies_hz", "Hz", "relative_phase_shift_rad", "Relative phase", "rad"),
+    ] {
+        let (Some(xs), Some(ys)) = (domain.get(x_key).and_then(|v| v.as_array()), domain.get(key).and_then(|v| v.as_array())) else { continue; };
+        if xs.is_empty() || xs.len() != ys.len() { continue; }
+        let indices = report_preview_indices(xs.len(), REPORT_PREVIEW_POINTS);
+        let points: Vec<_> = indices.iter().filter_map(|&i| {
+            let x = xs[i].as_f64()?;
+            let y = ys[i].as_f64()?;
+            (x.is_finite() && y.is_finite()).then(|| json!({"index": i, "x": x, "y": y}))
+        }).collect();
+        if !points.is_empty() {
+            series.push(json!({"key": key, "label": label, "x_unit": x_unit, "y_unit": y_unit,
+                "original_count": xs.len(), "sampling": if xs.len() > REPORT_PREVIEW_POINTS { "uniform_record_index" } else { "none" },
+                "points": points}));
+        }
+    }
+    json!({"schema_version": "fullmag.texture_report_preview.v1", "settings_sha256": result.report_settings_sha256,
+        "tracks": {"original_count": result.samples.len(), "sampling": if result.samples.len() > REPORT_PREVIEW_POINTS { "uniform_record_index" } else { "none" }, "items": tracks},
+        "modes": {"original_count": modes.len(), "sampling": if modes.len() > REPORT_PREVIEW_MODES { "prefix" } else { "none" }, "items": mode_rows},
+        "metrics": metrics, "series": series})
 }
 
 #[derive(Debug, Clone)]
@@ -646,6 +804,64 @@ pub struct StoredPptxReport {
 struct ActiveJobEntry {
     resource: TextureAnalysisJobResourceV2,
     cancel: PythonHelperCancelHandle,
+    revision: u64,
+    changes: tokio::sync::mpsc::UnboundedSender<(u64, TextureJobStatusV2)>,
+}
+
+impl ActiveJobEntry {
+    // Called while holding the jobs lock, after updating the resource.
+    fn announce_change(&mut self) {
+        self.revision = self.revision.checked_add(1).expect("texture job revision exhausted");
+        let _ = self.changes.send((self.revision, self.resource.status));
+    }
+}
+
+fn start_texture_job_realtime(
+    state: Arc<AppState>,
+    owner_session_id: String,
+    job_id: String,
+    mut changes: tokio::sync::mpsc::UnboundedReceiver<(u64, TextureJobStatusV2)>,
+) {
+    tokio::spawn(async move {
+        let mut closed = state.closed_tx.subscribe();
+        loop {
+            let change = tokio::select! {
+                change = changes.recv() => change,
+                result = closed.changed() => {
+                    if result.is_err() || *closed.borrow() { break; }
+                    continue;
+                }
+            };
+            let Some((revision, status)) = change else { break; };
+            {
+                // Fence publication against replacement of this session context.
+                let _transition = state.current_live_session_transition.lock().await;
+                let identity = state.current_live_state.read().await.as_ref().map(|snapshot| {
+                    (snapshot.session.session_id.clone(), snapshot.run.as_ref().map(|run| run.run_id.clone()))
+                });
+                let Some((session_id, run_id)) = identity else { break; };
+                if session_id != owner_session_id || *closed.borrow() { break; }
+                let change = crate::schemas::realtime::RealtimeResourceChange {
+                    resource: crate::schemas::realtime::RealtimeResourceName::AnalysisTextureJobs,
+                    revision,
+                    resource_id: Some(job_id.clone()),
+                    quantity_ids: Vec::new(),
+                    broad: false,
+                    domain_generation_id: None,
+                    recommended_fetch: Some(format!("/v2/analysis/textures/jobs/{job_id}")),
+                };
+                if let Err(error) = crate::publish_current_live_realtime_resource_changes(
+                    &state, session_id, run_id, vec![change], false, 0,
+                ).await {
+                    eprintln!("Failed to publish texture job invalidation: {error}");
+                }
+            }
+            if matches!(status, TextureJobStatusV2::Completed |
+                TextureJobStatusV2::Failed | TextureJobStatusV2::Cancelled) {
+                break;
+            }
+        }
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -713,6 +929,27 @@ impl TextureJobSupervisor {
             .clone()
     }
 
+    async fn insert_job(
+        &self,
+        state: &Arc<AppState>,
+        resource: TextureAnalysisJobResourceV2,
+        cancel: PythonHelperCancelHandle,
+    ) {
+        let _transition = state.current_live_session_transition.lock().await;
+        let owner = state.current_live_state.read().await.as_ref()
+            .map(|snapshot| snapshot.session.session_id.clone());
+        let job_id = resource.job_id.clone();
+        let status = resource.status;
+        let (changes, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let _ = changes.send((1, status));
+        self.jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
+            job_id.clone(), ActiveJobEntry { resource, cancel, revision: 1, changes },
+        );
+        if let Some(owner) = owner {
+            start_texture_job_realtime(state.clone(), owner, job_id, receiver);
+        }
+    }
+
     pub fn get_job(&self, job_id: &str) -> Result<TextureAnalysisJobResourceV2, ApiError> {
         let guard = self
             .jobs
@@ -744,7 +981,7 @@ impl TextureJobSupervisor {
             // Never overwrite an already-completed or failed terminal job!
             if matches!(
                 entry.resource.status,
-                TextureJobStatusV2::Completed | TextureJobStatusV2::Failed
+                TextureJobStatusV2::Completed | TextureJobStatusV2::Failed | TextureJobStatusV2::Cancelled
             ) {
                 return Ok(entry.resource.clone());
             }
@@ -754,6 +991,7 @@ impl TextureJobSupervisor {
             entry.resource.updated_at_unix_ms = now;
             entry.resource.finished_at_unix_ms = Some(now);
             entry.resource.progress_message = Some("Cancelled by user".to_string());
+            entry.announce_change();
             entry.cancel.clone()
         };
 
@@ -856,6 +1094,12 @@ impl TextureJobSupervisor {
             None => None,
         };
 
+        let mut incident = IncidentSources::new();
+        for (case, spec) in incident_source_specs(&req)? {
+            let input = resolve_and_validate_job_source(state, &spec, &req).await?;
+            incident.insert(case, input);
+        }
+
         let bypass_cache = req
             .parameters
             .as_ref()
@@ -863,7 +1107,8 @@ impl TextureJobSupervisor {
             .and_then(|v| v.as_bool())
             == Some(true);
 
-        let cache_key = compute_job_cache_key(&req, &resolved_input, resolved_ref.as_ref());
+        let cache_key =
+            compute_job_cache_key(&req, &resolved_input, resolved_ref.as_ref(), &incident);
         if let Some(idem) = req
             .idempotency_key
             .as_deref()
@@ -914,16 +1159,7 @@ impl TextureJobSupervisor {
                     error_message: None,
                     warnings: Vec::new(),
                 };
-                self.jobs
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(
-                        job_id.clone(),
-                        ActiveJobEntry {
-                            resource: job_res.clone(),
-                            cancel: PythonHelperCancelHandle::new(),
-                        },
-                    );
+                self.insert_job(state, job_res.clone(), PythonHelperCancelHandle::new()).await;
                 if let Some(idem) = req
                     .idempotency_key
                     .as_deref()
@@ -959,16 +1195,7 @@ impl TextureJobSupervisor {
             error_message: None,
             warnings: Vec::new(),
         };
-        self.jobs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                job_id.clone(),
-                ActiveJobEntry {
-                    resource: initial_job.clone(),
-                    cancel: cancel.clone(),
-                },
-            );
+        self.insert_job(state, initial_job.clone(), cancel.clone()).await;
         if let Some(idem) = req
             .idempotency_key
             .as_deref()
@@ -993,6 +1220,7 @@ impl TextureJobSupervisor {
                 req,
                 resolved_input,
                 resolved_ref,
+                incident,
                 policy,
                 cancel,
             );
@@ -1010,6 +1238,7 @@ impl TextureJobSupervisor {
         req: CreateTextureAnalysisJobRequestV2,
         resolved_input: ResolvedJobInput,
         resolved_ref: Option<ResolvedJobInput>,
+        incident: IncidentSources,
         policy: TextureJobSupervisorPolicy,
         cancel: PythonHelperCancelHandle,
     ) {
@@ -1030,6 +1259,7 @@ impl TextureJobSupervisor {
                 entry.resource.progress_message =
                     Some("Running supervised Python analysis worker".to_string());
                 entry.resource.updated_at_unix_ms = unix_ms_now();
+                entry.announce_change();
             }
         }
 
@@ -1040,6 +1270,7 @@ impl TextureJobSupervisor {
             &req,
             &resolved_input,
             resolved_ref.as_ref(),
+            &incident,
             &policy,
             &cancel,
         );
@@ -1064,6 +1295,7 @@ impl TextureJobSupervisor {
                         entry.resource.result_id = Some(result_id);
                         entry.resource.updated_at_unix_ms = now;
                         entry.resource.finished_at_unix_ms = Some(now);
+                        entry.announce_change();
                     }
                 }
             }
@@ -1084,6 +1316,7 @@ impl TextureJobSupervisor {
                         }
                         entry.resource.updated_at_unix_ms = now;
                         entry.resource.finished_at_unix_ms = Some(now);
+                        entry.announce_change();
                     }
                 }
             }
@@ -1180,6 +1413,9 @@ impl TextureJobSupervisor {
             ));
         }
 
+        if req.comparison_result_ids.len() > MAX_REPORT_COMPARISONS {
+            return Err(ApiError::bad_request("Too many report comparisons"));
+        }
         let mut comparisons = Vec::new();
         let mut seen = std::collections::BTreeSet::from([result_id]);
         for id in &req.comparison_result_ids {
@@ -1190,13 +1426,12 @@ impl TextureJobSupervisor {
             }
             let reference = self.get_result(id)?;
             let other = &reference.manifest;
-            if !other.completeness.is_complete
-                || other.operation != source_result.manifest.operation
-                || other.algorithm_version != source_result.manifest.algorithm_version
+            if !report_comparison_compatible(&source_result.manifest, other)
+                || source_result.report_settings_sha256 != reference.report_settings_sha256
             {
                 return Err(ApiError::unprocessable_with_code(
                     "incompatible_texture_results",
-                    "Select completed comparisons with the same operation and algorithm",
+                    "Comparisons require complete results with matching operation, algorithm, settings, source kind and measurement support",
                 ));
             }
             // Avoid copying full field data or spectral matrices into the control payload.
@@ -1205,6 +1440,7 @@ impl TextureJobSupervisor {
                 "operation": other.operation, "algorithm_version": other.algorithm_version,
                 "completeness": other.completeness, "track_count": other.track_count,
                 "detection_count": other.detection_count, "event_count": other.event_count,
+                "report_preview": report_preview(&reference, &[]),
             }));
         }
         let seq = self.next_report_seq.fetch_add(1, Ordering::AcqRel);
@@ -1292,6 +1528,75 @@ struct ResolvedJobInput {
     provenance: TextureExecutionProvenanceV2,
     canonical_path: Option<PathBuf>,
     inline_payload: Option<serde_json::Value>,
+}
+
+type IncidentSources = BTreeMap<&'static str, ResolvedJobInput>;
+
+/// Only the API may interpret file locations for the incident-wave controls.
+/// W0 and W1 pass exactly the same admission and fingerprinting as the two
+/// trajectory sources. A client cannot supply an internal worker path.
+fn incident_source_specs(
+    req: &CreateTextureAnalysisJobRequestV2,
+) -> Result<BTreeMap<&'static str, TextureJobSourceSpecV2>, ApiError> {
+    let mut specs = BTreeMap::new();
+    let Some(params) = &req.parameters else {
+        return Ok(specs);
+    };
+    let Some(raw) = params.get("incident_sources") else {
+        return Ok(specs);
+    };
+    let case = params
+        .pointer("/protocol/source_case")
+        .and_then(|v| v.as_str());
+    if req.operation.as_str() != "waveguide"
+        || !matches!(case, Some("W4" | "W5"))
+        || params
+            .pointer("/protocol/reference_case")
+            .and_then(|v| v.as_str())
+            != Some("W2")
+        || req.reference_source.is_none()
+        || !raw.as_object().is_some_and(|sources| sources.len() == 2)
+    {
+        return Err(ApiError::bad_request(
+            "incident_sources requires W1 and W0 for W4/W2 or W5/W2",
+        ));
+    }
+    for case in ["W1", "W0"] {
+        let source = raw
+            .get(case)
+            .ok_or_else(|| ApiError::bad_request(format!("Missing incident control {case}")))?;
+        let spec = serde_json::from_value::<TextureJobSourceSpecV2>(source.clone())
+            .map_err(|e| ApiError::bad_request(format!("Invalid control {case}: {e}")))?;
+        if matches!(spec, TextureJobSourceSpecV2::ActiveSession { .. } | TextureJobSourceSpecV2::StudyResult { .. }) {
+            return Err(ApiError::bad_request(
+                "Incident controls require two recorded field series",
+            ));
+        }
+        specs.insert(case, spec);
+    }
+    Ok(specs)
+}
+
+fn incident_worker_inputs(incident: &IncidentSources) -> Option<serde_json::Value> {
+    if incident.is_empty() {
+        return None;
+    }
+    let sources: serde_json::Map<String, serde_json::Value> = incident
+        .iter()
+        .map(|(case, item)| {
+            let summary = &item.source_summary;
+            (
+                (*case).to_owned(),
+                serde_json::json!({
+                    "path": item.canonical_path.as_ref().map(|p| p.display().to_string()),
+                    "stage_id": summary.stage_id,
+                    "dataset_id": summary.dataset_id,
+                    "fingerprint": summary.content_sha256,
+                }),
+            )
+        })
+        .collect();
+    Some(serde_json::Value::Object(sources))
 }
 
 fn reject_dotdot_and_nul(raw: &str) -> Result<&Path, ApiError> {
@@ -1580,6 +1885,30 @@ async fn resolve_and_validate_job_source(
     req: &CreateTextureAnalysisJobRequestV2,
 ) -> Result<ResolvedJobInput, ApiError> {
     match source {
+        TextureJobSourceSpecV2::StudyResult { identity } => {
+            let object_id = req.object_id.as_deref().filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| ApiError::bad_request("Study texture analysis requires object_id"))?;
+            let inline = crate::router_v2::handlers::persistence::solutions::study_state::resolve_study_texture_input(
+                state.clone(), identity.clone(), object_id.to_owned(), req.support.clone().unwrap_or_default(),
+            ).await?;
+            let mut provenance = default_file_provenance();
+            provenance.discretization = if inline["kind"] == "active_fem_snapshot" {
+                "fem_tet4_p1".into()
+            } else { "fdm".into() };
+            Ok(ResolvedJobInput {
+                source_summary: TextureSourceSummaryV2 {
+                    source_id: format!("study:{}:{}:{}", identity.project_id, identity.run_id, identity.artifact_id),
+                    source_kind: "saved_study".into(),
+                    run_id: Some(identity.run_id.clone()),
+                    stage_id: Some(identity.step_id.clone()),
+                    dataset_id: Some(identity.artifact_id.clone()),
+                    dataset_revision: Some(format!("sha256:{}", identity.artifact_sha256)),
+                    session_id: None, session_epoch: None,
+                    content_sha256: identity.artifact_sha256.clone(),
+                },
+                provenance, canonical_path: None, inline_payload: Some(inline),
+            })
+        }
         TextureJobSourceSpecV2::ActiveSession {
             stage_id,
             monitor_id,
@@ -1675,6 +2004,7 @@ async fn resolve_and_validate_job_source(
             inline["session_id"] = serde_json::json!(req_ctx.session_id);
             inline["session_epoch"] = serde_json::json!(req_ctx.session_epoch);
             inline["scene_revision"] = serde_json::json!(scene.revision);
+            inline["mesh_revision"] = serde_json::json!(snapshot.mesh_revision);
             inline["monitor_id"] = serde_json::json!(monitor_id);
             inline["stage_id"] = serde_json::json!(stage_id);
             let content_sha256 = sha256_hex_bytes(inline.to_string().as_bytes());
@@ -1834,6 +2164,7 @@ fn compute_job_cache_key(
     req: &CreateTextureAnalysisJobRequestV2,
     input: &ResolvedJobInput,
     reference: Option<&ResolvedJobInput>,
+    incident: &IncidentSources,
 ) -> String {
     // Strip non-semantic control hints like `force_recompute` or `palette` from cache key!
     let mut clean_params = req.parameters.clone().unwrap_or(serde_json::Value::Null);
@@ -1851,6 +2182,8 @@ fn compute_job_cache_key(
         "stage_id": input.source_summary.stage_id,
         "dataset_id": input.source_summary.dataset_id,
         "reference": reference.map(|r| &r.source_summary),
+        "incident_controls": incident.iter().map(|(case, item)| (*case, &item.source_summary))
+            .collect::<BTreeMap<_, _>>(),
         "requested_analysis_device": req.analysis_device,
         "object_id": req.object_id,
         "support": req.support,
@@ -1906,6 +2239,7 @@ fn run_python_texture_job_worker(
     req: &CreateTextureAnalysisJobRequestV2,
     input: &ResolvedJobInput,
     reference: Option<&ResolvedJobInput>,
+    incident: &IncidentSources,
     policy: &TextureJobSupervisorPolicy,
     cancel: &PythonHelperCancelHandle,
 ) -> Result<StoredTextureResult, (String, String)> {
@@ -1917,7 +2251,12 @@ fn run_python_texture_job_worker(
     let req_path = staging_dir.join("request.json");
     let out_path = staging_dir.join("output.staging.json");
 
+    let mut worker_parameters = req.parameters.clone();
+    if let Some(fields) = worker_parameters.as_mut().and_then(|p| p.as_object_mut()) {
+        fields.remove("incident_sources");
+    }
     let worker_payload = serde_json::json!({
+        "incident_sources": incident_worker_inputs(incident),
         "job_id": job_id,
         "cache_key": cache_key,
         "operation": req.operation.as_str(),
@@ -1932,7 +2271,7 @@ fn run_python_texture_job_worker(
         "object_id": req.object_id,
         "support": req.support,
         "phasor_convention": req.phasor_convention.unwrap_or_default().as_str(),
-        "parameters": req.parameters,
+        "parameters": worker_parameters,
         "max_memory_bytes": policy.max_worker_memory_bytes,
     });
     fs::write(&req_path, worker_payload.to_string())
@@ -1975,7 +2314,10 @@ fn run_python_texture_job_worker(
         }
     };
 
-    for source in std::iter::once(input).chain(reference) {
+    for source in std::iter::once(input)
+        .chain(reference)
+        .chain(incident.values())
+    {
         if let Some(path) = &source.canonical_path {
             let actual = fingerprint_path(path)
                 .map_err(|e| ("source_read_failed".into(), format!("{e:?}")))?;
@@ -2152,12 +2494,17 @@ fn measured_support(
         return Ok(None);
     }
     let periodic: [bool; 2] = decode_value(&support["periodic_axes"], "periodic_axes")?;
-    let axes = match support["plane"].as_str() {
-        Some("xy") => [periodic[0], periodic[1], false],
-        Some("xz") => [periodic[0], false, periodic[1]],
-        Some("yz") => [false, periodic[0], periodic[1]],
-        _ => return Err(invalid_worker("Unknown measurement plane")),
-    };
+    if !matches!(support["plane"].as_str(), Some("xy" | "xz" | "yz")) {
+        return Err(invalid_worker("Unknown measurement plane"));
+    }
+    let axes = super::texture_support::texture_periodic_axes(
+        decode_value(&support["u_axis"], "u_axis")?,
+        decode_value(&support["v_axis"], "v_axis")?,
+        periodic,
+    );
+    let bounds = super::texture_support::texture_periodic_bounds(&support);
+    support["periodic_bounds_uv_m"] = serde_json::json!(bounds);
+    support["cell_size_m"] = support["cell_size_uv_m"].clone();
     support["periodic_axes"] = serde_json::json!(axes);
     support["normal"] = support["normal_axis"].clone();
     support["slice_mode"] = serde_json::json!(match support["slice_mode"].as_str() {
@@ -2345,6 +2692,7 @@ fn materialize_stored_result_from_worker_json(
     };
 
     Ok(StoredTextureResult {
+        report_settings_sha256: report_settings_sha256(req),
         manifest,
         tracks,
         samples,
@@ -2419,6 +2767,7 @@ fn generate_and_verify_staged_pptx(
         "events": result.events,
         "selected_mode_ids": req.selected_mode_ids,
         "comparison_results": comparisons,
+        "report_preview": report_preview(result, &req.selected_mode_ids),
         "ui_captures": ui_files,
     });
     fs::write(&spec_json_path, spec.to_string())?;
@@ -2544,6 +2893,51 @@ mod magnetic_textures_contracts {
     use serde_json::json;
 
     #[test]
+    fn report_settings_ignore_only_track_identity_and_presentation() {
+        let mut a: CreateTextureAnalysisJobRequestV2 = serde_json::from_value(json!({
+            "operation": "waveguide", "source": {"kind": "saved_run", "run_id": "a"},
+            "parameters": {"track_id": "one", "waveguide": {"width_m": 1.0}}
+        })).unwrap();
+        let fingerprint = report_settings_sha256(&a);
+        a.parameters.as_mut().unwrap()["track_id"] = json!("two");
+        assert_eq!(fingerprint, report_settings_sha256(&a));
+        a.parameters.as_mut().unwrap()["waveguide"]["width_m"] = json!(2.0);
+        assert_ne!(fingerprint, report_settings_sha256(&a));
+    }
+
+    #[test]
+    fn report_sources_require_the_same_identified_dataset() {
+        let a = TextureSourceSummaryV2 {
+            source_id: "run:a".into(), source_kind: "saved_run".into(),
+            run_id: Some("a".into()), stage_id: Some("pulse".into()),
+            dataset_id: Some("m".into()), dataset_revision: None,
+            session_id: None, session_epoch: None, content_sha256: "a".repeat(64),
+        };
+        let mut b = a.clone();
+        b.source_id = "run:b".into();
+        b.content_sha256 = "b".repeat(64);
+        assert!(report_sources_compatible(&a, &b));
+        b.dataset_id = Some("H".into());
+        assert!(!report_sources_compatible(&a, &b));
+        b.dataset_id = None;
+        assert!(!report_sources_compatible(&a, &b));
+        b = a.clone();
+        b.content_sha256 = "invalid".into();
+        assert!(!report_sources_compatible(&a, &b));
+    }
+
+    #[test]
+    fn report_preview_preserves_endpoints_and_bounds_record_count() {
+        assert_eq!(report_preview_indices(0, 128), Vec::<usize>::new());
+        assert_eq!(report_preview_indices(3, 128), vec![0, 1, 2]);
+        let indices = report_preview_indices(1_000_000, 128);
+        assert_eq!(indices.len(), 128);
+        assert_eq!(indices.first(), Some(&0));
+        assert_eq!(indices.last(), Some(&999_999));
+        assert!(indices.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
     fn changing_a_nested_chunk_invalidates_the_result_even_after_256_entries() {
         let temp = tempfile::tempdir().unwrap();
         for n in 0..260 {
@@ -2590,6 +2984,32 @@ mod magnetic_textures_contracts {
     }
 
     #[test]
+    fn incident_controls_must_be_a_pair_of_recorded_waveguide_sources() {
+        let mut request: CreateTextureAnalysisJobRequestV2 = serde_json::from_value(json!({
+            "operation": "waveguide",
+            "source": {"kind":"artifact_path", "path":"w4.zarr"},
+            "reference_source": {"kind":"artifact_path", "path":"w2.zarr"},
+            "parameters": {
+                "protocol": {"source_case":"W4", "reference_case":"W2"},
+                "incident_sources": {
+                    "W0": {"kind":"saved_run", "run_id":"baseline"},
+                    "W1": {"kind":"artifact_path", "path":"w1.zarr", "stage_id":"propagate"}
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(incident_source_specs(&request).unwrap().len(), 2);
+        request.parameters.as_mut().unwrap()["incident_sources"]["W1"] =
+            json!({"kind":"active_session"});
+        assert!(incident_source_specs(&request).is_err());
+        request.parameters.as_mut().unwrap()["incident_sources"] =
+            json!({"W0":{"path":"unchecked"}});
+        assert!(incident_source_specs(&request).is_err());
+        request.parameters = None;
+        assert!(incident_source_specs(&request).unwrap().is_empty());
+    }
+
+    #[test]
     fn job_selection_and_reference_are_part_of_identity() {
         let request: CreateTextureAnalysisJobRequestV2 = serde_json::from_value(json!({
             "operation": "track",
@@ -2613,19 +3033,142 @@ mod magnetic_textures_contracts {
             inline_payload: None,
         };
         let original = input.clone();
-        let key = compute_job_cache_key(&request, &input, None);
+        let key = compute_job_cache_key(&request, &input, None, &IncidentSources::new());
         input.source_summary.dataset_id = Some("m2".into());
-        assert_ne!(key, compute_job_cache_key(&request, &input, None));
+        assert_ne!(
+            key,
+            compute_job_cache_key(&request, &input, None, &IncidentSources::new())
+        );
         input.source_summary.dataset_id = Some("m".into());
         input.source_summary.stage_id = Some("relax".into());
-        assert_ne!(key, compute_job_cache_key(&request, &input, None));
         assert_ne!(
-            compute_job_cache_key(&request, &input, Some(&input)),
-            compute_job_cache_key(&request, &input, Some(&original))
+            key,
+            compute_job_cache_key(&request, &input, None, &IncidentSources::new())
         );
+        assert_ne!(
+            compute_job_cache_key(&request, &input, Some(&input), &IncidentSources::new()),
+            compute_job_cache_key(&request, &input, Some(&original), &IncidentSources::new())
+        );
+        let mut controls = IncidentSources::from([("W0", original.clone()), ("W1", input.clone())]);
+        let before = compute_job_cache_key(&request, &input, None, &controls);
+        controls
+            .get_mut("W1")
+            .unwrap()
+            .source_summary
+            .content_sha256 = "b".repeat(64);
+        assert_ne!(
+            before,
+            compute_job_cache_key(&request, &input, None, &controls)
+        );
+        let payload = incident_worker_inputs(&controls).unwrap();
+        assert_eq!(payload["W1"]["path"], "measurement.zarr");
+        assert_eq!(payload["W1"]["fingerprint"], "b".repeat(64));
         let malformed =
             json!({"operation":"track", "ok":true, "tracks":[{}], "events":[], "samples":[]});
         let error = materialize_stored_result_from_worker_json(&key, &request, &input, malformed);
         assert!(matches!(error, Err((ref code, _)) if code == "worker_invalid_output"));
+    }
+}
+
+#[cfg(test)]
+mod texture_job_realtime_tests {
+    use super::*;
+    use axum::{body::Body, http::{Request, StatusCode}};
+    use tower::ServiceExt;
+
+    fn queued_job(id: &str) -> TextureAnalysisJobResourceV2 {
+        TextureAnalysisJobResourceV2 {
+            schema_version: TEXTURE_JOB_SCHEMA_V1.to_string(),
+            job_id: id.to_string(),
+            operation: TextureJobOperationV2::Track,
+            status: TextureJobStatusV2::Queued,
+            cache_key: "a".repeat(64),
+            cache_hit: false,
+            progress_fraction: 0.0,
+            progress_message: None,
+            result_id: None,
+            requested_analysis_device: TextureAnalysisDeviceV2::Cpu,
+            resolved_analysis_device: TextureAnalysisDeviceV2::Cpu,
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 1,
+            finished_at_unix_ms: None,
+            error_code: None,
+            error_message: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    async fn next_job_event(
+        rx: &mut tokio::sync::broadcast::Receiver<crate::types::CurrentLiveRealtimeEvent>,
+    ) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let record = rx.recv().await.expect("session realtime channel");
+                let event: serde_json::Value = serde_json::from_str(&record.json).unwrap();
+                if event["type"] == "resource.batch_changed" &&
+                    event["payload"]["changes"][0]["resource"] == "analysis_texture_jobs"
+                {
+                    return event;
+                }
+            }
+        }).await.expect("texture job invalidation")
+    }
+
+    #[tokio::test]
+    async fn job_transitions_are_replayed_and_isolated_from_other_sessions() {
+        let root = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let other_ctx = root.new_live_session_context(32, 0);
+        let mut snapshot = root.current_live_state.read().await.clone().unwrap();
+        snapshot.session.session_id = "other-session".to_string();
+        *other_ctx.current_live_state.write().await = Some(snapshot);
+        root.live_sessions.write().unwrap().insert("other-session".to_string(), other_ctx.clone());
+        *root.current_session_id.write().unwrap() = Some("other-session".to_string());
+        let other = root.with_live_session(other_ctx);
+        let mut original_events = root.current_live_realtime_events.subscribe();
+        let mut other_events = other.current_live_realtime_events.subscribe();
+
+        root.texture_jobs.insert_job(&root, queued_job("texjob-test"), PythonHelperCancelHandle::new()).await;
+        let queued = next_job_event(&mut original_events).await;
+        assert_eq!(queued["session_id"], "test-session");
+        assert_eq!(queued["contract_version"], "1.0.0");
+        assert_eq!(queued["payload"]["changes"][0]["revision"], 1);
+        assert_eq!(queued["payload"]["changes"][0]["resource_id"], "texjob-test");
+        assert_eq!(queued["payload"]["changes"][0]["recommended_fetch"],
+            "/v2/analysis/textures/jobs/texjob-test");
+        assert!(other_events.try_recv().is_err());
+
+        {
+            let mut jobs = root.texture_jobs.jobs.lock().unwrap();
+            let entry = jobs.get_mut("texjob-test").unwrap();
+            entry.resource.status = TextureJobStatusV2::Running;
+            entry.announce_change();
+        }
+        let running = next_job_event(&mut original_events).await;
+        assert_eq!(running["payload"]["changes"][0]["revision"], 2);
+        root.texture_jobs.cancel_job("texjob-test").unwrap();
+        let cancelled = next_job_event(&mut original_events).await;
+        assert_eq!(cancelled["payload"]["changes"][0]["revision"], 3);
+        assert_eq!(root.texture_jobs.get_job("texjob-test").unwrap().status, TextureJobStatusV2::Cancelled);
+        assert!(other.texture_jobs.get_job("texjob-test").is_err());
+        assert!(other_events.try_recv().is_err());
+        let replay = root.current_live_realtime_replay.lock().await;
+        assert!(replay.iter().any(|record| serde_json::from_str::<serde_json::Value>(&record.json)
+            .is_ok_and(|event| event["payload"]["changes"][0]["resource"] == "analysis_texture_jobs"
+                && event["payload"]["changes"][0]["revision"] == 3)));
+        drop(replay);
+
+        // Legacy unscoped analysis URLs target the default session. An explicit
+        // scope still resolves the original session, without exposing its jobs
+        // to the current session.
+        let app = crate::router_v2::build_v2_app(root.clone());
+        let request = || Request::get("/v2/analysis/textures/jobs/texjob-test");
+        let response = app.clone().oneshot(request().body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app.oneshot(request().header("x-fullmag-session-scope",
+            "session=test-session&epoch=test-session%401700000000000&request_scope_epoch=test-api-instance%3A0")
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        root.closed_tx.send_replace(true);
+        other.closed_tx.send_replace(true);
     }
 }

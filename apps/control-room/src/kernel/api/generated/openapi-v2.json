@@ -9877,6 +9877,22 @@
           "object_id": {
             "type": "string"
           },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "storage_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureStoragePolicyV2"
+              }
+            ]
+          },
           "support": {
             "$ref": "#/components/schemas/TextureSupportRequestV2"
           },
@@ -25817,6 +25833,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "every_s": {
+            "format": "double",
+            "type": "number"
+          },
           "monitor_id": {
             "type": "string"
           },
@@ -25842,6 +25862,12 @@
           "session_id": {
             "type": "string"
           },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "start_source_step": {
             "format": "int64",
             "minimum": 0,
@@ -25855,6 +25881,16 @@
             "type": [
               "number",
               "null"
+            ]
+          },
+          "storage_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureStoragePolicyV2"
+              }
             ]
           },
           "subscription_id": {
@@ -25877,6 +25913,7 @@
           "texture_family",
           "requested_analysis_device",
           "resolved_analysis_device",
+          "every_s",
           "created_at_unix_ms",
           "resource_revision"
         ],
@@ -63802,18 +63839,22 @@
           },
           "t_begin_s": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "t_end_s": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           }
         },
         "required": [
           "first_missing_sequence",
           "last_missing_sequence",
-          "t_begin_s",
-          "t_end_s",
           "reason"
         ],
         "type": "object"
@@ -63833,6 +63874,24 @@
       },
       "TextureJobSourceSpecV2": {
         "oneOf": [
+          {
+            "properties": {
+              "identity": {
+                "$ref": "#/components/schemas/TextureStudyResultIdentityV2"
+              },
+              "kind": {
+                "enum": [
+                  "study_result"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "identity",
+              "kind"
+            ],
+            "type": "object"
+          },
           {
             "properties": {
               "expected_field_revision": {
@@ -63972,7 +64031,10 @@
           "planned_sample_count": {
             "format": "int64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "recorded_sample_count": {
             "format": "int64",
@@ -63982,7 +64044,6 @@
         },
         "required": [
           "is_complete",
-          "planned_sample_count",
           "recorded_sample_count",
           "gap_count"
         ],
@@ -64091,6 +64152,52 @@
         ],
         "type": "string"
       },
+      "TextureStudyResultIdentityV2": {
+        "description": "Immutable identity of a published Study result, including its producing attempt.",
+        "properties": {
+          "artifact_id": {
+            "type": "string"
+          },
+          "artifact_sha256": {
+            "type": "string"
+          },
+          "attempt_id": {
+            "type": "string"
+          },
+          "case_id": {
+            "type": "string"
+          },
+          "ownership_epoch": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "run_id",
+          "task_id",
+          "step_id",
+          "case_id",
+          "attempt_id",
+          "ownership_epoch",
+          "artifact_id",
+          "artifact_sha256"
+        ],
+        "type": "object"
+      },
       "TextureSupportPlaneV2": {
         "enum": [
           "auto",
@@ -64160,6 +64267,16 @@
       },
       "TextureSupportSummaryV2": {
         "properties": {
+          "cell_size_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "discretization": {
             "type": "string"
           },
@@ -64184,11 +64301,31 @@
           "object_id": {
             "type": "string"
           },
+          "origin_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "periodic_axes": {
             "items": {
               "type": "boolean"
             },
             "type": "array"
+          },
+          "periodic_bounds_uv_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "plane": {
             "$ref": "#/components/schemas/TextureSupportPlaneV2"
@@ -64543,6 +64680,9 @@
               "null"
             ]
           },
+          "hall_angle_qualified": {
+            "type": "boolean"
+          },
           "identifiable_ratios": {
             "additionalProperties": {
               "format": "double",
@@ -64697,9 +64837,21 @@
       },
       "ThreeMagnonChannelCandidateV2": {
         "properties": {
+          "angular_momentum_conserved": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "b2_peak": {
             "format": "double",
             "type": "number"
+          },
+          "channel_kind": {
+            "type": "string"
+          },
+          "confirmed_3ms": {
+            "type": "boolean"
           },
           "f_1_hz": {
             "format": "double",
@@ -64744,7 +64896,9 @@
           "f_1_hz",
           "f_2_hz",
           "b2_peak",
-          "selection_rule_residual_hz"
+          "selection_rule_residual_hz",
+          "channel_kind",
+          "confirmed_3ms"
         ],
         "type": "object"
       },
@@ -65774,6 +65928,13 @@
           "rotary_sense": {
             "type": "string"
           },
+          "source_kind": {
+            "description": "Unavailable in older results. A response map does not imply an eigenmode.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "top_harmonics": {
             "items": {
               "$ref": "#/components/schemas/AzimuthalHarmonicWeightV2"
@@ -65876,6 +66037,12 @@
       },
       "TopologicalPptxExportRequestV2": {
         "properties": {
+          "comparison_result_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "include_sections": {
             "items": {
               "type": "string"
@@ -65899,6 +66066,12 @@
               "string",
               "null"
             ]
+          },
+          "selected_mode_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "source": {
             "oneOf": [

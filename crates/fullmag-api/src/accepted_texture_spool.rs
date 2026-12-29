@@ -65,6 +65,9 @@ struct PagedIndex {
     attempt_id: String,
     ownership_epoch: u64,
     stage_id: String,
+    /// Authored alias, verified against the durable execution ID by the writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authored_stage_id: Option<String>,
     monitors: Vec<fullmag_ir::TextureMonitorIR>,
     first_sequence: u64,
     next_sequence: u64,
@@ -301,6 +304,7 @@ impl TextureSpoolWriter {
                 attempt_id: attempt.into(),
                 ownership_epoch: epoch,
                 stage_id: stage_id.into(),
+                authored_stage_id: None,
                 monitors,
                 first_sequence: 0,
                 next_sequence: 0,
@@ -325,6 +329,11 @@ impl TextureSpoolWriter {
         };
         this.publish_capture_deadline();
         this
+    }
+
+    pub(crate) fn with_authored_stage_id(mut self, stage_id: Option<&str>) -> Self {
+        self.index.authored_stage_id = stage_id.map(str::to_owned);
+        self
     }
 
     fn metadata_budget(&self) -> u64 {
@@ -710,6 +719,7 @@ enum IndexStorage {
 
 struct ReadIndex {
     stage_id: String,
+    authored_stage_id: Option<String>,
     monitors: Vec<fullmag_ir::TextureMonitorIR>,
     completed: bool,
     fault: Option<String>,
@@ -761,6 +771,7 @@ fn read_index(dir: &Path, id: &TextureStreamIdentity) -> Result<Option<ReadIndex
             )?;
             Ok(Some(ReadIndex {
                 stage_id: index.stage_id.clone(),
+                authored_stage_id: index.authored_stage_id.clone(),
                 monitors: index.monitors.clone(),
                 completed: index.completed,
                 fault: index.fault.clone(),
@@ -793,6 +804,7 @@ fn read_index(dir: &Path, id: &TextureStreamIdentity) -> Result<Option<ReadIndex
                     )?;
                     Ok(Some(ReadIndex {
                         stage_id: legacy.stage_id,
+                        authored_stage_id: None,
                         monitors: legacy.monitors,
                         completed: legacy.completed,
                         fault: legacy.fault,
@@ -807,6 +819,19 @@ fn read_index(dir: &Path, id: &TextureStreamIdentity) -> Result<Option<ReadIndex
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// Match a requested authored stage without weakening the durable attempt owner
+/// check. The alias is taken only from the checksummed, owner-validated index.
+pub(crate) fn stream_targets_stage(
+    dir: &Path,
+    id: &TextureStreamIdentity,
+    requested: &str,
+) -> Result<bool> {
+    let Some(index) = read_index(dir, id)? else {
+        return Ok(false);
+    };
+    Ok(index.stage_id == requested || index.authored_stage_id.as_deref() == Some(requested))
 }
 
 /// Locate authored monitors in the currently owned attempts, including completed
@@ -1042,6 +1067,24 @@ mod tests {
             stage_id: "stage".into(),
             space_fingerprint: Some("layout".into()),
         }
+    }
+
+    #[test]
+    fn authored_stage_alias_preserves_durable_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let execution = fullmag_application::script_execution_id("dynamics", 3).unwrap();
+        let mut writer = TextureSpoolWriter::new(
+            dir.path(), "run", "task", "attempt", 1, Some(1.0e-9),
+            true, 1_000_000, vec![], &execution,
+        ).with_authored_stage_id(Some("dynamics"));
+        writer.record(&reference(dir.path(), 0)).unwrap();
+        let mut id = identity();
+        id.stage_id = execution;
+        assert!(stream_targets_stage(dir.path(), &id, "dynamics").unwrap());
+        assert!(stream_targets_stage(dir.path(), &id, &id.stage_id).unwrap());
+        assert!(!stream_targets_stage(dir.path(), &id, "relax").unwrap());
+        id.ownership_epoch = 2;
+        assert!(stream_targets_stage(dir.path(), &id, "dynamics").is_err());
     }
 
     #[test]

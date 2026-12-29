@@ -477,6 +477,7 @@ mod script_authoring_state {
             script_revision: 0,
             session_files_revision: 0,
             visualization_state_revision: 1,
+            live_textures_revision: 1,
         };
         let encoded = serde_json::to_value(&prev).expect("serialize revision map");
         assert!(

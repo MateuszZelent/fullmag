@@ -1,3 +1,4 @@
+pub(crate) mod live_texture_realtime;
 pub mod live_texture_input;
 mod live_texture_process;
 pub mod live_texture_worker;

@@ -353,13 +353,19 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
                 let not_before = sub.start_source_time_s;
                 let read = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                     let authored = crate::accepted_texture_spool::authored_streams(&root, &run_id)?;
-                    let mut matches = authored
-                        .into_iter()
-                        .filter(|(_, id, monitors, _)| {
-                            stage.as_ref().is_none_or(|s| s == &id.stage_id)
-                                && monitors.iter().any(|m| m.monitor_id == monitor)
-                        })
-                        .collect::<Vec<_>>();
+                    let mut matches = Vec::new();
+                    for stream in authored {
+                        let (dir, id, monitors, _) = &stream;
+                        if !monitors.iter().any(|m| m.monitor_id == monitor) {
+                            continue;
+                        }
+                        if let Some(stage) = stage.as_deref() {
+                            if !crate::accepted_texture_spool::stream_targets_stage(dir, id, stage)? {
+                                continue;
+                            }
+                        }
+                        matches.push(stream);
+                    }
                     if matches.len() > 1 {
                         anyhow::bail!("ambiguous authored texture monitor");
                     }
@@ -375,8 +381,10 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
                         let id = crate::accepted_texture_spool::TextureStreamIdentity::from_header(
                             &header,
                         );
-                        if stage.as_ref().is_some_and(|s| s != &id.stage_id) {
-                            return Ok(None);
+                        if let Some(stage) = stage.as_deref() {
+                            if !crate::accepted_texture_spool::stream_targets_stage(&dir, &id, stage)? {
+                                return Ok(None);
+                            }
                         }
                         (dir, id, None)
                     } else {

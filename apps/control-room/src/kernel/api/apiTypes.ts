@@ -2598,7 +2598,20 @@ export interface TextureLiveStatusResourceV2 {
   };
 }
 
+export interface TextureStudyResultIdentityV2 {
+  readonly project_id: string;
+  readonly run_id: string;
+  readonly task_id: string;
+  readonly step_id: string;
+  readonly case_id: string;
+  readonly attempt_id: string;
+  readonly ownership_epoch: number;
+  readonly artifact_id: string;
+  readonly artifact_sha256: string;
+}
+
 export type TextureJobSourceSpecV2 =
+  | { readonly kind: "study_result"; readonly identity: TextureStudyResultIdentityV2 }
   | {
       readonly kind: "active_session";
       readonly stage_id?: string | null;

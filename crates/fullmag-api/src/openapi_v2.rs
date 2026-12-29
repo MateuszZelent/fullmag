@@ -1840,6 +1840,7 @@ struct ApiDocSessionlessAnalysis;
         crate::schemas::magnetic_textures::TextureEventSummaryV2,
         crate::schemas::magnetic_textures::LiveTextureFrameResourceV2,
         crate::schemas::magnetic_textures::TextureJobOperationV2,
+        crate::schemas::magnetic_textures::TextureStudyResultIdentityV2,
         crate::schemas::magnetic_textures::TextureJobSourceSpecV2,
         crate::schemas::magnetic_textures::CreateTextureAnalysisJobRequestV2,
         crate::schemas::magnetic_textures::TextureJobStatusV2,

@@ -15359,6 +15359,8 @@ export interface components {
             idempotency_key?: string | null;
             monitor_id?: string | null;
             object_id: string;
+            stage_id?: string | null;
+            storage_policy?: null | components["schemas"]["TextureStoragePolicyV2"];
             support?: components["schemas"]["TextureSupportRequestV2"];
             texture_family?: components["schemas"]["TextureFamilyV2"];
         };
@@ -19464,6 +19466,8 @@ export interface components {
         LiveTextureSubscriptionResourceV2: {
             /** Format: int64 */
             created_at_unix_ms: number;
+            /** Format: double */
+            every_s: number;
             monitor_id: string;
             object_id: string;
             requested_analysis_device: components["schemas"]["TextureAnalysisDeviceV2"];
@@ -19473,10 +19477,12 @@ export interface components {
             /** Format: int64 */
             session_epoch: number;
             session_id: string;
+            stage_id?: string | null;
             /** Format: int64 */
             start_source_step?: number | null;
             /** Format: double */
             start_source_time_s?: number | null;
+            storage_policy?: null | components["schemas"]["TextureStoragePolicyV2"];
             subscription_id: string;
             support: components["schemas"]["TextureSupportRequestV2"];
             texture_family: components["schemas"]["TextureFamilyV2"];
@@ -29367,13 +29373,17 @@ export interface components {
             last_missing_sequence: number;
             reason: string;
             /** Format: double */
-            t_begin_s: number;
+            t_begin_s?: number | null;
             /** Format: double */
-            t_end_s: number;
+            t_end_s?: number | null;
         };
         /** @enum {string} */
         TextureJobOperationV2: "detect" | "track" | "lattice" | "collective" | "waveguide" | "classify_modes" | "thiele_fit" | "bicoherence_3ms";
         TextureJobSourceSpecV2: {
+            identity: components["schemas"]["TextureStudyResultIdentityV2"];
+            /** @enum {string} */
+            kind: "study_result";
+        } | {
             /** Format: int64 */
             expected_field_revision?: number | null;
             /** Format: int64 */
@@ -29404,7 +29414,7 @@ export interface components {
             gaps?: components["schemas"]["TextureGapRecordV2"][];
             is_complete: boolean;
             /** Format: int64 */
-            planned_sample_count: number;
+            planned_sample_count?: number | null;
             /** Format: int64 */
             recorded_sample_count: number;
         };
@@ -29434,6 +29444,19 @@ export interface components {
         };
         /** @enum {string} */
         TextureStoragePolicyV2: "preview" | "tracks" | "replayable";
+        /** @description Immutable identity of a published Study result, including its producing attempt. */
+        TextureStudyResultIdentityV2: {
+            artifact_id: string;
+            artifact_sha256: string;
+            attempt_id: string;
+            case_id: string;
+            /** Format: int64 */
+            ownership_epoch: number;
+            project_id: string;
+            run_id: string;
+            step_id: string;
+            task_id: string;
+        };
         /** @enum {string} */
         TextureSupportPlaneV2: "auto" | "xy" | "xz" | "yz";
         TextureSupportRequestV2: {
@@ -29451,13 +29474,16 @@ export interface components {
             slice_mode?: components["schemas"]["TextureSliceModeV2"];
         };
         TextureSupportSummaryV2: {
+            cell_size_m?: number[] | null;
             discretization: string;
             /** Format: int32 */
             layer_index?: number | null;
             method_id: string;
             normal: number[];
             object_id: string;
+            origin_m?: number[] | null;
             periodic_axes?: boolean[];
+            periodic_bounds_uv_m?: number[] | null;
             plane: components["schemas"]["TextureSupportPlaneV2"];
             roi_bounds_m?: null | components["schemas"]["TextureRoiBoundsV2"];
             /** Format: double */
@@ -29543,6 +29569,7 @@ export interface components {
             fit_regime: string;
             /** Format: double */
             gyromagnetic_z?: number | null;
+            hall_angle_qualified?: boolean;
             identifiable_ratios?: {
                 [key: string]: number;
             };
@@ -29585,8 +29612,11 @@ export interface components {
             warnings?: string[];
         };
         ThreeMagnonChannelCandidateV2: {
+            angular_momentum_conserved?: boolean | null;
             /** Format: double */
             b2_peak: number;
+            channel_kind: string;
+            confirmed_3ms: boolean;
             /** Format: double */
             f_1_hz: number;
             /** Format: double */
@@ -29891,6 +29921,8 @@ export interface components {
             /** Format: double */
             rotary_asymmetry: number;
             rotary_sense: string;
+            /** @description Unavailable in older results. A response map does not imply an eigenmode. */
+            source_kind?: string | null;
             top_harmonics?: components["schemas"]["AzimuthalHarmonicWeightV2"][];
             /** Format: double */
             veff_ratio?: number | null;
@@ -29916,11 +29948,13 @@ export interface components {
             warnings?: string[];
         };
         TopologicalPptxExportRequestV2: {
+            comparison_result_ids?: string[];
             include_sections?: string[];
             output_dir?: string | null;
             output_filename: string;
             overwrite?: boolean;
             result_id?: string | null;
+            selected_mode_ids?: string[];
             source?: null | components["schemas"]["TextureJobSourceSpecV2"];
             theme?: components["schemas"]["PptxReportThemeV2"];
             title?: string | null;
