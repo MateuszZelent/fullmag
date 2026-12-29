@@ -1175,7 +1175,7 @@ fn thermal_execution_provenance(
 ) -> Option<serde_json::Value> {
     if let BackendPlanIR::FdmMultilayer(ml) = &plan.backend_plan {
         let seed = ml.thermal_seed_config.as_ref()?;
-        let resolved_seed = provenance.random_seed.or(seed.seed);
+        let resolved_seed = provenance.random_seed.or_else(|| seed.resolved_seed());
         let resolved_policy = if resolved_seed.is_some() {
             fullmag_ir::SeedPolicy::Fixed
         } else {
@@ -1185,7 +1185,12 @@ fn thermal_execution_provenance(
             "requested_seed_policy": seed.policy,
             "resolved_seed_policy": resolved_policy,
             "resolved_seed": resolved_seed,
-            "accepted_interval_index": steps.len(),
+            "accepted_interval_index": seed.interval_offset().checked_add(steps.last().map_or(0, |step| step.step)),
+            "generator_version": if provenance.execution_engine.contains("cuda") {
+                "fdm-multilayer-cuda-philox4x32-10-v1"
+            } else {
+                "fdm-multilayer-splitmix64-box-muller-v1"
+            },
         }));
     }
     let (temperature, seed) = match &plan.backend_plan {
@@ -3191,6 +3196,33 @@ pub(crate) fn write_artifacts_with_modal_identity(
     streamed: Option<&ArtifactPipelineSummary>,
     modal_identity: Option<&crate::eigen::FrequencyDomainArtifactIdentity>,
 ) -> std::io::Result<()> {
+    write_artifacts_with_modal_identity_and_thermal_state(
+        output_dir, problem, plan, executed, streamed, modal_identity, None,
+    )
+}
+
+pub(crate) fn write_artifacts_with_thermal_state(
+    output_dir: &Path,
+    problem: &fullmag_ir::ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    executed: &ExecutedRun,
+    streamed: Option<&ArtifactPipelineSummary>,
+    thermal_state: Option<fullmag_ir::ThermalStreamState>,
+) -> std::io::Result<()> {
+    write_artifacts_with_modal_identity_and_thermal_state(
+        output_dir, problem, plan, executed, streamed, None, thermal_state,
+    )
+}
+
+fn write_artifacts_with_modal_identity_and_thermal_state(
+    output_dir: &Path,
+    problem: &fullmag_ir::ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    executed: &ExecutedRun,
+    streamed: Option<&ArtifactPipelineSummary>,
+    modal_identity: Option<&crate::eigen::FrequencyDomainArtifactIdentity>,
+    thermal_state: Option<fullmag_ir::ThermalStreamState>,
+) -> std::io::Result<()> {
     // Under multi-rank MPI execution (OpenMPI/PMIx/PMI), ONLY rank 0 writes
     // shared output-directory artifacts (metadata.json, scalars.csv, Zarr, fields/*)
     // so concurrent ranks never clobber or race on shared files.
@@ -3304,7 +3336,13 @@ pub(crate) fn write_artifacts_with_modal_identity(
             })
         })
         .transpose()?;
-    let thermal = thermal_execution_provenance(plan, accepted_steps, &execution_provenance);
+    let mut thermal = thermal_execution_provenance(plan, accepted_steps, &execution_provenance);
+    if let (Some(value), Some(stream)) = (thermal.as_mut(), thermal_state) {
+        // Interactive rows use a segment-local clock; the backend owns the
+        // accepted thermal cursor across pauses and output schedules.
+        value["resolved_seed"] = serde_json::json!(stream.resolved_seed);
+        value["accepted_interval_index"] = serde_json::json!(stream.next_interval);
+    }
     let spin_torque_provenance = fem_spin_torque_provenance(problem, plan, &execution_provenance);
     let fdm_multilayer_transfer = fdm_multilayer_transfer_realization(plan, &execution_provenance);
     let metadata_execution_provenance = MetadataExecutionProvenance {

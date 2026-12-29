@@ -1474,7 +1474,7 @@ fn build_reference_problem(plan: &FdmPlanIR) -> Result<ExchangeLlgProblem, RunEr
     materialize_reference_problem(problem, plan)
 }
 
-fn apply_cpu_adaptive_attempt_telemetry(
+pub(crate) fn apply_cpu_adaptive_attempt_telemetry(
     stats: &mut StepStats,
     buffers: &IntegratorBuffers,
     plan: &FdmPlanIR,

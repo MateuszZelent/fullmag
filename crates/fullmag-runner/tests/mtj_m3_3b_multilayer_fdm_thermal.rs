@@ -435,6 +435,65 @@ fn assert_unit_norm_and_finite_steps(label: &str, res: &RunResult) {
 }
 
 #[test]
+fn m3_3b_multilayer_thermal_preserves_stream_between_runs() {
+    // Binary dt avoids an extra fractional step at the split.
+    let dt = 2.0_f64.powi(-47);
+    let tmp = TempDirGuard::new("m33b-continuation");
+    for device in ["cpu", "cuda"] {
+        if device == "cuda" && !cuda_ready("multilayer thermal continuation") {
+            continue;
+        }
+        for fixed in [Some(424242_u64), None] {
+            let ir = with_runtime_device(multilayer_thermal_base_ir(
+                8, 8, 5e-9, 5e-9, 2e-9, 6e-9, false, true, dt, Some(300.0), fixed,
+            ), device);
+            let mut initial = plan(&ir).unwrap();
+            let BackendPlanIR::FdmMultilayer(ml) = &mut initial.backend_plan else {
+                panic!("expected multilayer MTJ")
+            };
+            let seed = fixed.unwrap_or(56789);
+            let stream = |next_interval| Some(fullmag_ir::ThermalStreamState {
+                resolved_seed: seed, next_interval,
+            });
+            let config = ml.thermal_seed_config.as_mut().unwrap();
+            if fixed.is_none() {
+                config.policy = fullmag_ir::SeedPolicy::SystemEntropy;
+                config.seed = None;
+            }
+            config.runtime_stream = stream(17);
+            let run = |label: &str, plan: &fullmag_ir::ExecutionPlanIR, n: u64, next: u64| {
+                let dir = tmp.path().join(format!("{device}-{seed}-{label}"));
+                fs::create_dir_all(&dir).unwrap();
+                let result = fullmag_runner::run_planned_problem_with_callback(
+                    &ir, plan, n as f64 * dt, &dir, 3, |_| fullmag_runner::StepAction::Continue,
+                ).unwrap();
+                assert_eq!(result.status, RunStatus::Completed);
+                let metadata = read_metadata_json(&dir);
+                let thermal = &metadata["execution_provenance"]["thermal"];
+                assert_eq!(thermal["resolved_seed"], seed);
+                assert_eq!(thermal["accepted_interval_index"], next);
+                result.final_magnetization
+            };
+            let reference = run("whole", &initial, 5, 22);
+            let first = run("first", &initial, 2, 19);
+            let BackendPlanIR::FdmMultilayer(ml) = &mut initial.backend_plan else { unreachable!() };
+            let mut offset = 0;
+            for layer in &mut ml.layers {
+                let end = offset + layer.initial_magnetization.len();
+                layer.initial_magnetization.copy_from_slice(&first[offset..end]);
+                offset = end;
+            }
+            assert_eq!(offset, first.len());
+            ml.thermal_seed_config.as_mut().unwrap().runtime_stream = stream(19);
+            let actual = run("tail", &initial, 3, 22);
+            let error = max_abs_diff(&reference, &actual);
+            println!("multilayer thermal continuation {device} seed={seed} max_abs={error:e}");
+            assert!(error < 1e-12, "{device}: divergent thermal trajectory, max_abs={error:e}");
+        }
+    }
+}
+
+#[test]
 fn m3_3b_multilayer_mtj_variable_dz_cpu_gpu_replay_provenance_and_zero_transfers() {
     if !cuda_ready("m3_3b_multilayer_mtj_variable_dz_cpu_gpu_replay_provenance_and_zero_transfers") {
         return;
