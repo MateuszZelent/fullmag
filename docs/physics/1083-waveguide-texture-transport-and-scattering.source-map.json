@@ -42,7 +42,7 @@
     {
       "id": "eq-1083-multiplane-directional-wave-decomposition",
       "symbols": ["dm_vec", "r_vec", "t_time", "m_vec", "m_0", "y_tilde_a", "s_p", "omega_ang", "a_plus", "k_a", "s_ref", "a_minus", "P_sw_pm", "v_ga", "Z_a"],
-      "sources": ["src-p1-probe", "src-py-decomp-waves", "src-empty-dispersion", "src-probe-phase"]
+      "sources": ["src-p1-probe", "src-py-decomp-waves", "src-empty-dispersion", "src-probe-phase", "src-reverse-dispersion", "src-reverse-model", "src-paired-response"]
     },
     {
       "id": "eq-1083-scattering-matrix-and-power-balance",
@@ -129,6 +129,9 @@
     {"id": "src-py-scattering", "path": "packages/fullmag-py/src/fullmag/analysis/textures/scattering.py", "symbol": "analyze_waveguide_scattering", "responsibility": "Macierz rozpraszania T_ba, R_ba, przesuniecie fazy, opoznienie grupowe i bilans mocy.", "evidence_status": "implemented"},
     {"id": "src-empty-dispersion", "path": "scripts/analysis/measure_magnetic_waveguide_dispersion.py", "symbol": "fit_dispersion", "responsibility": "Dopasowanie propagacji i składowej wstecznej z dwóch niezależnych pól pustego toru.", "evidence_status": "implemented"},
     {"id": "src-probe-phase", "path": "scripts/analysis/verify_magnetic_waveguide_series.py", "symbol": "phase_direction_measurement", "responsibility": "Pomiar opóźnienia fazowego w paśmie wymuszenia i kontrola niejednoznaczności przestrzennej.", "evidence_status": "implemented"},
+    {"id": "src-reverse-dispersion", "path": "scripts/analysis/measure_magnetic_waveguide_reverse_dispersion.py", "symbol": "compare_directional_reports", "responsibility": "Porównanie limitu liczby falowej z dwóch niezależnych kierunków w pobliżu zadanej częstotliwości.", "evidence_status": "implemented"},
+    {"id": "src-reverse-model", "path": "scripts/analysis/prepare_magnetic_waveguide_reverse_dispersion.py", "symbol": "render_reverse", "responsibility": "Niezależny model impulsu i tła od strony -x.", "evidence_status": "implemented"},
+    {"id": "src-paired-response", "path": "scripts/analysis/verify_magnetic_waveguide_series.py", "symbol": "paired_harmonic_response", "responsibility": "Iloraz odpowiedzi lokalnych po odjęciu kontroli na wspólnych przekrojach i w rozłącznych oknach.", "evidence_status": "implemented"},
     {"id": "src-py-control-probes", "path": "packages/fullmag-py/src/fullmag/analysis/textures/worker.py", "symbol": "_protocol_from_sources", "responsibility": "Dobór sondy wejściowej i zweryfikowanych źródeł W1/W0 dla W4/W5 oraz zgodne osie czasu i geometrii.", "evidence_status": "implemented"},
     {"id": "src-py-w0w5", "path": "packages/fullmag-py/src/fullmag/analysis/textures/backaction.py", "symbol": "align_waveguide_control_protocol", "responsibility": "Wyrownanie przyczynowego protokolu W0-W5 wzgledem czasu dotarcia pakietu fali spinowej.", "evidence_status": "implemented"},
     {"id": "src-py-comoving", "path": "packages/fullmag-py/src/fullmag/analysis/textures/backaction.py", "symbol": "decompose_comoving_core_field", "responsibility": "Dekompozycja deformacji w ukladzie wspolporuszajacym sie bez pozornego breathing.", "evidence_status": "implemented"},

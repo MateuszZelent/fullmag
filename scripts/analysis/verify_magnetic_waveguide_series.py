@@ -431,6 +431,55 @@ def sections_for(source, request):
     return read_waveguide_sections(stream.source, stream.support, guide, params["waveguide_probes"])
 
 
+def paired_harmonic_response(times, positions, transmitted, empty, *, recipe, floor):
+    """Compare driven-minus-undriven phasors at matched downstream sections."""
+    from prepare_magnetic_waveguide_smoke import validate_recipe
+    recipe = validate_recipe(recipe)
+    t, x, a, b = (finite_array(v, n) for v, n in (
+        (times, "times"), (positions, "positions"), (transmitted, "texture"), (empty, "empty")))
+    if (t.ndim != 1 or len(t) < 3 or x.ndim != 1 or not len(x)
+            or a.shape != b.shape or a.shape != (len(t), len(x))
+            or not math.isfinite(floor) or floor <= 0):
+        raise ValueError("Invalid paired observation or amplitude floor")
+    dt, f = recipe["sample_period_s"], recipe["drive_frequency_hz"]
+    if (not np.allclose(np.diff(t), dt, atol=0, rtol=1e-5)
+            or not math.isclose(t[-1] - t[0], recipe["duration_s"], rel_tol=1e-5, abs_tol=2*dt)):
+        raise ValueError("Paired clocks must match the measured recipe")
+    windows = []
+    # Exclude t0, then divide the remaining samples without reusing endpoints.
+    width = (len(t) - 1) // 4
+    if width * dt * f < 4 - 1e-7:
+        return {"windows": [], "reason": "insufficient_periods_per_window"}
+    for end in (len(t) - width, len(t)):
+        sl = slice(end-width, end)
+        phi = (2 * np.pi * f) * (t[sl] - t[0])
+        design = np.column_stack((np.cos(phi), np.sin(phi), np.ones(width)))
+        signals = np.column_stack((a[sl], b[sl]))
+        coef, _, rank, _ = np.linalg.lstsq(design, signals, rcond=None)
+        if rank != 3:
+            raise ValueError("Paired harmonic design is rank deficient")
+        c = coef[0] - 1j * coef[1]
+        level = np.abs(c) / np.sqrt(2)
+        err = np.mean((signals - design @ coef)**2, axis=0)
+        var = np.var(signals, axis=0)
+        fraction = 1 - np.divide(err, var, out=np.ones_like(err), where=var > 0)
+        sections = []
+        for i, pos in enumerate(x):
+            j = i + len(x)
+            eligible = min(level[i], level[j]) > floor and min(fraction[i], fraction[j]) >= 0.5
+            ratio = c[i] / c[j] if eligible else None
+            sections.append({"position_m": float(pos),
+                             "texture_rms_sqrt_m": float(level[i]), "empty_rms_sqrt_m": float(level[j]),
+                             "texture_residual_rms_sqrt_m": float(np.sqrt(err[i])),
+                             "empty_residual_rms_sqrt_m": float(np.sqrt(err[j])),
+                             "texture_explained": float(fraction[i]), "empty_explained": float(fraction[j]),
+                             "gain": float(abs(ratio)) if eligible else None,
+                             "phase_rad": float(np.angle(ratio)) if eligible else None})
+        windows.append({"first_time_s": float(t[sl][0]), "last_time_s": float(t[sl][-1]),
+                        "sample_count": width, "sections": sections})
+    return {"windows": windows, "frequency_hz": f, "basis": "exp(+iwt)", "power_normalized": False}
+
+
 def measured_protocol(sections: dict, summaries: dict, floor: float, recipe=None) -> dict:
     """Calculate differences on identical recorded clocks and geometries."""
     base = sections["w0"]
@@ -460,6 +509,13 @@ def measured_protocol(sections: dict, summaries: dict, floor: float, recipe=None
     back = {side: difference({"w4": 1, "w2": -1, "w1": -1, "w0": 1}, side)
             for side in ("left", "right")}
     pinned = {side: difference({"w3": 1, "w1_trap": -1}, side) for side in ("left", "right")}
+    response = {}
+    if recipe is not None:
+        response["w4_over_w1"] = paired_harmonic_response(
+            t, right, difference({"w4": 1, "w2": -1}, "right"), incident["right"], recipe=recipe, floor=floor)
+        if reverse_incident is not None:
+            response["w5_over_w1_reverse"] = paired_harmonic_response(
+                t, left, reverse["left"], reverse_incident["left"], recipe=recipe, floor=floor)
     motion = {}
     for label, key in (("w4", "w4_vs_w2"), ("w5", "w5_vs_w2")):
         summary = summaries.get(key) or {}
@@ -486,6 +542,7 @@ def measured_protocol(sections: dict, summaries: dict, floor: float, recipe=None
         "wave_response_factorial_w4_w2_w1_w0_rms": {
             s: [rms(v[:, i]) for i in range(v.shape[1])] for s, v in back.items()},
         "texture_motion_vs_w2": motion,
+        "downstream_field_response": response,
         "nonzero_net_motion_in_both_directions": all(motion[k]["max_abs_longitudinal_m"] is not None
                                                    and motion[k]["max_abs_longitudinal_m"] > 0 for k in ("w4", "w5")),
         "factorial_wavefield_residual_above_floor": any(rms(v) > floor for v in back.values()),
@@ -595,6 +652,9 @@ def main():
         "api_and_host_sources_match": not evidence["errors"],
         "incident_delays_consistent": bool(m and m["incident_w1_minus_w0"]["consistent_positive_delays"]
                                            and m["incident_w1_minus_w0"]["drive_band_verified"]),
+        "reverse_empty_delays_consistent": bool(m and m["reverse_incident_w1_minus_w0"]
+                                                 and m["reverse_incident_w1_minus_w0"]["drive_band_verified"]
+                                                 and m["reverse_incident_w1_minus_w0"]["consistent_positive_delays"]),
         "reverse_delays_consistent": bool(m and m["reverse_w5_minus_w2"]["consistent_positive_delays"]
                                           and m["reverse_w5_minus_w2"]["drive_band_verified"]),
         "nonzero_net_motion_both_directions": bool(m and m["nonzero_net_motion_in_both_directions"]),

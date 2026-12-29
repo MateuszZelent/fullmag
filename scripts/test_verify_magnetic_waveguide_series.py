@@ -249,6 +249,31 @@ class RecipePhaseTests(unittest.TestCase):
                 "sample_period_s": 1e-12, "duration_s": .8e-9, "max_abs_k_rad_m": .08e9,
                 "dispersion_evidence_sha256": "a" * 64}
 
+    def test_paired_response_reports_two_windows_and_omits_unresolved_ratios(self):
+        r = self.recipe()
+        t = np.arange(801) * 1e-12
+        angle = 2*np.pi*r["drive_frequency_hz"] * t
+        ref = 1.4e-7 * np.cos(angle)
+        tex = 0.7e-7 * np.cos(angle - 0.45)
+        tex[-200:] *= 1.5
+        a = np.column_stack((tex, tex, np.cos(3*angle)))
+        b = np.column_stack((ref, 0*ref, ref))
+        result = verify.paired_harmonic_response(t, [0, 8e-9, 16e-9], a, b, recipe=r, floor=1e-10)
+        self.assertFalse(result["power_normalized"])
+        early, late = result["windows"]
+        self.assertLess(early["last_time_s"], late["first_time_s"])
+        for window, gain in ((early, 0.5), (late, 0.75)):
+            first, second, third = window["sections"]
+            self.assertAlmostEqual(first["gain"], gain)
+            self.assertAlmostEqual(first["phase_rad"], -0.45)
+            self.assertIsNone(second["gain"])
+            self.assertIsNone(third["phase_rad"])
+        short = verify.paired_harmonic_response(
+            t[:81], [0, 8e-9, 16e-9], a[:81], b[:81], recipe=dict(r, duration_s=80e-12), floor=1e-10)
+        self.assertEqual(short["windows"], [])
+        with self.assertRaisesRegex(ValueError, "clocks"):
+            verify.paired_harmonic_response(t * 2, [0, 1, 2], a, b, recipe=r, floor=1e-10)
+
     def test_signed_phase_below_one_sample_and_alias_rejection(self):
         t = np.arange(801) * 1e-12
         x = np.arange(3) * 8e-9

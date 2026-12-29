@@ -28,7 +28,8 @@ RECIPE_FIELDS = {"schema", "drive_frequency_hz", "probe_spacing_m", "sample_peri
 
 def validate_recipe(value: dict) -> dict:
     """Normalize an explicit, independently calibrated qualification recipe."""
-    if not isinstance(value, dict) or set(value) != RECIPE_FIELDS or value["schema"] != RECIPE_SCHEMA:
+    if (not isinstance(value, dict) or value.get("schema") != RECIPE_SCHEMA
+            or set(value) not in (RECIPE_FIELDS, RECIPE_FIELDS | {"drive_amplitude_t"})):
         raise ValueError("Invalid waveguide qualification recipe fields or schema")
     import math
     normalized = {"schema": RECIPE_SCHEMA}
@@ -37,6 +38,13 @@ def validate_recipe(value: dict) -> dict:
         if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(number) or number <= 0:
             raise ValueError(f"{key} must be finite and positive")
         normalized[key] = float(number)
+    # Retain exact v1 digests when the original 1.5 mT default was implicit.
+    if "drive_amplitude_t" in value:
+        amplitude = value["drive_amplitude_t"]
+        if (isinstance(amplitude, bool) or not isinstance(amplitude, (float, int))
+                or not math.isfinite(amplitude) or amplitude <= 0):
+            raise ValueError("drive_amplitude_t must be finite and positive")
+        normalized["drive_amplitude_t"] = float(amplitude)
     digest = value["dispersion_evidence_sha256"]
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("A SHA-256 of the independent dispersion evidence is required")
@@ -154,12 +162,14 @@ CELL_M = (4.0e-9, 4.0e-9, 2.0e-9)
         text = replace_once(text, "DRIVE_FREQ_HZ = 18.0e9", f"DRIVE_FREQ_HZ = {recipe['drive_frequency_hz']!r}")
         text = replace_once(text, "PROPAGATE_UNTIL_S = 0.4e-9", f"PROPAGATE_UNTIL_S = {recipe['duration_s']!r}")
         text = replace_once(text, "PROBE_SAMPLE_DT_S = 2.0e-12", f"PROBE_SAMPLE_DT_S = {recipe['sample_period_s']!r}")
-        ds = recipe["probe_spacing_m"]
+        if "drive_amplitude_t" in recipe:
+            text = replace_once(text, "DRIVE_AMP_T = 1.5e-3", f"DRIVE_AMP_T = {recipe['drive_amplitude_t']!r}")
+            text = replace_once(text, '"has_wave": HAS_WAVE,',
+                                '"has_wave": HAS_WAVE,\n        "drive_amplitude_t": DRIVE_AMP_T if HAS_WAVE else 0.0,')
         left = [float(v - 400e-9) for v in probe_settings(recipe)["left_s_m"]]
         right = [float(v - 400e-9) for v in probe_settings(recipe)["right_s_m"]]
         # Replace physical x coordinates in the authored runtime metadata.
-        text = replace_once(text, "[-150.0e-9, -120.0e-9, -90.0e-9]" if label in ("w5", "w1_reverse")
-                            else "[-150.0e-9, -120.0e-9, -90.0e-9]", repr(left))
+        text = replace_once(text, "[-150.0e-9, -120.0e-9, -90.0e-9]", repr(left))
         text = replace_once(text, "[90.0e-9, 120.0e-9, 150.0e-9]", repr(right))
         text = replace_once(text, '"protocol_case": CASE,',
                             f'"protocol_case": CASE,\n        "qualification_recipe_sha256": {recipe_sha256(recipe)!r},')

@@ -102,6 +102,20 @@ class QualificationRecipeTests(unittest.TestCase):
                 "sample_period_s": 1e-12, "duration_s": .8e-9, "max_abs_k_rad_m": .08e9,
                 "dispersion_evidence_sha256": evidence_hash}
 
+    def test_amplitude_changes_source_and_qualified_identity(self):
+        recipe = self.recipe()
+        weaker = dict(recipe, drive_amplitude_t=0.75e-3)
+        self.assertNotEqual(MODULE.recipe_sha256(recipe), MODULE.recipe_sha256(weaker))
+        root = Path("/opt/fullmag/script-output/qualification/low")
+        for label in ("w0", "w1_reverse", "w4", "w5"):
+            text = MODULE.render(MODULE.TEMPLATE.read_text(), label, root, "gpu", weaker)
+            self.assertIn("DRIVE_AMP_T = 0.00075", text)
+            self.assertIn('"drive_amplitude_t": DRIVE_AMP_T if HAS_WAVE else 0.0', text)
+            self.assertIn(MODULE.recipe_sha256(weaker), text)
+        for amp in (0, True, float("inf"), -0.003):
+            with self.assertRaisesRegex(ValueError, "drive_amplitude_t"):
+                MODULE.validate_recipe(dict(recipe, drive_amplitude_t=amp))
+
     def test_recipe_models_and_api_share_digest_and_legacy_is_unchanged(self):
         recipe = self.recipe()
         template = MODULE.TEMPLATE.read_text()

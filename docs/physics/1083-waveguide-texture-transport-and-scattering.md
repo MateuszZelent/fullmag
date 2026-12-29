@@ -92,8 +92,25 @@ Wymagamy czterech okresów, co najmniej pięciu próbek na okres, sygnału
 ponad progiem i co najmniej połowy wyjaśnionej wariancji na każdej sondzie.
 Weryfikacja obejmuje znak wobec niepewności oszacowanej z reszty i warunek
 $|k|_{\max}\Delta s < \pi$. Ograniczenie liczby falowej pochodzi z osobnej
-próby. Jego zastosowanie przy odwrotnym kierunku pozostaje założeniem do
-sprawdzenia. Dopasowanie nie wyznacza normalizacji strumienia ani siły.
+próby. Dla kierunku przeciwnego powtarzamy pomiar z anteną po prawej stronie.
+Empiryczny limit liczby falowej dotyczy mierzonego rzutu poprzecznego i pobliskich prążków. Skończone okno, odbicia i inne mody ograniczają jego wiarygodność. Znak fazy nie wyznacza samodzielnie znaku prędkości grupowej ani strumienia energii. Brak zaakceptowanego prążka w którymkolwiek kierunku nie potwierdza limitu. Dopasowanie nie wyznacza normalizacji strumienia ani siły.
+
+W próbach W4 i W5 stosujemy też porównanie harmoniczne w tym samym
+przekroju po drugiej stronie tekstury. Położenie portów zamieniamy przy
+odwróceniu kierunku. W każdej z dwóch końcowych, rozłącznych części zapisu
+o długości jednej czwartej całego szeregu dopasowujemy osobno współczynniki
+zespolone dla $m_\mathrm{z\,falą}-m_\mathrm{bez\,fali}$ w układzie z
+teksturą i w pustym torze. Iloraz tych współczynników
+$G_p=c_p^\mathrm{tekstura}/c_p^\mathrm{pusty}$ jest bezwymiarowy.
+Podajemy jego moduł i argument w radianach. Każde okno wymaga co najmniej
+czterech okresów, próbkowania co najwyżej co jedną piątą okresu i amplitudy
+skutecznej obu harmonicznych powyżej progu. Udział wyjaśnionej wariancji
+musi wynosić co najmniej połowę dla obu sygnałów. Przy braku tych warunków
+pozostają dostępne amplitudy i reszty dopasowania, bez ilorazu ani fazy.
+Zmiana $G_p$ między oknami mierzy zmienność lokalnej odpowiedzi. Porównanie
+nie oddziela fal powrotnych, nie określa strumienia energii i nie dowodzi
+stanu ustalonego. Zmieniając amplitudę pola w teslach albo częstość w Hz,
+wiążemy każdą serię z własną receptą i zachowujemy oddzielne kontrole.
 
 ### 2.4. Macierz rozpraszania, opóźnienie grupowe i domknięcie bilansu mocy
 
@@ -404,7 +421,8 @@ Wymuszenia falowe (`RegionalFieldDrive` / `MaskFieldDrive`), regiony tłumiące 
 2. **Syntetyczny test rozkładu kierunkowego i odbicia o znanej fazie (Zadanie 14):** superpozycja fal biegnących $+k_a$ i $-k_a$ na dwóch gałęziach poprzecznych z zadanym współczynnikiem odbicia $r_0 = \lvert r_0\rvert\mathrm{e}^{\mathrm{i}\phi_0}$ oraz przypadkiem dyspersji wstecznej ($v_{g,a} < 0$ przy $k_a > 0$) musi odzyskać dokładne $R_{aa} = \lvert r_0\rvert^2$, $T_{aa} = 1 - \lvert r_0\rvert^2$ i fazę $\phi_0$, a także zamaskować osobliwość półfalową $\sin(k_a \Delta s_p) = 0$.
 3. **Test zerowego pozornego *breathing* w układzie współporuszającym się (Zadanie 15):** sztywno przesuwający się skyrmion $\mathbf{m}(\mathbf{r}, t) = \mathbf{m}_0(\mathbf{r} - \mathbf{v}_0 t)$ bez fali i bez deformacji musi dać $\lVert\delta\mathbf{m}_{\mathrm{def}}\rVert_\infty \to 0$ (w granicach błędu interpolacji siatki) oraz brak fałszywego piku $m = 0$, podczas gdy nieruchome okno laboratoryjne wykazałoby silną modulację pozorną.
 4. **Protokół `W0`–`W5` i kolizja z sondą (Zadanie 15):** automatyczne odrzucenie okna czasowego, w którym rdzeń przekracza płaszczyznę sondy $s_p$, oraz odtworzenie pasm bocznych $\omega_{\mathrm{in}} \pm \Omega_{\mathrm{mod}}$ dla oscylującej tekstury.
-5. **Status kwalifikacji runtime:** testy kontraktowe i syntetyczne wykonywane są w `test_texture_transport.py`, `test_texture_waveguide.py` i `test_texture_backaction.py`; pełne przebiegi czasowe FDM/FEM GPU serii `W0`–`W5` w Docker DEV pozostają `NOT VERIFIED` (`docs/validation/magnetic-textures/README.md`).
+5. **Niezależna kontrola kierunku w pustym falowodzie:** impuls i bieg bez wymuszenia są powtarzane od prawej strony. Współrzędna laboratoryjna zachowuje znak $k_a$. Dopasowanie w osi skierowanej ku $-x$ jest przeliczane na ujemną liczbę falową w laboratorium. Porównanie sprawdza osobno oba kierunki w pobliżu zadanej częstotliwości i odrzuca zbyt słabe, źle dopasowane lub przekraczające zadany limit prążki. Wynik wiąże skrót recepty ze skrótami obu raportów.
+6. **Status kwalifikacji runtime:** testy kontraktowe i syntetyczne wykonywane są w `test_texture_transport.py`, `test_texture_waveguide.py` i `test_texture_backaction.py`; pełne przebiegi czasowe FDM/FEM GPU serii `W0`–`W5` w Docker DEV pozostają `NOT VERIFIED` (`docs/validation/magnetic-textures/README.md`).
 
 ---
 
@@ -443,6 +461,9 @@ Wymuszenia falowe (`RegionalFieldDrive` / `MaskFieldDrive`), regiony tłumiące 
 | `packages/fullmag-py/src/fullmag/analysis/textures/scattering.py` | `decompose_directional_waves` | Wielopłaszczyznowy rozkład kierunkowy $\pm k_a$ ze znakiem strumienia energii $v_{g,a}$ i kontrolą uwarunkowania | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/scattering.py` | `analyze_waveguide_scattering` | Macierz rozpraszania $T_{ba}(\omega), R_{ba}(\omega)$, przesunięcie fazy, opóźnienie grupowe i bilans mocy | Zaimplementowane |
 | `scripts/analysis/measure_magnetic_waveguide_dispersion.py` | `fit_dispersion` | Pomiar dyspersji w pustym torze po odjęciu tła | Zaimplementowane |
+| `scripts/analysis/prepare_magnetic_waveguide_reverse_dispersion.py` | `render_reverse` | Niezależny model impulsu i tła dla propagacji ku $-x$ | Zaimplementowane |
+| `scripts/analysis/measure_magnetic_waveguide_reverse_dispersion.py` | `compare_directional_reports` | Kontrola limitu $\lvert k_a\rvert$ dla obu kierunków w pobliżu zadanej częstotliwości | Zaimplementowane |
+| `scripts/analysis/verify_magnetic_waveguide_series.py` | `paired_harmonic_response` | Porównanie odpowiedzi przy jednakowym położeniu sond po obu stronach eksperymentu | Zaimplementowane |
 | `scripts/analysis/verify_magnetic_waveguide_series.py` | `phase_direction_measurement` | Pomiar opóźnienia fazowego w paśmie wymuszenia | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/worker.py` | `_protocol_from_sources` | Wybór strony wejściowej i tych samych sond dla pomiaru i kontroli | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/backaction.py` | `align_waveguide_control_protocol` | Wyrównanie przyczynowego protokołu `W0`–`W5` względem czasu dotarcia pakietu fali spinowej | Zaimplementowane |
