@@ -20824,6 +20824,7 @@ export interface components {
             /** Format: int32 */
             node_start: number;
             object_id?: string | null;
+            region_id?: string | null;
             role: string;
             surface_faces?: number[][];
             surface_node_indices?: number[] | null;

@@ -115,7 +115,11 @@ def test_mesh_proposal_rechecks_only_subcell_cavities_before_grading(
     gap = Feature((-width / 2, 0, 0), (width / 2, 0, 0), 0, width / 4, "air_gap",
                   same_body_marker=wall_marker)
     layer = Feature((0, 0, 0), (0, 0, 0.3), 1, 0.1, "ferromagnet")
-    monkeypatch.setattr(automatic_mesh, "_discover", lambda *args: [gap, layer])
+    def discover(*args, max_probes):
+        assert max_probes == 256
+        return [gap, layer]
+
+    monkeypatch.setattr(automatic_mesh, "_discover", discover)
     monkeypatch.setattr(automatic_mesh, "retrace_same_body_clearances", lambda mesh, anchors: (list(anchors), []))
     monkeypatch.setattr(automatic_mesh, "prepare_initial_magnetization",
                         lambda spec, points, **kwargs: np.tile([0.0, 0.0, 1.0], (len(points), 1)))

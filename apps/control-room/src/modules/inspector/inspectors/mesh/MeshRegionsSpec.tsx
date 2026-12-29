@@ -23,6 +23,7 @@ import {
   asRecord,
   asString,
   useSafeMeshBuildLatestSuccessful,
+  useSafeMeshRegionMembershipsResource,
 } from "./meshShared";
 
 export interface MeshRegionsDraft {
@@ -56,6 +57,25 @@ export function MeshRegionsInspectorSpecPanel({
   const activeBuild = geometryLifecycleResources.useMeshBuildCurrent();
   const latestBuild = useSafeMeshBuildLatestSuccessful();
 
+  const authoredRegionIds = useMemo(() => {
+    const objs = Array.isArray(scene.data?.objects) ? scene.data.objects : [];
+    const ids: string[] = [];
+    for (const rawObj of objs) {
+      const obj = asRecord(rawObj);
+      const regs = Array.isArray(obj?.regions) ? obj.regions : [];
+      for (const rawReg of regs) {
+        const reg = asRecord(rawReg);
+        const regId = asString(reg?.region_id) ?? asString(reg?.id);
+        if (regId) ids.push(regId);
+      }
+    }
+    return ids;
+  }, [scene.data]);
+
+  const regionMembershipsRes = useSafeMeshRegionMembershipsResource(authoredRegionIds, {
+    enabled: authoredRegionIds.length > 0,
+  });
+
   const parts = useMemo(() => {
     const rec = asRecord(manifest.data);
     const list = Array.isArray(rec?.mesh_parts) ? rec.mesh_parts : [];
@@ -65,7 +85,7 @@ export function MeshRegionsInspectorSpecPanel({
         elementCount: asNumber(p.element_count) ?? 0,
         id: asString(p.part_id) ?? asString(p.id) ?? `part-${idx}`,
         label: asString(p.label) ?? asString(p.name) ?? `Part ${idx + 1}`,
-        ownerId: asString(p.owner_object_id),
+        ownerId: asString(p.owner_object_id) ?? asString(p.object_id),
         regionId: asString(p.region_id),
         role: asString(p.role),
       };
@@ -78,6 +98,41 @@ export function MeshRegionsInspectorSpecPanel({
     const manifestRegions = Array.isArray(manifest.data?.regions)
       ? manifest.data.regions.map(asRecord).filter(Boolean)
       : [];
+    const membershipByRegionKey = new Map<
+      string,
+      { elementCount: number; meshPartIds: Set<string> }
+    >();
+    const membershipData = regionMembershipsRes.data;
+    const rawMemberships = Array.isArray(membershipData)
+      ? membershipData
+      : Array.isArray(asRecord(membershipData)?.regions)
+        ? (asRecord(membershipData)?.regions as unknown[])
+        : [];
+    for (const rawMem of rawMemberships) {
+      const mem = asRecord(rawMem);
+      const memRegId = asString(mem?.region_id);
+      if (!memRegId) continue;
+      const memOwner = asString(mem?.owner_object_id) ?? "";
+      const indicesCount = Array.isArray(mem?.element_indices)
+        ? mem.element_indices.length
+        : 0;
+      const elemCount = asNumber(mem?.element_count) ?? indicesCount;
+      const partIds = new Set<string>(
+        Array.isArray(mem?.mesh_part_ids)
+          ? mem.mesh_part_ids.filter((id): id is string => typeof id === "string")
+          : [],
+      );
+      membershipByRegionKey.set(`${memOwner}:${memRegId}`, {
+        elementCount: elemCount,
+        meshPartIds: partIds,
+      });
+      if (!membershipByRegionKey.has(`:${memRegId}`)) {
+        membershipByRegionKey.set(`:${memRegId}`, {
+          elementCount: elemCount,
+          meshPartIds: partIds,
+        });
+      }
+    }
 
     for (const rawObj of objs) {
       const obj = asRecord(rawObj);
@@ -105,14 +160,33 @@ export function MeshRegionsInspectorSpecPanel({
         ? obj.regions.map(asRecord).filter(Boolean)
         : [];
       for (const reg of authoredRegions) {
-        const regId = asString(reg?.id);
+        const regId = asString(reg?.region_id) ?? asString(reg?.id);
         if (!regId) continue;
         const regName = asString(reg?.name) ?? regId;
-        const regParts = objParts.filter((p) => p.regionId === regId);
+        const membership =
+          membershipByRegionKey.get(`${objId}:${regId}`) ??
+          membershipByRegionKey.get(`:${regId}`);
+        const regParts = objParts.filter(
+          (p) =>
+            p.regionId === regId ||
+            (membership ? membership.meshPartIds.has(p.id) : false),
+        );
         const regElems = regParts.reduce((acc, p) => acc + p.elementCount, 0);
+        const matchedManifestReg = manifestRegions.find(
+          (mReg) =>
+            (asString(mReg?.owner_object_id) === objId ||
+              asString(mReg?.object_id) === objId) &&
+            (asString(mReg?.region_id) ?? asString(mReg?.id)) === regId,
+        );
+        const displayElems =
+          regElems > 0
+            ? regElems
+            : (asNumber(matchedManifestReg?.element_count) ??
+                membership?.elementCount ??
+                0);
         rows.push({
           depth: 1,
-          elementsText: regElems > 0 ? regElems.toLocaleString("en-US") : "—",
+          elementsText: displayElems > 0 ? displayElems.toLocaleString("en-US") : "—",
           id: `reg:${objId}:${regId}`,
           jumpSelection: {
             kind: "object.region.mesh",
@@ -179,7 +253,7 @@ export function MeshRegionsInspectorSpecPanel({
       });
     }
     return rows;
-  }, [manifest.data, parts, scene.data]);
+  }, [manifest.data, parts, regionMembershipsRes.data, scene.data]);
 
   const policyDiffRows = useMemo<MeshPolicyDiffRow[]>(() => {
     const sharedRows = buildSharedDomainPolicyDiffRows({

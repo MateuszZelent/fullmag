@@ -1176,9 +1176,9 @@ fn validate_requested_layered_mesh(
         )));
     }
     if let Some(topology) = mesh.topology.as_deref() {
-        if !matches!(topology, "tetrahedral" | "prismatic") {
+        if !matches!(topology, "tetrahedral" | "prismatic" | "hexahedral") {
             return Err(SceneDocumentValidationError::new(format!(
-                "{path}.topology must be 'tetrahedral' or 'prismatic'"
+                "{path}.topology must be 'tetrahedral', 'prismatic', or 'hexahedral'"
             )));
         }
     }
@@ -1197,9 +1197,12 @@ fn validate_requested_layered_mesh(
         }
     }
     if let Some(transition) = mesh.transition_policy.as_deref() {
-        if !matches!(transition, "pyramid_to_tetrahedra" | "pure_prism" | "reject") {
+        if !matches!(
+            transition,
+            "pyramid_to_tetrahedra" | "pure_prism" | "pure_hex" | "reject"
+        ) {
             return Err(SceneDocumentValidationError::new(format!(
-                "{path}.transition_policy must be 'pyramid_to_tetrahedra', 'pure_prism', or 'reject'"
+                "{path}.transition_policy must be 'pyramid_to_tetrahedra', 'pure_prism', 'pure_hex', or 'reject'"
             )));
         }
     }
@@ -1299,7 +1302,14 @@ fn validate_requested_layered_mesh(
         )));
     }
 
-    if mesh.element_family.as_deref() == Some("hex") {
+    if mesh.element_family.as_deref() == Some("hex")
+        || mesh.topology.as_deref() == Some("hexahedral")
+    {
+        if mesh.order.is_some_and(|order| order != 1) {
+            return Err(SceneDocumentValidationError::new(format!(
+                "{path} hexahedral mesh supports order=1 only"
+            )));
+        }
         if mesh.mesh_strategy.as_deref() != Some("swept_hex") {
             return Err(SceneDocumentValidationError::new(format!(
                 "{path} hex element family requires mesh_strategy='swept_hex'"
@@ -1310,11 +1320,19 @@ fn validate_requested_layered_mesh(
                 "{path} hex element family requires quadrilateral source faces"
             )));
         }
-        if let Some(transition @ ("pyramid_to_tetrahedra" | "pure_prism")) =
-            mesh.transition_policy.as_deref()
-        {
+        if let Some(transition @ "pure_prism") = mesh.transition_policy.as_deref() {
             return Err(SceneDocumentValidationError::new(format!(
                 "{path} hex element family contradicts {transition} transition"
+            )));
+        }
+        if mesh.topology.as_deref() == Some("hexahedral")
+            && !matches!(
+                mesh.transition_policy.as_deref(),
+                Some("pure_hex" | "pyramid_to_tetrahedra")
+            )
+        {
+            return Err(SceneDocumentValidationError::new(format!(
+                "{path} explicit hexahedral topology requires pure_hex or pyramid_to_tetrahedra transition"
             )));
         }
     }
@@ -1352,6 +1370,48 @@ fn validate_requested_layered_mesh(
                 missing.join(", ")
             )));
         }
+    }
+
+    if mesh
+        .boundary_layer_count
+        .is_some_and(|count| count < 1)
+    {
+        return Err(SceneDocumentValidationError::new(format!(
+            "{path}.boundary_layer_count must be >= 1"
+        )));
+    }
+    if mesh
+        .boundary_layer_stretching
+        .is_some_and(|stretching| !stretching.is_finite() || stretching <= 0.0)
+    {
+        return Err(SceneDocumentValidationError::new(format!(
+            "{path}.boundary_layer_stretching must be a positive finite number"
+        )));
+    }
+    let thickness = mesh
+        .boundary_layer_thickness
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let has_boundary_layer_spec = mesh.boundary_layer_count.is_some() || thickness.is_some();
+    if has_boundary_layer_spec
+        && (mesh.boundary_layer_count.is_none()
+            || !thickness
+                .and_then(|value| value.parse::<f64>().ok())
+                .is_some_and(|value| value.is_finite() && value > 0.0))
+    {
+        return Err(SceneDocumentValidationError::new(format!(
+            "{path}.boundary_layer requires both a count and a finite positive thickness"
+        )));
+    }
+    let has_boundary_layer_targets = !mesh.boundary_layer_target_surface_selectors.is_empty()
+        || !mesh.boundary_layer_target_surface_tags.is_empty()
+        || !mesh.boundary_layer_target_curve_selectors.is_empty()
+        || !mesh.boundary_layer_target_curve_tags.is_empty();
+    if has_boundary_layer_spec && !has_boundary_layer_targets {
+        return Err(SceneDocumentValidationError::new(format!(
+            "{path}.boundary_layer requires at least one target surface/curve tag or selector"
+        )));
     }
     Ok(())
 }

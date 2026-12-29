@@ -3,6 +3,11 @@
 import { Grid3x3, Layers } from "lucide-react";
 import { createElement, useCallback, useMemo, useSyncExternalStore } from "react";
 
+import {
+  MODEL_GEOMETRY_DIAGNOSTICS_PATH,
+  MODEL_GEOMETRY_VALIDATION_PATH,
+  MODEL_READINESS_PATH,
+} from "@/kernel/api/apiPaths";
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import type {
   CommandQueueStatusResource,
@@ -490,12 +495,25 @@ export async function submitCanonicalUniversePolicy({
 }): Promise<MeshUniverseConfigResource> {
   // Rebase expected_revision if the authored config is unchanged since our draft opened
   let expectedRevision = baseRevision;
+  const configUnchanged =
+    !latestPolicy || formatUniverseMeshPolicyConfig(latestPolicy.config) === baseConfigText;
   if (
     latestPolicy &&
     expectedRevision !== latestPolicy.revision &&
-    formatUniverseMeshPolicyConfig(latestPolicy.config) === baseConfigText
+    configUnchanged
   ) {
     expectedRevision = latestPolicy.revision;
+  }
+  const statusMeshRev = asNumber(
+    asRecord(asRecord(runtimeStatus)?.resources)?.mesh_revision,
+  );
+  if (
+    configUnchanged &&
+    statusMeshRev !== null &&
+    expectedRevision !== undefined &&
+    statusMeshRev > expectedRevision
+  ) {
+    expectedRevision = statusMeshRev;
   }
 
   const request: MeshUniverseConfigReplaceRequest = {
@@ -569,6 +587,18 @@ export async function submitCanonicalUniversePolicy({
       rev,
     );
   }
+  kernel.resources?.invalidate?.(
+    MODEL_GEOMETRY_VALIDATION_PATH,
+    `mesh-policy:universe:${rev}`,
+  );
+  kernel.resources?.invalidate?.(
+    MODEL_GEOMETRY_DIAGNOSTICS_PATH,
+    `mesh-policy:universe:${rev}`,
+  );
+  kernel.resources?.invalidate?.(
+    MODEL_READINESS_PATH,
+    `mesh-policy:universe:${rev}`,
+  );
   kernel.resources?.invalidate?.(
     geometryLifecycleResources.SCENE_RESOURCE_KEY,
     `mesh-policy:universe:${rev}`,

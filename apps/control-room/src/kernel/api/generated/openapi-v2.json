@@ -31581,6 +31581,12 @@
               "null"
             ]
           },
+          "region_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "role": {
             "type": "string"
           },

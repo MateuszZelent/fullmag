@@ -230,6 +230,16 @@ export default function StatusBarModule() {
     (status) => status.data?.gpu_reservation ?? null,
     { enabled: liveEnabled },
   );
+  const authoredLane = useSessionStatusSelector(
+    (status) => status.data?.capabilities?.active_lane?.authored ?? null,
+    {
+      enabled: liveEnabled,
+      isEqual: (prev, next) =>
+        prev?.backend === next?.backend &&
+        prev?.device === next?.device &&
+        prev?.precision === next?.precision,
+    },
+  );
   const method = useSessionStatusSelector(
     (status) => buildStatusBarMethodModel(status.data),
     {
@@ -266,6 +276,7 @@ export default function StatusBarModule() {
     mounted ? runtimeState : null,
     userSolvePhase,
     mounted ? gpuReservation : null,
+    mounted ? authoredLane : null,
   );
   const compactExecution = buildStatusBarCompactExecutionModel(engine, method);
   const apiErrorDetails = useMemo(() => {
@@ -378,7 +389,9 @@ export default function StatusBarModule() {
     domainGenerationId: mounted ? domainGenerationId : null,
     manifestSourceSceneRevision: mounted
       ? (femMeshActive
-          ? (meshManifest.data?.source_scene_revision ?? domainSourceSceneRevision)
+          ? (meshManifest.data?.validated_for_scene_revision ??
+              meshManifest.data?.source_scene_revision ??
+              domainSourceSceneRevision)
           : domainSourceSceneRevision)
       : null,
     meshBuildRevision: mounted ? meshBuildRevision : null,

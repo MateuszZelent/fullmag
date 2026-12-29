@@ -420,9 +420,14 @@ function createBridgeHarness(options?: {
       if (rawBody?.mode === "preview" && rawBody?.target_scene_revision === 3) {
         const src = String(rawBody.source ?? "");
         const isCommit = rawBody?.commit === true;
-        const idx = src.indexOf("840e3");
-        if (idx >= 0) {
-          const patched = src.replace("840e3", "880e3");
+        const fromToken = src.includes("840e3")
+          ? "840e3"
+          : src.includes("800e3")
+            ? "800e3"
+            : null;
+        const idx = fromToken ? src.indexOf(fromToken) : -1;
+        if (idx >= 0 && fromToken) {
+          const patched = src.replace(fromToken, "880e3");
           const committed = isCommit && options?.patchCommitMode !== "uncommitted";
           if (committed) {
             currentScriptSource = patched;
@@ -440,7 +445,10 @@ function createBridgeHarness(options?: {
             source_sha256: await computeUtf8Sha256Hex(src),
             patched_source_sha256: await computeUtf8Sha256Hex(patched),
             script_revision: committed ? currentScriptRev : currentScriptRev + 2,
-            base_scene_revision: 2,
+            base_scene_revision:
+              typeof rawBody.base_scene_revision === "number"
+                ? rawBody.base_scene_revision
+                : 2,
             target_scene_revision: 3,
             ...(isCommit
               ? {
@@ -1017,6 +1025,30 @@ describe("ScriptAuthoringSessionBridge live wiring (Plan D)", () => {
     expect(scriptEditorStore.getSnapshot().appliedSource).toContain("880e3");
     expect(scriptEditorStore.getSnapshot().appliedSceneRevision).toBe(3);
     expect(scriptEditorStore.getSnapshot().syncState).toBe("IN_SYNC");
+  });
+
+  it("coalesces rapid burst scene advances (1 -> 2 -> 3) into a single /model/script/patch request (B2-2)", async () => {
+    const { advanceServerSceneRevision, calls } = createBridgeHarness();
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "script hydration",
+    );
+
+    act(() => {
+      advanceServerSceneRevision();
+      advanceServerSceneRevision();
+    });
+
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().appliedSceneRevision === 3,
+      "coalesced surgical patch",
+    );
+    const patchCalls = calls.filter((c) => c.path.endsWith("/model/script/patch"));
+    expect(patchCalls).toHaveLength(1);
+    expect(patchCalls[0]?.body).toMatchObject({
+      base_scene_revision: 1,
+      target_scene_revision: 3,
+    });
   });
 
   it("derives diff.rs-compatible ProposedTargetPaths for material, geometry, study, and transactions (#4)", () => {

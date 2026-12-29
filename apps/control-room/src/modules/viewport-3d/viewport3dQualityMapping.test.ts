@@ -63,6 +63,24 @@ describe("buildMeshQualityVertexColors", () => {
     );
   });
 
+  it("uses canonical global cell ordinals for quality channels", () => {
+    const topology = topologyFixture();
+    topology.cellGlobalOrdinals = new BigUint64Array([1n, 0n]);
+    const colors = buildMeshQualityVertexColors(topology, qualityFixture(), "gamma");
+    expect(Array.from(colors?.colors.slice(0, 3) ?? [])).toEqual(
+      Array.from(Float32Array.from(magnitudeColorRgb(1))),
+    );
+    expect(Array.from(colors?.colors.slice(12, 15) ?? [])).toEqual(
+      Array.from(Float32Array.from(magnitudeColorRgb(0))),
+    );
+
+    const invalid = topologyFixture();
+    invalid.cellGlobalOrdinals = new BigUint64Array([0n, 3n]);
+    expect(buildMeshQualityVertexColors(invalid, qualityFixture(), "gamma")).toBeNull();
+    invalid.cellGlobalOrdinals = new BigUint64Array([0n, 0n]);
+    expect(buildMeshQualityVertexColors(invalid, qualityFixture(), "gamma")).toBeNull();
+  });
+
   it("reuses vertex color buffers for the same topology, quality, and metric", () => {
     const topology = topologyFixture();
     const quality = qualityFixture();
@@ -153,7 +171,7 @@ describe("buildMeshQualityVertexColors", () => {
     ).toBeNull();
   });
 
-  it("fails closed instead of normalizing mixed-family quality together", () => {
+  it("maps per-element quality onto mixed-family (tet4 + prism6) meshes", () => {
     const topology = topologyFixture();
     topology.cellCount = 2;
     topology.cellNodes = new Uint32Array([
@@ -172,24 +190,27 @@ describe("buildMeshQualityVertexColors", () => {
       "gamma",
     );
 
-    expect(colors).toBeNull();
+    expect(colors).not.toBeNull();
+    expect(colors?.colors.length).toBe(18);
   });
 
-  it("rejects homogeneous prism quality because FMMQ is tet4-only", () => {
-    const topology = topologyFixture();
-    topology.cellCount = 2;
-    topology.cellNodes = new Uint32Array([
+  it("maps per-element quality onto homogeneous prism6 meshes", () => {
+    const prismTopology = topologyFixture();
+    prismTopology.cellCount = 2;
+    prismTopology.cellNodes = new Uint32Array([
       0, 1, 2, 3, 4, 5,
       1, 2, 3, 4, 5, 6,
     ]);
-    topology.cellOffsets = new Uint32Array([0, 6, 12]);
-    topology.cellTypes = new Uint32Array([2, 2]);
-    topology.indices = new Uint32Array();
-    topology.nodeCount = 7;
-    topology.positions = new Float64Array(21);
+    prismTopology.cellOffsets = new Uint32Array([0, 6, 12]);
+    prismTopology.cellTypes = new Uint32Array([2, 2]);
+    prismTopology.indices = new Uint32Array();
+    prismTopology.nodeCount = 7;
+    prismTopology.positions = new Float64Array(21);
 
-    const colors = buildMeshQualityVertexColors(topology, qualityFixture(), "gamma");
+    const prismColors = buildMeshQualityVertexColors(prismTopology, qualityFixture(), "gamma");
+    expect(prismColors).not.toBeNull();
+    expect(prismColors?.colors.length).toBe(21);
 
-    expect(colors).toBeNull();
+
   });
 });

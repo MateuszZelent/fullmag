@@ -214,6 +214,66 @@ class MagnetostaticReference:
             diameter_m=face_diameters,
         )
         self.face_count = int(self._faces.normals.shape[0])
+        # Precompute 7-point degree-5 triangle rule & 1-point far-field centroid quantities
+        # once per reference so repeated boundary evaluations never recompute geometry.
+        _a = 0.059715871789770
+        _b = 0.470142064105115
+        _c = 0.797426985353087
+        _d = 0.101286507323456
+        _bary = np.asarray(
+            [
+                [1 / 3, 1 / 3, 1 / 3],
+                [_a, _b, _b], [_b, _a, _b], [_b, _b, _a],
+                [_c, _d, _d], [_d, _c, _d], [_d, _d, _c],
+            ],
+            dtype=np.float64,
+        )
+        _w7 = np.asarray(
+            [0.225, 0.132394152788506, 0.132394152788506, 0.132394152788506,
+             0.125939180544827, 0.125939180544827, 0.125939180544827],
+            dtype=np.float64,
+        )
+        self._face_centers = (
+            np.mean(face_array, axis=1)
+            if face_array.size
+            else np.zeros((0, 3), dtype=np.float64)
+        )
+        self._face_areas = (
+            0.5
+            * np.linalg.norm(
+                np.cross(face_array[:, 1] - face_array[:, 0], face_array[:, 2] - face_array[:, 0]),
+                axis=1,
+            )
+            if face_array.size
+            else np.zeros(0, dtype=np.float64)
+        )
+        self._far_q_points = (
+            np.einsum("qv,fvi->fqi", _bary, face_array)
+            if face_array.size
+            else np.zeros((0, 7, 3), dtype=np.float64)
+        )
+        self._far_q_area_w = (
+            self._face_areas[:, None] * _w7[None, :]
+            if face_array.size
+            else np.zeros((0, 7), dtype=np.float64)
+        )
+        _sigma_q = (
+            np.einsum("qv,fv->fq", _bary, self._faces.sigma_Apm)
+            if face_array.size
+            else np.zeros((0, 7), dtype=np.float64)
+        )
+        self._far_q_sigma_w = self._far_q_area_w * _sigma_q
+        self._far_1pt_sigma_w = (
+            self._face_areas * np.mean(self._faces.sigma_Apm, axis=1)
+            if face_array.size
+            else np.zeros(0, dtype=np.float64)
+        )
+        self._face_owner_rho = (
+            rho[self._faces.owner_tet]
+            if face_array.size
+            else np.zeros(0, dtype=np.float64)
+        )
+        self._zero_volume_charge = bool(np.all(self._face_owner_rho == 0.0))
 
     @staticmethod
     def _gauss_rule(order: int) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
@@ -469,41 +529,100 @@ class MagnetostaticReference:
                 f"budget {self.source_budget:,}"
             )
 
-        for first in range(0, self.face_count, _FACE_BLOCK):
-            last = min(first + _FACE_BLOCK, self.face_count)
-            centers = np.mean(face.vertices_m[first:last], axis=1)
-            distance = np.linalg.norm(probes[:, None, :] - centers[None, :, :], axis=2)
-            far_mask = distance >= 4.0 * face.diameter_m[None, first:last]
-            for mask, far_rule in ((far_mask, True), (~far_mask, False)):
-                probe_indices, local_faces = np.nonzero(mask)
-                for start in range(0, probe_indices.size, _PAIR_BLOCK):
-                    stop = min(start + _PAIR_BLOCK, probe_indices.size)
-                    pids = probe_indices[start:stop]
-                    fids = first + local_faces[start:stop]
-                    pair_points = probes[pids]
-                    pair_vertices = face.vertices_m[fids]
-                    pair_normals = face.normals[fids]
-                    pair_sigma = face.sigma_Apm[fids]
-                    owners = face.owner_tet[fids]
-                    if far_rule:
-                        i0, phi_surface, field_surface = self._integrate_far_pairs(
-                            pair_points, pair_vertices, pair_sigma
-                        )
-                    else:
-                        i0, phi_surface, field_surface = self._integrate_duffy_pairs(
-                            pair_points, pair_vertices, pair_normals, pair_sigma, order
-                        )
-                    h = np.einsum(
-                        "pi,pi->p", pair_points - pair_vertices[:, 0], pair_normals
+        probe_block = 256
+        face_block = 128
+        for p_start in range(0, probes.shape[0], probe_block):
+            p_stop = min(p_start + probe_block, probes.shape[0])
+            p_chunk = probes[p_start:p_stop]
+            p_len = p_stop - p_start
+            phi_chunk = np.zeros(p_len, dtype=np.float64)
+            field_chunk = np.zeros((p_len, 3), dtype=np.float64)
+            for first in range(0, self.face_count, face_block):
+                last = min(first + face_block, self.face_count)
+                centers = self._face_centers[first:last]
+                diam = face.diameter_m[first:last]
+                disp_c = p_chunk[:, None, :] - centers[None, :, :]
+                dist2_c = np.einsum("pfi,pfi->pf", disp_c, disp_c)
+                dist_c = np.sqrt(dist2_c)
+                far_mask = dist_c >= 4.0 * diam[None, :]
+
+                # Fast vectorized 1-point centroid rule for very-far panels when
+                # coarse boundary quadrature (order <= 8) is requested and rho == 0.
+                if (
+                    order <= 8
+                    and self._zero_volume_charge
+                    and bool(np.all(dist_c >= 8.0 * diam[None, :]))
+                ):
+                    inv_r = 1.0 / dist_c
+                    sw = self._far_1pt_sigma_w[first:last]
+                    phi_chunk += inv_r @ sw
+                    inv_r3_sw = (inv_r * inv_r * inv_r) * sw[None, :]
+                    field_chunk += np.einsum("pf,pfi->pi", inv_r3_sw, disp_c)
+                    continue
+
+                if bool(np.all(far_mask)):
+                    # All pairs in this block are well-separated: use precomputed 7-pt rule directly.
+                    q_pts = self._far_q_points[first:last].reshape(-1, 3)
+                    q_sw = self._far_q_sigma_w[first:last].reshape(-1)
+                    d_q = p_chunk[:, None, :] - q_pts[None, :, :]
+                    inv_r = 1.0 / np.sqrt(np.einsum("pqi,pqi->pq", d_q, d_q))
+                    phi_chunk += inv_r @ q_sw
+                    field_chunk += np.einsum(
+                        "pq,pqi->pi", (inv_r * inv_r * inv_r) * q_sw[None, :], d_q
                     )
-                    owner_rho = rho[owners]
-                    pair_phi = phi_surface + 0.5 * owner_rho * (-h) * i0
-                    pair_field = field_surface + owner_rho[:, None] * pair_normals * i0[:, None]
-                    phi += np.bincount(pids, weights=pair_phi, minlength=phi.size)
-                    for axis in range(3):
-                        field[:, axis] += np.bincount(
-                            pids, weights=pair_field[:, axis], minlength=phi.size
+                    if not self._zero_volume_charge:
+                        q_aw = self._far_q_area_w[first:last]
+                        i0_pf = np.einsum(
+                            "pfq,fq->pf",
+                            inv_r.reshape(p_len, last - first, 7),
+                            q_aw,
                         )
+                        h_pf = np.einsum(
+                            "pfi,fi->pf",
+                            p_chunk[:, None, :] - face.vertices_m[first:last, 0][None, :, :],
+                            face.normals[first:last],
+                        )
+                        f_rho = self._face_owner_rho[first:last]
+                        phi_chunk += np.sum(0.5 * f_rho[None, :] * (-h_pf) * i0_pf, axis=1)
+                        field_chunk += np.einsum(
+                            "pf,fi->pi",
+                            f_rho[None, :] * i0_pf,
+                            face.normals[first:last],
+                        )
+                    continue
+
+                for mask, far_rule in ((far_mask, True), (~far_mask, False)):
+                    probe_indices, local_faces = np.nonzero(mask)
+                    for start in range(0, probe_indices.size, _PAIR_BLOCK):
+                        stop = min(start + _PAIR_BLOCK, probe_indices.size)
+                        pids = probe_indices[start:stop]
+                        fids = first + local_faces[start:stop]
+                        pair_points = p_chunk[pids]
+                        pair_vertices = face.vertices_m[fids]
+                        pair_normals = face.normals[fids]
+                        pair_sigma = face.sigma_Apm[fids]
+                        owners = face.owner_tet[fids]
+                        if far_rule:
+                            i0, phi_surface, field_surface = self._integrate_far_pairs(
+                                pair_points, pair_vertices, pair_sigma
+                            )
+                        else:
+                            i0, phi_surface, field_surface = self._integrate_duffy_pairs(
+                                pair_points, pair_vertices, pair_normals, pair_sigma, order
+                            )
+                        h = np.einsum(
+                            "pi,pi->p", pair_points - pair_vertices[:, 0], pair_normals
+                        )
+                        owner_rho = rho[owners]
+                        pair_phi = phi_surface + 0.5 * owner_rho * (-h) * i0
+                        pair_field = field_surface + owner_rho[:, None] * pair_normals * i0[:, None]
+                        phi_chunk += np.bincount(pids, weights=pair_phi, minlength=p_len)
+                        for axis in range(3):
+                            field_chunk[:, axis] += np.bincount(
+                                pids, weights=pair_field[:, axis], minlength=p_len
+                            )
+            phi[p_start:p_stop] = phi_chunk
+            field[p_start:p_stop] = field_chunk
 
         return phi / _FOUR_PI, field / _FOUR_PI
 
