@@ -2908,13 +2908,12 @@ fn execute_cuda_fdm_impl(
         let mut last_live_stats_snapshot: Option<Instant> = None;
         let mut prev_fsal_saved = backend.fsal_rhs_evaluations_saved();
         while current_time < until_seconds {
-            let reached_end = match output_clock {
-                // Only an accepted step can round to a mechanical endpoint.
-                FieldScheduleClock::Mechanics(_) => false,
-                FieldScheduleClock::Solver if use_adaptive_batch => false,
-                FieldScheduleClock::Solver => current_time > 0.0 && until_seconds - current_time
-                    <= (until_seconds.abs() * 1.0e-12).min(OUTPUT_TIME_TOLERANCE),
-            };
+            // Only an accepted step can round to a mechanical endpoint.
+            let reached_end = output_clock == FieldScheduleClock::Solver
+                && !use_adaptive_batch
+                && current_time > 0.0
+                && until_seconds - current_time
+                    <= (until_seconds.abs() * 1.0e-12).min(OUTPUT_TIME_TOLERANCE);
             if reached_end {
                 break;
             }

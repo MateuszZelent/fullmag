@@ -4954,9 +4954,12 @@ fn record_due_outputs_with_extra_fields_and_vortex(
             schedule.name == *name
                 && schedule
                     .last_sampled_time
-                    .is_some_and(|sampled_time| match clock {
-                        FieldScheduleClock::Mechanics(_) => sampled_time == state.time_seconds,
-                        FieldScheduleClock::Solver => same_time(sampled_time, state.time_seconds),
+                    .is_some_and(|sampled_time| {
+                        if clock.is_mechanical() {
+                            sampled_time == state.time_seconds
+                        } else {
+                            same_time(sampled_time, state.time_seconds)
+                        }
                     })
         });
         if !already_sampled && !due_field_names.iter().any(|(_, due_name)| due_name == name) {

@@ -234,9 +234,13 @@ pub(crate) fn extend_absolute_time_expression_events(
     schedule.times_s.dedup_by(|right, left| *right == *left);
 }
 
-/// Equivalent physical timestamps after rounding a clock product and adding its origin.
+/// Allow for rounding a clock product and adding its origin.
+pub(crate) fn physical_time_upper_bound(time: f64) -> f64 {
+    time.next_up().next_up()
+}
+
 pub(crate) fn same_physical_time(a: f64, b: f64) -> bool {
-    a == b || (a.is_finite() && b.is_finite() && a.min(b).next_up().next_up() >= a.max(b))
+    a == b || (a.is_finite() && b.is_finite() && physical_time_upper_bound(a.min(b)) >= a.max(b))
 }
 
 /// A positive stage must take its first step even when it spans only one ULP.

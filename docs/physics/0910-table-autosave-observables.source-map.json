@@ -100,6 +100,9 @@
       ],
       "sources": [
         "table-store",
+        "fem-output-clock",
+        "fem-local-output-clock",
+        "table-deadline",
         "stage-autosave-append",
         "native-fem-origin-limit",
         "native-fem-initial-field",
@@ -162,7 +165,7 @@
     {
       "id": "epsilon",
       "latex": "\\epsilon",
-      "meaning": "cadence comparison tolerance, equal to `1e-9` times the sample period",
+      "meaning": "cadence comparison tolerance on the selected output clock",
       "si_unit": "s"
     },
     {
@@ -626,6 +629,24 @@
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "append_if_due",
       "responsibility": "Apply physical-time due checks with tolerance/coalescing and accepted-step cadence."
+    },
+    {
+      "id": "fem-output-clock",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "FieldScheduleClock",
+      "responsibility": "Use the same grid for FEM field and table samples."
+    },
+    {
+      "id": "fem-local-output-clock",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "record_due_native_fem_runtime_outputs",
+      "responsibility": "Use the stage offset to compare local FEM times on the absolute clock."
+    },
+    {
+      "id": "table-deadline",
+      "path": "crates/fullmag-runner/src/table_autosave.rs",
+      "symbol": "append_if_due_on_clock",
+      "responsibility": "Compare the accepted time with the next table deadline."
     },
     {
       "id": "table-final-step",

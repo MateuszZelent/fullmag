@@ -3437,7 +3437,15 @@ fn write_artifacts_with_modal_identity_and_thermal_state(
             csv_schema,
         )?;
     }
-    write_table_autosave_artifacts(output_dir, problem, &executed.result.steps)?;
+    let table_clock = streamed.and_then(|summary| summary.fem_output_clock).unwrap_or_else(|| {
+        match &plan.backend_plan {
+            BackendPlanIR::Fem(fem) if fem.mechanics.is_none() && fem.magnetoelastic.is_none() => {
+                crate::schedules::FieldScheduleClock::for_fem(fem)
+            }
+            _ => crate::schedules::FieldScheduleClock::Solver,
+        }
+    });
+    write_table_autosave_artifacts(output_dir, problem, &executed.result.steps, table_clock)?;
     if should_write_solver_diagnostics(plan, execution_provenance.timestep_policy.as_ref()) {
         write_solver_diagnostics_artifacts(
             output_dir,
@@ -6368,6 +6376,7 @@ fn write_table_autosave_artifacts(
     output_dir: &Path,
     problem: &fullmag_ir::ProblemIR,
     steps: &[StepStats],
+    clock: crate::schedules::FieldScheduleClock,
 ) -> std::io::Result<()> {
     let Some(config_ir) = problem.study.sampling().table_autosave.as_ref() else {
         return Ok(());
@@ -6389,7 +6398,7 @@ fn write_table_autosave_artifacts(
     let mut store = crate::table_autosave::TableStore::new(config);
     for step in steps {
         store
-            .append_if_due(step)
+            .append_if_due_on_clock(step, clock)
             .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
     }
     if matches!(

@@ -196,6 +196,7 @@ impl TableStore {
                 let sample_period_s = *sample_period_s;
                 let next_sample_t = match clock {
                     FieldScheduleClock::Mechanics(origin) if self.rows.is_empty() => origin,
+                    FieldScheduleClock::Fem { origin, offset } if self.rows.is_empty() => origin - offset,
                     _ => self.next_sample_t.expect("time cadence owns next sample time"),
                 };
                 let through = clock.due_through(stats.time, sample_period_s);
@@ -1011,6 +1012,49 @@ mod tests {
             time += 1e-12;
         }
         assert_eq!(store.revision(), 12_001);
+    }
+
+    #[test]
+    fn fem_table_keeps_a_real_last_interval_without_sampling_the_end_early() {
+        let clock = FieldScheduleClock::Fem { origin: 0.0, offset: 0.0 };
+        let end = 2e-12 + 5e-19;
+        for (period, due) in [(end, false), (2e-12, true)] {
+            let mut store = TableStore::new(config(period));
+            assert!(store.append_if_due_on_clock(&stats(0, 0.0), clock).unwrap());
+            assert_eq!(store.append_if_due_on_clock(&stats(2, 2e-12), clock).unwrap(), due);
+            assert_eq!(store.append_if_due_on_clock(&stats(3, end), clock).unwrap(), !due);
+            assert_eq!(store.append_final_if_needed(&stats(3, end)).unwrap(), due);
+            assert_eq!(store.revision(), if due { 3 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn fem_interactive_table_uses_segment_times_on_the_original_stage_grid() {
+        let start = 40e-12;
+        let period = 1.5e-12;
+        for offset in [start, start + 0.522e-12] {
+            let clock = FieldScheduleClock::Fem { origin: start, offset };
+            let mut store = TableStore::new(config(period));
+            if offset == start {
+                assert!(store.append_if_due_on_clock(&stats(1, 0.1e-12), clock).unwrap());
+            }
+            for i in 1..=25 {
+                let tick = (start + i as f64 * period) - offset;
+                assert!(store.append_if_due_on_clock(&stats(2 * i, tick), clock).unwrap());
+                assert!(!store.append_if_due_on_clock(&stats(2 * i + 1, tick + 0.1e-12), clock).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn fem_table_uses_the_stage_start_after_the_first_accepted_row() {
+        let clock = FieldScheduleClock::Fem { origin: 40e-12, offset: 0.0 };
+        let mut store = TableStore::new(config(1.5e-12));
+        assert!(store.append_if_due_on_clock(&stats(1, 40.1e-12), clock).unwrap());
+        assert!(!store.append_if_due_on_clock(&stats(2, 40.522e-12), clock).unwrap());
+        assert!(store.append_if_due_on_clock(&stats(3, 41.5e-12), clock).unwrap());
+        assert!(!store.append_if_due_on_clock(&stats(4, 42.084e-12), clock).unwrap());
+        assert!(store.append_if_due_on_clock(&stats(5, 43e-12), clock).unwrap());
     }
 
     #[test]

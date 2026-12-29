@@ -4742,7 +4742,7 @@ fn execute_native_fem(
         ArtifactRecorder::in_memory(provenance.clone())
     };
     let clock = FieldScheduleClock::for_fem(plan);
-    if clock.is_mechanical() {
+    if clock != FieldScheduleClock::Solver {
         artifacts.start_field_schedule(plan.time_stage.start_time_s, clock)?;
     }
     artifacts.track_fem_field_samples(field_schedules.iter().map(|schedule| schedule.name.as_str()));

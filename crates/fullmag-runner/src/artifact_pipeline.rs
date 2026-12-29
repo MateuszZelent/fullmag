@@ -152,6 +152,8 @@ pub(crate) struct ArtifactPipelineSummary {
     pub scalar_row_writer_wall_time_ns: u64,
     pub field_snapshot_writer_wall_time_ns: u64,
     pub native_field_snapshot_writer_wall_time_ns: u64,
+    /// The study table must use the same time origin as the streamed FEM fields.
+    pub fem_output_clock: Option<FieldScheduleClock>,
     /// Root of stage-autosave artifacts, including the default same-root case.
     /// Finalization after writer drain uses the exact stage identity below.
     pub autosave_root: Option<PathBuf>,
@@ -2781,6 +2783,9 @@ fn writer_loop(
                 record_writer_job_time(&mut summary, &diagnostics, ArtifactWriterJobKind::NativeFieldSnapshot, start.elapsed());
             }
             ArtifactJob::FieldScheduleStart { origin_s, clock } => {
+                if matches!(clock, FieldScheduleClock::Fem { .. }) {
+                    summary.fem_output_clock = Some(clock);
+                }
                 if let Some(runtime) = stage_autosave.as_mut() {
                     runtime.field_clock = clock.at_origin(origin_s);
                     runtime.table_clock = clock;
@@ -5163,8 +5168,9 @@ mod tests {
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Solver)),
             (FieldArtifactStorage::Json, Some(FieldScheduleClock::Mechanics(origin))),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Mechanics(origin))),
+            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Fem { origin, offset: 0.0 })),
         ] {
-            let due = if absolute_clock == Some(FieldScheduleClock::Mechanics(origin)) {
+            let due = if matches!(absolute_clock, Some(FieldScheduleClock::Mechanics(_) | FieldScheduleClock::Fem { .. })) {
                 period
             } else {
                 due
@@ -5211,7 +5217,11 @@ mod tests {
                 .expect("enqueue field");
             }
             drop(recorder);
-            pipeline.finish().expect("drain field writer");
+            let summary = pipeline.finish().expect("drain field writer");
+            assert_eq!(
+                summary.fem_output_clock,
+                absolute_clock.filter(|clock| matches!(clock, FieldScheduleClock::Fem { .. })),
+            );
             let index = fs::read_to_string(recording.path().join("state.zarr/continuous/index.jsonl"))
                 .expect("read stage coordinates");
             let times: Vec<_> = index

@@ -33,6 +33,8 @@ use crate::quantities::{
 use crate::relaxation::{
     llg_overdamped_uses_pure_damping, RelaxationEnergyPlateauWindow, RelaxationTorqueConfirmation,
 };
+#[cfg(feature = "fem-gpu")]
+use crate::schedules::FieldScheduleClock;
 use crate::schedules::{
     advance_due_schedules, collect_field_schedules, collect_scalar_schedules, is_due, same_time,
     OutputSchedule,
@@ -532,6 +534,37 @@ mod tests {
             .expect("interactive FEM execution function");
         assert!(interactive.contains("runtime.stage_context()"));
         assert!(!interactive.contains("StageFemMeshAsset::build_from_fem_plan"));
+    }
+
+    #[test]
+    fn fem_output_cursor_keeps_absolute_times_across_a_pause() {
+        use crate::schedules::{FieldScheduleClock, OutputSchedule};
+        let start = 16e-9_f64;
+        let period = 20e-12;
+        let segment = start + 0.348 * period;
+        let tick = start + 2984.0 * period;
+        let due = tick.next_down().next_down();
+        let early = due.next_down();
+        assert_eq!(early - segment, due - segment);
+        let mut pause = super::PausedTimestep::default();
+        pause.begin(period, start);
+        let mut fields = vec![OutputSchedule {
+            name: "m".into(),
+            every_seconds: period,
+            next_time: tick,
+            last_sampled_time: Some(start),
+        }];
+        pause.save_output_schedules(0.0, &[], &fields);
+        pause.pause(period);
+        pause.arm().unwrap();
+        fields[0].next_time = 0.0;
+        pause.restore_output_schedules(&mut Vec::new(), &mut fields).unwrap();
+        let clock = FieldScheduleClock::Fem { origin: pause.stage_origin(segment), offset: 0.0 };
+        assert_eq!(fields[0].next_time, tick);
+        assert!(!clock.output_due(&fields[0], early));
+        assert!(clock.output_due(&fields[0], due));
+        clock.advance_outputs(&mut fields, due);
+        assert_eq!(fields[0].next_time, start + 2985.0 * period);
     }
 
     #[test]
@@ -3059,8 +3092,7 @@ impl PausedTimestep {
         Ok(())
     }
 
-    // Output cursors use segment local time. Rebase them to the next segment
-    // without advancing the cursor or changing the original output phase.
+    // Rebase local cursors to the next segment. An absolute cursor uses zero elapsed time.
     fn save_output_schedules(&mut self, elapsed: f64, scalars: &[OutputSchedule], fields: &[OutputSchedule]) {
         let rebase = |schedules: &[OutputSchedule]| {
             schedules.iter().cloned().map(|mut schedule| {
@@ -7058,17 +7090,31 @@ impl GpuInteractiveFemPreviewRuntime {
                 .begin_stage_with_waveform_origin(base_time, waveform_origin_time_s)?;
             self.backend.snapshot_step_stats(self.node_count)?;
         }
+        let output_origin = self.paused_timestep.stage_origin(base_time);
+        let output_clock = match FieldScheduleClock::for_fem(plan) {
+            FieldScheduleClock::Fem { .. } => {
+                // Subtracting and adding the segment start can move an accepted time by one ULP.
+                artifacts.start_field_schedule(
+                    0.0,
+                    FieldScheduleClock::Fem { origin: output_origin, offset: base_time },
+                )?;
+                FieldScheduleClock::Fem { origin: output_origin, offset: 0.0 }
+            }
+            _ => FieldScheduleClock::Solver,
+        };
+        let absolute_outputs = matches!(output_clock, FieldScheduleClock::Fem { .. });
         if self.paused_timestep.armed {
             let mut stats = self.backend.snapshot_step_stats(self.node_count)?;
             stats.step = 0;
             stats.time = 0.0;
             record_due_native_fem_runtime_outputs(
-                &self.backend, self.node_count, &stats,
+                &self.backend, self.node_count, &stats, output_clock,
+                if absolute_outputs { base_time } else { 0.0 },
                 &mut scalar_schedules, &mut field_schedules, &mut steps, &mut artifacts,
             )?;
         } else {
             capture_initial_native_fem_runtime_fields(
-                &self.backend, self.node_count, &mut field_schedules, &mut artifacts,
+                &self.backend, self.node_count, output_clock, &mut field_schedules, &mut artifacts,
             )?;
         }
 
@@ -7095,7 +7141,7 @@ impl GpuInteractiveFemPreviewRuntime {
             None,
             None,
             output_periods,
-            self.paused_timestep.stage_origin(base_time),
+            output_origin,
         );
         let resume_bounds = crate::time_events::native_fem_output_resume_bounds(plan);
         reject_non_llg_interactive_relaxation(
@@ -7256,6 +7302,8 @@ impl GpuInteractiveFemPreviewRuntime {
                 &self.backend,
                 self.node_count,
                 &local_stats,
+                output_clock,
+                if absolute_outputs { total_stats.time } else { local_stats.time },
                 &mut scalar_schedules,
                 &mut field_schedules,
                 &mut steps,
@@ -7288,7 +7336,7 @@ impl GpuInteractiveFemPreviewRuntime {
             self.node_count,
             latest_local_stats,
             default_scalar_trace,
-            &scalar_schedules,
+            absolute_outputs.then_some(self.total_time),
             &field_schedules,
             &mut steps,
             &mut artifacts,
@@ -7297,7 +7345,8 @@ impl GpuInteractiveFemPreviewRuntime {
         let final_magnetization = self.backend.copy_m(self.node_count)?;
         let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
         if paused {
-            self.paused_timestep.save_output_schedules(self.total_time - base_time, &scalar_schedules, &field_schedules);
+            let elapsed = if absolute_outputs { 0.0 } else { self.total_time - base_time };
+            self.paused_timestep.save_output_schedules(elapsed, &scalar_schedules, &field_schedules);
             self.paused_timestep.pause(dt);
         }
         let status = if paused {
@@ -7568,12 +7617,17 @@ fn select_output_base_field_from_observables(
 fn capture_initial_native_fem_runtime_fields(
     backend: &NativeFemBackend,
     node_count: usize,
+    clock: FieldScheduleClock,
     field_schedules: &mut [OutputSchedule],
     artifacts: &mut ArtifactRecorder,
 ) -> Result<(), RunError> {
+    let start = match clock {
+        FieldScheduleClock::Fem { origin, .. } => origin,
+        _ => 0.0,
+    };
     let due_field_names = field_schedules
         .iter()
-        .filter(|schedule| is_due(0.0, schedule.next_time))
+        .filter(|schedule| clock.output_due(schedule, start))
         .map(|schedule| schedule.name.clone())
         .collect::<Vec<_>>();
 
@@ -7593,7 +7647,7 @@ fn capture_initial_native_fem_runtime_fields(
             )?),
         })?;
     }
-    advance_due_schedules(field_schedules, 0.0);
+    clock.advance_outputs(field_schedules, start);
     Ok(())
 }
 
@@ -7602,6 +7656,8 @@ fn record_due_native_fem_runtime_outputs(
     backend: &NativeFemBackend,
     node_count: usize,
     stats: &StepStats,
+    clock: FieldScheduleClock,
+    sample_time: f64,
     scalar_schedules: &mut [OutputSchedule],
     field_schedules: &mut [OutputSchedule],
     steps: &mut Vec<StepStats>,
@@ -7609,16 +7665,16 @@ fn record_due_native_fem_runtime_outputs(
 ) -> Result<(), RunError> {
     let scalar_due = scalar_schedules
         .iter()
-        .any(|schedule| is_due(stats.time, schedule.next_time));
+        .any(|schedule| clock.output_due(schedule, sample_time));
     if scalar_due {
         artifacts.record_scalar(stats)?;
         steps.push(stats.clone());
-        advance_due_schedules(scalar_schedules, stats.time);
+        clock.advance_outputs(scalar_schedules, sample_time);
     }
 
     let due_field_names = field_schedules
         .iter()
-        .filter(|schedule| is_due(stats.time, schedule.next_time))
+        .filter(|schedule| clock.output_due(schedule, sample_time))
         .map(|schedule| schedule.name.clone())
         .collect::<Vec<_>>();
     for name in due_field_names {
@@ -7637,7 +7693,7 @@ fn record_due_native_fem_runtime_outputs(
             )?),
         })?;
     }
-    advance_due_schedules(field_schedules, stats.time);
+    clock.advance_outputs(field_schedules, sample_time);
     Ok(())
 }
 
@@ -7647,7 +7703,7 @@ fn record_final_native_fem_runtime_outputs(
     node_count: usize,
     latest_stats: Option<StepStats>,
     default_scalar_trace: bool,
-    scalar_schedules: &[OutputSchedule],
+    absolute_time: Option<f64>,
     field_schedules: &[OutputSchedule],
     steps: &mut Vec<StepStats>,
     artifacts: &mut ArtifactRecorder,
@@ -7656,11 +7712,13 @@ fn record_final_native_fem_runtime_outputs(
         return Ok(());
     };
 
-    let need_scalar = default_scalar_trace
-        || steps
-            .last()
-            .map(|stats| !same_time(stats.time, latest_stats.time))
-            .unwrap_or(true);
+    let need_scalar = default_scalar_trace || steps.last().is_none_or(|stats| {
+        if absolute_time.is_some() {
+            stats.step != latest_stats.step
+        } else {
+            !same_time(stats.time, latest_stats.time)
+        }
+    });
     if need_scalar {
         artifacts.record_scalar(&latest_stats)?;
         steps.push(latest_stats.clone());
@@ -7671,7 +7729,10 @@ fn record_final_native_fem_runtime_outputs(
         .filter(|schedule| {
             schedule
                 .last_sampled_time
-                .map(|sampled| !same_time(sampled, latest_stats.time))
+                .map(|sampled| match absolute_time {
+                    Some(time) => !crate::time_events::same_physical_time(sampled, time),
+                    None => !same_time(sampled, latest_stats.time),
+                })
                 .unwrap_or(true)
         })
         .map(|schedule| schedule.name.clone())
@@ -7693,7 +7754,6 @@ fn record_final_native_fem_runtime_outputs(
             )?),
         })?;
     }
-    let _ = scalar_schedules;
     Ok(())
 }
 

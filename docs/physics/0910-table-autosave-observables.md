@@ -88,6 +88,22 @@ Time-evolution sampling is triggered by simulation time:
 t + \epsilon \ge t_{\mathrm{next}}
 ```
 
+The default table clock uses the larger of $10^{-9}$ times the sample
+period and $10^{-18}$ s. Mechanics uses its own clock.
+
+For native FEM LLG time evolution without mechanics, compute the next table
+and field time from the start of the stage plus an integer multiple of the
+requested period. Compare the absolute times within two units in the last
+place (ULPs), as for the physical events. A state more than two ULPs before
+the tick is not due, even when RK45 can reach the endpoint with a final
+step below the minimum. Keep that step and its measured time. For a stage
+that starts after time zero, the initial field can be present at the stage
+boundary. The first scalar row still uses the first accepted step.
+Select interactive samples on the absolute solver clock. Keep the original
+grid across a pause. Save the times relative to the segment start. Two
+adjacent solver times can round to the same local time. The stage writer
+and the study table use the same segment offset for their stored times.
+
 (table-time-origin-contract)=
 
 When adaptive stepping crosses several requested sample times in one solver
@@ -199,7 +215,7 @@ state as a successful update.
 | `max_torque_T` | max torque in tesla-equivalent display units | `T` |
 | `max_dm_dt` | maximum magnetization-rate norm | `1/s` |
 | `max_h_eff`, `max_h_demag` | maximum field magnitudes | `A/m` |
-| $\epsilon$ | cadence comparison tolerance, equal to `1e-9` times the sample period | `s` |
+| $\epsilon$ | cadence comparison tolerance on the selected output clock | `s` |
 | $t_{\mathrm{next}}$ | next requested physical-time sample | `s` |
 | $k$ | accepted solver-step index | `1` |
 | $n$ | accepted-step cadence `every_steps` | `1` |
@@ -614,6 +630,10 @@ kwalifikacji pełnego biegu na urządzeniu.
 - Constant magnetization keeps `mx`, `my`, `mz` constant across table rows.
 - Fixed-step runs sample exactly at the requested cadence.
 - Adaptive-step overshoot emits coalesced samples without interpolation.
+- For a 2 ns FEM run with a 20 ps period, require 101 samples including the
+  initial and final states. A step six ULPs before the last tick is too early.
+- At a stage start of 40 ps and a period of 1.5 ps, check the deadlines at
+  41.5, 43 and 44.5 ps. Keep a distinct final state between deadlines.
 - Relaxation with `every_steps=10` emits `0, 10, 20, ...` accepted states and
   one final state; rejected candidates do not alter that sequence.
 - A nonuniform accepted state publishes `mx/my/mz` equal to the spatial
@@ -732,6 +752,9 @@ kwalifikacji pełnego biegu na urządzeniu.
 | `crates/fullmag-ir/src/study.rs` | `TableAutosaveIR` | Store the canonical cadence and selected table quantities. |
 | `crates/fullmag-runner/src/scalar_metrics.rs` | `moment_weighted_average_magnetization` | Compute the magnetic-moment-weighted global magnetization components. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `append_if_due` | Apply physical-time or accepted-step cadence to solver-state samples. |
+| `crates/fullmag-runner/src/schedules.rs` | `FieldScheduleClock` | Use the same grid for FEM field and table samples. |
+| `crates/fullmag-runner/src/interactive_runtime.rs` | `record_due_native_fem_runtime_outputs` | Use the stage offset to compare local FEM times on the absolute clock. |
+| `crates/fullmag-runner/src/table_autosave.rs` | `append_if_due_on_clock` | Compare the accepted time with the next table deadline. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `append_final_if_needed` | Append the last accepted state once on the selected clock. |
 | `crates/fullmag-runner/src/artifact_pipeline.rs` | `physical_table_includes_the_last_accepted_time_once` | Check terminal Zarr table coordinates on and off cadence. |
 | `crates/fullmag-runner/src/artifact_pipeline.rs` | `append_scalar` | Append StageAutosave rows when the artifact pipeline receives scalar stats. |
