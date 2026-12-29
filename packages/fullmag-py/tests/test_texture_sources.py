@@ -211,6 +211,12 @@ def test_identical_data_across_memory_zarr_v2_v3_zip_and_hdf5(tmp_path: Path) ->
         tmp_path / "run_v3.zarr", data, times, cell_size_m=(dx, dy, dz), use_gzip=True
     )
     z3_stream = open_texture_frames_from_zarr(z3_path, layer=2)
+    original = z3_stream.source
+    proof = z3_stream.zarr_location_proof(str(z3_path.resolve()))
+    assert proof["source_id"] == original.source_id and proof["content_hash"] == original.content_hash
+    other = z3_stream.zarr_location_proof("/opt/fullmag/script-output/run_v3.zarr")
+    assert other["source_id"] != original.source_id and other["content_hash"] != original.content_hash
+    assert z3_stream.source == original
 
     # 5. Zarr v3 ZIP
     z3_zip_path = tmp_path / "run_v3.zarr.zip"

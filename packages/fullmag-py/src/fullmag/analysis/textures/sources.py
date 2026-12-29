@@ -174,6 +174,32 @@ class TextureFrameStream:
     support: TextureSupportV1
     frame_count: int | None
     _factory: Any
+    # Keep the digest of the decoded frames, never a second copy of the field.
+    _zarr_binding: tuple[tuple[int, ...], str, tuple[float, ...]] | None = None
+
+    def zarr_location_proof(self, recorded_path: str) -> dict[str, str | None]:
+        """Recompute a worker's path-bound identity for an independently pinned mount.
+
+        This does not open the recorded path or change this stream's identity.
+        The caller must separately authenticate the archive and its mount mapping.
+        """
+        if self._zarr_binding is None:
+            raise ValueError("A location-bound structured Zarr stream is required")
+        if not recorded_path or "\x00" in recorded_path:
+            raise ValueError("Missing or invalid recorded Zarr location")
+        shape, field_digest, times = self._zarr_binding
+        src = self.source
+        dataset = src.dataset_id
+        support = self.support.space_fingerprint()
+        digest = canonical_sha256(recorded_path, dataset, shape, field_digest, times, support)
+        return {
+            "source_id": deterministic_id(
+                "src", src.source_kind, recorded_path, dataset, src.run_id, src.stage_id, support,
+            ),
+            "content_hash": _execution_content_hash(digest, src.manifest_meta),
+            "stage_id": src.stage_id,
+            "dataset_id": dataset,
+        }
 
     def __iter__(self) -> Iterator[TextureFrameV1]:
         return iter(self._factory())
@@ -1586,7 +1612,10 @@ def open_texture_frames_from_zarr(
         finally:
             close_fn()
 
-    return TextureFrameStream(source=src, support=support, frame_count=frame_count, _factory=_iter)
+    return TextureFrameStream(
+        source=src, support=support, frame_count=frame_count, _factory=_iter,
+        _zarr_binding=None if portable_identity or not ds_path else (tuple(shape), field_digest, tuple(times_list)),
+    )
 
 
 def open_texture_frames_from_hdf5(

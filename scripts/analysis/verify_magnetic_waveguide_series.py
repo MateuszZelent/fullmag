@@ -420,6 +420,15 @@ def direction_measurement(times, positions, signals, reverse=False, floor=1e-10,
 
 
 def sections_for(source, request):
+    return read_section_stream(source, request)[0]
+
+
+def sections_and_location_proof(source, request):
+    sections, stream = read_section_stream(source, request)
+    return sections, stream.zarr_location_proof(source["api"]["path"])
+
+
+def read_section_stream(source, request):
     from fullmag.analysis.textures import open_texture_source
     from fullmag.analysis.textures.transport import StraightWaveguide
     from fullmag.analysis.textures.waveguide_sources import read_waveguide_sections
@@ -428,7 +437,7 @@ def sections_for(source, request):
     guide = StraightWaveguide(tuple(g["origin_m"]), tuple(g["direction"]), g["length_m"], g["width_m"])
     stream = open_texture_source(source["local"], stage_id="propagate",
                                  dataset=source["api"].get("dataset_id"), object_id="waveguide", plane="xy")
-    return read_waveguide_sections(stream.source, stream.support, guide, params["waveguide_probes"])
+    return read_waveguide_sections(stream.source, stream.support, guide, params["waveguide_probes"]), stream
 
 
 def paired_harmonic_response(times, positions, transmitted, empty, *, recipe, floor):

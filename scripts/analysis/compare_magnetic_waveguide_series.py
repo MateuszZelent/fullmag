@@ -389,6 +389,20 @@ def same_measurement(actual, recorded):
     return type(actual) is type(recorded) and actual == recorded
 
 
+def verify_archive_source(manifest, digest):
+    """The API binds a whole archive. The worker binds one decoded stage and dataset."""
+    source = manifest["source"]
+    return (source.get("content_sha256") == digest
+            and source.get("source_id") == "artifact:" + digest[:16]
+            and source.get("stage_id") == "propagate")
+
+
+def verify_decoded_source(provenance, role, proof):
+    return all(provenance.get(role + "_" + suffix) == proof[key]
+               for key, suffix in (("source_id", "id"), ("content_hash", "content_hash"),
+                                   ("stage_id", "stage_id"), ("dataset_id", "dataset_id")))
+
+
 def load_verified_series(directory, report_path, requests_path, server_root, tools):
     """Recheck the producer's evidence against actual scripts, receipts and archives."""
     (validate_requests, model_evidence, fingerprint, validate_job_recipe, pairs, validate_recipe,
@@ -422,20 +436,25 @@ def load_verified_series(directory, report_path, requests_path, server_root, too
         entry = report["sources"][label]
         require(entry.get("path") == src["api"]["path"] and entry.get("local_sha256") == h,
                 f"{label}: archive SHA or source path differs")
+    # Read each field once and reconstruct the path-dependent identity at
+    # the independently checked server mount, not the current WSL location.
+    sections, proofs = {}, {}
+    for label, src in sources.items():
+        sections[label], proofs[label] = sections_for(src, requests["w1_vs_w0"])
     for key, (src, ref, sc, rc, _) in pairs.items():
         result = report["jobs"][key]
         validate_job_recipe(result, requests[key], recipe)
         manifest = result["manifest"]
-        require(manifest["source"]["content_sha256"] == hashes[src]
+        require(verify_archive_source(manifest, hashes[src])
                 and manifest["completeness"]["is_complete"] is True, f"{key}: incomplete or mismatched source")
         prov = (manifest.get("summary") or {}).get("protocol_provenance") or {}
         require((prov.get("source_case"), prov.get("reference_case")) == (sc, rc),
                 f"{key}: protocol case differs")
         identity = report["reference_identity_jobs"].get(ref)
         require(identity is not None, f"{key}: missing reference identity")
-        require(identity["manifest"]["source"]["content_sha256"] == hashes[ref]
-                and prov.get("reference_id") == identity["manifest"]["source"]["source_id"]
-                and prov.get("source_id") == manifest["source"]["source_id"],
+        require(verify_archive_source(identity["manifest"], hashes[ref])
+                and verify_decoded_source(prov, "reference", proofs[ref])
+                and verify_decoded_source(prov, "source", proofs[src]),
                 f"{key}: reference or source identity differs")
         if sc in ("W4", "W5"):
             sign = 1 if sc == "W4" else -1
@@ -447,8 +466,9 @@ def load_verified_series(directory, report_path, requests_path, server_root, too
                 c = incident.get(case) or {}
                 identity_job = (report["jobs"]["w1_vs_w0"] if label == "w1"
                                 else report["reference_identity_jobs"][label])
-                identity = identity_job["manifest"]["source"]
-                require(c.get("fingerprint") == hashes[label] and c.get("source_id") == identity["source_id"],
+                require(verify_archive_source(identity_job["manifest"], hashes[label])
+                        and c.get("fingerprint") == hashes[label]
+                        and all(c.get(k) == proofs[label][k] for k in ("source_id", "stage_id", "dataset_id")),
                         f"{key}: {case} incident identity differs")
     track = (report.get("texture_track_jobs") or {}).get("w2")
     require(isinstance(track, dict), "Legacy or missing independent W2 texture coverage")
@@ -461,8 +481,6 @@ def load_verified_series(directory, report_path, requests_path, server_root, too
     floor = report["measurements"].get("signal_floor_sqrt_m")
     require(finite(floor) and floor > 0, "Invalid recorded signal floor")
     # Read the saved fields again. The reported phase directions alone are not evidence.
-    request = requests["w1_vs_w0"]
-    sections = {label: sections_for(source, request) for label, source in sources.items()}
     summaries = {key: report["jobs"][key]["manifest"]["summary"] for key in pairs}
     recomputed = measured_protocol(sections, summaries, floor, recipe, track["manifest"]["summary"])
     require(same_measurement(recomputed, report["measurements"]),
@@ -588,13 +606,13 @@ def main():
             "Reverse dispersion SHA differs")
     sys.path.insert(0, str(args.repo_root / "scripts/analysis"))
     from verify_magnetic_waveguide_series import (
-        validate_requests, model_evidence, fingerprint, validate_job_recipe, PAIRS, sections_for, measured_protocol)
+        validate_requests, model_evidence, fingerprint, validate_job_recipe, PAIRS, sections_and_location_proof, measured_protocol)
     from prepare_magnetic_waveguide_smoke import validate_recipe, recipe_sha256, verify_dispersion_evidence
     from measure_magnetic_waveguide_reverse_dispersion import compare_directional_reports
     calibration_runtimes = verify_dispersion_sources(args.repo_root, args.server_results_root,
                                                      args.forward_dispersion, args.reverse_dispersion)
     tools = (validate_requests, model_evidence, fingerprint, validate_job_recipe, PAIRS,
-             validate_recipe, recipe_sha256, sections_for, measured_protocol)
+             validate_recipe, recipe_sha256, sections_and_location_proof, measured_protocol)
     require(len(args.series) == 3, "Supply three --series arguments")
     entries, evidence = [], {}
     input_hashes = {p: sha(p) for p in (args.forward_dispersion, args.reverse_dispersion)}

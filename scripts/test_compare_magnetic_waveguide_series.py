@@ -204,19 +204,26 @@ class EvidenceTests(unittest.TestCase):
                  "w3_vs_w1_trap": ("w3", "w1_trap", "W3", "W1_trap", True),
                  "w4_vs_w2": ("w4", "w2", "W4", "W2", False),
                  "w5_vs_w2": ("w5", "w2", "W5", "W2", False)}
+        def proof(label):
+            return {"source_id": "src_" + label, "stage_id": "propagate", "dataset_id": "fields/m",
+                    "content_hash": hashlib.sha256(("decoded-" + label).encode()).hexdigest()}
         def manifest(label):
-            return {"source": {"source_id": label, "content_sha256": hashes[label]},
+            return {"source": {"source_id": "artifact:" + hashes[label][:16], "content_sha256": hashes[label],
+                               "stage_id": "propagate"},
                     "completeness": {"is_complete": True}, "summary": {}}
         jobs = {}
         for key, (src, ref, sc, rc, _) in pairs.items():
             m = manifest(src)
-            prov = {"source_case": sc, "reference_case": rc, "source_id": src, "reference_id": ref}
+            prov = {"source_case": sc, "reference_case": rc}
+            for role, label in (("source", src), ("reference", ref)):
+                for name, value in proof(label).items():
+                    prov[role + "_" + ("id" if name == "source_id" else name)] = value
             if sc in ("W4", "W5"):
                 sign = 1 if sc == "W4" else -1
                 w1 = "w1" if sign == 1 else "w1_reverse"
                 prov.update(incident_drive_direction=sign, incident_port="left" if sign == 1 else "right",
-                            incident_sources={"W1": {"source_id": w1, "fingerprint": hashes[w1]},
-                                              "W0": {"source_id": "w0", "fingerprint": hashes["w0"]}})
+                            incident_sources={"W1": {**proof(w1), "fingerprint": hashes[w1]},
+                                              "W0": {**proof("w0"), "fingerprint": hashes["w0"]}})
             m["summary"]["protocol_provenance"] = prov
             jobs[key] = {"manifest": m}
         identities = {k: {"manifest": manifest(k)} for k in ("w0", "w1_trap", "w1_reverse", "w2")}
@@ -260,7 +267,7 @@ class EvidenceTests(unittest.TestCase):
                   "texture_track_jobs": measured["texture_track_jobs"], "measurements": measured["measurements"]}
         expected_measurements = deepcopy(measured["measurements"])
         tools = (lambda *a: (reqs, sources), lambda *a: models, lambda label: hashes[label],
-                 lambda *a: None, pairs, lambda x: x, lambda x: "recipe", lambda *a: {},
+                 lambda *a: None, pairs, lambda x: x, lambda x: "recipe", lambda src, req: ({}, proof(src["local"])),
                  lambda *a: deepcopy(expected_measurements))
         reportpath.write_text(json.dumps(result))
         return result, reqpath, reportpath, tools
@@ -282,6 +289,17 @@ class EvidenceTests(unittest.TestCase):
             wrong["support"]["slice_mode"] = "other"
             with self.assertRaisesRegex(ValueError, "specification differs"):
                 validate_w2_track_job(track, wrong, identity, digest)
+
+    def test_cannot_substitute_archive_or_another_dataset_for_decoded_identity(self):
+        for key in ("reference_content_hash", "reference_id", "source_id", "source_stage_id", "source_dataset_id"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                result, req, reportpath, tools = self.fixture(root)
+                m = result["jobs"]["w1_vs_w0"]["manifest"]
+                m["summary"]["protocol_provenance"][key] = m["source"]["source_id"]
+                reportpath.write_text(json.dumps(result))
+                with self.assertRaisesRegex(ValueError, "reference or source identity"):
+                    c.load_verified_series(root, reportpath, req, Path("/server"), tools)
 
     def test_rechecks_source_and_incident_provenance_and_recomputed_measurement(self):
         with tempfile.TemporaryDirectory() as tmp:
