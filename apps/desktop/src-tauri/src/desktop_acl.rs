@@ -17,9 +17,22 @@ pub(crate) fn workspace_capability(ui: &Url) -> CapabilityBuilder {
         .permission("allow-owned-workspace")
 }
 
+// First path segments of the Control Room tab addresses
+// (apps/control-room/src/kernel/layout/tabRoutes.ts). Reloading a tab
+// navigates to its address, and the sidecar answers it with the same page.
+const TAB_ADDRESSES: [&str; 5] = ["home", "session", "analyze", "model-preview", "instance"];
+
+fn is_workspace_path(ui: &Url, target: &Url) -> bool {
+    target.path() == ui.path()
+        || target
+            .path_segments()
+            .and_then(|mut segments| segments.next())
+            .is_some_and(|first| TAB_ADDRESSES.contains(&first))
+}
+
 pub(crate) fn is_workspace_navigation(ui: &Url, target: &Url) -> bool {
     if target.origin() != ui.origin()
-        || target.path() != ui.path()
+        || !is_workspace_path(ui, target)
         || !target.username().is_empty()
         || target.password().is_some()
     {
@@ -132,12 +145,35 @@ mod tests {
             .join("?tab=settings&fullmag_api_instance=abc#settings")
             .unwrap();
         assert!(is_workspace_navigation(&ui, &tab));
+        for address in [
+            "/home?fullmag_api_instance=abc",
+            "/home/docs?page=guide.html&fullmag_api_instance=abc",
+            "/session/rings?fullmag_api_instance=abc",
+            "/session/rings?port=8090&fullmag_api_instance=abc",
+            "/analyze/analyze-1?fullmag_api_instance=abc",
+            "/model-preview/preview-1?fullmag_api_instance=abc",
+            "/instance/8090?fullmag_api_instance=abc",
+        ] {
+            assert!(
+                is_workspace_navigation(&ui, &ui.join(address).unwrap()),
+                "{address}"
+            );
+        }
         for other in [
             "http://127.0.0.1:8084/workspace/?fullmag_api_instance=abc",
             "http://localhost:8083/workspace/?fullmag_api_instance=abc",
             "http://user@127.0.0.1:8083/workspace/?fullmag_api_instance=abc",
             "/file.html?fullmag_api_instance=abc",
             "/workspace/",
+            "http://127.0.0.1:8084/session/rings?fullmag_api_instance=abc",
+            "http://localhost:8083/session/rings?fullmag_api_instance=abc",
+            "http://user@127.0.0.1:8083/session/rings?fullmag_api_instance=abc",
+            "/session/rings",
+            "/session/rings?fullmag_api_instance=other",
+            "/session/rings?fullmag_api_instance=abc&fullmag_api_instance=abc",
+            "/sessions/rings?fullmag_api_instance=abc",
+            "/session/../v2/sessions?fullmag_api_instance=abc",
+            "/v2/session/rings?fullmag_api_instance=abc",
             "?fullmag_api_instance=other",
             "?fullmag_api_instance=abc&fullmag_api_instance=abc",
         ] {

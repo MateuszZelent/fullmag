@@ -74,7 +74,7 @@ import { DataPreviewDialog } from "./DataPreviewDialog";
 import { MaterialLibraryDialog } from "./MaterialLibraryDialog";
 import { RegistryInspectorDialog } from "./RegistryInspectorDialog";
 import { DiagnosticRecorderDialog } from "./diagnostic-recorder/DiagnosticRecorderDialog";
-import { useHomeViewOpen } from "./homeView";
+import { homeView, useHomeViewOpen } from "./homeView";
 import { NewProblemDialog, useNewProblemRequest } from "./NewProblemDialog";
 import { ReadinessHelperHeaderControl } from "./ReadinessHelperDialog";
 import { RemoteConnectionControl } from "./RemoteConnectionDialog";
@@ -565,7 +565,6 @@ function appMenuDialogReducer(
 }
 
 export function AppMenuBar() {
-  const kernel = useKernel();
   const savedRun = useSavedRunSelection();
   const activeAnalyzeTab = useActiveAnalyzeSessionTab();
   const sessions = useSessionCollection();
@@ -583,28 +582,6 @@ export function AppMenuBar() {
     [],
   );
 
-  const navigateToHomeSection = (section: "settings" | "microlab") => {
-    const commandId =
-      section === "microlab" ? "start.section.microlab" : "start.section.settings";
-    const ctx = createCommandContext("menu", kernel, {
-      sessionScopeKey: null,
-      sourceDetail: "compute-engine-dialog",
-    });
-    if (typeof window !== "undefined") {
-      try {
-        window.history.pushState(null, "", `/home/${section}`);
-      } catch {
-        // Ignore history push errors in constrained test environments.
-      }
-    }
-    if (kernel.commands.get("workspace.home")) {
-      void kernel.commands.execute("workspace.home", ctx);
-    }
-    if (kernel.commands.get(commandId) && kernel.commands.isEnabled(commandId, ctx)) {
-      void kernel.commands.execute(commandId, ctx);
-    }
-  };
-
   return (
     <>
       {showLiveMenuBar ? (
@@ -620,7 +597,7 @@ export function AppMenuBar() {
           open
           message={computeEngine.message}
           onOpenChange={setComputeEngineOpen}
-          onNavigateToHomeSection={navigateToHomeSection}
+          onNavigateToHomeSection={(section) => homeView.open(section)}
         />
       ) : null}
       <NewProblemDialog

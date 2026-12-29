@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -835,6 +838,15 @@ describe("tab addresses", () => {
       await act(async () => root.unmount());
       dom.restore();
     }
+  });
+
+  it("is the only source file that writes browser history", () => {
+    const root = fileURLToPath(new URL("../../", import.meta.url));
+    const writers = readdirSync(root, { encoding: "utf8", recursive: true })
+      .filter((path) => /\.tsx?$/.test(path) && !/\.test\.tsx?$/.test(path))
+      .filter((path) => /\bhistory\s*\.\s*(?:push|replace)State\b/.test(readFileSync(join(root, path), "utf8")))
+      .map((path) => path.replaceAll("\\", "/"));
+    expect(writers).toEqual(["kernel/layout/TabRouteSync.tsx"]);
   });
 
   it("synchronizes /home/<section> cold loads and rail clicks even while the backend is returning 502 (collection unavailable), without clobbering /session/* routes", async () => {

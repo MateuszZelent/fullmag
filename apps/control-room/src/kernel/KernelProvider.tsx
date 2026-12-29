@@ -142,6 +142,7 @@ import { AuthoringHistoryController } from "./authoring/AuthoringHistoryControll
 import { ObjectEditSessionController } from "./authoring/object-edit/ObjectEditSessionController";
 import type { GeometryObjectDraft } from "./authoring/object-edit/objectEditTypes";
 import { PendingFormRegistry } from "./authoring/PendingFormRegistry";
+import { installPendingFormUnloadGuard } from "./authoring/pendingFormUnloadGuard";
 import { exportControlRoomUiState } from "./persistence/controlRoomUiState";
 import { exportReport } from "./persistence/skyrmionWorkspace";
 import { ProjectDocumentController } from "./persistence/ProjectDocumentController";
@@ -795,6 +796,16 @@ function AvailableSessionRuntimeConnectors({ kernel, collection }: {
       <SessionThumbnailConnector kernel={kernel} sessionIdentity={confirmedIdentity} />
     </>
   );
+}
+
+function PendingFormUnloadGuardConnector({ kernel }: { kernel: KernelApi }) {
+  const { pendingForms } = kernel;
+  useEffect(
+    () => (pendingForms ? installPendingFormUnloadGuard(pendingForms) : undefined),
+    [pendingForms],
+  );
+
+  return null;
 }
 
 function VisualizationRegistrySyncConnector({ kernel }: { kernel: KernelApi }) {
@@ -1783,6 +1794,7 @@ export function KernelProvider({
         <PerformanceDiagnosticsConnector kernel={kernel} />
         <Viewport3DResourceLifecycleConnector kernel={kernel} />
         <InstanceTabVisibilityConnector />
+        <PendingFormUnloadGuardConnector kernel={kernel} />
         {authGateBlocking && runtimeContextController ? (
           <RemoteAuthGate
             context={runtimeContextSnapshot}
