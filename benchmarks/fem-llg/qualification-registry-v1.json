@@ -11,17 +11,34 @@
         "integrator": "rk45",
         "timestep_policy": "adaptive"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json",
+      "artifact_sha256": "2c444beae93cca7ab076d9ca13c7cd93ed7d8044e76840d2fe27b7e5eac59305",
+      "runtime_source_inputs_sha256": "0ee76d7898e163a0e78bf8776353b8f5db1eb85b15d48f7e49193c39e0bd93bb",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "Current managed artifacts predate exact schema-v3 source and registry bindings."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "embedded_error_and_controller_failure_matrix",
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "batch_rollback_and_work_to_accuracy_where_applicable",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-29T03:00:20.765161+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -33,17 +50,34 @@
         "integrator": "rk45",
         "timestep_policy": "adaptive"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json",
+      "artifact_sha256": "2c444beae93cca7ab076d9ca13c7cd93ed7d8044e76840d2fe27b7e5eac59305",
+      "runtime_source_inputs_sha256": "0ee76d7898e163a0e78bf8776353b8f5db1eb85b15d48f7e49193c39e0bd93bb",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "Current managed artifacts predate exact schema-v3 source and registry bindings."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "embedded_error_and_controller_failure_matrix",
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "batch_rollback_and_work_to_accuracy_where_applicable",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-29T03:00:20.765161+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -55,17 +89,32 @@
         "integrator": "rk45",
         "timestep_policy": "fixed"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json",
+      "artifact_sha256": "2c444beae93cca7ab076d9ca13c7cd93ed7d8044e76840d2fe27b7e5eac59305",
+      "runtime_source_inputs_sha256": "0ee76d7898e163a0e78bf8776353b8f5db1eb85b15d48f7e49193c39e0bd93bb",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "No exact fixed-step FEM qualification artifact is registered."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-29T03:00:20.765161+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -77,17 +126,32 @@
         "integrator": "rk45",
         "timestep_policy": "fixed"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json",
+      "artifact_sha256": "2c444beae93cca7ab076d9ca13c7cd93ed7d8044e76840d2fe27b7e5eac59305",
+      "runtime_source_inputs_sha256": "0ee76d7898e163a0e78bf8776353b8f5db1eb85b15d48f7e49193c39e0bd93bb",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "No exact fixed-step FEM qualification artifact is registered."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-29T03:00:20.765161+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -99,17 +163,32 @@
         "integrator": "rk45",
         "timestep_policy": "fixed"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json",
+      "artifact_sha256": "2c444beae93cca7ab076d9ca13c7cd93ed7d8044e76840d2fe27b7e5eac59305",
+      "runtime_source_inputs_sha256": "0ee76d7898e163a0e78bf8776353b8f5db1eb85b15d48f7e49193c39e0bd93bb",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "No exact fixed-step FDM qualification artifact is registered."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-29T03:00:20.765161+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -121,17 +200,32 @@
         "integrator": "rk45",
         "timestep_policy": "fixed"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json",
+      "artifact_sha256": "2c444beae93cca7ab076d9ca13c7cd93ed7d8044e76840d2fe27b7e5eac59305",
+      "runtime_source_inputs_sha256": "0ee76d7898e163a0e78bf8776353b8f5db1eb85b15d48f7e49193c39e0bd93bb",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "No exact fixed-step FDM qualification artifact is registered."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-29T03:00:20.765161+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -143,17 +237,32 @@
         "integrator": "rk45",
         "timestep_policy": "fixed"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json",
+      "artifact_sha256": "2c444beae93cca7ab076d9ca13c7cd93ed7d8044e76840d2fe27b7e5eac59305",
+      "runtime_source_inputs_sha256": "0ee76d7898e163a0e78bf8776353b8f5db1eb85b15d48f7e49193c39e0bd93bb",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "No exact fixed-step FDM qualification artifact is registered."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-29T03:00:20.765161+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -165,17 +274,34 @@
         "integrator": "rk45",
         "timestep_policy": "adaptive"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json",
+      "artifact_sha256": "2c444beae93cca7ab076d9ca13c7cd93ed7d8044e76840d2fe27b7e5eac59305",
+      "runtime_source_inputs_sha256": "0ee76d7898e163a0e78bf8776353b8f5db1eb85b15d48f7e49193c39e0bd93bb",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "Bounded RK23/RK45 retry/failure traces, constant-field oracle, exact RHS accounting, and the bounded steady-state allocation/work-to-accuracy gate pass across AoS, buffer-SoA and persistent-SoA; no clean hash-bound artifact for an exact adaptive FDM CPU integrator/interaction tuple is registered."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "embedded_error_and_controller_failure_matrix",
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "batch_rollback_and_work_to_accuracy_where_applicable",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-29T03:00:20.765161+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -187,17 +313,34 @@
         "integrator": "rk45",
         "timestep_policy": "adaptive"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json",
+      "artifact_sha256": "2c444beae93cca7ab076d9ca13c7cd93ed7d8044e76840d2fe27b7e5eac59305",
+      "runtime_source_inputs_sha256": "0ee76d7898e163a0e78bf8776353b8f5db1eb85b15d48f7e49193c39e0bd93bb",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "Managed CUDA proves the public headless batched runner, RK23/RK45 FP64 Gilbert macrospin oracle, atomic rollback, same-time field parity, zero fallback, zero hot-loop control-scalar D2H, and at least tenfold fewer terminal synchronizations; no clean hash-bound artifact for an exact adaptive FDM CUDA integrator/interaction tuple is registered."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "embedded_error_and_controller_failure_matrix",
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "batch_rollback_and_work_to_accuracy_where_applicable",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-29T03:00:20.765161+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -209,17 +352,34 @@
         "integrator": "rk45",
         "timestep_policy": "adaptive"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json",
+      "artifact_sha256": "2c444beae93cca7ab076d9ca13c7cd93ed7d8044e76840d2fe27b7e5eac59305",
+      "runtime_source_inputs_sha256": "0ee76d7898e163a0e78bf8776353b8f5db1eb85b15d48f7e49193c39e0bd93bb",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "Existing native CUDA FP32 RK23/RK45 adaptive realization has its own executable identity; no clean source-bound public adaptive FP32 interaction-tuple qualification artifact is registered. FP64 and fixed-step qualifications are not inherited."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "embedded_error_and_controller_failure_matrix",
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "batch_rollback_and_work_to_accuracy_where_applicable",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-29T03:00:20.765161+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     }
   ]
 }
