@@ -326,7 +326,7 @@ class TextureSourceV1:
     """Provenance and ownership identity of a live or archived field stream."""
 
     source_id: str
-    source_kind: Literal["memory", "zarr", "zarr_zip", "hdf5", "skyrmion_v1", "live_session"] = "memory"
+    source_kind: Literal["memory", "zarr", "zarr_zip", "hdf5", "skyrmion_v1", "live_session", "saved_study"] = "memory"
     run_id: str | None = None
     case_id: str | None = None
     stage_id: str | None = None
@@ -344,7 +344,7 @@ class TextureSourceV1:
     def create_standalone(
         cls,
         *,
-        source_kind: Literal["memory", "zarr", "zarr_zip", "hdf5", "skyrmion_v1", "live_session"],
+        source_kind: Literal["memory", "zarr", "zarr_zip", "hdf5", "skyrmion_v1", "live_session", "saved_study"],
         label: str,
         content_hash: str,
         stage_id: str | None = None,

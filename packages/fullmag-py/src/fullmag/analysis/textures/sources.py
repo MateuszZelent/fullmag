@@ -1352,8 +1352,9 @@ def open_texture_frames_from_zarr(
     roi_bounds_uv_m: tuple[float, float, float, float] | None = None,
     orientation_sign: Literal[1, -1] = 1,
     time_kind: TimeKind | None = None,
+    portable_identity: bool = False,
 ) -> TextureFrameStream:
-    """Stream frames from a Zarr v2 directory, Zarr v3 directory, or Zarr ZIP archive."""
+    """Stream Zarr frames. Opt in to content-bound identity for relocated FDM stores."""
     resolved_path = Path(path).resolve()
     if not resolved_path.exists():
         raise FileNotFoundError(f"Zarr path does not exist: {resolved_path}")
@@ -1407,6 +1408,8 @@ def open_texture_frames_from_zarr(
             label=str(ds_path or resolved_path.name),
         )
         if array_attrs.get("location") == "node":
+            if portable_identity:
+                raise ValueError("Portable Zarr identity is currently supported only for FDM fields")
             if (ds_path.rsplit("/", 1)[-1] not in ("m", "m_t", "magnetization")
                     or layer is not None or cell_size_m is not None or origin_m is not None
                     or active_mask is not None):
@@ -1508,15 +1511,21 @@ def open_texture_frames_from_zarr(
             orientation_sign=orientation_sign,
         )
 
-        c_hash = canonical_sha256(
-            str(resolved_path),
-            ds_path,
-            shape,
-            _field_series_digest(target, array_attrs=array_attrs, store_attrs=store_attrs,
-                                 frame_count=frame_count, label=str(ds_path)),
-            times_list, support.space_fingerprint(),
-        )
+        field_digest = _field_series_digest(target, array_attrs=array_attrs, store_attrs=store_attrs,
+                                            frame_count=frame_count, label=str(ds_path))
         source_meta = _source_manifest_meta(root, ds_path, layout=layout, shape=shape)
+        if native:
+            source_meta["fdm_support"] = dict(native.evidence)
+        if portable_identity:
+            # Bind every decoded frame, physical clock, selected geometry and source evidence.
+            c_hash = canonical_sha256(
+                "portable-zarr-v1", ds_path, shape, field_digest, times_list,
+                support.space_fingerprint(), source_meta,
+            )
+        else:
+            c_hash = canonical_sha256(
+                str(resolved_path), ds_path, shape, field_digest, times_list, support.space_fingerprint(),
+            )
         src = TextureSourceV1.create_standalone(
             source_kind=source_kind,
             label=resolved_path.name,
@@ -1528,9 +1537,15 @@ def open_texture_frames_from_zarr(
             path=str(resolved_path),
             manifest_meta={**source_meta, **({"fdm_support": dict(native.evidence)} if native else {})},
         )
-        src = replace(src, source_id=deterministic_id(
-            "src", source_kind, str(resolved_path), ds_path, src.run_id, src.stage_id, support.space_fingerprint(),
-        ))
+        if portable_identity:
+            src = replace(src, source_id="src_portable_" + canonical_sha256(
+                "portable-zarr-v1", source_kind, src.run_id, src.stage_id, ds_path,
+                src.content_hash, support.space_fingerprint(),
+            ), manifest_meta={**src.manifest_meta, "portable_identity_version": "zarr-content.v1"})
+        else:
+            src = replace(src, source_id=deterministic_id(
+                "src", source_kind, str(resolved_path), ds_path, src.run_id, src.stage_id, support.space_fingerprint(),
+            ))
     finally:
         closer()
 
@@ -1539,6 +1554,7 @@ def open_texture_frames_from_zarr(
         try:
             arr_node = rt[ds_path] if ds_path else rt
             nx, ny, nz = grid_shape
+            streamed_digest = hashlib.sha256() if portable_identity else None
             for idx in range(frame_count):
                 decoded = read_structured_zarr_state(
                     arr_node,
@@ -1548,6 +1564,8 @@ def open_texture_frames_from_zarr(
                     label=str(ds_path or resolved_path.name),
                 )
                 values = np.asarray(decoded.values, dtype=np.float64)
+                if streamed_digest is not None:
+                    streamed_digest.update(array_sha256(values).encode("ascii"))
                 if native is not None:
                     values = values[native.offset:native.offset + native.count]
                 vol = values.reshape((nz, ny, nx, 3))
@@ -1563,6 +1581,8 @@ def open_texture_frames_from_zarr(
                     storage_index=idx,
                     energy_J=energies_list[idx],
                 )
+            if streamed_digest is not None and streamed_digest.hexdigest() != field_digest:
+                raise ValueError("Portable source changed while reading; refusing stale content")
         finally:
             close_fn()
 
@@ -1773,9 +1793,17 @@ def _live_array_sha256(array: NDArray[Any]) -> str:
 def _snapshot_identity(snapshot: Mapping[str, Any], support: TextureSupportV1,
                        arrays: Mapping[str, NDArray[Any]] | None = None) -> TextureSourceV1:
     """Identify a live stream and hash numeric payloads without serializing them as JSON."""
+    study = snapshot.get("study_result_identity")
     session_id = snapshot.get("session_id")
     epoch = snapshot.get("session_epoch")
-    if not session_id or epoch is None:
+    if study is not None:
+        required = ("project_id", "run_id", "task_id", "step_id", "case_id", "attempt_id",
+                    "ownership_epoch", "artifact_id", "artifact_sha256")
+        if not isinstance(study, Mapping) or any(k not in study for k in required):
+            raise ValueError("Incomplete saved Study identity")
+        if snapshot.get("stage_id") != study["step_id"]:
+            raise ValueError("Saved Study stage identity mismatch")
+    elif not session_id or epoch is None:
         raise ValueError("Active snapshot requires session_id and session_epoch")
     selection = (session_id, epoch, snapshot.get("stage_id"), snapshot.get("monitor_id"),
                  support.object_id, support.plane, support.layer_index, support.slice_coordinate_m)
@@ -1785,6 +1813,15 @@ def _snapshot_identity(snapshot: Mapping[str, Any], support: TextureSupportV1,
         metadata = {k: v for k, v in snapshot.items() if k not in arrays}
         content = canonical_sha256(metadata, {k: _live_array_sha256(v) for k, v in arrays.items()},
                                    support.space_fingerprint())
+    if study is not None:
+        return TextureSourceV1(
+            source_id=f"study:{study['project_id']}:{study['run_id']}:{study['artifact_id']}",
+            source_kind="saved_study", run_id=study["run_id"], stage_id=study["step_id"],
+            task_id=study["task_id"], attempt_id=study["attempt_id"],
+            ownership_epoch=int(study["ownership_epoch"]), dataset_id=study["artifact_id"],
+            dataset_revision="sha256:" + study["artifact_sha256"], content_hash=content,
+            manifest_meta={"study_result_identity": dict(study)},
+        )
     return TextureSourceV1(
         source_id=deterministic_id("src", "live", *selection),
         source_kind="live_session", stage_id=snapshot.get("stage_id"),

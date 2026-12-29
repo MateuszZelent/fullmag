@@ -177,7 +177,9 @@ def test_chain_traveling_wave_direction_and_radius_breathing_spectrum() -> None:
             period_vectors_m=np.array([[length, 0.0], [0.0, 100.0e-9]]),
         ),
     )
-    assert spec.spectrum_kind == "periodic_crystal_dispersion"
+    # A period matrix alone cannot establish crystalline order.
+    assert spec.spectrum_kind == "finite_system_response"
+    assert spec.metadata["crystal_qualification"]["reason"] == "primitive_vectors_not_supplied"
 
     # Find peak in longitudinal displacement power S_longitudinal(k, f) for f > 0
     pos_f_mask = spec.frequencies_hz > 0.0

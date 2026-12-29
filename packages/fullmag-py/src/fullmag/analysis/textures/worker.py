@@ -250,7 +250,11 @@ def _source_options(spec: Mapping[str, Any], src_input: Any) -> tuple[dict[str, 
                "region_id", "mask_id", "roi_bounds_m", "flip_normal"}
     if set(support) - allowed:
         raise ValueError(f"Unsupported support options: {sorted(set(support) - allowed)}")
-    if support.get("region_id") is not None or support.get("mask_id") is not None:
+    region = support.get("region_id")
+    if support.get("mask_id") is not None or (region is not None and not (
+        isinstance(src_input, Mapping) and src_input.get("kind") == "active_session_snapshot"
+        and src_input.get("region_id") == region and src_input.get("active_mask") is not None
+    )):
         raise ValueError("ERR_CODE:unsupported_support: named regions and masks require resolved geometry")
     mode = support.get("slice_mode", "auto")
     if mode not in ("auto", "midplane", "coordinate", "layer_index"):
@@ -997,9 +1001,13 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
                 planned_sample_count=planned if planned is not None else (recorded if tex_res.complete else None),
                 recorded_sample_count=recorded, is_complete=bool(tex_res.complete and not projection_gaps),
                 gaps=[*source_gaps, *projection_gaps])
+    if isinstance(src_input, Mapping) and src_input.get("study_result_identity") is not None:
+        base["warnings"].append("Published Study result contains only the final state; trajectory history is unavailable.")
     if not tex_res.complete:
         base["warnings"].append("Analysis source is incomplete; derived results may cover only recorded samples.")
     if op == "track":
+        from .texture_sweep import population_window_drift
+        base["summary"]["population_window_drift"] = population_window_drift(tex_res)
         return _finish_job_payload(base)
 
     if op == "lattice":
@@ -1137,28 +1145,122 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
 
     if op == "collective":
         from .collective import CollectiveSpectrumConfig, analyze_collective_modes, decompose_population_motion
-        dec = decompose_population_motion(tex_res, method=params.get("removal_method", "drift"))
-        summary = {"operation": op, "frame_count": len(dec.times_s), "common_track_count": dec.common_id_count,
+        if not tex_res.frame_summaries or any(f.time_kind != "physical_s" or f.time_s is None
+                or not math.isfinite(f.time_s) for f in tex_res.frame_summaries):
+            raise ValueError("ERR_CODE:physical_time_required: collective motion requires physical timestamps")
+        frame_times = {f.frame_id: f.time_s for f in tex_res.frame_summaries}
+        if any(s.time_s is None or s.time_s != frame_times.get(s.frame_id) for s in tex_res.tracks):
+            raise ValueError("ERR_CODE:physical_time_required: track times must match the frame clock")
+        msd_options = params.get("msd_analysis")
+        if msd_options is not None and not isinstance(msd_options, Mapping):
+            raise ValueError("msd_analysis must be an object")
+        msd_method = (msd_options or {}).get("removal_method")
+        if msd_method is not None and "removal_method" in params and msd_method != params["removal_method"]:
+            raise ValueError("Conflicting collective and MSD removal methods")
+        removal_method = msd_method if msd_method is not None else params.get("removal_method", "drift")
+        dec = decompose_population_motion(tex_res, method=removal_method)
+        summary = {"operation": op, "removal_method": removal_method, "frame_count": len(dec.times_s), "common_track_count": dec.common_id_count,
                    "times_s": dec.times_s, "track_ids": dec.track_ids, "drift_m": dec.drift_m,
                    "comoving_positions_m": dec.comoving_positions_m,
                    "residual_displacements_m": dec.residual_displacements_m}
+        measured_dm = None
+        if params.get("delta_m") is not None and params.get("k_vectors_rad_m") is None:
+            raise ValueError("Explicit delta_m requires k_vectors_rad_m for the spatial spectrum")
+        dm_options = params.get("delta_m_measurement")
+        if dm_options is not None:
+            if params.get("delta_m") is not None:
+                raise ValueError("Select measured delta m or explicit delta_m, not both")
+            if not isinstance(dm_options, Mapping):
+                raise ValueError("delta_m_measurement must be an object")
+            from .measured_delta_m import measure_delta_m
+            field_stream = open_texture_source(src_input, stage_id=stage_id, dataset=dataset_id, **source_kwargs)
+            ref_stream = None
+            if dm_options.get("baseline") == "reference":
+                ref_path = spec.get("reference_path")
+                if not isinstance(ref_path, str) or ".." in Path(ref_path).parts:
+                    raise ValueError("delta m requires an authorized reference source")
+                ref_stream = open_texture_source(Path(ref_path).resolve(), stage_id=spec.get("reference_stage_id"),
+                                                 dataset=spec.get("reference_dataset_id"), **source_kwargs)
+            measured_dm, dm_meta = measure_delta_m(field_stream, tex_res, dm_options, reference_stream=ref_stream)
+            if not np.array_equal(dec.times_s, np.asarray([f.time_s for f in tex_res.frame_summaries])):
+                raise ValueError("delta m requires tracks on every measured frame")
+            summary["delta_m_measurement"] = dm_meta
+            from .collective import _make_temporal_window
+            nt = len(dec.times_s)
+            window = _make_temporal_window("hann", nt)
+            dm_fft = np.fft.ifft((measured_dm - np.mean(measured_dm, axis=0, keepdims=True))
+                                 * window[:, None, None], axis=0)
+            local_power = np.sum(np.abs(dm_fft)**2, axis=-1).T
+            for name, arr, unit in (
+                ("delta_m_measured_components", measured_dm, "1"),
+                ("delta_m_local_power", local_power, "1"),
+            ):
+                base["raw_blocks"].append({"block_id": name, "kind": name, "units": unit,
+                                           "shape": list(arr.shape), "values": arr.ravel().tolist()})
+            summary["delta_m_measurement"]["frequencies_hz"] = np.fft.fftfreq(
+                nt, d=float(dec.times_s[1] - dec.times_s[0]))
         if params.get("k_vectors_rad_m") is not None:
-            spectrum = analyze_collective_modes(tex_res, k_vectors_rad_m=params["k_vectors_rad_m"],
+            raw_k = params["k_vectors_rad_m"]
+            if not isinstance(raw_k, (list, tuple)) or not 1 <= len(raw_k) <= 1024:
+                raise ValueError("Collective spectra require 1 to 1024 explicit wave vectors")
+            k = np.asarray(raw_k, dtype=np.float64)
+            if k.shape != (len(raw_k), 2) or not np.all(np.isfinite(k)):
+                raise ValueError("k_vectors_rad_m must contain finite (kx, ky) pairs")
+            nt = len(dec.times_s)
+            if nt * len(k) > 250_000 or nt * len(k) * max(1, len(dec.track_ids)) > 50_000_000:
+                raise ValueError("ERR_CODE:collective_spectrum_limit: select fewer wave vectors or a shorter window")
+            primitive = params.get("crystal_primitive_vectors_m")
+            periods = tex_res.support.period_vectors_uv_m
+            if tex_res.support.discretization == "fdm" and tex_res.support.grid_shape_uv and tex_res.support.cell_size_uv_m:
+                nu, nv = tex_res.support.grid_shape_uv
+                du, dv = tex_res.support.cell_size_uv_m
+                periods = (periods[0] or (nu * du, 0.0), periods[1] or (0.0, nv * dv))
+            spectrum = analyze_collective_modes(tex_res, k_vectors_rad_m=k,
                 delta_m=np.asarray(params["delta_m"], dtype=np.float64) if params.get("delta_m") is not None else None,
-                config=CollectiveSpectrumConfig(removal_method=params.get("removal_method", "drift")))
+                config=CollectiveSpectrumConfig(removal_method=removal_method,
+                    periodic_axes=tex_res.support.periodic_axes, period_vectors_m=periods,
+                    crystal_primitive_vectors_m=primitive))
             summary.update(frequencies_hz=spectrum.frequencies_hz, k_vectors_rad_m=spectrum.k_vectors_rad_m,
-                           spectrum_kind=spectrum.spectrum_kind)
+                           spectrum_kind=spectrum.spectrum_kind,
+                           collective_spectrum={"frequencies_hz": spectrum.frequencies_hz,
+                               "k_vectors_rad_m": spectrum.k_vectors_rad_m, "kind": spectrum.spectrum_kind,
+                               "delta_m_provenance": ("source_field" if measured_dm is not None else
+                                   "operator_supplied_unverified" if params.get("delta_m") is not None else "unavailable"),
+                               "crystal_qualification": spectrum.metadata["crystal_qualification"]})
             for name in ("density_power", "longitudinal_power", "transverse_power", "radius_power", "delta_m_power"):
                 arr = getattr(spectrum, name)
                 if arr is not None:
-                    summary[name] = arr
-                    base["raw_blocks"].append({"block_id": name, "kind": name, "units": "1",
+                    base["raw_blocks"].append({"block_id": name, "kind": name,
+                                               "units": "m^2" if name in ("longitudinal_power", "transverse_power", "radius_power") else "1",
                                                "shape": list(arr.shape), "values": arr.ravel().tolist()})
+            if measured_dm is not None and dm_options["region"]["kind"] == "cores":
+                ids = dm_options["region"]["track_ids"]
+                centers = np.array([next(s.wrapped_m for s in tex_res.get_track(tid)
+                                         if s.frame_id == tex_res.frame_summaries[0].frame_id) for tid in ids])
+                spatial = np.exp(-1j * (k @ centers.T)) / math.sqrt(len(ids))
+                projected = np.einsum("kn,fnc->kfc", spatial, dm_fft)
+                power = np.sum(np.abs(projected)**2, axis=-1)
+                base["raw_blocks"].append({"block_id": "delta_m_power", "kind": "delta_m_power", "units": "1",
+                                           "shape": list(power.shape), "values": power.ravel().tolist()})
+            if params.get("delta_m") is not None:
+                summary["delta_m_source"] = "operator_supplied_array_unverified"
             if params.get("peak") is not None:
                 from .collective import reconstruct_collective_mode_at_peak
-                peak = reconstruct_collective_mode_at_peak(spectrum, **dict(params["peak"]))
-                summary["peak"] = {"track_ids": peak.track_ids, "amplitudes": peak.amplitudes,
-                                   "phases_rad": peak.phases_rad, "phasors": peak.phasors}
+                peak_opts = dict(params["peak"])
+                if measured_dm is not None and peak_opts.get("channel") == "delta_m":
+                    if dm_options["region"]["kind"] != "cores" or set(peak_opts) - {"channel", "k_index", "frequency_index"}:
+                        raise ValueError("Measured delta m peak reconstruction requires core regions and peak indices")
+                    ik, jf = peak_opts.get("k_index"), peak_opts.get("frequency_index")
+                    if (type(ik) is not int or type(jf) is not int or not 0 <= ik < len(k)
+                            or not 0 <= jf < len(spectrum.frequencies_hz)):
+                        raise ValueError("Invalid measured delta m peak indices")
+                    phasors = dm_fft[jf] * (2 if spectrum.frequencies_hz[jf] != 0 else 1)
+                    summary["peak"] = {"track_ids": dm_options["region"]["track_ids"],
+                        "amplitudes": np.abs(phasors), "phases_rad": np.angle(phasors), "phasors": phasors}
+                else:
+                    peak = reconstruct_collective_mode_at_peak(spectrum, **peak_opts)
+                    summary["peak"] = {"track_ids": peak.track_ids, "amplitudes": peak.amplitudes,
+                                       "phases_rad": peak.phases_rad, "phasors": peak.phasors}
         base["summary"] = summary
         from .domain_diagnostics import population_diagnostics
         population_diagnostics(base, tex_res, params)

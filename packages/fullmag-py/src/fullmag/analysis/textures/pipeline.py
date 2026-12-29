@@ -327,6 +327,8 @@ def track_textures(
             source_path_to_protect=resolved_source.path,
             resume=resume,
         )
+        # The writer retains verified source-location history when a portable input moves.
+        resolved_source = writer.source
 
     tracker = TextureTracker(config=cfg, analysis_id=ana_id)
     curr_state = (

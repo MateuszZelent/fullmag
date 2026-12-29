@@ -15,6 +15,7 @@ import tempfile
 import warnings
 import zipfile
 from contextlib import contextmanager
+from dataclasses import replace
 from uuid import uuid4
 from typing import Any, Mapping, Sequence
 
@@ -373,6 +374,30 @@ class IncrementalTextureStore:
             raise ValueError(
                 f"Source identity mismatch on resume ({stored_src.source_id} != {self.source.source_id})"
             )
+
+        portable_version = self.source.manifest_meta.get("portable_identity_version")
+        stored_version = stored_src.manifest_meta.get("portable_identity_version")
+        if portable_version is not None or stored_version is not None:
+            if portable_version != "zarr-content.v1" or stored_version != portable_version:
+                raise ValueError("Portable source identity version changed; refusing stale checkpoint")
+            if self.source.source_kind not in ("zarr", "zarr_zip"):
+                raise ValueError("Portable identity requires an archived Zarr source")
+            # An ID alone is insufficient if a caller supplied a modified source record.
+            fields = ("source_id", "source_kind", "run_id", "case_id", "stage_id", "task_id",
+                      "attempt_id", "ownership_epoch", "session_generation", "dataset_id",
+                      "dataset_revision", "content_hash")
+            if any(getattr(self.source, field) != getattr(stored_src, field) for field in fields):
+                raise ValueError("Portable source identity changed; refusing stale checkpoint")
+            current_meta = dict(self.source.manifest_meta)
+            previous_meta = dict(stored_src.manifest_meta)
+            locations = previous_meta.pop("portable_locations", [])
+            current_meta.pop("portable_locations", None)
+            if current_meta != previous_meta:
+                raise ValueError("Portable source provenance changed; refusing stale checkpoint")
+            # Keep the original location and record subsequent verified relocations.
+            paths = list(dict.fromkeys(p for p in [*locations, stored_src.path, self.source.path] if p))
+            self.source = replace(self.source, path=stored_src.path,
+                                  manifest_meta={**current_meta, "portable_locations": paths})
 
         ckpt_grp = root["checkpoints"]
         ckpt_raw = _read_verified_bytes_dataset(ckpt_grp, "state_json", label=str(self._work_path))

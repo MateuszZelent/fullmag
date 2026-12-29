@@ -295,6 +295,8 @@ class CollectiveSpectrumConfig:
     removal_method: RemovalMethod = "drift"
     chain_axis: tuple[float, float] = (1.0, 0.0)
     period_vectors_m: NDArray[np.float64] | Sequence[Sequence[float]] | None = None
+    periodic_axes: tuple[bool, bool] = (False, False)
+    crystal_primitive_vectors_m: NDArray[np.float64] | Sequence[Sequence[float]] | None = None
     bloch_wavevector_rad_m: tuple[float, float] | None = None
     brillouin_path_labels: tuple[str, ...] | None = None
     time_kind: str | None = None
@@ -761,8 +763,9 @@ def analyze_collective_modes(
     dm_power: NDArray[np.float64] | None = None
     if delta_m is not None:
         dm_arr = np.asarray(delta_m, dtype=np.float64)
-        if dm_arr.shape[:2] != (nt, pos.shape[1]):
-            raise ValueError("delta_m leading dimensions must match (Nt, N)")
+        if (dm_arr.shape[:2] != (nt, pos.shape[1]) or dm_arr.ndim not in (2, 3)
+                or (dm_arr.ndim == 3 and dm_arr.shape[2] != 3) or not np.all(np.isfinite(dm_arr))):
+            raise ValueError("delta_m must be finite with shape (Nt, N) or (Nt, N, 3)")
         dm_sub = dm_arr[:, common_cols]
         if dm_sub.ndim == 2:
             dm_f = _time_transform_plus_iwt(dm_sub - np.mean(dm_sub, axis=0, keepdims=True))
@@ -780,15 +783,21 @@ def analyze_collective_modes(
             # Retain all components, matching the power summed above.
             per_site_fft["delta_m"] = np.stack(components, axis=-1)
 
-    recip_basis: NDArray[np.float64] | None = None
-    spectrum_kind: Literal["periodic_crystal_dispersion", "finite_system_response"] = (
-        "finite_system_response"
+    from .crystal_qualification import qualify_periodic_crystal
+    qualification = qualify_periodic_crystal(
+        pos, valid, k_arr, periodic_axes=cfg.periodic_axes,
+        period_vectors_m=cfg.period_vectors_m, primitive_vectors_m=cfg.crystal_primitive_vectors_m,
     )
-    if cfg.period_vectors_m is not None:
-        pmat = np.asarray(cfg.period_vectors_m, dtype=np.float64)
-        if pmat.shape == (2, 2) and abs(float(np.linalg.det(pmat))) > 1.0e-30:
+    recip_basis: NDArray[np.float64] | None = None
+    spectrum_kind: Literal["periodic_crystal_dispersion", "finite_system_response"] = "finite_system_response"
+    if qualification["qualified"]:
+        if qualification["dimension"] == 1:
+            p = np.asarray(cfg.period_vectors_m[0 if cfg.periodic_axes[0] else 1], dtype=np.float64)
+            recip_basis = (2.0 * math.pi * p / float(p @ p))[None, :]
+        else:
+            pmat = np.asarray(cfg.period_vectors_m, dtype=np.float64)
             recip_basis = 2.0 * math.pi * np.linalg.inv(pmat).T
-            spectrum_kind = "periodic_crystal_dispersion"
+        spectrum_kind = "periodic_crystal_dispersion"
 
     return CollectiveSpectrumResult(
         schema_version="texture_collective_spectrum.v1",
@@ -812,6 +821,7 @@ def analyze_collective_modes(
             "bloch_wavevector_rad_m": cfg.bloch_wavevector_rad_m,
             "brillouin_path_labels": cfg.brillouin_path_labels,
             "chain_axis": ax_default,
+            "crystal_qualification": qualification,
         },
     )
 
