@@ -187,6 +187,39 @@ def _helpers(binding):
     return found
 
 
+RECEIPT_FIELDS = {"disk_helper_id", "disk_reservation", "disk_dispatch_confirmed"}
+
+
+def validate_reservation(binding, receipt, *, running=False):
+    """Authenticate optional Podman metadata without granting any new write authority."""
+    present = RECEIPT_FIELDS.intersection(receipt)
+    if not present:
+        return
+    _require(binding is not None and binding.engine == "podman", "reservation requires a pinned Podman store")
+    expected = RECEIPT_FIELDS - {"disk_dispatch_confirmed"} if running else RECEIPT_FIELDS
+    _require(present == expected and (running or receipt["disk_dispatch_confirmed"] is True),
+             "incomplete Podman dispatch proof")
+    domain, _ = coordinator(binding, create=False)
+    _require(domain is not None, "reservation domain unavailable")
+    helper = receipt["disk_helper_id"]
+    grant = disk.parse_record(domain, receipt["disk_reservation"])
+    phase = receipt["phase"]
+    kind, size = PROFILES[phase]
+    peak = disk.PeakBytes(size * GIB, package_bytes=size * GIB if kind == "build" else 0,
+                          private_test_bytes=size * GIB if kind == "test" else 0)
+    _require(isinstance(helper, str) and re.fullmatch("[a-f0-9]{64}", helper)
+             and receipt.get("helper_container") == "fullmag-control-" + receipt["attempt"]
+             and grant.generation == binding.store_sha256
+             and grant.attempt == disk.Attempt(receipt["attempt"], receipt["compose_project"],
+                                               _digest(binding.store_sha256, helper), phase, kind)
+             and isinstance(grant.token, str) and re.fullmatch("[a-f0-9]{64}", grant.token)
+             and type(grant.revision) is int and grant.revision > 0
+             and grant.peak == peak and grant.remaining == peak, "reservation differs from the original operation")
+    if running:
+        active, _ = disk.pending_for(domain, receipt["compose_project"], binding.store_sha256)
+        _require(grant.to_record() in active, "interrupted reservation is not active")
+
+
 def recover(binding, domain, terminals, control, operation):
     """Close the crash window after terminal.json and before journal settlement."""
     _require(control._active_operation is operation and operation.get("lease_ready") is True

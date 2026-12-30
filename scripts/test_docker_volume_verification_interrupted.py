@@ -59,6 +59,19 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(BuildControlError):
             recovery.validate_startup_intent({})
 
+    def test_interruption_confirmation_requires_absence_and_same_stopped_pair(self):
+        original = dict(receipt(), disk_helper_id='a' * 64, disk_reservation={'token': 'b' * 64})
+        proof = dict(attempt=TOKEN, finished_at=123, receipt_sha256=recovery.sha(canonical(original) + b"\n"),
+                     original_helper_absence_sha256='e' * 64, consumers=['front', 'back'],
+                     containers={name: dict(id=name, state=stopped(name)['State']) for name in ('front', 'back')})
+        payload = recovery.transaction_payload(TOKEN, {}, original, proof)
+        final = json.loads(base64.b64decode(payload['final']))
+        self.assertIs(final.get('disk_dispatch_confirmed'), True)
+        for key, value in (('consumers', ['back']), ('original_helper_absence_sha256', None),
+                           ('receipt_sha256', '1' * 64)):
+            with self.subTest(key=key), self.assertRaises(BuildControlError):
+                recovery.transaction_payload(TOKEN, {}, original, {**proof, key: value})
+
     def test_only_diagnostic_source_verification_is_eligible(self):
         recovery.validate_receipt(receipt(), TOKEN, PROJECT, VOLUME)
         for key,value in [('phase','development'),('state','succeeded'),

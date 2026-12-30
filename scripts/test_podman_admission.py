@@ -40,6 +40,19 @@ class AdmissionTests(unittest.TestCase):
         admission.begin(self.binding, op, timeout=0)
         return op
 
+    def test_interrupted_verification_must_match_live_reservation_revision(self):
+        op = self.start(phase="verification")
+        receipt = op["receipt"]
+        receipt.pop("disk_dispatch_confirmed")
+        receipt["helper_container"] = "fullmag-control-" + receipt["attempt"]
+        admission.validate_reservation(self.binding, receipt, running=True)
+        stale = dict(receipt)
+        admission.recheck(op)
+        with self.assertRaisesRegex(disk.BudgetError, "not active"):
+            admission.validate_reservation(self.binding, stale, running=True)
+        admission.validate_reservation(self.binding, receipt, running=True)
+        self.assertEqual(disk.inspect_budget(self.domain)["outstanding_bytes"], 32 * GIB)
+
     def test_cold_pull_process_loss_before_dispatch_releases_only_at_next_locked_admission(self):
         import docker_build_control as control
         import multiprocessing as mp

@@ -6960,6 +6960,13 @@ def _validate_failed_prestart_successor(
         "build_data_qualification", "filesystem_before", "filesystem_after",
         "state_root", "post_build_generation", "post_build_start", *operator_probe_record,
     }
+    import podman_admission as admission
+    if admission.RECEIPT_FIELDS.intersection(current):
+        try:
+            admission.validate_reservation(current_engine(), current)
+        except (RuntimeError, ValueError, OSError, TypeError, KeyError) as error:
+            raise BuildControlError("Pre-start successor Podman reservation differs") from error
+        allowed_fields.update(admission.RECEIPT_FIELDS)
     if accepted_run:
         allowed_fields.add("accepted_reattach")
     if helper_source_binding is not None:

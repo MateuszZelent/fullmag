@@ -15,6 +15,7 @@ import subprocess
 import sys
 import uuid
 
+from docker_engine_inventory import current_engine, managed_engine
 from docker_build_control import BuildControl, BuildControlError, bounded_capture, canonical, docker_capture, toolchain_configuration
 from docker_volume_offline_reconcile import _control_raw, _read_only_control_args, _line
 from docker_volume_reconcile import fingerprint, require
@@ -104,6 +105,16 @@ def transaction_payload(attempt, records, original_receipt, proof):
              "error":"Source verification interrupted by external Docker host stop; result unavailable",
              "reconciliation":{"schema":SCHEMA, "proof_sha256":sha(canonical(proof)),
                                "native_drain":False, "solve_replayed":False}}
+    if "disk_reservation" in original_receipt:
+        pair = proof.get("containers", {})
+        require(proof.get("attempt") == attempt and proof.get("receipt_sha256") == sha(canonical(original_receipt) + b"\n")
+                and re.fullmatch("[a-f0-9]{64}", proof.get("original_helper_absence_sha256") or "")
+                and len(pair) == 2 and len(set(proof.get("consumers", []))) == 2
+                and sorted(item["id"] for item in pair.values()) == sorted(proof["consumers"])
+                and all(item["state"].get("Running") is False and item["state"].get("Status") == "exited"
+                        and item["state"].get("Pid") == 0 for item in pair.values()),
+                "Interrupted reservation lacks exact stopped consumers or helper absence")
+        final["disk_dispatch_confirmed"] = True
     raw = canonical(final) + b"\n"
     pins = {name:None if data is None else sha(data) for name,data in records.items()}
     pins.setdefault(root + "/terminal.json", None)
@@ -431,6 +442,11 @@ def observe(args, *, allowed_helper=None):
     require(sha(original) == args.receipt_sha256, "Interrupted verification receipt CAS differs")
     receipt = json.loads(original)
     validate_receipt(receipt,args.attempt,control.project,control.volume)
+    import podman_admission as admission
+    try:
+        admission.validate_reservation(current_engine(), receipt, running=True)
+    except (RuntimeError, ValueError, OSError, TypeError, KeyError) as error:
+        raise BuildControlError("Interrupted Podman reservation differs") from error
     previous_raw = _control_raw(control,"development/attempts/"+args.development_attempt+"/terminal.json")
     require(sha(previous_raw) == args.development_terminal_sha256, "Development terminal CAS differs")
     previous = json.loads(previous_raw)
@@ -468,6 +484,7 @@ def observe(args, *, allowed_helper=None):
             and receipt.get("image_id") == image, "Verification backend/image differs from original development")
     consumers = _consumers(control,[value["Id"] for value in actual.values()],allowed_helper)
     helper_absence = _probe_helper_absence("fullmag-control-"+args.attempt)
+    require(helper_absence is not None, "Original verification helper remains present")
     state = storage.validate_path(Path(previous["state_root"]),layout["runtime_root"],"retained runtime state")
     store_root = state/"runs/docker-all/session-store"
     # The attempt may contain only these logs. The guest checks this inventory again under lock.
@@ -602,6 +619,7 @@ def _validate_helper(control, name, command, store_root):
     return value["Id"]
 
 
+@managed_engine
 def run(args):
     validate_options(args)
     context=observe(args)
