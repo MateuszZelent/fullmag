@@ -13,6 +13,7 @@ from docker_build_control import bounded_capture
 from docker_compose_identity import compose_source_identity
 from docker_engine_inventory import EngineError, engine_scope, inspect_consumers
 from docker_named_volume_safety import validate_local_named_volume
+import docker_disk_budget as disk
 import docker_shared_build_storage as shared
 import fullmag_storage as storage
 
@@ -104,15 +105,23 @@ def reader(doc, identities, name, mountpoint, role):
     return True
 
 
-def _guest(binding, doc, role):
+def _guest(binding, doc, role, mode):
     # No docker run, helper, cp, package imports, .pyc or temporary files.
     program = (GUEST / "backend_storage_inventory.py").read_bytes()
     result = json.loads(_command(binding, "exec", "-i", doc["Id"], "python3", "-IBS", "-",
-                                 TARGETS[role], role, data=program, timeout=120))
+                                 TARGETS[role], role, mode, data=program, timeout=120 if mode == "deep" else 30))
     if (not isinstance(result, dict) or result.get("schema") != "fullmag.storage-measurement.v1"
             or result.get("role") != role or result.get("estimated_reclaimable_bytes") != 0
-            or result.get("quality") not in ("stable", "unstable")):
+            or result.get("mode") != mode or result.get("quality") not in ("stable", "unstable")):
         raise EngineError("Invalid metadata measurement")
+    sample = result.get("capacity")
+    fields = ("device", "mount_namespace", "mount_id", "total_bytes", "total_inodes", "free_bytes", "free_inodes")
+    if (not isinstance(sample, dict) or type(sample.get("changed_during_scan")) is not bool
+            or any(type(sample.get(k)) is not int or sample[k] < 0 for k in fields)
+            or sample["free_bytes"] > sample["total_bytes"] or sample["free_inodes"] > sample["total_inodes"]
+            or mode == "deep" and any(type(result.get(k)) is not int or result[k] < 0
+                                      for k in ("allocated_unique_bytes", "directory_bytes"))):
+        raise EngineError("Invalid filesystem measurement")
     return result
 
 
@@ -142,15 +151,18 @@ def _classify(row, identities, documents, mode, binding):
         if not live:
             return result
         result.update(classification="active", reason="live-consumer")
+        doc = next((d for d in live if d["Config"]["Labels"]["com.docker.compose.project"] == "fullmag-master"),
+                   live[0])
+        result["reader_id"] = doc["Id"]
+        result["reader_started_at"] = doc["State"]["StartedAt"]
+        measurement = _guest(binding, doc, role, mode)
+        result["capacity"] = measurement.pop("capacity")
+        if role == "cargo":
+            result["coverage"] = "home-only"
         if mode == "deep":
-            doc = next((d for d in live if d["Config"]["Labels"]["com.docker.compose.project"] == "fullmag-master"),
-                       live[0])
-            result["reader_id"] = doc["Id"]
-            measurement = result["measurement"] = _guest(binding, doc, role)
+            result["measurement"] = measurement
             if measurement["quality"] != "stable":
                 result.update(classification="unknown", reason="unstable-observation")
-            if role == "cargo":
-                result["coverage"] = "home-only"
             if role == "packages":
                 for key, group in measurement["groups"].items():
                     attached = [c for c in result["consumers"] if c["subpath"] == "groups/" + key]
@@ -161,6 +173,55 @@ def _classify(row, identities, documents, mode, binding):
     except (ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError, OSError) as exc:
         result.update(classification="unknown", reason="observation-failed", error=str(exc)[:240])
     return result
+
+
+def diagnose_capacity(rows):
+    """Report partial observations, never a global quota or writer admission.
+
+    st_dev comparisons are local to one pinned reader and mount namespace.
+    Multiple volumes in a view can overlap. Inode accounting therefore stays
+    within each canonical volume scan and capacity is never added across mounts.
+    """
+    views = {}
+    unknown = {"approved-domain-policy", "active-obligations", "image-store-capacity", "builder-capacity",
+               "writable-layers", "legacy-writer-coverage", "other-projects-and-engines",
+               "parent-filesystem-if-virtualized"}
+    for row in rows:
+        sample = row.get("capacity")
+        if not sample or row["classification"] != "active" and row.get("reason") != "unstable-observation":
+            unknown.add("incomplete-volume-coverage")
+            continue
+        key = (row["reader_id"], sample["mount_namespace"], sample["device"])
+        view = views.setdefault(key, dict(reader_id=key[0], mount_namespace=key[1], device=key[2],
+                                          free_bytes=sample["free_bytes"], free_inodes=sample["free_inodes"],
+                                          volumes=[], roles=[]))
+        for field in ("free_bytes", "free_inodes"):
+            view[field] = min(view[field], sample[field])
+        if sample["changed_during_scan"]:
+            unknown.add("concurrent-filesystem-changes")
+        if row.get("coverage") == "home-only":
+            unknown.add("cargo-outside-home")
+        measure = row["measurement"] or {}
+        stable = measure.get("quality") == "stable"
+        if not stable:
+            unknown.add("unique-allocation")
+        view["roles"].append(row["role"])
+        view["volumes"].append(dict(name=row["name"], role=row["role"],
+                                    allocated_unique_bytes=measure["allocated_unique_bytes"] if stable else None,
+                                    directory_bytes=measure["directory_bytes"] if stable else None))
+    if not views:
+        unknown.add("no-attested-filesystem")
+    if len({key[:2] for key in views}) > 1:
+        unknown.add("multiple-reader-views")
+    for view in views.values():
+        view["roles"].sort()
+        view["build_floor_deficit_bytes"] = max(0, disk.MIN_FREE_BUILD_BYTES - view["free_bytes"])
+        view["shortfalls"] = [label for label, low in (
+            ("build-floor", view["build_floor_deficit_bytes"] > 0),
+            ("journal-bytes", view["free_bytes"] < disk.JOURNAL_BYTES),
+            ("journal-inodes", view["free_inodes"] < disk.JOURNAL_INODES)) if low]
+    return dict(read_only=True, authorizes_writes=False, coverage="unknown", unverified=sorted(unknown),
+                views=[views[key] for key in sorted(views)])
 
 
 def scan_storage(binding, scope="packages", mode="fast"):
@@ -174,19 +235,23 @@ def scan_storage(binding, scope="packages", mode="fast"):
             or row["Name"].startswith(f"fullmag-shared-{scope}-")]
     after = inspect_consumers(binding).documents
     fresh = {row["Name"]: row for row in volumes(binding)}
+    readers = {doc["Id"]: doc for doc in after}
     for result in rows:
         name = result["name"]
         original = next(row for row in listing if row["Name"] == name)
         if (any(original.get(k) != fresh.get(name, {}).get(k) for k in
                 ("CreatedAt", "Name", "Mountpoint", "Driver", "Scope", "Labels", "Options"))
-                or _consumers(before, name) != _consumers(after, name)):
+                or _consumers(before, name) != _consumers(after, name)
+                or ("capacity" in result and (
+                    not result["reader_started_at"] or result["reader_started_at"] !=
+                    readers.get(result["reader_id"], {}).get("State", {}).get("StartedAt")))):
             result.update(classification="unknown", reason="changed-during-scan")
     binding.recheck()
     return dict(schema="fullmag.storage-inventory.v1", engine=binding.to_record(),
                 scope=scope, mode=mode, deletion_approved=False, volumes=rows,
                 volume_list_changed=set(fresh) != {v["Name"] for v in listing},
                 reader_coverage="existing-backends-only", images="unmeasured", builder="unmeasured",
-                writable_layers="unmeasured")
+                writable_layers="unmeasured", disk_budget=diagnose_capacity(rows))
 
 
 # This deliberately verifies the actual bytes. It is an explicit, heavier

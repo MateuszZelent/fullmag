@@ -1,6 +1,7 @@
 """Physical allocation, alias and consistency checks on bounded synthetic volumes."""
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -11,6 +12,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "docker/all-in-one"
 import backend_storage_inventory as inv
 
 A, B = "a" * 64, "b" * 64
+
+
+def _managed_reader():
+    import docker_storage_inventory as host
+    from docker_shared_build_storage import shared_volume_names, shared_volume_labels
+    from bootstrap_docker_toolchain import control_volume_name
+    project = "fullmag-master"
+    name = shared_volume_names("myproject")["packages"]
+    volume = dict(Name=name, Mountpoint="/volume", Driver="local",
+                  Labels=shared_volume_labels("myproject", "packages"))
+    doc = {"Id": A, "State": {"Running": True, "StartedAt": "initial"}, "Config": {"Labels": {
+        "com.docker.compose.service": "backend", "com.docker.compose.project": project,
+        "org.fullmag.source.worktree-id": "master-id", "org.fullmag.source.project-id": "source",
+        "com.fullmag.backend-cache.unit-key": B}}, "Mounts": [
+        {"Type": "bind", "Source": "/source", "Destination": "/opt/fullmag/source", "RW": False},
+        {"Type": "volume", "Source": "/volume", "Destination": host.TARGETS["packages"],
+         "Name": name, "RW": True},
+        {"Type": "volume", "Source": "/control", "Destination": host.CONTROL,
+         "Name": control_volume_name(project), "RW": True},
+        {"Type": "volume", "Source": "/volume/groups/" + B, "Destination": "/opt/fullmag/package",
+         "Name": name, "RW": True, "SubPath": "groups/" + B}]}
+    identities = {project: {"source_root": "/source", "worktree_id": "master-id", "project_id": "source"}}
+    return volume, doc, identities
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux guest scanner")
@@ -30,6 +54,76 @@ class InventoryTests(unittest.TestCase):
 
     def scan(self, names=()):
         return inv.scan_tree(self.root, candidates={str(p.relative_to(self.root)) for p in names})
+
+    def test_fast_capacity_uses_open_volume_descriptor_and_does_not_scan_or_initialize(self):
+        before = set(self.root.rglob("*"))
+        fs = os.statvfs(self.root)
+        with patch.object(inv, "_pass", side_effect=AssertionError("fast traversed the volume")), \
+                patch.object(inv.os, "fstatvfs", return_value=fs) as sample:
+            report = inv.scan_tree(self.root, mode="fast")
+        self.assertTrue(sample.called)
+        self.assertEqual(set(self.root.rglob("*")), before)
+        self.assertNotIn("allocated_unique_bytes", report)
+        self.assertEqual(report["capacity"]["device"], self.root.stat().st_dev)
+        self.assertEqual(report["capacity"]["free_bytes"], fs.f_bavail * fs.f_frsize)
+        self.assertEqual(report["capacity"]["free_inodes"], fs.f_favail)
+        self.assertEqual(report["capacity"]["total_bytes"], fs.f_blocks * fs.f_frsize)
+        self.assertEqual(report["capacity"]["mount_namespace"], os.stat("/proc/self/ns/mnt").st_ino)
+        with self.assertRaises(FileNotFoundError):
+            inv.scan_tree(self.root / "missing", mode="fast")
+        self.assertFalse((self.root / "missing").exists())
+
+    def test_unavailable_inode_counters_or_invalid_block_sizes_remain_unknown(self):
+        for size, available in ((4096, -1), (4096, 11), (0, 5)):
+            sample = SimpleNamespace(f_frsize=size, f_blocks=1024, f_files=10, f_bavail=10, f_favail=available)
+            with patch.object(inv.os, "fstatvfs", return_value=sample), self.assertRaises(ValueError):
+                inv.scan_tree(self.root, mode="fast")
+
+    def test_capacity_changes_during_metadata_scan_are_reported_separately(self):
+        samples = [SimpleNamespace(f_frsize=4096, f_blocks=1024, f_files=1024,
+                                   f_bavail=free, f_favail=inodes) for free, inodes in [(10, 8), (9, 0)]]
+        with patch.object(inv.os, "fstatvfs", side_effect=samples):
+            report = self.scan()
+        self.assertEqual(report["quality"], "stable")
+        self.assertEqual(report["allocated_unique_bytes"], self.blocks)
+        self.assertTrue(report["capacity"]["changed_during_scan"])
+        self.assertEqual(report["capacity"]["free_bytes"], 9 * 4096)
+        self.assertEqual(report["capacity"]["free_inodes"], 0)
+
+    def test_capacity_report_keeps_shared_inodes_in_one_view_and_never_admits(self):
+        import docker_storage_inventory as host
+        volume, doc, identities = _managed_reader()
+        binding = SimpleNamespace(to_record=lambda: {}, recheck=lambda: None, main_checkout=Path.cwd())
+
+        def observe(binding, *args, data, timeout):
+            self.assertEqual(args[:-1], ("exec", "-i", A, "python3", "-IBS", "-", host.TARGETS["packages"],
+                                          "packages"))
+            self.assertEqual(data, Path(inv.__file__).read_bytes())
+            return subprocess.run([sys.executable, "-IBS", "-", str(self.root), "packages", args[-1]],
+                                  input=data, capture_output=True, timeout=timeout, check=True).stdout
+
+        for mode, restarted in [("fast", False), ("deep", False), ("deep", True)]:
+            after = dict(doc, State={"Running": True, "StartedAt": "restarted"}) if restarted else doc
+            with patch.object(host, "inspect_consumers",
+                              side_effect=[SimpleNamespace(documents=[d]) for d in (doc, after)]), \
+                    patch.object(host, "volumes", return_value=[volume]), \
+                    patch.object(host, "_registered", return_value=identities), \
+                    patch.object(host, "_command", side_effect=observe):
+                report = host.scan_storage(binding, "packages", mode)
+            diagnosis = report["disk_budget"]
+            self.assertTrue(diagnosis["read_only"])
+            self.assertFalse(diagnosis["authorizes_writes"])
+            self.assertIn("legacy-writer-coverage", diagnosis["unverified"])
+            self.assertIn("parent-filesystem-if-virtualized", diagnosis["unverified"])
+            if restarted:
+                self.assertEqual(diagnosis["views"], [])
+                self.assertEqual(report["volumes"][0]["classification"], "unknown")
+                continue
+            view, = diagnosis["views"]
+            self.assertEqual(view["roles"], ["packages"])
+            self.assertEqual(view["volumes"][0]["allocated_unique_bytes"], self.blocks if mode == "deep" else None)
+            self.assertEqual(report["volumes"][0]["measurement"] is None, mode == "fast")
+        self.assertFalse((self.root / "maintenance-v1").exists())
 
     def test_logical_and_last_link_estimate_are_different(self):
         for count in range(4):
@@ -101,24 +195,32 @@ class InventoryTests(unittest.TestCase):
 
 
 class HostTests(unittest.TestCase):
+    def test_capacity_aliases_use_lowest_reading_within_reader_only(self):
+        import docker_storage_inventory as host
+        import docker_disk_budget as disk
+
+        def row(name, role, reader, free, inodes, namespace=5):
+            return dict(name=name, role=role, classification="active", reader_id=reader, measurement=None,
+                        capacity=dict(device=10, mount_namespace=namespace, free_bytes=free,
+                                      free_inodes=inodes, changed_during_scan=False))
+
+        rows = [row("P", "packages", A, 300000, 10), row("C", "control", A, 200000, 0),
+                row("D", "control", B, 500000, 20), row("E", "cargo", A, 400000, 10, namespace=6)]
+        diagnosis = host.diagnose_capacity(rows)
+        self.assertEqual(len(diagnosis["views"]), 3)
+        grouped, = [v for v in diagnosis["views"] if len(v["roles"]) == 2]
+        self.assertEqual(grouped["free_bytes"], 200000)
+        self.assertEqual(grouped["free_inodes"], 0)
+        self.assertEqual(grouped["build_floor_deficit_bytes"], disk.MIN_FREE_BUILD_BYTES - 200000)
+        self.assertIn("journal-inodes", grouped["shortfalls"])
+        self.assertIn("journal-bytes", grouped["shortfalls"])
+        self.assertNotIn("free_bytes", diagnosis)
+        self.assertIn("multiple-reader-views", diagnosis["unverified"])
+
     def test_scanner_needs_the_entire_pair_and_one_registered_group(self):
         import docker_storage_inventory as host
-        from docker_shared_build_storage import shared_volume_names
-        from bootstrap_docker_toolchain import control_volume_name
-        root = "/opt/fullmag/shared-backend"
-        project = "fullmag-master"
-        volume = shared_volume_names("myproject")["packages"]
-        doc = {"Id": A, "State": {"Running": True}, "Config": {"Labels": {
-            "com.docker.compose.service": "backend", "com.docker.compose.project": project,
-            "org.fullmag.source.worktree-id": "master-id", "org.fullmag.source.project-id": "source",
-            "com.fullmag.backend-cache.unit-key": B}}, "Mounts": [
-            {"Type": "bind", "Source": "/source", "Destination": "/opt/fullmag/source", "RW": False},
-            {"Type": "volume", "Source": "/volume", "Destination": root, "Name": volume, "RW": True},
-            {"Type": "volume", "Source": "/control", "Destination": "/opt/fullmag/control",
-             "Name": control_volume_name(project), "RW": True},
-            {"Type": "volume", "Source": "/volume/groups/" + B, "Destination": "/opt/fullmag/package",
-             "Name": volume, "RW": True, "SubPath": "groups/" + B}]}
-        identities = {project: {"source_root": "/source", "worktree_id": "master-id", "project_id": "source"}}
+        row, doc, identities = _managed_reader()
+        volume = row["Name"]
         self.assertTrue(host.reader(doc, identities, volume, "/volume", "packages"))
         self.assertFalse(host.reader(doc, {}, volume, "/volume", "packages"))
         doc["State"]["Running"] = False

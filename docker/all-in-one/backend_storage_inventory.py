@@ -154,35 +154,50 @@ def _pass(root_fd, role, candidates, *, collect):
                                            directory_bytes=directory_bytes, entries=entries)
 
 
-def _free(fd):
+def _capacity(fd):
+    # This file is streamed to existing, possibly older images as a standalone
+    # read-only probe. No accounting or admission code runs in the reader.
     fs = os.fstatvfs(fd)
-    return fs.f_bavail * fs.f_frsize
+    if (fs.f_frsize <= 0 or not 0 <= fs.f_bavail <= fs.f_blocks
+            or not 0 <= fs.f_favail <= fs.f_files):
+        raise ValueError("Unusable filesystem capacity evidence")
+    return dict(device=os.fstat(fd).st_dev, mount_namespace=os.stat("/proc/self/ns/mnt").st_ino,
+                mount_id=_mount(fd), total_bytes=fs.f_blocks * fs.f_frsize, total_inodes=fs.f_files,
+                free_bytes=fs.f_bavail * fs.f_frsize, free_inodes=fs.f_favail)
 
 
-def scan_tree(root, *, role="packages", candidates=frozenset()):
-    """Two metadata passes. A stable observation is never authority to delete."""
+def scan_tree(root, *, role="packages", candidates=frozenset(), mode="deep"):
+    """Read capacity or add two metadata passes. Neither authorizes a write."""
     root = Path(root)
-    if not root.is_absolute() or ".." in root.parts or role not in ("packages", "control", "cargo", "pnpm"):
+    if (not root.is_absolute() or ".." in root.parts or role not in ("packages", "control", "cargo", "pnpm")
+            or mode not in ("fast", "deep")):
         raise ValueError("Invalid inventory scope")
     fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
         initial = os.fstat(fd)
-        free_before = _free(fd)
-        digest, issues, report = _pass(fd, role, candidates, collect=True)
-        other, later, _ = _pass(fd, role, (), collect=False)
-        issues |= later
-        if digest != other or _stamp(initial) != _stamp(root.lstat()):
-            issues.add("snapshot-changed")
-        if issues:
-            report.update(estimated_reclaimable_bytes=0, pinned_bytes=0,
-                          unknown_bytes=report["allocated_unique_bytes"])
-        return dict(schema="fullmag.storage-measurement.v1", role=role, metadata_sha256=digest,
+        before = _capacity(fd)
+        digest, issues, report = None, set(), dict(estimated_reclaimable_bytes=0)
+        if mode == "deep":
+            digest, issues, report = _pass(fd, role, candidates, collect=True)
+            other, later, _ = _pass(fd, role, (), collect=False)
+            issues |= later
+            if digest != other or _stamp(initial) != _stamp(root.lstat()):
+                issues.add("snapshot-changed")
+            if issues:
+                report.update(estimated_reclaimable_bytes=0, pinned_bytes=0,
+                              unknown_bytes=report["allocated_unique_bytes"])
+        after = _capacity(fd) if mode == "deep" else before
+        if not os.path.samestat(initial, root.lstat()):
+            raise ValueError("Inventory mount changed")
+        return dict(schema="fullmag.storage-measurement.v1", role=role, mode=mode, metadata_sha256=digest,
                     quality="unstable" if issues else "stable", issues=sorted(issues),
-                    free_before=free_before, free_after=_free(fd), physical_recovery="unverified",
-                    **report)
+                    free_before=before["free_bytes"], free_after=after["free_bytes"],
+                    capacity=dict(**after, changed_during_scan=before != after,
+                                  free_inodes_before=before["free_inodes"]),
+                    physical_recovery="unverified", **report)
     finally:
         os.close(fd)
 
 
 if __name__ == "__main__":
-    print(json.dumps(scan_tree(sys.argv[1], role=sys.argv[2]), sort_keys=True))
+    print(json.dumps(scan_tree(sys.argv[1], role=sys.argv[2], mode=sys.argv[3]), sort_keys=True))
