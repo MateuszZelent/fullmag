@@ -1,0 +1,316 @@
+"""Managed, isolated Podman qualification for DEV storage, without an application build."""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+from docker_compose_identity import compose_source_identity
+from docker_dev_host import podman_socket
+from docker_engine_inventory import engine_scope, inspect_consumers
+from fullmag_storage import storage_dotenv
+import podman_admission as admission
+
+OWNER = "com.fullmag.qualification"
+ROOT = Path(__file__).resolve().parents[1]
+GUEST = ["python3", "-B", "/qa/scripts/podman_storage_probes.py"]
+
+
+def require(condition, detail):
+    if not condition:
+        raise RuntimeError(detail)
+
+
+def verified_store(binding, expected):
+    primary = "unix://" + str(podman_socket(storage_dotenv(binding.main_checkout)))
+    require(binding.engine == "podman" and binding.endpoint != primary and binding.store_sha256 == expected,
+            "refusing qualification outside the explicitly pinned separate Podman socket")
+    _, graph, store_id = admission._store(primary)
+    _, selected, test_id = admission._store(binding.endpoint)
+    require(store_id != test_id and test_id == expected and not graph.samefile(selected)
+            and not graph.is_relative_to(selected) and not selected.is_relative_to(graph),
+            "qualification needs an independent graph root")
+
+
+def launch(binding, *args, data=None, native=False, timeout=180):
+    if native:
+        binding.recheck()
+    argv = (binding.native_argv if native else binding.argv)(*args)
+    result = subprocess.run(argv, input=data or b"", capture_output=True, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(str(args[:2]) + " " + (result.stderr or result.stdout).decode("utf8", "replace")[-1400:])
+    return result.stdout.decode()
+
+
+def document(name, nonce, index, image):
+    return {"name": name, "services": {"probe": {
+        "container_name": name, "image": image, "pull_policy": "never",
+        "entrypoint": [*GUEST, "serve"], "working_dir": "/qa", "user": "0:0",
+        "network_mode": "pasta", "healthcheck": {"disable": True},
+        "read_only": True, "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"],
+        "pids_limit": 96, "mem_limit": "1024m", "cpus": 1.0,
+        "labels": {OWNER: nonce}, "ports": ["127.0.0.1::8111"],
+        "environment": {"PROBE_NONCE": nonce, "PROBE_INDEX": str(index), "TMPDIR": "/scratch",
+                        "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "/qa/scripts:/qa/docker/all-in-one",
+                        "HOME": "/scratch", "NVIDIA_VISIBLE_DEVICES": "void"},
+        "volumes": [f"{ROOT}:/qa:ro", "scratch:/scratch", "pool:/pool"]}},
+        "volumes": {"scratch": {"external": True, "name": name + "-scratch"},
+                    "pool": {"external": True, "name": "fullmag-qualification-" + nonce + "-pool"}}}
+
+
+class Fixture:
+    def __init__(self, binding, image, old):
+        self.binding, self.image, self.old = binding, image, old
+        self.nonce = uuid.uuid4().hex[:16]
+        self.base = "fullmag-qualification-" + self.nonce
+        self.members = {}
+        self.volumes = []
+        self.report = {"store": binding.store_sha256, "run": self.nonce,
+                       "kind": "storage-fixture", "image": image}
+
+    def call(self, *args, **kw):
+        return launch(self.binding, *args, **kw)
+
+    def inspect(self, kind, key):
+        rows = json.loads(self.call(kind, "inspect", key))
+        require(len(rows) == 1, "ambiguous inspection")
+        return rows[0]
+
+    def volume(self, name):
+        require(name not in self.call("volume", "ls", "--format", "{{.Name}}").splitlines(), "volume collision")
+        self.call("volume", "create", "--label", OWNER + "=" + self.nonce, name)
+        row = self.inspect("volume", name)
+        require(row["Labels"] == {OWNER: self.nonce} and row["Driver"] == "local"
+                and not row.get("Options"), "unexpected fixture volume")
+        self.volumes.append((name, row))
+
+    def verify(self, i, *, running=True):
+        item = self.members[i]
+        row = self.inspect("container", item["id"])
+        require(row["Id"] == item["id"] and row["Config"]["Labels"][OWNER] == self.nonce
+                and row["Config"]["Labels"]["com.docker.compose.project"] == item["name"]
+                and row["Image"].removeprefix("sha256:") == item["image"].removeprefix("sha256:")
+                and row["State"]["Running"] is running and row["State"]["StartedAt"] == item["start"],
+                "probe identity changed")
+        mounts = {m["Destination"]: m for m in row["Mounts"]}
+        require(mounts["/qa"]["Source"] == str(ROOT) and not mounts["/qa"]["RW"]
+                and mounts["/pool"]["Name"] == self.base + "-pool"
+                and mounts["/scratch"]["Name"] == item["name"] + "-scratch", "mount drift")
+        return row
+
+    def start(self, i, image):
+        name = f"{self.base}-{i}"
+        self.volume(name + "-scratch")
+        spec = document(name, self.nonce, i, image)
+        try:
+            self.call("compose", "--project-name", name, "-f", "-", "up", "--detach",
+                      "--no-build", "--pull", "never", "--no-recreate", data=json.dumps(spec).encode())
+        except RuntimeError:
+            if name in self.call("ps", "-a", "--format", "{{.Names}}").splitlines():
+                row = self.inspect("container", name)
+                if (row["Config"]["Labels"].get(OWNER) == self.nonce and
+                        row["Config"]["Labels"].get("com.docker.compose.project") == name
+                        and row["State"]["Status"] in {"created", "exited", "configured"}):
+                    self.call("rm", row["Id"])
+            raise
+        row = self.inspect("container", name)
+        item = dict(name=name, id=row["Id"], start=row["State"]["StartedAt"], image=image)
+        self.members[i] = item
+        row = self.verify(i)
+        address, = row["NetworkSettings"]["Ports"]["8111/tcp"]
+        require(address["HostIp"] == "127.0.0.1", "probe exposed outside loopback")
+        item["port"] = int(address["HostPort"])
+        self.ping(i)
+
+    def ping(self, i):
+        for retry in range(50):
+            try:
+                with socket.create_connection(("127.0.0.1", self.members[i]["port"]), timeout=2) as sock:
+                    require(sock.makefile().readline().strip() == self.nonce, "wrong loopback peer")
+                return
+            except OSError:
+                if retry == 49:
+                    raise
+                time.sleep(0.1)
+
+    def probe(self, i, action):
+        result = self.call("exec", self.members[i]["id"], *GUEST, action, timeout=300)
+        return json.loads(result.splitlines()[-1])
+
+    def stop(self, i):
+        row = self.verify(i)
+        self.call("stop", "--time", "10", row["Id"])
+        self.verify(i, running=False)
+        self.members[i]["stopped"] = True
+
+    def clean(self):
+        for i in list(self.members):
+            if not self.members[i].get("stopped"):
+                self.stop(i)
+            row = self.verify(i, running=False)
+            self.call("rm", row["Id"])
+        for name, old in self.volumes:
+            self.clean_volume(name, old)
+        self.binding.recheck()
+
+    def clean_volume(self, name, old):
+        current = self.inspect("volume", name)
+        require(all(old[k] == current[k] for k in ("Name", "Labels", "Mountpoint", "CreatedAt"))
+                and not self.call("ps", "-aq", "--filter", "volume=" + name).strip(), "volume still in use")
+        self.call("volume", "rm", name)
+
+    def tag(self):
+        # Only the disposable fixture alias may be removed. The production
+        # retirement path continues to block every container-pinned image.
+        ref = "localhost/" + self.base + ":alias"
+        before = self.inspect("image", self.image)
+        require(ref not in (before.get("RepoTags") or []) and before.get("RepoTags"), "alias conflict")
+        for _ in range(2):
+            self.call("image", "tag", self.image, ref)
+            require(self.inspect("image", ref)["Id"] == self.image, "alias moved")
+            self.call("untag", self.image, ref, native=True)
+            after = self.inspect("image", self.image)
+            require(sorted(after["RepoTags"]) == sorted(before["RepoTags"]), "primary tags drifted")
+            for i in (0, 1, 2):
+                self.verify(i)
+                self.ping(i)
+        return dict(alias_cycles=2, preserved_consumers=3)
+
+    def standalone(self, index, mode, image):
+        name = f"{self.base}-{index}"
+        self.volume(name + "-scratch")
+        spec = document(name, self.nonce, index, image)
+        service = spec["services"]["probe"]
+        del service["ports"]
+        service.update(network_mode="none", entrypoint=[*GUEST, mode])
+        result = self.call("compose", "--project-name", name, "-f", "-", "run", "--rm",
+                           "--no-deps", "--pull", "never", "-T", "probe",
+                           data=json.dumps(spec).encode(), timeout=480)
+        return json.loads(result.splitlines()[-1])
+
+    def contracts(self):
+        self.volume(self.base + "-pool")
+        rows = self.standalone(0, "contracts", self.image)
+        self.report["contracts"] = rows
+        return all(item["passed"] and not item["skipped"] for item in rows.values())
+
+    def cycles(self):
+        require(self.old and self.old != self.image, "two distinct images required")
+        self.volume(self.base + "-pool")
+        checkpoints = []
+        first = None
+        with ThreadPoolExecutor(1) as executor:
+            contracts = executor.submit(self.standalone, 0, "contracts", self.image)
+            for n in range(1, 51):
+                image = self.old if n >= 46 and n % 2 == 0 else self.image
+                row = self.standalone(n, "cycle", image)
+                if first is None:
+                    first = row
+                require(row["cycle"] == n and row["project"] == first["project"]
+                        and row["pinned_bytes"] == first["pinned_bytes"], "cycle balance drift")
+                scratch = next(item for item in self.volumes if item[0] == f"{self.base}-{n}-scratch")
+                self.clean_volume(*scratch)
+                self.volumes.remove(scratch)
+                if n in (1, 10, 25, 50):
+                    checkpoints.append(row)
+                    print(json.dumps({"checkpoint": row}), flush=True)
+            self.report["contracts"] = contracts.result()
+        self.report.update(T14=checkpoints, T13=first["project"])
+        return all(item["passed"] and not item["skipped"] for item in self.report["contracts"].values())
+
+    def exercise(self):
+        self.volume(self.base + "-pool")
+        for i in range(3):
+            self.start(i, self.image)
+        ports = [v["port"] for v in self.members.values()]
+        require(len(set(ports)) == 3, "ports collided")
+        with ThreadPoolExecutor(4) as executor:
+            for label, action in [("T02", "same"), ("T03", "different")]:
+                results = list(executor.map(lambda i: self.probe(i, action), range(3)))
+                count = 1 if action == "same" else 3
+                require(sum(item["writer"] for item in results) == count
+                        and len({item["target"] for item in results}) == 3
+                        and len({item["inode"] for item in results}) == count
+                        and len({item["sha256"] for item in results}) == count, "incorrect sharing")
+                overlap = min(item["end"] for item in results) - max(item["start"] for item in results)
+                if action == "different":
+                    require(overlap > 0, "serialized unrelated publications")
+                self.report[label] = dict(producers=count, ports=ports, overlap_ns=overlap, rows=results)
+            self.report["T05"] = self.probe(0, "rotate")
+            original = self.probe(1, "lookup")
+            restored = self.probe(2, "restore")
+            require(original["rollback"] == restored["restored"], "incorrect reference handoff")
+            self.report["T06"] = {**original, **restored}
+            tests = executor.submit(self.probe, 0, "contracts")
+            self.report["T11"] = self.probe(1, "history")
+            gc = executor.submit(self.probe, 2, "pulse")
+            self.report["T15"] = self.probe(1, "paired")
+            self.report["T10"] = dict(gc=gc.result(), qa_pending=not tests.done())
+            self.report["contracts"] = tests.result()
+        self.report["T16"] = self.tag()
+        self.stop(2)
+        docs = inspect_consumers(self.binding).documents
+        attached = {d["Id"]: d["State"]["Running"] for d in docs
+                    if any(m.get("Name") == self.base + "-pool" for m in d["Mounts"])}
+        require(attached == {m["id"]: i != 2 for i, m in self.members.items()}, "lost stopped consumer")
+        self.report["T07"] = {"running": 2, "stopped": 1}
+        for i in (0, 1):
+            self.verify(i)
+            self.ping(i)
+        if self.old:
+            self.start(3, self.old)
+            self.report["T12"] = {"old": self.old, "new": self.image,
+                                  "previous": self.probe(3, "image-reader"),
+                                  "current": self.probe(0, "image-reader")}
+            require(self.report["T12"]["current"]["outcome"] == "verified-restore", "new reader failed")
+            self.ping(0)
+            self.ping(3)
+        return all(item["passed"] and not item["skipped"] for item in self.report["contracts"].values())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--store", required=True)
+    parser.add_argument("--image", required=True)
+    parser.add_argument("--old-image")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--cycles", action="store_true")
+    modes.add_argument("--contracts-only", action="store_true")
+    args = parser.parse_args()
+    with engine_scope() as binding:
+        verified_store(binding, args.store)
+        fixture = Fixture(binding, args.image, args.old_image)
+        for image in filter(None, [args.image, args.old_image]):
+            require(re.fullmatch("sha256:[0-9a-f]{64}", image)
+                    and fixture.inspect("image", image)["Id"] == image, "invalid image pin")
+        project = compose_source_identity(ROOT)["project_name"]
+        require(project.startswith("fullmag-worktree-"), "qualification requires a registered worktree")
+        op = dict(receipt=dict(phase="verification", attempt=uuid.uuid4().hex, compose_project=project,
+                              fixture=fixture.nonce), helper_container_id=args.image, daemon_pending=False)
+        print(json.dumps(fixture.report), flush=True)
+        admission.begin(binding, op)
+        try:
+            admission.recheck(op)
+            if args.cycles:
+                ok = fixture.cycles()
+            elif args.contracts_only:
+                ok = fixture.contracts()
+            else:
+                ok = fixture.exercise()
+        finally:
+            print(json.dumps(fixture.report), flush=True)
+            fixture.clean()
+            op["receipt"]["state"] = "succeeded" if locals().get("ok") else "failed-confirmed"
+            admission.finish(binding, op, op["receipt"])
+        return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
