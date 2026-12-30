@@ -45,25 +45,42 @@ export function signalSettingsProblem(
   const start = params.tStartS;
   const end = params.tEndS;
   const frames = meta?.total_frames;
-  // Only count samples when inspection returned the full time axis.
+  const fem = inspection?.isFemNodalTrajectory || meta?.axis_order === "fem_nodal" ||
+    (inspection?.targetCatalog ?? meta?.target_catalog)?.discretization === "fem_nodal";
+  if ((op === "stft" || fem) && params.computeDevice === "gpu") {
+    return "This transform runs on CPU. Select CPU or Automatic.";
+  }
+  // The bounded preview always includes the first sample, even for long recordings.
   const times = meta?.time_s_preview;
-  const count = frames && times?.length === frames
-    ? times.filter(t => (typeof start !== "number" || t >= start - 1e-18) &&
-        (typeof end !== "number" || t <= end + 1e-18)).length
-    : start == null && end == null ? frames : undefined;
+  let count = start == null && end == null ? frames : undefined;
+  if (frames && times?.length === frames) {
+    count = times.filter(t => (typeof start !== "number" || t >= start - 1e-18) &&
+      (typeof end !== "number" || t <= end + 1e-18)).length;
+  } else if (frames && meta?.uniform_sampling && meta.dt_s > 0 && times?.length) {
+    const first = typeof start === "number" ? Math.max(0, Math.ceil((start - times[0] - 1e-18) / meta.dt_s)) : 0;
+    const last = typeof end === "number" ? Math.min(frames - 1, Math.floor((end - times[0] + 1e-18) / meta.dt_s)) : frames - 1;
+    count = last - first + 1;
+  }
   if (count != null && count < 2) return "Choose at least two recorded frames.";
   if (count === 2 && (params.window ?? "hann") === "hann") {
     return "Hann is zero for two frames. Select more frames, Hamming or Rectangular.";
   }
   if (op === "stft") {
+    if (meta?.uniform_sampling === false) return "STFT requires uniform sampling in time.";
+    if (params.component != null && !["mx", "my", "mz", "transverse"].includes(String(params.component))) {
+      return "Select mx, my, mz or the transverse signal for STFT.";
+    }
+    if (params.fftMethod === "incoherent_power") return "STFT requires a spatial mean of the signal.";
     const win = params.stftWindowSamples;
     const hop = params.stftHopSamples;
     if ((count != null && count < 4) || (typeof win === "number" &&
         (!Number.isSafeInteger(win) || win < 4 || (count != null && win > count)))) {
       return "STFT needs a window of at least four frames within the selected time range.";
     }
-    if (typeof hop === "number" && (!Number.isSafeInteger(hop) || hop < 1)) {
-      return "The STFT hop must be a positive number of frames.";
+    const segment = typeof win === "number" ? win : count == null ? undefined
+      : Math.min(count, 128, Math.max(8, Math.floor(count / 4)));
+    if (typeof hop === "number" && (!Number.isSafeInteger(hop) || hop < 1 || (segment != null && hop > segment))) {
+      return "The STFT hop must be a positive number of frames no longer than the segment.";
     }
   }
   if (op === "dispersion_1d" || op === "dispersion_3d") {

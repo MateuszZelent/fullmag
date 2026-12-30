@@ -171,7 +171,11 @@ Ukrycie widoku zwalnia subskrypcje, dzierżawy danych i pracę renderera.
   zakres czasu, obszar w przestrzeni, usuwanie trendu, okna, dopełnienie
   zerami, pasmo częstotliwości, usuwanie DC i urządzenie. Granice przedziałów
   indeksów są prawostronnie otwarte. Filtr zeruje próbki poza pasmem po FFT.
-  STFT ma długość okna i krok. W dyspersji dla osi X średnia obejmuje Y i Z,
+  STFT ma długość okna i krok. Przebieg przestrzennie uśredniony przed STFT
+  może zniknąć przy przeciwnych fazach, dlatego można ograniczyć obszar.
+  STFT udostępnia składowe mx, my, mz i poprzeczną oraz urządzenia Auto i CPU.
+  Oś pozioma spektrogramu to środki okien w ns, a pionowa to częstotliwość
+  w GHz. W dyspersji dla osi X średnia obejmuje Y i Z,
   dla Y obejmuje X i Z, a w przekroju ukośnym oraz na płaszczyźnie obejmuje Z.
   Średnia sygnału zachowuje względną fazę. Średnia mocy pozwala zobaczyć
   sygnały, które znoszą się w średniej sygnału. Mod z widma wykorzystuje

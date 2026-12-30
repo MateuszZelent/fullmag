@@ -34,6 +34,8 @@ export function SignalSettingsFields({
   const line = operation === "dispersion_1d";
   const stft = operation === "stft";
   const meta = inspection?.trajectoryInspect;
+  const fem = inspection?.isFemNodalTrajectory || meta?.axis_order === "fem_nodal" ||
+    (inspection?.targetCatalog ?? meta?.target_catalog)?.discretization === "fem_nodal";
   const shape = effectiveSpaceTimeGridShape(meta?.grid_shape, target, inspection?.targetCatalog ?? meta?.target_catalog);
   const angle = typeof params.axisAngleDeg === "number" ? params.axisAngleDeg : defaultWavevectorAngleDeg(shape);
   const alongX = line && Math.abs(Math.sin(angle * Math.PI / 180)) < 1e-5;
@@ -89,13 +91,13 @@ export function SignalSettingsFields({
       {part !== "filters" && <section className={section}>
         <h4 className="font-semibold">Quantity &amp; Component</h4>
         <SegmentedControl
-          aria-label="Component" columns={4} options={components}
+          aria-label="Component" columns={4} options={stft ? components.slice(0, 4) : components}
           value={String(params.component ?? "mz")}
           onValueChange={component => onPatch({ component })}
         />
         {params.component === "transverse" ? (
           <p className={hint}>Two transverse channels use the mean magnetization in the first selected frame.</p>
-        ) : ["mx_my", "mx_mz", "my_mz", "all"].includes(String(params.component)) ? (
+        ) : !stft && ["mx_my", "mx_mz", "my_mz", "all"].includes(String(params.component)) ? (
           <p className={hint}>The selected component powers are summed.</p>
         ) : null}
         {spatial ? pick("Wavevector axes", operation, [
@@ -122,7 +124,10 @@ export function SignalSettingsFields({
             <p className={hint}>Measured from +X towards +Y. The signed k axis includes both propagation directions.</p>
           </>
         )}
-        {!stft && (
+        {stft ? (
+          <p className={hint}>STFT averages the selected signal in space before each time transform.
+            Opposite phases can cancel. Use a smaller region to isolate them.</p>
+        ) : (
           <>
             {pick(spatial ? reductionLabel : "Spatial averaging", power ? "power" : "signal",
               [["signal", "Mean signal · coherent"], ["power", "Mean power · incoherent"]],
@@ -152,6 +157,9 @@ export function SignalSettingsFields({
           {field("stftWindowSamples", "Segment", "frames", 1, "Auto")}
           {field("stftHopSamples", "Hop", "frames", 1, "Auto")}
         </div>}
+        {stft && params.fftMethod === "incoherent_power" &&
+          <button type="button" className="text-xs text-fm-accent"
+            onClick={() => onPatch({ fftMethod: "coherent_mean" })}>Use mean signal for STFT</button>}
         {pick("Baseline removal", String(params.baseline ?? (operation === "temporal_fft" ? "initial" : "mean")), [
           ["mean", "Subtract mean"], ["initial", "Subtract first frame"], ["raw", "None (raw)"],
           ["initial_and_mean", "First frame and mean"],
@@ -180,7 +188,7 @@ export function SignalSettingsFields({
             onCheckedChange={removeDcBin => onPatch({ removeDcBin })} />
         </label>
         <p className={hint}>Bins outside the selected band are zeroed after the FFT. The frequency axis is unchanged.</p>
-        {!stft && !inspection?.isFemNodalTrajectory && meta?.axis_order !== "fem_nodal" && (
+        {!stft && !fem && (
           <>
             {shape && shape[2] === 1 ? <span>Mode profile · 2D (one Z layer)</span>
               : pick("Mode profile", params.extractMode3d === true ? "volume" : "slice", [
@@ -192,7 +200,8 @@ export function SignalSettingsFields({
           </>
         )}
         {pick("Compute device", String(params.computeDevice ?? "auto"), [
-          ["auto", "Automatic"], ["cpu", "CPU"], ["gpu", "GPU"],
+          ["auto", stft || fem ? "Automatic · CPU" : "Automatic"], ["cpu", "CPU"],
+          ...(stft || fem ? [] : [["gpu", "GPU"]] as const),
         ], computeDevice => onPatch({ computeDevice }))}
       </section>
       </>}

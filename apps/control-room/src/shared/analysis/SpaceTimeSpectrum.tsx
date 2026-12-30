@@ -8,10 +8,10 @@ import { ScientificEChart, type ResolvedChartThemePalette } from "@/shared/chart
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Slider } from "@/shared/ui/Slider";
 
-import { buildSpectrumMap, sliceFrequencyHz, type SpaceTimeSpectrumData, type SpectrumCell, type SpectrumView } from "./spaceTimeSpectrumMap";
+import { buildSpectrumMap, sliceFrequencyHz, type SpectrumMapSource, type SpectrumCell, type SpectrumView } from "./spaceTimeSpectrumMap";
 
 interface SpectrumProps {
-  readonly output: SpaceTimeSpectrumData;
+  readonly output: SpectrumMapSource;
   readonly draftFrequencyHz?: number;
   readonly renderProfileAction?: (frequencyBin: number) => JSX.Element | null;
   readonly onSelectFrequencyHz?: (hz: number) => void;
@@ -59,20 +59,24 @@ const SpectrumChart = memo(function SpectrumChart({
   const map = useMemo(() => buildSpectrumMap(output, view), [output, view]);
   const [selected, setSelected] = useState<number | null>(null);
   const plane = output.outputKind === "dsf_3d";
+  const temporal = output.outputKind === "stft";
   const ridge = view === "ridge";
   const unit = ridge ? "GHz" : output.result.psd_unit ?? "1/Hz";
   const focusHz = useMemo(() => sliceFrequencyHz(output), [output]);
   const focus = focusHz === null ? "Auto" : frequencyLabel(focusHz);
-  const title = ridge ? "Peak frequency" : plane ? "Power slice" : "Power spectrum";
+  const title = temporal ? "Spectrogram" : ridge ? "Peak frequency" : plane ? "Power slice" : "Power spectrum";
 
   const readout = useCallback((cell: SpectrumCell) => {
+    if (temporal) {
+      return `t = ${formatTooltipValue(cell.x, "ns")} · f = ${formatTooltipValue(cell.y, "GHz")} · P = ${formatTooltipValue(cell.value, unit)}`;
+    }
     const k = formatTooltipValue(cell.x, "rad/µm");
     const value = formatTooltipValue(cell.value, unit);
     if (!plane) return `k = ${k} · f = ${formatTooltipValue(cell.y, "GHz")} · S = ${value}`;
     const wavevector = `kₓ = ${k} · kᵧ = ${formatTooltipValue(cell.y, "rad/µm")}`;
     if (ridge) return `${wavevector} · ${cell.value === 0 ? "No peak" : `Peak f = ${value}`}`;
     return `${wavevector} · f = ${focus} · S = ${value}`;
-  }, [focus, plane, ridge, unit]);
+  }, [focus, plane, ridge, temporal, unit]);
 
   const optionBuilder = useCallback((palette: ResolvedChartThemePalette): EChartsOption => {
     if (!map) return {};
@@ -96,7 +100,7 @@ const SpectrumChart = memo(function SpectrumChart({
     return {
       animation: false,
       grid: { left: 84, right: 22, top: 14, bottom: 86 },
-      xAxis: axis(xTicks, plane ? "kₓ (rad/µm)" : "k (rad/µm)", 26),
+      xAxis: axis(xTicks, temporal ? "t (ns)" : plane ? "kₓ (rad/µm)" : "k (rad/µm)", 26),
       yAxis: axis(yTicks, plane ? "kᵧ (rad/µm)" : "f (GHz)", 60),
       tooltip: {
         trigger: "item",
@@ -138,12 +142,13 @@ const SpectrumChart = memo(function SpectrumChart({
         emphasis: { itemStyle: { borderWidth: 1, borderColor: palette.textPrimary } },
       }],
     };
-  }, [map, plane, readout, title, unit]);
+  }, [map, plane, readout, temporal, title, unit]);
 
   if (!map) {
     return (
       <p role="status" className="text-sm text-fm-secondary">
-        No matching wavevector map is available. The frequency spectrum alone does not contain k values.
+        {temporal ? "The spectrogram is missing its time or frequency grid."
+          : "No matching wavevector map is available. The frequency spectrum alone does not contain k values."}
       </p>
     );
   }
@@ -154,7 +159,7 @@ const SpectrumChart = memo(function SpectrumChart({
   return (
     <>
       <ScientificEChart
-        ariaLabel={plane ? `${title} over kₓ and kᵧ` : "Power spectrum over k and frequency"}
+        ariaLabel={temporal ? "STFT power over time and frequency" : plane ? `${title} over kₓ and kᵧ` : "Power spectrum over k and frequency"}
         height="clamp(250px, 42vh, 500px)"
         optionBuilder={optionBuilder}
         onPointSelect={({ dataIndex }) => setSelected(dataIndex)}
@@ -172,7 +177,7 @@ const SpectrumChart = memo(function SpectrumChart({
 function SpectrumPanel({ output, draftFrequencyHz, onSelectFrequencyHz, renderProfileAction }: SpectrumProps): JSX.Element {
   const [view, setView] = useState<SpectrumView>("power");
   const plane = output.outputKind === "dsf_3d";
-  const hasAlternative = plane
+  const hasAlternative = output.outputKind === "stft" ? false : plane
     ? output.result.surface_3d_freq_hz?.values.length
     : output.result.folded_heatmap_2d && output.result.folded_k_axis_rad_per_m?.length;
   return (

@@ -5,6 +5,11 @@ export interface SpaceTimeSpectrumData {
   readonly result: TrajectoryPostprocessResult;
 }
 
+export type SpectrumMapSource = SpaceTimeSpectrumData | {
+  readonly outputKind: "stft";
+  readonly result: TrajectoryPostprocessResult;
+};
+
 export type SpectrumView = "power" | "folded" | "ridge";
 
 export interface SpectrumCell {
@@ -25,7 +30,7 @@ export interface SpectrumMap {
 // The API publishes a single frequency slice. Zero requests automatic focus on
 // native backends, so an unreported bin must not be presented as a DC slice.
 export function sliceFrequencyHz(
-  output: SpaceTimeSpectrumData,
+  output: SpectrumMapSource,
   focus = output.result.surface_3d_freq_hz?.focus_frequency_hz,
 ): number | null {
   if (!focus || !Number.isFinite(focus) || focus < 0) return null;
@@ -37,13 +42,16 @@ export function sliceFrequencyHz(
   return nearest;
 }
 
-export function readSpectrumGrid(output: SpaceTimeSpectrumData, view: SpectrumView) {
+export function readSpectrumGrid(output: SpectrumMapSource, view: SpectrumView) {
   const { result } = output;
   const plane = output.outputKind === "dsf_3d";
-  if (result.synthetic_fallback || result.operation !== (plane ? "dispersion_3d" : "dispersion_1d")) return null;
-  if (plane ? view === "folded" : view === "ridge") return null;
+  const temporal = output.outputKind === "stft";
+  const operation = temporal ? "stft" : plane ? "dispersion_3d" : "dispersion_1d";
+  if (result.synthetic_fallback || result.operation !== operation) return null;
+  if (temporal ? view !== "power" : plane ? view === "folded" : view === "ridge") return null;
 
-  const x = view === "folded" ? result.folded_k_axis_rad_per_m : result.k_axis_rad_per_m;
+  const x = temporal ? result.stft_times_s
+    : view === "folded" ? result.folded_k_axis_rad_per_m : result.k_axis_rad_per_m;
   const y = plane ? result.k2_axis_rad_per_m : result.frequencies_hz;
   const surface = result.surface_3d_freq_hz;
   const map = view === "ridge" ? surface : view === "folded" ? result.folded_heatmap_2d : result.heatmap_2d;
@@ -59,7 +67,7 @@ export function readSpectrumGrid(output: SpaceTimeSpectrumData, view: SpectrumVi
   return { x, y, values, plane };
 }
 
-export function buildSpectrumMap(output: SpaceTimeSpectrumData, view: SpectrumView): SpectrumMap | null {
+export function buildSpectrumMap(output: SpectrumMapSource, view: SpectrumView): SpectrumMap | null {
   const grid = readSpectrumGrid(output, view);
   if (!grid) return null;
   const { x, y, values, plane } = grid;
@@ -70,7 +78,7 @@ export function buildSpectrumMap(output: SpaceTimeSpectrumData, view: SpectrumVi
   const height = Math.min(192, y.length);
   const xEdge = (i: number) => Math.floor(i * x.length / width);
   const yEdge = (i: number) => Math.floor(i * y.length / height);
-  const xAt = (i: number) => x[i] / 1e6;
+  const xAt = (i: number) => output.outputKind === "stft" ? x[i] * 1e9 : x[i] / 1e6;
   const yAt = (i: number) => y[i] / (plane ? 1e6 : 1e9);
   const cells: SpectrumCell[] = [];
   const frequencyBins: number[] = [];
@@ -82,7 +90,7 @@ export function buildSpectrumMap(output: SpaceTimeSpectrumData, view: SpectrumVi
       let by = 0;
       for (let iy = yEdge(j); iy < yEdge(j + 1); iy++) {
         for (let ix = xEdge(i); ix < xEdge(i + 1); ix++) {
-          // Row-major [f, k] for a line and [kx, ky] for a plane.
+          // Row-major [f, t] for STFT, [f, k] for a line and [kx, ky] for a plane.
           const value = values[plane ? ix * y.length + iy : iy * x.length + ix];
           if (!Number.isFinite(value)) return null;
           if (value > best) {
