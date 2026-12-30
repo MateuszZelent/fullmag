@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     fem_mesh_matches_fingerprint, read_fem_mode_support, read_small_local_json,
-    run_manifest_near_trajectory, stage_field_path, zarr_fem_magnetization, SpatialAxisOrder,
+    run_manifest_near_trajectory, stage_field_path, SpatialAxisOrder,
     SpatialLayout, SpatialRoi, ZarrArrayMeta, ZarrSource, ZarrStoreIndex,
 };
 use crate::error::ApiError;
@@ -193,17 +193,29 @@ pub(super) fn read_zarr_target_domains(
 
     for prefix in candidates {
         let rel = join_rel(&prefix, "target_domains.json");
-        let Ok(Some(bytes)) = source.read_optional_bytes(&rel) else {
-            continue;
-        };
-        if let Ok(doc) = serde_json::from_slice::<ZarrTargetDomainsDoc>(&bytes) {
-            if doc.schema_version == "fullmag.zarr_target_domains.v1" {
-                return Some(LoadedTargetDomains {
-                    base_prefix: prefix,
-                    doc,
-                });
+        // A stage-specific map shadows the store root. Only absence permits
+        // fallback; an unreadable or older map cannot identify another stage.
+        let doc: ZarrTargetDomainsDoc = match source {
+            ZarrSource::Dir(root) => {
+                let file = root.join(&rel);
+                match std::fs::symlink_metadata(&file) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                    Ok(_) => serde_json::from_value(read_small_local_json(&file)?).ok()?,
+                }
             }
+            ZarrSource::Zip { .. } => match source.read_optional_bytes(&rel).ok()? {
+                None => continue,
+                Some(bytes) => serde_json::from_slice(&bytes).ok()?,
+            },
+        };
+        if doc.schema_version != "fullmag.zarr_target_domains.v1" {
+            return None;
         }
+        return Some(LoadedTargetDomains {
+            base_prefix: prefix,
+            doc,
+        });
     }
     None
 }
@@ -3260,10 +3272,4 @@ fn slice_and_filter_fdm_mask(
     });
 
     Ok((mask_roi, active_count, bounds))
-}
-
-#[allow(dead_code)]
-fn _keep_imports_used() {
-    let _ = read_small_local_json;
-    let _ = zarr_fem_magnetization;
 }
