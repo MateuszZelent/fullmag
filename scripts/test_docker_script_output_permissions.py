@@ -431,6 +431,7 @@ class ScriptOutputPermissionHookTests(unittest.TestCase):
             with self.assertRaises(dev.BuildControlError):
                 dev._validate_runtime_user_namespace(document())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Only Linux hosts prepare the mapped output ACL")
     def test_podman_unpinned_output_alias_does_not_change_permissions(self):
         import docker_volume_dev as dev
 
@@ -446,6 +447,7 @@ class ScriptOutputPermissionHookTests(unittest.TestCase):
                 dev._prepare_script_output_permissions(document)
         prepare.assert_not_called()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Only Linux hosts prepare the mapped output ACL")
     @patch("docker_volume_dev.container_engine", new=lambda: "docker")
     def test_linux_setup_passes_only_the_explicit_writable_alias_to_acl_helper(self):
         import docker_volume_dev
@@ -480,6 +482,7 @@ class ScriptOutputPermissionHookTests(unittest.TestCase):
             self.assertEqual(docker_volume_dev._prepare_script_output_permissions(document), 0)
         prepare.assert_not_called()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Only Linux hosts prepare the mapped output ACL")
     @patch("docker_volume_dev.container_engine", new=lambda: "docker")
     def test_unsupported_filesystem_is_rejected_before_acl_helper(self):
         import docker_volume_dev

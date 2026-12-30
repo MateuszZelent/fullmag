@@ -13,10 +13,11 @@ from unittest.mock import patch
 
 import linux_native_host as host
 
-spec = importlib.util.spec_from_file_location("linux_host_guest_probe",
-    Path(__file__).resolve().parents[1] / "docker/all-in-one/linux_native_probe.py")
-guest = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(guest)
+if os.name == "posix":
+    spec = importlib.util.spec_from_file_location("linux_host_guest_probe",
+        Path(__file__).resolve().parents[1] / "docker/all-in-one/linux_native_probe.py")
+    guest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guest)
 IMAGE = "sha256:" + "a" * 64
 ASSEMBLY = {"image_id": IMAGE, "commit": "b" * 40, "build_receipt_sha256": "c" * 64,
             "binary_hashes": {}}

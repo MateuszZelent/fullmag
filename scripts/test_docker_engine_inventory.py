@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -40,7 +41,8 @@ class Fixture:
         self.podman = True
         self.calls = []
         self.daemon = "docker-desktop-test-id"
-        self.endpoint = "unix:///var/run/docker.sock"
+        self.endpoint = ("npipe:////./pipe/dockerDesktopLinuxEngine" if os.name == "nt"
+                         else "unix:///var/run/docker.sock")
 
     def __call__(self, argv):
         self.calls.append(argv)
@@ -67,7 +69,7 @@ class Fixture:
         raise AssertionError(f"Unexpected mutation: {argv}")
 
 
-class EngineInventoryTests(unittest.TestCase):
+class EngineFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -76,6 +78,7 @@ class EngineInventoryTests(unittest.TestCase):
         self.fixture = Fixture()
         for context in (
             patch.dict(os.environ, {}, clear=True),
+            patch.object(engine.getpass, "getuser", return_value="windows-user"),
             patch.object(engine, "_capture", self.fixture),
             patch.object(engine, "_socket_identity", side_effect=lambda *a, **k: self.fixture.socket),
             patch.object(engine, "_podman_store", side_effect=lambda *a: self.fixture.store),
@@ -83,6 +86,9 @@ class EngineInventoryTests(unittest.TestCase):
             context.start()
             self.addCleanup(context.stop)
 
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Rootless Podman and WSL use Linux UID and socket paths")
+class EngineInventoryTests(EngineFixture):
     def test_podman_joins_five_pairs_by_full_id_including_stopped(self):
         with engine.engine_scope(self.repo) as pin:
             self.assertEqual(pin.engine, "podman")
@@ -233,21 +239,6 @@ class EngineInventoryTests(unittest.TestCase):
         with patch.object(engine, "_wsl", return_value=False), patch.object(engine, "_windows", return_value=False):
             self.assertIsNone(engine.resolve_engine(self.repo).windows_desktop_id)
 
-    def test_environment_overrides_file_and_windows_pins_context(self):
-        self.fixture.podman = False
-        os.environ["FULLMAG_CONTAINER_ENGINE"] = "docker"
-        with engine.engine_scope(self.repo) as binding:
-            self.assertEqual(binding.engine, "docker")
-            self.assertEqual(binding.endpoint, self.fixture.endpoint)
-            self.fixture.daemon += "-changed"
-            with self.assertRaises(engine.EngineError):
-                binding.recheck()
-        with patch.object(engine, "_windows", return_value=True), \
-                patch.object(engine.getpass, "getuser", return_value="windows-user"):
-            self.fixture.endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine"
-            with engine.engine_scope(self.repo):
-                self.assertEqual(host.docker_argv("ps"), ["docker", "--context", "desktop-linux", "ps"])
-
     def test_missing_native_subpath_duplicate_or_changed_volume_is_not_a_valid_consumer(self):
         binding = engine.resolve_engine(self.repo)
         for field, value in (("SubPath", ""), ("SubPath", "../other"), ("Name", "other"),
@@ -375,6 +366,35 @@ class EngineInventoryTests(unittest.TestCase):
             engine.inspect_consumers(binding, [one["Id"]])
         with self.assertRaises(engine.EngineError):
             engine.inspect_consumers(binding, [one["Id"][:12]])
+
+
+class DockerInventoryTests(EngineFixture):
+    def test_environment_overrides_file_and_windows_pins_context(self):
+        self.fixture.podman = False
+        os.environ["FULLMAG_CONTAINER_ENGINE"] = "docker"
+        with engine.engine_scope(self.repo) as binding:
+            self.assertEqual(binding.engine, "docker")
+            self.assertEqual(binding.endpoint, self.fixture.endpoint)
+            self.fixture.daemon += "-changed"
+            with self.assertRaises(engine.EngineError):
+                binding.recheck()
+        with patch.object(engine, "_windows", return_value=True):
+            self.fixture.endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine"
+            with engine.engine_scope(self.repo) as windows:
+                self.assertEqual(windows.windows_desktop_id, self.fixture.daemon)
+                self.assertEqual(host.docker_argv("ps"), ["docker", "--context", "desktop-linux", "ps"])
+
+    def test_windows_rejects_non_pipe_endpoint_and_rootless_podman(self):
+        with patch.object(host, "sys") as system:
+            system.platform = "win32"
+            with self.assertRaisesRegex(ValueError, "Linux/WSL"):
+                host.container_engine({"FULLMAG_CONTAINER_ENGINE": "podman"})
+        self.fixture.podman = False
+        os.environ["FULLMAG_CONTAINER_ENGINE"] = "docker"
+        self.fixture.endpoint = "unix:///var/run/docker.sock"
+        with patch.object(engine, "_windows", return_value=True), self.assertRaisesRegex(engine.EngineError, "named pipe"):
+            engine.resolve_engine(self.repo)
+        self.assertFalse(any("version" in argv for argv in self.fixture.calls))
 
     def test_docker_can_attest_subpath_from_host_config(self):
         self.fixture.podman = False
