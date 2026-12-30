@@ -922,6 +922,44 @@ class StorageTests(unittest.TestCase):
             with _startup_gate(SimpleNamespace(identity=instance.identity)):
                 pass
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "rootless Podman startup")
+    def test_frontend_cli_allows_backend_preparation_but_excludes_close(self):
+        import docker_volume_checks as checks
+        import docker_build_control as ctl
+        import docker_engine_inventory as engine
+        from types import SimpleNamespace
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)
+        wt = self.project / "worktrees" / "task-frontend"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--quiet",
+                        "-b", "codex/task-frontend", str(wt)], check=True)
+        layout = storage.resolve_layout(wt, "test", environ={})
+        storage.register(layout, "task-frontend", "codex", "start")
+        helper = "sha256:" + "a" * 64
+        spec = {"services": {"fem-gpu-toolchain": {"build": {"args": {"FULLMAG_CUDA_BASE_IMAGE": helper}}}}}
+
+        def verify(control, selected, identity, scope):
+            other = ctl.BuildControl(identity, helper)
+            other.prepare()
+            self.assertEqual(other._worktree_generation, control._worktree_generation)
+            with self.assertRaisesRegex(storage.StorageError, "busy"):
+                storage.register(layout, "task-frontend", "codex", "end", state="completed")
+            return 0
+
+        with patch.object(storage, "resolve_layout", return_value=layout), \
+                patch.object(engine, "resolve_engine", return_value=SimpleNamespace(engine="podman")), \
+                patch("docker_control_namespace.resolve_namespace"), \
+                patch.object(ctl, "toolchain_configuration", return_value=spec), \
+                patch.object(ctl.BuildControl, "_prepare_volume", return_value={}) as prepare, \
+                patch.object(checks, "frontend_import_checks", side_effect=verify), \
+                patch.object(sys, "argv", ["checks", "--source-root", str(wt), "--scope", "frontend-antenna"]):
+            self.assertEqual(checks.main(), 0)
+            self.assertEqual(prepare.call_count, 2)
+            with storage.build_lock(layout):
+                with self.assertRaisesRegex(storage.StorageError, "busy"):
+                    ctl.BuildControl(checks.compose_project_identity(layout), helper).prepare()
+            self.assertEqual(prepare.call_count, 2)
+
     def test_cleanup_worktree_ephemera_removes_only_target_worktree_artifacts(self):
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
                         "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)

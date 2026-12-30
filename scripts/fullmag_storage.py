@@ -815,7 +815,7 @@ def validate_existing_build_status(path, layout):
 
 
 @contextmanager
-def file_lock(lock_path, key, blocking=False, *, wait_timeout_seconds=0, cancelled=None):
+def file_lock(lock_path, key, blocking=False, *, wait_timeout_seconds=0, cancelled=None, shared=False):
     if (isinstance(wait_timeout_seconds, bool)
             or not isinstance(wait_timeout_seconds, (int, float))
             or not 0 <= wait_timeout_seconds <= NATIVE_BUILD_LOCK_WAIT_SECONDS
@@ -845,7 +845,8 @@ def file_lock(lock_path, key, blocking=False, *, wait_timeout_seconds=0, cancell
                     msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+                    fcntl.flock(stream.fileno(), mode | (0 if blocking else fcntl.LOCK_NB))
                 break
             except OSError as error:
                 remaining = deadline - time.monotonic() if deadline is not None else 0

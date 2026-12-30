@@ -424,6 +424,7 @@ class VolumeReceiptTests(IsolatedReceiptTests):
         import json
         from subprocess import CompletedProcess
         with mock.patch('docker_build_control.docker_capture', return_value=CompletedProcess([], 0, json.dumps([volume]).encode(), b'')), \
+             mock.patch('docker_build_control.docker_argv', return_value=['fixture', 'run']), \
              mock.patch('docker_build_control.bounded_capture', return_value=CompletedProcess([], 0, b'', b'')), \
              mock.patch.object(control, 'space', return_value={'available_bytes': 100 * 1024**3}):
             self.assertEqual(control.prepare(), volume)
@@ -1231,6 +1232,7 @@ class SavedAuthoringRestartTests(IsolatedReceiptTests):
         with contextlib.ExitStack() as stack:
             for target, name, options in [
                 (control, 'space', {'return_value': {'available_bytes': 100 * 1024**3}}),
+                (build_control, 'current_engine', {'return_value': None}),
                 (control, 'helper_args', {'return_value': ['mock-only-no-process']}),
                 (control, '_line', {'side_effect': ['READY', 'LOGGED']}),
                 (control, '_inspect_operation_helper', {'return_value': 'e' * 64}),

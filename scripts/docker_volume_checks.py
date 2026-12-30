@@ -1331,7 +1331,10 @@ def main():
     if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
         # This is the operational worktree registry lock held by close. The
         # independent backend operation lease remains available for compilation.
-        with storage.build_lock(layout):
+        from docker_build_control import _startup_gate, _worktree_writer
+        # Readers share the generation with backend startup. Only close or a
+        # registry update requires exclusive access to this file.
+        with (_startup_gate(control) if _worktree_writer(control) else storage.build_lock(layout)):
             control.prepare()
             return frontend_import_checks(control, selected, identity, scope=args.scope)
     control.prepare()

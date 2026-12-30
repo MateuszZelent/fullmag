@@ -506,7 +506,7 @@ def _startup_gate(control):
     lock = storage.validate_path(root / "locks" / (key + ".lock"), root, "worktree lock")
     if not path.is_file() or path.is_symlink() or lock.is_symlink():
         raise BuildControlError("Worktree registry or lock is unavailable")
-    with storage.file_lock(lock, key):
+    with storage.file_lock(lock, key, shared=True):
         current = compose_project_identity(layout)
         record = json.loads(path.read_bytes())
         if (any(identity.get(k) != current[k] for k in ("project_name", "source_root", "worktree_id"))
@@ -631,7 +631,7 @@ class BuildControl:
         return {key: value for key, value in self.labels.items() if key.startswith("com.fullmag.")}
 
     def prepare(self, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES, existing_only=False, retirement=False):
-        with ExitStack() as stack:
+        with command_scope(), ExitStack() as stack:
             if not existing_only and not retirement and _worktree_writer(self):
                 stack.enter_context(_startup_gate(self))
             return BuildControl._prepare_volume(self, minimum_free_bytes, existing_only)
