@@ -266,6 +266,18 @@ backendu i odroczenie uruchomienia frontendu. Lokalnie wykonano również
 pakietów portalu test integracyjny jest częścią oddzielnej kontroli CI.
 Próba nie kwalifikuje pracy całej stacji TestLab pod obciążeniem.
 
+W końcowym przebiegu po połączeniu TestLaba z launcherem z 3876
+testów przeszło 3870 i pominięto 6. Pięć lokalnych zestawów Node dało
+łącznie 63 zaliczone testy. [Przebieg CI](https://github.com/MateuszZelent/fullmag/actions/runs/52722661591)
+potwierdził kontrole storage na Windows i Ubuntu, portal oraz solver
+TestLaba. W odrębnym zadaniu `python-contracts` atrapa uruchamiania
+procesów w teście MicroLaba przechwyciła odczyt rejestru Git.
+Odtworzono błąd oraz analogiczny problem przy odtwarzaniu frontendu.
+Po ograniczeniu atrapy do procesu MicroLaba i jawnym wskazaniu profili
+testowych przeszło lokalnie 11 i 18 testów z obu zestawów. Samo
+uwierzytelnianie i reguły ochrony sesji pozostały bez zmian. Wyniki
+poprzednich zadań CI nie określają stanu nowej wersji PR.
+
 Regresja `test_fifty_retirements_keep_one_pinned_publisher_and_no_unaccounted_payload`
 odtwarza 50 publikacji, podłączeń rollbacku, wycofań i ponownych GC na
 prywatnym drzewie testowym. W każdym cyklu inna grupa trzyma klucz przy
@@ -396,3 +408,4 @@ Status całego etapu wynika z powyższej macierzy.
 | `243af90d6bee43e59f94d41e2c68c09ac65ad100` | [`3483d063523f`](https://github.com/MateuszZelent/fullmag/commit/3483d063523fbfa98aeac47934f422e857a24b9f) | P3.4 · miejsce i inode dla samego zatrzymania, 182 polecenia i odczyt potwierdzenia na Podmanie |
 | `54417e82d9e7db64eff811d139cc723d0d83aa99` | [`2b1b60d9d4da`](https://github.com/MateuszZelent/fullmag/commit/2b1b60d9d4da205526a241562f13cf1b1bde8524) | P3.4 · pomiar graphRoot przed pobraniem i budowaniem, 192 testy i próby odczytu Podmana |
 | `c104cf6e7af0cab14b268ad5afd467055d3efc63` | [`3a5a217fb681`](https://github.com/MateuszZelent/fullmag/commit/3a5a217fb681017573f2f1c5814ceb7f616d0fcf) | P3.5 · kontrola miejsca dla slotów TestLaba, 54 testy Python, 4 Node oraz odczyt na hoście |
+| `9c86b5ee0640cc061d7d562f0a3dd8999ca738e1` | [`51f997a14486`](https://github.com/MateuszZelent/fullmag/commit/51f997a144862d82a68d1658654372e93a7bb4a6) | P0.1 i P3.5 · gniazdo i sesja spisu TestLaba, kontrola stanu silnika, 47 testów Python i 20 Node |

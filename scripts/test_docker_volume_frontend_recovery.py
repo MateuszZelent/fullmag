@@ -263,6 +263,9 @@ class LegacyFrontendRecoveryTests(unittest.TestCase):
             return {'files': []}
 
         with ExitStack() as stack:
+            # This retained Windows group uses the Docker-specific frontend tmpfs flags.
+            stack.enter_context(mock.patch('docker_dev_host.container_settings',
+                                           return_value={'FULLMAG_CONTAINER_ENGINE': 'docker'}))
             stack.enter_context(mock.patch.object(build_control.subprocess, 'Popen', return_value=logger))
             stack.enter_context(mock.patch.object(fullmag_storage, 'validate_path', return_value=Path('/state')))
             stack.enter_context(mock.patch.object(dev, '_session_host', return_value=windows_folder_host))
