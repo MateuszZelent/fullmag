@@ -2044,6 +2044,19 @@ def _start_compose_services(control, operation, document, *, headless=False):
     if operation["receipt"].get("host_capacity_migration") is True:
         _assert_host_capacity_migration_quiescent()
     operation["receipt"]["compose_preflight"] = "PASS"
+    if "disk_grant" in operation:
+        # Preparing the ledger and frontend can take minutes after admission.
+        # Recheck before creating either service and persist the new revision.
+        import podman_admission
+        try:
+            binding = current_engine()
+            if binding is None or binding.engine != "podman":
+                raise BuildControlError("Podman reservation lost its engine binding")
+            binding.recheck()
+            podman_admission.recheck(operation)
+            control.write(operation["root"] + "/receipt.json", operation["receipt"])
+        except (RuntimeError, ValueError, OSError) as error:
+            raise BuildControlError(f"Podman service admission refused. {error}") from error
     initialized = operation["receipt"].get("initialized_group_ledger_readmission")
     if initialized is not None:
         if operation["receipt"].get("fresh_group_ledger_admission") is not None:

@@ -122,3 +122,18 @@ class AdmissionTests(unittest.TestCase):
         self.start()
         self.binding.store_sha256 = "d" * 64
         self.assertEqual(disk.pending_for(self.domain, "project-a", self.binding.store_sha256), ([], []))
+
+    def test_service_dispatch_never_creates_before_confirming_latest_grant(self):
+        import docker_volume_dev as dev
+        control = Mock(project="project-a")
+        op = self.start()
+        op.update(root="development/attempts/" + "a" * 32)
+        self.free = 35
+        with patch.object(dev, "current_engine", return_value=self.binding), \
+                patch.object(dev, "compose_capture", return_value=(
+                    b'{"name":"project-a","services":{"backend":{},"frontend":{}}}')) as compose:
+            with self.assertRaisesRegex(dev.BuildControlError, "insufficient-capacity"):
+                dev._start_compose_services(control, op, {})
+            self.assertEqual(compose.call_count, 1)
+            self.assertFalse(op["daemon_pending"])
+            self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
