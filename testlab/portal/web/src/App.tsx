@@ -222,7 +222,6 @@ export function App() {
   const [provisionSlots, setProvisionSlots] = useState<ProvisionSlotRecord[]>([]);
   const [buildInventories, setBuildInventories] = useState<NodeBuildInventorySnapshot[]>([]);
   const buildsRequestSeq = useRef(0);
-  const [cleaningNodeId, setCleaningNodeId] = useState<string | null>(null);
   const [evictingSlotKey, setEvictingSlotKey] = useState<string | null>(null);
   const [resettingHistory, setResettingHistory] = useState(false);
   const [batchQueueing, setBatchQueueing] = useState(false);
@@ -1548,26 +1547,6 @@ export function App() {
     }
   }, [notify, reportProblem]);
 
-  const handleCleanupBuildCache = useCallback(async (nodeId: string) => {
-    setCleaningNodeId(nodeId);
-    try {
-      await testlabApi.triggerBuildCacheCleanup(nodeId, 3);
-      notify(`Zlecono sprzątanie pamięci podręcznej na stacji '${nodeId}' (limit: max 3 zbudowane wersje).`);
-      const seq = ++buildsRequestSeq.current;
-      void testlabApi.listProvisionerBuilds().then((data) => {
-        if (seq !== buildsRequestSeq.current) return;
-        setProvisionSlots([...data.slots]);
-        setBuildInventories([...data.inventories]);
-      }).catch(() => {});
-    } catch (error) {
-      reportProblem(
-        `Nie udało się zlecić sprzątania pamięci podręcznej. ${error instanceof Error ? error.message : ""}`,
-      );
-    } finally {
-      setCleaningNodeId((prev) => (prev === nodeId ? null : prev));
-    }
-  }, [notify, reportProblem]);
-
   const handleResetExecutionHistory = useCallback(async () => {
     setResettingHistory(true);
     try {
@@ -1880,7 +1859,6 @@ export function App() {
         remoteStatus={remoteStatus}
         activeTargetCommitSha={targetRevision.kind === "commit_sha" ? targetRevision.commitSha : null}
         canAdmin={Boolean(authStatus?.is_admin && !readOnly)}
-        cleaningNodeId={cleaningNodeId}
         evictingSlotKey={evictingSlotKey}
         resettingHistory={resettingHistory}
         selectedCheckout={selectedCheckout}
@@ -1892,7 +1870,6 @@ export function App() {
         onSelectEnvironment={setSelectedEnvId}
         onSelectBuiltCommit={handleSelectBuiltCommit}
         onEvictSlot={(slotId, nodeId) => void handleEvictProvisionerSlot(slotId, nodeId)}
-        onCleanupBuildCache={(nodeId) => void handleCleanupBuildCache(nodeId)}
         onResetExecutionHistory={() => void handleResetExecutionHistory()}
         onRefresh={refreshWorkspace}
       />

@@ -22,7 +22,7 @@ import {
   sweepNeverStartedHelpers,
 } from "../../../adapters/fullmag-provisioner/build-inventory.mjs";
 import { RefcountedNetworkRegistry } from "../../../adapters/fullmag-provisioner/network-attachments.mjs";
-import { runConcurrentProvisionerLoops } from "../../../adapters/fullmag-provisioner/server.mjs";
+import { executeCleanupJob, runConcurrentProvisionerLoops } from "../../../adapters/fullmag-provisioner/server.mjs";
 import { SlotPoolManager } from "../../../adapters/fullmag-provisioner/slot-pool.mjs";
 
 const STORAGE_CTX = {
@@ -381,7 +381,24 @@ describe("Provisioner build-inventory scanner and safe post-build cleanup", () =
     }
   });
 
-  it("handles manual evict_slot and cleanup_build_cache jobs on the provisioner cleanup lane end-to-end", async () => {
+  it("rejects manual cleanup jobs received from an older portal without reporting success", async () => {
+    const completions: Array<{ status: string; error_code?: string }> = [];
+    await executeCleanupJob(
+      { job_id: "old-request", payload: { mode: "cleanup", action: "cleanup_build_cache", max_built_versions: 3 } },
+      {
+        claimedBy: "old-portal",
+        portalRequest: async (target: string, value: { status: string; error_code?: string }) => {
+          if (target.endsWith("/complete")) completions.push(value);
+        },
+        runBuildCacheCleanup: async () => (await runPostBuildCleanup({ trigger: "manual" })).report,
+      },
+    );
+    assert.equal(completions.length, 1);
+    assert.equal(completions[0]?.status, "failed");
+    assert.equal(completions[0]?.error_code, "CLEANUP_BLOCKED");
+  });
+
+  it("handles manual evict_slot but never offers queued cleanup_build_cache jobs to an older client", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-prov-cleanup-lane-"));
     const store = new TestLabStore({ dbPath: ":memory:", artifactsDir: dir });
     const server = createPortalServer({ store, provisionerToken: "prov-tok" });
@@ -491,7 +508,7 @@ describe("Provisioner build-inventory scanner and safe post-build cleanup", () =
         const j1 = store.getProvisionJob(evictJob.job_id);
         const j2 = store.getProvisionJob(cleanupJob.job_id);
         const j3 = store.getProvisionJob(blockedEvictJob.job_id);
-        if (j1?.status === "completed" && j2?.status === "failed" && j3?.status === "failed") break;
+        if (j1?.status === "completed" && j2?.status === "cancelled" && j3?.status === "failed") break;
         await new Promise((r) => setTimeout(r, 40));
       }
 
@@ -499,7 +516,9 @@ describe("Provisioner build-inventory scanner and safe post-build cleanup", () =
       assert.equal(store.getProvisionJob(blockedEvictJob.job_id)?.status, "failed");
       assert.match(store.getProvisionJob(blockedEvictJob.job_id)?.error_detail ?? "", /dirty worktree/);
       assert.deepEqual(evictedSlots.sort(), ["valid-slot-1", "valid-slot-2"]);
-      assert.equal(store.getProvisionJob(cleanupJob.job_id)?.status, "failed");
+      assert.equal(store.getProvisionJob(cleanupJob.job_id)?.status, "cancelled");
+      assert.equal(store.getProvisionJob(cleanupJob.job_id)?.attempt_count, 0);
+      assert.equal(store.getProvisionJob(cleanupJob.job_id)?.error_code, "CLEANUP_BLOCKED");
     } finally {
       ac.abort();
       await loopPromise.catch(() => {});
