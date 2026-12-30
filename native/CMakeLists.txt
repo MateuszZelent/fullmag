@@ -81,6 +81,6 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_SOURCE_SNAPSHOT_SHA256 AND
             "-DFULLMAG_FDM_ROOT:PATH=${FULLMAG_BACKENDS_ROOT}/fdm"
             "-DFULLMAG_FEM_SOURCE_SNAPSHOT_SHA256:STRING=${FULLMAG_FEM_SOURCE_SNAPSHOT_SHA256}"
         COMMAND "${CMAKE_COMMAND}" --build "${cpu_mpi_root}"
-            --target cpu_mpi_runtime_contract fem_mpi_exchange_contract
+            --target cpu_mpi_runtime_contract fem_mpi_exchange_contract fdm_mpi_exchange_contract
         USES_TERMINAL VERBATIM)
 endif()

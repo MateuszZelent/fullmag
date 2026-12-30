@@ -41,6 +41,16 @@ class CpuMpiGateTests(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn("exchange only", result.stdout)
 
+    def test_managed_probe_builds_every_early_executable(self):
+        root = Path(__file__).resolve().parents[1]
+        target = (root / "native/CMakeLists.txt").read_text().split(
+            "add_custom_target(cpu_mpi_dev_contract", 1)[1].split("USES_TERMINAL", 1)[0]
+        built = set(target.split("--target", 1)[1].split())
+        for executable in ("cpu_mpi_runtime_contract", "fem_mpi_exchange_contract",
+                           "fdm_mpi_exchange_contract"):
+            with self.subTest(executable=executable):
+                self.assertIn(executable, built)
+
     def test_requires_exact_cases_and_rejects_skipped_results(self):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / "results.xml"
