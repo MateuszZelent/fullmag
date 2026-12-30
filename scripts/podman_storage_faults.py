@@ -25,22 +25,82 @@ def require(condition, detail):
 def trace(action, point):
     calls = []
 
-    def interceptor(name):
-        real = getattr(os, name)
+    def interceptor(module, name):
+        real = getattr(module, name)
 
         def run(*args, **kwargs):
+            count = len(calls)
+            existing = module is Path and name == "mkdir" and args[0].exists()
             result = real(*args, **kwargs)
-            calls.append(name)
-            if point and len(calls) == point[0]:
-                os._exit(INJECTED if name == point[1] else 75)
+            # Some Python versions cache os calls inside pathlib. On newer
+            # versions the os wrapper has already recorded the same boundary.
+            if not existing and len(calls) == count:
+                calls.append(name)
+                if point and len(calls) == point[0]:
+                    os._exit(INJECTED if name == point[1] else 75)
             return result
         return run
 
     with contextlib.ExitStack() as stack:
-        for name in ("rename", "replace", "fsync", "unlink", "rmdir", "link"):
-            stack.enter_context(patch.object(os, name, interceptor(name)))
+        for module, methods in ((os, ("rename", "replace", "fsync", "unlink", "rmdir", "link", "mkdir")),
+                                (Path, ("mkdir", "rename", "replace", "unlink", "rmdir"))):
+            for name in methods:
+                stack.enter_context(patch.object(module, name, interceptor(module, name)))
         action()
     return calls
+
+
+def publication(root):
+    store = shared.Store(root)
+    manifest = payload(root / "group")
+    second = root / "group/lib/kernel"
+    second.parent.mkdir()
+    second.write_bytes(b"binary")
+    second.chmod(0o755)
+    manifest["artifacts"].append(dict(manifest["artifacts"][0], path="lib/kernel"))
+
+    def operation():
+        with store.claim({"source": "unique"}) as entry:
+            if entry.read() is None:
+                entry.publish(root / "group", manifest)
+
+    def check():
+        for _ in range(2):
+            operation()
+            with store.claim({"source": "unique"}) as entry:
+                require(entry.read()["receipt"] == manifest, "publisher receipt changed")
+                for row in manifest["artifacts"]:
+                    source = root / "group" / row["path"]
+                    require(source.samefile(entry.path / row["path"]), "publisher inode changed")
+            require(not any((root / "staging").iterdir()), "publisher leaked staging")
+        require(len(store.collect(max_entries=0, bounded=True)["evicted"]) == 1, "GC blocked after replay")
+        require(second.read_bytes() == b"binary", "published group damaged")
+    return operation, check
+
+
+def close(root):
+    import backend_group_retirement as retirement
+    from test_backend_group_retirement import GroupRetirementTests
+    store, archive, group, key = GroupRetirementTests().fixture(root)
+    neighbor = store / "groups" / ("b" * 64)
+    neighbor.mkdir()
+    link = neighbor / "current"
+    os.link(group / "payload", link)
+    inode = link.stat().st_ino
+    plan = "f" * 64
+
+    def operation():
+        return retirement.retire(store, [key], "packages", archive, plan_sha256=plan)
+
+    def check():
+        require(operation()["state"] == "succeeded", "retirement did not finish")
+        evidence = archive / (key + ".json")
+        before = evidence.read_bytes()
+        require(operation()["groups"][0]["state"] == "absent", "retirement replay was not idempotent")
+        require(not group.exists() and list(archive.iterdir()) == [evidence], "retirement leaked staging")
+        require(evidence.read_bytes() == before and plan.encode() in before, "retirement evidence changed")
+        require(link.stat().st_ino == inode and link.read_bytes() == b"disposable build", "neighbor changed")
+    return operation, check
 
 
 def eviction(root):
@@ -97,7 +157,7 @@ def rotation(root):
 
     def check():
         for _ in range(2):
-            bd._recover_pending_package_rotation(pkg, ctrl, build)
+            require(bd._recover_package_start(pkg, build) == ctrl, "preflight changed")
             result = bd._validated_package(pkg, "replay", exclude_development_control=True)
             require(result[1] in (old, ready), "unexpected package")
             if result[1] == ready:
@@ -132,7 +192,7 @@ def probe(scratch, factory, point=None):
 def run_matrix(scratch):
     os.nice(19)
     report = {}
-    for factory in (rotation, eviction, retention):
+    for factory in (close, publication, rotation, eviction, retention):
         steps = probe(scratch, factory)
         require(steps, "no instrumented calls")
         errors = []

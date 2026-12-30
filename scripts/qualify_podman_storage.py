@@ -56,7 +56,7 @@ def document(name, nonce, index, image):
         "network_mode": "pasta", "healthcheck": {"disable": True},
         "read_only": True, "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"],
         "pids_limit": 96, "mem_limit": "1024m", "cpus": 1.0,
-        "labels": {OWNER: nonce}, "ports": ["127.0.0.1::8111"],
+        "labels": {OWNER: nonce, "org.fullmag.compose.project": name}, "ports": ["127.0.0.1::8111"],
         "environment": {"PROBE_NONCE": nonce, "PROBE_INDEX": str(index), "TMPDIR": "/scratch",
                         "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "/qa/scripts:/qa/docker/all-in-one",
                         "HOME": "/scratch", "NVIDIA_VISIBLE_DEVICES": "void"},
@@ -96,6 +96,7 @@ class Fixture:
         row = self.inspect("container", item["id"])
         require(row["Id"] == item["id"] and row["Config"]["Labels"][OWNER] == self.nonce
                 and row["Config"]["Labels"]["com.docker.compose.project"] == item["name"]
+                and row["Config"]["Labels"]["org.fullmag.compose.project"] == item["name"]
                 and row["Image"].removeprefix("sha256:") == item["image"].removeprefix("sha256:")
                 and row["State"]["Running"] is running and row["State"]["StartedAt"] == item["start"],
                 "probe identity changed")
