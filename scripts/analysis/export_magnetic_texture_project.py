@@ -204,6 +204,10 @@ def portable_scene(scene: dict) -> dict:
     """Copy authoring data only and remove machine-specific output locations."""
     result = json.loads(json.dumps(scene, allow_nan=False))
     result.pop("scene_revision", None)
+    # SceneResource always exposes analysis. SceneDocument omits the
+    # empty state when serializing an editable project (ADR 0054).
+    if result.get("analysis") in ({}, {"postprocessing_definitions": []}):
+        del result["analysis"]
     if result.get("version") != "scene.v2" or not isinstance(result.get("study"), dict):
         raise ValueError("Current scene is not an editable scene.v2 document")
     assets = result.get("magnetization_assets") or []

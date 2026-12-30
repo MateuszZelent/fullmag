@@ -81,6 +81,17 @@ class CanonicalSourceTests(unittest.TestCase):
         scene = MODULE.portable_scene(SCENE)
         self.assertNotIn("temp_dir", scene["study"]["output_storage"])
 
+    def test_only_empty_analysis_matches_the_scene_document_default(self):
+        # SceneResource serializes the default which SceneDocument omits.
+        original = MODULE.portable_scene(SCENE)
+        for analysis in ({}, {"postprocessing_definitions": []}):
+            with self.subTest(analysis=analysis):
+                self.assertEqual(MODULE.portable_scene({**SCENE, "analysis": analysis}), original)
+        for analysis in ({"postprocessing_definitions": [{"definition_id": "track-1"}]},
+                         {"other": []}, {"postprocessing_definitions": None}):
+            with self.subTest(analysis=analysis):
+                self.assertEqual(MODULE.portable_scene({**SCENE, "analysis": analysis})["analysis"], analysis)
+
     def test_stage_wait_cannot_replace_workspace_intent(self):
         source = b'study.storage(output_dir="magnetic_textures.zarr")\nstudy.stages.wait_for_solve(True)\n'
         with self.assertRaises(ValueError):
