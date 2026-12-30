@@ -90,6 +90,73 @@ class SharedStoreTests(unittest.TestCase):
             self.assertEqual((restored / "bin/worker").read_bytes(), b"binary")
             self.assertEqual((candidate / "bin/worker").stat().st_nlink, 2)
 
+    def test_managed_eviction_preserves_exact_lookup_without_copy_or_group_access(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            a, b = {"source": "a"}, {"source": "b"}
+            for identity in (a, b):
+                group = root / identity["source"]
+                with store.claim(identity) as entry:
+                    receipt = payload(group)
+                    receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                                 "inputs": identity, "reuse": "publisher"}
+                    entry.publish(group, receipt)
+            original = root / "a/bin/worker"
+            links = original.stat().st_nlink
+            result = store.collect(max_entries=1, bounded=True)
+            self.assertEqual(result["indexed"], [shared.key_for(a)])
+            self.assertEqual(original.stat().st_nlink, links)
+            self.assertFalse((root / "artifacts" / shared.key_for(a)).exists())
+            with store.claim(a) as entry:
+                self.assertIsNone(entry.read())
+                restored = root / "new"
+                restored.mkdir()
+                entry.restore(restored, entry.lookup_exact())
+                self.assertTrue(original.samefile(restored / "bin/worker"))
+                with self.assertRaises(shared.StoreBusy):
+                    store.collect(bounded=True)
+            original.unlink()
+            self.assertFalse(store.collect(bounded=True)["released_references"])
+            (restored / "bin/worker").unlink()
+            self.assertEqual(store.collect(bounded=True)["released_references"], [shared.key_for(a)])
+            with store.claim(a) as entry:
+                self.assertIsNone(entry.lookup_exact())
+
+    def test_bounded_gc_prefers_unlinked_payload_and_hashes_only_evictions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            for name in ("pinned", "free"):
+                with store.claim({"source": name}) as entry:
+                    entry.publish(root / name, payload(root / name))
+            (root / "free/bin/worker").unlink()
+            with patch.object(shared, "_verify", wraps=shared._verify) as verify:
+                store.collect(bounded=True)
+                verify.assert_not_called()
+                result = store.collect(max_entries=1, bounded=True)
+                self.assertEqual(result["evicted"], [entry.key])
+                self.assertEqual(verify.call_count, 1)
+            self.assertEqual((root / "pinned/bin/worker").stat().st_nlink, 2)
+
+    def test_bounded_gc_defers_more_than_one_batch_and_checks_inventory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            for i in range(3):
+                with store.claim({"source": str(i)}) as entry:
+                    entry.publish(root / str(i), payload(root / str(i)))
+            result = store.collect(max_entries=0, bounded=True)
+            self.assertEqual(result["state"], "deferred-busy")
+            self.assertEqual(len(result["evicted"]), 2)
+            result = store.collect(max_entries=0, bounded=True)
+            self.assertEqual(len(result["evicted"]), 1)
+            with store.claim({"source": "x"}) as entry:
+                entry.publish(root / "final", payload(root / "final"))
+                (entry.path / "foreign").touch()
+            with self.assertRaises(shared.StoreError):
+                store.collect(bounded=True)
+
     def test_gc_refuses_active_publishers_without_deleting(self):
         with tempfile.TemporaryDirectory() as temporary:
             store = shared.Store(temporary)

@@ -6083,7 +6083,7 @@ def _prepare_with_shared_package(
         alias = store.private_alias(PACKAGE_ROOT, output, os.environ.get("FULLMAG_SHARED_BACKEND_GROUP", ""))
         _log_phase("shared-package", "waiting", key=shared.key_for(identity))
         with store.claim(identity) as entry:
-            cached = entry.read()
+            cached = entry.lookup_exact()
             if cached is not None:
                 producer = cached["receipt"]
                 if (not _package_matches_fresh_live_manifest(producer, Path(args.manifest), toolchain, BACKEND_CARGO_PROFILE,
@@ -7282,7 +7282,7 @@ def _maintain_packages(args) -> int:
                 _fail("shared package maintenance requires the fixed managed volume")
             try:
                 shared_result = shared.Store(Path(configured)).collect(
-                    max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes)
+                    max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes, bounded=True)
             except shared.StoreBusy as error:
                 shared_result = {"state": "deferred-busy", "reason": str(error)}
             except shared.StoreError as error:

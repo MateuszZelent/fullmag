@@ -215,7 +215,7 @@ def recover_ready(b, output, control_root, build_root):
                 import backend_package_aliases
                 backend_package_aliases.transact(b, output, build_root, candidate, receipt, recover=True)
                 b._assert_direct_candidate_inventory(candidate, records, include_receipt=True)
-                cached = entry.read()
+                cached = entry.lookup_exact()
                 if cached is None:
                     # GC may have evicted this key since the interrupted start.
                     # Re-publish the validated ready payload before retiring it.

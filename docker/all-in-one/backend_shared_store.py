@@ -187,6 +187,35 @@ def _seal_artifact(path, record):
 # filesystem call cannot be preempted safely. Never start a partial eviction
 # just because a metadata comparison exceeded its admission budget.
 GC_RECHECK_SECONDS = 2.0
+GC_BATCH = 2
+MAX_REFERENCES = 16
+MAX_REFERENCE_BYTES = 64 * 1024**3
+
+
+def _index(root):
+    return root / "maintenance-v1" / "references"
+
+
+def _publisher(manifest):
+    return manifest["receipt"].get("shared_package") == {
+        "schema": SCHEMA, "key": manifest["key"], "inputs": manifest["inputs"], "reuse": "publisher"}
+
+
+def _allocation(path, manifest, stamp):
+    """External link counts are a scheduling hint, never permission to remove."""
+    inodes = {}
+    logical = 0
+    for row in manifest["receipt"]["artifacts"]:
+        target = path / _relative(row["path"])
+        info = stamp.get(target)
+        if info is None:
+            raise StoreBusy("artifact inventory changed before planning")
+        logical += info[6]
+        count, _, _ = inodes.get(info[:2], (0, 0, 0))
+        inodes[info[:2]] = (count + 1, info[5], info[9])
+    pinned = all(links > count for count, links, _ in inodes.values())
+    free = sum(blocks * 512 for count, links, blocks in inodes.values() if count == links)
+    return logical, pinned, free
 
 
 def _gc_stamp(root, *, deadline=None):
@@ -202,12 +231,14 @@ def _gc_stamp(root, *, deadline=None):
         if deadline is not None and time.monotonic() >= deadline:
             raise StoreBusy("shared package metadata recheck exceeded its budget")
         stamp[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
-                       info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                       info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_blocks)
 
     lock = root / ".gc.lock"
     record(lock, safe_path(lock))
     record(root / "staging", safe_path(root / "staging", directory=True))
     pending = [root / "artifacts"]
+    if _index(root).exists() or _index(root).is_symlink():
+        pending.append(_index(root))
     while pending:
         directory = pending.pop()
         record(directory, safe_path(directory, directory=True))
@@ -253,32 +284,74 @@ class Store:
             raise StoreError("package and shared-volume aliases differ")
         return target
 
-    def collect(self, *, max_entries=8, max_bytes=64 * 1024**3):
+    def collect(self, *, max_entries=8, max_bytes=64 * 1024**3, bounded=False):
         if max_entries < 0 or max_bytes < 0:
             raise StoreError("cache limits must be nonnegative")
         lock = self.root / ".gc.lock"
-        # Preserve early deferral for an already active build. Each section
-        # opens a fresh descriptor on the same legacy lock, never an upgrade.
+        index = _index(self.root)
         with locked(lock, timeout=0):
-            pass
+            if bounded:
+                for path in (index.parent, index):
+                    mkdir(path)
         with locked(lock, exclusive=False, timeout=0):
             before = _gc_stamp(self.root)
             entries = []
-            for path in (self.root / "artifacts").iterdir():
-                if HEX.fullmatch(path.name) is None:
-                    raise StoreError("unknown shared package entry; retained")
-                manifest = Entry(self, path.name).read()
-                if manifest is None:
-                    raise StoreBusy("shared package disappeared during verification")
-                entries.append((path.stat().st_mtime_ns, path, sum(r["size"] for r in manifest["receipt"]["artifacts"])))
-            total = sum(item[2] for item in entries)
-            entries.sort(key=lambda item: (item[0], item[1].name))
+            releases = []
+            reference_bytes = 0
+            reference_count = 0
+            sources = [self.root / "artifacts"]
+            if bounded:
+                sources.append(index)
+            for source in sources:
+                for path in sorted(source.iterdir()):
+                    item = Entry(self, path.name)
+                    item.path = path
+                    manifest = item.read(verify=False) if bounded else item.read()
+                    if manifest is None:
+                        raise StoreBusy("shared package disappeared during verification")
+                    size, pinned, free = _allocation(path, manifest, before)
+                    if source == index:
+                        if not _publisher(manifest):
+                            raise StoreError("unrecognized package reference")
+                        # Legacy publishers can refill artifacts without consulting this index.
+                        if not pinned or (self.root / "artifacts" / path.name).exists():
+                            releases.append(item)
+                        reference_count += 1
+                        reference_bytes += size
+                    else:
+                        entries.append((free == 0, before[path][7], path.name, item, size,
+                                        pinned and _publisher(manifest)))
+            total = sum(row[4] for row in entries)
+            entries.sort(key=lambda row: row[:3])
             evictions = []
-            for index, (_, path, size) in enumerate(entries):
-                if len(entries) - index <= max_entries and total <= max_bytes:
+            indexed = []
+            pending = False
+            if bounded:
+                pending = len(releases) > GC_BATCH
+                releases = releases[:GC_BATCH]
+                for item in releases:
+                    if item.read() is None:
+                        raise StoreBusy("package reference disappeared")
+            for n, (_, _, key, item, size, pinned) in enumerate(entries):
+                if len(entries) - n <= max_entries and total <= max_bytes:
                     break
-                retired = self.root / "staging" / ("evicted-" + path.name + "-" + uuid.uuid4().hex)
-                evictions.append((path, retired))
+                if bounded and len(releases) + len(evictions) >= GC_BATCH:
+                    pending = True
+                    break
+                if bounded and item.read() is None:
+                    raise StoreBusy("package disappeared before eviction")
+                # Keep the original sealed directory only while every inode is
+                # already shared. No new links, copies or access to group roots.
+                if (bounded and pinned and reference_count < MAX_REFERENCES
+                        and reference_bytes + size <= MAX_REFERENCE_BYTES
+                        and not (index / key).exists()):
+                    retired = index / key
+                    indexed.append(key)
+                    reference_count += 1
+                    reference_bytes += size
+                else:
+                    retired = self.root / "staging" / ("evicted-" + key + "-" + uuid.uuid4().hex)
+                evictions.append((item.path, retired))
                 total -= size
 
         # A publisher may have appeared while SHA-256 verification was in
@@ -294,18 +367,24 @@ class Store:
             # A ready candidate may be a hardlink to the cache payload.
             # Legacy publishers compare ctime during recovery, so keep EX
             # through the final unlink, not just the namespace detach.
-            for path, retired in evictions:
+            detached = [(item.path, self.root / "staging" / ("evicted-" + item.key + "-" + uuid.uuid4().hex))
+                        for item in releases]
+            for path, retired in detached + evictions:
                 os.rename(path, retired)
                 fsync_dir(path.parent)
                 fsync_dir(retired.parent)
                 info = safe_path(retired, directory=True)
                 if (info.st_dev, info.st_ino) != before[path][:2]:
                     raise StoreError("retired package identity changed; retained")
+                if retired.parent == index:
+                    continue
                 shutil.rmtree(retired)
                 fsync_dir(retired.parent)
             retained = sorted(path.name for path in (self.root / "staging").iterdir())
         return {"schema": SCHEMA, "evicted": [path.name for path, _ in evictions],
-                "cache_logical_bytes": total, "staging_retained": retained}
+                "cache_logical_bytes": total, "staging_retained": retained,
+                "indexed": indexed, "released_references": [item.key for item in releases],
+                **({"state": "deferred-busy", "reason": "verification batch exhausted"} if pending else {})}
 
 
 class Entry:
@@ -315,7 +394,22 @@ class Entry:
         self.store, self.key, self.identity = store, key, identity
         self.path = store.root / "artifacts" / key
 
-    def read(self):
+    def lookup_exact(self):
+        """Use only under claim(). The old GC fence also protects index reads."""
+        manifest = self.read()
+        if manifest is not None:
+            return manifest
+        reference = Entry(self.store, self.key, self.identity)
+        reference.path = _index(self.store.root) / self.key
+        manifest = reference.read()
+        if manifest is None:
+            return None
+        if not _publisher(manifest):
+            raise StoreError("missing exact publisher evidence")
+        self.path = reference.path
+        return manifest
+
+    def read(self, *, verify=True):
         if not self.path.exists() and not self.path.is_symlink():
             return None
         safe_path(self.path, directory=True)
@@ -340,7 +434,14 @@ class Entry:
             if str(relative) in expected:
                 raise StoreError("duplicate shared artifact")
             expected.add(str(relative))
-            _verify(self.path / relative, record, sealed=True)
+            if verify:
+                _verify(self.path / relative, record, sealed=True)
+            else:
+                info = safe_path(self.path / relative)
+                if (record.get("mode") not in {"100644", "100755"}
+                        or record.get("size") != info.st_size or stat.S_IMODE(info.st_mode) != _sealed_mode(record)
+                        or not HEX.fullmatch(str(record.get("sha256")))):
+                    raise StoreError("unexpected shared payload metadata")
         actual = set()
         expected_dirs = {str(p) for name in expected for p in PurePosixPath(name).parents if str(p) != "."}
         actual_dirs = set()
