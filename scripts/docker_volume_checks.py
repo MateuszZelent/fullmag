@@ -48,6 +48,7 @@ STORAGE_CHECKS = {
         'test_docker_storage_writers', 'test_backend_compiler_cache',
         'test_docker_frontend_cache_named_volume',
         'test_docker_nf_common_volume', 'test_docker_boris_host_admission',
+        'test_docker_script_output_permissions', 'test_docker_script_output_mounts', 'test_linux_native_host',
         'test_docker_volume_checks',
     ),
 }

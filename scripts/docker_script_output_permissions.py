@@ -182,12 +182,12 @@ def _default_sufficient(entries, *, operator_uid: int, runtime_uid: int) -> bool
 
 
 def _foreign_directory_already_admitted(owner_uid: int, operator_uid: int,
-                                        access_entries, default_entries) -> bool:
+                                        access_entries, default_entries, *, runtime_uid: int = RUNTIME_UID) -> bool:
     if owner_uid == operator_uid:
         return True
-    return (_access_sufficient(access_entries, owner_uid=owner_uid, runtime_uid=RUNTIME_UID)
+    return (_access_sufficient(access_entries, owner_uid=owner_uid, runtime_uid=runtime_uid)
             and _default_sufficient(default_entries, operator_uid=operator_uid,
-                                    runtime_uid=RUNTIME_UID))
+                                    runtime_uid=runtime_uid))
 
 
 def _open_absolute_directory(path: Path) -> int:
@@ -305,15 +305,17 @@ def _write_acl(descriptor: int, name: str, value: bytes | None):
         os.setxattr(descriptor, name, value)
 
 
-def prepare_output_tree(path, *, max_directories: int = MAX_OUTPUT_DIRECTORIES,
+def prepare_output_tree(path, *, runtime_uid: int = RUNTIME_UID, max_directories: int = MAX_OUTPUT_DIRECTORIES,
                         max_entries: int = MAX_OUTPUT_ENTRIES) -> int:
-    """Admit UID 65532 beneath one explicitly opted-in directory, preserving ownership.
+    """Admit the host mapping of UID 65532 beneath one explicitly opted-in directory, preserving ownership.
 
     Existing regular files are never opened or changed. Existing ACLs are
     normalized before mask widening so every prior group-class principal keeps
     its effective rights. New default ACLs give only the operator and runtime
     access to newly created output entries.
     """
+    if type(runtime_uid) is not int or not 0 < runtime_uid < _ACL_UNDEFINED_ID:
+        raise ScriptOutputPermissionError("invalid script-output runtime UID")
     root = Path(path)
     if not root.is_absolute() or ".." in root.parts:
         raise ScriptOutputPermissionError("selected script-output directory must be absolute and traversal-free")
@@ -356,7 +358,7 @@ def prepare_output_tree(path, *, max_directories: int = MAX_OUTPUT_DIRECTORIES,
 
             if metadata.st_uid != operator_uid:
                 if _foreign_directory_already_admitted(
-                    metadata.st_uid, operator_uid, access_entries, default_entries
+                    metadata.st_uid, operator_uid, access_entries, default_entries, runtime_uid=runtime_uid
                 ):
                     plans.append((index, access_raw, access_raw, default_raw, default_raw))
                     continue
@@ -365,11 +367,11 @@ def prepare_output_tree(path, *, max_directories: int = MAX_OUTPUT_DIRECTORIES,
                 )
 
             access_new = _augment_acl(
-                access_raw, operator_uid=operator_uid, runtime_uid=RUNTIME_UID,
+                access_raw, operator_uid=operator_uid, runtime_uid=runtime_uid,
                 mode=stat.S_IMODE(metadata.st_mode), default=False,
             )
             default_new = _augment_acl(
-                default_raw, operator_uid=operator_uid, runtime_uid=RUNTIME_UID,
+                default_raw, operator_uid=operator_uid, runtime_uid=runtime_uid,
                 mode=stat.S_IMODE(metadata.st_mode), default=True,
             )
             plans.append((index, access_raw, access_new, default_raw, default_new))

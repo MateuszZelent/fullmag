@@ -36,11 +36,20 @@ class LinuxNativeHostTests(unittest.TestCase):
                 patch.object(host, "podman_argv", return_value=["podman", "info"]), \
                 patch("docker_build_control.bounded_capture") as capture:
             capture.return_value = subprocess.CompletedProcess([], 0, json.dumps(info).encode(), b"")
-            self.assertEqual(host._runtime_host_uid(), 165531)
+            self.assertEqual(host.resolve_runtime_host_uid(), 165531)
+            for broken in ({"size": True}, {"container_id": 1.0}, {"host_id": -10},
+                           {"host_id": 1000}, {"size": 0xffffffff}):
+                with self.subTest(broken=broken):
+                    saved = mappings[1]
+                    mappings[1] = dict(saved, **broken)
+                    capture.return_value = subprocess.CompletedProcess([], 0, json.dumps(info).encode(), b"")
+                    with self.assertRaises(ValueError):
+                        host.resolve_runtime_host_uid()
+                    mappings[1] = saved
             mappings.pop()
             capture.return_value = subprocess.CompletedProcess([], 0, json.dumps(info).encode(), b"")
             with self.assertRaisesRegex(ValueError, "does not uniquely map"):
-                host._runtime_host_uid()
+                host.resolve_runtime_host_uid()
 
     def test_real_publication_lock_sqlite_and_bound_certificate_handoff(self):
         with tempfile.TemporaryDirectory() as directory:

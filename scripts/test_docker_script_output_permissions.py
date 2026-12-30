@@ -182,6 +182,21 @@ class ScriptOutputPermissionTests(unittest.TestCase):
                          file_before)
         self.assertEqual(outside_before, (outside.stat().st_mode, os.listxattr(outside)))
 
+    def test_rootless_output_uses_only_the_mapped_uid_for_access_and_inheritance(self):
+        for bad in (False, 0, -1, 0xffffffff, "60001"):
+            with self.assertRaises(permissions.ScriptOutputPermissionError):
+                permissions.prepare_output_tree(self.output, runtime_uid=bad)
+        permissions.prepare_output_tree(self.output, runtime_uid=60001)
+        for directory in (self.output, self.nested):
+            for name in ("system.posix_acl_access", "system.posix_acl_default"):
+                values = entries(directory, name)
+                self.assertEqual(permissions_for(values, USER, 60001), 7)
+                self.assertNotIn((USER, 7, permissions.RUNTIME_UID), values)
+        args = (60001, os.getuid(), entries(self.output, "system.posix_acl_access"),
+                entries(self.output, "system.posix_acl_default"))
+        self.assertTrue(permissions._foreign_directory_already_admitted(*args, runtime_uid=60001))
+        self.assertFalse(permissions._foreign_directory_already_admitted(*args, runtime_uid=65532))
+
     def test_existing_acl_mask_is_widened_without_widening_other_effective_rights(self):
         prior_uid = os.getuid() + 12001
         prior_access = acl([
@@ -389,9 +404,13 @@ class ScriptOutputPermissionHookTests(unittest.TestCase):
              "target": "/opt/fullmag/script-output", "read_only": False},
         ]}}}
         with patch.object(docker_volume_dev.storage, "filesystem_type", return_value="ext4"), \
+             patch("linux_native_host.resolve_runtime_host_uid", return_value=165531) as resolve, \
              patch("docker_script_output_permissions.prepare_output_tree", return_value=2) as prepare:
             self.assertEqual(docker_volume_dev._prepare_script_output_permissions(document), 2)
-        prepare.assert_called_once_with(self.output)
+            resolve.side_effect = ValueError("unverified mapping")
+            with self.assertRaisesRegex(docker_volume_dev.BuildControlError, "unverified mapping"):
+                docker_volume_dev._prepare_script_output_permissions(document)
+        prepare.assert_called_once_with(self.output, runtime_uid=165531)
 
     def test_windows_host_does_not_call_linux_acl_helper(self):
         import docker_volume_dev

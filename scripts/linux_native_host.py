@@ -112,7 +112,8 @@ def write_bound_evidence(path, value, maximum=1024 * 1024):
             raise
 
 
-def _runtime_host_uid():
+def resolve_runtime_host_uid():
+    """Translate the container UID for the selected engine before changing host ACLs."""
     if container_engine() != "podman":
         return RUNTIME_UID
 
@@ -126,6 +127,17 @@ def _runtime_host_uid():
         if host["security"]["rootless"] is not True:
             raise ValueError("Podman DEV requires a rootless engine")
         mappings = host["idMappings"]["uidmap"]
+        if not isinstance(mappings, list) or len(mappings) > 340:
+            raise ValueError("Invalid rootless Podman UID map")
+        for entry in mappings:
+            if (not all(type(entry[key]) is int and 0 <= entry[key] < 0xffffffff
+                        for key in ("container_id", "host_id", "size"))
+                    or not entry["size"] or max(entry["host_id"], entry["container_id"]) + entry["size"] > 0xffffffff):
+                raise ValueError("Invalid rootless Podman UID range")
+        for field in ("container_id", "host_id"):
+            ordered = sorted(mappings, key=lambda row: row[field])
+            if any(row[field] + row["size"] > following[field] for row, following in zip(ordered, ordered[1:])):
+                raise ValueError("Overlapping rootless Podman UID ranges")
         matches = [
             entry["host_id"] + RUNTIME_UID - entry["container_id"] for entry in mappings
             if entry["container_id"] <= RUNTIME_UID < entry["container_id"] + entry["size"]
@@ -161,7 +173,7 @@ def admit_runtime_uid(path):
     path = storage.absolute(path, "Linux runtime data")
     descriptor = _open_nofollow(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        _admit_runtime_uid_descriptor(descriptor, _runtime_host_uid())
+        _admit_runtime_uid_descriptor(descriptor, resolve_runtime_host_uid())
     finally:
         os.close(descriptor)
 
@@ -174,7 +186,7 @@ def prepare_runtime_directories(state):
     to initialize its store. Existing trees require recovery, never ACL repair.
     """
     state = storage.absolute(state, "new Linux runtime state")
-    runtime_host_uid = _runtime_host_uid()
+    runtime_host_uid = resolve_runtime_host_uid()
     descriptors = {"": _open_nofollow(state, os.O_RDONLY | os.O_DIRECTORY)}
     try:
         root = descriptors[""]
