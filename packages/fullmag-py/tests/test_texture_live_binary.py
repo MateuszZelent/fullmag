@@ -69,6 +69,42 @@ def test_binary_matches_legacy_physical_source(tmp_path, kind):
     assert _live_array_sha256(values) == array_sha256(values)
 
 
+@pytest.mark.parametrize("full", [True, False])
+def test_compact_mask_matches_explicit_fdm_membership_and_identity(tmp_path, full):
+    snapshot = fdm()
+    del snapshot["object_is_full_grid"]
+    snapshot["grid"]["nx"] = 7
+    snapshot["grid"]["ny"] = 5
+    values = np.tile([0.0, 0.0, 1.0], (35, 1))
+    mask = np.ones(35, dtype=bool)
+    if not full:
+        mask[[0, 9, 18, 30]] = False
+    data = np.packbits(mask, bitorder="little").tobytes()
+    compact = {"encoding": "lsb0_hex_v1", "cell_count": 35, "bytes_hex": data.hex(),
+               "sha256": hashlib.sha256(data).hexdigest()}
+    descriptor = write_wire(tmp_path, values)
+
+    def decode(**extra):
+        return _decode_live_magnetization(tmp_path, {
+            "snapshot": {**snapshot, **extra}, "magnetization_binary": descriptor,
+        })
+
+    live = open_texture_source(decode(active_mask_lsb0=compact))
+    legacy = open_texture_source(decode(active_mask=mask.tolist()))
+    assert live.source == legacy.source
+    assert live.support.space_fingerprint() == legacy.support.space_fingerprint()
+    assert next(iter(live)).frame_id == next(iter(legacy)).frame_id
+    np.testing.assert_array_equal(live.support.active_mask, mask.reshape((5, 7)))
+    with pytest.raises(ValueError, match="Ambiguous"):
+        decode(active_mask_lsb0=compact, active_mask=mask.tolist())
+    with pytest.raises(ValueError, match="Ambiguous"):
+        decode(active_mask_lsb0=compact, object_is_full_grid=True)
+    for bad in (dict(compact, sha256="0" * 64), dict(compact, cell_count=34),
+                dict(compact, bytes_hex="  " + data[1:].hex(), sha256=hashlib.sha256(data[1:]).hexdigest())):
+        with pytest.raises(ValueError, match="mask"):
+            decode(active_mask_lsb0=bad)
+
+
 def test_wire_rejects_bad_headers_corruption_and_ambiguous_sources(tmp_path):
     snapshot = fdm()
     values = np.tile([0.0, 0.0, 1.0], (64, 1))

@@ -229,7 +229,13 @@ pub(crate) fn resolve_texture_input_from_parts(
         );
         result.insert("origin_m".into(), json!(certificate.origin_m));
         result.insert("cell_size_m".into(), json!(certificate.cell_m));
-        result.insert("active_mask".into(), json!(selected));
+        if include_magnetization {
+            result.insert("active_mask".into(), json!(selected));
+        } else {
+            // The private binary worker uses the same x-fast mask as archived
+            // fields. Avoid a JSON token and a Value allocation for each cell.
+            result.insert("active_mask_lsb0".into(), fullmag_runner::packed_fdm_mask(&selected));
+        }
         result.insert("plane".into(), json!(plane_name));
         result.insert("periodic_axes".into(), json!(axes));
     } else {

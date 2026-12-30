@@ -10,7 +10,7 @@ import sys
 from typing import Any, Mapping
 
 from .models import TextureConfigV1
-from .sources import open_texture_source
+from .sources import _unpack_fdm_mask, open_texture_source
 from .tracking import TextureTracker, TextureTrackerState
 
 
@@ -187,6 +187,11 @@ def _decode_live_magnetization(directory: Path, request: Mapping[str, Any]) -> d
            (values[i:i + 65536] for i in range(0, count, 65536))):
         raise ValueError("Live magnetization contains non-finite values")
     snapshot = dict(snapshot)
+    if "active_mask_lsb0" in snapshot:
+        if kind != "active_session_snapshot" or "active_mask" in snapshot or "object_is_full_grid" in snapshot:
+            raise ValueError("Ambiguous live FDM mask")
+        # Restore the same array before hashing the source or validating geometry.
+        snapshot["active_mask"] = _unpack_fdm_mask(snapshot.pop("active_mask_lsb0"), count // 3)
     snapshot[key] = values.reshape((-1, 3)) if key == "magnetization" else values
     return snapshot
 

@@ -68,6 +68,18 @@ fn write_texture_request(writer: impl Write, request: &Value) -> Result<(), Stri
     buffered.flush().map_err(|e| e.to_string())
 }
 
+/// Read each reply in blocks. serde_json's reader otherwise performs a
+/// syscall per byte on a bare File, even for an already resident result.
+fn read_texture_response(reader: impl Read, budget: usize) -> Result<Value, String> {
+    let mut bytes = Vec::new();
+    reader.take((budget as u64).saturating_add(1))
+        .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > budget {
+        return Err("Live texture worker response exceeds its budget".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| format!("Invalid live texture worker response: {e}"))
+}
+
 pub(crate) struct LiveTextureProcess {
     child: Child,
     replies: Receiver<String>,
@@ -265,8 +277,10 @@ impl LiveTextureProcess {
         if meta.len() > self.policy.max_stdout_bytes as u64 {
             return Err(self.failure("Live texture worker response exceeds its budget"));
         }
-        serde_json::from_reader(File::open(output_path).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("Invalid live texture worker response: {e}"))
+        read_texture_response(
+            File::open(output_path).map_err(|e| e.to_string())?,
+            self.policy.max_stdout_bytes,
+        )
     }
 }
 
@@ -280,6 +294,27 @@ impl Drop for LiveTextureProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_response_batches_reads_and_rechecks_the_actual_size() {
+        struct Counted<'a> {
+            remaining: &'a [u8],
+            reads: usize,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                self.remaining.read(buf)
+            }
+        }
+        let reply = json!({"tracks": vec![0.25_f64; 32_768]});
+        let data = serde_json::to_vec(&reply).unwrap();
+        let mut reader = Counted { remaining: &data, reads: 0 };
+        assert_eq!(read_texture_response(&mut reader, data.len()).unwrap(), reply);
+        assert!(reader.reads < 64, "{} reads for one reply", reader.reads);
+        assert!(read_texture_response(&data[..], data.len() - 1).unwrap_err().contains("budget"));
+        assert!(read_texture_response(&data[..data.len() - 1], data.len()).is_err());
+    }
 
     #[test]
     fn texture_request_batches_large_masks_and_checks_final_flush() {

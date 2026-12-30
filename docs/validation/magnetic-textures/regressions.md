@@ -42,6 +42,16 @@ niezależnego odczytu zapisanych pól magnetyzacji.
 - Parametr serii, wartość i jednostka pochodzą z metadanych. Nieudana symulacja
   pozostaje widoczna w tabeli i nie uczestniczy w porównaniu. Sama nazwa pliku
   nie kwalifikuje osi. Dublet bez klasyfikacji nie wyznacza częstości żyrotropowej.
+- Dwa niezależne konteksty mogą analizować ten sam plik. Identyczny klucz
+  zawartości nie może powodować powtórzenia adresu zadania, wyniku ani raportu.
+  Po zmianie sesji sprawdzamy też odczyt bloków, anulowanie i eksport.
+  Test obejmuje ponowny import w aktywnej sesji i powrót do pustego obszaru
+  roboczego po zamknięciu sesji.
+- Zmiana maski, warstwy lub obiektu unieważnia zapamiętany opis przekroju.
+  Czas i rewizja pola pochodzą z bieżącej zaakceptowanej próbki.
+- Porównanie pomiarów po przeniesieniu archiwum wymaga identyfikacji
+  [obu kierunków kalibracji falowodu](waveguide-series-comparison.md).
+  Zmiana samego katalogu nadrzędnego nie pozwala zastąpić danych innego biegu.
 
 ## Jak odtworzyć porównanie
 

@@ -366,7 +366,7 @@ fn fdm_multilayer_transfer_realization(
 }
 
 /// Pack a cell mask once, in x-fast order. The digest covers the packed bytes.
-fn packed_fdm_mask(mask: &[bool]) -> serde_json::Value {
+pub fn packed_fdm_mask(mask: &[bool]) -> serde_json::Value {
     let mut bytes = vec![0u8; mask.len().div_ceil(8)];
     for (index, active) in mask.iter().enumerate() {
         if *active {

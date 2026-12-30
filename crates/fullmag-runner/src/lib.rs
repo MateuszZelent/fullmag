@@ -95,7 +95,7 @@ pub mod artifact_pipeline;
 mod artifact_json;
 mod artifacts;
 mod iec_samples;
-pub use artifacts::{fem_p1_magnetization_field_semantics, p2_magnetization_layout};
+pub use artifacts::{fem_p1_magnetization_field_semantics, p2_magnetization_layout, packed_fdm_mask};
 #[cfg(feature = "stage-autosave-hdf5")]
 pub mod autosave_hdf5;
 pub mod autosave_storage;

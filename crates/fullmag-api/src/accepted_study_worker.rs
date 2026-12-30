@@ -465,9 +465,9 @@ impl AcceptedLiveObservationWriter {
         let mut field_publication_error = None;
         if field_due {
             match self.write_magnetization(update) {
-                Ok(Some(reference)) => {
+                Ok(Some((reference, payload))) => {
                     if texture_due {
-                        if let Err(error) = self.texture_spool.record(&reference) {
+                        if let Err(error) = self.texture_spool.record_payload(&reference, &payload) {
                             self.report_failure(&error);
                         }
                     }
@@ -593,7 +593,7 @@ impl AcceptedLiveObservationWriter {
     fn write_magnetization(
         &mut self,
         update: &fullmag_runner::StepUpdate,
-    ) -> Result<Option<AcceptedLiveMagnetizationRef>> {
+    ) -> Result<Option<(AcceptedLiveMagnetizationRef, Vec<u8>)>> {
         let (Some(domain), Some(values)) =
             (self.magnetization_domain.as_ref(), update.magnetization.as_ref())
         else {
@@ -696,7 +696,7 @@ impl AcceptedLiveObservationWriter {
         );
         write_live_file_atomically(&self.attempt_output_dir, &file_name, &bytes)?;
         self.magnetization_sequence = sequence;
-        Ok(Some(AcceptedLiveMagnetizationRef {
+        let reference = AcceptedLiveMagnetizationRef {
             sequence,
             source_step,
             source_time_s,
@@ -709,7 +709,8 @@ impl AcceptedLiveObservationWriter {
             active_support_mask: None,
             fem_local_node_map,
             fields,
-        }))
+        };
+        Ok(Some((reference, bytes)))
     }
 
     fn write_header(&mut self, stats: &fullmag_runner::StepStats) -> Result<()> {

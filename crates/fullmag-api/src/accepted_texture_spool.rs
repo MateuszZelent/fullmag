@@ -460,9 +460,12 @@ impl TextureSpoolWriter {
         }
     }
 
-    pub(crate) fn record(
+    /// Consume the exact bytes just published for the accepted step. The
+    /// caller never has to reopen the mutable live field to spool its prefix.
+    pub(crate) fn record_payload(
         &mut self,
         reference: &crate::accepted_study_worker::AcceptedLiveMagnetizationRef,
+        payload: &[u8],
     ) -> Result<()> {
         if self.blocked_existing {
             bail!("texture spool already exists for this attempt");
@@ -499,7 +502,7 @@ impl TextureSpoolWriter {
         }
         self.last_time = Some(time);
         self.publish_capture_deadline();
-        let result = self.record_inner(reference, handoff_unix_ms);
+        let result = self.record_inner(reference, payload, handoff_unix_ms);
         if let Err(error) = &result {
             // A failed read/write must not be reported as a complete stream.
             let _ = self.fail("texture_spool_write_failed");
@@ -511,6 +514,7 @@ impl TextureSpoolWriter {
     fn record_inner(
         &mut self,
         reference: &crate::accepted_study_worker::AcceptedLiveMagnetizationRef,
+        payload: &[u8],
         handoff_unix_ms: Option<u64>,
     ) -> Result<()> {
         let seq = self.index.next_sequence;
@@ -620,16 +624,19 @@ impl TextureSpoolWriter {
                 retired_files.push(page_name(old_page_id));
             }
         }
-        let bytes =
-            fs::read(self.dir.join(&reference.file_name)).context("read accepted texture field")?;
-        if fullmag_application::study_artifact_content_sha256(&bytes) != reference.content_sha256 {
+        let digest = fullmag_application::study_artifact_content_sha256(payload);
+        if digest != reference.content_sha256 {
             bail!("accepted texture field checksum mismatch");
         }
         let m_bytes = usize::try_from(size).context("texture field too large")?;
-        let bytes = bytes
+        let bytes = payload
             .get(..m_bytes)
             .context("accepted texture magnetization length mismatch")?;
-        frame.sha256 = fullmag_application::study_artifact_content_sha256(bytes);
+        frame.sha256 = if m_bytes == payload.len() {
+            digest
+        } else {
+            fullmag_application::study_artifact_content_sha256(bytes)
+        };
         *frames.last_mut().expect("new frame") = frame.clone();
         let page_bytes = encode_checked(&self.page(page_id, frames.clone()))?;
         if page_bytes.len() as u64 != page_len {
@@ -1046,6 +1053,13 @@ mod tests {
     use super::*;
     use crate::accepted_study_worker::AcceptedLiveMagnetizationRef;
 
+    impl TextureSpoolWriter {
+        fn record(&mut self, reference: &AcceptedLiveMagnetizationRef) -> Result<()> {
+            let bytes = fs::read(self.dir.join(&reference.file_name))?;
+            self.record_payload(reference, &bytes)
+        }
+    }
+
     fn writer(dir: &Path, replayable: bool) -> TextureSpoolWriter {
         TextureSpoolWriter::new(
             dir,
@@ -1140,9 +1154,11 @@ mod tests {
         let path = dir.path().join("source.f64");
         let mut bytes = fs::read(&path).unwrap();
         bytes.extend_from_slice(&42.0_f64.to_le_bytes());
-        fs::write(&path, &bytes).unwrap();
+        // The live file has already been superseded. Only the authenticated
+        // handoff payload belongs to this accepted step.
+        fs::write(&path, [0u8; 24]).unwrap();
         frame.content_sha256 = fullmag_application::study_artifact_content_sha256(&bytes);
-        writer.record(&frame).unwrap();
+        writer.record_payload(&frame, &bytes).unwrap();
         let (sample, _) = read_next_sample(dir.path(), &identity(), "live", None, None).unwrap();
         assert_eq!(sample.unwrap().1, vec![0.0, 0.0, 1.0]);
     }

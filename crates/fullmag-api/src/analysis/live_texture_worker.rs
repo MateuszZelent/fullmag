@@ -71,6 +71,70 @@ impl TextureWarmup {
     }
 }
 
+/// One immutable object and support per subscription. SharedJson clones
+/// retain their version until the execution metadata is changed. Keep only
+/// the compact, checked FDM geometry, never a field or a full execution plan.
+#[derive(Default)]
+struct TextureGeometryCache {
+    layout: Option<(u64, String)>,
+    fdm: Option<CachedFdmGeometry>,
+}
+
+struct CachedFdmGeometry {
+    version: u64,
+    grid: [u32; 3],
+    object_id: String,
+    support: TextureSupportRequestV2,
+    input: Value,
+}
+
+impl TextureGeometryCache {
+    fn matches_layout(
+        &mut self, version: u64, expected: &str, compute: impl FnOnce() -> Option<String>,
+    ) -> bool {
+        if let Some((cached, digest)) = &self.layout {
+            if *cached == version {
+                return digest == expected;
+            }
+        }
+        let Some(digest) = compute() else { return false };
+        let matches = digest == expected;
+        self.layout = Some((version, digest));
+        matches
+    }
+
+    fn metadata(
+        &mut self, snapshot: &SessionStateResponse, object_id: &str,
+        support: &TextureSupportRequestV2,
+    ) -> Result<Value, crate::error::ApiError> {
+        let version = snapshot.metadata.as_ref().map(|m| m.version());
+        let Some(version) = version.filter(|_| is_fdm_snapshot(snapshot)) else {
+            return resolve_live_texture_metadata(snapshot, object_id, support);
+        };
+        let Some((values, grid, step)) = crate::session::qualified_live_magnetization(snapshot) else {
+            return resolve_live_texture_metadata(snapshot, object_id, support);
+        };
+        if let Some(cached) = &self.fdm {
+            if cached.version == version && cached.grid == grid && cached.object_id == object_id
+                && &cached.support == support && values.iter().all(|v| v.is_finite())
+            {
+                // Qualification above checks shape, physical time and field
+                // origin on every frame, including a reused topology.
+                let mut input = cached.input.clone();
+                input["step"] = json!(step);
+                input["time_s"] = json!(snapshot.live_state.as_ref().expect("qualified step").latest_step.time);
+                input["field_revision"] = json!(field_quantity_revision(snapshot, "m").max(1));
+                return Ok(input);
+            }
+        }
+        let input = resolve_live_texture_metadata(snapshot, object_id, support)?;
+        self.fdm = Some(CachedFdmGeometry {
+            version, grid, object_id: object_id.to_owned(), support: support.clone(), input: input.clone(),
+        });
+        Ok(input)
+    }
+}
+
 fn texture_execution_projected(snapshot: &SessionStateResponse) -> bool {
     let s = &snapshot.session;
     [
@@ -354,6 +418,7 @@ pub(crate) fn start_subscription(
         let mut checkpoint = None;
         let mut python_worker: Option<LiveTextureProcess> = None;
         let mut warmup = TextureWarmup::default();
+        let mut geometry = TextureGeometryCache::default();
         let mut last_time: Option<f64> = None;
         let mut next_due: Option<f64> = None;
         let mut last_domain: Option<String> = None;
@@ -614,9 +679,10 @@ pub(crate) fn start_subscription(
                     }
                 }
                 if identity.space_fingerprint.as_ref().is_some_and(|fp| {
-                    crate::accepted_study_worker::accepted_texture_layout_fingerprint(&plan)
-                        .as_ref()
-                        != Some(fp)
+                    let metadata = snapshot.metadata.as_ref().expect("plan has metadata");
+                    !geometry.matches_layout(metadata.version(), fp, || {
+                        crate::accepted_study_worker::accepted_texture_layout_fingerprint(&plan)
+                    })
                 }) {
                     report_texture_frame_fault(&state, &sub.subscription_id, &mut cursor.failed_attempt,
                         Some(&attempt), "Accepted texture layout differs from the current plan".into());
@@ -677,7 +743,7 @@ pub(crate) fn start_subscription(
                 segment += 1;
             }
             let mut input =
-                match resolve_live_texture_metadata(&snapshot, &sub.object_id, &sub.support) {
+                match geometry.metadata(&snapshot, &sub.object_id, &sub.support) {
                     Ok(input) => input,
                     Err(error) => {
                         report_texture_frame_fault(&state, &sub.subscription_id, &mut cursor.failed_attempt,
@@ -936,6 +1002,41 @@ mod accepted_texture_cursor_tests {
         assert_eq!(grid, [1, 1, 1]);
         assert_eq!(step, 0);
         assert!(crate::live_authored_initial_state::current_publication(&current).is_some());
+    }
+
+    #[test]
+    fn texture_geometry_reuses_only_the_identical_plan_and_updates_each_physical_sample() {
+        let request: crate::types::CurrentLiveSnapshotRequest =
+            serde_json::from_value(json!({"session_id": "test-texture-cache"})).unwrap();
+        let mut current = crate::session::default_current_live_state(&request);
+        current.session.requested_backend = "fdm".into();
+        let mut cert = fullmag_ir::FdmGridCertificateIR::new_with_masks(
+            [0.0; 3], [1; 3], [1e-9; 3], 1, 1024, Some(&[true]), &[0],
+        ).unwrap().with_object_ids(vec!["film".into()]);
+        cert.magnetic_object_id = Some("film".into());
+        current.metadata = Some(json!({"execution_plan": {"backend_plan": {
+            "kind":"fdm", "grid_certificate":cert, "active_mask":[true], "region_mask":[0],
+        }}}).into());
+        let support = TextureSupportRequestV2::default();
+        let mut cache = TextureGeometryCache::default();
+        install_accepted_texture_step(&mut current, 0, 0.0, [1; 3], vec![0.0, 0.0, 1.0]).unwrap();
+        let first = cache.metadata(&current, "film", &support).unwrap();
+        assert!(first.get("latest_magnetization").is_none());
+        let version = current.metadata.as_ref().unwrap().version();
+        assert!(cache.matches_layout(version, "a", || Some("a".into())));
+        assert!(!cache.matches_layout(version, "b", || panic!("duplicate layout computation")));
+        install_accepted_texture_step(&mut current, 2, 1e-12, [1; 3], vec![1.0, 0.0, 0.0]).unwrap();
+        let next = cache.metadata(&current, "film", &support).unwrap();
+        assert_eq!(next, resolve_live_texture_metadata(&current, "film", &support).unwrap());
+        assert_eq!(next["step"], 2);
+        assert_ne!(next["time_s"], first["time_s"]);
+        assert!(cache.metadata(&current, "foreign", &support).is_err());
+        let other = TextureSupportRequestV2 { layer_index: Some(1), ..support.clone() };
+        assert!(cache.metadata(&current, "film", &other).is_err());
+        current.metadata.as_mut().unwrap()["execution_plan"]["backend_plan"]["active_mask"] = json!([false]);
+        let changed = current.metadata.as_ref().unwrap().version();
+        assert!(!cache.matches_layout(changed, "a", || Some("b".into())));
+        assert!(cache.metadata(&current, "film", &support).is_err());
     }
 
     #[test]

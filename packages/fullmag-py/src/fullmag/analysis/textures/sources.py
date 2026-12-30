@@ -498,6 +498,8 @@ def _unpack_fdm_mask(raw: object, count: int) -> NDArray[np.bool_]:
         raise ValueError("ERR_CODE:invalid_support: native FDM mask length mismatch")
     try:
         data = bytes.fromhex(encoded)
+        if len(data) * 2 != len(encoded):
+            raise ValueError("Whitespace in packed mask")
     except ValueError as exc:
         raise ValueError("ERR_CODE:invalid_support: invalid native FDM mask hex") from exc
     if hashlib.sha256(data).hexdigest() != raw.get("sha256"):
