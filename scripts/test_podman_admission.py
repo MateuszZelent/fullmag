@@ -273,9 +273,12 @@ class AdmissionTests(unittest.TestCase):
         op = self.start()
         op.update(root="development/attempts/" + "a" * 32)
         self.free = 35
+        import json
+        service = dict(user="65532:65532", userns_mode="host")
+        rendered = dict(name=control.project, services=dict(backend=service, frontend=service))
         with patch.object(dev, "current_engine", return_value=self.binding), \
-                patch.object(dev, "compose_capture", return_value=(
-                    b'{"name":"project-a","services":{"backend":{},"frontend":{}}}')) as compose:
+                patch.object(dev, "container_engine", return_value=self.binding.engine), \
+                patch.object(dev, "compose_capture", return_value=json.dumps(rendered).encode()) as compose:
             with self.assertRaisesRegex(dev.BuildControlError, "insufficient-capacity"):
                 dev._start_compose_services(control, op, {})
             self.assertEqual(compose.call_count, 1)
