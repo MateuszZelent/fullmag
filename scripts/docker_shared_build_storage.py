@@ -356,7 +356,9 @@ _INITIALIZER_PYTHON = textwrap.dedent(r'''
             finally:
                 os.close(groups)
             os.close(group)
-            for component in ("artifacts", "locks", "staging"):
+            # The root belongs to the initializer. The unprivileged maintenance
+            # worker must never need permission to create entries there.
+            for component in ("artifacts", "locks", "staging", "maintenance-v1"):
                 directory = _ensure_directory(package, component, uid, gid)
                 os.close(directory)
             _ensure_lock_file(package, ".gc.lock", uid, gid)

@@ -192,6 +192,7 @@ class SharedBuildStorageTests(unittest.TestCase):
                 package / "artifacts",
                 package / "locks",
                 package / "staging",
+                package / "maintenance-v1",
                 cargo / "home",
                 cargo / "home" / "registry",
                 cargo / "home" / "git",
@@ -247,6 +248,7 @@ os.setuid(65532)
 package, cargo, pnpm, key = map(pathlib.Path, sys.argv[1:])
 (package / "groups" / key / "uid-check").mkdir()
 (package / "artifacts" / "uid-check").write_text("ok")
+(package / "maintenance-v1" / "references").mkdir()
 (cargo / "home" / "registry" / "uid-check").mkdir()
 (pnpm / "store" / "uid-check").mkdir()
 with (package / ".gc.lock").open("r+b") as stream:
@@ -285,6 +287,20 @@ else:
                 )
             self.assertEqual(list(victim.iterdir()), [])
             self.assertFalse((victim / ("c" * 64)).exists())
+
+    def test_initializer_rejects_redirected_maintenance_directory(self):
+        namespace = {"__name__": "shared_initializer_test"}
+        exec(compile(storage._INITIALIZER_PYTHON, "<shared-initializer>", "exec"), namespace)
+        with tempfile.TemporaryDirectory() as temporary:
+            roots = [Path(temporary) / name for name in ("package", "cargo", "pnpm", "outside")]
+            for root in roots:
+                root.mkdir()
+            (roots[0] / "maintenance-v1").symlink_to(roots[3], target_is_directory=True)
+            with self.assertRaises(namespace["InitError"]):
+                namespace["initialize_guest_storage"](
+                    *map(str, roots[:3]), "c" * 64, os.getuid(), os.getgid()
+                )
+            self.assertEqual(list(roots[3].iterdir()), [])
 
     def test_initializer_receipt_is_exact(self):
         key = "d" * 64
