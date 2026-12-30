@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import fcntl
 import hashlib
 import json
 import os
@@ -123,6 +122,10 @@ def timestamp(value):
 
 
 def run(binding, args):
+    if os.name != "posix":
+        raise ValueError("Podman storage observation requires POSIX ownership and flock")
+    import fcntl
+
     if (binding.engine != "podman" or binding.store_sha256 != args.store or
             not re.fullmatch("[a-z0-9-]{1,48}", args.run)):
         raise ValueError("wrong Podman store or invalid observation name")

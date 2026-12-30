@@ -2,6 +2,7 @@ from pathlib import Path
 import os
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import podman_storage_watch as watch
 
@@ -25,6 +26,13 @@ class WatchTests(unittest.TestCase):
         self.assertIsNone(info["allocated_unique_bytes"])
         self.assertNotIn(row["name"], str(info))
 
+    def test_unavailable_posix_locking_refuses_before_creating_metadata(self):
+        with patch.object(watch.os, "name", "nt"), patch.object(watch, "metadata_volume") as metadata:
+            with self.assertRaisesRegex(ValueError, "POSIX"):
+                watch.run(Mock(), Mock())
+            metadata.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "Podman journal uses O_NOFOLLOW and POSIX ownership")
     def test_duplicate_slot_and_replaced_path_are_not_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -44,8 +52,6 @@ class WatchTests(unittest.TestCase):
         self.assertFalse(watch.stable([dict(row, unknown_bytes=4096)], 123, 123, 123))
 
     def test_sample_requires_a_backing_disk_reading_only_on_nested_filesystems(self):
-        from unittest.mock import Mock, patch
-
         binding = Mock()
         report = dict(
             volumes=[dict(name="packages", classification="shared", measurement=dict(
@@ -72,6 +78,7 @@ class WatchTests(unittest.TestCase):
                         self.assertEqual(sample["quality"], quality)
                         self.assertEqual(sample["parent_available_bytes"], parent)
 
+    @unittest.skipUnless(os.name == "posix", "Podman recovery requires POSIX file identities")
     def test_recover_exact_pair_after_process_death_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

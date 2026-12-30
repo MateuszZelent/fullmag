@@ -78,9 +78,9 @@ class WorktreeFinishTests(unittest.TestCase):
                 self.assertNotIn("--mount", args)
             else:
                 self.assertIn((root / 'intents').as_posix(), command[index])
-            # Reproduce Windows text translation on every test runner. The refusal
+            # Reproduce Windows text translation on every test runner. The helper
             # handshake is a byte protocol, including its single LF terminator.
-            if fault in ('missing', 'mismatch'):
+            if preflight or fault in ('missing', 'mismatch'):
                 command[index] = "import sys; sys.stdout.reconfigure(newline='\\r\\n')\n" + command[index]
             return subprocess.run([sys.executable, *command[1:]], capture_output=True, check=False)
 
