@@ -35,6 +35,11 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
                 "Name": shared.shared_volume_names(identity["project_id"])["cargo"]}
         document = {"Config": {"Env": ["FULLMAG_SHARED_CARGO_HOME=" + dest]}, "Mounts": [spec]}
         self.assertEqual(qa.admit_cargo_home(document, identity), dest)
+        separate = {"env": {"FULLMAG_PROJECT_ID": "checkout"}, "host_ledger_project_id": identity["project_id"]}
+        self.assertEqual(qa.admit_cargo_home(document, separate), dest)
+        wrong = {**spec, "Name": shared.shared_volume_names("checkout")["cargo"]}
+        with self.assertRaises(checks.BuildControlError):
+            qa.admit_cargo_home({**document, "Mounts": [wrong]}, separate)
         for mounts in ([], [{**spec, "Name": "foreign"}], [{**spec, "SubPath": ""}], [{**spec, "RW": False}],
                        [spec, spec], [spec, {**spec, "Destination": dest + "/registry"}]):
             with self.subTest(mounts=mounts), self.assertRaises(checks.BuildControlError):
@@ -1429,7 +1434,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                          ['--source-root', '/selected', '--scope', 'frontend-field-map'])
 
     def test_dispatches_closed_material_and_authoring_scopes(self):
-        for scope in ('fdm-cuda-single-layer', 'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
+        for scope in ('storage-integrity', 'fdm-cuda-single-layer', 'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
                       'material-library-contracts',
                       'material-library-python-contracts', 'frontend-materials', 'frontend-materials-full'):
             with self.subTest(scope=scope):

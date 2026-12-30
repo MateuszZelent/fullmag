@@ -44,7 +44,7 @@ sys.exit(result)
 
 
 def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False,
-                   woodpile: bool = False) -> dict[str, str]:
+                   woodpile: bool = False, storage_integrity: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
                                          'scripts/docker_qa_target.py',
@@ -56,6 +56,13 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
                      if path.is_file() and path.suffix in ('.rs', '.toml'))
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
+    if storage_integrity:
+        paths.extend((selected / "docker/all-in-one").glob("backend*.py"))
+        paths.extend(selected / "scripts" / name for name in (
+            "docker_disk_budget.py", "test_docker_disk_budget.py", "test_backend_shared_store.py",
+            "test_backend_auto_maintenance.py", "test_backend_package_trial.py", "test_backend_package_metrics.py",
+            "test_docker_backend_dev.py",
+        ))
     if woodpile:
         paths.append(selected / 'packages/fullmag-py/src/fullmag/runtime/dsl_schema.v1.json')
         paths.append(selected / 'examples/fem_woodpile_mesh_qa.py')
@@ -591,7 +598,7 @@ def _check_timeout(scope, command):
     return 30 * 60
 
 
-def run(control, selected: Path, identity, *, scope="authoring-contracts") -> int:
+def run(control, selected: Path, identity, *, scope="authoring-contracts", layout=None) -> int:
     commands = {
         **WOODPILE_COMMANDS,
         "bdmm-contracts": (
@@ -823,6 +830,17 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
              '-p', 'fullmag-api', '--bin', 'fullmag-api', 'live_view_continuity'),
         ),
+        "storage-integrity": (
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', '-u', 'FULLMAG_SHARED_BACKEND_STORE',
+             '-u', 'FULLMAG_PRIVATE_GROUP_STORAGE', 'PYTHONPATH=/opt/fullmag/source/scripts',
+             '/usr/local/bin/python3', '-B', '-m', 'unittest', 'test_docker_disk_budget',
+             'test_backend_shared_store', 'test_backend_auto_maintenance', 'test_backend_package_metrics',
+             'test_backend_package_trial',
+             'test_docker_backend_dev.BackendPackageTests.test_make_default_and_direct_install_roots_are_distinct'),
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', 'CARGO_INCREMENTAL=0',
+             'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', '/root/.cargo/bin/cargo', 'test', '--locked',
+             '--profile', 'backend-dev', '-p', 'fullmag-session', '--lib', 'fem_library_tests::'),
+        ),
         "accepted-runtime-ownership-contracts": tuple(
             # These tests allocate private native SessionStores under TMPDIR.
             # The live service's /state mount profile belongs to user sessions.
@@ -937,9 +955,11 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         from docker_diagnostic_source_checks import admit_diagnostic_source_checks
         diagnostic = admit_diagnostic_source_checks(backend, document, control.volume)
     admit_backend_mounts(document, control)
-    cargo_home = admit_cargo_home(document, identity)
+    cargo_home = admit_cargo_home(document, layout or {})
     probes = scope == 'static-field-probes'
     source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS)
+    if scope == "storage-integrity":
+        source_options["storage_integrity"] = True
     before = _source_hashes(selected, **source_options)
     inputs = {'scope': scope, 'container_id': backend[:12], 'backend_container_id': backend, 'cargo_home': cargo_home,
               'qa_target': QA_TARGET, 'controller_sha256': hashlib.sha256(CHECK_SCRIPT.encode()).hexdigest(),

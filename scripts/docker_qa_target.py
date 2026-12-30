@@ -34,7 +34,7 @@ def admit_backend_mounts(document, control):
             raise BuildControlError(f"QA requires the selected private mount and namespace at {path}")
 
 
-def admit_cargo_home(document, identity):
+def admit_cargo_home(document, layout):
     """Use only the selected project's writable dependency subpath."""
     target = codegen._environment(document).get("FULLMAG_SHARED_CARGO_HOME")
     if not target:
@@ -43,7 +43,9 @@ def admit_cargo_home(document, identity):
         raise BuildControlError("QA shared Cargo path differs from the managed dependency cache")
     mounts = [row for row in document["Mounts"] if row.get("Destination") == target
               or row.get("Destination", "").startswith(target + "/")]
-    expected = shared.shared_volume_names(identity["project_id"])[shared.CARGO_ROLE]
+    from docker_backend_volume_cache import _safe_project_id
+    project = _safe_project_id(layout)
+    expected = shared.shared_volume_names(project)[shared.CARGO_ROLE]
     if (len(mounts) != 1 or mounts[0]["Destination"] != target
             or mounts[0].get("Type") != "volume" or mounts[0].get("RW") is not True
             or mounts[0].get("Name") != expected

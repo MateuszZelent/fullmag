@@ -826,7 +826,7 @@ def run(args: argparse.Namespace) -> None:
         "candidate_receipt_sha256": args.candidate_receipt_sha256,
         "cargo_test_commands": [list(command) for command in CARGO_TEST_COMMANDS],
         "qa_target": QA_TARGET,
-        "cargo_home": admit_cargo_home(actual, identity),
+        "cargo_home": admit_cargo_home(actual, layout),
         "controller_sha256": controller_sha256,
         "runtime_qualification": "NOT VERIFIED",
         **({"retained_authority": authority_pins} if authority_pins else {}),
