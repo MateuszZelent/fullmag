@@ -147,6 +147,48 @@ class ComposeBuilderTests(unittest.TestCase):
 
 
 class BuildSpaceAdmissionTests(unittest.TestCase):
+    def test_bootstrap_pins_one_engine_across_dependency_and_runtime_images(self):
+        import bootstrap_docker_toolchain as bootstrap
+        import docker_engine_inventory as engine
+
+        repo = Path(__file__).resolve().parents[1]
+        binding = mock.Mock(engine="podman")
+        seen = []
+
+        @engine.managed_engine
+        def prepare(*args, **kwargs):
+            seen.append(engine.current_engine(for_command=True))
+            return {"inputs": {"build_args": {"FULLMAG_CUDA_BASE_IMAGE": HELPER}}}
+
+        def wrappers(*args):
+            seen.append(engine.current_engine())
+
+        with mock.patch.object(engine, "resolve_engine", return_value=binding) as resolve, \
+                mock.patch("docker_dev_host.require_host"), \
+                mock.patch("docker_dev_defaults.resolve_defaults", return_value=mock.Mock(source_root=repo)), \
+                mock.patch("docker_compose_identity.compose_source_identity", return_value={}), \
+                mock.patch.object(bootstrap, "build", prepare), mock.patch.object(control, "BuildControl"), \
+                mock.patch.object(control, "build_volume_runtime_images", side_effect=wrappers):
+            self.assertEqual(bootstrap.main(["--direct-development", "--prepare-development-images"]), 0)
+        self.assertEqual(seen, [binding, binding])
+        resolve.assert_called_once_with()
+        self.assertIsNone(engine.current_engine())
+
+    def test_standalone_runtime_resolves_podman_before_fingerprinting(self):
+        import docker_engine_inventory as engine
+
+        repo = Path(__file__).resolve().parents[1]
+        binding = mock.Mock(engine="podman")
+        with mock.patch.object(engine, "resolve_engine", return_value=binding), \
+                mock.patch.object(control, "require_host"), \
+                mock.patch.object(control, "validate_host_path", return_value=repo), \
+                mock.patch.object(control, "validate_linux_mounts"), \
+                mock.patch.object(control, "runtime_context_paths", side_effect=StopAfterPrepare) as paths, \
+                self.assertRaises(StopAfterPrepare):
+            control.build_volume_runtime_images(repo, mock.Mock(), {"image_id": PARENT_IMAGE})
+        self.assertIs(paths.call_args.args[2], binding)
+        self.assertIsNone(engine.current_engine())
+
     def _run_toolchain(self, fake, *, base_present=True, inspected_image=IMAGE,
                        pull_events=None, cuda_target="86-real", installed_manifest=None):
         repo = Path(__file__).resolve().parent
@@ -290,6 +332,7 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
 
         with mock.patch.object(control, "require_host"), \
              mock.patch.object(control, "validate_host_path", return_value=repo), \
+             mock.patch.object(control, "current_engine", return_value=mock.Mock(engine="docker")), \
              mock.patch.object(control, "docker_capture", side_effect=capture), \
              mock.patch.object(bootstrap, "read_input",
                                side_effect=lambda _repo, _path: b"runtime input\n"):
@@ -330,6 +373,7 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
         with mock.patch.object(control, "require_host"), \
              mock.patch.object(control, "validate_host_path", return_value=repo), \
              mock.patch.object(control, "validate_linux_mounts"), \
+             mock.patch.object(control, "current_engine", return_value=mock.Mock(engine="docker")), \
              mock.patch.object(control, "docker_capture", side_effect=capture):
             results[first.project] = control.build_volume_runtime_images(
                 repo, first, {"image_id": PARENT_IMAGE}

@@ -1429,7 +1429,6 @@ def build_volume_toolchain(repo):
     return operation["receipt"]
 
 
-@managed_engine
 def runtime_context_paths(inventory, dockerignore, binding):
     """The builder and the warm-start check must fingerprint exactly the same files."""
     names = {relative for _, relative in inventory} | {dockerignore}
@@ -1438,6 +1437,7 @@ def runtime_context_paths(inventory, dockerignore, binding):
     return sorted(names)
 
 
+@managed_engine
 def build_volume_runtime_images(repo, control, toolchain, *, helper_source_binding=None):
     """Prepare trusted wrapper layers through this project's BuildKit only."""
     from docker_dev import BASE_CONTEXT_FILES, RUNTIME_IMAGE_CONTEXT_FILES
@@ -1459,15 +1459,15 @@ def build_volume_runtime_images(repo, control, toolchain, *, helper_source_bindi
             )
         except (OSError, helper_source.HelperSourceError) as error:
             raise BuildControlError("Pinned helper source is unavailable before runtime image build: " + str(error)) from error
+    binding = current_engine(for_command=True)
     if "toolchain_pin" in toolchain:
         from docker_toolchain_catalog import verify_consumer
-        verify_consumer(current_engine(for_command=True), control, toolchain)
+        verify_consumer(binding, control, toolchain)
     parent = toolchain["image_id"]
     results = {}
     for kind, inventory in (("dev", BASE_CONTEXT_FILES), ("backend", RUNTIME_IMAGE_CONTEXT_FILES)):
         if any((repo / name).exists() for name, _ in inventory):
             raise BuildControlError("Unexpected flat helper at checkout root; DEV context must use canonical helper paths")
-        binding = current_engine()
         names = runtime_context_paths(inventory, f"docker/all-in-one/Dockerfile.{kind}.dockerignore", binding)
         def inputs():
             return [{"path": name, "sha256": hashlib.sha256(read_input(repo, name)).hexdigest()}
