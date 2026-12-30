@@ -1475,54 +1475,51 @@ class TestFemMeshUiAuditRemediation(unittest.TestCase):
         self.assertGreater(mixed_rep.get("element_counts_by_type", {}).get("pyramid5", 0), 0)
         self.assertGreater(mixed_rep.get("element_counts_by_type", {}).get("tet4", 0), 0)
 
-    def test_mo5_disabled_and_inherited_regions_do_not_block_automesh(self) -> None:
-        """MO-5: disabled or material-only/inherited object_regions must not block Automesh."""
-        from fullmag.model.problem import _has_active_mesh_blocking_regions
+    def test_automatic_mesh_region_and_pin_compatibility(self) -> None:
+        """Local sizing keeps the body marker; conformal and source changes need manual meshing."""
+        from unittest.mock import patch
+        from fullmag.model import BackendTarget, DiscretizationHints, FEM
+        from fullmag.model.problem import build_geometry_assets_for_request
 
-        self.assertFalse(_has_active_mesh_blocking_regions(None))
-        self.assertFalse(_has_active_mesh_blocking_regions([]))
-        self.assertFalse(
-            _has_active_mesh_blocking_regions(
-                [
-                    {
-                        "region_id": "disabled-conformal",
-                        "enabled": False,
-                        "realization_policy": "conformal",
-                        "mesh_policy": {"maximum_element_size": 5e-9},
-                    },
-                    {
-                        "region_id": "material-only",
-                        "enabled": True,
-                        "realization_policy": "inherit",
-                        "mesh_policy": None,
-                    },
-                ]
-            )
+        geometry = Box(size=(1e-8, 1e-8, 1e-8), name="owner")
+        base = dict(
+            requested_backend=BackendTarget.FEM,
+            geometries=[geometry],
+            discretization=DiscretizationHints(fem=FEM(order=1, hmax=1e-9)),
+            _automatic_mesh_inputs={},
+            _realize_automatic_mesh_only=True,
         )
-        self.assertTrue(
-            _has_active_mesh_blocking_regions(
-                [
-                    {
-                        "region_id": "active-conformal",
-                        "enabled": True,
-                        "realization_policy": "conformal",
-                        "mesh_policy": None,
-                    }
-                ]
-            )
-        )
-        self.assertTrue(
-            _has_active_mesh_blocking_regions(
-                [
-                    {
-                        "region_id": "active-mesh-policy",
-                        "enabled": True,
-                        "realization_policy": "inherit",
-                        "mesh_policy": {"maximum_element_size": 6e-9},
-                    }
-                ]
-            )
-        )
+        region = {
+            "region_id": "core", "shape": {"kind": "box"},
+            "realization_policy": "inherit", "mesh_policy": {"maximum_element_size": 6e-10},
+        }
+        with patch("fullmag.meshing._automatic_mesh.realize_automatic_mesh", side_effect=InterruptedError):
+            for regions in (
+                None, [], [region], [dict(region, mesh_policy=None)],
+                [dict(region, enabled=False, realization_policy="conformal")],
+            ):
+                with self.subTest(regions=regions), self.assertRaises(InterruptedError):
+                    build_geometry_assets_for_request(**base, object_regions=regions)
+
+        for changes, reason in (
+            ({"realization_policy": "conformal"}, "separate conformal marker"),
+            ({"material_overrides": [{"parameter": "Ms", "value": 1.0}]}, "changes the magnetic source"),
+            ({"texture_override": {"kind": "uniform"}}, "changes the magnetic source"),
+            ({"shape": {"kind": "imported"}}, "needs a box, cylinder or sphere"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
+                build_geometry_assets_for_request(**base, object_regions=[dict(region, **changes)])
+
+        for changes in (
+            {"discretization": DiscretizationHints(fem=FEM(order=1, hmax=1e-9, mesh="mesh.npz"))},
+            {"mesh_workflow": {"domain_mesh_source": "mesh.fullmag-mesh"}},
+            {"mesh_workflow": {"frozen_magnetic_submesh_source": "mesh.npz"}},
+            {"mesh_workflow": {"per_geometry": [{"geometry": "owner", "source": "mesh.npz", "order": 1}]}},
+            {"mesh_workflow": {"operations": [{"kind": "refine"}]}},
+            {"_frozen_source_meshes": {"owner": {"nodes": []}}},
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "without pinned meshes"):
+                build_geometry_assets_for_request(**dict(base, **changes), object_regions=[region])
 
     def test_automatic_scene_requires_fresh_mesh_until_full_provenance_is_matched(self) -> None:
         from copy import deepcopy
