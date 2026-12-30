@@ -293,6 +293,10 @@ export const ANALYSIS_RUN_MFM_LIFT_SCAN_PATH = openApiV2Path(
   "/v2/analysis/runs/{run_id}/mfm-lift-scans/{scan_id}",
 );
 
+export const ANALYSIS_ANALYTICAL_MODEL_INSPECT_RECORD_PATH = openApiV2Path(
+  "/v2/analysis/analytical-models/inspect-record",
+);
+
 export const ANALYSIS_ANALYTICAL_MODEL_EVALUATE_PATH = openApiV2Path(
   "/v2/analysis/analytical-models/{model_id}/evaluate",
 );
