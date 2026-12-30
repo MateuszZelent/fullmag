@@ -38,6 +38,20 @@ class Allocation:
             names[name] = candidate
         self.logical += metadata.st_size
 
+    def group_allocations(self):
+        """Per-group costs overlap. Only exclusive_bytes are disjoint across groups."""
+        groups = {}
+        for (size, links, _), names in self.files.values():
+            owners = {_category(name.split("/"), "packages")[0] for name in names}
+            field = ("unknown_bytes" if len(names) != links or self.changed else
+                     "exclusive_bytes" if len(owners) == 1 else "shared_outside_group_bytes")
+            for owner in owners - {None}:
+                row = groups.setdefault(owner, dict(allocated_unique_bytes=0, exclusive_bytes=0,
+                                                    shared_outside_group_bytes=0, unknown_bytes=0))
+                row["allocated_unique_bytes"] += size
+                row[field] += size
+        return groups
+
     def result(self):
         unique = shared = pinned = unknown = eligible = 0
         for (size, links, _), names in self.files.values():
@@ -150,8 +164,11 @@ def _pass(root_fd, role, candidates, *, collect):
     for (group, kind), bucket in categories.items():
         dest = groups.setdefault(group, {}) if group else totals
         dest[kind] = bucket
-    return digest.hexdigest(), issues, dict(**ledger.result(), groups=groups, categories=totals,
-                                           directory_bytes=directory_bytes, entries=entries)
+    report = dict(**ledger.result(), groups=groups, categories=totals,
+                  directory_bytes=directory_bytes, entries=entries)
+    if collect and role == "packages":
+        report["group_allocations"] = ledger.group_allocations()
+    return digest.hexdigest(), issues, report
 
 
 def _capacity(fd):
@@ -184,6 +201,8 @@ def scan_tree(root, *, role="packages", candidates=frozenset(), mode="deep"):
             if digest != other or _stamp(initial) != _stamp(root.lstat()):
                 issues.add("snapshot-changed")
             if issues:
+                if role == "packages":
+                    report["group_allocations"] = None
                 report.update(estimated_reclaimable_bytes=0, pinned_bytes=0,
                               unknown_bytes=report["allocated_unique_bytes"])
         after = _capacity(fd) if mode == "deep" else before

@@ -137,6 +137,25 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(result["groups"][B]["backups"]["logical_bytes"], 3)
             self.assertEqual(result["groups"][B]["backups"]["versions"], 1)
 
+    def test_group_cost_separates_shared_blocks_from_files_owned_by_one_group(self):
+        isolated = self.root / "groups" / A / "isolated"
+        isolated.write_bytes(b"payload")
+        os.link(isolated, isolated.with_name("same-group"))
+        local = isolated.stat().st_blocks * 512
+        ledger = self.scan()["group_allocations"]
+        self.assertEqual(ledger[A], {"allocated_unique_bytes": self.blocks + local,
+                                     "exclusive_bytes": local, "shared_outside_group_bytes": self.blocks,
+                                     "unknown_bytes": 0})
+        self.assertEqual(ledger[B]["exclusive_bytes"], 0)
+        self.assertEqual(ledger[B]["shared_outside_group_bytes"], self.blocks)
+        with tempfile.TemporaryDirectory(dir=self.root.parent) as temp:
+            os.link(isolated, Path(temp) / "outside")
+            ledger = self.scan()["group_allocations"]
+            self.assertEqual(ledger[A]["unknown_bytes"], local)
+            self.assertEqual(ledger[A]["exclusive_bytes"], 0)
+        (self.root / "foreign").symlink_to(self.root)
+        self.assertIsNone(self.scan()["group_allocations"])
+
     def test_unobserved_fourth_link_is_never_reclaimable(self):
         os.link(self.paths[0], self.root.parent / (self.root.name + ".link"))
         self.addCleanup((self.root.parent / (self.root.name + ".link")).unlink)
@@ -216,6 +235,19 @@ class HostTests(unittest.TestCase):
         self.assertIn("journal-bytes", grouped["shortfalls"])
         self.assertNotIn("free_bytes", diagnosis)
         self.assertIn("multiple-reader-views", diagnosis["unverified"])
+
+    def test_metrics_refuse_a_restarted_reader_even_if_mounts_and_id_are_identical(self):
+        import docker_storage_inventory as host
+        row, doc, identities = _managed_reader()
+        binding = SimpleNamespace(to_record=lambda: {}, recheck=lambda: None, main_checkout=Path.cwd())
+        after = dict(doc, State={"Running": True, "StartedAt": "restarted"})
+        with patch.object(host, "inspect_consumers",
+                          side_effect=[SimpleNamespace(documents=[d]) for d in (doc, after)]), \
+                patch.object(host, "volumes", return_value=[row]), \
+                patch.object(host, "_registered", return_value=identities), \
+                patch.object(host, "_command", return_value='{"schema":"fullmag.package-metrics.v1"}'), \
+                self.assertRaises(host.EngineError):
+            host.measure_current(binding, "fullmag-master")
 
     def test_docker_volume_root_needs_the_exact_effective_subpath(self):
         import docker_storage_inventory as host

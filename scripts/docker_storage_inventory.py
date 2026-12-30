@@ -248,6 +248,11 @@ def diagnose_capacity(rows):
                 views=[views[key] for key in sorted(views)])
 
 
+def _same_volume(first, second):
+    return all(first.get(key) == second.get(key) for key in
+               ("CreatedAt", "Name", "Mountpoint", "Driver", "Scope", "Labels", "Options"))
+
+
 def scan_storage(binding, scope="packages", mode="fast"):
     if scope not in SCOPES or mode not in ("fast", "deep"):
         raise ValueError("Invalid inventory scope or mode")
@@ -263,8 +268,7 @@ def scan_storage(binding, scope="packages", mode="fast"):
     for result in rows:
         name = result["name"]
         original = next(row for row in listing if row["Name"] == name)
-        if (any(original.get(k) != fresh.get(name, {}).get(k) for k in
-                ("CreatedAt", "Name", "Mountpoint", "Driver", "Scope", "Labels", "Options"))
+        if (not _same_volume(original, fresh.get(name, {}))
                 or _consumers(before, name) != _consumers(after, name)
                 or ("capacity" in result and (
                     not result["reader_started_at"] or result["reader_started_at"] !=
@@ -320,17 +324,25 @@ def measure_current(binding, project):
         for doc in before:
             if (doc["Config"]["Labels"].get("com.docker.compose.project") == project
                     and reader(doc, identities, row["Name"], row["Mountpoint"], "packages")):
-                readers.append((doc, row["Name"]))
+                readers.append((doc, row))
     if len(readers) != 1:
         raise EngineError("Measurement requires one exact managed backend for this Compose project")
-    doc, name = readers[0]
+    doc, volume = readers[0]
+    name = volume["Name"]
     program = (GUEST / "backend_package_metrics.py").read_bytes() + b"\n" + _MEASURE
     result = json.loads(_command(binding, "exec", "-i", doc["Id"], "python3", "-IBS", "-",
                                  data=program, timeout=300))
-    if (result.get("schema") != "fullmag.package-metrics.v1"
-            or _consumers(before, name) != _consumers(inspect_consumers(binding).documents, name)):
+    after = inspect_consumers(binding).documents
+    fresh = next((item for item in after if item["Id"] == doc["Id"]), None)
+    if (result.get("schema") != "fullmag.package-metrics.v1" or not fresh
+            or not doc["State"].get("StartedAt") or fresh["State"].get("StartedAt") != doc["State"]["StartedAt"]
+            or not reader(fresh, identities, name, volume["Mountpoint"], "packages")
+            or _consumers(before, name) != _consumers(after, name)
+            or not _same_volume(volume, next((item for item in volumes(binding) if item["Name"] == name), {}))):
         raise EngineError("Package observation changed")
-    return dict(engine=binding.to_record(), project=project, reader_id=doc["Id"], metrics=result)
+    binding.recheck()
+    return dict(engine=binding.to_record(), project=project, reader_id=doc["Id"],
+                reader_started_at=doc["State"]["StartedAt"], volume=name, metrics=result)
 
 
 def main(argv=None):
