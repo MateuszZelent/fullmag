@@ -485,6 +485,69 @@ export interface WorkspaceGraphValidationIssue {
   readonly message: string;
 }
 
+export type SolverResultStageStatus =
+  | "pending"
+  | "running"
+  | "partial"
+  | "ready"
+  | "stale"
+  | "failed"
+  | "unavailable";
+
+export interface SolverResultProductDescriptor {
+  readonly productId: string;
+  readonly label: string;
+  readonly kind:
+    | "time_traces"
+    | "magnetization"
+    | "saved_fields"
+    | "eigenfrequencies"
+    | "eigenmodes"
+    | "modal_dispersion"
+    | "mode_visualization"
+    | "hysteresis_loop"
+    | "hysteresis_branches"
+    | "frequency_response"
+    | "dynamic_structure_factor"
+    | "parametric_results"
+    | "generic_result";
+  readonly status: SolverResultStageStatus;
+  readonly datasetKind?: AnalysisDatasetKind | null;
+  readonly datasetId?: string | null;
+  readonly unavailableReason?: string | null;
+  readonly requiresSavedFields?: boolean;
+}
+
+export interface SolverResultStageNode {
+  /** Deterministic node identity keyed by `(sourceId, stageId)` (never stage title or array index). */
+  readonly nodeId: string;
+  readonly sourceId: string;
+  readonly stageId: string;
+  readonly stageKind: string;
+  readonly label: string;
+  readonly entryIndex: number;
+  readonly enabled: boolean;
+  readonly status: SolverResultStageStatus;
+  readonly statusReason?: string | null;
+  /** True when an Eigenmodes stage solves across multiple wavevectors (keeps `analysis.eigensolve` identity). */
+  readonly isMultiK: boolean;
+  /** Effective modal field retention policy (e.g. `spectrum_only` blocks only `Mode Visualization`). */
+  readonly fieldRetentionPolicy: "all" | "top_modes" | "stride" | "spectrum_only" | "unknown";
+  readonly products: readonly SolverResultProductDescriptor[];
+  readonly targetModuleId: AnalyzeModuleId;
+  readonly artifactId?: string | null;
+  readonly runId?: string | null;
+  readonly authoredRelation?:
+    | "matching_authored_input"
+    | "authored_input_changed"
+    | "stage_absent"
+    | "authoring_unavailable"
+    | null;
+  readonly isArchiveBacked: boolean;
+  /** Optional stage-level metadata for Inspector provenance (zero heavy numeric payloads). */
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
 export interface AnalysisFolderNode {
   readonly folderId: string;
   readonly label: string;
@@ -497,6 +560,12 @@ export interface AnalysisFolderNode {
 export type AnalyzeTreeSelection =
   | { readonly kind: "none" }
   | { readonly kind: "source"; readonly sourceId: string }
+  | {
+      readonly kind: "solver-result";
+      readonly sourceId: string;
+      readonly stageId: string;
+      readonly productId?: string | null;
+    }
   | { readonly kind: "analytical-model"; readonly modelInstanceId: string }
   | {
       readonly kind: "analysis-instance";

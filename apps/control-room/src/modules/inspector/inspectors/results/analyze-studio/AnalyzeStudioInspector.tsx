@@ -9,6 +9,7 @@ import {
   selectActiveFolder,
   selectActiveInstance,
   selectActiveReference,
+  selectActiveSolverResult,
   selectActiveSource,
   useAnalyzeWorkspaceSelector,
   useAnalyzeWorkspaceStore,
@@ -52,6 +53,7 @@ import {
   AnalyzeEmptyInspector,
   AnalyzeFolderInspector,
   AnalyzeReferenceInspector,
+  AnalyzeSolverResultInspector,
 } from "./AnalyzeModelAndMetaSpecs";
 import { AnalyzeSourceInspector } from "./AnalyzeSourceInspectorSpec";
 import {
@@ -202,6 +204,7 @@ function AnalyzeStudioInspectorBody({
   const activeModel = useMemo(() => selectActiveAnalyticalModel(state), [state]);
   const activeFolder = useMemo(() => selectActiveFolder(state), [state]);
   const activeReference = useMemo(() => selectActiveReference(state), [state]);
+  const activeSolverResult = useMemo(() => selectActiveSolverResult(state), [state]);
 
   // Read-only lazy `inspectTrajectory` backfill when an instance's source was restored
   // (e.g. from sidecar) without `targetCatalog` populated yet — ZERO compute requests.
@@ -704,6 +707,16 @@ function AnalyzeStudioInspectorBody({
       state.sourceInspections,
     ],
   );
+
+  if (state.selection.kind === "solver-result" && activeSolverResult) {
+    return (
+      <AnalyzeSolverResultInspector
+        activeProductId={activeSolverResult.productId}
+        stage={activeSolverResult.stage}
+        workspace={workspace}
+      />
+    );
+  }
 
   if (state.selection.kind === "source" && activeSource) {
     return (

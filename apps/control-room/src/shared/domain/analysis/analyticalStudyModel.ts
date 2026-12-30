@@ -804,7 +804,14 @@ export function assessSavedAnalyticalModelRecord(
     );
   }
 
-  if (input.modelVersion === manifest.model_version) {
+  // Legacy dispersion.kalinikos_slavin@1.0.0 (3255 diagonal vs 3241 diagonal/multimode_matrix)
+  // MUST be disambiguated even when a live server still exposes a 1.0.0 manifest.
+  const isLegacyV1Ks =
+    trimmedContract !== ANALYTICAL_MODEL_CONTRACT_VERSION_V2 &&
+    input.modelId === "dispersion.kalinikos_slavin" &&
+    input.modelVersion === "1.0.0";
+
+  if (!isLegacyV1Ks && input.modelVersion === manifest.model_version) {
     const err = validateSavedRecordAgainstManifest(
       manifest,
       input.formulationId,

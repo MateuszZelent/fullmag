@@ -213,7 +213,8 @@ function sanitizeWorkspaceForKnownScopes(
     delete nextRevisions[id];
   }
   const nextSelection =
-    workspaceState.selection.kind === "source" &&
+    (workspaceState.selection.kind === "source" ||
+      workspaceState.selection.kind === "solver-result") &&
     staleSourceIds.has(workspaceState.selection.sourceId)
       ? ({ kind: "none" } as const)
       : workspaceState.selection;

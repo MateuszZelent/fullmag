@@ -323,7 +323,7 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
       byStageId.get("eigen_free")?.contextCommandLabels?.[OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID],
     ).toBe("Open in Analyze → Eigensolve");
 
-    expect(byStageId.get("eigen_disp")?.stageResultLink?.moduleId).toBe("analysis.dispersion");
+    expect(byStageId.get("eigen_disp")?.stageResultLink?.moduleId).toBe("analysis.eigensolve");
     expect(byStageId.get("fmr_sweep")?.stageResultLink).toMatchObject({
       moduleId: "analysis.resonance",
       status: "partial",

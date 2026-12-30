@@ -285,6 +285,9 @@ export {
   type SavedModelCompatibilityReport,
   type SavedModelCompatibilityStatus,
   type ScientificModelProvenance,
+  type SolverResultProductDescriptor,
+  type SolverResultStageNode,
+  type SolverResultStageStatus,
   type StableSelectionIdentity,
   type TargetCoordinateFrame,
   type TargetDiscretizationKind,
@@ -369,6 +372,11 @@ export {
 } from "./workspace/analyzeTemplates";
 
 export {
+  projectSolverResults,
+  type ProjectSolverResultsInput,
+} from "./workspace/solverResultsProjection";
+
+export {
   AnalyzeWorkspaceStore,
   analyzeWorkspaceStore,
   createAnalyzeWorkspaceStore,
@@ -380,6 +388,7 @@ export {
   selectActiveInstanceId,
   selectActiveModuleId,
   selectActiveReference,
+  selectActiveSolverResult,
   selectActiveSource,
   useAnalyzeWorkspaceSelector,
   useAnalyzeWorkspaceStore,

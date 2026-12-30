@@ -854,6 +854,26 @@ export const BUILTIN_ANALYZE_MODULE_DEFINITIONS: readonly AnalyzeModuleDefinitio
     ],
     spatialCapabilities: CORE_MANIFEST_BY_ID.get("analysis.eigensolve")!.spatialCapabilities,
     isLegacyBridge: false,
+    evaluateAvailability: (context) => {
+      const confirmed = new Set([
+        ...(context.capabilities?.availableDatasets ?? []),
+        ...(context.datasets?.map((d) => d.kind) ?? []),
+      ]);
+      if (confirmed.has("eigen_spectrum") || confirmed.has("parametric_cube")) {
+        return { status: "available", reason: null };
+      }
+      if (context.activeSource && context.isInspecting) {
+        return {
+          status: "inspecting",
+          reason: `Inspecting published datasets for ${context.activeSource.label}…`,
+        };
+      }
+      return {
+        status: "unavailable",
+        reason: "Eigensolve requires an eigenmode study stage or saved eigenmode results.",
+        missingRequirements: ["Eigenmode study stage or saved eigenmode results"],
+      };
+    },
     load: lazyCoreLoader("analysis.eigensolve"),
   },
   {

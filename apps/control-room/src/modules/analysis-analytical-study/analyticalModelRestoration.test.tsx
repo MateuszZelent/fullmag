@@ -829,4 +829,43 @@ describe("Stage 1 fail-closed analytical model restoration & contract versioning
       dom.restore();
     }
   });
+
+  it("disambiguates legacy 3241 KS 1.0.0 records even when the server manifest reports model_version 1.0.0", () => {
+    const v1ServerManifests: readonly AnalyticalModelManifestDto[] = ALL_MANIFESTS.map((m) =>
+      m.model_id === "dispersion.kalinikos_slavin" ? { ...m, model_version: "1.0.0" } : m,
+    );
+    const migratable3241 = assessSavedAnalyticalModelRecord(
+      {
+        modelId: "dispersion.kalinikos_slavin",
+        modelVersion: "1.0.0",
+        formulationId: "diagonal",
+        enabledEffects: ["dipolar", "exchange"],
+        parametersSi: {
+          Ms: 140e3,
+          Aex: 3.7e-12,
+          B_ext: 0.1,
+          thickness: 100e-9,
+          propagation_angle_deg: 90,
+        },
+        quantity: "f_of_k",
+      },
+      v1ServerManifests,
+    );
+    expect(migratable3241.status).toBe("proven_migration");
+    expect(migratable3241.code).toBe("migrated_ks_3241_diagonal_unpinned_to_v2");
+    expect(migratable3241.migratedParametersSi?.thickness_m).toBe(100e-9);
+
+    const incompatible3241 = assessSavedAnalyticalModelRecord(
+      {
+        modelId: "dispersion.kalinikos_slavin",
+        modelVersion: "1.0.0",
+        formulationId: "multimode_matrix",
+        enabledEffects: ["dipolar", "exchange", "surface_pinning"],
+        parametersSi: { Ms: 140e3, thickness: 100e-9, n_modes: 4, pinning_parameter: 0.4 },
+      },
+      v1ServerManifests,
+    );
+    expect(incompatible3241.status).toBe("blocked_read_only");
+    expect(incompatible3241.code).toBe("incompatible_v1_kalinikos_slavin");
+  });
 });

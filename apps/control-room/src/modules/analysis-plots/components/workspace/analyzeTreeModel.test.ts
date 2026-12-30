@@ -6,8 +6,8 @@ import {
   computeNextTreeRowIndex,
 } from "./analyzeTreeModel";
 
-describe("analyzeTreeModel (Stage 1C)", () => {
-  it("projects Data Sources, Analytical Models, and Analyses and preserves ancestor folder & instance paths during search", () => {
+describe("analyzeTreeModel (3-section Analyze Studio + Shared Data Sources)", () => {
+  it("projects Shared Data Sources alongside Solver Results, Postprocessing, and Analytical Studies while preserving ancestor paths during search", () => {
     const store = createAnalyzeWorkspaceStore();
     store.registerSource(
       {
@@ -20,10 +20,41 @@ describe("analyzeTreeModel (Stage 1C)", () => {
       { revision: "r1" },
     );
 
+    store.setSolverResults([
+      {
+        nodeId: "saved-run:py-1::eig-1",
+        sourceId: "saved-run:py-1",
+        stageId: "eig-1",
+        stageKind: "eigenmodes",
+        label: "Eigensolve · Free Layer",
+        entryIndex: 0,
+        enabled: true,
+        status: "ready",
+        isMultiK: true,
+        fieldRetentionPolicy: "all",
+        targetModuleId: "analysis.eigensolve",
+        isArchiveBacked: false,
+        products: [
+          {
+            productId: "eigenfrequencies",
+            label: "Eigenfrequencies",
+            kind: "eigenfrequencies",
+            status: "ready",
+          },
+          {
+            productId: "modal_dispersion",
+            label: "Modal Dispersion",
+            kind: "modal_dispersion",
+            status: "ready",
+          },
+        ],
+      },
+    ]);
+
     const model = store.createAnalyticalModelInstance({
-      modelId: "kalinikos_slavin",
-      modelVersion: "1.0.0",
-      formulationId: "bv_de_slab",
+      modelId: "dispersion.kalinikos_slavin",
+      modelVersion: "2.0.0",
+      formulationId: "diagonal_unpinned",
       label: "Kalinikos–Slavin DE",
     });
 
@@ -62,31 +93,47 @@ describe("analyzeTreeModel (Stage 1C)", () => {
       evaluatedRevision: 0,
     });
 
-    // Unfiltered projection has all 3 sections
-    const full = buildAnalyzeTreeProjection(store.get(), new Set([inst.instanceId]));
+    // Unfiltered projection has Shared Data Sources + 3 working sections
+    const full = buildAnalyzeTreeProjection(
+      store.get(),
+      new Set([inst.instanceId, "saved-run:py-1::eig-1"]),
+    );
+    expect(full.sourceRows.map((r) => r.label)).toEqual(["Permalloy Thin Film"]);
     expect(full.sections.map((s) => s.title)).toEqual([
-      "Data Sources",
-      "Analytical Models",
-      "Analyses",
+      "Solver Results",
+      "Postprocessing",
+      "Analytical Studies",
     ]);
-    expect(full.sections[0]?.rows.map((r) => r.label)).toEqual(["Permalloy Thin Film"]);
-    expect(full.sections[1]?.rows.map((r) => r.label)).toEqual(["Kalinikos–Slavin DE"]);
-    expect(full.sections[2]?.rows.map((r) => `${r.depth}:${r.label}`)).toEqual([
+    expect(full.sections[0]?.rows.map((r) => `${r.depth}:${r.label}`)).toEqual([
+      "0:Eigensolve · Free Layer",
+      "1:Eigenfrequencies",
+      "1:Modal Dispersion",
+    ]);
+    expect(full.sections[1]?.rows.map((r) => `${r.depth}:${r.label}`)).toEqual([
       "0:Spin Waves",
       "1:DE Geometry",
       "2:Layer 1 FFT",
       "3:Power Spectrum",
       "3:Kalinikos Reference",
     ]);
+    expect(full.sections[2]?.rows.map((r) => r.label)).toEqual(["Kalinikos–Slavin DE"]);
 
     // Searching for a leaf reference keeps EVERY ancestor folder + instance along its path
     store.setSearchQuery("Kalinikos Reference");
     const filtered = buildAnalyzeTreeProjection(store.get());
-    expect(filtered.sections[2]?.rows.map((r) => `${r.kind}:${r.label}`)).toEqual([
+    expect(filtered.sections[1]?.rows.map((r) => `${r.kind}:${r.label}`)).toEqual([
       "folder:Spin Waves",
       "folder:DE Geometry",
       "analysis-instance:Layer 1 FFT",
       "analysis-reference:Kalinikos Reference",
+    ]);
+
+    // Searching for a solver product preserves its parent stage row
+    store.setSearchQuery("Modal Dispersion");
+    const solverFiltered = buildAnalyzeTreeProjection(store.get());
+    expect(solverFiltered.sections[0]?.rows.map((r) => `${r.kind}:${r.label}`)).toEqual([
+      "solver-stage:Eigensolve · Free Layer",
+      "solver-product:Modal Dispersion",
     ]);
   });
 

@@ -141,6 +141,12 @@ export function evaluateDefinitionAvailability(
   } else {
     const base = evaluateModuleAvailability(definition, context);
     if (base.status !== "available") {
+      if (base.status === "unavailable" && definition.evaluateAvailability) {
+        const refined = definition.evaluateAvailability(context);
+        if (refined && refined.status === "unavailable") {
+          return refined;
+        }
+      }
       return base;
     }
   }

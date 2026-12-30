@@ -65,6 +65,7 @@ import {
   type AnalyzeTreeSelection,
   type AnalyzeWorkspaceState,
   type SavedModelCompatibilityReport,
+  type SolverResultStageNode,
 } from "./analyzeWorkspaceTypes";
 
 export interface SourceInspectionMetadata {
@@ -122,6 +123,10 @@ export interface AnalyzeWorkspaceOpenNotice {
 export interface AnalyzeWorkspaceRuntimeState extends AnalyzeWorkspaceState {
   readonly documentOwnerKey: string | null;
   readonly sourceInspections: Readonly<Record<string, SourceInspectionRecord>>;
+  /** Automatic 1:1 Solver Results projected from active Study stages & inspected archives (0 compute). */
+  readonly solverResults: readonly SolverResultStageNode[];
+  /** Last selected product ID per `(sourceId, stageId)` so `Stage A -> Stage B -> Stage A` restores exact view. */
+  readonly lastProductBySolverStageKey: Readonly<Record<string, string | null>>;
   readonly openNotice: AnalyzeWorkspaceOpenNotice | null;
   readonly sidecarMeta: AnalyzeWorkspaceSidecarMeta;
 }
@@ -140,6 +145,8 @@ export const DEFAULT_ANALYZE_WORKSPACE_RUNTIME_STATE: AnalyzeWorkspaceRuntimeSta
   ...DEFAULT_ANALYZE_WORKSPACE_STATE,
   documentOwnerKey: null,
   sourceInspections: {},
+  solverResults: [],
+  lastProductBySolverStageKey: {},
   openNotice: null,
   sidecarMeta: {
     folderPath: null,
@@ -374,10 +381,30 @@ export class AnalyzeWorkspaceStore {
       sourceInspections: options?.sourceInspections
         ? { ...options.sourceInspections }
         : this.state.sourceInspections,
+      solverResults: this.state.solverResults,
+      lastProductBySolverStageKey: this.state.lastProductBySolverStageKey,
       openNotice: null,
       sidecarMeta: options?.sidecarMeta
         ? { ...this.state.sidecarMeta, ...options.sidecarMeta }
         : this.state.sidecarMeta,
+    });
+  }
+
+  /**
+   * Updates projected `Solver Results` nodes from Study stages & inspected archives.
+   * Preserves active `(sourceId, stageId, productId)` selection across stage renames/reorders.
+   */
+  setSolverResults(solverResults: readonly SolverResultStageNode[]): void {
+    const prev = this.state.solverResults;
+    if (
+      prev.length === solverResults.length &&
+      JSON.stringify(prev) === JSON.stringify(solverResults)
+    ) {
+      return;
+    }
+    this.commit({
+      ...this.state,
+      solverResults: solverResults.map((node) => deepClone(node)),
     });
   }
 
@@ -457,23 +484,66 @@ export class AnalyzeWorkspaceStore {
   }
 
   select(selection: AnalyzeTreeSelection): void {
+    let resolvedSelection: AnalyzeTreeSelection = selection;
+    let nextLastProductMap = this.state.lastProductBySolverStageKey;
+
+    if (selection.kind === "solver-result") {
+      const stageKey = `${selection.sourceId}::${selection.stageId}`;
+      const matchedStage = this.state.solverResults.find(
+        (node) =>
+          node.sourceId === selection.sourceId && node.stageId === selection.stageId,
+      );
+      let resolvedProductId = selection.productId;
+      if (resolvedProductId === undefined) {
+        const remembered = this.state.lastProductBySolverStageKey[stageKey];
+        const rememberedValid =
+          remembered &&
+          matchedStage?.products.some((p) => p.productId === remembered);
+        resolvedProductId = rememberedValid
+          ? remembered
+          : (matchedStage?.products.find((p) => p.status !== "unavailable")
+              ?.productId ??
+            matchedStage?.products[0]?.productId ??
+            null);
+      }
+      resolvedSelection = {
+        kind: "solver-result",
+        sourceId: selection.sourceId,
+        stageId: selection.stageId,
+        productId: resolvedProductId ?? null,
+      };
+      if (this.state.lastProductBySolverStageKey[stageKey] !== (resolvedProductId ?? null)) {
+        nextLastProductMap = {
+          ...this.state.lastProductBySolverStageKey,
+          [stageKey]: resolvedProductId ?? null,
+        };
+      }
+    }
+
     const prev = this.state.selection;
     if (
-      prev.kind === selection.kind &&
-      JSON.stringify(prev) === JSON.stringify(selection)
+      prev.kind === resolvedSelection.kind &&
+      JSON.stringify(prev) === JSON.stringify(resolvedSelection) &&
+      nextLastProductMap === this.state.lastProductBySolverStageKey
     ) {
       return;
     }
     // Selecting an instance view also keeps `instance.activeViewId` aligned.
-    if (selection.kind === "analysis-instance" && selection.viewId !== undefined) {
-      const target = this.state.instances.find((i) => i.instanceId === selection.instanceId);
-      if (target && target.activeViewId !== selection.viewId) {
+    if (
+      resolvedSelection.kind === "analysis-instance" &&
+      resolvedSelection.viewId !== undefined
+    ) {
+      const target = this.state.instances.find(
+        (i) => i.instanceId === resolvedSelection.instanceId,
+      );
+      if (target && target.activeViewId !== resolvedSelection.viewId) {
         this.commit({
           ...this.state,
-          selection,
+          selection: resolvedSelection,
+          lastProductBySolverStageKey: nextLastProductMap,
           instances: this.state.instances.map((item) =>
-            item.instanceId === selection.instanceId
-              ? { ...item, activeViewId: selection.viewId ?? null }
+            item.instanceId === resolvedSelection.instanceId
+              ? { ...item, activeViewId: resolvedSelection.viewId ?? null }
               : item,
           ),
         });
@@ -482,7 +552,8 @@ export class AnalyzeWorkspaceStore {
     }
     this.commit({
       ...this.state,
-      selection,
+      selection: resolvedSelection,
+      lastProductBySolverStageKey: nextLastProductMap,
     });
   }
 
@@ -1684,11 +1755,38 @@ export function selectActiveSource(state: AnalyzeWorkspaceState): AnalysisSource
   if (sel.kind === "source") {
     return state.sources.find((s) => s.id === sel.sourceId) ?? null;
   }
+  if (sel.kind === "solver-result") {
+    return state.sources.find((s) => s.id === sel.sourceId) ?? null;
+  }
   const inst = selectActiveInstance(state);
   if (inst?.sourceId) {
     return state.sources.find((s) => s.id === inst.sourceId) ?? null;
   }
   return null;
+}
+
+export function selectActiveSolverResult(
+  state: AnalyzeWorkspaceRuntimeState,
+): {
+  readonly stage: SolverResultStageNode;
+  readonly productId: string | null;
+} | null {
+  const sel = state.selection;
+  if (sel.kind !== "solver-result") return null;
+  const stage =
+    state.solverResults.find(
+      (node) => node.sourceId === sel.sourceId && node.stageId === sel.stageId,
+    ) ?? null;
+  if (!stage) return null;
+  return {
+    stage,
+    productId:
+      sel.productId ??
+      state.lastProductBySolverStageKey[`${sel.sourceId}::${sel.stageId}`] ??
+      stage.products.find((p) => p.status !== "unavailable")?.productId ??
+      stage.products[0]?.productId ??
+      null,
+  };
 }
 
 export function selectActiveAnalyticalModel(

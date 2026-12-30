@@ -21,6 +21,7 @@ import type {
   AnalyticalModelInstance,
   AnalyticalReferenceBinding,
   AnalyzeWorkspaceStore,
+  SolverResultStageNode,
 } from "@/kernel/analysis";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import {
@@ -842,6 +843,159 @@ export function AnalyzeReferenceInspector({
             reference.referenceId,
             { lineStyle: value },
           );
+        }
+      }}
+      onFieldTouch={() => undefined}
+      onRevertField={() => undefined}
+    />
+  );
+}
+
+function solverStatusTone(status: SolverResultStageNode["status"]): InspectorTone {
+  switch (status) {
+    case "ready":
+      return "ok";
+    case "running":
+      return "live";
+    case "stale":
+    case "partial":
+      return "stale";
+    case "failed":
+      return "err";
+    case "pending":
+    case "unavailable":
+      return "neutral";
+  }
+}
+
+export function AnalyzeSolverResultInspector({
+  stage,
+  activeProductId,
+  workspace,
+}: {
+  readonly stage: SolverResultStageNode;
+  readonly activeProductId: string | null;
+  readonly workspace: AnalyzeWorkspaceStore;
+}) {
+  const activeProduct = useMemo(
+    () =>
+      stage.products.find((p) => p.productId === activeProductId) ??
+      stage.products.find((p) => p.status !== "unavailable") ??
+      stage.products[0] ??
+      null,
+    [activeProductId, stage.products],
+  );
+
+  const draft = useMemo(
+    () => ({
+      productId: activeProduct?.productId ?? "",
+    }),
+    [activeProduct?.productId],
+  );
+
+  const selection = useMemo<Selection>(
+    () => ({
+      kind: "results.root",
+      nodeId: `analyze:solver:${stage.nodeId}`,
+      label: stage.label,
+      objectId: null,
+      ref: null,
+      moduleSource: "analysis-plots",
+    }),
+    [stage.label, stage.nodeId],
+  );
+
+  const spec = useMemo<InspectorSpec<{ readonly productId: string }>>(
+    () => ({
+      id: "analyze-solver-result-inspector",
+      header: {
+        breadcrumbs: [
+          { id: "analyze-root", label: "Analyze" },
+          { id: "solver-results", label: "Solver Results" },
+        ],
+        searchable: false,
+      },
+      identity: {
+        domain: "study",
+        icon: Sparkles,
+        title: () => stage.label,
+        kindLabel: stage.isArchiveBacked
+          ? `Archive Solver Result (${stage.stageKind})`
+          : `Study Stage (${stage.stageKind})`,
+        entityId: stage.stageId,
+        statePill: () => ({
+          tone: solverStatusTone(stage.status),
+          label: stage.status,
+        }),
+      },
+      facts: () => [
+        { id: "stage-id", label: "Stage ID", value: stage.stageId },
+        { id: "retention", label: "Field retention", value: stage.fieldRetentionPolicy },
+        ...(stage.isMultiK ? [{ id: "multi-k", label: "Wavevectors", value: "Multi-k" }] : []),
+        ...(stage.artifactId ? [{ id: "artifact", label: "Artifact", value: stage.artifactId }] : []),
+      ],
+      sections: [
+        {
+          id: "solver-products",
+          title: "Products & Views",
+          icon: Eye,
+          defaultOpen: true,
+          rows: [
+            ...(stage.products.length > 0
+              ? [
+                  {
+                    type: "select" as const,
+                    key: "productId" as const,
+                    label: "Active view",
+                    options: stage.products.map((p) => ({
+                      value: p.productId,
+                      label:
+                        p.status === "unavailable"
+                          ? `${p.label} (Unavailable)`
+                          : p.label,
+                    })),
+                  },
+                ]
+              : []),
+            {
+              type: "readonly",
+              label: "Status",
+              format: () =>
+                activeProduct?.unavailableReason ??
+                stage.statusReason ??
+                "Ready for read-only inspection (zero re-solve).",
+            },
+          ],
+        },
+      ],
+      commitBar: {
+        mode: "readOnly",
+        statusMessage: () =>
+          stage.status === "pending"
+            ? "Configured in Study — run Solve in Study to populate results."
+            : "Read-only solver output. Add a Postprocessing instance for new transforms.",
+      },
+    }),
+    [activeProduct?.unavailableReason, stage],
+  );
+
+  return (
+    <InspectorTemplate
+      baseline={draft}
+      dirtyFields={EMPTY_SET}
+      draft={draft}
+      invalidFields={EMPTY_ERRORS}
+      selection={selection}
+      spec={spec}
+      touchedFields={EMPTY_SET}
+      onFieldChange={(key, value) => {
+        if (key === "productId" && typeof value === "string") {
+          workspace.select({
+            kind: "solver-result",
+            sourceId: stage.sourceId,
+            stageId: stage.stageId,
+            productId: value,
+          });
         }
       }}
       onFieldTouch={() => undefined}

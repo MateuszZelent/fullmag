@@ -18,6 +18,7 @@ import {
   selectActiveAnalyticalModel,
   selectActiveFolder,
   selectActiveInstance,
+  selectActiveSolverResult,
   selectActiveSource,
   useAnalysisContextSelector,
   useAnalysisContextStore,
@@ -30,7 +31,6 @@ import {
   type AnalyzeWorkspaceStore,
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
-import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
 import type { KernelApi } from "@/kernel/types";
 import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
 import {
@@ -48,10 +48,11 @@ import {
   type AnalyzePluginLoadState,
 } from "./analyzeStudioHostModel";
 import { formatAnalyzeModuleFallbackLabel } from "./analyzeTopBarModel";
-import { LiveSessionAnalysisWorkbench } from "./LiveSessionAnalysisWorkbench";
 import { SpatialModeViewerPane } from "./SpatialModeViewerPane";
 import { AnalyzeCenterFallbackStage } from "./workspace/AnalyzeCenterFallbackStage";
 import { AnalyticalModelLibraryDialog } from "./workspace/AnalyticalModelLibraryDialog";
+import { SolverResultStageWorkspace } from "./workspace/SolverResultStageWorkspace";
+import { AnalyzeSolverResultsSync } from "./workspace/useAnalyzeSolverResultsSync";
 
 export {
   extractErrorMessage,
@@ -170,7 +171,6 @@ export function AnalyzeStudioHost({
     explicitDatasetRegistry ?? kernel?.derivedDatasets,
   );
   const resolvedPhaseClock = phaseClock ?? kernel?.analysisFieldOverlay?.phaseClock ?? null;
-  const sessionMode = useWorkspaceSessionMode();
 
   const workspaceState = useAnalyzeWorkspaceSelector((s) => s, { store: workspace });
   const selectedInstance = useMemo(
@@ -182,6 +182,10 @@ export function AnalyzeStudioHost({
       workspaceState.selection.kind === "source"
         ? selectActiveSource(workspaceState)
         : null,
+    [workspaceState],
+  );
+  const selectedSolverResult = useMemo(
+    () => selectActiveSolverResult(workspaceState),
     [workspaceState],
   );
   const selectedFolder = useMemo(
@@ -213,27 +217,9 @@ export function AnalyzeStudioHost({
     ? selectedInstance.moduleId
     : selectedModel
       ? "analysis.analytical-study"
-      : contextModuleId;
-
-  const hasLiveKernel = Boolean(
-    kernel &&
-      typeof kernel === "object" &&
-      "selection" in kernel &&
-      kernel.selection &&
-      "resources" in kernel &&
-      kernel.resources &&
-      "api" in kernel &&
-      kernel.api,
-  );
-  const showLiveSessionWorkbench =
-    hasLiveKernel &&
-    sessionMode === "live-session" &&
-    workspaceState.selection.kind === "none" &&
-    workspaceState.instances.length === 0 &&
-    workspaceState.analyticalModels.length === 0 &&
-    workspaceState.sources.length === 0 &&
-    activeSource === null &&
-    activeModuleId === "analysis.runs";
+      : selectedSolverResult
+        ? selectedSolverResult.stage.targetModuleId
+        : contextModuleId;
 
   const definition = useSyncExternalStore(
     useCallback((listener) => registry.subscribe(listener), [registry]),
@@ -251,16 +237,18 @@ export function AnalyzeStudioHost({
     getActiveWebglContextCount,
   );
 
-  // Only trigger lazy plugin loading when an analysis instance or standalone analytical
-  // model is actively selected (or a legacy activeSource / non-default module fallback is
-  // active without workspace nodes).
+  // Unified Analyze entry: when selection is `"none"`, ALWAYS show the 3-section
+  // entry screen (for active Study, empty session, and archive alike) instead of
+  // auto-opening `LiveSessionAnalysisWorkbench` or `analysis.runs`. Only load a
+  // plugin when an analysis instance, analytical model, or explicit non-default
+  // legacy module (with no workspace nodes) is selected.
   const shouldLoadPlugin =
     selectedInstance !== null ||
     selectedModel !== null ||
     (workspaceState.selection.kind === "none" &&
       workspaceState.instances.length === 0 &&
       workspaceState.sources.length === 0 &&
-      !showLiveSessionWorkbench &&
+      workspaceState.solverResults.length === 0 &&
       (activeSource !== null || activeModuleId !== "analysis.runs"));
 
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -342,22 +330,30 @@ export function AnalyzeStudioHost({
   }, []);
 
   const renderMasterWorkspace = () => {
-    if (showLiveSessionWorkbench && kernel) {
+    // Disjoint selection center views
+    if (workspaceState.selection.kind === "solver-result" && selectedSolverResult) {
+      const boundSource =
+        workspaceState.sources.find(
+          (s) => s.id === selectedSolverResult.stage.sourceId,
+        ) ?? null;
       return (
-        <PluginErrorBoundary
-          key="live-session-workbench"
-          moduleId={activeModuleId}
-          moduleLabel={moduleLabel}
-          onError={onPluginError}
+        <div
+          className="fm-analyze-studio__master"
+          data-analyze-selection-kind="solver-result"
         >
-          <div className="fm-analyze-studio__master" data-analyze-plugin-master={activeModuleId}>
-            <LiveSessionAnalysisWorkbench kernel={kernel} />
-          </div>
-        </PluginErrorBoundary>
+          <SolverResultStageWorkspace
+            activeProductId={selectedSolverResult.productId}
+            contextStore={activeStore}
+            kernel={kernel}
+            registry={registry}
+            source={boundSource}
+            stage={selectedSolverResult.stage}
+            workspace={workspace}
+          />
+        </div>
       );
     }
 
-    // Disjoint selection center views (Spec 36 §2)
     if (workspaceState.selection.kind === "source" && selectedSource) {
       return (
         <div className="fm-analyze-studio__master" data-analyze-selection-kind="source">
@@ -589,6 +585,7 @@ export function AnalyzeStudioHost({
           </ResizablePanelGroup>
         )}
       </div>
+      <AnalyzeSolverResultsSync kernel={kernel} workspace={workspace} />
       <AnalyticalModelLibraryDialog
         contextStore={activeStore}
         derivedRegistry={datasetRegistry}

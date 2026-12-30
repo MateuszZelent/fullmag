@@ -42,7 +42,7 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
   it("maps every study stage kind & config 1:1 to its canonical AnalyzeModuleId", () => {
     expect(
       resolveStageAnalyzeTarget("eigenmodes", { calculation_mode: "dispersion_modal" }),
-    ).toEqual({ moduleId: "analysis.dispersion" });
+    ).toEqual({ moduleId: "analysis.eigensolve" });
     expect(resolveStageAnalyzeTarget("eigenmodes", {})).toEqual({
       moduleId: "analysis.eigensolve",
     });

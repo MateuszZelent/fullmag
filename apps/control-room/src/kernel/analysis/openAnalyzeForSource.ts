@@ -146,19 +146,14 @@ export function resolveStageAnalyzeTarget(
     case "eigen":
     case "modal_eigen": {
       if (
-        modeHint === "dispersion_modal" ||
-        modeHint.includes("dispersion") ||
-        hasMultiKConfig(stageConfig)
-      ) {
-        return { moduleId: "analysis.dispersion" };
-      }
-      if (
         modeHint === "field-sweep" ||
         modeHint === "field_sweep" ||
         modeHint === "field"
       ) {
         return { moduleId: "analysis.resonance" };
       }
+      // Multi-k / modal dispersion Eigensolve preserves `analysis.eigensolve` identity
+      // (exposing Modal Dispersion as a view of Eigensolve rather than generic Dispersion).
       return { moduleId: "analysis.eigensolve" };
     }
 

@@ -17,18 +17,22 @@ import { CSS } from "@dnd-kit/utilities";
 import {
   ArrowDown,
   ArrowUp,
+  Atom,
   BookOpen,
   ChevronDown,
   ChevronRight,
   Copy,
   Database,
   Ellipsis,
+  ExternalLink,
   Eye,
   Folder,
   FolderOpen,
   FolderPlus,
   GitCompare,
+  Layers,
   Link2,
+  Lock,
   Pencil,
   Play,
   Plus,
@@ -37,6 +41,7 @@ import {
   Search,
   Sparkles,
   Trash2,
+  Waves,
   X,
 } from "lucide-react";
 import {
@@ -53,6 +58,7 @@ import {
   ANALYZE_NODE_INSPECTOR_TOOL_ID,
   ANALYZE_SAVE_WORKSPACE_COMMAND_ID,
   createAnalyzeDraftInstance,
+  openAnalyzeSource,
   saveAnalyzeWorkspace,
   useAnalysisContextStore,
   useAnalyzeWorkspaceSelector,
@@ -100,6 +106,13 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "@/shared/ui/InputGroup";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/shared/ui/Select";
 import { ScrollArea } from "@/shared/ui/ScrollArea";
 import {
   Tooltip,
@@ -114,6 +127,7 @@ import {
   computeNextTreeRowIndex,
   type AnalyzeTreeFlatRow,
 } from "./analyzeTreeModel";
+import { navigateToStudyStage } from "./SolverResultStageWorkspace";
 
 export interface AnalyzeTreePanelProps {
   readonly workspaceStore?: AnalyzeWorkspaceStore;
@@ -131,6 +145,13 @@ function rowIcon(row: AnalyzeTreeFlatRow) {
   switch (row.kind) {
     case "source":
       return Database;
+    case "solver-stage":
+      return row.solverStage?.stageKind === "eigenmodes" ||
+        row.solverStage?.stageKind === "modal_eigen"
+        ? Atom
+        : Waves;
+    case "solver-product":
+      return row.solverProduct?.status === "unavailable" ? Lock : Layers;
     case "folder":
       return row.expanded ? FolderOpen : Folder;
     case "analytical-model":
@@ -212,6 +233,14 @@ export function AnalyzeTreePanel({
   const [renamingRowKey, setRenamingRowKey] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [blockedDelete, setBlockedDelete] = useState<BlockedDeleteDialogState | null>(null);
+  const [openArchiveInputVisible, setOpenArchiveInputVisible] = useState(false);
+  const [archivePathDraft, setArchivePathDraft] = useState("");
+
+  const activeSourceId = useMemo(() => {
+    if (state.selection.kind === "source") return state.selection.sourceId;
+    if (state.selection.kind === "solver-result") return state.selection.sourceId;
+    return state.sources[0]?.id ?? null;
+  }, [state.selection, state.sources]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -246,7 +275,7 @@ export function AnalyzeTreePanel({
         workspace.toggleFolderCollapsed(row.id);
         return;
       }
-      if (row.kind === "analysis-instance") {
+      if (row.kind === "analysis-instance" || row.kind === "solver-stage") {
         setExpandedInstanceIds((prev) => {
           const next = new Set(prev);
           if (next.has(row.id)) next.delete(row.id);
@@ -404,6 +433,43 @@ export function AnalyzeTreePanel({
     });
   }, []);
 
+  const handleAddAnalyticalStudy = useCallback(() => {
+    analyzeShellState.openAnalyticalLibraryDialog({
+      intent: "create-study",
+      initialSourceTab: "builtin",
+    });
+  }, []);
+
+  const handleOpenArchivePath = useCallback(() => {
+    const trimmed = archivePathDraft.trim();
+    if (!trimmed) return;
+    const isH5 = /\.h5$/i.test(trimmed) || /\.hdf5$/i.test(trimmed);
+    const isZarrZip = /\.zarr\.zip$/i.test(trimmed);
+    const format = isH5 ? "hdf5" : isZarrZip ? "zarr_zip" : "zarr_v2";
+    const fileName = trimmed.split(/[\\/]/).filter(Boolean).pop() ?? trimmed;
+    void openAnalyzeSource(
+      {
+        source: {
+          kind: "standalone-file",
+          id: `standalone-file:${trimmed}`,
+          path: trimmed,
+          format,
+          label: fileName,
+        },
+        preserveDrawerView: true,
+      },
+      {
+        api: kernel?.api,
+        analysisContext: contextStore,
+        analyzeWorkspace: workspace,
+        derivedRegistry: kernel?.derivedDatasets,
+        layout: kernel?.layout,
+      },
+    );
+    setArchivePathDraft("");
+    setOpenArchiveInputVisible(false);
+  }, [archivePathDraft, contextStore, kernel, workspace]);
+
   const handleCreateFolder = useCallback(() => {
     workspace.createFolder({
       label: `Folder ${analysisFolders.length + 1}`,
@@ -536,6 +602,42 @@ export function AnalyzeTreePanel({
   );
 
   const renderContextMenuItems = (row: AnalyzeTreeFlatRow) => {
+    if (row.kind === "solver-stage" && row.solverStage) {
+      const stage = row.solverStage;
+      const boundSource = state.sources.find((s) => s.id === stage.sourceId) ?? null;
+      return (
+        <>
+          <ContextMenuItem onSelect={() => handleSelectRow(row)}>
+            <Eye aria-hidden="true" size={14} />
+            <span>Inspect solver result</span>
+          </ContextMenuItem>
+          {!stage.isArchiveBacked ? (
+            <ContextMenuItem onSelect={() => navigateToStudyStage(kernel, stage)}>
+              <ExternalLink aria-hidden="true" size={14} />
+              <span>Open stage in Study</span>
+            </ContextMenuItem>
+          ) : null}
+          {boundSource ? (
+            <ContextMenuItem
+              onSelect={() =>
+                createAnalyzeDraftInstance(
+                  {
+                    moduleId: "analysis.fft-spectrum",
+                    source: boundSource,
+                    label: `FFT Spectrum · ${stage.label}`,
+                  },
+                  { analyzeWorkspace: workspace, analysisContext: contextStore },
+                )
+              }
+            >
+              <Plus aria-hidden="true" size={14} />
+              <span>Add FFT Spectrum in Postprocessing…</span>
+            </ContextMenuItem>
+          ) : null}
+        </>
+      );
+    }
+
     if (row.kind === "source") {
       return (
         <>
@@ -877,6 +979,90 @@ export function AnalyzeTreePanel({
               ) : null}
             </div>
           ) : null}
+
+          {/* Shared Data Sources selector above the 3 working sections */}
+          <div className="fm-analyze-tree__source-bar" data-analyze-shared-source-switcher="true">
+            <div className="fm-analyze-tree__source-bar-head">
+              <span className="fm-analyze-tree__section-title">Data Sources</span>
+              <div className="fm-analyze-tree__section-actions">
+                <Badge variant="secondary">{state.sources.length}</Badge>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      aria-label="Open archive or trajectory file"
+                      data-analyze-open-archive-toggle="true"
+                      size="icon"
+                      type="button"
+                      variant="ghost"
+                      onClick={() => setOpenArchiveInputVisible((v) => !v)}
+                    >
+                      <Plus aria-hidden="true" size={13} />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">
+                    Open .zarr, .zarr.zip, or .h5 archive
+                  </TooltipContent>
+                </Tooltip>
+              </div>
+            </div>
+
+            {state.sources.length > 0 ? (
+              <Select
+                value={activeSourceId ?? ""}
+                onValueChange={(sourceId) => {
+                  const matched = state.sources.find((s) => s.id === sourceId);
+                  if (!matched) return;
+                  workspace.select({ kind: "source", sourceId: matched.id });
+                  contextStore.setActiveSource(matched);
+                }}
+              >
+                <SelectTrigger
+                  aria-label="Shared data source selector"
+                  className="fm-analyze-tree__source-select"
+                  data-analyze-tree-source-select="true"
+                >
+                  <SelectValue placeholder="Select data source…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {state.sources.map((src) => (
+                    <SelectItem key={src.id} value={src.id}>
+                      {src.label} ({src.kind})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <p className="fm-analyze-tree__empty">
+                No Active Study or archive selected. Analytical Studies remain available.
+              </p>
+            )}
+
+            {openArchiveInputVisible ? (
+              <div className="fm-analyze-tree__archive-form" data-analyze-archive-form="true">
+                <Input
+                  aria-label="Archive or trajectory path (.zarr, .zarr.zip, .h5)"
+                  placeholder="/path/to/trajectory.zarr or .h5"
+                  value={archivePathDraft}
+                  onChange={(e) => setArchivePathDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleOpenArchivePath();
+                    }
+                  }}
+                />
+                <Button
+                  disabled={!archivePathDraft.trim()}
+                  size="sm"
+                  type="button"
+                  variant="secondary"
+                  onClick={handleOpenArchivePath}
+                >
+                  Open
+                </Button>
+              </div>
+            ) : null}
+          </div>
         </div>
 
         <ScrollArea className="fm-analyze-tree__scroll">
@@ -903,29 +1089,49 @@ export function AnalyzeTreePanel({
                     </span>
                     <div className="fm-analyze-tree__section-actions">
                       <Badge variant="secondary">{section.totalCount}</Badge>
-                      {section.section === "analytical-models" ? (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Button
-                              aria-label="Add Analytical Model"
-                              data-analyze-add-model="true"
-                              size="icon"
-                              type="button"
-                              variant="ghost"
-                              onClick={handleAddAnalyticalModel}
-                            >
-                              <Plus aria-hidden="true" size={13} />
-                            </Button>
-                          </TooltipTrigger>
-                          <TooltipContent side="right">
-                            Add Analytical Model
-                          </TooltipContent>
-                        </Tooltip>
-                      ) : section.section === "analyses" ? (
+                      {section.section === "analytical-studies" ? (
+                        <>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                aria-label="Analytical Model Library"
+                                data-analyze-open-library="true"
+                                size="icon"
+                                type="button"
+                                variant="ghost"
+                                onClick={handleAddAnalyticalModel}
+                              >
+                                <BookOpen aria-hidden="true" size={13} />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="right">
+                              Analytical Model Library
+                            </TooltipContent>
+                          </Tooltip>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                aria-label="Add Analytical Study"
+                                data-analyze-add-model="true"
+                                size="icon"
+                                type="button"
+                                variant="ghost"
+                                onClick={handleAddAnalyticalStudy}
+                              >
+                                <Plus aria-hidden="true" size={13} />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="right">
+                              Add Analytical Study
+                            </TooltipContent>
+                          </Tooltip>
+                        </>
+                      ) : section.section === "postprocessing" ? (
                         <Tooltip>
                           <TooltipTrigger asChild>
                             <Button
                               aria-label="Add Analysis"
+                              data-analyze-add-postprocessing="true"
                               size="icon"
                               type="button"
                               variant="ghost"
@@ -944,11 +1150,11 @@ export function AnalyzeTreePanel({
                     <p className="fm-analyze-tree__empty">
                       {state.searchQuery.trim()
                         ? "No matching entries."
-                        : section.section === "sources"
-                          ? "No data sources added yet."
-                          : section.section === "analytical-models"
-                            ? "No analytical models yet."
-                            : "Add an analysis from the catalog to begin."}
+                        : section.section === "solver-results"
+                          ? "No Study stages or archive solver results yet."
+                          : section.section === "analytical-studies"
+                            ? "No analytical studies or models yet. Open Analytical Model Library."
+                            : "Add a postprocessing analysis from the catalog."}
                     </p>
                   ) : (
                     <SortableContext

@@ -9,10 +9,20 @@ import type {
   AnalyzeTreeSelection,
   AnalyzeWorkspaceRuntimeState,
   AnalyzeWorkspaceState,
+  SolverResultProductDescriptor,
+  SolverResultStageNode,
+  SolverResultStageStatus,
 } from "@/kernel/analysis";
+
+export type AnalyzeTreeSectionId =
+  | "solver-results"
+  | "postprocessing"
+  | "analytical-studies";
 
 export type AnalyzeTreeRowKind =
   | "source"
+  | "solver-stage"
+  | "solver-product"
   | "folder"
   | "analytical-model"
   | "analysis-instance"
@@ -22,7 +32,7 @@ export type AnalyzeTreeRowKind =
 export interface AnalyzeTreeFlatRow {
   readonly rowKey: string;
   readonly kind: AnalyzeTreeRowKind;
-  readonly section: "sources" | "analytical-models" | "analyses";
+  readonly section: "sources" | AnalyzeTreeSectionId;
   readonly id: string;
   readonly label: string;
   readonly depth: number;
@@ -30,11 +40,18 @@ export interface AnalyzeTreeFlatRow {
   readonly expandable: boolean;
   readonly expanded: boolean;
   readonly selected: boolean;
-  readonly status?: AnalysisInstanceStatus | "inspecting" | "error";
+  readonly status?:
+    | AnalysisInstanceStatus
+    | SolverResultStageStatus
+    | "inspecting"
+    | "error";
   readonly badgeText?: string;
   readonly subtitle?: string;
   readonly requiresCompute?: boolean;
+  readonly disabledReason?: string | null;
   readonly source?: AnalysisSource;
+  readonly solverStage?: SolverResultStageNode;
+  readonly solverProduct?: SolverResultProductDescriptor;
   readonly folder?: AnalysisFolderNode;
   readonly model?: AnalyticalModelInstance;
   readonly instance?: AnalysisInstance;
@@ -46,13 +63,16 @@ export interface AnalyzeTreeFlatRow {
 }
 
 export interface AnalyzeTreeSectionProjection {
-  readonly section: "sources" | "analytical-models" | "analyses";
+  readonly section: AnalyzeTreeSectionId;
   readonly title: string;
   readonly totalCount: number;
   readonly rows: readonly AnalyzeTreeFlatRow[];
 }
 
 export interface AnalyzeTreeProjection {
+  /** Shared Data Sources available above the 3 working sections. */
+  readonly sourceRows: readonly AnalyzeTreeFlatRow[];
+  /** Three canonical working sections: Solver Results, Postprocessing, Analytical Studies. */
   readonly sections: readonly AnalyzeTreeSectionProjection[];
   readonly allRows: readonly AnalyzeTreeFlatRow[];
   readonly matchCount: number;
@@ -73,6 +93,13 @@ function isSelectionMatch(a: AnalyzeTreeSelection, b: AnalyzeTreeSelection): boo
       return true;
     case "source":
       return b.kind === "source" && a.sourceId === b.sourceId;
+    case "solver-result":
+      return (
+        b.kind === "solver-result" &&
+        a.sourceId === b.sourceId &&
+        a.stageId === b.stageId &&
+        (a.productId ?? null) === (b.productId ?? null)
+      );
     case "analytical-model":
       return b.kind === "analytical-model" && a.modelInstanceId === b.modelInstanceId;
     case "folder":
@@ -107,21 +134,49 @@ export function formatInstanceStatusLabel(status: AnalysisInstanceStatus): strin
   }
 }
 
+export function formatSolverStageStatusLabel(status: SolverResultStageStatus): string {
+  switch (status) {
+    case "pending":
+      return "Pending";
+    case "running":
+      return "Running";
+    case "partial":
+      return "Partial";
+    case "ready":
+      return "Ready";
+    case "stale":
+      return "Stale";
+    case "failed":
+      return "Failed";
+    case "unavailable":
+      return "Unavailable";
+  }
+}
+
 /**
- * Pure projection of `AnalyzeWorkspaceState` into 3 sections (`Data Sources`,
- * `Analytical Models`, `Analyses`) with search filtering that strictly keeps
- * every ancestor folder/instance along the path to matching nodes (Spec 36 §2).
+ * Pure projection of `AnalyzeWorkspaceState` into:
+ * - Shared `sourceRows` (rendered in the shared Data Sources selector above the tree)
+ * - Three canonical working sections:
+ *   1. `Solver Results` (automatic from Study stages & inspected archives)
+ *   2. `Postprocessing` (user-added transform instances, folders, views, references)
+ *   3. `Analytical Studies` (shared analytical models & standalone Analytical Studies)
+ *
+ * Search filtering strictly keeps every ancestor along the path to matching nodes.
  */
 export function buildAnalyzeTreeProjection(
   state: AnalyzeWorkspaceState | AnalyzeWorkspaceRuntimeState,
-  expandedInstanceIds: ReadonlySet<string> = new Set(),
+  expandedNodeIds: ReadonlySet<string> = new Set(),
+  options?: {
+    /** Optional active source filter for Solver Results when multiple sources are loaded. */
+    readonly activeSourceId?: string | null;
+  },
 ): AnalyzeTreeProjection {
   const query = state.searchQuery.trim().toLowerCase();
   const isSearching = query.length > 0;
-  const inspections =
-    "sourceInspections" in state ? state.sourceInspections : {};
+  const inspections = "sourceInspections" in state ? state.sourceInspections : {};
+  const solverResults = "solverResults" in state ? state.solverResults : [];
 
-  // 1. Data Sources
+  // Shared Data Sources (rendered in switcher above the 3 sections)
   const sourceRows: AnalyzeTreeFlatRow[] = [];
   for (const source of state.sources) {
     const inspection = inspections[source.id];
@@ -177,35 +232,308 @@ export function buildAnalyzeTreeProjection(
     });
   }
 
-  // Folder helper shared by Analytical Models and Analyses sections
+  // 1. Solver Results (automatic 1:1 from Study stages & inspected archives)
+  const filteredSolverStages = options?.activeSourceId
+    ? solverResults.filter(
+        (node) => !node.isArchiveBacked || node.sourceId === options.activeSourceId,
+      )
+    : solverResults;
+
+  const solverRows: AnalyzeTreeFlatRow[] = [];
+  for (const stage of filteredSolverStages) {
+    const selfMatch = matchesQuery(
+      query,
+      stage.label,
+      stage.stageId,
+      stage.stageKind,
+      stage.status,
+      stage.isMultiK ? "dispersion multi-k" : null,
+    );
+
+    const productRows: AnalyzeTreeFlatRow[] = [];
+    for (const product of stage.products) {
+      const prodMatch =
+        selfMatch ||
+        matchesQuery(query, product.label, product.productId, product.kind, product.status);
+      if (isSearching && !prodMatch) continue;
+      const prodSelection: AnalyzeTreeSelection = {
+        kind: "solver-result",
+        sourceId: stage.sourceId,
+        stageId: stage.stageId,
+        productId: product.productId,
+      };
+      productRows.push({
+        rowKey: `solver-product:${stage.nodeId}:${product.productId}`,
+        kind: "solver-product",
+        section: "solver-results",
+        id: product.productId,
+        label: product.label,
+        depth: 1,
+        parentId: stage.nodeId,
+        expandable: false,
+        expanded: false,
+        selected: isSelectionMatch(state.selection, prodSelection),
+        status: product.status,
+        badgeText:
+          product.status === "unavailable"
+            ? "No fields"
+            : product.status === "pending"
+              ? "Pending"
+              : product.status === "running"
+                ? "Running"
+                : undefined,
+        disabledReason: product.unavailableReason ?? null,
+        solverStage: stage,
+        solverProduct: product,
+        selection: prodSelection,
+      });
+    }
+
+    const hasChildren = stage.products.length > 0;
+    if (isSearching && !selfMatch && productRows.length === 0) {
+      continue;
+    }
+
+    const isSelectedStage =
+      state.selection.kind === "solver-result" &&
+      state.selection.sourceId === stage.sourceId &&
+      state.selection.stageId === stage.stageId &&
+      (state.selection.productId == null || !hasChildren);
+    const isStageOrChildSelected =
+      state.selection.kind === "solver-result" &&
+      state.selection.sourceId === stage.sourceId &&
+      state.selection.stageId === stage.stageId;
+    const expanded =
+      hasChildren &&
+      (isSearching || isStageOrChildSelected || expandedNodeIds.has(stage.nodeId));
+    const stageSel: AnalyzeTreeSelection = {
+      kind: "solver-result",
+      sourceId: stage.sourceId,
+      stageId: stage.stageId,
+    };
+
+    solverRows.push({
+      rowKey: `solver-stage:${stage.nodeId}`,
+      kind: "solver-stage",
+      section: "solver-results",
+      id: stage.nodeId,
+      label: stage.label,
+      depth: 0,
+      parentId: null,
+      expandable: hasChildren,
+      expanded,
+      selected: isSelectedStage,
+      status: stage.status,
+      badgeText: formatSolverStageStatusLabel(stage.status),
+      subtitle: stage.isMultiK ? `${stage.stageKind} · multi-k` : stage.stageKind,
+      disabledReason: stage.statusReason ?? null,
+      solverStage: stage,
+      selection: stageSel,
+    });
+    if (expanded) {
+      solverRows.push(...productRows);
+    }
+  }
+
+  // Helper to build instance + view + reference subtrees for either Postprocessing or Analytical Studies
+  const buildInstanceSubtree = (
+    inst: AnalysisInstance,
+    targetSection: "postprocessing" | "analytical-studies",
+    depth: number,
+  ): AnalyzeTreeFlatRow[] => {
+    const selfMatch = matchesQuery(
+      query,
+      inst.label,
+      inst.moduleId,
+      inst.instanceId,
+      inst.status,
+    );
+
+    const viewRows: AnalyzeTreeFlatRow[] = [];
+    for (const view of inst.views) {
+      const viewMatch =
+        selfMatch || matchesQuery(query, view.label, view.kind, view.outputKey, view.viewId);
+      if (isSearching && !viewMatch) continue;
+      const viewSel: AnalyzeTreeSelection = {
+        kind: "analysis-instance",
+        instanceId: inst.instanceId,
+        viewId: view.viewId,
+      };
+      viewRows.push({
+        rowKey: `view:${inst.instanceId}:${view.viewId}`,
+        kind: "analysis-view",
+        section: targetSection,
+        id: view.viewId,
+        label: view.label,
+        depth: depth + 1,
+        parentId: inst.instanceId,
+        expandable: false,
+        expanded: false,
+        selected: isSelectionMatch(state.selection, viewSel),
+        requiresCompute: view.requiresCompute,
+        badgeText: view.requiresCompute ? "Compute" : undefined,
+        instance: inst,
+        view,
+        selection: viewSel,
+      });
+    }
+
+    const refRows: AnalyzeTreeFlatRow[] = [];
+    for (const ref of inst.analyticalRefs) {
+      const refMatch =
+        selfMatch ||
+        matchesQuery(query, ref.label, ref.quantityKind, ref.bindingMode, ref.referenceId);
+      if (isSearching && !refMatch) continue;
+      const refSel: AnalyzeTreeSelection = {
+        kind: "analysis-reference",
+        instanceId: inst.instanceId,
+        referenceId: ref.referenceId,
+      };
+      refRows.push({
+        rowKey: `ref:${inst.instanceId}:${ref.referenceId}`,
+        kind: "analysis-reference",
+        section: targetSection,
+        id: ref.referenceId,
+        label: ref.label,
+        depth: depth + 1,
+        parentId: inst.instanceId,
+        expandable: false,
+        expanded: false,
+        selected: isSelectionMatch(state.selection, refSel),
+        status: ref.status === "stale" ? "stale" : ref.status === "ready" ? "ready" : undefined,
+        badgeText: `${ref.bindingMode} · ${ref.quantityKind}`,
+        instance: inst,
+        reference: ref,
+        selection: refSel,
+      });
+    }
+
+    const hasChildren = inst.views.length > 0 || inst.analyticalRefs.length > 0;
+    const childMatched = viewRows.length > 0 || refRows.length > 0;
+    if (isSearching && !selfMatch && !childMatched) {
+      return [];
+    }
+
+    const isSelectedParent =
+      state.selection.kind === "analysis-instance" &&
+      state.selection.instanceId === inst.instanceId &&
+      (state.selection.viewId == null || inst.views.length === 0);
+    const expanded = hasChildren && (isSearching || expandedNodeIds.has(inst.instanceId));
+    const instSel: AnalyzeTreeSelection = {
+      kind: "analysis-instance",
+      instanceId: inst.instanceId,
+      viewId: inst.activeViewId,
+    };
+
+    const rows: AnalyzeTreeFlatRow[] = [
+      {
+        rowKey: `instance:${inst.instanceId}`,
+        kind: "analysis-instance",
+        section: targetSection,
+        id: inst.instanceId,
+        label: inst.label,
+        depth,
+        parentId: inst.folderId,
+        expandable: hasChildren,
+        expanded,
+        selected: isSelectedParent,
+        status: inst.status,
+        badgeText: formatInstanceStatusLabel(inst.status),
+        subtitle: inst.moduleId,
+        instance: inst,
+        selection: instSel,
+        reorderableKind: "analysis-instance",
+      },
+    ];
+
+    if (expanded) {
+      rows.push(...viewRows, ...refRows);
+    }
+    return rows;
+  };
+
   const foldersBySection = (section: "analytical-models" | "analyses") =>
     state.folders
       .filter((f) => f.section === section)
       .sort((a, b) => a.sortOrder - b.sortOrder || a.folderId.localeCompare(b.folderId));
 
-  // 2. Analytical Models (with optional folders)
-  const modelFolders = foldersBySection("analytical-models");
-  const modelsSorted = [...state.analyticalModels].sort(
-    (a, b) => a.sortOrder - b.sortOrder || a.modelInstanceId.localeCompare(b.modelInstanceId),
-  );
+  const postprocessingInstances = state.instances
+    .filter((inst) => inst.moduleId !== "analysis.analytical-study")
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.instanceId.localeCompare(b.instanceId));
 
-  const modelRows: AnalyzeTreeFlatRow[] = [];
-  const collectModelFolder = (
+  const analyticalStudyInstances = state.instances
+    .filter((inst) => inst.moduleId === "analysis.analytical-study")
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.instanceId.localeCompare(b.instanceId));
+
+  // 2. Postprocessing (user-added instances & folders)
+  const postprocessingFolders = foldersBySection("analyses");
+  const collectPostprocessingFolder = (
     parentFolderId: string | null,
     depth: number,
   ): AnalyzeTreeFlatRow[] => {
     const collected: AnalyzeTreeFlatRow[] = [];
-    const childFolders = modelFolders.filter((f) => f.parentFolderId === parentFolderId);
+    const childFolders = postprocessingFolders.filter(
+      (f) => f.parentFolderId === parentFolderId,
+    );
     for (const folder of childFolders) {
       const folderSelfMatch = matchesQuery(query, folder.label, folder.folderId);
-      const childRows = collectModelFolder(folder.folderId, depth + 1);
+      const childRows = collectPostprocessingFolder(folder.folderId, depth + 1);
       if (!isSearching || folderSelfMatch || childRows.length > 0) {
         const expanded = isSearching ? true : !folder.collapsed;
         const selection: AnalyzeTreeSelection = { kind: "folder", folderId: folder.folderId };
         collected.push({
           rowKey: `folder:${folder.folderId}`,
           kind: "folder",
-          section: "analytical-models",
+          section: "postprocessing",
+          id: folder.folderId,
+          label: folder.label,
+          depth,
+          parentId: parentFolderId,
+          expandable: true,
+          expanded,
+          selected: isSelectionMatch(state.selection, selection),
+          folder,
+          selection,
+          reorderableKind: "folder",
+        });
+        if (expanded) {
+          collected.push(...childRows);
+        }
+      }
+    }
+
+    const childInstances = postprocessingInstances.filter((i) => i.folderId === parentFolderId);
+    for (const inst of childInstances) {
+      collected.push(...buildInstanceSubtree(inst, "postprocessing", depth));
+    }
+    return collected;
+  };
+  const postprocessingRows = collectPostprocessingFolder(null, 0);
+
+  // 3. Analytical Studies (shared project Analytical Models + standalone Analytical Studies)
+  const analyticalFolders = foldersBySection("analytical-models");
+  const modelsSorted = [...state.analyticalModels].sort(
+    (a, b) => a.sortOrder - b.sortOrder || a.modelInstanceId.localeCompare(b.modelInstanceId),
+  );
+
+  const collectAnalyticalFolder = (
+    parentFolderId: string | null,
+    depth: number,
+  ): AnalyzeTreeFlatRow[] => {
+    const collected: AnalyzeTreeFlatRow[] = [];
+    const childFolders = analyticalFolders.filter(
+      (f) => f.parentFolderId === parentFolderId,
+    );
+    for (const folder of childFolders) {
+      const folderSelfMatch = matchesQuery(query, folder.label, folder.folderId);
+      const childRows = collectAnalyticalFolder(folder.folderId, depth + 1);
+      if (!isSearching || folderSelfMatch || childRows.length > 0) {
+        const expanded = isSearching ? true : !folder.collapsed;
+        const selection: AnalyzeTreeSelection = { kind: "folder", folderId: folder.folderId };
+        collected.push({
+          rowKey: `folder:${folder.folderId}`,
+          kind: "folder",
+          section: "analytical-studies",
           id: folder.folderId,
           label: folder.label,
           depth,
@@ -243,7 +571,7 @@ export function buildAnalyzeTreeProjection(
       collected.push({
         rowKey: `model:${model.modelInstanceId}`,
         kind: "analytical-model",
-        section: "analytical-models",
+        section: "analytical-studies",
         id: model.modelInstanceId,
         label: model.label,
         depth,
@@ -252,7 +580,10 @@ export function buildAnalyzeTreeProjection(
         expanded: false,
         selected: isSelectionMatch(state.selection, selection),
         status: model.status,
-        badgeText: formatInstanceStatusLabel(model.status),
+        badgeText:
+          model.recordCompatibility?.status === "blocked_read_only"
+            ? "Read-Only"
+            : formatInstanceStatusLabel(model.status),
         subtitle: model.modelId,
         model,
         selection,
@@ -260,198 +591,45 @@ export function buildAnalyzeTreeProjection(
       });
     }
 
-    return collected;
-  };
-  modelRows.push(...collectModelFolder(null, 0));
-
-  // 3. Analyses (folders -> instances -> views + References)
-  const analysisFolders = foldersBySection("analyses");
-  const instancesSorted = [...state.instances].sort(
-    (a, b) => a.sortOrder - b.sortOrder || a.instanceId.localeCompare(b.instanceId),
-  );
-
-  const buildInstanceSubtree = (
-    inst: AnalysisInstance,
-    depth: number,
-  ): AnalyzeTreeFlatRow[] => {
-    const selfMatch = matchesQuery(
-      query,
-      inst.label,
-      inst.moduleId,
-      inst.instanceId,
-      inst.status,
+    // Standalone Analytical Study instances belong to Analytical Studies section
+    const childStudies = analyticalStudyInstances.filter(
+      (i) => (i.folderId ?? null) === parentFolderId,
     );
-
-    const viewRows: AnalyzeTreeFlatRow[] = [];
-    for (const view of inst.views) {
-      const viewMatch =
-        selfMatch || matchesQuery(query, view.label, view.kind, view.outputKey, view.viewId);
-      if (isSearching && !viewMatch) continue;
-      const viewSel: AnalyzeTreeSelection = {
-        kind: "analysis-instance",
-        instanceId: inst.instanceId,
-        viewId: view.viewId,
-      };
-      viewRows.push({
-        rowKey: `view:${inst.instanceId}:${view.viewId}`,
-        kind: "analysis-view",
-        section: "analyses",
-        id: view.viewId,
-        label: view.label,
-        depth: depth + 1,
-        parentId: inst.instanceId,
-        expandable: false,
-        expanded: false,
-        selected: isSelectionMatch(state.selection, viewSel),
-        requiresCompute: view.requiresCompute,
-        badgeText: view.requiresCompute ? "Compute" : undefined,
-        instance: inst,
-        view,
-        selection: viewSel,
-      });
+    for (const inst of childStudies) {
+      collected.push(...buildInstanceSubtree(inst, "analytical-studies", depth));
     }
 
-    const refRows: AnalyzeTreeFlatRow[] = [];
-    for (const ref of inst.analyticalRefs) {
-      const refMatch =
-        selfMatch ||
-        matchesQuery(query, ref.label, ref.quantityKind, ref.bindingMode, ref.referenceId);
-      if (isSearching && !refMatch) continue;
-      const refSel: AnalyzeTreeSelection = {
-        kind: "analysis-reference",
-        instanceId: inst.instanceId,
-        referenceId: ref.referenceId,
-      };
-      refRows.push({
-        rowKey: `ref:${inst.instanceId}:${ref.referenceId}`,
-        kind: "analysis-reference",
-        section: "analyses",
-        id: ref.referenceId,
-        label: ref.label,
-        depth: depth + 1,
-        parentId: inst.instanceId,
-        expandable: false,
-        expanded: false,
-        selected: isSelectionMatch(state.selection, refSel),
-        badgeText: `${ref.bindingMode} · ${ref.quantityKind}`,
-        instance: inst,
-        reference: ref,
-        selection: refSel,
-      });
-    }
-
-    const hasChildren = inst.views.length > 0 || inst.analyticalRefs.length > 0;
-    const childMatched = viewRows.length > 0 || refRows.length > 0;
-    if (isSearching && !selfMatch && !childMatched) {
-      return [];
-    }
-
-    const isSelectedParent =
-      state.selection.kind === "analysis-instance" &&
-      state.selection.instanceId === inst.instanceId &&
-      (state.selection.viewId == null || inst.views.length === 0);
-    const expanded = hasChildren && (isSearching || expandedInstanceIds.has(inst.instanceId));
-    const instSel: AnalyzeTreeSelection = {
-      kind: "analysis-instance",
-      instanceId: inst.instanceId,
-      viewId: inst.activeViewId,
-    };
-
-    const rows: AnalyzeTreeFlatRow[] = [
-      {
-        rowKey: `instance:${inst.instanceId}`,
-        kind: "analysis-instance",
-        section: "analyses",
-        id: inst.instanceId,
-        label: inst.label,
-        depth,
-        parentId: inst.folderId,
-        expandable: hasChildren,
-        expanded,
-        selected: isSelectedParent,
-        status: inst.status,
-        badgeText: formatInstanceStatusLabel(inst.status),
-        subtitle: inst.moduleId,
-        instance: inst,
-        selection: instSel,
-        reorderableKind: "analysis-instance",
-      },
-    ];
-
-    if (expanded) {
-      rows.push(...viewRows, ...refRows);
-    }
-    return rows;
-  };
-
-  const collectAnalysisFolder = (
-    parentFolderId: string | null,
-    depth: number,
-  ): AnalyzeTreeFlatRow[] => {
-    const collected: AnalyzeTreeFlatRow[] = [];
-    const childFolders = analysisFolders.filter((f) => f.parentFolderId === parentFolderId);
-    for (const folder of childFolders) {
-      const folderSelfMatch = matchesQuery(query, folder.label, folder.folderId);
-      const childRows = collectAnalysisFolder(folder.folderId, depth + 1);
-      if (!isSearching || folderSelfMatch || childRows.length > 0) {
-        const expanded = isSearching ? true : !folder.collapsed;
-        const selection: AnalyzeTreeSelection = { kind: "folder", folderId: folder.folderId };
-        collected.push({
-          rowKey: `folder:${folder.folderId}`,
-          kind: "folder",
-          section: "analyses",
-          id: folder.folderId,
-          label: folder.label,
-          depth,
-          parentId: parentFolderId,
-          expandable: true,
-          expanded,
-          selected: isSelectionMatch(state.selection, selection),
-          folder,
-          selection,
-          reorderableKind: "folder",
-        });
-        if (expanded) {
-          collected.push(...childRows);
-        }
-      }
-    }
-
-    const childInstances = instancesSorted.filter((i) => i.folderId === parentFolderId);
-    for (const inst of childInstances) {
-      collected.push(...buildInstanceSubtree(inst, depth));
-    }
     return collected;
   };
-
-  const analysisRows = collectAnalysisFolder(null, 0);
+  const analyticalStudyRows = collectAnalyticalFolder(null, 0);
 
   const sections: AnalyzeTreeSectionProjection[] = [
     {
-      section: "sources",
-      title: "Data Sources",
-      totalCount: state.sources.length,
-      rows: sourceRows,
+      section: "solver-results",
+      title: "Solver Results",
+      totalCount: filteredSolverStages.length,
+      rows: solverRows,
     },
     {
-      section: "analytical-models",
-      title: "Analytical Models",
-      totalCount: state.analyticalModels.length,
-      rows: modelRows,
+      section: "postprocessing",
+      title: "Postprocessing",
+      totalCount: postprocessingInstances.length,
+      rows: postprocessingRows,
     },
     {
-      section: "analyses",
-      title: "Analyses",
-      totalCount: state.instances.length,
-      rows: analysisRows,
+      section: "analytical-studies",
+      title: "Analytical Studies",
+      totalCount: state.analyticalModels.length + analyticalStudyInstances.length,
+      rows: analyticalStudyRows,
     },
   ];
 
-  const allRows = [...sourceRows, ...modelRows, ...analysisRows];
+  const allRows = [...solverRows, ...postprocessingRows, ...analyticalStudyRows];
   return {
+    sourceRows,
     sections,
     allRows,
-    matchCount: allRows.length,
+    matchCount: allRows.length + sourceRows.length,
   };
 }
 

@@ -36,36 +36,47 @@ zmienia kontekst pracy, a usunięcie instancji zachowuje moduł w katalogu.
 wykorzystać w wielu analizach. Katalog publikacji, instancja modelu i obliczona
 krzywa mają osobne identyfikatory.
 
-### Przykład po dwóch obliczeniach
+### Struktura drzewa i ekran wejściowy (3 sekcje robocze + wspólny wybór źródła)
+
+Aktualna decyzja produktowa (zaktualizowana 30 grudnia 2026) porządkuje wejście
+do `Analyze` jednolicie dla aktywnej symulacji, pustej sesji oraz archiwum:
+wspólny przełącznik **`Data Sources`** (`Active Study`, `Saved Runs`,
+`Imported Files` + otwieranie `.zarr` / `.zarr.zip` / `.h5`) znajduje się
+bezpośrednio nad **trzema widocznymi sekcjami roboczymi**:
 
 ```text
-Analyze Tree
-├─ Data Sources
-│  └─ Film.zarr / Ringdown                     2 warstwy
-├─ Analytical Models
-│  └─ Kittel · Free Layer                      Ready
-└─ Analyses
-   └─ FMR Study
-      ├─ FFT · Full                            Ready
-      │  ├─ Spectrum
-      │  └─ Peaks
-      ├─ FFT · Free Layer                      Ready
-      │  ├─ Spectrum
-      │  ├─ Peaks
-      │  └─ References
-      │     └─ ↗ Kittel · Free Layer           f₀
-      └─ Comparison · Full vs Free Layer       Draft
+Analyze Studio
+├─ Data Sources (wspólny przełącznik nad sekcjami: Active Study / Saved Runs / Imported Files)
+├─ Solver Results (automatycznie ze Study przed i po Solve oraz z archiwów)
+│  ├─ LLG · Ringdown                          Ready
+│  │  ├─ Time Traces
+│  │  ├─ Magnetization
+│  │  └─ Saved Fields
+│  └─ Eigensolve · Free Layer                 Pending / Ready
+│     ├─ Eigenfrequencies
+│     ├─ Eigenmodes
+│     ├─ Modal Dispersion (gdy multi-k — zachowuje tożsamość Eigensolve)
+│     └─ Mode Visualization (blokowane osobno przy spectrum_only)
+├─ Postprocessing (instancje dodawane ręcznie + jawne Compute)
+│  ├─ ＋ Add Analysis
+│  ├─ FFT · Full                              Ready
+│  │  ├─ Spectrum
+│  │  └─ Peaks
+│  ├─ FFT · Free Layer                        Ready
+│  │  ├─ Spectrum
+│  │  ├─ Peaks
+│  │  └─ References
+│  │     └─ ↗ Kalinikos–Slavin · YIG          f₀ (Link)
+│  └─ Comparison · Full vs Free Layer         Draft
+└─ Analytical Studies (niezależne od symulacji i plików)
+   ├─ ＋ Add Analytical Study / Analytical Model Library (10+ modeli + My Models)
+   └─ Kalinikos–Slavin · YIG                  Ready (v2 contract)
 ```
 
-1. `Open in Analyze` dodaje plik. Użytkownik wybiera `＋ Add Analysis → FFT Spectrum`,
-   ustawia `Target`, okno czasowe i składową, następnie naciska `Compute`.
-2. `Duplicate` kopiuje konfigurację do nowego szkicu. Zmiana `Target` na
-   `Free Layer` i drugie `Compute` pozostawiają pierwsze widmo dostępne.
-3. `Compare with…` tworzy szkic porównania obu widm. `Link existing model`
-   dodaje do drugiego widma znacznik z już obliczonego modelu.
-4. Kliknięcie piku wybiera próbkę. Gdy brakuje pola modu, użytkownik widzi
-   `＋ Extract Spatial Mode (Compute)`. Dopiero ta akcja zleca ekstrakcję
-   dla wybranego piku i rewizji. Po sukcesie `Mode · …` otwiera gotowe pole.
+1. **Solver Results** wynika bezpośrednio z aktywnych etapów `Study` (`readStudyStageSource` + `useStageExecutionResource` + `useStudyStageResultsResource`), także przed `Solve` (`Pending` z akcją `"Open stage in Study"`), oraz z potwierdzonych produktów otwartych archiwów bez aktywnego `Study`. Dwa etapy tego samego typu mają osobne węzły po stabilnym `stageId`. Dla samego czasowego LLG w drzewie nie powstaje fikcyjny wpis `Eigensolve`, a w wyborze/katalogu `Eigensolve` jest wyłączony z powodem `"Eigensolve requires an eigenmode study stage or saved eigenmode results."`. Brak zapisanych pól modów (`spectrum_only`) blokuje wyłącznie `Mode Visualization` bez blokowania tabeli `Eigenfrequencies`.
+2. **Postprocessing** grupuje ręcznie dodawane instancje transformacji nad plikami `.zarr`, `.zarr.zip` i `.h5` (wiele niezależnych instancji `FFT Spectrum`, `STFT`, `Space-Time FFT`, ekstrakcja modów, `Comparison`) z własnym Inspectorem i jawnym `Compute`.
+3. **Analytical Studies** działa również w pustej sesji bez solvera i pliku. Wspólna biblioteka `Analytical Model Library` (`useAnalyticalModelLibraryResource`, wszystkie modele z API + `My Models`, 7-zakładkowa karta modelu) zasila wszystkie punkty wejścia. Modele podlegają wersjonowaniu kontraktu `fullmag.analytical_model_contract.v2` oraz bezpiecznemu odtwarzaniu fail-closed (migracja wyłącznie przy wykazanej równoważności numerycznej; w przeciwnym razie zachowanie oryginału i wyników tylko do odczytu z blokadą przeliczenia).
+4. Kliknięcie piku wybiera próbkę. Gdy brakuje pola modu, użytkownik widzi `＋ Extract Spatial Mode (Compute)`. Dopiero ta akcja zleca ekstrakcję dla wybranego piku i rewizji. Po sukcesie `Mode · …` otwiera gotowe pole.
 
 ## 2. Jedna powierzchnia pracy
 
@@ -78,8 +89,8 @@ do `Analyze` zachowuje ich ustawienia. Działa z sesją, w `empty-session`,
 | Miejsce | Zawartość i działanie |
 |---|---|
 | Lewa listwa | Tylko strefa kontekstowa zmienia się na dwie stałe ikony Mauve, `Analyze Tree` i `＋ Add Analysis`. Globalne `Model`, `Jobs`, `Diagnostics` i `Errors` zachowują miejsca. Niedostępne akcje podają powód. |
-| Lewe drzewo | `Data Sources` grupuje dane, `Analytical Models` zawiera instancje modeli, `Analyses` zawiera foldery i instancje z widokami. `References` prowadzi do powiązań gospodarza. `＋ Add Analytical Model` działa w gałęzi modeli i w katalogu. |
-| Centrum | Przy braku wyboru są akcje otwarcia danych i pracy bez symulacji. Źródło pokazuje podgląd i pasujące analizy. Instancja pokazuje wynik na całej dostępnej powierzchni albo opis brakującego kroku. Formularze parametrów pozostają po prawej. |
+| Lewe drzewo | Nad sekcjami znajduje się wspólny przełącznik `Data Sources` (`Active Study`, `Saved Runs`, `Imported Files` + otwieranie archiwów). Poniżej widoczne są trzy sekcje robocze: `Solver Results` (automatyczne etapy `Study` i produkty archiwów), `Postprocessing` (foldery i ręcznie dodawane instancje z `References`) oraz `Analytical Studies` (modele projektu i samodzielne studia z wejściem do `Analytical Model Library`). |
+| Centrum | Bez aktywnego wyboru pokazuje jednolity ekran startowy (dla aktywnej symulacji, pustej sesji i archiwum) ze wspólnym wyborem źródła nad trzema kartami: `Solver Results`, `Postprocessing` i `Analytical Studies`. Bezpośrednie `Open result`, węzeł `solver-result` lub zapisana instancja otwierają od razu właściwy widok i zachowują go przy powrocie do projektu (`A → B → A` po `stageId`). Formularze parametrów pozostają w prawym Inspectorze. |
 | Prawy panel | Globalny `Selection` zachowuje stan Model Builder. Aktywny węzeł korzysta ze wspólnego [InspectorTemplate](13-inspector-and-property-editing.md). Ukryty panel jest nieaktywny i poza kolejnością fokusu. |
 | Wstążka, menu i skróty | Uruchamiają te same komendy i pokazują te same przyczyny niedostępności co drzewo. Kontekst pochodzi z panelu mającego fokus. |
 

@@ -58,6 +58,17 @@ Dotychczasowy moduł `analysis-postprocess` łączył w jednym widoku pionowym n
 - Zapis `.zarr` (`fullmag-runner`) przechowuje `target_domains.json` oraz mapy przynależności komórek FDM (obok `fem_mesh.json` dla FEM), a `TrajectoryPipelineSpec` + FFI `active_mask` + węzłowy filtr FEM obsługują wybór `Entire magnetic domain | Ferromagnet | Region | Spatial ROI | Custom selection`.
 - `ScenePostprocessingDefinition` i `PostprocessingDefinition` rozszerzają się wstecznie kompatybilnie o opcjonalne `data_ref: Option<...>`, wielowejściowe `input_refs[]`, referencje `analytical_refs[]` (`link | copy | pin`), `record_role`, `folder_id` i `sort_order`.
 
+## 2.6. Aktualizacja integracyjna 2026-12-30 (3 sekcje robocze, automatyczne `Solver Results`, kontrakt modeli `v2`)
+
+1. **Jednolite wejście i 3 sekcje robocze nad wspólnym przełącznikiem `Data Sources`:**
+   - W miejsce starszego podziału (`Data Sources / Analytical Models / Analyses`) i przejęcia sesji przez `LiveSessionAnalysisWorkbench` przy pustej selekcji, Analyze prezentuje wspólny wybór źródła (`Active Study`, `Saved Runs`, `Imported Files`) bezpośrednio nad trzema sekcjami: **`Solver Results`**, **`Postprocessing`** oraz **`Analytical Studies`**.
+   - `Solver Results` wynika reaktywnie 1:1 z `readStudyStageSource(scene.study)` + `useStageExecutionResource` + `useStudyStageResultsResource` (także przed `Solve` w stanie `Pending` z przejściem do etapu w Study) oraz z potwierdzonych zbiorów danych archiwów bez aktywnego `Study`. Wielo-`k` `Eigensolve` zachowuje tożsamość `analysis.eigensolve` (widok `Modal Dispersion`), a `spectrum_only` blokuje wyłącznie `Mode Visualization` bez blokowania `Eigenfrequencies`.
+2. **Wersjonowanie kontraktu i fail-closed odtwarzanie modeli (`fullmag.analytical_model_contract.v2`):**
+   - `fmr.kittel@2.0.0` jednoznacznie utrwala konwencję eliptyczności LLG Verby–Körbera `(B1+B2)/(2*sqrt(B1*B2))`, a `dispersion.kalinikos_slavin@2.0.0` rozgranicza schemat parametrów SI `thickness_m` / `diagonal_*` od niezgodnych starszych zapisów `1.0.0`.
+   - Odtwarzanie (SQLite `My Models`, projekt/scena, sidecar, Python `fm.analysis.models.inspect_saved_record` / `restore_saved_record`, UI) nigdy nie podstawia pierwszego modelu z katalogu ani domyślnego wariantu/efektów: migruje wyłącznie przypadki z udowodnioną równoważnością numeryczną (`< 1e-11`), a wszystkie pozostałe zachowuje w oryginale tylko do odczytu z blokadą `Evaluate / Fit / Validate`, rozdzielając `SavedModelCompatibilityStatus` od `ValidationStatus` i `ApplicabilityStatus`.
+3. **Jedna wspólna biblioteka modeli we wszystkich wejściach:**
+   - Wszystkie punkty wejścia (`Add Analysis → Models`, `New Analytical Model`, `＋` w `Analytical Studies`, sekcja `Analytical Models` w Inspectorze) korzystają z `useAnalyticalModelLibraryResource` i jednego okna 7-zakładkowej karty modelu (`AnalyticalModelLibraryDialog`), z filtrowaniem referencji po wyjściach i jednostkach SI.
+
 ## 3. Konsekwencje i migracja
 
 - W Etapie 1 (`1A–1F`) istniejące niezmigrowane moduły `Analyze` pozostają osiągalne z katalogu `＋ Add Analysis` przez mostek zgodności, aby nie zrywać istniejących przepływów.
