@@ -71,6 +71,27 @@ it("offers the same precision and cut for shell regions without rule handles", a
   } finally { await view.close(); }
 });
 
+for (const shell of [true, false]) {
+  it(`keeps the ${shell ? "shell" : "local"} selection and section mounted while the overlay is hidden`, async () => {
+    const view = await mount(shell);
+    try {
+      await view.click("Pin section A");
+      const worker = CutWorker.latest;
+      await worker.reply(27);
+      const replace = view.button("Replace A");
+      await view.click("Hide controls");
+      expect(view.button("Show controls").getAttribute("aria-expanded")).toBe("false");
+      const body = findElement(view.host, e => e.hasAttribute("hidden") && e.textContent.includes("Replace A"), "hidden controls");
+      expect(body.textContent).toContain("27 cells · Q2");
+      await view.click("Show controls");
+      expect(view.button("Hide controls").getAttribute("aria-expanded")).toBe("true");
+      expect(body.hasAttribute("hidden")).toBe(false);
+      expect(view.button("Replace A")).toBe(replace);
+      expect(worker.postMessage).toHaveBeenCalledTimes(1);
+    } finally { await view.close(); }
+  });
+}
+
 it("retains both pinned cuts after a failed probe", async () => {
   const view = await mount(false);
   try {

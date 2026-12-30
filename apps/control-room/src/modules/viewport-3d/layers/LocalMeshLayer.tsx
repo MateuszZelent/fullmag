@@ -84,6 +84,33 @@ function choose(
   return true;
 }
 
+function SelectionPanel({ tool, children }: { tool: Tool; children: ReactNode }) {
+  const [collapsed, setCollapsed] = useState(false);
+  const { cuts } = tool;
+  let summary = "";
+  if (cuts.before) {
+    const currentA = cuts.available && cuts.before.generation === cuts.generation;
+    summary = currentA ? "Section A" : "Section A (previous)";
+    if (cuts.after && cuts.mode === "B") summary = cuts.available ? "Section B" : "Section B (previous)";
+    if (cuts.after && cuts.mode === "Overlay") summary = "Sections A + B";
+  }
+  if (cuts.error) summary = "Check last measurement";
+  if (cuts.pending) summary = "Measuring…";
+  return (
+    <aside aria-label={tool.shellZones !== undefined ? "Shell preview" : "Local mesh selection"}
+      data-slot="mesh-3d-selection"
+      className="absolute bottom-10 left-3 z-10 flex max-h-[75%] max-w-[min(31rem,90%)] flex-col rounded-lg border border-fm-border bg-fm-panel text-xs shadow-sm">
+      <div className="flex shrink-0 items-center justify-between gap-2 px-2 py-1">
+        <strong className="min-w-0 truncate" title={tool.object.label}>{tool.object.label}</strong>
+        <Button size="sm" type="button" variant="ghost" aria-expanded={!collapsed}
+          onClick={() => setCollapsed(c => !c)}>{collapsed ? "Show controls" : "Hide controls"}</Button>
+      </div>
+      {collapsed && summary && <p role="status" className="px-2 pb-1">{summary}</p>}
+      <div hidden={collapsed} className="min-h-0 overflow-y-auto break-words px-2 pb-2">{children}</div>
+    </aside>
+  );
+}
+
 export function LocalMeshToolbar({ tool, children }: { tool: Tool; children?: ReactNode }) {
   const { layer, hits, object, spec, rule } = tool;
   const { selectedId, setPicked } = tool;
@@ -96,17 +123,13 @@ export function LocalMeshToolbar({ tool, children }: { tool: Tool; children?: Re
     return objectFrame ? new Vector3(...anchor).applyMatrix4(tool.matrix).toArray() : anchor;
   }, [anchor, object.bounds.center, objectFrame, tool.matrix]);
   const count = hits.filter(h => crossingSize(h, rule) !== null).length;
-  if (tool.shellZones !== undefined) return <aside aria-label="Shell preview" data-slot="mesh-3d-selection"
-    className="absolute bottom-10 left-3 z-10 max-h-[75%] max-w-[min(31rem,90%)] overflow-y-auto break-words rounded-lg border border-fm-border bg-fm-panel p-2 text-xs shadow-sm">
-    <strong>{object.label}</strong>
+  if (tool.shellZones !== undefined) return <SelectionPanel tool={tool}>
     {tool.shellZones && <p>{tool.shellZones.label} · {tool.shellZones.boxes.length ? "Selection envelope" : "Outside stack"}</p>}
     <SectionControls cuts={tool.cuts} center={object.bounds.center} />
-  </aside>;
+  </SelectionPanel>;
   return (
-    <aside aria-label="Local mesh selection" data-slot="mesh-3d-selection"
-      className="absolute bottom-10 left-3 z-10 max-h-[75%] max-w-[min(31rem,90%)] overflow-y-auto break-all rounded-lg border border-fm-border bg-fm-panel p-2 text-xs shadow-sm">
+    <SelectionPanel tool={tool}>
       <div className="flex flex-wrap items-center gap-2">
-        <strong>{object.label}</strong>
         {spec && hit ? <>
           <label>Layers <select value={layer} onChange={e => tool.setPair(Number(e.target.value))}>
             {Array.from({ length: spec.layers - 1 }, (_, i) =>
@@ -136,7 +159,7 @@ export function LocalMeshToolbar({ tool, children }: { tool: Tool; children?: Re
         "Shift-click the edited surface to place a point. Add Alt for the far side. Drag the center to move. Ctrl-hover to inspect size.")}</p>
       {children}
       <SectionControls cuts={tool.cuts} center={center} />
-    </aside>
+    </SelectionPanel>
   );
 }
 

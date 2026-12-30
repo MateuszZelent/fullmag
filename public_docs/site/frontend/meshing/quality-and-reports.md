@@ -90,7 +90,9 @@ The schema is `fullmag.local-mesh-measurements.v1`.
    coordinates in nm. For a wall, draw a short segment across it. For
    a gap, cross both neighbouring surfaces.
 3. Choose **Pin section A**. Check the plane coordinate, intersected
-   cell count and generation. **Replace A** discards the old reference.
+   cell count and generation. **Hide controls** frees the view while
+   keeping the section visible. **Show controls** restores your entries
+   and measurements. **Replace A** replaces the reference on success.
 4. Edit the size rule, apply it and rebuild. With a new, current mesh
    for the same object, choose **Compare B**. This reuses the saved
    plane and probe, even if the geometry moved.
