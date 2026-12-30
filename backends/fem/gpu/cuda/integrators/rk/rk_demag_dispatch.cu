@@ -115,12 +115,22 @@ bool gpu_rk_compute_demag_for_device_stage_with_request(
         return true;
     }
     if (ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM) {
+        // Only timed requests are RK stages. The direct minimizers and the
+        // tunnel-transport field evaluation have no stage time and keep the
+        // independently certified refresh solve.
+        const GpuDemagSolvePurpose purpose = stage_request.has_stage_time
+            ? stage_request.purpose
+            : GpuDemagSolvePurpose::ObservableRefresh;
         const bool computed = compute_device_demag_fem_bem_for_device_stage(
             ctx,
             m,
             reinterpret_cast<void *>(stream),
             ctx.poisson_demag.fresh_initial_guess_required,
             false,
+            static_cast<uint32_t>(purpose),
+            stage_request.has_stage_time,
+            stage_request.stage_time_s,
+            stage_request.step_dt_s,
             reason,
             accept_converged_initial_guess);
         if (computed) {

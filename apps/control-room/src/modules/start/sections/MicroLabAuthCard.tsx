@@ -71,6 +71,7 @@ function MicroLabTokenFormInner({ client, compact = false }: MicroLabTokenFormPr
   const rememberOnHost = rememberOverride ?? device?.preferences?.remember_on_host ?? canPersistOnHost;
 
   const savedOnHost = Boolean(device?.host_token_saved || hostTokenSaved);
+  const needsForget = savedOnHost && !rememberOnHost;
   const busy = pending !== null;
   const trimmedToken = tokenDraft.trim();
   const trimmedEmpty = trimmedToken.length === 0;
@@ -80,7 +81,7 @@ function MicroLabTokenFormInner({ client, compact = false }: MicroLabTokenFormPr
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || needsForget) return;
     const rawValue = tokenDraft || inputRef.current?.value || "";
     setTokenDraft("");
     setTouched(false);
@@ -95,7 +96,7 @@ function MicroLabTokenFormInner({ client, compact = false }: MicroLabTokenFormPr
   const submitButton = (
     <Button
       className="fm-ml-auth-form__submit"
-      disabled={busy || trimmedEmpty}
+      disabled={busy || trimmedEmpty || needsForget}
       type="submit"
       variant="primary"
     >
@@ -119,7 +120,7 @@ function MicroLabTokenFormInner({ client, compact = false }: MicroLabTokenFormPr
               </Badge>
             </div>
             <p className="fm-ml-host-vault__desc">
-              An encrypted MicroLab CLI token is stored on this trusted host. Resume in one click or paste a new token below.
+              Resume your saved login or sign in with a new token to replace it.
             </p>
           </div>
           <div className="fm-ml-host-vault__actions">
@@ -206,7 +207,7 @@ function MicroLabTokenFormInner({ client, compact = false }: MicroLabTokenFormPr
             Displays your CLI token as plain text on screen.
           </span>
 
-          {!busy && trimmedEmpty ? (
+          {!busy && trimmedEmpty && !needsForget ? (
             <DisabledReason
               className="fm-ml-auth-form__submit-wrap"
               reason="Paste your MicroLab CLI token to sign in."
@@ -221,6 +222,7 @@ function MicroLabTokenFormInner({ client, compact = false }: MicroLabTokenFormPr
         {canPersistOnHost && (
           <label className="fm-ml-auth-form__remember" htmlFor={`${id}-remember`}>
             <Checkbox
+              aria-describedby={`${id}-help`}
               checked={rememberOnHost}
               disabled={busy}
               id={`${id}-remember`}
@@ -232,8 +234,10 @@ function MicroLabTokenFormInner({ client, compact = false }: MicroLabTokenFormPr
           </label>
         )}
 
-        <p className="fm-start-account__note" id={`${id}-help`}>
-          Use a token from amucontainers.orion.zfns.eu.org. Remote tabs can reopen while your sign-in is valid.
+        <p aria-live="polite" className="fm-start-account__note" id={`${id}-help`}>
+          {needsForget
+            ? "To sign in temporarily, select Forget saved host token first."
+            : "Use a token from amucontainers.orion.zfns.eu.org. Remote tabs can reopen while your sign-in is valid."}
         </p>
       </form>
 

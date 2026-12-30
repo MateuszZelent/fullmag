@@ -62,6 +62,7 @@ const INITIAL_STATE: ExplorerStoreState = {
 class ExplorerStore {
   private listeners = new Set<ExplorerStoreListener>();
   private defaultExpandedModelObjectIds = new Set<string>();
+  private layoutScope: string | null = null;
   private state: ExplorerStoreState = INITIAL_STATE;
 
   getSnapshot = (): ExplorerStoreState => this.state;
@@ -76,7 +77,23 @@ class ExplorerStore {
     this.notify();
   }
 
+  restoreLayout(
+    scope: string,
+    saved: Pick<ExplorerStoreState, "expandedIds" | "filterText"> | null,
+  ): void {
+    const switching = this.layoutScope !== null && this.layoutScope !== scope;
+    this.layoutScope = scope;
+    if (!saved && !switching) return;
+    this.defaultExpandedModelObjectIds.clear();
+    this.setState({
+      expandedIds: saved?.expandedIds ?? defaultExpandedIds(),
+      filterText: saved?.filterText ?? "",
+      keyboardRow: null,
+    });
+  }
+
   reset(): void {
+    this.layoutScope = null;
     this.defaultExpandedModelObjectIds.clear();
     this.state = {
       ...INITIAL_STATE,

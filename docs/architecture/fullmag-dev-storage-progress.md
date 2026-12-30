@@ -60,6 +60,23 @@ Zasady i kolejność wdrażania opisują propozycje
 [ADR 0096](../adr/0096-dev-storage-admission-and-retirement.md) i
 [ADR 0097](../adr/0097-dev-package-origin-and-reuse.md).
 
+## T08 · Przerwanie odzyskiwania rotacji pakietu
+
+Po odtworzeniu starego pakietu kontroler sprawdza jego manifest i tożsamość
+plików. Do zamknięcia dziennika zachowuje kompletny katalog kandydata z
+oznaczeniem `ready`. Kolejny etap startu stosuje dotychczasową weryfikację
+publikacji albo archiwizacji. Brak danych potrzebnych do zweryfikowania
+pochodzenia zatrzymuje operację. Nie wprowadzamy dodatkowego dziennika,
+którego wcześniejsze wersje nie potrafią odczytać.
+
+Usunięcie pustej kopii wymaga zgodności jej metadanych. Do usunięcia
+katalogu służy wyłącznie `rmdir`. Plik dodany po inspekcji uniemożliwia
+usunięcie katalogu i pozostaje na miejscu. Macierz T08 sprawdza ponowne
+przerwanie odzyskiwania przed przeniesieniem, po przeniesieniu części starej
+generacji oraz po częściowym opublikowaniu następnej.
+Niepełny zapis tymczasowego dziennika sprzed jego publikacji nadal wymaga
+interwencji operatora. Procedura zachowuje taki plik.
+
 ## Pomiar Podmana
 
 Badany wolumen to `fullmag-shared-packages-v1-042190e38e896216f9ae7148`.

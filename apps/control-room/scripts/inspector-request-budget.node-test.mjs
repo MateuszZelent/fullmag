@@ -5,6 +5,7 @@ import {
   countInspectorActionRequests,
   createInspectorRequestBudgetState,
   inspectorVisualizationMutationTarget,
+  isInspectorCameraPersistencePatch,
   recordInspectorRequestBudget,
   resetInspectorDocumentBudget,
 } from "./lib/inspector-request-budget.mjs";
@@ -145,4 +146,20 @@ test("attributes each Inspector action using its payload even with a camera writ
   assert.equal(inspectorVisualizationMutationTarget({
     overrides: [{ scope: "object", scope_id: "different-object", style: { surface_color_source: "solid" } }],
   }), null);
+});
+
+test("recognizes only complete, valid camera-only persistence payloads", () => {
+  const camera = {
+    fov_degrees: 42, orthographic_scale: null, position: [2e-6, 1.4e-6, 2e-6],
+    projection: "perspective", target: [0, 0, 0], up: [0, 0, 1],
+  };
+  assert.equal(isInspectorCameraPersistencePatch({ camera }), true);
+  assert.equal(isInspectorCameraPersistencePatch({ camera: { ...camera, projection: "orthographic", orthographic_scale: 2e-6 } }), true);
+  for (const patch of [
+    null, {}, { camera: {} }, { camera, overrides: [] }, { camera, layers: {} },
+    { camera: { ...camera, extra: true } }, { camera: { ...camera, fov_degrees: NaN } },
+    { camera: { ...camera, projection: "unknown" } }, { camera: { ...camera, position: [0, 0, 0] } },
+    { camera: { ...camera, up: [0, 0, 0] } }, { camera: { ...camera, target: [0, Infinity, 0] } },
+    { camera: { ...camera, orthographic_scale: -1 } },
+  ]) assert.equal(isInspectorCameraPersistencePatch(patch), false);
 });

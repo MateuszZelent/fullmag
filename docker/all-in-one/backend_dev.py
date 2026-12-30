@@ -3181,14 +3181,24 @@ def _rotation_remove_empty_backup(rotation: Mapping[str, Any]) -> None:
     if children is None:
         return
     if children == {"rotation.json"}:
+        metadata_path = backup / "rotation.json"
+        before = metadata_path.lstat()
         observed, _ = _read_json(
-            backup / "rotation.json", "pending backend package rotation metadata", 1024 * 1024
+            metadata_path, "pending backend package rotation metadata", 1024 * 1024
         )
         if observed != _rotation_metadata_document(rotation):
             _fail("pending backend package rotation metadata differs before cleanup")
+        if _file_signature(metadata_path.lstat()) != _file_signature(before):
+            _fail("pending backend package rotation metadata changed before cleanup")
+        metadata_path.unlink()
     elif children:
         _fail("pending backend package backup is not empty")
-    _remove_owned_tree(backup)
+    try:
+        # Never recursively remove a backup after checking its inventory.
+        # An entry added since that check makes rmdir fail and is preserved.
+        backup.rmdir()
+    except OSError as error:
+        _fail(f"pending backend package backup cannot be removed: {error}")
     _fsync_directory(backup.parent, "backend package backup directory")
 
 

@@ -817,9 +817,12 @@ pub(super) async fn resume(
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
 
-    match sessions.create(&saved_cli_token).await {
-        Ok(mut created) => {
-            created.host_token_saved = sessions.vault.has_saved_token();
+    match sessions.authenticate(&saved_cli_token).await {
+        Ok((upstream, user)) => {
+            if sessions.vault.load_token().as_deref() != Some(saved_cli_token.as_str()) {
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            let created = sessions.register(upstream, user, None, None, true)?;
             sessions.set_device_signed_out(false);
             sessions
                 .vault

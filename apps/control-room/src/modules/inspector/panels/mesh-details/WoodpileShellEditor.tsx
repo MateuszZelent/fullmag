@@ -245,7 +245,7 @@ function ShellFields({ recipe, extent, issue, objectId, disabled, publication, c
   useEffect(() => {
     if (!session) return;
     const publish = () => bus.emit("mesh:local-rule-preview", {
-      session, objectId, rule: null, shellZones: preview ?? undefined,
+      session, objectId, rule: null, shellZones: preview,
     });
     const off = bus.on("mesh:local-rule-preview-requested", event => {
       if (event.session === session) publish();

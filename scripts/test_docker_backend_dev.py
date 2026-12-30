@@ -3477,6 +3477,22 @@ class BackendPackageTests(unittest.TestCase):
                 {backend.PACKAGE_DEVELOPMENT_DIRNAME},
             )
 
+    def test_rotation_cleanup_preserves_file_added_to_empty_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backup = Path(directory) / "backup"
+            backup.mkdir()
+            inspect = backend._rotation_children
+
+            def add_after_inspection(root, name, **kwargs):
+                children = inspect(root, name, **kwargs)
+                (backup / "foreign").write_bytes(b"keep")
+                return children
+
+            with patch.object(backend, "_rotation_children", add_after_inspection):
+                with self.assertRaises(backend.BackendBuildError):
+                    backend._rotation_remove_empty_backup({"backup": str(backup)})
+            self.assertEqual((backup / "foreign").read_bytes(), b"keep")
+
     def test_write_json_cannot_unlink_a_preexisting_temporary(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "rotation.json"

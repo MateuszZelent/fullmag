@@ -1,3 +1,4 @@
+import { DEFAULT_RELAX_TORQUE_APM } from "@/shared/domain/physics/torqueUnits";
 import type { JsonValue } from "@/kernel/api/apiTypes";
 import type {
   ActiveLaneCapabilitySnapshot,
@@ -90,9 +91,9 @@ export interface RelaxStageDraft {
     | "nonlinear_cg"
     | "llg_overdamped"
     | "tangent_plane_implicit";
-  torqueToleranceApm: number;
+  torqueToleranceApm: number | null;
   energyToleranceJ: number;
-  maxSteps: number;
+  maxSteps: number | null;
   maxRelaxationTimeS: number;
   maxPhysicalTimeS: number;
   maxPseudotimeS: number;
@@ -123,6 +124,77 @@ export const DEFAULT_RELAX_AUTOSAVE: StageAutosaveDraft =
 export const DEFAULT_RUN_AUTOSAVE: StageAutosaveDraft =
   createDefaultStudyStageDraft("run", 0).stageAutosave;
 
+// An empty criterion in an imported pipeline must remain absent in the editor.
+function optionalStageNumber(value: string | undefined, fallback: number, preserveEmpty: boolean): number | null {
+  if (value === undefined) return fallback;
+  if (!value.trim()) return preserveEmpty ? null : fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function relaxStageDraftFromStudy(
+  d: Partial<StudyStageDraft>,
+  stageId: string,
+  requestedDevice: string,
+): RelaxStageDraft {
+  const method: RelaxStageDraft["method"] =
+    d.algorithm === "tangent_newton" ||
+    d.algorithm === "nonlinear_cg" ||
+    d.algorithm === "llg_overdamped" ||
+    d.algorithm === "tangent_plane_implicit"
+      ? d.algorithm
+      : "projected_gradient_bb";
+  const integrator: RelaxStageDraft["integrator"] =
+    d.solver === "rk23" || d.solver === "rk45" || d.solver === "heun"
+      ? d.solver
+      : "";
+  return {
+    stageId,
+    stageEnabled: d.stageEnabled ?? true,
+    preservedMechanics: d.preservedMechanics,
+    method,
+    torqueToleranceApm: optionalStageNumber(d.torqueTolerance, DEFAULT_RELAX_TORQUE_APM, Boolean(d.pipelineNodeId)),
+    energyToleranceJ: d.energyTolerance?.trim()
+      ? Number(d.energyTolerance) || 0
+      : 0,
+    maxSteps: optionalStageNumber(d.maxSteps, 50000, Boolean(d.pipelineNodeId)),
+    maxRelaxationTimeS: d.maxRelaxationTime?.trim()
+      ? Number(d.maxRelaxationTime) || 0
+      : 0,
+    maxPhysicalTimeS: d.maxPhysicalTime?.trim()
+      ? Number(d.maxPhysicalTime) || 0
+      : 0,
+    maxPseudotimeS: d.maxPseudotime?.trim()
+      ? Number(d.maxPseudotime) || 0
+      : 0,
+    relaxAlpha: Number(d.relaxAlpha) || 1.0,
+    integrator,
+    timestepMode:
+      d.timestepMode === "fixed" || d.timestepMode === "adaptive"
+        ? d.timestepMode
+        : "auto",
+    dtS: Number(d.dt) || 1e-13,
+    dtMinS: Number(d.dtMin) || 1e-15,
+    dtMaxS: Number(d.dtMax) || 1e-11,
+    toleranceMode: d.toleranceMode === "advanced" ? "advanced" : "max_error",
+    maxVectorError: Number(d.maxError) || 1e-5,
+    atol: Number(d.atol) || 1e-7,
+    rtol: Number(d.rtol) || 1e-5,
+    safety: Number(d.safety) || 0.9,
+    growthLimit: Number(d.growthLimit) || 2,
+    shrinkLimit: Number(d.shrinkLimit) || 0.2,
+    maxSpinRotation: d.maxSpinRotation ?? "",
+    normTolerance: d.normTolerance ?? "",
+    demagIntervalS: d.demagInterval?.trim()
+      ? Number(d.demagInterval) || 0
+      : 0,
+    fieldEverySteps: d.fieldEvery ?? "",
+    stageAutosave: d.stageAutosave ?? DEFAULT_RELAX_AUTOSAVE,
+    stageMagnetizationAssignments: d.stageMagnetizationAssignments,
+    deviceLabel: `Requested ${requestedDevice || "auto"}`,
+  };
+}
+
 export function toRelaxStudyStageDraft(
   draft: RelaxStageDraft,
   base?: StudyStageDraft,
@@ -152,10 +224,10 @@ export function toRelaxStudyStageDraft(
     stageId: draft.stageId,
     stageEnabled: serializeStageEnabled(draft.stageEnabled, base),
     algorithm,
-    torqueTolerance: String(draft.torqueToleranceApm),
+    torqueTolerance: draft.torqueToleranceApm === null ? "" : String(draft.torqueToleranceApm),
     energyTolerance:
       draft.energyToleranceJ > 0 ? String(draft.energyToleranceJ) : "",
-    maxSteps: String(draft.maxSteps),
+    maxSteps: draft.maxSteps === null ? "" : String(draft.maxSteps),
     maxRelaxationTime: isOverdamped ? effectiveMaxRelaxTime : "",
     maxPhysicalTime:
       isOverdamped && draft.maxPhysicalTimeS > 0

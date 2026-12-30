@@ -14,6 +14,182 @@ def _completed_guest(result, command):
     return subprocess.CompletedProcess(command, result.returncode, result.stdout, result.stderr + marker)
 
 
+class FdmCudaRelaxStopChecks(unittest.TestCase):
+    gpu = b'0, NVIDIA GeForce RTX 4080 SUPER, GPU-12345678-1234-1234-1234-123456789abc, 8.9\n'
+
+    def test_device_requires_one_gpu_and_matching_architecture(self):
+        import docker_authoring_contract_checks as authoring
+
+        self.assertEqual(authoring._relax_stop_gpu(self.gpu, '89-real')['name'],
+                         'NVIDIA GeForce RTX 4080 SUPER')
+        for data, target in ((self.gpu * 2, '89-real'), (self.gpu, '86-real'),
+                             (b'', '89-real'), (self.gpu.replace(b'GPU-', b'unknown-'), '89-real')):
+            with self.subTest(data=data, target=target), self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_gpu(data, target)
+
+    def test_report_requires_all_lanes_controls_and_real_stop_reasons(self):
+        import docker_authoring_contract_checks as authoring
+
+        lanes = ('single layer projected_gradient_bb double', 'single layer projected_gradient_bb single',
+                 'single layer nonlinear_cg double', 'single layer nonlinear_cg single',
+                 'multilayer projected_gradient_bb double')
+        cases = [dict(lane=lane, kind='satisfied', energy_j=energy, converged=True, reason='torque',
+                      execution_engine='fdm_cuda') for lane in lanes for energy in (None, 1e-20, 1e-28)]
+        for lane in lanes:
+            if lane.endswith(' single'):
+                continue
+            for kind in ('resolvable', 'near_roundoff'):
+                case = dict(lane=lane, kind=kind, converged=False, reason='max_steps',
+                            initial_probe=dict(initial_step=0, initial_torque_apm=1e-6, execution_engine='fdm_cuda'),
+                            execution=dict(execution_engine='fdm_cuda'))
+                if kind == 'near_roundoff':
+                    case.update(reason='line_search_error', diagnostic=dict(kind='max_torque', value_apm=1e-6))
+                cases.append(case)
+
+        def report(rows, failures=0):
+            value = {'schema': 'fdm.relax-stop.cuda.v1', 'cases': rows}
+            return (f'FDM_RELAX_STOP_REPORT {json.dumps(value)}\nfailures: {failures}\n').encode()
+
+        self.assertEqual(authoring._relax_stop_report(report(cases)),
+                         dict(satisfied_cases=15, resolvable_controls=3, near_roundoff_controls=3, line_search_errors=3))
+        for index, field, value in ((0, 'execution_engine', 'cpu'), (0, 'reason', 'energy'),
+                                    (15, 'reason', 'line_search_error'),
+                                    (16, 'diagnostic', dict(kind='max_torque', value_apm=0)),
+                                    (16, 'initial_probe', dict(initial_step=0, initial_torque_apm=0,
+                                                               execution_engine='fdm_cuda'))):
+            altered = [dict(case) for case in cases]
+            altered[index][field] = value
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_report(report(altered))
+        for invalid in (report(cases[:-1]), report(cases + cases[:1]), report(cases, 1)):
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_report(invalid)
+
+    def test_source_diagnostic_rejects_non_cuda_and_zero_residual(self):
+        import importlib.util
+        source = Path(__file__).resolve().parents[1] / 'examples/validation/fdm_gpu_relax_stop_independence.py'
+        spec = importlib.util.spec_from_file_location('relax_stop_validation', source)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {'fullmag': mock.Mock()}):
+            spec.loader.exec_module(module)
+        single = 'FDM CUDA projected-gradient failed Armijo line search; active_gradient_max=2.0e-6 A/m;'
+        multi = 'multilayer PG-BB Armijo line search exhausted; max_torque=3.0e-6 A/m;'
+        self.assertEqual(module.cuda_line_search_diagnostic(single, 1e-9)['kind'], 'active_tangent_gradient')
+        self.assertEqual(module.cuda_line_search_diagnostic(multi, 1e-9)['kind'], 'max_torque')
+        for invalid in ('CPU line search failed', single.replace('2.0e-6', '0'), multi.replace('3.0e-6', 'nan')):
+            with self.assertRaises(RuntimeError):
+                module.cuda_line_search_diagnostic(invalid, 1e-9)
+
+
+    def test_probe_can_confirm_three_samples_without_extending_controls(self):
+        import importlib.util
+        source = Path(__file__).resolve().parents[1] / 'examples/validation/fdm_gpu_relax_stop_independence.py'
+        spec = importlib.util.spec_from_file_location('relax_stop_budget', source)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {'fullmag': mock.Mock()}):
+            spec.loader.exec_module(module)
+        budgets = []
+
+        def build(tilt, tolerance, energy, steps=200):
+            return tilt, tolerance, steps
+
+        def execute(case, **kwargs):
+            tilt, tolerance, steps = case
+            if tilt:
+                budgets.append((tolerance, steps))
+            # A tilted, moving state requires three distinct fresh samples.
+            converged = tolerance > 1.0 and steps >= 3
+            return dict(converged=converged, reason='torque' if converged else 'max_steps',
+                        evidence=dict(initial_torque_apm=1.0, initial_step=0, execution_engine='fdm_cuda'))
+
+        with mock.patch.object(module, 'multilayer_ir', build), \
+                mock.patch.object(module, 'single_layer_ir', lambda alg, prec, *args: build(*args)), \
+                mock.patch.object(module, 'run', execute), mock.patch('builtins.print'):
+            self.assertEqual(module.main(), 0)
+        self.assertEqual(budgets, [(module.PROBE_TORQUE_APM, 3), (module.UNREACHABLE_TORQUE_APM, 1)] * 6)
+
+    def test_source_probe_requires_cuda_and_initial_step(self):
+        import importlib.util
+        source = Path(__file__).resolve().parents[1] / 'examples/validation/fdm_gpu_relax_stop_independence.py'
+        spec = importlib.util.spec_from_file_location('relax_stop_probe', source)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {'fullmag': mock.Mock()}):
+            spec.loader.exec_module(module)
+        for engine, step, torque, valid in (('fdm_cuda', 0, 2e-6, True), ('fdm_cpu', 0, 2e-6, False),
+                                            ('fdm_cuda', 1, 2e-6, False), ('fdm_cuda', 0, 0, False)):
+            def execute(command, **kwargs):
+                output = Path(command[-1])
+                output.mkdir()
+                (output / 'metadata.json').write_text(json.dumps({
+                    'execution_provenance': {'execution_engine': engine},
+                    'completion': {'converged': True, 'reason': 'torque'}}))
+                (output / 'scalars.csv').write_text(f'step,max_torque_Apm\n{step},{torque}\n')
+                return subprocess.CompletedProcess(command, 0, '', '')
+            with self.subTest(engine=engine, step=step, torque=torque), \
+                    mock.patch.object(module, 'find_cli_binary', return_value='/package/bin/fullmag-bin'), \
+                    mock.patch.object(module.subprocess, 'run', side_effect=execute):
+                if valid:
+                    result = module.run({}, minimum_initial_torque_apm=1e-9)
+                    self.assertEqual(result['evidence']['initial_torque_apm'], torque)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        module.run({}, minimum_initial_torque_apm=1e-9)
+
+    def test_cli_must_match_published_artifact_and_provenance(self):
+        import docker_authoring_contract_checks as authoring
+
+        digest = 'a' * 64
+        receipt = {'artifacts': [{'path': 'bin/fullmag-bin', 'sha256': digest}]}
+        provenance = {'binary_hashes': {'fullmag-bin': digest}}
+        result = subprocess.CompletedProcess([], 0, stdout=(digest + '  /opt/fullmag/package/bin/fullmag-bin\n').encode())
+        with mock.patch.object(authoring.codegen, '_backend_documents', return_value=(receipt, provenance, '', '')), \
+                mock.patch.object(authoring, 'docker_capture', return_value=result) as capture:
+            self.assertEqual(authoring._relax_stop_cli_binding('backend'), digest)
+            result.stdout = b'wrong  /opt/fullmag/package/bin/fullmag-bin\n'
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_cli_binding('backend')
+            capture.reset_mock()
+            provenance['binary_hashes']['fullmag-bin'] = 'b' * 64
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_cli_binding('backend')
+            capture.assert_not_called()
+
+    def test_scope_qualifies_only_after_gpu_and_complete_report(self):
+        import docker_authoring_contract_checks as authoring
+
+        backend = {'Id': 'c' * 64, 'Image': 'image', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
+                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
+                              for path in ('/build', '/opt/fullmag/control')]}
+        for report_ok in (True, False):
+            with self.subTest(report_ok=report_ok):
+                control = mock.MagicMock(project='selected', volume='control')
+                receipt = {}
+                control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
+                results = [subprocess.CompletedProcess([], 0, stdout=self.gpu, stderr=b''),
+                           subprocess.CompletedProcess([], 0, stdout=b'report', stderr=b'')]
+                with mock.patch.object(authoring.codegen, '_running_service', return_value=('c' * 12, backend)), \
+                        mock.patch.object(authoring, 'admit_backend_mounts'), \
+                        mock.patch.object(authoring, 'admit_cargo_home', return_value='/build/cargo'), \
+                        mock.patch.object(authoring, '_source_hashes', return_value={}), \
+                        mock.patch.object(authoring, '_fdm_cuda_build', return_value={'package_receipt_sha256': 'd' * 64}), \
+                        mock.patch.object(authoring.codegen, '_backend_documents', return_value=(
+                            {'build': {'cuda_architectures': '89-real'}}, {}, 'd' * 64, '')), \
+                        mock.patch.object(authoring, '_relax_stop_cli_binding', return_value='a' * 64), \
+                        mock.patch.object(authoring, '_relax_stop_report', side_effect=(
+                            None if report_ok else authoring.BuildControlError('incomplete')),
+                            return_value={'satisfied_cases': 15, 'control_cases': 3}), \
+                        mock.patch.object(authoring, 'docker_capture',
+                                          side_effect=lambda *args, **kwargs: _completed_guest(results.pop(0), args)) as capture, \
+                        mock.patch('builtins.print'):
+                    self.assertEqual(authoring.run(control, Path('.'), {}, scope='fdm-cuda-relax-stop'),
+                                     0 if report_ok else 1)
+                    commands = [call.args for call in capture.call_args_list]
+                    self.assertIn('nvidia-smi', commands[0])
+                    self.assertIn('/opt/fullmag/source/examples/validation/fdm_gpu_relax_stop_independence.py', commands[1])
+                    self.assertEqual(receipt['runtime_qualification'] == 'NOT VERIFIED', not report_ok)
+                    self.assertEqual(receipt['gpu']['compute_capability'], '8.9')
+
+
 class FdmCudaPackageBindingTests(unittest.TestCase):
     def test_unconfirmed_backend_exit_never_releases_the_operation(self):
         import docker_authoring_contract_checks as authoring
@@ -1373,9 +1549,11 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         commands = dict(checks.WOODPILE_COMMANDS)
         for path in ("src/kernel/api/ControlRoomApi.ts", "src/kernel/resources/geometryLifecycleResources.ts",
                      "src/modules/viewport-3d/layers/localMeshPicking.test.ts",
+                     "src/modules/viewport-3d/layers/quadraticMeshSection.ts",
                      "src/modules/viewport-3d/layers/LocalMeshLayer.tsx"):
             self.assertIn(path, commands["eslint"])
         self.assertIn("src/modules/viewport-3d/layers/localMeshPicking.test.ts", commands["vitest"])
+        self.assertIn("src/modules/viewport-3d/layers/MeshSections.dom.test.tsx", commands["vitest"])
         for test in ("src/kernel/api/codecs/cadEntitiesCodec.test.ts", "src/shared/domain/mesh/cadSelection.test.ts"):
             self.assertIn(test, commands["vitest"])
             self.assertIn(test.replace(".test.ts", ".ts"), commands["eslint"])
@@ -1474,6 +1652,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertTrue(any('test_live_command_preparation.py' in cmd for cmd in python))
         for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_native_comparison.py', 'test_verify_ni_caps.py',
                        'test_fem_cache_writer_lock.py', 'test_gpu_reservation_ledger.py', 'test_mesh_section.py',
+                       'test_quadratic_section.py',
                        'test_stl_inspection.py', 'test_cad_entities.py', 'test_cad_measurements.py'):
             self.assertTrue(any(module in cmd for cmd in python))
         for device in ('cpu', 'gpu'):
@@ -1677,7 +1856,9 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                          ['--source-root', '/selected', '--scope', 'frontend-field-map'])
 
     def test_dispatches_closed_material_and_authoring_scopes(self):
-        for scope in ('storage-integrity', 'fdm-cuda-single-layer', 'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
+        for scope in ('storage-integrity', 'storage-lifecycle', 'storage-p0', 'storage-p1', 'storage-p2',
+                      'storage-p3', 'storage-p4', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop',
+                      'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts',
                       'material-library-contracts',
                       'material-library-python-contracts', 'frontend-materials', 'frontend-materials-full'):
             with self.subTest(scope=scope):

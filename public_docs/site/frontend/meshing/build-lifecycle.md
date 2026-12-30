@@ -91,7 +91,11 @@ rebuild and confirm that **Domain Mesh** is current before interpreting
 A successful mesh build and a completed solve are separate events.
 When comparing simulation results, check the mesh identity recorded
 for each run. **Build + Study** builds the saved model and checks the
-published domain before starting the study.
+published domain before starting the study. If the command queue is still
+updating after a build, the operation stays pending. When prompted, select
+**Build + Study** again to check the same build. Control Room verifies
+ownership of the published domain and checks for newer commands before
+starting Compute. This check reuses the completed build.
 
 ```{image} /_static/images/ui/explorer-jobs-and-diagnostics-tabs.png
 :alt: Explorer Diagnostics tab opened alongside the Jobs tab showing Problem, Health, Capabilities, Solver, Mesh, Frequency Domain, and Performance nodes
@@ -105,6 +109,7 @@ published domain before starting the study.
 |---|---|---|
 | `packages/fullmag-py/src/fullmag/meshing/geometry_mesh_build.py` | `build_geometry_only_mesh` | Archive validation, mesh generation and publication data |
 | `crates/fullmag-api/src/live_geometry_mesh_build.rs` | `geometry_only_mesh_payload` | Domain source and object ownership for Build |
+| `apps/control-room/src/kernel/runtime/buildStudyCommands.ts` | `createBuildStudyCommands` | Domain verification and pending Build + Study checks |
 | `apps/control-room/src/kernel/authoring/geometryLifecycleCommandContributions.ts` | `GEOMETRY_LIFECYCLE_COMMANDS` | Registered build actions and lane gates |
 | `apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx` | `MeshRootInspectorSpecPanel` | FDM grid build and FEM shared-domain rebuild triggers |
 | `apps/control-room/src/modules/inspector/inspectors/mesh/MeshBuildHistorySpec.tsx` | `MeshBuildsInspectorSpecPanel` | Current vs. latest-successful mesh build history |

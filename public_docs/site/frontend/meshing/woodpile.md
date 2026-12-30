@@ -469,8 +469,11 @@ quadratic nodes, beyond the four corner vertices of each tetrahedron.
 2. Select **Geometry order → Auto**, press **Apply**, then run **Mesh → Build**.
    For a curved CAD cap this requests quadratic geometry in nickel and air.
    Keep the same edge refinement rules at the crossings.
-3. Inspect a section through a cap. Measure the distance between the inner
-   and outer skins along several surface normals, including oblique directions.
+3. Inspect a section through a cap. In {doc}`Refinement & Fields <quality-and-reports>`,
+   check for **Q2** beside the pinned cut. Use **Line probe** to measure
+   the distance between the inner and outer skins along several surface
+   normals. Repeat along the side of the rod. Use matching endpoints for
+   each mesh and record the length and cell count separately.
    A single cut can miss variations of the shell thickness. Check the
    Jacobian diagnostics on both sides of the interface. A positive
    Jacobian establishes local orientation. Thickness needs a separate check.

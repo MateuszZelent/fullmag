@@ -335,6 +335,51 @@ Siatka podglądu nie kwalifikuje objętości w solverze. Backend `auto` dla wood
 odrzucane. Geometria nie zmienia operatorów MFEM, wyboru urządzenia
 ani zasad odmowy dla wymuszonego GPU.
 
+### Przekrój i sonda przez ściankę z geometrią drugiego rzędu
+
+Podstawą pomiaru jest [mapa czworościanu z noty 0100](0100-mesh-and-region-discretization.md)
+ograniczona do rzeczywistych ścian komórki. Ta sama geometria obejmuje
+materiał i powietrze. Rząd interpolacji magnetyzacji nie określa rzędu
+geometrii. Pomiar korzysta z istniejących danych `quadratic_geometry`
+i nie zmienia siatki, wyboru urządzenia ani operatora. Dotyczy wyników
+FEM z obu urządzeń po odczycie na CPU. Dla FDM ten pomiar nie ma zastosowania.
+
+Na krawędzi przejście od bazy Lagrange'a do bazy Bernsteina polega
+na podwojeniu współrzędnych próbki środkowej i odjęciu średniej
+współrzędnych naroży. Wynika to z wartości trzech funkcji bazowych
+Bernsteina w połowie parametru, równych kolejno 1/4, 1/2 i 1/4.
+Każdy punkt ściany jest kombinacją wypukłą trzech naroży i trzech
+tak otrzymanych punktów kontrolnych. Odrzucanie na podstawie samych
+naroży lub sześciu próbek Lagrange'a może wyciąć wybrzuszenie.
+
+Przekrój poglądowy dzieli każdy bok odniesienia na osiem odcinków.
+Na połowiącym podziale odchylenie środka od cięciwy spada czterokrotnie,
+ponieważ pozostaje człon kwadratowy mapy. Po trzech podziałach wynosi
+1/64 początkowej odchyłki w tym kierunku. Nie jest to ograniczenie błędu
+położenia przecięcia przy styczności. Rysujemy ślady ścian rodzica,
+bez siatki pomocniczej w jego wnętrzu. Współliniowe odcinki powstałe
+przy styczności nie mają pola. Dla tej kontroli porównujemy wyznacznik
+dwóch wektorów w płaszczyźnie cięcia z $10^{-14}$ kwadratu najdłuższej
+odległości od wybranego końca śladu. Bardzo płytkie przecięcie może
+być niewidoczne.
+
+Sonda ilościowa używa oddzielnego podziału ścian w rzucie wzdłuż
+prostej, z kontrolą obwiedni Bernsteina. Stosujemy 18 poziomów podziału i limit
+4096 pasujących fragmentów na ścianę. Przekroczenie limitu przerywa pomiar.
+Rozróżniamy przecięcia odległe o więcej niż 1e-10 długości sondy.
+Przy styczności wynik może być niejednoznaczny lub pomijać płytki kontakt.
+Pomijamy fragmenty poza końcami sondy. Położenie przecięcia poprawiamy
+metodą Newtona na kwadratowej ścianie w lokalnych współrzędnych podziału.
+Jeśli obwiednia obejmuje oba końce sondy, sprawdzamy wnętrze w środku
+najdłuższego przedziału pomiędzy kolejnymi przecięciami lub końcami.
+W tym celu liczymy parzystość przejść na dodatkowym promieniu poprzecznym.
+Po uporządkowaniu wejść i wyjść łączymy sąsiadujące fragmenty o wspólnym markerze. W każdym fragmencie
+liczymy różne komórki macierzyste. Ten sam czworościan może wystąpić
+w dwóch rozłącznych fragmentach. Niepełny rejestr geometrii albo
+niejednoznaczny przebieg wzdłuż wspólnej ściany wymaga diagnostyki.
+Liczba przeciętych komórek zależy od położenia i kierunku sondy.
+Nie odpowiada wprost liczbie regularnych warstw.
+
 (implementation-mapping)=
 ## 9. Ścieżka realizacji
 
@@ -563,6 +608,11 @@ próbek. Nie potwierdzono odtworzenia widma publikacji.
 | `packages/fullmag-py/src/fullmag/meshing/_woodpile.py` | `add_woodpile_to_occ` | objętości FEM i własność |
 | `packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py` | `_woodpile_fragment_rows` | własność komórek po przecięciu z Airboxem |
 | `packages/fullmag-py/src/fullmag/meshing/_woodpile.py` | `woodpile_to_trimesh` | aproksymacja podglądu |
+| `packages/fullmag-py/src/fullmag/meshing/_quadratic_section.py` | `curved_section` | przekrój ścian rodzica na mapie kwadratowej |
+| `packages/fullmag-py/src/fullmag/meshing/_quadratic_section.py` | `_crossings` | lokalizacja przecięć prostej ze ścianą |
+| `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | odcinki materiałowe i liczba różnych komórek |
+| `packages/fullmag-py/src/fullmag/meshing/_section.py` | `minimum_chord` | najkrótszy pełny odcinek w serii |
+| `packages/fullmag-py/tests/test_quadratic_section.py` | `class QuadraticSectionTests` | kontrola na analitycznej granicy dwóch materiałów |
 | `packages/fullmag-py/tests/test_woodpile_geometry.py` | `class WoodpileGeometryTests` | regresje położenia i grubości |
 | `packages/fullmag-py/tests/test_woodpile_geometry.py` | `class WoodpileOccTests` | pomiary w OCC, wymagają Gmsh |
 | `crates/fullmag-ir/src/woodpile.rs` | `validate_parameters` | parametry i wymiary IR |
