@@ -4,10 +4,10 @@ import {
   extractFftSpatialField,
   normalizeFftDraftParams,
 } from "@/shared/domain/analysis/fftSpectrumModel";
-import type { TrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import type { TrajectoryComponent, TrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
-export function fftFieldViewId(sampleId: string, volume = false) {
-  return `mode:${sampleId}${volume ? ":volume" : ""}`;
+export function fftFieldViewId(sampleId: string, volume = false, channel?: TrajectoryComponent) {
+  return `mode:${sampleId}${volume ? ":volume" : ""}${channel ? `:${channel}` : ""}`;
 }
 
 export function readFftField(
@@ -39,6 +39,7 @@ export async function extractFftFieldView(
   sample: { readonly sampleId: string; readonly frequencyHz: number },
   fem: boolean,
   volume?: boolean,
+  component?: TrajectoryComponent,
 ): Promise<void> {
   const snapshot = instance.committedSnapshot;
   const { instanceId, resultRevision } = instance;
@@ -65,14 +66,21 @@ export async function extractFftFieldView(
   // Recover the complex coefficient at each spatial sample from the original trajectory.
   // S(k, f) is power only. This profile retains all wavevectors at the selected frequency.
   const requestVolume = !fem && (volume ?? normalizeFftDraftParams(snapshot.params).extractMode3d);
+  const channel = !fem && component !== parent.recipe.spec.component ? component : undefined;
+  const viewId = fftFieldViewId(sample.sampleId, requestVolume, channel);
+  const existing = instance.views.find(view => view.viewId === viewId && view.frequencyHz === sample.frequencyHz);
+  if (existing && readFftField(registry, parent, instance, existing)) {
+    workspace.selectInstanceView(instanceId, viewId);
+    return;
+  }
   const spec = {
     ...parent.recipe.spec,
+    component: channel ?? parent.recipe.spec.component,
     operation: "temporal_fft" as const,
     focus_frequency_hz: sample.frequencyHz,
     focus_frequencies_hz: [],
     extract_mode_3d: requestVolume,
   };
-  const viewId = fftFieldViewId(sample.sampleId, requestVolume);
   const id = `${parent.id}:${viewId}`;
   const mode = await extractFftSpatialField(client, spec, sample, resultRevision, fem);
   if (!isCurrent()) return;
@@ -80,7 +88,9 @@ export async function extractFftFieldView(
   const label = spatial
     ? `Profile · ${Number((sample.frequencyHz / 1e9).toPrecision(6))} GHz · all k`
     : base.label;
-  const view = { ...base, viewId, label: requestVolume ? `${label} · 3D` : label };
+  const view = {
+    ...base, viewId, label: [label, requestVolume && "3D", channel].filter(Boolean).join(" · "),
+  };
   const child = registry.register({
     id, ownerKey: parent.ownerKey, payloadLeaseId: `lease:${id}`,
     cacheKey: `${parent.cacheKey}:${viewId}`,

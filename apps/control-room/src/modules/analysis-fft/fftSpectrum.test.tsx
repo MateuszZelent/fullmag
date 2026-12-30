@@ -25,6 +25,15 @@ vi.mock("@/modules/analysis-plots/components/SpatialModeViewerPane", async (impo
   };
 });
 
+// The in-memory DOM has no portal host or focus manager. Keep the form and event handlers real.
+vi.mock("@/shared/ui/Dialog", () => {
+  const part = ({ children }: { children: ReactNode }) => <div>{children}</div>;
+  return {
+    Dialog: ({ children, open }: { open: boolean; children: ReactNode }) => open ? <div>{children}</div> : null,
+    DialogContent: part, DialogHeader: part, DialogTitle: part, DialogDescription: part, DialogFooter: part,
+  };
+});
+
 vi.mock("@/shared/ui/Tabs", () => {
   const TabsCtx = createContext<{
     value: string;
@@ -577,6 +586,12 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       await click("Compute");
       await click("Peaks");
       await click("＋ Extract Spatial Mode");
+      expect(container.textContent).toContain("Mode settings");
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(1);
+      await click("Cancel");
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(1);
+      await click("＋ Extract Spatial Mode");
+      await click("Compute mode");
       expect(runTrajectoryPipeline).toHaveBeenCalledTimes(2);
       expect(runTrajectoryPipeline.mock.calls[1]![0]).toMatchObject({
         focus_frequency_hz: 8e9, path: "/runs/r1/m.zarr",
@@ -599,6 +614,7 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       expect(findElement(container, (el) => el.getAttribute("data-renderer-mode") === "2d", "FFT slice")).toBeTruthy();
       await click("Peaks");
       await click("Extract 3D volume");
+      await click("Compute mode");
       expect(container.textContent).toContain("No 3D volume");
       expect(instance().views.filter((v) => v.kind === "spatial-mode")).toHaveLength(1);
       runTrajectoryPipeline.mockImplementationOnce(async (spec) => ({
@@ -609,6 +625,7 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
         }],
       }));
       await click("Extract 3D volume");
+      await click("Compute mode");
       expect(runTrajectoryPipeline.mock.calls.at(-1)?.[0]).toMatchObject({
         extract_mode_3d: true, focus_frequency_hz: 8e9, component: "mz",
       });
@@ -648,6 +665,7 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
         ...makeResult(spec, 8e9, 400), mode_slice_2d: undefined,
       }));
       await click("＋ Extract Spatial Mode");
+      await click("Compute mode");
       expect(container.textContent).toContain("No usable spatial field");
       expect(fieldView()).toBeUndefined();
       expect(container.textContent).not.toContain("Open cached Mode");
@@ -657,6 +675,7 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
         new Promise((resolve) => { finish = () => resolve(makeResult(spec, 8e9, 400)); }),
       );
       await click("＋ Extract Spatial Mode");
+      await click("Compute mode");
       await click("Compute");
       await act(async () => { finish(); });
       expect(instance().resultRevision).toBe(3);
@@ -729,6 +748,14 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
     expect(volume.label).toContain("all k");
     expect(readFftField(registry, parent, current(), volume)?.id).not.toBe(view.datasetId);
     expect(readFftField(registry, parent, current(), view)?.id).toBe(view.datasetId);
+    await extractFftFieldView(workspace, registry, current(), parent, client, sample, false, false, "mx");
+    const mx = current().views.find((item) => item.viewId === current().activeViewId)!;
+    expect(mx.viewId).not.toBe(view.viewId);
+    expect(mx.label).toContain("mx");
+    expect(readFftField(registry, parent, current(), mx)?.recipe.spec.component).toBe("mx");
+    expect(readFftField(registry, parent, current(), view)?.recipe.spec.component).toBe("mz");
+    await extractFftFieldView(workspace, registry, current(), parent, client, sample, false, false, "mx");
+    expect(runTrajectoryPipeline).toHaveBeenCalledTimes(3);
     workspace.beginInstanceCompute(instanceId, { attemptId: "line-2" });
     workspace.markInstanceComputed(instanceId, { attemptId: "line-2", resultDatasetId: "dsf:rev2" });
     expect(readFftField(registry, parent, current(), view)).toBeNull();

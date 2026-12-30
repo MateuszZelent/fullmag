@@ -12,7 +12,7 @@ const windows = [
   ["hann", "Hann"], ["hamming", "Hamming"], ["blackman_harris", "Blackman–Harris"],
   ["rect", "Rectangular"], ["flattop", "Flat top"],
 ] as const;
-const components = [
+export const signalComponents = [
   { value: "mx", label: "mx" }, { value: "my", label: "my" },
   { value: "mz", label: "mz" }, { value: "transverse", label: "m⊥" },
   { value: "mx_my", label: "x + y" }, { value: "mx_mz", label: "x + z" },
@@ -91,7 +91,7 @@ export function SignalSettingsFields({
       {part !== "filters" && <section className={section}>
         <h4 className="font-semibold">Quantity &amp; Component</h4>
         <SegmentedControl
-          aria-label="Component" columns={4} options={stft ? components.slice(0, 4) : components}
+          aria-label="Component" columns={4} options={stft ? signalComponents.slice(0, 4) : signalComponents}
           value={String(params.component ?? "mz")}
           onValueChange={component => onPatch({ component })}
         />

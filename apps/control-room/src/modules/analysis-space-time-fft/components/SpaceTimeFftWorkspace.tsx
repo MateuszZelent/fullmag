@@ -10,9 +10,10 @@ import {
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
 import { useOptionalKernel } from "@/kernel/KernelContext";
+import { ModeSetupButton } from "@/shared/analysis/ModeSetupButton";
 import { extractFftFieldView, fftFieldViewId, readFftField } from "@/shared/analysis/fftFieldOutput";
 import { FftSpatialModeView, type FftSpatialPayload } from "@/shared/analysis/FftSpatialModeView";
-import { createTrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import { createTrajectoryPostprocessingClient, type TrajectoryComponent } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { EmptyState } from "@/shared/ui/EmptyState";
@@ -55,14 +56,14 @@ export function SpaceTimeFftWorkspace({
     if (!instance || !kernel?.api || !data || !parent || instance.status !== "ready") return null;
     const frequencyHz = data.frequenciesHz[bin];
     const sampleId = `frequency-bin:${bin}`;
-    const extract = async (volume: boolean) => {
+    const extract = async (volume: boolean, component?: TrajectoryComponent) => {
       setProfileError(null);
       setExtracting(true);
       try {
         const client = createTrajectoryPostprocessingClient({
           api: kernel.api, sessionless: parent.parentSourceKind !== "active-study", fallbackToLocal: false,
         });
-        await extractFftFieldView(workspace, registry, instance, parent, client, { sampleId, frequencyHz }, false, volume);
+        await extractFftFieldView(workspace, registry, instance, parent, client, { sampleId, frequencyHz }, false, volume, component);
       } catch (error) {
         setProfileError(error instanceof Error ? error.message : String(error));
       } finally {
@@ -74,16 +75,18 @@ export function SpaceTimeFftWorkspace({
       const saved = instance.views.find((view) => view.viewId === viewId);
       const cached = saved && readFftField(registry, parent, instance, saved);
       const label = volume ? "3D volume" : "profile";
+      if (cached) {
+        return <Button disabled={extracting} size="sm" variant="secondary"
+          onClick={() => workspace.selectInstanceView(instance.instanceId, viewId)}>Open {label} · all k</Button>;
+      }
       return (
-        <Button
-          disabled={extracting}
-          size="sm"
-          title="Use the original trajectory at this frequency. All wavevectors contribute to the field."
-          variant="secondary"
-          onClick={() => cached ? workspace.selectInstanceView(instance.instanceId, viewId) : void extract(volume)}
+        <ModeSetupButton
+          key={`${parent.id}:${viewId}`} parent={parent} frequencyHz={frequencyHz}
+          supportsVolume={volumeAvailable} initialVolume={volume} disabled={extracting}
+          onCompute={(showVolume, component) => void extract(showVolume, component)}
         >
-          {extracting ? "Extracting…" : `${cached ? "Open" : "Extract"} ${label}`} · all k
-        </Button>
+          {extracting ? "Extracting…" : `Extract ${label}`} · all k
+        </ModeSetupButton>
       );
     };
     const volumeAvailable = (data.result.effective_grid_shape?.[2] ?? 0) > 1;

@@ -101,10 +101,21 @@ oznaczenie braku kalibracji. Kontury IFC wymagają dwóch osi k.
 
 O dostępnych osiach decyduje siatka wybranej warstwy po przycięciu zakresu.
 Jeśli zmienia się tylko Y, transformacja 1D korzysta z kierunku 90°.
-Dla obu transformacji przekrój 2D i `Extract 3D volume` mają osobne klucze
-wyniku dla tej samej próbki i rewizji. Objętość wymaga więcej niż jednej
-warstwy w efektywnym zakresie Z. Ponowne otwarcie dostępnego pola korzysta
-z zachowanego wyniku.
+Przy pierwszej ekstrakcji pola `Mode settings` pokazuje częstotliwość,
+rewizję widma, czas, obszar i filtry. Dla siatki FDM użytkownik może
+wybrać inną składową oraz przekrój 2D lub objętość 3D. Objętość wymaga
+więcej niż jednej warstwy w wybranym zakresie Z. Zmiana składowej nie
+nadpisuje widma źródłowego. Identyfikator profilu rozróżnia próbkę, wymiar
+i składową w ramach tej samej rewizji. Dla FEM profil używa wektorów
+w węzłach. Obliczenia rozpoczyna `Compute mode`. Ponowne otwarcie zachowanego
+pola nie wymaga obliczeń. Zmiana obszaru, czasu lub filtrów wymaga
+edycji źródłowego widma w Inspectorze i ponownego `Compute`.
+Profil z dyspersji obejmuje wszystkie wektory falowe dla wybranej częstotliwości.
+
+Testy formularzy, Inspectora, obliczeń i widoków uruchamia
+`just docker-dev-control-checks "$PWD" frontend-analyze` w działającej grupie
+Compose. Testy źródeł uzupełnia próba w przeglądarce z odczytem wyników API
+i sprawdzeniem bufora WebGL dla profilu 3D.
 
 Samo LLG z zapisanymi polami wystarcza do dodania obu transformacji.
 Przy samym średnim przebiegu czasowym brakuje informacji o rozkładzie przestrzennym.
