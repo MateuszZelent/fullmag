@@ -588,6 +588,39 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
             mock.call("version", timeout=90),
         ])
 
+    def test_desktop_parent_can_refuse_a_pull_even_with_free_vm_space(self):
+        binding = mock.Mock(engine="docker", windows_desktop_id="desktop-engine")
+        response = dict(daemon_id="desktop-engine", data_disk_root=r"D:\DockerDrive\disk",
+                        filesystem="NTFS", volume_serial="volume-d", capacity_bytes=200 * 1024**3,
+                        available_bytes=1024**3)
+        with mock.patch.object(control, "current_engine", return_value=binding), \
+                mock.patch.object(control, "bounded_capture", return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps(response).encode(), b"")) as probe:
+            with self.assertRaisesRegex(control.BuildControlError, "32 GiB"):
+                control.BuildControl.assert_windows_pre_pull_space()
+            backing = control.BuildControl._windows_backing_volume()
+            self.assertEqual(backing["data_disk_root"], response["data_disk_root"])
+            space = {"available_bytes": 100 * 1024**3, "windows_backing_volume": backing}
+            self.assertEqual(control._available_space(space), 1024**3)
+            self.assertEqual(probe.call_count, 2)
+        events = []
+        with mock.patch.object(control, "current_engine", return_value=binding):
+            with self.assertRaises(StopAfterPrepare):
+                self._run_toolchain(FakeControl(events=events, stop_after_prepare=True), base_present=False)
+        self.assertEqual(events[:2], ["windows-pre-pull", "pull"])
+
+    def test_unverified_desktop_parent_never_falls_back_to_vm_space(self):
+        binding = mock.Mock(engine="docker", windows_desktop_id="desktop-engine")
+        sample = dict(daemon_id="desktop-engine", data_disk_root=r"D:\DockerDrive\disk",
+                      filesystem="NTFS", volume_serial="volume-d", capacity_bytes=256, available_bytes=128)
+        for override in (dict(daemon_id="wrong"), dict(available_bytes=True), dict(available_bytes=257),
+                         dict(available_bytes=-1), dict(volume_serial=""), dict(data_disk_root="")):
+            with self.subTest(override=override), mock.patch.object(control, "current_engine", return_value=binding), \
+                    mock.patch.object(control, "bounded_capture", return_value=subprocess.CompletedProcess(
+                        [], 0, json.dumps({**sample, **override}).encode(), b"")):
+                with self.assertRaises(control.BuildControlError):
+                    control.BuildControl._windows_backing_volume()
+
     def test_windows_pre_pull_guard_uses_physical_backing_measurement(self):
         with mock.patch.object(control.BuildControl, "_windows_backing_volume", return_value={
                 "available_bytes": control.MIN_FREE_BUILD_BYTES - 1}) as backing_volume:

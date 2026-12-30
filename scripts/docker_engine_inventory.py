@@ -38,6 +38,10 @@ def _windows():
     return os.name == "nt"
 
 
+def _wsl():
+    return os.name == "posix" and "microsoft" in os.uname().release.lower()
+
+
 def _capture(argv):
     from docker_build_control import bounded_capture
 
@@ -149,6 +153,9 @@ class EngineBinding:
     session_sha256: str
     user: str
     capabilities: tuple[str, ...]
+    # The daemon ID is already bound into store_sha256. Keep it available
+    # to match the Windows Desktop client without changing persisted records.
+    windows_desktop_id: str | None = None
 
     def to_record(self):
         return {"engine": self.engine, "endpoint": self.endpoint, "store_sha256": self.store_sha256,
@@ -205,9 +212,12 @@ def resolve_engine(main_checkout=None) -> EngineBinding:
             capabilities = ("volume-subpath",)
         if _route(main) != (engine, endpoint, prefix, socket):
             raise EngineError("Engine route changed during discovery")
+        windows_desktop = engine == "docker" and (
+            _windows() or (_wsl() and info.get("OperatingSystem") == "Docker Desktop")
+        )
         return EngineBinding(main, engine, endpoint, prefix, store,
                              _digest(engine, endpoint, user, socket, version["Version"]),
-                             user, capabilities)
+                             user, capabilities, info["ID"] if windows_desktop else None)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
         raise EngineError("Cannot establish a stable local engine identity") from error
 

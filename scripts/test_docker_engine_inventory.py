@@ -56,7 +56,8 @@ class Fixture:
             if argv[0] == "podman":
                 return output({"host": {"security": {"rootless": True}},
                                "store": {"graphRoot": "/home/user/.local/share/containers/storage"}})
-            return output({"ID": self.daemon, "DockerRootDir": "/var/lib/docker", "OSType": "linux"})
+            return output({"ID": self.daemon, "DockerRootDir": "/var/lib/docker", "OSType": "linux",
+                           "OperatingSystem": getattr(self, "platform", "Linux")})
         if "ps" in argv:
             rows = self.rows if "--all" in argv else [r for r in self.rows if r["State"]["Running"]]
             return "\n".join(row["Id"] for row in rows)
@@ -216,6 +217,21 @@ class EngineInventoryTests(unittest.TestCase):
     def test_no_fallback_to_empty_store_on_engine_error(self):
         with patch.object(engine, "_capture", side_effect=OSError("no endpoint")), self.assertRaises(engine.EngineError):
             engine.resolve_engine(self.repo)
+
+    def test_desktop_parent_probe_only_applies_to_windows_backed_engines(self):
+        self.fixture.podman = False
+        os.environ["FULLMAG_CONTAINER_ENGINE"] = "docker"
+        self.fixture.platform = "Docker Desktop"
+        with patch.object(engine, "_wsl", return_value=True), patch.object(engine, "_windows", return_value=False):
+            binding = engine.resolve_engine(self.repo)
+            self.assertEqual(binding.windows_desktop_id, self.fixture.daemon)
+            self.fixture.platform = "Debian GNU/Linux"
+            self.assertIsNone(engine.resolve_engine(self.repo).windows_desktop_id)
+            with self.assertRaises(engine.EngineError):
+                binding.recheck()
+        self.fixture.platform = "Docker Desktop"
+        with patch.object(engine, "_wsl", return_value=False), patch.object(engine, "_windows", return_value=False):
+            self.assertIsNone(engine.resolve_engine(self.repo).windows_desktop_id)
 
     def test_environment_overrides_file_and_windows_pins_context(self):
         self.fixture.podman = False
