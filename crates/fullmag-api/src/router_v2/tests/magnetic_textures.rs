@@ -565,7 +565,7 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
     assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
     assert_eq!(retry.0, StatusCode::ACCEPTED, "{}", retry.2);
     assert_eq!(submitted["job_id"], retry.2["job_id"]);
-    let mut changed = request;
+    let mut changed = request.clone();
     changed["parameters"] = serde_json::json!({"different_measurement": true});
     let (status, _, conflict) = send_json(
         &app, "POST", "/v2/analysis/textures/jobs", Some(changed),
@@ -579,6 +579,32 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
     let finished_job = wait_for_terminal_job(&app, &job_id).await;
     assert_eq!(finished_job["status"], "completed", "{finished_job}");
     let result_id = finished_job["result_id"].as_str().unwrap().to_string();
+
+    // A second context can submit the same file with the same idempotency
+    // key. Reusing the first job URL would hide its early realtime revisions
+    // behind the previous terminal revision in the browser.
+    let mut second = (*test_app_state_with_live_session().await).clone();
+    second.current_workspace_root = workspace_dir.clone();
+    second.submit_store_root = Some(workspace_dir.clone());
+    second.repo_root = state.repo_root.clone();
+    let second = Arc::new(second);
+    let second_app = build_v2_router().with_state(second.clone());
+    let (status, _, independent) = send_json(
+        &second_app, "POST", "/v2/analysis/textures/jobs", Some(request),
+    ).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{independent}");
+    assert_eq!(independent["cache_key"], cache_key);
+    assert_eq!(independent["cache_hit"], false);
+    assert_ne!(independent["job_id"], job_id);
+    let independent = wait_for_terminal_job(
+        &second_app, independent["job_id"].as_str().unwrap(),
+    ).await;
+    assert_eq!(independent["status"], "completed", "{independent}");
+    assert_ne!(independent["result_id"], result_id);
+    let (foreign, _, _) = send_json(
+        &second_app, "GET", &format!("/v2/analysis/textures/jobs/{job_id}"), None,
+    ).await;
+    assert_eq!(foreign, StatusCode::NOT_FOUND);
 
     // 4. Re-submitting identical job hits SHA-256 cache immediately (202 with cache_hit=true & same result_id)
     let (status, _, cached_job) = send_json(
@@ -723,12 +749,30 @@ async fn jobs_202_to_completed_cache_hit_binary_blocks_atomic_publication_cancel
     let oom_terminal = wait_for_terminal_job(&app, oom_job["job_id"].as_str().unwrap()).await;
     assert_eq!(oom_terminal["status"], "failed", "{oom_terminal}");
 
-    // A later incarnation cannot read or cancel a portable job, its result,
-    // or its binary blocks, even when the identifiers are known.
+    // A reimport on a live context invalidates the first incarnation.
     {
-        let _transition = state.current_live_session_transition.lock().await;
-        state.current_live_session_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _transition = second.current_live_session_transition.lock().await;
+        second.current_live_session_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
+    let (status, _, body) = send_json(
+        &second_app, "GET", &format!("/v2/analysis/textures/jobs/{}", independent["job_id"].as_str().unwrap()), None,
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Portable jobs started in an empty workspace follow the registry epoch.
+    // Open and retire a session, then exercise the old URLs again while empty.
+    let before = crate::analysis::texture_jobs::empty_texture_workspace_scope(&state).await.unwrap();
+    {
+        let _registry = state.session_registry_transition.lock().await;
+        let context = state.new_live_session_context(32, 0);
+        *context.current_live_state.write().await = second.current_live_state.read().await.clone();
+        state.allocate_live_session_epoch().unwrap();
+        state.insert_live_session("test-session".into(), context, true);
+        state.allocate_live_session_epoch().unwrap();
+        assert!(state.remove_live_session("test-session").is_some());
+    }
+    let after = crate::analysis::texture_jobs::empty_texture_workspace_scope(&state).await.unwrap();
+    assert_ne!(before, after);
     for uri in [
         format!("/v2/analysis/textures/jobs/{job_id}"),
         format!("/v2/analysis/textures/results/{result_id}"),

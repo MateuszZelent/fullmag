@@ -1035,9 +1035,6 @@ impl Default for TextureJobSupervisorPolicy {
 
 #[derive(Debug)]
 pub struct TextureJobSupervisor {
-    next_job_seq: AtomicU64,
-    next_result_seq: AtomicU64,
-    next_report_seq: AtomicU64,
     policy: RwLock<TextureJobSupervisorPolicy>,
     jobs: Mutex<HashMap<String, ActiveJobEntry>>,
     idempotency_jobs: Mutex<HashMap<(TextureJobScope, String), String>>,
@@ -1055,9 +1052,6 @@ impl Default for TextureJobSupervisor {
 impl TextureJobSupervisor {
     pub fn new() -> Self {
         Self {
-            next_job_seq: AtomicU64::new(1),
-            next_result_seq: AtomicU64::new(1),
-            next_report_seq: AtomicU64::new(1),
             policy: RwLock::new(TextureJobSupervisorPolicy::default()),
             jobs: Mutex::new(HashMap::new()),
             idempotency_jobs: Mutex::new(HashMap::new()),
@@ -1251,11 +1245,7 @@ impl TextureJobSupervisor {
         mut stored: StoredTextureResult,
     ) -> String {
         if stored.manifest.result_id.is_empty() {
-            let seq = self.next_result_seq.fetch_add(1, Ordering::AcqRel);
-            stored.manifest.result_id = format!(
-                "texres-{seq:04}-{}",
-                &stored.manifest.cache_key[..12.min(stored.manifest.cache_key.len())]
-            );
+            stored.manifest.result_id = format!("texres-{}", uuid::Uuid::new_v4().simple());
         }
         let result_id = stored.manifest.result_id.clone();
         let cache_key = stored.manifest.cache_key.clone();
@@ -1373,8 +1363,10 @@ impl TextureJobSupervisor {
         }
 
         let now = unix_ms_now();
-        let seq = self.next_job_seq.fetch_add(1, Ordering::AcqRel);
-        let job_id = format!("texjob-{seq:04}-{}", &cache_key[..8]);
+        // A browser observes resource revisions by URL across workspaces.
+        // Per-context counters repeat for the same source, so a fresh job
+        // must have a distinct URL even after a session or API restart.
+        let job_id = format!("texjob-{}", uuid::Uuid::new_v4().simple());
 
         if !bypass_cache {
             if let Some(cached_result_id) = self.get_cached_result_id(&scope, &cache_key) {
@@ -1724,9 +1716,7 @@ impl TextureJobSupervisor {
                 "report_preview": report_preview(&reference, &[]),
             }));
         }
-        let seq = self.next_report_seq.fetch_add(1, Ordering::AcqRel);
-        let nonce = unix_ms_now();
-        let report_id = format!("rpt-{seq:04}-{nonce:x}");
+        let report_id = format!("rpt-{}", uuid::Uuid::new_v4().simple());
         let staging = tempfile::Builder::new()
             .prefix(".texture-publish-")
             .tempdir_in(&target_dir)?;
