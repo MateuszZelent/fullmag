@@ -773,19 +773,20 @@ export function SpatialModeViewerPane({
   );
 
   // Build validated 2D & 3D texture overlay models (strictly guarded against source/revision mismatch)
+  const primarySourceId = primaryRef?.sourceId;
+  const primaryRevision = primaryRef?.fieldRevision ?? primaryRef?.datasetRevision ?? null;
   const overlayModel2D = useMemo(() => {
-    if (!effectiveOverlaySpec || !primarySlice || primaryRef?.sourceId !== effectiveOverlaySpec.sourceId ||
+    if (!effectiveOverlaySpec || !primarySlice || primarySourceId !== effectiveOverlaySpec.sourceId ||
         effectiveOverlaySpec.support.plane !== plane) return null;
     const coordinate = texturePlaneCoordinate(effectiveOverlaySpec.support);
     if (Math.abs(primarySlice.sliceCoordinate - coordinate) > Math.max(1e-15, Math.abs(coordinate)*1e-12)) return null;
     const model = buildTextureOverlayModel(effectiveOverlaySpec, {
-      activeSourceId:primaryRef.sourceId,
-      activeRevision:primaryRef.fieldRevision ?? primaryRef.datasetRevision ?? null,
+      activeSourceId:effectiveOverlaySpec.sourceId,
+      activeRevision:primaryRevision,
       phaseTauRad:phaseClock.uniform.value, modeSliceForDynamicContour:primarySlice,
     });
     return projectTextureOverlayToPlane(model, plane);
-  }, [effectiveOverlaySpec, plane, phaseClock.uniform.value, primaryRef?.sourceId,
-      primaryRef?.fieldRevision, primaryRef?.datasetRevision, primarySlice]);
+  }, [effectiveOverlaySpec, plane, phaseClock.uniform.value, primarySourceId, primaryRevision, primarySlice]);
 
   const overlayModel3D = useMemo(() => {
     if (!effectiveOverlaySpec || mode !== "3d" || primaryRef?.sourceId !== effectiveOverlaySpec.sourceId) return null;
