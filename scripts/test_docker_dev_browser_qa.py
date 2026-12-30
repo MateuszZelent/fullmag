@@ -2448,10 +2448,32 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
                 self.assertFalse(qa._source_mount_matches_selected(wire, foreign))
                 self.assertFalse(qa._source_mount_matches_selected(wire, expected.parent))
 
+    def test_lost_evidence_write_keeps_browser_helper_pending(self):
+        qa = self.qa
+        operation = {"root": "browser-qa/attempts/" + "a"*32,
+                     "receipt": {"attempt": "a"*32}, "daemon_pending":False}
+        records = {}
+        control = SimpleNamespace(
+            project="fullmag-worktree-fixture", write=lambda path,value: records.update({path:value}),
+            read_bytes=lambda path: b"{}" if path.endswith("/runner-output.json")
+            else qa.canonical(records[path])+b"\n")
+        with patch.object(qa, "_probe_public_loopback", return_value={"state":"passed"}), \
+                patch.object(qa, "docker_capture", return_value=SimpleNamespace(
+                    returncode=0, stdout=b"{}", stderr=b"")), \
+                patch.object(qa, "_inspect") as inspect, patch.object(qa, "_remove_helper") as remove, \
+                self.assertRaisesRegex(qa.ControlOutcomeUnknown, "readback"):
+            qa._run(operation, control, {"services":{"browser-qa":{"command":["node"]}}},
+                    {"project_name":control.project}, ROOT, "frontend-volume", "sha256:"+"c"*64,
+                    "http://127.0.0.1:3242", "http://frontend:8080", 180)
+        self.assertTrue(operation["daemon_pending"])
+        inspect.assert_not_called()
+        remove.assert_not_called()
+
     def test_runner_output_survives_failed_helper_identity_validation_without_parsing(self):
         qa = self.qa
         writes = []
         control = SimpleNamespace(project="fullmag-worktree-fixture",
+                                  read_bytes=lambda path: qa.canonical(dict(writes)[path]) + b"\n",
                                   write=lambda path, value: writes.append((path, deepcopy(value))))
         operation = {"root": "browser-qa/attempts/" + "a" * 32,
                      "receipt": {"attempt": "a" * 32}, "daemon_pending": False}
@@ -2469,6 +2491,9 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
         self.assertEqual(len(saved), 1)
         self.assertEqual(saved[0]["stdout"], result.stdout.decode())
         self.assertEqual(saved[0]["exit_code"], 1)
+        path = operation["root"] + "/runner-output.json"
+        self.assertEqual(operation["receipt"]["retained_control_sha256"][path],
+                         hashlib.sha256(control.read_bytes(path)).hexdigest())
         parse.assert_not_called()
         self.assertTrue(operation["daemon_pending"])
         self.assertEqual([call.args[0] for call in daemon.call_args_list], ["compose"])
@@ -3323,6 +3348,9 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
             def write(self, path, value):
                 writes.append((path, deepcopy(value)))
 
+            def read_bytes(self, path):
+                return qa.canonical(dict(writes)[path]) + b"\n"
+
         browser_id = "sha256:" + "b" * 64
         browser_command = ["node", "browser-qa.mjs"]
         observed = {"Id": browser_id, "Config": {"Cmd": browser_command}}
@@ -3369,6 +3397,10 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
         self.assertEqual(operation["receipt"]["browser_container_id"], browser_id)
         self.assertEqual(operation["receipt"]["state"], "failed-confirmed")
         self.assertEqual(operation["receipt"]["error"], "invalid canvas evidence")
+        for name in ("runner-output.json", "result.json", "compose.json", "public-loopback-probe.json"):
+            path = operation["root"] + "/" + name
+            self.assertEqual(operation["receipt"]["retained_control_sha256"][path],
+                             hashlib.sha256(FakeControl().read_bytes(path)).hexdigest())
         self.assertEqual([call[:2] for call in daemon_calls if call[0] in {"rm", "inspect"}], [("rm", browser_id), ("inspect", browser_id)])
         self.assertTrue(any(path.endswith("/result.json") for path, _value in writes))
         receipts = [value for path, value in writes if path.endswith("/receipt.json")]
@@ -5110,6 +5142,31 @@ process.stdout.write(JSON.stringify(r.studyStagePreparedGridSummary(JSON.parse(p
         with self.assertRaises(qa.BuildControlError):
             parse(original, None)
 
+
+    def test_fdm_grid_resume_checks_result_pins_before_using_a_new_receipt(self):
+        qa = self.qa
+        control, attempt, identity, current, sources = self.fdm_grid_resume_parent_documents(qa)
+        root = f"browser-qa/attempts/{attempt}/"
+        parent = json.loads(control.documents[root+"receipt.json"])
+        parent["retained_control_sha256"] = {
+            root+name: hashlib.sha256(control.documents[root+name]).hexdigest()
+            for name in ("runner-output.json", "result.json")
+        }
+        for name in ("receipt.json", "terminal.json"):
+            control.documents[root+name] = qa.canonical(parent)+b"\n"
+        def resume():
+            return qa._load_fdm_grid_resume_evidence(
+                control, attempt, selected=ROOT, current=current, identity=identity,
+                frontend_id="frontend-1", frontend_volume="frontend-state",
+                public_url="http://127.0.0.1:3242", browser_url="http://frontend:8080",
+                expected_sources=sources)
+        resume()
+        for name in ("runner-output.json", "result.json"):
+            original = control.documents[root+name]
+            control.documents[root+name] += b" "
+            with self.subTest(name=name), self.assertRaisesRegex(qa.BuildControlError, "retained"):
+                resume()
+            control.documents[root+name] = original
 
     def test_fdm_grid_resume_requires_one_pinned_failed_no_solve_parent_and_consumes_it_once(self):
         qa = self.qa

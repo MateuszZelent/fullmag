@@ -4131,6 +4131,12 @@ def _load_fdm_grid_resume_evidence(control, attempt, *, selected, current, ident
             or receipt.get("attempt") != attempt or receipt.get("exit_code") != 1
             or not isinstance(terminal, Mapping) or canonical(terminal) != canonical(receipt)):
         raise BuildControlError("The FDM grid parent is not one failed-confirmed terminal browser-QA attempt")
+    if "retained_control_sha256" in receipt:
+        retained = receipt["retained_control_sha256"]
+        if not isinstance(retained, Mapping) or any(
+                retained.get(root + "/" + relative_names[key]) != hashlib.sha256(raw_records[key]).hexdigest()
+                for key in ("runner_output", "result")):
+            raise BuildControlError("The FDM grid retained evidence differs from its terminal hashes")
     inputs = receipt.get("inputs")
     current_source_commit = current.get("source_commit") or (current.get("inputs") or {}).get("source_commit")
     current_terminal_sha = current.get("runtime_terminal_sha256")
@@ -6552,6 +6558,17 @@ def _parse_result(
     return payload
 
 
+def _save_browser_evidence(operation, control, name, value):
+    """Keep the original bytes and record references before detaching the helper."""
+    relative = operation["root"] + "/" + name
+    expected = canonical(value) + b"\n"
+    control.write(relative, value)
+    if control.read_bytes(relative) != expected:
+        raise ControlOutcomeUnknown("Browser evidence readback differs; resources retained")
+    retained = operation["receipt"].setdefault("retained_control_sha256", {})
+    retained[relative] = hashlib.sha256(expected).hexdigest()
+
+
 def _remove_helper(operation: dict[str, object], identifier: object) -> None:
     """Remove a completed helper only after its control evidence is durable."""
     operation["daemon_pending"] = True
@@ -6619,9 +6636,9 @@ def _run(
         raise BuildControlError("Unrequested FDM cell physics selected-source pin is present")
     root = operation["root"]
     helper_name = "fullmag-browser-qa-" + operation["receipt"]["attempt"][:12]
-    control.write(root + "/compose.json", document)
+    _save_browser_evidence(operation, control, "compose.json", document)
     public_probe = _probe_public_loopback(public_url, min(timeout, 30))
-    control.write(root + "/public-loopback-probe.json", public_probe)
+    _save_browser_evidence(operation, control, "public-loopback-probe.json", public_probe)
     if public_probe["state"] != "passed":
         error = "Host-published frontend loopback probe failed"
         operation["receipt"].update(state="failed-confirmed", public_url=public_url, error=error)
@@ -6662,7 +6679,7 @@ def _run(
     # Preserve untrusted output before validating the exited helper. A failed
     # mount/identity check must not discard the only evidence of a possible POST.
     raw = result.stdout
-    control.write(root + "/runner-output.json", {
+    _save_browser_evidence(operation, control, "runner-output.json", {
         "schema": "fullmag.docker-dev-browser-qa-runner-output.v1",
         "exit_code": result.returncode,
         "stdout": _text(result.stdout, MAX_RESULT_BYTES),
@@ -6755,7 +6772,7 @@ def _run(
                 raw, study_stage_rerun_source_sha256, study_stage_rerun,
             )
         )
-        control.write(root + "/result.json", {
+        _save_browser_evidence(operation, control, "result.json", {
             "schema": RESULT_SCHEMA,
             "state": "failed-confirmed",
             "exit_code": result.returncode,
@@ -6781,7 +6798,7 @@ def _run(
             **({"study_stage_rerun_native_outcome": "unknown", "requires_current_run_readback": True}
                if study_stage_rerun is not None and payload.get("outcome") == "unknown" else {}),
         }
-    control.write(root + "/result.json", payload)
+    _save_browser_evidence(operation, control, "result.json", payload)
     if result.returncode != 0:
         _remove_helper(operation, observed["Id"])
         operation["receipt"].update(state="failed-confirmed", error="Browser helper exit code was non-zero", exit_code=result.returncode)
