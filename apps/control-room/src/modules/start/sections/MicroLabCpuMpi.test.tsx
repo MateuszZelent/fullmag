@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import type { MicroLabQueue } from "@/kernel/resources/microLabQueue";
 import { CpuMpiDraft } from "./MicroLabCpuMpi";
 
@@ -79,9 +80,13 @@ it("recovers an uncertain request by ID without reserving again, even while drai
   await act(async () => root.render(<CpuMpiDraft queue={queue} user={41} catalog={catalog} />));
   const find = (label: string) => Array.from(element.querySelectorAll("button")).find(b => b.textContent === label);
   expect(element.textContent).toContain(requestId);
+  expect(find("New request")?.disabled).toBe(true);
   expect(cpuMpiReservation).not.toHaveBeenCalled();
   await act(async () => { await vi.advanceTimersByTimeAsync(1); });
   expect(element.querySelector("[role=alert]")).toBeTruthy();
+  await act(async () => find("New request")!.click());
+  expect(sessionStorage.getItem("fullmag.cpu-mpi.41")).toBe(requestId);
+  expect(find("New request")?.disabled).toBe(true);
   await act(async () => find("Check status")!.click());
   await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
   expect(cpuMpiReservation.mock.calls.map(([command]) => command)).toEqual(
@@ -96,6 +101,38 @@ it("recovers an uncertain request by ID without reserving again, even while drai
   await act(async () => find(requestId)!.click());
   expect(cpuMpiReservation.mock.calls[3][0]).toEqual({ operation: "status_cpu_mpi", request_id: requestId });
   expect(planCpuMpi).not.toHaveBeenCalled();
+});
+
+it("retains a failed submission until a status check confirms the ID is missing", async () => {
+  const absent = new ControlRoomApiError("Missing request", 404, null, "microlab_queue_error");
+  const cpuMpiReservation = vi.fn()
+    .mockRejectedValueOnce(absent)
+    .mockRejectedValueOnce(new ControlRoomApiError("Unknown route", 404))
+    .mockRejectedValueOnce(absent);
+  const planCpuMpi = vi.fn().mockResolvedValue({
+    budget: { solver_cpus: 16, allocated_cpus: 20, concurrent_nodes: 2, ranks: 4 },
+  });
+  const queue = { cpuMpiReservation, planCpuMpi } as unknown as MicroLabQueue;
+  const catalog = { operation: "catalog" as const, enabled: true, cpu_mpi_max_nodes: 2,
+    projects: [], workers: [] };
+  const button = (label: string) => Array.from(element.querySelectorAll("button")).find(b => b.textContent === label)!;
+  await act(async () => root.render(<CpuMpiDraft queue={queue} user={41} catalog={catalog} />));
+  await act(async () => button("Reserve 2 nodes").click());
+  const id = sessionStorage.getItem("fullmag.cpu-mpi.41");
+  expect(id).toBeTruthy();
+  expect(button("New request").disabled).toBe(true);
+  await act(async () => button("Check status").click());
+  expect(button("New request").disabled).toBe(true);
+  expect(sessionStorage.getItem("fullmag.cpu-mpi.41")).toBe(id);
+  await act(async () => button("Check status").click());
+  expect(button("New request").disabled).toBe(false);
+  expect(element.querySelector("[role=alert]")?.textContent).toContain("not found");
+  expect(cpuMpiReservation.mock.calls.map(([command]) => [command.operation, command.request_id])).toEqual([
+    ["reserve_cpu_mpi", id], ["status_cpu_mpi", id], ["status_cpu_mpi", id],
+  ]);
+  await act(async () => button("New request").click());
+  expect(button("Reserve 2 nodes").disabled).toBe(false);
+  expect(cpuMpiReservation).toHaveBeenCalledTimes(3);
 });
 
 it("finds another active request from the owner's catalog after closing the tab", async () => {

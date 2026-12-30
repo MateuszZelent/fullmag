@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Network } from "lucide-react";
 
+import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import type { CpuMpiCommand, CpuMpiSpec, MicroLabQueue } from "@/kernel/resources/microLabQueue";
 import { Button } from "@/shared/ui/Button";
 import {
@@ -40,7 +41,7 @@ export function MicroLabCpuMpi(props: Props) {
           <DialogTitle>Reserve CPU nodes</DialogTitle>
           <DialogDescription>
             This reservation uses your PCSS quota until you release it or time runs out.
-            Distributed Solve is still in testing.
+            This reserves nodes only. Distributed Solve is unavailable.
           </DialogDescription>
           <DialogClose asChild><Button className="fm-ml-launch-close" type="button" size="sm" variant="ghost">Close</Button></DialogClose>
         </DialogHeader>
@@ -54,12 +55,17 @@ function lastId(key: string) {
   try { return sessionStorage.getItem(key) ?? ""; } catch { return ""; }
 }
 
+function reservationError(operation: CpuMpiCommand["operation"], cause: unknown) {
+  return operation === "status_cpu_mpi" && cause instanceof ControlRoomApiError
+    && cause.status === 404 && cause.code === "microlab_queue_error" ? "missing" : "unconfirmed";
+}
+
 export function CpuMpiDraft({ queue, user, catalog }: Props) {
   const key = "fullmag.cpu-mpi." + user;
   const [id, setId] = useState(() => lastId(key));
   const [receipt, setReceipt] = useState<Receipt>();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<ReturnType<typeof reservationError> | null>(null);
   const sending = useRef(false);
   const [recent, setRecent] = useState<string[]>([]);
   const finished = receipt?.reservations.every(row => settled.has(row.status)) ?? false;
@@ -83,10 +89,10 @@ export function CpuMpiDraft({ queue, user, catalog }: Props) {
         const update = await queue.cpuMpiReservation({ operation: "status_cpu_mpi", request_id: id }, signal);
         if (!signal.aborted && !sending.current) {
           setReceipt(update);
-          setError(false);
+          setError(null);
         }
-      } catch {
-        if (!signal.aborted && !sending.current) setError(true);
+      } catch (cause) {
+        if (!signal.aborted && !sending.current) setError(reservationError("status_cpu_mpi", cause));
       } finally {
         pending = false;
         schedule();
@@ -115,12 +121,12 @@ export function CpuMpiDraft({ queue, user, catalog }: Props) {
     if (sending.current) return;
     sending.current = true;
     setBusy(true);
-    setError(false);
+    setError(null);
     remember(command.request_id);
     try {
       setReceipt(await queue.cpuMpiReservation(command));
-    } catch {
-      setError(true);
+    } catch (cause) {
+      setError(reservationError(command.operation, cause));
     } finally {
       sending.current = false;
       setBusy(false);
@@ -150,7 +156,9 @@ export function CpuMpiDraft({ queue, user, catalog }: Props) {
     <div className="fm-queue-form" aria-busy={busy}>
       <fieldset disabled={busy}>
         <p className="fm-ml-note">Request ID <code>{id}</code></p>
-        {error && <p role="alert">No confirmation. Check this ID before requesting more nodes.</p>}
+        {error && <p role="alert">{error === "missing"
+          ? "Request ID not found. Check the ID before requesting more nodes."
+          : "No confirmation. Check this ID before requesting more nodes."}</p>}
         {receipt && <p>{modes[receipt.spec.mode]} · {receipt.spec.partition} · {receipt.duration_minutes} min</p>}
         {receipt?.reservations.map(row => (
           <section className="fm-ml-line" key={row.task_id}>
@@ -170,10 +178,10 @@ export function CpuMpiDraft({ queue, user, catalog }: Props) {
         <div className="fm-prefs-actions">
           <Button type="button" variant="secondary"
             onClick={() => void send({ operation: "status_cpu_mpi", request_id: id })}>Check status</Button>
-          <Button type="button" variant="ghost" onClick={() => {
+          <Button type="button" variant="ghost" disabled={!receipt && error !== "missing"} onClick={() => {
             if (!finished) setRecent(old => [id, ...old.filter(other => other !== id)].slice(0, 100));
             remember("");
-            setError(false);
+            setError(null);
             setReceipt(undefined);
           }}>
             New request
