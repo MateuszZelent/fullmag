@@ -8600,7 +8600,19 @@ def _retained_operation(
     configured = toolchain_configuration(selected, identity)
     helper_image = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper_image, **({"pending_namespace_read": reader} if reader else {}))
-    control.prepare()
+    # A plain stop uses retained services, a local helper and bounded control
+    # documents only. Never apply this budget to a restart or a capture.
+    plain_stop = (restart_idle_service is True and stop_after_drain is True
+                  and not any((recreate_services, refresh_frontend_service, resume_recreation_id, retire_only,
+                               capture_terminal, capture_native, capture_prelaunch_failure, quiesce_api,
+                               fenced_idle_pins, getattr(args, "saved_authoring_checkpoint", None))))
+    stop_limits = {}
+    if plain_stop:
+        from docker_build_control import MIN_FREE_CONTROL_BYTES
+        stop_limits = {"minimum_free_bytes": MIN_FREE_CONTROL_BYTES}
+        control.prepare(existing_only=True, **stop_limits)
+    else:
+        control.prepare()
     if not re.fullmatch(r"[0-9a-f]{32}", args.attempt):
         raise BuildControlError("Resume requires an exact attempt UUID")
     previous_root = "development/attempts/" + args.attempt
@@ -8892,7 +8904,8 @@ def _retained_operation(
                                             **({"prelaunch_failure_source_binding": prelaunch_source_binding}
                                                if prelaunch_source_binding is not None else {}),
                                             **({"saved_authoring_checkpoint_sha256": checkpoint_sha} if saved_authoring else {}),
-                                            **operator_probe_record}) as operation:
+                                            **({"idle_stop_only": True} if plain_stop else {}),
+                                            **operator_probe_record}, **stop_limits) as operation:
             operation["receipt"].update(operator_probe_record)
             operation["receipt"]["ui_mode"] = ui_mode
             _record_service_pins(control, operation, document, ids["backend"], ids["frontend"])

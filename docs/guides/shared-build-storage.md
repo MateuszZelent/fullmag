@@ -185,6 +185,13 @@ just docker-dev-stop-idle "$attempt" "$config_sha256" "$PWD" "$port"
 just worktree-close "$task_id" "$owner" "$purpose"
 ```
 
+Samo zatrzymanie bezczynnej grupy wymaga dostępnego lokalnie obrazu
+pomocniczego, istniejącego wolumenu i co najmniej 1280 MiB oraz 256 wolnych
+inode na potwierdzenia. Launcher sprawdza je przed zajęciem blokady i ponownie
+pod blokadą przed zatrzymaniem usług. Brak zasobów przerywa operację.
+Restart, odtworzenie usług i kompilacja zachowują próg 32 GiB.
+Mniejsza rezerwa nie upoważnia do pobierania obrazu ani kasowania danych.
+
 `worktree-close` ponownie sprawdza dowód zatrzymania i dokładne ID usług.
 Może usunąć wyłącznie zakwalifikowane cache `private/backend` i
 `private/frontend` oraz dokładny namespace `groups/<unit_key>` po kontroli

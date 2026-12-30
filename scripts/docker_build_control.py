@@ -42,8 +42,31 @@ CACHE_CONTROL_DOCUMENTS_PER_ATTEMPT = 6
 MIN_FREE_CONTROL_BYTES = CACHE_CONTROL_ATTEMPT_WINDOW * (
     MAX_LOG_BYTES + CACHE_CONTROL_DOCUMENTS_PER_ATTEMPT * MAX_DOCUMENT_BYTES
 )
+# Per attempt allow one directory, a log, the bounded control documents
+# and an equal number of temporary entries during atomic publication.
+MIN_IDLE_STOP_INODES = CACHE_CONTROL_ATTEMPT_WINDOW * (CACHE_CONTROL_DOCUMENTS_PER_ATTEMPT + 2) * 2
 CACHE_ONLY_PHASES = frozenset(("toolchain", "image-dev", "image-backend", "cache-maintenance", "cache-retirement"))
 LABEL_SCHEMA = "fullmag.build-control.v1"
+
+
+def _idle_stop_request(phase, inputs):
+    fields = {"source_root", "image_id", "ui_mode", "attempt", "config_sha256", "idle_stop_only"}
+    probe = {"operator_probe_environment_schema", "operator_probe_environment", "operator_probe_environment_sha256"}
+    return (phase == "iteration" and isinstance(inputs, Mapping) and inputs.get("idle_stop_only") is True
+            and set(inputs) in (fields, fields | probe)
+            and inputs.get("ui_mode") in ("headless", "gui")
+            and isinstance(inputs.get("source_root"), str) and bool(inputs["source_root"])
+            and all(isinstance(inputs.get(k), str) and re.fullmatch(pattern, inputs[k])
+                    for k, pattern in (("attempt", "[a-f0-9]{32}"), ("config_sha256", "[a-f0-9]{64}"),
+                                       ("image_id", "sha256:[a-f0-9]{64}"))))
+
+
+def _idle_stop_headroom(control):
+    sample = control.space(count_inodes=True)
+    _assert_free_space(sample, MIN_FREE_CONTROL_BYTES, "idle stop journal unavailable")
+    if type(sample.get("available_inodes")) is not int or sample["available_inodes"] < MIN_IDLE_STOP_INODES:
+        raise BuildControlError("Insufficient free inodes for the idle stop journal")
+    return dict(sample, minimum_free_bytes=MIN_FREE_CONTROL_BYTES, minimum_free_inodes=MIN_IDLE_STOP_INODES)
 
 
 def _attempt_limit(phase: str) -> int:
@@ -565,16 +588,17 @@ class BuildControl:
             _assert_free_space({"available_bytes": backing["available_bytes"]},
                                MIN_FREE_BUILD_BYTES, "cold helper pull admission refused")
 
-    def space(self):
+    def space(self, *, count_inodes=False):
+        script = "df -Pk /control" + ("; df -Pi /control" if count_inodes else "")
         operation = self._active_operation
         if operation is None:
-            result = bounded_capture(self.helper_args("df -Pk /control"), data=b"", timeout=60)
+            result = bounded_capture(self.helper_args(script), data=b"", timeout=60)
         else:
             # The pinned helper already mounts the exact filesystem. Starting
             # another container here can stall both admission and finalization.
             identifier = self._assert_live_operation_helper(operation)
             command = [*docker_argv("exec"), "--user", "65532:65532", identifier,
-                       "/bin/bash", "-euo", "pipefail", "-c", self._namespace_guard("df -Pk /control")]
+                       "/bin/bash", "-euo", "pipefail", "-c", self._namespace_guard(script)]
             try:
                 result = bounded_capture(command, timeout=60)
             finally:
@@ -582,7 +606,10 @@ class BuildControl:
                     raise ControlOutcomeUnknown("Control helper changed during space observation; resources retained")
         if result.returncode:
             raise BuildControlError("Cannot measure Docker build filesystem")
-        fields = result.stdout.decode("utf-8").strip().splitlines()[-1].split()
+        lines = result.stdout.decode("utf-8").strip().splitlines()
+        if not lines or count_inodes and len(lines) < 4:
+            raise BuildControlError("Docker filesystem measurement is incomplete")
+        fields = lines[-3 if count_inodes else -1].split()
         if len(fields) < 6:
             raise BuildControlError("Docker filesystem measurement is incomplete")
         measurement = {"capacity_bytes": int(fields[-5]) * 1024,
@@ -590,6 +617,13 @@ class BuildControl:
                        "available_bytes": int(fields[-3]) * 1024,
                        "minimum_free_bytes": MIN_FREE_BUILD_BYTES,
                        "scope": "Docker VM filesystem; not a per-volume quota or Windows VHDX allocation"}
+        if count_inodes:
+            nodes = lines[-1].split()
+            if (len(nodes) < 6 or nodes[:-5] != fields[:-5] or nodes[-1] != fields[-1]
+                    or not all(re.fullmatch("[0-9]+", value) for value in nodes[-5:-2])
+                    or int(nodes[-3]) > int(nodes[-5])):
+                raise BuildControlError("Control filesystem inode measurement is inconsistent")
+            measurement["available_inodes"] = int(nodes[-3])
         backing = self._windows_backing_volume()
         if backing is not None:
             measurement["windows_backing_volume"] = backing
@@ -1025,10 +1059,11 @@ class BuildControl:
     def operation(self, phase, inputs, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES):
         if not isinstance(phase, str) or phase not in CONTROL_WRITERS:
             raise BuildControlError("Unregistered build phase")
+        idle_stop = _idle_stop_request(phase, inputs) and minimum_free_bytes == MIN_FREE_CONTROL_BYTES
         if (type(minimum_free_bytes) is not int
                 or minimum_free_bytes < MIN_FREE_CONTROL_BYTES
                 or (minimum_free_bytes < MIN_FREE_BUILD_BYTES
-                    and phase not in CACHE_ONLY_PHASES)):
+                    and phase not in CACHE_ONLY_PHASES and not idle_stop)):
             raise BuildControlError("Invalid build-space admission for operation phase")
         console_id = os.environ.get("FULLMAG_CONSOLE_SESSION_ID")
         if console_id is not None:
@@ -1046,7 +1081,7 @@ class BuildControl:
         # The advisory lease and durable active marker cover the entire daemon
         # operation. An interrupted host cannot silently free an unknown build.
         script = self.operation_script(phase, token)
-        space_before = self.space()
+        space_before = _idle_stop_headroom(self) if idle_stop else self.space()
         _assert_free_space(space_before, minimum_free_bytes, "admission refused")
         logger = subprocess.Popen(self.helper_args(script, name=name), stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -1091,6 +1126,8 @@ class BuildControl:
                 raise ControlOutcomeUnknown("Control writer could not bind its lease") from error
             operation["writer_lease"] = writer
             self._active_operation = operation
+            if idle_stop:
+                receipt["idle_stop_headroom"] = _idle_stop_headroom(self)
             self.write(root + "/receipt.json", receipt)
             yield operation
         except BaseException as error:
@@ -1113,6 +1150,8 @@ class BuildControl:
                         raise BuildControlError("Build log was not durably acknowledged")
                     receipt["finished_at"] = time.time()
                     receipt["filesystem_after"] = self.space()
+                    if idle_stop:
+                        receipt["filesystem_after"] = dict(receipt["filesystem_after"], minimum_free_bytes=minimum_free_bytes)
                     try:
                         evidence = finish_write(writer, receipt["state"], receipt)
                     except ValueError as error:
@@ -1133,6 +1172,8 @@ class BuildControl:
                     self._active_operation = None
 
     def build(self, operation, document, service):
+        if operation.get("receipt", {}).get("inputs", {}).get("idle_stop_only") is True:
+            raise BuildControlError("An idle stop lease cannot build an image")
         command = [*docker_argv("compose"), "--project-name",
                    self.project, "-f", "-", "build", service]
         operation["daemon_pending"] = True

@@ -660,6 +660,65 @@ class BuildAttemptWindowTests(unittest.TestCase):
             with self.subTest(blocker=blocker):
                 self.assertNotEqual(self._admission("toolchain", 0, blocker), 0)
 
+    def test_small_idle_stop_budget_cannot_start_a_build_or_ignore_inode_pressure(self):
+        instance = self._control()
+        minimum = control.MIN_FREE_CONTROL_BYTES
+        request = dict(idle_stop_only=True, attempt="a" * 32, config_sha256="b" * 64,
+                       source_root="/worktrees/example", image_id=IMAGE, ui_mode="gui")
+        with mock.patch.object(instance, "space", return_value={**LOW_SPACE, "available_inodes": 0}), \
+                mock.patch.object(instance, "helper_args", return_value=["helper"]), \
+                mock.patch.object(control.subprocess, "Popen") as start:
+            for phase, inputs in (("iteration", {}), ("development", request),
+                                  ("iteration", dict(request, restart_backend=True)),
+                                  ("iteration", dict(request, capture_native_terminal=True)),
+                                  ("iteration", dict(request, idle_stop_only=1))):
+                with self.subTest(phase=phase, inputs=inputs), self.assertRaisesRegex(control.BuildControlError,
+                                                                                   "Invalid build-space"):
+                    with instance.operation(phase, inputs, minimum_free_bytes=minimum):
+                        self.fail("unsupported operation entered")
+            with self.assertRaisesRegex(control.BuildControlError, "inode"):
+                with instance.operation("iteration", request, minimum_free_bytes=minimum):
+                    self.fail("stop accepted without a durable journal")
+            with self.assertRaisesRegex(control.BuildControlError, "32 GiB"):
+                with instance.operation("iteration", {}):
+                    self.fail("ordinary restart entered")
+            start.assert_not_called()
+
+    def test_plain_idle_stop_under_32_gib_rechecks_the_pinned_volume_before_any_stop(self):
+        minimum = control.MIN_FREE_CONTROL_BYTES
+        inputs = dict(idle_stop_only=True, attempt="a" * 32, config_sha256="b" * 64,
+                      source_root="/worktrees/example", image_id=IMAGE, ui_mode="headless")
+        for inodes in (0, 2048):
+            instance = self._control()
+            space = {**LOW_SPACE, "available_inodes": 2048}
+            logger = mock.Mock(stdin=io.BytesIO())
+            logger.wait.return_value = 0
+            with self.subTest(inodes=inodes), mock.patch.dict(control.os.environ, {}, clear=True), \
+                 mock.patch.object(instance, "space", side_effect=[space, dict(space, available_inodes=inodes),
+                                                                    space]) as measure, \
+                 mock.patch.object(instance, "helper_args", return_value=["helper"]), \
+                 mock.patch.object(instance, "_line", side_effect=["READY", "LOGGED"]), \
+                 mock.patch.object(instance, "_pin_operation_helper", return_value="b" * 64), \
+                 mock.patch.object(instance, "write") as write, \
+                 mock.patch.object(control.subprocess, "Popen", return_value=logger) as spawn, \
+                 mock.patch.object(control, "mirror_console"):
+                entered = False
+                try:
+                    with instance.operation("iteration", inputs, minimum_free_bytes=minimum) as operation:
+                        entered = True
+                        self.assertEqual(operation["receipt"]["minimum_free_bytes"], minimum)
+                        with self.assertRaisesRegex(control.BuildControlError, "stop"):
+                            instance.build(operation, {}, "backend")
+                        operation["receipt"]["state"] = "succeeded"
+                except control.BuildControlError as error:
+                    self.assertIn("inode", str(error))
+                self.assertEqual(entered, bool(inodes))
+                spawn.assert_called_once()
+                self.assertEqual(measure.call_args_list[:2], [mock.call(count_inodes=True)] * 2)
+                terminal, = [c.args[1] for c in write.call_args_list if c.args[0].endswith("/terminal.json")]
+                self.assertEqual(terminal["state"], "succeeded" if inodes else "failed-confirmed")
+                self.assertEqual(terminal["filesystem_after"]["minimum_free_bytes"], minimum)
+
     def test_receipt_reports_the_phase_specific_attempt_limit(self):
         for phase, limit in (("toolchain", 128), ("iteration", 128),
                              ("verification", 256),
@@ -726,6 +785,19 @@ class DevelopmentCachePublicationTests(unittest.TestCase):
         self.control._active_operation = None
         self.assertEqual(self.control.space()["used_bytes"], 10240)
         self.control.helper_args.assert_called_once_with("df -Pk /control")
+
+    def test_idle_control_space_observes_bytes_and_inodes_on_the_same_mount(self):
+        self.control._windows_backing_volume = lambda: None
+        sample = b"Filesystem blocks used free capacity path\n/dev/sda 30 10 20 33% /control\n"
+        self.capture.return_value.stdout = sample + sample
+        observed = self.control.space(count_inodes=True)
+        self.assertEqual(observed["available_bytes"], 20480)
+        self.assertEqual(observed["available_inodes"], 20)
+        self.assertIn("df -Pi /control", self.capture.call_args.args[0][-1])
+        for extra in (b"", sample.replace(b"sda", b"sdb"), sample.replace(b" 20 ", b" - ")):
+            self.capture.return_value.stdout = sample + extra
+            with self.assertRaises(control.BuildControlError):
+                self.control.space(count_inodes=True)
 
     def test_space_rejects_lost_lease_before_or_during_measurement(self):
         self.operation["logger"].poll.return_value = 1

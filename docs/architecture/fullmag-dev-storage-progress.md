@@ -51,7 +51,7 @@ Tego silnika nie uruchamiano na hoście użytkownika.
 | P2.3 | Porównanie pochodzenia v2 w trybie obserwacji. `authorizes_reuse=false`. | Przy zmianie commita, profilu lub obrazu pozostaje rygorystyczna decyzja v1. |
 | P2.4 | Odczyt zapieczętowanych plików przez stały deskryptor i kontrola bibliotek FEM w Rust. | Potrzebne pomiary w trakcie pracy solvera i GC. |
 | P3.1–P3.2 | Trwałe ponowienia przy zajętej blokadzie, kod 75, kontrola stanu zagnieżdżonego, wybór maksymalnie dwóch wpisów do wycofania w przebiegu, ponowne porównanie metadanych. | Normalna automatyczna próba na nowym układzie i pomiar opóźnień pod obciążeniem. Koszt spisu metadanych zależy od liczby wpisów. |
-| P3.3–P3.4 | Dziennik rezerwacji i rozliczenia w `docker_disk_budget.py`, pomiar wolnych bloków i inode w widoku czytnika. W próbie trzech procesów na 100 GiB z rezerwą 32 GiB przyznano dwa razy 30 GiB. Trzeciej próbie brakowało 22 GiB. | Brak pełnego pokrycia starych klientów, obrazów i VM. W DEV obowiązuje obserwacja, `authorizes_writes=false`. Nie działa jeszcze globalna kolejka wymuszająca rezerwacje. |
+| P3.3–P3.4 | Dziennik rezerwacji i rozliczenia w `docker_disk_budget.py`, pomiar wolnych bloków i inode w widoku czytnika. W próbie trzech procesów na 100 GiB z rezerwą 32 GiB przyznano dwa razy 30 GiB. Trzeciej próbie brakowało 22 GiB. Zwykłe zatrzymanie bezczynnej grupy ma odrębny próg i dwukrotną kontrolę wolnych inode. | Brak pełnego pokrycia starych klientów, obrazów i VM. W DEV obowiązuje obserwacja, `authorizes_writes=false`. Nie działa jeszcze globalna kolejka wymuszająca rezerwacje. |
 | P3.5 | Usunięcie niezależnych ścieżek GC w TestLabie, spis tagów, bramka dla wtórnego aliasu obrazu. | Bez odrębnego dowodu buildera automatyczne przycinanie pozostaje wyłączone. |
 | P4.1–P4.2 | Rejestr zapisujących control, odrębny target QA, protokół potwierdzenia wyjścia gościa, kontrole Cargo oraz MTJ i RKKY. | Do uzupełnienia pokrycie wszystkich zapisujących i limity każdego rodzaju testów. |
 | P4.3–P4.4 | Klucz instalacji pnpm, limity prób i logów, zachowanie oraz kontrola materiałów BORIS, GSG, MTJ, eksportów i testów przeglądarki. | T13 z realnym projektem i świadome wycofanie historycznych pozostałości. |
@@ -235,6 +235,17 @@ Po integracji czytnika Podmana z PR 1033 kolejny przebieg wszystkich
 182 poleceń zgłosił 3857 testów, 6 pominiętych i brak awarii. Po poprawce
 wejścia do wznowienia uruchomiono dodatkowo 257 testów powiązanych
 z wycofaniem. Wyniki zestawów częściowo się pokrywają.
+Po dodaniu obserwacji warstw i historycznych właścicieli zestaw 182
+poleceń obejmował 3869 testów. Po zmianie kontroli zatrzymania obejmował
+3872 testy. W obu seriach pominięto 6 testów i nie było błędów.
+
+W próbie odczytowej dla potwierdzenia STOP B kontroler rozpoznał wszystkie
+wymagane pola żądania zatrzymania. Podman zgłosił 800 528 150 528 B
+i 65 605 991 wolnych inode na kontrolnym wolumenie. Próg 1280 MiB
+i 256 inode obejmuje dziennik i przejściowe wpisy podczas publikacji.
+Odmowę przy braku inode po uzyskaniu blokady oraz zachowanie 32 GiB dla
+restartu sprawdzono na danych syntetycznych. Nie zapełniano dysku operatora.
+Nie zmierzono minimalnego rozmiaru osobnego dziennika ratunkowego.
 
 Regresja `test_fifty_retirements_keep_one_pinned_publisher_and_no_unaccounted_payload`
 odtwarza 50 publikacji, podłączeń rollbacku, wycofań i ponownych GC na
@@ -362,3 +373,4 @@ Status całego etapu wynika z powyższej macierzy.
 | `127ac3edb89ea22662cdd2f4c41af282be4d4382` | [`d8634a83c212`](https://github.com/MateuszZelent/fullmag/commit/d8634a83c2120fdfeec6812ddf8f88ae28fc74c7) | P0.1 i P0.4 · wznowienie przed planem, testy kontrolera oraz odczyt na Podmanie |
 | `31b5f5fbb62041b291713b113fdb8329f4daa7eb` | [`6830e04e53a9`](https://github.com/MateuszZelent/fullmag/commit/6830e04e53a998e2eaa5b58cda33564f2e2d47c0) | P0.2 · spis obrazów i SizeRw, testy i pomiar 12 usług Podmana |
 | `b5223d33d6ca81f67ae46b2916fb664fec86e43e` | [`0214799b2e27`](https://github.com/MateuszZelent/fullmag/commit/0214799b2e27adcb0a9c650abbca10ddb2404e40) | P0.0 · reguły CI dla TestLaba i spisu, testy wyboru bramek |
+| `4cc2f14c1d636979550a0d374603a3601bb1d581` | [`97d523434c87`](https://github.com/MateuszZelent/fullmag/commit/97d523434c87e9ddd2c67f12dd3cabf38118ef4f) | P0.2 · właściciele historyczni i konsumenci control, testy i zgodne odczyty pakietów Podmana |
