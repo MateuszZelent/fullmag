@@ -52,7 +52,8 @@ class ClaimedRuntimeChecksTests(unittest.TestCase):
             node.func.id for node in ast.walk(runtime)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
         }
-        self.assertTrue({"runtime_locks", "claimed_build_locks", "pinned_evidence"} <= called_names)
+        self.assertTrue({"runtime_locks", "claimed_build_locks", "pinned_evidence",
+                         "apply_qa_environment"} <= called_names)
         self.assertIn("pinned_evidence", called_names)
         called_attributes = {
             node.func.attr for node in ast.walk(runtime)

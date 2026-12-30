@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 from pathlib import Path
@@ -10,6 +11,7 @@ from uuid import uuid4
 from fullmag_storage import git
 
 from docker_build_control import BuildControlError, docker_capture
+from docker_qa_target import QA_TARGET, admit_cargo_home, apply_qa_environment
 import docker_dev_codegen as codegen
 
 COMMAND = ('/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
@@ -17,7 +19,8 @@ COMMAND = ('/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-d
 
 # A separate private target prevents unit-test compilation from changing the
 # published runtime package. The backend's normal build lock serializes Cargo.
-CHECK_SCRIPT = r'''import fcntl, os, pathlib, stat, subprocess, sys
+CHECK_SCRIPT = inspect.getsource(apply_qa_environment) + r'''
+import fcntl, os, pathlib, stat, subprocess, sys
 root = pathlib.Path('/build')
 fd = os.open(root / '.fullmag-backend-runtime.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o660)
 try:
@@ -30,14 +33,10 @@ try:
         print("backend build lock is busy, no checks were run for this command. "
               "Retry after package build or maintenance finishes.", file=sys.stderr)
         sys.exit(75)
-    temp = root / 'verification' / 'authoring-contracts' / 'tmp'
-    temp.mkdir(parents=True, exist_ok=True)
     environment = dict(os.environ)
-    if environment.get('CARGO_HOME') != '/build/cargo':
-        raise RuntimeError('authoring checks require the admitted private Cargo home')
-    environment.update(CARGO_TARGET_DIR='/build/verification/authoring-contracts/target',
-                       TMPDIR=str(temp), CARGO_BUILD_JOBS='2')
-    result = subprocess.call(sys.argv[1:], cwd='/opt/fullmag/source', env=environment)
+    apply_qa_environment(root, environment)
+    environment["CARGO_BUILD_JOBS"] = "2"
+    result = subprocess.call(sys.argv[1:], cwd='/opt/fullmag/source', env=environment, pass_fds=(fd,))
 finally:
     os.close(fd)
 sys.exit(result)
@@ -48,6 +47,7 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
                    woodpile: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
+                                         'scripts/docker_qa_target.py',
                                          'scripts/docker_diagnostic_source_checks.py',
                                          'scripts/docker_volume_checks.py',
                                          'scripts/just_storage_shell.sh')]
@@ -926,7 +926,10 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                          'model::imported_surface::tests', 'stl', 'authoring_open_tests')
         ),
     }[scope]
-    backend, document = codegen._running_service(control.project, 'backend', identity, selected)
+    selector, document = codegen._running_service(control.project, 'backend', identity, selected)
+    backend = document.get('Id', '')
+    if not re.fullmatch('[0-9a-f]{64}', backend) or selector not in (backend[:12], backend):
+        raise BuildControlError('Authoring backend identity changed during inspection')
     diagnostic = None
     if document.get('State', {}).get('Health', {}).get('Status') != 'healthy':
         if scope not in ('material-library-contracts', 'material-library-python-contracts', 'gpu-temperature-contracts'):
@@ -938,10 +941,12 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
            or mounts[destination].get('Name') != control.volume
            for destination in ('/build', '/opt/fullmag/control')):
         raise BuildControlError('Authoring checks require the selected private build/control volume')
+    cargo_home = admit_cargo_home(document, identity)
     probes = scope == 'static-field-probes'
     source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS)
     before = _source_hashes(selected, **source_options)
-    inputs = {'scope': scope, 'container_id': backend,
+    inputs = {'scope': scope, 'container_id': backend[:12], 'backend_container_id': backend, 'cargo_home': cargo_home,
+              'qa_target': QA_TARGET, 'controller_sha256': hashlib.sha256(CHECK_SCRIPT.encode()).hexdigest(),
               'image_id': document['Image'], 'source_hashes': before,
               'commands': [list(command) for command in commands],
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
@@ -981,7 +986,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         harness_error = None
         for command in commands:
             operation['daemon_pending'] = True
-            result = docker_capture('exec', backend, '/usr/local/bin/python3', '-B', '-c',
+            result = docker_capture('exec', '-e', 'CARGO_HOME=' + cargo_home, backend, '/usr/local/bin/python3', '-B', '-c',
                                     CHECK_SCRIPT, *command, allow_failure=True,
                                     timeout=_check_timeout(scope, command))
             operation['daemon_pending'] = False
@@ -1065,7 +1070,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             except (BuildControlError, ValueError) as error:
                 harness_error = str(error)
         after_backend, after = codegen._running_service(control.project, 'backend', identity, selected)
-        if after_backend != backend or after['State']['StartedAt'] != document['State']['StartedAt']:
+        if (after_backend != selector or after.get('Id') != backend
+                or after['State']['StartedAt'] != document['State']['StartedAt']):
             raise BuildControlError('Backend identity changed during authoring tests')
         if diagnostic is not None and admit_diagnostic_source_checks(backend, after, control.volume) != diagnostic:
             raise BuildControlError('Diagnostic source-check authority changed during tests')

@@ -8,6 +8,119 @@ import docker_volume_checks as checks
 
 
 class FdmCudaPackageBindingTests(unittest.TestCase):
+    def test_shared_cargo_requires_exact_project_home_and_no_nested_mounts(self):
+        import docker_qa_target as qa
+        import docker_shared_build_storage as shared
+
+        identity = {"project_id": "test-project"}
+        dest = shared.SHARED_CARGO_TARGET
+        spec = {"Type": "volume", "Destination": dest, "RW": True, "SubPath": "home",
+                "Name": shared.shared_volume_names(identity["project_id"])["cargo"]}
+        document = {"Config": {"Env": ["FULLMAG_SHARED_CARGO_HOME=" + dest]}, "Mounts": [spec]}
+        self.assertEqual(qa.admit_cargo_home(document, identity), dest)
+        for mounts in ([], [{**spec, "Name": "foreign"}], [{**spec, "SubPath": ""}], [{**spec, "RW": False}],
+                       [spec, spec], [spec, {**spec, "Destination": dest + "/registry"}]):
+            with self.subTest(mounts=mounts), self.assertRaises(checks.BuildControlError):
+                qa.admit_cargo_home({**document, "Mounts": mounts}, identity)
+        self.assertEqual(qa.admit_cargo_home({"Mounts": []}, identity), "/build/cargo")
+
+    def test_toolchain_drift_blocks_qa_target_reuse_without_deleting_old_outputs(self):
+        import tempfile
+        import docker_qa_target as qa
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(CARGO_HOME="/build/cargo", FULLMAG_TOOLCHAIN_IMAGE_ID="sha256:" + "a" * 64)
+            qa.apply_qa_environment(root, env)
+            marker = Path(env["CARGO_TARGET_DIR"]) / "retained"
+            marker.write_bytes(b"evidence")
+            for change in ({"FULLMAG_TOOLCHAIN_IMAGE_ID": "sha256:" + "b" * 64},
+                           {"FULLMAG_DEV_CUDA_ARCHITECTURES": "86-real"}):
+                with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "ABI"):
+                    qa.apply_qa_environment(root, {**env, **change})
+                self.assertEqual(marker.read_bytes(), b"evidence")
+
+    def test_existing_unattributed_cargo_outputs_are_neither_rewritten_nor_reclassified(self):
+        import tempfile
+        import docker_qa_target as qa
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "verification" / "authoring-contracts" / "target"
+            target.mkdir(parents=True)
+            marker = target / "legacy"
+            marker.write_bytes(b"evidence")
+            env = dict(CARGO_HOME="/build/cargo", FULLMAG_TOOLCHAIN_IMAGE_ID="sha256:" + "a" * 64)
+            with self.assertRaisesRegex(RuntimeError, "ABI pin"):
+                qa.apply_qa_environment(root, env)
+            self.assertEqual(list(target.iterdir()), [marker])
+            self.assertEqual(marker.read_bytes(), b"evidence")
+
+    @unittest.skipUnless(sys.platform == "linux", "the backend uses Linux flock")
+    def test_ten_qa_commands_reuse_one_private_target_without_runtime_native_overrides(self):
+        import json
+        import os
+        import subprocess
+        import tempfile
+        import docker_authoring_contract_checks as authoring
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = authoring.CHECK_SCRIPT.replace("pathlib.Path('/build')", f"pathlib.Path({directory!r})")
+            script = script.replace("cwd='/opt/fullmag/source'", f"cwd={directory!r}")
+            aliases = ("CARGO_TARGET_DIR", "FULLMAG_CARGO_TARGET_DIR", "CARGO_TARGET_ROOT",
+                       "FULLMAG_CARGO_TARGET_ROOT", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")
+            native = [f"FULLMAG_{name}_NATIVE_BUILD_ROOT" for name in ("FEM", "FDM", "POSTPROCESS")]
+            env = dict(os.environ, CARGO_HOME="/build/cargo", FULLMAG_TOOLCHAIN_IMAGE_ID="sha256:" + "a" * 64)
+            env.update({key: "/workspace/.fullmag-build/should-not-be-touched" for key in (*aliases, *native)})
+            inspect = "import json, os; print(json.dumps({k:os.getenv(k) for k in " + repr((*aliases, *native, "TMPDIR")) + "}))"
+            for attempt in range(10):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", script, sys.executable, "-B", "-c", inspect],
+                    text=True, capture_output=True, timeout=5, env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                actual = json.loads(result.stdout)
+                qa = root / "verification" / "authoring-contracts"
+                for alias in aliases:
+                    self.assertEqual(actual[alias], str(qa if alias.endswith("_ROOT") else qa / "target"), alias)
+                self.assertTrue(all(actual[key] is None for key in native))
+                self.assertEqual(actual["TMPDIR"], str(qa / "tmp"))
+                self.assertTrue((qa / "target").is_dir())
+                names = {path.relative_to(root) for path in root.rglob("*")}
+                if attempt:
+                    self.assertEqual(names, initial)
+                else:
+                    initial = names
+
+    @unittest.skipUnless(sys.platform == "linux", "the backend uses Linux flock")
+    def test_private_qa_never_writes_through_linked_components(self):
+        import os
+        import subprocess
+        import tempfile
+        import docker_authoring_contract_checks as authoring
+
+        for component in ("verification", "verification/authoring-contracts",
+                          "verification/authoring-contracts/tmp", "verification/authoring-contracts/target"):
+            with self.subTest(component=component), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                outside = root / "outside"
+                outside.mkdir()
+                path = root / component
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(outside, target_is_directory=True)
+                script = authoring.CHECK_SCRIPT.replace("pathlib.Path('/build')", f"pathlib.Path({directory!r})")
+                script = script.replace("cwd='/opt/fullmag/source'", f"cwd={directory!r}")
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", script, sys.executable, "-B", "-c",
+                     "from pathlib import Path; Path('executed').touch()"],
+                    text=True, capture_output=True, timeout=5,
+                    env=dict(os.environ, CARGO_HOME="/build/cargo", FULLMAG_TOOLCHAIN_IMAGE_ID="sha256:" + "a" * 64),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / "executed").exists())
+                self.assertEqual(list(outside.iterdir()), [])
+
     @unittest.skipUnless(sys.platform == "linux", "the backend uses Linux flock")
     def test_authoring_verification_reports_a_busy_backend_without_running_the_command(self):
         import fcntl
@@ -37,7 +150,7 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         import subprocess
         import docker_authoring_contract_checks as authoring
 
-        backend = {"Image": "test", "State": {"Health": {"Status": "healthy"}, "StartedAt": "same"},
+        backend = {"Id": "a" * 64, "Image": "test", "State": {"Health": {"Status": "healthy"}, "StartedAt": "same"},
                    "Mounts": [{"Destination": path, "Type": "volume", "Name": "control"}
                               for path in ("/build", "/opt/fullmag/control")]}
         for scope in ("woodpile-qualify-dense", "woodpile-convergence-cpu", "woodpile-r3-R1-rf"):
@@ -48,7 +161,7 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
                     control.operation.return_value.__enter__.return_value = {"root": "trial", "receipt": receipt}
                     result = subprocess.CompletedProcess([], 75 if blocked else 0, stdout=b"",
                                                          stderr=b"backend build lock is busy" if blocked else b"")
-                    with mock.patch.object(authoring.codegen, "_running_service", return_value=("backend", backend)), \
+                    with mock.patch.object(authoring.codegen, "_running_service", return_value=("a"*12, backend)), \
                             mock.patch.object(authoring, "_source_hashes", return_value={}), \
                             mock.patch.object(authoring, "_fdm_cuda_build", return_value={}), \
                             mock.patch.object(authoring, "docker_capture", return_value=result):
@@ -141,18 +254,19 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
     def _check_authoring_scope(self, scope, results, expected, *, native):
         import docker_authoring_contract_checks as authoring
 
-        backend = {'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
+        backend = {'Id': 'a' * 64, 'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
                    'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
                               for path in ('/build', '/opt/fullmag/control')]}
         control = mock.MagicMock(project='selected', volume='control')
         receipt = {}
         control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
-        with mock.patch.object(authoring.codegen, '_running_service', return_value=('backend', backend)), \
+        with mock.patch.object(authoring.codegen, '_running_service', return_value=('a'*12, backend)), \
                 mock.patch.object(authoring, '_source_hashes', return_value={}), \
                 mock.patch.object(authoring, '_fdm_cuda_build', return_value={}) as package, \
-                mock.patch.object(authoring, 'docker_capture', side_effect=results), mock.patch('builtins.print'):
+                mock.patch.object(authoring, 'docker_capture', side_effect=results) as capture, mock.patch('builtins.print'):
             self.assertEqual(authoring.run(control, Path('.'), {}, scope=scope), expected)
-        self.assertEqual(package.call_args_list, [mock.call('backend', Path('.'), include_fem=True)] * (2 if native else 0))
+        self.assertIn(backend["Id"], capture.call_args.args)
+        self.assertEqual(package.call_args_list, [mock.call(backend["Id"], Path('.'), include_fem=True)] * (2 if native else 0))
         self.assertEqual(receipt['exit_code'], expected)
         self.assertEqual(receipt['runtime_qualification'], 'NOT VERIFIED')
         return receipt
