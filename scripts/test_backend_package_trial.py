@@ -51,10 +51,10 @@ class PackageTrialTests(unittest.TestCase):
         for name, value in (("BUILD_ROOT", self.build), ("PACKAGE_ROOT", self.package),
                             ("BACKEND_CONTROL_ROOT", self.control)):
             stack.enter_context(patch.object(backend, name, value))
-        self.versions = {name: name + " version 1" for name in policy.TOOLS}
+        self.versions = {name: name + " version 1" for name in ("addr2line", "readelf", "objcopy")}
         self.probe = stack.enter_context(patch.object(policy, "tool_versions", return_value=self.versions))
         self.tools = stack.enter_context(patch.object(policy, "_run", side_effect=lambda name, *a, **k:
-            {"patchelf": "$ORIGIN/../lib", "addr2line": "function\nworker.rs:14\n",
+            {"readelf": "Dynamic section at offset 0x230 contains 1 entries:\n 0x0000 (NULL) 0x0", "addr2line": "function\nworker.rs:14\n",
              "objcopy": "objcopy fixture v1"}[name]))
         self.guard = stack.enter_context(patch.dict(policy.REVIEWED_QUALIFICATIONS, {}, clear=True))
         stack.enter_context(patch.object(backend, "_toolchain_identity", return_value=("image", self.toolchain)))
@@ -94,6 +94,29 @@ class PackageTrialTests(unittest.TestCase):
         if not expected:
             return json.loads(stream.getvalue())
         self.assertFalse(stream.getvalue())
+
+    def test_private_trial_checks_dynamic_paths_without_patchelf(self):
+        def probe(name, args, **kwargs):
+            self.assertNotEqual(name, "patchelf")
+            if args == ["--version"]:
+                return name + " version 1"
+            if name == "readelf":
+                return "Dynamic section at offset 0x230 contains 1 entries:\n 0x0000 (NULL) 0x0"
+            self.assertEqual(name, "addr2line")
+            return "function\nworker.rs:14\n"
+        self.tools.side_effect = probe
+        report = self.trial()
+        self.assertIn("readelf", report["metrics"]["profile"]["package_profile"]["tools"])
+        self.assertEqual(report["search_paths"]["bin/fullmag-api"], [])
+        self.assertFalse(report["published"])
+        for bad in ("Malformed", " 0x0000 (RPATH) Library rpath: [/untrusted]"):
+            def mismatch(name, args, **kwargs):
+                raw = probe(name, args, **kwargs)
+                if name == "readelf" and args != ["--version"]:
+                    return bad if bad == "Malformed" else raw + "\n" + bad
+                return raw
+            self.tools.side_effect = mismatch
+            self.trial(expected=2)
 
     def test_trial_never_publishes_or_approves_and_binds_the_same_inputs(self):
         baseline = self.trial(policy.BASELINE)

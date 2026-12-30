@@ -37,7 +37,7 @@ class PackageProfileError(RuntimeError):
 
 
 def _run(name: str, arguments: list[str], *, pass_fds: tuple[int, ...] = ()) -> str:
-    if name not in (*TOOLS, "objcopy"):
+    if name not in (*TOOLS, "objcopy", "readelf"):
         raise PackageProfileError("unknown packaging tool")
     try:
         result = subprocess.run(
@@ -51,9 +51,9 @@ def _run(name: str, arguments: list[str], *, pass_fds: tuple[int, ...] = ()) -> 
         raise PackageProfileError(f"unavailable or failed DEV packaging tool {name}") from error
 
 
-def tool_versions() -> dict[str, str]:
+def tool_versions(tools=TOOLS) -> dict[str, str]:
     versions = {}
-    for name in TOOLS:
+    for name in tools:
         version = _run(name, ["--version"]).splitlines()
         if not version or not 0 < len(version[0]) <= 256:
             raise PackageProfileError(f"invalid {name} version")
@@ -74,23 +74,20 @@ def baseline() -> dict:
     return {"schema": SCHEMA, "name": BASELINE, "algorithm": "none", "rustflags": [], "tools": {}}
 
 
-def _pinned_versions(toolchain, cuda_architectures):
+def _pinned_versions(toolchain, cuda_architectures, *, trial=False):
     if (not isinstance(cuda_architectures, str) or not re.fullmatch(r"[1-9][0-9]{1,2}-real", cuda_architectures)
             or not re.fullmatch("sha256:[0-9a-f]{64}", str(toolchain.get("image_id", "")))
             or any(os.environ.get(key) for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"))):
         raise PackageProfileError("compact DEV packaging requires a pinned single target and unmodified flags")
-    return tool_versions()
+    return tool_versions(("readelf", "addr2line", "objcopy")) if trial else tool_versions()
 
 
 def trial_profile(requested, toolchain, cuda_architectures) -> dict:
     """A private post-link trial never authorizes publishing its output."""
     if requested not in (BASELINE, CANDIDATE):
         raise PackageProfileError("unknown DEV packaging experiment")
-    versions = _pinned_versions(toolchain, cuda_architectures)
-    version = _run("objcopy", ["--version"]).splitlines()
-    if not version or not 0 < len(version[0]) <= 256:
-        raise PackageProfileError("invalid objcopy version")
-    return {**baseline(), "name": requested, "tools": {**versions, "objcopy": version[0]}, "trial_only": True,
+    versions = _pinned_versions(toolchain, cuda_architectures, trial=True)
+    return {**baseline(), "name": requested, "tools": versions, "trial_only": True,
             "algorithm": "none" if requested == BASELINE else "zlib-gabi",
             "objcopy_flags": [] if requested == BASELINE else ["--compress-debug-sections=zlib"]}
 
@@ -129,17 +126,42 @@ def _check_symbols(fd: int, elf: dict, path: str) -> None:
     # qualification matrix exercises the known error stacks for each role.
     addresses = [hex(text["address"] + text["bytes"] * n // 32) for n in range(32)]
     alias = f"/proc/self/fd/{fd}"
-    if path.startswith("bin/") and _run(
-            "patchelf", ["--print-rpath", alias], pass_fds=(fd,)) != "$ORIGIN/../lib":
-        raise PackageProfileError(f"DEV executable RPATH differs in {path}")
     rows = _run("addr2line", ["-f", "-C", "-e", alias, *addresses], pass_fds=(fd,)).splitlines()
     if not any(fn and fn != "??" and re.match(r"^(?!\?\?).+:[1-9][0-9]*(?: \(discriminator [0-9]+\))?$", line)
                for fn, line in zip(rows[::2], rows[1::2])):
         raise PackageProfileError(f"offline function/file/line lookup failed in {path}")
 
 
+def _dynamic_paths(fd):
+    """Read both tags. Unpatched legacy DEV executables can have neither."""
+    doc = _run("readelf", ["-Wd", f"/proc/self/fd/{fd}"], pass_fds=(fd,))
+    if not doc.startswith("Dynamic section at offset ") or "(NULL)" not in doc:
+        raise PackageProfileError("incomplete DEV dynamic table")
+    paths = []
+    for line in doc.splitlines():
+        if "(RPATH)" not in line and "(RUNPATH)" not in line:
+            continue
+        match = re.fullmatch(r"\s*0x[0-9a-f]+ \((RPATH|RUNPATH)\)\s+Library (?:rpath|runpath): \[([^\]]+)\]", line)
+        if not match or paths or match[2] != "$ORIGIN/../lib":
+            raise PackageProfileError("unexpected DEV dynamic search path")
+        paths.append([match[1], match[2]])
+    return paths
+
+
 def validate_linked_candidate(root: Path, paths: tuple[str, ...], *, compact: bool = True) -> None:
-    """Check Rust outputs after all Make link/RPATH operations, before hashing."""
+    """Publication always requires a patched executable."""
+    _validate_outputs(root, paths, compact, None)
+
+
+def measure_trial_copy(root, paths, *, compact, original):
+    """Trials must reproduce the original dynamic search paths without editing either copy."""
+    if not isinstance(original, Path) or original == root:
+        raise PackageProfileError("a distinct original package is required for measurement")
+    return _validate_outputs(root, paths, compact, original)
+
+
+def _validate_outputs(root, paths, compact, original):
+    observed = {}
     for path in paths:
         if not path.startswith("bin/") and path != "_fullmag_core.so":
             continue
@@ -153,9 +175,19 @@ def validate_linked_candidate(root: Path, paths: tuple[str, ...], *, compact: bo
                         or not any(section["name"] == ".debug_line" and section["uncompressed_bytes"]
                                    for section in elf["dwarf_sections"])):
                     raise PackageProfileError(f"missing required DEV debug information in {path}")
+                if original is not None:
+                    with _open_artifact(original, path) as (source, initial):
+                        paths_seen = _dynamic_paths(source)
+                        if paths_seen != _dynamic_paths(fd) or _stamp(os.fstat(source)) != _stamp(initial):
+                            raise PackageProfileError(f"DEV trial search paths differ in {path}")
+                        observed[path] = paths_seen
+                elif path.startswith("bin/") and _run(
+                        "patchelf", ["--print-rpath", f"/proc/self/fd/{fd}"], pass_fds=(fd,)) != "$ORIGIN/../lib":
+                    raise PackageProfileError(f"DEV executable RPATH differs in {path}")
                 _check_symbols(fd, elf, path)
                 with _open_artifact(root, path) as (_, current):
                     if _stamp(info) != _stamp(current) or _stamp(info) != _stamp(os.fstat(fd)):
                         raise PackageProfileError(f"DEV candidate changed during verification: {path}")
         except (OSError, PackageMetricsError) as error:
             raise PackageProfileError(f"cannot verify DEV candidate: {path}") from error
+    return observed

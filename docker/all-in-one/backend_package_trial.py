@@ -207,7 +207,8 @@ def _trial(b, requested):
             allocated += amount
             peak = max(peak, allocated + extra)
         validation_started = time.monotonic_ns()
-        policy.validate_linked_candidate(stage.path, b.REQUIRED_PACKAGE_PATHS, compact=compact)
+        search_paths = policy.measure_trial_copy(stage.path, b.REQUIRED_PACKAGE_PATHS, compact=compact,
+                                                  original=b.PACKAGE_ROOT)
         hash_started = time.monotonic_ns()
         artifacts = b._hash_package(stage.path)
         hash_ns = time.monotonic_ns() - hash_started
@@ -233,7 +234,7 @@ def _trial(b, requested):
         "build_inputs_sha256": b._sha256_bytes(b._canonical({
             "receipt_sha256": checksum, "runtime_image_id": cache["runtime_image_id"], "tools": profile["tools"],
         })),
-        "source_receipt_sha256": checksum, "metrics": metrics,
+        "source_receipt_sha256": checksum, "metrics": metrics, "search_paths": search_paths,
         "observations": {"elapsed_ns": time.monotonic_ns() - started, "hash_ns": hash_ns,
                          "cpu_ns": cpu_after - cpu, "written_bytes": written_after - written,
                          "validation_ns": validation_ns, "peak_staged_payload_bytes": peak,
