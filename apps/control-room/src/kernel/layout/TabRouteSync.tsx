@@ -8,6 +8,8 @@ import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";
 import { notifyTabRouteAddressChanged } from "./tabRouteAddressStore";
 import { useInstanceDiscovery } from "../resources/instanceDiscoveryResources";
 import { useActiveSessionId, useSessionCollection } from "../resources/useSessionCollection";
+import { offerAnalyzeTab, requestAnalyzeTab } from "./analyzeTabTransfer";
+import { workspaceViewGeneration } from "./localViewGeneration";
 import { analyzeSessionTabs, useAnalyzeSessionTabs } from "./analyzeSessionTabs";
 import { homeView, useHomeViewSnapshot } from "./homeView";
 import { getBottomDockExpanded, setBottomDockExpanded, useBottomDockExpanded } from "./bottomDockPreference";
@@ -167,6 +169,47 @@ export function TabRouteSync() {
     return () => window.removeEventListener("popstate", onPopState);
   }, [kernel]);
 
+  const availableIds = analyzeTabs.tabs.map((tab) => tab.id).join(",");
+  const instance = discovery.data?.self_api_instance_id ?? null;
+  const local = remoteState.activeRemoteId === null;
+  useEffect(() => {
+    if (!local || !availableIds || isEmbeddedInstanceTab()) return;
+    const scope = { base: api.getBaseUrl(), pin: api.getExpectedApiInstance(), instance };
+    const close = availableIds.split(",").map((id) =>
+      offerAnalyzeTab(id, scope, () => analyzeSessionTabs.getTab(id)),
+    );
+    return () => close.forEach((stop) => stop());
+  }, [api, availableIds, instance, local]);
+
+  const lookup = useRef<{
+    request: TabRoute;
+    generation: number;
+    home: ReturnType<typeof homeView.getSnapshot>;
+  } | null>(null);
+  useEffect(() => {
+    if (!local || isEmbeddedInstanceTab() || requested?.kind !== "analyze" ||
+        handled.current === requested || analyzeSessionTabs.getTab(requested.id)) return;
+    const abort = new AbortController();
+    const scope = { base: api.getBaseUrl(), pin: api.getExpectedApiInstance(), instance };
+    if (lookup.current?.request !== requested) {
+      lookup.current = { request: requested, generation: workspaceViewGeneration.current(), home: homeView.getSnapshot() };
+    }
+    const { generation, home } = lookup.current;
+    void requestAnalyzeTab(requested.id, scope, abort.signal).then((tab) => {
+      if (abort.signal.aborted || handled.current === requested) return;
+      const current = locationRoute();
+      if (current.kind !== "analyze" || current.id !== requested.id) return;
+      // Do not reopen an old target after the user chose another workspace.
+      if (generation !== workspaceViewGeneration.current() || home !== homeView.getSnapshot()) {
+        setRequested(null);
+        return;
+      }
+      const id = analyzeSessionTabs.getTab(requested.id)?.id ?? (tab && analyzeSessionTabs.importCopy(tab));
+      setRequested(id ? { kind: "analyze", id } : { kind: "home" });
+    });
+    return () => abort.abort();
+  }, [api, instance, local, requested]);
+
   const collection = sessions.resource.data;
   const liveSessions = useMemo(
     () => collection?.sessions.filter((entry) => entry.status !== "preview") ?? [],
@@ -200,10 +243,9 @@ export function TabRouteSync() {
     // While the backend is loading or transiently returning 502 (`!collection`),
     // `/session/*`, `/model-preview/*`, `/instance/*`, and untouched `/workspace`
     // routes must wait so an active session URL is never overwritten with `/home`.
-    // Canonical `/home` and `/home/<section>` routes — plus any explicit Home
-    // section navigation while offline — do not depend on backend session state
-    // and synchronize immediately.
-    if (!collection) {
+    // Independent Analyze tabs and Home remain usable during a session outage.
+    const offlineAnalyze = hasPendingRequest ? requested?.kind === "analyze" : analyzeTabs.activeTabId !== null;
+    if (!collection && !offlineAnalyze) {
       const currentLoc = locationRoute();
       const pendingHomeRequest = hasPendingRequest && requested?.kind === "home";
       const homeRouteActive =
@@ -229,8 +271,11 @@ export function TabRouteSync() {
           .map((entry) => entry.session_id),
       );
       const analyzeTabIds = new Set(analyzeSessionTabs.getSnapshot().tabs.map((tab) => tab.id));
+      // Only the asynchronous lookup above decides whether a missing local copy is stale.
+      if (local && requested.kind === "analyze" && !analyzeTabIds.has(requested.id)) return;
       const action = resolveTabRoute(requested, {
         analyzeTabIds,
+        pagePort: Number(window.location.port || (window.location.protocol === "https:" ? 443 : 80)),
         currentSessionName,
         instances,
         localSessions: liveSessions,
@@ -449,6 +494,7 @@ export function TabRouteSync() {
     remoteState.activeRemoteId,
     remoteState.connections,
     requested,
+    local,
     tabs.activePort,
     tabs.openPorts,
   ]);

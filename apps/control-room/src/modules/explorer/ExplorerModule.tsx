@@ -1328,9 +1328,11 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
               kernel={kernel}
               moduleId={moduleId}
               nodes={nodes}
+              restoring={restoring}
               sceneResourceData={
                 modelResource.status === "ready" ? modelResource.data : null
               }
+              sessionScopeKey={sessionScopeKey}
               sharedCommandResources={sharedCommandResources}
               tabId={activeTab}
             />
