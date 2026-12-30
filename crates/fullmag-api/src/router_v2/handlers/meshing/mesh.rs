@@ -1116,17 +1116,6 @@ pub async fn replace_mesh_universe_config(
         .map_err(|error| {
             ApiError::bad_request(format!("invalid universe mesh config payload: {error}"))
         })?;
-    if let Some(expected_revision) = req.expected_revision {
-        let current_revision = current_snapshot_with_context(&state).await?.0.mesh_revision;
-        if current_revision != expected_revision {
-            return Err(ApiError::conflict_with_code(
-                "universe_mesh_policy_stale_revision",
-                format!(
-                    "universe mesh policy changed since revision {expected_revision} (current {current_revision}); refresh before applying"
-                ),
-            ));
-        }
-    }
     let mut scene =
         crate::get_or_load_current_live_scene_document_for_context(&state, &request_context)
             .await?;
@@ -1135,9 +1124,31 @@ pub async fn replace_mesh_universe_config(
     // second Airbox edit must update both (as the authoring routes do).
     scene.study.universe_mesh = Some(config.clone());
     scene.universe = Some(config.clone());
-    let committed =
-        crate::commit_current_live_scene_document_for_context(&state, &request_context, scene)
-            .await?;
+    // Scene hydration can acquire the transition guard. Check the revision only
+    // after hydration, and hold the guard through the commit and revision read.
+    let transition = state.current_live_session_transition.lock().await;
+    crate::validate_current_live_request_context(&state, &request_context).await?;
+    if let Some(expected) = req.expected_revision {
+        let current = state.current_live_state.read().await;
+        let revision = current.as_ref().ok_or_else(crate::missing_current_live_workspace_error)?.mesh_revision;
+        if revision != expected {
+            return Err(ApiError::conflict_with_code(
+                "universe_mesh_policy_stale_revision",
+                format!(
+                    "universe mesh policy changed since revision {expected} (current {revision}); refresh before applying"
+                ),
+            ));
+        }
+    }
+    let committed = crate::commit_current_live_scene_document_for_context_under_transition_lock(
+        &state,
+        &request_context,
+        scene,
+        &transition,
+    ).await?;
+    let revision = state.current_live_state.read().await.as_ref()
+        .ok_or_else(crate::missing_current_live_workspace_error)?.mesh_revision;
+    drop(transition);
     let config = current_universe_mesh_config(&committed)
         .ok_or_else(|| ApiError::internal("committed universe mesh config missing"))?;
     let effective_config = Some(json_object_map(
@@ -1152,7 +1163,6 @@ pub async fn replace_mesh_universe_config(
         })?,
         "committed universe mesh config",
     )?;
-    let revision = current_snapshot_with_context(&state).await?.0.mesh_revision;
     crate::validate_current_live_request_context(&state, &request_context).await?;
     Ok(Json(MeshUniverseConfigResource {
         revision,
@@ -7127,6 +7137,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mesh_realized_size_fields_reject_concurrent_airbox_overwrite() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let session_id = {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.scene_document = Some(crate::router_v2::tests::sample_scene_document());
+            snapshot.mesh_revision = 7;
+            snapshot.session.session_id.clone()
+        };
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        *state.before_scene_commit_hook.lock().await = Some(crate::types::BeforeSceneCommitHook {
+            target_session_id: session_id,
+            entered: entered.clone(),
+            resume: resume.clone(),
+            fail_with_message: None,
+        });
+        let replace = |hmax: f64| {
+            replace_mesh_universe_config(
+                State(state.clone()),
+                Json(serde_json::from_value(json!({
+                    "expected_revision": 7,
+                    "config": {"mode": "manual", "size": [4.0, 5.0, 6.0], "airbox_hmax": hmax}
+                })).unwrap()),
+            )
+        };
+        let first = tokio::spawn(replace(8.0e-9));
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("first edit reached the commit boundary");
+        *state.before_scene_commit_hook.lock().await = None;
+        let locked = state.current_live_session_transition.try_lock().is_err();
+        let (second, first) = tokio::join!(
+            biased;
+            replace(9.0e-9),
+            async {
+                resume.notify_one();
+                first.await.unwrap()
+            }
+        );
+        assert!(locked, "the revision check and commit must be atomic");
+        let Json(committed) = first.unwrap();
+        assert!(committed.revision > 7);
+        let error = second.unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(error.code.as_deref(), Some("universe_mesh_policy_stale_revision"));
+        let Json(saved) = get_mesh_universe_config(State(state)).await.unwrap();
+        assert_eq!(saved.revision, committed.revision);
+        assert_eq!(saved.config, committed.config);
+    }
+
+    #[tokio::test]
     async fn mesh_realized_size_fields_reject_stale_and_invalid_policy_without_retiring_mesh() {
         let state = crate::router_v2::tests::test_app_state_with_live_session().await;
         {
@@ -7809,6 +7871,8 @@ mod tests {
             "boundary_layer_target_curve_tags": [12]
         });
         let req = MeshObjectConfigReplaceRequest {
+            expected_revision: None,
+            expected_scene_revision: None,
             config: Some(
                 payload
                     .as_object()

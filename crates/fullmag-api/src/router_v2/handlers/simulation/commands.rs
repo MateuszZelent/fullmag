@@ -5909,11 +5909,14 @@ mod tests {
             .expect("live request context");
         let command = new_session_command("cmd-undersized-box".to_string(), "mesh_build", 1000);
         let headers = HeaderMap::new();
+        let transition = state.current_live_session_transition.lock().await;
         let err = publish_geometry_mesh_build_under_transition(
             Arc::clone(&state),
             &headers,
             command,
             &context,
+            &transition,
+            None,
         )
         .await
         .expect_err("undersized manual airbox must fail upfront before enqueuing mesh_build");
