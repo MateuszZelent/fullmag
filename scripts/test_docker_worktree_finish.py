@@ -165,6 +165,7 @@ class WorktreeFinishTests(unittest.TestCase):
         with patch.object(finish, 'compose_project_identity', return_value=identity), \
                 patch.object(finish, 'toolchain_configuration', side_effect=AssertionError('legacy has no Compose')), \
                 patch.object(finish, '_exact_local_image_id', return_value=True, create=True), \
+                patch.object(finish, '_prune_worktree_images', return_value=[]), \
                 patch.object(finish, 'BuildControl', return_value=instance) as create, \
                 patch('docker_backend_volume_cache._safe_project_id', return_value='project'), \
                 patch('docker_cache_retirement.retire', return_value={'state': 'succeeded'}) as retire:
@@ -301,7 +302,8 @@ class WorktreeFinishTests(unittest.TestCase):
             with self.subTest(code=code):
                 process = SimpleNamespace(stdout=io.BytesIO(json.dumps(proof).encode()+b'\n'), wait=lambda:code)
                 operation = {'receipt':{}, 'logger':SimpleNamespace(stdin=io.BytesIO()), 'daemon_pending':False}
-                with patch.object(maintenance.subprocess, 'Popen', return_value=process):
+                with patch('docker_dev_host.container_settings', return_value={"FULLMAG_CONTAINER_ENGINE": "docker"}), \
+                        patch.object(maintenance.subprocess, 'Popen', return_value=process):
                     if code:
                         with self.assertRaises(control.BuildControlError):
                             maintenance.run_guest_maintenance(operation, 'a'*64)

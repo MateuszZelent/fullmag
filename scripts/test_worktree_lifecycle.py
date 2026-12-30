@@ -34,6 +34,10 @@ class WorktreeLifecycleTests(unittest.TestCase):
         env_patch = patch.dict(os.environ, isolated_env, clear=True)
         env_patch.start()
         self.addCleanup(env_patch.stop)
+        scope = patch("docker_engine_inventory.engine_scope")
+        self.binding = scope.start().return_value.__enter__.return_value
+        self.binding.to_record.return_value = {"engine": "test"}
+        self.addCleanup(scope.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.project = Path(self.temp.name).resolve() / "project"
@@ -67,6 +71,14 @@ class WorktreeLifecycleTests(unittest.TestCase):
         (scripts / "docker_worktree_finish.py").write_text(
             "def finish(*args, **kwargs): return {'state': 'succeeded'}\n", encoding="utf-8"
         )
+        (scripts / "docker_engine_inventory.py").write_text(
+            (SCRIPT_DIR / "docker_engine_inventory.py").read_text() +
+            "\nfrom contextlib import nullcontext\n"
+            "from unittest.mock import Mock\n"
+            "def engine_scope(*args): return nullcontext(Mock(to_record=lambda: {'engine': 'test'}))\n"
+        )
+        shutil.copyfile(SCRIPT_DIR / "docker_dev_host.py", scripts / "docker_dev_host.py")
+        os.environ["FULLMAG_CONTAINER_ENGINE"] = "docker"
         tools = self.project / "tools"
         tools.mkdir()
         python = tools / "python3"
@@ -325,7 +337,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
         for net_id, reason in (("abc123", "network ID"), ("d" * 64, "active endpoints")):
             with self.subTest(net_id=net_id):
                 listing = subprocess.CompletedProcess(["docker"], 0, f"{net_id}\t{project}_fullmag\n", "")
-                with patch.object(subprocess, "run", side_effect=[empty, listing, busy]) as run:
+                with patch("docker_dev_host.container_settings", return_value={}), \
+                        patch.object(subprocess, "run", side_effect=[empty, listing, busy]) as run:
                     with self.assertRaisesRegex(lifecycle.LifecycleError, reason):
                         lifecycle._stop_and_remove_group_containers(project)
                 self.assertEqual(run.call_count, 2 if net_id == "abc123" else 3)
@@ -375,6 +388,18 @@ class WorktreeLifecycleTests(unittest.TestCase):
 
     def _branches(self) -> set[str]:
         return set(lifecycle._git(self.main, "branch", "--format", "%(refname:short)").stdout.split())
+
+    def test_lifecycle_rejects_drift_and_binds_the_cleanup_runner(self):
+        from docker_engine_inventory import EngineError
+        self.binding.recheck.side_effect = EngineError("engine changed")
+        with self.assertRaisesRegex(EngineError, "engine changed"):
+            self._gc()
+        with patch("docker_dev_host.docker_argv", return_value=["pinned", "ps"]), \
+                patch("subprocess.run") as run:
+            lifecycle._docker("ps", allow_failure=True)
+            self.assertEqual(run.call_args.args[0], ["pinned", "ps"])
+            storage._default_docker_runner(["ps"])
+            self.assertEqual(run.call_args.args[0], ["pinned", "ps"])
 
     def test_gc_never_bootstraps_a_helper_or_removes_control_even_when_no_lease_is_known(self):
         wt = self._add_worktree("closed")

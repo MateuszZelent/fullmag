@@ -23,6 +23,7 @@ import threading
 import time
 import uuid
 
+from docker_engine_inventory import current_engine, managed_engine, native_helper
 from docker_dev_host import (
     docker_argv, local_volume, require_host, validate_host_path, validate_linux_mounts,
 )
@@ -281,6 +282,17 @@ def bounded_capture(command, *, data=None, timeout=90, env=None, maximum=MAX_DOC
 
 def docker_capture(*args, data=None, timeout=90, allow_failure=False, env=None):
     result = bounded_capture(docker_argv(*args), data=data, timeout=timeout, env=env)
+    binding = current_engine()
+    if (binding is not None and binding.engine == "podman" and not result.returncode
+            and args in (("info", "--format", "{{.ID}}"), ("info", "--format", "{{json .}}"))):
+        # Podman's Docker-compatible server ID can rotate while the graph
+        # root stays put. All ledger and certificate consumers use this ID.
+        binding.recheck()
+        identifier = "podman-v1-" + binding.store_sha256
+        if args[-1] == "{{.ID}}":
+            result.stdout = (identifier + "\n").encode()
+        else:
+            result.stdout = canonical({**json.loads(result.stdout), "ID": identifier}) + b"\n"
     if result.returncode and not allow_failure:
         raise BuildControlError(result.stderr.decode("utf-8", "replace").strip()
                                 or result.stdout.decode("utf-8", "replace").strip())
@@ -652,8 +664,18 @@ class BuildControl:
                 or name != "fullmag-control-" + attempt):
             raise ControlOutcomeUnknown("Active operation has no exact control-helper identity")
         target = expected_id or name
+        binding = current_engine()
+        podman = binding is not None and binding.engine == "podman"
         try:
-            rows = json.loads(docker_capture("inspect", target, timeout=60).stdout)
+            if podman:
+                rows = [native_helper(binding, target)]
+                images = json.loads(docker_capture("image", "inspect", self.image, timeout=60).stdout)
+                if (not isinstance(images, list) or len(images) != 1
+                        or not re.fullmatch(r"sha256:[0-9a-f]{64}", images[0]["Id"])
+                        or rows[0].get("Image") not in {images[0]["Id"], images[0]["Id"][7:]}):
+                    raise ControlOutcomeUnknown("Podman control helper image differs")
+            else:
+                rows = json.loads(docker_capture("inspect", target, timeout=60).stdout)
         except Exception as error:
             raise ControlOutcomeUnknown(
                 "Active operation control-helper observation failed; resources retained"
@@ -675,8 +697,8 @@ class BuildControl:
         expected_labels.update(source_labels(self.identity))
         if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{64}", identifier)
                 or (expected_id is not None and identifier != expected_id)
-                or row.get("Name") != "/" + name
-                or not isinstance(config, dict) or config.get("Image") != self.image
+                or row.get("Name") != (name if podman else "/" + name)
+                or not isinstance(config, dict) or (not podman and config.get("Image") != self.image)
                 or config.get("Entrypoint") != ["/bin/bash"]
                 or config.get("User") != "65532:65532"
                 or not isinstance(labels, dict)
@@ -707,12 +729,22 @@ class BuildControl:
                 raise ControlOutcomeUnknown(
                     "Active operation control helper has a different namespace-registry mount; resources retained"
                 )
-        host_mounts = host.get("Mounts")
-        if not isinstance(host_mounts, list) or len(host_mounts) != expected_mount_count:
+        # Docker carries the requested subpath in HostConfig. Libpod reports
+        # effective subpaths directly and canonicalizes the configured image.
+        if podman:
+            if (host.get("Privileged") is not False or host.get("ReadonlyRootfs") is not True
+                    or row.get("EffectiveCaps") not in (None, [])
+                    or control_mounts[0].get("SubPath", "") != self.namespace
+                    or (self.namespace and registry_mounts[0].get("SubPath", "") != "")):
+                raise ControlOutcomeUnknown("Podman helper exceeds the pinned mount or privilege scope")
+            host_mounts = []
+        else:
+            host_mounts = host.get("Mounts")
+        if not podman and (not isinstance(host_mounts, list) or len(host_mounts) != expected_mount_count):
             raise ControlOutcomeUnknown(
                 "Active operation helper HostConfig mounts are incomplete; resources retained"
             )
-        if host.get("Binds") not in (None, []) or host.get("Tmpfs") not in (None, {}):
+        if (not podman and host.get("Binds") not in (None, [])) or host.get("Tmpfs") not in (None, {}):
             raise ControlOutcomeUnknown(
                 "Active operation helper has an unexpected additional mount; resources retained"
             )
@@ -1111,6 +1143,7 @@ def _volume_build_tag(project, repository, digest):
     return f"fullmag/{prefix}{repository}:inputs-{digest[:24]}"
 
 
+@managed_engine
 def build_volume_toolchain(repo):
     """Build the canonical dependency Dockerfile without host staging/receipts."""
     import fullmag_storage as storage
@@ -1217,6 +1250,7 @@ def build_volume_toolchain(repo):
     return operation["receipt"]
 
 
+@managed_engine
 def build_volume_runtime_images(repo, control, toolchain, *, helper_source_binding=None):
     """Prepare trusted wrapper layers through this project's BuildKit only."""
     from docker_dev import BASE_CONTEXT_FILES, RUNTIME_IMAGE_CONTEXT_FILES

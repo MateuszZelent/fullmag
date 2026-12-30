@@ -22,6 +22,7 @@ import fullmag_storage as storage
 from docker_build_control import (BuildControl, BuildControlError, DockerObservationBudgetExceeded, canonical, control_read_script, docker_capture,
                                   compose_capture, build_volume_toolchain, build_volume_runtime_images, bounded_capture,
                                   DEV_CUDA_TARGET_ENV, mirror_console, receipt_dev_cuda_target)
+from docker_engine_inventory import EngineError, current_engine, inspect_consumers, managed_engine
 from docker_dev_host import (
     docker_argv, local_volume, require_host, validate_compose_binds,
     validate_daemon_bind_aliases, validate_host_path, validate_linux_mounts,
@@ -645,6 +646,12 @@ def consumers():
     inspect`` is no longer a consumer: it is left out exactly as if it had
     exited before the listing. Any other inspection failure still fails.
     """
+    binding = current_engine()
+    if binding is not None:
+        try:
+            return list(inspect_consumers(binding, include_stopped=False).documents)
+        except EngineError as error:
+            raise BuildControlError("Cannot attest active DEV consumers") from error
     ids = docker_text("ps", "--quiet", "--no-trunc").split()
     if not ids:
         return []
@@ -1994,6 +2001,28 @@ def _record_service_pins(control, operation, document, backend_id, frontend_id):
     return records
 
 
+def _verify_service_volumes(document, ids):
+    """Confirm effective role mounts before starting freshly created services."""
+    try:
+        snapshot = inspect_consumers(current_engine(), list(ids.values()))
+        by_id = {row["Id"]: row for row in snapshot.documents}
+        for service, identifier in ids.items():
+            mounts = {m["Destination"]: m for m in by_id[identifier]["Mounts"] if m["Type"] == "volume"}
+            for wanted in document["services"][service]["volumes"]:
+                if wanted.get("type") != "volume":
+                    continue
+                actual = mounts.pop(wanted["target"])
+                volume = document["volumes"][wanted["source"]]["name"]
+                subpath = wanted.get("volume", {}).get("subpath", "")
+                if (actual.get("SubPath", "") != subpath or actual["Name"] != volume
+                        or actual["RW"] is not (not wanted.get("read_only", False))):
+                    raise BuildControlError("DEV service volume role, access or subpath differs")
+            if mounts:
+                raise BuildControlError("Unexpected DEV service volume mount")
+    except (EngineError, KeyError, TypeError, AttributeError) as error:
+        raise BuildControlError("Cannot attest the exact DEV service mounts") from error
+
+
 def _start_compose_services(control, operation, document, *, headless=False):
     # Reject invalid declarations before crossing the daemon-mutation boundary.
     configured = json.loads(compose_capture(document, "config", "--format", "json", timeout=60))
@@ -2018,12 +2047,16 @@ def _start_compose_services(control, operation, document, *, headless=False):
     if not backend_id or not frontend_id:
         raise BuildControlError("Compose did not create both fixed services")
     _record_service_pins(control, operation, document, backend_id, frontend_id)
+    binding = current_engine()
+    if binding is not None:
+        operation["receipt"]["engine_binding"] = binding.to_record()
+        _verify_service_volumes(document, {"backend": backend_id, "frontend": frontend_id})
     operation["daemon_pending"] = True
     services = ("backend",) if headless else ()
     no_deps = ("--no-deps",) if headless else ()
     compose_capture(
         document, "up", "--detach", "--no-build", "--pull", "never",
-        *no_deps, *services, timeout=180,
+        *(("--no-recreate",) if binding is not None else ()), *no_deps, *services, timeout=180,
     )
     _record_service_pins(control, operation, document, backend_id, frontend_id)
     operation["daemon_pending"] = False
@@ -2294,6 +2327,7 @@ def _preflight_prepared_start_budget(control, operation, maintenance, recovery, 
     return document
 
 
+@managed_engine
 def start(args, *, reuse_state=None, control=None, operation=None, prepared=None,
           recovery_environment=None, recovery_metadata=None, previous_config_sha256=None,
           native_restart_metadata=None, accepted_reattach_environment=None,
@@ -8417,6 +8451,7 @@ def _retained_recovery_build(args, control, previous, document, selected, layout
             package_built=True, runtime_started=False, storage_admitted=False, runtime_qualification="NOT VERIFIED")
 
 
+@managed_engine
 def _retained_operation(
     args, *, recreate_services, restart_idle_service=False, stop_after_drain=False,
     resume_recreation_id=None, refresh_frontend_service=False, retire_only=False,

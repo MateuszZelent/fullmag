@@ -73,6 +73,7 @@ PATH_OVERRIDES = {
     "FULLMAG_WINDOWS_PNPM_ROOT": "cache_root",
 }
 MANAGED_VARIABLES = set(PATH_OVERRIDES) | {
+    "FULLMAG_CONTAINER_ENGINE", "FULLMAG_PODMAN_SOCKET",
     "FULLMAG_PROJECT_STORAGE_ROOT", "FULLMAG_WINDOWS_VOLATILE_ROOT", "FULLMAG_STORAGE_PROFILE",
     "FULLMAG_STORAGE_LOCK_TOKEN", "FULLMAG_STORAGE_LOCK_KEY",
     "FULLMAG_BUILD_STORAGE_ROOT", "FULLMAG_STORAGE_USE_MANAGED_EXT4",
@@ -1365,8 +1366,9 @@ def _is_main_checkout(layout):
 
 
 def _default_docker_runner(args, timeout=120):
+    from docker_dev_host import docker_argv
     try:
-        return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(docker_argv(*args), capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         return subprocess.CompletedProcess(["docker", *args], 127, "", str(exc))
 

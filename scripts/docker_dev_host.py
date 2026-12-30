@@ -1,6 +1,7 @@
 """Host adapters for volume-backed Docker development on Windows and Linux/WSL."""
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
@@ -28,9 +29,50 @@ def require_host():
         raise ValueError("Docker development supports Windows and Linux/WSL hosts")
 
 
-def docker_argv(*args):
-    """Use Docker Desktop on Windows and Docker's configured endpoint on Linux."""
+@lru_cache(maxsize=1)
+def main_checkout_root():
+    return Path(storage.worktree_records(Path(__file__).resolve().parents[1])[0]["worktree"])
+
+
+def container_settings(main_checkout=None):
+    settings = storage.storage_dotenv(main_checkout or main_checkout_root())
+    environment = getattr(os, "environ", {})
+    return {name: environment.get(name, settings.get(name))
+            for name in ("FULLMAG_CONTAINER_ENGINE", "FULLMAG_PODMAN_SOCKET")}
+
+
+def container_engine(settings=None):
+    values = container_settings() if settings is None else settings
+    engine = values.get("FULLMAG_CONTAINER_ENGINE") or "docker"
+    if engine not in {"docker", "podman"}:
+        raise ValueError("FULLMAG_CONTAINER_ENGINE must be docker or podman")
+    if engine == "podman" and (os.name == "nt" or not sys.platform.startswith("linux")):
+        raise ValueError("Rootless Podman requires a local Linux/WSL user session")
+    return engine
+
+
+def podman_socket(settings):
+    runtime = Path("/run/user") / str(os.getuid())
+    socket = Path(settings.get("FULLMAG_PODMAN_SOCKET") or runtime / "podman/podman.sock")
+    if not socket.is_relative_to(runtime) or ".." in socket.parts or socket == runtime:
+        raise ValueError("FULLMAG_PODMAN_SOCKET must be within the local user runtime directory")
+    return socket
+
+
+def docker_argv(*args, settings=None):
+    """Use the pinned route during maintenance and the configured route for DEV."""
+    from docker_engine_inventory import current_engine
+
     require_host()
+    binding = current_engine(for_command=True)
+    if binding is not None:
+        return binding.argv(*args)
+    values = container_settings() if settings is None else settings
+    if container_engine(values) == "podman":
+        endpoint = "unix://" + str(podman_socket(values))
+        if os.environ.get("DOCKER_CONTEXT") or os.environ.get("DOCKER_HOST", endpoint) != endpoint:
+            raise ValueError("Docker context or host conflicts with Podman")
+        return ["docker", "--host", endpoint, *args]
     return ["docker", *(["--context", "desktop-linux"] if os.name == "nt" else []), *args]
 
 

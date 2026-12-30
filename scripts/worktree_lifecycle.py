@@ -11,6 +11,7 @@ the main checkout, or foreign Docker containers/services.
 from __future__ import annotations
 
 import argparse
+from functools import wraps
 import json
 import os
 from pathlib import Path
@@ -51,7 +52,8 @@ def _run_cmd(argv: list[str], *, allow_failure: bool = False, timeout: int = 120
 
 
 def _docker(*args: str, allow_failure: bool = False, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    return _run_cmd(["docker", *args], allow_failure=allow_failure, timeout=timeout)
+    from docker_dev_host import docker_argv
+    return _run_cmd(docker_argv(*args), allow_failure=allow_failure, timeout=timeout)
 
 
 def _git(repo: Path | str, *args: str, allow_failure: bool = False) -> subprocess.CompletedProcess[str]:
@@ -180,6 +182,20 @@ def _check_no_active_lease(layout, compose_project: str, *, helper_image: str | 
         raise LifecycleError(f"Worktree close changed nothing. {error}") from error
 
 
+def _bound(operation):
+    """Pin all nested clients and reject a partial inventory on endpoint drift."""
+    @wraps(operation)
+    def run(repo_root, *args, **kwargs):
+        from docker_engine_inventory import engine_scope
+        with engine_scope(_find_main_repo(repo_root)) as binding:
+            result = operation(repo_root, *args, **kwargs)
+            binding.recheck()
+            result["engine"] = binding.to_record()
+            return result
+    return run
+
+
+@_bound
 def close_worktree(
     repo_root: str | Path,
     task_id: str,
@@ -388,6 +404,7 @@ def _in_group(container: dict[str, Any], project: str) -> bool:
     return container["name"].startswith(project + "-")
 
 
+@_bound
 def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any]:
     """Inventory only. Ownership, lease and recovery require a targeted managed close."""
     from bootstrap_docker_toolchain import CONTROL_VOLUME_PREFIX
@@ -620,6 +637,7 @@ def _in_use_image_ids() -> set[str]:
     return {line.strip() for line in inspected.stdout.splitlines() if line.strip()}
 
 
+@_bound
 def trim_docker_cache(
     repo_root: str | Path,
     *,

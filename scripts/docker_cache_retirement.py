@@ -20,6 +20,7 @@ import unicodedata
 from typing import Any, Callable, Mapping
 
 from docker_build_control import MIN_FREE_CONTROL_BYTES, bounded_capture, docker_capture
+from docker_engine_inventory import EngineError, current_engine, inspect_consumers, managed_engine
 from docker_named_volume_safety import (
     DockerNamedVolumeSafetyError,
     validate_local_named_volume,
@@ -164,6 +165,13 @@ def _inspect_volume(name: str, docker: Callable[..., Any] | None) -> dict[str, A
 
 
 def _container_inventory(docker: Callable[..., Any] | None) -> list[dict[str, Any]]:
+    if docker is None:
+        binding = current_engine(for_command=True)
+        if binding is not None:
+            try:
+                return list(inspect_consumers(binding).documents)
+            except EngineError as error:
+                raise CacheRetirementError("Incomplete retirement consumer inventory") from error
     ids = [line.strip() for line in _run(("ps", "--all", "--no-trunc", "--quiet"), docker).splitlines()
            if line.strip()]
     if len(ids) > 8192 or len(ids) != len(set(ids)) or any(_CONTAINER_ID.fullmatch(item) is None for item in ids):
@@ -1596,6 +1604,27 @@ def _reconcile_private_cleanup(control, identity, plan, closing, inputs, resume,
     raise CacheRetirementError("Original retirement helper has not released the reconciled lease")
 
 
+def _bind_plan(plan, control):
+    binding = current_engine()
+    if binding is not None:
+        binding.recheck()
+        plan["engine_binding"] = binding.to_record()
+        plan["namespace_binding"] = {
+            "namespace": control.namespace,
+            "registry_sha256": control.namespace_registry_sha256,
+        }
+
+
+def _require_plan_binding(plan, control):
+    if "engine_binding" not in plan and "namespace_binding" not in plan:
+        return  # Historical plans remain subject to exact v1 inventory and identity checks.
+    expected = {}
+    _bind_plan(expected, control)
+    if not expected or any(plan.get(key) != value for key, value in expected.items()):
+        raise CacheRetirementError("Retirement engine, store or namespace changed; plan retained")
+
+
+@managed_engine
 def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
            retire_namespaces: Callable[[list[str], dict[str, Any]], Mapping[str, Any]] | None = None,
            docker: Callable[..., Any] | None = None, resume: str | None = None) -> dict[str, Any]:
@@ -1613,6 +1642,7 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
 
     previous_plan = control.read(PLAN_PATH, optional=True)
     if previous_plan is not None:
+        _require_plan_binding(previous_plan, control)
         previous_plan = _validate_prior_plan(previous_plan, control, layout, identity, task_id, owner, docker)
     backend, observed_units = _backend_volumes(
         control, layout, identity, docker, allow_orphan_packages=previous_plan is not None
@@ -1628,6 +1658,8 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
     unit_keys = sorted(set(observed_units) | ({private_group["unit_key"]} if private_group else set())) \
         if shared_doc is not None else []
     current_plan = _plan(identity, task_id, owner, volumes, unit_keys, shared_doc, private_group)
+    if previous_plan is None:
+        _bind_plan(current_plan, control)
     if previous_plan is not None:
         planned = {item["name"]: item for item in previous_plan["volumes"]}
         for item in volumes:
@@ -1722,6 +1754,7 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
         minimum_free_bytes=MIN_FREE_CONTROL_BYTES,
     ) as operation:
         helper_ids = _helper_ids(operation)
+        _require_plan_binding(current_plan, control)
         _recheck_inventory(control, layout, identity, current_plan, previous_plan, docker)
         documents = _container_inventory(docker)
         _check_consumers(documents, identity, current_plan["volumes"],

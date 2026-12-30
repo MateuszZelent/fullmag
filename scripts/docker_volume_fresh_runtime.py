@@ -15,6 +15,7 @@ import shlex
 from pathlib import Path
 import time
 
+from docker_engine_inventory import current_engine
 from docker_build_control import (
     BuildControl, BuildControlError, bounded_capture, canonical, docker_capture,
 )
@@ -536,13 +537,22 @@ def _inspect_one(identifier: str) -> dict[str, object]:
 
 
 def _assert_exact_absence(identifier: str, service: str) -> None:
-    inspected = docker_capture("inspect", identifier, allow_failure=True, timeout=60)
-    if inspected.returncode == 0:
-        _fail("Removed " + service + " container remains inspectable")
-    detail = (inspected.stderr + inspected.stdout).decode("utf-8", "replace")
-    absent = _ABSENT_CONTAINER.search(detail)
-    if absent is None or absent.group(1).lower() != identifier:
-        _fail("Docker did not confirm exact " + service + " container absence")
+    if not _CONTAINER_ID.fullmatch(identifier):
+        _fail("Container absence requires a full ID")
+    binding = current_engine()
+    if binding is not None and binding.engine == "podman":
+        binding.recheck()
+        exists = bounded_capture(binding.native_argv("container", "exists", identifier), timeout=60)
+        if exists.returncode != 1:
+            _fail("Native Podman did not confirm the exact container absence")
+    else:
+        inspected = docker_capture("inspect", identifier, allow_failure=True, timeout=60)
+        if inspected.returncode == 0:
+            _fail("Removed " + service + " container remains inspectable")
+        detail = (inspected.stderr + inspected.stdout).decode("utf-8", "replace")
+        absent = _ABSENT_CONTAINER.search(detail)
+        if absent is None or absent.group(1).lower() != identifier:
+            _fail("Docker did not confirm exact " + service + " container absence")
     listed = docker_capture(
         "ps", "--all", "--quiet", "--no-trunc", "--filter", "id=" + identifier,
         timeout=60,
@@ -590,18 +600,23 @@ def _operation_helper(control: BuildControl, operation: Mapping[str, object], to
     expected_path = expected_command[entrypoint_index + 1]
     expected_image = expected_command[entrypoint_index + 2]
     expected_args = expected_command[entrypoint_index + 3:]
+    binding = current_engine()
+    podman = binding is not None and binding.engine == "podman"
+    if podman:
+        pinned = control._assert_live_operation_helper(operation)
+        if pinned != identifier or control._inspect_operation_helper(operation, expected_id=pinned) != pinned:
+            _fail("Fresh-runtime Podman lease helper identity differs")
     if (
         not isinstance(identifier, str)
         or _CONTAINER_ID.fullmatch(identifier) is None
         or helper.get("Name") != "/" + name
         or helper.get("Image") is None
         or not isinstance(config, Mapping)
-        or config.get("Image") != expected_image
+        or (not podman and config.get("Image") != expected_image)
         or expected_image != control.image
         or not isinstance(state, Mapping)
         or state.get("Running") is not True
-        or helper.get("Path") != expected_path
-        or helper.get("Args") != expected_args
+        or (not podman and (helper.get("Path") != expected_path or helper.get("Args") != expected_args))
     ):
         _fail("Fresh-runtime archive lease helper identity differs")
 

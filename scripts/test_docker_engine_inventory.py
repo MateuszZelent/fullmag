@@ -1,0 +1,284 @@
+"""Engine selection, mount evidence and drift checks without a daemon."""
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import docker_dev_host as host
+import docker_engine_inventory as engine
+
+ID = "e" * 64
+GROUP = "groups/" + "f" * 64
+VOLUME = "fullmag-shared-packages-v1-" + "0" * 24
+ROOT = "/var/lib/containers/storage/volumes/" + VOLUME + "/_data"
+
+
+def backend(identifier=ID, *, active=True):
+    mounts = [{"Type": "volume", "Name": VOLUME, "Destination": target, "Source": ROOT, "RW": True}
+              for target in ("/opt/fullmag/package", "/opt/fullmag/shared-backend")]
+    return {"Id": identifier, "Config": {"Labels": {}}, "Mounts": mounts,
+            "State": {"Running": active}, "Image": "sha256:" + "3" * 64}
+
+
+def native(row):
+    record = deepcopy(row)
+    record["Mounts"][0]["SubPath"] = GROUP
+    record["Mounts"].reverse()
+    return record
+
+
+class Fixture:
+    def __init__(self):
+        self.rows = [backend(f"{i:064x}", active=i != 4) for i in range(5)]
+        self.native = list(reversed([native(row) for row in self.rows]))
+        self.socket = (123, 456)
+        self.store = "podman-v1-" + "c" * 64
+        self.version = "6.1.0"
+        self.podman = True
+        self.calls = []
+        self.daemon = "docker-desktop-test-id"
+        self.endpoint = "unix:///var/run/docker.sock"
+
+    def __call__(self, argv):
+        self.calls.append(argv)
+        def output(obj):
+            return json.dumps(obj)
+        if "version" in argv:
+            name = "Podman Engine" if self.podman else "Engine"
+            return output({"Version": self.version, "ApiVersion": "1.48",
+                           "Components": [{"Name": name, "Version": self.version}]})
+        if "context" in argv:
+            return output({"Name": "desktop-linux" if "desktop-linux" in argv else "default", "Endpoints": {"docker": {"Host": self.endpoint}}})
+        if "info" in argv:
+            if argv[0] == "podman":
+                return output({"host": {"security": {"rootless": True}},
+                               "store": {"graphRoot": "/home/user/.local/share/containers/storage"}})
+            return output({"ID": self.daemon, "DockerRootDir": "/var/lib/docker", "OSType": "linux"})
+        if "ps" in argv:
+            rows = self.rows if "--all" in argv else [r for r in self.rows if r["State"]["Running"]]
+            return "\n".join(row["Id"] for row in rows)
+        if "inspect" in argv:
+            data = self.native if argv[0] == "podman" else self.rows
+            return output([row for row in data if row["Id"] in argv])
+        raise AssertionError(f"Unexpected mutation: {argv}")
+
+
+class EngineInventoryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.repo = Path(temporary.name)
+        (self.repo / ".env").write_text("FULLMAG_CONTAINER_ENGINE=podman\n")
+        self.fixture = Fixture()
+        for context in (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(engine, "_capture", self.fixture),
+            patch.object(engine, "_socket_identity", side_effect=lambda *a, **k: self.fixture.socket),
+            patch.object(engine, "_podman_store", side_effect=lambda *a: self.fixture.store),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def test_podman_joins_five_pairs_by_full_id_including_stopped(self):
+        with engine.engine_scope(self.repo) as pin:
+            self.assertEqual(pin.engine, "podman")
+            snap = engine.inspect_consumers(pin)
+            self.assertEqual([r["Id"] for r in snap.documents], [r["Id"] for r in self.fixture.rows])
+            self.assertFalse(snap.documents[-1]["State"]["Running"])
+            for document in snap.documents:
+                package, root = document["Mounts"]
+                self.assertEqual(package["SubPath"], GROUP)
+                self.assertEqual(package["Source"], ROOT + "/" + GROUP)
+                self.assertEqual(root["Source"], ROOT)
+            self.assertEqual(len(engine.inspect_consumers(pin, include_stopped=False).documents), 4)
+            self.assertEqual(host.docker_argv("ps")[:3], ["docker", "--host", pin.endpoint])
+            for argv in self.fixture.calls:
+                self.assertIn(pin.endpoint, argv)
+            self.assertEqual(json.loads(json.dumps(pin.to_record())), pin.to_record())
+
+    def test_podman_denies_conflicting_context_wrong_engine_and_unsupported_version(self):
+        for key in ("DOCKER_CONTEXT", "DOCKER_HOST"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: "another"}), self.assertRaises(engine.EngineError):
+                engine.resolve_engine(self.repo)
+        for self.fixture.podman, self.fixture.version in [(True, "6.0.4"), (False, "31.1.0")]:
+            with self.assertRaises(engine.EngineError):
+                engine.resolve_engine(self.repo)
+
+    def test_no_command_issued_after_store_endpoint_or_socket_change(self):
+        for what in ("store", "socket", "settings"):
+            with self.subTest(what=what), engine.engine_scope(self.repo) as binding:
+                if what == "settings":
+                    (self.repo / ".env").write_text("FULLMAG_CONTAINER_ENGINE=docker\n")
+                elif what == "socket":
+                    self.fixture.socket = (123, 999)
+                else:
+                    self.fixture.store = "podman-v1-" + "f" * 64
+                with self.assertRaises(engine.EngineError):
+                    host.docker_argv("volume", "rm", "target")
+                self.assertFalse(any("rm" in c for c in self.fixture.calls))
+
+    def test_no_fallback_to_empty_store_on_engine_error(self):
+        with patch.object(engine, "_capture", side_effect=OSError("no endpoint")), self.assertRaises(engine.EngineError):
+            engine.resolve_engine(self.repo)
+
+    def test_environment_overrides_file_and_windows_pins_context(self):
+        self.fixture.podman = False
+        os.environ["FULLMAG_CONTAINER_ENGINE"] = "docker"
+        with engine.engine_scope(self.repo) as binding:
+            self.assertEqual(binding.engine, "docker")
+            self.assertEqual(binding.endpoint, self.fixture.endpoint)
+            self.fixture.daemon += "-changed"
+            with self.assertRaises(engine.EngineError):
+                binding.recheck()
+        with patch.object(engine, "_windows", return_value=True):
+            self.fixture.endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine"
+            with engine.engine_scope(self.repo):
+                self.assertEqual(host.docker_argv("ps"), ["docker", "--context", "desktop-linux", "ps"])
+
+    def test_missing_native_subpath_duplicate_or_changed_volume_is_not_a_valid_consumer(self):
+        binding = engine.resolve_engine(self.repo)
+        for field, value in (("SubPath", ""), ("SubPath", "../other"), ("Name", "other"),
+                             ("RW", False), ("Source", "/new"), ("Type", "bind"),
+                             ("Destination", "/opt/fullmag/shared-backend")):
+            with self.subTest(field=field):
+                self.fixture.native = [native(self.fixture.rows[0])]
+                self.fixture.native[0]["Mounts"][1][field] = value
+                with self.assertRaises(engine.EngineError):
+                    engine.inspect_consumers(binding, [self.fixture.rows[0]["Id"]])
+
+    def test_retirement_and_dev_observe_the_same_proven_subpaths(self):
+        import docker_cache_retirement as retirement
+        import docker_volume_dev as dev
+
+        with engine.engine_scope(self.repo), patch.object(retirement, "docker_capture", side_effect=AssertionError), \
+                patch.object(dev, "docker_capture", side_effect=AssertionError):
+            retained = retirement._container_inventory(None)
+            self.assertEqual(len(retained), 5)
+            self.assertEqual(dev.consumers(), retained[:4])
+            self.fixture.native[0]["Mounts"][1]["SubPath"] = ""
+            with self.assertRaises(retirement.CacheRetirementError):
+                retirement._container_inventory(None)
+
+    def test_pinned_plan_cannot_be_retried_on_another_store_or_namespace(self):
+        import docker_cache_retirement as retirement
+        from types import SimpleNamespace
+        control = SimpleNamespace(namespace="namespaces/" + "4" * 32,
+                                  namespace_registry_sha256="b" * 64)
+        with engine.engine_scope(self.repo):
+            plan = {}
+            retirement._bind_plan(plan, control)
+            retirement._require_plan_binding(plan, control)
+            control.namespace_registry_sha256 = "f" * 64
+            with self.assertRaises(retirement.CacheRetirementError):
+                retirement._require_plan_binding(plan, control)
+            control.namespace_registry_sha256 = "b" * 64
+        self.fixture.store = "podman-v1-" + "0" * 64
+        with engine.engine_scope(self.repo), self.assertRaises(retirement.CacheRetirementError):
+            retirement._require_plan_binding(plan, control)
+
+    def test_start_rejects_an_ignored_private_role_subpath_before_up(self):
+        import docker_volume_dev as dev
+
+        row = self.fixture.rows[0]
+        row["Mounts"] = [{"Name": "control", "Source": "/daemon/control", "Type": "volume",
+                          "Destination": "/state/development", "RW": True}]
+        self.fixture.native = [deepcopy(row)]
+        document = {"volumes": {"frontend": {"name": "control"}},
+                    "services": {"frontend": {"volumes": [{"type": "volume", "source": "frontend",
+                        "target": "/state/development", "volume": {"subpath": "private/frontend"}}]}}}
+        with engine.engine_scope(self.repo):
+            with self.assertRaises(dev.BuildControlError):
+                dev._verify_service_volumes(document, {"frontend": row["Id"]})
+            self.fixture.native[0]["Mounts"][0]["SubPath"] = "private/frontend"
+            dev._verify_service_volumes(document, {"frontend": row["Id"]})
+
+    def test_ledger_gets_stable_store_identity_despite_volatile_compatibility_ids(self):
+        import docker_build_control as control
+        from types import SimpleNamespace
+        with engine.engine_scope(self.repo) as binding, patch.object(control, "bounded_capture") as capture:
+            capture.return_value = SimpleNamespace(returncode=0, stdout=b"volatile\n")
+            expected = "podman-v1-" + binding.store_sha256
+            self.assertEqual(control.docker_text("info", "--format", "{{.ID}}").strip(), expected)
+            capture.return_value = SimpleNamespace(returncode=0, stdout=b'{"ID":"changed","OSType":"linux"}')
+            self.assertEqual(json.loads(control.docker_text("info", "--format", "{{json .}}")),
+                             {"ID": expected, "OSType": "linux"})
+
+    def test_podman_helper_cannot_substitute_an_image_or_subpath_with_labels(self):
+        import docker_build_control as control
+        from docker_compose_identity import source_labels
+
+        identity = dict(worktree_id="pod", checkout_kind="worktree", project_id="demo",
+                        project_name="fullmag-worktree-pod")
+        image = "sha256:" + "a" * 64
+        token = "b" * 32
+        name = "fullmag-control-" + token
+        with patch("docker_control_namespace.resolve_namespace"):
+            lease = control.BuildControl(identity, image)
+        op = {"receipt": {"attempt": token, "phase": "cache-retirement", "helper_container": name}}
+        mount = {"Type": "volume", "Name": lease.volume, "Destination": "/control", "RW": True,
+                 "Source": "/daemon/control"}
+        entry = {"Id": ID, "Name": name, "Image": image[7:], "State": {"Running": True, "Pid": 37},
+                 "HostConfig": {"NetworkMode": "none", "Privileged": False, "ReadonlyRootfs": True},
+                 "Mounts": [mount], "EffectiveCaps": [], "Config": {
+                     "Image": "mutable-tag", "User": "65532:65532", "Entrypoint": ["/bin/bash"],
+                     "Labels": {**lease.labels, **source_labels(identity),
+                                "com.docker.compose.project": lease.project,
+                                "com.docker.compose.service": "build-control"},
+                     "Cmd": ["-euo", "pipefail", "-c", lease.operation_script("cache-retirement", token)]}}
+        with engine.engine_scope(self.repo), patch.object(control, "docker_capture") as capture:
+            capture.return_value.stdout = json.dumps([{"Id": image}]).encode()
+            self.fixture.native = [entry]
+            self.assertEqual(lease._inspect_operation_helper(op, expected_id=ID), ID)
+            for record, key, value in [(mount, "SubPath", "another"), (entry, "Image", "f" * 64),
+                                       (entry, "EffectiveCaps", ["CAP_CHOWN"])]:
+                with self.subTest(key=key), patch.dict(record, {key: value}), \
+                        self.assertRaises(control.ControlOutcomeUnknown):
+                    lease._inspect_operation_helper(op, expected_id=ID)
+
+    def test_podman_absence_requires_native_exit_one_and_empty_compatibility_view(self):
+        from types import SimpleNamespace
+        import docker_volume_fresh_runtime as archive
+        from docker_build_control import BuildControlError
+
+        with engine.engine_scope(self.repo), patch.object(archive, "docker_capture") as compat, \
+                patch.object(archive, "bounded_capture") as native_probe:
+            compat.return_value.stdout = b""
+            native_probe.return_value = SimpleNamespace(returncode=1)
+            archive._assert_exact_absence(ID, "backend")
+            for code, observed in [(0, b""), (125, b""), (1, ID.encode())]:
+                with self.subTest(code=code), self.assertRaises(BuildControlError):
+                    native_probe.return_value = SimpleNamespace(returncode=code)
+                    compat.return_value.stdout = observed
+                    archive._assert_exact_absence(ID, "backend")
+
+    def test_incomplete_or_duplicate_native_response_is_blocked(self):
+        binding = engine.resolve_engine(self.repo)
+        one = self.fixture.native[0]
+        self.fixture.native = [one] * 5
+        with self.assertRaises(engine.EngineError):
+            engine.inspect_consumers(binding)
+        self.fixture.native.clear()
+        with self.assertRaises(engine.EngineError):
+            engine.inspect_consumers(binding, [one["Id"]])
+        with self.assertRaises(engine.EngineError):
+            engine.inspect_consumers(binding, [one["Id"][:12]])
+
+    def test_docker_can_attest_subpath_from_host_config(self):
+        self.fixture.podman = False
+        os.environ["FULLMAG_CONTAINER_ENGINE"] = "docker"
+        row = self.fixture.rows[0]
+        row["HostConfig"] = {"Mounts": [{"Target": "/opt/fullmag/package", "Source": VOLUME,
+                                         "Type": "volume", "VolumeOptions": {"Subpath": GROUP}}]}
+        binding = engine.resolve_engine(self.repo)
+        snapshot = engine.inspect_consumers(binding, [row["Id"]])
+        self.assertEqual(snapshot.documents[0]["Mounts"][0]["SubPath"], GROUP)
+        row["Mounts"][0]["SubPath"] = "groups/" + "4" * 64
+        with self.assertRaises(engine.EngineError):
+            engine.inspect_consumers(binding, [row["Id"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

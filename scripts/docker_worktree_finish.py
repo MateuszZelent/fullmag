@@ -9,6 +9,7 @@ import uuid
 from docker_build_control import (BuildControl, BuildControlError, ControlOutcomeUnknown,
     MIN_FREE_CONTROL_BYTES, _exact_local_image_id, bounded_capture, docker_capture, toolchain_configuration)
 from docker_compose_identity import compose_project_identity
+from docker_engine_inventory import current_engine, managed_engine
 from docker_named_volume_safety import validate_local_named_volume
 import docker_shared_build_storage as shared
 
@@ -177,6 +178,7 @@ def control_helper_image(identity, helper_image=None):
     return helper_image
 
 
+@managed_engine
 def finish(layout, task_id, owner, *, resume=None, helper_image=None):
     """Called under storage's worktree lock after exact registry owner validation."""
     from docker_backend_volume_cache import _safe_project_id
@@ -195,6 +197,19 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None):
     selected = Path(identity['source_root'])
     helper_image = control_helper_image(identity, helper_image)
     control = BuildControl(identity, helper_image)
+    if current_engine() is not None:
+        # Never initialize a different store when retrying a pinned operation.
+        from docker_cache_retirement import PLAN_PATH, _require_plan_binding
+        from bootstrap_docker_toolchain import control_volume_name
+        volumes = _stdout_text(docker_capture("volume", "ls", "--format", "{{.Name}}")).splitlines()
+        if control_volume_name(control.project) in volumes:
+            plan = control.read(PLAN_PATH, optional=True)
+            if plan is not None:
+                _require_plan_binding(plan, control)
+            elif resume is not None:
+                raise BuildControlError("No matching retirement plan for this resume")
+        elif resume is not None:
+            raise BuildControlError("Missing original control volume for retirement resume")
     control.prepare(minimum_free_bytes=MIN_FREE_CONTROL_BYTES)
     cache_project_id = _safe_project_id(layout)
     result = retire(control, layout, task_id, owner, resume=resume,
@@ -207,6 +222,8 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None):
         'control_helper_image': control.image,
         'receipt': 'docker-volume://' + control.volume + '/' + control.subpath('cache-retirement/result.json'),
     }
+    if current_engine() is not None:
+        receipt["engine_binding"] = current_engine().to_record()
     if removed_images:
         receipt['removed_worktree_images'] = removed_images
     return receipt
