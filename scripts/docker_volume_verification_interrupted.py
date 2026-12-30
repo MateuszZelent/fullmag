@@ -421,6 +421,20 @@ def _observed_engine(args):
     return identifier
 
 
+def _retained_pair(previous):
+    from docker_volume_dev import docker_text
+    pins = {service: previous.get(service + "_container") for service in ("backend", "frontend")}
+    require(all(isinstance(key, str) and re.fullmatch("[a-f0-9]{64}", key) for key in pins.values())
+            and len(set(pins.values())) == 2, "Two immutable retained service identities required")
+    # The compatibility inspect alone omits effective Podman volume subpaths.
+    rows = json.loads(docker_text("inspect", *pins.values()))
+    require(isinstance(rows, list) and len(rows) == 2 and all(isinstance(row, dict) for row in rows),
+            "Retained service observation is ambiguous")
+    actual = {row.get("Id"): row for row in rows}
+    require(set(actual) == set(pins.values()), "Retained service pair changed")
+    return {service: actual[key] for service, key in pins.items()}
+
+
 def observe(args, *, allowed_helper=None):
     import fullmag_storage as storage
     from docker_compose_identity import compose_project_identity
@@ -479,18 +493,14 @@ def observe(args, *, allowed_helper=None):
     environment = document["services"]["backend"]["environment"]
     validate_startup_intent(environment)
     image = inputs["image_id"]
-    actual = {}
-    for service in ("backend","frontend"):
-        identifier = previous[service+"_container"]
-        rows = json.loads(docker_capture("inspect",identifier).stdout)
-        require(len(rows)==1, "Retained service observation is ambiguous")
-        value=rows[0]
+    actual = _retained_pair(previous)
+    for service, value in actual.items():
+        identifier = previous[service + "_container"]
         validate_stopped(value,identifier,image,previous[service+"_started_at"],control.project,identity["worktree_id"])
         require(value.get("HostConfig",{}).get("RestartPolicy",{}).get("Name") == "no", "Automatic service restart remains enabled")
         from docker_volume_dev import _validate_retained_service
         image_config=json.loads(docker_capture("image","inspect",image).stdout)[0]["Config"]
         _validate_retained_service(document,value,service,image_config)
-        actual[service]=value
     require(receipt.get("container_id") == actual["backend"]["Id"][:12]
             and receipt.get("image_id") == image, "Verification backend/image differs from original development")
     consumers = _consumers(control,[value["Id"] for value in actual.values()],allowed_helper)

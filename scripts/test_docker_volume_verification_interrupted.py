@@ -205,6 +205,27 @@ class ReceiptTests(unittest.TestCase):
                 next(m for m in altered['HostConfig']['Mounts'] if m['Target']==target)[key]=value
                 with self.subTest(target=target,key=key),self.assertRaises(BuildControlError):validate(altered)
 
+    def test_recovery_joins_native_subpaths_by_full_id_before_service_validation(self):
+        from types import SimpleNamespace
+        import docker_volume_dev as dev
+        ids = ["a" * 64, "b" * 64]
+        pins = dict(backend_container=ids[0], frontend_container=ids[1])
+        rows = [dict(Id=key, Mounts=[dict(SubPath=subpath)]) for key, subpath in
+                zip(ids, ("private/backend", "private/frontend"))]
+        binding = SimpleNamespace(engine="podman")
+        with patch.object(dev, "current_engine", return_value=binding), \
+                patch.object(dev, "inspect_consumers", return_value=SimpleNamespace(documents=rows[::-1])) as inspect:
+            pair = recovery._retained_pair(pins)
+            inspect.assert_called_once_with(binding, tuple(ids))
+            self.assertEqual(pair["frontend"]["Mounts"][0]["SubPath"], "private/frontend")
+            self.assertEqual(pair["backend"]["Mounts"][0]["SubPath"], "private/backend")
+            for bad in ([rows[0]], [rows[1], rows[1]], [rows[1], dict(Id="c" * 64)]):
+                inspect.return_value.documents = bad
+                with self.assertRaises(BuildControlError):
+                    recovery._retained_pair(pins)
+            with self.assertRaises(BuildControlError):
+                recovery._retained_pair(dict(pins, frontend_container=ids[1][:12]))
+
     def test_rootless_helper_checks_effective_mounts_caps_and_image_on_both_interfaces(self):
         from types import SimpleNamespace
         from docker_compose_identity import source_labels
