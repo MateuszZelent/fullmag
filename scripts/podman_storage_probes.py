@@ -349,7 +349,9 @@ def paired():
     ctx = mp.get_context("fork")
     result = {"idle": [], "with_gc": []}
     attempts = completed = completed_overlap = 0
-    for index in range(30):
+    # Predefined extended sample after the 30-pair pilot approached the
+    # non-regression threshold. Always retain both samples in the report.
+    for index in range(120):
         for active in (bool(index % 2), not index % 2):
             if active:
                 link, child = ctx.Pipe()
