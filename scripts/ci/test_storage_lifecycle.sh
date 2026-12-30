@@ -20,7 +20,7 @@ PYTHONPATH=scripts python -B -m unittest -v test_backend_dev_inputs
 PYTHONPATH=scripts python -B -m unittest -v test_docker_storage_writers
 PYTHONPATH=scripts python -B -m unittest -v test_docker_toolchain_catalog
 PYTHONPATH=scripts python -B -m unittest -v test_docker_volume_verification_interrupted
-PYTHONPATH=scripts python -B -m unittest -v test_docker_nf_common_volume
+PYTHONPATH=scripts python -B -m unittest -v test_docker_nf_common_volume test_docker_boris_host_admission
 # The full GSG study uses operator-owned mesh inputs outside the git checkout.
 PYTHONPATH=scripts python -B -m unittest -v \
   test_docker_gsg_reference \
