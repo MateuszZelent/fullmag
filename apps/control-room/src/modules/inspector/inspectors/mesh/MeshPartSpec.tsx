@@ -28,6 +28,7 @@ import {
   asRecord,
   asString,
   buildSafeMutationContext,
+  meshPartAssignment,
 } from "./meshShared";
 
 export interface UnassignedRootDraft {
@@ -44,7 +45,11 @@ export function MeshUnassignedInspectorSpecPanel({
     const list = Array.isArray(rec?.mesh_parts) ? rec.mesh_parts : [];
     return list
       .map(asRecord)
-      .filter((p) => p && !asString(p.owner_object_id) && asString(p.role) !== "airbox")
+      .filter((p) => {
+        if (!p) return false;
+        const { air, ownerId, surface } = meshPartAssignment(p);
+        return !air && !ownerId && !surface;
+      })
       .map((p, idx) => ({
         elements: asNumber(p?.element_count) ?? 0,
         id: asString(p?.part_id) ?? asString(p?.id) ?? `orphan-${idx}`,

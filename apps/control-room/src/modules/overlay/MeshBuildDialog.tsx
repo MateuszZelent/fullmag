@@ -62,6 +62,8 @@ import {
   fdmGridPreflightState,
   fdmPhysicsBlockReason,
   femMeshAirboxBlockReason,
+  hasExplicitDomainMesh,
+  sceneObjectMeshPolicies,
   meshBuildDialogUnavailableMessage,
   resolveFdmCellSpacingFromShape,
   resolveMeshBuildDialogLane,
@@ -177,6 +179,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     objectId
       ? { override: objectPolicy.data?.config ?? null }
       : {
+          objects: explicitFemLane ? sceneObjectMeshPolicies(scene.data?.objects) : {},
           shared_domain: sharedPolicy.data?.config ?? null,
           universe: universePolicy.data?.config ?? null,
         },
@@ -261,7 +264,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     const previousSnapshot = asRecord(asRecord(latestBuild.data?.last_success)?.canonical_policy_snapshot);
     const previousPolicy = objectId
       ? previousSnapshot && { override: asRecord(previousSnapshot.objects)?.[objectId] ?? null }
-      : previousSnapshot && { shared_domain: previousSnapshot.shared_domain, universe: previousSnapshot.universe };
+      : previousSnapshot && { objects: previousSnapshot.objects ?? {}, shared_domain: previousSnapshot.shared_domain, universe: previousSnapshot.universe };
     return {
       requestId: state.request.requestId,
       sceneRevision,
@@ -298,7 +301,8 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     && stableSnapshotBefore.policyKey === requestedPolicyKey;
   const currentSnapshot = state.open ? stableSnapshotBefore : null;
 
-  const diffRows = diffMeshPolicies({
+  const importingMesh = explicitFemLane && hasExplicitDomainMesh(scene.data);
+  const diffRows = importingMesh ? [] : diffMeshPolicies({
     current: currentSnapshot?.policy,
     draft: currentSnapshot?.requestedPolicy,
     scope: objectId ? "object" : "shared-domain",
@@ -354,7 +358,12 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
       ]
     : [{ label: "Mesh lane", value: lane === "fdm" ? "FDM structured grid" : "unresolved" }];
   const regionReasonRows = buildRegionMeshBuildReasonRows(regionDiagnostics.data);
-  const newSummary = explicitFemLane
+  const newSummary = importingMesh
+    ? [
+        { label: "Source", value: "Domain mesh supplied by the script" },
+        { label: "Expected result", value: "Check the file and publish its cells and material markers" },
+      ]
+    : explicitFemLane
     ? [
         { label: "Requested target", value: targetLabel },
         {
@@ -470,6 +479,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
 
   const femGlobalHmaxLabel = useMemo(() => {
     if (!explicitFemLane) return null;
+    if (importingMesh) return "From file";
     const automaticMesh = extractSceneAutomaticMesh(scene.data);
     const rawHmax =
       (objectId
@@ -500,7 +510,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     if (numericHmax < 1e-3) return `${Number((numericHmax * 1e6).toFixed(2))} µm`;
     if (numericHmax < 1) return `${Number((numericHmax * 1e3).toFixed(2))} mm`;
     return `${Number(numericHmax.toFixed(3))} m`;
-  }, [explicitFemLane, objectId, objectPolicy.data?.config, scene.data, sharedPolicy.data?.config, universePolicy.data?.config]);
+  }, [explicitFemLane, importingMesh, objectId, objectPolicy.data?.config, scene.data, sharedPolicy.data?.config, universePolicy.data?.config]);
 
   function confirmBuild(): void {
     if (
@@ -589,6 +599,8 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
           <DialogDescription id="fm-mesh-build-dialog-description">
             {isFdmGridBuildRequest
               ? "Review the structured grid resolution and scene extents before materializing masks."
+              : importingMesh
+              ? "Build reads the supplied mesh. Local sizing rules apply only to meshes generated from geometry."
               : explicitFemLane
               ? "Review the mesh target and policy changes. Mesh Jobs tracks the build pipeline."
               : unavailableMessage}

@@ -26,12 +26,14 @@ import {
   useAnalyzeSessionTabs,
 } from "./analyzeSessionTabs";
 import { useSessionTabAddress } from "./useSessionTabAddress";
+import { pendingNavigationBlocked, sessionSwitchBlocked } from "./workspaceHistory";
 import { homeView, useHomeViewOpen } from "./homeView";
 import { workspaceViewGeneration } from "./localViewGeneration";
 import { instanceTabLabel, sessionTone } from "./instanceTabModel";
 import {
   instanceOrigin,
   instanceTabs,
+  isPeerInstancePort,
   useInstanceTabs,
   usePageLocation,
 } from "./instanceTabs";
@@ -60,7 +62,7 @@ function LocalWindowAction({
 }) {
   const workspaceFullscreen = useWorkspaceFullscreen();
   const location = usePageLocation();
-  if (activePort !== null && location !== null) {
+  if (activePort !== null && location !== null && isPeerInstancePort(activePort, location)) {
     // Older instances can refuse to be framed and still open in their own window.
     return (
       <a
@@ -181,9 +183,9 @@ export function InstanceTabStrip() {
     live: homeOpen || liveSessions.length === 0 || tabs.openPorts.length > 0,
   });
   const instances = new Map(
-    (discovery.data?.instances ?? []).map((instance) => [instance.port, instance]),
+    (discovery.data?.instances ?? []).filter((instance) => !instance.is_self).map((instance) => [instance.port, instance]),
   );
-  const discoveryKnown = discovery.data !== null;
+  const discoveryKnown = discovery.data !== null || discovery.status === "error";
 
   const awaitingSession =
     !homeOpen &&
@@ -210,6 +212,14 @@ export function InstanceTabStrip() {
   }, [value]);
 
   const selectTab = (next: string) => {
+    if (next !== value) {
+      if (next.startsWith(SESSION_TAB_PREFIX)) {
+        const mountedSessionId = analyzeTabs.activeTabId ? null : activeSessionId ?? activeLocalSession?.session_id;
+        if (sessionSwitchBlocked(kernel, mountedSessionId, next.slice(SESSION_TAB_PREFIX.length))) return;
+      }
+      if ((next.startsWith(REMOTE_TAB_PREFIX) || next.startsWith(ANALYZE_TAB_PREFIX)) &&
+          pendingNavigationBlocked(kernel)) return;
+    }
     const remoteId = next.startsWith(REMOTE_TAB_PREFIX) ? next.slice(REMOTE_TAB_PREFIX.length) : null;
     if (
       remoteId !== null &&
@@ -465,7 +475,9 @@ export function InstanceTabStrip() {
               aria-label="New Analyze Studio tab"
               className="fm-instance-tabs__new-analyze"
               data-new-analyze-tab="true"
-              onClick={() => analyzeSessionTabs.openNew({ mode: "empty-session" })}
+              onClick={() => {
+                if (!pendingNavigationBlocked(kernel)) analyzeSessionTabs.openNew({ mode: "empty-session" });
+              }}
               size="icon"
               title="New Analyze Studio tab"
               type="button"
@@ -515,7 +527,7 @@ export function InstanceTabStrip() {
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-          {remote.activeRemoteId === null ? (
+          {remote.activeRemoteId === null && (tabs.activePort === null || instances.has(tabs.activePort)) ? (
             <LocalWindowAction activePort={tabs.activePort} allowFullscreen={!homeOpen && previewId === null} />
           ) : null}
         </div>

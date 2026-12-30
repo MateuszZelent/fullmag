@@ -39,7 +39,8 @@ it("requires an explicit zero to keep an idle runner until the end of its alloca
     const open = host.querySelector<HTMLButtonElement>('[aria-label="Reserve a runner"]')!;
     await act(async () => open.click());
     const form = document.querySelector<HTMLFormElement>('[role="dialog"] form.fm-runner-form')!;
-    const check = form.querySelector<HTMLButtonElement>(".fm-runner-form__actions button[type=button]")!;
+    expect(runners.checkReadiness).toHaveBeenCalledExactlyOnceWith(17, "proxima", expect.any(AbortSignal));
+    expect(runners.reserve).not.toHaveBeenCalled();
     const reserve = form.querySelector<HTMLButtonElement>("button[type=submit]")!;
     const cpuInput = form.querySelector<HTMLInputElement>('[name="num-cpus"]')!;
     const ramInput = form.querySelector<HTMLInputElement>('[name="memory-gb"]')!;
@@ -60,7 +61,6 @@ it("requires an explicit zero to keep an idle runner until the end of its alloca
     expect(reserve.disabled).toBe(true);
     await edit(ramInput, "24");
 
-    await act(async () => check.click());
     expect(form.textContent).toContain("Available solvers");
     expect(form.textContent).toContain("MicroLab will launch this verified image.");
     expect(form.textContent).toContain(readiness.release);
@@ -105,7 +105,8 @@ it("requires an explicit zero to keep an idle runner until the end of its alloca
     await act(async () => open.click());
     const secondForm = document.querySelector<HTMLFormElement>('[role="dialog"] form.fm-runner-form')!;
     expect(secondForm.querySelector<HTMLInputElement>('[name="idle-seconds"]')?.value).toBe("0");
-    expect(secondForm.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+    expect(secondForm.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
+    expect(runners.checkReadiness).toHaveBeenCalledTimes(2);
     expect(runners.reserve).toHaveBeenCalledTimes(1);
   } finally {
     await act(async () => root.unmount());
@@ -141,7 +142,6 @@ it("blocks a ready reservation when MicroLab omits either image pin", async () =
     await act(async () => root.render(<MicroLabRunnerPanel accountId={21} catalog={catalog} runners={runners} />));
     await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Reserve a runner"]')!.click());
     const form = document.querySelector<HTMLFormElement>('[role="dialog"] form.fm-runner-form')!;
-    await act(async () => form.querySelector<HTMLButtonElement>(".fm-runner-form__actions button[type=button]")!.click());
     const reserve = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
     expect(reserve.disabled).toBe(true);
     expect(form.textContent).toContain("did not confirm the active Shared Engine release");
@@ -156,7 +156,7 @@ it("blocks a ready reservation when MicroLab omits either image pin", async () =
 });
 
 
-it("reserves a personal runner when the account has no projects", async () => {
+it("checks a personal runner automatically when the account has no projects", async () => {
   const catalog = { operation: "catalog" as const, enabled: true, workers: [],
     partitions: ["standard" as const], projects: [] };
   const readiness = { protocol: 2 as const, project_id: null, partition: "standard" as const,
@@ -177,13 +177,92 @@ it("reserves a personal runner when the account has no projects", async () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Reserve a runner"]')!.click());
     const form = document.querySelector<HTMLFormElement>('[role="dialog"] form.fm-runner-form')!;
     expect(form.textContent).toContain("No PCSS project");
-    await act(async () => form.querySelector<HTMLButtonElement>(".fm-runner-form__actions button[type=button]")!.click());
-    expect(runners.checkReadiness).toHaveBeenCalledWith(null, "standard", expect.any(AbortSignal));
+    expect(runners.checkReadiness).toHaveBeenCalledExactlyOnceWith(null, "standard", expect.any(AbortSignal));
+    expect(runners.reserve).not.toHaveBeenCalled();
     await act(async () => form.querySelector<HTMLButtonElement>("button[type=submit]")!.click());
     expect(runners.reserve).toHaveBeenCalledWith(expect.objectContaining({ project_id: null,
       expected_release: readiness.release, expected_sif_sha256: readiness.sif_sha256 }));
   } finally {
     await act(async () => root.unmount());
     host.remove();
+  }
+});
+
+
+it("rechecks a changed partition, ignores an aborted response and retries unavailable capacity", async () => {
+  const catalog = {
+    operation: "catalog" as const, enabled: true, workers: [], partitions: ["standard" as const, "proxima" as const],
+    projects: [{ id: 17, name: "Thin films" }],
+  };
+  type Readiness = NonNullable<UseMicroLabRunnersResult["readiness"]>;
+  type Probe = { signal: AbortSignal; resolve: (value: Readiness) => void; partition: Readiness["partition"] };
+  const requests: Probe[] = [];
+  const runners = {
+    items: [], hasOlderRunners: false, details: {}, logs: {}, pendingReservation: null, readiness: null,
+    loading: false, submitting: false, updatedAtMs: null, error: null,
+    loadOlderRunners: vi.fn(), refresh: vi.fn(), loadDetail: vi.fn(), loadLog: vi.fn(),
+    checkReadiness: vi.fn((_project: number | null, partition: Readiness["partition"], signal?: AbortSignal) =>
+      new Promise<Readiness>(resolve => requests.push({ signal: signal!, resolve, partition })),
+    ),
+    reserve: vi.fn(async () => null), retryPendingReservation: vi.fn(), control: vi.fn(),
+  } satisfies UseMicroLabRunnersResult;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.useFakeTimers();
+  const result = (partition: Readiness["partition"], allowed: boolean): Readiness => ({
+    protocol: 2, project_id: 17, partition, can_reserve: allowed, existing_runner_id: null,
+    reasons: allowed ? [] : ["RUNNER_WORKER_OR_STORAGE_UNAVAILABLE"], lanes: allowed ? ["fdm:double"] : [],
+    release: allowed ? "5024469635cc-23e0d22e34717700d49f" : null,
+    sif_sha256: allowed ? "cd8cda6cdcec029d071a920cfb0a3dc2dc2f82b436e251a7308f20ce9208c168" : null,
+  });
+  const render = (readiness: Readiness | null) => root.render(
+    <MicroLabRunnerPanel accountId={22} catalog={catalog} runners={{ ...runners, readiness }} />,
+  );
+  try {
+    await act(async () => render(null));
+    expect(requests).toHaveLength(0);
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Reserve a runner"]')!.click());
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    const reserve = dialog.querySelector<HTMLButtonElement>("button[type=submit]")!;
+    expect(requests.map(r => r.partition)).toEqual(["standard"]);
+    expect(reserve.disabled).toBe(true);
+    const gpu = Array.from(dialog.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+      .find(button => button.textContent?.includes("H100"))!;
+    await act(async () => gpu.click());
+    expect(requests.map(r => r.partition)).toEqual(["standard", "proxima"]);
+    expect(requests[0]!.signal.aborted).toBe(true);
+    await act(async () => requests[0]!.resolve(result("standard", true)));
+    expect(reserve.disabled).toBe(true);
+    const unavailable = result("proxima", false);
+    await act(async () => {
+      render(unavailable);
+      requests[1]!.resolve(unavailable);
+    });
+    expect(reserve.disabled).toBe(true);
+    expect(dialog.textContent).toContain("Retrying automatically");
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(requests.map(r => r.partition)).toEqual(["standard", "proxima", "proxima"]);
+    const ready = result("proxima", true);
+    await act(async () => {
+      render(ready);
+      requests[2]!.resolve(ready);
+    });
+    expect(reserve.disabled).toBe(false);
+    expect(dialog.textContent).toContain("Ready to reserve");
+    expect(runners.reserve).not.toHaveBeenCalled();
+    const close = dialog.querySelector<HTMLButtonElement>('[aria-label="Close reservation"]')!;
+    await act(async () => close.click());
+    expect(requests[2]!.signal.aborted).toBe(true);
+    await act(async () => vi.advanceTimersByTimeAsync(120_000));
+    expect(requests).toHaveLength(3);
+  } finally {
+    await act(async () => root.unmount());
+    expect(requests.at(-1)?.signal.aborted).toBe(true);
+    vi.useRealTimers();
+    host.remove();
+    window.localStorage.removeItem("fullmag.microlab.runner.v1.22");
+    vi.unstubAllGlobals();
   }
 });

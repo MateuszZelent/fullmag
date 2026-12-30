@@ -19,6 +19,12 @@ Instrukcje dotyczą wszystkich agentów pracujących w tym repozytorium (w szcze
 - Nie usuwaj współdzielonych cache ani worktree bez sprawdzenia aktywnych użytkowników, procesów i mountów. Przed kasowaniem Cargo target uzyskaj aktualne potwierdzenie od każdego korzystającego agenta. Nigdy nie usuwaj worktree `target/`, gdy kontener bind-mountuje ten checkout.
 - Nie zmieniaj tych instrukcji automatycznie po każdym błędzie. Dodawaj trwałe reguły na zlecenie użytkownika albo przy zmianie kontraktu w zakresie zadania; usuwaj duplikaty zamiast dopisywać kolejne ogólne zakazy.
 
+### Konsultacje Codexa z Google Antigravity
+
+- Codex korzysta z `agy-consult` wyłącznie na wyraźną prośbę użytkownika o konsultację z agy lub Google Antigravity. Trudność problemu, samo zlecenie audytu i wcześniejsza zgoda nie wystarczają. Nie wysyłaj kolejnych pytań z własnej inicjatywy. Na prośbę o kontynuację wznów tę samą sesję.
+- Korzystaj wyłącznie z limitu w ramach subskrypcji. Zakazane są wszelkie kredyty, dopłaty, płatne dodatki i rozliczenia za użycie API. Jeśli nie możesz potwierdzić dostępności limitu lub limit się wyczerpał, zakończ konsultację i kontynuuj lokalnie.
+- W zleconej recenzji kodu uruchom agy w tym samym checkoutcie lub worktree, w którym pracuje wątek Codexa. Udostępnij do odczytu dokładnie katalogi tego zadania. Jeśli wątek pracuje w podfolderach, zachowaj ich zakres także przy wznowieniu. Antigravity samodzielnie wyszukuje i czyta potrzebne, niepoufne pliki źródłowe. Nie przekazuj sekretów, danych osobowych, raportów, wyników ani historii rozmowy z Codexem. Przestrzegaj zasad OpenAI i Google Antigravity oraz uprawnień hosta. Zweryfikuj odpowiedź w źródłach lub testach.
+
 ## Obowiązkowy cykl pracy w worktree (Antigravity + Codex)
 
 - **1 wątek = 1 izolowane środowisko**: każdy wątek implementacyjny w Antigravity lub Codex pracuje wyłącznie we własnym worktree `<project-root>/worktrees/<task-id>` na własnej gałęzi (`codex/<task-id>` lub `antigravity/<task-id>`), z własną grupą Docker Compose (`fullmag-worktree-<worktree_id>`) i własnym portem loopback. Główny checkout `<project-root>/fullmag` służy jako referencyjny `master` — **nie mieszaj w nim zmian między równoległymi wątkami**; jeżeli główny checkout jest dirty z innej sesji, nie ruszaj go, utwórz worktree bezpośrednio z `origin/master`, a po merge zsynchronizuj tylko `git fetch origin master`.

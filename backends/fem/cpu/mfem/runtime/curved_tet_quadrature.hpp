@@ -117,8 +117,15 @@ inline void CurvedTetDiffusionIntegrator::AssembleElementMatrix(
     if (converged(curved_tet_rule<6>()) || converged(curved_tet_rule<8>()) ||
         converged(curved_tet_rule<12>()) || converged(curved_tet_rule<16>()) ||
         converged(curved_tet_rule<24>())) return;
+
+    // In a valid but strongly curved cell the inverse Jacobian can vary
+    // rapidly near a corner. Only these cells pay for the larger rules.
+    if (converged(curved_tet_rule<32>()) || converged(curved_tet_rule<40>()) ||
+        converged(curved_tet_rule<48>())) return;
     throw std::runtime_error("Diffusion quadrature did not converge at curved element " +
-                             std::to_string(transformation.ElementNo));
+                             std::to_string(transformation.ElementNo) +
+                             " (40 to 48 Gauss points per axis, relative tolerance 1e-8). "
+                             "Check local element quality and curvature.");
 }
 
 } // namespace fullmag::fem

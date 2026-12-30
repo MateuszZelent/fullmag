@@ -2,40 +2,29 @@
 
 import { useSyncExternalStore } from "react";
 
-import { startScreenStore } from "../model/startScreenState";
+import { HOME_PAGES } from "@/kernel/layout/homePages";
+import { homeView } from "@/kernel/layout/homeView";
 
-export type SettingsPage =
-  | "appearance" | "author" | "microlab"
-  | "compute" | "resources" | "profiles" | "limits" | "locations"
-  | "telemetry" | "updates" | "diagnostics" | "license";
+export type { AboutPage, SettingsPage } from "@/kernel/layout/homePages";
 
-export type AboutPage =
-  | "overview" | "engines" | "pipeline" | "physics"
-  | "authors" | "citation" | "toolchain" | "license";
-
-// The kernel owns the /home section. This private selection also lets shortcuts in the
-// shell choose a panel before that section mounts, without another URL router.
-function panelSelection<T extends string>(section: "settings" | "about", initial: T) {
-  let selected = initial;
-  const listeners = new Set<() => void>();
-  const subscribe = (listener: () => void) => {
-    listeners.add(listener);
-    return () => { listeners.delete(listener); };
+function panelSelection<T extends string>(section: keyof typeof HOME_PAGES, pages: readonly [T, ...T[]]) {
+  const currentPage = (): T => {
+    const snapshot = homeView.getSnapshot();
+    if (snapshot.section !== section) return pages[0];
+    return pages.find((page) => page === snapshot.page) ?? pages[0];
   };
   return {
     open(page: T) {
-      selected = page;
-      startScreenStore.setSection(section);
-      for (const listener of listeners) listener();
+      homeView.setSection(section, page);
     },
     usePage() {
-      return useSyncExternalStore(subscribe, () => selected, () => initial);
+      return useSyncExternalStore(homeView.subscribe, currentPage, () => pages[0]);
     },
   };
 }
 
-const settings = panelSelection<SettingsPage>("settings", "appearance");
-const about = panelSelection<AboutPage>("about", "overview");
+const settings = panelSelection("settings", HOME_PAGES.settings);
+const about = panelSelection("about", HOME_PAGES.about);
 
 export const openSettingsPage = settings.open;
 export const openAboutPage = about.open;

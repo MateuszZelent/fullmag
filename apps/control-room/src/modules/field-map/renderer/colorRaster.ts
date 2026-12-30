@@ -1,6 +1,6 @@
 import { isRenderablePlanarOccupancy } from "../model/planarOccupancy";
 import { directionHslSrgb } from "@/shared/visualization/directionColor";
-import { scalarColorSrgb } from "@/shared/visualization/scalarColorPalette";
+import { prepareScalarColorSrgb } from "@/shared/visualization/scalarColorPalette";
 
 export interface ColorRange {
   max: number;
@@ -34,12 +34,13 @@ export function colorizeScalarRaster(
   }
   const pixels = new Uint8ClampedArray(values.length * 4);
   const span = range.max - range.min;
+  const sample = prepareScalarColorSrgb(options.colormap);
   for (let index = 0; index < values.length; index += 1) {
     const offset = index * 4;
     const value = values[index] ?? Number.NaN;
     if (!isRenderablePlanarOccupancy(mask?.[index]) || !Number.isFinite(value)) continue;
     const t = span === 0 ? 0.5 : Math.max(0, Math.min(1, (value - range.min) / span));
-    const [red, green, blue] = scalarColorSrgb(t, options.colormap);
+    const [red, green, blue] = sample(t);
     pixels[offset] = Math.round(255 * red);
     pixels[offset + 1] = Math.round(255 * green);
     pixels[offset + 2] = Math.round(255 * blue);

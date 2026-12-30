@@ -477,6 +477,8 @@ pub(crate) struct AppState {
     pub quantity_data_plane: Arc<crate::quantity_data_plane::QuantityDataPlaneStore>,
     /// Supervised Magnetic Textures batch/spectroscopy job runner, SHA-256 result cache, and PPTX report store.
     pub texture_jobs: Arc<crate::analysis::texture_jobs::TextureJobSupervisor>,
+    /// One cancellable CPU analysis worker per API, independent of any live session.
+    pub fdm_bloch_jobs: Arc<crate::analysis::fdm_bloch::FdmBlochJobs>,
     /// Concurrent live session registry keyed by `session_id`.
     /// Only locked synchronously to clone an `Arc<LiveSessionContext>` or insert/remove; never held across `.await`.
     pub live_sessions: Arc<std::sync::RwLock<HashMap<String, Arc<LiveSessionContext>>>>,

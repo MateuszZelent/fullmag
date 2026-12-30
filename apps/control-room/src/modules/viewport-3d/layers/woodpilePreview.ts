@@ -66,21 +66,29 @@ export function rimPreview(radius: number, thickness: number) {
   return { points: Float32Array.from(values), index: Uint16Array.from(indices) };
 }
 
+/** Straight sides need intermediate vertices in the CAD Points view. */
+export function shaftPreviewSegments(length: number, minorRadius: number): number {
+  return Math.max(2, Math.min(32, Math.ceil(length / minorRadius)));
+}
+
 /** Outer envelope only. Shared-domain cut faces come from the published topology. */
 export function buildWoodpileEnvelope(p: WoodpileParams): BufferGeometry {
   const rods = woodpileRods(p);
   const segments = rods.length > 128 ? 12 : 32;
   const steps = segments / 4;
   const straight = p.length / 2 - p.radius;
+  const shaftSteps = rods.length > 128 ? 4 : shaftPreviewSegments(2 * straight, Math.min(p.radius, p.half_height));
+  const lastRing = 2 * steps + shaftSteps;
   const vertices: number[] = [];
   const normals: number[] = [];
   const indices: number[] = [];
   for (const { layer, center: [x, y, z] } of rods) {
     const start = vertices.length / 3;
-    for (let ring = 0; ring <= 2 * steps + 1; ring++) {
-      const side = ring <= steps ? -1 : 1;
-      const angle = ((ring > steps ? ring - 1 : ring) / steps - 1) * Math.PI / 2;
-      const longitudinal = side * straight + p.radius * Math.sin(angle);
+    for (let ring = 0; ring <= lastRing; ring++) {
+      // Hold the cap angle at zero along the shaft, then resume the cap arc.
+      const shaftRing = Math.max(0, Math.min(shaftSteps, ring - steps));
+      const angle = (ring - steps - shaftRing) * Math.PI / (2 * steps);
+      const longitudinal = straight * (2 * shaftRing / shaftSteps - 1) + p.radius * Math.sin(angle);
       for (let j = 0; j < segments; j++) {
         const theta = 2 * Math.PI * j / segments;
         const lateral = Math.cos(theta) * Math.cos(angle);
@@ -96,7 +104,7 @@ export function buildWoodpileEnvelope(p: WoodpileParams): BufferGeometry {
         const a = start + (ring - 1) * segments + j;
         const b = start + (ring - 1) * segments + (j + 1) % segments;
         if (ring > 1) indices.push(a, b, a + segments);
-        if (ring <= steps * 2) indices.push(b, b + segments, a + segments);
+        if (ring < lastRing) indices.push(b, b + segments, a + segments);
       }
     }
   }

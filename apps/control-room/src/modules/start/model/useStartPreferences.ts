@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useKernel } from "@/kernel/KernelContext";
 import { sharedResourceRuntimeStore } from "@/kernel/resources/ResourceRuntimeStore";
 import { resourceRuntimeKeyForClientScope } from "@/kernel/resources/resourceClientScope";
+import { nextWorkspaceRevision, notifyWorkspacePeers, settingResourceKey } from "@/kernel/resources/workspaceSync";
 import { useResource } from "@/kernel/resources/useResource";
 
 import {
@@ -17,7 +18,7 @@ import {
   type SettingAnswer,
   type UpdateNotice,
 } from "./startPreferences";
-import { isRouteMissing, nextWorkspaceRevision } from "./useWorkspaceItems";
+import { isRouteMissing } from "./useWorkspaceItems";
 
 export interface StartPreferencesController {
   readonly state: PreferencesState;
@@ -27,7 +28,6 @@ export interface StartPreferencesController {
   readonly saving: boolean;
 }
 
-const settingResourceKey = (key: string) => `workspace-setting:${key}`;
 const unavailable = "This backend does not store settings yet.";
 
 function useSetting(key: string) {
@@ -97,6 +97,7 @@ export function useStartPreferences(): StartPreferencesController {
           revision,
         );
         resources.invalidate(key, revision);
+        notifyWorkspacePeers(api, "telemetry");
         return null;
       } catch {
         return request.signal.aborted ? null : "Could not save this choice. Try again.";

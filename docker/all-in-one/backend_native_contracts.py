@@ -27,7 +27,9 @@ FEM_K0_MODAL_GPU_ADAPTER_SCALE = "fem-k0-modal-gpu-adapter-scale"
 FEM_CUDA_OERSTED_VECTOR_POTENTIAL = "fem-cuda-oersted-vector-potential"
 FEM_CUDSS_POISSON_BUDGET = "fem-cudss-poisson-budget"
 FDM_DISTRIBUTED_DEMAG_FFT = "fdm-distributed-demag-fft"
+CPU_MPI = "cpu-mpi"
 CONTRACT_TARGETS = {
+    CPU_MPI: "cpu_mpi_dev_contract",
     FDM_DISTRIBUTED_DEMAG_FFT: "fdm_distributed_demag_fft_runtime",
     FEM_CUDSS_POISSON_BUDGET: "fem_cudss_poisson_budget_contract",
     FEM_CUDA_OERSTED_VECTOR_POTENTIAL: "fem_oersted_vector_potential_contract",
@@ -269,6 +271,39 @@ def _require_soname_matches(library: Path, root: Path, digest: str) -> None:
         raise NativeContractError("native SONAME library is missing or escapes its root") from error
     if _hash_regular_file(resolved) != digest:
         raise NativeContractError("native SONAME library differs from the attested library")
+
+
+def _cpu_mpi_fem_inputs(native_root: Path, snapshot: str) -> dict[str, str]:
+    cpu_root = native_root / "cpu-mpi"
+    _require_directory(cpu_root, "CPU MPI FEM build root")
+    _require_cmake_snapshot(cpu_root, snapshot, FEM_DEMAG_POISSON)
+    return {
+        "runtime_binary_sha256": _hash_regular_file(cpu_root / "cpu_mpi_runtime_contract"),
+        "exchange_binary_sha256": _hash_regular_file(cpu_root / "backends/fem/fem_mpi_exchange_contract"),
+    }
+
+
+def _valid_cpu_mpi_fem_inputs(value: Any) -> bool:
+    return (isinstance(value, Mapping) and _valid_sha256(value.get("runtime_binary_sha256"))
+            and _valid_sha256(value.get("exchange_binary_sha256")))
+
+
+def _cpu_mpi_fdm_inputs(native_root: Path, snapshot: str) -> dict[str, str]:
+    if not native_root.is_absolute():
+        raise NativeContractError("CPU MPI FDM build root must be absolute")
+    _require_directory(native_root, "CPU MPI FDM build root")
+    _require_cmake_snapshot(native_root, snapshot, FDM_DISTRIBUTED_DEMAG_FFT)
+    binary = native_root / "backends/fdm/fdm_mpi_exchange_contract"
+    reject_binary = native_root / "backends/fdm/fdm_mpi_elastic_halo_reject"
+    return {"test_binary_sha256": _hash_regular_file(binary),
+            "reject_binary_sha256": _hash_regular_file(reject_binary),
+            "library_sha256": _build_library_sha256(native_root, FDM_DISTRIBUTED_DEMAG_FFT)}
+
+
+def _valid_cpu_mpi_fdm_inputs(value: Any) -> bool:
+    return (isinstance(value, Mapping) and _valid_sha256(value.get("test_binary_sha256"))
+            and _valid_sha256(value.get("reject_binary_sha256"))
+            and _valid_sha256(value.get("library_sha256")))
 
 
 def _require_cmake_snapshot(native_root: Path, snapshot: str, contract_id: str) -> None:
@@ -560,6 +595,10 @@ def prepare_contracts(
         _require_cmake_snapshot(native_root, source_snapshot_sha256, contract_id)
         contract["library_sha256"] = _build_library_sha256(native_root, contract_id)
         contract["test_binary_sha256"] = _hash_regular_file(native_root / _test_binary_path(contract_id))
+        if contract_id == CPU_MPI:
+            contract["cpu_mpi_fem"] = _cpu_mpi_fem_inputs(native_root, source_snapshot_sha256)
+            contract["cpu_mpi_fdm"] = _cpu_mpi_fdm_inputs(
+                Path(environment["FULLMAG_FDM_NATIVE_BUILD_ROOT"]), source_snapshot_sha256)
         contract["state"] = "compiled"
         report["state"] = "compiled"
     except Exception as error:
@@ -608,11 +647,14 @@ def _preparation_matches(report: Any, snapshot: str, contract_id: str = FEM_DEMA
         and _command_succeeded(contract.get("compile"), kind="compile", contract_id=contract_id)
         and _valid_sha256(contract.get("library_sha256"))
         and _valid_sha256(contract.get("test_binary_sha256"))
+        and (contract_id != CPU_MPI or (
+            _valid_cpu_mpi_fem_inputs(contract.get("cpu_mpi_fem")) and
+            _valid_cpu_mpi_fdm_inputs(contract.get("cpu_mpi_fdm"))))
     )
 
 
 def _read_preparation(root: Path, native_root: Path, snapshot: str, jobs: int,
-                      contract_id: str = FEM_DEMAG_POISSON) -> dict[str, Any]:
+                      contract_id: str = FEM_DEMAG_POISSON, fdm_root: Path | None = None) -> dict[str, Any]:
     """Reject missing, ambiguous, stale or changed pre-copy compilation evidence."""
     root = root.absolute()
     for path in reversed((root, *root.parents)):
@@ -643,6 +685,11 @@ def _read_preparation(root: Path, native_root: Path, snapshot: str, jobs: int,
         or _hash_regular_file(native_root / _test_binary_path(contract_id)) != contract["test_binary_sha256"]
     ):
         raise NativeContractError("native preparation inputs, command or log changed")
+    if contract_id == CPU_MPI:
+        if _cpu_mpi_fem_inputs(native_root, snapshot) != contract["cpu_mpi_fem"]:
+            raise NativeContractError("CPU MPI FEM inputs changed after preparation")
+        if fdm_root is None or _cpu_mpi_fdm_inputs(fdm_root, snapshot) != contract["cpu_mpi_fdm"]:
+            raise NativeContractError("CPU MPI FDM inputs changed after preparation")
     return report
 
 
@@ -839,7 +886,10 @@ def run_contracts(
             )
         else:
             try:
-                prepared = _read_preparation(Path(preparation_root), native_root, source_snapshot_sha256, jobs, contract_id)
+                fdm_root = (Path(command_environment["FULLMAG_FDM_NATIVE_BUILD_ROOT"])
+                            if contract_id == CPU_MPI else None)
+                prepared = _read_preparation(Path(preparation_root), native_root, source_snapshot_sha256,
+                                             jobs, contract_id, fdm_root)
             except Exception as error:
                 raise NativeContractError(f"native contract preparation rejected: {error}") from error
             report["preparation"] = prepared
@@ -868,6 +918,16 @@ def run_contracts(
                 or build_library_hash != prepared_contract["library_sha256"]
             ):
                 raise NativeContractError("prepared binary or library changed before test execution")
+        if contract_id == CPU_MPI:
+            fem_inputs = _cpu_mpi_fem_inputs(native_root, source_snapshot_sha256)
+            contract["cpu_mpi_fem"] = fem_inputs
+            fdm_root = Path(command_environment["FULLMAG_FDM_NATIVE_BUILD_ROOT"])
+            fdm_inputs = _cpu_mpi_fdm_inputs(fdm_root, source_snapshot_sha256)
+            fdm_package = _package_library_sha256(package, FDM_DISTRIBUTED_DEMAG_FFT)
+            _require_soname_matches(package / package_library_path(FDM_DISTRIBUTED_DEMAG_FFT), package, fdm_package)
+            if fdm_inputs["library_sha256"] != fdm_package:
+                raise NativeContractError("CPU MPI built FDM library differs from packaged FDM")
+            contract["cpu_mpi_fdm"] = {**fdm_inputs, "package_library_sha256": fdm_package}
         test_start = log_file.tell()
         contract["test"] = _run_command(
             test_argv,
@@ -885,6 +945,13 @@ def run_contracts(
         if package_library_hash_after != package_library_hash:
             raise NativeContractError(f"packaged {_backend(contract_id).upper()} library changed while the native contract was executing")
         _require_soname_matches(package / package_library_path(contract_id), package, package_library_hash_after)
+        if contract_id == CPU_MPI:
+            if _cpu_mpi_fem_inputs(native_root, source_snapshot_sha256) != fem_inputs:
+                raise NativeContractError("CPU MPI FEM inputs changed during execution")
+            if (_cpu_mpi_fdm_inputs(fdm_root, source_snapshot_sha256) != fdm_inputs or
+                    _package_library_sha256(package, FDM_DISTRIBUTED_DEMAG_FFT) != fdm_package):
+                raise NativeContractError("CPU MPI FDM inputs changed during execution")
+            _require_soname_matches(package / package_library_path(FDM_DISTRIBUTED_DEMAG_FFT), package, fdm_package)
         if contract["test"]["state"] != "succeeded":
             reason = contract["test"].get("reason", "test_failed")
             raise NativeContractError(f"native contract test failed: {reason}")
@@ -934,6 +1001,7 @@ def receipt_satisfies(
     source_snapshot_sha256: str,
     package_root: Path | None = None,
     package_library_sha256: str | None = None,
+    package_fdm_library_sha256: str | None = None,
 ) -> bool:
     """Check an attestation, optionally against a restored package directory.
 
@@ -980,6 +1048,25 @@ def receipt_satisfies(
             or not _command_succeeded(contract.get("test"), kind="test", contract_id=contract_id)
         ):
             return False
+        if contract_id == CPU_MPI:
+            if not _valid_cpu_mpi_fem_inputs(contract.get("cpu_mpi_fem")):
+                return False
+            fdm = contract.get("cpu_mpi_fdm")
+            if (not _valid_cpu_mpi_fdm_inputs(fdm) or
+                    fdm.get("package_library_sha256") != fdm.get("library_sha256")):
+                return False
+            if package_root is None:
+                if package_fdm_library_sha256 != fdm["library_sha256"]:
+                    return False
+            else:
+                try:
+                    actual_fdm = _package_library_sha256(Path(package_root), FDM_DISTRIBUTED_DEMAG_FFT)
+                    _require_soname_matches(Path(package_root) / package_library_path(FDM_DISTRIBUTED_DEMAG_FFT),
+                                            Path(package_root), actual_fdm)
+                except (OSError, NativeContractError):
+                    return False
+                if actual_fdm != fdm["library_sha256"]:
+                    return False
         compile_argv = contract["compile"]["argv"]
         test_argv = contract["test"]["argv"]
         if Path(test_argv[0]) != Path(compile_argv[2]) / _test_binary_path(contract_id):
@@ -1020,6 +1107,11 @@ def receipt_satisfies(
                 prepared_contract["compile"] != contract["compile"]
                 or prepared_contract["library_sha256"] != build_library["sha256"]
                 or prepared_contract["test_binary_sha256"] != binary["sha256_before"]
+                or (contract_id == CPU_MPI and prepared_contract.get("cpu_mpi_fem") != contract.get("cpu_mpi_fem"))
+                or (contract_id == CPU_MPI and prepared_contract.get("cpu_mpi_fdm") != {
+                    "test_binary_sha256": contract["cpu_mpi_fdm"]["test_binary_sha256"],
+                    "reject_binary_sha256": contract["cpu_mpi_fdm"]["reject_binary_sha256"],
+                    "library_sha256": contract["cpu_mpi_fdm"]["library_sha256"]})
             ):
                 return False
 

@@ -1,0 +1,194 @@
+{
+  "document": {
+    "path": "docs/physics/0411-fem-cpu-mpi-tet4-exchange.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented",
+      "qualification": "internal unverified"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "The internal MPI operator uses CPU MFEM and hypre."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "FDM uses a separate cell-centred operator."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "FDM GPU uses a separate realization."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-fem-cpu-mpi-exchange-energy",
+      "symbols": [
+        "A",
+        "m",
+        "E"
+      ],
+      "sources": [
+        "exchange"
+      ]
+    },
+    {
+      "id": "eq-fem-cpu-mpi-exchange-stiffness",
+      "symbols": [
+        "K",
+        "A",
+        "phi",
+        "domain",
+        "volume",
+        "i",
+        "j"
+      ],
+      "sources": [
+        "exchange"
+      ]
+    },
+    {
+      "id": "eq-fem-cpu-mpi-exchange-field",
+      "symbols": [
+        "eta",
+        "K",
+        "mu",
+        "H",
+        "w",
+        "Ms",
+        "phi"
+      ],
+      "sources": [
+        "exchange"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "A",
+      "latex": "A_{\\mathrm{ex}}",
+      "meaning": "Exchange stiffness",
+      "si_unit": "\\mathrm{J\\,m^{-1}}"
+    },
+    {
+      "id": "Ms",
+      "latex": "M_s",
+      "meaning": "Saturation magnetization",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "mu",
+      "latex": "\\mu_0",
+      "meaning": "Vacuum permeability",
+      "si_unit": "\\mathrm{N\\,A^{-2}}"
+    },
+    {
+      "id": "m",
+      "latex": "\\mathbf{m}",
+      "meaning": "Reduced magnetization",
+      "si_unit": "1"
+    },
+    {
+      "id": "eta",
+      "latex": "\\boldsymbol{\\eta}",
+      "meaning": "Variation of reduced magnetization",
+      "si_unit": "1"
+    },
+    {
+      "id": "phi",
+      "latex": "\\phi_i",
+      "meaning": "P1 nodal basis function",
+      "si_unit": "1"
+    },
+    {
+      "id": "K",
+      "latex": "K_A",
+      "meaning": "Exchange stiffness matrix",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "w",
+      "latex": "w_i",
+      "meaning": "Lumped magnetic weight",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "H",
+      "latex": "H_{\\mathrm{ex},i}",
+      "meaning": "Nodal exchange field",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "E",
+      "latex": "E_{\\mathrm{ex}}",
+      "meaning": "Exchange energy",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "domain",
+      "latex": "\\Omega_m",
+      "meaning": "Magnetic integration domain",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "volume",
+      "latex": "dV",
+      "meaning": "Volume measure",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "i",
+      "latex": "i",
+      "meaning": "Global nodal index",
+      "si_unit": "1"
+    },
+    {
+      "id": "j",
+      "latex": "j",
+      "meaning": "Global nodal index",
+      "si_unit": "1"
+    }
+  ],
+  "sources": [
+    {
+      "id": "mesh",
+      "path": "backends/fem/cpu/mfem/distributed/mesh.cpp",
+      "symbol": "build_parallel_spaces",
+      "responsibility": "Validate and partition Tet4 input."
+    },
+    {
+      "id": "exchange",
+      "path": "backends/fem/cpu/mfem/distributed/exchange.cpp",
+      "symbol": "apply",
+      "responsibility": "Apply the assembled exchange field and reduce energy."
+    },
+    {
+      "id": "test",
+      "path": "backends/fem/tests/mpi_exchange.cpp",
+      "symbol": "main",
+      "responsibility": "Exercise MPI comparisons."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "StudyBuilder.exchange.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "\\mathrm{1}",
+        "validation": "Boolean conversion",
+        "meaning": "Enable exchange",
+        "backend_support": "Shared physics",
+        "problem_ir": "energy_terms[kind=exchange]"
+      }
+    ]
+  }
+}

@@ -6415,6 +6415,7 @@ async fn serve_api() {
         feature_flags,
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
         texture_jobs: Arc::new(crate::analysis::texture_jobs::TextureJobSupervisor::new()),
+        fdm_bloch_jobs: Default::default(),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
@@ -11843,6 +11844,9 @@ pub(crate) fn scene_mesh_signature(scene: &SceneDocument) -> Value {
     });
     if let Some(reference) = scene.study.fem_domain_mesh.as_ref() {
         signature["fem_domain_mesh"] = json!(reference);
+    }
+    if let Some(source) = live_geometry_mesh_build::explicit_domain_source(scene) {
+        signature["shared_domain_mesh_source"] = json!(source);
     }
     if let Some(order) = scene.study.fem_geometry_order {
         signature["fem_geometry_order"] = json!(order);

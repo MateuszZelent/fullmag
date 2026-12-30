@@ -94,8 +94,8 @@ class StartScreenStore {
 
   setSection(section: StartSection): void {
     if (section === "microlab" && !microLabModule.getSnapshot()) return;
-    if (this.snapshot.section === section && homeView.getSection() === section) return;
-    homeView.setSection(section);
+    // Rail, menu and keyboard commands target the section root even on a nested page.
+    homeView.setSection(section, null);
     if (this.snapshot.section !== section) {
       this.publish({ ...this.snapshot, section });
     }

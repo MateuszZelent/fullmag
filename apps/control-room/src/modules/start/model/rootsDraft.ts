@@ -93,3 +93,40 @@ export function describeScan(report: {
 }): string {
   return `Scanned ${report.scanned.toLocaleString("en-US")}: ${report.added} added, ${report.updated} updated, ${report.missing} missing, ${report.skipped} skipped.`;
 }
+
+/** Replay only local edits on top of the latest server list. Conflicting
+ * paths keep the draft for review and always require an explicit save. */
+export function mergeRoots(
+  base: readonly ApiWorkspaceRoot[],
+  local: readonly ApiWorkspaceRoot[],
+  remote: readonly ApiWorkspaceRoot[],
+) {
+  const index = (list: readonly ApiWorkspaceRoot[]) =>
+    new Map(list.map(root => [rootIdentity(root.path), root]));
+  const before = index(base);
+  const mine = index(local);
+  const latest = index(remote);
+  const roots: ApiWorkspaceRoot[] = [];
+  const conflicts: string[] = [];
+  const changes: string[] = [];
+  const equal = (a?: ApiWorkspaceRoot, b?: ApiWorkspaceRoot) =>
+    a && b ? sameRoots([a], [b]) : a === b;
+  for (const id of new Set([...latest.keys(), ...mine.keys(), ...before.keys()])) {
+    const original = before.get(id);
+    const draft = mine.get(id);
+    const saved = latest.get(id);
+    const edited = !equal(original, draft);
+    if (!equal(original, saved)) {
+      if (saved) {
+        changes.push((original ? "Changed " : "Added ") + saved.path + " · " +
+          [saved.enabled ? "enabled" : "disabled", saved.recursive ? "recursive" : "top level", ...saved.kinds].join(", "));
+      } else if (original) {
+        changes.push("Removed " + original.path);
+      }
+      if (edited && !equal(draft, saved)) conflicts.push((draft ?? saved)!.path);
+    }
+    const selected = edited ? draft : saved;
+    if (selected) roots.push(selected);
+  }
+  return { roots, conflicts, changes };
+}

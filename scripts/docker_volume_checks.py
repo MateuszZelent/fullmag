@@ -235,6 +235,14 @@ print(json.dumps({'exit_code':result.returncode if before==after else 2,'source_
 
 FRONTEND_APP = '/state/development/workspace/apps/control-room'
 IMPORT_FILES = (
+    'src/modules/inspector/inspectors/mesh/meshShared.ts',
+    'src/modules/inspector/inspectors/mesh/MeshPartSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshRegionsSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/SharedDomainMeshSpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshBuildHistorySpec.tsx',
+    'src/modules/inspector/panels/mesh-details/MeshQualityAndHistorySpecViews.tsx',
+    'src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx',
     'src/kernel/persistence/ScriptProjectActivation.ts',
     'src/kernel/persistence/ScriptProjectActivation.test.ts',
     'src/kernel/persistence/ProjectDocumentController.ts',
@@ -251,6 +259,15 @@ IMPORT_FILES = (
     'src/modules/start/ui/CreateProjectAction.test.tsx',
     'src/kernel/layout/shellCommands.ts',
     'src/kernel/layout/shellCommands.test.ts',
+    'src/modules/explorer/session-files/SessionFilesPanel.tsx',
+    'src/modules/explorer/session-files/useSessionFilesResource.ts',
+    'src/modules/script-editor/scriptAuthoringBridgeActions.ts',
+    'src/modules/script-editor/scriptEditorHostActions.ts',
+    'src/modules/script-editor/ScriptAuthoringSessionBridge.tsx',
+    'src/modules/script-editor/ScriptAuthoringSessionBridge.test.tsx',
+    'src/modules/script-editor/public.ts',
+    'src/modules/explorer/session-files/SessionFilesPanel.test.tsx',
+    'src/shared/domain/mesh/meshBuildHistory.test.ts',
     'next.config.ts',
     'next.config.test.ts',
 )
@@ -262,6 +279,10 @@ IMPORT_TESTS = (
     'src/modules/start/sections/ImportSection.test.tsx',
     'src/modules/start/ui/CreateProjectAction.test.tsx',
     'src/kernel/layout/shellCommands.test.ts',
+    'src/modules/explorer/session-files/SessionFilesPanel.test.tsx',
+    'src/modules/script-editor/ScriptAuthoringSessionBridge.test.tsx',
+    'src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx',
+    'src/shared/domain/mesh/meshBuildHistory.test.ts',
     'next.config.test.ts',
 )
 FRONTEND_COMMANDS = (
@@ -337,6 +358,10 @@ ANTENNA_COMMANDS = (
 
 
 WOODPILE_TESTS = (
+    'src/kernel/commands/CommandFeedbackController.test.ts',
+    'src/kernel/runtime/studyRuntimeCommandContributions.test.ts',
+    'src/kernel/runtime/buildStudyCommands.test.ts',
+    'src/modules/inspector/inspectors/study/stages/SweepLoopStageSpec.test.tsx',
     'src/shared/domain/mesh/qualityStatistics.test.ts',
     'src/modules/inspector/panels/StudyStageAuthoringModel.test.ts',
     'src/kernel/api/codecs/fieldVectorCodec.test.ts',
@@ -355,6 +380,7 @@ WOODPILE_TESTS = (
     'src/kernel/api/codecs/topologyCodec.test.ts',
     'src/modules/viewport-3d/viewport3dTopologyIndexModel.test.ts',
     'src/modules/analysis-plots/components/SpatialModeViewerPane.test.ts',
+    'src/modules/analysis-plots/components/SpatialModeViewerPane.phase.dom.test.tsx',
     'src/modules/viewport-3d/model/savedResultsPlaybackModel.test.ts',
     'src/modules/inspector/inspectorArchitectureGuard.test.ts',
     'src/shared/domain/analysis/spectroscopyFitting.test.ts',
@@ -370,11 +396,13 @@ WOODPILE_TESTS = (
     'src/kernel/resources/stageRecoveryResources.test.tsx',
     'src/modules/inspector/InspectorDirtySelectionGuard.dom.test.tsx',
     'src/kernel/api/codecs/cadEntitiesCodec.test.ts',
+    'src/kernel/resources/geometryLifecycleResources.test.ts',
     'src/kernel/authoring/geometryLifecycleCommandContributions.test.ts',
     'src/shared/domain/mesh/cadSelection.test.ts',
     'src/modules/viewport-3d/layers/cadMeshPicking.test.ts',
     'src/shared/domain/mesh/meshQualityRefinement.test.ts',
     'src/modules/overlay/MeshBuildDialog.test.tsx',
+    'src/modules/overlay/mesh-build/MeshBuildConfirmDialog.test.tsx',
     'src/modules/inspector/panels/MeshQualityStatisticsView.test.tsx',
     'src/modules/inspector/panels/airbox/FdmAirboxAndSlicesSpecs.dom.test.tsx',
     'src/modules/inspector/panels/mesh-details/useMeshDetailsModel.test.ts',
@@ -397,10 +425,17 @@ WOODPILE_TESTS = (
     'src/modules/viewport-3d/layers/woodpilePreview.test.ts',
     'src/modules/viewport-3d/layers/localMeshPicking.test.ts',
     'src/modules/viewport-3d/layers/localMeshSection.test.ts',
+    'src/modules/viewport-3d/layers/MeshSections.dom.test.tsx',
     'src/modules/viewport-3d/layers/ruleAtPoint.test.ts',
     'src/modules/viewport-3d/model/localMagnetizationAngle.test.ts',
 )
 WOODPILE_FILES = (
+    'src/kernel/runtime/studyRuntimeCommandContributions.ts',
+    'src/kernel/runtime/buildStudyCommands.ts',
+    'src/kernel/runtime/runtimeCommandStatus.ts',
+    'src/modules/inspector/inspectors/study/stages/SweepLoopStageSpec.tsx',
+    'src/modules/inspector/inspectors/study/stages/SweepCasePreviewTable.tsx',
+    'src/modules/inspector/inspectors/study/stages/SweepLoopStageEditors.tsx',
     'src/modules/inspector/inspectors/mesh/SharedDomainMeshSpec.tsx',
     'src/modules/inspector/panels/mesh-details/MeshQualityAndHistorySpecViews.tsx',
     'src/shared/domain/mesh/meshBuildHistory.ts',
@@ -487,6 +522,9 @@ WOODPILE_FILES = (
     'src/modules/inspector/panels/mesh-details/useMeshDetailsModel.ts',
     'src/modules/inspector/panels/object/ObjectOverviewSpec.tsx',
     'src/modules/overlay/MeshBuildDialog.tsx',
+    'src/modules/overlay/MeshBuildDialog.model.ts',
+    'src/shared/domain/mesh/meshPolicyDiff.ts',
+    'src/modules/overlay/mesh-build/MeshBuildConfirmDialog.tsx',
     'src/modules/overlay/MeshBuildDialogRuntimeStatus.ts',
     'src/modules/ribbon/ribbonContributions.tsx',
     'src/modules/viewport-3d/Viewport3DModule.tsx',
@@ -510,6 +548,8 @@ WOODPILE_FILES = (
     'src/modules/inspector/inspectors/objects/geometry/WoodpileFields.tsx',
     'src/modules/inspector/panels/mesh-details/LocalRuleEditor.tsx',
     'src/modules/inspector/panels/mesh-details/LocalRuleInputs.tsx',
+    'src/modules/inspector/panels/mesh-details/WoodpileShellEditor.tsx',
+    'src/shared/domain/mesh/woodpileShell.ts',
     'src/modules/inspector/panels/mesh-details/ObjectMeshSpecPanel.tsx',
     'src/modules/inspector/panels/ObjectMeshPolicyPanelModel.ts',
     'src/modules/viewport-3d/layers/LocalMeshLayer.tsx',
@@ -518,6 +558,7 @@ WOODPILE_FILES = (
     'src/modules/viewport-3d/layers/PrimitiveObjectLayer.tsx',
     'src/modules/viewport-3d/layers/MeshPartLayer.tsx',
     'src/modules/viewport-3d/layers/localMeshSection.ts',
+    'src/modules/viewport-3d/layers/quadraticMeshSection.ts',
     'src/modules/viewport-3d/layers/MeshSections.tsx',
     'src/modules/viewport-3d/layers/ruleAtPoint.ts',
     'src/shared/domain/mesh/localRulePreview.ts',
@@ -1161,7 +1202,7 @@ def main():
     parser.add_argument('--offline', action='store_true', help='Run interpreted checks in a private group helper when backend is stopped')
     parser.add_argument('--initial-attempt', help='Pinned pre-service development attempt for offline checks')
     parser.add_argument('--modules', nargs='+', help='Explicit unittest modules (offline mode only)')
-    parser.add_argument('--scope', choices=(*woodpile_backend_checks, 'frontend-woodpile', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'), default='all')
+    parser.add_argument('--scope', choices=(*woodpile_backend_checks, 'frontend-woodpile', 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'), default='all')
     args = parser.parse_args()
     if args.initial_attempt is not None and not args.offline:
         raise BuildControlError('--initial-attempt requires --offline')
@@ -1183,7 +1224,7 @@ def main():
     helper = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper)
     control.prepare()
-    if args.scope in (*woodpile_backend_checks, 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
+    if args.scope in (*woodpile_backend_checks, 'fdm-cuda-prescribed-mel', 'fdm-cuda-single-layer', 'fdm-cuda-relax-stop', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
         from docker_authoring_contract_checks import run
         return run(control, selected, identity, scope=args.scope)
     if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):

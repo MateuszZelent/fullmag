@@ -387,6 +387,40 @@ differ only by floating-point roundoff, measured at a relative
 $4\times10^{-16}$ of $\max|\mathbf{H}_{\mathrm{ex}}|$ on a random state. The
 energy reduction still uses the table.
 
+##### CPU MPI partitioned exchange (candidate realization)
+
+The candidate CPU MPI operator uses the same face energy and field above on a
+rectangular grid. A rank owns an exclusive rectangle in $x,y$ and all $z$.
+Global cell IDs are $g=x+n_x(y+n_y z)$ and the local ordering is $x$ fastest,
+then $y$, then $z$. A ghost contains the current stage magnetization of the
+adjacent owner. Material masks and face coefficients are prepared before the
+stage loop. At a free surface or inactive neighbor the face contributes zero.
+For an active pair the scalar stiffness is the harmonic mean of the two
+cell stiffnesses, or zero when either stiffness is zero. Explicit face tables,
+periodic boundaries and tensor exchange are outside this first candidate.
+An active cell with $M_s=0$ must also have $A=0$ in this candidate.
+A positive stiffness at zero saturation is rejected collectively until its
+field and energy semantics are specified consistently.
+
+For spacing $h_d$, volume $V=h_x h_y h_z$, and face stiffness $A_f$, the
+contribution at cell $i$ is $2 A_f (\mathbf{m}_j-\mathbf{m}_i)/(\mu_0 M_{s,i} h_d^2)$.
+Each owned positive-direction face contributes $A_f V\|\mathbf{m}_j-\mathbf{m}_i\|^2/h_d^2$
+to the rank-local energy. Summation over ranks counts each face once, including
+faces crossing a partition. $x,y,z$ and $n_x,n_y,n_z$ are integer cell indices
+and counts (dimensionless), $h_d$ is in m, $V$ in m³, $A_f$ in J/m, $M_{s,i}$
+in A/m, $\mu_0$ in N/A² and $\mathbf{m}$ is dimensionless. The field is in A/m and energy in J.
+
+This is a candidate operator and a focused MPI test interface. It does not
+activate the public distributed solver or establish runtime qualification.
+The candidate requires a common grid, spacing, stage number and partition plan
+on every rank. Each stage must exchange its own magnetization before boundary
+cells are evaluated. Validate uneven partitions, masks, anisotropic spacing,
+field response on both sides of a cut and the energy directional derivative.
+
+The managed [CPU MPI checks](../guides/docker-development-architecture.md#lokalne-testy-cpu-mpi-dla-microlaba)
+ran the serial-reference comparison on one host with 1, 2, 3 and 4 processes.
+This covers the small test grids and the supported boundary conditions only.
+
 ##### Energy density and scalar output
 
 A compatible per-cell exchange energy density is obtained by splitting face contributions between
@@ -1187,6 +1221,10 @@ For this topic, `Exchange + Demag + Zeeman` are now executable in the public FDM
 
 | Claim | Path | Symbol | Responsibility | Lane | Evidence status |
 |---|---|---|---|---|---|
+| fdm_mpi_grid | `backends/fdm/cpu/distributed/grid.cpp` | `build_grid_partition` | Validates and partitions global XY cells with full Z columns. | FDM CPU MPI candidate | Single host, 1–4 ranks |
+| fdm_mpi_halo | `backends/fdm/cpu/distributed/halo.cpp` | `begin_halo` | Posts face-neighbor stage transfers on the dedicated communicator. | FDM CPU MPI candidate | Single host, 1–4 ranks |
+| fdm_mpi_exchange | `backends/fdm/cpu/distributed/exchange.cpp` | `ExchangeOperator::apply` | Computes owned face fields and single-counted local exchange energy. | FDM CPU MPI candidate | Single host, 1–4 ranks |
+| fdm_mpi_test | `backends/fdm/tests/mpi_exchange.cpp` | `main` | Compares local fields and global energy with a serial face reference. | FDM CPU MPI candidate | Single host, 1–4 ranks |
 | t0_plan_0 | `packages/fullmag-py/src/fullmag/model/geometry.py` | `class Cylinder` | długości i kierunek | Python | kontrakt źródłowy |
 | t0_plan_1 | `crates/fullmag-plan/src/geometry.rs` | `cylinder_half_extents` | normalizacja i obwiednia | FDM CPU i GPU | kontrakt źródłowy |
 | t0_plan_2 | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | jawny tryb | Python | kontrakt źródłowy |

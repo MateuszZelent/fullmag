@@ -368,6 +368,15 @@ def commit_script(control, root, request, journal_relative, result_sha, current_
             "t=$(mktemp \"$parent/.reconcile.XXXXXXXX\"); "
             f"cat '{prepared_marker}' > \"$t\"; sync \"$t\"; mv -T -- \"$t\" '{marker}'; sync \"$parent\"; "
         )
+    if pending_start:
+        # Descriptor 8 was opened by claim_script before READY. A stale
+        # active marker alone cannot prove the original owner is still live.
+        # Only an explicit lock conflict is affirmative evidence.
+        marker_commit = (
+            "test -f /control/operation.lock; test ! -L /control/operation.lock; "
+            "test /control/operation.lock -ef /proc/self/fd/8; "
+            'if flock -n -E 42 8; then exit 72; else test "$?" -eq 42; fi; '
+        )
     if toolchain:
         # Failure-only CAS preserves the last verified image and permits exact partial replay.
         marker_commit = "exec 8<>/control/operation.lock; if flock -n 8; then exit 72; fi; "

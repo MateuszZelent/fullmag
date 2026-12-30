@@ -16,6 +16,7 @@
 #include "cpu/mfem/interactions/dmi_workspace.hpp"
 #include "cpu/mfem/runtime/element_parallel_policy.hpp"
 #include "cpu/mfem/interactions/curved_poisson.hpp"
+#include "cpu/mfem/runtime/curved_tet_quadrature.hpp"
 #include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
 #include "cpu/mfem/interactions/demag_poisson_runtime.hpp"
 #include "cpu/mfem/interactions/demag_fem_bem_telemetry.hpp"
@@ -59,6 +60,7 @@
 #include <limits>
 #include <numeric>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1815,6 +1817,61 @@ std::vector<double> cpu_transfer_vector(const mfem::Vector &value) {
     return std::vector<double>(data, data + value.Size());
 }
 
+// On the reference tetrahedron map x = a*r + (1-a)*r^2, y = s, z = t.
+// For u = r the energy integral is int_0^1 (1-r)^2/(2*(a+b*r)) dr.
+// It is independent of basis order. Every Jacobian here is positive.
+void curved_diffusion_quadrature_contract() {
+    for (double a : {0.11, 0.035, 0.002}) {
+        mfem::Mesh mesh(3, 4, 1, 0, 3);
+        const double vertices[][3] = {{0,0,0}, {1,0,0}, {0,1,0}, {0,0,1}};
+        for (const auto &vertex : vertices) mesh.AddVertex(vertex);
+        int cell[] = {0,1,2,3};
+        mesh.AddTet(cell, 1);
+        mesh.FinalizeTetMesh(1, 0, true);
+        mesh.SetCurvature(2);
+        mfem::VectorFunctionCoefficient deformation(3,
+            [a](const mfem::Vector &x, mfem::Vector &y) {
+                y = x;
+                y[0] = x[0] * (a + (1. - a) * x[0]);
+            });
+        mesh.Transform(deformation);
+        auto &map = *mesh.GetElementTransformation(0);
+        const double b = 2. * (1. - a);
+        const double c = a / b;
+        const double exact = ((1. + c) * (1. + c) * std::log1p(b / a)
+                              - 1.5 - c) / (2. * b);
+        for (int order : {1, 2}) {
+            mfem::H1_FECollection h1(order, 3);
+            const auto &fe = *h1.FiniteElementForGeometry(mfem::Geometry::TETRAHEDRON);
+            fullmag::fem::CurvedTetDiffusionIntegrator diffusion;
+            mfem::DenseMatrix matrix;
+            try {
+                diffusion.AssembleElementMatrix(fe, map, matrix);
+            } catch (const std::runtime_error &error) {
+                const std::string message(error.what());
+                check(a == 0.002 && message.find(
+                          "Diffusion quadrature did not converge at curved element 0")
+                          != std::string::npos, error.what());
+                continue;
+            }
+            check(a != 0.002, "unresolved curved stiffness must be rejected");
+            double energy = 0.;
+            for (int i = 0; i < fe.GetDof(); ++i) {
+                double sum = 0.;
+                for (int j = 0; j < fe.GetDof(); ++j) {
+                    sum += matrix(i,j);
+                    energy += fe.GetNodes().IntPoint(i).x * matrix(i,j)
+                              * fe.GetNodes().IntPoint(j).x;
+                }
+                check(std::isfinite(sum) && std::abs(sum) < 1.e-10,
+                      "constant field must have zero gradient");
+            }
+            check(std::isfinite(energy), "curved stiffness energy must be finite");
+            check_near(energy, exact, 1.e-9 * exact, "curved diffusion energy");
+        }
+    }
+}
+
 // The two cells share a nonlinear parametrization x -> x + a*x*y of face 012.
 // For u=x, the exact magnetic source work is V and the recovered H is -e_x.
 void curved_tet_poisson_transfer_and_bound() {
@@ -2486,12 +2543,12 @@ void check_poisson_dependency_invalidation(bool reuse_cached_field) {
     std::vector<double> h_demag(3, 0.0);
     double demag_energy = 0.0;
     error.clear();
-    const auto compute = reuse_cached_field
-        ? fullmag::fem::compute_demag_field_for_magnetization
-        : fullmag::fem::context_compute_demag_poisson;
-    check(
-        !compute(ctx, {}, h_demag, demag_energy, false, nullptr, error),
-        "Poisson apply fails closed after mesh mutation");
+    const bool applied = reuse_cached_field
+        ? fullmag::fem::compute_demag_field_for_magnetization(
+              ctx, {}, h_demag, demag_energy, false, nullptr, error)
+        : fullmag::fem::context_compute_demag_poisson(
+              ctx, {}, h_demag, demag_energy, false, nullptr, error);
+    check(!applied, "Poisson apply fails closed after mesh mutation");
     check(h_demag == std::vector<double>(3, 0.0),
           "Poisson dependency failure does not publish a field");
     check(
@@ -4655,8 +4712,13 @@ void demag_robin_boundary_mass_excludes_periodic_seam_markers() {
         boundary.find("bdr_marker[attribute - 1] = 0;") != std::string::npos,
         "Robin boundary mass must exclude periodic seam markers from the boundary marker array");
     check(
-        boundary.find("new mfem::MassIntegrator(), bdr_marker") != std::string::npos,
-        "Robin boundary mass must assemble using the seam-filtered boundary marker array");
+        boundary.find("poisson_boundary_mass(mesh, new mfem::MassIntegrator()), bdr_marker") !=
+            std::string::npos,
+        "Robin boundary mass must use the curvature-aware rule and seam-filtered marker array");
+    check(
+        boundary.find("new LocalDipoleRobinBoundaryIntegrator(mesh, origin, c), bdr_marker") !=
+            std::string::npos,
+        "Local dipole Robin boundary mass must use the seam-filtered marker array");
 }
 
 void demag_hypre_solve_is_owned_by_poisson_hypre_module() {
@@ -5720,6 +5782,7 @@ int main(int argc, char **argv) {
     run_contract_case("sharp_ms_demag_rhs_uses_typed_element_accessor", sharp_ms_demag_rhs_uses_typed_element_accessor);
 #if FULLMAG_HAS_MFEM_STACK
     run_contract_case("sharp_ms_demag_rhs_matches_elementwise_p1_gradient_oracle", sharp_ms_demag_rhs_matches_elementwise_p1_gradient_oracle);
+    run_contract_case("curved_diffusion_quadrature_contract", curved_diffusion_quadrature_contract);
     run_contract_case("curved_tet_poisson_transfer_and_bound", curved_tet_poisson_transfer_and_bound);
     run_contract_case("element_evaluation_thread_requests_preserve_p2_recovery_and_dmi", element_evaluation_thread_requests_preserve_p2_recovery_and_dmi);
     run_contract_case("cpu_fixed_transfers_match_retained_quadrature_and_reuse_setup", cpu_fixed_transfers_match_retained_quadrature_and_reuse_setup);
