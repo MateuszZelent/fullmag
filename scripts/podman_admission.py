@@ -39,6 +39,7 @@ PROFILES = {
     "cache-maintenance": ("maintenance", 1), "cache-retirement": ("recovery", 1),
 }
 IMAGES = {"toolchain", "image-dev", "image-backend"}
+IMAGE_MISS_PROFILE = ("build", 80)
 
 # These paths journal metadata, stop/drain or reconcile retained state.
 # A stop must remain possible under pressure. Require explicit review of
@@ -228,7 +229,12 @@ def validate_reservation(binding, receipt, *, running=False):
     helper = receipt["disk_helper_id"]
     grant = disk.parse_record(domain, receipt["disk_reservation"])
     phase = receipt["phase"]
-    kind, size = PROFILES[phase]
+    if phase in IMAGES:
+        _require(receipt.get("cache_hit") is False, "image dispatch requires an explicit cache miss")
+        kind, size = IMAGE_MISS_PROFILE
+    else:
+        _require(phase in PROFILES, "unknown reservation phase")
+        kind, size = PROFILES[phase]
     peak = disk.PeakBytes(size * GIB, package_bytes=size * GIB if kind == "build" else 0,
                           private_test_bytes=size * GIB if kind == "test" else 0)
     _require(isinstance(helper, str) and re.fullmatch("[a-f0-9]{64}", helper)
@@ -287,7 +293,7 @@ def begin(binding, operation, *, control=None, image_miss=False, timeout=15, acc
         return
     receipt = operation["receipt"]
     phase = receipt["phase"]
-    profile = ("build", 80) if image_miss and phase in IMAGES else PROFILES.get(phase)
+    profile = IMAGE_MISS_PROFILE if image_miss and phase in IMAGES else PROFILES.get(phase)
     if not profile:
         _require(phase in CONTROL_ONLY or phase in IMAGES, "unclassified Podman writer")
         return

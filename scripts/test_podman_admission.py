@@ -194,6 +194,21 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(op["receipt"]["disk_reservation"]["revision"], 2)
         self.assertEqual(disk.inspect_budget(self.domain)["outstanding_bytes"], 80 * GIB)
 
+    def test_image_recovery_authenticates_the_dispatched_grant_before_settlement(self):
+        self.free = 120
+        op = self.start(phase="toolchain")
+        admission.begin(self.binding, op, image_miss=True)
+        admission.recheck(op)
+        receipt = op["receipt"]
+        receipt.pop("disk_dispatch_confirmed")
+        receipt.update(helper_container="fullmag-control-" + receipt["attempt"], cache_hit=False)
+        admission.validate_reservation(self.binding, receipt, running=True)
+        for override in (dict(cache_hit=True), dict(disk_helper_id="e" * 64), dict(phase="image-dev"),
+                         dict(phase="unrecognized")):
+            with self.subTest(override=override), self.assertRaises(disk.BudgetError):
+                admission.validate_reservation(self.binding, dict(receipt, **override), running=True)
+        self.assertEqual(disk.inspect_budget(self.domain)["outstanding_bytes"], 80 * GIB)
+
     def test_next_writer_recovers_only_a_durable_matching_confirmed_receipt(self):
         op = self.start()
         item = op["receipt"]
