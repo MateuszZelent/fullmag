@@ -296,8 +296,23 @@ class LayerTests(unittest.TestCase):
             return json.dumps(self.sizes)
         self.fail("unexpected command " + str(args))
 
-    def scan(self, mode="deep"):
-        binding = SimpleNamespace(to_record=lambda: {}, recheck=lambda: None, main_checkout=Path.cwd())
+    def test_graph_observation_never_adds_space_or_grants_an_admission(self):
+        sample = dict(quality="observed", available_bytes=1024, available_inodes=500)
+        with patch("docker_engine_inventory.podman_graph_capacity", return_value=sample) as read:
+            self.assertEqual(self.scan("fast")["disk_budget"]["podman_graph_root"], "unmeasured")
+            read.assert_not_called()
+            observed = self.scan("fast", "podman")["disk_budget"]
+            self.assertEqual(observed["podman_graph_root"], sample)
+            self.assertEqual(observed["views"], [])
+            self.assertFalse(observed["authorizes_writes"])
+            read.side_effect = self.host.EngineError("missing")
+            partial = self.scan("deep", "podman")
+            self.assertEqual(partial["disk_budget"]["podman_graph_root"]["quality"], "unknown")
+            self.assertEqual(partial["images"]["quality"], "observed")
+
+    def scan(self, mode="deep", engine="docker"):
+        binding = SimpleNamespace(to_record=lambda: {}, recheck=lambda: None, main_checkout=Path.cwd(),
+                                  engine=engine)
         foreign = dict(self.doc, Id="e" * 64, Config={"Labels": {}})
         with patch.object(self.host, "inspect_consumers",
                           side_effect=[SimpleNamespace(documents=[d, foreign]) for d in (self.doc, self.after)]), \

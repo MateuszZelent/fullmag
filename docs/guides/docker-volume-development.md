@@ -1445,11 +1445,22 @@ lokalnego immutable image ID; wrapper sprawdza także przypiętego rodzica
 oraz etykiety obrazu. Brak zgodnego cache powoduje świeży pomiar i wymaga
 pełnych 32 GiB przed BuildKit. Niższy budżet nie dotyczy operacji development.
 
-Na zimnym hoście brakujący obraz helpera jest pobierany przed uruchomieniem
-helpera control volume. Windows sprawdza przed pobraniem fizyczny backing
-volume; Linux/WSL nie ma jeszcze w tym momencie obrazu pozwalającego zmierzyć
-system plików Docker VM. Po pobraniu pełny pomiar poprzedza budowę. Ta granica
-pre-pull pozostaje jawna; nie jest dowodem miejsca w VM przed pierwszym pull.
+Na zimnym hoście obraz pomocniczy musi być dostępny przed pomiarem
+wolumenu control. Dla rootless Podmana launcher sprawdza system plików
+`graphRoot` przed pobraniem tego obrazu i przed rzeczywistą budową obrazów.
+Porównuje tożsamość magazynu i otwartego katalogu. Z liczników silnika
+oraz liczby bloków dostępnych dla użytkownika przyjmuje mniejszą wartość.
+Wymaga co najmniej 32 GiB i 256 dostępnych inode. Brak spójnego pomiaru
+zatrzymuje tę operację. Sprawdzenie trafienia lokalnego obrazu nie wymaga
+nowego transferu. Potwierdzenie podaje `podman_graph_before_pull` po
+zimnym pobraniu oraz `filesystem_before_build.podman_graph_root` przy
+budowaniu obrazu. Próba odrzucona przed pobraniem nie tworzy wolumenu.
+
+Ten pomiar nie określa zużycia samych obrazów ani miejsca w niezależnym
+katalogu tymczasowym, w innym magazynie lub na nośniku nadrzędnym WSL.
+Dla Docker Desktop na Windows osobny odczyt przed pobraniem obejmuje
+fizyczny nośnik danych. W ścieżce Docker Desktop z Linux/WSL pomiar
+wewnątrz VM jest możliwy dopiero po uzyskaniu obrazu pomocniczego.
 
 Log Make i next.log mają limit 64 MiB; nadmiar trafia do ograniczonego drivera
 Docker `local` (3 pliki po 10 MB na usługę). Pełny next.log wymaga jawnego

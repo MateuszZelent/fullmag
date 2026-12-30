@@ -247,6 +247,16 @@ Odmowę przy braku inode po uzyskaniu blokady oraz zachowanie 32 GiB dla
 restartu sprawdzono na danych syntetycznych. Nie zapełniano dysku operatora.
 Nie zmierzono minimalnego rozmiaru osobnego dziennika ratunkowego.
 
+Po dodaniu kontroli `graphRoot` przeszły 192 testy powiązanych modułów.
+Podman przed symulowanym pobraniem i budowaniem zwrócił odpowiednio
+800 820 109 312 B oraz 800 819 568 640 B wolnego. Były to rzeczywiste
+odczyty wstępne bez transferu i kompilacji. Osobny spis `fast layers`
+wykazał 800 597 725 184 B oraz 65 605 937 wolnych inode przy pojemności
+1 081 101 176 832 B. Nie sumowano tej pojemności z wolumenami.
+Testy podmiany katalogu, rozbieżnych liczników i odmowy przed pobraniem
+użyły danych syntetycznych. Brak pomiaru nośnika nadrzędnego pozostaje
+ograniczeniem w WSL.
+
 Regresja `test_fifty_retirements_keep_one_pinned_publisher_and_no_unaccounted_payload`
 odtwarza 50 publikacji, podłączeń rollbacku, wycofań i ponownych GC na
 prywatnym drzewie testowym. W każdym cyklu inna grupa trzyma klucz przy
@@ -374,3 +384,4 @@ Status całego etapu wynika z powyższej macierzy.
 | `31b5f5fbb62041b291713b113fdb8329f4daa7eb` | [`6830e04e53a9`](https://github.com/MateuszZelent/fullmag/commit/6830e04e53a998e2eaa5b58cda33564f2e2d47c0) | P0.2 · spis obrazów i SizeRw, testy i pomiar 12 usług Podmana |
 | `b5223d33d6ca81f67ae46b2916fb664fec86e43e` | [`0214799b2e27`](https://github.com/MateuszZelent/fullmag/commit/0214799b2e27adcb0a9c650abbca10ddb2404e40) | P0.0 · reguły CI dla TestLaba i spisu, testy wyboru bramek |
 | `4cc2f14c1d636979550a0d374603a3601bb1d581` | [`97d523434c87`](https://github.com/MateuszZelent/fullmag/commit/97d523434c87e9ddd2c67f12dd3cabf38118ef4f) | P0.2 · właściciele historyczni i konsumenci control, testy i zgodne odczyty pakietów Podmana |
+| `243af90d6bee43e59f94d41e2c68c09ac65ad100` | [`3483d063523f`](https://github.com/MateuszZelent/fullmag/commit/3483d063523fbfa98aeac47934f422e857a24b9f) | P3.4 · miejsce i inode dla samego zatrzymania, 182 polecenia i odczyt potwierdzenia na Podmanie |

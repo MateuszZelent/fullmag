@@ -382,12 +382,20 @@ def scan_storage(binding, scope="packages", mode="fast"):
                                  owner_evidence=None, deletion_approved=False)
             result["unresolved_groups"] = sorted(key for key, group in measurement["groups"].items()
                                                  if group["classification"] == "unknown")
+    budget = diagnose_capacity(rows)
+    budget["podman_graph_root"] = "unmeasured"
+    if getattr(binding, "engine", None) == "podman":
+        from docker_engine_inventory import podman_graph_capacity
+        try:
+            budget["podman_graph_root"] = podman_graph_capacity(binding)
+        except EngineError:
+            budget["podman_graph_root"] = dict(quality="unknown", reason="graph-filesystem-unavailable")
     binding.recheck()
     return dict(schema="fullmag.storage-inventory.v1", engine=binding.to_record(),
                 scope=scope, mode=mode, deletion_approved=False, volumes=rows,
                 volume_list_changed=set(fresh) != {v["Name"] for v in listing},
                 reader_coverage="existing-services-only", images=images, builder="unmeasured",
-                writable_layers=writable, disk_budget=diagnose_capacity(rows))
+                writable_layers=writable, disk_budget=budget)
 
 
 # This deliberately verifies the actual bytes. It is an explicit, heavier
@@ -468,7 +476,9 @@ def main(argv=None):
         print(json.dumps(result, indent=2))
         incomplete = any(isinstance(result[key], dict) and result[key]["quality"] == "unknown"
                          for key in ("images", "writable_layers"))
-        return 2 if (incomplete or result["volume_list_changed"] or any(
+        graph = result["disk_budget"]["podman_graph_root"]
+        return 2 if (incomplete or isinstance(graph, dict) and graph["quality"] == "unknown"
+                     or result["volume_list_changed"] or any(
             row["classification"] == "unknown" or row.get("unresolved_groups") for row in result["volumes"])) else 0
     except (OSError, RuntimeError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         print(f"Storage inventory unavailable: {error}", file=sys.stderr)

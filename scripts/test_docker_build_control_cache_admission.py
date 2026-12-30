@@ -532,6 +532,39 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
         expected.extend(("pull", "construct", "prepare", "helper"))
         self.assertEqual(events, expected)
 
+    @unittest.skipIf(control.os.name == "nt", "rootless Podman runs on Linux")
+    def test_podman_cold_pull_and_image_build_require_graph_space_even_without_a_volume(self):
+        binding = mock.Mock(engine="podman")
+        floor = control.MIN_FREE_BUILD_BYTES
+        for free, nodes, error in ((floor - 1, 1000, "32 GiB"), (floor, 0, "inode"), (floor, 1000, None)):
+            events = []
+            fake = FakeControl(receipt=None, events=events, stop_after_prepare=True)
+            graph = dict(available_bytes=free, available_inodes=nodes)
+            operation = {"receipt": {}}
+            with self.subTest(free=free, nodes=nodes), \
+                    mock.patch.object(control, "current_engine", return_value=binding), \
+                    mock.patch("docker_engine_inventory.podman_graph_capacity", return_value=graph) as probe:
+                instance = mock.Mock()
+                instance.space.return_value = {"available_bytes": floor * 2}
+                if error:
+                    with self.assertRaisesRegex(control.BuildControlError, error):
+                        self._run_toolchain(fake, base_present=False)
+                    self.assertEqual(events, [])
+                    with self.assertRaisesRegex(control.BuildControlError, error):
+                        control.BuildControl.require_build_space(instance, operation=operation)
+                else:
+                    with self.assertRaises(StopAfterPrepare):
+                        self._run_toolchain(fake, base_present=False)
+                    self.assertEqual(events[0], "pull")
+                    control.BuildControl.require_build_space(instance, operation=operation)
+                self.assertEqual(probe.call_args_list, [mock.call(binding), mock.call(binding)])
+                self.assertEqual(operation["receipt"]["filesystem_before_build"]["podman_graph_root"], graph)
+        with mock.patch.object(control, "current_engine", return_value=binding), \
+                mock.patch("docker_engine_inventory.podman_graph_capacity", return_value=graph), \
+                mock.patch.dict(control.os.environ, {"FULLMAG_DEV_SHARED_TOOLCHAIN": "0"}):
+            result, _ = self._run_toolchain(FakeControl(require_error=False), base_present=False)
+            self.assertEqual(result["podman_graph_before_pull"], graph)
+
     def test_bounded_budget_does_not_start_zero_space_lease(self):
         identity = {"project_name": "fullmag-cache-test", "worktree_id": "test"}
         with mock.patch("docker_control_namespace.resolve_namespace", return_value=None):

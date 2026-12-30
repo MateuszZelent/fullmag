@@ -169,6 +169,12 @@ i nie wolno ich sumować. `SizeRw` może się zmienić podczas pomiaru.
 Dane buildera pozostają odrębnym, niezmierzonym kosztem. Raport nie
 upoważnia do usuwania tagów ani przyznania rezerwacji miejsca.
 
+Na rootless Podmanie `disk_budget.podman_graph_root` pokazuje wolne
+bajty i inode nawet bez uruchomionej usługi DEV. Wynik może obejmować
+ten sam dysk co wolumeny. Nie dodawaj go do ich pojemności. Brak zgodności
+z tożsamością magazynu lub licznikami daje `unknown` i kod 2. Zasady kontroli
+przed pobraniem obrazu opisuje [przewodnik DEV](docker-volume-development.md).
+
 Ręczną retencję na przypiętej zdrowej grupie uruchamia poniższa recepta.
 
 ```sh

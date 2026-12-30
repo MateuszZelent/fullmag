@@ -99,6 +99,55 @@ class EngineInventoryTests(unittest.TestCase):
                 self.assertIn(pin.endpoint, argv)
             self.assertEqual(json.loads(json.dumps(pin.to_record())), pin.to_record())
 
+    @unittest.skipUnless(hasattr(os, "fstatvfs"), "rootless Podman runs on Linux")
+    def test_graph_capacity_uses_owner_available_blocks_and_rejects_replaced_root(self):
+        pin = engine.resolve_engine(self.repo)
+        sample = os.statvfs(self.repo)
+        size = sample.f_blocks * sample.f_frsize
+        observed = {"host": {"security": {"rootless": True}},
+                    "store": {"graphRoot": str(self.repo), "graphRootAllocated": size,
+                              "graphRootUsed": 0}}
+        with patch.object(engine, "_json", return_value=observed) as info, \
+                patch.object(engine, "_podman_store_evidence",
+                             side_effect=lambda path: (self.fixture.store, Path(path).stat())), \
+                patch.object(engine.os, "fstatvfs", return_value=sample):
+            result = engine.podman_graph_capacity(pin)
+            info.assert_called_once_with(pin.native_argv("info", "--format", "json"))
+            self.assertEqual(result["available_bytes"], sample.f_bavail * sample.f_frsize)
+            self.assertEqual(result["available_inodes"], sample.f_favail)
+            self.assertEqual(result["store_sha256"], pin.store_sha256)
+            self.assertNotIn(str(self.repo), json.dumps(result))
+            observed["store"]["graphRootUsed"] = size - 1
+            self.assertEqual(engine.podman_graph_capacity(pin)["available_bytes"], 1)
+            for updates in ({"graphRootAllocated": size + 1}, {"graphRootUsed": True},
+                            {"graphRootUsed": -1}, {"graphRootUsed": size + 1}):
+                with self.subTest(updates=updates), patch.dict(observed["store"], updates), \
+                        self.assertRaises(engine.EngineError):
+                    engine.podman_graph_capacity(pin)
+            with patch.object(engine, "_podman_store_evidence",
+                              return_value=("podman-v1-" + "0" * 64, self.repo.stat())), \
+                    self.assertRaises(engine.EngineError):
+                engine.podman_graph_capacity(pin)
+            with patch.object(engine.os.path, "samestat", return_value=False), \
+                    self.assertRaises(engine.EngineError):
+                engine.podman_graph_capacity(pin)
+            # Replace the directory after identity verification but before open.
+            root = self.repo / "graph"
+            root.mkdir()
+            observed["store"]["graphRoot"] = str(root)
+            real_open = os.open
+
+            def replaced(path, flags):
+                root.rename(self.repo / "prior")
+                root.mkdir()
+                return real_open(path, flags)
+
+            with patch.object(engine.os, "open", side_effect=replaced), self.assertRaises(engine.EngineError):
+                engine.podman_graph_capacity(pin)
+            observed["host"]["security"]["rootless"] = False
+            with self.assertRaises(engine.EngineError):
+                engine.podman_graph_capacity(pin)
+
     def test_retirement_restarts_whole_snapshot_after_a_consumer_exits(self):
         original, inspected = engine._json, []
 

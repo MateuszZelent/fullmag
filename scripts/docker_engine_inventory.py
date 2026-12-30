@@ -71,7 +71,7 @@ def _socket_identity(path, *, podman):
     return metadata.st_dev, metadata.st_ino, metadata.st_uid, metadata.st_ctime_ns
 
 
-def _podman_store(value):
+def _podman_store_evidence(value):
     # The compatibility daemon ID changes between observations. Preserve the
     # historical podman-v1 store identity across compatible launcher versions.
     root = validate_host_path(value, "Podman graph root")
@@ -82,7 +82,11 @@ def _podman_store(value):
     machine = Path("/etc/machine-id").read_text(encoding="ascii").strip()
     if not re.fullmatch("[a-f0-9]{32}", machine) or not re.fullmatch("[A-Fa-f0-9-]+", filesystem):
         raise EngineError("Podman graph root or machine identity unavailable")
-    return "podman-v1-" + _digest(machine, filesystem, metadata.st_uid, metadata.st_ino, root)
+    return "podman-v1-" + _digest(machine, filesystem, metadata.st_uid, metadata.st_ino, root), metadata
+
+
+def _podman_store(value):
+    return _podman_store_evidence(value)[0]
 
 
 def _version(version):
@@ -206,6 +210,41 @@ def resolve_engine(main_checkout=None) -> EngineBinding:
                              user, capabilities)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
         raise EngineError("Cannot establish a stable local engine identity") from error
+
+
+def podman_graph_capacity(binding):
+    """Measure the pinned rootless graph filesystem, even before a helper exists.
+
+    A sample is not a reservation. The filesystem may also contain volumes,
+    other projects or the checkout. Never sum this with per-mount figures.
+    """
+    try:
+        info = _json(binding.native_argv("info", "--format", "json"))
+        store = info["store"]
+        root = store["graphRoot"]
+        total, used = store["graphRootAllocated"], store["graphRootUsed"]
+        if (info["host"]["security"]["rootless"] is not True
+                or type(total) is not int or type(used) is not int or not 0 <= used <= total
+                or not isinstance(root, str) or not root.startswith("/")):
+            raise EngineError("Unexpected Podman graph root or allocation counters")
+        identity, pinned = _podman_store_evidence(root)
+        if identity != "podman-v1-" + binding.store_sha256:
+            raise EngineError("Podman graph root changed")
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fs = os.fstatvfs(fd)
+            if (not os.path.samestat(pinned, os.fstat(fd))
+                    or not os.path.samestat(pinned, os.stat(root, follow_symlinks=False))
+                    or fs.f_frsize <= 0 or fs.f_blocks * fs.f_frsize != total
+                    or not 0 <= fs.f_bavail <= fs.f_blocks or not 0 <= fs.f_favail <= fs.f_files):
+                raise EngineError("Inconsistent Podman graph filesystem")
+        finally:
+            os.close(fd)
+        return dict(quality="observed", scope="podman-graph-filesystem", store_sha256=binding.store_sha256,
+                    capacity_bytes=total, available_bytes=min(total - used, fs.f_bavail * fs.f_frsize),
+                    available_inodes=fs.f_favail, additive=False, authorizes_writes=False)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+        raise EngineError("Cannot measure the pinned Podman graph filesystem") from error
 
 
 def current_engine(*, for_command=False):

@@ -132,6 +132,23 @@ def _assert_free_space(space, minimum, detail):
         )
 
 
+def _check_podman_graph_space(detail, *, measurement=None):
+    binding = current_engine()
+    if binding is None or binding.engine != "podman":
+        return None
+    from docker_engine_inventory import EngineError, podman_graph_capacity
+    try:
+        sample = podman_graph_capacity(binding)
+    except EngineError as error:
+        raise BuildControlError(f"Cannot confirm Podman graph storage. {detail}") from error
+    if measurement is not None:
+        measurement["podman_graph_root"] = sample
+    _assert_free_space(sample, MIN_FREE_BUILD_BYTES, detail)
+    if sample["available_inodes"] < MIN_IDLE_STOP_INODES:
+        raise BuildControlError(f"Insufficient free inodes on Podman graph storage. {detail}")
+    return sample
+
+
 def _exact_local_image_id(reference, expected):
     observed = docker_capture("image", "inspect", reference, allow_failure=True)
     if observed.returncode:
@@ -1049,9 +1066,10 @@ class BuildControl:
 
     def require_build_space(self, *, operation=None):
         """Take a fresh full-reserve measurement immediately before BuildKit."""
-        space = self.space()
+        space = dict(self.space())
         if operation is not None:
             operation["receipt"]["filesystem_before_build"] = space
+        _check_podman_graph_space("image build admission refused", measurement=space)
         _assert_free_space(space, MIN_FREE_BUILD_BYTES, "admission refused")
         return space
 
@@ -1248,11 +1266,14 @@ def build_volume_toolchain(repo):
     probe_spec = {"name": identity["project_name"], "services": {"build-control": {
         "image": helper, "runtime": "runc", "environment": {"NVIDIA_VISIBLE_DEVICES": "void"}}}}
     helper_present = not docker_capture("image", "inspect", helper, allow_failure=True).returncode
+    graph_before_pull = None
     if not helper_present:
         if os.name == "nt":
             BuildControl.assert_windows_pre_pull_space()
-        # Linux/WSL has no Docker-VM measurement before this image exists; the
-        # established cold ordering is retained and documented as such.
+        else:
+            # The rootless graph is visible before a helper pull on Podman.
+            # A separate Docker Desktop VM is not measured by this path.
+            graph_before_pull = _check_podman_graph_space("cold helper pull admission refused")
         compose_capture(probe_spec, "pull", "build-control", timeout=1800)
     # Namespace authentication itself runs a --pull never helper. Resolve it
     # only after the pinned image exists, including when an existing group's
@@ -1285,6 +1306,8 @@ def build_volume_toolchain(repo):
             control.operation("toolchain", source_identity, minimum_free_bytes=MIN_FREE_CONTROL_BYTES) as operation:
         operation["receipt"].update(state="building", source_commit=storage.git(repo, "rev-parse", "HEAD"),
                                     source_digest=digest)
+        if graph_before_pull is not None:
+            operation["receipt"]["podman_graph_before_pull"] = graph_before_pull
         previous = (control.read("toolchain/verified.json", optional=True)
                     or control.read("toolchain/current.json", optional=True))
         cached = (isinstance(previous, dict) and previous.get("state") == "succeeded"
