@@ -4,6 +4,23 @@ Porównywacz działa offline na ukończonych raportach `verify_magnetic_waveguid
 
 Wskaż trzy katalogi z modelami i wynikami. Ścieżki raportów i rozstrzygniętych żądań mogą znajdować się poza tymi katalogami. Katalog widoczny dla solvera jest rodzicem trzech nazw serii. Przykład w powłoce WSL po ustawieniu `W` na checkout i `Q` na katalog kwalifikacji `qualification/stable`
 
+Jeżeli archiwum zmieniło lokalizację po pomiarze dyspersji, dodaj do
+poniższego polecenia `--recorded-calibration-root "$OLD_Q"`. Wartość
+`OLD_Q` jest bezwzględną ścieżką hosta do pierwotnego wspólnego katalogu
+`dispersion` i `dispersion_reverse`. Nie zmieniaj `--server-results-root`.
+Skrypt czyta wyłącznie przeniesione pola. Odtwarza identyfikatory źródeł
+z pierwotnej ścieżki, zachowując nazwy przebiegu, próby i zbioru danych.
+Sprawdza też skrót zawartości uwzględniający pola, nośnik i czasy.
+Inna ścieżka pierwotna lub zmieniona zawartość powoduje błąd.
+
+Sprawdzono cztery źródła kalibracyjne i 24 archiwa właściwych przebiegów
+po przeniesieniu. Próba bez wskazania pierwotnego katalogu została odrzucona.
+Przy jego jawnym wskazaniu ponownie wyliczony raport trzech serii miał ten
+sam SHA-256 co kontrola wykonana przed przeniesieniem
+(`96cde9a2bbaa8c1a724d5359506cc066383a63595d394ab8f5a98639c5ba7d28`).
+Ten skrót dotyczy powtórnego sprawdzenia na raportach z uzupełnionym
+pochodzeniem każdej serii.
+
 ```bash
 PYTHONPATH="$W/packages/fullmag-py/src" python3 -B \
   "$W/scripts/analysis/compare_magnetic_waveguide_series.py" \

@@ -103,7 +103,27 @@ def check_dispersion(forward_path, reverse_path, recipe, compare):
     return compare(forward, reverse, recipe), fwd_ids | rev_ids
 
 
-def verify_dispersion_sources(repo, server_root, forward_path, reverse_path):
+def verify_calibration_identity(stream, evidence, store, local_root, recorded_root=None):
+    """Match the pinned path and decoded content without reading another archive."""
+    current = store.resolve(strict=True)
+    root = local_root.resolve(strict=True)
+    require(current.is_relative_to(root), "Calibration store outside the selected root")
+    if recorded_root is None:
+        source_id = stream.source.source_id
+        content = stream.source.content_hash
+    else:
+        require(recorded_root.is_absolute() and ".." not in recorded_root.parts,
+                "Invalid original calibration root")
+        # Only the common location is replaceable. The validated run, attempt,
+        # field, support, times and shape remain part of the proof.
+        recorded = recorded_root / current.relative_to(root)
+        proof = stream.zarr_location_proof(str(recorded))
+        source_id, content = proof["source_id"], proof["content_hash"]
+    require(source_id == evidence["source_id"] and content == evidence["source_content_hash"],
+            f"{store.parent.name}: calibration source identity differs")
+
+
+def verify_dispersion_sources(repo, server_root, forward_path, reverse_path, *, recorded_root=None):
     """Check the directional reports against the actual saved GPU fields and scripts."""
     from prepare_magnetic_waveguide_smoke import read_activation, resolve_run
     from prepare_magnetic_waveguide_dispersion import render, template_dind
@@ -114,6 +134,9 @@ def verify_dispersion_sources(repo, server_root, forward_path, reverse_path):
     from fullmag.analysis.textures.transport import StraightWaveguide
     from fullmag.analysis.textures.waveguide_sources import read_waveguide_sections
 
+    if recorded_root is not None:
+        require(forward_path.parent.parent.resolve() == reverse_path.parent.parent.resolve(),
+                "Relocated dispersion reports must share one calibration root")
     templates = forward_path.parent.parent / "waves"
     dind = template_dind(templates)
     identities = {}
@@ -149,10 +172,9 @@ def verify_dispersion_sources(repo, server_root, forward_path, reverse_path):
             expected_output = server_root / root.name / (label + ".zarr") / store.parent.parent.name / store.parent.name
             require(Path(storage["output_dir"]) == expected_output, f"{label}: output mapping differs")
             stream = open_texture_source(store, stage_id="propagate", object_id="waveguide", plane="xy")
-            require(stream.source.source_id == evidence["source_id"]
-                    and stream.source.content_hash == evidence["source_content_hash"]
-                    and stage["execution_engine"] == evidence["execution_engine"],
-                    f"{label}: source identity differs")
+            verify_calibration_identity(stream, evidence, store, root.parent, recorded_root)
+            require(stage["execution_engine"] == evidence["execution_engine"],
+                    f"{label}: execution engine differs")
             settings = {"left_s_m": positions[:4].tolist(), "right_s_m": positions[4:].tolist(),
                         "transverse_samples": 40, "equilibrium_frame_index": 0, "component": "x",
                         "full_grid_is_waveguide": True}
@@ -594,6 +616,9 @@ def main():
                         help="Solver-visible parent of the three named series directories")
     parser.add_argument("--series", nargs=3, action="append", metavar=("DIR", "REPORT", "REQUESTS"), required=True,
                         help="Local series directory, completed waveguide-series.json, resolved requests JSON")
+    parser.add_argument("--recorded-calibration-root", type=Path,
+                        help="Original absolute host directory containing both dispersion directories. "
+                             "Used only to verify the identity of relocated fields.")
     parser.add_argument("--forward-dispersion", type=Path, required=True)
     parser.add_argument("--reverse-dispersion", type=Path, required=True)
     parser.add_argument("--reverse-dispersion-sha256", required=True, help="Pinned reverse report SHA-256")
@@ -610,7 +635,8 @@ def main():
     from prepare_magnetic_waveguide_smoke import validate_recipe, recipe_sha256, verify_dispersion_evidence
     from measure_magnetic_waveguide_reverse_dispersion import compare_directional_reports
     calibration_runtimes = verify_dispersion_sources(args.repo_root, args.server_results_root,
-                                                     args.forward_dispersion, args.reverse_dispersion)
+                                                     args.forward_dispersion, args.reverse_dispersion,
+                                                     recorded_root=args.recorded_calibration_root)
     tools = (validate_requests, model_evidence, fingerprint, validate_job_recipe, PAIRS,
              validate_recipe, recipe_sha256, sections_and_location_proof, measured_protocol)
     require(len(args.series) == 3, "Supply three --series arguments")

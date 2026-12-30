@@ -73,6 +73,44 @@ def report():
             "texture_track_jobs": {"w2": {"manifest": {"summary": w2}}}}
 
 
+class CalibrationLocationTests(unittest.TestCase):
+    def test_verify_calibration_after_move_requires_exact_old_location_and_field(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as name:
+            base = Path(name).resolve()
+            original, local = base / "old", base / "new"
+            tail = Path("dispersion", "pulse.zarr", "run-A", "step-attempt-1", "main.zarr")
+            store = local / tail
+            store.mkdir(parents=True)
+            data = {"source_id": "id-A", "source_content_hash": "a" * 64}
+            stream = SimpleNamespace(source=SimpleNamespace(source_id="new", content_hash="b" * 64))
+            def binding(path):
+                return {"source_id": "id-A" if path == str(original / tail) else "wrong",
+                        "content_hash": "a" * 64}
+            stream.zarr_location_proof = Mock(side_effect=binding)
+            with self.assertRaisesRegex(ValueError, "identity differs"):
+                c.verify_calibration_identity(stream, data, store, local)
+            stream.zarr_location_proof.assert_not_called()
+            c.verify_calibration_identity(stream, data, store, local, original)
+            stream.zarr_location_proof.assert_called_once_with(str(original / tail))
+            self.assertFalse(original.exists())
+            for wrong in (Path("relative"), base / "other", original / ".." / "old"):
+                with self.assertRaises(ValueError):
+                    c.verify_calibration_identity(stream, data, store, local, wrong)
+            other_root = base / "wrong-root"
+            other_root.mkdir()
+            with self.assertRaisesRegex(ValueError, "outside"):
+                c.verify_calibration_identity(stream, data, store, other_root, original)
+            with self.assertRaisesRegex(ValueError, "identity differs"):
+                c.verify_calibration_identity(stream, dict(data, source_content_hash="c" * 64),
+                                              store, local, original)
+            altered = local / str(tail).replace("run-A", "run-B")
+            altered.mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "identity differs"):
+                c.verify_calibration_identity(stream, data, altered, local, original)
+
+
 class ComparisonTests(unittest.TestCase):
     def test_signed_phase_rejects_wrong_direction_alias_and_noise(self):
         p = phase(-1)
