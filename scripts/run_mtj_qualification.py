@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +24,8 @@ from capture_mtj_source_identity import MtjSourceIdentityError, capture as captu
 from validate_mtj_v1_scope import load_scope
 from verify_mtj_qualification import (
     RECEIPT_SCHEMA,
-    aggregate,
-    append_evidence_ledger,
+    publish_attempt,
+    start_attempt,
     receipt_payload_sha256,
     sha256_bytes,
 )
@@ -630,23 +631,10 @@ def main() -> int:
 
     repo_root = args.repo_root.resolve()
     output_dir = (
-        args.output_dir.resolve()
+        args.output_dir.absolute()
         if args.output_dir is not None
         else (repo_root / "artifacts" / "qualification" / "mtj")
     )
-    receipt_dir = output_dir / "receipts"
-    logs_dir = receipt_dir / "logs"
-    source_identity_path = output_dir / "source-baseline.json"
-    evidence_ledger_path = output_dir / "evidence-ledger.jsonl"
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    receipt_dir.mkdir(parents=True, exist_ok=True)
-    logs_dir.mkdir(parents=True, exist_ok=True)
-
-    # Remove stale receipts from previous attempts so receipt_dir strictly represents this clean run.
-    for old_json in receipt_dir.glob("*.json"):
-        old_json.unlink()
-
     try:
         source_identity = capture_source_identity(repo_root)
     except MtjSourceIdentityError as error:
@@ -658,10 +646,6 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
-    source_identity_path.write_text(
-        json.dumps(source_identity, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
-        encoding="utf-8",
-    )
     print(
         f"[mtj-qual] Clean source captured: commit={source_identity['source']['git_sha']} snapshot={source_identity['source_snapshot_id']}",
         flush=True,
@@ -671,6 +655,13 @@ def main() -> int:
         args.backend_container,
         args.frontend_container,
         args.cuda_device,
+    )
+    attempt = start_attempt(output_dir, uuid.uuid4().hex)
+    receipt_dir = attempt / "receipts"
+    logs_dir = receipt_dir / "logs"
+    (attempt / "source-baseline.json").write_text(
+        json.dumps(source_identity, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
     )
 
     container_env = {
@@ -957,15 +948,12 @@ def main() -> int:
 
     # Verify fail-closed aggregator + immutable ledger
     scope = load_scope(repo_root / "docs" / "validation" / "mtj-v1-scope.yaml")
-    errors, covered = aggregate(scope, generated_receipts, source_identity)
-    if errors:
-        for err in errors:
-            print(f"FAIL: {err}", file=sys.stderr)
-        return 1
-    ledger_errors = append_evidence_ledger(evidence_ledger_path, generated_receipts)
-    if ledger_errors:
-        for err in ledger_errors:
-            print(f"FAIL: {err}", file=sys.stderr)
+    try:
+        if capture_source_identity(repo_root) != source_identity:
+            raise ValueError("MTJ source changed before publication")
+        covered = publish_attempt(output_dir, attempt, source_identity, scope)
+    except (OSError, ValueError, MtjSourceIdentityError) as error:
+        print(f"FAIL: MTJ attempt retained at {attempt}: {error}", file=sys.stderr)
         return 1
 
     print(
