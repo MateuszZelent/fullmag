@@ -163,6 +163,48 @@ class ComposeBuilderTests(unittest.TestCase):
 
 
 class BuildSpaceAdmissionTests(unittest.TestCase):
+    def test_bootstrap_pins_one_engine_across_dependency_and_runtime_images(self):
+        import bootstrap_docker_toolchain as bootstrap
+        import docker_engine_inventory as engine
+
+        repo = Path(__file__).resolve().parents[1]
+        binding = mock.Mock(engine="podman")
+        seen = []
+
+        @engine.managed_engine
+        def prepare(*args, **kwargs):
+            seen.append(engine.current_engine(for_command=True))
+            return {"inputs": {"build_args": {"FULLMAG_CUDA_BASE_IMAGE": HELPER}}}
+
+        def wrappers(*args):
+            seen.append(engine.current_engine())
+
+        with mock.patch.object(engine, "resolve_engine", return_value=binding) as resolve, \
+                mock.patch("docker_dev_host.require_host"), \
+                mock.patch("docker_dev_defaults.resolve_defaults", return_value=mock.Mock(source_root=repo)), \
+                mock.patch("docker_compose_identity.compose_source_identity", return_value={}), \
+                mock.patch.object(bootstrap, "build", prepare), mock.patch.object(control, "BuildControl"), \
+                mock.patch.object(control, "build_volume_runtime_images", side_effect=wrappers):
+            self.assertEqual(bootstrap.main(["--direct-development", "--prepare-development-images"]), 0)
+        self.assertEqual(seen, [binding, binding])
+        resolve.assert_called_once_with()
+        self.assertIsNone(engine.current_engine())
+
+    def test_standalone_runtime_resolves_podman_before_fingerprinting(self):
+        import docker_engine_inventory as engine
+
+        repo = Path(__file__).resolve().parents[1]
+        binding = mock.Mock(engine="podman")
+        with mock.patch.object(engine, "resolve_engine", return_value=binding), \
+                mock.patch.object(control, "require_host"), \
+                mock.patch.object(control, "validate_host_path", return_value=repo), \
+                mock.patch.object(control, "validate_linux_mounts"), \
+                mock.patch.object(control, "runtime_context_paths", side_effect=StopAfterPrepare) as paths, \
+                self.assertRaises(StopAfterPrepare):
+            control.build_volume_runtime_images(repo, mock.Mock(), {"image_id": PARENT_IMAGE})
+        self.assertIs(paths.call_args.args[2], binding)
+        self.assertIsNone(engine.current_engine())
+
     def _run_toolchain(self, fake, *, base_present=True, inspected_image=IMAGE,
                        pull_events=None, cuda_target="86-real", installed_manifest=None):
         repo = Path(__file__).resolve().parent
@@ -306,6 +348,7 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
 
         with mock.patch.object(control, "require_host"), \
              mock.patch.object(control, "validate_host_path", return_value=repo), \
+             mock.patch.object(control, "current_engine", return_value=mock.Mock(engine="docker")), \
              mock.patch.object(control, "docker_capture", side_effect=capture), \
              mock.patch.object(bootstrap, "read_input",
                                side_effect=lambda _repo, _path: b"runtime input\n"):
@@ -346,6 +389,7 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
         with mock.patch.object(control, "require_host"), \
              mock.patch.object(control, "validate_host_path", return_value=repo), \
              mock.patch.object(control, "validate_linux_mounts"), \
+             mock.patch.object(control, "current_engine", return_value=mock.Mock(engine="docker")), \
              mock.patch.object(control, "docker_capture", side_effect=capture):
             results[first.project] = control.build_volume_runtime_images(
                 repo, first, {"image_id": PARENT_IMAGE}
@@ -605,6 +649,39 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
             mock.call("version", timeout=90),
             mock.call("version", timeout=90),
         ])
+
+    def test_desktop_parent_can_refuse_a_pull_even_with_free_vm_space(self):
+        binding = mock.Mock(engine="docker", windows_desktop_id="desktop-engine")
+        response = dict(daemon_id="desktop-engine", data_disk_root=r"D:\DockerDrive\disk",
+                        filesystem="NTFS", volume_serial="volume-d", capacity_bytes=200 * 1024**3,
+                        available_bytes=1024**3)
+        with mock.patch.object(control, "current_engine", return_value=binding), \
+                mock.patch.object(control, "bounded_capture", return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps(response).encode(), b"")) as probe:
+            with self.assertRaisesRegex(control.BuildControlError, "32 GiB"):
+                control.BuildControl.assert_windows_pre_pull_space()
+            backing = control.BuildControl._windows_backing_volume()
+            self.assertEqual(backing["data_disk_root"], response["data_disk_root"])
+            space = {"available_bytes": 100 * 1024**3, "windows_backing_volume": backing}
+            self.assertEqual(control._available_space(space), 1024**3)
+            self.assertEqual(probe.call_count, 2)
+        events = []
+        with mock.patch.object(control, "current_engine", return_value=binding):
+            with self.assertRaises(StopAfterPrepare):
+                self._run_toolchain(FakeControl(events=events, stop_after_prepare=True), base_present=False)
+        self.assertEqual(events[:2], ["windows-pre-pull", "pull"])
+
+    def test_unverified_desktop_parent_never_falls_back_to_vm_space(self):
+        binding = mock.Mock(engine="docker", windows_desktop_id="desktop-engine")
+        sample = dict(daemon_id="desktop-engine", data_disk_root=r"D:\DockerDrive\disk",
+                      filesystem="NTFS", volume_serial="volume-d", capacity_bytes=256, available_bytes=128)
+        for override in (dict(daemon_id="wrong"), dict(available_bytes=True), dict(available_bytes=257),
+                         dict(available_bytes=-1), dict(volume_serial=""), dict(data_disk_root="")):
+            with self.subTest(override=override), mock.patch.object(control, "current_engine", return_value=binding), \
+                    mock.patch.object(control, "bounded_capture", return_value=subprocess.CompletedProcess(
+                        [], 0, json.dumps({**sample, **override}).encode(), b"")):
+                with self.assertRaises(control.BuildControlError):
+                    control.BuildControl._windows_backing_volume()
 
     def test_windows_pre_pull_guard_uses_physical_backing_measurement(self):
         with mock.patch.object(control.BuildControl, "_windows_backing_volume", return_value={

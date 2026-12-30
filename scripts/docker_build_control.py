@@ -533,6 +533,61 @@ def _worktree_writer(control):
     return binding is not None and binding.engine == "podman"
 
 
+# Read the capacity of the volume containing the actual VHDX, including
+# Desktop's custom WSL location. A drive inferred from LOCALAPPDATA can be
+# unrelated to the data disk. No paths or daemon output enter the command.
+_DESKTOP_SPACE_PROBE = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$docker = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
+$id = & $docker --context desktop-linux info --format '{{.ID}}'
+if ($LASTEXITCODE -ne 0 -or $id -isnot [string] -or !$id) { throw 'Desktop daemon unavailable' }
+$path = Join-Path $env:APPDATA 'Docker\settings-store.json'
+$raw = [IO.File]::ReadAllText($path)
+$settings = ConvertFrom-Json -InputObject $raw
+if ($settings.WslEngineEnabled -ne $true -or $settings.DiskImageLocation) { throw 'Unknown Desktop storage' }
+$root = $settings.CustomWslDistroDir
+if (!$root) { $root = Join-Path $env:LOCALAPPDATA 'Docker\wsl' }
+if ($root -isnot [string] -or $root -notmatch '^[A-Za-z]:\\') { throw 'Invalid Desktop WSL path' }
+$disk = Get-Item -LiteralPath (Join-Path $root 'disk\docker_data.vhdx') -Force
+if ($disk.PSIsContainer -or $disk.Length -le 0) { throw 'Missing Desktop disk' }
+$volumes = @(Get-Volume -FilePath $disk.FullName)
+if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 'Fixed' -or
+    $volumes[0].FileSystem -notin @('NTFS','ReFS') -or [IO.File]::ReadAllText($path) -cne $raw) {
+    throw 'Ambiguous or changing Desktop storage'
+}
+$v = $volumes[0]
+@{daemon_id=$id; data_disk_root=$disk.DirectoryName; filesystem=$v.FileSystem;
+  volume_serial=$v.UniqueId; capacity_bytes=$v.Size; available_bytes=$v.SizeRemaining} | ConvertTo-Json -Compress
+"""
+
+
+def _desktop_backing_space(daemon_id):
+    root = os.environ.get("SystemRoot", "") if os.name == "nt" else "/mnt/c/Windows"
+    if not root or not Path(root).is_absolute():
+        raise BuildControlError("Windows system directory unavailable for Desktop space observation")
+    shell = Path(root) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        result = bounded_capture([str(shell), "-NoProfile", "-NonInteractive", "-Command",
+                                  _DESKTOP_SPACE_PROBE], timeout=30, maximum=16384)
+        if result.returncode:
+            raise BuildControlError("Cannot identify the Windows volume containing Docker Desktop data")
+        sample = json.loads(result.stdout)
+        if (not isinstance(sample, dict) or sample.get("daemon_id") != daemon_id
+                or sample.get("filesystem") not in ("NTFS", "ReFS")
+                or not all(isinstance(sample.get(k), str) and sample[k].strip()
+                           for k in ("data_disk_root", "volume_serial"))
+                or any(type(sample.get(k)) is not int for k in ("capacity_bytes", "available_bytes"))
+                or not 0 <= sample["available_bytes"] <= sample["capacity_bytes"]
+                or sample["capacity_bytes"] == 0):
+            raise BuildControlError("Docker Desktop backing volume or daemon identity is inconsistent")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise BuildControlError("Cannot observe Docker Desktop backing volume") from error
+    sample["used_bytes"] = sample["capacity_bytes"] - sample["available_bytes"]
+    del sample["daemon_id"]
+    return sample
+
+
 class BuildControl:
     def __init__(self, identity, helper_image, *, pending_namespace_read=None):
         self.identity = dict(identity)
@@ -627,26 +682,17 @@ class BuildControl:
 
     @staticmethod
     def _windows_backing_volume():
-        if os.name != "nt":
+        binding = current_engine()
+        if binding is None and os.name == "nt":
+            from docker_engine_inventory import resolve_engine
+            binding = resolve_engine()
+        if binding is None or binding.engine != "docker" or not binding.windows_desktop_id:
             return None
-        # Docker Desktop exposes its actual data disk here, including an
-        # operator-configured junction; sparse VHDX capacity is not host space.
-        data_disk = (Path(os.environ["LOCALAPPDATA"]) / "Docker/wsl/disk").resolve(strict=True)
-        from windows_folder_host import local_volume
-        native = local_volume(data_disk)
-        usage = shutil.disk_usage(data_disk)
-        return {"data_disk_root": str(data_disk),
-                "capacity_bytes": usage.total, "used_bytes": usage.used,
-                "available_bytes": usage.free, "filesystem": native["host_filesystem"],
-                "volume_serial": native["host_volume_serial"]}
+        return _desktop_backing_space(binding.windows_desktop_id)
 
     @staticmethod
     def assert_windows_pre_pull_space():
-        """Guard physical Docker Desktop storage before a cold helper pull.
-
-        Linux/WSL cannot observe the Docker VM filesystem before its first
-        helper image exists; the existing cold pull order is retained there.
-        """
+        """Measure the physical parent before a cold pull has a VM helper."""
         backing = BuildControl._windows_backing_volume()
         if backing is not None:
             _assert_free_space({"available_bytes": backing["available_bytes"]},
@@ -1365,11 +1411,10 @@ def build_volume_toolchain(repo):
     graph_before_pull = None
     cold_generation = None
     if not helper_present:
-        if os.name == "nt":
+        binding = current_engine()
+        if os.name == "nt" or (binding and binding.engine == "docker" and binding.windows_desktop_id):
             BuildControl.assert_windows_pre_pull_space()
         else:
-            # The rootless graph is visible before a helper pull on Podman.
-            # A separate Docker Desktop VM is not measured by this path.
             graph_before_pull = _check_podman_graph_space("cold helper pull admission refused")
         binding = current_engine()
         if binding and binding.engine == "podman":
@@ -1497,7 +1542,6 @@ def build_volume_toolchain(repo):
     return operation["receipt"]
 
 
-@managed_engine
 def runtime_context_paths(inventory, dockerignore, binding):
     """The builder and the warm-start check must fingerprint exactly the same files."""
     names = {relative for _, relative in inventory} | {dockerignore}
@@ -1506,6 +1550,7 @@ def runtime_context_paths(inventory, dockerignore, binding):
     return sorted(names)
 
 
+@managed_engine
 def build_volume_runtime_images(repo, control, toolchain, *, helper_source_binding=None):
     """Prepare trusted wrapper layers through this project's BuildKit only."""
     from docker_dev import BASE_CONTEXT_FILES, RUNTIME_IMAGE_CONTEXT_FILES
@@ -1527,15 +1572,15 @@ def build_volume_runtime_images(repo, control, toolchain, *, helper_source_bindi
             )
         except (OSError, helper_source.HelperSourceError) as error:
             raise BuildControlError("Pinned helper source is unavailable before runtime image build: " + str(error)) from error
+    binding = current_engine(for_command=True)
     if "toolchain_pin" in toolchain:
         from docker_toolchain_catalog import verify_consumer
-        verify_consumer(current_engine(for_command=True), control, toolchain)
+        verify_consumer(binding, control, toolchain)
     parent = toolchain["image_id"]
     results = {}
     for kind, inventory in (("dev", BASE_CONTEXT_FILES), ("backend", RUNTIME_IMAGE_CONTEXT_FILES)):
         if any((repo / name).exists() for name, _ in inventory):
             raise BuildControlError("Unexpected flat helper at checkout root; DEV context must use canonical helper paths")
-        binding = current_engine()
         names = runtime_context_paths(inventory, f"docker/all-in-one/Dockerfile.{kind}.dockerignore", binding)
         def inputs():
             return [{"path": name, "sha256": hashlib.sha256(read_input(repo, name)).hexdigest()}

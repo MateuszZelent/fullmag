@@ -101,8 +101,10 @@ archive.mkdir(parents=True,exist_ok=True)
 try:
     result=guest.retire(pathlib.Path('/opt/fullmag/shared-backend'),json.loads(sys.argv[2]),
                         sys.argv[3],archive,plan_sha256=sys.argv[4])
-except guest.GroupPreflightBusy:
-    print(json.dumps({'schema':'fullmag.group-retirement-preflight.v1','reason':'store-busy',
+except (guest.GroupPreflightBusy, guest.GroupPreflightRejected) as refusal:
+    if hashes()!=expected: raise RuntimeError('retirement helper sources changed during preflight')
+    reason='store-busy' if isinstance(refusal,guest.GroupPreflightBusy) else 'inventory-rejected'
+    print(json.dumps({'schema':'fullmag.group-retirement-preflight.v1','reason':reason,
                       'plan_sha256':sys.argv[4],'helper_source_sha256':expected}))
     sys.exit(75)
 if hashes()!=expected: raise RuntimeError('retirement helper sources changed during execution')
@@ -123,12 +125,16 @@ print(json.dumps(result))
     result = bounded_capture(args, data=b'', timeout=600, maximum=1024*1024)
     if result.returncode == 75:
         proof = json.loads(result.stdout)
-        if proof == {"schema": "fullmag.group-retirement-preflight.v1", "reason": "store-busy",
-                     "plan_sha256": plan_sha256, "helper_source_sha256": hashes}:
+        reason = proof.get("reason") if isinstance(proof, dict) else None
+        if reason in ("store-busy", "inventory-rejected") and proof == {
+                "schema": "fullmag.group-retirement-preflight.v1", "reason": reason,
+                "plan_sha256": plan_sha256, "helper_source_sha256": hashes}:
             operation["receipt"]["group_preflight"] = {
                 **proof, "helper_image_id": helper["image_id"], "helper_name": name,
             }
             operation["daemon_pending"] = False
+            if reason == "inventory-rejected":
+                raise BuildControlError("Group retirement preflight rejected the inventory; inspect the group before retrying")
             raise BuildControlError("Shared package store busy before group retirement; retry this plan")
     if result.returncode == 78 and result.stdout == b'fullmag.retirement-helper-source-rejected.v1\n':
         operation['daemon_pending'] = False
@@ -224,15 +230,24 @@ def _prune_worktree_images(control, operation):
         key = hashlib.sha256(reference.encode()).hexdigest()
         intent_path = "cache-retirement/untag-" + key + ".json"
         intent = dict(origin, target=target)
+        prepared = dict(intent, phase="prepared")
+        dispatched = dict(intent, phase="dispatched")
         previous = control.read(intent_path, optional=True)
         fence()
         if reference in _private_image_references(project):
-            if previous is not None or classify([reference]) != [target]:
+            # Old unphased intents may already have reached the engine. Only
+            # a prepared entry under the current lease is safe to revalidate.
+            if (previous not in (None, prepared) or operation.get("daemon_pending")
+                    or classify([reference]) != [target]):
                 raise BuildControlError("Image tag or its pins changed after admission")
-            control.write(intent_path, intent)
-            if control.read(intent_path) != intent or inspect(reference).get("Id") != identifier:
+            if previous is None:
+                control.write(intent_path, prepared)
+            if control.read(intent_path) != prepared or inspect(reference).get("Id") != identifier:
                 raise BuildControlError("Image alias changed before retirement")
             fence()
+            control.write(intent_path, dispatched)
+            if control.read(intent_path) != dispatched:
+                raise BuildControlError("Image alias dispatch record changed before retirement")
             operation["daemon_pending"] = True
             if binding.engine == "podman":
                 # Native untag binds the exact ID and one local reference.
@@ -241,7 +256,7 @@ def _prune_worktree_images(control, operation):
                     raise ControlOutcomeUnknown("Podman did not confirm the requested image alias removal")
             else:
                 docker_capture("image", "rm", "--no-prune", reference)
-        elif previous != intent:
+        elif previous not in (intent, dispatched):
             raise BuildControlError("Image disappeared before its detachment intent")
         receipt = control.read("toolchain/verified.json")
         if (reference in _private_image_references(project)

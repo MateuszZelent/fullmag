@@ -172,13 +172,28 @@ def reader(doc, identities, name, mountpoint, role):
         return False
     if role == "pnpm":
         private = mounts.get("/state/development", {})
-        return (control.get("RW") is False and control.get("SubPath") == "frontend"
+        # Compose restricts both frontend mounts to the same control generation.
+        path = control.get("SubPath")
+        if not isinstance(path, str) or not re.fullmatch(r"(?:namespaces/[0-9a-f]{32}/)?frontend", path):
+            return False
+        prefix = path.removesuffix("frontend")
+        return (control.get("RW") is False
                 and private.get("Type") == "volume" and private.get("Name") == control["Name"]
-                and private.get("RW") is True and private.get("SubPath") == "private/frontend"
+                and private.get("RW") is True and private.get("SubPath") == prefix + "private/frontend"
                 and mount.get("RW") is True and not any(
                     m.get("Name") == control["Name"] and t not in {CONTROL, "/state/development"}
                     for t, m in mounts.items()))
-    if control.get("SubPath"):
+    namespace = control.get("SubPath", "")
+    environment = doc["Config"].get("Env") or []
+    if not isinstance(environment, list) or not all(isinstance(item, str) for item in environment):
+        return False
+    declarations = [item for item in environment if item.partition("=")[0] == "FULLMAG_CONTROL_NAMESPACE"]
+    if (not isinstance(namespace, str) or namespace and not re.fullmatch(r"namespaces/[0-9a-f]{32}", namespace)
+            or declarations != (["FULLMAG_CONTROL_NAMESPACE=" + namespace] if namespace else [])):
+        return False
+    # A namespaced backend still sees whole shared stores, never the entire
+    # control volume. Do not report the latter's capacity from a partial tree.
+    if role == "control" and namespace:
         return False
     if role == "packages":
         package = mounts.get(shared.PACKAGE_ROOT_TARGET, {})

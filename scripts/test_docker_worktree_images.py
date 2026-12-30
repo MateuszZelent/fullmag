@@ -175,6 +175,19 @@ class ImageJournal(unittest.TestCase):
         self.assertEqual(proof["removed_tags"], ["localhost/" + REF])
         self.assertEqual(self.row["RepoTags"], ["localhost/" + ANCHOR])
 
+    def test_prepared_untag_can_resume_after_fence_refusal_without_replaying_dispatch(self):
+        def refuse_after_intent():
+            if any(k.startswith("cache-retirement/untag-") for k in self.records):
+                raise RuntimeError("engine changed")
+        self.binding.recheck.side_effect = refuse_after_intent
+        with self.assertRaisesRegex(RuntimeError, "engine changed"):
+            self.finish._prune_worktree_images(self.owner, self.op)
+        self.assertFalse(self.op["daemon_pending"])
+        self.assertFalse(self.removed)
+        self.binding.recheck.side_effect = None
+        self.finish._prune_worktree_images(self.owner, self.op)
+        self.assertEqual(self.removed, [REF])
+
     def test_untag_failure_retains_the_lease_and_the_original_intent(self):
         from unittest.mock import patch
         def failed(*args):
