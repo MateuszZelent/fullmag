@@ -199,6 +199,24 @@ class SharedStoreTests(unittest.TestCase):
                 self.assertEqual(verify.call_count, 1)
             self.assertEqual((root / "pinned/bin/worker").stat().st_nlink, 2)
 
+    def test_preview_yields_to_an_active_reader_before_any_scan(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = shared.Store(root)
+            with store.claim({"source": "active"}), patch.object(shared, "_gc_stamp") as scan:
+                with self.assertRaises(shared.StoreBusy):
+                    store.collect(bounded=True, preview=True)
+                scan.assert_not_called()
+
+    def test_short_gc_fence_does_not_incur_a_full_backoff_on_first_contention(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = shared.Store(root)
+            fence = shared.locked(Path(root) / ".gc.lock", timeout=0)
+            fence.__enter__()
+            with patch.object(shared.time, "sleep", side_effect=lambda delay: fence.__exit__(None, None, None)) as sleep:
+                with store.claim({"source": "same"}, timeout=2):
+                    pass
+                self.assertLessEqual(sleep.call_args.args[0], 0.005)
+
     def test_preview_verifies_candidates_without_creating_an_index_or_detaching(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

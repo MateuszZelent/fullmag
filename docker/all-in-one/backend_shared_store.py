@@ -80,6 +80,7 @@ def locked(path, *, exclusive=True, timeout=3600, existing_only=False):
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise StoreError("shared cache lock is not one regular file")
         deadline = time.monotonic() + timeout
+        delay = 0.001
         while True:
             try:
                 fcntl.flock(descriptor, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
@@ -87,7 +88,9 @@ def locked(path, *, exclusive=True, timeout=3600, existing_only=False):
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise StoreBusy("shared cache is busy; lock wait expired")
-                time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+                # GC rechecks are usually shorter than a long build's polling interval.
+                time.sleep(min(delay, max(0, deadline - time.monotonic())))
+                delay = min(0.2, delay * 2)
         yield
     finally:
         # Lock files are never removed: unlinking permits two distinct locks.
@@ -295,11 +298,12 @@ class Store:
             raise StoreError("cache limits must be nonnegative")
         lock = self.root / ".gc.lock"
         index = _index(self.root)
-        if not preview:
-            with locked(lock, timeout=0):
-                if bounded:
-                    for path in (index.parent, index):
-                        mkdir(path)
+        # A preview must acquire the final fence too. Defer immediately
+        # on an active reader, before walking or hashing any package.
+        with locked(lock, timeout=0, existing_only=preview):
+            if bounded and not preview:
+                for path in (index.parent, index):
+                    mkdir(path)
         with locked(lock, exclusive=False, timeout=0, existing_only=preview):
             before = _gc_stamp(self.root)
             entries = []
