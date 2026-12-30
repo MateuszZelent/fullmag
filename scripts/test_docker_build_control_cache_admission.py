@@ -125,6 +125,27 @@ def _toolchain_config(repo, *, cuda_target="86-real"):
     }
 
 
+class ComposeBuilderTests(unittest.TestCase):
+    def test_only_pinned_podman_selects_the_native_build_path(self):
+        for engine in ("docker", "podman"):
+            process = mock.Mock()
+            process.stdout.read1.return_value = b""
+            process.wait.return_value = 0
+            operation = {"receipt": {}}
+            binding = mock.Mock(engine=engine)
+            with mock.patch.object(control, "current_engine", return_value=binding), \
+                    mock.patch.object(control, "docker_argv", return_value=["docker", "compose"]), \
+                    mock.patch.object(control.subprocess, "Popen", return_value=process) as start:
+                control.BuildControl.build(mock.Mock(project="task"), operation, {}, "backend")
+            self.assertIn("task", start.call_args.args[0])
+            if engine == "podman":
+                self.assertEqual(start.call_args.kwargs["env"]["COMPOSE_BAKE"], "false")
+                self.assertEqual(start.call_args.kwargs["env"]["DOCKER_BUILDKIT"], "0")
+                self.assertEqual(operation["receipt"]["image_builder"], "podman")
+            else:
+                self.assertNotIn("env", start.call_args.kwargs)
+
+
 class BuildSpaceAdmissionTests(unittest.TestCase):
     def _run_toolchain(self, fake, *, base_present=True, inspected_image=IMAGE,
                        pull_events=None, cuda_target="86-real", installed_manifest=None):

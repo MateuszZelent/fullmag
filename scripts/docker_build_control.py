@@ -1117,8 +1117,15 @@ class BuildControl:
         command = [*docker_argv("compose"), "--project-name",
                    self.project, "-f", "-", "build", service]
         operation["daemon_pending"] = True
+        binding = current_engine()
+        options = {}
+        if binding and binding.engine == "podman":
+            # Use Compose's engine build endpoint. A nested Docker BuildKit
+            # daemon would require privileges outside the rootless cgroup.
+            options["env"] = dict(os.environ, DOCKER_BUILDKIT="0", COMPOSE_BAKE="false")
+            operation["receipt"]["image_builder"] = "podman"
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT)
+                                   stderr=subprocess.STDOUT, **options)
         process.stdin.write(canonical(document))
         process.stdin.close()
         console_open = True
@@ -1204,6 +1211,9 @@ def build_volume_toolchain(repo):
     cuda_target = receipt_dev_cuda_target({"inputs": source_identity}, required=True)
     digest = build_input_digest(source_identity)
     service["image"] = _volume_build_tag(control.project, "fem-gpu-toolchain", digest)
+    binding = current_engine()
+    if binding and binding.engine == "podman":
+        build.setdefault("labels", {})["com.docker.compose.project"] = control.project
     with control.operation("toolchain", source_identity,
                            minimum_free_bytes=MIN_FREE_CONTROL_BYTES) as operation:
         operation["receipt"].update(state="building", source_commit=storage.git(repo, "rev-parse", "HEAD"),
@@ -1283,8 +1293,11 @@ def build_volume_runtime_images(repo, control, toolchain, *, helper_source_bindi
     for kind, inventory in (("dev", BASE_CONTEXT_FILES), ("backend", RUNTIME_IMAGE_CONTEXT_FILES)):
         if any((repo / name).exists() for name, _ in inventory):
             raise BuildControlError("Unexpected flat helper at checkout root; DEV context must use canonical helper paths")
-        names = sorted({relative for _, relative in inventory}
-                       | {f"docker/all-in-one/Dockerfile.{kind}.dockerignore"})
+        context = {f"docker/all-in-one/Dockerfile.{kind}.dockerignore"}
+        binding = current_engine()
+        if binding and binding.engine == "podman":
+            context.add(".dockerignore")
+        names = sorted({relative for _, relative in inventory} | context)
         def inputs():
             return [{"path": name, "sha256": hashlib.sha256(read_input(repo, name)).hexdigest()}
                     for name in names]
@@ -1304,6 +1317,8 @@ def build_volume_runtime_images(repo, control, toolchain, *, helper_source_bindi
             arguments["DEV_BASE"] = parent_ref
         labels = {"org.fullmag.compose.project": control.project,
                   "org.fullmag.build.input-digest": digest}
+        if binding and binding.engine == "podman":
+            labels["com.docker.compose.project"] = control.project
         if helper_source_binding is not None:
             labels.update(helper_source.image_labels(helper_source_binding))
         document = {"name": control.project, "services": {"image-" + kind: {
