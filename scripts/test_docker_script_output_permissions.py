@@ -186,19 +186,23 @@ class ScriptOutputPermissionTests(unittest.TestCase):
         for bad in (False, 0, -1, 0xffffffff, "60001"):
             with self.assertRaises(permissions.ScriptOutputPermissionError):
                 permissions.prepare_output_tree(self.output, runtime_uid=bad)
-        permissions.prepare_output_tree(self.output, runtime_uid=60001)
+        # In a backend container the operator may itself be UID 65532.
+        operator = os.getuid()
+        mapped = 60001 if operator != 60001 else 60003
+        unmapped = permissions.RUNTIME_UID if operator != permissions.RUNTIME_UID else 60002
+        permissions.prepare_output_tree(self.output, runtime_uid=mapped)
         for directory in (self.output, self.nested):
             for name in ("system.posix_acl_access", "system.posix_acl_default"):
                 values = entries(directory, name)
-                self.assertEqual(permissions_for(values, USER, 60001), 7)
-                self.assertNotIn((USER, 7, permissions.RUNTIME_UID), values)
-        args = (60001, os.getuid(), entries(self.output, "system.posix_acl_access"),
+                self.assertEqual(permissions_for(values, USER, mapped), 7)
+                self.assertNotIn((USER, 7, unmapped), values)
+        args = (mapped, operator, entries(self.output, "system.posix_acl_access"),
                 entries(self.output, "system.posix_acl_default"))
-        self.assertTrue(permissions._foreign_directory_already_admitted(*args, runtime_uid=60001))
-        self.assertFalse(permissions._foreign_directory_already_admitted(*args, runtime_uid=65532))
+        self.assertTrue(permissions._foreign_directory_already_admitted(*args, runtime_uid=mapped))
+        self.assertFalse(permissions._foreign_directory_already_admitted(*args, runtime_uid=unmapped))
 
     def test_existing_acl_mask_is_widened_without_widening_other_effective_rights(self):
-        prior_uid = os.getuid() + 12001
+        prior_uid = 12001 if os.getuid() != 12001 else 12002
         prior_access = acl([
             (USER_OBJ, 7, UNDEFINED),
             (USER, 7, prior_uid),
@@ -442,6 +446,7 @@ class ScriptOutputPermissionHookTests(unittest.TestCase):
                 dev._prepare_script_output_permissions(document)
         prepare.assert_not_called()
 
+    @patch("docker_volume_dev.container_engine", new=lambda: "docker")
     def test_linux_setup_passes_only_the_explicit_writable_alias_to_acl_helper(self):
         import docker_volume_dev
         document = {"services": {"backend": {"volumes": [
@@ -475,6 +480,7 @@ class ScriptOutputPermissionHookTests(unittest.TestCase):
             self.assertEqual(docker_volume_dev._prepare_script_output_permissions(document), 0)
         prepare.assert_not_called()
 
+    @patch("docker_volume_dev.container_engine", new=lambda: "docker")
     def test_unsupported_filesystem_is_rejected_before_acl_helper(self):
         import docker_volume_dev
         document = {"services": {"backend": {"volumes": [

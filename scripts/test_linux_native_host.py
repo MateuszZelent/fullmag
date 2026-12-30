@@ -107,6 +107,7 @@ class LinuxNativeHostTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "bounded regular"):
                 host.read_owned_regular(target)
 
+    @patch("linux_native_host.container_engine", new=lambda: "docker")
     def test_runtime_acl_grants_operator_and_fixed_uid_without_world_access(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -120,6 +121,7 @@ class LinuxNativeHostTests(unittest.TestCase):
                 self.assertIn((32, 0, 0xffffffff), entries)
             self.assertEqual(stat.S_IMODE(root.stat().st_mode) & 7, 0)
 
+    @patch("linux_native_host.container_engine", new=lambda: "docker")
     def test_fresh_nested_mount_parents_have_writable_runtime_acl(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -138,6 +140,7 @@ class LinuxNativeHostTests(unittest.TestCase):
                 descriptor = os.open(path / "write-probe", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
                 os.close(descriptor)
 
+    @patch("linux_native_host.container_engine", new=lambda: "docker")
     def test_existing_nested_mount_parent_is_retained_without_acl_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -151,6 +154,7 @@ class LinuxNativeHostTests(unittest.TestCase):
             self.assertEqual(sentinel.read_bytes(), b"existing state")
             self.assertEqual(before, {path: (path.stat().st_mode, os.listxattr(path)) for path in (root, runs)})
 
+    @patch("linux_native_host.container_engine", new=lambda: "docker")
     def test_nested_mount_parent_link_is_rejected_without_touching_target(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

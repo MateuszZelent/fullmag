@@ -242,7 +242,8 @@ class EngineInventoryTests(unittest.TestCase):
             self.fixture.daemon += "-changed"
             with self.assertRaises(engine.EngineError):
                 binding.recheck()
-        with patch.object(engine, "_windows", return_value=True):
+        with patch.object(engine, "_windows", return_value=True), \
+                patch.object(engine.getpass, "getuser", return_value="windows-user"):
             self.fixture.endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine"
             with engine.engine_scope(self.repo):
                 self.assertEqual(host.docker_argv("ps"), ["docker", "--context", "desktop-linux", "ps"])
