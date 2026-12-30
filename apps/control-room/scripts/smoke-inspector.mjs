@@ -3493,6 +3493,13 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
       );
       await waitForInspectorRequestQuiet(page, fixture);
 
+      const expectedSubview = resultCase.analysisProduct === "modal_eigen"
+        ? "resonance.eigenmodes"
+        : "resonance.frequency-response";
+      await resultView.locator(`[data-analysis-subview="${expectedSubview}"]`).waitFor({
+        state: "visible",
+        timeout: 60_000,
+      });
       const requiredAnalysisPath =
         resultCase.analysisProduct === "modal_eigen"
           ? "/v2/sessions/current/analysis/frequency-domain/eigen/spectrum.v2"
