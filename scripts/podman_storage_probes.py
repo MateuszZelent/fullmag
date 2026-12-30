@@ -463,7 +463,7 @@ CASES = {
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_crash_before_first_rename",
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_after_first_old_backup_rename",
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_after_first_new_publish_rename"],
-    "T09": ["test_docker_disk_budget", "test_podman_admission",
+    "T09": ["test_docker_disk_budget", "test_podman_admission", "test_docker_volume_checks.InterpretedAdmissionTests",
             "test_docker_volume_checks.FrontendImportCheckTests.test_podman_frontend_checks_reserve_before_exec_and_keep_unknown_grant",
             "test_docker_prestart_resume.PreStartResumeTests.test_prestart_accepts_only_the_bound_confirmed_podman_grant"],
     "T11": ["test_docker_worktree_finish.WorktreeFinishTests." + name for name in (

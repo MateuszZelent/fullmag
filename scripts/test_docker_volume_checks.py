@@ -474,6 +474,88 @@ from unittest import mock
 import docker_dev_codegen as codegen
 
 
+class InterpretedAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import ExitStack
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.control = mock.MagicMock(project='group', volume='private', namespace='')
+        self.control.identity = {'worktree_id': 'selected'}
+        self.op = {'receipt': {}, 'root': 'verification/attempts/trial', 'daemon_pending': False}
+        self.control.operation.return_value.__enter__.return_value = self.op
+        self.backend = {'Id': 'c'*64, 'Image': 'sha256:' + 'd'*64,
+                        'Config': {'Labels': {'org.fullmag.source.worktree-id': 'selected'}},
+                        'State': {'Running': True}}
+        self.args = SimpleNamespace(offline=False, modules=None, initial_attempt=None, scope='frontend-tools')
+        self.capture = self.stack.enter_context(mock.patch.object(checks, 'docker_capture'))
+        self.stack.enter_context(mock.patch.object(codegen, '_inspect', return_value=self.backend))
+        self.mounts = self.stack.enter_context(mock.patch('docker_qa_target.admit_backend_mounts'))
+        self.stack.enter_context(mock.patch('builtins.print'))
+        self.ps = subprocess.CompletedProcess([], 0, self.backend['Id'].encode(), b'')
+
+    def run_checks(self):
+        return checks._run_interpreted(self.control, Path('.'), self.control.identity, self.args, None)
+
+    def test_denial_precedes_service_selection_and_offline_helper(self):
+        self.control.operation.side_effect = checks.BuildControlError('no space')
+        for offline in (False, True):
+            self.args.offline = offline
+            with self.assertRaisesRegex(checks.BuildControlError, 'no space'):
+                self.run_checks()
+            self.assertEqual(self.control.operation.call_args.args[0], 'verification')
+            self.capture.assert_not_called()
+
+    def test_live_confirmation_precedes_release_even_for_nonzero_exit(self):
+        def dispatch(*args, **kwargs):
+            if args[0] == 'ps':
+                return self.ps
+            self.assertTrue(self.op['daemon_pending'])
+            self.mounts.assert_called_once_with(self.backend, self.control)
+            return _completed_guest(subprocess.CompletedProcess([], 4, b'', b'failure'), args)
+        self.capture.side_effect = dispatch
+        self.assertEqual(self.run_checks(), 4)
+        self.assertFalse(self.op['daemon_pending'])
+        self.assertEqual(self.op['receipt']['state'], 'failed-confirmed')
+        self.assertEqual(self.op['receipt']['backend_container_id'], self.backend['Id'])
+        self.assertEqual(self.control.write.call_args.args[1]['stderr'], 'failure')
+
+    def test_live_client_exit_is_not_a_witness(self):
+        self.capture.side_effect = [self.ps, subprocess.CompletedProcess([], 0, b'', b'')]
+        with self.assertRaises(checks.ControlOutcomeUnknown):
+            self.run_checks()
+        self.assertTrue(self.op['daemon_pending'])
+
+    def offline_helper(self, dispatch):
+        self.backend['State']['Running'] = False
+        self.args.offline, self.args.modules = True, ['test_fixture']
+        self.capture.side_effect = [self.ps, subprocess.CompletedProcess(
+            [], 0, json.dumps([{'Id': self.backend['Image']}]).encode(), b'')]
+        probe = mock.Mock(volume='private', namespace='')
+        probe.helper_args.return_value = ['--memory', '64m', '--entrypoint', 'bash']
+        self.stack.enter_context(mock.patch.object(checks, 'validate_source_labels'))
+        self.stack.enter_context(mock.patch.object(checks, 'BuildControl', return_value=probe))
+        self.stack.enter_context(mock.patch.object(checks, 'bounded_capture', side_effect=dispatch))
+        return probe
+
+    def test_offline_confirmed_verdict_releases_the_grant(self):
+        def dispatch(*args, **kwargs):
+            self.assertTrue(self.op['daemon_pending'])
+            command = checks.shlex.split(probe.helper_args.call_args.args[0])
+            return _completed_guest(subprocess.CompletedProcess([], 0, json.dumps(valid_result()).encode(), b''), command)
+        probe = self.offline_helper(dispatch)
+        with mock.patch.object(checks, 'OPTIONAL_IMPLEMENTATIONS', ()), mock.patch.object(checks, 'mirror_console'):
+            self.assertEqual(self.run_checks(), 0)
+        self.assertFalse(self.op['daemon_pending'])
+        self.assertEqual(self.op['receipt']['state'], 'succeeded')
+
+    def test_offline_client_exit_is_not_a_witness(self):
+        self.offline_helper([subprocess.CompletedProcess([], 1, b'', b'disconnected')])
+        with self.assertRaises(checks.ControlOutcomeUnknown):
+            self.run_checks()
+        self.assertTrue(self.op['daemon_pending'])
+        self.assertEqual(self.control.write.call_args.args[1]['state'], 'outcome-unknown-resources-retained')
+
+
 class OfflineHostTests(unittest.TestCase):
     def test_offline_linux_uses_the_host_adapter_before_inspecting_the_group(self):
         with tempfile.TemporaryDirectory() as directory:

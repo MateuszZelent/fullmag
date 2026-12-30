@@ -134,7 +134,16 @@ def _initial_offline_image(receipt, document, identity, attempt):
     return image
 
 
-def _offline_checks(control, selected, observed, modules, *, initial_attempt=None):
+def _confirm_checks_exit(operation, nonce, result):
+    marker = f"\nFULLMAG_QA_EXIT={nonce}:{result.returncode}\n".encode()
+    if not result.stderr.endswith(marker):
+        raise ControlOutcomeUnknown("Interpreted checks lost their guest exit record")
+    result.stderr = result.stderr[:-len(marker)]
+    operation['daemon_pending'] = False
+    operation['receipt']['confirmed_guest_exits'] = [result.returncode]
+
+
+def _offline_checks(control, selected, observed, modules, operation, *, initial_attempt=None):
     """Verify source contracts without starting a stopped application service.
 
     The short helper is part of the selected Compose group. It has no network,
@@ -171,7 +180,7 @@ def _offline_checks(control, selected, observed, modules, *, initial_attempt=Non
     probe = BuildControl(control.identity, image)
     # The volume was validated/prepared above. The probe changes only its
     # executable image, not the project, source identity, or control volume.
-    if probe.volume != control.volume:
+    if probe.volume != control.volume or probe.namespace != control.namespace:
         raise BuildControlError('Offline checks changed the control volume')
     implementations = list(BASE_IMPLEMENTATIONS)
     implementations += [name for name in OPTIONAL_IMPLEMENTATIONS
@@ -200,7 +209,10 @@ print(json.dumps({'exit_code':result.returncode if before==after else 2,'source_
     command = ('/usr/local/bin/python3 -B -c ' + shlex.quote(code) + ' ' + shlex.quote(json.dumps(modules))
                + ' ' + shlex.quote(json.dumps(implementations)))
     helper_name = 'fullmag-checks-' + uuid.uuid4().hex
-    arguments = probe.helper_args(command, name=helper_name)
+    from docker_qa_target import EXIT_WITNESS
+    nonce = uuid.uuid4().hex
+    prefix = shlex.join(['/bin/sh', '-c', EXIT_WITNESS, 'qa', nonce])
+    arguments = probe.helper_args(prefix + ' ' + command, name=helper_name)
     # Windows Docker accepts the native drive path as a single argv value.
     # --volume avoids CSV interpolation of source paths containing commas.
     anchor = arguments.index('--entrypoint')
@@ -214,8 +226,13 @@ print(json.dumps({'exit_code':result.returncode if before==after else 2,'source_
                'helper_container': helper_name, 'state': 'starting',
                'runtime_qualification': 'NOT VERIFIED'}
     control.write('verification/offline-interpreted-checks.json', receipt)
+    operation['receipt'].update(image_id=image, offline_helper=helper_name,
+                                initial_attempt_binding=initial_binding)
+    control.write(operation['root'] + '/receipt.json', operation['receipt'])
+    operation['daemon_pending'] = True
     try:
         result = bounded_capture(arguments, data=b'', timeout=180, maximum=1024*1024)
+        _confirm_checks_exit(operation, nonce, result)
     except ControlOutcomeUnknown as error:
         receipt.update(state='outcome-unknown-resources-retained', error=str(error))
         control.write('verification/offline-interpreted-checks.json', receipt)
@@ -1431,8 +1448,23 @@ def main():
     if args.scope in (*woodpile_backend_checks, 'fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'storage-integrity', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
         from docker_authoring_contract_checks import run
         return run(control, selected, identity, scope=args.scope, layout=layout)
+    return _run_interpreted(control, selected, identity, args, oracle_dependency)
+
+
+def _run_interpreted(control, selected, identity, args, oracle_dependency):
+    inputs = {'scope': args.scope, 'offline': args.offline, 'modules': args.modules,
+              'initial_attempt': args.initial_attempt, 'runtime_qualification': 'NOT VERIFIED'}
+    # Select and authenticate services only after obtaining the group and disk leases.
+    with control.operation('verification', inputs) as operation:
+        operation['receipt'].update(state='running', scope=args.scope)
+        code = _interpreted_service(control, selected, identity, args, oracle_dependency, operation)
+        operation['receipt'].update(state='succeeded' if code == 0 else 'failed-confirmed', exit_code=code)
+        return code
+
+
+def _interpreted_service(control, selected, identity, args, oracle_dependency, operation):
     if args.initial_attempt is not None:
-        return _offline_checks(control, selected, None, args.modules, initial_attempt=args.initial_attempt)
+        return _offline_checks(control, selected, None, args.modules, operation, initial_attempt=args.initial_attempt)
     ids = docker_capture('ps', *(['--all'] if args.offline else []), '--quiet', '--no-trunc', '--filter', 'label=com.docker.compose.project='+control.project,
                          '--filter', 'label=com.docker.compose.service=backend').stdout.decode().split()
     if len(ids) != 1:
@@ -1442,9 +1474,12 @@ def main():
     labels = observed.get('Config', {}).get('Labels', {})
     if labels.get('org.fullmag.source.worktree-id') != identity['worktree_id']:
         raise BuildControlError('Backend worktree ownership differs')
+    operation['receipt'].update(backend_container_id=ids[0], image_id=observed['Image'])
     if args.offline:
-        return _offline_checks(control, selected, observed, args.modules)
-    from docker_qa_target import admit_backend_mounts
+        return _offline_checks(control, selected, observed, args.modules, operation)
+    from docker_qa_target import EXIT_WITNESS, admit_backend_mounts
+    if observed.get('State', {}).get('Running') is not True:
+        raise BuildControlError('Live checks require a running backend')
     admit_backend_mounts(observed, control)
     script = '''import json, os, pathlib, subprocess, sys
 pathlib.Path('/build/verification-tmp').mkdir(exist_ok=True)
@@ -1514,10 +1549,15 @@ if oracle_binding is not None and _verify_oracle_wheel(oracle_binding) != oracle
     raise RuntimeError('Oracle wheel changed during checks')
 sys.exit(result)
 '''
+    control.write(operation['root'] + '/receipt.json', operation['receipt'])
+    nonce = uuid.uuid4().hex
+    operation['daemon_pending'] = True
     result = docker_capture('exec', '--workdir', '/opt/fullmag/source/scripts', ids[0],
+                           '/bin/sh', '-c', EXIT_WITNESS, 'qa', nonce,
                            '/usr/local/bin/python3', '-B', '-c', script, args.scope,
                            *([json.dumps(oracle_dependency, sort_keys=True)] if oracle_dependency is not None else []),
                            allow_failure=True, timeout=900)
+    _confirm_checks_exit(operation, nonce, result)
     receipt={'schema':'fullmag.volume-dev-interpreted-checks.v1','exit_code':result.returncode,
              'scope':args.scope, 'container_id':ids[0], 'image_id':observed['Image'], 'compose_project':control.project,
              'stdout':result.stdout.decode('utf-8','replace'), 'stderr':result.stderr.decode('utf-8','replace')}
