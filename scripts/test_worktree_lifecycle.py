@@ -659,6 +659,25 @@ class WorktreeLifecycleTests(unittest.TestCase):
             self.assertTrue(path.exists())
         self.assertFalse(any("rm" in op or "prune" in op or "run" in op for op in docker_ops))
 
+    def test_read_only_inventory_groups_podman_and_docker_scoped_tags_and_keeps_stopped_pins(self):
+        repo = "fullmag/fullmag-worktree-sample-development-backend:inputs-"
+        refs = [prefix + repo + key * 24 for key, prefix in zip("abc", ["docker.io/", "localhost/", ""])]
+        foreign = "registry.invalid/" + refs[2]
+        listing = "".join(
+            f"sha256:{key * 64}\t{ref}\t2026-12-0{4 - pos} 08:00:00 +0000 UTC\n"
+            for pos, (key, ref) in enumerate(zip("abcd", [*refs, foreign])))
+        with patch.object(lifecycle, "_in_use_image_ids", return_value={"c"*64}), \
+                patch.object(lifecycle, "_docker", return_value=subprocess.CompletedProcess([], 0, listing, "")) as call:
+            dry = lifecycle.trim_docker_cache(self.main, keep_images=1)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(dry["kept_dev_tags"], [refs[0], refs[2]])
+        self.assertEqual(dry["candidate_dev_tags"], [refs[1]])
+        self.assertEqual(dry["eligible"], [])
+        self.assertEqual(dry["removed_dev_tags"], [])
+        with patch.object(lifecycle, "_docker", return_value=subprocess.CompletedProcess(
+                [], 0, "\n".join([*refs, foreign]), "")):
+            self.assertEqual(lifecycle._docker_all_worktree_images(), sorted(refs))
+
     def test_trim_docker_cache_keeps_newest_and_in_use_and_never_runs_system_prune(self):
         docker_ops: list[tuple[str, ...]] = []
 
@@ -668,7 +687,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 return subprocess.CompletedProcess(["docker", *args], 0, "c1\n", "")
             if args[:1] == ("inspect",):
                 return subprocess.CompletedProcess(["docker", *args], 0, "sha256:inuse\n", "")
-            if args[:2] == ("image", "ls") and args[-1] == "fullmag/development-backend":
+            if args[:2] == ("image", "ls"):
                 return subprocess.CompletedProcess(
                     ["docker", *args], 0,
                     "sha256:newest\tfullmag/development-backend:inputs-aaaa1111\t2026-12-06 08:00:00 +0000 UTC\n"

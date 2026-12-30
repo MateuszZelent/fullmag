@@ -333,11 +333,18 @@ def _docker_all_worktree_volumes() -> list[str]:
     return sorted(volumes)
 
 
+def _inventory_name(ref: str) -> str:
+    """Compare local display names only. Keep the actual reference for every report."""
+    for prefix in ("docker.io/", "localhost/"):
+        if ref.startswith(prefix + "fullmag/"):
+            return ref[len(prefix):]
+    return ref
+
+
 def _docker_all_worktree_images() -> list[str]:
     res = _docker(
         "image", "ls",
         "--format", "{{.Repository}}:{{.Tag}}",
-        "--filter", f"reference=fullmag/{WORKTREE_PROJECT_PREFIX}*",
         allow_failure=True,
     )
     if res.returncode != 0:
@@ -345,7 +352,7 @@ def _docker_all_worktree_images() -> list[str]:
     refs: list[str] = []
     for line in res.stdout.splitlines():
         ref = line.strip()
-        if ref and ref.startswith(f"fullmag/{WORKTREE_PROJECT_PREFIX}") and not ref.endswith(":<none>"):
+        if ref and _inventory_name(ref).startswith(f"fullmag/{WORKTREE_PROJECT_PREFIX}") and not ref.endswith(":<none>"):
             refs.append(ref)
     return sorted(set(refs))
 
@@ -480,7 +487,7 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
         group_volumes = [v for v in wt_volumes if project in v or wt_id in v]
         control_volumes = [v for v in group_volumes if v.startswith(CONTROL_VOLUME_PREFIX)]
         matched_containers = [c["name"] for c in wt_containers if _in_group(c, project)]
-        matched_images = [img for img in wt_images if img.startswith(f"fullmag/{project}-")]
+        matched_images = [img for img in wt_images if _inventory_name(img).startswith(f"fullmag/{project}-")]
         group = {
             "path": str(wt_path),
             "worktree_id": wt_id,
@@ -549,7 +556,7 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
             "branch": None,
             "containers": [c["name"] for c in wt_containers if _in_group(c, project)],
             "volumes": [v for v in wt_volumes if project in v],
-            "images": [img for img in wt_images if img.startswith(f"fullmag/{project}-")],
+            "images": [img for img in wt_images if _inventory_name(img).startswith(f"fullmag/{project}-")],
             **_missing_checkout_block(storage_root, project),
         })
     retained_projects = {item["compose_project"] for item in retained}
@@ -569,8 +576,8 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
     ]
     orphaned_images = [
         img for img in wt_images
-        if not any(img.startswith(f"fullmag/{p}-") for p in existing_projects)
-        and not any(img.startswith(f"fullmag/{p}-") for p in orphaned_control_projects)
+        if not any(_inventory_name(img).startswith(f"fullmag/{p}-") for p in existing_projects)
+        and not any(_inventory_name(img).startswith(f"fullmag/{p}-") for p in orphaned_control_projects)
     ]
     orphaned_ephemera: list[dict[str, Any]] = []
     for category in EPHEMERAL_CATEGORIES:
@@ -678,28 +685,33 @@ def trim_docker_cache(
 
     kept_tags: list[str] = []
     candidate_tags: list[str] = []
-    for repo in FULLMAG_DEV_IMAGE_REPOS:
-        res = _docker(
-            "image", "ls", "--no-trunc",
-            "--format", "{{.ID}}\t{{.Repository}}:{{.Tag}}\t{{.CreatedAt}}",
-            repo,
-            allow_failure=True,
-        )
-        if res.returncode != 0:
-            raise LifecycleError(res.stderr.strip() or "Image inventory unavailable")
-        entries: list[tuple[str, str, str]] = []
-        for line in res.stdout.splitlines():
-            parts = line.split("\t")
-            if len(parts) < 3:
-                continue
-            img_id, ref, created = parts[0].strip(), parts[1].strip(), parts[2].strip()
-            tag = ref.split(":", 1)[1] if ":" in ref else ""
-            if DEV_INPUT_TAG_RE.fullmatch(tag):
-                entries.append((created, img_id, ref))
+    from docker_worktree_images import tag_family
+
+    res = _docker(
+        "image", "ls", "--no-trunc",
+        "--format", "{{.ID}}\t{{.Repository}}:{{.Tag}}\t{{.CreatedAt}}",
+        allow_failure=True,
+    )
+    if res.returncode != 0:
+        raise LifecycleError(res.stderr.strip() or "Image inventory unavailable")
+    repositories: dict[str, list[tuple[str, str, str]]] = {}
+    pinned = {value.removeprefix("sha256:") for value in in_use}
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        img_id, ref, created = (part.strip() for part in parts)
+        name = _inventory_name(ref)
+        repo, _, tag = name.rpartition(":")
+        if ((repo in FULLMAG_DEV_IMAGE_REPOS and DEV_INPUT_TAG_RE.fullmatch(tag))
+                or tag_family(name) in {"development-dev", "development-backend", "fem-gpu-toolchain"}):
+            repositories.setdefault(repo, []).append((created, img_id, ref))
+    for repo in sorted(repositories):
+        entries = repositories[repo]
         # Sort newest first by CreatedAt ISO-like timestamp string.
         entries.sort(key=lambda row: row[0], reverse=True)
         for index, (_, img_id, ref) in enumerate(entries):
-            if index < keep_images or img_id in in_use:
+            if index < keep_images or img_id.removeprefix("sha256:") in pinned:
                 kept_tags.append(ref)
             else:
                 candidate_tags.append(ref)
