@@ -217,6 +217,40 @@ class HostTests(unittest.TestCase):
         self.assertNotIn("free_bytes", diagnosis)
         self.assertIn("multiple-reader-views", diagnosis["unverified"])
 
+    def test_docker_volume_root_needs_the_exact_effective_subpath(self):
+        import docker_storage_inventory as host
+        row, doc, identities = _managed_reader()
+        package = doc["Mounts"][-1]
+        package["Source"] = "/volume"
+        self.assertTrue(host.reader(doc, identities, row["Name"], "/volume", "packages"))
+        del package["SubPath"]
+        self.assertFalse(host.reader(doc, identities, row["Name"], "/volume", "packages"))
+
+    def test_pnpm_accepts_only_the_existing_frontend_and_its_restricted_mounts(self):
+        import docker_storage_inventory as host
+        from docker_shared_build_storage import shared_volume_names
+        _, doc, identities = _managed_reader()
+        name = shared_volume_names("myproject")["pnpm"]
+        source, _, control, _ = doc["Mounts"]
+        doc["Config"]["Labels"]["com.docker.compose.service"] = "frontend"
+        control.update(RW=False, SubPath="frontend")
+        development = {**control, "Destination": "/state/development", "SubPath":"private/frontend", "RW":True}
+        pnpm = {"Type":"volume", "Name":name, "RW":True, "Destination":"/opt/fullmag/shared-pnpm",
+                "SubPath":"store", "Source":"/volume/store"}
+        def valid():
+            return host.reader(doc, identities, name, "/volume", "pnpm")
+        doc["Mounts"] = [source, control, development, pnpm]
+        self.assertTrue(valid())
+        for index, replacements in ((0, {"RW":True}), (1, {"SubPath":""}), (1, {"RW":True}),
+                                    (2, {"SubPath":"private/ledger"}), (3, {"Source":"/other"}),
+                                    (3, {"SubPath":"foreign"}), (3, {"RW":False})):
+            original = doc["Mounts"][index]
+            doc["Mounts"][index] = {**original, **replacements}
+            self.assertFalse(valid())
+            doc["Mounts"][index] = original
+        doc["Mounts"].append({**pnpm, "Destination": "/opt/fullmag/shared-pnpm/shadow"})
+        self.assertFalse(valid())
+
     def test_scanner_needs_the_entire_pair_and_one_registered_group(self):
         import docker_storage_inventory as host
         row, doc, identities = _managed_reader()

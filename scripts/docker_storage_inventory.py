@@ -1,4 +1,4 @@
-"""Inspect storage via existing, attested Fullmag DEV backends. Never initialize storage."""
+"""Inspect storage via existing, attested Fullmag DEV services. Never initialize storage."""
 from __future__ import annotations
 
 import argparse
@@ -20,7 +20,7 @@ import fullmag_storage as storage
 GUEST = Path(__file__).resolve().parents[1] / "docker/all-in-one"
 CONTROL = "/opt/fullmag/control"
 TARGETS = {"packages": shared.SHARED_BACKEND_TARGET, "control": CONTROL,
-           "cargo": shared.SHARED_CARGO_TARGET}
+           "cargo": shared.SHARED_CARGO_TARGET, "pnpm": shared.SHARED_PNPM_TARGET}
 SCOPES = ("packages", "all", "control", "cargo", "pnpm")
 
 
@@ -73,25 +73,45 @@ def _role(row):
     return labels.get(shared.LABEL_ROLE) if labels.get(shared.LABEL_ROLE) in shared.VOLUME_ROLES else "unknown"
 
 
+def _matches_source(mount, root, subpath):
+    # Docker can display the volume root even for a proven HostConfig subpath.
+    # A missing explicit declaration then requires the exact effective path.
+    expected = root + "/" + subpath if subpath else root
+    return (mount.get("SubPath", subpath) == subpath
+            and (mount.get("Source") == expected
+                 or (mount.get("Source") == root and mount.get("SubPath") == subpath)))
+
+
 def reader(doc, identities, name, mountpoint, role):
     """Match the registered source, exact control, package alias and complete volume view."""
     labels = doc["Config"]["Labels"]
     project = labels.get("com.docker.compose.project")
     source = identities.get(project)
-    if (not source or not doc["State"]["Running"] or labels.get("com.docker.compose.service") != "backend"
+    service = "frontend" if role == "pnpm" else "backend"
+    if (not source or not doc["State"]["Running"] or labels.get("com.docker.compose.service") != service
             or labels.get("org.fullmag.source.worktree-id") != source["worktree_id"]
             or labels.get("org.fullmag.source.project-id") != source["project_id"] or role not in TARGETS):
         return False
     mounts = {m["Destination"]: m for m in doc["Mounts"]}
     target = TARGETS[role]
     mount, checkout, control = (mounts.get(path, {}) for path in (target, "/opt/fullmag/source", CONTROL))
-    subpath = "/home" if role == "cargo" else ""
+    subpath = {"cargo": shared.CARGO_HOME_DIRECTORY, "pnpm": shared.PNPM_STORE_DIRECTORY}.get(role, "")
     if (len(mounts) != len(doc["Mounts"]) or checkout.get("Type") != "bind"
             or checkout.get("Source") != source["source_root"] or checkout.get("RW") is not False
             or control.get("Name") != control_volume_name(project) or control.get("Type") != "volume"
-            or control.get("SubPath") or mount.get("Type") != "volume" or mount.get("Name") != name
-            or mount.get("Source") != mountpoint + subpath
+            or mount.get("Type") != "volume" or mount.get("Name") != name
+            or not _matches_source(mount, mountpoint, subpath)
             or any(t.startswith(target + "/") for t in mounts)):
+        return False
+    if role == "pnpm":
+        private = mounts.get("/state/development", {})
+        return (control.get("RW") is False and control.get("SubPath") == "frontend"
+                and private.get("Type") == "volume" and private.get("Name") == control["Name"]
+                and private.get("RW") is True and private.get("SubPath") == "private/frontend"
+                and mount.get("RW") is True and not any(
+                    m.get("Name") == control["Name"] and t not in {CONTROL, "/state/development"}
+                    for t, m in mounts.items()))
+    if control.get("SubPath"):
         return False
     if role == "packages":
         package = mounts.get(shared.PACKAGE_ROOT_TARGET, {})
@@ -99,8 +119,8 @@ def reader(doc, identities, name, mountpoint, role):
         if (not re.fullmatch("[0-9a-f]{64}", key) or mount.get("SubPath")
                 or package.get("Type") != "volume" or package.get("Name") != name
                 or package.get("RW") != mount["RW"]
-                or package.get("SubPath", shared.shared_group(key)) != shared.shared_group(key)
-                or package.get("Source") != mountpoint + "/" + shared.shared_group(key)):
+                or not _matches_source(package, mountpoint, shared.shared_group(key))
+                or any(t.startswith(shared.PACKAGE_ROOT_TARGET + "/") for t in mounts)):
             return False
     return True
 
@@ -159,6 +179,8 @@ def _classify(row, identities, documents, mode, binding):
         result["capacity"] = measurement.pop("capacity")
         if role == "cargo":
             result["coverage"] = "home-only"
+        elif role == "pnpm":
+            result["coverage"] = "store-only"
         if mode == "deep":
             result["measurement"] = measurement
             if measurement["quality"] != "stable":
@@ -201,6 +223,8 @@ def diagnose_capacity(rows):
             unknown.add("concurrent-filesystem-changes")
         if row.get("coverage") == "home-only":
             unknown.add("cargo-outside-home")
+        if row.get("coverage") == "store-only":
+            unknown.add("pnpm-outside-store")
         measure = row["measurement"] or {}
         stable = measure.get("quality") == "stable"
         if not stable:
@@ -250,7 +274,7 @@ def scan_storage(binding, scope="packages", mode="fast"):
     return dict(schema="fullmag.storage-inventory.v1", engine=binding.to_record(),
                 scope=scope, mode=mode, deletion_approved=False, volumes=rows,
                 volume_list_changed=set(fresh) != {v["Name"] for v in listing},
-                reader_coverage="existing-backends-only", images="unmeasured", builder="unmeasured",
+                reader_coverage="existing-services-only", images="unmeasured", builder="unmeasured",
                 writable_layers="unmeasured", disk_budget=diagnose_capacity(rows))
 
 
