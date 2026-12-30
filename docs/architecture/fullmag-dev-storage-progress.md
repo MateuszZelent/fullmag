@@ -387,6 +387,21 @@ pozostaje stałe, liczba obcych dowiązań jest znana i chroniony plik zachowuje
 inode oraz bajty. Zostają celowo liczone osobno puste inode blokad v1 i
 dzienniki wycofywania w archiwum. Próba nie obejmuje tworzenia 50 grup Compose.
 
+### Przegląd poprawek 30 grudnia 2026
+
+W WSL sprawdzono odczyt wolumenu Windows zawierającego plik `docker_data.vhdx`
+z niestandardowej lokalizacji Docker Desktop. Kontroler porównuje identyfikatory
+silnika z obu stron. Przed pierwszym pobraniem obrazu stosuje próg 32 GiB,
+a przy ocenie dostępnego miejsca korzysta z mniejszej z wartości zmierzonych
+w maszynie wirtualnej i na dysku Windows. Pomiar nie rezerwuje miejsca.
+
+Testy na plikach i z atrapami obejmują zmianę zawartości po zapisie manifestu,
+odrzucenie spisu przed usuwaniem, wznowienie przed wysłaniem żądania usunięcia
+tagu oraz zachowanie blokady przy nieznanym wyniku. Sprawdzają też wybór
+jednego silnika dla obu etapów budowania i montowania po odtworzeniu grupy.
+Pomiar magazynów współdzielonych nie pozwala wnioskować o zawartości całego
+wolumenu kontrolnego z widoku pojedynczej przestrzeni nazw.
+
 ### Macierz T01–T16
 
 Status dotyczy pełnego kryterium z [rozdziału 10](fullmag-masterplan-storage-p0-p4.md#testy).

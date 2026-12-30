@@ -504,6 +504,25 @@ class HostTests(unittest.TestCase):
         del package["SubPath"]
         self.assertFalse(host.reader(doc, identities, row["Name"], "/volume", "packages"))
 
+    def test_shared_reader_binds_backend_namespace_to_the_compose_environment(self):
+        import docker_storage_inventory as host
+        row, doc, identities = _managed_reader()
+        control = doc["Mounts"][2]
+        prefix = "namespaces/" + "a" * 32
+        control["SubPath"] = prefix
+        def valid():
+            return host.reader(doc, identities, row["Name"], "/volume", "packages")
+        self.assertFalse(valid())
+        doc["Config"]["Env"] = ["FULLMAG_CONTROL_NAMESPACE=" + prefix]
+        self.assertTrue(valid())
+        self.assertFalse(host.reader(doc, identities, control["Name"], "/control", "control"))
+        for bad in ("", "namespaces/" + "b" * 32, prefix + "/private", "namespaces/invalid"):
+            control["SubPath"] = bad
+            self.assertFalse(valid())
+        control["SubPath"] = prefix
+        doc["Config"]["Env"] *= 2
+        self.assertFalse(valid())
+
     def test_pnpm_accepts_only_the_existing_frontend_and_its_restricted_mounts(self):
         import docker_storage_inventory as host
         from docker_shared_build_storage import shared_volume_names
@@ -526,6 +545,16 @@ class HostTests(unittest.TestCase):
             doc["Mounts"][index] = {**original, **replacements}
             self.assertFalse(valid())
             doc["Mounts"][index] = original
+        prefix = "namespaces/" + "a" * 32 + "/"
+        control["SubPath"] = prefix + "frontend"
+        self.assertFalse(valid())
+        development["SubPath"] = prefix + "private/frontend"
+        self.assertTrue(valid())
+        for bad in ("namespaces/invalid/", prefix + "../", "namespaces/" + "b" * 32 + "/"):
+            development["SubPath"] = bad + "private/frontend"
+            self.assertFalse(valid())
+        control["SubPath"] = "frontend"
+        development["SubPath"] = "private/frontend"
         doc["Mounts"].append({**pnpm, "Destination": "/opt/fullmag/shared-pnpm/shadow"})
         self.assertFalse(valid())
 
