@@ -185,6 +185,38 @@ describe("analyzeSessionTabs", () => {
     expect(analyzeSessionTabs.getTab(first.id)?.title).toBe("Analyze Studio");
   });
 
+  it("never restores a detached archive as the live study when the tab manager remounts", () => {
+    const archive = analyzeSessionTabs.openNew({
+      mode: "standalone-folder", initialAnalysisState: { activeSource: SOURCE_A },
+    });
+    analyzeWorkspaceStore.registerSource(SOURCE_A);
+    const saved = analyzeSessionTabs.getTab(archive.id)!;
+
+    // A module reload can recreate the tab manager while the bound kernel still owns this archive.
+    analyzeSessionTabs.resetForTests();
+    expect(analyzeWorkspaceStore.get().documentOwnerKey).toBe(`analyze-tab:${archive.id}`);
+    const restoredId = analyzeSessionTabs.importCopy(saved)!;
+    expect(analyzeSessionTabs.activate(restoredId)).toBe(true);
+    analyzeSessionTabs.deactivate();
+
+    expect(analyzeWorkspaceStore.get().documentOwnerKey).toBe("live-session");
+    expect(analyzeWorkspaceStore.get().sources).toEqual([]);
+    expect(analysisContextStore.get().activeSource).toBeNull();
+    expect(analyzeSessionTabs.getTab(restoredId)?.workspaceState.sources[0]?.id).toBe(SOURCE_A.id);
+  });
+
+  it("detaches a stale tab owner on direct return to a live session after a remount", () => {
+    analyzeSessionTabs.openNew({ initialAnalysisState: { activeSource: SOURCE_A } });
+    analyzeSessionTabs.resetForTests();
+    analyzeSessionTabs.deactivate();
+    expect(analyzeWorkspaceStore.get().documentOwnerKey).toBe("live-session");
+    expect(analysisContextStore.get().activeSource).toBeNull();
+
+    analyzeWorkspaceStore.registerSource(LIVE_SOURCE);
+    analyzeSessionTabs.deactivate();
+    expect(analyzeWorkspaceStore.get().sources[0]?.id).toBe(LIVE_SOURCE.id);
+  });
+
   it("preserves and restores the live simulation's analysis state and viewport module on deactivate", () => {
     let activeViewport = "viewport-3d";
     const setViewport = vi.fn((next: string) => {

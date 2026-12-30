@@ -576,10 +576,14 @@ function ensureStoreSyncSubscribed(): void {
 
 function captureCurrentActiveTab(): readonly AnalyzeSessionTab[] {
   if (snapshot.activeTabId === null) {
+    const documentOwnerKey = getWorkspaceStore().get().documentOwnerKey;
+    // The kernel can outlive the tab manager during a reload. Only a live-owned
+    // workspace may be restored when the user next opens the simulation.
+    if (documentOwnerKey?.startsWith("analyze-tab:")) return snapshot.tabs;
     const shell = analyzeShellState.getSnapshot();
     liveSessionBackup = {
       runtime: captureTabRuntime(),
-      documentOwnerKey: getWorkspaceStore().get().documentOwnerKey,
+      documentOwnerKey,
       analysisState: cloneAnalysisState(getAnalysisStore().get()),
       workspaceState: cloneWorkspaceState(getWorkspaceStore().getWorkspaceState()),
       leftDrawerView: shell.leftDrawerView,
@@ -796,7 +800,12 @@ export const analyzeSessionTabs = {
    */
   deactivate: (): void => {
     ensureRestored();
-    if (snapshot.activeTabId === null) return;
+    if (snapshot.activeTabId === null) {
+      if (getWorkspaceStore().get().documentOwnerKey?.startsWith("analyze-tab:")) {
+        restoreLiveSessionFromBackup();
+      }
+      return;
+    }
     const preservedTabs = captureCurrentActiveTab();
     restoreLiveSessionFromBackup();
     publish({ tabs: preservedTabs, activeTabId: null });
