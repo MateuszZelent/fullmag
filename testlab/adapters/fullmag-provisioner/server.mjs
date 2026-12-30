@@ -23,15 +23,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyGpuVisibility, parseNvidiaSmiGpuList } from "../../workers/common/src/gpu-visibility.mjs";
 import {
-  DEFAULT_KEEP_BUILDKIT,
-  DEFAULT_KEEP_DEV_IMAGES,
   createInventoryScanState,
   defaultBuildExecCommand,
   findLocalDevBackendImage,
-  resolveMaxBuiltBytes,
-  resolveMaxBuiltVersions,
   resolveSharedStorageContext,
   runPostBuildCleanup,
+  storageMaintenanceBusy,
   scanBuiltPackages,
   sweepNeverStartedHelpers,
 } from "./build-inventory.mjs";
@@ -1339,19 +1336,16 @@ export async function executeCleanupJob(job, ctx) {
       if (typeof ctx.runBuildCacheCleanup !== "function") {
         throw new Error("Funkcja sprzątania pamięci podręcznej buildów nie jest skonfigurowana na tej stacji.");
       }
-      pushLog("[CLEANUP] Rozpoczynanie bezpiecznego sprzątania pamięci podręcznej buildów Fullmaga...");
-      const report = await ctx.runBuildCacheCleanup({
-        trigger: "manual",
-        ...(payload.max_built_versions !== undefined ? { maxBuiltVersions: payload.max_built_versions } : {}),
-      });
-      pushLog(
-        `[CLEANUP] Sprzątanie zakończone (${report.status}): zachowano ${report.kept_built_versions}/${report.max_built_versions} buildów, usunięto ${report.evicted_package_keys.length} pakietów i ${report.removed_slot_images.length} obrazów slotów.`,
-      );
+      const report = await ctx.runBuildCacheCleanup({ trigger: "manual" });
+      const applied = report.status === "succeeded";
+      const error = report.errors?.join(" ") || "Brak potwierdzenia retencji przez launcher Fullmaga.";
+      pushLog(`[CLEANUP] ${report.status} ${applied ? "" : error}`);
       await flushLogs();
       const result = { action: "cleanup_build_cache", report };
       await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
         claimed_by: claimedBy,
-        status: "ready",
+        status: applied ? "ready" : "failed",
+        ...(!applied ? { error_code: "CLEANUP_BLOCKED", error_detail: error, error } : {}),
         result,
       });
       return result;
@@ -2604,19 +2598,6 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   let cachedStorageContext = null;
   let lastCleanupReport = null;
 
-  const configuredMaxBuiltVersions = resolveMaxBuiltVersions(
-    config.maxBuiltVersions ?? process.env.FULLMAG_PROVISIONER_MAX_BUILT_VERSIONS,
-  );
-  const configuredMaxBuiltBytes = resolveMaxBuiltBytes(
-    config.maxBuiltBytes ?? process.env.FULLMAG_PROVISIONER_MAX_BUILT_BYTES,
-  );
-  const configuredKeepDevImages = Number(
-    config.keepDevImages ?? process.env.FULLMAG_PROVISIONER_KEEP_DEV_IMAGES ?? DEFAULT_KEEP_DEV_IMAGES,
-  );
-  const configuredKeepBuildkit = String(
-    config.keepBuildkit ?? process.env.FULLMAG_PROVISIONER_KEEP_BUILDKIT ?? DEFAULT_KEEP_BUILDKIT,
-  );
-
   const portalRequest = createPortalClient({ portalUrl, token, fetchImpl });
 
   const syncSlotsToHub = (slots) =>
@@ -2657,8 +2638,6 @@ export async function runConcurrentProvisionerLoops(config = {}) {
             nodeId,
             slots: slotPool.listSlots(),
             execCommand: buildExecCmd,
-            maxBuiltVersions: configuredMaxBuiltVersions,
-            maxBuiltBytes: configuredMaxBuiltBytes,
             gitMetaCache,
             lastCleanup: lastCleanupReport,
             storageContext: storageCtx,
@@ -2687,32 +2666,16 @@ export async function runConcurrentProvisionerLoops(config = {}) {
     });
   };
 
-  const runBuildCacheCleanup = ({ trigger = "post_build", maxBuiltVersions } = {}) =>
+  const runBuildCacheCleanup = ({ trigger = "post_build" } = {}) =>
     withBuildCleanupLock(async () => {
-      const effectiveMaxVersions = resolveMaxBuiltVersions(maxBuiltVersions ?? configuredMaxBuiltVersions);
-      let storageCtx = null;
-      try {
-        storageCtx = await ensureStorageContext();
-      } catch {
-        cachedStorageContext = null;
-      }
-      const { report, inventory } = await runPostBuildCleanup({
-        mainRepo: repoDir,
-        nodeId,
-        slots: slotPool.listSlots(),
+      const { report } = await runPostBuildCleanup({
         getSlots: () => slotPool.listSlots(),
         trigger,
-        maxBuiltVersions: effectiveMaxVersions,
-        maxBuiltBytes: configuredMaxBuiltBytes,
-        keepDevImages: configuredKeepDevImages,
-        keepBuildkit: configuredKeepBuildkit,
-        execCommand: buildExecCmd,
-        gitMetaCache,
-        storageContext: storageCtx,
         scanState: inventoryScanState,
       });
+      // The next regular inventory update carries the report. A legacy RPC
+      // must not run a helper or overwrite the last good scan with an empty list.
       lastCleanupReport = report;
-      await syncBuildsToHub(inventory);
       return report;
     });
 
@@ -2747,13 +2710,13 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const runnerSolverContainer = config.runnerSolverContainer || RUNNER_SOLVER_CONTAINER;
   const attemptToSlot = new Map();
 
-  const hasLeasedSlot = () => slotPool.listSlots().some((s) => s && s.state === "leased");
+  const hasBusySlot = () => storageMaintenanceBusy(slotPool.listSlots());
 
   const schedulePostBuildCleanup = (info) => {
     if (config.enableBuildInventory === false || config.enablePostBuildCleanup === false) {
       return;
     }
-    if (hasLeasedSlot()) {
+    if (hasBusySlot()) {
       deferredPostBuildCleanup = true;
       deferredPostBuildMeta = info ?? deferredPostBuildMeta;
       console.log(
@@ -2788,7 +2751,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
       await previousOnSlotChange(slotRecord);
     }
     await syncSlotsToHub([slotRecord]);
-    if (deferredPostBuildCleanup && !hasLeasedSlot()) {
+    if (deferredPostBuildCleanup && !hasBusySlot()) {
       schedulePostBuildCleanup(deferredPostBuildMeta);
     }
   };
@@ -2906,7 +2869,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const buildInventoryTimer = setInterval(() => {
     if (inventoryTickPending) return;
     inventoryTickPending = true;
-    void (hasLeasedSlot() ? sweepHelperContainers() : syncBuildsToHub())
+    void (hasBusySlot() ? sweepHelperContainers() : syncBuildsToHub())
       .catch(() => {})
       .finally(() => {
         inventoryTickPending = false;

@@ -1,20 +1,6 @@
 /**
- * Read-only Fullmag built-package inventory scanner and safe post-build cleanup
- * for FullMagValid host provisioner (`Wariant A`, max 3 built versions on disk).
- *
- * Governance & Safety Contract (`AGENTS.md`):
- * - NEVER creates unlabeled Docker volumes: always verifies `fullmag-shared-packages-v1-*`
- *   existence and exact `com.fullmag.shared-build-storage.*` labels via `docker volume inspect`
- *   before any `docker run --mount`.
- * - NEVER touches `fullmag-shared-cargo-v1-*`, `fullmag-shared-pnpm-v1-*`, `storage/user-data`,
- *   `storage/results`, main checkout `fullmag-master-*` containers, or foreign worktrees.
- * - NEVER uses `docker system prune`, `docker image rm --force`, or `docker volume rm --force`.
- * - Uses official `backend_shared_store.Store.collect` (under `.gc.lock`, preserving active
- *   hardlinks) + `scripts/worktree_lifecycle.py trim-cache --apply` + fail-closed unused
- *   `fullmag/fullmag-worktree-valid-slot-*` image tag removal (`--no-trunc` full IDs).
- * - Helper containers (`docker run --rm`) carry a unique name and an ownership label. `--rm` never
- *   removes a container that was created but not started, and those block `just worktree-close`,
- *   so a failed or timed-out client always triggers removal of exactly its own container.
+ * Read-only package inventory for FullMagValid. Only the Fullmag launcher
+ * qualifies shared package retention, builder state and group image tags.
  */
 
 import { execFile } from "node:child_process";
@@ -98,23 +84,17 @@ function isSafeLocalNamedVolume(doc, expectedName) {
   return isSafeDockerVolumeMountpoint(doc.Mountpoint);
 }
 
-export const DEFAULT_MAX_BUILT_VERSIONS = 3;
-export const DEFAULT_MAX_BUILT_BYTES = 24 * 1024 ** 3; // 24 GiB (3 × ~6.1 GB + headroom)
-export const DEFAULT_KEEP_DEV_IMAGES = 2;
-export const DEFAULT_KEEP_BUILDKIT = "25GB";
+// Legacy portal fields describe the launcher's artifact index, never a TestLab quota.
+export const DEFAULT_MAX_BUILT_VERSIONS = 8;
+export const DEFAULT_MAX_BUILT_BYTES = 64 * 1024 ** 3;
 
 export const SHARED_STORAGE_SCHEMA = "fullmag.shared-build-storage.v1";
 export const VALID_SLOT_BACKEND_CONTAINER_RE =
   /^fullmag-worktree-valid-slot-[1-9][0-9]*-[0-9a-f]{16}-backend-1$/;
-export const VALID_SLOT_IMAGE_TAG_RE =
-  /^fullmag\/fullmag-worktree-valid-slot-[1-9][0-9]*-[0-9a-f]{16}-/;
 export const DEV_BACKEND_IMAGE_RE =
   /^fullmag\/(?:development-backend|fullmag-worktree-valid-slot-[1-9][0-9]*-[0-9a-f]{16}-development-backend):inputs-[0-9a-f]+$/;
 const SHA1_RE = /^[0-9a-f]{40}$/i;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
-const KEEP_STORAGE_RE = /^[1-9][0-9]*(?:[KMGT]?B)$/i;
-const NO_SUCH_CONTAINER_RE = /^(?:Error(?: response from daemon)?: )?No such (?:object|container): .+$/;
-
 const RESOLVE_CONTEXT_PY = [
   "import json, os, pathlib, sys",
   "repo = pathlib.Path(sys.argv[1]).resolve()",
@@ -188,28 +168,6 @@ const SCAN_ARTIFACTS_PY = [
   "print(json.dumps({'packages': items}))",
 ].join("\n");
 
-const COLLECT_SHARED_STORE_PY = [
-  "import json, os, pathlib, sys",
-  "max_entries = int(sys.argv[1])",
-  "max_bytes = int(sys.argv[2])",
-  "try:",
-  "    os.nice(19)",
-  "except OSError:",
-  "    pass",
-  "root = pathlib.Path('/opt/fullmag/shared-backend')",
-  "if not (root / 'artifacts').is_dir():",
-  "    print(json.dumps({'state': 'empty', 'evicted': [], 'cache_logical_bytes': 0}))",
-  "    sys.exit(0)",
-  "sys.path.insert(0, '/opt/fullmag')",
-  "import backend_shared_store as shared",
-  "try:",
-  "    res = shared.Store(root).collect(max_entries=max_entries, max_bytes=max_bytes)",
-  "    print(json.dumps({'state': 'succeeded', **res}))",
-  "except shared.StoreBusy as err:",
-  "    print(json.dumps({'state': 'deferred-busy', 'reason': str(err), 'evicted': []}))",
-  "    sys.exit(75)",
-].join("\n");
-
 export const HELPER_LABEL = "com.fullmag.valid-provisioner.helper";
 /** Client timeouts back off from 2 to 30 minutes so a loaded daemon is not hit every tick. */
 export const SCAN_BACKOFF_BASE_MS = 120_000;
@@ -228,14 +186,6 @@ const HELPERS = {
     readonly: true,
     // Read-only, so a container that did start can be killed safely.
     forceRemove: true,
-  },
-  "store-collect": {
-    script: COLLECT_SHARED_STORE_PY,
-    timeoutMs: 900_000,
-    readonly: false,
-    // Killing a running eviction would strand payload in staging/. Without --force the daemon
-    // refuses to remove a running container; it then finishes and `--rm` removes it.
-    forceRemove: false,
   },
 };
 
@@ -451,19 +401,6 @@ function runScanHelper({ scanState, now, ...helper }) {
   return run;
 }
 
-export function resolveMaxBuiltVersions(raw) {
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_MAX_BUILT_VERSIONS;
-  return Math.min(8, Math.max(1, Math.trunc(parsed)));
-}
-
-export function resolveMaxBuiltBytes(raw) {
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed < 1024 ** 3) return DEFAULT_MAX_BUILT_BYTES;
-  return Math.trunc(parsed);
-}
-
-// Ref'd on purpose: the startup scan awaits this before any other timer keeps the process alive.
 function defaultSleep(ms) {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -676,8 +613,6 @@ export async function scanBuiltPackages({
   slots = [],
   execCommand = defaultBuildExecCommand,
   diskProbe = null,
-  maxBuiltVersions = DEFAULT_MAX_BUILT_VERSIONS,
-  maxBuiltBytes = DEFAULT_MAX_BUILT_BYTES,
   gitMetaCache = new Map(),
   lastCleanup = null,
   storageContext = null,
@@ -791,7 +726,7 @@ export async function scanBuiltPackages({
       ? {
           ...vol,
           retained_entries: packages.length,
-          max_entries: maxBuiltVersions,
+          max_entries: DEFAULT_MAX_BUILT_VERSIONS,
         }
       : vol,
   );
@@ -799,8 +734,8 @@ export async function scanBuiltPackages({
   return {
     node_id: nodeId,
     active_cuda_architectures: ctx.activeCudaArchitectures,
-    max_built_versions: maxBuiltVersions,
-    max_built_bytes: maxBuiltBytes,
+    max_built_versions: DEFAULT_MAX_BUILT_VERSIONS,
+    max_built_bytes: DEFAULT_MAX_BUILT_BYTES,
     free_disk_bytes: freeDiskBytes,
     disk_used_pct: diskUsedPct,
     packages,
@@ -810,340 +745,36 @@ export async function scanBuiltPackages({
   };
 }
 
-/**
- * Fail-closed collection of image IDs (full `sha256:...`) referenced by any existing container.
- * Retries transient `No such container` races up to 3 times; throws on persistent failure.
- */
-async function listInUseContainerImageIds(execCommand) {
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    const psRes = await execCommand("docker", ["ps", "-aq"], { timeoutMs: 10_000 });
-    if (psRes.exitCode !== 0) {
-      throw new Error(`docker ps -aq failed: ${(psRes.stderr || psRes.stdout).trim()}`);
-    }
-    const ids = psRes.stdout
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (ids.length === 0) return new Set();
-
-    const inspRes = await execCommand("docker", ["inspect", "--format", "{{.Image}}", ...ids], {
-      timeoutMs: 15_000,
-    });
-    if (inspRes.exitCode === 0) {
-      return new Set(
-        inspRes.stdout
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean),
-      );
-    }
-    const errLines = inspRes.stderr
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (attempt < 3 && errLines.length > 0 && errLines.every((l) => NO_SUCH_CONTAINER_RE.test(l))) {
-      continue;
-    }
-    throw new Error(`docker inspect container images failed: ${(inspRes.stderr || inspRes.stdout).trim()}`);
-  }
-  throw new Error("docker inspect container images failed after retries");
+// Retain the old RPC shape for callers from before the launcher-owned GC.
+// Never run a second collector, including when a legacy caller requests a
+// smaller limit, or the engine is unavailable. A report is not an apply.
+export function storageMaintenanceBusy(slots) {
+  return !Array.isArray(slots) || slots.some((slot) => !["empty", "warm_idle"].includes(slot?.state));
 }
 
-/**
- * Executes the 4-step safe post-build cleanup while strictly preserving shared caches
- * (`fullmag-shared-cargo-v1`, `fullmag-shared-pnpm-v1`, newest `maxBuiltVersions` packages,
- * and 2 newest `fullmag/development-*:inputs-*` toolchain tags).
- */
 export async function runPostBuildCleanup({
-  mainRepo,
-  nodeId,
+  trigger = "post_build",
   slots = [],
   getSlots = null,
-  trigger = "post_build",
-  maxBuiltVersions = DEFAULT_MAX_BUILT_VERSIONS,
-  maxBuiltBytes = DEFAULT_MAX_BUILT_BYTES,
-  keepDevImages = DEFAULT_KEEP_DEV_IMAGES,
-  keepBuildkit = DEFAULT_KEEP_BUILDKIT,
-  execCommand = defaultBuildExecCommand,
-  diskProbe = null,
-  gitMetaCache = new Map(),
-  storageContext = null,
   scanState = createInventoryScanState(),
-  sleep = defaultSleep,
-  retryDelaysMs = [10_000, 10_000],
   now = () => Date.now(),
 }) {
-  const readCurrentSlots = () => {
-    try {
-      const live = typeof getSlots === "function" ? getSlots() : slots;
-      return Array.isArray(live) ? live : [];
-    } catch {
-      return Array.isArray(slots) ? slots : [];
-    }
-  };
-  const safeMaxVersions = resolveMaxBuiltVersions(maxBuiltVersions);
-  const safeMaxBytes = resolveMaxBuiltBytes(maxBuiltBytes);
-  const safeKeepImages = Math.max(1, Math.min(8, Math.trunc(Number(keepDevImages) || DEFAULT_KEEP_DEV_IMAGES)));
-  const safeKeepBuildkit = KEEP_STORAGE_RE.test(String(keepBuildkit || ""))
-    ? String(keepBuildkit)
-    : DEFAULT_KEEP_BUILDKIT;
-
-  let freeDiskBefore = null;
-  try {
-    const disk = diskProbe ? await diskProbe() : await defaultDiskProbe(mainRepo);
-    if (disk && typeof disk.freeBytes === "number" && Number.isFinite(disk.freeBytes)) {
-      freeDiskBefore = Math.trunc(disk.freeBytes);
-    }
-  } catch {
-    // Best-effort.
-  }
-
-  const errors = [];
-  const evictedPackageKeys = [];
-  const removedDevTags = [];
-  const removedSlotImages = [];
-  let buildkitSummary = null;
-  let sharedStoreDeferredBusy = false;
-  let stepsSucceeded = 0;
-
-  let ctx = storageContext;
-  if (!ctx) {
-    try {
-      ctx = await resolveSharedStorageContext({ mainRepo, execCommand });
-    } catch (err) {
-      errors.push(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  // Step 1: Trim fullmag-shared-packages-v1/artifacts to maxBuiltVersions via official Store.collect under .gc.lock
-  if (ctx) {
-    const { packagesVolumeValid } = await inspectSharedVolumes({
-      storageContext: ctx,
-      execCommand,
-    });
-    if (packagesVolumeValid) {
-      const devImage = await findLocalDevBackendImage({ execCommand });
-      const fallbackSlotBackend = devImage
-        ? null
-        : await findRunningValidSlotBackendContainer({ slots: readCurrentSlots(), execCommand });
-
-      if (!devImage && !fallbackSlotBackend) {
-        errors.push("Brak lokalnego obrazu fullmag/development-backend ani kontenera slotu do przycięcia pakietów.");
-      } else {
-        const attempts = 1 + (Array.isArray(retryDelaysMs) ? retryDelaysMs.length : 0);
-        for (let i = 0; i < attempts; i += 1) {
-          const collectRes = devImage
-            ? await runHelperContainer({
-                role: "store-collect",
-                packagesVolume: ctx.volumes.packages,
-                image: devImage,
-                scriptArgs: [String(safeMaxVersions), String(safeMaxBytes)],
-                cwd: mainRepo,
-                execCommand,
-                sleep,
-              })
-            : await execCommand(
-                "docker",
-                [
-                  "exec",
-                  fallbackSlotBackend,
-                  "/usr/local/bin/python3",
-                  "-B",
-                  "-c",
-                  COLLECT_SHARED_STORE_PY,
-                  String(safeMaxVersions),
-                  String(safeMaxBytes),
-                ],
-                { cwd: mainRepo, timeoutMs: 900_000 },
-              );
-
-          const parsed = parseLastJsonLine(collectRes.stdout);
-          const isBusy = collectRes.exitCode === 75 || parsed?.state === "deferred-busy";
-          if (isBusy) {
-            if (i + 1 < attempts) {
-              const delay = Number(retryDelaysMs[i] ?? 10_000);
-              if (delay > 0) await sleep(delay);
-              continue;
-            }
-            sharedStoreDeferredBusy = true;
-            break;
-          }
-          if (collectRes.exitCode === 0 && parsed && (parsed.state === "succeeded" || parsed.state === "empty")) {
-            if (Array.isArray(parsed.evicted)) {
-              for (const key of parsed.evicted) {
-                if (typeof key === "string" && key.trim()) evictedPackageKeys.push(key.trim());
-              }
-              scanState.packages = scanState.packages.filter(
-                (item) => !evictedPackageKeys.includes(item?.package_key),
-              );
-            }
-            stepsSucceeded += 1;
-            break;
-          }
-          errors.push(
-            `Store.collect zakończył się błędem (kod ${collectRes.exitCode}): ${(collectRes.stderr || collectRes.stdout).trim().slice(0, 400)}`,
-          );
-          break;
-        }
-      }
-    }
-  }
-
-  // Step 2: Trim old fullmag/development-*:inputs-* tags (keep newest N) and cap BuildKit cache
-  const trimRes = await execCommand(
-    "python3",
-    [
-      "-B",
-      "scripts/worktree_lifecycle.py",
-      "trim-cache",
-      "--repo-root",
-      mainRepo,
-      "--apply",
-      "--keep-images",
-      String(safeKeepImages),
-      "--keep-buildkit",
-      safeKeepBuildkit,
-    ],
-    { cwd: mainRepo, timeoutMs: 360_000 },
-  );
-  if (trimRes.exitCode === 0) {
-    stepsSucceeded += 1;
-    const parsedTrim = parseLastJsonLine(trimRes.stdout);
-    if (parsedTrim) {
-      if (Array.isArray(parsedTrim.removed_dev_tags)) {
-        for (const tag of parsedTrim.removed_dev_tags) {
-          if (typeof tag === "string" && tag.trim()) removedDevTags.push(tag.trim());
-        }
-      }
-      if (typeof parsedTrim.buildkit_prune_summary === "string" && parsedTrim.buildkit_prune_summary.trim()) {
-        buildkitSummary = parsedTrim.buildkit_prune_summary.trim().slice(0, 1000);
-      }
-      if (Array.isArray(parsedTrim.errors)) {
-        for (const e of parsedTrim.errors) {
-          if (typeof e === "string" && e.trim()) errors.push(`trim-cache: ${e.trim()}`);
-        }
-      }
-    }
-  } else {
-    errors.push(
-      `worktree_lifecycle.py trim-cache zakończył się kodem ${trimRes.exitCode}: ${(trimRes.stderr || trimRes.stdout).trim().slice(0, 400)}`,
-    );
-  }
-
-  // Step 3: Fail-closed removal of unused private valid-slot-* image tags (never foreign worktrees, never --force)
-  try {
-    const inUseImageIds = await listInUseContainerImageIds(execCommand);
-    const computeProtectedPrefixes = () =>
-      readCurrentSlots()
-        .filter((s) => s && (s.state === "preparing" || s.state === "promoting_frontend"))
-        .map((s) => `fullmag/${s.compose_project}-`);
-    const protectedPrefixes = computeProtectedPrefixes();
-
-    const imgLsRes = await execCommand(
-      "docker",
-      ["image", "ls", "--no-trunc", "--format", "{{.ID}}\t{{.Repository}}:{{.Tag}}"],
-      { timeoutMs: 15_000 },
-    );
-    if (imgLsRes.exitCode !== 0) {
-      throw new Error(`docker image ls failed: ${(imgLsRes.stderr || imgLsRes.stdout).trim()}`);
-    }
-    const candidates = [];
-    for (const line of imgLsRes.stdout.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const [imgId = "", ref = ""] = trimmed.split("\t");
-      if (!imgId || !ref || ref.endsWith(":<none>")) continue;
-      if (!VALID_SLOT_IMAGE_TAG_RE.test(ref)) continue;
-      if (inUseImageIds.has(imgId)) continue;
-      if (protectedPrefixes.some((prefix) => ref.startsWith(prefix))) continue;
-      candidates.push(ref);
-    }
-    for (const ref of candidates) {
-      // Re-check live slot state right before every `docker image rm` so a concurrent build_up
-      // transitioning a slot to preparing/promoting_frontend can never lose its image.
-      if (computeProtectedPrefixes().some((prefix) => ref.startsWith(prefix))) {
-        continue;
-      }
-      const rmRes = await execCommand("docker", ["image", "rm", ref], { timeoutMs: 30_000 });
-      if (rmRes.exitCode === 0) {
-        removedSlotImages.push(ref);
-      } else {
-        errors.push(`docker image rm ${ref}: ${(rmRes.stderr || rmRes.stdout).trim().slice(0, 240)}`);
-      }
-    }
-    stepsSucceeded += 1;
-  } catch (err) {
-    // Fail-closed: if container inspection failed, remove zero slot images.
-    errors.push(`slot-image-cleanup (fail-closed): ${err instanceof Error ? err.message : String(err)}`);
-  }
-
-  // Step 4: Re-scan inventory & assemble cleanup report
-  let freeDiskAfter = null;
-  try {
-    const disk = diskProbe ? await diskProbe() : await defaultDiskProbe(mainRepo);
-    if (disk && typeof disk.freeBytes === "number" && Number.isFinite(disk.freeBytes)) {
-      freeDiskAfter = Math.trunc(disk.freeBytes);
-    }
-  } catch {
-    // Best-effort.
-  }
-
-  const interimInventory = ctx
-    ? await scanBuiltPackages({
-        mainRepo,
-        nodeId,
-        slots: readCurrentSlots(),
-        execCommand,
-        diskProbe,
-        maxBuiltVersions: safeMaxVersions,
-        maxBuiltBytes: safeMaxBytes,
-        gitMetaCache,
-        lastCleanup: null,
-        storageContext: ctx,
-        scanState,
-        sleep,
-        now,
-      })
-    : null;
-
-  const status =
-    sharedStoreDeferredBusy && errors.length === 0
-      ? "deferred_busy"
-      : errors.length === 0
-        ? "succeeded"
-        : stepsSucceeded > 0
-          ? "partial"
-          : "failed";
-
+  const busy = storageMaintenanceBusy(getSlots ? getSlots() : slots);
   const report = {
     ran_at: new Date(now()).toISOString(),
     trigger: trigger === "manual" ? "manual" : "post_build",
-    status,
-    max_built_versions: safeMaxVersions,
-    kept_built_versions: interimInventory ? interimInventory.packages.length : 0,
-    evicted_package_keys: evictedPackageKeys,
-    removed_dev_tags: removedDevTags,
-    removed_slot_images: removedSlotImages,
-    buildkit_summary: buildkitSummary,
-    free_disk_bytes_before: freeDiskBefore,
-    free_disk_bytes_after: freeDiskAfter,
-    errors,
+    status: busy ? "deferred_busy" : "failed",
+    max_built_versions: DEFAULT_MAX_BUILT_VERSIONS,
+    kept_built_versions: scanState.packages.length,
+    evicted_package_keys: [],
+    removed_dev_tags: [],
+    removed_slot_images: [],
+    buildkit_summary: null,
+    free_disk_bytes_before: null,
+    free_disk_bytes_after: null,
+    errors: [busy
+      ? "deferred_busy: aktywny lub nierozpoznany slot wymaga ponownej oceny."
+      : "blocked: retencja wymaga zatwierdzonego planu launchera Fullmaga dla tego magazynu."],
   };
-
-  const inventory = interimInventory
-    ? { ...interimInventory, last_cleanup: report }
-    : {
-        node_id: nodeId,
-        active_cuda_architectures: null,
-        max_built_versions: safeMaxVersions,
-        max_built_bytes: safeMaxBytes,
-        free_disk_bytes: freeDiskAfter,
-        disk_used_pct: null,
-        packages: [],
-        shared_volumes: [],
-        last_cleanup: report,
-        updated_at: report.ran_at,
-      };
-
-  return { report, inventory };
+  return { report, inventory: null };
 }

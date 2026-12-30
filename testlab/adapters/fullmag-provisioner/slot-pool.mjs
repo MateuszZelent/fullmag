@@ -7,9 +7,7 @@
  * - Registers every prepared worktree via `scripts/fullmag_storage.py register`.
  * - Launches services exclusively via `scripts/docker_dev.py up` (`--headless` when `!needsUi`,
  *   or full stack during UI runs and `WARM_IDLE -> PROMOTING_FRONTEND` promotion).
- * - Enforces `< 20 GiB` / `>= 90%` disk headroom preflight before `EMPTY -> PREPARING`, evicting
- *   `warm_idle` slots and running `scripts/worktree_lifecycle.py trim-cache --apply` before failing
- *   closed with `DISK_PRESSURE_ABORT`.
+ * - Disk pressure blocks new preparation. Healthy warm slots and all shared resources are preserved.
  * - Evicts slots exclusively via `scripts/worktree_lifecycle.py close --remove-worktree --allow-unmerged`
  *   (NEVER `git worktree remove --force`), quarantining blocked slots as `quarantined_blocked`.
  */
@@ -818,7 +816,10 @@ export class SlotPoolManager {
     // Serialize slot selection & disk preflight so concurrent acquireSlot calls never race on the same slot,
     // while releasing the lock before running long `docker_dev.py up` builds.
     const reservation = await this.#withAllocationLock(async () => {
+      // Even forced rebuilds need capacity before closing a known-good slot.
+      let diskAfterPreflight;
       if (forceRebuild) {
+        diskAfterPreflight = await this.#ensureDiskHeadroomBeforePreparing();
         const matchingWarm = this.#slots.filter(
           (slot) => slot.state === "warm_idle" && slot.currentCommitSha === rawSha,
         );
@@ -891,7 +892,7 @@ export class SlotPoolManager {
       }
 
       // Need EMPTY -> PREPARING: always run disk preflight (< 20 GiB or >= 90%) first.
-      const diskAfterPreflight = await this.#ensureDiskHeadroomBeforePreparing();
+      diskAfterPreflight ??= await this.#ensureDiskHeadroomBeforePreparing();
 
       let targetSlot = this.#slots.find((slot) => slot.state === "empty") ?? null;
       if (!targetSlot) {
@@ -967,7 +968,7 @@ export class SlotPoolManager {
 
   /**
    * Releases a leased slot through `RESETTING -> WARM_IDLE` (or `RESETTING -> EVICTING` if dirty,
-   * unhealthy, under disk pressure, or `forceEvict` is requested).
+   * unhealthy, or `forceEvict` is requested).
    *
    * @param {{
    *   slotId: string;
@@ -1119,10 +1120,6 @@ export class SlotPoolManager {
     try {
       const disk = await this.diskProbe();
       freeDiskBytes = disk.freeBytes;
-      if (this.#isDiskUnderPressure(disk)) {
-        slot.freeDiskBytes = freeDiskBytes;
-        return this.#evictSlotInternal(slot, "disk_pressure_after_attempt");
-      }
     } catch {
       // Keep previous disk telemetry if best-effort post-run probe fails.
     }
@@ -1531,37 +1528,20 @@ export class SlotPoolManager {
   }
 
   async #ensureDiskHeadroomBeforePreparing() {
-    const initial = await this.diskProbe();
-    this.#updateKnownFreeDiskBytes(initial.freeBytes);
-    if (!this.#isDiskUnderPressure(initial)) {
-      return initial;
+    const disk = await this.diskProbe();
+    if (!Number.isSafeInteger(disk?.freeBytes) || disk.freeBytes < 0 ||
+        !Number.isFinite(disk?.usedPct) || disk.usedPct < 0 || disk.usedPct > 100) {
+      throw new SlotPoolError("DISK_PROBE_UNKNOWN", "Brak wiarygodnego pomiaru wolnego miejsca.");
     }
-
-    const warmSlots = this.#slots
-      .filter((slot) => slot.state === "warm_idle")
-      .sort((a, b) => a.lastUsedSeq - b.lastUsedSeq);
-    for (const slot of warmSlots) {
-      await this.#evictSlotInternal(slot, "disk_pressure_preflight");
-    }
-
-    await this.execCommand(
-      "python3",
-      ["-B", "scripts/worktree_lifecycle.py", "trim-cache", "--repo-root", this.mainRepo, "--apply"],
-      { cwd: this.mainRepo },
-    );
-
-    const afterReclaim = await this.diskProbe();
-    this.#updateKnownFreeDiskBytes(afterReclaim.freeBytes);
-    if (this.#isDiskUnderPressure(afterReclaim)) {
-      const freeGib = (afterReclaim.freeBytes / 1024 ** 3).toFixed(2);
-      const minGib = (this.minFreeBytes / 1024 ** 3).toFixed(2);
+    this.#updateKnownFreeDiskBytes(disk.freeBytes);
+    if (this.#isDiskUnderPressure(disk)) {
+      const missing = Math.max(0, this.minFreeBytes - disk.freeBytes);
       throw new SlotPoolError(
         "DISK_PRESSURE_ABORT",
-        `Zbyt mało wolnego miejsca na dysku po zwolnieniu slotów WARM_IDLE i trim-cache: ${freeGib} GiB wolne (wymagane >= ${minGib} GiB), zajętość ${afterReclaim.usedPct}% (limit < ${this.maxUsedPct}%).`,
+        `Wymagany ponowny przydział miejsca. Brakuje ${missing} B do minimum ${this.minFreeBytes} B, zajętość ${disk.usedPct}% (limit < ${this.maxUsedPct}%).`,
       );
     }
-
-    return afterReclaim;
+    return disk;
   }
 
   async #evictSlotInternal(slot, reason) {
@@ -1590,7 +1570,6 @@ export class SlotPoolManager {
           `fullmagvalid-${slot.slotId}`,
           "--remove-worktree",
           "--allow-unmerged",
-          "--remove-retired-control-volume",
         ],
         { cwd: this.mainRepo },
       );
