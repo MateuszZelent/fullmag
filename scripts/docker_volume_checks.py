@@ -1142,6 +1142,7 @@ def _frontend_accounting(control, binding):
         helper = hashlib.sha256(canonical(marker)).hexdigest()
         if (receipt.get('state') not in ('failed', 'succeeded') or receipt.get('disk_helper_id') != helper
                 or receipt.get('disk_dispatch_confirmed') is not True or receipt.get('disk_reservation') != row
+                or receipt.get('attempt') != grant.attempt.attempt_id or receipt.get('phase') != 'frontend-checks'
                 or receipt.get('scope') != scope or receipt.get('compose_project') != control.project):
             raise BuildControlError('Frontend disk receipt differs')
         operation = dict(disk_grant=grant, disk_terminals=terminals, helper_container_id=helper,
@@ -1254,7 +1255,15 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     operation = dict(receipt=dict(phase="frontend-checks", attempt=token, compose_project=control.project),
                      helper_container_id=hashlib.sha256(canonical(marker)).hexdigest(), daemon_pending=False)
     try:
-        admission.begin(binding, operation, accounting=_frontend_accounting(control, binding))
+        accounting = _frontend_accounting(control, binding)
+        if accounting is not None:
+            # The prior owner is settled. Pin this attempt before admission, even
+            # if the client disappears before it can inspect the first service.
+            control.write(FRONTEND_DISK_REF, marker)
+        admission.begin(binding, operation, accounting=accounting)
+        if 'disk_grant' in operation:
+            receipt.update(operation['receipt'], disk_dispatch_confirmed=False)
+            control.write(marker['receipt_path'], receipt)
         before = services()
         pins = receipt['services_before'] = service_pins(before)
         volumes = codegen._inspect_technical_volumes(control.project, before['backend'][1], before['frontend'][1])

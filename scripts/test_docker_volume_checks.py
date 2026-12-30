@@ -534,6 +534,40 @@ class FrontendImportCheckTests(unittest.TestCase):
             identity or {'worktree_id': 'selected'}, scope=scope)
         return result, self.control.write.call_args.args[1]
 
+    def test_podman_frontend_interruption_before_first_service_keeps_the_exact_grant(self):
+        import docker_engine_inventory as engine
+        import docker_disk_budget as disk
+        import podman_admission as admission
+
+        gib = 1024**3
+        terminals = {}
+        domain = disk.Domain(
+            "podman", "store", "device", disk.Policy(*[200 * gib] * 4, 32 * gib, 2 * gib, 1, gib),
+            lambda: disk.Capacity(128 * gib, 2000000, disk.PeakBytes(0), "single-domain",
+                                  True, True, terminals=terminals),
+            journal_root=self.root, journal_identity=admission.identity(self.root))
+        binding = mock.Mock(engine="podman", store_sha256="b" * 64)
+        durable = {}
+        self.control.write.side_effect = lambda path, record: durable.update({path: dict(record)})
+        self.control.read.side_effect = lambda path, optional=False: durable.get(path)
+        self.running.side_effect = KeyboardInterrupt
+        with (mock.patch.object(engine, "current_engine", return_value=binding),
+              mock.patch.object(admission, "coordinator", return_value=(domain, terminals))):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_checks("frontend-stl")
+            self.execute.assert_not_called()
+            self.assertIn(checks.FRONTEND_DISK_REF, durable)
+            ref = durable[checks.FRONTEND_DISK_REF]
+            receipt = durable[ref["receipt_path"]]
+            self.assertEqual(receipt["state"], "running")
+            self.assertIs(receipt["disk_dispatch_confirmed"], False)
+            self.assertEqual(ref["attempt"], receipt["disk_reservation"]["attempt"]["attempt_id"])
+            self.assertEqual(receipt["disk_reservation"], disk.pending_for(
+                domain, self.control.project, binding.store_sha256)[0][0])
+            with self.assertRaisesRegex(checks.BuildControlError, "Frontend disk receipt differs"):
+                checks._frontend_accounting(self.control, binding)
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 12 * gib)
+
     def test_podman_frontend_checks_reserve_before_exec_and_keep_unknown_grant(self):
         import docker_engine_inventory as engine
         import docker_disk_budget as disk
