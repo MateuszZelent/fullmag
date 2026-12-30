@@ -129,10 +129,28 @@ def restore():
     root = POOL / "same"
     dest = root / "new-consumer"
     dest.mkdir()
-    with shared.Store(root).claim({"source": "same"}) as entry:
-        entry.restore(dest, entry.lookup_exact())
-    require((dest / "bin/worker").samefile(root / "rollback/bin/worker"), "restore copied the rollback")
-    return {"restored": (dest / "bin/worker").stat().st_ino}
+    identity = {"source": "same"}
+    store = shared.Store(root)
+    reference = root / "maintenance-v1" / "references" / shared.key_for(identity)
+    held = root / "missing-reference"
+    rollback = root / "rollback/bin/worker"
+    before = rollback.stat()
+    digest = hashlib.sha256(rollback.read_bytes()).hexdigest()
+    with store.claim(identity) as entry:
+        # Simulate loss of the secondary index without discarding its only
+        # publisher evidence. Payload hardlinks alone must not grant a hit.
+        reference.rename(held)
+        try:
+            require(entry.lookup_exact() is None, "payload without proof was accepted")
+        finally:
+            held.rename(reference)
+        manifest = entry.lookup_exact()
+        require(manifest is not None, "publisher recovery missed the sealed reference")
+        entry.restore(dest, manifest)
+    require((dest / "bin/worker").samefile(rollback) and os.path.samestat(before, rollback.stat())
+            and hashlib.sha256(rollback.read_bytes()).hexdigest() == digest, "rollback changed during restore")
+    return {"restored": (dest / "bin/worker").stat().st_ino, "without_publisher": "miss",
+            "rollback_sha256": digest}
 
 
 def project():
@@ -396,7 +414,9 @@ CASES = {
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_crash_before_first_rename",
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_after_first_old_backup_rename",
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_after_first_new_publish_rename"],
-    "T09": ["test_docker_disk_budget", "test_podman_admission"],
+    "T09": ["test_docker_disk_budget", "test_podman_admission",
+            "test_docker_volume_checks.FrontendImportCheckTests.test_podman_frontend_checks_reserve_before_exec_and_keep_unknown_grant",
+            "test_docker_prestart_resume.PreStartResumeTests.test_prestart_accepts_only_the_bound_confirmed_podman_grant"],
     "T11": ["test_docker_worktree_finish.WorktreeFinishTests." + name for name in (
         "test_no_docker_state_fast_path_skips_control_volume_when_empty",
         "test_no_docker_state_requires_independent_namespace_proof_before_prepare",
