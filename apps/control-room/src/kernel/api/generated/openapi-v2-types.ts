@@ -27634,6 +27634,8 @@ export interface components {
             solver: string;
         };
         SessionListResource: {
+            /** @description Opaque incarnation of the empty workspace for portable texture analysis. */
+            empty_texture_workspace_scope?: string | null;
             schema_version: string;
             sessions: components["schemas"]["SessionSummaryResource"][];
         };
@@ -31241,6 +31243,8 @@ export interface components {
     };
     responses: never;
     parameters: {
+        /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+        FullmagEmptyTextureScope: string;
         /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
         FullmagSessionScope: string;
     };
@@ -31905,7 +31909,10 @@ export interface operations {
     analysis_post_analysis_reports_pptx: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -31975,7 +31982,10 @@ export interface operations {
     analysis_get_analysis_reports_pptx_report_id: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Verified PPTX report identifier */
                 report_id: string;
@@ -32501,7 +32511,10 @@ export interface operations {
     analysis_post_analysis_textures_jobs: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -32571,7 +32584,10 @@ export interface operations {
     analysis_get_analysis_textures_jobs_job_id: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis job identifier */
                 job_id: string;
@@ -32612,7 +32628,10 @@ export interface operations {
     analysis_post_analysis_textures_jobs_job_id_cancel: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis job identifier */
                 job_id: string;
@@ -32656,6 +32675,8 @@ export interface operations {
             header?: {
                 /** @description Conditional ETag */
                 "If-None-Match"?: string | null;
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
             };
             path: {
                 /** @description Texture analysis result identifier */
@@ -32709,6 +32730,8 @@ export interface operations {
             header?: {
                 /** @description Conditional ETag */
                 "If-None-Match"?: string | null;
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
             };
             path: {
                 /** @description Texture analysis result identifier */
@@ -32778,7 +32801,10 @@ export interface operations {
                 offset?: number;
                 limit?: number;
             };
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis result identifier */
                 result_id: string;
@@ -32825,7 +32851,10 @@ export interface operations {
                 offset?: number;
                 limit?: number;
             };
-            header?: never;
+            header?: {
+                /** @description Opaque empty workspace incarnation from the session collection. Applies only to portable texture analysis and PPTX resources. Mutually exclusive with x-fullmag-session-scope. */
+                "x-fullmag-empty-texture-scope"?: components["parameters"]["FullmagEmptyTextureScope"];
+            };
             path: {
                 /** @description Texture analysis result identifier */
                 result_id: string;
