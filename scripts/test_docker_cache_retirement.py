@@ -632,17 +632,18 @@ class RetirementTests(unittest.TestCase):
             retirement._recheck_empty_group_intents(self.control, {}, docker)
 
     def _group_cache_profile(self, *, source_root=None, worktree_id=WORKTREE_ID,
-                             compose_project=None, control=None):
+                             compose_project=None, control=None, prepared_group=False):
         source_root = source_root or self.source
         control = control or self.control
         compose_project = compose_project or control.project
         prepared = backend_cache._plan(
-            {"storage_root": str(self.storage_root), "project_id": self.cache_project_id,
+            {**self.layout, "storage_root": str(self.storage_root), "project_id": self.cache_project_id,
              "worktree_id": worktree_id, "compose_project": compose_project},
             source_root, RUNTIME_IMAGE, self.storage_root,
             source_root=source_root, toolchain_image=TOOLCHAIN_IMAGE,
             cargo_profile="backend-dev", control_volume_name=control.volume,
-            control_namespace="", shared_packages=True, group_volume=True,
+            control_namespace=control.namespace, shared_packages=True, group_volume=True,
+            prepared_group_owner=group_storage.owner_manifest(control, source_root) if prepared_group else None,
         )
         build_labels = backend_cache.volume_labels(prepared, backend_cache.BUILD_VOLUME_ROLE)
         self.docker.add_volume(control.volume, build_labels)
@@ -1179,6 +1180,27 @@ class RetirementTests(unittest.TestCase):
                                                   {"name": self.shared_name, "labels": {},
                                                    "mountpoint": self.docker.volumes[self.shared_name]["Mountpoint"]}
                                               )["volumes"]])
+
+    def test_namespaced_ready_profile_is_derived_from_the_independent_owner_and_live_lease(self):
+        self.control.namespace = "namespaces/" + "d" * 32
+        self.control.namespace_registry_sha256 = "e" * 64
+        self.layout["env"] = {"FULLMAG_PROJECT_ID": PROJECT_ID}
+        profile = self._group_cache_profile(prepared_group=True)
+        identity = retirement._identity(self.control, self.layout)
+        def read():
+            return retirement._private_group_registry(self.control, self.layout, identity, self.docker)
+        self.assertEqual(read()["unit_key"], profile["unit_key"])
+        self.control._active_operation = {"receipt": {"phase": "iteration", "compose_project": "foreign"}}
+        with self.assertRaises(retirement.CacheRetirementError):
+            read()
+        self.control._active_operation = None
+        self.layout["env"]["FULLMAG_PROJECT_ID"] = "foreign-project"
+        with self.assertRaises(retirement.CacheRetirementError):
+            read()
+        self.layout["env"]["FULLMAG_PROJECT_ID"] = PROJECT_ID
+        self.control.records[retirement.GROUP_STORAGE_REGISTRY_PATH]["profile"]["prepared_group_owner"]["source_root"] = "/foreign"
+        with self.assertRaises(retirement.CacheRetirementError):
+            read()
 
     def test_private_group_registry_rejects_wrong_source_or_unit(self):
         profile = self._group_cache_profile()

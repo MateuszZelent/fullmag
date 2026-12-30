@@ -14,19 +14,44 @@ from docker_named_volume_safety import validate_local_named_volume
 import docker_shared_build_storage as shared
 
 
-def _retire_groups(control, selected, cache_project_id, unit_keys, operation):
-    # Nothing can mutate a namespace until we dispatch the guest below.
-    operation['daemon_pending'] = False
-    if not unit_keys:
-        return {'state': 'succeeded', 'unit_keys': []}
+def retirement_helper_binding(control, selected):
+    """Pin installed guest provenance independently of mutable image tags."""
     receipt = (control.read('image-backend/verified.json', optional=True)
                or control.read('image-backend/current.json', optional=True))
     if (not isinstance(receipt, dict) or receipt.get('state') != 'succeeded'
             or receipt.get('compose_project') != control.project or receipt.get('control_volume') != control.volume
             or re.fullmatch(r'sha256:[a-f0-9]{64}', receipt.get('image_id', '')) is None):
         raise BuildControlError('Retirement requires the retained immutable backend helper image')
-    image = json.loads(docker_capture('image', 'inspect', receipt['image_id']).stdout)
-    if len(image) != 1 or image[0]['Id'] != receipt['image_id']:
+    helpers = selected / 'docker/all-in-one'
+    hashes = {}
+    for name in ('backend_shared_store.py', 'backend_group_retirement.py'):
+        path = helpers / name
+        if path.is_symlink() or not path.is_file():
+            raise BuildControlError('Retirement requires regular helper sources: ' + name)
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {"image_id": receipt["image_id"], "source_sha256": hashes}
+
+
+def _retire_groups(control, selected, cache_project_id, unit_keys, operation):
+    # Nothing can mutate a namespace until we dispatch the guest below.
+    operation['daemon_pending'] = False
+    if not unit_keys:
+        return {'state': 'succeeded', 'unit_keys': []}
+    helper = retirement_helper_binding(control, selected)
+    plan_sha256 = operation["receipt"]["inputs"]["plan_sha256"]
+    if re.fullmatch(r"[a-f0-9]{64}", plan_sha256) is None:
+        raise BuildControlError("Group retirement requires its exact plan digest")
+    if current_engine() is not None:
+        from docker_cache_retirement import PLAN_PATH, _canonical, _require_plan_binding
+        plan = control.read(PLAN_PATH)
+        if hashlib.sha256(_canonical(plan)).hexdigest() != plan_sha256:
+            raise BuildControlError("Group retirement plan changed before dispatch")
+        _require_plan_binding(plan, control)
+        if "retirement_helper" in plan and plan["retirement_helper"] != helper:
+            raise BuildControlError("Group retirement helper changed before dispatch")
+    hashes = helper["source_sha256"]
+    image = json.loads(docker_capture('image', 'inspect', helper['image_id']).stdout)
+    if len(image) != 1 or image[0]['Id'] != helper['image_id']:
         raise BuildControlError('Retirement helper image differs')
     names = shared.shared_volume_names(cache_project_id)
     volume = names[shared.PACKAGE_ROLE]
@@ -36,13 +61,6 @@ def _retire_groups(control, selected, cache_project_id, unit_keys, operation):
     validate_local_named_volume(observed[0], volume)
     if any(observed[0].get('Labels', {}).get(k) != v for k, v in shared.shared_volume_labels(cache_project_id, shared.PACKAGE_ROLE).items()):
         raise BuildControlError('Shared package labels differ before retirement')
-    helpers = selected / 'docker/all-in-one'
-    hashes = {}
-    for name in ('backend_shared_store.py', 'backend_group_retirement.py'):
-        path = helpers / name
-        if path.is_symlink() or not path.is_file():
-            raise BuildControlError('Retirement requires regular helper sources: ' + name)
-        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
     # Dockerfile.backend installs these modules read-only for UID 65532, even
     # when the checkout is private. Verify both before importing either one.
     code = '''import hashlib,json,pathlib,sys
@@ -55,16 +73,25 @@ except (OSError,ValueError):
     sys.stdout.buffer.write(b'fullmag.retirement-helper-source-rejected.v1\\n')
     sys.exit(78)
 sys.path.insert(0,str(source))
-from backend_group_retirement import retire
+import backend_group_retirement as guest
+if guest.SCHEMA!='fullmag.shared-group-retirement.v2':
+    sys.stdout.buffer.write(b'fullmag.retirement-helper-source-rejected.v1\\n')
+    sys.exit(78)
 archive=pathlib.Path('/control/cache-retirement/group-intents')
 archive.mkdir(parents=True,exist_ok=True)
-result=retire(pathlib.Path('/opt/fullmag/shared-backend'),json.loads(sys.argv[2]),sys.argv[3],archive)
+try:
+    result=guest.retire(pathlib.Path('/opt/fullmag/shared-backend'),json.loads(sys.argv[2]),
+                        sys.argv[3],archive,plan_sha256=sys.argv[4])
+except guest.GroupPreflightBusy:
+    print(json.dumps({'schema':'fullmag.group-retirement-preflight.v1','reason':'store-busy',
+                      'plan_sha256':sys.argv[4],'helper_source_sha256':expected}))
+    sys.exit(75)
 if hashes()!=expected: raise RuntimeError('retirement helper sources changed during execution')
 print(json.dumps(result))
 '''
     command = shlex.join(['/usr/local/bin/python3', '-I', '-B', '-S', '-c', code,
-                          json.dumps(hashes), json.dumps(unit_keys), volume])
-    probe = BuildControl(control.identity, receipt['image_id'])
+                          json.dumps(hashes), json.dumps(unit_keys), volume, plan_sha256])
+    probe = BuildControl(control.identity, helper['image_id'])
     if (probe.volume != control.volume or probe.namespace != control.namespace
             or probe.namespace_registry_sha256 != control.namespace_registry_sha256):
         raise BuildControlError('Retirement helper no longer targets the leased control namespace')
@@ -75,6 +102,15 @@ print(json.dumps(result))
     args[args.index('--memory')+1] = '256m'
     operation['daemon_pending'] = True
     result = bounded_capture(args, data=b'', timeout=600, maximum=1024*1024)
+    if result.returncode == 75:
+        proof = json.loads(result.stdout)
+        if proof == {"schema": "fullmag.group-retirement-preflight.v1", "reason": "store-busy",
+                     "plan_sha256": plan_sha256, "helper_source_sha256": hashes}:
+            operation["receipt"]["group_preflight"] = {
+                **proof, "helper_image_id": helper["image_id"], "helper_name": name,
+            }
+            operation["daemon_pending"] = False
+            raise BuildControlError("Shared package store busy before group retirement; retry this plan")
     if result.returncode == 78 and result.stdout == b'fullmag.retirement-helper-source-rejected.v1\n':
         operation['daemon_pending'] = False
         raise BuildControlError('Retained backend image lacks matching retirement modules; no group intent created')
@@ -84,7 +120,7 @@ print(json.dumps(result))
     if proof.get('state') != 'succeeded' or proof.get('unit_keys') != unit_keys:
         raise ControlOutcomeUnknown('Group retirement returned an unbound receipt')
     operation['daemon_pending'] = False
-    proof['helper_image_id'] = receipt['image_id']
+    proof['helper_image_id'] = helper['image_id']
     proof['helper_source_sha256'] = hashes
     return proof
 

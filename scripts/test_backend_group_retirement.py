@@ -59,12 +59,12 @@ class GroupRetirementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store, archive, group, key = self.fixture(Path(tmp))
             (group / 'second').write_bytes(b'next')
-            unlink = Path.unlink
+            unlink = os.unlink
             def interrupted(path, *args, **kwargs):
-                if path.name == 'second':
+                if path == 'second':
                     raise OSError('interrupted after first unlink')
                 return unlink(path, *args, **kwargs)
-            with patch.object(Path, 'unlink', interrupted):
+            with patch.object(os, 'unlink', interrupted):
                 with self.assertRaises(OSError):
                     retirement.retire(store, [key], 'packages', archive)
             self.assertTrue((group / retirement.MARKER).exists())
@@ -85,12 +85,12 @@ class GroupRetirementTests(unittest.TestCase):
     def test_retry_after_marker_unlink_and_incomplete_directory_removal(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, archive, group, key = self.fixture(Path(tmp))
-            rmdir = Path.rmdir
+            rmdir = os.rmdir
             def interrupted(path, *args, **kwargs):
-                if path == group / retirement.MARKER.parent:
+                if path == retirement.MARKER.parent.name:
                     raise OSError('crash after owner marker unlink')
                 return rmdir(path, *args, **kwargs)
-            with patch.object(Path, 'rmdir', interrupted):
+            with patch.object(os, 'rmdir', interrupted):
                 with self.assertRaises(OSError):
                     retirement.retire(store, [key], 'packages', archive)
             self.assertFalse((group / retirement.MARKER).exists())
@@ -101,7 +101,7 @@ class GroupRetirementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store, archive, group, key = self.fixture(root)
-            with patch.object(Path, 'unlink', side_effect=OSError('crash before deletion')):
+            with patch.object(os, 'unlink', side_effect=OSError('crash before deletion')):
                 with self.assertRaises(OSError):
                     retirement.retire(store, [key], 'packages', archive)
             group.rename(root / 'preserved-old-group')
@@ -109,6 +109,102 @@ class GroupRetirementTests(unittest.TestCase):
             with self.assertRaises(shared.StoreError):
                 retirement.retire(store, [key], 'packages', archive)
             self.assertTrue((group / 'payload').exists())
+
+    def interrupt(self, store, archive, group, key, **options):
+        with patch.object(os, "unlink", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            retirement.retire(store, [key], "packages", archive, **options)
+        self.assertTrue((archive / (key + ".json")).is_file())
+
+    def test_retry_rejects_replaced_or_new_entries_even_in_the_same_directory(self):
+        for fault in ("content", "mode", "marker", "candidate", "rotation", "file", "symlink", "empty-dir"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                store, archive, group, key = self.fixture(Path(tmp))
+                self.interrupt(store, archive, group, key)
+                payload = group / "payload"
+                marker = group / retirement.MARKER
+                old = payload.stat()
+                if fault == "content":
+                    payload.write_bytes(b"X" * old.st_size)
+                    os.utime(payload, ns=(old.st_atime_ns, old.st_mtime_ns))
+                elif fault == "mode":
+                    payload.chmod(0o755)
+                elif fault == "marker":
+                    marker.write_text("{}")
+                elif fault == "candidate":
+                    (group / ".development/candidates/new").mkdir(parents=True)
+                elif fault == "rotation":
+                    (group / ".development/rotation.pending.json").write_text("{}")
+                elif fault == "file":
+                    (group / "new").write_bytes(b"keep")
+                elif fault == "symlink":
+                    (group / "new").symlink_to(archive)
+                elif fault == "empty-dir":
+                    (group / "new").mkdir()
+                with self.assertRaises(shared.StoreError):
+                    retirement.retire(store, [key], "packages", archive)
+                self.assertTrue(payload.exists())
+                self.assertTrue(marker.exists())
+
+    def test_retry_checks_original_plan_digest_and_preserves_a_legacy_intent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, archive, group, key = self.fixture(Path(tmp))
+            self.interrupt(store, archive, group, key, plan_sha256="b" * 64)
+            with self.assertRaises(shared.StoreError):
+                retirement.retire(store, [key], "packages", archive, plan_sha256="c" * 64)
+            target = archive / (key + ".json")
+            old = {"schema": "fullmag.shared-group-retirement.v1", "unit_key": key, "volume_name": "packages",
+                   "directory_identity": [group.stat().st_dev, group.stat().st_ino]}
+            raw = shared.canonical(old)
+            target.write_bytes(raw)
+            with self.assertRaises(shared.StoreError):
+                retirement.retire(store, [key], "packages", archive)
+            self.assertEqual(target.read_bytes(), raw)
+            self.assertTrue((group / "payload").exists())
+
+    def test_sealed_hardlink_count_change_does_not_invalidate_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, archive, group, key = self.fixture(Path(tmp))
+            (group / "payload").chmod(0o444)
+            self.interrupt(store, archive, group, key)
+            other = store / "artifacts" / "sealed"
+            os.link(group / "payload", other)
+            expected = other.read_bytes()
+            retirement.retire(store, [key], "packages", archive)
+            self.assertEqual(other.read_bytes(), expected)
+            self.assertFalse(group.exists())
+
+    def test_crash_after_removing_the_group_is_reconciled_without_another_unlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, archive, group, key = self.fixture(Path(tmp))
+            rmdir = os.rmdir
+            def interrupted(path, *args, **kwargs):
+                rmdir(path, *args, **kwargs)
+                if path == key:
+                    raise OSError("group already removed")
+            with patch.object(os, "rmdir", interrupted), self.assertRaises(OSError):
+                retirement.retire(store, [key], "packages", archive)
+            self.assertFalse(group.exists())
+            with patch.object(os, "unlink", side_effect=AssertionError):
+                result = retirement.retire(store, [key], "packages", archive)
+            self.assertEqual(result["groups"][0]["state"], "absent")
+
+    def test_active_directory_lock_and_an_unsafe_second_group_block_all_removals(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            store, archive, group, key = self.fixture(Path(tmp))
+            descriptor = os.open(group, os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(shared.StoreError):
+                    retirement.retire(store, [key], "packages", archive)
+            finally:
+                os.close(descriptor)
+            _, _, other, second = self.fixture(Path(tmp), "b" * 64)
+            (other / retirement.MARKER).write_text("{}")
+            with self.assertRaises(shared.StoreError):
+                retirement.retire(store, [key, second], "packages", archive)
+            self.assertTrue((group / "payload").exists())
+            self.assertEqual(list(archive.iterdir()), [])
 
     def test_busy_gc_lock_precedes_every_intent_and_allows_clean_retry(self):
         with tempfile.TemporaryDirectory() as tmp:

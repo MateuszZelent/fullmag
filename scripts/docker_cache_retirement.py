@@ -290,6 +290,26 @@ def _private_group_registry(control: Any, layout: Mapping[str, Any],
     if not isinstance(profile, Mapping):
         raise CacheRetirementError("Private group cache profile is malformed")
     namespace = getattr(control, "namespace", "")
+    prepared_owner = None
+    if "prepared_group_owner" in profile:
+        # Root labels can predate the current namespace. Only the canonical
+        # marker and the resolver's independent source identity may authorize it.
+        if (not namespace or not _SHA.fullmatch(str(getattr(control, "namespace_registry_sha256", "")))
+                or not isinstance(layout.get("env"), Mapping)
+                or layout["env"].get("FULLMAG_PROJECT_ID") != identity["project_id"]
+                or profile.get("source_project_id") != identity["project_id"]
+                or profile["prepared_group_owner"] != owner):
+            raise CacheRetirementError("Prepared owner is not bound to the current source and namespace")
+        active = getattr(control, "_active_operation", None)
+        if active is not None:
+            try:
+                group_storage._validate_operation(control, active, identity["source_root"])
+                if active["receipt"]["phase"] != "cache-retirement":
+                    raise CacheRetirementError("Retirement requires its own live lease")
+                control._assert_live_operation_helper(active)
+            except (RuntimeError, ValueError, KeyError) as error:
+                raise CacheRetirementError("Prepared owner lacks the correct live lease") from error
+        prepared_owner = owner
     try:
         planned = cache._plan(
             {**dict(layout), "project_id": _cache_project_id(identity),
@@ -301,7 +321,7 @@ def _private_group_registry(control: Any, layout: Mapping[str, Any],
             cargo_profile=profile.get("cargo_profile"),
             control_volume_name=control.volume, control_namespace=namespace,
             shared_packages=True, group_volume=True,
-            group_helper_id=profile.get("group_helper_id"),
+            group_helper_id=profile.get("group_helper_id"), prepared_group_owner=prepared_owner,
         )
         if (profile.get("state") != "ready" or profile.get("group_volume") is not True
                 or profile.get("shared_packages") is not True
@@ -1608,6 +1628,9 @@ def _bind_plan(plan, control):
     binding = current_engine()
     if binding is not None:
         binding.recheck()
+        if plan.get("namespaces_pending"):
+            from docker_worktree_finish import retirement_helper_binding
+            plan["retirement_helper"] = retirement_helper_binding(control, Path(plan["source_root"]))
         plan["engine_binding"] = binding.to_record()
         plan["namespace_binding"] = {
             "namespace": control.namespace,
@@ -1618,8 +1641,10 @@ def _bind_plan(plan, control):
 def _require_plan_binding(plan, control):
     if "engine_binding" not in plan and "namespace_binding" not in plan:
         return  # Historical plans remain subject to exact v1 inventory and identity checks.
-    expected = {}
+    expected = {key: plan[key] for key in ("namespaces_pending", "source_root") if key in plan}
     _bind_plan(expected, control)
+    if "engine_binding" not in expected:
+        raise CacheRetirementError("Retirement requires the original engine binding")
     if not expected or any(plan.get(key) != value for key, value in expected.items()):
         raise CacheRetirementError("Retirement engine, store or namespace changed; plan retained")
 
