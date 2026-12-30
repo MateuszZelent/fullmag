@@ -95,3 +95,30 @@ class AdmissionTests(unittest.TestCase):
         admission.recheck(op)
         self.assertEqual(op["receipt"]["disk_reservation"]["revision"], 2)
         self.assertEqual(disk.inspect_budget(self.domain)["outstanding_bytes"], 80 * GIB)
+
+    def test_next_writer_recovers_only_a_durable_matching_confirmed_receipt(self):
+        op = self.start()
+        item = op["receipt"]
+        item.update(state="succeeded", control_volume="control", helper_container="fullmag-control-" + item["attempt"],
+                    schema="fullmag.docker-build-operation.v1", disk_dispatch_confirmed=True)
+        control = Mock(project=item["compose_project"], volume="control")
+        control.read.return_value = item
+        next_op = dict(receipt={"attempt": "c" * 32}, lease_ready=True, writer_lease=object())
+        control._active_operation = next_op
+        with patch.object(admission, "_helpers", return_value={op["helper_container_id"]}):
+            admission.recover(self.binding, self.domain, self.terminals, control, next_op)
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
+        with patch.object(admission, "_helpers", return_value=set()):
+            for bad in (dict(item, control_volume="other"), dict(item, disk_dispatch_confirmed=False),
+                        dict(item, state="outcome-unknown-resources-retained"), None):
+                control.read.return_value = bad
+                admission.recover(self.binding, self.domain, self.terminals, control, next_op)
+                self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
+            control.read.return_value = item
+            admission.recover(self.binding, self.domain, self.terminals, control, next_op)
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 0)
+
+    def test_same_project_on_another_graph_cannot_consume_recovery(self):
+        self.start()
+        self.binding.store_sha256 = "d" * 64
+        self.assertEqual(disk.pending_for(self.domain, "project-a", self.binding.store_sha256), ([], []))

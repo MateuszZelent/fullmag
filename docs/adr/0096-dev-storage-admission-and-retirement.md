@@ -60,7 +60,11 @@ Suma wyników wykonanych osobno dla katalogów zawyża fizyczny koszt.
    wyłącznie trwały przydział. Pomiar TestLaba odejmuje zobowiązania.
    Po 15 sekundach oczekiwania klient wycofuje własny wniosek bez przydziału.
    Awaria lub brak potwierdzenia po przydziale wymaga uzgodnienia z terminalem
-   i dzierżawą. Upływ czasu nie zwalnia przydziału. Ta ochrona obejmuje
+   i dzierżawą. Po awarii między zapisem terminala a zwolnieniem przydziału
+   kolejny posiadacz blokady tej grupy może potwierdzić dokładny zapis,
+   brak poprzedniego pomocnika i zakończenie wysłanego polecenia. Nie
+   odzyskuje niepotwierdzonego pobrania obrazu ani próby bez terminala.
+   Upływ czasu nie zwalnia przydziału. Ta ochrona obejmuje
    współpracujących klientów w jednej domenie UID i urządzenia. Starsi klienci,
    zewnętrzne procesy, zapisy działającego solvera i nadmiar ponad szacunek
    pozostają poza gwarancją. Raport nie przyznaje uprawnień do usuwania.

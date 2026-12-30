@@ -152,12 +152,12 @@ def coordinator(binding, *, create=True):
                        journal_root=path, journal_identity=identity(path)), terminals
 
 
-def _admit(domain, attempt, peak, timeout):
+def _admit(domain, attempt, peak, timeout, generation):
     deadline = time.monotonic() + timeout
     queued = False
     try:
         while True:
-            result = disk.reserve(domain, attempt, "v1", peak)
+            result = disk.reserve(domain, attempt, generation, peak)
             if isinstance(result, disk.Grant):
                 queued = False
                 return result
@@ -167,10 +167,57 @@ def _admit(domain, attempt, peak, timeout):
             time.sleep(0.25)
     finally:
         if queued:
-            disk.withdraw(domain, attempt, "v1")
+            disk.withdraw(domain, attempt, generation)
 
 
-def begin(binding, operation, *, image_miss=False, timeout=15):
+def _helpers(binding):
+    rows = _capture(binding.argv("ps", "--all", "--no-trunc", "--format", "{{.ID}} {{.Names}}"))
+    found = set()
+    for line in rows.splitlines():
+        ident, space, names = line.partition(" ")
+        _require(space and names and re.fullmatch("[a-f0-9]{64}", ident), "invalid helper inventory")
+        found.add(ident)
+        found.update(names.split(","))
+    return found
+
+
+def recover(binding, domain, terminals, control, operation):
+    """Close the crash window after terminal.json and before journal settlement."""
+    _require(control._active_operation is operation and operation.get("lease_ready") is True
+             and operation.get("writer_lease"), "recovery requires the successor control lease")
+    active, waiting = disk.pending_for(domain, control.project, binding.store_sha256)
+    if not active and not waiting:
+        return
+    helpers = _helpers(binding)
+    for row in active:
+        grant = disk.parse_record(domain, row)
+        attempt = grant.attempt
+        name = "fullmag-control-" + attempt.attempt_id
+        if name in helpers or attempt.phase == "helper-pull":
+            continue
+        path = f"{attempt.phase}/attempts/{attempt.attempt_id}/terminal.json"
+        terminal = control.read(path, optional=True)
+        if (not isinstance(terminal, dict) or terminal.get("disk_reservation") != row
+                or terminal.get("schema") != "fullmag.docker-build-operation.v1"
+                or terminal.get("state") not in {"succeeded", "failed-confirmed"}
+                or terminal.get("disk_dispatch_confirmed") is not True
+                or terminal.get("helper_container") != name or terminal.get("control_volume") != control.volume):
+            continue
+        helper = terminal.get("disk_helper_id")
+        if (not isinstance(helper, str) or not re.fullmatch("[a-f0-9]{64}", helper)
+                or helper in helpers or _digest(binding.store_sha256, helper) != attempt.holder):
+            continue
+        op = dict(daemon_pending=False, disk_grant=grant, disk_terminals=terminals,
+                  helper_container_id=helper, receipt=terminal)
+        finish(binding, op, terminal)
+    for row in waiting:
+        attempt = disk.Attempt(**row["attempt"])
+        if attempt.phase != "helper-pull" and "fullmag-control-" + attempt.attempt_id not in helpers:
+            binding.recheck()
+            disk.withdraw(domain, attempt, row["generation"])
+
+
+def begin(binding, operation, *, control=None, image_miss=False, timeout=15):
     if binding is None or binding.engine != "podman":
         return
     receipt = operation["receipt"]
@@ -181,6 +228,8 @@ def begin(binding, operation, *, image_miss=False, timeout=15):
     _require("disk_grant" not in operation, "duplicate reservation")
     kind, size = profile
     domain, terminals = coordinator(binding)
+    if control is not None:
+        recover(binding, domain, terminals, control, operation)
     holder = _digest(binding.store_sha256, operation["helper_container_id"])
     attempt = disk.Attempt(receipt["attempt"], receipt["compose_project"], holder, phase, kind)
     peak = disk.PeakBytes(size * GIB, package_bytes=size * GIB if kind == "build" else 0,
@@ -188,7 +237,9 @@ def begin(binding, operation, *, image_miss=False, timeout=15):
                           io_bytes=GIB if kind == "maintenance" else 0)
     if domain.observe().free_inodes < 1024:
         raise disk.BudgetError("insufficient free inodes for Podman dispatch")
-    grant = _admit(domain, attempt, peak, timeout)
+    generation = binding.store_sha256
+    grant = _admit(domain, attempt, peak, timeout, generation)
+    receipt["disk_helper_id"] = operation["helper_container_id"]
     operation.update(disk_grant=grant, disk_terminals=terminals)
     receipt["disk_reservation"] = grant.to_record()
 

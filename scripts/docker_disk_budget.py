@@ -499,8 +499,21 @@ def _check_active(grant, state):
     return key
 
 
-def restore_grant(domain, document):
-    """Rebind a known grant. This lookup never supersedes a live writer lease."""
+def pending_for(domain, project, generation):
+    """Snapshot for a successor with the same project lease on the same store."""
+    _labels(project, generation)
+    root = (domain.journal_root or SHARED_ROOT) / "maintenance-v1"
+    if not (root / ("disk-budget-" + _digest(domain.filesystem_id) + ".json")).exists():
+        return [], []
+    with _transaction(domain) as state:
+        def matching(kind):
+            return [row for row in state[kind].values()
+                    if row["generation"] == generation and row["attempt"]["group"] == project]
+        return matching("active"), matching("waiting")
+
+
+def parse_record(domain, document):
+    """Validate persisted identity only. This never grants write authority."""
     try:
         grant = Grant(domain, Attempt(**document["attempt"]), document["generation"],
                       PeakBytes(**document["peak"]), PeakBytes(**document["remaining"]),
@@ -508,6 +521,12 @@ def restore_grant(domain, document):
     except (KeyError, TypeError) as error:
         raise BudgetError("invalid disk grant") from error
     _check(document == grant.to_record(), "disk grant binding changed")
+    return grant
+
+
+def restore_grant(domain, document):
+    """Rebind a known grant. This lookup never supersedes a live writer lease."""
+    grant = parse_record(domain, document)
     with _transaction(domain) as state:
         _check_active(grant, state)
         current = domain.observe()

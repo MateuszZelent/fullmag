@@ -1070,7 +1070,7 @@ class BuildControl:
             return
         import podman_admission as admission
         try:
-            admission.begin(binding, operation, image_miss=image_miss)
+            admission.begin(binding, operation, control=self, image_miss=image_miss)
             if "disk_grant" in operation:
                 admission.recheck(operation)
                 self.write(operation["root"] + "/receipt.json", operation["receipt"])
@@ -1161,7 +1161,7 @@ class BuildControl:
             self._active_operation = operation
             if idle_stop:
                 receipt["idle_stop_headroom"] = _idle_stop_headroom(self)
-            if not idle_stop:
+            if not idle_stop and current_engine() is not None:
                 self._reserve(operation)
             if "disk_grant" not in operation:
                 self.write(root + "/receipt.json", receipt)
@@ -1188,6 +1188,8 @@ class BuildControl:
                     receipt["filesystem_after"] = self.space()
                     if idle_stop:
                         receipt["filesystem_after"] = dict(receipt["filesystem_after"], minimum_free_bytes=minimum_free_bytes)
+                    if "disk_grant" in operation:
+                        receipt["disk_dispatch_confirmed"] = not operation["daemon_pending"]
                     try:
                         evidence = finish_write(writer, receipt["state"], receipt)
                     except ValueError as error:
