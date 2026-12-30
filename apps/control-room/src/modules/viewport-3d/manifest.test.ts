@@ -27,6 +27,22 @@ describe("viewport3dManifest", () => {
     expect(viewport3dManifest.emits).toContain("workspace:selection-changed");
   });
 
+  it("keeps an Inspector fit separate from a subsequent scene fit", async () => {
+    viewport3dStore.resetForTest();
+    const registry = registerViewportCommands();
+    const before = viewport3dStore.getSnapshot().fitRevision;
+    await registry.execute("viewport-3d.fit-selection", { source: "inspector" });
+    expect(viewport3dStore.getSnapshot()).toMatchObject({
+      fitRevision: before + 1,
+      fitTarget: "selection",
+    });
+    await registry.execute("viewport-3d.fit", { source: "test" });
+    expect(viewport3dStore.getSnapshot()).toMatchObject({
+      fitRevision: before + 2,
+      fitTarget: "scene",
+    });
+  });
+
   it("contributes executable viewport camera commands", async () => {
     viewport3dStore.resetForTest();
     const registry = registerViewportCommands();

@@ -20,6 +20,15 @@ describe("explorerStore", () => {
     resetExplorerStoreForTests();
   });
 
+  it("does not carry an old tree into a session with no saved layout", () => {
+    explorerStore.restoreLayout("first", null);
+    collapseExplorerNodes("model", ["model:objects"]);
+    setExplorerFilterText("disk");
+    explorerStore.restoreLayout("second", null);
+    expect(explorerStore.getSnapshot().filterText).toBe("");
+    expect(explorerStore.getSnapshot().expandedIds.model.has("model:objects")).toBe(true);
+  });
+
   it("opens Objects by default and keeps the shared Mesh branch collapsed", () => {
     const state = explorerStore.getSnapshot();
 

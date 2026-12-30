@@ -1059,7 +1059,7 @@ describe("study runtime command contributions", () => {
     });
   });
 
-  it("adds relax stages with mumax-compatible torque tolerance stored in A/m", async () => {
+  it("adds relax stages with the Python default torque tolerance stored in A/m", async () => {
     const registry = registryWithStudyRuntimeCommands();
     const bus = new EventBus<KernelEventMap>();
     const resources = new ResourceInvalidationController(bus);
@@ -1091,7 +1091,7 @@ describe("study runtime command contributions", () => {
     expect(stage).not.toHaveProperty("energy_tolerance_j");
     expect(stage).not.toHaveProperty("fixed_timestep");
     expect(stage).not.toHaveProperty("max_relaxation_time_s");
-    expect(stage?.torque_tolerance_apm).toBeCloseTo(1e-4, 12);
+    expect(stage?.torque_tolerance_apm).toBeCloseTo(0.7957747154594767, 12);
     expect(stage).toMatchObject({
       adaptive_timestep: {
         atol: 1e-5,
@@ -6065,6 +6065,49 @@ describe("study runtime command contributions", () => {
     expect(registry.get("study.run")?.disabledReason?.(context)).toBe(
       "Model readiness is stale for the current scene.",
     );
+  });
+
+  it.each(["waiting_for_compute", "waiting_for_solve", "awaiting_command"])(
+    "holds Compute while the session's command queue catches up in %s",
+    (runtimeState) => {
+      const registry = registryWithStudyRuntimeCommands();
+      const resourceData = runtimeResourceData({
+        commandsRevision: 2,
+        commands: [{ command_id: "cmd-preparing", kind: "solve", status: "accepted" }],
+        runtimeControls: [
+          { enabled: false, kind: "solve", reason: "A runtime command is already active." },
+        ],
+        runtimeState,
+        stageRevision: 36,
+      });
+      const context = { api: {} as never, resourceData, source: "test" as const };
+      expect(registry.isEnabled("study.run", context)).toBe(false);
+      expect(registry.get("study.run")?.disabledReason?.(context)).toBe("Checking Compute status.");
+      resourceData[SIMULATION_COMMANDS_PATH] = null;
+      expect(registry.isEnabled("study.run", context)).toBe(false);
+      resourceData[SIMULATION_COMMANDS_PATH] = { revision: 2, commands: [], runtime_controls: [] };
+      expect(registry.isEnabled("study.run", context)).toBe(true);
+      const manual = runtimeResourceData({ commandsRevision: 0, runtimeState });
+      manual[SIMULATION_COMMANDS_PATH] = null;
+      expect(registry.isEnabled("study.run", { ...context, resourceData: manual })).toBe(true);
+    },
+  );
+
+  it("keeps a current accepted Compute active when the solver revision advances separately", () => {
+    const registry = registryWithStudyRuntimeCommands();
+    const context = {
+      api: {} as never,
+      resourceData: runtimeResourceData({
+        commandsRevision: 1,
+        commands: [{ command_id: "cmd-preparing", kind: "solve", status: "accepted" }],
+        runtimeState: "waiting_for_compute",
+        stageRevision: 36,
+      }),
+      source: "test" as const,
+    };
+    expect(registry.isEnabled("study.run", context)).toBe(false);
+    expect(registry.isActive("study.run", context)).toBe(true);
+    expect(registry.get("study.run")?.disabledReason?.(context)).toBe("A runtime command is already active.");
   });
 
   it("does not let stale active command queue block a newer inactive lifecycle state", () => {

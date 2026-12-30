@@ -1087,6 +1087,8 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
         for version, index, amd64 in (
             ("1.62.1", "dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e",
              "c091b21d9fae78c76e85cd4356431e9b018402f172a214fc7d7a5e9a7e29d8ac"),
+            ("1.65.2", "d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5",
+             "3f936b2fe433744e8e63bb238a2659b9eb1fdd201d7aa65e4c43f2a84726f97c"),
             ("1.65.1", "1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579",
              "766137e2d9caad4744187e53cdc89320ba6f2eb57cff097374020944b44dd0a9"),
         ):

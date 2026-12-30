@@ -16,6 +16,7 @@ import { obsoleteSessionResult } from "../commands/commandSessionScope";
 import type { CommandContext, CommandContribution, CommandResult } from "../commands/commandTypes";
 import { resolveSessionAuthoringDiscretization } from "../resources/sessionDiscretization";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
+import { commandQueueNeedsRefresh, isActiveRuntimeCommandStatus } from "./runtimeCommandStatus";
 
 type BuildCommand = "mesh.build-shared-domain" | "grid.build-fdm";
 type BuildPin = NonNullable<CommandContext["meshBuildPin"]>;
@@ -76,7 +77,7 @@ function buildPin(context: CommandContext): BuildPin | null {
 function hasCompetingCompute(queue: CommandQueueStatusResource | undefined) {
   return queue?.commands.some((command) =>
     ["solve", "run", "relax", "mesh_build", "remesh", "fdm_grid_refresh"].includes(command.kind) &&
-    ["accepted", "dispatched", "pending", "queued", "running"].includes(command.status),
+    isActiveRuntimeCommandStatus(command.status),
   ) ?? false;
 }
 
@@ -161,6 +162,11 @@ async function verifyBuiltDomain(context: CommandContext, operation: BuildStudyO
   if (!readiness.ready_to_run) {
     return { result: fail(`Domain built. ${readiness.blockers[0] ?? "Complete the model checklist before starting Study."}`) };
   }
+  // The domain and queue reads run concurrently. Keep the completed build
+  // while the command journal catches up, then validate the whole proof again.
+  if (commandQueueNeedsRefresh(queue.revision, status.resources.commands_revision)) {
+    return { result: pending("Domain built. Check Build + Study again after the command queue refreshes.") };
+  }
   return { resources: {
     ...context.resourceData,
     [SESSION_STATUS_RESOURCE_KEY]: status,
@@ -187,6 +193,9 @@ export function createBuildStudyCommands(registry: CommandRegistry): CommandCont
     const build = buildFor(statusFrom(context));
     if (!build || !buildPin(context)) return "Wait for the saved scene and mesh status before building and running Study.";
     const queue = context.resourceData?.[SIMULATION_COMMANDS_PATH] as CommandQueueStatusResource | undefined;
+    if (commandQueueNeedsRefresh(queue?.revision, statusFrom(context)?.resources.commands_revision)) {
+      return "Checking Compute status.";
+    }
     if (hasCompetingCompute(queue)) return "Wait for the active Build or Study command.";
     return registry.isEnabled(build, context)
       ? null : registry.get(build)?.disabledReason?.(context) ?? "Domain build is unavailable.";
@@ -255,7 +264,10 @@ export function createBuildStudyCommands(registry: CommandRegistry): CommandCont
         const proof = await verifyBuiltDomain(context, operation);
         const cancelledBeforeStudy = abandoned();
         if (cancelledBeforeStudy) return cancelledBeforeStudy;
-        if (proof.result) return proof.result;
+        if (proof.result) {
+          retain = proof.result.status === "pending";
+          return proof.result;
+        }
         const draft = studyComputeDraftBlockedReason(context);
         if (draft) return fail(`Domain built. ${draft}`);
         operation.phase = "starting";

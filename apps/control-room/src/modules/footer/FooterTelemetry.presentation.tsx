@@ -143,13 +143,16 @@ export function buildFooterTelemetryModel(
   const performanceAttempt = observedSolverStep === null
     ? null
     : performanceAttemptReference(performanceForTelemetry);
-  const runtimeState = stageHandoff
+  const userSolvePhase = runtimePhase?.userSolvePhase ?? null;
+  const runtimeState = stageHandoff && !userSolvePhase
     ? "running"
     : resolveEffectiveRuntimeState({
         detailedRuntimeState: runSolverStatus?.runtime_state,
         sessionSolverState: status?.solver?.state,
       }) ?? "unknown";
-  const runtimeStateLabel = formatRuntimeStateLabel(runtimeState);
+  const runtimeStateLabel = userSolvePhase && userSolvePhase !== "awaiting_user_solve"
+    ? formatRuntimeUserSolvePhaseLabel(userSolvePhase)
+    : formatRuntimeStateLabel(runtimeState);
   const activeStageMethod = resolveFooterActiveStageMethod(status, stageExecution);
   const runtimeRelaxationAlgorithm = resolveFooterRuntimeRelaxationAlgorithm(
     status,
@@ -309,7 +312,6 @@ export function buildFooterTelemetryModel(
   const magnetizationMagnitude = magnetization
     ? Math.hypot(magnetization.mx, magnetization.my, magnetization.mz)
     : null;
-  const userSolvePhase = runtimePhase?.userSolvePhase ?? null;
   const statusTitle = userSolvePhase
     ? `System Status: ${formatRuntimeUserSolvePhaseLabel(userSolvePhase)}`
     : `System Status: ${runtimeStateLabel}`;
@@ -608,7 +610,9 @@ export function buildFooterTelemetryModel(
       (!stageHandoff || !["step", "dt", "stage-rate", "solver-progress"].includes(metric.id)),
     ),
     onlineDetail: status ? "Session state" : "Awaiting session",
-    onlineTitle: userSolvePhase === "preparing_model"
+    onlineTitle: userSolvePhase === "checking_compute"
+      ? "Session / Syncing"
+      : userSolvePhase === "preparing_model" || userSolvePhase === "compute_accepted"
       ? "Session / Preparing"
       : waitingForCompute
       ? "Session / Waiting"

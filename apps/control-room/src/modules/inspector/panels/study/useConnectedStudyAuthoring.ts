@@ -106,6 +106,7 @@ import type { PipelineStripStep } from "./ConnectedInspectorSpec";
 const RUNTIME_PEEK_PATHS = [
   MODEL_READINESS_PATH,
   PERSISTENCE_CHECKPOINTS_PATH,
+  SIMULATION_COMMANDS_PATH,
   SIMULATION_RUN_CURRENT_PATH,
   SIMULATION_STAGES_EXECUTION_PATH,
   SIMULATION_SOLVER_STATUS_PATH,
@@ -816,7 +817,7 @@ export function useKernelStudyAuthoring(selection: Selection) {
   const resolveFreshStudyCommandContext = useCallback(
     async (refreshRuntimeSnapshots: boolean, sourceDetail = "study") => {
       const reqOpts = sessionScopeKey ? { sessionScopeKey } : undefined;
-      const [fetchedStatus, fetchedReadiness, fetchedScene] =
+      const [fetchedStatus, fetchedReadiness, fetchedScene, fetchedQueue, fetchedSolver] =
         refreshRuntimeSnapshots
           ? await Promise.all([
               typeof kernel.api?.sessions?.current?.status === "function"
@@ -828,8 +829,14 @@ export function useKernelStudyAuthoring(selection: Selection) {
               typeof kernel.api?.model?.scene === "function"
                 ? kernel.api.model.scene(reqOpts).catch(() => undefined)
                 : Promise.resolve(undefined),
+              typeof kernel.api?.commands?.list === "function"
+                ? kernel.api.commands.list(reqOpts).catch(() => undefined)
+                : Promise.resolve(undefined),
+              typeof kernel.api?.simulation?.solver?.status === "function"
+                ? kernel.api.simulation.solver.status(reqOpts).catch(() => undefined)
+                : Promise.resolve(undefined),
             ])
-          : [undefined, undefined, undefined];
+          : [undefined, undefined, undefined, undefined, undefined];
 
       const committedScene = latestCommittedSceneRef.current;
       const baseScene = scene.data ?? null;
@@ -846,6 +853,11 @@ export function useKernelStudyAuthoring(selection: Selection) {
       const extraResourceData: Record<string, unknown> = {};
       if (fetchedReadiness !== undefined) {
         extraResourceData[MODEL_READINESS_PATH] = fetchedReadiness;
+      }
+      if (refreshRuntimeSnapshots) {
+        // A failed read must not revive the command or solver state of an older snapshot.
+        extraResourceData[SIMULATION_COMMANDS_PATH] = fetchedQueue ?? null;
+        extraResourceData[SIMULATION_SOLVER_STATUS_PATH] = fetchedSolver ?? null;
       }
       return {
         commandContext: buildStudyCommandContext(kernel, {
@@ -873,9 +885,9 @@ export function useKernelStudyAuthoring(selection: Selection) {
         commandId.startsWith("study."),
         "study",
       );
-      const context = commandId === "study.run" || commandId === "study.execute-stage"
-        ? computeFeedback(commandContext)
-        : commandContext;
+      const launchesCompute = commandId === "study.run" || commandId === "study.execute-stage" ||
+        commandId === "study.build-and-run";
+      const context = launchesCompute ? computeFeedback(commandContext) : commandContext;
       await kernel.commands.execute(commandId, context, resolvedInput);
     },
     [kernel.commands, resolveFreshStudyCommandContext],

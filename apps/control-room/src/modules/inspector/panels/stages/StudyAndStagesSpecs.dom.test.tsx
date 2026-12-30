@@ -718,6 +718,10 @@ describe("Task 22 — Study branches, spectral consolidation (24 -> 2), and 0 s 
       );
     });
     expect(container.textContent ?? "").toContain("Method & Stop Criteria");
+    // The default threshold is the Medium preset, shown with its value.
+    expect(container.textContent ?? "").toContain("Relaxation strength");
+    expect(container.textContent ?? "").toContain("0.796 A/m");
+    expect(container.textContent ?? "").not.toContain("This torque threshold is very strict");
 
     // Zero-duration instructions never render "Run this stage" or progress bars
     const zeroDurationPanels = [
@@ -916,6 +920,7 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
       );
     });
     expect.soft(container.textContent).toContain("Tangent Newton");
+    expect.soft(container.textContent).not.toContain("Relaxation strength");
     expect.soft(container.textContent).toContain("0.001 A/m");
     expect.soft(container.textContent).not.toContain("projected_gradient_bb is not advertised");
     expect.soft(container.textContent).not.toContain("LLG Projected Gradient");

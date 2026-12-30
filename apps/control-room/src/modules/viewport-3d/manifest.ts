@@ -322,6 +322,17 @@ export const viewport3dManifest: ModuleManifest = {
         },
       },
       {
+        id: "viewport-3d.fit-selection",
+        title: "Fit 3D View to Selection",
+        group: "viewport-3d",
+        category: "Viewport",
+        scope: "viewport",
+        run: () => {
+          viewport3dStore.requestFit("selection");
+          return { status: "completed" };
+        },
+      },
+      {
         id: "viewport-3d.reset-camera",
         title: "Reset 3D Camera",
         group: "viewport-3d",
