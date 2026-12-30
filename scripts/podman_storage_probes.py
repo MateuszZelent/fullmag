@@ -260,16 +260,25 @@ def timing_checks():
 def pulse():
     import backend_shared_store as shared
     store = shared.Store(POOL / "different")
+    deadline = time.monotonic() + 30
+    while not (POOL / "qa-start").exists():
+        require(time.monotonic() < deadline, "QA did not start")
+        time.sleep(0.01)
     before = time.monotonic_ns()
     report = store.collect(max_entries=0, bounded=True)
+    require(not (POOL / "qa-end").exists(), "QA ended before collection")
     return dict(start=before, end=time.monotonic_ns(), evicted=len(report["evicted"]))
 
 
-def timing():
+def timing(*, paced=False):
     import backend_shared_store as shared
     store = shared.Store(POOL / "same")
     values = []
-    for _ in range(30):
+    for iteration in range(30):
+        # Identical think time outside timed calls in both branches permits
+        # real scans between bursts, like the gaps between consecutive requests.
+        if paced and iteration and iteration % 5 == 0:
+            time.sleep(0.006)
         start = time.monotonic_ns()
         with store.claim({"source": "same"}) as entry:
             require(entry.lookup_exact() is not None, "lost active binary")
@@ -324,7 +333,7 @@ def paired():
     scans = []
     deferred = []
     errors = []
-    overlap = 0
+    overlap = completed_overlap = 0
 
     def worker(stop, ready):
         while not stop.is_set():
@@ -349,7 +358,7 @@ def paired():
                 require(ready.wait(5), "worker did not start")
             try:
                 begin = time.monotonic_ns()
-                metrics = timing()
+                metrics = timing(paced=True)
                 end = time.monotonic_ns()
             finally:
                 if active:
@@ -361,8 +370,11 @@ def paired():
                 require(not errors, str(errors))
                 require(any(a < end and b > begin for a, b in scans), "missing GC overlap")
                 overlap += 1
+                completed_overlap += any(a >= begin and b <= end and a not in deferred for a, b in scans)
+    require(completed_overlap, "all scans deferred or outside the measured pairs")
     ratios = [b / a for a, b in zip(result["idle"], result["with_gc"])]
-    return dict(medians_ns=result, pairs=overlap, scans=len(scans), deferred=len(deferred),
+    return dict(medians_ns=result, pairs=overlap, attempts=len(scans), completed=len(scans)-len(deferred),
+                pairs_with_completed_scan=completed_overlap, deferred=len(deferred),
                 median_ratio=statistics.median(ratios))
 
 
@@ -373,6 +385,8 @@ CASES = {
     "T07": ["test_docker_group_close", "test_docker_engine_inventory"],
     "T08": ["test_docker_retirement_crash_boundary", "test_backend_package_backup_retirement", "test_backend_group_retirement",
             "test_backend_shared_recovery", "test_docker_group_preservation",
+            "test_docker_worktree_finish.WorktreeFinishTests.test_preflight_validates_installed_modules_without_storage_before_binding_plan",
+            "test_docker_build_control_cache_admission.ComposeBuilderTests",
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_crash_before_first_rename",
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_after_first_old_backup_rename",
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_after_first_new_publish_rename"],
@@ -389,6 +403,7 @@ CASES = {
 
 
 def contracts():
+    (POOL / "qa-start").touch(exist_ok=False)
     reports = {}
     for case, names in CASES.items():
         suite = unittest.defaultTestLoader.loadTestsFromNames(names)
@@ -396,6 +411,7 @@ def contracts():
         out = unittest.TextTestRunner(stream=stream).run(suite)
         reports[case] = dict(tests=out.testsRun, skipped=len(out.skipped), passed=out.wasSuccessful(),
                              error=stream.getvalue()[-1100:] if not out.wasSuccessful() else None)
+    (POOL / "qa-end").touch(exist_ok=False)
     return reports
 
 

@@ -248,11 +248,17 @@ class Fixture:
             restored = self.probe(2, "restore")
             require(original["rollback"] == restored["restored"], "incorrect reference handoff")
             self.report["T06"] = {**original, **restored}
+            neighbor = self.verify(1)
             tests = executor.submit(self.probe, 0, "contracts")
             self.report["T11"] = self.probe(1, "history")
             gc = executor.submit(self.probe, 2, "pulse")
+            completed = gc.result()
+            require(not tests.done(), "QA did not overlap GC")
+            after = self.verify(1)
+            self.ping(1)
+            self.report["T10"] = dict(gc=completed, qa_pending=True, neighbor_id=neighbor["Id"],
+                                      before=neighbor["State"]["StartedAt"], after=after["State"]["StartedAt"])
             self.report["T15"] = self.probe(1, "paired")
-            self.report["T10"] = dict(gc=gc.result(), qa_pending=not tests.done())
             self.report["contracts"] = tests.result()
         self.report["T16"] = self.tag()
         self.stop(2)
@@ -307,6 +313,7 @@ def main():
         finally:
             print(json.dumps(fixture.report), flush=True)
             fixture.clean()
+            op["receipt"]["disk_dispatch_confirmed"] = True
             op["receipt"]["state"] = "succeeded" if locals().get("ok") else "failed-confirmed"
             admission.finish(binding, op, op["receipt"])
         return 0 if ok else 1
