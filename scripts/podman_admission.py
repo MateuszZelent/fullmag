@@ -27,7 +27,7 @@ PROFILES = {
     "resume": ("build", 56), "recovery-build": ("build", 56),
     "recreate-services": ("build", 56), "activation": ("build", 56),
     "succeeded-namespace-recreate": ("build", 56), "succeeded-namespace-resume": ("build", 56),
-    "verification": ("test", 32), "browser-qa": ("test", 16),
+    "claimed-runtime-checks": ("test", 32), "verification": ("test", 32), "browser-qa": ("test", 16),
     "nf-scientific": ("test", 32), "boris-reference": ("test", 32),
     "gsg-reference": ("test", 32), "gsg-mesh-preparation": ("test", 32),
     "frontend-recovery": ("frontend", 12), "helper-pull": ("pull", 24),
@@ -153,11 +153,16 @@ def coordinator(binding, *, create=True):
 
 
 def _admit(domain, attempt, peak, timeout, generation):
+    with disk.queue_owner() as owner:
+        return _wait(domain, attempt, peak, timeout, generation, owner)
+
+
+def _wait(domain, attempt, peak, timeout, generation, owner):
     deadline = time.monotonic() + timeout
     queued = False
     try:
         while True:
-            result = disk.reserve(domain, attempt, generation, peak)
+            result = disk.reserve(domain, attempt, generation, peak, owner=owner)
             if isinstance(result, disk.Grant):
                 queued = False
                 return result
@@ -211,6 +216,8 @@ def recover(binding, domain, terminals, control, operation):
                   helper_container_id=helper, receipt=terminal)
         finish(binding, op, terminal)
     for row in waiting:
+        if "owner" in row:
+            continue
         attempt = disk.Attempt(**row["attempt"])
         if attempt.phase != "helper-pull" and "fullmag-control-" + attempt.attempt_id not in helpers:
             binding.recheck()
@@ -266,7 +273,7 @@ def finish(binding, operation, terminal):
     """Called after the logger confirms durable terminal and lease release."""
     grant = operation["disk_grant"]
     receipt = operation["receipt"]
-    _require(not operation["daemon_pending"] and terminal == receipt
+    _require(not operation["daemon_pending"] and not operation.get("disk_producer_pending") and terminal == receipt
              and terminal.get("disk_reservation") == grant.to_record()
              and terminal.get("state") in {"succeeded", "failed-confirmed"}
              and terminal["compose_project"] == grant.attempt.group

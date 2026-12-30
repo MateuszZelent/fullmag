@@ -11,6 +11,11 @@ import podman_admission as admission
 GIB = 1024**3
 
 
+def _wait_without_helper(domain):
+    admission._admit(domain, disk.Attempt("a" * 32, "cold-pull", "holder", "helper-pull", "pull"),
+                     disk.PeakBytes(24 * GIB), 60, "store")
+
+
 class AdmissionTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -152,3 +157,65 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(op["disk_grant"].attempt.kind, "recovery")
         with self.assertRaises(disk.BudgetError):
             self.start("b", "verification")
+
+    def test_dead_pull_waiter_does_not_hold_other_projects_or_release_grants(self):
+        import multiprocessing as mp
+        import time
+
+        self.start("b")
+        process = mp.get_context("fork").Process(target=_wait_without_helper, args=(self.domain,))
+        process.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not disk.inspect_budget(self.domain)["waiting"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            with self.assertRaisesRegex(disk.BudgetError, "older-waiter"):
+                self.start("c", "frontend-recovery")
+        finally:
+            process.kill()
+            process.join(5)
+        self.start("d", "frontend-recovery")
+        self.assertEqual(disk.inspect_budget(self.domain)["waiting"], 0)
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 2)
+
+    def test_a_detached_build_cannot_settle_on_client_or_inspection_failure(self):
+        op = self.start()
+        op["disk_producer_pending"] = True
+        op["receipt"]["state"] = "failed-confirmed"
+        with self.assertRaisesRegex(disk.BudgetError, "retaining"):
+            admission.finish(self.binding, op, op["receipt"])
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
+
+    def test_claimed_checks_reserve_cargo_test_target(self):
+        op = self.start(phase="claimed-runtime-checks")
+        self.assertGreaterEqual(op["disk_grant"].peak.private_test_bytes, 32 * GIB)
+
+    def test_direct_control_pins_engine_and_keeps_unobserved_detached_writer(self):
+        import docker_build_control as control
+        import docker_engine_inventory as engine
+
+        with patch("docker_control_namespace.resolve_namespace"):
+            instance = control.BuildControl({"project_name": "project-a", "worktree_id": "test"},
+                                            "sha256:" + "a" * 64)
+        written = {}
+        def space():
+            engine.current_engine(for_command=True)
+            return {"available_bytes": 110 * GIB}
+        with patch.object(engine, "resolve_engine", return_value=self.binding), \
+                patch.object(instance, "space", side_effect=space), \
+                patch.object(instance, "_pin_operation_helper", return_value="a" * 64), \
+                patch.object(instance, "helper_args", return_value=["fixture"]), \
+                patch.object(instance, "_line", side_effect=["READY", "LOGGED"]), \
+                patch.object(instance, "write", side_effect=lambda path, value: written.update({path: value})), \
+                patch.object(control.subprocess, "Popen") as process:
+            process.return_value.wait.return_value = 0
+            with self.assertRaisesRegex(control.BuildControlError, "lost inspect"):
+                with instance.operation("development", {}) as op:
+                    self.assertIs(engine.current_engine(), self.binding)
+                    op.update(disk_producer_pending=True, daemon_pending=False)
+                    raise control.BuildControlError("lost inspect")
+            self.assertIsNone(engine.current_engine())
+            self.assertEqual(op["receipt"]["state"], "outcome-unknown-resources-retained")
+            self.assertFalse(any(name.endswith("/terminal.json") for name in written))
+            self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)

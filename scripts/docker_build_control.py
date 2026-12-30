@@ -26,7 +26,7 @@ import uuid
 from docker_dev_host import (
     docker_argv, local_volume, require_host, validate_host_path, validate_linux_mounts,
 )
-from docker_engine_inventory import current_engine, managed_engine, native_helper
+from docker_engine_inventory import command_scope, current_engine, managed_engine, native_helper
 from docker_storage_writers import (
     CONTROL_WRITERS, MAX_ATTEMPTS, MAX_DOCUMENT_BYTES, MAX_ITERATION_ATTEMPTS,
     MAX_LOG_BYTES, MAX_TOOLCHAIN_ATTEMPTS, MAX_VERIFICATION_ATTEMPTS, begin_write, finish_write,
@@ -1090,6 +1090,13 @@ class BuildControl:
 
     @contextmanager
     def operation(self, phase, inputs, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES):
+        # Direct QA and recovery entry points also use this path. A decorator on
+        # the generator alone would release the binding before its first IO.
+        with command_scope(), BuildControl._operation(self, phase, inputs, minimum_free_bytes) as operation:
+            yield operation
+
+    @contextmanager
+    def _operation(self, phase, inputs, minimum_free_bytes):
         if not isinstance(phase, str) or phase not in CONTROL_WRITERS:
             raise BuildControlError("Unregistered build phase")
         idle_stop = _idle_stop_request(phase, inputs) and minimum_free_bytes == MIN_FREE_CONTROL_BYTES
@@ -1166,9 +1173,13 @@ class BuildControl:
             if "disk_grant" not in operation:
                 self.write(root + "/receipt.json", receipt)
             yield operation
+            if operation.get("disk_producer_pending"):
+                raise ControlOutcomeUnknown("Detached Podman producer termination has not been observed")
         except BaseException as error:
             receipt.update(error=str(error), finished_at=time.time())
-            if receipt.get("state") not in {"succeeded", "failed-confirmed"}:
+            if operation.get("disk_producer_pending"):
+                receipt["state"] = "outcome-unknown-resources-retained"
+            elif receipt.get("state") not in {"succeeded", "failed-confirmed"}:
                 receipt["state"] = ("outcome-unknown-resources-retained" if operation["daemon_pending"] or isinstance(error, (ControlOutcomeUnknown, KeyboardInterrupt, SystemExit))
                                     else "failed-confirmed")
             if logger.stdin and not logger.stdin.closed:

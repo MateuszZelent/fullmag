@@ -547,7 +547,66 @@ def withdraw(domain, attempt, generation):
         del state["waiting"][key]
 
 
-def reserve(domain, attempt, generation, peak) -> Grant | Wait:
+@contextmanager
+def queue_owner():
+    """Only ungranted FIFO requests use a process lifetime as liveness proof."""
+    owner = {}
+    try:
+        yield owner
+    finally:
+        if "fd" in owner:
+            os.close(owner["fd"])
+
+
+def _slot(root, slot, pinned=None):
+    import fcntl
+
+    _check(type(slot) is int and 0 <= slot < MAX_ACTIVE, "invalid queue slot")
+    path = root / f"waiter-{slot}.lock"
+    flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, flags | (os.O_CREAT if pinned is None else 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        key = [slot, info.st_dev, info.st_ino]
+        _check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and os.path.samestat(info, path.lstat())
+               and (pinned is None or key == pinned), "queue ownership changed")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_NB | fcntl.LOCK_EX)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        return fd, key
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _reap_waiters(root, waiting):
+    # The global transaction serializes this recheck with conversion to a
+    # durable grant. An active reservation is never tested for PID liveness.
+    for key, ticket in list(waiting.items()):
+        pin = ticket.get("owner")
+        if pin is None:
+            continue
+        _check(isinstance(pin, list) and len(pin) == 3, "invalid queue owner")
+        acquired = _slot(root, pin[0], pin)
+        if acquired:
+            os.close(acquired[0])
+            del waiting[key]
+
+
+def _pin_waiter(root, waiting, owner):
+    if "fd" not in owner:
+        taken = {record["owner"][0] for record in waiting.values() if "owner" in record}
+        for index in range(MAX_ACTIVE):
+            if index not in taken and (acquired := _slot(root, index)):
+                owner.update(fd=acquired[0], pin=acquired[1])
+                break
+    _check("fd" in owner, "waiter slot unavailable")
+    return owner["pin"]
+
+
+def reserve(domain, attempt, generation, peak, *, owner=None) -> Grant | Wait:
     """Only a successful durable return allows the next bounded writer phase."""
     key = _request_id(attempt, generation)
     if refusal := _blocked(domain.observe(), attempt.kind):
@@ -566,6 +625,8 @@ def reserve(domain, attempt, generation, peak) -> Grant | Wait:
         if refusal := _blocked(current, attempt.kind):
             return refusal
         active, waiting = state["active"], state["waiting"]
+        root = (domain.journal_root or SHARED_ROOT) / "maintenance-v1"
+        _reap_waiters(root, waiting)
         _check(key not in active and not any(closed["id"] == key for closed in state["closed"]),
                "duplicate attempt; recover its existing grant")
         if attempt.kind == "build" and attempt.shared_key and any(
@@ -575,6 +636,7 @@ def reserve(domain, attempt, generation, peak) -> Grant | Wait:
         queue = attempt.kind not in SMALL | {"warm", "maintenance"}
         ticket = waiting.get(key)
         if ticket is not None:
+            _check(ticket.get("owner") == (owner or {}).get("pin"), "waiting owner changed")
             _check(ticket["attempt"] == asdict(attempt) and ticket["peak"] == asdict(peak),
                    "waiting operation changed identity")
         elif queue and len(waiting) >= MAX_ACTIVE:
@@ -590,6 +652,8 @@ def reserve(domain, attempt, generation, peak) -> Grant | Wait:
             if queue:
                 ticket = waiting.setdefault(key, {"order": state["revision"] + 1, "since": time.time_ns(),
                     "attempt": asdict(attempt), "generation": generation, "peak": asdict(peak)})
+                if owner is not None:
+                    ticket["owner"] = _pin_waiter(root, waiting, owner)
                 return Wait(refusal.reason, refusal.deficit_bytes, ticket["since"])
             return refusal
         waiting.pop(key, None)

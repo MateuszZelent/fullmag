@@ -255,19 +255,27 @@ def current_engine(*, for_command=False):
     return binding
 
 
+@contextmanager
+def command_scope():
+    """Keep the first CLI binding alive across the entire caller's context."""
+    if _COMMAND_SCOPE.get() or current_engine() is not None:
+        yield
+        return
+    enabled = _COMMAND_SCOPE.set(True)
+    context = _CURRENT.set(None)
+    try:
+        yield
+    finally:
+        _CURRENT.reset(context)
+        _COMMAND_SCOPE.reset(enabled)
+
+
 def managed_engine(function):
     """Pin on the first CLI call, after argument-only and source preflights."""
     @wraps(function)
     def scoped(*args, **kwargs):
-        if _COMMAND_SCOPE.get() or current_engine() is not None:
+        with command_scope():
             return function(*args, **kwargs)
-        enabled = _COMMAND_SCOPE.set(True)
-        context = _CURRENT.set(None)
-        try:
-            return function(*args, **kwargs)
-        finally:
-            _CURRENT.reset(context)
-            _COMMAND_SCOPE.reset(enabled)
     return scoped
 
 

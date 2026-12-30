@@ -2078,6 +2078,9 @@ def _start_compose_services(control, operation, document, *, headless=False):
         operation["receipt"]["engine_binding"] = binding.to_record()
         _verify_service_volumes(document, {"backend": backend_id, "frontend": frontend_id})
     operation["daemon_pending"] = True
+    if "disk_grant" in operation:
+        # A detached Compose client can return while the backend still builds.
+        operation["disk_producer_pending"] = True
     services = ("backend",) if headless else ()
     no_deps = ("--no-deps",) if headless else ()
     compose_capture(
@@ -3491,6 +3494,7 @@ def _finish(control, operation, document, backend_id, frontend_id, selected, sta
         operation["receipt"]["unclaimed_cancellation_admission"] = admission
         from docker_volume_unclaimed_cancellation import wait_for_maintenance
         result = wait_for_maintenance(control, operation, backend_id, document, maintenance)
+        operation.pop("disk_producer_pending", None)
         operation["receipt"].update(state="succeeded", unclaimed_cancellation_result=result)
         return
     # Observe the existing incarnations; a readiness check must never run up
@@ -3592,6 +3596,7 @@ def _finish(control, operation, document, backend_id, frontend_id, selected, sta
             from docker_volume_cache_maintenance import run_guest_maintenance
             operation["receipt"]["cache_maintenance"] = run_guest_maintenance(operation, backend_id)
         control.write(operation["root"] + "/cache-maintenance.json", operation["receipt"]["cache_maintenance"])
+    operation.pop("disk_producer_pending", None)
     operation["receipt"].update(state="succeeded", ui_mode=ui_mode,
         backend_container=backend_id, frontend_container=frontend_id,
         source_commit=provenance["commit"], source_digest=provenance["source_digest"],
@@ -9239,6 +9244,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 return
             import docker_worker_cgroup
             docker_worker_cgroup.stage_helper(control, operation, document, selected)
+            if "disk_grant" in operation:
+                operation["disk_producer_pending"] = True
             docker_capture("start", ids["backend"], timeout=90)
             if not headless:
                 docker_capture("start", ids["frontend"], timeout=90)
@@ -10296,6 +10303,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 prestart_reconciliation=args.prestart_reconciliation,
                 prestart_reconciliation_sha256=args.prestart_reconciliation_sha256)
             operation["daemon_pending"] = True
+        if "disk_grant" in operation:
+            operation["disk_producer_pending"] = True
         if not headless and not actual["frontend"]["State"]["Running"]:
             _frontend(control, operation, selected, state, args.port, image)
             operation["daemon_pending"] = True
