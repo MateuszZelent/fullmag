@@ -4,6 +4,8 @@ import type { AnalysisContextStore } from "@/kernel/analysis";
 import { MagneticTexturesModuleStore } from "./magneticTexturesStore";
 import { maxTextureSampleIndex, nearestTextureTimeIndex, resolveTextureSampleIndex } from "./textureTimeCursor";
 
+const TEST_SCOPE = "session=r&epoch=r%401&request_scope_epoch=api%3A1";
+
 describe("texture time cursor", () => {
   it("finds the last sample in large lattices without spreading points onto the call stack", () => {
     const points = Array.from({length:100_000}, (_, sampleIndex) => ({sampleIndex}));
@@ -35,7 +37,7 @@ describe("texture time cursor", () => {
       sequence:Number(t),time_s:Number(t)*1e-9,wrapped_m:[Number(t)*1e-9,0],
       unwrapped_m:[Number(t)*1e-9,0],
     }));
-    const api = {analysis:{textures:{
+    const api = {getSessionScopeKey:()=>TEST_SCOPE,analysis:{textures:{
       async submitJob() { return {job_id:"job",operation:"track",status:"completed",result_id:"track"}; },
       async result() { return {result_id:"track",revision:"track",source_id:"source",blocks:[],warnings:[],provenance:{},summary:{}}; },
       async tracks() { return {result_id:"track",items:samples,tracks:[],next_cursor:null}; },
@@ -60,7 +62,7 @@ describe("texture time cursor", () => {
       track_id:id, segment_id:id + "-seg", frame_id:"f" + i, detection_id:id + i,
       sequence:i, time_s:time, wrapped_m:[i * 1e-9,0], unwrapped_m:[i * 1e-9,0],
     })));
-    const api = {analysis:{textures:{
+    const api = {getSessionScopeKey:()=>TEST_SCOPE,analysis:{textures:{
       async submitJob(request: {operation:string}) {
         return {job_id:"job",operation:request.operation,status:"completed",result_id:request.operation};
       },

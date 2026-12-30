@@ -3,12 +3,14 @@ import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import { normalizeTextureResultManifestWire } from "@/kernel/api/ControlRoomApi";
 import { MagneticTexturesModuleStore } from "./magneticTexturesStore";
 
+const TEST_SCOPE = "session=r&epoch=r%401&request_scope_epoch=api%3A1";
+
 describe("driven-only results", () => {
   it("preserves previously measured modes and unrelated evidence", async () => {
     const store = new MagneticTexturesModuleStore();
     let sequence = 0;
     const manifests = new Map<string, ReturnType<typeof normalizeTextureResultManifestWire>>();
-    const api = {analysis:{textures:{
+    const api = {getSessionScopeKey:()=>TEST_SCOPE,analysis:{textures:{
       submitJob:async (request:{operation:string; parameters:Record<string,unknown>}) => {
         const id = "r" + ++sequence;
         const mode = request.parameters.modes ? {
@@ -46,7 +48,7 @@ describe("driven-only results", () => {
   });
   it("rejects a mismatched physical support before applying any result", async () => {
     const store = new MagneticTexturesModuleStore();
-    const api = {analysis:{textures:{
+    const api = {getSessionScopeKey:()=>TEST_SCOPE,analysis:{textures:{
       submitJob:async () => ({job_id:"j",result_id:"r",status:"completed",operation:"classify_modes"}),
       result:async () => normalizeTextureResultManifestWire({result_id:"r",blocks:[],warnings:[],
         summary:{circular_dichroism:{frequencies_hz:[1e9],d_cd:[0.5]}},provenance:{}}),

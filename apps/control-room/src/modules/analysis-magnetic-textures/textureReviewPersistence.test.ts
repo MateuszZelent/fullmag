@@ -1,10 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
+import { buildActiveStudySourceId } from "@/kernel/analysis";
 import type { AnalysisPersistenceAdapter, AnalysisSource, SavedAnalysisRecord } from "@/kernel/analysis";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import { MagneticTexturesModuleStore } from "./magneticTexturesStore";
 import { buildTextureReviewPythonScript, readTextureReview, resolveTextureReviewSource } from "./textureReviewPersistence";
 
 const source: AnalysisSource = {kind:"saved-run", id:"saved:a", runId:"a", folderPath:"/data/a", label:"A"};
+
+function sessionScope(id: string) {
+  return `session=${encodeURIComponent(id)}&epoch=${encodeURIComponent(id + "@1")}&request_scope_epoch=api%3A1`;
+}
+
+function liveSource(id: string): AnalysisSource {
+  return {kind:"active-study", id:buildActiveStudySourceId({sessionId:id,sessionScopeKey:sessionScope(id),runId:"current"}),
+    sessionId:id,runId:"current",status:"partial",label:id};
+}
 
 function persistence() {
   const records = new Map<string, SavedAnalysisRecord>();
@@ -24,7 +34,7 @@ function analysisApi(baseId = "base") {
   const items = ["A","B"].map((id, i)=>({track_id:id,segment_id:id + "-seg",frame_id:"f0",
     detection_id:"d" + i,sequence:0,time_s:1,wrapped_m:[i * 1e-9,0],unwrapped_m:[i * 1e-9,0],
     velocity_m_s:null,quality_code:"ok"}));
-  const api = {analysis:{textures:{
+  const api = {getSessionScopeKey:()=>sessionScope("saved"),analysis:{textures:{
     submitJob,
     async result(id: string) { return {result_id:id,revision:id,blocks:[],warnings:[],summary:{operation:"track"},provenance:{}}; },
     async tracks(id: string) { return {result_id:id,revision:"1",items,tracks:[
@@ -80,7 +90,7 @@ describe("magnetic texture track review persistence", () => {
       },
     };
     const textures = api.analysis.textures;
-    const mockApi = {...api, analysis:{...api.analysis, postprocessing:{definitions},
+    const mockApi = {...api, getSessionScopeKey:()=>sessionScope("s"), analysis:{...api.analysis, postprocessing:{definitions},
       textures:{...textures, async result(id: string) {
         return {...await textures.result(id), revision:"cache-" + sceneRevision,
           source_id:"session:s:e1", sourceIdentity:{kind:"active_session",sourceId:"session:s:e1",
@@ -88,8 +98,7 @@ describe("magnetic texture track review persistence", () => {
           support:{plane:"xy",object_id:"obj",origin_m:[0,0,0]},
           provenance:{field_revision:fieldRevision,mesh_revision:"3",resolved_execution:"fdm:cpu",discretization:"fdm"}};
       }}}} as unknown as ControlRoomApi;
-    const live: AnalysisSource = {kind:"active-study", id:"active-study:s:scope=s%3A1:current", sessionId:"s",
-      runId:"current",status:"partial",label:"Live"};
+    const live = liveSource("s");
     const first = new MagneticTexturesModuleStore();
     first.syncSourceOwner(live);
     await first.loadSavedTrackReview(mockApi);
@@ -123,7 +132,7 @@ describe("magnetic texture track review persistence", () => {
     const submitJob = vi.fn(async (request: {operation:string; parameters:Record<string,unknown>}) => ({
       job_id:"job",operation:request.operation,status:"completed",result_id:request.parameters.overrides ? "corrected" : "base",
     }));
-    const api = {analysis:{textures:{submitJob,
+    const api = {getSessionScopeKey:()=>sessionScope(session),analysis:{textures:{submitJob,
       async result(id:string) { return {result_id:id,revision:session,source_id:"session:"+session,
         sourceIdentity:{kind:"active_session",sourceId:"session:"+session,stageId:"stage",datasetId:"monitor",
           portableSha256:offset === 0 ? "a".repeat(64) : "b".repeat(64),execution:"fdm-cpu"},
@@ -138,8 +147,7 @@ describe("magnetic texture track review persistence", () => {
         {event_id:session+"event",kind:"merged_detection",status:"confirmed",t_begin_s:1,t_end_s:1,
           before_ids:[session+"B"],after_ids:[session+"A"],confidence:null,reason_codes:[]}]}; },
     }}} as unknown as ControlRoomApi;
-    const live = (id:string):AnalysisSource => ({kind:"active-study",id:"active-study:"+id,sessionId:id,
-      runId:"current",status:"partial",label:"Live"});
+    const live = liveSource;
     const first = new MagneticTexturesModuleStore();
     first.syncSourceOwner(live(session));
     await first.loadSavedTrackReview(api,adapter);
@@ -151,6 +159,7 @@ describe("magnetic texture track review persistence", () => {
     await first.overrideEventLink(api,"oneevent","oneB","Crossing inspected");
     await first.undoEventOverride(api,"oneevent");
     expect(first.getReviewHistory().map(h=>h.action)).toEqual(["apply","undo"]);
+    expect(submitJob).toHaveBeenCalledWith(expect.objectContaining({operation:"track"}), {sessionScopeKey:sessionScope("one")});
 
     session = "two";
     const reopened = new MagneticTexturesModuleStore();
@@ -159,6 +168,7 @@ describe("magnetic texture track review persistence", () => {
     expect(reopened.getSnapshot().activeDomain).toBe("modes");
     expect(reopened.getSnapshot().dynamicsConfig.savgolWindow).toBe(11);
     await reopened.restoreSavedTrackReview(api);
+    expect(submitJob).toHaveBeenLastCalledWith(expect.objectContaining({operation:"track"}), {sessionScopeKey:sessionScope("two")});
     expect(reopened.getSnapshot().focusedTrackId).toBe("twoB");
     expect(reopened.getReviewHistory().map(h=>h.action)).toEqual(["apply","undo"]);
     expect([...records.values()].filter(r=>r.schemaVersion === "analysis.magnetic-textures.workspace-settings.v1")).toHaveLength(1);
@@ -185,7 +195,7 @@ describe("magnetic texture track review persistence", () => {
     const {adapter} = persistence();
     let prefix = "old";
     const {api:base} = analysisApi();
-    const api = {...base,analysis:{...base.analysis,textures:{...base.analysis.textures,
+    const api = {...base,getSessionScopeKey:()=>sessionScope(prefix),analysis:{...base.analysis,textures:{...base.analysis.textures,
       async result(id:string) { return {...await base.analysis.textures.result(id),source_id:"session:"+prefix,
         sourceIdentity:{kind:"active_session",sourceId:"session:"+prefix,stageId:"stage",datasetId:"monitor",
           portableSha256:"a".repeat(64),execution:"fdm-cpu"},
@@ -199,7 +209,7 @@ describe("magnetic texture track review persistence", () => {
         return {...page,items:page.items.map(e=>({...e,event_id:prefix+e.event_id,
           before_ids:e.before_ids.map(t=>prefix+t),after_ids:e.after_ids.map(t=>prefix+t),reason_codes:[]}))}; },
     }}} as unknown as ControlRoomApi;
-    const live = (id:string):AnalysisSource => ({kind:"active-study",id:"study:"+id,sessionId:id,runId:"current",status:"partial",label:id});
+    const live = liveSource;
     const first = new MagneticTexturesModuleStore();
     first.syncSourceOwner(live(prefix));
     await first.loadSavedTrackReview(api,adapter);
@@ -235,7 +245,7 @@ describe("magnetic texture track review persistence", () => {
     await reopened.restoreSavedTrackReview(api);
     expect(submitJob).toHaveBeenLastCalledWith(expect.objectContaining({parameters:expect.objectContaining({
       object_id:"obj",overrides:[expect.objectContaining({reason:"Reviewed the crossing"})],
-    })}));
+    })}), {sessionScopeKey:sessionScope("saved")});
     expect(reopened.getSnapshot().focusedTrackId).toBe("B");
     expect(reopened.getSnapshot().eventLinkOverrides).toEqual({event:"B"});
     await reopened.undoEventOverride(api, "event");

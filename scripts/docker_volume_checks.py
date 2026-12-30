@@ -1039,7 +1039,8 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                       'src/modules/viewport-3d/layers/TextureTracksLayer.test.ts',
                       'src/modules/start/sections/AnalyzeSection.usePreview.ts',
                       'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx')
-    texture_files += ('src/design/styles/texturePlotTokens.ts',)
+    texture_files += ('src/design/styles/texturePlotTokens.ts',
+                      'src/modules/analysis-plots/components/SpatialModeViewerPane.tsx')
     texture_overlay_tests = (
         'src/kernel/analysis/analyzeModuleRegistry.architecture.test.ts',
         'src/modules/analysis-plots/components/SpatialModeViewerPane.phase.dom.test.tsx',

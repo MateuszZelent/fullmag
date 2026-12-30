@@ -86,7 +86,11 @@ describe("Magnetic Textures", () => {
     store.syncSourceOwner({kind:"standalone-file",id:"file:a",path:"/a.zarr",format:"zarr_v2",label:"A"});
     await expect(store.runAnalysis(api, "track")).rejects.toThrow("confirmed texture workspace scope");
     expect(m.submitJob).not.toHaveBeenCalled();
-    await expect(store.exportPptxReport(api, undefined, undefined, "another-scope"))
+    const scope = "session=a&epoch=a%401&request_scope_epoch=api%3A1";
+    const scopedApi = {...m.api,getSessionScopeKey:()=>scope} as ControlRoomApi;
+    await store.runAnalysis(scopedApi, "track");
+    expect(m.submitJob).toHaveBeenCalledWith(expect.objectContaining({operation:"track"}), {sessionScopeKey:scope});
+    await expect(store.exportPptxReport(api, undefined, undefined, "session=b&epoch=b%401&request_scope_epoch=api%3A1"))
       .rejects.toThrow("confirmed session scope");
     expect(m.exportPptx).not.toHaveBeenCalled();
   });
