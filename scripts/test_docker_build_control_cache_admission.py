@@ -659,10 +659,15 @@ class BuildAttemptWindowTests(unittest.TestCase):
                 with instance.operation(phase, {}) as operation:
                     operation["receipt"]["state"] = "succeeded"
                     self.assertEqual(operation["receipt"]["attempt_limit"], limit)
+                    self.assertEqual(operation["writer_lease"].phase, phase)
+                    self.assertNotIn("writer_receipt", operation)
                 terminal = [call.args[1] for call in write.call_args_list
                             if call.args[0].endswith("/terminal.json")]
                 self.assertEqual(len(terminal), 1)
                 self.assertEqual(terminal[0]["attempt_limit"], limit)
+                self.assertEqual(operation["writer_receipt"].attempt, terminal[0]["attempt"])
+                self.assertNotIn("writer_lease", terminal[0])
+                self.assertNotIn("writer_receipt", terminal[0])
 
 
 class DevelopmentCachePublicationTests(unittest.TestCase):

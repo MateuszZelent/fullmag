@@ -23,18 +23,16 @@ import threading
 import time
 import uuid
 
-from docker_engine_inventory import current_engine, managed_engine, native_helper
 from docker_dev_host import (
     docker_argv, local_volume, require_host, validate_host_path, validate_linux_mounts,
 )
+from docker_engine_inventory import current_engine, managed_engine, native_helper
+from docker_storage_writers import (
+    CONTROL_WRITERS, MAX_ATTEMPTS, MAX_DOCUMENT_BYTES, MAX_ITERATION_ATTEMPTS,
+    MAX_LOG_BYTES, MAX_TOOLCHAIN_ATTEMPTS, MAX_VERIFICATION_ATTEMPTS, begin_write, finish_write,
+)
 
 
-MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
-MAX_LOG_BYTES = 32 * 1024 * 1024
-MAX_ATTEMPTS = 64
-MAX_ITERATION_ATTEMPTS = 128
-MAX_TOOLCHAIN_ATTEMPTS = 128
-MAX_VERIFICATION_ATTEMPTS = 256
 MIN_FREE_BUILD_BYTES = 32 * 1024**3
 # A cache-only operation can retain one bounded log and up to six bounded
 # control documents per attempt. Keep room for a conservative retry window,
@@ -49,13 +47,10 @@ LABEL_SCHEMA = "fullmag.build-control.v1"
 
 
 def _attempt_limit(phase: str) -> int:
-    # Each phase owns its journal. Verification includes both contract checks
-    # and scientific runs, often before and after each solver correction.
-    return {
-        "toolchain": MAX_TOOLCHAIN_ATTEMPTS,
-        "iteration": MAX_ITERATION_ATTEMPTS,
-        "verification": MAX_VERIFICATION_ATTEMPTS,
-    }.get(phase, MAX_ATTEMPTS)
+    # Recovery authenticates old helper scripts byte for byte. Only operation()
+    # admits new writers. Keep the historical default for script reconstruction.
+    spec = CONTROL_WRITERS.get(phase)
+    return spec.max_generations if spec else MAX_ATTEMPTS
 
 
 def cache_publication_lock(attempt_path):
@@ -1009,8 +1004,8 @@ class BuildControl:
 
     @contextmanager
     def operation(self, phase, inputs, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES):
-        if not re.fullmatch(r"[a-z][a-z0-9-]+", phase):
-            raise BuildControlError("Invalid build phase")
+        if not isinstance(phase, str) or phase not in CONTROL_WRITERS:
+            raise BuildControlError("Unregistered build phase")
         if (type(minimum_free_bytes) is not int
                 or minimum_free_bytes < MIN_FREE_CONTROL_BYTES
                 or (minimum_free_bytes < MIN_FREE_BUILD_BYTES
@@ -1049,6 +1044,7 @@ class BuildControl:
             receipt.update(control_namespace=self.namespace,
                            namespace_registry_sha256=self.namespace_registry_sha256)
         operation = {"receipt": receipt, "root": root, "logger": logger, "daemon_pending": False, "lease_ready": False}
+        writer = None
         try:
             try:
                 first = self._line(logger)
@@ -1070,6 +1066,11 @@ class BuildControl:
             operation["helper_container_id"] = self._pin_operation_helper(operation)
             if self._active_operation is not None:
                 raise ControlOutcomeUnknown("A control operation is already active on this BuildControl")
+            try:
+                writer = begin_write(CONTROL_WRITERS[phase], token, operation)
+            except ValueError as error:
+                raise ControlOutcomeUnknown("Control writer could not bind its lease") from error
+            operation["writer_lease"] = writer
             self._active_operation = operation
             self.write(root + "/receipt.json", receipt)
             yield operation
@@ -1086,13 +1087,17 @@ class BuildControl:
             raise
         finally:
             try:
-                if operation["lease_ready"] and receipt.get("state") in {"succeeded", "failed-confirmed"}:
+                if writer is not None and receipt.get("state") in {"succeeded", "failed-confirmed"}:
                     if logger.stdin and not logger.stdin.closed:
                         logger.stdin.close()
                     if self._line(logger) != "LOGGED":
                         raise BuildControlError("Build log was not durably acknowledged")
                     receipt["finished_at"] = time.time()
                     receipt["filesystem_after"] = self.space()
+                    try:
+                        evidence = finish_write(writer, receipt["state"], receipt)
+                    except ValueError as error:
+                        raise ControlOutcomeUnknown("Control writer terminal differs from its lease") from error
                     self.write(root + "/receipt.json", receipt)
                     self.write(root + "/terminal.json", receipt)
                     self.write(phase + "/current.json", receipt)
@@ -1100,6 +1105,7 @@ class BuildControl:
                         self.write(phase + "/verified.json", receipt)
                     if logger.wait(timeout=30) != 0:
                         raise BuildControlError("Control lease finalization failed")
+                    operation["writer_receipt"] = evidence
                 summary = {key: receipt[key] for key in ("phase", "state", "attempt", "compose_project",
                            "control_volume", "image_id", "cache_hit", "backend_package_cache_hit", "config_sha256", "url", "error") if key in receipt}
                 mirror_console(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
