@@ -26,7 +26,7 @@ SCHEMA = "fullmag.podman-storage-watch.v1"
 def slot(start, now):
     if now < start:
         raise ValueError("clock predates watch")
-    return min(DAYS, (now - start) // DAY)
+    return (now - start) // DAY
 
 
 def summary(samples):
@@ -54,10 +54,21 @@ def publish(root, day, value):
     disk._sync(root)
 
 
-def read(root, day):
+def read(root, day, *, recover=False):
     with os.fdopen(os.open(path_for(root, day), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as fd:
         info = os.fstat(fd.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_BYTES:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > MAX_BYTES):
+            raise ValueError("untrusted observation")
+        # Only the writer holding the run directory lock may finish link/unlink.
+        if recover and info.st_nlink == 2:
+            pairs = [p for p in root.iterdir() if re.fullmatch(r"\.pending-[0-9a-f]{32}", p.name)
+                     and os.path.samestat(info, p.lstat())]
+            if len(pairs) == 1 and os.path.samestat(info, path_for(root, day).lstat()):
+                pairs[0].unlink()
+                disk._sync(root)
+                info = os.fstat(fd.fileno())
+        if info.st_nlink != 1:
             raise ValueError("untrusted observation")
         return json.loads(fd.read(MAX_BYTES + 1))
 
@@ -72,13 +83,18 @@ def package(row):
                                                    "directory_bytes", "unknown_bytes", "pinned_bytes")})
 
 
+def stable(packages, before, after, parent):
+    return bool(packages and all(type(value) is int and value >= 0 for value in (before, after, parent))
+                and all(row["quality"] == "stable" and row["unresolved"] == 0
+                        and row["unknown_bytes"] == 0 for row in packages))
+
+
 def sample(binding):
     graph = podman_graph_capacity(binding)
     report = scan_storage(binding, "packages", "deep")
     packages = [package(row) for row in report["volumes"]]
-    state = "stable" if (packages and not report["volume_list_changed"]
-                          and all(row["quality"] == "stable" and row["unresolved"] == 0
-                                  for row in packages)) else "partial"
+    after = (report["disk_budget"].get("podman_graph_root") or {}).get("available_bytes")
+    state = "partial"
     ledger = parent = None
     try:
         domain, _ = coordinator(binding, create=False)
@@ -86,13 +102,15 @@ def sample(binding):
             parent = domain.observe().parent_free_bytes
             if (domain.journal_root / "maintenance-v1").is_dir():
                 ledger = disk.inspect_budget(domain)
+                if not report["volume_list_changed"] and stable(packages, graph["available_bytes"], after, parent):
+                    state = "stable"
     except (OSError, ValueError, RuntimeError):
         state = "partial"
     binding.recheck()
     return dict(quality=state, packages=packages, reservations=ledger,
                 graph_available_bytes=graph["available_bytes"], parent_available_bytes=parent,
                 graph_available_inodes=graph["available_inodes"],
-                graph_after_bytes=report["disk_budget"]["podman_graph_root"].get("available_bytes"),
+                graph_after_bytes=after,
                 volume_list_changed=report["volume_list_changed"])
 
 
@@ -123,7 +141,7 @@ def run(binding, args):
         samples = {}
         for day in range(DAYS + 1):
             try:
-                item = read(root, day)
+                item = read(root, day, recover=args.action != "status")
             except FileNotFoundError:
                 continue
             if (item["day"], item["store"], item["schema"]) != (day, args.store, SCHEMA):
@@ -138,7 +156,7 @@ def run(binding, args):
             raise ValueError("observation timestamps disagree")
         if args.action == "start" and samples and day:
             raise ValueError("watch already running")
-        if args.action != "status" and day not in samples:
+        if args.action != "status" and day <= DAYS and day not in samples:
             item = dict(schema=SCHEMA, day=day, epoch=now, observed_utc=timestamp(now), store=args.store,
                         late_seconds=now - start - day * DAY, **sample(binding))
             if identity(root) != (pinned.st_dev, pinned.st_ino) or root.resolve(strict=True) != root:
