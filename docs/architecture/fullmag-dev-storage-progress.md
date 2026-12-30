@@ -582,6 +582,30 @@ pozostaje obowiązkowa. Na hoście wykonano 182 polecenia kontraktowe z atrapami
 łącznie 3930 testów w tym 6 pominiętych. Osobny test instalatora Make wykonał
 się wewnątrz Podmana. Dodatkowy test odczytu archiwum przeszedł później.
 
+### Uzupełnienie rezerwacji i testów 30 grudnia 2026
+
+Klasyfikacja 83 faz obejmuje teraz odtwarzanie pakietu, promocję oraz
+kopie namespace i sesji. Kopia sesji rezerwuje rozmiar trzech drzew
+wejściowych z dodatkowym 1 GiB. Nowa, niesklasyfikowana faza otrzymuje
+odmowę. Rezerwacja obejmuje też interpretowane testy w backendzie i
+w pomocniku offline. Identyfikator uruchomienia i kod wyjścia muszą zgodzić
+się z potwierdzeniem od gościa. Odłączenie klienta pozostawia rezerwację.
+Weryfikacja montowań przeglądarkowego QA wymaga zgodności interfejsu
+natywnego Podmana z widokiem zgodności. Odczyt zatrzymanej usługi tego
+zadania potwierdził podkatalogi frontendu, control i pnpm.
+
+W serii `370c4c7d99314925` przeszły 203 testy. Próba `79ee24449bec4bfe`
+ujawniła pięć błędów inicjalizacji testów na Pythonie 3.10. Po zmianie na
+`ExitStack` seria `ba87f63873b2408d` zakończyła się wynikiem 208 testów
+bez błędów i pominięć, w tym 49 dla T09. Drzewo
+`e0c896c81fd4b52a2642c4632c2220629340cd03` odpowiada tej próbie.
+Lokalna bramka z atrapami została przerwana po pierwszej partii.
+Potwierdzono osobno pozycje 1–50, 51–110 oraz 111–182. W sumie
+3944 testy, 6 pominiętych, bez zgłoszonych błędów. Test instalatora Make
+wykonano osobno w kontenerze. Po dodaniu zakresów P0–P4 wykonano
+dodatkowo 94 testy wyboru zakresów i rejestru zapisów. Wyniki lokalne
+i kontenerowe częściowo pokrywają te same przypadki.
+
 ### Macierz T01–T16
 
 Status dotyczy pełnego kryterium z [rozdziału 10](fullmag-masterplan-storage-p0-p4.md#testy).
@@ -600,7 +624,7 @@ Ostatnie zmiany i wyniki runtime oczekują na ponowną recenzję.
 | T06 | PASS | Inna grupa odtworzyła pakiet z referencji po wycofaniu wpisu. Po ukryciu drugiego indeksu nastąpiło chybienie bez dowodu producenta. Po jego przywróceniu identyczny inode 1793271 i niezmienione SHA rollbacku. |
 | T07 | NOT VERIFIED | Dwa żywe i jeden zatrzymany kontener w spisie. Podmiana endpointu i pozostałe role na atrapach. |
 | T08 | NOT VERIFIED | 59 testów, w tym odtworzenie po rename oraz pierwszym unlink. Część awarii odtworzona na plikach. Brak przerwań na każdej granicy rzeczywistego zamknięcia. |
-| T09 | NOT VERIFIED | 42 testy, FIFO, zanik klienta, zmiana rewizji, brak wolnego miejsca i inode. Rzeczywiste przydziały na obu magazynach. Brak kontroli procesów spoza protokołu. |
+| T09 | NOT VERIFIED | 49 testów, FIFO, zanik klienta, zmiana rewizji, brak wolnego miejsca i inode. Rzeczywiste przydziały na obu magazynach. Brak kontroli procesów spoza protokołu. |
 | T10 | NOT VERIFIED | GC wycofał dwa wpisy podczas QA. ID i czas startu sąsiada były identyczne przed i po. Brakuje pełnej równoległej sesji Solve. |
 | T11 | NOT VERIFIED | Operacja na katalogu utraconego worktree zwróciła `namespace-present`, obca historia `unresolved-history`. Trzy testy odmowy pustego sukcesu. Nie modyfikowano historii hosta. |
 | T12 | NOT VERIFIED | Oba obrazy odtworzyły te same bajty przez własne czytniki. Nie wykonano migracji wstecz istniejącego użytkownika. |
@@ -740,3 +764,10 @@ Status całego etapu wynika z powyższej macierzy.
 | `6ea2b4ab7857d4b1cea4078cdec77e8ff3327a54` | [`3e344b77b7ae`](https://github.com/MateuszZelent/fullmag/commit/3e344b77b7ae9af1b32a9c1365e109e12f657353) | Wznowienie przed publikacją dziennika GC, dowód producenta i kontrola ctime. 74 testy. |
 | `5393870f5fd77c2685e83e5f07fb7716ff2e0634` | [`25d45fc25ccf`](https://github.com/MateuszZelent/fullmag/commit/25d45fc25ccfe5b55f46f61c2aa422a2cacbaeb4) | Odmowa bez dowodu producenta i potwierdzony rollback. 200 testów oraz 50 cykli. |
 | `b4c5822b771d25c83333b7effd903dd9b80786fa` | [`6fcd096a2142`](https://github.com/MateuszZelent/fullmag/commit/6fcd096a21420da33ff9ad465cef36e4be9d6d8c) | Odczyt pięciu rekordów i danych FEM między grupami. 201 testów w Podmanie. |
+| `12a22f97036ddaad8255c41e64ef4c7d85ad5ba3` | [`5d3e92d0117a`](https://github.com/MateuszZelent/fullmag/commit/5d3e92d0117a48e4ca2f576511a25b4aa378a224) | Druga seria testów Podmana, bilans i macierz wyników. Zweryfikowane odnośniki i tabele. |
+| `d2bd02655ab0557063e19f1a6991ca44c696c235` | [`7dc0c83953d1`](https://github.com/MateuszZelent/fullmag/commit/7dc0c83953d1e9de0a2be877756c306595807a3b) | Odzyskiwanie rezerwacji i rozpoznawanie stałego ID instalacji Podmana. 121 testów i odczyt na hoście. |
+| `156e7b769dd608d6f484949ddb25fef0e052e03e` | [`29cbd23516bb`](https://github.com/MateuszZelent/fullmag/commit/29cbd23516bbaf29dc948f939c5bba137642d035) | Uwzględnienie zmian z PR dla natywnego Linuxa i przydziału przed uruchomieniem frontendu. 128 testów. |
+| `c3e86a3d77c2c45d1f31daecc933dd201233ef8d` | [`c99ed4eec80f`](https://github.com/MateuszZelent/fullmag/commit/c99ed4eec80f61b133ffe2fcb7d016dfc5d4a140) | Jawna klasyfikacja 83 faz i szacunek wielkości kopii sesji. 203 testy Podmana. |
+| `18fb0ab27a0b604ae3170beb0cf215d4070fe74d` | [`9126fce9186d`](https://github.com/MateuszZelent/fullmag/commit/9126fce9186dcde6e50d14efc67a7460225c6bf9) | Sprawdzenie podkatalogów przeglądarkowej grupy QA w obu interfejsach silnika. 104 testy i kontrola mountów. |
+| `bb43c566e841453aff7fec7428ac696aed1c4bc1` | [`5bd5f9cac755`](https://github.com/MateuszZelent/fullmag/commit/5bd5f9cac755af64471dfd50b0251c824e27e22a) | Rezerwacja 32 GiB i dowód zakończenia gościa dla testów w backendzie i offline. 208 testów Podmana. |
+| `05b7a1f10a9ec001a692f97812e8aced134285df` | [`dc01ff064719`](https://github.com/MateuszZelent/fullmag/commit/dc01ff06471944d517ec98a4a491b35bfa3ba64a) | Zarządzane zakresy storage-p0 do storage-p4 i storage-lifecycle. 94 testy uruchamiania i rejestru zapisów. |
