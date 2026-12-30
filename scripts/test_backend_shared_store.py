@@ -46,6 +46,66 @@ def hold_claim(root, ready):
 
 
 class SharedStoreTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux descriptor and mount contracts")
+    def test_fifty_retirements_keep_one_pinned_publisher_and_no_unaccounted_payload(self):
+        import backend_group_retirement as retirement
+        import backend_storage_inventory as inventory
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            archive, root = base / "control", base / "store"
+            archive.mkdir()
+            root.mkdir()
+            store = shared.Store(root)
+
+            def publish(group, identity):
+                with store.claim(identity) as entry:
+                    receipt = payload(group, identity["source"].encode() * 2048)
+                    receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                                 "inputs": identity, "reuse": "publisher"}
+                    entry.publish(group, receipt)
+
+            pinned = {"source": "active"}
+            neighbor = root / "groups" / ("a" * 64)
+            publish(neighbor, pinned)
+            original = neighbor / "bin/worker"
+            inode = original.stat().st_ino
+            store.collect(max_entries=0, bounded=True)
+            stable = inventory.scan_tree(root)
+            for cycle in range(50):
+                key = f"{cycle:064x}"
+                group = root / "groups" / key
+                marker = group / retirement.MARKER
+                marker.parent.mkdir(parents=True)
+                marker.write_text(json.dumps(dict(schema="fullmag.backend-build-cache-owner.v2",
+                    state="owned", unit_key=key, owner_id=key, role="package",
+                    volume_name="packages", uid=65532, gid=65532)))
+                publish(group, {"source": str(cycle)})
+                rollback = group / ".development/backups/old"
+                rollback.mkdir(parents=True)
+                with store.claim(pinned) as entry:
+                    entry.restore(rollback, entry.lookup_exact())
+                    self.assertTrue(original.samefile(rollback / "bin/worker"))
+                result = store.collect(max_entries=0, bounded=True)
+                self.assertEqual(len(result["indexed"]), 1)
+                with store.claim(pinned):
+                    retired = retirement.retire(root, [key], "packages", archive)
+                    self.assertEqual(retired["groups"][0]["state"], "removed")
+                collected = store.collect(max_entries=0, bounded=True)
+                self.assertEqual(collected["released_references"], result["indexed"])
+                self.assertEqual(collected["staging_retained"], [])
+                self.assertEqual(original.stat().st_ino, inode)
+                self.assertEqual(original.read_bytes(), b"active" * 2048)
+                scan = inventory.scan_tree(root)
+                self.assertEqual(scan["quality"], "stable")
+                self.assertEqual(set(scan["groups"]), {neighbor.name})
+                self.assertEqual(scan["unknown_bytes"], 0)
+                # Empty v1 lock inodes and protected retirement records are
+                # deliberately kept and must be counted separately.
+                self.assertEqual(scan["allocated_unique_bytes"], stable["allocated_unique_bytes"])
+                self.assertEqual(scan["inode_count"], stable["inode_count"] + cycle + 1)
+                self.assertEqual(len(list(archive.iterdir())), cycle + 1)
+
     def test_equal_inputs_share_files_and_have_single_writer(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
