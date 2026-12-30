@@ -56,6 +56,26 @@ class InventoryTests(unittest.TestCase):
     def scan(self, names=()):
         return inv.scan_tree(self.root, candidates={str(p.relative_to(self.root)) for p in names})
 
+    def test_private_qa_costs_and_history_have_distinct_retention_reasons(self):
+        backend = self.root / "private/backend"
+        qa = backend / "verification/authoring-contracts"
+        for leaf in (qa / "target", qa / "tmp", backend / "test-target", backend / "verification/offline"):
+            leaf.mkdir(parents=True)
+            (leaf / "sample").write_bytes(b"fixture")
+        os.link(qa / "target/sample", qa / "target/alias")
+        item = inv.scan_tree(self.root, role="control", candidates={"private/backend/test-target/sample"})
+        budget = item["qa_retention"]
+        self.assertEqual(budget["allocated_unique_bytes"], 2 * self.blocks)
+        self.assertEqual(budget["growth_envelope_bytes"], 32 * 1024**3)
+        self.assertEqual(item["categories"]["backend/qa-target"]["files"], 2)
+        self.assertEqual(item["categories"]["backend/qa-scratch"]["files"], 1)
+        self.assertEqual(item["categories"]["backend/verification"]["files"], 1)
+        self.assertEqual(item["categories"]["backend/test-target"]["files"], 1)
+        self.assertIn("agents", budget["retained_reason"])
+        self.assertFalse(budget["authorizes_deletion"])
+        self.assertEqual(item["estimated_reclaimable_bytes"], 0)
+        self.assertNotIn("qa_retention", inv.scan_tree(self.root, role="control", mode="fast"))
+
     def test_fast_status_exposes_failed_and_deferred_retention_without_diagnostic_contents(self):
         path = self.root / "runtime-control/runtime-service/cache-maintenance.json"
         def status():

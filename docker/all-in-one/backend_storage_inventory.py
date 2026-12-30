@@ -14,6 +14,10 @@ import stat
 import sys
 
 
+_QA_BASE = "private/backend/verification/authoring-contracts/"
+_QA_LEAVES = (_QA_BASE + "target/", _QA_BASE + "tmp/")
+
+
 class Allocation:
     """One ledger per filesystem view. Never combine observations from two guests."""
 
@@ -37,6 +41,20 @@ class Allocation:
                 return
             names[name] = candidate
         self.logical += metadata.st_size
+
+    def qa_retention(self):
+        # The target can contain Cargo hardlinks. Never sum the per-path
+        # counts or treat an unobserved owner as a reclaimable file.
+        used = outside = 0
+        for (size, links, _), names in self.files.values():
+            if any(name.startswith(_QA_LEAVES) for name in names):
+                used += size
+                if len(names) != links or not all(name.startswith(_QA_LEAVES) for name in names):
+                    outside += size
+        envelope = 32 * 1024**3
+        return dict(allocated_unique_bytes=used, external_or_unknown_links_bytes=outside,
+                    growth_envelope_bytes=envelope, review_required=used >= envelope,
+                    retained_reason="backend-lock-terminal-and-agents", authorizes_deletion=False)
 
     def group_allocations(self):
         """Per-group costs overlap. Only exclusive_bytes are disjoint across groups."""
@@ -74,6 +92,9 @@ def _category(parts, role):
     if role == "control":
         if head == "private" and len(parts) > 1:
             if parts[1] == "backend":
+                if tuple(parts[2:4]) == ("verification", "authoring-contracts") and len(parts) >= 6:
+                    if parts[4] in ("target", "tmp"):
+                        return None, "backend/qa-" + ("target" if parts[4] == "target" else "scratch"), None
                 for word in ("verification", "test-target", ".fullmag-build", "target", "cache"):
                     if word in parts[2:]:
                         return None, "backend/" + word, None
@@ -145,7 +166,7 @@ def _pass(root_fd, role, candidates, *, collect):
                         os.close(child)
                 elif stat.S_ISREG(meta.st_mode) and collect:
                     relative = "/".join(parts)
-                    ledger.add(relative, meta, relative in candidates)
+                    ledger.add(relative, meta, role == "packages" and relative in candidates)
                     group, kind, version = _category(parts, role)
                     bucket = categories.setdefault((group, kind),
                         {"logical_bytes": 0, "allocated_by_path_bytes": 0, "files": 0, "versions": 0})
@@ -171,6 +192,8 @@ def _pass(root_fd, role, candidates, *, collect):
         dest[kind] = bucket
     report = dict(**ledger.result(), groups=groups, categories=totals,
                   directory_bytes=directory_bytes, entries=entries)
+    if collect and role == "control":
+        report["qa_retention"] = ledger.qa_retention()
     if collect and role == "packages":
         report["group_allocations"] = ledger.group_allocations()
         for key in sorted(namespaces):
@@ -274,6 +297,8 @@ def scan_tree(root, *, role="packages", candidates=frozenset(), mode="deep"):
             if issues:
                 if role == "packages":
                     report["group_allocations"] = None
+                elif role == "control":
+                    report["qa_retention"].update(review_required=True, retained_reason="unstable-observation")
                 report.update(estimated_reclaimable_bytes=0, pinned_bytes=0,
                               unknown_bytes=report["allocated_unique_bytes"])
         if role == "control":
