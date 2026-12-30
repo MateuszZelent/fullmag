@@ -117,6 +117,7 @@ jobs:
       - name: Verify the BDMM operator, stage and accepted worker
         run: |
           cargo test --locked -p fullmag-ir --test bdmm_contract
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::meshing::mesh::tests::bdmm_periodic_fragments_use_their_own_faces_and_shared_edge_nodes -- --exact
           cargo test --locked -p fullmag-plan -p fullmag-runner -p fullmag-application -p fullmag-authoring --lib bdmm
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_modal_worker::bdmm::tests::bdmm_publication_requires_its_exact_cpu_basis_and_envelopes -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_modal_worker::bdmm::tests::fem_bdmm_validates_signed_orders_weights_and_exact_lattice -- --exact
@@ -911,6 +912,10 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::accepted_compute_handoff_requires_the_run_command_and_live_scope -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api script::python_command_env_tests::applied_run_config_budget_admits_mesh_payload_without_loosening_authoring -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_geometry_mesh_build::tests::cad_entities_payload_and_build_share_regions_transforms_and_material_bindings -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_geometry_mesh_build::tests::geometry_mesh_publication_retries_terminal_journal_after_writer_contention -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_geometry_mesh_build::tests::geometry_mesh_publication_keeps_explicit_sources_and_checks_ownership -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_geometry_mesh_build::tests::geometry_mesh_publication_resolves_explicit_script_and_scratch_roots -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_geometry_mesh_build::tests::geometry_mesh_publication_import_preserves_quadratic_edge_points -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::simulation::commands::tests::live_command_submission_does_not_embed_mesh_preparation_future -- --exact
           env -u RUST_MIN_STACK python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api api_runtime_tests::production_api_worker_has_stack_headroom_for_accepted_commands -- --exact
 

@@ -176,8 +176,17 @@ export function scalarColorSrgb(
   t: number,
   palette: string | null | undefined = "viridis",
 ): Rgb {
-  const clamped = Math.min(Math.max(t, 0), 1);
+  return interpolateSrgb(t, PALETTE_STOPS[normalizeScalarColorPaletteId(palette)]);
+}
+
+/** Resolve one palette per raster without changing the continuous interpolation. */
+export function prepareScalarColorSrgb(palette?: string): (t: number) => Rgb {
   const stops = PALETTE_STOPS[normalizeScalarColorPaletteId(palette)];
+  return (t) => interpolateSrgb(t, stops);
+}
+
+function interpolateSrgb(t: number, stops: ScalarColorPaletteStops): Rgb {
+  const clamped = Math.min(Math.max(t, 0), 1);
   const scaled = clamped * (stops.length - 1);
   const index = Math.min(Math.floor(scaled), stops.length - 2);
   const fraction = scaled - index;

@@ -62,7 +62,7 @@ export function ReadinessHelperHeaderControl({
       : "loading";
 
   // Keep the header chrome quiet once the model is ready (or still loading);
-  // the helper remains reachable on demand via Simulation → Readiness & Mesh Helper.
+  // the helper remains reachable on demand via Study → Readiness & Mesh Helper.
   const showHeaderTrigger = Boolean(readiness.data) && !isReady && incompleteCount > 0;
 
   const badgeText = nextAction

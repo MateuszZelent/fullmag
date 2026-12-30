@@ -86,6 +86,7 @@ export interface RelaxStageDraft {
   stageId: string;
   stageEnabled: boolean;
   method:
+    | "tangent_newton"
     | "projected_gradient_bb"
     | "nonlinear_cg"
     | "llg_overdamped"
@@ -137,6 +138,7 @@ export function relaxStageDraftFromStudy(
   requestedDevice: string,
 ): RelaxStageDraft {
   const method: RelaxStageDraft["method"] =
+    d.algorithm === "tangent_newton" ||
     d.algorithm === "nonlinear_cg" ||
     d.algorithm === "llg_overdamped" ||
     d.algorithm === "tangent_plane_implicit"
@@ -198,8 +200,7 @@ export function toRelaxStudyStageDraft(
   base?: StudyStageDraft,
 ): StudyStageDraft {
   const seed = base ?? createDefaultStudyStageDraft("relax", 0);
-  // Imported consistent P2 is script-owned. Do not serialize the editor's
-  // fallback method over its paired Newton and direct RF stages.
+  // Preserve the imported method even when saving an unrelated field.
   const algorithm = seed.algorithm === "tangent_newton" ? seed.algorithm : draft.method;
   const isOverdamped = algorithm === "llg_overdamped";
   const effectiveMaxRelaxTime =

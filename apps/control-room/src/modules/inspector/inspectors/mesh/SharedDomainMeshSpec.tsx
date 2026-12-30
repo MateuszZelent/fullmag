@@ -22,7 +22,7 @@ import {
   type InspectorSpec,
 } from "@/modules/inspector/shared";
 import { resolveMeshEditorCapabilities } from "@/shared/domain/mesh/meshEditorCapabilityModel";
-import { extractSceneAutomaticMesh } from "@/shared/domain/mesh/meshPreflightChecks";
+import { extractSceneAutomaticMesh, hasExplicitDomainMesh } from "@/shared/domain/mesh/meshPreflightChecks";
 import { normalizeMeshGeometryDiagnostics, normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStatistics";
 import { currentQualityGeneration } from "@/shared/domain/mesh/meshQualityRefinement";
 import { Button } from "@/shared/ui/Button";
@@ -190,6 +190,7 @@ export function MeshSharedDomainInspectorSpecPanel({
   const spec = useMemo<InspectorSpec<SharedDomainSpecDraft>>(() => {
     const manifestRec = manifest.data;
     const automaticMesh = extractSceneAutomaticMesh(scene.data);
+    const imported = hasExplicitDomainMesh(scene.data);
     const summaryHmax = asNumber(
       asRecord(asRecord(summary.data)?.mesh_summary)?.hmax,
     );
@@ -226,8 +227,8 @@ export function MeshSharedDomainInspectorSpecPanel({
       facts: (d) => [
         {
           id: "hmax",
-          label: "Global h_max",
-          value:
+          label: imported ? "Source" : "Global h_max",
+          value: imported ? "Mesh file" :
             d.hMax === "auto" || (automaticMesh.active && !formatLengthSmart(asNumber(d.hMax)))
               ? summaryHmax !== null
                 ? `Auto (${formatLengthSmart(summaryHmax)})`
@@ -266,37 +267,39 @@ export function MeshSharedDomainInspectorSpecPanel({
           defaultOpen: true,
           footer: (ctx) => (
             <div className="flex flex-wrap gap-2">
-              <Button
-                size="sm"
-                type="button"
-                variant="secondary"
-                onClick={() => {
-                  const policyEffective = asRecord(
-                    asRecord(policy.data)?.effective_config,
-                  );
-                  const eff = draftFromEffectiveSharedDomainResource(
-                    policy.data
-                      ? {
-                          config: policyEffective ?? policy.data.config ?? null,
-                          effective_config: policyEffective ?? null,
-                          revision: policy.data.revision,
-                        }
-                      : null,
-                  );
-                  ctx.patchDraft({
-                    configText: eff.configText,
-                    curvatureFactor: eff.curvatureFactor,
-                    growthRate: eff.growthRate,
-                    hMax: eff.hMax,
-                    hMin: eff.hMin,
-                    narrowRegionResolution: eff.narrowRegionResolution,
-                    optimize: eff.optimize,
-                    optimizeMethod: eff.optimizeMethod || "Netgen",
-                  });
-                }}
-              >
-                Load Effective Defaults
-              </Button>
+              {!imported && (
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="secondary"
+                  onClick={() => {
+                    const policyEffective = asRecord(
+                      asRecord(policy.data)?.effective_config,
+                    );
+                    const eff = draftFromEffectiveSharedDomainResource(
+                      policy.data
+                        ? {
+                            config: policyEffective ?? policy.data.config ?? null,
+                            effective_config: policyEffective ?? null,
+                            revision: policy.data.revision,
+                          }
+                        : null,
+                    );
+                    ctx.patchDraft({
+                      configText: eff.configText,
+                      curvatureFactor: eff.curvatureFactor,
+                      growthRate: eff.growthRate,
+                      hMax: eff.hMax,
+                      hMin: eff.hMin,
+                      narrowRegionResolution: eff.narrowRegionResolution,
+                      optimize: eff.optimize,
+                      optimizeMethod: eff.optimizeMethod || "Netgen",
+                    });
+                  }}
+                >
+                  Load Effective Defaults
+                </Button>
+              )}
               <Button
                 size="sm"
                 type="button"
@@ -315,7 +318,13 @@ export function MeshSharedDomainInspectorSpecPanel({
           ),
           icon: Ruler,
           id: "shared-domain-policy",
-          rows: [
+          rows: imported ? [
+            {
+              type: "custom",
+              wide: true,
+              render: () => <p>The file defines the mesh. CAD sizing does not change imported cells.</p>,
+            },
+          ] : [
             {
               hint: "Positive length in meters or 'auto'",
               key: "hMax",
@@ -382,7 +391,7 @@ export function MeshSharedDomainInspectorSpecPanel({
               type: "select",
             },
           ],
-          title: "Shared-domain mesh policy",
+          title: imported ? "Imported mesh" : "Shared-domain mesh policy",
         },
         {
           defaultOpen: true,
@@ -586,7 +595,7 @@ export function MeshSharedDomainInspectorSpecPanel({
         },
       ],
       commitBar: {
-        cleanMessage: () => "Shared-domain mesh policy is synchronized",
+        cleanMessage: () => imported ? "Build reads the attached mesh file" : "Shared-domain mesh policy is synchronized",
         mode: "staged",
         onApply: async (draft) => {
           const built = buildSharedDomainPolicyConfig({

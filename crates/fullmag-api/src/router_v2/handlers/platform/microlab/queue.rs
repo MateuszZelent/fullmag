@@ -3,6 +3,8 @@ use super::*;
 use axum::response::IntoResponse;
 use std::sync::OnceLock;
 
+mod cpu_mpi;
+
 const QUEUE_URL: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks/fullmag";
 const CHUNK_URL: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks/fullmag/chunk";
 const TASKS_API_PREFIX: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks";
@@ -137,6 +139,7 @@ pub enum Partition {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Catalog {},
+    PlanCpuMpi(cpu_mpi::Request),
     Enqueue {
         project_id: u64,
         name: String,
@@ -234,6 +237,7 @@ struct File {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Reply {
+    PlanCpuMpi(cpu_mpi::Response),
     Catalog {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         temporary_engine_protocol: Option<u32>,
@@ -417,6 +421,7 @@ fn valid_grant(token: &str) -> bool {
 
 fn compatible(command: &Command, reply: &Reply, username: &str) -> bool {
     match (command, reply) {
+        (Command::PlanCpuMpi(request), Reply::PlanCpuMpi(plan)) => request.accepts(plan),
         (
             Command::Connect { task_id },
             Reply::Connect {
@@ -1082,6 +1087,11 @@ async fn queue(
             let reply =
                 execute_task_details(&sessions, transport.as_ref(), &headers, *task_id).await?;
             return Ok(Json(reply));
+        }
+        Command::PlanCpuMpi(request) => {
+            if !request.valid() {
+                return Err(failure(StatusCode::UNPROCESSABLE_ENTITY));
+            }
         }
         Command::Catalog {}
         | Command::Enqueue { .. }

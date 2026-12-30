@@ -30,6 +30,14 @@ describe("relaxation stop criteria in imported pipelines", () => {
     expect(relaxStageDraftFromStudy(relax, "relax", "auto").maxSteps).toBe(50000);
   });
 
+  it("preserves an imported Tangent Newton method and its stricter threshold", () => {
+    const { base } = pipeline({ relax_algorithm: "tangent_newton", torque_tolerance: 0.001, max_steps: 40 });
+    const view = relaxStageDraftFromStudy(base, "relax", "cpu");
+    expect(view.method).toBe("tangent_newton");
+    expect(view.torqueToleranceApm).toBe(0.001);
+    expect(toRelaxStudyStageDraft(view, base).algorithm).toBe("tangent_newton");
+  });
+
   it.each([
     { energy_tolerance_j: 2e-20 },
     { max_steps: 123 },

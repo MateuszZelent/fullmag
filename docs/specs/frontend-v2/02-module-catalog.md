@@ -78,7 +78,10 @@ Core shell modules must not contain physics-specific UI. They render commands, s
 | `results-navigator` | `panel-left` | Artifact and result dataset browsing. | `features/analyze`, `features/workspace-graph` |
 | `project-start` | `viewport-main` or `overlay` | Open/recent/example/session start flow. Superseded by the implemented `start-screen` module, which owns its own body-row slot. | `components/start-hub` |
 
-The explorer is the default left-panel module. Results navigator is a tab in the same panel, not a separate application shell.
+The explorer is the default left-panel module. In [Analyze Studio](36-analyze-studio.md),
+the Analyze Tree owns source browsing, analytical models and analysis instances.
+The earlier `results-navigator` entry describes the source browsing responsibility
+now carried by `Data Sources`.
 
 ## 3. Authoring Modules
 
@@ -104,7 +107,7 @@ Authoring modules never mutate local-only physics state. They submit semantic tr
 | `cross-section-image` | `viewport-main` during migration; export/fallback after cutover | Server-rendered mesh cross-section preview and PNG export. | Meshing cross-section image resource plus FMCS/FMQS statistics resources. |
 | `field-map` | `viewport-main` | Interactive heatmaps, contours, probes, vectors, mesh overlays, plane/slab/depth reductions, and surface projections for every compatible published spatial quantity. | Canonical planar-monitor metadata plus bounded scalar, vector, occupancy, mesh-overlay, probe, and PNG resources. |
 | `live-charts` | `viewport-main` | **Live Charts** follows active-run scalar histories with searchable signal readings, local visibility, direct axis/window selection and explicit Follow/Pause controls. Only selected unit groups occupy plot space; a responsive signal panel preserves access to hidden signals. | Revisioned table resources through the shared chart data-plan; retained-data background refresh; no polling. |
-| `analysis-plots` | `viewport-main` | **Analysis** postprocesses an **explicit selected dataset**, run, stage, or artifact in an active-only center surface. | Revisioned table and analysis resources; no active-tail adoption and no server payload in workspace stores. |
+| `analysis-plots` | `viewport-main` | **Analyze** hosts the [analysis catalog](36-analyze-studio.md), user-created instances and result views. Adding an analysis keeps the same shell slot. | Analysis of simulation data requires an **explicit selected dataset** or revisioned output. Standalone analytical models can run without a simulation. The store holds descriptors. |
 | `transport-footer` Quick Chart content | `panel-bottom` | **Quick Chart** displays one pinned table descriptor while its footer tab is active and coexists with 3D. | Shared chart contracts and table resources only; never imports either center-module store. |
 | `viewport-2d` | disabled after replacement | Legacy live WebGL slices, projections, probes, line profiles, and mesh cross-sections. | Removed from default registration once `cross-section-image` is active. |
 | `legend-scale` | `viewport-main` overlay | Quantity legend, units, range, stale/degraded status. | Visualization state and field stats. |

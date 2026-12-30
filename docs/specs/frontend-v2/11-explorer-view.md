@@ -21,7 +21,15 @@ Since 2026-11-26 (**Hybrid A+B**), the left rail uses a fixed **3-zone anatomy**
 
 Tabs filter the same canonical resource graph and `AnalysisContextStore` rather than creating disconnected state models. The panel header shows the active tab or module name, a filter field, and a collapse action. Tree rows use the shared selection rule from `09-css-design-system.md` §1a (selected row raised, domain icon, dirty/error dot for nodes with unapplied changes or validation errors).
 
-### 2a. Flat `Results & Sweeps` Shelf (`modules/analysis-runs`)
+### 2a. Analyze Tree and source browsing
+
+The [Analyze Studio target](36-analyze-studio.md) keeps `Analyze Tree` and
+`＋ Add Analysis` in the contextual zone. The tree groups `Data Sources`,
+`Analytical Models` and `Analyses`. Adding an instance changes the tree while
+the rail stays fixed. The following Hybrid A+B shelf supplies the browsing
+features that migrate into `Data Sources`.
+
+#### Hybrid A+B source shelf (`modules/analysis-runs`)
 
 Inside `Analyze`, clicking a Mauve icon on the left rail mounts the active plugin's `LeftPanel` via `AnalyzeLeftPanelHost`. The default `Runs & Sweeps` shelf (`modules/analysis-runs`, absorbing legacy `modules/results-navigator`, `SavedResultsBrowser`, and `StudyResultHistory`) replaces the old stacked 6-widget `Results` drawer:
 
@@ -217,7 +225,14 @@ Airbox carriers (`__air__`, `part:__air__`, and roles `air`/`airbox`) map only t
 
 The viewport must reject blank, duplicate, or otherwise unaddressable carriers before creating scientific passes or picking handlers and publish the bounded diagnostic `unaddressable-render-target:<count>`.
 
-## 12. COMSOL Living Links in Model Builder (Hybrid A+B)
+## 12. Model Builder links to Analyze
+
+The [five opening intents](36-analyze-studio.md#3-pięć-intencji-otwierania)
+apply to Home, Study, stage badges, menus and the ribbon. A generic link selects
+the source, a module-specific link creates a draft and a result link opens the
+specified existing revision. None of these actions runs a computation.
+
+### Hybrid A+B entry points to migrate
 
 To maintain a zero-friction link between defining/running a `Study` and inspecting its outputs without turning `Model Builder` into a deep storage browser:
 

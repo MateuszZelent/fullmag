@@ -203,7 +203,8 @@ def _woodpile_commands():
                        'test_local_mesh_rules.py', 'test_mesh_size_field_json.py',
                        'test_mesh_bulk_fields.py',
                        'test_airbox_feature_refinement.py', 'test_mesh_diagnostics.py', 'test_stl_inspection.py',
-                       'test_geometry_mesh_build.py', 'test_script_builder_roundtrip.py', 'test_mesh_section.py')
+                       'test_geometry_mesh_build.py', 'test_script_builder_roundtrip.py', 'test_mesh_section.py',
+                       'test_quadratic_section.py')
     )
     cargo = ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
@@ -300,6 +301,9 @@ def _woodpile_commands():
              'router_v2::tests::openapi_documents_malformed_topology_without_claiming_fmmt_v1_limitations',
              'router_v2::handlers::persistence::solutions::saved_geometry::tests::fmmt_preflight_counts_geometry_after_unaligned_final_marker',
              'live_geometry_mesh_build::tests::geometry_mesh_publication_rebinds_worst_elements_after_air_moves_last',
+             'live_geometry_mesh_build::tests::geometry_mesh_publication_keeps_explicit_sources_and_checks_ownership',
+             'live_geometry_mesh_build::tests::geometry_mesh_publication_resolves_explicit_script_and_scratch_roots',
+             'live_geometry_mesh_build::tests::geometry_mesh_publication_import_preserves_quadratic_edge_points',
              'live_geometry_mesh_build::tests::geometry_order_reaches_both_build_paths_and_invalidates_reuse',
              'router_v2::handlers::model::script_authoring::tests::script_authoring_routes::fem_geometry_order_patch_has_a_distinct_binding'),
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
@@ -908,7 +912,10 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                            'test_frozen_boundary_stl_export.py')
         ),
         "microlab-runner-contracts": (
-            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+            # Artifact and checkpoint fixtures live under private TMPDIR. They
+            # do not inherit the ACL of the live service's /state bind.
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
              '-p', 'fullmag-api', '--bin', 'fullmag-api', 'microlab::',
              '--', '--test-threads=1'),
