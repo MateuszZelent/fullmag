@@ -2,6 +2,8 @@
 
 import {
   Component,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -31,6 +33,10 @@ import {
   type AnalyzeWorkspaceStore,
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
+import { analysisSurfaceForSelectionKind } from "@/kernel/analysis-modules/analysisSurfaceRouting";
+import { useAnalyzeShellState } from "@/kernel/layout/analyzeShellState";
+import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
+import { useSelectionSelector } from "@/kernel/selection/useSelection";
 import type { KernelApi } from "@/kernel/types";
 import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
 import {
@@ -137,6 +143,40 @@ export interface AnalyzeStudioHostProps {
   readonly onRoiBoxSelect?: (roiBox: [number, number, number, number] | null) => void;
 }
 
+const LiveSessionAnalysisWorkbench = lazy(async () => ({
+  default: (await import("./LiveSessionAnalysisWorkbench")).LiveSessionAnalysisWorkbench,
+}));
+
+/** Only an explicit Results selection owns a live plot. Stored chart preferences never open it. */
+function ExplorerResultWorkspace({
+  kernel,
+  children,
+  onPluginError,
+}: Pick<AnalyzeStudioHostProps, "onPluginError"> & {
+  readonly kernel: KernelApi;
+  readonly children: ReactNode;
+}) {
+  const surface = useSelectionSelector(({ kind }) =>
+    kind?.startsWith("results.") ? analysisSurfaceForSelectionKind(kind) : null,
+  );
+  if (!surface) return children;
+
+  return (
+    <PluginErrorBoundary
+      key={surface}
+      moduleId="analysis.runs"
+      moduleLabel="Results"
+      onError={onPluginError}
+    >
+      <div className="fm-analyze-studio__master" data-analyze-selection-kind="explorer-result">
+        <Suspense fallback={<AnalyzeStateNotice message="Loading result…" state="loading" />}>
+          <LiveSessionAnalysisWorkbench kernel={kernel} />
+        </Suspense>
+      </div>
+    </PluginErrorBoundary>
+  );
+}
+
 const ANALYZE_SURFACE_STYLE: CSSProperties = {
   ["--fm-workspace-surface" as string]: "analyze",
 };
@@ -165,6 +205,8 @@ export function AnalyzeStudioHost({
   onPluginError,
   onRoiBoxSelect,
 }: AnalyzeStudioHostProps = {}) {
+  const sessionMode = useWorkspaceSessionMode();
+  const explorerOpen = useAnalyzeShellState((s) => s.leftDrawerView === "explorer");
   const activeStore = useAnalysisContextStore(store ?? kernel?.analysisContext);
   const workspace = useAnalyzeWorkspaceStore(workspaceStore ?? kernel?.analyzeWorkspace);
   const datasetRegistry = useDerivedDatasetRegistry(
@@ -237,11 +279,15 @@ export function AnalyzeStudioHost({
     getActiveWebglContextCount,
   );
 
-  // Unified Analyze entry: when selection is `"none"`, ALWAYS show the 3-section
-  // entry screen (for active Study, empty session, and archive alike) instead of
-  // auto-opening `LiveSessionAnalysisWorkbench` or `analysis.runs`. Only load a
-  // plugin when an analysis instance, analytical model, or explicit non-default
-  // legacy module (with no workspace nodes) is selected.
+  // The live Results Explorer owns its existing chart surface only when the studio
+  // has no explicit workspace selection. A saved result does not need a current scene.
+  const allowExplorerResult =
+    explorerOpen &&
+    sessionMode === "live-session" &&
+    !workspaceState.documentOwnerKey?.startsWith("analyze-tab:") &&
+    workspaceState.selection.kind === "none" &&
+    activeSource === null &&
+    contextModuleId === "analysis.runs";
   const shouldLoadPlugin =
     selectedInstance !== null ||
     selectedModel !== null ||
@@ -383,7 +429,7 @@ export function AnalyzeStudioHost({
     }
 
     if (!shouldLoadPlugin) {
-      return (
+      const entry = (
         <div className="fm-analyze-studio__master" data-analyze-selection-kind="none">
           <AnalyzeCenterFallbackStage
             contextStore={activeStore}
@@ -393,6 +439,11 @@ export function AnalyzeStudioHost({
           />
         </div>
       );
+      return allowExplorerResult && kernel ? (
+        <ExplorerResultWorkspace kernel={kernel} onPluginError={onPluginError}>
+          {entry}
+        </ExplorerResultWorkspace>
+      ) : entry;
     }
 
     if (loadState.status === "loading" || loadState.moduleId !== activeModuleId) {
