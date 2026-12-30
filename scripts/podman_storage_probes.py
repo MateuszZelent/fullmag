@@ -324,58 +324,62 @@ def history():
     return dict(missing=present["state"], other=unknown["state"])
 
 
-def paired():
-    """Thirty alternating pairs. Only measures a metadata/verification workload."""
-    import threading
+def _preview_process(link):
     import backend_shared_store as shared
+    os.nice(19)
     store = shared.Store(POOL / "same")
-    result = {"idle": [], "with_gc": []}
     scans = []
-    deferred = []
-    errors = []
-    overlap = completed_overlap = 0
+    link.send("ready")
+    while True:
+        start = time.monotonic_ns()
+        try:
+            store.collect(max_entries=0, bounded=True, preview=True)
+            completed = True
+        except shared.StoreBusy:
+            completed = False
+        scans.append((start, time.monotonic_ns(), completed))
+        if link.poll(0.01):
+            link.send(scans)
+            return
 
-    def worker(stop, ready):
-        while not stop.is_set():
-            start = time.monotonic_ns()
-            ready.set()
-            try:
-                store.collect(max_entries=0, bounded=True, preview=True)
-            except shared.StoreBusy:
-                deferred.append(start)
-            except Exception as error:
-                errors.append(error)
-                return
-            scans.append((start, time.monotonic_ns()))
-            stop.wait(0.01)
 
+def paired():
+    """Run the same stress cadence as the thread probe, with the DEV worker priority."""
+    import multiprocessing as mp
+    ctx = mp.get_context("fork")
+    result = {"idle": [], "with_gc": []}
+    attempts = completed = completed_overlap = 0
     for index in range(30):
         for active in (bool(index % 2), not index % 2):
-            stop, ready = threading.Event(), threading.Event()
             if active:
-                thread = threading.Thread(target=worker, args=(stop, ready))
-                thread.start()
-                require(ready.wait(5), "worker did not start")
+                link, child = ctx.Pipe()
+                worker = ctx.Process(target=_preview_process, args=(child,), daemon=True)
+                worker.start()
+                child.close()
+                require(link.poll(5) and link.recv() == "ready", "worker did not start")
             try:
                 begin = time.monotonic_ns()
                 metrics = timing(paced=True)
                 end = time.monotonic_ns()
             finally:
                 if active:
-                    stop.set()
-                    thread.join(5)
-                    require(not thread.is_alive(), "worker did not finish")
+                    link.send("stop")
+                    require(link.poll(10), "worker did not report progress")
+                    scans = link.recv()
+                    link.close()
+                    worker.join(5)
+                    require(worker.exitcode == 0, "worker did not finish")
             result["with_gc" if active else "idle"].append(metrics["p50_ns"])
             if active:
-                require(not errors, str(errors))
-                require(any(a < end and b > begin for a, b in scans), "missing GC overlap")
-                overlap += 1
-                completed_overlap += any(a >= begin and b <= end and a not in deferred for a, b in scans)
+                require(any(a < end and b > begin for a, b, _ in scans), "missing GC overlap")
+                attempts += len(scans)
+                completed += sum(ok for _, _, ok in scans)
+                completed_overlap += any(a >= begin and b <= end and ok for a, b, ok in scans)
     require(completed_overlap, "all scans deferred or outside the measured pairs")
     ratios = [b / a for a, b in zip(result["idle"], result["with_gc"])]
-    return dict(medians_ns=result, pairs=overlap, attempts=len(scans), completed=len(scans)-len(deferred),
-                pairs_with_completed_scan=completed_overlap, deferred=len(deferred),
-                median_ratio=statistics.median(ratios))
+    return dict(medians_ns=result, pairs=len(ratios), attempts=attempts, completed=completed,
+                pairs_with_completed_scan=completed_overlap, deferred=attempts - completed,
+                worker="process-nice19", median_ratio=statistics.median(ratios))
 
 
 CASES = {
