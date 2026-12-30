@@ -140,6 +140,11 @@ pub enum Partition {
 enum Command {
     Catalog {},
     PlanCpuMpi(cpu_mpi::Request),
+    ReserveCpuMpi(cpu_mpi::reservations::Reserve),
+    StatusCpuMpi {
+        request_id: String,
+    },
+    ReleaseCpuMpi(cpu_mpi::reservations::Release),
     Enqueue {
         project_id: u64,
         name: String,
@@ -238,7 +243,14 @@ struct File {
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Reply {
     PlanCpuMpi(cpu_mpi::Response),
+    ReserveCpuMpi(cpu_mpi::reservations::Receipt),
+    StatusCpuMpi(cpu_mpi::reservations::Receipt),
+    ReleaseCpuMpi(cpu_mpi::reservations::Receipt),
     Catalog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpu_mpi_max_nodes: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpu_mpi_open_requests: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         temporary_engine_protocol: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,6 +434,11 @@ fn valid_grant(token: &str) -> bool {
 fn compatible(command: &Command, reply: &Reply, username: &str) -> bool {
     match (command, reply) {
         (Command::PlanCpuMpi(request), Reply::PlanCpuMpi(plan)) => request.accepts(plan),
+        (Command::ReserveCpuMpi(request), Reply::ReserveCpuMpi(reply)) => request.accepts(reply),
+        (Command::ReleaseCpuMpi(request), Reply::ReleaseCpuMpi(reply)) => request.accepts(reply),
+        (Command::StatusCpuMpi { request_id }, Reply::StatusCpuMpi(reply)) => {
+            reply.matches(request_id)
+        }
         (
             Command::Connect { task_id },
             Reply::Connect {
@@ -478,8 +495,18 @@ fn compatible(command: &Command, reply: &Reply, username: &str) -> bool {
                 && stdout.len() <= 65536
                 && stderr.len() <= 65536
         }
-        (Command::Catalog {}, Reply::Catalog { .. })
-        | (Command::Results { .. }, Reply::Results { .. })
+        (
+            Command::Catalog {},
+            Reply::Catalog {
+                cpu_mpi_open_requests,
+                ..
+            },
+        ) => cpu_mpi_open_requests.as_ref().is_none_or(|ids| {
+            ids.len() <= 100
+                && ids.iter().all(|id| cpu_mpi::reservations::valid_id(id))
+                && ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+        }),
+        (Command::Results { .. }, Reply::Results { .. })
         | (Command::Enqueue { .. }, Reply::Enqueue { .. })
         | (Command::Cancel { .. }, Reply::Cancel { .. })
         | (Command::CancelJob { .. }, Reply::CancelJob { .. })
@@ -1088,6 +1115,21 @@ async fn queue(
                 execute_task_details(&sessions, transport.as_ref(), &headers, *task_id).await?;
             return Ok(Json(reply));
         }
+        Command::ReserveCpuMpi(request) => {
+            if !request.valid() {
+                return Err(failure(StatusCode::UNPROCESSABLE_ENTITY));
+            }
+        }
+        Command::StatusCpuMpi { request_id } => {
+            if !cpu_mpi::reservations::valid_id(request_id) {
+                return Err(failure(StatusCode::UNPROCESSABLE_ENTITY));
+            }
+        }
+        Command::ReleaseCpuMpi(request) => {
+            if !request.valid() {
+                return Err(failure(StatusCode::UNPROCESSABLE_ENTITY));
+            }
+        }
         Command::PlanCpuMpi(request) => {
             if !request.valid() {
                 return Err(failure(StatusCode::UNPROCESSABLE_ENTITY));
@@ -1239,6 +1281,24 @@ mod tests {
                     sha256_header: None,
                 })
             })
+        }
+    }
+
+    #[test]
+    fn catalog_only_returns_distinct_canonical_reservation_ids() {
+        let id = "9ed25cb0-eda3-45a1-88c9-eab60fa246b7";
+        for (requests, valid) in [
+            (vec![id], true),
+            (vec![id, id], false),
+            (vec!["bad"], false),
+            (vec!["00000000-0000-0000-0000-000000000000"], false),
+        ] {
+            let reply: Reply = serde_json::from_value(serde_json::json!({
+                "operation": "catalog", "enabled": true, "workers": [], "projects": [],
+                "cpu_mpi_max_nodes": 3, "cpu_mpi_open_requests": requests,
+            }))
+            .unwrap();
+            assert_eq!(compatible(&Command::Catalog {}, &reply, "user"), valid);
         }
     }
 

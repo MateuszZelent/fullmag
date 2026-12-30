@@ -954,6 +954,7 @@ MATERIAL_FULL_COMMANDS = (
 
 
 MICROLAB_PROFILE_TESTS = (
+    'src/modules/start/sections/MicroLabCpuMpi.test.tsx',
     'src/kernel/api/ControlRoomApi.microLab.test.ts',
     'src/kernel/remote/microLabModule.test.ts',
     'src/kernel/resources/useMicroLabSession.test.tsx',
@@ -961,6 +962,8 @@ MICROLAB_PROFILE_TESTS = (
     'src/modules/start/sections/MicroLabSection.test.tsx',
 )
 MICROLAB_PROFILE_FILES = (
+    'src/kernel/resources/microLabQueue.ts',
+    'src/modules/start/sections/MicroLabCpuMpi.tsx',
     'src/kernel/api/ControlRoomApi.ts',
     'src/kernel/api/apiTypes.ts',
     'src/kernel/remote/microLabModule.ts',

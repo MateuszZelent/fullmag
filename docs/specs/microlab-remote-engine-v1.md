@@ -73,7 +73,7 @@ Wersja v1 rezerwuje ponadto 4 CPU na każdym węźle na obsługę zadania.
 Wynik to 40 lub 60 CPU oraz 128 lub 192 GiB pamięci. Rozłożenie procesów
 i odseparowanie CPU obsługi trzeba potwierdzić na klastrze.
 
-Lokalne `POST /v2/platform/microlab/queue` przekazuje tylko rozpoznane polecenie
+Lokalne `POST /v2/platform/microlab/queue` przekazuje polecenie planowania
 `plan_cpu_mpi` na `POST /api/v1/tasks/fullmag`. Klient i API sprawdzają
 identyczność topologii, trybu, partycji, projektu i budżetu. Zobacz dokładne
 pary żądanie–odpowiedź dla [dwóch węzłów](fixtures/microlab/cpu_mpi_2x2.json)
@@ -93,14 +93,66 @@ zbioru ASCII. Skrót służy wyłącznie do porównania kształtu przydziału.
 Dozwolone są `standard` i `proxima-cpu`, 1 lub 2 procesy na węzeł oraz całe
 GiB w polu `memory_mib_per_node`. Serwer ogranicza węzeł do 10–128 CPU
 i 24–1024 GiB, dla WebUI do 48 CPU i 700 GiB. To limity formularza.
-Dostępność fizycznych rdzeni, pamięci i InfiniBand pozostaje do sprawdzenia.
+Dostępność rdzeni, pamięci i transport MPI wymagają potwierdzenia dla
+konkretnego przydziału. [Próby PCSS z 30.12.2026](https://github.com/MateuszZelent/containers_admin2/blob/01200648dfb6aeeb51fe5e4bd4a98e3dafb5226e/docs/pcss-cpu-mpi-qualification-20261230.md)
+potwierdziły InfiniBand RDMA w sondzie z bibliotekami HPC-X na obu partycjach.
+Jedna próba na `proxima-cpu` przekroczyła limit czasu. Wyniki sondy nie
+wystarczają do włączenia produkcyjnego Solve.
 Liczba niezależnych pracowników ma zakres 1–32 wyłącznie w trybie `pool`.
 
-**Obecny wynik** to `can_submit=false` i `MPI_RUNTIME_UNQUALIFIED`. Wersja v1
-sprawdza rozmiar i prawa do projektu. Nie potwierdza dopasowania identyfikatora puli,
-metody, etapu, czasu pracy ani limitów konta. Próba wykonania przy braku
-obsługi po dowolnej stronie kończy się błędem bez ponowienia na jednym węźle.
+Planowanie zwraca `can_submit=false` i `MPI_RUNTIME_UNQUALIFIED`. Sama
+rezerwacja obejmuje zasoby klastra. Uruchomienie produkcyjnego Solve wymaga
+osobnego potwierdzenia zgodności obrazu, sieci, operatorów i metody całkowania.
+Przy braku obsługi klient nie ponawia obliczenia na jednym węźle.
 Dla zwykłych zadań pole `allocation` pozostaje pominięte.
+
+### Rezerwacja węzłów CPU w MicroLabie
+
+W widoku **MicroLab → CPU nodes** wybierz tryb, projekt, partycję i liczbę
+węzłów. **Reserve** zajmuje zasoby i obciąża limity konta. Jeden przydział to
+jedno zadanie Slurma. Pula rezerwuje osobne zadanie na każdego wykonawcę.
+Usługa nie uruchamia w nich automatycznie serwera WWW ani obliczeń. Limit
+`cpu_mpi_max_nodes=0` blokuje nowe rezerwacje i umożliwia zwolnienie poprzednich.
+Starszy serwer bez tego pola nie wyświetla przycisku rezerwacji.
+
+Poniższy przykład kontynuuje wcześniejsze planowanie, rezerwuje węzły na
+maksymalnie 10 minut i zwalnia je po sprawdzeniu stanu. Zachowaj UUID przed
+wysłaniem żądania. Ponowienie wymaga tego samego identyfikatora i parametrów.
+
+```python
+from uuid import uuid4
+
+request_id = str(uuid4())
+print(request_id, flush=True)
+reservation = fm.reserve_microlab_cpu_mpi(plan, request_id=request_id, duration_minutes=10)
+current = fm.microlab_cpu_mpi_status(request_id)
+for worker in current["reservations"]:
+    print(worker["status"], worker["control_host"], worker["allocated_hosts"])
+    fm.release_microlab_cpu_mpi(request_id, reservation=worker)
+```
+
+Klient korzysta z tego samego lokalnego API kolejki dla `reserve_cpu_mpi`,
+`status_cpu_mpi` i `release_cpu_mpi`. [Przykładowa odpowiedź](fixtures/microlab/cpu_mpi_reservation.json)
+pokazuje zadanie, identyfikator próby i numer Slurma. Zmiana któregokolwiek
+z tych pól uniemożliwia zwolnienie przydziału na podstawie starej odpowiedzi.
+Odczytaj bieżący stan przed kolejną próbą. Po anulowaniu sprawdź każdy wpis
+aż do potwierdzenia zakończenia.
+
+Zamknięcie okna pozostawia zadanie aktywne. **Resume a reservation** pokazuje
+identyfikatory konta zwrócone w polu `cpu_mpi_open_requests`. Można też
+wprowadzić znany UUID w **Find a previous request**. Widoczne okno sprawdza
+stan aktywnego przydziału co 30 sekund i po powrocie na kartę.
+`placement_unconfirmed` oznacza brak pełnego potwierdzenia listy węzłów.
+Po `submission_unknown` sprawdź ten sam przydział, zanim zgłosisz kolejne
+żądanie. Niepewnego wyniku nie należy traktować jako zwolnienia zasobów.
+
+W środowisku testowym z Playwright można sprawdzić formularz względem
+działającej grupy DEV. Podaj w `CONTROL_ROOM_URL` lokalny adres jej strony
+`http://127.0.0.1:<port>/workspace` i wykonaj
+`node apps/control-room/scripts/check-microlab-cpu-mpi-browser.mjs`.
+Próba używa nowego profilu przeglądarki i symuluje odpowiedzi MicroLaba.
+Sprawdza wybór partycji, liczbę węzłów, zakres projektu oraz zwolnienie
+przydziału w 14 kombinacjach. Nie składa zadań na PCSS.
 
 ### Wybór solvera na wspólnym węźle
 
