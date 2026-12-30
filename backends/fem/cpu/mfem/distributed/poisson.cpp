@@ -1,0 +1,185 @@
+#include "cpu/mfem/distributed/poisson.hpp"
+#include "fullmag_mpi_consensus.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <exception>
+#include <limits>
+#include <utility>
+
+namespace fullmag::fem::distributed {
+namespace {
+constexpr double kMu0 = 4e-7 * 3.14159265358979323846;
+
+class MagnetizationSource final : public mfem::VectorCoefficient {
+public:
+    MagnetizationSource(const std::array<std::unique_ptr<mfem::ParGridFunction>,3> &m,
+                        const std::vector<double> &ms)
+        : VectorCoefficient(3), m_(m), ms_(ms) {}
+    void Eval(mfem::Vector &v, mfem::ElementTransformation &t,
+              const mfem::IntegrationPoint &ip) override {
+        v.SetSize(3);
+        const double ms = ms_[static_cast<std::size_t>(t.ElementNo)];
+        for (int c = 0; c < 3; ++c) v[c] = ms == 0 ? 0 : ms * m_[c]->GetValue(t, ip);
+    }
+private:
+    const std::array<std::unique_ptr<mfem::ParGridFunction>,3> &m_;
+    const std::vector<double> &ms_;
+};
+
+bool finite_vector(const mfem::Vector &v) {
+    for (int i = 0; i < v.Size(); ++i) if (!std::isfinite(v[i])) return false;
+    return true;
+}
+
+bool matching_policy(MPI_Comm comm, const PoissonPolicy &p) {
+    double values[3] = {p.relative_tolerance, p.absolute_tolerance,
+                        static_cast<double>(p.max_iterations)};
+    double lo[3], hi[3];
+    const int a = MPI_Allreduce(values, lo, 3, MPI_DOUBLE, MPI_MIN, comm);
+    const int b = MPI_Allreduce(values, hi, 3, MPI_DOUBLE, MPI_MAX, comm);
+    return a == MPI_SUCCESS && b == MPI_SUCCESS &&
+        lo[0] == hi[0] && lo[1] == hi[1] && lo[2] == hi[2];
+}
+} // namespace
+
+bool ParallelPoisson::ready_for(MPI_Comm comm, const ParallelSpaces *spaces) const {
+    return comm != MPI_COMM_NULL && spaces_ && spaces_ == spaces && spaces_->current() && spaces_->comm() == comm &&
+        matrix_ && amg_ && spaces_->mesh().GetSequence() == mesh_sequence_ &&
+        spaces_->potential_space().GetSequence() == space_sequence_;
+}
+
+bool ParallelPoisson::initialize(MPI_Comm comm, ParallelSpaces &spaces, std::string &error) {
+    if (comm == MPI_COMM_NULL) { error = "null MPI communicator"; return false; }
+    const bool valid = spaces.current() && spaces.comm() == comm && !spaces_ &&
+        spaces.mesh().bdr_attributes.Size() > 0;
+    // A partition may have no exterior boundary. Check existence globally.
+    const bool local_ready = spaces.current() && spaces.comm() == comm && !spaces_;
+    if (!fullmag::mpi::all_ok(comm, local_ready)) {
+        error = "invalid parallel Poisson initialization"; return false;
+    }
+    int local_boundary = valid ? spaces.mesh().bdr_attributes.Max() : 0, max_boundary = 0;
+    if (MPI_Allreduce(&local_boundary, &max_boundary, 1, MPI_INT, MPI_MAX, comm) != MPI_SUCCESS ||
+        max_boundary <= 0) {
+        error = "Dirichlet Poisson requires an exterior boundary"; return false;
+    }
+    mfem::Array<int> marker(max_boundary), essential;
+    marker = 1;
+    spaces.potential_space().GetEssentialTrueDofs(marker, essential);
+    int count = essential.Size(), global_count = 0;
+    if (MPI_Allreduce(&count, &global_count, 1, MPI_INT, MPI_SUM, comm) != MPI_SUCCESS ||
+        global_count <= 0) {
+        error = "Dirichlet Poisson has no essential true DOFs"; return false;
+    }
+    mfem::ConstantCoefficient one(1.0);
+    mfem::ParBilinearForm form(&spaces.potential_space());
+    form.AddDomainIntegrator(new mfem::DiffusionIntegrator(one));
+    form.Assemble();
+    form.Finalize();
+    std::unique_ptr<mfem::HypreParMatrix> matrix(form.ParallelAssemble());
+    // Eliminate only exterior true DOFs. Shared partition faces remain interior.
+    std::unique_ptr<mfem::HypreParMatrix> eliminated(matrix->EliminateRowsCols(essential));
+    auto amg = std::make_unique<mfem::HypreBoomerAMG>(*matrix);
+    amg->SetPrintLevel(0);
+    essential_ = essential;
+    matrix_ = std::move(matrix);
+    amg_ = std::move(amg);
+    mesh_sequence_ = spaces.mesh().GetSequence();
+    space_sequence_ = spaces.potential_space().GetSequence();
+    spaces_ = &spaces;
+    error.clear();
+    return true;
+}
+
+bool ParallelPoisson::solve_poisson_dirichlet(MPI_Comm comm,
+    const std::array<mfem::Vector,3> &m, const PoissonPolicy &policy,
+    PoissonResult &result, std::string &error) {
+    if (comm == MPI_COMM_NULL) { error = "null MPI communicator"; return false; }
+    bool ok = ready_for(comm, spaces_) &&
+        std::isfinite(policy.relative_tolerance) && policy.relative_tolerance > 0 &&
+        std::isfinite(policy.absolute_tolerance) && policy.absolute_tolerance >= 0 &&
+        policy.max_iterations > 0;
+    if (ok) {
+        const int n = spaces_->scalar_space().GetTrueVSize();
+        for (const auto &v : m) ok = ok && v.Size() == n && finite_vector(v);
+    }
+    if (!fullmag::mpi::all_ok(comm, ok)) {
+        error = "invalid Poisson state, policy or magnetization on at least one rank"; return false;
+    }
+    if (!fullmag::mpi::all_ok(comm, matching_policy(comm, policy))) {
+        error = "Poisson policy differs across ranks"; return false;
+    }
+
+    std::array<std::unique_ptr<mfem::ParGridFunction>,3> m_grid;
+    for (int c = 0; c < 3; ++c) {
+        m_grid[c] = std::make_unique<mfem::ParGridFunction>(&spaces_->scalar_space());
+        m_grid[c]->SetFromTrueDofs(m[c]);
+    }
+    MagnetizationSource source(m_grid, spaces_->saturation());
+    mfem::ParLinearForm rhs_form(&spaces_->potential_space());
+    rhs_form.AddDomainIntegrator(new mfem::DomainLFGradIntegrator(source));
+    rhs_form.Assemble();
+    std::unique_ptr<mfem::HypreParVector> rhs(rhs_form.ParallelAssemble());
+    for (int i = 0; i < essential_.Size(); ++i) (*rhs)[essential_[i]] = 0.0;
+
+    const int n = rhs->Size();
+    mfem::Vector x(n), residual(n);
+    x = 0.0; // A rejected trial never changes the next initial guess.
+    double local_b2 = 0.0, global_b2 = 0.0;
+    for (int i = 0; i < n; ++i) local_b2 += (*rhs)[i] * (*rhs)[i];
+    if (!fullmag::mpi::all_ok(comm, std::isfinite(local_b2)) ||
+        MPI_Allreduce(&local_b2, &global_b2, 1, MPI_DOUBLE, MPI_SUM, comm) != MPI_SUCCESS ||
+        !std::isfinite(global_b2)) {
+        error = "non-finite Poisson right-hand side"; return false;
+    }
+    PoissonResult staged;
+    staged.rhs_norm = std::sqrt(global_b2);
+    if (global_b2 > 0.0) {
+        mfem::HyprePCG solver(comm);
+        solver.SetOperator(*matrix_);
+        solver.SetPreconditioner(*amg_);
+        solver.SetTol(0.1 * policy.relative_tolerance);
+        solver.SetAbsTol(policy.absolute_tolerance);
+        solver.SetMaxIter(policy.max_iterations);
+        solver.SetPrintLevel(0);
+        HYPRE_PCGSetTwoNorm(static_cast<HYPRE_Solver>(solver), 1);
+        solver.Mult(*rhs, x);
+        solver.GetNumIterations(staged.iterations);
+    }
+    matrix_->Mult(x, residual);
+    residual -= *rhs;
+    double local[3] = {0.0, 0.0, 0.0}, global[3] = {};
+    for (int i = 0; i < n; ++i) {
+        local[0] += residual[i] * residual[i];
+        local[1] += x[i] * (*rhs)[i];
+        local[2] += x[i] * x[i];
+    }
+    ok = finite_vector(x) && finite_vector(residual) &&
+        std::isfinite(local[0]) && std::isfinite(local[1]) && std::isfinite(local[2]);
+    if (!fullmag::mpi::all_ok(comm, ok) ||
+        MPI_Allreduce(local, global, 3, MPI_DOUBLE, MPI_SUM, comm) != MPI_SUCCESS) {
+        error = "non-finite Poisson solution or residual"; return false;
+    }
+    staged.residual_norm = std::sqrt(global[0]);
+    const double threshold = std::max(policy.absolute_tolerance,
+                                     policy.relative_tolerance * staged.rhs_norm);
+    staged.energy = 0.5 * kMu0 * global[1];
+    ok = std::isfinite(staged.residual_norm) && std::isfinite(staged.energy) &&
+        staged.residual_norm <= threshold && staged.energy >= 0.0;
+    if (!fullmag::mpi::all_ok(comm, ok)) {
+        error = "distributed Poisson CG failed its true residual tolerance"; return false;
+    }
+    staged.potential = x;
+    if (!recover_parallel_demag(comm, *spaces_, staged.potential, staged.h,
+                                staged.field_energy, error)) return false;
+    ok = std::isfinite(staged.field_energy) &&
+        std::abs(staged.field_energy - staged.energy) <=
+            1e-7 * std::max(std::abs(staged.energy), std::abs(staged.field_energy)) + 1e-25;
+    if (!fullmag::mpi::all_ok(comm, ok)) {
+        error = "distributed Poisson field and variational energies disagree"; return false;
+    }
+    result = std::move(staged);
+    error.clear();
+    return true;
+}
+} // namespace fullmag::fem::distributed
