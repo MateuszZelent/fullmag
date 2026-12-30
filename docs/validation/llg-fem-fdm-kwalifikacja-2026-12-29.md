@@ -2,7 +2,7 @@
 
 **Zakres.** Weryfikacja ograniczeń z audytu z 26 grudnia i [pierwszego etapu](llg-fem-fdm-weryfikacja-2026-12-26.md) zgodnie z [planem](../superpowers/plans/2026-12-29-llg-fem-fdm-qualification.md). Próby przeprowadzono w zarządzanym profilu `llg-cpu-cuda` z wymaganym GPU, na NVIDIA GeForce RTX 4080 SUPER, z celem CUDA `89-real`.
 
-**Wynik.** Testy obejmują trzy naprawy P1 i wykryte w trakcie prac błędy przekazywania stanu w złączach wielowarstwowych oraz zapisu na granicy pauzy. Dziesięć zmierzonych wariantów RK45 spełniło kryteria walidacji algebraicznej dla kodu z pomiaru. Po zmianie testu Rust wszystkie dziesięć wpisów w bieżącym rejestrze ponownie ma status `unvalidated`. W obliczeniach FEM z wieloma wątkami można oczekiwać zgodności numerycznej w sprawdzonym zakresie. Przy czterech wątkach uzyskano różnice rzędu precyzji maszynowej. Powtórzenia jednowątkowe były zgodne bitowo.
+**Wynik.** Testy obejmują trzy naprawy P1 i wykryte w trakcie prac błędy przekazywania stanu w złączach wielowarstwowych oraz zapisu na granicy pauzy. 30 grudnia potwierdzono [aktywację wszystkich dziesięciu wpisów RK45](#aktywacja-rk45-30-grudnia-2026) w kompilacji dla zmierzonych źródeł i konfiguracji. Każdy z nich ma status `algebra_validated`. W obliczeniach FEM z wieloma wątkami można oczekiwać zgodności numerycznej w sprawdzonym zakresie. Przy czterech wątkach uzyskano różnice rzędu precyzji maszynowej. Powtórzenia jednowątkowe były zgodne bitowo.
 
 ## Zakres potwierdzony bezpośrednio na sprzęcie
 
@@ -48,9 +48,13 @@ Próba bez sprzężenia i przeciwne znaki odpowiedzi wykrywają także przypadek
 
 ## Warunki przyjęcia RK45
 
-Sprawdzono dokładne współczynniki Dormanda–Prince’a i warunki rzędu dla obu przybliżeń przez drzewa ukorzenione. [Pakiet dowodów](../../benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json) zawiera dziesięć pomiarów, ich skróty, porównania i potwierdzenie spójności wykonania. [Rejestr](../../benchmarks/fem-llg/qualification-registry-v1.json) przypisuje stan `algebra_validated` tylko zgodnemu wariantowi. Aplikacja weryfikuje powiązanie artefaktu z wejściami kompilacji. Przy braku potwierdzenia, zmianie źródeł lub innej konfiguracji stan pozostaje `unvalidated`.
+Sprawdzono dokładne współczynniki Dormanda–Prince’a i warunki rzędu dla obu przybliżeń przez drzewa ukorzenione. [Pakiet dowodów z 30 grudnia](../../benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json) zawiera dziesięć pomiarów, ich skróty, porównania i potwierdzenie spójności wykonania. [Rejestr](../../benchmarks/fem-llg/qualification-registry-v1.json) przypisuje stan `algebra_validated` tylko zgodnemu wariantowi. Aplikacja weryfikuje powiązanie artefaktu z wejściami kompilacji. Przy braku potwierdzenia, zmianie źródeł lub innej konfiguracji stan pozostaje `unvalidated`.
 
 Ten poziom obejmuje makrospin w stałym polu, kontrolę energii Zeemana, kroku i zbieżności. Nie nadaje statusu `physics_validated` ani `production_qualified`. Dalsze bramki obejmują zbieżność modu wymiany dla każdego wariantu, niejednorodne pola i energetykę, kombinacje oddziaływań, pełną macierz awarii regulatora i kwalifikację wydania.
+
+### Pomiar archiwalny z 29 grudnia
+
+[Poprzedni pakiet](../../benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-29.json) zachowano do porównań.
 
 - Pomiar z czystego commita `8d08cb03ae1ce15c56176692353b0614af1b70f8`.
 - Identyfikator kopii źródeł `f35bf6df2ae571fb1c01f313f70b4c337bd7bfee917384cc4eb372bb3a53a872`.
@@ -172,7 +176,7 @@ Zmiana ilości wolnej pamięci GPU względem stanu przed alokacją, według cuda
 
 ## Co wynika z powtórzenia pomiarów
 
-Powyższe tabele przedstawiają przebieg, z którego pochodzi pakiet RK45. Poniżej zestawiono go z wcześniejszą serią, wykonaną przed poprawką uprawnień przy aktualizacji rejestru. W obu seriach kod solverów był identyczny, a wyniki RK45, RKKY i testów szumu były takie same. W każdej kolumnie podano stosunek median czasu odniesienia do czasu badanego na tej samej maszynie.
+Powyższe tabele przedstawiają przebieg, z którego pochodzi pakiet RK45 z 29 grudnia. Poniżej zestawiono go z wcześniejszą serią, wykonaną przed poprawką uprawnień przy aktualizacji rejestru. W obu seriach kod solverów był identyczny, a wyniki RK45, RKKY i testów szumu były takie same. W każdej kolumnie podano stosunek median czasu odniesienia do czasu badanego na tej samej maszynie.
 
 | Porównanie | Pomiar do rejestru | Wcześniejsza seria |
 |---|---:|---:|
@@ -209,6 +213,8 @@ python3 -B scripts/resolve_llg_rk45_build_binding.py --repo-root . --verify-prom
 
 [Sterownik prób](../../scripts/run_llg_dev_contract.py) sprawdza poprawność pojedynczych pomiarów i porównania. Czysty przebieg zapisuje dokładne bajty pomiarów i potwierdzenie zgodności danych przed i po wykonaniu. [Narzędzie aktualizacji](../../scripts/promote_llg_rk45_algebra_bundle.py) odrzuca zestaw niekompletny, zmieniony albo pochodzący z innego kodu. Sprawdzenie archiwum jest niezależne od aktywacji wpisów przez bieżącą kompilację.
 
+### Przebiegi z 29 grudnia 2026
+
 | Seria | Identyfikator uruchomienia | Commit pomiaru | Testy Rust |
 |---|---|---|---:|
 | Wcześniejsza | `91a6cd4ebba54c3d96c3beb7fcaa8c02` | `ef02e3fb68a04011a27a26914593097195c92813` | 190 |
@@ -218,6 +224,29 @@ W obu przebiegach rejestr na wejściu nie zawierał jeszcze żadnej walidacji al
 
 Po aktualizacji na commicie `5f876e5486c55a819597b59986a61a74b0aca38c` walidator sprawdził wszystkie wpisy i zgodność skrótów z kodem. Narzędzie używane podczas kompilacji zwróciło poprawne skróty kodu i artefaktu dla zmierzonej konfiguracji i odrzuciło brak konfiguracji oraz inną konfigurację. Kontrole źródeł objęły 210 testów Pythona i 120 podprzypadków, osobno 77 testów fizyki oraz 158 testów narzędzi budowania. Sprawdzono również pięć map dokumentacji naukowej i manifest transferów FDM.
 
-**Stan po kontroli CI.** Dwa zadania wykryły ten sam nieaktualny test tekstowy w `crates/fullmag-runner/src/lib.rs`. Test wymagał bezpośredniego wywołania funkcji GPU. Wspólny obiekt natywny rozstrzyga urządzenie na podstawie wybranego silnika. Test sprawdza teraz obie gałęzie i zastosowanie wybranego planu przy dopasowaniu i kontynuacji. Zmiana dotyczy modułu testów. Cały plik wchodzi jednak do identyfikatora wejść. Nowy skrót wynosi `4719e14bf51c7d1455565e90b3f3aa03db1b75062e010c5f022f45914172fe06`. Poprzedni pakiet został odrzucony dla nowych źródeł. Osobno naprawiono przygotowanie obrazu FEM CPU do CI, w którym APT odczytywał powtórzone puste wiersze z indeksu Intela jako pakiet bez nazwy. Zmiana zachowuje wszystkie wiersze zawierające dane.
+**Stan po kontroli CI.** Dwa zadania wykryły ten sam nieaktualny test tekstowy w `crates/fullmag-runner/src/lib.rs`. Test wymagał bezpośredniego wywołania funkcji GPU. Wspólny obiekt natywny rozstrzyga urządzenie na podstawie wybranego silnika. Test sprawdza teraz obie gałęzie i zastosowanie wybranego planu przy dopasowaniu i kontynuacji. Zmiana dotyczy modułu testów. Cały plik wchodzi jednak do identyfikatora wejść. Skrót po tamtej poprawce wynosił `4719e14bf51c7d1455565e90b3f3aa03db1b75062e010c5f022f45914172fe06`. Poprzedni pakiet został odrzucony dla nowych źródeł. Osobno naprawiono przygotowanie obrazu FEM CPU do CI, w którym APT odczytywał powtórzone puste wiersze z indeksu Intela jako pakiet bez nazwy. Zmiana zachowuje wszystkie wiersze zawierające dane.
 
-**Ograniczenie weryfikacji.** Mały zapas miejsca na fizycznym nośniku Docker uniemożliwił bezpieczne ponowienie pełnej kompilacji. Dla aktualnego kodu brak świeżego pomiaru i potwierdzenia aktywacji w aplikacji (`NOT VERIFIED`). Potrzebny jest przebieg z czystych źródeł, ponowne powiązanie kompletu dowodów i kolejna kompilacja. Potwierdzeniem aktywacji będzie wiersz `LLG_RK45_BUILD_BINDING matched=10 total=10` i pomyślne zakończenie powyższego profilu przy zgodnych źródłach i konfiguracji. Zmiana któregokolwiek z tych wejść wyłącza powiązanie. Ponowną kwalifikację trzeba wtedy oprzeć na nowych pomiarach.
+29 grudnia zabrakło miejsca na bezpieczne ponowienie pełnej kompilacji. Pomiar i kontrolę aktywacji wykonano następnego dnia.
+
+## Aktywacja RK45, 30 grudnia 2026
+
+Daty prób podano w UTC. W profilu `llg-cpu-cuda` z wymaganym GPU sprawdzono dwa tryby kroku w pięciu konfiguracjach. FDM działał na CPU w FP64 oraz na CUDA w FP64 i FP32. FEM działał na CPU i CUDA w FP64. [Test rejestru](../../crates/fullmag-runner/src/timestep_qualification.rs) po ponownej kompilacji wypisał `LLG_RK45_BUILD_BINDING matched=10 total=10`.
+
+| Seria | Commit | Próba | Dopasowane wpisy | Testy Rust |
+|---|---|---|---:|---:|
+| Pomiar do rejestru | `6b77ab913804e101d3cf21c43f3ca1ebabd89440` | `5bdf5a085d5047349f1cd5a5664d890b` | 0/10 | 190 |
+| Kompilacja z rejestrem i powtórzenie pomiarów | `8c09420dcaf4d1068e8b2a80546bccd8a5b9da6c` | `aae1246fe03a42e69456a8f797e467d4` | 10/10 | 190 |
+
+Poprzednie pomiary zachowano w historii Git. W trakcie pracy na `master` zmieniły się pliki FEM, a następnie API MicroLaba. Obie zmiany wpłynęły na skrót wejść RK45. Serię do rejestru przeprowadzono na drzewie identycznym z `9bcf7df96fb2ce8197851d985943bd61f07d69a8` z gałęzi `master`. Obie serie w tabeli zakończyły się powodzeniem. Miały różne kopie źródeł, ponieważ druga zawierała już [rejestr](../../benchmarks/fem-llg/qualification-registry-v1.json) i [nowy pakiet](../../benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json). Skróty wejść solvera i konfiguracji pozostały jednakowe.
+
+| Dane | SHA-256 |
+|---|---|
+| Kopia źródeł do pomiaru | `14b7552a769e4f2bff7965cb54a7354e052b2b7aab9f7d6be02ca958a22ced79` |
+| Kopia źródeł z rejestrem | `bde54ca37eb63bea46ea9daf007f0bb0f91f05277cb5f19f7ab4e3cbe4266775` |
+| Wejścia solvera | `277ce6d758373bb5689ad2a0cd61cda3f323b2424dde1df3ade55b5c07abd9a7` |
+| Konfiguracja kompilacji z obrazem narzędzi | `096de2f2d50306562b08983039d4d26dda27d51afe79e3cae76285f792366b2b` |
+| Pakiet dowodów | `2afe029b9ac37987841d9ee60c0298a14db068137b6c1e74056f1440932c48fd` |
+
+W obu seriach odtworzono [wyniki dziesięciu prób](#dziesięć-prób-rk45), łącznie z liczbą przyjętych i odrzuconych kroków. W 11 porównaniach CPU–GPU na serię największa odległość wektorów wyniosła 8,818e-16 dla FP64 i 5,134e-7 dla CUDA FP32 względem CPU FP64. Wszystkie sześć wariantów GPU wykonało obliczenia na urządzeniu 0. Liczniki przejść na CPU, obliczeń na CPU w pętli i przesyłania w niej pełnych wektorów w obu kierunkach były zerowe.
+
+Wynik dotyczy wyłącznie [walidacji algebraicznej](../../scripts/llg_rk45_algebra_scope.v1.json). [Kontrola powiązania](../../scripts/resolve_llg_rk45_build_binding.py) odrzuciła brak konfiguracji oraz inną konfigurację. Po zmianie wejść solvera lub konfiguracji nowe powiązanie wymaga ponownego pomiaru.
