@@ -26,6 +26,37 @@ def _document():
 
 
 class GroupBudgetTests(unittest.TestCase):
+    def test_podman_recreated_start_rebinds_only_verified_dev_parent(self):
+        control = mock.Mock(project="group", volume="control", image="base")
+        receipt = {"inputs": {"image_id": "sha256:" + "c" * 64}}
+        rows = {"group-ledger-generation.json": None}
+        control.read.side_effect = lambda name, **_: rows[name]
+        resources._bind_start_helper(control, receipt)
+        self.assertEqual(control.image, "base")
+        rows["group-ledger-generation.json"] = {"generation": "d" * 32}
+        for phase, key in (("image-dev", "b"), ("image-backend", "c")):
+            item = dict(compose_project="group", control_volume="control", state="succeeded",
+                        image_id="sha256:" + key * 64, phase=phase, attempt=key * 32,
+                        inputs=dict(parent_image_id="sha256:" + "b" * 64))
+            rows[phase + "/verified.json"] = item
+            rows[phase + "/attempts/" + item["attempt"] + "/terminal.json"] = dict(item)
+        with mock.patch("docker_volume_fresh_runtime.pinned_group_archive") as archive:
+            resources._bind_start_helper(control, receipt)
+            archive.assert_called_once_with(control, rows["group-ledger-generation.json"])
+            self.assertEqual(control.image, rows["image-dev/verified.json"]["image_id"])
+            for name in ("image-dev/verified.json", "image-backend/verified.json"):
+                for change in (dict(compose_project="other"), dict(control_volume="other"), dict(state="failed"),
+                               dict(attempt="../"), dict(image_id="latest"), dict(extra=True)):
+                    control.image = "base"
+                    with mock.patch.dict(rows[name], change), self.assertRaises(BuildControlError):
+                        resources._bind_start_helper(control, receipt)
+                    self.assertEqual(control.image, "base")
+            with mock.patch.dict(rows["image-backend/verified.json"]["inputs"], parent_image_id="wrong"), \
+                    self.assertRaises(BuildControlError):
+                resources._bind_start_helper(control, receipt)
+            with self.assertRaises(BuildControlError):
+                resources._bind_start_helper(control, {"inputs": {"image_id": "sha256:" + "d" * 64}})
+
     def test_live_podman_adjustment_requires_the_same_start_and_running_reservation(self):
         binding = mock.Mock(engine="podman")
         binding.to_record.return_value = {"store": "private"}

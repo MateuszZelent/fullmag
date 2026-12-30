@@ -334,6 +334,34 @@ def _pause_start(backend_id, probe, *, pause_seconds=30):
                                _RESUME_START, str(probe["pid"]), probe["start_token"], timeout=10)
 
 
+def _bind_start_helper(control, receipt):
+    """Match the helper selected by the launcher after a fresh ledger archive."""
+    from docker_volume_fresh_runtime import pinned_group_archive
+
+    generation = control.read("group-ledger-generation.json", optional=True)
+    if generation is None:
+        return
+    pinned_group_archive(control, generation)
+
+    def verified(phase):
+        row = control.read(phase + "/verified.json")
+        key = row.get("attempt")
+        if (row.get("phase") != phase or row.get("state") != "succeeded"
+                or row.get("compose_project") != control.project or row.get("control_volume") != control.volume
+                or not isinstance(key, str) or not re.fullmatch("[a-f0-9]{32}", key)
+                or not re.fullmatch("sha256:[a-f0-9]{64}", str(row.get("image_id")))
+                or row != control.read(phase + "/attempts/" + key + "/terminal.json")):
+            raise BuildControlError("Missing authenticated Podman development image")
+        return row
+
+    parent = verified("image-dev")
+    backend = verified("image-backend")
+    if (backend["image_id"] != receipt["inputs"]["image_id"]
+            or backend["inputs"]["parent_image_id"] != parent["image_id"]):
+        raise BuildControlError("Podman development helper differs from the backend parent")
+    control.image = parent["image_id"]
+
+
 def _podman_start(control, binding, receipt, backend_id):
     """Revalidate the latest Podman dispatch and its still active reservation."""
     from docker_engine_inventory import native_helper
@@ -448,6 +476,8 @@ def increase(args):
     document = control.read(root + "/compose.json")
     if document.get("name") != control.project:
         raise BuildControlError("Resource increase Compose project differs")
+    if podman:
+        _bind_start_helper(control, receipt)
     with _resource_lock(control, root, args.attempt):
         _assert_no_unresolved_increases(control, root)
         actual, probe = _fence(control, args.attempt, root, selected, identity,
