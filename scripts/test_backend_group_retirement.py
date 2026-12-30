@@ -106,11 +106,11 @@ class GroupRetirementTests(unittest.TestCase):
     def test_crash_before_intent_publish_does_not_block_next_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, archive, group, key = self.fixture(Path(tmp))
-            with patch.object(retirement.os, 'replace', side_effect=OSError('crash before rename')):
+            with patch.object(retirement.os, 'link', side_effect=OSError('crash before link')):
                 with self.assertRaises(OSError):
                     retirement.retire(store, [key], 'packages', archive)
             self.assertTrue((group / 'payload').exists())
-            self.assertTrue(list(archive.glob('*.tmp')))
+            self.assertEqual(list(archive.iterdir()), [])
             retirement.retire(store, [key], 'packages', archive)
             self.assertFalse(group.exists())
 

@@ -3269,6 +3269,50 @@ class BackendPackageTests(unittest.TestCase):
             )
             self.assertFalse(empty_candidate.exists())
 
+    def test_preflight_recovers_only_a_valid_pending_journal_temporary(self):
+        for state in ("prepared", "committed"):
+            for fault in ("valid", "corrupt", "linked", "duplicate", "changed"):
+                with self.subTest(state=state, fault=fault), tempfile.TemporaryDirectory() as directory:
+                    package, build, control, candidate, old, ready = self._ready_rotation_fixture(
+                        Path(directory), ".backend-package-candidate-journal-replay"
+                    )
+                    journal = control / backend.PACKAGE_ROTATION_JOURNAL_NAME
+                    replace = os.replace
+
+                    def interrupt(source, target):
+                        if target == journal and json.loads(source.read_bytes())["state"] == state:
+                            raise KeyboardInterrupt("synced before journal rename")
+                        return replace(source, target)
+
+                    with patch.object(os, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+                        backend._rotate_package(package, candidate, control, old[2], old[1], ready)
+                    temporary = control / f".{journal.name}.{os.getpid()}.tmp"
+                    if fault == "corrupt":
+                        temporary.write_bytes(b"{}")
+                    elif fault == "linked":
+                        os.link(temporary, Path(directory) / "extra")
+                    elif fault == "duplicate":
+                        (control / f".{journal.name}.{os.getpid()+1}.tmp").write_bytes(temporary.read_bytes())
+                    elif fault == "changed":
+                        (package / "bin/foreign").write_bytes(b"keep")
+
+                    def restart():
+                        backend._recover_package_start(package, build)
+
+                    if fault == "valid":
+                        restart()
+                        restart()
+                        self.assertFalse(temporary.exists() or journal.exists())
+                        self.assertEqual((package / "backend-build-receipt.json").read_bytes(),
+                                         old[1] if state == "prepared" else ready)
+                    else:
+                        before = temporary.read_bytes()
+                        with self.assertRaises(backend.BackendBuildError):
+                            restart()
+                        self.assertEqual(temporary.read_bytes(), before)
+                        if fault == "changed":
+                            self.assertEqual((package / "bin/foreign").read_bytes(), b"keep")
+
     def test_rotation_journal_recovers_crash_before_first_rename(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

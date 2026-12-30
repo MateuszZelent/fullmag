@@ -585,6 +585,105 @@ class SharedStoreTests(unittest.TestCase):
                             shared._verify(source, record, sealed=True)
                         self.assertLessEqual(len(calls), 3)
 
+    @unittest.skipUnless(hasattr(os, "fork"), "Linux publisher crash recovery")
+    def test_interrupted_links_resume_only_the_pinned_generation(self):
+        for fault in ("none", "foreign", "substituted", "other-group", "manifest", "same-stage-copy"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = shared.Store(root)
+                receipt = payload(root / "group")
+                identity = {"source": "a"}
+                link = os.link
+
+                def interrupt(*args, **kwargs):
+                    link(*args, **kwargs)
+                    if "dst_dir_fd" not in kwargs:
+                        os._exit(73)
+
+                child = os.fork()
+                if child == 0:
+                    try:
+                        with store.claim(identity) as entry, patch.object(os, "link", interrupt):
+                            entry.publish(root / "group", receipt)
+                    finally:
+                        os._exit(74)
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 73)
+                stage, = (root / "staging").iterdir()
+                worker = stage / "bin/worker"
+                self.assertTrue(worker.samefile(root / "group/bin/worker"))
+                with self.assertRaisesRegex(shared.StoreError, "staging"):
+                    store.collect(max_entries=0, bounded=True)
+                candidate = root / "group"
+                if fault == "foreign":
+                    (stage / "bin/foreign").write_bytes(b"keep")
+                elif fault == "substituted":
+                    worker.unlink()
+                    worker.write_bytes(b"binary")
+                    worker.chmod(0o555)
+                elif fault == "other-group":
+                    candidate = root / "other"
+                    payload(candidate)
+                elif fault == "manifest":
+                    (stage / "manifest.json").write_bytes(b"{}")
+                elif fault == "same-stage-copy":
+                    stage.rename(root / "saved")
+                    stage.mkdir(mode=0o700)
+                    for item in (root / "saved").iterdir():
+                        item.rename(stage / item.name)
+                with store.claim(identity) as entry:
+                    self.assertIsNone(entry.read())
+                    if fault == "none":
+                        entry.publish(candidate, receipt)
+                        self.assertEqual(entry.read()["receipt"], receipt)
+                        self.assertEqual(list((root / "staging").iterdir()), [])
+                    else:
+                        with self.assertRaises(shared.StoreError):
+                            entry.publish(candidate, receipt)
+                        self.assertTrue(stage.is_dir())
+                        self.assertIsNone(entry.read())
+                        self.assertEqual(worker.read_bytes(), b"binary")
+                        if fault == "foreign":
+                            self.assertEqual((stage / "bin/foreign").read_bytes(), b"keep")
+                if fault == "none":
+                    self.assertEqual(len(store.collect(max_entries=0, bounded=True)["evicted"]), 1)
+                self.assertEqual((root / "group/bin/worker").read_bytes(), b"binary")
+
+    def test_anonymous_manifest_retry_and_prebuild_rejection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            receipt = payload(root / "group")
+            with store.claim({"source": "a"}) as entry:
+                with self.assertRaises(shared.StoreError):
+                    entry.publish(root / "group", dict(receipt, huge="x" * 8 * 1024**2))
+                self.assertEqual(list((root / "staging").iterdir()), [])
+                with patch.object(os, "link", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                    entry.publish(root / "group", receipt)
+                stage, = (root / "staging").iterdir()
+                self.assertEqual(list(stage.iterdir()), [])
+                with self.assertRaisesRegex(shared.StoreError, "original ready producer"):
+                    entry.require_publication_slot()
+                entry.publish(root / "group", receipt)
+                self.assertEqual(entry.read()["receipt"], receipt)
+                entry.require_publication_slot()
+
+    def test_failed_publication_keeps_unknown_siblings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            receipt = payload(root / "group")
+
+            def reject(stage, target):
+                (stage / "bin/keep").write_bytes(b"unowned")
+                raise OSError("disk full")
+
+            with store.claim({"source": "a"}) as entry, patch.object(os, "rename", reject):
+                with self.assertRaises((OSError, shared.StoreError)):
+                    entry.publish(root / "group", receipt)
+                self.assertIsNone(entry.read())
+                stage, = (root / "staging").iterdir()
+                self.assertEqual((stage / "bin/keep").read_bytes(), b"unowned")
+
     def test_interrupted_publish_never_exposes_partial_entry(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

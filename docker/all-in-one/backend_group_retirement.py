@@ -6,9 +6,8 @@ import json
 import os
 from pathlib import Path
 import stat
-import uuid
 
-from backend_shared_store import StoreBusy, StoreError, HEX, canonical, locked, safe_path
+from backend_shared_store import StoreBusy, StoreError, HEX, canonical, locked, publish_record, safe_path
 
 SCHEMA = 'fullmag.shared-group-retirement.v2'
 MARKER = Path('.development/cache-maintenance/.fullmag-backend-cache-owner.json')
@@ -137,16 +136,9 @@ def _publish(archive, key, intent):
     data = canonical(intent)
     if len(data) > _MAX_INTENT:
         raise StoreError('retirement manifest too large')
-    temporary = key + '.' + uuid.uuid4().hex + '.tmp'
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    with os.fdopen(os.open(temporary, flags, 0o600, dir_fd=archive), 'wb') as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
     # Both the group directory flock and the BuildControl operation lease
     # remain held across publication, unlink and the final parent sync.
-    os.replace(temporary, key + '.json', src_dir_fd=archive, dst_dir_fd=archive)
-    os.fsync(archive)
+    publish_record(archive, key + '.json', data)
 
 
 def _previous(archive, key, volume, plan_sha256):

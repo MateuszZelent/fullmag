@@ -13,9 +13,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
 import stat
-import tempfile
 import time
 import uuid
 
@@ -60,6 +58,17 @@ def mkdir(path):
     safe_path(path.parent, directory=True)
     path.mkdir(mode=0o750, exist_ok=True)
     safe_path(path, directory=True)
+
+
+def publish_record(directory, name, data):
+    """Make only a complete, synced record visible, never replacing an existing one."""
+    fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(fd)
+        os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=directory, follow_symlinks=True)
+    os.fsync(directory)
 
 
 def fsync_dir(path):
@@ -671,38 +680,136 @@ class Entry:
                 path.unlink()
             raise
 
+    def require_publication_slot(self, *, replay=None):
+        """Under the key lock, reject a competing build before invoking Make."""
+        directory = self.store.root / "staging"
+        safe_path(directory, directory=True)
+        for item in directory.iterdir():
+            if item.name.startswith(("publishing-v1-" + self.key + "-", self.key + "-")) and item != replay:
+                raise StoreError("pending publication requires its original ready producer")
+
     def publish(self, candidate, receipt):
         if self.read() is not None:
             raise StoreError("shared package already published")
-        stage = Path(tempfile.mkdtemp(prefix=self.key + "-", dir=self.store.root / "staging"))
+        # The key lock serializes publishers. A ready producer may die during
+        # any link. Bind its exact private generation before the first link so
+        # recovery can finish that publication without adopting unknown data.
+        if (receipt.get("state") != "succeeded" or not isinstance(receipt.get("artifacts"), list)
+                or not receipt["artifacts"]):
+            raise StoreError("invalid publisher receipt")
+        owner = _payload_identity(safe_path(candidate, directory=True))[:5]
+        sealed = {}
+        for record in receipt["artifacts"]:
+            relative = _relative(record["path"])
+            if relative in sealed or relative.parts[0] == "manifest.json":
+                raise StoreError("duplicate or reserved artifact")
+            sealed[relative] = _payload_identity(_seal_artifact(candidate / relative, record))
+        directories = {p for name in sealed for p in name.parents if p != PurePosixPath(".")}
+        if directories.intersection(sealed):
+            raise StoreError("publisher path collision")
+        binding = dict(candidate=[str(candidate), *owner], inputs=self.identity, receipt=receipt,
+                       artifacts={str(name): values for name, values in sealed.items()})
+        digest = hashlib.sha256(canonical(binding)).hexdigest()
+        document = dict(schema=SCHEMA, key=self.key, inputs=self.identity, receipt=receipt,
+                        publication_sha256="0" * 64)
+        if len(canonical(document)) > 8 * 1024**2:
+            raise StoreError("publisher manifest too large")
+        stage = self.store.root / "staging" / ("publishing-v1-" + self.key + "-" + digest)
+        self.require_publication_slot(replay=stage)
         try:
-            for record in receipt["artifacts"]:
-                relative = _relative(record["path"])
-                source = candidate / relative
-                sealed = _seal_artifact(source, record)
-                target = stage / relative
-                for parent in reversed(target.parents):
-                    if parent != stage and stage in parent.parents:
-                        mkdir(parent)
+            stage.mkdir(mode=0o700)
+            fresh = True
+        except FileExistsError:
+            fresh = False
+        identity = _payload_identity(safe_path(stage, directory=True))[:5]
+        if identity[2] != stat.S_IFDIR | 0o700 or identity[3] != os.geteuid():
+            raise StoreError("invalid publisher staging ownership")
+        document["publication_sha256"] = hashlib.sha256(canonical([digest, identity])).hexdigest()
+        raw = canonical(document)
+        manifest = stage / "manifest.json"
+        if not any(stage.iterdir()):
+            # An anonymous inode cannot leave a partial manifest after ENOSPC
+            # or SIGKILL. An empty stage is already bound to this generation
+            # by its full digest and can safely retry the same operation.
+            directory = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if _payload_identity(os.fstat(directory))[:5] != identity:
+                    raise StoreError("publisher stage changed before manifest")
+                publish_record(directory, "manifest.json", raw)
+            finally:
+                os.close(directory)
+
+        def inspect_stage(*, complete):
+            if (_payload_identity(safe_path(stage, directory=True))[:5] != identity
+                    or _payload_identity(safe_path(candidate, directory=True))[:5] != owner):
+                raise StoreError("publisher directory changed")
+            if not manifest.exists():
+                raise StoreError("unclaimed publication without manifest")
+            info = safe_path(manifest)
+            if (info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_size != len(raw)
+                    or manifest.read_bytes() != raw):
+                raise StoreError("publisher staging proof differs")
+            pending = [stage]
+            present = set()
+            while pending:
+                for path in pending.pop().iterdir():
+                    relative = path.relative_to(stage)
+                    if path == manifest:
+                        continue
+                    if relative in directories:
+                        safe_path(path, directory=True)
+                        pending.append(path)
+                    elif relative in sealed and _payload_identity(safe_path(path)) == sealed[relative]:
+                        present.add(relative)
+                    else:
+                        raise StoreError("unrecorded publication staging content")
+            if complete and present != set(sealed):
+                raise StoreError("publisher payload is incomplete")
+            return present
+
+        present = inspect_stage(complete=False)
+        fsync_dir(stage.parent)
+        for directory in sorted(directories, key=lambda x: len(x.parts)):
+            mkdir(stage / directory)
+        for relative, expected in sealed.items():
+            source = candidate / relative
+            target = stage / relative
+            if relative not in present:
                 os.link(source, target, follow_symlinks=False)
-                descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-                try:
-                    if (_payload_identity(os.fstat(descriptor)) != _payload_identity(sealed)
-                            or _payload_identity(safe_path(source)) != _payload_identity(sealed)):
-                        raise StoreError("sealed artifact changed while linking")
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
-            manifest = {"schema": SCHEMA, "key": self.key, "inputs": self.identity, "receipt": receipt}
-            with (stage / "manifest.json").open("xb") as stream:
-                stream.write(canonical(manifest))
-                stream.flush()
-                os.fsync(stream.fileno())
-            for base, _, _ in os.walk(stage, topdown=False):
-                fsync_dir(Path(base))
+            descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                if (_payload_identity(os.fstat(descriptor)) != expected
+                        or _payload_identity(safe_path(source)) != expected):
+                    raise StoreError("sealed artifact changed while linking")
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        children = sorted(directories, key=lambda x: -len(x.parts))
+        for directory in children:
+            fsync_dir(stage / directory)
+        fsync_dir(stage)
+        inspect_stage(complete=True)
+        if self.path.exists() or self.path.is_symlink():
+            raise StoreError("publisher destination appeared")
+        try:
             os.rename(stage, self.path)
-            fsync_dir(self.path.parent)
-            fsync_dir(self.store.root / "staging")
-        finally:
-            if stage.exists():
-                shutil.rmtree(stage)
+        except OSError:
+            # Only roll back our own just-created, fully verified links. A
+            # resumed or ambiguous transaction remains intact for recovery.
+            if fresh and stage.exists():
+                inspect_stage(complete=True)
+                for relative, expected in sealed.items():
+                    target = stage / relative
+                    if (_payload_identity(safe_path(target)) != expected
+                            or _payload_identity(safe_path(candidate / relative)) != expected):
+                        raise StoreError("publication changed before rollback")
+                    target.unlink()
+                for directory in children:
+                    (stage / directory).rmdir()
+                inspect_stage(complete=False)
+                manifest.unlink()
+                stage.rmdir()
+                fsync_dir(stage.parent)
+            raise
+        fsync_dir(self.path.parent)
+        fsync_dir(stage.parent)

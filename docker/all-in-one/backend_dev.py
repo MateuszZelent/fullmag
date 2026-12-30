@@ -527,7 +527,7 @@ def _fsync_owned_tree(
     _fsync_directory(path, name)
 
 
-def _ensure_package_development_root(output: Path) -> Path:
+def _ensure_package_development_root(output: Path, *, pending: Path | None = None) -> Path:
     """Create and validate the private control tree inside the package mount."""
 
     output = _ensure_directory(output, "backend output")
@@ -556,7 +556,7 @@ def _ensure_package_development_root(output: Path) -> Path:
     except OSError as error:
         _fail(f"cannot inspect backend package development control directory: {error}")
     for entry in entries:
-        if entry.name not in allowed:
+        if entry.name not in allowed and entry != pending:
             _fail(f"backend package development control has an unknown entry: {entry.name}")
         metadata = entry.lstat()
         if stat.S_ISLNK(metadata.st_mode):
@@ -2740,8 +2740,8 @@ def _clear_rotation_journal(rotation: Mapping[str, Any]) -> None:
     _fsync_directory(path.parent, "backend package development control directory")
 
 
-def _read_rotation_journal(output: Path, control_root: Path) -> dict[str, Any] | None:
-    path = control_root / PACKAGE_ROTATION_JOURNAL_NAME
+def _read_rotation_journal(output: Path, control_root: Path, *, pending: Path | None = None) -> dict[str, Any] | None:
+    path = pending or control_root / PACKAGE_ROTATION_JOURNAL_NAME
     try:
         metadata = path.lstat()
     except FileNotFoundError:
@@ -3312,10 +3312,45 @@ def _rotation_validate_partitions(
     return moved_old, moved_new, output_children, candidate_children, backup_children
 
 
-def _recover_pending_package_rotation(output: Path, control_root: Path, build_root: Path) -> None:
+def _recover_package_start(output: Path, build_root: Path) -> Path:
+    """Run only under the runtime build lock. Maintenance must still refuse temporaries."""
+    control = output / PACKAGE_DEVELOPMENT_DIRNAME
+    _assert_no_links(output, "backend package output")
+    pending = None
+    if control.exists() or control.is_symlink():
+        _assert_no_links(control, "backend package development control directory")
+        for item in control.iterdir():
+            if re.fullmatch(r"\.rotation\.pending\.json\.[1-9][0-9]*\.tmp", item.name):
+                if pending is not None:
+                    _fail("multiple pending rotation journal temporaries")
+                pending = item
+    if pending is None:
+        control = _ensure_package_development_root(output)
+        _recover_pending_package_rotation(output, control, build_root)
+    else:
+        _ensure_package_development_root(output, pending=pending)
+        _recover_pending_package_rotation(output, control, build_root, pending=pending)
+    return control
+
+
+def _recover_pending_package_rotation(
+    output: Path, control_root: Path, build_root: Path, *, pending: Path | None = None
+) -> None:
     """Recover one exact journaled rotation while the runtime lock is held."""
 
     rotation = _read_rotation_journal(output, control_root)
+    temporary_owner = None
+    if pending is not None:
+        state = "prepared" if rotation is None else "committed"
+        if rotation is None:
+            rotation = _read_rotation_journal(output, control_root, pending=pending)
+        if rotation is None or rotation["state"] != "prepared":
+            _fail("pending journal temporary has no matching prepared state")
+        data, temporary_owner = _read_regular(pending, "pending journal temporary", 1024 * 1024)
+        if (data != _canonical(_rotation_journal_document(rotation, state))
+                or temporary_owner.st_uid != os.geteuid() or temporary_owner.st_nlink != 1
+                or stat.S_IMODE(temporary_owner.st_mode) & ~0o660):
+            _fail("pending journal temporary differs from the rotation or owner")
     if rotation is None:
         return
     candidate = Path(str(rotation["candidate"]))
@@ -3328,6 +3363,21 @@ def _recover_pending_package_rotation(output: Path, control_root: Path, build_ro
     )
     old_sha256 = rotation.get("old_receipt_sha256")
     new_sha256 = str(rotation["new_receipt_sha256"])
+
+    if pending is not None:
+        if state == "prepared" and (moved_old or moved_new or backup_children is not None):
+            _fail("unpublished journal temporary has unexpected moves")
+        if state == "committed" and (moved_old != old_names or moved_new != new_names):
+            _fail("commit journal temporary precedes a complete transfer")
+
+    def finish_journal():
+        if pending is not None:
+            if _file_signature(pending.lstat()) != _file_signature(temporary_owner):
+                _fail("pending journal temporary changed during recovery")
+            if pending != Path(rotation["journal"]):
+                pending.unlink()
+                _fsync_directory(control_root, "backend package development control directory")
+        _clear_rotation_journal(rotation)
 
     # A complete successor in output plus a complete old rollback in backup is
     # the only published state.  Candidate marker cleanup is then the final
@@ -3368,7 +3418,7 @@ def _recover_pending_package_rotation(output: Path, control_root: Path, build_ro
                 ):
                     _fail("published pending candidate marker differs from current package")
             _finalize_published_candidate(candidate, rotation)
-        _clear_rotation_journal(rotation)
+        finish_journal()
         return
 
     # No payload moved: this is the prepared journal state.  Validate both
@@ -3401,7 +3451,7 @@ def _recover_pending_package_rotation(output: Path, control_root: Path, build_ro
         _remove_owned_tree(candidate)
         _fsync_directory(candidate.parent, "backend package candidate directory")
         _rotation_remove_empty_backup(rotation)
-        _clear_rotation_journal(rotation)
+        finish_journal()
         return
 
     # Every other partition is a crash during old->backup or candidate->output.
@@ -6189,6 +6239,7 @@ def _prepare_with_shared_package(
                 _write_candidate_marker(output, PACKAGE_ROOT, build_root, state="ready", records=records)
                 _log_phase("shared-package", "hit", key=entry.key)
                 return 0
+            entry.require_publication_slot()
             if on_actual_build is None:
                 result = _prepare_locked(args, build_root, output, jobs, toolchain, direct_install_root)
             else:
@@ -6728,8 +6779,7 @@ def _start(args: argparse.Namespace) -> int:
     # build lock after execvpe.  A failed build therefore cannot start API.
     with _runtime_build_lock(build_root):
         try:
-            control_root = _ensure_package_development_root(output)
-            _recover_pending_package_rotation(output, control_root, build_root)
+            control_root = _recover_package_start(output, build_root)
             previous_receipt: tuple[dict[str, Any], bytes, dict[str, tuple[int, int, int, int, int]]] | None
             existing_children = _package_children(
                 output,
