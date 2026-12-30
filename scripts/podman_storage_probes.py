@@ -153,6 +153,55 @@ def restore():
             "rollback_sha256": digest}
 
 
+def control_readback(export):
+    """Only synthetic content. The two private scratch mounts cannot see each other."""
+    import fcntl
+    import docker_group_preservation as preservation
+
+    nonce = os.environ["PROBE_NONCE"]
+    attempt = hashlib.sha256(nonce.encode()).hexdigest()[:32]
+    group = "fullmag-qualification-" + nonce + "-0"
+    volume = group + "-scratch"
+    names = preservation.critical_records(attempt)
+    archive = POOL / "control-readback"
+    local = PRIVATE / "synthetic-control"
+
+    def write(root, records):
+        root.mkdir()
+        for name, data in records.items():
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("xb") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+
+    def read(root):
+        return {name: (root / name).read_bytes() for name in names}
+
+    if export:
+        terminal = json.dumps(dict(schema="fullmag.docker-build-operation.v1", phase="development",
+                                   state="succeeded", attempt=attempt, compose_project=group,
+                                   control_volume=volume)).encode()
+        record = json.dumps(dict(schema_version="host_resource_ledger.v4",
+                                 reservations=[dict(state="released", attempt=attempt)])).encode()
+        write(local, dict(zip(names, (b"", b"", record, terminal, terminal), strict=True)))
+        with (local / names[0]).open("rb") as control, (local / names[1]).open("rb") as ledger:
+            for file in (control, ledger):
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            records = read(local)
+            pin = preservation.readback_digest(records)
+            write(archive, records)
+            require(read(local) == records, "source changed during export")
+        return {"sha256": pin}
+    require(not local.exists(), "restore must use an independent scratch volume")
+    pin = sys.argv[2]
+    restored = read(archive)
+    preservation.verify_readback(restored, pin, group, volume, attempt)
+    write(local, restored)
+    return preservation.verify_readback(read(local), pin, group, volume, attempt)
+
+
 def project():
     """Re-open a synthetic, self-contained result via the repository FEM readers."""
     import struct
@@ -457,7 +506,9 @@ def main():
         with socketserver.TCPServer(("0.0.0.0", 8111), Ping) as server:
             server.serve_forever()
     else:
-        action = {"image-reader": image_reader, "history": history, "paired": paired,
+        action = {"export-control": lambda: control_readback(True),
+                  "restore-control": lambda: control_readback(False), "project": project,
+                  "image-reader": image_reader, "history": history, "paired": paired,
                   "cycle": cycle, "rotate": rotate, "lookup": lookup, "restore": restore, "pulse": pulse,
                   "contracts": contracts, "timing": timing}
         result = (publication(os.environ["PROBE_INDEX"], mode == "same")

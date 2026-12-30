@@ -140,8 +140,8 @@ class Fixture:
                     raise
                 time.sleep(0.1)
 
-    def probe(self, i, action):
-        result = self.call("exec", self.members[i]["id"], *GUEST, action, timeout=300)
+    def probe(self, i, action, *arguments):
+        result = self.call("exec", self.members[i]["id"], *GUEST, action, *arguments, timeout=300)
         return json.loads(result.splitlines()[-1])
 
     def stop(self, i):
@@ -248,6 +248,14 @@ class Fixture:
             restored = self.probe(2, "restore")
             require(original["rollback"] == restored["restored"], "incorrect reference handoff")
             self.report["T06"] = {**original, **restored}
+            exported = self.probe(0, "export-control")
+            require(re.fullmatch("[0-9a-f]{64}", exported["sha256"]), "invalid archive digest")
+            restored = self.probe(2, "restore-control", exported["sha256"])
+            require(restored["sha256"] == exported["sha256"] and restored["removal_authorized"] is False,
+                    "invalid control readback")
+            project = self.probe(1, "project")
+            require(self.probe(2, "project") == project, "independent project readback differs")
+            self.report["T13"] = dict(project=project, control=restored)
             neighbor = self.verify(1)
             tests = executor.submit(self.probe, 0, "contracts")
             self.report["T11"] = self.probe(1, "history")

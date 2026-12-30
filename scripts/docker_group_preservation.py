@@ -163,6 +163,44 @@ def _ledger_digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def critical_records(attempt):
+    """Fixed subset for an independent readback test. Never a volume deletion manifest."""
+    _require(isinstance(attempt, str) and re.fullmatch("[0-9a-f]{32}", attempt), "invalid attempt")
+    return ("operation.lock", "private/ledger/ledger/WRITER.lock",
+            "private/ledger/ledger/HOST_RESOURCE_LEDGER.json", "development/current.json",
+            f"development/attempts/{attempt}/terminal.json")
+
+
+def readback_digest(files):
+    _require(isinstance(files, dict) and len(files) <= 16 and all(
+        isinstance(key, str) and isinstance(raw, bytes) and len(raw) <= 8 * 1024**2
+        for key, raw in files.items()), "invalid control readback")
+    hashes = {key: hashlib.sha256(raw).hexdigest() for key, raw in files.items()}
+    return hashlib.sha256(canonical(hashes)).hexdigest()
+
+
+def verify_readback(files, expected_sha256, project, volume, attempt):
+    """Verify externally pinned bytes only. Requires separate owner and consumer checks."""
+    from docker_completed_cache_reconcile import CompletedCacheReconcileError, _json
+    lock, writer, ledger, current, terminal = critical_records(attempt)
+    _require(readback_digest(files) == expected_sha256 and set(files) == {lock, writer, ledger, current, terminal},
+             "readback inventory or digest differs")
+    _require(not files[lock] and not files[writer] and files[current] == files[terminal],
+             "unexpected lock contents or current reference")
+    digest = _ledger_digest(files[ledger])
+    _require(digest is not None, "missing ledger")
+    try:
+        row = _json(files[terminal], "development terminal")
+    except CompletedCacheReconcileError as exc:
+        raise BuildControlError("Malformed development readback") from exc
+    _require(row.get("schema") == "fullmag.docker-build-operation.v1" and row.get("phase") == "development"
+             and row.get("attempt") == attempt and row.get("state") in {"succeeded", "failed-confirmed"}
+             and row.get("compose_project") == project and row.get("control_volume") == volume,
+             "unbound archived terminal")
+    return dict(schema="fullmag.control-subset-readback.v1", attempt=attempt, sha256=expected_sha256,
+                ledger_sha256=digest, records=len(files), removal_authorized=False)
+
+
 def capture(control, operation, plan, *, measure, docker=None):
     """Pin critical inodes and the released ledger independently of cache receipts."""
     from docker_cache_retirement import _inspect_volume

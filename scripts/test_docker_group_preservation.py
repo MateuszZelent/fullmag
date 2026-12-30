@@ -153,6 +153,33 @@ class PreservationTests(unittest.TestCase):
             with self.assertRaises(BuildControlError):
                 self.capture()
 
+    def test_readback_binds_complete_records_to_the_external_digest(self):
+        rows = preservation.critical_records(TOKEN)
+        files = {path: b"" for path in rows}
+        files["private/ledger/ledger/HOST_RESOURCE_LEDGER.json"] = self.record.read_bytes()
+        terminal = json.dumps(dict(schema="fullmag.docker-build-operation.v1", phase="development",
+                                   state="succeeded", attempt=TOKEN, compose_project=self.control.project,
+                                   control_volume=self.control.volume)).encode()
+        files["development/current.json"] = files[rows[-1]] = terminal
+        def verify(files, pin):
+            return preservation.verify_readback(files, pin, self.control.project, self.control.volume, TOKEN)
+        pin = preservation.readback_digest(files)
+        self.assertFalse(verify(files, pin)["removal_authorized"])
+        for path in files:
+            modified = dict(files)
+            modified.pop(path)
+            with self.subTest(path=path), self.assertRaises(BuildControlError):
+                verify(modified, preservation.readback_digest(modified))
+        for path, data in (("active", b"busy"), ("../outside", b"unbound"),
+                           (rows[-1], terminal + b" "), ("operation.lock", b"busy"),
+                           ("private/ledger/ledger/HOST_RESOURCE_LEDGER.json",
+                            b'{"schema_version":"host_resource_ledger.v4","reservations":[{"state":"active"}]}')):
+            changed = {**files, path: data}
+            with self.subTest(path=path), self.assertRaises(BuildControlError):
+                verify(changed, preservation.readback_digest(changed))
+        with self.assertRaises(BuildControlError):
+            verify(files, "0" * 64)
+
     def test_mismatch_with_the_managed_stop_ledger_blocks_close(self):
         self.plan["group_close"] = {"evidence": {"ledger_sha256": "a" * 64}}
         with self.assertRaises(BuildControlError):
