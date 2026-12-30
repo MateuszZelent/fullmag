@@ -177,6 +177,12 @@ def _classify(row, identities, documents, mode, binding):
         result["reader_started_at"] = doc["State"]["StartedAt"]
         measurement = _guest(binding, doc, role, mode)
         result["capacity"] = measurement.pop("capacity")
+        if role == "control":
+            worker = measurement.pop("automatic_maintenance", {"state": "unobserved"})
+            expected = doc["Config"]["Labels"].get("com.fullmag.backend-cache.unit-key")
+            if "unit_key" in worker and worker["unit_key"] != expected:
+                worker = {"state": "unknown", "reason": "worker-group-mismatch"}
+            result["automatic_maintenance"] = worker
         if role == "cargo":
             result["coverage"] = "home-only"
         elif role == "pnpm":
@@ -274,6 +280,8 @@ def scan_storage(binding, scope="packages", mode="fast"):
                     not result["reader_started_at"] or result["reader_started_at"] !=
                     readers.get(result["reader_id"], {}).get("State", {}).get("StartedAt")))):
             result.update(classification="unknown", reason="changed-during-scan")
+            if "automatic_maintenance" in result:
+                result["automatic_maintenance"] = {"state": "unknown", "reason": "changed-during-scan"}
     binding.recheck()
     return dict(schema="fullmag.storage-inventory.v1", engine=binding.to_record(),
                 scope=scope, mode=mode, deletion_approved=False, volumes=rows,

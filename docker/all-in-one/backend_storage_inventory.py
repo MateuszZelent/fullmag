@@ -171,6 +171,66 @@ def _pass(root_fd, role, candidates, *, collect):
     return digest.hexdigest(), issues, report
 
 
+def _automatic_maintenance(root_fd):
+    """Report only typed status fields, never worker diagnostics or commands."""
+    descriptors = []
+    opened = []
+    parent = root_fd
+    mount = _mount(root_fd)
+    try:
+        for index, name in enumerate(("runtime-control", "runtime-service", "cache-maintenance.json")):
+            flags = os.O_DIRECTORY if index < 2 else os.O_NONBLOCK
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | flags, dir_fd=parent)
+            descriptors.append(fd)
+            meta = os.fstat(fd)
+            if _mount(fd) != mount:
+                return {"state": "unknown"}
+            opened.append((parent, name, _stamp(meta)))
+            parent = fd
+        if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or not 0 < meta.st_size <= 2 * 1024**2:
+            return {"state": "unknown"}
+        raw = os.pread(fd, meta.st_size, 0)
+        if len(raw) != meta.st_size or any(
+                _stamp(os.stat(name, dir_fd=base, follow_symlinks=False)) != stamp
+                for base, name, stamp in opened):
+            return {"state": "unknown"}
+        proof = json.loads(raw)
+        if (not isinstance(proof, dict) or proof.get("schema") != "fullmag.automatic-cache-maintenance.v1"
+                or not re.fullmatch("[a-f0-9]{64}", str(proof.get("unit_key")))
+                or not re.fullmatch("[a-f0-9]{32}", str(proof.get("attempt")))
+                or proof.get("state") not in ("scheduled", "running", "deferred-busy", "failed",
+                                               "interrupted", "succeeded")):
+            return {"state": "unknown"}
+        result = {k: proof[k] for k in ("unit_key", "attempt", "state")}
+        for key in ("retries", "exit_code"):
+            if type(proof.get(key)) is int:
+                result[key] = proof[key]
+        for key in ("started_at", "finished_at"):
+            if isinstance(proof.get(key), str) and re.fullmatch(r"[0-9T.:+Z-]{10,40}", proof[key]):
+                result[key] = proof[key]
+        if result["state"] == "succeeded":
+            inner = proof.get("result")
+            if not isinstance(inner, dict) or inner.get("schema") != "fullmag.package-maintenance.v1":
+                return {"state": "unknown"}
+            shared = inner.get("shared_cache")
+            if shared is not None and not isinstance(shared, dict):
+                return {"state": "unknown"}
+            scope = (shared or {}).get("state")
+            if scope == "deferred-busy" or inner.get("state") == "deferred-busy":
+                result["state"] = "deferred-busy"
+            elif (inner.get("state") != "succeeded" or scope not in (None, "succeeded", "no-op")
+                  or result.get("exit_code") != 0):
+                return {"state": "unknown"}
+        return result
+    except FileNotFoundError:
+        return {"state": "unobserved"}
+    except (OSError, ValueError, RecursionError):
+        return {"state": "unknown"}
+    finally:
+        for fd in reversed(descriptors):
+            os.close(fd)
+
+
 def _capacity(fd):
     # This file is streamed to existing, possibly older images as a standalone
     # read-only probe. No accounting or admission code runs in the reader.
@@ -205,6 +265,8 @@ def scan_tree(root, *, role="packages", candidates=frozenset(), mode="deep"):
                     report["group_allocations"] = None
                 report.update(estimated_reclaimable_bytes=0, pinned_bytes=0,
                               unknown_bytes=report["allocated_unique_bytes"])
+        if role == "control":
+            report["automatic_maintenance"] = _automatic_maintenance(fd)
         after = _capacity(fd) if mode == "deep" else before
         if not os.path.samestat(initial, root.lstat()):
             raise ValueError("Inventory mount changed")

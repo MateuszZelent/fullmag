@@ -1,4 +1,5 @@
 """Physical allocation, alias and consistency checks on bounded synthetic volumes."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -54,6 +55,36 @@ class InventoryTests(unittest.TestCase):
 
     def scan(self, names=()):
         return inv.scan_tree(self.root, candidates={str(p.relative_to(self.root)) for p in names})
+
+    def test_fast_status_exposes_failed_and_deferred_retention_without_diagnostic_contents(self):
+        path = self.root / "runtime-control/runtime-service/cache-maintenance.json"
+        def status():
+            return inv.scan_tree(self.root, role="control", mode="fast")["automatic_maintenance"]
+        self.assertEqual(status()["state"], "unobserved")
+        self.assertFalse(path.parent.exists())
+        path.parent.mkdir(parents=True)
+        proof = dict(schema="fullmag.automatic-cache-maintenance.v1", unit_key=A, attempt="b" * 32,
+                     state="failed", diagnostic="sensitive", exit_code=2, retries=1)
+        path.write_text(json.dumps(proof))
+        result = status()
+        self.assertEqual((result["state"], result["exit_code"]), ("failed", 2))
+        self.assertNotIn("sensitive", json.dumps(result))
+        proof.update(state="succeeded", exit_code=0,
+                     result=dict(schema="fullmag.package-maintenance.v1", state="succeeded",
+                                 shared_cache={"state": "deferred-busy"}))
+        path.write_text(json.dumps(proof))
+        self.assertEqual(status()["state"], "deferred-busy")
+        proof["result"]["shared_cache"] = {"evicted": []}
+        path.write_text(json.dumps(proof))
+        self.assertEqual(status()["state"], "succeeded")
+        os.link(path, self.root / "extra")
+        self.assertEqual(status()["state"], "unknown")
+        path.unlink()
+        path.symlink_to(self.root / "extra")
+        self.assertEqual(status()["state"], "unknown")
+        path.unlink()
+        path.write_text(json.dumps(dict(proof, unit_key="other")))
+        self.assertEqual(status()["state"], "unknown")
 
     def test_fast_capacity_uses_open_volume_descriptor_and_does_not_scan_or_initialize(self):
         before = set(self.root.rglob("*"))
@@ -282,6 +313,18 @@ class HostTests(unittest.TestCase):
             doc["Mounts"][index] = original
         doc["Mounts"].append({**pnpm, "Destination": "/opt/fullmag/shared-pnpm/shadow"})
         self.assertFalse(valid())
+
+    def test_control_status_must_match_the_observed_backend_unit(self):
+        import docker_storage_inventory as host
+        row, doc, identities = _managed_reader()
+        row.update(Name=doc["Mounts"][2]["Name"], Mountpoint="/control",
+                   Labels={"com.fullmag.toolchain.control.project": "fullmag-master"})
+        for key, state in ((A, "unknown"), (B, "failed")):
+            measurement = {"capacity": {}, "automatic_maintenance": {"state": "failed", "unit_key": key}}
+            with patch.object(host, "_guest", return_value=measurement):
+                observed = host._classify(row, identities, [doc], "fast", None)
+                self.assertEqual(observed["automatic_maintenance"]["state"], state)
+                self.assertFalse(observed["deletion_approved"])
 
     def test_scanner_needs_the_entire_pair_and_one_registered_group(self):
         import docker_storage_inventory as host
