@@ -6067,6 +6067,49 @@ describe("study runtime command contributions", () => {
     );
   });
 
+  it.each(["waiting_for_compute", "waiting_for_solve", "awaiting_command"])(
+    "holds Compute while the session's command queue catches up in %s",
+    (runtimeState) => {
+      const registry = registryWithStudyRuntimeCommands();
+      const resourceData = runtimeResourceData({
+        commandsRevision: 2,
+        commands: [{ command_id: "cmd-preparing", kind: "solve", status: "accepted" }],
+        runtimeControls: [
+          { enabled: false, kind: "solve", reason: "A runtime command is already active." },
+        ],
+        runtimeState,
+        stageRevision: 36,
+      });
+      const context = { api: {} as never, resourceData, source: "test" as const };
+      expect(registry.isEnabled("study.run", context)).toBe(false);
+      expect(registry.get("study.run")?.disabledReason?.(context)).toBe("Checking Compute status.");
+      resourceData[SIMULATION_COMMANDS_PATH] = null;
+      expect(registry.isEnabled("study.run", context)).toBe(false);
+      resourceData[SIMULATION_COMMANDS_PATH] = { revision: 2, commands: [], runtime_controls: [] };
+      expect(registry.isEnabled("study.run", context)).toBe(true);
+      const manual = runtimeResourceData({ commandsRevision: 0, runtimeState });
+      manual[SIMULATION_COMMANDS_PATH] = null;
+      expect(registry.isEnabled("study.run", { ...context, resourceData: manual })).toBe(true);
+    },
+  );
+
+  it("keeps a current accepted Compute active when the solver revision advances separately", () => {
+    const registry = registryWithStudyRuntimeCommands();
+    const context = {
+      api: {} as never,
+      resourceData: runtimeResourceData({
+        commandsRevision: 1,
+        commands: [{ command_id: "cmd-preparing", kind: "solve", status: "accepted" }],
+        runtimeState: "waiting_for_compute",
+        stageRevision: 36,
+      }),
+      source: "test" as const,
+    };
+    expect(registry.isEnabled("study.run", context)).toBe(false);
+    expect(registry.isActive("study.run", context)).toBe(true);
+    expect(registry.get("study.run")?.disabledReason?.(context)).toBe("A runtime command is already active.");
+  });
+
   it("does not let stale active command queue block a newer inactive lifecycle state", () => {
     const registry = registryWithStudyRuntimeCommands();
     const context = {

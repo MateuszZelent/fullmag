@@ -80,6 +80,12 @@ and **Quick Chart**. Use **Operations** to follow stage progress and **Problems*
 commands or readiness blockers. The status bar shows session state, connection status, mesh state,
 and resolved execution device.
 
+During a large mesh preparation, **Compute accepted** means the session has already
+received your request. Follow it in **Operations**. The first solver sample can arrive
+several minutes later. **Checking Compute status** appears while the command queue
+catches up with the session. Wait until it refreshes. **Model ready — waiting for
+Compute** applies when the model is ready for a manual start.
+
 ## Source-code index
 
 | Responsibility | Repository path | Stable symbol |

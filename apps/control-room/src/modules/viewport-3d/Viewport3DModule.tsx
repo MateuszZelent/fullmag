@@ -950,6 +950,7 @@ function LiveViewport3DModule({
       dimensionFrameMode={commandState.widgets.dimensionFrameMode}
       effectAntialias={commandState.widgets.effectAntialias}
       fitRevision={commandState.fitRevision}
+      fitSelection={commandState.fitTarget === "selection"}
       kernel={kernel}
       fdmSelectionCellOrdinal={fdmSelectionCellOrdinal}
       fdmSelectionAnnouncement={fdmSelectionAnnouncement}

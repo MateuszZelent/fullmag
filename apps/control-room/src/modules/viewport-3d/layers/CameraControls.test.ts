@@ -7,7 +7,7 @@ import { snapCameraToDirection, type Direction3 } from "../orientation/cameraOri
 import { describe, expect, it, vi } from "vitest";
 import { scheduleViewport3DCameraRestCommit } from "./viewport3DCameraRestCommit";
 
-import { commitOrbitCameraEnd, installScaleAwareOrbitChange, normalizeViewport3DOrbitDebugAngles, resolveViewport3DOrbitDebugControlDeltas, resolveViewport3DOrbitDebugStep, resolveViewport3DCameraFit, resolveViewport3DAutoFitOrbitTarget, resolveViewport3DCameraInteractionOptions, shouldApplyViewport3DOrbitDebugAngles, shouldApplyViewport3DCameraState, shouldAutoFitViewport3DBoundsChange, shouldPreserveViewport3DAutoFitAgainstDefaultCamera, shouldSyncCameraControlsPose, VIEWPORT_3D_ORBIT_DEBUG_LIMITS } from "./CameraControls.model";
+import { commitOrbitCameraEnd, installScaleAwareOrbitChange, normalizeViewport3DOrbitDebugAngles, resolveViewport3DOrbitDebugControlDeltas, resolveViewport3DOrbitDebugStep, resolveViewport3DCameraFit, viewport3DCameraFitChange, resolveViewport3DAutoFitOrbitTarget, resolveViewport3DCameraInteractionOptions, shouldApplyViewport3DOrbitDebugAngles, shouldApplyViewport3DCameraState, shouldAutoFitViewport3DBoundsChange, shouldPreserveViewport3DAutoFitAgainstDefaultCamera, shouldSyncCameraControlsPose, VIEWPORT_3D_ORBIT_DEBUG_LIMITS } from "./CameraControls.model";
 import {
   DEFAULT_VIEWPORT_3D_CAMERA_STATE,
   viewport3dStore,
@@ -474,6 +474,47 @@ describe("CameraControls", () => {
     );
 
     expect(cameraResourceBlock).not.toContain("viewport3dStore.setCamera(cameraState)");
+  });
+
+  it("frames an off-centre object inside a large airbox and retains scene depth", () => {
+    const scene = {
+      center: [0, 0, 0] as [number, number, number],
+      radius: 40e-6,
+      size: [40e-6, 40e-6, 56e-6] as [number, number, number],
+    };
+    const selectionBounds = {
+      center: [2e-6, -3e-6, 1e-6] as [number, number, number],
+      radius: 2e-6,
+      size: [3e-6, 2e-6, 1e-6] as [number, number, number],
+    };
+    const options = { aspect: 0.5, selectionBounds };
+    const fit = resolveViewport3DCameraFit(scene, options);
+    const objectOnly = resolveViewport3DCameraFit(selectionBounds, { aspect: 0.5 });
+    expect(fit.target).toEqual(selectionBounds.center);
+    expect(fit.position).toEqual(objectOnly.position);
+    expect(fit.far).toBeGreaterThan(objectOnly.far);
+    expect(fit).toMatchObject({ orthographicScale: 12.8e-6 });
+
+    const globalFit = resolveViewport3DCameraFit(scene, { aspect: 0.5 });
+    for (const invalid of [null, { ...selectionBounds, radius: 0 },
+      { ...selectionBounds, radius: Number.NaN }]) {
+      const fallback = { aspect: 0.5, selectionBounds: invalid };
+      expect(resolveViewport3DCameraFit(scene, fallback)).toEqual(globalFit);
+    }
+  });
+
+  it("clears the previous orthographic selection scale on a perspective scene fit", () => {
+    const scene = resolveViewport3DCameraFit(null);
+    const selection = resolveViewport3DCameraFit(null, {
+      selectionBounds: { center: [0, 0, 0], radius: 5e-8, size: [8e-8, 2e-8, 1e-8] },
+    });
+    const framed = { projection: "orthographic", ...viewport3DCameraFitChange(selection, true) };
+    expect(framed.orthographicScale).toBeGreaterThan(0);
+    const perspective = { ...framed, projection: "perspective" };
+    const restored = { ...perspective, ...viewport3DCameraFitChange(scene, true) };
+    expect(restored.projection).toBe("perspective");
+    expect(restored.orthographicScale).toBeNull();
+    expect(viewport3DCameraFitChange(scene, false)).not.toHaveProperty("orthographicScale");
   });
 
   it("fits nanoscale micromagnetic bounds without meter-scale clipping", () => {
