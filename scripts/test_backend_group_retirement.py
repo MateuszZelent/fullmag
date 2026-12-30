@@ -27,6 +27,38 @@ class GroupRetirementTests(unittest.TestCase):
         (group / 'payload').write_bytes(b'disposable build')
         return store, archive, group, key
 
+    def test_sealed_content_modified_after_publication_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, archive, group, key = self.fixture(Path(tmp))
+            payload = group / "payload"
+            original = payload.stat()
+            publish = retirement._publish
+            with payload.open("r+b", buffering=0) as writer:
+                payload.chmod(0o444)
+
+                def changed(*args):
+                    publish(*args)
+                    writer.write(b"X")
+                    os.utime(writer.fileno(), ns=(original.st_atime_ns, original.st_mtime_ns))
+
+                with patch.object(retirement, "_publish", changed), self.assertRaisesRegex(
+                        shared.StoreError, "changed before unlink"):
+                    retirement.retire(store, [key], "packages", archive)
+            self.assertEqual(payload.read_bytes(), b"Xisposable build")
+            self.assertTrue((group / retirement.MARKER).exists())
+
+    def test_candidate_rejection_before_any_intent_can_be_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, archive, group, key = self.fixture(Path(tmp))
+            pending = group / ".development/rotation.pending.json"
+            pending.write_bytes(b"pending")
+            with self.assertRaises(retirement.GroupPreflightRejected):
+                retirement.retire(store, [key], "packages", archive)
+            self.assertFalse(list(archive.iterdir()))
+            self.assertTrue((group / "payload").exists())
+            pending.unlink()
+            self.assertEqual(retirement.retire(store, [key], "packages", archive)["state"], "succeeded")
+
     def test_removes_only_selected_group_and_preserves_shared_hardlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

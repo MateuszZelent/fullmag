@@ -22,6 +22,10 @@ class GroupPreflightBusy(StoreBusy):
     """The shared GC lock was unavailable before touching any group."""
 
 
+class GroupPreflightRejected(StoreError):
+    """The inventory failed before this invocation published or removed anything."""
+
+
 def _mount(fd):
     # st_dev alone does not distinguish a bind mount of the same filesystem.
     with open('/proc/self/fdinfo/' + str(fd), encoding='ascii') as info:
@@ -87,6 +91,13 @@ def _stamp(info):
             info.st_ctime_ns if info.st_mode & 0o222 and info.st_nlink == 1 else None)
 
 
+def _file_digest(fd):
+    digest = hashlib.sha256()
+    while chunk := os.read(fd, 1024 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _inventory(group, mount):
     items = {}
     marker = None
@@ -110,16 +121,14 @@ def _inventory(group, mount):
                 if directory_entry:
                     scan(fd, relative + '/')
                     continue
-                digest = hashlib.sha256()
-                while chunk := os.read(fd, 1024 * 1024):
-                    digest.update(chunk)
+                digest = _file_digest(fd)
                 if relative == MARKER.as_posix():
                     os.lseek(fd, 0, os.SEEK_SET)
                     marker = _read(fd, 16384)
                 if _stamp(os.fstat(fd)) != _stamp(info):
                     raise StoreError('group file changed during inventory')
                 record.update(size=info.st_size, mtime_ns=info.st_mtime_ns,
-                              ctime_ns=_stamp(info)[-1], sha256=digest.hexdigest())
+                              ctime_ns=_stamp(info)[-1], sha256=digest)
     scan(group, '')
     return items, marker
 
@@ -204,6 +213,13 @@ def _remove(directory, prefix, entries, mount):
                     raise StoreError('file changed before unlink')
                 if relative == str(MARKER):
                     os.fsync(directory)
+                # An open writer can change a sealed inode and restore mtime.
+                # Keep the host lease and consumer fence, then compare bytes
+                # on the opened inode and recheck the directory entry.
+                if (_file_digest(fd) != record['sha256']
+                        or _stamp(os.fstat(fd)) != _stamp(info)
+                        or _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False)) != _stamp(info)):
+                    raise StoreError('file changed before unlink')
                 os.unlink(name, dir_fd=directory)
             else:
                 os.rmdir(name, dir_fd=directory)
@@ -249,7 +265,11 @@ def retire(root, unit_keys, volume_name, archive, *, plan_sha256=None):
                 fcntl.flock(group, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise StoreError('group retirement is already active') from error
-            intent, entries = _manifest(group, key, volume_name, mount, plan_sha256, prior)
+            try:
+                intent, entries = _manifest(group, key, volume_name, mount, plan_sha256, prior)
+            except StoreError as error:
+                # This catch must stay strictly before the publication loop.
+                raise GroupPreflightRejected(str(error)) from error
             pending.append((key, group, intent, entries, prior is None))
         for key, group, intent, entries, fresh in pending:
             if fresh:

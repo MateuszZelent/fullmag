@@ -38,6 +38,7 @@ class WorktreeFinishTests(unittest.TestCase):
             'from backend_shared_store import VALID\n'
             'SCHEMA = "fullmag.shared-group-retirement.v2"\n'
             'class GroupPreflightBusy(Exception): pass\n'
+            'class GroupPreflightRejected(Exception): pass\n'
             'def retire(root, keys, volume, archive, *, plan_sha256):\n'
             '    assert VALID and plan_sha256 == "9" * 64\n'
             '    (archive / "called").touch()\n'
@@ -51,12 +52,14 @@ class WorktreeFinishTests(unittest.TestCase):
         if fault == 'missing':
             (packaged / 'backend_group_retirement.py').unlink()
         operation["receipt"] = {"inputs": {"plan_sha256": "9" * 64}}
-        if fault in ('late', 'late-78', 'busy'):
+        if fault in ('late', 'late-78', 'busy', 'candidate'):
             for directory in (packaged, checkout):
                 with (directory / 'backend_group_retirement.py').open('a') as source:
                     error = 'SystemExit(78)' if fault == 'late-78' else 'PermissionError("inside retirement")'
                     if fault == "busy":
                         error = "GroupPreflightBusy()"
+                    if fault == "candidate":
+                        error = "GroupPreflightRejected()"
                     source.write('def retire(*args, **kwargs): raise ' + error + '\n')
 
         def launch(args, **kwargs):
@@ -113,6 +116,17 @@ class WorktreeFinishTests(unittest.TestCase):
                 self.assertEqual(isinstance(raised.exception, control.ControlOutcomeUnknown), late)
                 self.assertEqual(operation['daemon_pending'], late)
                 self.assertEqual((root / 'intents').exists(), late)
+
+    def test_candidate_refusal_ends_the_helper_without_unknown_outcome(self):
+        with tempfile.TemporaryDirectory() as folder:
+            operation = {"daemon_pending": True}
+            with self.assertRaisesRegex(control.BuildControlError, "preflight rejected"):
+                self._namespace_helper(Path(folder), operation, fault="candidate")
+            self.assertFalse(operation["daemon_pending"])
+            result = operation["receipt"]["group_preflight"]
+            self.assertEqual(result["reason"], "inventory-rejected")
+            self.assertEqual(result["plan_sha256"], "9" * 64)
+            self.assertEqual(list((Path(folder) / "intents").iterdir()), [])
 
     def test_guest_lock_refusal_is_a_structured_confirmed_preflight_result(self):
         with tempfile.TemporaryDirectory() as folder:
