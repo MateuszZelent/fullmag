@@ -297,6 +297,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--cycles", action="store_true")
     modes.add_argument("--contracts-only", action="store_true")
+    modes.add_argument("--fault-matrix", action="store_true")
     args = parser.parse_args()
     with engine_scope() as binding:
         verified_store(binding, args.store)
@@ -314,6 +315,11 @@ def main():
             admission.recheck(op)
             if args.cycles:
                 ok = fixture.cycles()
+            elif args.fault_matrix:
+                fixture.volume(fixture.base + "-pool")
+                rows = fixture.standalone(0, "fault-matrix", fixture.image)
+                fixture.report["T08"] = rows
+                ok = bool(rows) and all(0 < row["total"] == row["passed"] for row in rows.values())
             elif args.contracts_only:
                 ok = fixture.contracts()
             else:

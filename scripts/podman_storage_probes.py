@@ -479,6 +479,11 @@ CASES = {
 }
 
 
+def fault_matrix():
+    from podman_storage_faults import run_matrix
+    return run_matrix(PRIVATE)
+
+
 def contracts():
     (POOL / "qa-start").touch(exist_ok=False)
     reports = {}
@@ -512,7 +517,7 @@ def main():
                   "restore-control": lambda: control_readback(False), "project": project,
                   "image-reader": image_reader, "history": history, "paired": paired,
                   "cycle": cycle, "rotate": rotate, "lookup": lookup, "restore": restore, "pulse": pulse,
-                  "contracts": contracts, "timing": timing}
+                  "contracts": contracts, "timing": timing, "fault-matrix": fault_matrix}
         result = (publication(os.environ["PROBE_INDEX"], mode == "same")
                   if mode in {"same", "different"} else action[mode]())
         print(json.dumps(result, sort_keys=True))
