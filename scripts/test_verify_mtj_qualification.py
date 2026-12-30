@@ -109,6 +109,23 @@ def source_identity_for(receipt: dict) -> dict:
 
 
 class MtjQualificationVerifierTests(unittest.TestCase):
+    def test_selected_services_are_admitted_before_attempt_and_failed_runs_do_not_publish(self):
+        import run_mtj_qualification as runner
+        import docker_qualification as qa
+
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            source = {"source": {"git_dirty": False, "git_sha": "1" * 40}, "source_snapshot_id": "sha256:" + "a" * 64}
+            args = ["run_mtj", "--repo-root", str(ROOT), "--output-dir", str(output),
+                    "--backend-container", "wrong-backend", "--frontend-container", "wrong-frontend"]
+            with patch.object(runner.sys, "argv", args), patch.object(runner, "capture_source_identity", return_value=source), \
+                    patch.object(qa, "qualification", side_effect=qa.BuildControlError("foreign")), \
+                    patch.object(runner, "_probe_runtime_and_hardware", side_effect=AssertionError("not admitted")), \
+                    patch.object(runner, "publish_attempt", side_effect=AssertionError("publication attempted")):
+                with self.assertRaisesRegex(qa.BuildControlError, "foreign"):
+                    runner.main()
+            self.assertFalse(any(output.iterdir()))
+
     def test_default_verifier_checks_the_published_snapshot_without_writing_the_ledger(self):
         import capture_mtj_source_identity as identity
         with tempfile.TemporaryDirectory() as temp:

@@ -181,7 +181,7 @@ scripts/run_rkky_qualification.py scripts/verify_project_api_runtime.py scripts/
 scripts/verify_session_persistence.py scripts/verify_project_entrypoint_runtime.py
 scripts/verify_spin_transport_authoring_parameter_parity.py scripts/ci/run_fem_positive_mass_contract.py
 scripts/ci/run_quadratic_response.py scripts/run_mtj_qualification.py
-scripts/verify_mtj_authoring_parameter_parity.py scripts/fullmag_storage.py
+scripts/fullmag_storage.py
 scripts/docker_claimed_runtime_checks.py scripts/docker_authoring_contract_checks.py
 scripts/docker_qa_target.py
 scripts/export_fem_gpu_runtime.sh scripts/windows/run_fullmag_docker.ps1 scripts/make_storage_shell.sh
@@ -190,7 +190,7 @@ scripts/verify_project_active_run_runtime.py scripts/windows/run_fullmag.ps1
 scripts/windows/run_fullmag_wsl.ps1 scripts/windows/build_windows_msi.ps1
 """.split())
 _TARGET_NAMES = frozenset("""
-direct rkky spin-transport-parity fdm-m2-interface fdm-multilayer-demag-contract
+direct spin-transport-parity fdm-m2-interface fdm-multilayer-demag-contract
 fdm-physics-graph-runtime fdm-prescribed-sot fdm-relaxation-qualification-release
 fdm-relaxation-qualification-smoke fdm-slonczewski fdm-zhangli fem-m2-3d fem-mesh-abi
 fem-mesh-runner-abi fem-physics-graph-runtime fem-prescribed-sot-runner fem-solved-current-oersted
@@ -201,7 +201,6 @@ $TargetKey ${FULLMAG_MANAGED_FEM_BUILD_CACHE_KEY
 _TARGET_PATHS = frozenset({
     "/build/workspace/.fullmag-build/cargo-targets/direct",
     "/workspace/.fullmag-build/cargo-targets/direct",
-    "/workspace/.fullmag-build/cargo-targets/rkky",
     "/workspace/.fullmag-build/cargo-targets/$TargetKey",
     "/workspace/.fullmag-build/cargo-targets/$TargetKey/mesh-tests",
     "/tmp/fullmag-zfn2-build/cargo-targets/spin-transport-parity",
