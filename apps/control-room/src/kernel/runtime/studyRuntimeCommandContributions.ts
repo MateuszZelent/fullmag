@@ -2749,7 +2749,6 @@ function runtimeCommand(
     category: "Study",
     group: "study-runtime",
     scope: "runtime",
-    shortcut: id === "study.run" ? "F5" : undefined,
     isEnabled: (context) => runtimeCommandDisabledReason(context, kind) === null,
     disabledReason: (context) => runtimeCommandDisabledReason(context, kind),
     isActive: (context) => isRuntimeCommandActive(context, kind),

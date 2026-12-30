@@ -163,7 +163,10 @@ Adres opisuje miejsce w interfejsie. Przykładowe adresy lokalnej instancji
 Zmiany rozwinięcia, kanonizacja, zmiana nazwy i korekty celu używają
 `replaceState`. Parametry instancji API i diagnostyki pozostają w adresie.
 Jeśli niezapisany formularz blokuje Wstecz/Dalej, powrót do przyjętego
-indeksu historii zachowuje następne wpisy. Przy F5 działa ostrzeżenie przeglądarki.
+indeksu historii zachowuje następne wpisy. F5 odświeża stronę z ostrzeżeniem
+przeglądarki przy niezapisanej edycji. Polecenie `study.run` nie ma skrótu
+klawiszowego. Użytkownik uruchamia je przyciskiem **Compute** lub przez
+**Study → Compute Study**.
 
 Odtwarzanie czeka na potwierdzenie sesji i dostępność danych. Nowsze żądanie
 zastępuje wcześniejsze. Brak sesji prowadzi do Home. Po zniknięciu gałęzi

@@ -1054,7 +1054,7 @@ const studyTab: RibbonTabContent = {
         { id: "study.prepare-live", icon: icon(Layers3), label: "Prepare", iconColor: C.blue, tooltip: "Materialize the current Live scene preparation receipt without starting the solver" },
         { id: "study.build-and-run", icon: icon(Zap), label: "Build + Study", iconColor: C.green, tooltip: "Build the saved model's domain and start the whole Study after verifying its publication." },
         { id: "study.cancel-build-and-run", icon: icon(Square), label: "Cancel Build + Study", iconColor: C.red },
-        { id: "study.run",   icon: icon(Play,        { fill: "currentColor" }), label: "Compute", shortcut: "F5", accent: true, iconColor: C.green, tooltip: "Compute Study: run the study stages on the solver (same as Study > Compute Study, F5)" },
+        { id: "study.run",   icon: icon(Play,        { fill: "currentColor" }), label: "Compute", accent: true, iconColor: C.green, tooltip: "Compute Study: run the study stages on the solver (same as Study > Compute Study)" },
         { id: "study.pause", icon: icon(Pause,       { fill: "currentColor" }), label: "Pause",                  iconColor: C.yellow },
         { id: "study.resume",icon: icon(Play,        { fill: "currentColor" }), label: "Resume",                 iconColor: C.green },
         { id: "study.save-checkpoint", icon: icon(Save), label: "Save Checkpoint", iconColor: C.blue },
