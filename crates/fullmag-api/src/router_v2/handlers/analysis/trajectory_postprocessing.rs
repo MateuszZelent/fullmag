@@ -3344,30 +3344,25 @@ fn run_manifest_near_trajectory(path: &Path) -> Option<Value> {
     read_small_local_json(&path.parent()?.join("fullmag-run.json"))
 }
 
-fn zarr_fem_magnetization(path: &Path, primary: &ZarrArrayMeta, index: &ZarrStoreIndex) -> bool {
+fn zarr_fem_magnetization(
+    path: &Path,
+    source: &mut ZarrSource,
+    primary: &ZarrArrayMeta,
+    index: &ZarrStoreIndex,
+) -> bool {
     let compatible = matches!(primary.shape.as_slice(), [_, width] if *width > 0 && width % 3 == 0)
         || matches!(primary.shape.as_slice(), [_, _, 3]);
     if !compatible || !matches!(primary.name.rsplit('/').next(), Some("m" | "m_t" | "magnetization")) {
         return false;
     }
-    // Check explicit target_domains.json discretization before legacy heuristics.
-    if path.is_dir() {
-        let mut domain_candidates = Vec::new();
-        if let Some((stage, _)) = stage_field_path(primary) {
-            domain_candidates.push(path.join(stage).join("target_domains.json"));
+    // Layout and target membership must refer to the same versioned document.
+    if let Some(domains) = target_scope::read_zarr_target_domains(source, primary) {
+        let disc = &domains.doc.discretization;
+        if disc.eq_ignore_ascii_case("fem") {
+            return true;
         }
-        domain_candidates.push(path.join("target_domains.json"));
-        for cand in domain_candidates {
-            if let Some(doc) = read_small_local_json(&cand) {
-                if let Some(disc) = doc.get("discretization").and_then(Value::as_str) {
-                    if disc.eq_ignore_ascii_case("fem") {
-                        return true;
-                    }
-                    if disc.to_ascii_lowercase().starts_with("fdm") {
-                        return false;
-                    }
-                }
-            }
+        if disc.to_ascii_lowercase().starts_with("fdm") {
+            return false;
         }
     }
     let provenance = lookup_attr_value(primary, index, &["provenance"]);
@@ -3474,7 +3469,7 @@ fn resolve_zarr_spatial_layout(
     index: &ZarrStoreIndex,
     primary: &ZarrArrayMeta,
 ) -> Result<ResolvedZarrLayout, ApiError> {
-    if zarr_fem_magnetization(path, primary, index) {
+    if zarr_fem_magnetization(path, source, primary, index) {
         let legacy_component_major = stage_field_path(primary).is_some()
             && matches!(primary.shape.as_slice(), [_, _]);
         let component_major = lookup_attr_value(primary, index, &["storage_layout"])
@@ -3582,7 +3577,7 @@ fn read_fem_mode_support(
     };
     let index = index_zarr_store(&mut source, format)?;
     let primary = select_primary_array(&index, array_name)?;
-    if !zarr_fem_magnetization(path, primary, &index) {
+    if !zarr_fem_magnetization(path, &mut source, primary, &index) {
         return Err(ApiError::bad_request("FEM mode requires a nodal magnetization trajectory"));
     }
     let mut expected = lookup_attr_value(primary, &index, &["topology_fingerprint"])
@@ -10017,6 +10012,74 @@ mod tests {
                 matches!(transform, Err(error) if error.message.contains("FEM mesh-aware analysis"))
             );
         }
+    }
+
+    #[test]
+    fn stage_domain_metadata_shadows_root_even_when_unreadable_or_unsupported() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let stage = root.join("stages/relax");
+        fs::create_dir_all(&stage).unwrap();
+        let primary = parse_zarr_v2_array(
+            "stages/relax/fields/m",
+            &json!({"shape": [4, 12], "chunks": [4, 12], "dtype": "<f4"}),
+            Map::from_iter([("backend".to_string(), json!("fdm"))]),
+        ).unwrap();
+        let index = ZarrStoreIndex {
+            format: TrajectoryFormat::ZarrV2,
+            root_attrs: Map::new(),
+            group_attrs: BTreeMap::new(),
+            arrays: vec![primary.clone()],
+        };
+        let mut source = ZarrSource::open_dir(root);
+        let canonical = json!({
+            "schema_version": "fullmag.zarr_target_domains.v1",
+            "discretization": "fem",
+        });
+        fs::write(root.join("target_domains.json"), canonical.to_string()).unwrap();
+        let read = |source: &mut ZarrSource| target_scope::read_zarr_target_domains(source, &primary);
+        assert_eq!(read(&mut source).unwrap().base_prefix, "");
+        assert!(zarr_fem_magnetization(root, &mut source, &primary, &index));
+
+        let local = stage.join("target_domains.json");
+        fs::create_dir(&local).unwrap();
+        assert!(read(&mut source).is_none());
+        assert!(!zarr_fem_magnetization(root, &mut source, &primary, &index));
+        fs::remove_dir(&local).unwrap();
+        for contents in [
+            "{".to_string(),
+            json!({"schema_version": "fullmag.target_domains.v1", "discretization": "fem"}).to_string(),
+            json!({"schema_version": "fullmag.zarr_target_domains.v1"}).to_string(),
+        ] {
+            fs::write(&local, contents).unwrap();
+            assert!(read(&mut source).is_none());
+            assert!(!zarr_fem_magnetization(root, &mut source, &primary, &index));
+        }
+        // A prefixed ZIP must resolve the same stage as an unpacked store.
+        let zip_path = root.join("run.zarr.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        let opts = SimpleFileOptions::default();
+        for (name, contents) in [
+            ("run.zarr/.zgroup", json!({"zarr_format": 2})),
+            ("run.zarr/target_domains.json", canonical.clone()),
+            ("run.zarr/stages/relax/target_domains.json", json!({
+                "schema_version": "fullmag.target_domains.v1",
+                "discretization": "fem",
+            })),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(contents.to_string().as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut zip = ZarrSource::open_zip(&zip_path).unwrap();
+        assert!(read(&mut zip).is_none());
+        assert!(!zarr_fem_magnetization(&zip_path, &mut zip, &primary, &index));
+
+        let mut current = canonical;
+        current["discretization"] = json!("fdm");
+        fs::write(&local, current.to_string()).unwrap();
+        assert_eq!(read(&mut source).unwrap().base_prefix, "stages/relax");
+        assert!(!zarr_fem_magnetization(root, &mut source, &primary, &index));
     }
 
     #[test]
