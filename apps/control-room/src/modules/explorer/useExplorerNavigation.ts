@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 
 import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
 import { workspaceNavigation, type ExplorerRestore } from "@/kernel/layout/workspaceNavigation";
@@ -8,6 +8,7 @@ import { sessionRequestScopeKey, type SessionResourceIdentity } from "@/kernel/r
 import type { ResourceStatus } from "@/kernel/resources/resourceTypes";
 import type { KernelApi } from "@/kernel/types";
 
+import { readExplorerLayout, saveExplorerLayout } from "./explorerLayout";
 import { findExplorerNodePath, publishExplorerNodePath } from "./explorerNodePath";
 import { selectionFromExplorerNode } from "./explorerSelection";
 import { expandExplorerNodes, explorerStore, revealExplorerNode, setExplorerActiveTab } from "./explorerStore";
@@ -55,6 +56,33 @@ export function useExplorerNavigation(
   // Never publish that intermediate tree as a change of the visible left panel.
   const treeTab = request?.nodeId ? tab(request.tree) : left;
 
+  // Hydrate the tree before the passive URL effects expand the selected path.
+  // Limit collapse preservation to the matching initial request. Back/Forward
+  // and later links must still reveal their targets.
+  const layoutScope = confirmed ? scopeKey : null;
+  const layoutRequest = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    layoutRequest.current = null;
+    if (!layoutScope) return;
+    const key = `fullmag.explorer.layout.v1:${layoutScope}`;
+    const saved = readExplorerLayout(key);
+    explorerStore.restoreLayout(layoutScope, saved);
+    const initial = nav.getSnapshot().restore;
+    if (saved && initial && initial.nodeId === saved.nodeId && initial.left === saved.activeTab) {
+      layoutRequest.current = initial.id;
+    }
+
+    const save = () => {
+      if (nav.getSnapshot().restore) return;
+      saveExplorerLayout(key, explorerStore.getSnapshot(), kernel.selection.get().nodeId);
+    };
+    window.addEventListener("pagehide", save);
+    return () => {
+      window.removeEventListener("pagehide", save);
+      save();
+    };
+  }, [kernel, layoutScope, nav]);
+
   useEffect(() => {
     if (!request || nav.getSnapshot().restore?.id !== request.id) return;
     if (explorerStore.getSnapshot().activeTab !== left) setExplorerActiveTab(left);
@@ -64,7 +92,7 @@ export function useExplorerNavigation(
   }, [left, nav, request]);
 
   return {
-    activeTab, confirmed, kernel, left, nav, request, scopeKey, treeTab,
+    activeTab, confirmed, kernel, layoutRequest, left, nav, request, scopeKey, treeTab,
     pending: live && target !== null,
   };
 }
@@ -111,7 +139,7 @@ function resolveTarget(
 interface ExplorerSelectionState {
   baseNodes: readonly ExplorerNode[];
   loading: boolean;
-  onSelectionRestored?: (nodeId: string | null) => void;
+  onSelectionRestored?: (nodeId: string | null, restoredPath: string[] | null) => void;
   sceneRevision: string | null;
   selectedNodeId: string | null;
   resultsRunId?: string | null;
@@ -125,7 +153,7 @@ export function useExplorerSelectionNavigation(
     resultsRunId = null, resultContextRunId = null,
   }: ExplorerSelectionState,
 ) {
-  const { activeTab, confirmed, kernel, left, nav, request, scopeKey, treeTab } = route;
+  const { activeTab, confirmed, kernel, layoutRequest, left, nav, request, scopeKey, treeTab } = route;
   const pinned = useRef<{ key: string; revision: string | null } | null>(null);
   const applying = useRef(false);
 
@@ -167,18 +195,22 @@ export function useExplorerSelectionNavigation(
       return;
     }
     if (target) {
-      if (treeTab === left) revealExplorerNode(treeTab, target.nodeId, target.ancestors);
-      else expandExplorerNodes(treeTab, target.ancestors);
+      const keepCollapsed = layoutRequest.current === request.id && nodeId === request.nodeId;
+      if (treeTab === left) {
+        revealExplorerNode(treeTab, target.nodeId, keepCollapsed ? [] : target.ancestors);
+      } else {
+        expandExplorerNodes(treeTab, target.ancestors);
+      }
     }
     publishExplorerNodePath(baseNodes, nodeId);
-    onSelectionRestored?.(nodeId);
+    onSelectionRestored?.(nodeId, target && treeTab === left ? [...target.ancestors, target.nodeId] : null);
     const revision = needsSceneRevision(nodeId) ? sceneRevision : null;
     pinned.current = { key: JSON.stringify([scopeKey, nodeId]), revision };
     const tree = target ? treeTab : "model";
     const run = tree === "results" || left === "results" ? resultContextRunId : null;
     nav.finishExplorer(request.id, { left, tree, revision, ...(run ? { run } : {}) });
   }, [
-    activeTab, baseNodes, confirmed, kernel, left, loading, nav, onSelectionRestored,
+    activeTab, baseNodes, confirmed, kernel, layoutRequest, left, loading, nav, onSelectionRestored,
     request, resultContextRunId, resultsRunId, sceneRevision, scopeKey, selectedNodeId, treeTab,
   ]);
 }
