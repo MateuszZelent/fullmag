@@ -41,7 +41,7 @@ Tego silnika nie uruchamiano na hoście użytkownika.
 | P0.0 | Domyślny podgląd GC i trim. Blokady szerokiego prune, usuwania control i starych zadań TestLaba. | T07, T11 i T16 z rzeczywistymi konsumentami. |
 | P0.1 | `docker_engine_inventory.py`, weryfikacja podkatalogów, CDI, cgroups i wznowienie obserwacji bez ponawiania buildu. | Pozostałe przypadki odzyskiwania i niezależna kwalifikacja na Docker Engine. |
 | P0.2 | `docker_storage_inventory.py` i `backend_storage_inventory.py`. Przebiegi po deskryptorach, rozdzielenie kosztu wyłącznego, współdzielonego i nieznanego, stan workera. | Brak czytnika zostawia `unknown`. Osobny pomiar obrazów i SizeRw nie ustala łącznej alokacji. Brak pomiaru buildera i dysku nadrzędnego. |
-| P0.3 | `docker_group_close.py` wymaga potwierdzenia bezczynności i zakończenia, sprawdza dokładne ID usług, sieć oraz stan grupy. | Pełne zamknięcie po integracji. Brak automatycznej likwidacji niezakwalifikowanych rekordów przez GC. |
+| P0.3 | `docker_group_close.py` wymaga potwierdzenia bezczynności i zakończenia, sprawdza dokładne ID usług, sieć oraz stan grupy. Start na Podmanie weryfikuje generację pod blokadą wspólną z zamknięciem. Kontrola obrazu poprzedza zapis planu. | Pełne zamknięcie po integracji. Brak automatycznej likwidacji niezakwalifikowanych rekordów przez GC. |
 | P0.4 | Rejestr generacji i właścicieli, dziennik v2 na poziomie pliku, rozpoznanie historycznych namespace i przypadków zajętej blokady. | Dawne grupy bez pełnych dowodów pozostają zablokowane. Odtworzenie po awarii każdego kroku wymaga T08. |
 | P0.5 | Osobne porównanie chronionych rekordów control i ledger przed i po wycofaniu cache. | Brak zweryfikowanego eksportu i odtworzenia całego control. Jego usunięcie pozostaje zablokowane. |
 | P1.1 | Inwentaryzacja ELF, SHA i bloków, eksperymenty na odrębnej kopii pod blokadą w przypiętym backendzie. | Porównanie wariantu linkera, wydzielonych symboli, narzędzi i diagnostyki we wszystkich rolach. |
@@ -50,10 +50,10 @@ Tego silnika nie uruchamiano na hoście użytkownika.
 | P2.2 | Przy wycofaniu nowy czytnik może zatrzymać zapieczętowany katalog producenta przez rename, gdy wszystkie pliki mają inne dowiązania. Limit 16 wpisów i 64 GiB logicznych w `maintenance-v1/references`. | Nie odzyskuje automatycznie pozbawionych manifestu historycznych wersji. Do potwierdzenia T06 i T12. |
 | P2.3 | Porównanie pochodzenia v2 w trybie obserwacji. `authorizes_reuse=false`. | Przy zmianie commita, profilu lub obrazu pozostaje rygorystyczna decyzja v1. |
 | P2.4 | Odczyt zapieczętowanych plików przez stały deskryptor i kontrola bibliotek FEM w Rust. | Potrzebne pomiary w trakcie pracy solvera i GC. |
-| P3.1–P3.2 | Trwałe ponowienia przy zajętej blokadzie, kod 75, kontrola stanu zagnieżdżonego, wybór maksymalnie dwóch wpisów do wycofania w przebiegu, ponowne porównanie metadanych. | T01 potwierdził automatyczne próby w podglądzie wspólnego GC. Brak próby odpinania na silniku i pomiaru opóźnień pod obciążeniem. Koszt spisu metadanych zależy od liczby wpisów. |
-| P3.3–P3.4 | Dziennik rezerwacji i rozliczenia w `docker_disk_budget.py`, pomiar wolnych bloków i inode w widoku czytnika. W próbie trzech procesów na 100 GiB z rezerwą 32 GiB przyznano dwa razy 30 GiB. Trzeciej próbie brakowało 22 GiB. Zwykłe zatrzymanie bezczynnej grupy ma odrębny próg i dwukrotną kontrolę wolnych inode. | Brak pełnego pokrycia starych klientów, obrazów i VM. W DEV obowiązuje obserwacja, `authorizes_writes=false`. Nie działa jeszcze globalna kolejka wymuszająca rezerwacje. |
+| P3.1–P3.2 | Ponowienia przy zajętej blokadzie, kod 75, weryfikacja metadanych i trwały spis plików odpinanych do stagingu. Wznowienie po przerwaniu po pierwszym unlink. | Nieprzypisany staging blokuje GC. Potrzebny pomiar pod pełnym obciążeniem. |
+| P3.3–P3.4 | Globalne przydziały dla współpracujących launcherów rootless Podmana. Weryfikacja w dwóch magazynach i przy rzeczywistym zaniku procesu. | Stare klienty pozostają poza protokołem. Brak twardych limitów dla procesów zewnętrznych. |
 | P3.5 | Usunięcie niezależnych ścieżek GC w TestLabie, spis tagów, bramka dla wtórnego aliasu obrazu. Sprawdzenie pojemności Podmana przed zajęciem slotu i dołączeniem frontendu. | Bez odrębnego dowodu buildera automatyczne przycinanie pozostaje wyłączone. |
-| P4.1–P4.2 | Rejestr zapisujących control, odrębny target QA, protokół potwierdzenia wyjścia gościa, kontrole Cargo oraz MTJ i RKKY. | Do uzupełnienia pokrycie wszystkich zapisujących i limity każdego rodzaju testów. |
+| P4.1–P4.2 | Rejestr zapisujących control, odrębny target QA, pomiar jego unikalnych bloków i progu przeglądu 32 GiB, protokół potwierdzenia wyjścia gościa, kontrole Cargo oraz MTJ i RKKY. | Potwierdzenia agentów i selektywne odzyskanie prywatnego targetu QA. Nie usuwać nieprzypisanych danych. |
 | P4.3–P4.4 | Klucz instalacji pnpm, limity prób i logów, zachowanie oraz kontrola materiałów BORIS, GSG, MTJ, eksportów i testów przeglądarki. | T13 z realnym projektem i świadome wycofanie historycznych pozostałości. |
 
 Zasady i kolejność wdrażania opisują propozycje
@@ -387,31 +387,175 @@ pozostaje stałe, liczba obcych dowiązań jest znana i chroniony plik zachowuje
 inode oraz bajty. Zostają celowo liczone osobno puste inode blokad v1 i
 dzienniki wycofywania w archiwum. Próba nie obejmuje tworzenia 50 grup Compose.
 
+### Przydziały na Podmanie i obserwacja
+
+Dla procesów używających tej wersji launchera obowiązuje wspólny budżet.
+Właścicielem jest użytkownik rootless Podmana. Główny endpoint z konfiguracji
+projektu przechowuje dziennik w `fullmag-shared-disk-budget-v1-*`. Klucz
+identyfikuje użytkownika i system plików. Dwa różne graph root na tym samym
+urządzeniu obciążają ten sam budżet. Pole `authorizes_writes=false` w wyniku
+spisu nadal dotyczy samego odczytu. Zgody na konkretną operację udziela
+[koordynator](../../scripts/podman_admission.py).
+
+| Operacja | Rezerwacja przyrostu |
+|---|---:|
+| Pobranie przypiętego obrazu bazowego na zimno | 24 GiB |
+| Budowa brakującego obrazu | 80 GiB |
+| Przygotowanie backendu DEV z możliwością kompilacji | 56 GiB |
+| Testy kodu i kwalifikacja magazynu | 32 GiB |
+| Testy przeglądarkowe lub pomiar prywatnej kopii pakietu | 16 GiB |
+| Odtworzenie frontendu | 12 GiB |
+| Operacja metadanych | 1 GiB |
+
+Budżet chroni 32 GiB wolnego miejsca, z odrębną rezerwą odzyskiwania
+2 GiB. Uwzględnia pojemność dysku nadrzędnego WSL, wolne inode i niespłacone
+zobowiązania. Próby bez udowodnionej atrybucji zachowują pełną rezerwację.
+Klient nie zalicza przewidywanego odzysku jako wolnego miejsca.
+Przy dwóch seriach QA i trwającym buildzie zaobserwowano trzy przydziały
+łącznie 154 618 822 656 B. Po testach pozostał jeden przydział obrazu
+85 899 345 920 B. Obowiązuje kolejka FIFO. Blokada dziennika obejmuje
+decyzję, a blokada rejestru startu i zamknięcia dotyczy tylko danego worktree.
+
+Oszacowania określają dopuszczenie operacji. Nie narzucają limitu zapisów
+procesom z innych wersji repozytorium i obcym kontenerom. Brak przypisanego
+przyrostu oznacza możliwe nadmiarowe rezerwacje dla odtworzeń. Jednoczesne
+puste starty mogą zająć po 56 GiB, mimo że tylko jeden backend publikuje.
+Przy niepotwierdzonym zakończeniu producenta obowiązuje blokada. Wyjście
+klienta z błędem nie zwraca przydziału buildu. Po utracie klienta pobierania
+pierwsza rewizja dowodzi braku wysyłki, a druga wymaga zainstalowanego obrazu
+z przypiętym digestem. Dla wcześniejszych pobrań bez nowego powiązania
+wymagany jest odrębny przegląd. Zapis po odzyskaniu wymaga zgodności silnika,
+grupy i wpisu. Utrata sygnału wystarcza do wycofania jedynie oczekującego
+biletu z potwierdzonym zwolnieniem jego blokady.
+
+**Obserwacja przez 14 dni rozpoczęta 30 grudnia 2026 o 19.09.46 UTC.**
+Główny magazyn ma identyfikator `f88c4556dde8efd5846c0edfdb34cf6f1930b1460c833a5afb2cd4cb83420c97`.
+Dzień 0 dał następujący wynik.
+
+| Wielkość | Odczyt |
+|---|---:|
+| Logiczne bajty pakietów | 161 270 656 557 B |
+| Unikalne bloki plików pakietów | 115 938 947 072 B |
+| Katalogi | 1 159 168 B |
+| Grupy z nieustalonym właścicielem lub stanem | 2 z 9 |
+| Wolne miejsce przed odczytem, graph root | 755 696 345 088 B |
+| Wolne miejsce na dysku nadrzędnym WSL | 1 504 374 591 488 B |
+
+Skan bloków był stabilny. Próbka jest **częściowa** z powodu dwóch
+nierozstrzygniętych grup. Seria z takim dniem nie otrzyma automatycznie
+wyniku pełnego po 14 dniach. Różnica między sumą po ścieżkach i unikalnymi
+blokami nie jest rozmiarem do usunięcia. To inny magazyn niż wskazany
+historyczny wolumen 534,18 GB.
+
+Przypięty [czytnik](../../scripts/podman_storage_watch.py) w wersji
+`2541a290214cbefeeef23d3003f544ef63f407f7` działa poza worktree,
+z wybranego wolumenu `fullmag-shared-disk-watch-v1-*`. Użytkownik ma włączony
+timer `fullmag-storage-watch-0f0f0660.timer` z 14 datami od 31 grudnia do
+13 stycznia 2027, codziennie o 19.11.46 UTC. Ostatni pomiar jest planowany na
+**13 stycznia o 20.11.46 CET**. Gdy WSL jest wyłączony, timer trwały może
+nadrobić jedno wywołanie. Nie odtwarza brakujących pomiarów. Dni po oknie
+nie zastępują dnia 14. Timer nie inicjuje czyszczenia ani wznowienia symulacji.
+
+```sh
+systemctl --user list-timers --all fullmag-storage-watch-0f0f0660.timer
+python3 -B scripts/podman_storage_watch.py status \
+  --store f88c4556dde8efd5846c0edfdb34cf6f1930b1460c833a5afb2cd4cb83420c97 \
+  --run storage-p0-p4-20261230
+```
+
+### Odizolowana kwalifikacja magazynu
+
+[Launcher prób](../../scripts/qualify_podman_storage.py) wymaga przypiętego,
+odrębnego gniazda oraz osobnych katalogów danych silnika. Test wykorzystywał
+rootless Podman 6.1.3, graph root i wolumeny oddzielone od magazynu głównego.
+Oba magazyny leżą na tym samym ext4. Przepełnienie i brak inode odtworzono
+na modelu pojemności. Test nie zapełnia rzeczywistego dysku. Wszystkie
+syntetyczne kontenery i wolumeny miały identyfikator próby. Przed ich
+wycofaniem sprawdzano dokładne ID, etykiety, mounty i konsumentów.
+
+| Dane wejściowe | Identyfikator |
+|---|---|
+| Magazyn prób | `b584527496b0a993857c65ec183ac67d0039e6279b37f8dc852433219c24ee81` |
+| Obraz bieżący próby | `sha256:ee72aed386e2f2f7a29c36f40305f20e0c40bff3fa12f4745561b83f3ed4ed7b` |
+| Obraz poprzedni | `sha256:9890a96e48f0e9c2d4453b5c4c23eb2689df96bc2b11de6a9a13ec5303f4d892` |
+| Seria T02–T16 z rozszerzonym pomiarem | `225b0fa3e08345d8` |
+| Kod sond tej serii po zapisie do Git | `ce2913908b7399b3634a53be5c68d17f8c80e448` |
+| Drzewo Git | `f703e6372cab9f9b0446a592e03d7c589e3cacf0` |
+| Seria 50 cykli po poprawce GC | `8cfc21bcd46e4c7c` |
+
+W obu seriach przeszło po 190 testów kontraktowych bez pominięć.
+[Próby w kontenerze](../../scripts/podman_storage_probes.py) korzystają
+z modułów z podmontowanego checkoutu tylko do odczytu. W T12 ładowany jest
+dodatkowo kod z każdego obrazu. Testy nie kompilują aplikacji w pomocniczych
+kontenerach. Kontrolowane ładunki pozwalają przerwać konkretny krok publikacji.
+Nie obejmują całego stosu usług i nauki.
+
+| Cykl | Unikalne bloki chronionego pakietu | Nierozpoznane dane pakietów | Archiwum potwierdzeń | Inode plików i blokad |
+|---:|---:|---:|---:|---:|
+| 1 | 16 384 B | 0 B | 4 096 B | 4 |
+| 10 | 16 384 B | 0 B | 40 960 B | 4 |
+| 25 | 16 384 B | 0 B | 102 400 B | 14 |
+| 50 | 16 384 B | 0 B | 204 800 B | 39 |
+
+Wywołano 50 osobnych grup Compose z testowymi repozytoriami i worktree Git.
+Zakres obejmował 15 odtworzeń, 15 nowych kluczy, 10 prób z danymi QA,
+5 przerwanych i 5 mieszanych. Powtórne GC bez nowych danych nie zwolniło
+dodatkowych wpisów. Zapis 4 KiB dowodu na cykl i pliki blokad pozostają
+oddzielnym kosztem. Po wycofaniu testowej puli nie ma ciągłości tych
+archiwów między seriami. To ogranicza wnioski o długookresowym koszcie dowodów.
+
+**Pomiar czasu weryfikacji pakietu.** Kolejność wariantów A i B zmieniała
+się co parę. W każdej próbie było 30 odczytów i taka sama przerwa 6 ms między
+seriami pięciu żądań. Czas przerwy nie wchodził do pomiaru pojedynczego
+wywołania. Skaner próbował co 10 ms, znacznie częściej niż zwykłe ponowienia
+kontrolera. Wyniki zawierają również słabszy wariant uruchomiony w wątku.
+
+| Próba | Wariant | Pary | Mediana ilorazów czasu B/A | Przedział 95% | Skany zakończone / odroczone | Pary ze skanem wewnątrz pomiaru |
+|---|---|---:|---:|---:|---:|---:|
+| `a88c33ea2d574174` | Wątek w tym samym procesie | 30 | 1,0957 | 1,0437–1,1327 | 44 / 334 | 21 |
+| `ad70af85771f40c1` | Osobny proces, nice 19 | 30 | 1,0152 | 0,9616–1,0543 | 46 / 276 | 28 |
+| `225b0fa3e08345d8` | Osobny proces, nice 19 | 120 | 1,0068 | 0,9676–1,0365 | 239 / 978 | 109 |
+
+W rozszerzonej próbie mediany czasów wyniosły 2,489 ms i 2,437 ms.
+Wskaźnik liczono z ilorazu median w każdej parze. Przedział pochodzi
+z 20 000 losowań par ze zwracaniem. Wariant z osobnym procesem używa
+priorytetu workera DEV. Wynik nie wyznacza p95 API, czasu HMR ani szybkości Solve.
+
+Odtworzenie wymaga już przygotowanego, odrębnego magazynu z dwoma obrazami.
+Zmienne wskazują sprawdzone gniazdo, identyfikator magazynu i lokalne ID obrazów.
+
+```sh
+export FULLMAG_CONTAINER_ENGINE=podman FULLMAG_PODMAN_SOCKET="$QA_SOCKET"
+python3 -B scripts/qualify_podman_storage.py --store "$QA_STORE" --image "$CURRENT" --old-image "$PREVIOUS"
+python3 -B scripts/qualify_podman_storage.py --store "$QA_STORE" --image "$CURRENT" --old-image "$PREVIOUS" --cycles
+```
+
 ### Macierz T01–T16
 
 Status dotyczy pełnego kryterium z [rozdziału 10](fullmag-masterplan-storage-p0-p4.md#testy).
-Dowody częściowe pochodzą z Podmana i opisanych testów kodu. Każdy punkt
-osobnej macierzy Docker Engine ma stan `NOT VERIFIED`. Nie przypisano
-niezależnego recenzenta ani potwierdzenia po 14 dniach.
+Środowiskiem odbioru jest Podman. Niezależny przegląd kodu do
+`c584b22558621f9a34a2bce57f49e8c5df9a187d` wykazał problemy z odzyskiwaniem,
+wyścigiem zamknięcia i wiarygodnością pomiarów. Poprawki mają testy regresji.
+Ostatnie zmiany i wyniki runtime oczekują na ponowną recenzję.
 
-| Próba | Stan pełnej próby na Podmanie | Co sprawdzono i czego brakuje |
+| Próba | Stan pełnej próby na Podmanie | Dowód i ograniczenie |
 |---|---|---|
-| T01 | PASS | [Próba C](#t01-na-podmanie-po-naprawie-inicjalizacji). Jeden build, 10 trafień, te same kontenery i saldo bloków pakietów 0 B. Podgląd wspólnego GC. |
-| T02 | NOT VERIFIED | Trzy procesy i jeden producent w teście magazynu. Brak trzech pustych grup Compose. |
-| T03 | NOT VERIFIED | Niezależne blokady różnych kluczy w teście lokalnym. Brak porównania osi czasu trzech buildów. |
-| T04 | NOT VERIFIED | Porównanie wejść w tle w B, bez pełnej macierzy zmian checkoutu. |
-| T05 | NOT VERIFIED | Dwie wersje na grupie, przerwane generacje testowane na plikach. Brak serii A–E na silniku. |
-| T06 | NOT VERIFIED | Dokładne odtworzenie i ponowne użycie inode w teście magazynu. Brak odtworzenia na odrębnym worktree. |
-| T07 | NOT VERIFIED | Spisy i zatrzymanie A oraz negatywne testy podmiany silnika. Brak całej macierzy obcych konsumentów. |
-| T08 | NOT VERIFIED | Realne rozłączenie klienta B i powrót obserwatora. Testy usterek manifestu na plikach. Brak pełnego zestawu przerwań. |
-| T09 | NOT VERIFIED | Konkurencja procesów i błędy pojemności w testach. Kolejka przydziałów nie steruje jeszcze wszystkimi zapisami. |
-| T10 | NOT VERIFIED | Własny backend i inne działające grupy podczas spisów. Bez ingerencji w obce Solve i bez kwalifikacji równoległego obciążenia. |
-| T11 | NOT VERIFIED | Testy braku control i historycznych rekordów. Nie wycofano niepotwierdzonego historycznego namespace. |
-| T12 | NOT VERIFIED | Różne obrazy działały obok siebie. Nie wykonano migracji wstecz istniejącego użytkownika. |
-| T13 | NOT VERIFIED | Kontrola dowodów i ścieżek. Brak niezależnego wznowienia projektu po pełnym zamknięciu. |
-| T14 | NOT VERIFIED | 50 cykli na plikach. Brak salda 50 pełnych środowisk, obrazów i dysku nadrzędnego. |
-| T15 | NOT VERIFIED | Ręczna próba B i automatyczny podgląd C przy aktywnym API. Brak sparowanych pomiarów HMR i solverów. |
-| T16 | NOT VERIFIED | Testy tagów i spis na żywo. Nie usuwano współdzielonych obrazów. |
+| T01 | PASS | [Próba C](#t01-na-podmanie-po-naprawie-inicjalizacji) przed wdrożeniem rezerwacji. Jedna publikacja, 10 trafień, bez zmiany ID i wzrostu bloków. |
+| T02 | NOT VERIFIED | Trzy grupy na portach 43133, 37709 i 42901. Jeden producent testowego pakietu, dwa odtworzenia przez dowiązania, trzy cele prywatne. Brak trzech pełnych startów usług DEV. |
+| T03 | NOT VERIFIED | Trzy niezależne publikacje nałożyły się przez 446,2 ms. Mierzono operacje magazynu bez kompilatorów. |
+| T04 | NOT VERIFIED | 12 testów tożsamości wejść w kontenerze. Brakuje całej serii edycji z weryfikacją wersji działającej aplikacji. |
+| T05 | PASS | Na testowych generacjach A–E po przerwaniu procesu pozostały D i rollback C. A i B wycofano. |
+| T06 | PASS | Inna grupa odtworzyła pakiet z referencji po wycofaniu wpisu. Identyczny inode 1983605 jak w rollbacku. |
+| T07 | NOT VERIFIED | Dwa żywe i jeden zatrzymany kontener w spisie. Podmiana endpointu i pozostałe role na atrapach. |
+| T08 | NOT VERIFIED | 56 testów, w tym odtworzenie po rename oraz pierwszym unlink. Część awarii odtworzona na plikach. Brak przerwań na każdej granicy rzeczywistego zamknięcia. |
+| T09 | NOT VERIFIED | 39 testów, FIFO, zanik klienta, zmiana rewizji, brak wolnego miejsca i inode. Rzeczywiste przydziały na obu magazynach. Brak kontroli procesów spoza protokołu. |
+| T10 | NOT VERIFIED | GC wycofał dwa wpisy podczas QA. ID i czas startu sąsiada były identyczne przed i po. Brakuje pełnej równoległej sesji Solve. |
+| T11 | NOT VERIFIED | Operacja na katalogu utraconego worktree zwróciła `namespace-present`, obca historia `unresolved-history`. Trzy testy odmowy pustego sukcesu. Nie modyfikowano historii hosta. |
+| T12 | NOT VERIFIED | Oba obrazy odtworzyły te same bajty przez własne czytniki. Nie wykonano migracji wstecz istniejącego użytkownika. |
+| T13 | NOT VERIFIED | Oddzielny odczyt syntetycznego Zarr i skalarów projektu, zgodne SHA przez 50 cykli. Brakuje wznowienia rzeczywistej sesji i metryk siatki FEM. |
+| T14 | NOT VERIFIED | Bilans pakietów potwierdzony po każdym z 50 cykli. Brakuje pełnych środowisk z obrazami, kompilacjami i budżetem archiwów. |
+| T15 | NOT VERIFIED | Pomiar 120 par dla weryfikacji plików. Brak pełnego zestawu czterech solverów, API i HMR. |
+| T16 | PASS | Dwukrotne dodanie i wycofanie wyłącznie własnego testowego tagu przy trzech użytkownikach obrazu. Zachowane oryginalne tagi, ID i odpowiedzi usług. |
 
 ## Jak powtórzyć odczyt
 
@@ -518,3 +662,21 @@ Status całego etapu wynika z powyższej macierzy.
 | `9c86b5ee0640cc061d7d562f0a3dd8999ca738e1` | [`51f997a14486`](https://github.com/MateuszZelent/fullmag/commit/51f997a144862d82a68d1658654372e93a7bb4a6) | P0.1 i P3.5 · gniazdo i sesja spisu TestLaba, kontrola stanu silnika, 47 testów Python i 20 Node |
 | `9966ceb120d1e3909d60489f8ae9eede343028cb` | [`cb2ec5b153f6`](https://github.com/MateuszZelent/fullmag/commit/cb2ec5b153f6fa47874aa6078e898d5bca30cb3b) | P0.1 · oddzielenie testów MicroLaba i odzyskiwania frontendu od wykrywania silnika, 29 testów |
 | `f45bc7a75f632e8ad856155caa201ea7be1b37a3` | [`b17dd66ac6dd`](https://github.com/MateuszZelent/fullmag/commit/b17dd66ac6dde3edc4403cf29c31257d448060ab) | P3.2 · podgląd GC, 182 polecenia, kontrola ustawienia przed odtworzeniem, T01 na Podmanie |
+| `8a3d462701c23bf32aa97e9e0025beb03f7d2ab4` | [`89dc97e5ade2`](https://github.com/MateuszZelent/fullmag/commit/89dc97e5ade27496f90e58f38cffcfa5f93bae51) | Przydziały na Podmanie, odczyt dziennika na dwóch magazynach. |
+| `ec3cc15873841e6bc31444a4f74e0fbf2dbea710` | [`fd58a50fbf22`](https://github.com/MateuszZelent/fullmag/commit/fd58a50fbf227b491502ed5fc33dc732133cbff7) | Uruchomienie obserwacji i odczyt dnia 0. |
+| `7b99ff673d5f8643c1d084427ff2a2162150a596` | [`737820936ce6`](https://github.com/MateuszZelent/fullmag/commit/737820936ce63f30dccde676f836ebb316cd419c) | Odzyskiwanie potwierdzonego terminala przez następcę. Test zgodności grupy i magazynu. |
+| `d8aefeb220279f203cf0f97b7a86c74a78d033fa` | [`646669a36a6b`](https://github.com/MateuszZelent/fullmag/commit/646669a36a6b13c5994b58d99b54c8b9fab8289d) | Ponowna kontrola wolnego miejsca przed uruchomieniem usług. |
+| `f50f06f5406ae6bb73d6fa228e7759bc9dca96c7` | [`35e1e0f75fbc`](https://github.com/MateuszZelent/fullmag/commit/35e1e0f75fbc18a0f5c1857fb522cd65d0334fe8) | Odrębne 16 GiB dla próby prywatnej kopii. Test niskiego stanu miejsca. |
+| `6594d7df3351d3bc1bbd040052744e59ddbbeb9c` | [`af1919057490`](https://github.com/MateuszZelent/fullmag/commit/af19190574908edcdcbb15d62d6924f97f35b98e) | Pierwszy przebieg T02–T16 i seria 50 cykli na osobnym magazynie. |
+| `c584b22558621f9a34a2bce57f49e8c5df9a187d` | [`f3222ff6cb2c`](https://github.com/MateuszZelent/fullmag/commit/f3222ff6cb2c0b51ed973be0a9475bba381a6477) | Wcześniejsze odroczenie podglądu przy aktywnym czytniku. Próba 30 par. |
+| `93e45638894925e91b47bda1f92b1a0311695401` | [`a404662a93ea`](https://github.com/MateuszZelent/fullmag/commit/a404662a93eace090b8872d416357bc451e5cd75) | Testy zabicia oczekującego klienta, utraty odczytu i wejścia z QA. |
+| `eb7ae11627a7c56e2fb669e6fcc8ddf6576f9edc` | [`3dba307dea4e`](https://github.com/MateuszZelent/fullmag/commit/3dba307dea4ed9efacd37d97258c61ca2bd35a80) | Dziennik odpięcia GC, 57 testów pakietów i odzyskiwania. |
+| `a01e3a5e193a9ea29638c0ff36571ce54b8c7288` | [`e96c5c1d6afb`](https://github.com/MateuszZelent/fullmag/commit/e96c5c1d6afbe1c6e6a35faa6cff421fff6f25a2) | Utrata referencji po restore i zabezpieczenie dowodu pochodzenia. |
+| `2541a290214cbefeeef23d3003f544ef63f407f7` | [`8e47424722e5`](https://github.com/MateuszZelent/fullmag/commit/8e47424722e5812d6fee6894770a7cbe35e03d02) | Testy wznowienia publikacji próbki i kontroli czasu. Próba usługi zakończona kodem 0. |
+| `94bc4dbdca380e02314fe2b21dd4c1699c171fb5` | [`6d5cd3af594d`](https://github.com/MateuszZelent/fullmag/commit/6d5cd3af594dc60327632f1ceacfbf2cf3d80408) | Weryfikacja modułów helpera i ochrona Cargo. 187 zaliczonych, 1 pominięty. |
+| `32172fbbd5968f57d89aab5f36d8b6ffe690d7bf` | [`ff3a64bc61d8`](https://github.com/MateuszZelent/fullmag/commit/ff3a64bc61d826be4c3165d5ccb4fdd46e78c2ce) | Wspólna blokada z zamknięciem i sygnały klienta. 138 zaliczonych, 1 pominięty. |
+| `548deda9b3928d4fe8c4d0c42d88f18c01cf9e16` | [`4d42b6406c5b`](https://github.com/MateuszZelent/fullmag/commit/4d42b6406c5b65c1d6104afba9da0e0ca4d713f6) | Kontrola pobrania obrazu i utraty klienta. 77 testów oraz odczyt przypiętego digestu. |
+| `8817130155a81e910ff1092edd2bc128aae444cc` | [`2b4c13cfbecf`](https://github.com/MateuszZelent/fullmag/commit/2b4c13cfbecf978feabaacf8c3c0594144ed9727) | Wymagany rzeczywisty skan w czasie QA. 190 testów w Podmanie. |
+| `5b087a6406c4c7052fe2168475b5b0e878c4807c` | [`4b0cee4b7232`](https://github.com/MateuszZelent/fullmag/commit/4b0cee4b72324cc20dcba58d6fb66adcb0ad3354) | Wycena bloków QA i ochrona historii. 116 testów. |
+| `2f3fd06b59a36a412af4c21d74f8a9706a3a33c5` | [`65f59fa59a99`](https://github.com/MateuszZelent/fullmag/commit/65f59fa59a990b13c38ebe9277c322369aba9951) | Osobny proces o priorytecie workera. Pomiar 30 par. |
+| `ce2913908b7399b3634a53be5c68d17f8c80e448` | [`7780f52634fc`](https://github.com/MateuszZelent/fullmag/commit/7780f52634fcddce45233408dbf203a3ed2c2bfe) | Rozszerzony pomiar 120 par. 190 testów w Podmanie. |

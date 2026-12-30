@@ -2,6 +2,8 @@
 
 > Plan wdrożenia dla zespołu pracującego równolegle. Status **w realizacji**. [Stan kodu, weryfikacja i pozostałe warunki odbioru](fullmag-dev-storage-progress.md). Dokument nie uruchamia retencji i nie stanowi zgody na kasowanie historycznych danych. Przy realizacji poszczególnych zadań stosować `executing-plans` lub `subagent-driven-development` zgodnie z regułami repozytorium. Pola wyboru dotyczą całych warunków odbioru. Częściowe wyniki zapisujemy w raporcie.
 
+**Zakres bieżącego odbioru** — zgodnie z decyzją użytkownika pomiary i wdrożenie dotyczą rootless Podmana. [Wyniki T01–T16](fullmag-dev-storage-progress.md#macierz-t01t16) oddzielają dowody z magazynu od pełnych przebiegów aplikacji. [Przydziały i pilotaż](fullmag-dev-storage-progress.md#przydziały-na-podmanie-i-obserwacja) obejmują działający dziennik dla współpracujących procesów i rozpoczętą obserwację do 13 stycznia 2027. Zachowujemy w planie wymagania zgodności z innymi silnikami. Nie są one dowodem osobnej kwalifikacji.
+
 **Cel** — po rozgrzaniu cache i zamknięciu kolejnych worktree koszt odtwarzalnych danych ma zależeć od czynnych grup, utrzymywanych pakietów i ustalonego budżetu. Liczba zakończonych zadań nie powinna wpływać na rozmiar pakietów. Użytkownik zachowuje wyniki, możliwość wznowienia pracy i identyfikację kodu, a agenci nadal budują równolegle.
 
 **Architektura** — jedna procedura zamknięcia grupy, wspólne zasady pomiaru dla Dockera, Podmana i TestLaba, małe pakiety DEV, jawne referencje oraz budżet na nowe zapisy. Dopuszczenie operacji i potwierdzenie zwolnienia bajtów są rozdzielone. Niepewność co do właściciela zatrzymuje usuwanie danego zasobu.
