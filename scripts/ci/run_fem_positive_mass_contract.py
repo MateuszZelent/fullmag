@@ -479,6 +479,8 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "frequency_response::lagrange_artifacts::tests::rf_projection_preserves_the_native_frame_and_imaginary_sign",
             "frequency_response::p2_tests::lagrange_handoff_rejects_bernstein_and_different_static_problem",
             "frequency_response::p2_tests::lagrange_cpu_newton_publishes_one_verified_driven_point",
+            "frequency_response::p2_tests::lagrange_cpu_sweep_matches_separate_fields_and_honors_stop",
+            "frequency_response::lagrange_artifacts::tests::partial_sweep_cannot_publish_or_overwrite_a_completed_point",
             "native_fem::task5_energy_density_tests::curved_dg0_projection_uses_cell_moments",
             "native_fem::tests::mapped_dg0_handoff_requires_independent_finite_upper_bound",
             "tests::curved_rf_handoff_rejects_moved_support_with_the_same_dof_map",
