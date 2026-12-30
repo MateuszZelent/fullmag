@@ -28,6 +28,51 @@ function mockResult(mode: "dispersion_1d" | "dispersion_3d"): TrajectoryPostproc
 }
 
 describe("analysis-space-time-fft spaceTimeFftModel", () => {
+  it("requires the selected FFT direction and method to fit the cropped grid", () => {
+    const params = {
+      ...DEFAULT_SPACE_TIME_FFT_PARAMS, path: "/data/sim.zarr",
+      targetScope: { kind: "spatial_roi", roiBox: [2, 3, 0, 32] } as const,
+    };
+    const grid = { discretization: "fdm", gridShape: [32, 32, 2] } as const;
+    expect(buildSpaceTimeFftSpec(params, grid)).toMatchObject({
+      ok: true, spec: { axis_angle_deg: 90, roi_box: [2, 3, 0, 32] },
+    });
+    expect(buildSpaceTimeFftSpec({ ...params, axisAngleDeg: 0 }, grid)).toMatchObject({
+      ok: false, code: "invalid_wavevector_angle",
+    });
+    expect(buildSpaceTimeFftSpec({ ...params, mode: "dispersion_3d" }, grid)).toMatchObject({
+      ok: false, code: "insufficient_spatial_axes",
+    });
+    expect(buildSpaceTimeFftSpec({
+      ...params, targetScope: { kind: "spatial_roi", roiBox: [31, 40, 31, 40] },
+    }, grid)).toMatchObject({ ok: false, code: "insufficient_spatial_axes" });
+  });
+
+  it("rejects fractional, empty and out-of-grid intervals before starting a transform", () => {
+    const grid = { discretization: "fdm", gridShape: [32, 32, 2] } as const;
+    const params = { ...DEFAULT_SPACE_TIME_FFT_PARAMS, path: "/data/sim.zarr" };
+    for (const targetScope of [
+      { kind: "spatial_roi", roiBox: [0.5, 5, 0, 4] },
+      { kind: "spatial_roi", roiBox: [3, 3, 0, 4] },
+      { kind: "spatial_roi", roiBox: [32, 34, 0, 4] },
+      { kind: "spatial_roi", roiBox: [0, 32, 0, 32], zRange: [2, 3] },
+    ] as const) {
+      expect(buildSpaceTimeFftSpec({ ...params, targetScope }, grid)).toMatchObject({
+        ok: false, code: "invalid_target_scope",
+      });
+    }
+  });
+
+  it("does not infer a multilayer propagation direction from concatenated samples", () => {
+    const params = {
+      ...DEFAULT_SPACE_TIME_FFT_PARAMS, path: "/data/bilayer.zarr",
+      targetScope: { kind: "ferromagnet", objectId: "obj:layer-0" } as const,
+    };
+    expect(buildSpaceTimeFftSpec(params, {
+      discretization: "fdm_multilayer", gridShape: [8192, 1, 1],
+    })).toMatchObject({ ok: false, code: "invalid_target_scope" });
+  });
+
   it("preserves time window, windows, zero-padding, target_scope mask, and SI units for 1D and 3D transforms", async () => {
     const runPipeline = vi.fn(async (spec) =>
       mockResult(spec.operation === "dispersion_3d" ? "dispersion_3d" : "dispersion_1d"),
@@ -53,7 +98,19 @@ describe("analysis-space-time-fft spaceTimeFftModel", () => {
       },
       {
         discretization: "fdm_multilayer",
-        gridShape: [64, 64, 2],
+        gridShape: [8192, 1, 1],
+        targetCatalog: {
+          discretization: "fdm_multilayer", domain_source: "zarr_target_domains",
+          has_verified_magnetic_domain: true, coordinate_frame: "world_cartesian_m",
+          total_sample_count: 8192, magnetic_sample_count: 8192,
+          default_target_kind: "ferromagnet", allowed_target_kinds: ["ferromagnet", "region"],
+          supports_index_roi: true, supports_physical_roi: true, supports_z_slice: true,
+          objects: [{
+            object_id: "obj:layer-0", layer_id: "layer-0", name: "Lower", active_sample_count: 4096,
+            native_grid_shape: [64, 64, 1], native_cell_size_m: [2e-9, 2e-9, 1e-9],
+          }],
+          regions: [], method_support: [], warnings: [],
+        },
         timeSamplesS: [0, 1e-12, 2e-12, 3e-12],
       },
       runner,

@@ -36,6 +36,7 @@ import {
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
   buildDerivedDatasetOwnerKey,
   selectActiveInstance,
+  spectrumViewInput,
   useAnalysisContextSelector,
   useAnalyzeWorkspaceSelector,
   useDerivedDatasetRegistry,
@@ -282,7 +283,7 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
 
   const activeLoadedPlugin = useMemo(() => {
     void registryRevision;
-    if (!activeWorkspaceInstance) return null;
+    if (!activeWorkspaceInstance || spectrumViewInput(activeWorkspaceInstance)) return null;
     return ANALYZE_MODULE_REGISTRY.getLoadedPlugin(effectiveAnalyzePluginId) ?? null;
   }, [activeWorkspaceInstance, effectiveAnalyzePluginId, registryRevision]);
 

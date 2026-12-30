@@ -91,6 +91,21 @@ Analyze Studio
 | `Postprocessing → FFT Spectrum → Peaks → Extract Spatial Mode` | Widmo czasowe. Do ekstrakcji potrzebna jest trajektoria przestrzenna. | Instancja, rewizja widma i próbka piku. Pole jest zespoloną składową czasową odpowiedzi w wybranej częstotliwości. |
 | `Postprocessing → Space-Time FFT → Dispersion → Extract profile · all k` | Trajektoria na regularnej siatce z równomiernym próbkowaniem czasu. Wybór punktu na mapie lub dodatniej częstotliwości bieżącego przekroju. | Instancja, rewizja mapy i indeks częstotliwości. W polu sumują się wkłady wszystkich k dla tej częstotliwości. |
 
+W `Postprocessing` widok `FMR & Resonance` może korzystać z wyniku
+`FFT Spectrum`, a `Dispersion & IFC` z wyniku `Space-Time FFT`. Gdy pasuje
+kilka widm tego samego źródła, użytkownik wybiera konkretne wejście.
+Powiązanie zapamiętuje instancję, wyjście i rewizję. Zmiana rewizji lub utrata
+danych po odświeżeniu oznacza `Stale`. Użytkownik jawnie wskazuje bieżący
+wynik. Otwarcie widoku nie zleca transformacji. Surowe widmo zachowuje
+oznaczenie braku kalibracji. Kontury IFC wymagają dwóch osi k.
+
+O dostępnych osiach decyduje siatka wybranej warstwy po przycięciu zakresu.
+Jeśli zmienia się tylko Y, transformacja 1D korzysta z kierunku 90°.
+Dla obu transformacji przekrój 2D i `Extract 3D volume` mają osobne klucze
+wyniku dla tej samej próbki i rewizji. Objętość wymaga więcej niż jednej
+warstwy w efektywnym zakresie Z. Ponowne otwarcie dostępnego pola korzysta
+z zachowanego wyniku.
+
 Samo LLG z zapisanymi polami wystarcza do dodania obu transformacji.
 Przy samym średnim przebiegu czasowym brakuje informacji o rozkładzie przestrzennym.
 Pole przy wybranym f pochodzi z ponownego odczytu oryginalnej trajektorii na jawne

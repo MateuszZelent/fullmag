@@ -47,6 +47,48 @@ describe("AnalyzeStudioInspector (unified InspectorTemplate)", () => {
     expect(html).toContain("Origin &amp; Provenance");
   });
 
+  it("shows the automatically selected Y axis for an ROI cropped to one column", () => {
+    const store = createAnalyzeWorkspaceStore();
+    const source = store.registerSource({
+      id: "input", label: "Input", kind: "standalone-file", path: "input.h5", format: "hdf5",
+    });
+    store.setSourceInspection(source.id, {
+      status: "ready", capabilities: null, datasets: [], isFemNodalTrajectory: false, spatialAxisCount: 2,
+      isPartial: false, isSynthetic: false, inspectedRevision: "r1", errorMessage: null,
+      trajectoryInspect: {
+        format: "hdf5", path: "input.h5", selected_array: "m", arrays: [], uniform_sampling: true,
+        dt_s: 2e-12, nyquist_hz: 2.5e11, k_max_rad_per_m: 1e9,
+        cell_size_m: [2e-9, 2e-9, 1e-9], grid_shape: [8, 8, 1],
+        time_s_preview: [], mean_m_preview: [[], [], []],
+      },
+    });
+    store.createDraftInstance({
+      moduleId: "analysis.space-time-fft", label: "Selected column", sourceId: source.id,
+      targetScope: { kind: "spatial_roi", roiBox: [1, 2, 0, 8] },
+    });
+    const html = renderToStaticMarkup(
+      <AnalyzeStudioInspector catalogManifests={[]} workspaceStore={store} />,
+    );
+    expect(html).toContain("Wavevector angle");
+    expect(html).toContain('value="90"');
+  });
+
+  it("shows a linked spectrum as a read-only input without a second compute action", () => {
+    const store = createAnalyzeWorkspaceStore();
+    store.createDraftInstance({
+      moduleId: "analysis.resonance", label: "FMR · Pulse", inputBindings: [{
+        kind: "instance_output", instanceId: "pulse", outputId: "spectrum", outputRevision: "4", label: "Pulse FFT",
+      }],
+    });
+    const html = renderToStaticMarkup(
+      <AnalyzeStudioInspector catalogManifests={[]} workspaceStore={store} />,
+    );
+    expect(html).toContain("Pulse FFT");
+    expect(html).toContain("r4");
+    expect(html).not.toContain("Compute");
+    expect(html).not.toContain("Copy Python");
+  });
+
   it("renders Analysis Instance through canonical 8-slot InspectorTemplate with Target, Analytical Models, View, and Compute CommitBar", () => {
     const store = createAnalyzeWorkspaceStore();
     store.registerSource(

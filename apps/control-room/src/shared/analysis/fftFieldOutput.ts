@@ -6,6 +6,10 @@ import {
 } from "@/shared/domain/analysis/fftSpectrumModel";
 import type { TrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
+export function fftFieldViewId(sampleId: string, volume = false) {
+  return `mode:${sampleId}${volume ? ":volume" : ""}`;
+}
+
 export function readFftField(
   registry: DerivedDatasetRegistry,
   parent: DerivedDataset,
@@ -34,6 +38,7 @@ export async function extractFftFieldView(
   client: TrajectoryPostprocessingClient,
   sample: { readonly sampleId: string; readonly frequencyHz: number },
   fem: boolean,
+  volume?: boolean,
 ): Promise<void> {
   const snapshot = instance.committedSnapshot;
   const { instanceId, resultRevision } = instance;
@@ -59,23 +64,26 @@ export async function extractFftFieldView(
   }
   // Recover the complex coefficient at each spatial sample from the original trajectory.
   // S(k, f) is power only. This profile retains all wavevectors at the selected frequency.
+  const requestVolume = !fem && (volume ?? normalizeFftDraftParams(snapshot.params).extractMode3d);
   const spec = {
     ...parent.recipe.spec,
     operation: "temporal_fft" as const,
     focus_frequency_hz: sample.frequencyHz,
     focus_frequencies_hz: [],
-    extract_mode_3d: normalizeFftDraftParams(snapshot.params).extractMode3d,
+    extract_mode_3d: requestVolume,
   };
-  const id = `${parent.id}:mode:${sample.sampleId}`;
+  const viewId = fftFieldViewId(sample.sampleId, requestVolume);
+  const id = `${parent.id}:${viewId}`;
   const mode = await extractFftSpatialField(client, spec, sample, resultRevision, fem);
   if (!isCurrent()) return;
   const base = buildFftSpatialModeView(mode, id);
-  const view = spatial
-    ? { ...base, label: `Profile · ${Number((sample.frequencyHz / 1e9).toPrecision(6))} GHz · all k` }
-    : base;
+  const label = spatial
+    ? `Profile · ${Number((sample.frequencyHz / 1e9).toPrecision(6))} GHz · all k`
+    : base.label;
+  const view = { ...base, viewId, label: requestVolume ? `${label} · 3D` : label };
   const child = registry.register({
     id, ownerKey: parent.ownerKey, payloadLeaseId: `lease:${id}`,
-    cacheKey: `${parent.cacheKey}:mode:${sample.sampleId}`,
+    cacheKey: `${parent.cacheKey}:${viewId}`,
     label: `${instance.label} · ${view.label}`,
     parentSourceId: parent.parentSourceId,
     parentSourceKind: parent.parentSourceKind,

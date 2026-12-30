@@ -2,7 +2,7 @@ import type { AnalysisTargetScope, SourceInspectionRecord } from "@/kernel/analy
 import {
   defaultWavevectorAngleDeg,
   dispersionGridProblem,
-  selectedGridShape,
+  effectiveSpaceTimeGridShape,
   signalRangeProblem,
 } from "./stage2SignalPipeline";
 import { validateTargetScope } from "./targetScopeModel";
@@ -37,8 +37,11 @@ export function signalSettingsProblem(
   if (!scope.valid) return scope.issues[0]?.message ?? "Select a supported target.";
   const range = signalRangeProblem(params, meta?.nyquist_hz);
   if (range) return range;
-  const shape = selectedGridShape(meta?.grid_shape, target);
-  if (shape?.some(n => n < 1)) return "Choose non-empty index ranges inside the recorded grid.";
+  const shape = effectiveSpaceTimeGridShape(meta?.grid_shape, target, inspection?.targetCatalog ?? meta?.target_catalog);
+  if (meta?.grid_shape && !shape && (target.kind === "spatial_roi" || target.kind === "custom_selection")
+      && !inspection?.isFemNodalTrajectory && meta.axis_order !== "fem_nodal") {
+    return "Choose non-empty index ranges that overlap the recorded grid.";
+  }
   const start = params.tStartS;
   const end = params.tEndS;
   const frames = meta?.total_frames;

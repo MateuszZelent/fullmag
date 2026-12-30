@@ -2,7 +2,7 @@
 
 import type { AnalysisTargetScope, SourceInspectionRecord } from "@/kernel/analysis";
 import { signalOperation, type SignalParams } from "@/shared/domain/analysis/signalSettings";
-import { defaultWavevectorAngleDeg, selectedGridShape } from "@/shared/domain/analysis/stage2SignalPipeline";
+import { defaultWavevectorAngleDeg, effectiveSpaceTimeGridShape } from "@/shared/domain/analysis/stage2SignalPipeline";
 import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
@@ -34,10 +34,10 @@ export function SignalSettingsFields({
   const line = operation === "dispersion_1d";
   const stft = operation === "stft";
   const meta = inspection?.trajectoryInspect;
-  const shape = selectedGridShape(meta?.grid_shape, target);
+  const shape = effectiveSpaceTimeGridShape(meta?.grid_shape, target, inspection?.targetCatalog ?? meta?.target_catalog);
   const angle = typeof params.axisAngleDeg === "number" ? params.axisAngleDeg : defaultWavevectorAngleDeg(shape);
-  const alongX = line && Math.abs(Math.sin(angle * Math.PI / 180)) < 1e-10;
-  const alongY = line && Math.abs(Math.cos(angle * Math.PI / 180)) < 1e-10;
+  const alongX = line && Math.abs(Math.sin(angle * Math.PI / 180)) < 1e-5;
+  const alongY = line && Math.abs(Math.cos(angle * Math.PI / 180)) < 1e-5;
   const reductionLabel = alongX ? "Across Y and Z" : alongY ? "Across X and Z" : "Across Z";
   const averaging = spatial ? params.orthAvgMode : params.fftMethod ??
     (params.methodId === "temporal_fft_incoherent" ? "incoherent_power" : "coherent_mean");
@@ -182,11 +182,13 @@ export function SignalSettingsFields({
         <p className={hint}>Bins outside the selected band are zeroed after the FFT. The frequency axis is unchanged.</p>
         {!stft && !inspection?.isFemNodalTrajectory && meta?.axis_order !== "fem_nodal" && (
           <>
-            {pick("Mode profile", params.extractMode3d === true ? "volume" : "slice", [
+            {shape && shape[2] === 1 ? <span>Mode profile · 2D (one Z layer)</span>
+              : pick("Mode profile", params.extractMode3d === true ? "volume" : "slice", [
               ["slice", "2D · average over Z"], ["volume", "3D · keep each layer"],
             ], next => onPatch({ extractMode3d: next === "volume" }))}
             <p className={hint}>Extract a profile at a selected frequency after Compute.{spatial ? " It includes all k." : ""}
-              {" "}2D shows the strongest channel. Use 3D to retain the selected channels and depth.</p>
+              {" "}2D shows the strongest channel. {(!shape || shape[2] > 1) &&
+                "The preferred profile appears first. Use 3D to keep the selected channels and depth."}</p>
           </>
         )}
         {pick("Compute device", String(params.computeDevice ?? "auto"), [

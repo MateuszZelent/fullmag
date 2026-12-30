@@ -7,6 +7,9 @@ import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
   findCatalogRunForSource,
+  selectActiveInstance,
+  spectrumViewInput,
+  useAnalyzeWorkspaceSelector,
   useAnalysisContextSelector,
   useAnalysisContextStore,
   useAnalysisRunCatalogSelector,
@@ -22,6 +25,7 @@ import {
   ParametricModeWorkbench,
   resolveActiveParametricCubeDatasetId,
 } from "@/modules/analysis-parametric/public";
+import { ParentSpectrumWorkspace } from "@/shared/analysis/ParentSpectrumWorkspace";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { BlochDispersionBandCard } from "./components/BlochDispersionBandCard";
@@ -32,6 +36,7 @@ import { DispersionLeftPanel } from "./components/DispersionLeftPanel";
 import { DISPERSION_RIGHT_TOOL_PANELS } from "./components/DispersionRightToolPanels";
 import { FourierDispersionSpectrumCard } from "./components/FourierDispersionSpectrumCard";
 import { Ifc2DCanvas } from "./components/Ifc2DCanvas";
+import { ParentDispersionView } from "./components/ParentDispersionView";
 import {
   getDefaultFourierDispersionHeatmap,
   formatScientificNumber,
@@ -46,7 +51,24 @@ const COMPACT_PLOT_OPTIONS = [
   { label: "2D IFC", value: "ifc" },
 ] as const;
 
-function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
+function SourceSyncController(): JSX.Element | null {
+  const hasParent = useAnalyzeWorkspaceSelector((state) => {
+    const active = selectActiveInstance(state);
+    return active?.moduleId === "analysis.dispersion" && (!active.sourceId || !!spectrumViewInput(active));
+  });
+  return hasParent ? null : <DispersionSyncController />;
+}
+
+function DispersionCenterWorkspace({ instanceId }: AnalyzeModuleWorkspaceProps): JSX.Element {
+  if (instanceId === undefined) return <DispersionSourceWorkspace />;
+  return (
+    <ParentSpectrumWorkspace moduleId="analysis.dispersion" instanceId={instanceId} view={ParentDispersionView}>
+      <DispersionSourceWorkspace />
+    </ParentSpectrumWorkspace>
+  );
+}
+
+function DispersionSourceWorkspace(): JSX.Element {
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
@@ -358,7 +380,7 @@ export const dispersionAnalysisPlugin: AnalyzeModulePlugin = {
   supportsBatchFolder: true,
   LeftPanel: DispersionLeftPanel,
   CenterWorkspace: DispersionCenterWorkspace,
-  SyncController: DispersionSyncController,
+  SyncController: SourceSyncController,
   RightToolPanels: DISPERSION_RIGHT_TOOL_PANELS,
   spatialCapabilities: {
     supports2D: true,

@@ -171,7 +171,9 @@ export {
 
 export {
   definitionAcceptsQuantity,
+  describeSpectrumView,
   evaluateDefinitionAvailability,
+  spectrumViewInput,
   type AnalyzeInputBindingKind,
   type AnalyzeInputRoleCardinality,
   type AnalyzeModuleDefinition,

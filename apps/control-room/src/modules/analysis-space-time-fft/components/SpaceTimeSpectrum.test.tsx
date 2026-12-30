@@ -7,8 +7,8 @@ import { resolveScientificChartPalette, type ScientificEChartProps } from "@/sha
 import type { TrajectoryPostprocessResult } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 import type { SpaceTimeFftPublishedOutput } from "../spaceTimeFftModel";
-import { SpaceTimeSpectrum } from "./SpaceTimeSpectrum";
-import { buildSpectrumMap, sliceFrequencyHz } from "./spaceTimeSpectrumMap";
+import { SpaceTimeSpectrum } from "@/shared/analysis/SpaceTimeSpectrum";
+import { buildSpectrumMap, sliceFrequencyHz } from "@/shared/analysis/spaceTimeSpectrumMap";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

@@ -13,8 +13,10 @@ Punktem wyjścia jest `antigravity/analyze-studio-v2` z commita
 `9e12f75604b90ef9c6c62a52e8d2abfd9dea0dba`, dostarcza przypadków
 zgodności biblioteki i zapisanych konfiguracji. Wspólna implementacja ma jeden
 katalog, jedno drzewo, jeden Inspector oraz jeden format metadanych domen
-`fullmag.zarr_target_domains.v1`. Zgodność z archiwami zapisanymi w starszym
-formacie `fullmag.target_domains.v1` wymaga osobnego dowodu.
+`fullmag.zarr_target_domains.v1`. Brak mapy domen w etapie pozwala użyć mapy
+z katalogu głównego. Uszkodzona mapa etapu lub starszy format
+`fullmag.target_domains.v1` ogranicza odczyt do zapisanych próbek.
+Automatyczna migracja tych archiwów pozostaje otwarta.
 
 Odbiór wymaga wykonania następujących prób na tym samym wydaniu.
 
@@ -253,6 +255,27 @@ Do wyniku odbioru dołączyć pełny SHA, metodę, identyfikatory danych i opis
 niewspieraną oznaczyć `unsupported` z uzasadnieniem oraz testem odmowy.
 
 ## Macierz dowodów odbioru
+
+### Integracja na porcie 3266
+
+Serwer DEV używał źródeł `12c518bff22d28e85e98691a7b88f9af7adb69b6`.
+Frontend korzystał z HMR. Każdy wiersz wskazuje zakres wykonanej próby.
+
+| Wersja i dane | Potwierdzony wynik |
+|---|---|
+| API v2, etap `stages/relax/fields/m`, Zarr i ZIP z prefiksem | 8/8 prób. Dla obu formatów sprawdzono brak mapy lokalnej, prawidłową mapę, starszy format i uszkodzony plik. Tylko brak mapy pozwolił odziedziczyć domenę. |
+| API v2, syntetyczna fala wzdłuż Y, 64 próbki co 2 ps, 32 komórki co 5 nm | Postprocessing CPU (MKL) i wymuszone GPU (cuFFT) w podwójnej precyzji dały maksimum 39,0625 GHz przy +157,0796 rad/µm. Oba wykonania zwróciły mapę 33 × 32. |
+| Publiczny Python przez API v2, model Kittela | Katalog zwrócił 10 modeli. Punkty dla 0,1 i 0,3 T zgadzały się z krzywą `f_of_H` przy tolerancji względnej 10⁻¹². |
+| Chrome, `97c3094e6de3a1825f4df27f85a8932713a241f2`, `wave-3d.zarr` | Dwa widma czasowe wymagały wskazania konkretnego wejścia. Po zmianie rewizji widok oznaczył stare dane. Ponowne otwarcie przekroju i objętości nie zwiększyło liczby żądań obliczeń. Bufor WebGL miał 925 × 596 pikseli, kontekst pozostał aktywny. IFC wymagało mapy z dwiema osiami k. |
+| Chrome, ten sam frontend, FEM przed Solve | Widoczne były LLG, FMR (4 mody) i Multi-k (10 modów). Powrót do Study wskazał `eigenmodes-3`, ścieżkę k i 10 modów. |
+| Chrome, `b96dd643f5f588e6fe84179e83e7b5fa659cebf3`, sesja FEM oraz karta Zarr w tle | Zamknięcie karty archiwum zachowało adres sesji, etapy i wybrany widok Analyze. Liczba wywołań obliczeń pozostała bez zmian. |
+
+**Pozostaje do odbioru** — ponowienie prób na jednej wersji całej aplikacji,
+testy bezpośrednio w Rust i z rozszerzeniem PyO3 oraz osobna kwalifikacja
+FDM CPU, FDM GPU, FEM CPU i FEM GPU. Próbę FFT wykonano na zapisanej fali.
+Odczyt zaplanowanych etapów FEM poprzedzał uruchomienie solvera.
+
+### Wcześniejsze pomiary na porcie 3255
 
 Poniższe wyniki są historyczne i dotyczą wskazanej wersji gałęzi Antigravity.
 

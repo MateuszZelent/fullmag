@@ -12,6 +12,7 @@ import {
   selectActiveReference,
   selectActiveSolverResult,
   selectActiveSource,
+  describeSpectrumView,
   useAnalyzeWorkspaceSelector,
   useAnalyzeWorkspaceStore,
   useDerivedDatasetRegistry,
@@ -62,6 +63,7 @@ import { AnalyzeAnalyticalModelInspector } from "./AnalyzeModelAndMetaSpecs";
 import {
   AnalyzeEmptyInspector,
   AnalyzeFolderInspector,
+  AnalyzeSpectrumInspector,
   AnalyzeReferenceInspector,
   AnalyzeSolverResultInspector,
 } from "./AnalyzeTreeInspectors";
@@ -848,6 +850,8 @@ function AnalyzeStudioInspectorBody({
   }
 
   if (state.selection.kind === "analysis-instance" && activeInstance) {
+    const spectrum = describeSpectrumView(activeInstance, state.instances);
+    if (spectrum) return <AnalyzeSpectrumInspector instance={activeInstance} {...spectrum} />;
     return (
       <AnalyzeInstanceInspector
         extensions={resolvedExtensions}

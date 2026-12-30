@@ -19,6 +19,9 @@ import {
   ANALYZE_NODE_INSPECTOR_TOOL_ID,
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
   buildDerivedDatasetOwnerKey,
+  selectActiveInstance,
+  spectrumViewInput,
+  useAnalyzeWorkspaceSelector,
   useAnalysisContextSelector,
   useDerivedDatasetRegistry,
   type AnalyzeModuleId,
@@ -468,8 +471,12 @@ export function AnalyzeRightToolOutlet() {
     );
   }, [activeSource, datasetKinds, loadedPlugin]);
 
+  const linkedSpectrum = useAnalyzeWorkspaceSelector(
+    (state) => Boolean(spectrumViewInput(selectActiveInstance(state))),
+    { store: kernel.analyzeWorkspace },
+  );
   const showingNodeInspector =
-    activeToolId === ANALYZE_NODE_INSPECTOR_TOOL_ID ||
+    linkedSpectrum || activeToolId === ANALYZE_NODE_INSPECTOR_TOOL_ID ||
     (activeToolId === null && spatialVisualMode === null);
 
   const showingSpatialInspector =

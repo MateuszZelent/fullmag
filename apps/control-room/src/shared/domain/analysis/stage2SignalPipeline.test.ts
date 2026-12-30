@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   classifyFmrSpectrumOrigin,
+  effectiveSpaceTimeGridShape,
   evaluateWindowWeights,
   inspectTimeSamplingUniformity,
   preprocessTimeSeries,
@@ -9,6 +10,20 @@ import {
 } from "./stage2SignalPipeline";
 
 describe("stage2SignalPipeline", () => {
+  it("clips only index intervals and keeps the FFT lattice for masks and physical bounds", () => {
+    const grid = [8, 4, 3] as const;
+    const selection = {
+      kind: "custom_selection", topologyFingerprint: "grid-v1", customIndices: [39, 47],
+    } as const;
+    expect(effectiveSpaceTimeGridShape(grid, {
+      ...selection, roiBox: [7, 10, 0, 4], zRange: [1, 10],
+    })).toEqual([1, 4, 2]);
+    expect(effectiveSpaceTimeGridShape(grid, selection)).toEqual(grid);
+    expect(effectiveSpaceTimeGridShape(grid, {
+      kind: "physical_box", minM: [0, 0, 0], maxM: [1e-9, 8e-9, 3e-9],
+    })).toEqual(grid);
+  });
+
   it("accepts uniform time sampling and rejects irregular or non-monotonic timestamps", () => {
     const uniform = inspectTimeSamplingUniformity([0, 1e-12, 2e-12, 3e-12, 4e-12]);
     expect(uniform.status).toBe("uniform");

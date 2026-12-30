@@ -533,9 +533,9 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
   });
 
   it("opens a real mode under its FFT, survives switching instances and rejects stale or missing fields", async () => {
-    const runTrajectoryPipeline = vi.fn(async (spec: TrajectoryPipelineSpecWithTarget) =>
-      makeResult(spec, 8e9, 400),
-    );
+    const runTrajectoryPipeline = vi.fn(async (spec: TrajectoryPipelineSpecWithTarget): Promise<TrajectoryPostprocessResultWithTarget> => ({
+      ...makeResult(spec, 8e9, 400), effective_grid_shape: [2, 2, 2],
+    }));
     const client = { runTrajectoryPipeline } as unknown as TrajectoryPostprocessingClient;
     const workspace = createAnalyzeWorkspaceStore();
     const derivedDatasets = createDerivedDatasetRegistry();
@@ -597,21 +597,29 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       });
 
       expect(findElement(container, (el) => el.getAttribute("data-renderer-mode") === "2d", "FFT slice")).toBeTruthy();
-      await act(async () => {
-        root.render(
-          <KernelContext.Provider value={kernel}>
-            <FftFieldRenderer
-              view={mode}
-              sourceId={source.id}
-              payload={{
-                nx: 1, ny: 1, nz: 2, components: ["mx"], cell_size_m: [2e-9, 2e-9, 1e-9],
-                focus_frequency_hz: 8e9, re: [1, -1], im: [0, 0],
-              }}
-            />
-          </KernelContext.Provider>,
-        );
+      await click("Peaks");
+      await click("Extract 3D volume");
+      expect(container.textContent).toContain("No 3D volume");
+      expect(instance().views.filter((v) => v.kind === "spatial-mode")).toHaveLength(1);
+      runTrajectoryPipeline.mockImplementationOnce(async (spec) => ({
+        ...makeResult(spec, 8e9, 400),
+        mode_volumes_3d: [{
+          nx: 2, ny: 2, nz: 2, components: ["mz"], cell_size_m: [2e-9, 2e-9, 1e-9],
+          focus_frequency_hz: 8e9, re: [1, 0, 0, 1, 0, 1, 1, 0], im: Array(8).fill(0),
+        }],
+      }));
+      await click("Extract 3D volume");
+      expect(runTrajectoryPipeline.mock.calls.at(-1)?.[0]).toMatchObject({
+        extract_mode_3d: true, focus_frequency_hz: 8e9, component: "mz",
       });
       expect(findElement(container, (el) => el.getAttribute("data-renderer-mode") === "3d", "FFT volume")).toBeTruthy();
+      const fields = instance().views.filter((v) => v.kind === "spatial-mode");
+      expect(fields).toHaveLength(2);
+      expect(fields[1]?.sampleId).toBe(mode.sampleId);
+      expect(fields[1]?.datasetId).not.toBe(mode.datasetId);
+      await click("Peaks");
+      await click("Open 3D volume");
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(4);
 
       // The second spectrum has the same cache key and peak frequency, but owns no mode.
       await show("fft-b", "spectrum");
@@ -625,7 +633,7 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       await click("Peaks");
       await click("Open cached Mode");
       expect(container.textContent).toContain("2×2 · 8000000000 Hz");
-      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(3);
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(5);
 
       await act(async () => { derivedDatasets.remove(mode.datasetId!); });
       expect(analysisContext.get().activeResultFieldRef).toBeNull();
@@ -653,15 +661,17 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       await act(async () => { finish(); });
       expect(instance().resultRevision).toBe(3);
       expect(fieldView()).toBeUndefined();
-      expect(derivedDatasets.listForProducer("fft-a").some((d) => d.outputId?.startsWith("mode:"))).toBe(false);
-      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(7);
+      // Only the intentionally retained volume from revision 1 may remain. The late extraction must not publish.
+      expect(derivedDatasets.listForProducer("fft-a").filter((d) => d.outputId?.startsWith("mode:"))
+        .map((d) => d.id)).toEqual([fields[1]!.datasetId]);
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(9);
 
       await act(async () => {
         workspace.updateInstanceDraft("fft-a", { draftParams: { window: "blackman" } });
       });
       await click("Compute");
       expect(container.textContent).toContain("Choose a supported window in the Inspector");
-      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(7);
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(9);
     } finally {
       await act(async () => root.unmount());
       dom.restore();
@@ -706,6 +716,19 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
     workspace.selectInstanceView(instanceId, view.viewId);
     expect(runTrajectoryPipeline).toHaveBeenCalledTimes(1);
     expect(current().resultRevision).toBe(1);
+    runTrajectoryPipeline.mockImplementationOnce(async (spec) => ({
+      ...makeResult(spec, 8e9, 4), mode_volumes_3d: [{
+        nx: 1, ny: 1, nz: 2, components: ["mz"], cell_size_m: [1e-9, 1e-9, 2e-9] as [number, number, number],
+        focus_frequency_hz: 8e9, re: [1, -1], im: [0, 0],
+      }],
+    }));
+    await extractFftFieldView(workspace, registry, current(), parent, client, sample, false, true);
+    expect(runTrajectoryPipeline.mock.calls[1]?.[0]).toMatchObject({ extract_mode_3d: true, operation: "temporal_fft" });
+    const volume = current().views.find((item) => item.viewId === current().activeViewId)!;
+    expect(volume.label).toContain("3D");
+    expect(volume.label).toContain("all k");
+    expect(readFftField(registry, parent, current(), volume)?.id).not.toBe(view.datasetId);
+    expect(readFftField(registry, parent, current(), view)?.id).toBe(view.datasetId);
     workspace.beginInstanceCompute(instanceId, { attemptId: "line-2" });
     workspace.markInstanceComputed(instanceId, { attemptId: "line-2", resultDatasetId: "dsf:rev2" });
     expect(readFftField(registry, parent, current(), view)).toBeNull();
@@ -715,6 +738,13 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
     const mode = { sampleId: "p1", resultRevision: 3, frequencyHz: 8e9, extractedAtIso: "2026-01-01" };
     const slice = { nx: 2, ny: 1, amplitude: [1, 0.1], phase: [0, 0.5], focus_frequency_hz: 8e9 };
     expect(hasFftSpatialField({ ...mode, modeSlice2D: slice })).toBe(true);
+    const volume = {
+      nx: 1, ny: 1, nz: 2, focus_frequency_hz: 8e9, components: ["e1"], re: [1, 0], im: [0, 0],
+      cell_size_m: [2e-9, 2e-9, 1e-9] as [number, number, number],
+    };
+    expect(hasFftSpatialField({ ...mode, modeVolume3D: volume })).toBe(false);
+    expect(hasFftSpatialField({ ...mode, modeVolume3D: { ...volume, m0_dir: [1, 0, 0] } })).toBe(true);
+    expect(hasFftSpatialField({ ...mode, modeVolume3D: { ...volume, components: ["mz"], cell_size_m: [1, 1, 0] } })).toBe(false);
     for (const invalid of [{ focus_frequency_hz: 9e9 }, { nx: 3 }, { phase: [0, Number.NaN] }]) {
       expect(hasFftSpatialField({ ...mode, modeSlice2D: { ...slice, ...invalid } })).toBe(false);
     }

@@ -1,4 +1,9 @@
-import type { SpaceTimeFftPublishedOutput } from "../spaceTimeFftModel";
+import type { TrajectoryPostprocessResult } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+
+export interface SpaceTimeSpectrumData {
+  readonly outputKind: "dsf_1d" | "dsf_3d";
+  readonly result: TrajectoryPostprocessResult;
+}
 
 export type SpectrumView = "power" | "folded" | "ridge";
 
@@ -20,26 +25,26 @@ export interface SpectrumMap {
 // The API publishes a single frequency slice. Zero requests automatic focus on
 // native backends, so an unreported bin must not be presented as a DC slice.
 export function sliceFrequencyHz(
-  output: SpaceTimeFftPublishedOutput,
+  output: SpaceTimeSpectrumData,
   focus = output.result.surface_3d_freq_hz?.focus_frequency_hz,
 ): number | null {
   if (!focus || !Number.isFinite(focus) || focus < 0) return null;
   let nearest: number | null = null;
-  for (const hz of output.frequenciesHz) {
+  for (const hz of output.result.frequencies_hz) {
     if (!Number.isFinite(hz)) continue;
     if (nearest === null || Math.abs(hz - focus) <= Math.abs(nearest - focus)) nearest = hz;
   }
   return nearest;
 }
 
-export function buildSpectrumMap(output: SpaceTimeFftPublishedOutput, view: SpectrumView): SpectrumMap | null {
+export function readSpectrumGrid(output: SpaceTimeSpectrumData, view: SpectrumView) {
   const { result } = output;
   const plane = output.outputKind === "dsf_3d";
   if (result.synthetic_fallback || result.operation !== (plane ? "dispersion_3d" : "dispersion_1d")) return null;
   if (plane ? view === "folded" : view === "ridge") return null;
 
-  const x = view === "folded" ? result.folded_k_axis_rad_per_m : output.k1AxisRadPerM;
-  const y = plane ? output.k2AxisRadPerM : output.frequenciesHz;
+  const x = view === "folded" ? result.folded_k_axis_rad_per_m : result.k_axis_rad_per_m;
+  const y = plane ? result.k2_axis_rad_per_m : result.frequencies_hz;
   const surface = result.surface_3d_freq_hz;
   const map = view === "ridge" ? surface : view === "folded" ? result.folded_heatmap_2d : result.heatmap_2d;
   // Some stored results carry the slice only on the surface. The surface's
@@ -47,9 +52,17 @@ export function buildSpectrumMap(output: SpaceTimeFftPublishedOutput, view: Spec
   const slice = plane && !map && view === "power" ? surface : undefined;
   const values = map?.values ?? slice?.ifc_slice_values;
   const shape = map?.shape ?? slice?.shape;
-  if (!values || !shape || !x?.length || !y.length || !x.every(Number.isFinite) || !y.every(Number.isFinite)) return null;
+  if (!values || !shape || !x?.length || !y?.length || !x.every(Number.isFinite) || !y.every(Number.isFinite)) return null;
   if (shape[0] !== (plane ? x.length : y.length) || shape[1] !== (plane ? y.length : x.length)
     || values.length !== x.length * y.length) return null;
+
+  return { x, y, values, plane };
+}
+
+export function buildSpectrumMap(output: SpaceTimeSpectrumData, view: SpectrumView): SpectrumMap | null {
+  const grid = readSpectrumGrid(output, view);
+  if (!grid) return null;
+  const { x, y, values, plane } = grid;
 
   // Bound the canvas workload without losing narrow peaks. Each displayed
   // block keeps its strongest sample and the exact coordinates of that bin.

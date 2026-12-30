@@ -103,7 +103,7 @@ import { Switch } from "@/shared/ui/Switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 import { cn } from "@/shared/utils/className";
 
-import { extractFftFieldView, readFftField } from "@/shared/analysis/fftFieldOutput";
+import { extractFftFieldView, fftFieldViewId, readFftField } from "@/shared/analysis/fftFieldOutput";
 import { FftSpatialModeView, type FftSpatialPayload } from "@/shared/analysis/FftSpatialModeView";
 import { FFT_SPECTRUM_ACCEPTED_REFERENCE_QUANTITIES } from "./fftMetadata";
 
@@ -1164,7 +1164,7 @@ export function WorkspaceBoundFftSpectrumCenter({
     if (!workspaceInstance || !spectrum || sourceChanged || !registryRevision) return cached;
     for (const view of workspaceInstance.views) {
       const child = readFftField(derivedRegistry, spectrum, workspaceInstance, view);
-      if (child && view.sampleId) cached.set(view.sampleId, child);
+      if (child && view.sampleId) cached.set(view.viewId, child);
     }
     return cached;
   }, [derivedRegistry, registryRevision, sourceChanged, spectrum, workspaceInstance]);
@@ -1418,20 +1418,22 @@ export function WorkspaceBoundFftSpectrumCenter({
       ? "Compute the current FFT Spectrum before extracting a spatial mode."
       : undefined;
 
-  const handleExtractSpatialMode = async (peakSampleId: string): Promise<void> => {
+  const isFemNodal = Boolean(result?.fem_nodal) ||
+    isFemNodalCatalog(targetCatalog, sourceInspection?.isFemNodalTrajectory ? "fem_nodal" : undefined);
+  const supportsVolume = !isFemNodal && (result?.effective_grid_shape?.[2] ?? 0) > 1;
+  const handleExtractSpatialMode = async (peakSampleId: string, volume = false): Promise<void> => {
     const peak = peaks.find((p) => p.sampleId === peakSampleId);
     if (!result || !peak || !spectrum || !snapshot || extractingPeakId || extractionDisabledReason) return;
-    if (modeDatasets.has(peakSampleId)) {
-      workspace.selectInstanceView(workspaceInstance.instanceId, `mode:${peakSampleId}`);
+    const viewId = fftFieldViewId(peakSampleId, volume);
+    if (modeDatasets.has(viewId)) {
+      workspace.selectInstanceView(workspaceInstance.instanceId, viewId);
       return;
     }
 
     setExtractingPeakId(peakSampleId);
     setModeExtractError(null);
     try {
-      const isFemNodal = Boolean(result.fem_nodal) ||
-        isFemNodalCatalog(targetCatalog, sourceInspection?.isFemNodalTrajectory ? "fem_nodal" : undefined);
-      await extractFftFieldView(workspace, derivedRegistry, workspaceInstance, spectrum, createClient(), peak, isFemNodal);
+      await extractFftFieldView(workspace, derivedRegistry, workspaceInstance, spectrum, createClient(), peak, isFemNodal, volume);
     } catch (error) {
       if (derivedRegistry.get(spectrum.id) === spectrum) {
         setModeExtractError(error instanceof Error ? error.message : String(error));
@@ -1442,11 +1444,13 @@ export function WorkspaceBoundFftSpectrumCenter({
   };
 
   const selectedPeak = peaks.find((p) => p.sampleId === effectiveSelectedPeakId) ?? null;
-  const hasCachedModeForCurrentRev = selectedPeak != null && modeDatasets.has(selectedPeak.sampleId);
+  const preferVolume = supportsVolume && snapshot?.params.extractMode3d === true;
+  const hasCachedModeForCurrentRev = selectedPeak != null &&
+    modeDatasets.has(fftFieldViewId(selectedPeak.sampleId, preferVolume));
   const modeView = workspaceInstance.views.find((v) =>
     v.kind === "spatial-mode" && v.viewId === workspaceInstance.activeViewId,
   );
-  const modeDataset = modeView?.sampleId ? modeDatasets.get(modeView.sampleId) : null;
+  const modeDataset = modeView?.sampleId ? modeDatasets.get(modeView.viewId) : null;
   const missingField = modeView != null && !modeDataset;
 
   const simProvText = formatSimulationProvenanceSummary(
@@ -1668,7 +1672,7 @@ export function WorkspaceBoundFftSpectrumCenter({
                 <tbody>
                   {peaks.map((peak) => {
                     const isSelected = peak.sampleId === effectiveSelectedPeakId;
-                    const hasCached = modeDatasets.has(peak.sampleId);
+                    const hasCached = modeDatasets.has(fftFieldViewId(peak.sampleId)) || modeDatasets.has(fftFieldViewId(peak.sampleId, true));
                     return (
                       <tr
                         className={cn(
@@ -1728,7 +1732,7 @@ export function WorkspaceBoundFftSpectrumCenter({
                       onClick={() =>
                         workspace.selectInstanceView(
                           workspaceInstance.instanceId,
-                          `mode:${selectedPeak.sampleId}`,
+                          fftFieldViewId(selectedPeak.sampleId, preferVolume),
                         )
                       }
                       size="sm"
@@ -1741,14 +1745,26 @@ export function WorkspaceBoundFftSpectrumCenter({
                   <Button
                     disabled={extractingPeakId !== null || !!extractionDisabledReason}
                     disabledReason={extractionDisabledReason}
-                    onClick={() => void handleExtractSpatialMode(selectedPeak.sampleId)}
+                    onClick={() => void handleExtractSpatialMode(selectedPeak.sampleId, preferVolume)}
                     size="sm"
                     variant="primary"
                   >
                     <Sparkles size={12} data-icon="inline-start" aria-hidden="true" />
                     {extractingPeakId === selectedPeak.sampleId
                       ? "Extracting Spatial Mode…"
-                      : "＋ Extract Spatial Mode (Compute)"}
+                      : preferVolume ? "＋ Extract Spatial Mode · 3D" : "＋ Extract Spatial Mode (Compute)"}
+                  </Button>
+                )}
+                {supportsVolume && (
+                  <Button
+                    disabled={extractingPeakId !== null || !!extractionDisabledReason}
+                    disabledReason={extractionDisabledReason}
+                    onClick={() => void handleExtractSpatialMode(selectedPeak.sampleId, !preferVolume)}
+                    size="sm"
+                    variant="secondary"
+                  >
+                    {modeDatasets.has(fftFieldViewId(selectedPeak.sampleId, !preferVolume)) ? "Open" : "Extract"}
+                    {preferVolume ? " 2D profile" : " 3D volume"}
                   </Button>
                 )}
               </div>
