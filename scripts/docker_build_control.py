@@ -1383,6 +1383,9 @@ def build_volume_toolchain(repo):
                 podman_admission.pull(binding, identity["project_name"], helper, probe_spec)
         else:
             compose_capture(probe_spec, "pull", "build-control", timeout=1800)
+    elif (binding := current_engine()) is not None and binding.engine == "podman":
+        import podman_admission
+        podman_admission.recover_pull(binding, identity["project_name"], helper)
     # Namespace authentication itself runs a --pull never helper. Resolve it
     # only after the pinned image exists, including when an existing group's
     # control volume survived an operator's image cleanup.

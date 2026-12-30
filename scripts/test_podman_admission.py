@@ -34,10 +34,53 @@ class AdmissionTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def start(self, name="a", phase="development"):
-        op = dict(receipt=dict(phase=phase, attempt=name * 32, compose_project="project-" + name),
+        op = dict(receipt=dict(phase=phase, attempt=name * 32, compose_project="project-" + name,
+                               disk_dispatch_confirmed=True),
                   helper_container_id=name * 64, daemon_pending=False)
         admission.begin(self.binding, op, timeout=0)
         return op
+
+    def test_cold_pull_process_loss_before_dispatch_releases_only_at_next_locked_admission(self):
+        import docker_build_control as control
+        import multiprocessing as mp
+        import os
+        helper = "registry.invalid/fixture@sha256:" + "1" * 64
+
+        def child():
+            with patch.object(admission, "recheck", side_effect=lambda op: os._exit(73)), \
+                    patch.object(control, "docker_capture", return_value=Mock(returncode=1)):
+                admission.pull(self.binding, "project", helper, {})
+
+        process = mp.get_context("fork").Process(target=child)
+        process.start()
+        process.join(10)
+        self.assertEqual(process.exitcode, 73)
+        self.assertEqual(disk.inspect_budget(self.domain)["outstanding_bytes"], 24 * GIB)
+        with patch.object(control, "docker_capture", return_value=Mock(returncode=1)):
+            admission.recover_pull(self.binding, "project", helper)
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 0)
+
+    def test_dispatched_pull_requires_exact_installed_digest_and_exclusive_lock(self):
+        import docker_build_control as control
+        import json
+        helper = "registry.invalid/fixture@sha256:" + "1" * 64
+        present = Mock(returncode=0, stdout=json.dumps([dict(Id="sha256:" + "2" * 64, RepoDigests=[helper])]))
+        missing = Mock(returncode=1)
+        with patch.object(control, "docker_capture", return_value=missing), \
+                patch.object(control, "compose_capture", side_effect=OSError("lost socket")):
+            with self.assertRaises(control.BuildControlError):
+                admission.pull(self.binding, "project", helper, {})
+            with self.assertRaisesRegex(disk.BudgetError, "unconfirmed"):
+                admission.recover_pull(self.binding, "project", helper)
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
+        with patch.object(control, "docker_capture", return_value=present):
+            with admission._pull_lock(self.domain):
+                with self.assertRaisesRegex(disk.BudgetError, "active"):
+                    admission.recover_pull(self.binding, "project", helper)
+            admission.recover_pull(self.binding, "other", helper)
+            self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
+            admission.recover_pull(self.binding, "project", helper)
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 0)
 
     def test_sibling_store_shares_capacity_and_timeout_withdraws_only_waiter(self):
         op = self.start()

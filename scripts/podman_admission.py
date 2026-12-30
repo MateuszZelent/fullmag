@@ -5,6 +5,7 @@ user or build files. No engine request or Windows process runs under the lock.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import lru_cache
 import hashlib
 import json
@@ -224,7 +225,7 @@ def recover(binding, domain, terminals, control, operation):
             disk.withdraw(domain, attempt, row["generation"])
 
 
-def begin(binding, operation, *, control=None, image_miss=False, timeout=15):
+def begin(binding, operation, *, control=None, image_miss=False, timeout=15, accounting=None):
     if binding is None or binding.engine != "podman":
         return
     receipt = operation["receipt"]
@@ -234,7 +235,7 @@ def begin(binding, operation, *, control=None, image_miss=False, timeout=15):
         return
     _require("disk_grant" not in operation, "duplicate reservation")
     kind, size = profile
-    domain, terminals = coordinator(binding)
+    domain, terminals = accounting or coordinator(binding)
     if phase == "cache-maintenance":
         # A private copy may transiently contain both representations of
         # the 6.43 GB measured package. It cannot consume the recovery pool.
@@ -245,7 +246,8 @@ def begin(binding, operation, *, control=None, image_miss=False, timeout=15):
     if control is not None:
         recover(binding, domain, terminals, control, operation)
     holder = _digest(binding.store_sha256, operation["helper_container_id"])
-    attempt = disk.Attempt(receipt["attempt"], receipt["compose_project"], holder, phase, kind)
+    shared_key = operation["helper_container_id"] if phase == "helper-pull" else ""
+    attempt = disk.Attempt(receipt["attempt"], receipt["compose_project"], holder, phase, kind, shared_key)
     peak = disk.PeakBytes(size * GIB, package_bytes=size * GIB if kind == "build" else 0,
                           private_test_bytes=size * GIB if kind == "test" else 0,
                           io_bytes=GIB if kind == "maintenance" else 0)
@@ -285,28 +287,99 @@ def finish(binding, operation, terminal):
                                        ensure_ascii=False, allow_nan=False).encode() + b"\n").hexdigest()
     proof = disk.TerminalProof(grant.token, grant.revision,
                                "succeeded" if terminal["state"] == "succeeded" else "failed",
-                               digest, True, True, True)
+                               digest, engine_terminal=operation["daemon_pending"] is False,
+                               builder_terminal=not operation.get("disk_producer_pending"),
+                               leases_rechecked=terminal.get("disk_dispatch_confirmed") is True
+                               or operation.get("pull_lock_held") is True)
     operation["disk_terminals"][grant.token] = proof
     disk.settle(grant, proof)
 
 
+@contextmanager
+def _pull_lock(domain):
+    """Cold bootstrap only. Distinct from the short budget transaction lock."""
+    import fcntl
+
+    fd = os.open(domain.journal_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_NB | fcntl.LOCK_EX)
+        except BlockingIOError as error:
+            raise disk.BudgetError("cold helper pull already active") from error
+        info = os.fstat(fd)
+        _require((info.st_dev, info.st_ino) == domain.journal_identity, "changed helper pull lock")
+        yield
+    finally:
+        os.close(fd)
+
+
+def _installed(helper):
+    from docker_build_control import docker_capture
+    result = docker_capture("image", "inspect", helper, allow_failure=True)
+    if result.returncode:
+        return None
+    images = json.loads(result.stdout)
+    digest = helper.split("@sha256:")[1]
+    _require(len(images) == 1 and re.fullmatch("sha256:[0-9a-f]{64}", images[0]["Id"])
+             and any(value.endswith("@sha256:" + digest) for value in (images[0].get("RepoDigests") or ())),
+             "cold pull has no pinned local image")
+    return images[0]["Id"]
+
+
+def _recover_locked(binding, project, helper, accounting):
+    domain, terminals = accounting
+    active, _ = disk.pending_for(domain, project, binding.store_sha256)
+    digest = helper.split("@sha256:")[1]
+    for row in active:
+        grant = disk.parse_record(domain, row)
+        attempt = grant.attempt
+        if attempt.phase != "helper-pull" or attempt.shared_key != digest:
+            continue
+        _require(attempt.holder == _digest(binding.store_sha256, digest) and grant.revision in (1, 2),
+                 "unknown pull identity or revision")
+        # Revision 1 predates the durable dispatch checkpoint. The same lock
+        # fences all dispatchers. Revision 2 may outlive the client.
+        installed = _installed(helper) if grant.revision == 2 else None
+        _require(grant.revision == 1 or installed is not None, "previous helper pull remains unconfirmed")
+        receipt = dict(phase="helper-pull", attempt=attempt.attempt_id, compose_project=project,
+                       disk_reservation=row, state="succeeded" if installed else "failed-confirmed",
+                       outcome="pinned-image" if installed else "never-dispatched", image_id=installed)
+        op = dict(daemon_pending=False, disk_grant=grant, disk_terminals=terminals,
+                  helper_container_id=digest, pull_lock_held=True, receipt=receipt)
+        finish(binding, op, receipt)
+
+
+def recover_pull(binding, project, helper):
+    accounting = coordinator(binding, create=False)
+    domain = accounting[0]
+    if domain and any(row["attempt"]["phase"] == "helper-pull"
+                      for row in disk.pending_for(domain, project, binding.store_sha256)[0]):
+        with _pull_lock(domain):
+            _recover_locked(binding, project, helper, accounting)
+
+
 def pull(binding, project, helper, spec):
-    """Cold bootstrap has no control helper yet. Retain the grant on disconnect."""
+    """A missing client alone cannot settle a dispatched cold pull."""
     import uuid
-    from docker_build_control import BuildControlError, compose_capture, docker_capture
+    from docker_build_control import BuildControlError, compose_capture
 
     receipt = dict(phase="helper-pull", attempt=uuid.uuid4().hex, compose_project=project, image=helper)
     op = dict(receipt=receipt, helper_container_id=helper.split("@sha256:")[1], daemon_pending=True)
     try:
-        begin(binding, op)
-        recheck(op)
-        compose_capture(spec, "pull", "build-control", timeout=1800)
-        images = json.loads(docker_capture("image", "inspect", helper).stdout)
-        _require(len(images) == 1 and re.fullmatch("sha256:[0-9a-f]{64}", images[0]["Id"]),
-                 "cold pull has no pinned local image")
-        receipt.update(state="succeeded", image_id=images[0]["Id"])
-        op["daemon_pending"] = False
-        finish(binding, op, receipt)
+        accounting = coordinator(binding)
+        with _pull_lock(accounting[0]):
+            _recover_locked(binding, project, helper, accounting)
+            if _installed(helper):
+                return
+            op["pull_lock_held"] = True
+            begin(binding, op, accounting=accounting)
+            recheck(op)
+            compose_capture(spec, "pull", "build-control", timeout=1800)
+            image = _installed(helper)
+            _require(image, "helper absent after pull")
+            receipt.update(state="succeeded", image_id=image)
+            op["daemon_pending"] = False
+            finish(binding, op, receipt)
     except (RuntimeError, OSError, ValueError) as error:
         raise BuildControlError(f"Podman cold pull not confirmed. {error}") from error
 
