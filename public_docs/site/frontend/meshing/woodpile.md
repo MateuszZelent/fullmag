@@ -479,13 +479,27 @@ Start from the solids or an imported mesh that includes its quadratic map.
 The Python setting is `study.fem_geometry_order("auto")`. See
 [coordinate maps and solver limits](../../python-api/discretization/fem.md).
 
+### Diagnose a curved element during assembly
+
+A cell can have a positive Jacobian even when its inverse varies rapidly
+near a corner. In the MFEM CPU diffusion integrator, Fullmag compares
+consecutive local matrices with a relative tolerance of 10⁻⁸. A difficult
+cell can use 32, 40 and finally 48 Gauss points per axis. This happens
+automatically and leaves the mesh unchanged.
+
+If the final comparison still fails, record the element number from the
+error together with the mesh revision. Inspect the local shape and shell
+thickness, refine that region, rebuild and verify the Jacobian again.
+Element numbering can change between builds. A failure during assembly
+provides no equilibrium for the driven response.
+
 ### Compare magnetization orders
 
 For this single, uniform Ni body, choose **Study → Execution** and
 select **FEM**, **CPU** and **double** precision. Under **Magnetization
 order**, choose **P1 linear** or **P2 quadratic**, then **Apply**.
 Keep the same geometry order and Tet4 connectivity. In Python the corresponding setting
-is `study.fem_magnetization_order(2)`. For the P2 comparison use
+is `study.fem_magnetization_order(2)`. For the default Bernstein P2 comparison use
 projected-gradient BB relaxation with exchange, a static applied field
 and Poisson demagnetization with a Robin boundary. For a P2 driven
 response in Control Room use a provided equilibrium, free spin-wave
@@ -539,14 +553,49 @@ at 0.8 T and a dynamic response at 0.794 T. A similar static texture
 alone cannot establish a resonance. In particular, a mesh refined at a
 crossing can leave the end caps too coarse to resolve a mode there.
 
+### Compare a field sweep with Figure 4a
+
+For the [consistent P2 example](../../python-api/discretization/fem.md#use-consistent-p2-for-both-stages),
+open the Python file in a double-precision FEM CPU session, bind it and
+choose **Apply to Scene**. Check **Relax** for **Tangent Newton** and
+a torque tolerance in A/m. Use 0.001 A/m in this example. The maximum
+allowed value is 0.003 A/m. In **Frequency Response → Solver & Outputs**,
+check **Lagrange direct** and the workspace limit in bytes. Change the
+method and budget in the Python script. The direct solver checks the
+residual in double precision after using a single-precision factorization.
+
+1. Reuse the same verified mesh. Hold the in-plane angle at 45° and the
+   drive at 14.263 GHz. Keep a spatially uniform, nonzero drive with zero
+   initial phase, Gilbert damping, free spins and open magnetostatics.
+2. For each bias field, update both its components and the initial state
+   as specified by your field history. Relax at that field and use the
+   relaxed state for RF. The immediately preceding enabled stage must be
+   Tangent Newton. Keep demagnetization enabled in the study and in
+   the response operator. The direct P2 solver accepts one
+   frequency per stage. Changing frequency at fixed bias addresses a
+   separate question.
+3. Save the complex out-of-plane response and compute Q = ∫Ω δm_z dV for
+   the whole nickel shell and separately for the caps. For reduced
+   magnetization Q has units of m³. Keep the complex values.
+   [Equation (1) in the paper](https://doi.org/10.1002/smll.202508983)
+   defines the intensity as I = |Q|² in m⁶. The authors’ [archived
+   notebook](https://zenodo.org/records/18552513) `fmr_rot.ipynb` takes
+   the square root of the sum of squared real and imaginary parts before
+   plotting (cell 60, counting from zero). To compare the shapes of the
+   traces in Figure 4a, normalize |Q| by its maximum along the 45° cut,
+   separately for nickel and caps. Record the normalization and keep
+   unscaled values for comparisons of absolute amplitude.
+4. Compare the movie field (0.773469 T) with the next two samples
+   (0.793878 T and 0.814286 T). These values are rounded for display.
+   Use the [archived fields](https://zenodo.org/records/18552513) for
+   calculations. A single sample cannot establish the position or width
+   of a peak. Repeat the field scan at each angle to construct the map.
+
 ### Check a driven response
 
-At 14.26 GHz, compare the complex out-of-plane component before taking
-its squared magnitude. Use the same bias field, angle, drive, boundary
-condition and probe locations. For a region Ω, first integrate the
-complex response δm_z over Ω, then square the magnitude of the integral.
-The result is in m⁶ for reduced magnetization. Averaging local phases or
-integrating the squared amplitude gives a different quantity.
+The earlier P1 check below uses the squared magnitude |Q|² in m⁶.
+Compute the complex integral before squaring it. Averaging local phases
+or integrating the squared amplitude gives a different quantity.
 
 Two early FEM CPU results had relative residuals of 1.82 when checked
 against the full linearized Gilbert equation. Discard these results.

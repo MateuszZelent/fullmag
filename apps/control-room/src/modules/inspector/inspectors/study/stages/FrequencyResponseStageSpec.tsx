@@ -58,6 +58,7 @@ import {
   StudyStageTelemetryBridge,
 } from "../../../panels/stages/StageSharedControls";
 import { stageBreadcrumbs } from "./stageShared";
+import { DIRECT_P2_PREDECESSOR_ERROR } from "../../../panels/stages/studyWorkflowState";
 import {
   parseExplicitFrequencySweepHz,
   type SpectralStageTestSnapshot,
@@ -346,7 +347,10 @@ function FrequencyResponseStageInspectorPanelView({
               ? `${parseExplicitFrequencySweepHz(d.explicitFrequenciesText).frequenciesHz.length} explicit pts`
               : `${(d.sweepMinHz / 1e9).toFixed(1)}–${(d.sweepMaxHz / 1e9).toFixed(1)} GHz (${d.sweepCount} pts)`,
         },
-        { id: "solver", label: "Solver", value: d.solverMethod },
+        {
+          id: "solver", label: "Solver",
+          value: d.solverMethod === "lagrange_direct_fp32" ? "Lagrange direct" : d.solverMethod,
+        },
         { id: "device", label: "Device", value: d.resolvedDeviceLabel },
       ],
       modeTabs: [
@@ -392,8 +396,13 @@ function FrequencyResponseStageInspectorPanelView({
             },
           });
         }
-        if (d.equilibriumSource === "relax" && !d.hasPrecedingRelax) {
-          list.push({
+        if (d.equilibriumSource === "relax" && !d.hasPrecedingRelax &&
+            (d.stageEnabled || d.solverMethod !== "lagrange_direct_fp32")) {
+          list.push(d.solverMethod === "lagrange_direct_fp32" ? {
+            id: "missing-relax",
+            tone: "err",
+            text: DIRECT_P2_PREDECESSOR_ERROR,
+          } : {
             id: "missing-relax",
             tone: "warn",
             text: "Equilibrium source references a preceding Relax stage, which is not yet in the pipeline.",
@@ -498,6 +507,8 @@ function FrequencyResponseStageInspectorPanelView({
             },
             {
               key: "equilibriumSource",
+              disabledReason: (d) => d.solverMethod === "lagrange_direct_fp32" && d.equilibriumSource === "relax"
+                ? "Direct P2 uses the preceding Relax stage." : null,
               label: "Equilibrium source",
               type: "select",
               structural: true,
@@ -592,6 +603,8 @@ function FrequencyResponseStageInspectorPanelView({
             },
             {
               key: "excitationPhaseRad",
+              disabledReason: (d) => d.solverMethod === "lagrange_direct_fp32" && d.excitationPhaseRad === 0
+                ? "Direct P2 requires zero RF phase." : null,
               label: "RF excitation phase",
               symbol: (
                 <>
@@ -604,6 +617,8 @@ function FrequencyResponseStageInspectorPanelView({
             },
             {
               key: "sweepMode",
+              disabledReason: (d) => d.solverMethod === "lagrange_direct_fp32" && d.sweepMode === "explicit_list"
+                ? "Direct P2 accepts one frequency per stage." : null,
               label: "Frequency sweep mode",
               type: "segmented",
               structural: true,
@@ -665,10 +680,17 @@ function FrequencyResponseStageInspectorPanelView({
               type: "expression",
               placeholder: "2.5GHz, 5GHz, 10GHz",
               showWhen: (d) => d.sweepMode === "explicit_list",
-              validate: (val) => parseExplicitFrequencySweepHz(val).error,
+              validate: (val, d) => {
+                const parsed = parseExplicitFrequencySweepHz(val);
+                if (parsed.error) return parsed.error;
+                return d.solverMethod === "lagrange_direct_fp32" && parsed.frequenciesHz.length !== 1
+                  ? "Enter one frequency for direct P2." : null;
+              },
             },
             {
               key: "lateralBc",
+              disabledReason: (d) => d.solverMethod === "lagrange_direct_fp32" && d.lateralBc === "free"
+                ? "Direct P2 requires free spins." : null,
               label: "Lateral boundary condition",
               type: "select",
               structural: true,
@@ -688,6 +710,8 @@ function FrequencyResponseStageInspectorPanelView({
             },
             {
               key: "magnetostaticBc",
+              disabledReason: (d) => d.solverMethod === "lagrange_direct_fp32" && d.magnetostaticBc === "open"
+                ? "Direct P2 requires open magnetostatic boundaries." : null,
               label: "Magnetostatic BC",
               type: "select",
               structural: true,
@@ -727,8 +751,22 @@ function FrequencyResponseStageInspectorPanelView({
           defaultOpen: true,
           rows: [
             {
+              label: "Solver method",
+              type: "readonly",
+              showWhen: (d) => d.solverMethod === "lagrange_direct_fp32",
+              format: () => "Lagrange direct (P2, FP32 factorization)",
+            },
+            {
+              label: "Workspace limit (bytes)",
+              type: "readonly",
+              showWhen: (d) => d.solverMethod === "lagrange_direct_fp32",
+              format: (d) => d.solverPreconditionerWorkspaceBytes?.trim() || "Default 5368709120 (5 GiB)",
+              hint: "The Python script sets the direct solver and its workspace limit. Residuals are computed in FP64.",
+            },
+            {
               key: "solverMethod",
               label: "Solver method",
+              showWhen: (d) => d.solverMethod !== "lagrange_direct_fp32",
               type: "select",
               options: [
                 { value: "auto", label: "Auto (capability-resolved)" },
@@ -740,6 +778,7 @@ function FrequencyResponseStageInspectorPanelView({
             },
             {
               key: "solverPreconditioner",
+              showWhen: (d) => d.solverMethod !== "lagrange_direct_fp32",
               label: "Preconditioner",
               type: "select",
               structural: true,
@@ -753,17 +792,23 @@ function FrequencyResponseStageInspectorPanelView({
               mono: true,
               placeholder: "Default 5368709120 (5 GiB)",
               hint: "Optional budget for the coupled preconditioner, up to 64 GiB. Krylov storage is separate. This does not raise the process memory limit.",
-              showWhen: (d) => usesCoupledPoissonWorkspace(d.solverPreconditioner) ||
-                Boolean(d.solverPreconditionerWorkspaceBytes?.trim()),
-              validate: (value, d) => frequencyWorkspaceError(d.solverPreconditioner, value),
+              showWhen: (d) => d.solverMethod !== "lagrange_direct_fp32" && (
+                usesCoupledPoissonWorkspace(d.solverPreconditioner) ||
+                Boolean(d.solverPreconditionerWorkspaceBytes?.trim())
+              ),
+              validate: (value, d) => frequencyWorkspaceError(d.solverPreconditioner, value, d.solverMethod),
             },
             {
               key: "includeDemag",
+              disabledReason: (d) => d.solverMethod === "lagrange_direct_fp32" && d.includeDemag
+                ? "Direct P2 requires Poisson demagnetization." : null,
               label: "Include demagnetization",
               type: "switch",
             },
             {
               key: "dampingPolicy",
+              disabledReason: (d) => d.solverMethod === "lagrange_direct_fp32" && d.dampingPolicy === "include"
+                ? "Direct P2 includes Gilbert damping." : null,
               label: "Damping policy",
               type: "segmented",
               options: [
