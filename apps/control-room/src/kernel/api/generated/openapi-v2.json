@@ -3427,6 +3427,9 @@
       },
       "AnalyticalModelLibraryResource": {
         "properties": {
+          "contract_version": {
+            "type": "string"
+          },
           "implementation_version": {
             "type": "string"
           },
@@ -3443,13 +3446,14 @@
           },
           "user_models": {
             "items": {
-              "$ref": "#/components/schemas/UserAnalyticalModelEntry"
+              "$ref": "#/components/schemas/UserAnalyticalModelLibraryEntry"
             },
             "type": "array"
           }
         },
         "required": [
           "revision",
+          "contract_version",
           "implementation_version",
           "models",
           "user_models"
@@ -3483,6 +3487,9 @@
           },
           "category": {
             "$ref": "#/components/schemas/AnalyticalModelCategory"
+          },
+          "contract_version": {
+            "type": "string"
           },
           "documentation": {
             "$ref": "#/components/schemas/ModelDocumentation"
@@ -50018,6 +50025,152 @@
         ],
         "type": "object"
       },
+      "SavedModelCompatibilityReport": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "migrated_contract_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "migrated_enabled_effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "migrated_formulation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "migrated_model_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "migrated_model_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "migrated_parameters_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "original_contract_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_model_id": {
+            "type": "string"
+          },
+          "original_model_version": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/SavedModelCompatibilityStatus"
+          }
+        },
+        "required": [
+          "status",
+          "code",
+          "original_model_id",
+          "original_model_version"
+        ],
+        "type": "object"
+      },
+      "SavedModelCompatibilityStatus": {
+        "enum": [
+          "compatible",
+          "proven_migration",
+          "blocked_read_only"
+        ],
+        "type": "string"
+      },
+      "SavedModelRecordInput": {
+        "properties": {
+          "contract_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled_effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "formulation_id": {
+            "type": "string"
+          },
+          "implementation_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "model_version": {
+            "type": "string"
+          },
+          "parameters_si": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "quantity": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AnalyticalQuantityKind"
+              }
+            ]
+          }
+        },
+        "required": [
+          "model_id",
+          "model_version",
+          "formulation_id"
+        ],
+        "type": "object"
+      },
       "SavedPlanarProbeQuery": {
         "additionalProperties": false,
         "properties": {
@@ -54907,6 +55060,9 @@
           },
           "applicability_status": {
             "$ref": "#/components/schemas/ApplicabilityStatus"
+          },
+          "contract_version": {
+            "type": "string"
           },
           "effective_parameters_si": {
             "additionalProperties": {
@@ -70934,6 +71090,12 @@
       },
       "UserAnalyticalModelEntry": {
         "properties": {
+          "contract_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "enabled_effects": {
             "items": {
               "type": "string"
@@ -70998,6 +71160,24 @@
         ],
         "type": "object"
       },
+      "UserAnalyticalModelLibraryEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/UserAnalyticalModelEntry"
+          },
+          {
+            "properties": {
+              "record_compatibility": {
+                "$ref": "#/components/schemas/SavedModelCompatibilityReport"
+              }
+            },
+            "required": [
+              "record_compatibility"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "UserAnalyticalModelMutationResource": {
         "allOf": [
           {
@@ -71020,6 +71200,12 @@
       },
       "UserAnalyticalModelWriteRequest": {
         "properties": {
+          "contract_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "enabled_effects": {
             "items": {
               "type": "string"
@@ -73971,6 +74157,65 @@
         },
         "tags": [
           "platform"
+        ]
+      }
+    },
+    "/v2/analysis/analytical-models/inspect-record": {
+      "post": {
+        "operationId": "analysis_post_analysis_analytical_models_inspect_record",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SavedModelRecordInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedModelCompatibilityReport"
+                }
+              }
+            },
+            "description": "Fail-closed saved model compatibility & proven migration assessment"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Malformed saved model record payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "analysis"
         ]
       }
     },

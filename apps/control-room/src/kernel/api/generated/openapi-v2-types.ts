@@ -20,6 +20,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/analysis/analytical-models/inspect-record": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_analytical_models_inspect_record"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/analysis/analytical-models/{model_id}/evaluate": {
         parameters: {
             query?: never;
@@ -13925,11 +13941,12 @@ export interface components {
             revision: number;
         };
         AnalyticalModelLibraryResource: {
+            contract_version: string;
             implementation_version: string;
             models: components["schemas"]["AnalyticalModelManifest"][];
             /** Format: int64 */
             revision: number;
-            user_models: components["schemas"]["UserAnalyticalModelEntry"][];
+            user_models: components["schemas"]["UserAnalyticalModelLibraryEntry"][];
         };
         AnalyticalModelLibraryUpdateRequest: components["schemas"]["UserAnalyticalModelWriteRequest"] & {
             /** Format: int64 */
@@ -13938,6 +13955,7 @@ export interface components {
         AnalyticalModelManifest: {
             capabilities: components["schemas"]["ModelCapabilities"];
             category: components["schemas"]["AnalyticalModelCategory"];
+            contract_version?: string;
             documentation: components["schemas"]["ModelDocumentation"];
             extensions: components["schemas"]["ModelExtensionDescriptor"][];
             forbidden_combinations: components["schemas"]["ForbiddenCompositionRule"][];
@@ -25885,6 +25903,36 @@ export interface components {
             topology_binary_sha256?: string | null;
             topology_fingerprint: string;
         };
+        SavedModelCompatibilityReport: {
+            code: string;
+            migrated_contract_version?: string | null;
+            migrated_enabled_effects?: string[] | null;
+            migrated_formulation_id?: string | null;
+            migrated_model_id?: string | null;
+            migrated_model_version?: string | null;
+            migrated_parameters_si?: {
+                [key: string]: number;
+            } | null;
+            original_contract_version?: string | null;
+            original_model_id: string;
+            original_model_version: string;
+            reason?: string | null;
+            status: components["schemas"]["SavedModelCompatibilityStatus"];
+        };
+        /** @enum {string} */
+        SavedModelCompatibilityStatus: "compatible" | "proven_migration" | "blocked_read_only";
+        SavedModelRecordInput: {
+            contract_version?: string | null;
+            enabled_effects?: string[];
+            formulation_id: string;
+            implementation_version?: string | null;
+            model_id: string;
+            model_version: string;
+            parameters_si?: {
+                [key: string]: number;
+            };
+            quantity?: null | components["schemas"]["AnalyticalQuantityKind"];
+        };
         SavedPlanarProbeQuery: {
             /** @description magnitude, x, y, z, u, v or normal; derived after interpolation. */
             component: string;
@@ -27076,6 +27124,7 @@ export interface components {
         ScientificModelProvenance: {
             applicability_reasons?: string[];
             applicability_status: components["schemas"]["ApplicabilityStatus"];
+            contract_version?: string;
             effective_parameters_si: {
                 [key: string]: number;
             };
@@ -31258,6 +31307,7 @@ export interface components {
         /** @enum {string} */
         UploadConflictPolicy: "fail" | "overwrite" | "auto_rename";
         UserAnalyticalModelEntry: {
+            contract_version?: string | null;
             enabled_effects?: string[];
             formulation_id: string;
             id: string;
@@ -31274,11 +31324,15 @@ export interface components {
             /** Format: int64 */
             updated_at_ms: number;
         };
+        UserAnalyticalModelLibraryEntry: components["schemas"]["UserAnalyticalModelEntry"] & {
+            record_compatibility: components["schemas"]["SavedModelCompatibilityReport"];
+        };
         UserAnalyticalModelMutationResource: components["schemas"]["UserAnalyticalModelEntry"] & {
             /** Format: int64 */
             catalog_revision: number;
         };
         UserAnalyticalModelWriteRequest: {
+            contract_version?: string | null;
             enabled_effects?: string[];
             formulation_id: string;
             id?: string | null;
@@ -32027,6 +32081,50 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_post_analysis_analytical_models_inspect_record: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SavedModelRecordInput"];
+            };
+        };
+        responses: {
+            /** @description Fail-closed saved model compatibility & proven migration assessment */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedModelCompatibilityReport"];
+                };
+            };
+            /** @description Malformed saved model record payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
