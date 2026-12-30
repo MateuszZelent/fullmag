@@ -9337,6 +9337,11 @@ function resolveRequestTimeoutMs(
   ) {
     return null;
   }
+  // Apply runs a bounded 30 s Python helper. Leave time for staging and
+  // returning its diagnostic before aborting the single POST attempt.
+  if (method === "POST" && pathname.endsWith("/model/script/apply")) {
+    return 45_000;
+  }
   // Cold OCC assembly and tessellation have a 360 s server budget. Allow
   // the binary response to arrive before an expensive GET would be retried.
   if (method === "GET" && pathname.endsWith("/meshing/cad-entities.bin")) {
