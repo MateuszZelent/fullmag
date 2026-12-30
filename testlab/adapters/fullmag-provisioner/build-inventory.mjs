@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { defaultDiskProbe } from "./slot-pool.mjs";
+import { managedDiskProbe } from "./slot-pool.mjs";
 
 /**
  * Non-streaming command runner backed by `execFile` (avoids touching `child_process.spawn`
@@ -629,7 +629,7 @@ export async function scanBuiltPackages({
   let freeDiskBytes = null;
   let diskUsedPct = null;
   try {
-    const disk = diskProbe ? await diskProbe() : await defaultDiskProbe(mainRepo);
+    const disk = diskProbe ? await diskProbe() : await managedDiskProbe(mainRepo, mainRepo, execCommand);
     if (disk && typeof disk.freeBytes === "number" && Number.isFinite(disk.freeBytes)) {
       freeDiskBytes = Math.trunc(disk.freeBytes);
     }

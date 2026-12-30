@@ -461,14 +461,37 @@ def measure_current(binding, project):
                 reader_started_at=doc["State"]["StartedAt"], volume=name, metrics=result)
 
 
+def engine_capacity(binding):
+    """Provide an early veto for slot allocation without disturbing benchmarks."""
+    from docker_build_control import MIN_IDLE_STOP_INODES
+    from docker_engine_inventory import podman_graph_capacity
+    if binding.engine == "podman":
+        graph = podman_graph_capacity(binding)
+    elif binding.engine == "docker":
+        # Docker Desktop's VM cannot be inferred from host statvfs. The
+        # managed launcher still checks the mounted filesystem before build.
+        graph = "deferred-to-launcher"
+    else:
+        raise EngineError("Unknown storage engine")
+    binding.recheck()
+    return dict(schema="fullmag.engine-capacity.v1", engine=binding.engine, store_sha256=binding.store_sha256,
+                minimum_bytes=disk.MIN_FREE_BUILD_BYTES, minimum_inodes=MIN_IDLE_STOP_INODES,
+                graph=graph, authorizes_writes=False)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scope", choices=SCOPES, default="packages")
     parser.add_argument("--mode", choices=("fast", "deep"), default="fast")
-    parser.add_argument("--measure-project")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--measure-project")
+    action.add_argument("--engine-capacity", action="store_true")
     args = parser.parse_args(argv)
     try:
         with engine_scope() as binding:
+            if args.engine_capacity:
+                print(json.dumps(engine_capacity(binding)))
+                return 0
             if args.measure_project is not None:
                 print(json.dumps(measure_current(binding, args.measure_project), indent=2))
                 return 0

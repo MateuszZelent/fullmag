@@ -296,6 +296,26 @@ class LayerTests(unittest.TestCase):
             return json.dumps(self.sizes)
         self.fail("unexpected command " + str(args))
 
+    def test_provisioner_probe_rechecks_engine_without_service_or_artifact_inspection(self):
+        from unittest.mock import Mock
+        binding = Mock(engine="podman", store_sha256=A)
+        with patch("docker_engine_inventory.podman_graph_capacity", return_value={"store_sha256": A}) as probe, \
+                patch.object(self.host, "inspect_consumers", side_effect=AssertionError("service probe")), \
+                patch.object(self.host, "volumes", side_effect=AssertionError("volume traversal")):
+            snapshot = self.host.engine_capacity(binding)
+            binding.recheck.assert_called_once_with()
+            self.assertEqual(snapshot["graph"]["store_sha256"], snapshot["store_sha256"])
+            self.assertEqual(snapshot["minimum_bytes"], 32 * 1024**3)
+            self.assertGreaterEqual(snapshot["minimum_inodes"], 256)
+            self.assertFalse(snapshot["authorizes_writes"])
+            binding.engine = "docker"
+            self.assertEqual(self.host.engine_capacity(binding)["graph"], "deferred-to-launcher")
+            probe.assert_called_once_with(binding)
+            binding.engine = "podman"
+            binding.recheck.side_effect = self.host.EngineError("changed")
+            with self.assertRaises(self.host.EngineError):
+                self.host.engine_capacity(binding)
+
     def test_graph_observation_never_adds_space_or_grants_an_admission(self):
         sample = dict(quality="observed", available_bytes=1024, available_inodes=500)
         with patch("docker_engine_inventory.podman_graph_capacity", return_value=sample) as read:

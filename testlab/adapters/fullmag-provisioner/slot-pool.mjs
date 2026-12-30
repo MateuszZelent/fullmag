@@ -374,6 +374,45 @@ export function defaultDiskProbe(targetPath) {
 }
 
 /**
+ * A slot needs space for the checkout and the engine. A healthy sample is
+ * never a grant. docker_dev.py retains its independent check before writing.
+ */
+export async function managedDiskProbe(mainRepo, projectRoot, execCommand = defaultExecCommand, hostProbe = defaultDiskProbe) {
+  const unknown = () => new SlotPoolError("DISK_PROBE_UNKNOWN", "Brak wiarygodnego pomiaru miejsca dla silnika.");
+  const result = await execCommand("python3", ["-B", "scripts/docker_storage_inventory.py", "--engine-capacity"],
+    { cwd: mainRepo, timeoutMs: 30_000 });
+  if (result?.exitCode !== 0 || result.stdoutTruncated || typeof result.stdout !== "string" ||
+      result.stdout.length > 4096) throw unknown();
+  let report;
+  try {
+    report = JSON.parse(result.stdout);
+  } catch {
+    throw unknown();
+  }
+  if (report?.schema !== "fullmag.engine-capacity.v1" || report.authorizes_writes !== false ||
+      typeof report.store_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(report.store_sha256)) throw unknown();
+  const host = await hostProbe(projectRoot);
+  if (!Number.isSafeInteger(host?.freeBytes) || host.freeBytes < 0 ||
+      !Number.isFinite(host.usedPct) || host.usedPct < 0 || host.usedPct > 100) throw unknown();
+  const graph = report.graph;
+  // A Docker VM is measured inside the launcher, never by starting a probe
+  // container or executing commands in a slot running a benchmark.
+  if (report.engine === "docker" && graph === "deferred-to-launcher") return host;
+  if (report.engine !== "podman" || graph?.quality !== "observed" || graph.scope !== "podman-graph-filesystem" ||
+      graph.additive !== false || graph.authorizes_writes !== false || graph.store_sha256 !== report.store_sha256 ||
+      ![graph.available_bytes, graph.capacity_bytes, graph.available_inodes, report.minimum_bytes,
+        report.minimum_inodes].every((v) => Number.isSafeInteger(v) && v >= 0) ||
+      graph.capacity_bytes === 0 || graph.available_bytes > graph.capacity_bytes ||
+      report.minimum_bytes < 32 * 1024 ** 3 || report.minimum_inodes < 256) throw unknown();
+  return {
+    freeBytes: Math.min(host.freeBytes, graph.available_bytes),
+    usedPct: Math.max(host.usedPct, Math.ceil(100 * (1 - graph.available_bytes / graph.capacity_bytes))),
+    engineShortBytes: Math.max(0, report.minimum_bytes - graph.available_bytes),
+    engineShortInodes: Math.max(0, report.minimum_inodes - graph.available_inodes),
+  };
+}
+
+/**
  * Default asynchronous subprocess runner without shell interpolation.
  *
  * @param {string} bin
@@ -571,7 +610,8 @@ export class SlotPoolManager {
     this.containerLogTailer =
       typeof options.containerLogTailer === "function" ? options.containerLogTailer : null;
     this.diskProbe =
-      typeof options.diskProbe === "function" ? options.diskProbe : () => defaultDiskProbe(this.projectRoot);
+      typeof options.diskProbe === "function" ? options.diskProbe
+        : () => managedDiskProbe(this.mainRepo, this.projectRoot, this.execCommand);
     this.checkReadiness =
       typeof options.checkReadiness === "function"
         ? options.checkReadiness
@@ -880,6 +920,7 @@ export class SlotPoolManager {
           }
 
           // needsUi === true && (!candidate.frontendReady || !probe.frontendHttpOk) -> PROMOTING_FRONTEND
+          await this.#ensureDiskHeadroomBeforePreparing();
           candidate.idleSinceMs = null;
           await this.#transitionSlot(candidate, {
             state: "promoting_frontend",
@@ -1534,6 +1575,12 @@ export class SlotPoolManager {
       throw new SlotPoolError("DISK_PROBE_UNKNOWN", "Brak wiarygodnego pomiaru wolnego miejsca.");
     }
     this.#updateKnownFreeDiskBytes(disk.freeBytes);
+    if (disk.engineShortBytes > 0 || disk.engineShortInodes > 0) {
+      throw new SlotPoolError(
+        "DISK_PRESSURE_ABORT",
+        `W magazynie Podmana brakuje ${disk.engineShortBytes} B i ${disk.engineShortInodes} inode do minimum.`,
+      );
+    }
     if (this.#isDiskUnderPressure(disk)) {
       const missing = Math.max(0, this.minFreeBytes - disk.freeBytes);
       throw new SlotPoolError(
