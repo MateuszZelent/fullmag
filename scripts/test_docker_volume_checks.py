@@ -487,6 +487,11 @@ class FrontendImportCheckTests(unittest.TestCase):
             target = self.root / 'apps/control-room' / path
             target.parent.mkdir(parents=True, exist_ok=True); target.write_text('fixture')
         self.control = mock.Mock(project='fullmag-selected')
+        self.control.volume = "group"
+        self.control.helper_args.side_effect = lambda script: [script]
+        self.admission = mock.patch.object(checks, "bounded_capture",
+                                           return_value=subprocess.CompletedProcess([], 0, b"", b"")).start()
+        self.host_lock = mock.patch.object(checks.storage, "build_lock").start()
         self.documents = {name: {'Id': name+'-exact-id', 'Image': 'sha256:image',
             'Config': {'Image': 'immutable-image', 'Env':['FULLMAG_FRONTEND_HOST_PORT=3202']}, 'State': {'Running': True, 'StartedAt': 'exact-start',
             'Health': {'Status': 'healthy'}}} for name in ('backend', 'frontend')}
@@ -503,6 +508,77 @@ class FrontendImportCheckTests(unittest.TestCase):
         result = checks.frontend_import_checks(self.control, self.root,
             identity or {'worktree_id': 'selected'}, scope=scope)
         return result, self.control.write.call_args.args[1]
+
+    def test_all_frontend_histories_share_a_bound_and_a_durable_close_fence(self):
+        self.assertEqual(set(checks.FRONTEND_HISTORY_SCOPES), {"frontend-woodpile", "frontend-stl",
+            "frontend-bdmm", "frontend-materials", "frontend-materials-full", "frontend-microlab-profile"})
+        self.admission.return_value = subprocess.CompletedProcess([], 1, b"", b"verification capacity")
+        for scope in checks.FRONTEND_HISTORY_SCOPES:
+            with self.subTest(scope=scope), self.assertRaisesRegex(checks.BuildControlError, "capacity"):
+                self.run_checks(scope)
+        self.running.assert_not_called()
+        self.execute.assert_not_called()
+        self.control.write.assert_not_called()
+
+    def test_unknown_frontend_execution_never_releases_the_close_fence(self):
+        self.execute.side_effect = codegen.CodegenError("lost client", reconciliation_required=True)
+        result, receipt = self.run_checks("frontend-woodpile")
+        self.assertEqual(result, 2)
+        self.assertEqual(receipt["state"], "outcome-unknown")
+        self.assertEqual(self.admission.call_count, 1)
+        lease = json.loads(self.admission.call_args.kwargs["data"])
+        self.assertEqual(lease["receipt_path"], receipt["receipt_path"])
+        self.assertEqual(lease["attempt"], receipt["attempt"])
+
+    def test_frontend_receipts_bound_stream_capacity_before_the_next_command(self):
+        with mock.patch.object(checks, "MAX_LOG_BYTES", checks.FRONTEND_LOG_RESERVE):
+            result, receipt = self.run_checks("frontend-stl")
+        self.assertEqual(result, 1)
+        self.assertIn("log budget", receipt["error"])
+        self.assertEqual(len(receipt["commands"]), 1)
+        self.assertEqual(receipt["log_bytes"], 4)
+        self.assertEqual(self.execute.call_count, 1)
+        self.assertTrue(self.execute.call_args.kwargs["confirm_exit"])
+
+    def test_frontend_exception_during_exec_is_preserved_as_unknown(self):
+        self.execute.side_effect = OSError("pipe")
+        result, receipt = self.run_checks("frontend-stl")
+        self.assertEqual(result, 2)
+        self.assertEqual(receipt["state"], "outcome-unknown")
+        self.assertEqual(self.admission.call_count, 1)
+
+    @unittest.skipUnless(sys.platform == "linux", "the helper uses Linux flock and coreutils")
+    def test_frontend_fence_scripts_allow_backend_compile_but_refuse_stale_proof_links_and_overflow(self):
+        self.assertEqual(self.run_checks("frontend-woodpile")[0], 0)
+        self.assertEqual(self.admission.call_count, 2)
+        acquire, release = self.admission.call_args_list
+        marker = self.root / "verification/frontend-active.json"
+        path, receipt = self.control.write.call_args.args
+        def invoke(call):
+            cmd = call.args[0][0].replace("/control", str(self.root))
+            return subprocess.run(["bash", "-euo", "pipefail", "-c", cmd],
+                                  input=call.kwargs["data"], capture_output=True, timeout=5)
+        (self.root / "active").write_text("backend-compile")
+        self.assertEqual(invoke(acquire).returncode, 0)
+        self.assertEqual(marker.read_bytes(), acquire.kwargs["data"])
+        self.assertNotEqual(invoke(acquire).returncode, 0)
+        (self.root / path).write_text("{}")
+        self.assertNotEqual(invoke(release).returncode, 0)
+        self.assertTrue(marker.exists())
+        (self.root / path).write_bytes(checks.canonical(receipt) + b"\n")
+        self.assertEqual(invoke(release).returncode, 0)
+        self.assertFalse(marker.exists())
+        parent = self.root / "verification/frontend-stl-checks"
+        parent.mkdir()
+        (parent / "attempts").symlink_to(self.root, target_is_directory=True)
+        self.assertNotEqual(invoke(acquire).returncode, 0)
+        (parent / "attempts").unlink()
+        for i in range(checks.MAX_VERIFICATION_ATTEMPTS):
+            (parent / "attempts" / f"{i:032x}").mkdir(parents=True)
+        result = invoke(acquire)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"capacity", result.stderr)
+        self.assertFalse(marker.exists())
 
     def test_woodpile_source_checks_during_compile_are_not_api_evidence(self):
         self.documents["backend"]["State"]["Health"]["Status"] = "starting"
@@ -975,6 +1051,7 @@ class FrontendImportCheckTests(unittest.TestCase):
              mock.patch.object(checks, 'docker_capture') as backend:
             self.assertEqual(checks.main(), 0)
         frontend.assert_called_once_with(self.control, self.root.resolve(), identity, scope='frontend-antenna')
+        self.host_lock.assert_called_once_with("layout")
         backend.assert_not_called()
         with mock.patch.object(checks.sys, 'argv', ['checks', '--source-root', str(self.root), '--scope', 'frontend-antenna-extra']), \
              mock.patch.object(checks.sys, 'stderr'), mock.patch.object(checks.storage, 'resolve_layout') as resolve:

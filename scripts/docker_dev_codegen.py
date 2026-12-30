@@ -972,7 +972,8 @@ def _stage_path(stage: str, name: str) -> str:
 
 
 def _run_frontend(frontend: str, arguments: Sequence[str], *, timeout: int = 600,
-                  stdout_limit: int = MAX_TOOL_OUTPUT_BYTES) -> tuple[bytes, bytes]:
+                  stdout_limit: int = MAX_TOOL_OUTPUT_BYTES,
+                  confirm_exit: bool = False) -> tuple[bytes, bytes]:
     environment = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": "/state/development",
@@ -983,9 +984,32 @@ def _run_frontend(frontend: str, arguments: Sequence[str], *, timeout: int = 600
         "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
         "TMPDIR": "/tmp",
     }
-    return _exec(frontend, arguments, timeout=timeout, stdout_limit=stdout_limit,
-                 stderr_limit=MAX_TOOL_OUTPUT_BYTES, workdir="/state/development/workspace",
-                 environment=environment)
+    if confirm_exit:
+        from docker_qa_target import EXIT_WITNESS
+        from uuid import uuid4
+        nonce = uuid4().hex
+        arguments = ("/bin/sh", "-c", EXIT_WITNESS, "qa", nonce, *arguments)
+    try:
+        stdout, stderr = _exec(frontend, arguments, timeout=timeout, stdout_limit=stdout_limit,
+                               stderr_limit=MAX_TOOL_OUTPUT_BYTES, workdir="/state/development/workspace",
+                               environment=environment)
+        if not confirm_exit:
+            return stdout, stderr
+        code = 0
+    except CodegenError as error:
+        if not confirm_exit or error.reconciliation_required:
+            raise
+        stdout, stderr, code = error.stdout, error.stderr, error.exit_code
+    marker = f"\nFULLMAG_QA_EXIT={nonce}:{code}\n".encode()
+    if not stderr.endswith(marker):
+        raise CodegenError("Frontend command lost its guest exit record", reconciliation_required=True,
+                           stdout=stdout, stderr=stderr)
+    stderr = stderr[:-len(marker)]
+    if code != 0:
+        message = (stderr or stdout).decode("utf-8", "replace").strip()
+        raise CodegenError(message or f"Frontend command failed ({code})",
+                           stdout=stdout, stderr=stderr, exit_code=code)
+    return stdout, stderr
 
 
 def _read_stage(frontend: str, stage: str, name: str, limit: int) -> bytes:

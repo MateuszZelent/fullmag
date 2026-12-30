@@ -8,6 +8,17 @@ from docker_build_control import BuildControlError
 
 QA_TARGET = "/build/verification/authoring-contracts/target"
 
+# Distinguish a known guest failure from a disconnected Docker client. Pass
+# argv verbatim (no eval), and keep the nonce out of the child environment.
+EXIT_WITNESS = r'''
+nonce=$1
+shift
+"$@"
+code=$?
+printf '\nFULLMAG_QA_EXIT=%s:%s\n' "$nonce" "$code" >&2
+exit "$code"
+'''
+
 
 def admit_backend_mounts(document, control):
     """A matching volume name alone would also admit the ledger or another generation."""

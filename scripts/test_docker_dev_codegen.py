@@ -19,6 +19,28 @@ import docker_dev_codegen as codegen  # noqa: E402
 
 
 class DockerDevCodegenTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "guest check uses POSIX shell")
+    def test_frontend_checks_preserve_guest_exit_and_detect_lost_transport(self):
+        def fixture(_container, argv, **_kwargs):
+            result = subprocess.run(argv, capture_output=True, timeout=5)
+            if result.returncode:
+                raise codegen.CodegenError("failed", exit_code=result.returncode, stdout=result.stdout,
+                                           stderr=result.stderr)
+            return result.stdout, result.stderr
+
+        with mock.patch.object(codegen, "_exec", side_effect=fixture):
+            stdout, stderr = codegen._run_frontend("frontend", ["/bin/echo", "ok"], confirm_exit=True)
+            self.assertEqual((stdout, stderr), (b"ok\n", b""))
+            with self.assertRaises(codegen.CodegenError) as failed:
+                codegen._run_frontend("frontend", ["/bin/sh", "-c", "echo bad >&2; exit 7"], confirm_exit=True)
+            self.assertEqual(failed.exception.stderr, b"bad\n")
+            self.assertEqual(failed.exception.exit_code, 7)
+            self.assertFalse(failed.exception.reconciliation_required)
+        with mock.patch.object(codegen, "_exec", side_effect=codegen.CodegenError("lost client", exit_code=1)):
+            with self.assertRaises(codegen.CodegenError) as unknown:
+                codegen._run_frontend("frontend", ["opaque"], confirm_exit=True)
+            self.assertTrue(unknown.exception.reconciliation_required)
+
     def test_qa_selection_and_exec_use_the_same_engine_and_native_subpaths(self):
         import docker_engine_inventory as inventory
 

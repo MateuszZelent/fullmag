@@ -16,6 +16,9 @@ from docker_build_control import (
 )
 from docker_compose_identity import compose_project_identity, validate_source_labels
 from docker_engine_inventory import managed_engine
+from docker_storage_writers import (
+    FRONTEND_ACTIVE, FRONTEND_HISTORY_SCOPES, FRONTEND_HISTORY_WRITERS, MAX_LOG_BYTES, MAX_VERIFICATION_ATTEMPTS,
+)
 
 
 BASE_IMPLEMENTATIONS = ('docker_build_control', 'docker_volume_dev', 'docker_volume_activate',
@@ -641,6 +644,8 @@ FIELD_MAP_COMMANDS = (
                 *FIELD_MAP_FILES, '--max-warnings=0')),
 )
 FIELD_MAP_SOURCE_SCOPE = 'frontend-field-map-source'
+FRONTEND_STDOUT_BYTES = 1024 * 1024
+FRONTEND_LOG_RESERVE = FRONTEND_STDOUT_BYTES + 8 * 1024 * 1024 + 65536
 
 
 AIRBOX_TESTS = (
@@ -1016,6 +1021,87 @@ MICROLAB_PROFILE_COMMANDS = (
 )
 
 
+def _frontend_fence(control, marker, *, terminal=None):
+    """Reserve a bounded history before any exec, without acquiring the backend lock."""
+    scope = marker["scope"]
+    token = marker["attempt"]
+    if not re.fullmatch("frontend-[a-z-]+", scope) or not re.fullmatch("[0-9a-f]{32}", token):
+        raise BuildControlError("Invalid frontend check identity")
+    spec = FRONTEND_HISTORY_WRITERS.get(scope)
+    relative = spec.subpath.format(attempt=token) if spec else f"verification/{scope}-checks"
+    if marker["receipt_path"] != relative + "/receipt.json":
+        raise BuildControlError("Invalid frontend receipt binding")
+    payload = canonical(marker) + b"\n"
+    active = "/control/" + FRONTEND_ACTIVE
+    common = f'''
+umask 027
+active={active}
+test ! -L /control/verification
+mkdir -p /control/verification
+exec 8</control/verification
+flock -n 8
+test ! -L "$active"
+'''
+    if terminal is None:
+        # Count all six existing histories together, including generations
+        # without receipts. Refuse admission instead of deleting evidence.
+        script = common + f'''
+test ! -L /control/cache-retirement
+test ! -L /control/cache-retirement/closing.json
+test ! -e /control/cache-retirement/closing.json
+test ! -e "$active" || {{ echo "Unconfirmed frontend verification" >&2; exit 1; }}
+test ! -L /control/verification/{scope}-checks
+'''
+        if spec:
+            histories = " ".join("/control/verification/" + item + "-checks" for item in FRONTEND_HISTORY_SCOPES)
+            script += f'''
+count=0
+used=0
+for base in {histories}; do
+  test ! -L "$base" && test ! -L "$base/attempts" || exit 1
+  if test -e "$base/attempts"; then
+    test -d "$base/attempts"
+    entries=$(find "$base/attempts" -mindepth 1 -maxdepth 1 -printf x | wc -c)
+    size=$(du -sx --block-size=1 -- "$base/attempts" | cut -f1)
+    count=$((count + entries))
+    used=$((used + size))
+  fi
+done
+if test "$count" -ge {MAX_VERIFICATION_ATTEMPTS} || test "$used" -gt {MAX_LOG_BYTES * MAX_VERIFICATION_ATTEMPTS - spec.max_growth_bytes}; then
+  echo "Frontend verification capacity reached; prior records retained" >&2
+  exit 1
+fi
+mkdir -p /control/verification/{scope}-checks/attempts
+mkdir /control/{relative}
+'''
+        script += '''
+set -o noclobber
+cat > "$active"
+sync "$active" /control/verification
+'''
+    else:
+        if (terminal.get("attempt") != token or terminal.get("scope") != scope
+                or terminal.get("state") not in ("failed", "succeeded")):
+            raise ControlOutcomeUnknown("No confirmed frontend result for this lease")
+        proof = hashlib.sha256(canonical(terminal) + b"\n").hexdigest()
+        script = common + f'''
+receipt=/control/{relative}/receipt.json
+for path in "$active" "$receipt"; do
+  test "$(readlink -f -- "$path")" = "$path"
+  test -f "$path"
+  test "$(stat -c %h "$path")" = 1
+done
+test "$(sha256sum "$active" | cut -d' ' -f1)" = {hashlib.sha256(payload).hexdigest()}
+test "$(sha256sum "$receipt" | cut -d' ' -f1)" = {proof}
+unlink "$active"
+sync /control/verification
+'''
+    result = bounded_capture(control.helper_args(script), data=payload if terminal is None else b"", timeout=90)
+    if result.returncode:
+        reason = result.stderr.decode("utf-8", "replace")[-1024:]
+        raise BuildControlError("Cannot confirm frontend verification fence: " + reason)
+
+
 def frontend_import_checks(control, selected, identity, *, scope='frontend-import'):
     import hashlib
     import time
@@ -1052,13 +1138,22 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     if source_only_field_map or scope in ('frontend-materials', 'frontend-woodpile'):
         receipt.update(runtime_qualification='NOT VERIFIED',
                        qualification='source-only; no API or runtime commands or proof')
+    token = uuid.uuid4().hex
+    receipt['attempt'] = token
+    receipt['log_bytes'] = 0
+    receipt['log_byte_limit'] = MAX_LOG_BYTES
     root = f'verification/{scope}-checks'
-    if scope in ('frontend-woodpile', 'frontend-stl', 'frontend-bdmm', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile'):
+    if scope in FRONTEND_HISTORY_SCOPES:
         # Keep every failed/passed attempt and its logs; retries must not
         # overwrite the evidence they are intended to explain.
-        import uuid
-        root += '/attempts/' + uuid.uuid4().hex
+        root += '/attempts/' + token
         receipt['receipt_path'] = root + '/receipt.json'
+    marker = {'schema': 'fullmag.frontend-verification-lease.v1',
+              'scope': scope, 'attempt': token, 'compose_project': control.project,
+              'control_volume': control.volume, 'receipt_path': root + '/receipt.json'}
+    _frontend_fence(control, marker)
+    if scope in FRONTEND_HISTORY_SCOPES:
+        control.write(receipt['receipt_path'], receipt)
         control.write(f'verification/{scope}-checks/current.json', {
             'schema': 'fullmag.frontend-check-attempt-ref.v1',
             'receipt_path': receipt['receipt_path'],
@@ -1118,6 +1213,8 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         receipt['frontend_source_view_before'] = frontend_inputs.frontend_view(
             before['frontend'][0], selected, port, inputs=metadata)
         for name, arguments in commands:
+            if receipt['log_bytes'] + FRONTEND_LOG_RESERVE > receipt['log_byte_limit']:
+                raise BuildControlError('Frontend verification log budget reached; previous streams retained')
             item = {'name': name, 'arguments': list(arguments), 'state': 'running'}
             receipt['commands'].append(item)
             started = time.monotonic()
@@ -1129,26 +1226,34 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
             try:
                 timeout = 1800 if scope == 'frontend-materials-full' and name in {'lint', 'vitest-full'} else 600
                 stdout, stderr = codegen._run_frontend(before['frontend'][0], command, timeout=timeout,
-                                                       stdout_limit=1024 * 1024)
+                                                       stdout_limit=FRONTEND_STDOUT_BYTES, confirm_exit=True)
                 for stream, raw in (('stdout', stdout), ('stderr', stderr)):
                     relative = root + '/' + name + '.' + stream + '.log'
                     control.write_bytes(relative, raw)
+                    receipt['log_bytes'] += len(raw)
                     item[stream] = {'path': relative, 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
                 item.update(state='succeeded', exit_code=0)
             except codegen.CodegenError as error:
                 # A timed-out Docker exec may still own the per-command flock; never continue or retry it.
                 unknown = bool(error.reconciliation_required)
+                item['reconciliation_required'] = unknown
                 raw = str(error).encode('utf-8')
                 control.write_bytes(root + '/' + name + '.error.log', raw[:65536])
+                receipt['log_bytes'] += len(raw[:65536])
+                item['error_sha256'] = hashlib.sha256(raw).hexdigest()
                 for stream, output in (('stdout', error.stdout), ('stderr', error.stderr)):
                     relative = root + '/' + name + '.' + stream + '.log'
                     control.write_bytes(relative, output)
+                    receipt['log_bytes'] += len(output)
                     item[stream] = {'path': relative, 'bytes': len(output), 'sha256': hashlib.sha256(output).hexdigest()}
                 item.update(state='outcome-unknown' if unknown else 'failed', exit_code=error.exit_code,
                             error=str(error)[:4096], error_log_truncated=len(raw)>65536,
                             reconciliation_required=unknown)
                 if unknown or name == 'prepare':
                     break
+            except Exception:
+                item['reconciliation_required'] = True
+                raise
             finally:
                 item['duration_ms'] = round((time.monotonic()-started)*1000)
         after = services()
@@ -1185,6 +1290,8 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         receipt.update(state='outcome-unknown' if unknown else 'failed', exit_code=2 if unknown else 1,
                        error=str(error)[:4096], reconciliation_required=unknown)
     control.write(root + '/receipt.json', receipt)
+    if receipt['state'] != 'outcome-unknown':
+        _frontend_fence(control, marker, terminal=receipt)
     print(json.dumps(receipt, indent=2))
     return receipt['exit_code']
 
@@ -1215,17 +1322,22 @@ def main():
         raise BuildControlError('--modules requires the explicit --offline mode')
     selected = args.source_root.resolve(strict=True)
     oracle_dependency = _oracle_wheel_binding(selected, args.oracle_wheel)
-    identity = compose_project_identity(storage.resolve_layout(selected, 'docker-all-gpu'))
+    layout = storage.resolve_layout(selected, 'docker-all-gpu')
+    identity = compose_project_identity(layout)
     from docker_build_control import toolchain_configuration
     configured = toolchain_configuration(selected, identity)
     helper = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper)
+    if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
+        # This is the operational worktree registry lock held by close. The
+        # independent backend operation lease remains available for compilation.
+        with storage.build_lock(layout):
+            control.prepare()
+            return frontend_import_checks(control, selected, identity, scope=args.scope)
     control.prepare()
     if args.scope in (*woodpile_backend_checks, 'fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
         from docker_authoring_contract_checks import run
         return run(control, selected, identity, scope=args.scope)
-    if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
-        return frontend_import_checks(control, selected, identity, scope=args.scope)
     if args.initial_attempt is not None:
         return _offline_checks(control, selected, None, args.modules, initial_attempt=args.initial_attempt)
     ids = docker_capture('ps', *(['--all'] if args.offline else []), '--quiet', '--no-trunc', '--filter', 'label=com.docker.compose.project='+control.project,

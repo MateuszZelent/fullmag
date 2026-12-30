@@ -18,19 +18,11 @@ from docker_compose_identity import compose_source_identity
 from docker_dev_host import docker_argv
 from docker_engine_inventory import engine_scope
 from docker_group_storage import role_subpath
-from docker_qa_target import QA_TARGET, admit_backend_mounts, admit_cargo_home
+from docker_qa_target import EXIT_WITNESS, QA_TARGET, admit_backend_mounts, admit_cargo_home
 
 
 BACKEND_DIR = "/opt/fullmag/source"
 FRONTEND_DIR = "/state/development/workspace/apps/control-room"
-_EXIT_WITNESS = r'''
-nonce=$1
-shift
-"$@"
-code=$?
-printf '\nFULLMAG_QA_EXIT=%s:%s\n' "$nonce" "$code" >&2
-exit "$code"
-'''
 
 
 def qualified_binary(value: str) -> str:
@@ -78,7 +70,7 @@ class Qualification:
         args = ["exec", "-w", workdir]
         for key, value in sorted(values.items()):
             args.extend(["-e", f"{key}={value}"])
-        argv = docker_argv(*args, container, "/bin/sh", "-c", _EXIT_WITNESS, "qa", nonce, *wrapped)
+        argv = docker_argv(*args, container, "/bin/sh", "-c", EXIT_WITNESS, "qa", nonce, *wrapped)
         self.operation["daemon_pending"] = True
         result = subprocess.run(argv, text=True, capture_output=True, check=False)
         marker = f"\nFULLMAG_QA_EXIT={nonce}:{result.returncode}\n"
