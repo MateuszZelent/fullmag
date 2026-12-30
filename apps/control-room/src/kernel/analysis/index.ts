@@ -230,6 +230,7 @@ export {
 } from "./openAnalyzeForSource";
 
 export {
+  buildSavedStudyResultTarget,
   buildSavedStudyStageResultFieldRef,
   hasStudyResultProjectsApi,
   isSavedStudyStageResultSpatialPayload,

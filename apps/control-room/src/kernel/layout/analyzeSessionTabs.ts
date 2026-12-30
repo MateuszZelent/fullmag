@@ -10,6 +10,7 @@ import {
   MAX_PINNED_COMPARE_SOURCES,
 } from "../analysis/analysisContextStore";
 import {
+  type AnalyzeWorkspaceRuntimeState,
   AnalyzeWorkspaceStore,
   analyzeWorkspaceStore,
   DEFAULT_ANALYZE_WORKSPACE_STATE,
@@ -65,7 +66,20 @@ export interface OpenAnalyzeSessionTabInput {
   readonly savedRun?: { readonly projectId: string; readonly runId: string } | null;
 }
 
+// These values are scoped to a tab and intentionally excluded from sessionStorage.
+type TabRuntime = Pick<AnalyzeWorkspaceRuntimeState,
+  "sourceInspections" | "sidecarMeta" | "lastProductBySolverStageKey"
+>;
+const tabRuntime = new Map<string, TabRuntime>();
+
+function captureTabRuntime(): TabRuntime {
+  const { sourceInspections, sidecarMeta, lastProductBySolverStageKey } = getWorkspaceStore().get();
+  return { sourceInspections, sidecarMeta, lastProductBySolverStageKey };
+}
+
 interface LiveSessionAnalysisBackup {
+  readonly runtime: TabRuntime;
+  readonly documentOwnerKey: string | null;
   readonly analysisState: AnalysisContextState;
   readonly workspaceState: AnalyzeWorkspaceState;
   readonly leftDrawerView: AnalyzeLeftDrawerView;
@@ -544,6 +558,8 @@ function captureCurrentActiveTab(): readonly AnalyzeSessionTab[] {
   if (snapshot.activeTabId === null) {
     const shell = analyzeShellState.getSnapshot();
     liveSessionBackup = {
+      runtime: captureTabRuntime(),
+      documentOwnerKey: getWorkspaceStore().get().documentOwnerKey,
       analysisState: cloneAnalysisState(getAnalysisStore().get()),
       workspaceState: cloneWorkspaceState(getWorkspaceStore().getWorkspaceState()),
       leftDrawerView: shell.leftDrawerView,
@@ -556,6 +572,7 @@ function captureCurrentActiveTab(): readonly AnalyzeSessionTab[] {
   const activeId = snapshot.activeTabId;
   const index = snapshot.tabs.findIndex((tab) => tab.id === activeId);
   if (index < 0) return snapshot.tabs;
+  tabRuntime.set(activeId, captureTabRuntime());
   const currentTab = snapshot.tabs[index]!;
   const currentAnalysis = getAnalysisStore().get();
   const currentWorkspace = getWorkspaceStore().getWorkspaceState();
@@ -577,7 +594,7 @@ function applyTabIntoStores(tab: AnalyzeSessionTab): void {
     getAnalysisStore().replaceState(tab.analysisState);
     getWorkspaceStore().replaceWorkspaceState(tab.workspaceState, {
       documentOwnerKey: `analyze-tab:${tab.id}`,
-      sourceInspections: {},
+      ...tabRuntime.get(tab.id),
     });
     analyzeShellState.setLeftDrawerView(tab.leftDrawerView);
     analyzeShellState.setRightAnalyzeToolActive(tab.rightAnalyzeToolActive);
@@ -593,7 +610,8 @@ function restoreLiveSessionFromBackup(): void {
     if (liveSessionBackup) {
       getAnalysisStore().replaceState(liveSessionBackup.analysisState);
       getWorkspaceStore().replaceWorkspaceState(liveSessionBackup.workspaceState, {
-        documentOwnerKey: "live-session",
+        documentOwnerKey: liveSessionBackup.documentOwnerKey,
+        ...liveSessionBackup.runtime,
       });
       analyzeShellState.setLeftDrawerView(liveSessionBackup.leftDrawerView);
       analyzeShellState.setRightAnalyzeToolActive(
@@ -773,6 +791,7 @@ export const analyzeSessionTabs = {
     const wasActive = snapshot.activeTabId === tabId;
     const baseTabs = wasActive ? captureCurrentActiveTab() : snapshot.tabs;
     const nextTabs = baseTabs.filter((tab) => tab.id !== tabId);
+    tabRuntime.delete(tabId);
 
     if (!wasActive) {
       publish({ ...snapshot, tabs: nextTabs });
@@ -935,6 +954,7 @@ export const analyzeSessionTabs = {
     liveSessionBackup = null;
     viewportModuleReader = null;
     viewportModuleWriter = null;
+    tabRuntime.clear();
     lastKnownLiveScopeByBackend.clear();
     listeners.clear();
     if (typeof window !== "undefined") {

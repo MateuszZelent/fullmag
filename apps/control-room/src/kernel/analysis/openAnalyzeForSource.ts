@@ -1,3 +1,4 @@
+import { studyResultCacheKey } from "@/kernel/api/studyResultPlayback";
 import type {
   CommandContext,
   CommandContribution,
@@ -37,6 +38,8 @@ import {
   type AnalyzeModuleRegistry,
 } from "./analyzeModuleRegistry";
 import {
+  createAnalysisSourceAdapterRegistry,
+  deriveCapabilitiesFromDatasets,
   getAnalysisSourceAdapterRegistryForApi,
   type AnalysisSourceAdapterRegistry,
 } from "./analysisSourceAdapters";
@@ -143,6 +146,7 @@ export function resolveStageAnalyzeTarget(
 
   switch (normalizedKind) {
     case "eigenmodes":
+    case "eigensolve":
     case "eigen":
     case "modal_eigen": {
       if (
@@ -192,7 +196,9 @@ export function resolveStageAnalyzeTarget(
     case "autosave":
     case "table_autosave":
     case "time_domain":
-      return { moduleId: "analysis.fft-spectrum" };
+    case "llg":
+    case "save_state":
+      return { moduleId: "analysis.time-traces" };
 
     case "antenna_field_solve":
     case "antenna":
@@ -295,6 +301,8 @@ export interface OpenAnalyzeSourceInput {
   readonly skipSidecarHydrate?: boolean;
   /** When `true`, keeps the current Analyze left drawer & tree selection unchanged (for read-only inspection backfills). */
   readonly preserveDrawerView?: boolean;
+  /** Inspect in the background without changing the open intent, selection, or save target. */
+  readonly inspectionOnly?: boolean;
 }
 
 export interface OpenAnalyzeSourceOutcome {
@@ -467,14 +475,15 @@ function captureGuardSnapshot(
   contextStore: AnalysisContextStore,
   source: AnalysisSource | null,
   deps: OpenAnalyzeForSourceDeps,
+  inspectionOnly = false,
 ) {
   const capturedWorkspaceGen = workspace.getResetGeneration();
   const capturedContextGen = contextStore.getResetGeneration();
   const capturedOwnerKey = workspace.get().documentOwnerKey;
   const capturedWorkspaceSeq = (openSequenceByWorkspace.get(workspace) ?? 0) + 1;
-  openSequenceByWorkspace.set(workspace, capturedWorkspaceSeq);
+  if (!inspectionOnly) openSequenceByWorkspace.set(workspace, capturedWorkspaceSeq);
   const capturedContextSeq = (openSequenceByContext.get(contextStore) ?? 0) + 1;
-  openSequenceByContext.set(contextStore, capturedContextSeq);
+  if (!inspectionOnly) openSequenceByContext.set(contextStore, capturedContextSeq);
   const capturedBaseUrl = deps.api?.getBaseUrl?.() ?? null;
   const capturedSessionId = deps.api?.getActiveSessionId?.() ?? null;
   const capturedSessionScopeKey = deps.api?.getSessionScopeKey?.() ?? null;
@@ -487,8 +496,8 @@ function captureGuardSnapshot(
     if (workspace.getResetGeneration() !== capturedWorkspaceGen) return false;
     if (contextStore.getResetGeneration() !== capturedContextGen) return false;
     if (workspace.get().documentOwnerKey !== capturedOwnerKey) return false;
-    if (openSequenceByWorkspace.get(workspace) !== capturedWorkspaceSeq) return false;
-    if (openSequenceByContext.get(contextStore) !== capturedContextSeq) return false;
+    if (!inspectionOnly && openSequenceByWorkspace.get(workspace) !== capturedWorkspaceSeq) return false;
+    if (!inspectionOnly && openSequenceByContext.get(contextStore) !== capturedContextSeq) return false;
     if (deps.api) {
       if ((deps.api.getBaseUrl?.() ?? null) !== capturedBaseUrl) return false;
       if ((deps.api.getActiveSessionId?.() ?? null) !== capturedSessionId) return false;
@@ -590,18 +599,18 @@ export async function openAnalyzeSource(
   const workspace = deps.analyzeWorkspace ?? analyzeWorkspaceStore;
   const contextStore = deps.analysisContext ?? analysisContextStore;
   const normalizedSource = normalizeActiveStudySourceForApi(input.source, deps.api);
-  const isStillCurrent = captureGuardSnapshot(workspace, contextStore, normalizedSource, deps);
+  const isCurrentDocument = captureGuardSnapshot(workspace, contextStore, normalizedSource, deps, input.inspectionOnly);
 
   const canonical = workspace.registerSource(normalizedSource, {
     revision: input.revision ?? null,
-    select: !input.preserveDrawerView,
+    select: !input.inspectionOnly && !input.preserveDrawerView,
   });
-  contextStore.setActiveSource(canonical);
-  if (!input.preserveDrawerView) {
+  if (!input.inspectionOnly) contextStore.setActiveSource(canonical);
+  if (!input.inspectionOnly && !input.preserveDrawerView) {
     activateAnalyzeSurface(deps.layout);
   }
 
-  const sidecarFolder = resolveFolderPathForSource(canonical);
+  const sidecarFolder = input.inspectionOnly ? null : resolveFolderPathForSource(canonical);
   if (sidecarFolder && !workspace.get().sidecarMeta.folderPath) {
     workspace.setSidecarMeta({ folderPath: sidecarFolder });
   }
@@ -622,19 +631,33 @@ export async function openAnalyzeSource(
     errorMessage: null,
   });
 
-  const adapters =
-    deps.adapterRegistry ??
-    getAnalysisSourceAdapterRegistryForApi(deps.api, undefined, deps.derivedRegistry);
+  const pending = workspace.get().sourceInspections[canonical.id];
+  const isStillCurrent = () =>
+    isCurrentDocument() && workspace.get().sourceInspections[canonical.id] === pending;
+  // Reuse a single metadata response for both the standalone descriptor
+  // and its target catalog. A failed read cannot establish a Ready dataset.
+  const inspect = deps.inspectTrajectory ?? ((request: TrajectoryInspectRequest) =>
+    createTrajectoryPostprocessingClient({
+      api: deps.api, sessionless: true, fallbackToLocal: false,
+    }).inspectTrajectory(request) as Promise<TrajectoryInspectWithTarget>);
+  let fileInspection: Promise<TrajectoryInspectWithTarget> | undefined;
+  const adapters = deps.adapterRegistry ?? (canonical.kind === "standalone-file"
+    ? createAnalysisSourceAdapterRegistry({
+        api: deps.api, derivedRegistry: deps.derivedRegistry,
+        inspectTrajectory: (request) => (fileInspection ??= inspect(request)),
+      })
+    : getAnalysisSourceAdapterRegistryForApi(deps.api, undefined, deps.derivedRegistry));
 
   let capabilities: AnalysisSourceCapabilities | null = null;
   let datasets: readonly AnalysisDatasetDescriptor[] | null = null;
   let errorMessage: string | null = null;
   try {
-    [capabilities, datasets] = await Promise.all([
-      adapters.inspectCapabilities(canonical),
-      adapters.listDatasets(canonical),
-    ]);
+    datasets = await adapters.listDatasets(canonical);
+    capabilities = deps.adapterRegistry
+      ? await adapters.inspectCapabilities(canonical)
+      : deriveCapabilitiesFromDatasets(canonical, datasets);
   } catch (error) {
+    datasets = [];
     errorMessage =
       error instanceof Error ? error.message : "Failed to inspect source metadata.";
   }
@@ -647,20 +670,12 @@ export async function openAnalyzeSource(
   // Read-only trajectory inspection to populate authoritative `target_catalog` & `simulation_provenance` (0 compute).
   const trajCandidate = resolvePrimaryTrajectoryPath(canonical, datasets);
   let trajectoryInspect: TrajectoryInspectWithTarget | null = null;
-  if (trajCandidate && (deps.inspectTrajectory || deps.api)) {
+  if (!errorMessage && trajCandidate && (fileInspection || deps.inspectTrajectory || deps.api)) {
     try {
-      const inspectFn =
-        deps.inspectTrajectory ??
-        ((req: TrajectoryInspectRequest) =>
-          createTrajectoryPostprocessingClient({
-            api: deps.api,
-            sessionless: true,
-            fallbackToLocal: false,
-          }).inspectTrajectory(req) as Promise<TrajectoryInspectWithTarget>);
-      trajectoryInspect = await inspectFn({
+      trajectoryInspect = await (fileInspection ?? inspect({
         path: trajCandidate.path,
         array_name: trajCandidate.arrayName,
-      });
+      }));
     } catch {
       // Non-fatal: metadata preview/target catalog may be unavailable offline or for non-trajectory folders.
       trajectoryInspect = null;
@@ -700,7 +715,7 @@ export async function openAnalyzeSource(
     isSynthetic,
     inspectedRevision: confirmedRevision,
     errorMessage,
-    trajectoryPath: trajCandidate?.path ?? null,
+    trajectoryPath: errorMessage ? null : trajCandidate?.path ?? null,
     trajectoryInspect,
     targetCatalog,
     simulationProvenance,
@@ -730,7 +745,7 @@ export async function openAnalyzeSource(
   if (sidecarFolder && sidecarClient && input.skipSidecarHydrate !== true) {
     try {
       const loaded = await loadAnalyzeWorkspaceFromSidecar(sidecarClient, sidecarFolder);
-      if (!isStillCurrent()) {
+      if (!isCurrentDocument()) {
         return { source: canonical, cancelled: true };
       }
       if (loaded.found) {
@@ -1114,8 +1129,42 @@ export function openAnalyzeResult(
   const registry = deps.moduleRegistry ?? ANALYZE_MODULE_REGISTRY;
   const normalizedSource = normalizeActiveStudySourceForApi(input.source, deps.api);
 
+  // An explicit saved Study product is a read-only Solver Results selection.
+  // Validate the pin before registration so a bad request cannot rebind a source.
+  const product = input.viewId;
+  const pinned = normalizedSource.kind === "saved-run" &&
+    (product === "magnetization" || product === "saved_fields" || product === "time_traces")
+    ? normalizedSource.studyStageResult : undefined;
+  const stageId = pinned?.authored_stage_id ?? pinned?.source.step_id;
+  if (pinned && normalizedSource.kind === "saved-run") {
+    const field = input.activeResultFieldRef;
+    const digest = (value: string) => value.replace(/^sha256:/, "");
+    if (input.artifactMissing || !stageId || !pinned.artifact_id || !pinned.artifact_sha256 ||
+        pinned.artifact_id !== input.resultId || pinned.source.run_id !== normalizedSource.runId ||
+        (normalizedSource.projectId && normalizedSource.projectId !== pinned.project_id) ||
+        (input.focus?.stageId && input.focus.stageId !== stageId) ||
+        [input.datasetRevision, input.focus?.datasetRevision, field?.datasetRevision].some(
+          (value) => value !== undefined && digest(value) !== digest(pinned.artifact_sha256),
+        ) ||
+        (field && (!field.studyStageResult || studyResultCacheKey(field.studyStageResult) !== studyResultCacheKey(pinned)))) {
+      workspace.select({ kind: "none" });
+      workspace.setOpenNotice({
+        code: "missing_result_artifact",
+        title: "Saved Study artifact unavailable",
+        message: input.missingArtifactReason ??
+          `The selected Study result does not match artifact "${input.resultId}" at revision "${input.datasetRevision ?? pinned.artifact_sha256}".`,
+        requestedId: input.resultId,
+        requestedRevision: input.datasetRevision,
+      });
+      contextStore.setViewSurface("charts");
+      contextStore.setSplitMode("solo");
+      activateAnalyzeSurface(deps.layout);
+      return { instance: null, source: normalizedSource, missingArtifact: true };
+    }
+  }
+
   const canonicalSource = workspace.registerSource(normalizedSource, {
-    revision: input.datasetRevision ?? null,
+    revision: pinned?.artifact_sha256 ?? input.datasetRevision ?? null,
     select: false,
   });
 
@@ -1133,6 +1182,22 @@ export function openAnalyzeResult(
     contextStore.setActiveSource(canonicalSource);
     activateAnalyzeSurface(deps.layout);
     return { instance: null, source: canonicalSource, missingArtifact: true };
+  }
+
+  if (pinned && stageId) {
+    workspace.clearOpenNotice();
+    workspace.select({ kind: "solver-result", sourceId: canonicalSource.id, stageId, productId: product });
+    contextStore.applyOpenTarget({
+      source: canonicalSource,
+      moduleId: "analysis.time-traces",
+      viewSurface: input.viewSurface ?? "charts",
+      splitMode: "solo",
+      focus: { ...input.focus, stageId },
+      activeResultFieldRef: input.activeResultFieldRef ?? null,
+      availableSpatialQuantities: input.availableSpatialQuantities ?? [],
+    });
+    activateAnalyzeSurface(deps.layout);
+    return { instance: null, source: canonicalSource };
   }
 
   const deterministicInstanceId = `result:${input.resultId}${input.datasetRevision ? `@${input.datasetRevision}` : ""}`;

@@ -37,6 +37,8 @@ export interface ActiveStudyAnalysisSource {
   readonly sessionId: string;
   readonly runId: string;
   readonly stageId?: string;
+  /** Authoritative location from the session-scoped run descriptor. */
+  readonly artifactDirectory?: string;
   readonly status: "running" | "partial" | "completed" | "failed";
   readonly label: string;
   readonly discretization?: "fdm" | "fem";

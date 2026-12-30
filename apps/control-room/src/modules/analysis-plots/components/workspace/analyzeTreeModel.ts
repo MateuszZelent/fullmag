@@ -134,6 +134,40 @@ export function formatInstanceStatusLabel(status: AnalysisInstanceStatus): strin
   }
 }
 
+/** Selection takes priority. Model and folder selections keep the previous data source. */
+export function resolveAnalyzeSource(
+  state: Pick<AnalyzeWorkspaceState, "sources" | "selection">,
+  contextSourceId: string | null,
+): AnalysisSource | null {
+  const { selection, sources } = state;
+  if (selection.kind === "source" || selection.kind === "solver-result") {
+    const selected = sources.find((source) => source.id === selection.sourceId);
+    if (selected) return selected;
+  }
+  return sources.find((source) => source.id === contextSourceId) ?? sources[0] ?? null;
+}
+
+export function solverStagesForSource(
+  stages: readonly SolverResultStageNode[],
+  sourceId?: string | null,
+): readonly SolverResultStageNode[] {
+  return sourceId ? stages.filter((stage) => stage.sourceId === sourceId) : stages;
+}
+
+export function formatSolverStageLabel(stage: SolverResultStageNode): string {
+  if (stage.targetModuleId !== "analysis.eigensolve") return stage.label;
+  const mode = stage.metadata?.calculationMode;
+  const qualifier = stage.isMultiK
+    ? "Multi-k"
+    : mode === "fmr_modal" || mode === "fmr_modal_driven"
+      ? "FMR"
+      : null;
+  if (!qualifier || stage.label.toLowerCase().includes(qualifier.toLowerCase())) {
+    return stage.label;
+  }
+  return `${stage.label} · ${qualifier}`;
+}
+
 export function formatSolverStageStatusLabel(status: SolverResultStageStatus): string {
   switch (status) {
     case "pending":
@@ -233,17 +267,15 @@ export function buildAnalyzeTreeProjection(
   }
 
   // 1. Solver Results (automatic 1:1 from Study stages & inspected archives)
-  const filteredSolverStages = options?.activeSourceId
-    ? solverResults.filter(
-        (node) => !node.isArchiveBacked || node.sourceId === options.activeSourceId,
-      )
-    : solverResults;
+  const filteredSolverStages = solverStagesForSource(solverResults, options?.activeSourceId);
 
   const solverRows: AnalyzeTreeFlatRow[] = [];
   for (const stage of filteredSolverStages) {
+    const label = formatSolverStageLabel(stage);
     const selfMatch = matchesQuery(
       query,
-      stage.label,
+      label,
+      stage.targetModuleId,
       stage.stageId,
       stage.stageKind,
       stage.status,
@@ -317,7 +349,7 @@ export function buildAnalyzeTreeProjection(
       kind: "solver-stage",
       section: "solver-results",
       id: stage.nodeId,
-      label: stage.label,
+      label,
       depth: 0,
       parentId: null,
       expandable: hasChildren,

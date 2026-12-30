@@ -12,6 +12,7 @@ import type {
   AnalyzeCatalogModuleDescriptor,
   ModuleAvailabilityContext,
   ModuleAvailabilityStatus,
+  SolverResultStageNode,
 } from "./workspace/analyzeWorkspaceTypes";
 
 export type AnalyzeInputBindingKind =
@@ -49,6 +50,7 @@ export interface AnalyzeModuleViewDescriptor {
 }
 
 export interface ExtendedModuleAvailabilityContext extends ModuleAvailabilityContext {
+  readonly solverResults?: readonly SolverResultStageNode[];
   /** Number of confirmed spatial axes on the active source (e.g. 1 for 1D chain, 2 for thin film). */
   readonly spatialAxisCount?: number | null;
   /** True when the active source represents partial/in-progress simulation output. */
@@ -141,7 +143,10 @@ export function evaluateDefinitionAvailability(
   } else {
     const base = evaluateModuleAvailability(definition, context);
     if (base.status !== "available") {
-      if (base.status === "unavailable" && definition.evaluateAvailability) {
+      const awaitingStage = base.status === "inspecting" && context.solverResults?.some(
+        (stage) => stage.sourceId === context.activeSource?.id && stage.targetModuleId === definition.id,
+      );
+      if ((base.status === "unavailable" || awaitingStage) && definition.evaluateAvailability) {
         const refined = definition.evaluateAvailability(context);
         if (refined && refined.status === "unavailable") {
           return refined;

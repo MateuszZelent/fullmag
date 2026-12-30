@@ -105,7 +105,7 @@ describe("analyzeTreeModel (3-section Analyze Studio + Shared Data Sources)", ()
       "Analytical Studies",
     ]);
     expect(full.sections[0]?.rows.map((r) => `${r.depth}:${r.label}`)).toEqual([
-      "0:Eigensolve · Free Layer",
+      "0:Eigensolve · Free Layer · Multi-k",
       "1:Eigenfrequencies",
       "1:Modal Dispersion",
     ]);
@@ -132,7 +132,7 @@ describe("analyzeTreeModel (3-section Analyze Studio + Shared Data Sources)", ()
     store.setSearchQuery("Modal Dispersion");
     const solverFiltered = buildAnalyzeTreeProjection(store.get());
     expect(solverFiltered.sections[0]?.rows.map((r) => `${r.kind}:${r.label}`)).toEqual([
-      "solver-stage:Eigensolve · Free Layer",
+      "solver-stage:Eigensolve · Free Layer · Multi-k",
       "solver-product:Modal Dispersion",
     ]);
   });

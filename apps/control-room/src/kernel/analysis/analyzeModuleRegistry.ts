@@ -282,6 +282,7 @@ export const BUILTIN_ANALYZE_MODULE_DEFINITIONS: readonly AnalyzeModuleDefinitio
   // =========================================================================
   {
     id: "analysis.fft-spectrum",
+    rejectsSyntheticInputs: true,
     title: "FFT Spectrum",
     shortTitle: "FFT",
     category: "spectroscopy",
@@ -862,7 +863,24 @@ export const BUILTIN_ANALYZE_MODULE_DEFINITIONS: readonly AnalyzeModuleDefinitio
       if (confirmed.has("eigen_spectrum") || confirmed.has("parametric_cube")) {
         return { status: "available", reason: null };
       }
-      if (context.activeSource && context.isInspecting) {
+      const stage = context.solverResults?.find(
+        (node) => node.sourceId === context.activeSource?.id &&
+          node.targetModuleId === "analysis.eigensolve" &&
+          (node.status === "running" || node.status === "pending"),
+      );
+      if (stage) {
+        const label = stage.label.toLowerCase().includes("eigensolve")
+          ? stage.label
+          : `Eigensolve · ${stage.label}`;
+        return {
+          status: "unavailable",
+          reason: stage.status === "running"
+            ? `${label} is running. Waiting for published eigenmodes.`
+            : `${label} is configured in Study and awaiting Solve.`,
+          missingRequirements: ["Published eigenmode results"],
+        };
+      }
+      if (context.activeSource && (context.isInspecting || (!context.datasets && !context.capabilities))) {
         return {
           status: "inspecting",
           reason: `Inspecting published datasets for ${context.activeSource.label}…`,

@@ -8,6 +8,7 @@ import {
   selectActiveAnalyticalModel,
   selectActiveFolder,
   selectActiveInstance,
+  selectActiveSolverResult,
   selectActiveSource,
   useAnalysisContextSelector,
   useAnalysisContextStore,
@@ -72,6 +73,8 @@ export function AnalyzeTopBarControls({
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const workspaceState = useAnalyzeWorkspaceSelector((s) => s, { store: workspace });
   const selectedInstance = selectActiveInstance(workspaceState);
+  const selectedSolverStage = selectActiveSolverResult(workspaceState)?.stage ?? null;
+  const activeResultFieldRef = useAnalysisContextSelector((s) => s.activeResultFieldRef, { store });
   const selectedSource =
     workspaceState.selection.kind === "source" ? selectActiveSource(workspaceState) : null;
   const selectedModel = selectActiveAnalyticalModel(workspaceState);
@@ -88,11 +91,14 @@ export function AnalyzeTopBarControls({
   );
 
   const resolved = useMemo(
-    () => resolveAnalyzeTopBarState({ activeModuleId, viewSurface, splitMode }, manifest),
-    [activeModuleId, viewSurface, splitMode, manifest],
+    () => resolveAnalyzeTopBarState(
+      { activeModuleId, viewSurface, splitMode, activeResultFieldRef }, manifest, selectedSolverStage,
+    ),
+    [activeModuleId, viewSurface, splitMode, activeResultFieldRef, manifest, selectedSolverStage],
   );
   const pillLabel =
     selectedInstance?.label ??
+    selectedSolverStage?.label ??
     selectedModel?.label ??
     selectedSource?.label ??
     selectedFolder?.label ??

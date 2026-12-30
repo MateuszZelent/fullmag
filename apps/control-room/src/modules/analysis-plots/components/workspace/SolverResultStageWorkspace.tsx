@@ -18,6 +18,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ANALYZE_MODULE_REGISTRY,
   createAnalyzeDraftInstance,
+  useAnalyzeWorkspaceSelector,
   type AnalysisContextStore,
   type AnalysisSource,
   type AnalyzeModuleId,
@@ -27,6 +28,7 @@ import {
   type SolverResultStageNode,
 } from "@/kernel/analysis";
 import { useOptionalKernel } from "@/kernel/KernelContext";
+import type { SelectionRef } from "@/kernel/selection/selectionTypes";
 import type { KernelApi } from "@/kernel/types";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
@@ -35,6 +37,8 @@ import {
   loadAnalyzePluginState,
   type AnalyzePluginLoadState,
 } from "../analyzeStudioHostModel";
+import { SolverTimeDomainResult, isTimeProduct } from "./SolverTimeDomainResult";
+import { buildAnalyzeAvailabilityContext, resolveStageFftDraft } from "./analyzeCatalogModel";
 import { formatSolverStageStatusLabel } from "./analyzeTreeModel";
 
 export interface SolverResultStageWorkspaceProps {
@@ -48,7 +52,9 @@ export interface SolverResultStageWorkspaceProps {
   readonly onOpenStageInStudy?: (stage: SolverResultStageNode) => void;
 }
 
-function studyStageSelectionKindFor(stageKind: string): string {
+function studyStageSelectionKindFor(
+  stageKind: string,
+): Extract<SelectionRef, { type: "study-stage" }>["kind"] {
   switch (stageKind) {
     case "eigenmodes":
     case "eigen":
@@ -64,7 +70,16 @@ function studyStageSelectionKindFor(stageKind: string): string {
     case "fft_response":
       return "study.stage.fft_response";
     case "relax":
-      return "study.stage.relax";
+    case "autosave":
+    case "table_autosave":
+    case "save_state":
+    case "set_field":
+    case "add_field_drive":
+    case "mask_field_drive":
+    case "change_device":
+    case "antenna_field_solve":
+    case "sweep_loop":
+      return `study.stage.${stageKind}`;
     case "run":
     case "time_domain":
     case "llg":
@@ -78,7 +93,9 @@ export function navigateToStudyStage(
   kernel: KernelApi | null | undefined,
   stage: SolverResultStageNode,
 ): void {
-  if (!kernel) return;
+  if (!kernel || stage.isArchiveBacked || !stage.stageId || stage.entryIndex < 0) return;
+  const kind = studyStageSelectionKindFor(stage.stageKind);
+  const nodeId = `model:study:stages:stage:${stage.stageId}`;
   kernel.layout.setActiveViewportMainModule("viewport-3d");
   kernel.layout.setActiveTab("study");
   kernel.layout.setPanelVisible("left", true);
@@ -89,15 +106,17 @@ export function navigateToStudyStage(
   });
   kernel.selection.set(
     {
-      kind: studyStageSelectionKindFor(stage.stageKind) as never,
+      kind,
       label: stage.label,
-      nodeId: `study:stage:${stage.stageId}`,
+      nodeId,
       objectId: null,
       ref: {
         type: "study-stage",
-        id: stage.stageId,
-        kind: studyStageSelectionKindFor(stage.stageKind),
-      } as never,
+        kind,
+        nodeId,
+        stageId: stage.stageId,
+        stageIndex: stage.entryIndex,
+      },
     },
     "analysis-plots",
   );
@@ -142,10 +161,14 @@ export function SolverResultStageWorkspace({
   const isStageExecutableResultReady =
     stage.status === "ready" || stage.status === "partial" || stage.status === "stale";
 
-  // Resolve target read-only plugin when a live source & ready product can mount an embedded viewer.
+  const state = useAnalyzeWorkspaceSelector((snapshot) => snapshot, { store: workspace });
+  const inspection = state.sourceInspections[stage.sourceId];
+
+  // Time-domain products have their own read-only views. The legacy stage target
+  // can be an FFT module and must never own a solver result.
   const embeddedModuleId: AnalyzeModuleId | null = useMemo(() => {
     if (!isStageExecutableResultReady || !activeProduct) return null;
-    if (activeProduct.status === "unavailable") return null;
+    if (activeProduct.status === "unavailable" || isTimeProduct(activeProduct)) return null;
     if (!source) return null;
     if (stage.stageKind === "eigenmodes" || stage.stageKind === "modal_eigen") {
       // Multi-k modal dispersion stays inside Eigensolve identity.
@@ -204,24 +227,6 @@ export function SolverResultStageWorkspace({
     [stage.sourceId, stage.stageId, workspace],
   );
 
-  const handleAddPostprocessingFromStage = useCallback(
-    (moduleId: AnalyzeModuleId) => {
-      createAnalyzeDraftInstance(
-        {
-          moduleId,
-          source: source ?? undefined,
-          label: `${moduleId === "analysis.fft-spectrum" ? "FFT Spectrum" : "Postprocess"} · ${stage.label}`,
-        },
-        {
-          analyzeWorkspace: workspace,
-          analysisContext: contextStore,
-          moduleRegistry: registry,
-        },
-      );
-    },
-    [contextStore, registry, source, stage.label, workspace],
-  );
-
   const handleOpenEmbeddedViewer = useCallback(() => {
     if (!source || !embeddedModuleId) return;
     contextStore.applyOpenTarget({
@@ -247,11 +252,14 @@ export function SolverResultStageWorkspace({
     stage.stageKind === "eigen" ||
     stage.stageKind === "modal_eigen" ||
     stage.stageKind === "eigensolve";
-  const isTimeStage =
-    stage.stageKind === "run" ||
-    stage.stageKind === "relax" ||
-    stage.stageKind === "time_domain" ||
-    stage.stageKind === "llg";
+  const fftDraft = activeProduct && isTimeProduct(activeProduct) &&
+    inspection?.status === "ready" && !inspection.isSynthetic && !inspection.trajectoryInspect?.synthetic_fallback
+    ? resolveStageFftDraft(
+        stage,
+        buildAnalyzeAvailabilityContext(state, source, registry, source?.kind === "active-study"),
+        registry,
+      )
+    : null;
 
   return (
     <div
@@ -307,13 +315,17 @@ export function SolverResultStageWorkspace({
                 <span>Open stage in Study</span>
               </Button>
             ) : null}
-            {isTimeStage && source ? (
+            {fftDraft ? (
               <Button
                 data-solver-add-fft="true"
                 size="sm"
                 type="button"
                 variant="secondary"
-                onClick={() => handleAddPostprocessingFromStage("analysis.fft-spectrum")}
+                onClick={() => createAnalyzeDraftInstance(fftDraft, {
+                  analyzeWorkspace: workspace,
+                  analysisContext: contextStore,
+                  moduleRegistry: registry,
+                })}
               >
                 <Plus aria-hidden="true" data-icon="inline-start" size={14} />
                 <span>Add FFT Spectrum</span>
@@ -370,7 +382,9 @@ export function SolverResultStageWorkspace({
                   ? "Solver stage is executing"
                   : stage.status === "failed"
                     ? "Solver stage failed"
-                    : "Awaiting Solve in Study"}
+                    : stage.status === "unavailable"
+                      ? "Stage unavailable"
+                      : "Awaiting Solve in Study"}
               </strong>
               <p>
                 {stage.statusReason ??
@@ -411,6 +425,17 @@ export function SolverResultStageWorkspace({
               ) : null}
             </div>
           </div>
+        ) : activeProduct && isTimeProduct(activeProduct) ? (
+          <SolverTimeDomainResult
+            key={JSON.stringify([
+              stage.nodeId, stage.artifactId, stage.studyStageResult?.artifact_sha256, activeProduct.productId,
+              inspection?.inspectedRevision, inspection?.trajectoryPath, inspection?.trajectoryInspect?.selected_array,
+            ])}
+            inspection={inspection}
+            product={activeProduct}
+            source={source}
+            stage={stage}
+          />
         ) : embedPlugin &&
           pluginLoadState?.status === "ready" &&
           pluginLoadState.moduleId === embeddedModuleId ? (
@@ -439,9 +464,7 @@ export function SolverResultStageWorkspace({
                   ? "Multi-k Eigensolve modal dispersion f_n(k) preserved under Eigensolve identity (read-only view of solved eigenbranches — zero re-solve)."
                   : activeProduct?.kind === "eigenfrequencies"
                     ? "Solved eigenfrequencies and mode table are ready for inspection without re-running Eigensolve."
-                    : activeProduct?.kind === "time_traces"
-                      ? "Recorded time-domain traces from this LLG stage are ready. Add an independent FFT Spectrum or STFT instance in Postprocessing to transform trajectories."
-                      : "Confirmed solver output is ready for read-only inspection (0 automatic Solve/Compute calls)."}
+                    : "Confirmed solver output is ready for read-only inspection (0 automatic Solve/Compute calls)."}
               </p>
               {stage.status === "stale" && stage.statusReason ? (
                 <p className="text-xs text-fm-warning">{stage.statusReason}</p>

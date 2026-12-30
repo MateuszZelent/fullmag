@@ -269,6 +269,8 @@ export class AnalyzeWorkspaceStore {
   private state: AnalyzeWorkspaceRuntimeState;
   private readonly listeners = new Set<WorkspaceListener>();
   private resetGeneration = 0;
+  // Keep navigation only. Never reuse result descriptors or inspections between live sessions.
+  private readonly lastLiveSelection = new Map<string, Extract<AnalyzeTreeSelection, { kind: "solver-result" }>>();
 
   constructor(initialPatch?: Partial<AnalyzeWorkspaceState>) {
     this.state = {
@@ -338,6 +340,11 @@ export class AnalyzeWorkspaceStore {
   }
 
   reset(documentOwnerKey: string | null = null): void {
+    this.lastLiveSelection.clear();
+    this.clearDocument(documentOwnerKey);
+  }
+
+  private clearDocument(documentOwnerKey: string | null): void {
     this.resetGeneration += 1;
     this.commit({
       ...DEFAULT_ANALYZE_WORKSPACE_RUNTIME_STATE,
@@ -351,7 +358,17 @@ export class AnalyzeWorkspaceStore {
    */
   switchDocumentOwner(nextOwnerKey: string | null): void {
     if (this.state.documentOwnerKey === nextOwnerKey) return;
-    this.reset(nextOwnerKey);
+    const { selection, sources, documentOwnerKey } = this.state;
+    if (!documentOwnerKey?.startsWith("analyze-tab:") && selection.kind === "solver-result" &&
+        selection.sourceId.includes(":scope=") &&
+        sources.some((source) => source.kind === "active-study" && source.id === selection.sourceId)) {
+      this.lastLiveSelection.delete(selection.sourceId);
+      this.lastLiveSelection.set(selection.sourceId, selection);
+      if (this.lastLiveSelection.size > 12) {
+        this.lastLiveSelection.delete(this.lastLiveSelection.keys().next().value!);
+      }
+    }
+    this.clearDocument(nextOwnerKey);
   }
 
   /**
@@ -364,6 +381,7 @@ export class AnalyzeWorkspaceStore {
       readonly documentOwnerKey?: string | null;
       readonly sourceInspections?: Readonly<Record<string, SourceInspectionRecord>>;
       readonly sidecarMeta?: Partial<AnalyzeWorkspaceSidecarMeta>;
+      readonly lastProductBySolverStageKey?: AnalyzeWorkspaceRuntimeState["lastProductBySolverStageKey"];
       readonly preserveResetGeneration?: boolean;
     },
   ): void {
@@ -371,21 +389,28 @@ export class AnalyzeWorkspaceStore {
       this.resetGeneration += 1;
     }
     const cloned = cloneWorkspaceState(nextWorkspace);
+    const documentOwnerKey = options?.documentOwnerKey === undefined
+      ? this.state.documentOwnerKey
+      : options.documentOwnerKey;
+    const previous = documentOwnerKey === this.state.documentOwnerKey
+      ? this.state
+      : DEFAULT_ANALYZE_WORKSPACE_RUNTIME_STATE;
+    const ids = new Set(cloned.sources.map((source) => source.id));
+    const inspections = options?.sourceInspections ?? previous.sourceInspections;
     this.commit({
       ...cloned,
-      documentOwnerKey:
-        options?.documentOwnerKey !== undefined
-          ? options.documentOwnerKey
-          : this.state.documentOwnerKey,
-      sourceInspections: options?.sourceInspections
-        ? { ...options.sourceInspections }
-        : this.state.sourceInspections,
-      solverResults: this.state.solverResults,
-      lastProductBySolverStageKey: this.state.lastProductBySolverStageKey,
+      documentOwnerKey,
+      sourceInspections: Object.fromEntries(
+        Object.entries(inspections).filter(([id, record]) =>
+          ids.has(id) && (record.status !== "inspecting" || options?.preserveResetGeneration),
+        ),
+      ),
+      // Project again from this document's resources, even when two tabs share a path.
+      solverResults: [],
+      lastProductBySolverStageKey:
+        options?.lastProductBySolverStageKey ?? previous.lastProductBySolverStageKey,
       openNotice: null,
-      sidecarMeta: options?.sidecarMeta
-        ? { ...this.state.sidecarMeta, ...options.sidecarMeta }
-        : this.state.sidecarMeta,
+      sidecarMeta: { ...previous.sidecarMeta, ...options?.sidecarMeta },
     });
   }
 
@@ -401,8 +426,22 @@ export class AnalyzeWorkspaceStore {
     ) {
       return;
     }
+    let selection = this.state.selection;
+    if (!this.state.documentOwnerKey?.startsWith("analyze-tab:")) {
+      for (const stage of solverResults) {
+        if (stage.isArchiveBacked) continue;
+        const prior = this.lastLiveSelection.get(stage.sourceId);
+        if (!prior || stage.stageId !== prior.stageId) continue;
+        this.lastLiveSelection.delete(stage.sourceId);
+        if (selection.kind === "none" &&
+            (!prior.productId || stage.products.some((p) => p.productId === prior.productId))) {
+          selection = prior;
+        }
+      }
+    }
     this.commit({
       ...this.state,
+      selection,
       solverResults: solverResults.map((node) => deepClone(node)),
     });
   }
@@ -580,14 +619,16 @@ export class AnalyzeWorkspaceStore {
    */
   registerSource(
     source: AnalysisSource,
-    options?: { readonly revision?: string | null; readonly select?: boolean },
+    options?: { readonly revision?: string | null; readonly select?: boolean; readonly replacePending?: boolean },
   ): AnalysisSource {
     const existingIndex = this.state.sources.findIndex((item) => {
       if (item.id === source.id) return true;
       if (
+        !options?.replacePending &&
         item.kind === "active-study" &&
         source.kind === "active-study" &&
         item.runId === source.runId &&
+        !item.id.includes(":scope=") && !source.id.includes(":scope=") &&
         (item.stageId ?? null) === (source.stageId ?? null) &&
         item.sessionId === source.sessionId
       ) {
@@ -597,6 +638,9 @@ export class AnalyzeWorkspaceStore {
         item.kind === "saved-run" &&
         source.kind === "saved-run" &&
         item.runId === source.runId &&
+        (item.projectId ?? null) === (source.projectId ?? null) &&
+        (item.sessionId ?? null) === (source.sessionId ?? null) &&
+        (item.apiBaseUrl ?? null) === (source.apiBaseUrl ?? null) &&
         (item.stageResultId ?? null) === (source.stageResultId ?? null) &&
         (item.folderPath ?? null) === (source.folderPath ?? null)
       ) {
@@ -610,24 +654,42 @@ export class AnalyzeWorkspaceStore {
         ? { ...this.state.sources[existingIndex]!, ...source, id: this.state.sources[existingIndex]!.id }
         : source;
 
-    const nextSources =
-      existingIndex >= 0
-        ? this.state.sources.map((item, idx) => (idx === existingIndex ? canonicalSource : item))
-        : [...this.state.sources, canonicalSource];
-
+    const pending = options?.replacePending && source.kind === "active-study" && source.runId !== "pending-study"
+      ? this.state.sources.find((item) =>
+          item.kind === "active-study" && item.runId === "pending-study" &&
+          item.sessionId === source.sessionId && !item.stageId &&
+          !listConsumersOfSource(this.getWorkspaceState(), item.id).length,
+        )
+      : undefined;
+    const nextSources = (existingIndex >= 0
+      ? this.state.sources.map((item, idx) => (idx === existingIndex ? canonicalSource : item))
+      : [...this.state.sources, canonicalSource]).filter((item) => item.id !== pending?.id);
     const nextRevisions =
       options?.revision !== undefined && options.revision !== null
         ? { ...this.state.sourceRevisions, [canonicalSource.id]: options.revision }
         : this.state.sourceRevisions;
 
+    const selection = this.state.selection;
+    const followRun = pending && (selection.kind === "source" || selection.kind === "solver-result")
+      && selection.sourceId === pending.id;
     const nextSelection: AnalyzeTreeSelection = options?.select
       ? { kind: "source", sourceId: canonicalSource.id }
-      : this.state.selection;
+      : followRun ? { ...selection, sourceId: canonicalSource.id } : selection;
 
     this.commit({
       ...this.state,
       sources: nextSources,
-      sourceRevisions: nextRevisions,
+      sourceRevisions: pending
+        ? Object.fromEntries(Object.entries(nextRevisions).filter(([id]) => id !== pending.id))
+        : nextRevisions,
+      ...(pending ? {
+        sourceInspections: Object.fromEntries(Object.entries(this.state.sourceInspections)
+          .filter(([id]) => id !== pending.id)),
+        lastProductBySolverStageKey: Object.fromEntries(Object.entries(this.state.lastProductBySolverStageKey)
+          .map(([key, product]) => [key.startsWith(`${pending.id}::`)
+            ? canonicalSource.id + key.slice(pending.id.length) : key, product])),
+        solverResults: this.state.solverResults.filter((node) => node.sourceId !== pending.id),
+      } : {}),
       selection: nextSelection,
       openNotice: null,
     });
@@ -686,7 +748,8 @@ export class AnalyzeWorkspaceStore {
     const nextInspections = { ...this.state.sourceInspections };
     delete nextInspections[sourceId];
     const nextSelection: AnalyzeTreeSelection =
-      this.state.selection.kind === "source" && this.state.selection.sourceId === sourceId
+      (this.state.selection.kind === "source" || this.state.selection.kind === "solver-result") &&
+      this.state.selection.sourceId === sourceId
         ? { kind: "none" }
         : this.state.selection;
 
@@ -695,6 +758,7 @@ export class AnalyzeWorkspaceStore {
       sources: nextSources,
       sourceRevisions: nextRevisions,
       sourceInspections: nextInspections,
+      solverResults: this.state.solverResults.filter((stage) => stage.sourceId !== sourceId),
       selection: nextSelection,
     });
     return { ok: true };

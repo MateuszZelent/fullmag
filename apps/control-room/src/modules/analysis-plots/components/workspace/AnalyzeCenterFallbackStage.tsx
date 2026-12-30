@@ -9,13 +9,14 @@ import {
   ExternalLink,
   Folder,
   FolderKanban,
+  FolderOpen,
   Lock,
   Play,
   Plus,
   Sparkles,
   Waves,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 
 import {
   ANALYZE_MODULE_REGISTRY,
@@ -24,6 +25,7 @@ import {
   evaluateDefinitionAvailability,
   instantiateAnalyzeTemplate,
   openAnalyzeSource,
+  useAnalysisContextSelector,
   type AnalysisContextStore,
   type AnalysisFolderNode,
   type AnalysisInstance,
@@ -36,6 +38,7 @@ import {
 } from "@/kernel/analysis";
 import { useOptionalKernel } from "@/kernel/KernelContext";
 import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
+import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
@@ -47,9 +50,13 @@ import {
   SelectValue,
 } from "@/shared/ui/Select";
 
+import { buildAnalyzeAvailabilityContext } from "./analyzeCatalogModel";
 import {
   formatInstanceStatusLabel,
+  formatSolverStageLabel,
   formatSolverStageStatusLabel,
+  resolveAnalyzeSource,
+  solverStagesForSource,
 } from "./analyzeTreeModel";
 import { navigateToStudyStage } from "./SolverResultStageWorkspace";
 
@@ -93,18 +100,13 @@ export function AnalyzeCenterFallbackStage({
   onComputeInstance,
 }: AnalyzeCenterFallbackStageProps) {
   const kernel = useOptionalKernel();
-  const [chosenSourceId, setChosenSourceId] = useState<string>("__default__");
+  const sessionMode = useWorkspaceSessionMode();
+  const contextSourceId = useAnalysisContextSelector((s) => s.activeSource?.id ?? null, {
+    store: contextStore,
+  });
+  const activeEntrySource = selectedSource ?? resolveAnalyzeSource(state, contextSourceId);
   const [archiveOpenerOpen, setArchiveOpenerOpen] = useState(false);
   const [archivePathInput, setArchivePathInput] = useState("");
-
-  const activeEntrySource = useMemo<AnalysisSource | null>(() => {
-    if (selectedSource) return selectedSource;
-    if (chosenSourceId !== "__default__") {
-      const exact = state.sources.find((s) => s.id === chosenSourceId);
-      if (exact) return exact;
-    }
-    return state.sources[0] ?? null;
-  }, [chosenSourceId, selectedSource, state.sources]);
 
   const openCatalog = () => {
     analyzeShellState.setLeftDrawerView("analyze-catalog");
@@ -124,7 +126,7 @@ export function AnalyzeCenterFallbackStage({
       label: fileName,
     };
     void openAnalyzeSource(
-      { source: nextSource, preserveDrawerView: true },
+      { source: nextSource },
       {
         api: kernel?.api,
         analysisContext: contextStore,
@@ -133,7 +135,6 @@ export function AnalyzeCenterFallbackStage({
         layout: kernel?.layout,
       },
     );
-    setChosenSourceId(nextSource.id);
     setArchivePathInput("");
     setArchiveOpenerOpen(false);
   };
@@ -197,104 +198,7 @@ export function AnalyzeCenterFallbackStage({
     );
   }
 
-  // 2. Selected Data Source overview + matching catalog suggestions
-  if (selectedSource) {
-    const inspection = state.sourceInspections[selectedSource.id];
-    const sourceDiscretization =
-      selectedSource.kind === "active-study" || selectedSource.kind === "saved-run"
-        ? selectedSource.discretization
-        : undefined;
-    const definitions = registry.listDefinitions();
-    const matching = definitions
-      .map((def) => ({
-        def,
-        availability: evaluateDefinitionAvailability(def, {
-          activeSource: selectedSource,
-          capabilities: inspection?.capabilities ?? null,
-          datasets: inspection?.datasets ?? null,
-          isInspecting: inspection?.status === "inspecting",
-          isFemNodalTrajectory:
-            inspection?.isFemNodalTrajectory ?? sourceDiscretization === "fem",
-          spatialAxisCount: inspection?.spatialAxisCount ?? null,
-          isPartialSource: inspection?.isPartial ?? false,
-          isSyntheticSource: inspection?.isSynthetic ?? false,
-        }),
-      }))
-      .filter((entry) => entry.def.inputContract !== "none");
-
-    return (
-      <div className="fm-analyze-stage" data-analyze-center-stage="source-overview">
-        {renderOpenNotice()}
-        <div className="fm-analyze-stage__card">
-          <div className="fm-analyze-stage__eyebrow">
-            <Database aria-hidden="true" size={15} />
-            <span>Data Source</span>
-            {sourceDiscretization ? (
-              <Badge variant="secondary">{sourceDiscretization.toUpperCase()}</Badge>
-            ) : null}
-          </div>
-          <h2 className="fm-analyze-stage__heading">{selectedSource.label}</h2>
-          <p className="fm-analyze-stage__copy">
-            {inspection?.status === "inspecting"
-              ? "Inspecting source metadata and published datasets…"
-              : inspection?.status === "error"
-                ? `Inspection error: ${inspection.errorMessage ?? "Unable to read metadata."}`
-                : `Source registered (${selectedSource.kind}). Choose an analysis below to create an independent draft — no computations start automatically.`}
-          </p>
-
-          <div className="fm-analyze-stage__suggestions">
-            {matching.slice(0, 6).map(({ def, availability }) => (
-              <div
-                className="fm-analyze-stage__suggestion"
-                data-availability={availability.status}
-                key={def.id}
-              >
-                <div>
-                  <strong>{def.title}</strong>
-                  <p>
-                    {availability.status === "unavailable"
-                      ? availability.reason
-                      : def.description}
-                  </p>
-                </div>
-                <Button
-                  disabled={availability.status !== "available"}
-                  disabledReason={
-                    availability.status !== "available" ? availability.reason : undefined
-                  }
-                  size="sm"
-                  type="button"
-                  variant="secondary"
-                  onClick={() =>
-                    createAnalyzeDraftInstance(
-                      { moduleId: def.id, source: selectedSource },
-                      {
-                        analyzeWorkspace: workspace,
-                        analysisContext: contextStore,
-                        moduleRegistry: registry,
-                      },
-                    )
-                  }
-                >
-                  <Plus aria-hidden="true" data-icon="inline-start" size={13} />
-                  <span>Add</span>
-                </Button>
-              </div>
-            ))}
-          </div>
-
-          <div className="fm-analyze-stage__actions">
-            <Button size="sm" type="button" variant="ghost" onClick={openCatalog}>
-              <Plus aria-hidden="true" data-icon="inline-start" size={14} />
-              <span>Browse full catalog</span>
-            </Button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // 3. Selected Folder overview
+  // 2. Selected Folder overview
   if (selectedFolder) {
     const childInstances = state.instances.filter(
       (i) => i.folderId === selectedFolder.folderId,
@@ -349,7 +253,7 @@ export function AnalyzeCenterFallbackStage({
     );
   }
 
-  // 4. Selected Analytical Model overview
+  // 3. Selected Analytical Model overview
   if (selectedModel) {
     return (
       <div className="fm-analyze-stage" data-analyze-center-stage="analytical-model">
@@ -382,7 +286,7 @@ export function AnalyzeCenterFallbackStage({
     );
   }
 
-  // 5. Unified 3-Section Analyze Studio Entry (Active Study, Empty Session, or Archive)
+  // 4. The same three choices stay available when a source is selected.
   const entryInspection = activeEntrySource
     ? state.sourceInspections[activeEntrySource.id]
     : undefined;
@@ -392,31 +296,18 @@ export function AnalyzeCenterFallbackStage({
       ? activeEntrySource.discretization
       : undefined;
 
-  const availabilityCtx = {
-    activeSource: activeEntrySource,
-    capabilities: entryInspection?.capabilities ?? null,
-    datasets: entryInspection?.datasets ?? null,
-    isInspecting: entryInspection?.status === "inspecting",
-    isFemNodalTrajectory:
-      entryInspection?.isFemNodalTrajectory ?? entryDiscretization === "fem",
-    spatialAxisCount: entryInspection?.spatialAxisCount ?? null,
-    isPartialSource: entryInspection?.isPartial ?? false,
-    isSyntheticSource: entryInspection?.isSynthetic ?? false,
-    availableInstanceCount: state.instances.length,
-    availableAnalyticalModelCount: state.analyticalModels.length,
-  };
-
-  const eigensolveDef = registry.getDefinition("analysis.eigensolve") ?? null;
-  const eigensolveAvailability = eigensolveDef
-    ? evaluateDefinitionAvailability(eigensolveDef, availabilityCtx)
-    : null;
-  const hasAnyEigenSolverNode = state.solverResults.some(
-    (node) =>
-      node.stageKind === "eigenmodes" ||
-      node.stageKind === "eigen" ||
-      node.stageKind === "modal_eigen" ||
-      node.stageKind === "eigensolve",
+  const availabilityCtx = buildAnalyzeAvailabilityContext(
+    state,
+    activeEntrySource,
+    registry,
+    sessionMode === "live-session",
   );
+  const solverStages = solverStagesForSource(state.solverResults, activeEntrySource?.id);
+  const eigensolveDef = registry.getDefinition("analysis.eigensolve");
+  const eigensolveAvailability =
+    eigensolveDef && !solverStages.some((stage) => stage.targetModuleId === eigensolveDef.id)
+      ? evaluateDefinitionAvailability(eigensolveDef, availabilityCtx)
+      : null;
 
   const featuredPostprocessing = FEATURED_POSTPROCESSING_IDS.map((id) => {
     const def = registry.getDefinition(id);
@@ -427,43 +318,30 @@ export function AnalyzeCenterFallbackStage({
     };
   }).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
 
-  const postprocessingInstances = state.instances.filter(
-    (i) => i.moduleId !== "analysis.analytical-study",
-  );
-  const analyticalStudyInstances = state.instances.filter(
-    (i) => i.moduleId === "analysis.analytical-study",
-  );
-
   return (
-    <div className="fm-analyze-stage" data-analyze-center-stage="empty">
+    <div
+      className="fm-analyze-stage fm-analyze-entry"
+      data-analyze-center-stage={selectedSource ? "source-overview" : "empty"}
+    >
       {renderOpenNotice()}
-
-      {/* Shared Source Switcher directly above the 3 visible working sections */}
       <section
         aria-label="Shared Data Source selector"
         className="fm-analyze-entry__source-bar"
         data-analyze-entry-source-bar="true"
       >
-        <div className="fm-analyze-entry__source-summary">
-          <div className="fm-analyze-stage__eyebrow">
-            <Database aria-hidden="true" size={14} />
-            <span>Data Sources</span>
-            <Badge variant="secondary">{state.sources.length}</Badge>
-          </div>
-          <p className="fm-analyze-entry__source-caption">
-            Choose an active Study, saved run, or `.zarr`/`.h5` archive shared across Solver
-            Results and Postprocessing. Analytical Studies work with or without a source.
-          </p>
-        </div>
-
         <div className="fm-analyze-entry__source-controls">
+          <div className="fm-analyze-entry__source-label">
+            <Database aria-hidden="true" size={14} />
+            <span>Data source</span>
+          </div>
           {state.sources.length > 0 ? (
             <Select
               value={activeEntrySource?.id ?? ""}
               onValueChange={(id) => {
-                setChosenSourceId(id);
                 const src = state.sources.find((s) => s.id === id);
-                if (src) contextStore.setActiveSource(src);
+                if (!src) return;
+                workspace.select({ kind: "source", sourceId: src.id });
+                contextStore.setActiveSource(src);
               }}
             >
               <SelectTrigger
@@ -476,23 +354,27 @@ export function AnalyzeCenterFallbackStage({
               <SelectContent>
                 {state.sources.map((src) => (
                   <SelectItem key={src.id} value={src.id}>
-                    {src.label} · {src.kind}
+                    {src.label}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
           ) : (
-            <Badge variant="secondary">No simulation or archive loaded</Badge>
+            <span className="fm-analyze-entry__no-source">No study or file selected</span>
           )}
+          {entryDiscretization ? (
+            <Badge variant="secondary">{entryDiscretization.toUpperCase()}</Badge>
+          ) : null}
           <Button
+            aria-expanded={archiveOpenerOpen}
             data-analyze-entry-open-archive="true"
             size="sm"
             type="button"
             variant="secondary"
             onClick={() => setArchiveOpenerOpen((v) => !v)}
           >
-            <Plus aria-hidden="true" data-icon="inline-start" size={13} />
-            <span>Open Archive / File…</span>
+            <FolderOpen aria-hidden="true" data-icon="inline-start" size={14} />
+            <span>Open file…</span>
           </Button>
         </div>
 
@@ -512,147 +394,126 @@ export function AnalyzeCenterFallbackStage({
             />
             <Button
               disabled={!archivePathInput.trim()}
+              disabledReason="Enter a file path."
               size="sm"
               type="button"
               variant="secondary"
               onClick={handleOpenArchivePath}
             >
-              Open Read-Only
+              Open read-only
             </Button>
           </div>
         ) : null}
+        {entryInspection?.status === "inspecting" ? (
+          <p role="status">Checking available results…</p>
+        ) : entryInspection?.status === "error" ? (
+          <p role="alert">{entryInspection.errorMessage || "Unable to read this source."}</p>
+        ) : null}
       </section>
 
-      {/* Three visible working sections */}
       <div className="fm-analyze-entry__grid" data-analyze-entry-sections="true">
-        {/* 1. Solver Results */}
         <section
           aria-label="Solver Results"
           className="fm-analyze-entry__section-card"
           data-analyze-entry-section="solver-results"
         >
-          <div className="fm-analyze-entry__section-head">
-            <div className="fm-analyze-stage__eyebrow">
-              <Waves aria-hidden="true" size={15} />
-              <span>1. Solver Results</span>
-            </div>
-            <Badge variant="secondary">{state.solverResults.length}</Badge>
-          </div>
-          <p className="fm-analyze-stage__copy">
-            Automatically mirrors configured Study stages (before and after Solve) and
-            confirmed solver outputs in opened archives.
-          </p>
-
-          {state.solverResults.length > 0 ? (
-            <div className="fm-analyze-stage__suggestions">
-              {state.solverResults.map((stage) => (
+          <h2 className="fm-analyze-entry__section-head">
+            <Waves aria-hidden="true" size={16} />
+            Solver Results
+          </h2>
+          <p>Study stages and saved results appear automatically.</p>
+          {solverStages.length ? (
+            solverStages.map((stage) => {
+              const label = formatSolverStageLabel(stage);
+              return (
                 <div
-                  className="fm-analyze-stage__suggestion"
+                  className="fm-analyze-entry__solver"
                   data-entry-solver-stage={stage.stageId}
                   data-status={stage.status}
                   key={stage.nodeId}
                 >
-                  <div>
-                    <strong>{stage.label}</strong>
-                    <p>
+                  <Button
+                    aria-label={`Open ${label} · ${formatSolverStageStatusLabel(stage.status)}`}
+                    className="fm-analyze-entry__solver-open"
+                    size="sm"
+                    title={stage.statusReason || label}
+                    type="button"
+                    variant="secondary"
+                    onClick={() =>
+                      workspace.select({
+                        kind: "solver-result",
+                        sourceId: stage.sourceId,
+                        stageId: stage.stageId,
+                      })
+                    }
+                  >
+                    <span>{label}</span>
+                    <span className="fm-analyze-entry__solver-status">
                       {formatSolverStageStatusLabel(stage.status)}
-                      {stage.isMultiK ? " · Multi-k Modal Dispersion" : ""}
-                      {stage.fieldRetentionPolicy === "spectrum_only"
-                        ? " · Spectrum only"
-                        : ""}
-                    </p>
-                  </div>
-                  <div className="fm-analyze-stage__actions">
-                    {stage.status === "pending" && !stage.isArchiveBacked ? (
-                      <Button
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                        onClick={() => navigateToStudyStage(kernel, stage)}
-                      >
-                        <ExternalLink aria-hidden="true" data-icon="inline-start" size={12} />
-                        <span>Study</span>
-                      </Button>
-                    ) : null}
+                      {stage.fieldRetentionPolicy === "spectrum_only" ? " · Spectrum only" : ""}
+                    </span>
+                  </Button>
+                  {stage.status === "pending" && !stage.isArchiveBacked ? (
                     <Button
+                      aria-label={`Open ${label} in Study`}
                       size="sm"
+                      title="Open stage in Study"
                       type="button"
-                      variant="secondary"
-                      onClick={() =>
-                        workspace.select({
-                          kind: "solver-result",
-                          sourceId: stage.sourceId,
-                          stageId: stage.stageId,
-                        })
-                      }
+                      variant="ghost"
+                      onClick={() => navigateToStudyStage(kernel, stage)}
                     >
-                      <span>Open</span>
+                      <ExternalLink aria-hidden="true" data-icon="inline-start" size={12} />
+                      <span>Study</span>
                     </Button>
-                  </div>
+                  ) : null}
                 </div>
-              ))}
-            </div>
+              );
+            })
           ) : (
             <div className="fm-analyze-entry__empty-box" data-solver-results-empty="true">
-              No Study stages or archive solver outputs found yet. Program stages in Study or
-              open a saved archive above.
+              {activeEntrySource
+                ? "No solver stages in this source."
+                : "Configure a stage in Study or open a results file."}
             </div>
           )}
 
-          {/* Explicit disabled Eigensolve notice when absent (e.g. LLG-only or empty session) */}
-          {!hasAnyEigenSolverNode && eigensolveAvailability?.status === "unavailable" ? (
+          {eigensolveAvailability?.status === "unavailable" ? (
             <div
               className="fm-analyze-entry__disabled-hint"
               data-eigensolve-unavailable="true"
             >
               <Lock aria-hidden="true" size={13} />
-              <div>
-                <strong>Eigensolve (Unavailable)</strong>
-                <p>{eigensolveAvailability.reason}</p>
-              </div>
+              <span>{eigensolveAvailability.reason}</span>
             </div>
           ) : null}
         </section>
 
-        {/* 2. Postprocessing */}
         <section
           aria-label="Postprocessing"
           className="fm-analyze-entry__section-card"
           data-analyze-entry-section="postprocessing"
         >
-          <div className="fm-analyze-entry__section-head">
-            <div className="fm-analyze-stage__eyebrow">
-              <BarChart3 aria-hidden="true" size={15} />
-              <span>2. Postprocessing</span>
-            </div>
-            <Badge variant="secondary">{postprocessingInstances.length}</Badge>
-          </div>
-          <p className="fm-analyze-stage__copy">
-            Add independent transforms (FFT Spectrum, STFT, Space-Time FFT, Comparison) over
-            confirmed `.zarr` / `.h5` data with explicit Compute.
-          </p>
-
-          <div className="fm-analyze-stage__suggestions">
-            {featuredPostprocessing.map(({ def, availability }) => (
+          <h2 className="fm-analyze-entry__section-head">
+            <BarChart3 aria-hidden="true" size={16} />
+            Postprocessing
+          </h2>
+          <p>Add an analysis of Zarr or HDF5 data, then choose Compute.</p>
+          <Button size="sm" type="button" variant="primary" onClick={openCatalog}>
+            <Plus aria-hidden="true" data-icon="inline-start" size={14} />
+            <span>Add Analysis</span>
+          </Button>
+          {featuredPostprocessing.map(({ def, availability }) => {
+            const Icon = def.icon;
+            return (
               <div
-                className="fm-analyze-stage__suggestion"
+                className="fm-analyze-entry__shortcut"
                 data-availability={availability.status}
                 data-entry-postprocess-module={def.id}
                 key={def.id}
               >
-                <div>
-                  <strong>{def.title}</strong>
-                  <p>
-                    {availability.status === "unavailable"
-                      ? availability.reason
-                      : def.description}
-                  </p>
-                </div>
                 <Button
                   disabled={availability.status !== "available"}
-                  disabledReason={
-                    availability.status !== "available" ? availability.reason : undefined
-                  }
+                  disabledReason={availability.reason}
                   size="sm"
                   type="button"
                   variant="secondary"
@@ -666,134 +527,119 @@ export function AnalyzeCenterFallbackStage({
                         analyzeWorkspace: workspace,
                         analysisContext: contextStore,
                         moduleRegistry: registry,
+                        layout: kernel?.layout,
                       },
                     )
                   }
                 >
-                  <Plus aria-hidden="true" data-icon="inline-start" size={13} />
-                  <span>Add</span>
+                  <Icon aria-hidden="true" data-icon="inline-start" size={14} />
+                  <span>{def.title}</span>
                 </Button>
               </div>
-            ))}
-          </div>
-
-          <div className="fm-analyze-stage__actions">
-            <Button size="sm" type="button" variant="secondary" onClick={openCatalog}>
-              <Plus aria-hidden="true" data-icon="inline-start" size={14} />
-              <span>Add Analysis</span>
-            </Button>
-          </div>
+            );
+          })}
         </section>
 
-        {/* 3. Analytical Studies */}
         <section
           aria-label="Analytical Studies"
           className="fm-analyze-entry__section-card"
           data-analyze-entry-section="analytical-studies"
         >
-          <div className="fm-analyze-entry__section-head">
-            <div className="fm-analyze-stage__eyebrow">
-              <Atom aria-hidden="true" size={15} />
-              <span>3. Analytical Studies</span>
-            </div>
-            <Badge variant="secondary">
-              {state.analyticalModels.length + analyticalStudyInstances.length}
-            </Badge>
-          </div>
-          <p className="fm-analyze-stage__copy">
-            Run publication-verified theories (Kittel, Kalinikos–Slavin, Damon–Eshbach, SAF
-            Bilayer, Gilbert, Thiele) standalone without any simulation, or Link them across
-            compatible analyses.
-          </p>
-
-          <div className="fm-analyze-stage__actions">
+          <h2 className="fm-analyze-entry__section-head">
+            <Atom aria-hidden="true" size={16} />
+            Analytical Studies
+          </h2>
+          <p>Explore a model on its own or compare it with a simulation.</p>
+          <Button
+            data-entry-add-analytical-study="true"
+            size="sm"
+            type="button"
+            variant="primary"
+            onClick={() =>
+              analyzeShellState.openAnalyticalLibraryDialog({
+                intent: "create-study",
+                initialSourceTab: "builtin",
+              })
+            }
+          >
+            <Plus aria-hidden="true" data-icon="inline-start" size={14} />
+            <span>Add Analytical Study</span>
+          </Button>
+          <Button
+            data-entry-browse-model-library="true"
+            size="sm"
+            type="button"
+            variant="secondary"
+            onClick={() =>
+              analyzeShellState.openAnalyticalLibraryDialog({
+                intent: "browse",
+                initialSourceTab: "builtin",
+              })
+            }
+          >
+            <BookOpen aria-hidden="true" data-icon="inline-start" size={14} />
+            <span>Model Library</span>
+          </Button>
+          <Button
+            data-entry-open-model-library="true"
+            size="sm"
+            type="button"
+            variant="secondary"
+            onClick={() =>
+              analyzeShellState.openAnalyticalLibraryDialog({
+                intent: "add-project-model",
+                initialSourceTab: "builtin",
+              })
+            }
+          >
+            <Plus aria-hidden="true" data-icon="inline-start" size={14} />
+            <span>New Analytical Model</span>
+          </Button>
+          {state.analyticalModels.slice(0, 4).map((model) => (
             <Button
-              data-entry-add-analytical-study="true"
+              key={model.modelInstanceId}
               size="sm"
               type="button"
-              variant="primary"
+              variant="ghost"
               onClick={() =>
-                analyzeShellState.openAnalyticalLibraryDialog({
-                  intent: "create-study",
-                  initialSourceTab: "builtin",
+                workspace.select({
+                  kind: "analytical-model",
+                  modelInstanceId: model.modelInstanceId,
                 })
               }
             >
-              <Plus aria-hidden="true" data-icon="inline-start" size={14} />
-              <span>Add Analytical Study</span>
+              <Atom aria-hidden="true" data-icon="inline-start" size={14} />
+              <span>{model.label}</span>
             </Button>
-            <Button
-              data-entry-open-model-library="true"
-              size="sm"
-              type="button"
-              variant="secondary"
-              onClick={() =>
-                analyzeShellState.openAnalyticalLibraryDialog({
-                  intent: "add-project-model",
-                  initialSourceTab: "builtin",
-                })
-              }
-            >
-              <BookOpen aria-hidden="true" data-icon="inline-start" size={14} />
-              <span>New Analytical Model</span>
-            </Button>
-          </div>
-
-          {state.analyticalModels.length > 0 ? (
-            <div className="fm-analyze-stage__suggestions">
-              {state.analyticalModels.slice(0, 4).map((model) => (
-                <div className="fm-analyze-stage__suggestion" key={model.modelInstanceId}>
-                  <div>
-                    <strong>{model.label}</strong>
-                    <p>
-                      {model.modelId}@{model.modelVersion}
-                    </p>
-                  </div>
-                  <Button
-                    size="sm"
-                    type="button"
-                    variant="secondary"
-                    onClick={() =>
-                      workspace.select({
-                        kind: "analytical-model",
-                        modelInstanceId: model.modelInstanceId,
-                      })
-                    }
-                  >
-                    <span>Open</span>
-                  </Button>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          <div className="fm-analyze-stage__templates">
-            <span className="fm-analyze-stage__templates-label">Starter templates</span>
-            <div className="fm-analyze-stage__template-chips">
-              {ANALYZE_STARTER_TEMPLATES.map((tpl) => (
-                <Button
-                  key={tpl.templateId}
-                  size="sm"
-                  type="button"
-                  variant="ghost"
-                  onClick={() =>
-                    instantiateAnalyzeTemplate(
-                      { template: tpl, source: activeEntrySource },
-                      {
-                        analyzeWorkspace: workspace,
-                        analysisContext: contextStore,
-                        moduleRegistry: registry,
-                      },
-                    )
-                  }
-                >
-                  <FolderKanban aria-hidden="true" data-icon="inline-start" size={13} />
-                  <span>{tpl.title}</span>
-                </Button>
-              ))}
-            </div>
-          </div>
+          ))}
         </section>
+      </div>
+
+      <div className="fm-analyze-stage__templates">
+        <span className="fm-analyze-stage__templates-label">Starter templates</span>
+        <div className="fm-analyze-stage__template-chips">
+          {ANALYZE_STARTER_TEMPLATES.map((tpl) => (
+            <Button
+              key={tpl.templateId}
+              size="sm"
+              type="button"
+              variant="ghost"
+              onClick={() =>
+                instantiateAnalyzeTemplate(
+                  { template: tpl, source: activeEntrySource },
+                  {
+                    analyzeWorkspace: workspace,
+                    analysisContext: contextStore,
+                    moduleRegistry: registry,
+                  },
+                )
+              }
+            >
+              <FolderKanban aria-hidden="true" data-icon="inline-start" size={13} />
+              <span>{tpl.title}</span>
+            </Button>
+          ))}
+        </div>
       </div>
     </div>
   );

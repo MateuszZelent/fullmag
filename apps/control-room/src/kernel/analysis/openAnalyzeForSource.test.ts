@@ -64,9 +64,9 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
     expect(resolveStageAnalyzeTarget("hysteresis")).toEqual({
       moduleId: "analysis.hysteresis",
     });
-    expect(resolveStageAnalyzeTarget("run")).toEqual({
-      moduleId: "analysis.fft-spectrum",
-    });
+    for (const kind of ["run", "relax", "llg", "time_domain", "autosave", "save_state"]) {
+      expect(resolveStageAnalyzeTarget(kind)).toEqual({ moduleId: "analysis.time-traces" });
+    }
     expect(resolveStageAnalyzeTarget("antenna_field_solve")).toEqual({
       moduleId: "analysis.resonance",
       rightToolId: "antenna",
@@ -140,7 +140,9 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
 
     expect(result.status).toBe("completed");
     expect(store.get().activeSource?.id).toBe("saved-run:run-99");
-    expect(store.get().activeModuleId).toBe("analysis.dispersion");
+    expect(store.get().activeModuleId).toBe("analysis.eigensolve");
+    const [modal] = await adapters.listDatasets(savedSource);
+    expect(modal).toMatchObject({ kind: "eigen_spectrum", provenance: { multiK: true } });
     expect(store.get().focus?.stageId).toBe("eigen_dispersion");
 
     // Switches active viewport to analysis-plots WITHOUT mutating Live ribbon tab,

@@ -30,6 +30,7 @@ import {
   FolderOpen,
   FolderPlus,
   GitCompare,
+  House,
   Layers,
   Link2,
   Lock,
@@ -60,6 +61,7 @@ import {
   createAnalyzeDraftInstance,
   openAnalyzeSource,
   saveAnalyzeWorkspace,
+  useAnalysisContextSelector,
   useAnalysisContextStore,
   useAnalyzeWorkspaceSelector,
   useAnalyzeWorkspaceStore,
@@ -70,6 +72,7 @@ import {
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useOptionalKernel } from "@/kernel/KernelContext";
 import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
+import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -122,9 +125,11 @@ import {
 } from "@/shared/ui/Tooltip";
 import { cn } from "@/shared/utils/className";
 
+import { buildAnalyzeAvailabilityContext, resolveStageFftDraft } from "./analyzeCatalogModel";
 import {
   buildAnalyzeTreeProjection,
   computeNextTreeRowIndex,
+  resolveAnalyzeSource,
   type AnalyzeTreeFlatRow,
 } from "./analyzeTreeModel";
 import { navigateToStudyStage } from "./SolverResultStageWorkspace";
@@ -236,11 +241,22 @@ export function AnalyzeTreePanel({
   const [openArchiveInputVisible, setOpenArchiveInputVisible] = useState(false);
   const [archivePathDraft, setArchivePathDraft] = useState("");
 
-  const activeSourceId = useMemo(() => {
-    if (state.selection.kind === "source") return state.selection.sourceId;
-    if (state.selection.kind === "solver-result") return state.selection.sourceId;
-    return state.sources[0]?.id ?? null;
-  }, [state.selection, state.sources]);
+  const contextSourceId = useAnalysisContextSelector((s) => s.activeSource?.id ?? null, {
+    store: contextStore,
+  });
+  const activeSource = resolveAnalyzeSource(state, contextSourceId);
+  const activeSourceId = activeSource?.id ?? null;
+  const sessionMode = useWorkspaceSessionMode();
+  const availabilityContext = useMemo(
+    () =>
+      buildAnalyzeAvailabilityContext(
+        state,
+        activeSource,
+        ANALYZE_MODULE_REGISTRY,
+        sessionMode === "live-session",
+      ),
+    [state, activeSource, sessionMode],
+  );
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -249,8 +265,8 @@ export function AnalyzeTreePanel({
   );
 
   const projection = useMemo(
-    () => buildAnalyzeTreeProjection(state, expandedInstanceIds),
-    [expandedInstanceIds, state],
+    () => buildAnalyzeTreeProjection(state, expandedInstanceIds, { activeSourceId }),
+    [activeSourceId, expandedInstanceIds, state],
   );
 
   const analysisFolders = useMemo(
@@ -456,7 +472,6 @@ export function AnalyzeTreePanel({
           format,
           label: fileName,
         },
-        preserveDrawerView: true,
       },
       {
         api: kernel?.api,
@@ -604,7 +619,7 @@ export function AnalyzeTreePanel({
   const renderContextMenuItems = (row: AnalyzeTreeFlatRow) => {
     if (row.kind === "solver-stage" && row.solverStage) {
       const stage = row.solverStage;
-      const boundSource = state.sources.find((s) => s.id === stage.sourceId) ?? null;
+      const fftDraft = resolveStageFftDraft(stage, availabilityContext, ANALYZE_MODULE_REGISTRY);
       return (
         <>
           <ContextMenuItem onSelect={() => handleSelectRow(row)}>
@@ -617,17 +632,14 @@ export function AnalyzeTreePanel({
               <span>Open stage in Study</span>
             </ContextMenuItem>
           ) : null}
-          {boundSource ? (
+          {fftDraft ? (
             <ContextMenuItem
               onSelect={() =>
-                createAnalyzeDraftInstance(
-                  {
-                    moduleId: "analysis.fft-spectrum",
-                    source: boundSource,
-                    label: `FFT Spectrum · ${stage.label}`,
-                  },
-                  { analyzeWorkspace: workspace, analysisContext: contextStore },
-                )
+                createAnalyzeDraftInstance(fftDraft, {
+                  analyzeWorkspace: workspace,
+                  analysisContext: contextStore,
+                  layout: kernel?.layout,
+                })
               }
             >
               <Plus aria-hidden="true" size={14} />
@@ -989,6 +1001,29 @@ export function AnalyzeTreePanel({
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
+                      aria-label="Choose analysis"
+                      data-analyze-tree-home="true"
+                      size="icon"
+                      type="button"
+                      variant="ghost"
+                      onClick={() => {
+                        if (activeSource) {
+                          workspace.select({ kind: "source", sourceId: activeSource.id });
+                          contextStore.setActiveSource(activeSource);
+                        } else {
+                          workspace.select({ kind: "none" });
+                          contextStore.setActiveModuleId("analysis.runs");
+                        }
+                      }}
+                    >
+                      <House aria-hidden="true" size={14} />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">Choose analysis</TooltipContent>
+                </Tooltip>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
                       aria-label="Open archive or trajectory file"
                       data-analyze-open-archive-toggle="true"
                       size="icon"
@@ -1026,14 +1061,14 @@ export function AnalyzeTreePanel({
                 <SelectContent>
                   {state.sources.map((src) => (
                     <SelectItem key={src.id} value={src.id}>
-                      {src.label} ({src.kind})
+                      {src.label}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             ) : (
               <p className="fm-analyze-tree__empty">
-                No Active Study or archive selected. Analytical Studies remain available.
+                Open a study or a Zarr or HDF5 file.
               </p>
             )}
 
@@ -1053,6 +1088,7 @@ export function AnalyzeTreePanel({
                 />
                 <Button
                   disabled={!archivePathDraft.trim()}
+                  disabledReason="Enter a file path."
                   size="sm"
                   type="button"
                   variant="secondary"
@@ -1151,7 +1187,7 @@ export function AnalyzeTreePanel({
                       {state.searchQuery.trim()
                         ? "No matching entries."
                         : section.section === "solver-results"
-                          ? "No Study stages or archive solver results yet."
+                          ? "Study stages and saved results appear here."
                           : section.section === "analytical-studies"
                             ? "No analytical studies or models yet. Open Analytical Model Library."
                             : "Add a postprocessing analysis from the catalog."}
@@ -1244,7 +1280,10 @@ export function AnalyzeTreePanel({
                                   }}
                                 />
                               ) : (
-                                <span className="fm-analyze-tree__row-label">
+                                <span
+                                  className="fm-analyze-tree__row-label"
+                                  title={row.disabledReason ? `${row.label} · ${row.disabledReason}` : row.label}
+                                >
                                   {row.label}
                                 </span>
                               )}

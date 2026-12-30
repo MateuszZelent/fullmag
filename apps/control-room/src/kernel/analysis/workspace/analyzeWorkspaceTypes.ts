@@ -1,3 +1,5 @@
+import type { StudyStageResult } from "@/kernel/api/apiTypes";
+
 import type {
   AnalysisDatasetDescriptor,
   AnalysisDatasetKind,
@@ -535,6 +537,8 @@ export interface SolverResultStageNode {
   readonly fieldRetentionPolicy: "all" | "top_modes" | "stride" | "spectrum_only" | "unknown";
   readonly products: readonly SolverResultProductDescriptor[];
   readonly targetModuleId: AnalyzeModuleId;
+  /** Accepted descriptor for this stage. Kept only in the runtime projection. */
+  readonly studyStageResult?: StudyStageResult | null;
   readonly artifactId?: string | null;
   readonly runId?: string | null;
   readonly authoredRelation?:

@@ -463,6 +463,41 @@ function projectArchiveSourceSolverResults(
   source: AnalysisSource,
   inspection: SourceInspectionRecord | undefined,
 ): SolverResultStageNode[] {
+  // The accepted Study artifact itself identifies the saved state. Do not look
+  // up a potentially different artifact from the active run or a folder scan.
+  if (source.kind === "saved-run" && source.studyStageResult) {
+    const result = source.studyStageResult;
+    const stageId = result.authored_stage_id ?? result.source.step_id;
+    if (!stageId || !result.artifact_id || !result.artifact_sha256 ||
+        source.runId !== result.source.run_id || (source.projectId && source.projectId !== result.project_id)) return [];
+    return [{
+      nodeId: `${source.id}::${stageId}`,
+      sourceId: source.id,
+      stageId,
+      stageKind: "run",
+      label: source.label,
+      entryIndex: 0,
+      enabled: true,
+      status: "ready",
+      isMultiK: false,
+      fieldRetentionPolicy: "unknown",
+      products: buildProductsForStage({
+        stageKind: "run",
+        stageStatus: "ready",
+        isMultiK: false,
+        fieldRetentionPolicy: "unknown",
+        supportsMagnetizationInput: result.supports_magnetization_input,
+        hasSavedFields: result.supports_magnetization_input,
+        datasetId: result.artifact_id,
+      }),
+      targetModuleId: "analysis.time-traces",
+      artifactId: result.artifact_id,
+      runId: result.source.run_id,
+      studyStageResult: result,
+      authoredRelation: result.authored_relation,
+      isArchiveBacked: true,
+    }];
+  }
   if (!inspection || inspection.status === "error" || inspection.status === "inspecting") {
     return [];
   }
@@ -683,21 +718,21 @@ export function projectSolverResults(
 ): readonly SolverResultStageNode[] {
   const resultNodes: SolverResultStageNode[] = [];
   const runtimeByOwner = runtimeStagesByOwner(input.stageExecution ?? null);
-  const resultsByStageId = new Map<string, StudyStageResult[]>();
-  for (const res of input.studyStageResults?.results ?? []) {
-    const owner = res.authored_stage_id ?? res.source.step_id;
+  const activeStudySource = input.activeStudySourceId
+    ? input.sources.find((source) => source.id === input.activeStudySourceId)
+    : input.sources.find((source) => source.kind === "active-study");
+  const requestedRun = activeStudySource?.kind === "active-study" ? activeStudySource.runId : null;
+  const resultsByStageId = new Map<string, StudyStageResult>();
+  for (const result of input.studyStageResults?.results ?? []) {
+    if (result.authored_relation === "stage_absent") continue;
+    if (requestedRun && requestedRun !== "pending-study" && requestedRun !== result.source.run_id) continue;
+    const owner = result.authored_stage_id ?? result.source.step_id;
     if (!owner) continue;
-    const list = resultsByStageId.get(owner) ?? [];
-    list.push(res);
-    resultsByStageId.set(owner, list);
+    const previous = resultsByStageId.get(owner);
+    if (!previous || Date.parse(result.accepted_at) > Date.parse(previous.accepted_at)) {
+      resultsByStageId.set(owner, result);
+    }
   }
-
-  const activeStudySource =
-    (input.activeStudySourceId
-      ? input.sources.find((s) => s.id === input.activeStudySourceId)
-      : null) ??
-    input.sources.find((s) => s.kind === "active-study") ??
-    null;
   const effectiveStudySourceId =
     input.activeStudySourceId ?? activeStudySource?.id ?? "active-study:current";
 
@@ -713,8 +748,7 @@ export function projectSolverResults(
           (entry.queueId && entry.queueId.trim()) ||
           readString(entry.payload, ["id", "stage_id", "authored_stage_id", "node_id"]) ||
           `stage-${i}`;
-        const matchingResults = resultsByStageId.get(stageId) ?? [];
-        const latestResult = matchingResults[matchingResults.length - 1] ?? null;
+        const latestResult = resultsByStageId.get(stageId) ?? null;
 
         if (isPureSetupStageKind(stageKind) && !latestResult) {
           continue;
@@ -773,8 +807,9 @@ export function projectSolverResults(
           entry.payload,
         ).moduleId;
 
-        const hasSavedFields = fieldRetention !== "spectrum_only";
-        const supportsMag = latestResult ? latestResult.supports_magnetization_input : true;
+        const supportsMag = latestResult?.supports_magnetization_input ?? false;
+        const hasSavedFields = fieldRetention !== "spectrum_only" &&
+          (target === "analysis.eigensolve" || supportsMag);
 
         resultNodes.push({
           nodeId: `${effectiveStudySourceId}::${stageId}`,
@@ -798,6 +833,7 @@ export function projectSolverResults(
             datasetId: latestResult?.artifact_id ?? null,
           }),
           targetModuleId: target,
+          studyStageResult: latestResult,
           artifactId: latestResult?.artifact_id ?? null,
           runId:
             latestResult?.source.run_id ??
@@ -808,6 +844,8 @@ export function projectSolverResults(
           isArchiveBacked: false,
           metadata: {
             groupIds: entry.groupIds,
+            calculationMode: readString(entry.payload, ["calculation_mode", "eigen_calculation_mode"]),
+            modeCount: entry.payload.count ?? entry.payload.eigen_count,
             authoredSource: readString(entry.payload, ["source", "origin"]),
             ...(latestResult?.completion ? { completion: latestResult.completion } : {}),
           },

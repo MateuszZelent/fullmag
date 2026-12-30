@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { analysisContextStore } from "../analysis/analysisContextStore";
 import type { AnalysisSource } from "../analysis/analysisContextTypes";
+import { projectSolverResults } from "../analysis/workspace/solverResultsProjection";
 import { analyzeWorkspaceStore } from "../analysis/workspace/analyzeWorkspaceStore";
 import { analyzeShellState } from "./analyzeShellState";
 import { analyzeSessionTabs } from "./analyzeSessionTabs";
@@ -42,6 +43,43 @@ afterEach(() => {
 });
 
 describe("analyzeSessionTabs", () => {
+  it("isolates live stages, archive inspections, and save targets across a round trip", () => {
+    const store = analyzeWorkspaceStore;
+    store.reset("live-scope");
+    const study = { study_pipeline: { version: "study_pipeline.v3", nodes: [{
+      id: "eig-2", node_kind: "primitive", stage_kind: "eigenmodes", enabled: true, payload: {},
+    }] } };
+    store.registerSource(LIVE_SOURCE);
+    store.setSolverResults(projectSolverResults({
+      study, sources: store.get().sources, sourceInspections: {},
+    }));
+    expect(store.get().solverResults[0]?.stageId).toBe("eig-2");
+    store.select({ kind: "solver-result", sourceId: LIVE_SOURCE.id, stageId: "eig-2" });
+    const archive = analyzeSessionTabs.openNew({
+      mode: "standalone-folder", initialAnalysisState: { activeSource: SOURCE_A },
+    });
+    expect(store.get().solverResults).toEqual([]);
+    expect(store.get().lastProductBySolverStageKey).toEqual({});
+    store.setSourceInspection(SOURCE_A.id, {
+      status: "ready", capabilities: null, datasets: [], spatialAxisCount: null,
+      isFemNodalTrajectory: false, isPartial: false, isSynthetic: false,
+      inspectedRevision: "r1", errorMessage: null, trajectoryPath: "/archive/a.zarr",
+    });
+    store.setSidecarMeta({ folderPath: "/archive", revision: 6 });
+    analyzeSessionTabs.openNew({ mode: "empty-session" });
+    expect(store.get().sourceInspections).toEqual({});
+    expect(store.get().sidecarMeta.folderPath).toBeNull();
+    analyzeSessionTabs.activate(archive.id);
+    expect(store.get().sourceInspections[SOURCE_A.id]?.trajectoryPath).toBe("/archive/a.zarr");
+    expect(store.get().sidecarMeta.revision).toBe(6);
+    expect(store.get().solverResults).toEqual([]);
+    analyzeSessionTabs.deactivate();
+    expect(store.get().documentOwnerKey).toBe("live-scope");
+    expect(store.get().selection).toMatchObject({ kind: "solver-result", stageId: "eig-2" });
+    expect(store.get().sidecarMeta.folderPath).toBeNull();
+    expect(store.get().sourceInspections).toEqual({});
+  });
+
   it("opens multiple completely independent Analyze tabs and isolates their state", () => {
     const tab1 = analyzeSessionTabs.openNew({
       mode: "standalone-folder",

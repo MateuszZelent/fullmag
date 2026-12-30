@@ -1634,6 +1634,9 @@ export function KernelProvider({
         isRemote: isExplicitRemote,
       });
 
+      // An Analyze tab owns its drafts and selection even when the background
+      // simulation changes. Its live references were reconciled above.
+      if (kernel.analyzeWorkspace?.get().documentOwnerKey?.startsWith("analyze-tab:")) return;
       const activeSource = kernel.analysisContext?.get().activeSource ?? null;
       if (isExplicitNonLiveSourceForBackend(activeSource, apiBaseUrl)) {
         // Preserve explicit project saved-run (`project-readonly`) and disk sources

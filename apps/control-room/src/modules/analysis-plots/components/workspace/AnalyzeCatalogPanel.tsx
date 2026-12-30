@@ -10,17 +10,17 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 import {
   ANALYZE_CREATE_DRAFT_INSTANCE_COMMAND_ID,
   ANALYZE_INSTANTIATE_TEMPLATE_COMMAND_ID,
   ANALYZE_MODULE_REGISTRY,
   ANALYZE_STARTER_TEMPLATES,
-  ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
   createAnalyzeDraftInstance,
   instantiateAnalyzeTemplate,
   openAnalyzeSource,
+  useAnalysisContextSelector,
   useAnalysisContextStore,
   useAnalyzeWorkspaceSelector,
   useAnalyzeWorkspaceStore,
@@ -30,7 +30,6 @@ import {
   type AnalyzeModuleRegistry,
   type AnalyzeStarterTemplate,
   type AnalyzeWorkspaceStore,
-  type ExtendedModuleAvailabilityContext,
 } from "@/kernel/analysis";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useOptionalKernel } from "@/kernel/KernelContext";
@@ -39,6 +38,7 @@ import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
 import { useAnalyticalModelLibraryResource } from "@/kernel/resources/analyticalModelLibraryResources";
 import {
   createDefaultAnalyticalStudyDraft,
+  getAnalyticalManifestCompatibilityIssue,
   toAnalyticalModelCatalogSummary,
   type AnalyticalModelManifestDto,
   type UserAnalyticalModelLibraryEntryDto,
@@ -62,10 +62,12 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 
 import {
+  buildAnalyzeAvailabilityContext,
   buildAnalyzeCatalogGroups,
   filterCatalogAnalyticalModels,
   filterCatalogTemplates,
 } from "./analyzeCatalogModel";
+import { resolveAnalyzeSource } from "./analyzeTreeModel";
 
 export interface AnalyzeCatalogPanelProps {
   readonly workspaceStore?: AnalyzeWorkspaceStore;
@@ -157,36 +159,29 @@ function AnalyzeCatalogPanelBody({
   // Local source selector strictly scoped to catalog preview (never mutates existing instances).
   const [previewSourceId, setPreviewSourceId] = useState<string>("__auto__");
 
-  const resolvedPreviewSource = useMemo(() => {
-    if (previewSourceId !== "__auto__") {
-      return state.sources.find((s) => s.id === previewSourceId) ?? null;
-    }
-    const sel = state.selection;
-    if (sel.kind === "source") {
-      return state.sources.find((s) => s.id === sel.sourceId) ?? null;
-    }
-    return state.sources[0] ?? null;
-  }, [previewSourceId, state.selection, state.sources]);
+  const contextSourceId = useAnalysisContextSelector((s) => s.activeSource?.id ?? null, {
+    store: contextStore,
+  });
+  const activeSource = resolveAnalyzeSource(state, contextSourceId);
+  const explicitSource = state.sources.find((source) => source.id === previewSourceId);
+  const resolvedPreviewSource = explicitSource ?? activeSource;
 
   // Read-only metadata inspection backfill if a source was restored (e.g. from sessionStorage)
   // without an existing `sourceInspections` record — ZERO compute requests.
-  const backfilledInspectionIdsRef = useRef<Set<string>>(new Set());
   const previewSourceIdKey = resolvedPreviewSource?.id ?? null;
   const hasPreviewInspection = Boolean(
     previewSourceIdKey && state.sourceInspections[previewSourceIdKey],
   );
-  const hasRestoredWorkspaceNodes =
-    state.instances.length > 0 || state.analyticalModels.length > 0;
 
   useEffect(() => {
     if (!kernel?.api || !resolvedPreviewSource || hasPreviewInspection) return;
-    if (backfilledInspectionIdsRef.current.has(resolvedPreviewSource.id)) return;
-    backfilledInspectionIdsRef.current.add(resolvedPreviewSource.id);
+    if (resolvedPreviewSource.kind === "active-study" && resolvedPreviewSource.runId === "pending-study") return;
+    const current = workspace.get();
+    if (current.sources !== state.sources || current.sourceInspections[resolvedPreviewSource.id]) return;
     void openAnalyzeSource(
       {
         source: resolvedPreviewSource,
-        preserveDrawerView: true,
-        skipSidecarHydrate: hasRestoredWorkspaceNodes,
+        inspectionOnly: true,
       },
       {
         api: kernel.api,
@@ -199,54 +194,22 @@ function AnalyzeCatalogPanelBody({
   }, [
     contextStore,
     hasPreviewInspection,
-    hasRestoredWorkspaceNodes,
     kernel,
     resolvedPreviewSource,
+    state.sources,
     workspace,
   ]);
 
-  const availabilityContext = useMemo<ExtendedModuleAvailabilityContext>(() => {
-    const inspection = resolvedPreviewSource
-      ? state.sourceInspections[resolvedPreviewSource.id]
-      : undefined;
-    const previewDiscretization =
-      resolvedPreviewSource &&
-      (resolvedPreviewSource.kind === "active-study" ||
-        resolvedPreviewSource.kind === "saved-run")
-        ? resolvedPreviewSource.discretization
-        : undefined;
-    const parentOutputKinds = state.instances.flatMap((inst) => {
-      if (inst.status !== "ready" && inst.status !== "stale") return [];
-      const def = registry.getDefinition(inst.moduleId);
-      return def ? [...def.outputKinds] : [];
-    });
-
-    return {
-      activeSource: resolvedPreviewSource,
-      capabilities: inspection?.capabilities ?? null,
-      datasets: inspection?.datasets ?? null,
-      isInspecting: inspection?.status === "inspecting",
-      isFemNodalTrajectory:
-        inspection?.isFemNodalTrajectory ?? previewDiscretization === "fem",
-      spatialAxisCount: inspection?.spatialAxisCount ?? null,
-      isPartialSource:
-        inspection?.isPartial ??
-        (resolvedPreviewSource?.kind === "active-study" &&
-          resolvedPreviewSource.status === "partial"),
-      isSyntheticSource: inspection?.isSynthetic ?? false,
-      hasLiveSessionScene: sessionMode === "live-session",
-      availableInstanceCount: state.instances.length,
-      availableAnalyticalModelCount: state.analyticalModels.length,
-      availableParentOutputKinds: parentOutputKinds,
-    };
-  }, [
-    registry,
-    resolvedPreviewSource,
-    sessionMode,
-    state.analyticalModels.length,
-    state.instances,
-    state.sourceInspections,
-  ]);
+  const availabilityContext = useMemo(
+    () =>
+      buildAnalyzeAvailabilityContext(
+        state,
+        resolvedPreviewSource,
+        registry,
+        sessionMode === "live-session",
+      ),
+    [registry, resolvedPreviewSource, sessionMode, state],
+  );
 
   const definitions = useMemo(() => {
     void registryRev;
@@ -270,14 +233,23 @@ function AnalyzeCatalogPanelBody({
     return analyticalModelsCatalog ?? [];
   }, [analyticalModelManifests, analyticalModelsCatalog]);
 
-  const manifestById = useMemo(
-    () => new Map(analyticalModelManifests.map((m) => [m.model_id, m])),
+  const manifests = useMemo(
+    () =>
+      new Map(analyticalModelManifests.map((m) => [`${m.model_id}@${m.model_version}`, m])),
     [analyticalModelManifests],
   );
 
   const visibleModels = useMemo(
-    () => filterCatalogAnalyticalModels(resolvedModelSummaries, searchQuery),
-    [resolvedModelSummaries, searchQuery],
+    () =>
+      filterCatalogAnalyticalModels(resolvedModelSummaries, searchQuery).map((model) => {
+        const key = `${model.modelId}@${model.modelVersion}`;
+        const manifest = manifests.get(key);
+        const issue = manifest
+          ? getAnalyticalManifestCompatibilityIssue(manifest)
+          : "Open the library to load this model’s settings before adding it.";
+        return { key, model, manifest, issue };
+      }),
+    [manifests, resolvedModelSummaries, searchQuery],
   );
 
   const visibleUserModels = useMemo(() => {
@@ -353,41 +325,28 @@ function AnalyzeCatalogPanelBody({
   );
 
   const handleAddAnalyticalModel = useCallback(
-    (model: AnalyticalModelCatalogSummary) => {
-      const manifest = manifestById.get(model.modelId);
-      if (manifest) {
-        const defaultDraft = createDefaultAnalyticalStudyDraft(manifest);
-        workspace.createAnalyticalModelInstance({
-          modelId: manifest.model_id,
-          modelVersion: manifest.model_version,
-          contractVersion:
-            manifest.contract_version ?? ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
-          formulationId: defaultDraft.formulationId,
-          enabledEffects: [...defaultDraft.enabledEffects],
-          draftParams: { ...defaultDraft.parametersSi },
-          samplingSpec: {
-            quantity: defaultDraft.quantity,
-            ...defaultDraft.sampling,
-          },
-          presetId: defaultDraft.presetId,
-          label: manifest.short_title || manifest.title,
-          select: true,
-        });
-      } else {
-        workspace.createAnalyticalModelInstance({
-          modelId: model.modelId,
-          modelVersion: model.modelVersion,
-          contractVersion: model.contractVersion ?? ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
-          formulationId: "default",
-          enabledEffects: [],
-          label: model.title,
-          select: true,
-        });
-      }
+    (manifest: AnalyticalModelManifestDto) => {
+      if (getAnalyticalManifestCompatibilityIssue(manifest)) return;
+      const defaultDraft = createDefaultAnalyticalStudyDraft(manifest);
+      workspace.createAnalyticalModelInstance({
+        modelId: manifest.model_id,
+        modelVersion: manifest.model_version,
+        contractVersion: manifest.contract_version ?? null,
+        formulationId: defaultDraft.formulationId,
+        enabledEffects: [...defaultDraft.enabledEffects],
+        draftParams: { ...defaultDraft.parametersSi },
+        samplingSpec: {
+          quantity: defaultDraft.quantity,
+          ...defaultDraft.sampling,
+        },
+        presetId: defaultDraft.presetId,
+        label: manifest.short_title || manifest.title,
+        select: true,
+      });
       analyzeShellState.setLeftDrawerView("analyze-tree");
       analyzeShellState.setRightAnalyzeToolActive(true);
     },
-    [manifestById, workspace],
+    [workspace],
   );
 
   const handleOpenModelCard = useCallback((modelId?: string | null) => {
@@ -434,7 +393,7 @@ function AnalyzeCatalogPanelBody({
           <div className="fm-analyze-catalog__source-picker">
             <span className="fm-analyze-catalog__source-label">Target source</span>
             <Select
-              value={previewSourceId}
+              value={explicitSource?.id ?? "__auto__"}
               onValueChange={(value) => setPreviewSourceId(value)}
             >
               <SelectTrigger aria-label="Catalog target data source">
@@ -442,7 +401,7 @@ function AnalyzeCatalogPanelBody({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="__auto__">
-                  Active ({resolvedPreviewSource?.label ?? "None"})
+                  Active ({activeSource?.label ?? "None"})
                 </SelectItem>
                 {state.sources.map((src) => (
                   <SelectItem key={src.id} value={src.id}>
@@ -618,11 +577,11 @@ function AnalyzeCatalogPanelBody({
               </p>
             ) : (
               <div className="fm-analyze-catalog__cards">
-                {visibleModels.map((model) => (
+                {visibleModels.map(({ key, model, manifest, issue }) => (
                   <div
                     className="fm-analyze-catalog__card"
                     data-catalog-analytical-model-id={model.modelId}
-                    key={model.modelId}
+                    key={key}
                   >
                     <div className="fm-analyze-catalog__card-head">
                       <span className="fm-analyze-catalog__card-name">
@@ -632,8 +591,14 @@ function AnalyzeCatalogPanelBody({
                       <Badge variant="secondary">v{model.modelVersion}</Badge>
                     </div>
                     <p className="fm-analyze-catalog__card-desc">
-                      Outputs: {model.outputQuantities.join(", ")}
+                      {model.outputQuantities.join(", ")}
                     </p>
+                    {issue ? (
+                      <div className="fm-analyze-catalog__reason" role="status">
+                        <AlertCircle aria-hidden="true" size={13} />
+                        <span>{issue}</span>
+                      </div>
+                    ) : null}
                     <div className="fm-analyze-catalog__card-actions">
                       <Button
                         size="sm"
@@ -647,7 +612,11 @@ function AnalyzeCatalogPanelBody({
                         size="sm"
                         type="button"
                         variant="secondary"
-                        onClick={() => handleAddAnalyticalModel(model)}
+                        disabled={!manifest || Boolean(issue)}
+                        disabledReason={issue}
+                        onClick={() => {
+                          if (manifest) handleAddAnalyticalModel(manifest);
+                        }}
                       >
                         <Plus aria-hidden="true" data-icon="inline-start" size={13} />
                         <span>Add model</span>
@@ -681,7 +650,7 @@ function AnalyzeCatalogPanelBody({
                           analyzeShellState.openAnalyticalLibraryDialog({
                             intent: "browse",
                             initialSourceTab: "my-models",
-                            initialModelId: entry.model_id,
+                            initialModelId: entry.id,
                           })
                         }
                       >
