@@ -863,6 +863,35 @@ class StorageTests(unittest.TestCase):
         for key in ("total_bytes", "used_bytes", "free_bytes", "free_gib", "used_percent", "low_disk_warning"):
             self.assertIn(key, result["disk"])
 
+    def test_legacy_scientific_evidence_blocks_cleanup_before_any_ephemera_change(self):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)
+        wt_path = self.project / "worktrees" / "task-results"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--quiet", "-b",
+                        "codex/task-results", str(wt_path)], check=True)
+        layout = storage.resolve_layout(wt_path, profile="test", environ={})
+        storage.initialize(layout)
+        scratch = Path(layout["temp_root"])/"transient"
+        scratch.write_bytes(b"keep until preflight passes")
+        for namespace in (Path("a"*32)/"nf-common-volume", Path("boris-runtime")):
+            root = Path(layout["runs_root"])/namespace
+            root.mkdir(parents=True)
+            report = root/"unfinished.json"
+            report.write_bytes(b'{"only-copy":true}')
+            for dry_run in (True, False):
+                with self.subTest(namespace=namespace, dry_run=dry_run), \
+                        self.assertRaisesRegex(storage.StorageError, "scientific"):
+                    storage.cleanup_worktree_ephemera(layout, dry_run=dry_run)
+                self.assertEqual(report.read_bytes(), b'{"only-copy":true}')
+                self.assertTrue(scratch.exists())
+            root.rename(self.project/namespace.name)
+        receipt = Path(layout["storage_root"])/"results"/layout["worktree_id"]/("b"*32)/"nf-common-volume"/"receipt.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_bytes(b"retained")
+        storage.cleanup_worktree_ephemera(layout)
+        self.assertEqual(receipt.read_bytes(), b"retained")
+        self.assertFalse(scratch.exists())
+
     def test_cleanup_worktree_ephemera_removes_only_target_worktree_artifacts(self):
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
                         "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)

@@ -1544,6 +1544,27 @@ def remove_ephemeral_paths(targets, *, docker_runner=None):
     return removed, errors
 
 
+def _reject_scientific_runs(root):
+    """Protect legacy exports, including interrupted attempts lacking a receipt."""
+    try:
+        for item in root.iterdir():
+            if item.name == "boris-runtime":
+                evidence = item
+            elif re.fullmatch(r"[a-f0-9]{32}", item.name):
+                if is_link(item):
+                    raise StorageError(f"Unverified scientific report root: {item}")
+                evidence = item / "nf-common-volume"
+                try:
+                    evidence.lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+            else:
+                continue
+            raise StorageError(f"Retaining scientific results pending verified export: {evidence}")
+    except OSError as error:
+        raise StorageError(f"Cannot rule out retained scientific results under {root}: {error}") from error
+
+
 def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True, include_target=True):
     """Remove only ephemeral builds, runtimes, runs, tmp, .next*, and stray in-tree target/ owned by one non-main worktree.
 
@@ -1609,6 +1630,9 @@ def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True, inclu
     removed = []
     reclaimed_bytes = 0
     with build_lock(layout):
+        for category, target, _ in candidates:
+            if category == "runs":
+                _reject_scientific_runs(target)
         sized = [(category, target, allowed_root, _tree_bytes(target)) for category, target, allowed_root in candidates]
         if not dry_run and sized:
             _, errors = remove_ephemeral_paths([(target, allowed_root) for _, target, allowed_root, _ in sized])
