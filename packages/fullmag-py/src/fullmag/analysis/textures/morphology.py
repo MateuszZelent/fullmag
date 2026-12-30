@@ -88,6 +88,44 @@ def _clip_triangle_positive(
     return [sub1, sub2], seg
 
 
+def _clip_mixed_triangles(
+    pts: NDArray[np.float64], vals: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]:
+    """Clip finite triangles with one or two nonnegative vertices in original order.
+
+    Each row contains up to two output triangles and one directed isoline.
+    The second triangle is valid only when the returned count is two.
+    """
+    positive = vals >= 0.0
+    count = np.sum(positive, axis=1)
+    one = count == 1
+    i0 = np.where(one, np.argmax(positive, axis=1), np.argmax(~positive, axis=1))
+    i1, i2 = (i0 + 1) % 3, (i0 + 2) % 3
+    rows = np.arange(len(pts))
+    p0, p1, p2 = pts[rows, i0], pts[rows, i1], pts[rows, i2]
+    f0, f1, f2 = vals[rows, i0], vals[rows, i1], vals[rows, i2]
+
+    def interp(pa, pb, fa, fb):
+        denominator = fa - fb
+        t = np.full_like(denominator, 0.5)
+        np.divide(fa, denominator, out=t, where=np.abs(denominator) > 1.0e-30)
+        t = np.clip(t, 0.0, 1.0)[:, None]
+        return (1.0 - t) * pa + t * pb
+
+    p01 = interp(p0, p1, f0, f1)
+    p20 = interp(p2, p0, f2, f0)
+    sub = np.empty((len(pts), 2, 3, 2), dtype=np.float64)
+    sub[:, 0, 0] = np.where(one[:, None], p0, p01)
+    sub[:, 0, 1] = np.where(one[:, None], p01, p1)
+    sub[:, 0, 2] = np.where(one[:, None], p20, p2)
+    sub[:, 1, 0] = p01
+    sub[:, 1, 1] = p2
+    sub[:, 1, 2] = p20
+    start = np.where(one[:, None], p01, p20)
+    end = np.where(one[:, None], p20, p01)
+    return sub, count, start, end
+
+
 def _chain_directed_segments(
     segments: list[tuple[tuple[float, float], tuple[float, float], bool]],
     *,
@@ -203,20 +241,35 @@ def compute_region_morphology(
     segments: list[tuple[tuple[float, float], tuple[float, float], bool]] = []
     clipped_boundary = False
 
-    # All-negative triangles contribute neither area nor an isoline. Preserve
-    # the original triangle order for the subsequent floating-point sums.
-    for k in np.flatnonzero(np.any(triangle_vertex_scalar >= 0.0, axis=1)):
+    # Full triangles are already clipped. Batch finite mixed triangles, retaining
+    # the original order of all subtriangles and directed segments.
+    positive = triangle_vertex_scalar >= 0.0
+    counts = np.sum(positive, axis=1)
+    mixed = (counts > 0) & (counts < 3)
+    mixed_indices = np.flatnonzero(mixed)
+    batched = len(mixed_indices) >= 16 and np.all(np.isfinite(triangle_vertex_scalar[mixed]))
+    if batched:
+        sub, nsub, starts, ends = _clip_mixed_triangles(
+            unwrapped_triangle_corners_uv_m[mixed], triangle_vertex_scalar[mixed],
+        )
+        mixed_slot = 0
+    for k in np.flatnonzero(counts > 0):
         pts = unwrapped_triangle_corners_uv_m[k]
-        vals = triangle_vertex_scalar[k]
         on_bnd = bool(triangle_on_boundary[k])
-        subs, seg = _clip_triangle_positive(pts, vals)
-        if subs:
+        if counts[k] == 3:
+            sub_tris.append(pts)
+            clipped_boundary = clipped_boundary or on_bnd
+            continue
+        if batched:
+            sub_tris.extend(sub[mixed_slot, :nsub[mixed_slot]])
+            segments.append((tuple(starts[mixed_slot]), tuple(ends[mixed_slot]), on_bnd))
+            mixed_slot += 1
+        else:
+            subs, seg = _clip_triangle_positive(pts, triangle_vertex_scalar[k])
             sub_tris.extend(subs)
-            if on_bnd and np.any(vals >= 0.0):
-                # Check if positive region actually touches a boundary vertex of this boundary triangle
-                clipped_boundary = True
-        if seg is not None:
-            segments.append((seg[0], seg[1], on_bnd))
+            if seg is not None:
+                segments.append((seg[0], seg[1], on_bnd))
+        clipped_boundary = clipped_boundary or on_bnd
 
     if not sub_tris:
         return RegionMorphologyResult(

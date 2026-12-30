@@ -310,6 +310,31 @@ Konfigurację monitora można przekazać do postprocessingu jako wynik `monitor.
 
 Wykładnik `power` wpływa na wagi lokalnego dopasowania wiru i zastępczego centroidu. Dla skyrmionu środek nadal wynika z momentu ładunku. Podgląd FDM korzysta z pełnego detektora, gdy wybór progowy lub limit wymaga odrzucenia rdzeni. Konfiguracja live jest częścią checkpointu i jej zmiana przerywa kontynuację segmentu. Regresje wyboru i zgodności konfiguracji obejmuje `test_core_limit_rejects_missing_charge_and_breaks_ties_spatially` oraz `test_monitor_configuration_matches_replay_and_survives_checkpoint` w `packages/fullmag-py/tests/test_texture_live.py`.
 
+Poza warunkami periodycznymi można wykluczyć parę przed obliczeniem
+odległości, gdy leży poza oboma kwadratami opisanymi na bramkach
+wokół poprzedniego i przewidywanego położenia. Górna granica promienia
+uwzględnia największy wykryty rdzeń. Pary wewnątrz któregokolwiek
+kwadratu przechodzą zwykły test odległości. Dla PBC zawsze sprawdzamy
+obraz minimalny oraz niejednoznaczność przy połowie okresu. Sprawdza to
+`test_prediction_gate_preserves_distant_candidate_and_seams`.
+
+Na dużej nieperiodycznej siatce można przyspieszyć dział wodny, gdy
+trójkąt ma jednoznacznie najbliższy znacznik i istnieje ścieżka od jego
+rdzenia o ściśle rosnącej odległości od znacznika. Rdzenie mają niezmienne
+przypisanie. Każdy punkt takiej ścieżki trafia do kolejki z własnym
+minimalnym kluczem przed chwilą jego pobrania. Trójkąty nieobjęte dowodem
+są nadal rozpatrywane w kolejności priorytetowej. Zdarzenia na granicy
+obszarów potwierdzonych są wstawiane z pierwotnym kluczem odległości,
+indeksu basenu i trójkąta. Bliskie remisy pozostają w zwykłej kolejce.
+Przesunięcia obrazu oraz siatki periodyczne wymagają ogólnej procedury.
+Przypisane trójkąty są grupowane stabilnie według indeksu basenu,
+z zachowaniem rosnącego indeksu trójkąta. Pełne trójkąty wewnątrz
+konturu wchodzą bez przycinania do tych samych całek momentów. Dla
+większych zbiorów skończonych trójkątów przeciętych izokonturem
+interpolacja krawędzi jest wykonywana tablicowo. Zachowana jest kolejność
+podtrójkątów i skierowanych odcinków konturu. Małe zbiory oraz dane
+nieskończone korzystają z procedury skalarnej.
+
 ---
 
 (problem-ir)=
@@ -449,6 +474,11 @@ Włączenie analizy na istniejącym pliku `.zarr`/`.h5` lub włączenie nakładk
 | `crates/fullmag-ir/src/texture_monitor.rs` | `TextureMonitorIR` | Kanoniczna reprezentacja `OutputIR::TextureMonitor` w `ProblemIR` | Zaimplementowane |
 | `crates/fullmag-runner/src/texture_monitor.rs` | `TextureMonitorObserver` | Obserwator zaakceptowanych kroków z politykami `preview`, `tracks` i `replayable` | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/detectors.py` | `detect_textures` | Wielordzeniowa detekcja znaków topologicznych $(Q, W, P, C, \gamma_{\mathrm{hel}})$ i morfologii | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/segmentation.py` | `_expand_proven_nonperiodic_watershed` | Przypisanie jednoznacznych ścieżek przed uruchomieniem kolejki priorytetowej. | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/morphology.py` | `_clip_mixed_triangles` | Wspólne przycinanie trójkątów na granicy rdzenia z zachowaniem kierunku konturu. | Zaimplementowane |
+| `packages/fullmag-py/tests/test_texture_watershed_proof.py` | `test_certified_watershed_matches_priority_queue_on_ties_masks_and_disconnected_paths` | Porównanie z kolejką dla remisów, masek i rozłącznych składowych. | Zaimplementowane |
+| `packages/fullmag-py/tests/test_texture_morphology_batch.py` | `test_batched_mixed_triangles_match_scalar_clipping_and_direction` | Porównanie wierzchołków i kierunku konturu z pojedynczym przycięciem. | Zaimplementowane |
+| `packages/fullmag-py/tests/test_texture_tracking_gate_bounds.py` | `test_prediction_gate_preserves_distant_candidate_and_seams` | Kontrola przewidywanego położenia oraz niejednoznaczności na szwach. | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/segmentation.py` | `segment_texture_basins` | Segmentacja *watershed* ze śledzeniem obszaru nieprzypisanego i reszty $Q_{\mathrm{res}}$ | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/tracking.py` | `class TextureTracker` | Śledzenie wielordzeniowe 1-do-1 z bramkowaniem i marginesem niejednoznaczności $\Delta C_{\mathrm{amb}}$ | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/support.py` | `cut_fem_p1_plane` | Barycentryczne cięcie płaszczyznowe czworościanów FEM `Tet4` P1 po `object_id` | Zaimplementowane |
