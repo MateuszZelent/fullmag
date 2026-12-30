@@ -168,6 +168,63 @@ def rotation(root):
     return operation, check
 
 
+def rotation_recovery(root):
+    case = BackendPackageTests("test_rotation_journal_recovers_crash_before_first_rename")
+    pkg, build, ctrl, cand, previous, ready = case._ready_rotation_fixture(
+        root, ".backend-package-candidate-recovery-boundaries")
+    with patch.object(bd, "_rename_package_child", side_effect=KeyboardInterrupt):
+        try:
+            bd._rotate_package(pkg, cand, ctrl, previous[2], previous[1], ready)
+        except KeyboardInterrupt:
+            pass
+    require((ctrl / bd.PACKAGE_ROTATION_JOURNAL_NAME).exists(), "journal not prepared")
+
+    def operation():
+        bd._recover_package_start(pkg, build)
+
+    def check():
+        for _ in range(2):
+            operation()
+            result = bd._validated_package(pkg, "replay", exclude_development_control=True)
+            require(result[1] == previous[1], "recovery changed the old package")
+            require(not cand.exists(), "recovery retained candidate")
+            require(not (ctrl / bd.PACKAGE_ROTATION_JOURNAL_NAME).exists(), "pending journal")
+            require(not (ctrl / bd.PACKAGE_ROTATION_CLEANUP_NAME).exists(), "pending cleanup")
+    return operation, check
+
+
+def rotation_recovery_partial(root):
+    case = BackendPackageTests("test_rotation_journal_recovers_after_first_new_publish_rename")
+    pkg, build, ctrl, cand, previous, ready = case._ready_rotation_fixture(
+        root, ".backend-package-candidate-recovery-partial")
+    rename = bd._rename_package_child
+
+    def interrupt(source, target, name, label):
+        rename(source, target, name, label)
+        if label == "candidate package":
+            raise KeyboardInterrupt("rotation interrupted")
+
+    with patch.object(bd, "_rename_package_child", interrupt):
+        try:
+            bd._rotate_package(pkg, cand, ctrl, previous[2], previous[1], ready)
+        except KeyboardInterrupt:
+            pass
+    require((ctrl / bd.PACKAGE_ROTATION_JOURNAL_NAME).exists(), "journal not prepared")
+
+    def operation():
+        bd._recover_package_start(pkg, build)
+
+    def check():
+        for _ in range(2):
+            operation()
+            result = bd._validated_package(pkg, "replay", exclude_development_control=True)
+            require(result[1] == previous[1], "recovery changed the old package")
+            require(not cand.exists(), "recovery retained candidate")
+            require(not (ctrl / bd.PACKAGE_ROTATION_JOURNAL_NAME).exists(), "pending journal")
+            require(not (ctrl / bd.PACKAGE_ROTATION_CLEANUP_NAME).exists(), "pending cleanup")
+    return operation, check
+
+
 def probe(scratch, factory, point=None):
     with tempfile.TemporaryDirectory(dir=scratch) as run:
         action, check = factory(Path(run))
@@ -192,7 +249,7 @@ def probe(scratch, factory, point=None):
 def run_matrix(scratch):
     os.nice(19)
     report = {}
-    for factory in (close, publication, rotation, eviction, retention):
+    for factory in (close, publication, rotation, rotation_recovery, rotation_recovery_partial, eviction, retention):
         steps = probe(scratch, factory)
         require(steps, "no instrumented calls")
         errors = []

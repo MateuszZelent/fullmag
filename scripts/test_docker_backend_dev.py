@@ -3313,6 +3313,215 @@ class BackendPackageTests(unittest.TestCase):
                         if fault == "changed":
                             self.assertEqual((package / "bin/foreign").read_bytes(), b"keep")
 
+    def test_rotation_recovery_survives_interrupted_candidate_cleanup(self):
+        for boundary in ("payload", "marker", "candidate", "journal"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as directory:
+                package, build, control, candidate, old, ready = self._ready_rotation_fixture(
+                    Path(directory), ".backend-package-candidate-cleanup-replay"
+                )
+                with patch.object(backend, "_rename_package_child", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        backend._rotate_package(package, candidate, control, old[2], old[1], ready)
+
+                unlink = backend._rotation_cleanup_remove_file
+                remove_root = backend._rotation_cleanup_remove_root
+                journal_unlink = Path.unlink
+                journal = control / backend.PACKAGE_ROTATION_JOURNAL_NAME
+                hit = []
+
+                def stop_after_file(root, relative, document):
+                    result = unlink(root, relative, document)
+                    if ((boundary == "payload" and relative != backend.PACKAGE_CANDIDATE_MARKER)
+                            or (boundary == "marker" and relative == backend.PACKAGE_CANDIDATE_MARKER)):
+                        hit.append(relative)
+                        raise KeyboardInterrupt("cleanup interrupted")
+                    return result
+
+                def stop_after_root(root, document):
+                    result = remove_root(root, document)
+                    if boundary == "candidate":
+                        hit.append(root)
+                        raise KeyboardInterrupt("cleanup interrupted")
+                    return result
+
+                def stop_after_journal(path, *args, **kwargs):
+                    result = journal_unlink(path, *args, **kwargs)
+                    if boundary == "journal" and path == journal:
+                        hit.append(path)
+                        raise KeyboardInterrupt("cleanup interrupted")
+                    return result
+
+                with patch.object(backend, "_rotation_cleanup_remove_file", stop_after_file), \
+                     patch.object(backend, "_rotation_cleanup_remove_root", stop_after_root), \
+                     patch.object(Path, "unlink", stop_after_journal):
+                    with self.assertRaises(KeyboardInterrupt):
+                        backend._recover_package_start(package, build)
+                self.assertTrue(hit)
+                for _ in range(2):
+                    backend._recover_package_start(package, build)
+                self.assertFalse(candidate.exists() or journal.exists())
+                self.assertEqual((package / "backend-build-receipt.json").read_bytes(), old[1])
+                self.assertEqual((package / "bin/fullmag-bin").read_bytes(), b"package\n")
+
+    def test_rotation_cleanup_after_interrupted_partial_rollback(self):
+        for phase in ("old package backup", "candidate package"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                package, build, control, candidate, old, ready = self._ready_rotation_fixture(
+                    Path(directory), ".backend-package-candidate-cleanup-rollback"
+                )
+                rename = backend._rename_package_child
+
+                def interrupt_rename(source, target, name, label):
+                    rename(source, target, name, label)
+                    if label == phase:
+                        raise KeyboardInterrupt("rotation interrupted")
+
+                with patch.object(backend, "_rename_package_child", interrupt_rename):
+                    with self.assertRaises(KeyboardInterrupt):
+                        backend._rotate_package(package, candidate, control, old[2], old[1], ready)
+                remove = backend._rotation_cleanup_remove_file
+
+                def interrupt_cleanup(root, relative, document):
+                    remove(root, relative, document)
+                    raise KeyboardInterrupt("rollback cleanup interrupted")
+
+                with patch.object(backend, "_rotation_cleanup_remove_file", interrupt_cleanup):
+                    with self.assertRaises(KeyboardInterrupt):
+                        backend._recover_package_start(package, build)
+                for _ in range(2):
+                    backend._recover_package_start(package, build)
+                self.assertFalse(candidate.exists())
+                self.assertEqual((package / "backend-build-receipt.json").read_bytes(), old[1])
+
+    def test_first_package_cleanup_resumes_without_a_previous_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package, build, control, candidate, old, ready = self._ready_rotation_fixture(
+                Path(directory), ".backend-package-candidate-cleanup-first"
+            )
+            for name in old[2]:
+                backend._remove_owned_tree(package / name)
+            with patch.object(backend, "_rename_package_child", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    backend._rotate_package(package, candidate, control, {}, None, ready)
+            remove = backend._rotation_cleanup_remove_file
+
+            def interrupt(root, relative, document):
+                remove(root, relative, document)
+                raise KeyboardInterrupt("first package cleanup interrupted")
+
+            with patch.object(backend, "_rotation_cleanup_remove_file", interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    backend._recover_package_start(package, build)
+            for _ in range(2):
+                backend._recover_package_start(package, build)
+            self.assertFalse(candidate.exists())
+            self.assertEqual({entry.name for entry in package.iterdir()},
+                             {backend.PACKAGE_DEVELOPMENT_DIRNAME})
+
+    def test_rotation_cleanup_preserves_unknown_or_modified_entries(self):
+        for fault in ("unknown", "modified", "symlink", "replaced-root"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                package, build, control, candidate, old, ready = self._ready_rotation_fixture(
+                    Path(directory), ".backend-package-candidate-cleanup-guard"
+                )
+                with patch.object(backend, "_rename_package_child", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        backend._rotate_package(package, candidate, control, old[2], old[1], ready)
+                unlink = backend._rotation_cleanup_remove_file
+
+                def interrupt(root, relative, document):
+                    unlink(root, relative, document)
+                    raise KeyboardInterrupt("partial deletion")
+
+                with patch.object(backend, "_rotation_cleanup_remove_file", interrupt), self.assertRaises(KeyboardInterrupt):
+                    backend._recover_package_start(package, build)
+                if fault == "unknown":
+                    foreign = candidate / "foreign"
+                    foreign.write_bytes(b"keep")
+                elif fault == "modified":
+                    foreign = next(p for p in candidate.rglob("*") if p.is_file())
+                    foreign.write_bytes(b"keep")
+                elif fault == "symlink":
+                    foreign = candidate / "foreign"
+                    foreign.symlink_to(package / "bin/fullmag-bin")
+                else:
+                    candidate.rename(candidate.with_name(candidate.name + "-preserved"))
+                    candidate.mkdir()
+                    foreign = candidate / "foreign"
+                    foreign.write_bytes(b"keep")
+                before = sorted(str(p.relative_to(candidate)) for p in candidate.rglob("*"))
+                with self.assertRaises(backend.BackendBuildError):
+                    backend._recover_package_start(package, build)
+                self.assertEqual(sorted(str(p.relative_to(candidate)) for p in candidate.rglob("*")), before)
+                self.assertTrue(foreign.is_symlink() if fault == "symlink" else foreign.read_bytes() == b"keep")
+                self.assertEqual((package / "backend-build-receipt.json").read_bytes(), old[1])
+
+    def test_rotation_cleanup_does_not_authorize_file_added_before_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package, build, control, candidate, old, ready = self._ready_rotation_fixture(
+                Path(directory), ".backend-package-candidate-cleanup-race"
+            )
+            with patch.object(backend, "_rename_package_child", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    backend._rotate_package(package, candidate, control, old[2], old[1], ready)
+            inventory = backend._rotation_cleanup_inventory
+            foreign = candidate / "foreign"
+
+            def add_before_capture(root):
+                foreign.write_bytes(b"keep")
+                return inventory(root)
+
+            with patch.object(backend, "_rotation_cleanup_inventory", add_before_capture):
+                with self.assertRaises(backend.BackendBuildError):
+                    backend._recover_package_start(package, build)
+            self.assertEqual(foreign.read_bytes(), b"keep")
+            self.assertFalse((control / backend.PACKAGE_ROTATION_CLEANUP_NAME).exists())
+            self.assertEqual((package / "backend-build-receipt.json").read_bytes(), old[1])
+
+    def test_rotation_cleanup_preserves_file_added_to_empty_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backup = Path(directory) / "backup"
+            backup.mkdir()
+            inspect = backend._rotation_children
+
+            def add_after_inspection(root, name, **kwargs):
+                children = inspect(root, name, **kwargs)
+                (backup / "foreign").write_bytes(b"keep")
+                return children
+
+            with patch.object(backend, "_rotation_children", add_after_inspection):
+                with self.assertRaises(backend.BackendBuildError):
+                    backend._rotation_remove_empty_backup({"backup": str(backup)})
+            self.assertEqual((backup / "foreign").read_bytes(), b"keep")
+
+    def test_rotation_cleanup_recovers_after_prepared_journal_temporary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package, build, control, candidate, old, ready = self._ready_rotation_fixture(
+                Path(directory), ".backend-package-candidate-cleanup-pending"
+            )
+            replace = os.replace
+
+            def interrupt(source, target):
+                if Path(target).name == backend.PACKAGE_ROTATION_JOURNAL_NAME:
+                    raise KeyboardInterrupt("prepared journal not yet published")
+                return replace(source, target)
+
+            with patch.object(os, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+                backend._rotate_package(package, candidate, control, old[2], old[1], ready)
+            unlink = backend._rotation_cleanup_remove_file
+
+            def interrupt_cleanup(root, relative, document):
+                unlink(root, relative, document)
+                raise KeyboardInterrupt("cleanup interrupted")
+
+            with patch.object(backend, "_rotation_cleanup_remove_file", interrupt_cleanup), self.assertRaises(KeyboardInterrupt):
+                backend._recover_package_start(package, build)
+            for _ in range(2):
+                backend._recover_package_start(package, build)
+            self.assertFalse(candidate.exists())
+            self.assertFalse((control / backend.PACKAGE_ROTATION_CLEANUP_NAME).exists())
+            self.assertEqual((package / "backend-build-receipt.json").read_bytes(), old[1])
+
     def test_rotation_journal_recovers_crash_before_first_rename(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

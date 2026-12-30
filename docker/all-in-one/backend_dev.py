@@ -101,6 +101,8 @@ PACKAGE_CANDIDATE_MARKER = ".candidate-owner.json"
 PACKAGE_CANDIDATE_SCHEMA = "fullmag.direct-compose.package-candidate.v1"
 PACKAGE_CANDIDATE_NAME_RE = re.compile(r"^\.backend-package-candidate-[A-Za-z0-9._-]+$")
 PACKAGE_ROTATION_JOURNAL_NAME = "rotation.pending.json"
+PACKAGE_ROTATION_CLEANUP_NAME = "rotation.cleanup.json"
+PACKAGE_ROTATION_CLEANUP_SCHEMA = "fullmag.direct-compose.package-rotation-cleanup.v1"
 PACKAGE_ROTATION_JOURNAL_SCHEMA = "fullmag.direct-compose.package-rotation-journal.v1"
 MAX_PACKAGE_ROTATION_CHILDREN = 256
 MAX_PACKAGE_CANDIDATES = 4
@@ -550,6 +552,7 @@ def _ensure_package_development_root(output: Path, *, pending: Path | None = Non
         PACKAGE_RETIREMENT_TOMBSTONES_DIRNAME,
         PACKAGE_CACHE_CONTROL_DIRNAME,
         PACKAGE_ROTATION_JOURNAL_NAME,
+        PACKAGE_ROTATION_CLEANUP_NAME,
     }
     try:
         entries = tuple(control.iterdir())
@@ -2910,8 +2913,8 @@ def _rotate_package(
     old_identity = _rotation_identity_map(output, old_names, "current backend package")
     new_identity = _rotation_identity_map(candidate, ordered_new_names, "candidate backend package")
     journal = control_root / PACKAGE_ROTATION_JOURNAL_NAME
-    if journal.exists() or journal.is_symlink():
-        _fail("backend package has a pending rotation journal")
+    if journal.exists() or journal.is_symlink() or (control_root / PACKAGE_ROTATION_CLEANUP_NAME).exists():
+        _fail("backend package has a pending rotation journal or cleanup")
     backup: Path | None = None
     if old_names:
         suffix = candidate.name.removeprefix(".backend-package-candidate-")
@@ -3181,14 +3184,24 @@ def _rotation_remove_empty_backup(rotation: Mapping[str, Any]) -> None:
     if children is None:
         return
     if children == {"rotation.json"}:
+        metadata_path = backup / "rotation.json"
+        before = metadata_path.lstat()
         observed, _ = _read_json(
-            backup / "rotation.json", "pending backend package rotation metadata", 1024 * 1024
+            metadata_path, "pending backend package rotation metadata", 1024 * 1024
         )
         if observed != _rotation_metadata_document(rotation):
             _fail("pending backend package rotation metadata differs before cleanup")
+        if _file_signature(metadata_path.lstat()) != _file_signature(before):
+            _fail("pending backend package rotation metadata changed before cleanup")
+        metadata_path.unlink()
     elif children:
         _fail("pending backend package backup is not empty")
-    _remove_owned_tree(backup)
+    try:
+        # Never recursively remove a backup after checking its inventory.
+        # An entry added since that check makes rmdir fail and is preserved.
+        backup.rmdir()
+    except OSError as error:
+        _fail(f"pending backend package backup cannot be removed: {error}")
     _fsync_directory(backup.parent, "backend package backup directory")
 
 
@@ -3312,6 +3325,314 @@ def _rotation_validate_partitions(
     return moved_old, moved_new, output_children, candidate_children, backup_children
 
 
+def _cleanup_identity(metadata: os.stat_result) -> list[int]:
+    """Directory identity stays stable as its children are removed."""
+    return [int(metadata.st_dev), int(metadata.st_ino), int(metadata.st_mode),
+            int(metadata.st_uid), int(metadata.st_gid)]
+
+
+def _rotation_cleanup_inventory(candidate: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Capture a bounded, content-verified deletion inventory without following links."""
+    files, directories = _stage_tree_inventory(candidate)
+    if len(files) + len(directories) > MAX_FAILED_CANDIDATE_ENTRIES:
+        _fail("rotation cleanup inventory is unbounded")
+    file_records: dict[str, Any] = {}
+    directory_records: dict[str, Any] = {}
+    for relative in sorted(directories):
+        directory_records[relative] = _cleanup_identity((candidate / relative).lstat())
+    for relative in sorted(files):
+        path = candidate / relative
+        digest, metadata = _sha256_file(path, "rotation cleanup file", MAX_SOURCE_BYTES,
+                                         package_artifact=True)
+        if _cleanup_identity(path.lstat()) != _cleanup_identity(metadata):
+            _fail("rotation cleanup file changed while hashing")
+        file_records[relative] = [_cleanup_identity(metadata), int(metadata.st_size), digest]
+    return file_records, directory_records
+
+
+def _read_rotation_cleanup(control: Path, output: Path) -> dict[str, Any] | None:
+    path = control / PACKAGE_ROTATION_CLEANUP_NAME
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    raw, metadata = _read_regular(path, "rotation cleanup record", 64 * 1024 * 1024)
+    if (metadata.st_nlink != 1 or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600):
+        _fail("rotation cleanup record has unsafe ownership or mode")
+    document, canonical_raw = _read_json(path, "rotation cleanup record", 64 * 1024 * 1024)
+    if raw != canonical_raw or raw != _canonical(document):
+        _fail("rotation cleanup record is not canonical")
+    if set(document) != {"schema", "output", "candidate", "root_identity",
+                         "rotation_sha256", "files", "directories"}:
+        _fail("rotation cleanup record has unexpected fields")
+    candidate = _absolute(Path(str(document["candidate"])), "rotation cleanup candidate")
+    if (document["schema"] != PACKAGE_ROTATION_CLEANUP_SCHEMA
+            or document["output"] != str(output)
+            or candidate.parent != control / PACKAGE_CANDIDATES_DIRNAME
+            or not PACKAGE_CANDIDATE_NAME_RE.fullmatch(candidate.name)
+            or not isinstance(document["rotation_sha256"], str)
+            or not SHA256_RE.fullmatch(document["rotation_sha256"])):
+        _fail("rotation cleanup record has an invalid binding")
+
+    def identity(value: object, directory: bool) -> bool:
+        return (isinstance(value, list) and len(value) == 5
+                and all(type(item) is int and item >= 0 for item in value)
+                and (stat.S_ISDIR(value[2]) if directory else stat.S_ISREG(value[2])))
+
+    if not identity(document["root_identity"], True):
+        _fail("rotation cleanup root identity is invalid")
+    files, directories = document["files"], document["directories"]
+    if (not isinstance(files, dict) or not isinstance(directories, dict)
+            or set(files).intersection(directories)
+            or len(files) + len(directories) > MAX_FAILED_CANDIDATE_ENTRIES):
+        _fail("rotation cleanup inventory is invalid")
+    for relative in set(files) | set(directories):
+        parts = PurePosixPath(relative).parts
+        if (not parts or relative != PurePosixPath(*parts).as_posix()
+                or PurePosixPath(relative).is_absolute() or ".." in parts
+                or "\\" in relative or relative == "."):
+            _fail("rotation cleanup inventory has an unsafe path")
+        if relative in directories:
+            if not identity(directories[relative], True):
+                _fail("rotation cleanup directory identity is invalid")
+        else:
+            record = files[relative]
+            if (not isinstance(record, list) or len(record) != 3
+                    or not identity(record[0], False) or type(record[1]) is not int
+                    or record[1] < 0 or not isinstance(record[2], str)
+                    or not SHA256_RE.fullmatch(record[2])):
+                _fail("rotation cleanup file record is invalid")
+        for index in range(1, len(parts)):
+            if PurePosixPath(*parts[:index]).as_posix() not in directories:
+                _fail("rotation cleanup inventory has a missing parent")
+    return document
+
+
+def _rotation_cleanup_binding(rotation: Mapping[str, Any]) -> str:
+    return _sha256_bytes(_canonical(_rotation_journal_document(rotation, "prepared")))
+
+
+def _begin_rotation_cleanup(
+    rotation: dict[str, Any], control: Path, pending: Path | None
+) -> None:
+    """Persist proof before removing any part of a fully verified candidate."""
+    if pending is not None:
+        # A prepared journal temporary was already validated by recovery.
+        # Publish it first so every subsequent cleanup has a stable journal.
+        journal = control / PACKAGE_ROTATION_JOURNAL_NAME
+        if journal.exists() or journal.is_symlink():
+            _fail("rotation cleanup journal already exists")
+        os.replace(pending, journal)
+        _fsync_directory(control, "backend package development control directory")
+        rotation["journal"] = str(journal)
+    candidate = Path(str(rotation["candidate"]))
+    files, directories = _rotation_cleanup_inventory(candidate)
+    # Bind the captured inventory to the journal and the validated package
+    # receipt. A file added between validation and capture must never become
+    # authorized merely because it was present during the scan.
+    receipt, receipt_bytes = _read_json(candidate / "backend-build-receipt.json",
+                                       "rotation cleanup candidate receipt", 8 * 1024 * 1024)
+    if (_sha256_bytes(receipt_bytes) != rotation["new_receipt_sha256"]
+            or files.get("backend-build-receipt.json", [None, None, None])[2]
+            != rotation["new_receipt_sha256"]):
+        _fail("rotation cleanup candidate receipt changed")
+    records = receipt.get("artifacts")
+    if not isinstance(records, list):
+        _fail("rotation cleanup candidate has no artifact inventory")
+    allowed = set(PACKAGE_CANDIDATE_OPTIONAL_FILES) | {"backend-build-receipt.json"}
+    for record in records:
+        if not isinstance(record, dict) or not isinstance(record.get("path"), str):
+            _fail("rotation cleanup candidate artifact is invalid")
+        relative = record["path"]
+        allowed.add(relative)
+        observed = files.get(relative)
+        if observed is None or observed[1:] != [record.get("size"), record.get("sha256")]:
+            _fail("rotation cleanup candidate artifact changed")
+    for name in rotation["new_children"]:
+        identity = directories.get(name)
+        if identity is None and name in files:
+            identity = files[name][0]
+        if (identity is None or [identity[0], identity[1], stat.S_IFMT(identity[2])]
+                != rotation["new_identity"].get(name)):
+            _fail("rotation cleanup candidate child identity changed")
+    allowed_dirs = {parent.as_posix() for name in allowed
+                    for parent in PurePosixPath(name).parents if parent != PurePosixPath(".")}
+    marker, marker_bytes = _read_json(candidate / PACKAGE_CANDIDATE_MARKER,
+                                      "rotation cleanup candidate marker", 16 * 1024)
+    if (files.get(PACKAGE_CANDIDATE_MARKER, [None, None, None])[2] != _sha256_bytes(marker_bytes)
+            or marker.get("artifact_inventory_sha256") != _sha256_bytes(_canonical(records))):
+        _fail("rotation cleanup candidate marker changed")
+    if set(files) - allowed or set(directories) - allowed_dirs:
+        _fail("rotation cleanup candidate contains unknown entries")
+    document = {
+        "schema": PACKAGE_ROTATION_CLEANUP_SCHEMA,
+        "output": str(rotation["output"]), "candidate": str(candidate),
+        "root_identity": _cleanup_identity(candidate.lstat()),
+        "rotation_sha256": _rotation_cleanup_binding(rotation),
+        "files": files, "directories": directories,
+    }
+    raw = _canonical(document)
+    if len(raw) > 64 * 1024 * 1024:
+        _fail("rotation cleanup record is too large")
+    # Publish an anonymous, synced inode. A crash cannot expose a partial plan.
+    from backend_shared_store import publish_record
+    descriptor = os.open(control, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        publish_record(descriptor, PACKAGE_ROTATION_CLEANUP_NAME, raw)
+    except OSError as error:
+        _fail(f"cannot publish rotation cleanup record: {error}")
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _rotation_cleanup_directory(candidate: Path, relative: str, document: Mapping[str, Any]):
+    """Open each recorded directory without following substituted links."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(candidate, flags)
+    try:
+        if _cleanup_identity(os.fstat(descriptor)) != document["root_identity"]:
+            _fail("rotation cleanup candidate identity changed")
+        current = PurePosixPath()
+        for part in PurePosixPath(relative).parts:
+            current /= part
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+            if _cleanup_identity(os.fstat(descriptor)) != document["directories"].get(current.as_posix()):
+                _fail("rotation cleanup directory identity changed")
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _rotation_cleanup_remove_file(candidate: Path, relative: str, document: Mapping[str, Any]) -> None:
+    path = PurePosixPath(relative)
+    parent = path.parent.as_posix()
+    with _rotation_cleanup_directory(candidate, parent, document) as directory:
+        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            before = os.fstat(descriptor)
+            identity, size, expected = document["files"][relative]
+            if _cleanup_identity(before) != identity or before.st_size != size:
+                _fail("rotation cleanup file identity changed")
+            digest = hashlib.sha256()
+            while True:
+                block = os.read(descriptor, 1024 * 1024)
+                if not block:
+                    break
+                digest.update(block)
+            after = os.fstat(descriptor)
+            named = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            if (_cleanup_identity(after) != identity or _cleanup_identity(named) != identity
+                    or _package_file_signature(before) != _package_file_signature(after)
+                    or _package_file_signature(after) != _package_file_signature(named)
+                    or digest.hexdigest() != expected):
+                _fail("rotation cleanup file changed before unlink")
+            os.unlink(path.name, dir_fd=directory)
+        finally:
+            os.close(descriptor)
+
+
+def _rotation_cleanup_remove_directory(candidate: Path, relative: str, document: Mapping[str, Any]) -> None:
+    path = PurePosixPath(relative)
+    with _rotation_cleanup_directory(candidate, relative, document) as directory:
+        os.fsync(directory)
+    with _rotation_cleanup_directory(candidate, path.parent.as_posix(), document) as parent:
+        named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if _cleanup_identity(named) != document["directories"][relative]:
+            _fail("rotation cleanup directory changed before removal")
+        os.rmdir(path.name, dir_fd=parent)
+
+
+def _rotation_cleanup_remove_root(candidate: Path, document: Mapping[str, Any]) -> None:
+    with _rotation_cleanup_directory(candidate, ".", document) as directory:
+        os.fsync(directory)
+    _assert_no_links(candidate.parent, "rotation cleanup candidate namespace")
+    parent = os.open(candidate.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        named = os.stat(candidate.name, dir_fd=parent, follow_symlinks=False)
+        if _cleanup_identity(named) != document["root_identity"]:
+            _fail("rotation cleanup candidate changed before removal")
+        os.rmdir(candidate.name, dir_fd=parent)
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def _remove_rotation_cleanup_record(
+    document: Mapping[str, Any], output: Path, control: Path
+) -> None:
+    if _read_rotation_cleanup(control, output) != document:
+        _fail("rotation cleanup record changed before removal")
+    (control / PACKAGE_ROTATION_CLEANUP_NAME).unlink()
+    _fsync_directory(control, "rotation cleanup control directory")
+
+
+def _resume_rotation_cleanup(
+    document: Mapping[str, Any], rotation: Mapping[str, Any] | None,
+    output: Path, control: Path,
+) -> None:
+    """Remove only unchanged entries from the durable plan, then clear the journal."""
+    candidate = Path(str(document["candidate"]))
+    if rotation is None:
+        # The journal is cleared before the plan. Only an absent candidate
+        # permits removing this final control record after an interrupted close.
+        if candidate.exists() or candidate.is_symlink():
+            _fail("rotation cleanup has no journal for a remaining candidate")
+        _remove_rotation_cleanup_record(document, output, control)
+        return
+    if (document["candidate"] != rotation["candidate"]
+            or document["rotation_sha256"] != _rotation_cleanup_binding(rotation)):
+        _fail("rotation cleanup record does not match the journal")
+
+    old_names = set(rotation["old_children"])
+    if old_names:
+        _rotation_validate_full(output, "rotation cleanup current package", rotation,
+                                str(rotation["old_receipt_sha256"]), old_names,
+                                rotation["old_identity"], output=True)
+    elif _rotation_children(output, "rotation cleanup output", output=True):
+        _fail("rotation cleanup found unexpected current package children")
+    backup = rotation.get("backup")
+    if backup is not None:
+        children = _rotation_children(Path(str(backup)), "rotation cleanup backup")
+        if children is not None and children - {"rotation.json"}:
+            _fail("rotation cleanup backup still contains package payload")
+        if children:
+            observed, _ = _read_json(Path(str(backup)) / "rotation.json",
+                                     "rotation cleanup backup metadata", 1024 * 1024)
+            if observed != _rotation_metadata_document(rotation):
+                _fail("rotation cleanup backup metadata differs")
+
+    if candidate.exists() or candidate.is_symlink():
+        _assert_no_links(candidate, "rotation cleanup candidate")
+        if _cleanup_identity(candidate.lstat()) != document["root_identity"]:
+            _fail("rotation cleanup candidate identity changed")
+        files, directories = _rotation_cleanup_inventory(candidate)
+        expected_files, expected_dirs = document["files"], document["directories"]
+        if (any(expected_files.get(name) != record for name, record in files.items())
+                or any(expected_dirs.get(name) != record for name, record in directories.items())):
+            _fail("rotation cleanup candidate contains changed or unknown entries")
+        # All surviving entries were checked before the first removal. Keep
+        # the marker last for diagnostics; the durable plan is the authority.
+        for relative in sorted(files, key=lambda name: (name == PACKAGE_CANDIDATE_MARKER,
+                                                         -name.count("/"), name)):
+            _rotation_cleanup_remove_file(candidate, relative, document)
+        for relative in sorted(directories, key=lambda name: (name.count("/"), name), reverse=True):
+            _rotation_cleanup_remove_directory(candidate, relative, document)
+        _rotation_cleanup_remove_root(candidate, document)
+
+    # Also sync these namespaces when a previous process stopped just
+    # after rmdir and before its directory sync.
+    _fsync_directory(candidate.parent, "rotation cleanup candidate namespace")
+    _rotation_remove_empty_backup(rotation)
+    if backup is not None:
+        _fsync_directory(Path(str(backup)).parent, "rotation cleanup backup namespace")
+    _clear_rotation_journal(rotation)
+    _remove_rotation_cleanup_record(document, output, control)
+
+
 def _recover_package_start(output: Path, build_root: Path) -> Path:
     """Run only under the runtime build lock. Maintenance must still refuse temporaries."""
     control = output / PACKAGE_DEVELOPMENT_DIRNAME
@@ -3351,6 +3672,12 @@ def _recover_pending_package_rotation(
                 or temporary_owner.st_uid != os.geteuid() or temporary_owner.st_nlink != 1
                 or stat.S_IMODE(temporary_owner.st_mode) & ~0o660):
             _fail("pending journal temporary differs from the rotation or owner")
+    cleanup = _read_rotation_cleanup(control_root, output)
+    if cleanup is not None:
+        if pending is not None:
+            _fail("rotation cleanup cannot coexist with an unpublished journal temporary")
+        _resume_rotation_cleanup(cleanup, rotation, output, control_root)
+        return
     if rotation is None:
         return
     candidate = Path(str(rotation["candidate"]))
@@ -3448,10 +3775,11 @@ def _recover_pending_package_rotation(
             rotation["new_identity"],
             candidate=True,
         )
-        _remove_owned_tree(candidate)
-        _fsync_directory(candidate.parent, "backend package candidate directory")
-        _rotation_remove_empty_backup(rotation)
-        finish_journal()
+        _begin_rotation_cleanup(rotation, control_root, pending)
+        cleanup = _read_rotation_cleanup(control_root, output)
+        if cleanup is None:
+            _fail("rotation cleanup record disappeared")
+        _resume_rotation_cleanup(cleanup, rotation, output, control_root)
         return
 
     # Every other partition is a crash during old->backup or candidate->output.
@@ -3489,10 +3817,11 @@ def _recover_pending_package_rotation(
         rotation["new_identity"],
         candidate=True,
     )
-    _remove_owned_tree(candidate)
-    _fsync_directory(candidate.parent, "backend package candidate directory")
-    _rotation_remove_empty_backup(rotation)
-    _clear_rotation_journal(rotation)
+    _begin_rotation_cleanup(rotation, control_root, pending)
+    cleanup = _read_rotation_cleanup(control_root, output)
+    if cleanup is None:
+        _fail("rotation cleanup record disappeared")
+    _resume_rotation_cleanup(cleanup, rotation, output, control_root)
 
 
 def _retention_receipt_identity(
@@ -7400,8 +7729,9 @@ def _maintain_packages(args) -> int:
     output, build_root = PACKAGE_ROOT, BUILD_ROOT
     with _runtime_build_lock(build_root):
         control = _ensure_package_development_root(output)
-        if (control / PACKAGE_ROTATION_JOURNAL_NAME).exists():
-            _fail("package rotation is pending; retention refused")
+        if ((control / PACKAGE_ROTATION_JOURNAL_NAME).exists()
+                or (control / PACKAGE_ROTATION_CLEANUP_NAME).exists()):
+            _fail("package rotation or cleanup is pending; retention refused")
         receipt, raw, _ = _validated_package(output, "current backend package", exclude_development_control=True)
         current = _sha256_bytes(raw)
         retry_shared = args.retry_current == current

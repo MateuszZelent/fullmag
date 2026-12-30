@@ -60,6 +60,21 @@ Zasady i kolejność wdrażania opisują propozycje
 [ADR 0096](../adr/0096-dev-storage-admission-and-retirement.md) i
 [ADR 0097](../adr/0097-dev-package-origin-and-reuse.md).
 
+## T08 · Przerwanie odzyskiwania rotacji pakietu
+
+Po odtworzeniu starego pakietu recovery zapisuje trwały plan sprzątania
+zweryfikowanego kandydata. Plan wiąże dziennik rotacji, tożsamości katalogów
+i plików oraz skróty zawartości. Kolejny start może dokończyć częściowe
+usuwanie, jeśli wszystkie pozostałe wpisy nadal odpowiadają planowi.
+Nieznane lub zmienione wpisy blokują operację i pozostają na miejscu.
+
+Lekkie testy odtwarzają przerwania po usunięciu pliku, markera, katalogu
+i dziennika oraz po częściowej rotacji. Macierz T08 obejmuje też przerwania
+samego recovery na granicach operacji plikowych. Dowody dotyczą syntetycznych
+pakietów i nie kwalifikują pełnego zamknięcia ani środowiska Podmana.
+Niepełny zapis tymczasowego dziennika sprzed jego publikacji nadal wymaga
+interwencji operatora. Recovery zachowuje taki plik.
+
 ## Pomiar Podmana
 
 Badany wolumen to `fullmag-shared-packages-v1-042190e38e896216f9ae7148`.
