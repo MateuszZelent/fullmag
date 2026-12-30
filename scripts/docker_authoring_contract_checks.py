@@ -45,7 +45,7 @@ sys.exit(result)
 
 
 def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False,
-                   woodpile: bool = False) -> dict[str, str]:
+                   woodpile: bool = False, prescribed_mel: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
                                          'scripts/docker_diagnostic_source_checks.py',
@@ -56,6 +56,12 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
                      if path.is_file() and path.suffix in ('.rs', '.toml'))
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
+    if prescribed_mel:
+        paths.extend(selected / name for name in (
+            'scripts/check_fdm_cuda_prescribed_mel.py',
+            'examples/validation/test_task07_fdm_cpu_reference.py',
+            'examples/validation/test_task08_fdm_gpu_cuda.py',
+        ))
     if woodpile:
         paths.append(selected / 'packages/fullmag-py/src/fullmag/runtime/dsl_schema.v1.json')
         paths.append(selected / 'examples/fem_woodpile_mesh_qa.py')
@@ -112,6 +118,18 @@ def _fdm_cuda_build(backend: str, selected: Path, *, include_fem: bool = False) 
             **{f'{lib}_library_sha256': actual[f'lib/libfullmag_{lib}.so'] for lib in libraries},
             **({'python_core_sha256': actual['_fullmag_core.so']} if include_fem else {}),
             'package_receipt_sha256': receipt_sha}
+
+
+def _published_cli_binding(backend):
+    receipt, provenance, _, _ = codegen._backend_documents(backend)
+    artifacts = [item for item in receipt.get('artifacts', []) if item.get('path') == 'bin/fullmag-bin']
+    if (len(artifacts) != 1 or not re.fullmatch(r'[0-9a-f]{64}', artifacts[0].get('sha256', ''))
+            or provenance.get('binary_hashes', {}).get('fullmag-bin') != artifacts[0]['sha256']):
+        raise BuildControlError('Prescribed MEL CLI is not bound to the published package')
+    actual = docker_capture('exec', backend, 'sha256sum', '--', '/opt/fullmag/package/bin/fullmag-bin')
+    if actual.stdout.decode().split() != [artifacts[0]['sha256'], '/opt/fullmag/package/bin/fullmag-bin']:
+        raise BuildControlError('Prescribed MEL CLI differs from the published package')
+    return artifacts[0]['sha256']
 
 
 def _static_probe_tests():
@@ -777,6 +795,12 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              '-p', 'test_fdm_ui_roundtrip.py', '-k',
              'scene_ui_round_trip_keeps_exchange_only_time_dependent_stt', '-v'),
         ),
+        "fdm-cuda-prescribed-mel": (
+            ('/usr/bin/env', 'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
+             'PYTHONDONTWRITEBYTECODE=1', 'FULLMAG_BIN=/opt/fullmag/package/bin/fullmag-bin',
+             'FULLMAG_ARTIFACT_FIELD_STORAGE=json', 'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib',
+             '/usr/local/bin/python3', '-B', '/opt/fullmag/source/scripts/check_fdm_cuda_prescribed_mel.py'),
+        ),
         "fdm-cuda-single-layer": (
             ('nvidia-smi', '--query-gpu=index,name,uuid,compute_cap', '--format=csv,noheader'),
             ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
@@ -933,7 +957,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
            for destination in ('/build', '/opt/fullmag/control')):
         raise BuildControlError('Authoring checks require the selected private build/control volume')
     probes = scope == 'static-field-probes'
-    source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS)
+    source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS,
+                          prescribed_mel=scope == 'fdm-cuda-prescribed-mel')
     before = _source_hashes(selected, **source_options)
     inputs = {'scope': scope, 'container_id': backend,
               'image_id': document['Image'], 'source_hashes': before,
@@ -942,9 +967,11 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
     requires_fem = (probes or scope in ('magnetoelastic-native-contracts', 'woodpile-relaxation-contracts')
                     or scope == 'woodpile-quadratic-geometry-rust'
                     or scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3)
-    native_checks = requires_fem or scope == 'fdm-cuda-single-layer'
+    native_checks = requires_fem or scope in ('fdm-cuda-single-layer', 'fdm-cuda-prescribed-mel')
     if native_checks:
         inputs['fdm_cuda_package'] = _fdm_cuda_build(backend, selected, include_fem=requires_fem)
+    if scope == 'fdm-cuda-prescribed-mel':
+        inputs['cli_sha256'] = _published_cli_binding(backend)
     if scope == 'woodpile-relaxation-contracts':
         receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
         package = inputs['fdm_cuda_package']
@@ -957,6 +984,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
     with control.operation('verification', inputs) as operation:
         root = operation['root']
         qualification = {
+            'fdm-cuda-prescribed-mel': 'FDM CUDA prescribed-strain field and energy snapshots',
             'fdm-cuda-single-layer': 'single-layer FDM CUDA device regressions',
             'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
@@ -986,6 +1014,13 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     operation['receipt']['error'] = 'Backend build lock busy before command, retry after package maintenance'
                     operation['receipt']['blocked_command_index'] = len(outputs) - 1
                 break
+            if scope == 'fdm-cuda-prescribed-mel':
+                from check_fdm_cuda_prescribed_mel import validate_report
+                try:
+                    operation['receipt']['prescribed_mel_report'] = validate_report(result.stdout)
+                except (ValueError, TypeError) as error:
+                    harness_error = str(error)
+                    break
             output = result.stdout.decode('utf-8', 'replace')
             if ('/root/.cargo/bin/cargo' in command
                     and ('test result: ok.' not in output or 'running 0 tests' in output)):
@@ -1063,6 +1098,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Backend identity changed during authoring tests')
         if diagnostic is not None and admit_diagnostic_source_checks(backend, after, control.volume) != diagnostic:
             raise BuildControlError('Diagnostic source-check authority changed during tests')
+        if scope == 'fdm-cuda-prescribed-mel' and _published_cli_binding(backend) != inputs['cli_sha256']:
+            raise BuildControlError('Prescribed MEL CLI changed during verification')
         if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem) != inputs['fdm_cuda_package']:
             raise BuildControlError('Native solver package changed during the device regressions')
         if _source_hashes(selected, **source_options) != before:
@@ -1074,6 +1111,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             print(harness_error)
             exit_code = 1
             operation['receipt']['error'] = harness_error
+        if scope == 'fdm-cuda-prescribed-mel' and exit_code == 0:
+            operation['receipt']['runtime_qualification'] = qualification
         if scope == 'fdm-cuda-single-layer' and exit_code == 0:
             operation['receipt']['runtime_qualification'] = 'single-layer FDM CUDA field, energy and preview residency'
         if (scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3) and exit_code == 0:
