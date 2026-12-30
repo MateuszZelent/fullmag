@@ -258,6 +258,122 @@ def _gc_stamp(root, *, deadline=None):
     return stamp
 
 
+_DETACH = "gc-detach-v1.json"
+_DETACH_SCHEMA = "fullmag.shared-detach.v1"
+_INTENT_LIMIT = 8 * 1024**2
+
+
+def _intent_path(root):
+    return _index(root).parent / _DETACH
+
+
+def _detach_plan(item, retired, stamp):
+    """Reuse the already verified manifest. Never hash a multi-GB ELF under EX."""
+    path = item.path
+    digests = {record["path"]: record["sha256"]
+               for record in item.verified_manifest["receipt"]["artifacts"]}
+    digests["manifest.json"] = item.manifest_digest
+    entries = {}
+    for target, info in stamp.items():
+        if path not in target.parents:
+            continue
+        name = target.relative_to(path).as_posix()
+        directory = stat.S_ISDIR(info[2])
+        record = {"identity": list(info[:5]), "type": "directory" if directory else "file"}
+        if not directory:
+            if name not in digests:
+                raise StoreError("unverified entry in GC detach inventory")
+            record.update(size=info[6], mtime_ns=info[7], sha256=digests.pop(name),
+                          ctime_ns=info[8] if info[2] & 0o222 and info[5] == 1 else None)
+        entries[name] = record
+    if digests:
+        raise StoreError("incomplete GC detach inventory")
+    intent = dict(schema=_DETACH_SCHEMA, directory_identity=list(stamp[path][:5]),
+                  staging_identity=list(stamp[retired.parent][:5]), retired=retired.name, entries=entries)
+    data = canonical(dict(intent=intent, sha256=hashlib.sha256(canonical(intent)).hexdigest()))
+    if len(data) > _INTENT_LIMIT:
+        raise StoreError("GC detach inventory exceeds the journal capacity")
+    return intent, data
+
+
+def _publish_detach(root, data):
+    path = _intent_path(root)
+    mkdir(path.parent)
+    if path.exists() or path.is_symlink():
+        raise StoreError("unfinished shared GC detach")
+    temporary = path.with_suffix(".pending")
+    with temporary.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    fsync_dir(path.parent)
+
+
+def _read_detach(root):
+    path = _intent_path(root)
+    info = safe_path(path)
+    if info.st_nlink != 1 or info.st_size > _INTENT_LIMIT or info.st_uid != os.geteuid():
+        raise StoreError("unsafe shared GC detach journal")
+    doc = json.loads(path.read_bytes())
+    intent = doc.get("intent") if isinstance(doc, dict) else None
+    if (not isinstance(intent, dict) or intent.get("schema") != _DETACH_SCHEMA
+            or doc.get("sha256") != hashlib.sha256(canonical(intent)).hexdigest()
+            or not isinstance(intent.get("entries"), dict)
+            or not re.fullmatch("evicted-[0-9a-f]{64}-[0-9a-f]{32}", str(intent.get("retired")))):
+        raise StoreError("untrusted shared GC detach journal")
+    return intent
+
+
+def _purge_gc(root, intent, *, verify_only=False):
+    # Reuse the same descriptor, mount and inode guards as group retirement.
+    import backend_group_retirement as retirement
+    folder = root / "staging"
+    name = intent["retired"]
+    with retirement._directory(folder) as parent:
+        if retirement._identity(os.fstat(parent)) != intent["staging_identity"]:
+            raise StoreError("GC staging directory changed")
+        mount = retirement._mount(parent)
+        if name in os.listdir(parent):
+            with retirement._entry(parent, name, mount, directory=True) as child:
+                if retirement._identity(os.fstat(child)) != intent["directory_identity"]:
+                    raise StoreError("replaced GC detach directory")
+                if verify_only:
+                    entries, _ = retirement._inventory(child, mount)
+                    if any(intent["entries"].get(k) != entry for k, entry in entries.items()):
+                        raise StoreError("GC staging changed after interruption")
+                    return
+                retirement._remove(child, "", intent["entries"], mount)
+                if not os.path.samestat(os.fstat(child), os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                    raise StoreError("GC detach directory changed before removal")
+                os.rmdir(name, dir_fd=parent)
+        if not verify_only:
+            os.fsync(parent)
+    if not verify_only:
+        path = _intent_path(root)
+        if _read_detach(root) != intent:
+            raise StoreError("changed GC detach journal")
+        path.unlink()
+        fsync_dir(path.parent)
+
+
+def _resume_gc(root, lock, preview):
+    path = _intent_path(root)
+    if path.with_suffix(".pending").exists():
+        raise StoreError("unconfirmed GC journal write retained")
+    if not path.exists() and not path.is_symlink():
+        return
+    if preview:
+        raise StoreBusy("unfinished GC detach requires managed replay")
+    with locked(lock, exclusive=False, timeout=0):
+        intent = _read_detach(root)
+        _purge_gc(root, intent, verify_only=True)
+    with locked(lock, timeout=0):
+        if _read_detach(root) != intent:
+            raise StoreBusy("GC detach changed during recheck")
+        _purge_gc(root, intent)
+
+
 class Store:
     def __init__(self, root=ROOT, *, existing_only=False):
         self.root = Path(root)
@@ -298,9 +414,12 @@ class Store:
             raise StoreError("cache limits must be nonnegative")
         lock = self.root / ".gc.lock"
         index = _index(self.root)
+        _resume_gc(self.root, lock, preview)
         # A preview must acquire the final fence too. Defer immediately
         # on an active reader, before walking or hashing any package.
         with locked(lock, timeout=0, existing_only=preview):
+            if any((self.root / "staging").iterdir()):
+                raise StoreError("unclaimed staging data retained for recovery")
             if bounded and not preview:
                 for path in (index.parent, index):
                     mkdir(path)
@@ -365,6 +484,13 @@ class Store:
                 evictions.append((item.path, retired))
                 total -= size
 
+            detached = [(item.path, self.root / "staging" / ("evicted-" + item.key + "-" + uuid.uuid4().hex))
+                        for item in releases]
+            verified = {item.path: item for item in releases}
+            verified.update({row[3].path: row[3] for row in entries})
+            plans = {path: _detach_plan(verified[path], retired, before)
+                     for path, retired in detached + evictions if retired.parent != index and not preview}
+
         # A publisher may have appeared while SHA-256 verification was in
         # progress. Defer the whole batch before the first rename on any change.
         with locked(lock, timeout=0, existing_only=preview):
@@ -387,9 +513,9 @@ class Store:
             # A ready candidate may be a hardlink to the cache payload.
             # Legacy publishers compare ctime during recovery, so keep EX
             # through the final unlink, not just the namespace detach.
-            detached = [(item.path, self.root / "staging" / ("evicted-" + item.key + "-" + uuid.uuid4().hex))
-                        for item in releases]
             for path, retired in detached + evictions:
+                if retired.parent != index:
+                    _publish_detach(self.root, plans[path][1])
                 os.rename(path, retired)
                 fsync_dir(path.parent)
                 fsync_dir(retired.parent)
@@ -398,8 +524,7 @@ class Store:
                     raise StoreError("retired package identity changed; retained")
                 if retired.parent == index:
                     continue
-                shutil.rmtree(retired)
-                fsync_dir(retired.parent)
+                _purge_gc(self.root, plans[path][0])
             retained = sorted(path.name for path in (self.root / "staging").iterdir())
         return {"schema": SCHEMA, "evicted": [path.name for path, _ in evictions],
                 "cache_logical_bytes": total, "staging_retained": retained,
@@ -437,7 +562,8 @@ class Entry:
         metadata = safe_path(manifest_path)
         if metadata.st_size > 8 * 1024**2 or metadata.st_nlink != 1:
             raise StoreError("invalid shared package manifest")
-        value = json.loads(manifest_path.read_bytes())
+        raw = manifest_path.read_bytes()
+        value = json.loads(raw)
         if (value.get("schema") != SCHEMA or value.get("key") != self.key
                 or key_for(value.get("inputs")) != self.key
                 or (self.identity is not None and value["inputs"] != self.identity)):
@@ -476,6 +602,9 @@ class Entry:
                 actual.add(item.relative_to(self.path).as_posix())
         if actual != expected or actual_dirs != expected_dirs:
             raise StoreError("shared package has an unrecorded inventory")
+        if verify:
+            self.verified_manifest = value
+            self.manifest_digest = hashlib.sha256(raw).hexdigest()
         return value
 
     def restore(self, candidate, manifest):

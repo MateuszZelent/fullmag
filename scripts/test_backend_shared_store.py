@@ -307,7 +307,7 @@ class SharedStoreTests(unittest.TestCase):
                 entry.publish(root / "group", payload(root / "group"))
             original_verify = shared._verify
             original_rename = shared.os.rename
-            original_rmtree = shared.shutil.rmtree
+            original_purge = shared._purge_gc
             observations = []
 
             def verify(*args, **kwargs):
@@ -328,10 +328,10 @@ class SharedStoreTests(unittest.TestCase):
                     with store.claim({"source": "a"}, timeout=0):
                         pass
                 observations.append("unlink")
-                return original_rmtree(*args)
+                return original_purge(*args)
 
             with patch.object(shared, "_verify", verify), patch.object(shared.os, "rename", rename), \
-                    patch.object(shared.shutil, "rmtree", remove):
+                    patch.object(shared, "_purge_gc", remove):
                 self.assertEqual(store.collect()["evicted"], [])
                 self.assertEqual(store.collect(max_entries=0)["evicted"], [entry.key])
             self.assertEqual(observations, ["hash", "hash", "detach", "unlink"])
@@ -434,7 +434,7 @@ class SharedStoreTests(unittest.TestCase):
             receipt = payload(ready)
             with store.claim({"source": "a"}) as entry:
                 entry.publish(ready, receipt)
-            original_rmtree = shared.shutil.rmtree
+            original_purge = shared._purge_gc
             original_sync = shared.fsync_dir
             synced = []
 
@@ -445,19 +445,20 @@ class SharedStoreTests(unittest.TestCase):
                 synced.append(directory)
                 return original_sync(directory)
 
-            def remove(retired):
-                self.assertEqual(synced, [root / "artifacts", root / "staging"])
+            def remove(base, intent):
+                retired = root / "staging" / intent["retired"]
+                self.assertEqual(synced, [root / "maintenance-v1", root / "artifacts", root / "staging"])
                 self.assertTrue((ready / "bin/worker").samefile(retired / "bin/worker"))
                 # A legacy recovery hashes the same inode and checks ctime.
                 # It must start after the last GC hardlink is unlinked.
                 with self.assertRaises(shared.StoreBusy):
                     with store.claim({"source": "a"}, timeout=0):
                         pass
-                return original_rmtree(retired)
+                return original_purge(base, intent)
 
-            with patch.object(shared, "fsync_dir", sync), patch.object(shared.shutil, "rmtree", remove):
+            with patch.object(shared, "fsync_dir", sync), patch.object(shared, "_purge_gc", remove):
                 self.assertEqual(store.collect(max_entries=0)["evicted"], [entry.key])
-            self.assertEqual(synced, [root / "artifacts", root / "staging", root / "staging"])
+            self.assertEqual(synced[-1], root / "maintenance-v1")
             with store.claim({"source": "a"}, timeout=0) as replacement:
                 self.assertIsNone(replacement.read())
                 replacement.publish(ready, receipt)
@@ -597,6 +598,62 @@ class SharedStoreTests(unittest.TestCase):
                 self.assertEqual(list((root / "staging").iterdir()), [])
                 self.assertEqual((root / "group/bin/worker").read_bytes(), b"binary")
 
+    def test_interrupted_gc_resumes_only_its_original_detached_entries(self):
+        for fault in ("after-rename", "after-unlink", "new-file", "replacement", "tampered-intent"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = shared.Store(root)
+                receipt = payload(root / "group")
+                with store.claim({"source": "a"}) as entry:
+                    entry.publish(root / "group", receipt)
+                pid = os.fork()
+                if not pid:
+                    unlink = os.unlink
+                    rename = os.rename
+
+                    def detach(*args, **kw):
+                        rename(*args, **kw)
+                        if fault == "after-rename":
+                            os._exit(73)
+
+                    def interrupt(*args, **kw):
+                        unlink(*args, **kw)
+                        os._exit(73)
+
+                    with patch.object(os, "rename", detach), patch.object(os, "unlink", interrupt):
+                        store.collect(max_entries=0, bounded=True)
+                    os._exit(74)
+                self.assertEqual(os.waitpid(pid, 0)[1], 73 << 8)
+                retired, = (root / "staging").iterdir()
+                if fault == "new-file":
+                    (retired / "keep").write_text("unowned")
+                if fault == "replacement":
+                    retired.rename(root / "old")
+                    retired.mkdir()
+                if fault == "tampered-intent":
+                    (root / "maintenance-v1/gc-detach-v1.json").write_text("{}")
+                if fault in ("new-file", "replacement", "tampered-intent"):
+                    with self.assertRaises(shared.StoreError):
+                        store.collect(max_entries=0, bounded=True)
+                    self.assertTrue(retired.exists())
+                else:
+                    with self.assertRaises(shared.StoreBusy):
+                        store.collect(max_entries=0, bounded=True, preview=True)
+                    self.assertTrue(retired.exists())
+                    self.assertEqual(store.collect(max_entries=0, bounded=True)["staging_retained"], [])
+                    self.assertEqual(store.collect(max_entries=0, bounded=True)["evicted"], [])
+                self.assertEqual((root / "group/bin/worker").read_bytes(), b"binary")
+
+    def test_unknown_staging_blocks_before_any_gc_mutation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            foreign = root / "staging/evicted-unowned"
+            foreign.mkdir()
+            with self.assertRaises(shared.StoreError):
+                store.collect(max_entries=0, bounded=True)
+            self.assertTrue(foreign.is_dir())
+
     def test_interrupted_gc_never_exposes_a_partial_cache_key(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -606,7 +663,7 @@ class SharedStoreTests(unittest.TestCase):
                 entry.publish(root / "group", receipt)
             class SimulatedStop(BaseException):
                 pass
-            with patch.object(shared.shutil, "rmtree", side_effect=SimulatedStop()):
+            with patch.object(shared, "_purge_gc", side_effect=SimulatedStop()):
                 with self.assertRaises(SimulatedStop):
                     store.collect(max_entries=0)
             self.assertFalse(entry.path.exists())
