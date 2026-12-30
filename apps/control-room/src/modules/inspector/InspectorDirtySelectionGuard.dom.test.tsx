@@ -8,6 +8,7 @@ import { EventBus } from "@/kernel/events/EventBus";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
 import { KernelContext } from "@/kernel/KernelContext";
 import { LayoutController } from "@/kernel/layout/LayoutController";
+import { DEFAULT_EXPLORER, DEFAULT_INSPECTOR, workspaceNavigation } from "@/kernel/layout/workspaceNavigation";
 import { WorkspaceSideRail } from "@/kernel/layout/WorkspaceSideRail";
 import {
   findElement,
@@ -22,8 +23,11 @@ import { SelectionController } from "@/kernel/selection/SelectionController";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import type { KernelApi } from "@/kernel/types";
 import {
+  setViewport3DExportMode,
   setViewport3DInspectorContext,
+  setViewport3DInspectorSection,
   useViewport3DInspectorContext,
+  useViewport3DInspectorDestination,
 } from "@/modules/viewport-3d/public";
 import { Input } from "@/shared/ui/Input";
 
@@ -225,6 +229,51 @@ describe("InspectorDirtySelectionGuard top-level protection", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     setViewport3DInspectorContext("selection");
+    setViewport3DInspectorSection("view");
+    setViewport3DExportMode("png");
+  });
+
+  it("restores the right rail, tracks tool switches and rejects tools from another viewport", () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const kernel = makeKernel(FILM_SELECTION);
+    const nav = workspaceNavigation(kernel);
+    vi.spyOn(inspectorRegistry, "resolveInspectorPanel").mockReturnValue({
+      component: () => null, id: "object-general", title: "Object", selectionKinds: ["object.root"],
+    });
+    const restore = (right: string) => {
+      nav.restore("session-a", {
+        nodeId: FILM_SELECTION.nodeId, explorer: DEFAULT_EXPLORER,
+        inspector: { ...DEFAULT_INSPECTOR, right, tab: "geometry", closed: ["overview"] },
+      });
+      nav.finishExplorer(nav.getSnapshot().restore!.id, DEFAULT_EXPLORER);
+    };
+    let destination!: ReturnType<typeof useViewport3DInspectorDestination>;
+    function Probe() {
+      destination = useViewport3DInspectorDestination();
+      return null;
+    }
+    try {
+      restore("view:appearance");
+      act(() => root.render(<KernelContext.Provider value={kernel}><Probe /><InspectorModule /></KernelContext.Provider>));
+      expect(destination).toMatchObject({ context: "view", section: "appearance" });
+      act(() => setViewport3DInspectorSection("quality"));
+      expect(nav.getSnapshot().inspector).toMatchObject({ right: "view:quality", tab: "geometry", closed: ["overview"] });
+      act(() => restore("export:3d"));
+      expect(destination).toMatchObject({ context: "export", exportMode: "3d" });
+      act(() => setViewport3DExportMode("png"));
+      expect(nav.getSnapshot().inspector.right).toBe("export");
+      act(() => restore("analyze-tool"));
+      expect(destination.context).toBe("selection");
+      expect(nav.getSnapshot().inspector.right).toBe("selection");
+      act(() => restore("view"));
+      expect(destination).toMatchObject({ context: "view", section: "view" });
+    } finally {
+      act(() => root.unmount());
+      dom.restore();
+    }
   });
 
   it.each(["view", "export"] as const)("returns from %s to the live CAD Inspector only after Edge selection is accepted", async (tab) => {

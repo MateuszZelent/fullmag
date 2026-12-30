@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { connectWorkspaceSync } from "@/kernel/resources/workspaceSync";
 import { EventBus } from "@/kernel/events/EventBus";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
 import { ResourceInvalidationController } from "@/kernel/resources/ResourceInvalidationController";
@@ -97,6 +98,42 @@ describe("Home preferences", () => {
     expect(preferences.state).toMatchObject({ kind: "ready", telemetryEnabled: true });
     expect(setting).toHaveBeenCalledTimes(2);
     expect(preferences.saving).toBe(false);
+  });
+
+  it("sends a value-free hint only after acknowledgement and reads the receiving account", async () => {
+    const postMessage = vi.fn();
+    let receive: (event: { data: string }) => void = () => undefined;
+    class Channel {
+      postMessage = postMessage;
+      set onmessage(handler: typeof receive) { receive = handler; }
+      close() {}
+    }
+    Object.assign(window, { BroadcastChannel: Channel });
+    await mount("account-A");
+    const client = () => {
+      const current = kernel.current as { api: { getBaseUrl(): string }; resources: ResourceInvalidationController };
+      current.api.getBaseUrl = () => "http://localhost:8765";
+      return connectWorkspaceSync(current.api, current.resources);
+    };
+    const closeA = client();
+    saveSetting.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(choice(true));
+    await act(async () => { await preferences.setTelemetry(true); });
+    expect(postMessage).not.toHaveBeenCalled();
+    await act(async () => { await preferences.setTelemetry(true); });
+    expect(postMessage.mock.calls).toEqual([["telemetry"]]);
+    closeA();
+    await mount("account-B");
+    const closeB = client();
+    try {
+      setting.mockClear();
+      await act(async () => {
+        receive({ data: "telemetry" });
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      await flush();
+      expect(setting).toHaveBeenCalledTimes(1);
+      expect(preferences.state).toMatchObject({ kind: "ready", telemetryEnabled: false });
+    } finally { closeB(); }
   });
 
   it("ignores repeated input and a late response from a previous workspace", async () => {

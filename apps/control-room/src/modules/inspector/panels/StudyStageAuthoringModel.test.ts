@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { ActiveLaneCapabilitySnapshot } from "@/kernel/resources/useActiveLaneCapabilities";
+import { readStudyStageSource } from "@/shared/domain/study/studyStageSource";
+import { validateStudyWorkflow } from "./stages/studyWorkflowState";
+import { createPipelineStudyStageDrafts } from "./studyPipelineStageDrafts";
 import { toEigenmodesStudyStageDraft } from "../inspectors/study/stages/spectralStageShared";
 import {
   buildEigenmodesStageNotices,
   buildHydratedEigenmodesBaseline,
+  buildHydratedFrequencyResponseBaseline,
   createFallbackFrequencyResponseBaseline,
   deriveFrequencyResponseFieldPatch,
   toFrequencyResponseStudyStageDraft,
@@ -13,6 +17,7 @@ import {
 
 import {
   FREQUENCY_PRECONDITIONERS,
+  buildStudyPipelineStageMergePatch,
   buildStudyStagesMergePatch,
   createDefaultStudyStageDraft,
   createStudyStageDraft,
@@ -75,6 +80,126 @@ describe("frequency response preconditioner", () => {
     expect(() => studyStageDraftToSceneStage({
       ...saved, solverPreconditionerWorkspaceBytes: "-1",
     })).toThrow(/workspace/);
+  });
+
+  it("rejects edits incompatible with the imported Lagrange P2 plan before Apply", () => {
+    const relax = createStudyStageDraft({
+      kind: "relax", relax_algorithm: "tangent_newton", torque_tolerance: 0.003, max_steps: "40",
+    }, 0);
+    const rf = createStudyStageDraft({
+      kind: "frequency_response", frequency_solver_method: "lagrange_direct_fp32",
+      frequency_values_hz: [14.263e9], frequency_equilibrium_source: "relax",
+      frequency_excitation_field_au_per_m: [0, 0, 795.77], frequency_damping_policy: "include",
+      frequency_solver_preconditioner_workspace_bytes: 34359738368,
+    }, 1);
+    const errors = (value: typeof relax) =>
+      validateStudyStageDraft(value).filter(issue => issue.severity === "error");
+    expect(errors(relax)).toEqual([]);
+    expect(errors(rf)).toEqual([]);
+    for (const edit of [
+      { torqueTolerance: "0.00301" }, { energyTolerance: "1e-30" }, { maxRelaxationTime: "1ns" },
+    ]) {
+      expect.soft(errors({ ...relax, ...edit })).not.toHaveLength(0);
+    }
+    for (const edit of [
+      { frequenciesHz: "14.263GHz, 14.4GHz" }, { equilibriumSource: "provided" },
+      { excitationPhaseRad: "0.01" }, { excitationField: "0,0,0" }, { dampingPolicy: "ignore" },
+      { includeDemag: false }, { bc: "periodic_1d" }, { magnetostaticBc: "periodic_airbox_k0" },
+    ]) {
+      expect.soft(errors({ ...rf, ...edit })).not.toHaveLength(0);
+    }
+    expect(errors({
+      ...rf, solverMethod: "auto", solverPreconditionerWorkspaceBytes: "",
+      frequenciesHz: "14.263GHz, 14.4GHz", excitationPhaseRad: "0.01",
+      equilibriumSource: "provided", dampingPolicy: "ignore",
+    })).toEqual([]);
+  });
+
+  it("checks the immediately preceding enabled Newton stage for direct P2 only", () => {
+    const newton = createStudyStageDraft({
+      kind: "relax", relax_algorithm: "tangent_newton", torque_tolerance: 0.001, max_steps: "40",
+    }, 0);
+    const other = createDefaultStudyStageDraft("run", 1);
+    const rf = createStudyStageDraft({
+      kind: "frequency_response", frequency_solver_method: "lagrange_direct_fp32",
+      frequency_values_hz: [14.263e9], frequency_equilibrium_source: "relax",
+    }, 2);
+    const check = (before: typeof newton[], expected: boolean) => {
+      const stageDrafts = [...before, rf];
+      const baseline = buildHydratedFrequencyResponseBaseline({
+        requestedDevice: "cpu", requestedPrecision: "double",
+        selectedStageDraft: rf, selectedStageIndex: before.length, stageDrafts,
+        selection: {
+          kind: "study.stage.frequency_response",
+          ref: { type: "study-stage", stageId: rf.stageId, stageIndex: before.length },
+        },
+      });
+      expect.soft(baseline.hasPrecedingRelax).toBe(expected);
+      expect.soft(validateStudyWorkflow(stageDrafts).some(issue =>
+        issue.severity === "error" && issue.message.includes("Tangent Newton")
+      )).toBe(!expected);
+    };
+    check([newton], true);
+    check([newton, { ...other, stageEnabled: false }], true);
+    check([newton, { ...other, pipelineAncestorsEnabled: false }], true);
+    check([], false);
+    check([{ ...newton, stageEnabled: false }], false);
+    check([{ ...newton, pipelineAncestorsEnabled: false }], false);
+    check([{ ...newton, algorithm: "projected_gradient_bb" }], false);
+    check([newton, other], false);
+    expect(validateStudyWorkflow([{ ...rf, stageEnabled: false }])).toEqual([]);
+    expect(validateStudyWorkflow([{ ...rf, solverMethod: "auto" }])).toEqual([]);
+    expect(validateStudyWorkflow([
+      { ...newton, pipelineNodeId: "eq", pipelineNodeEnabled: true, stageEnabled: false }, rf,
+    ])).toContainEqual(expect.objectContaining({ index: 0, severity: "error" }));
+  });
+
+  it("skips a disabled P2 group and re-enables its RF node through the inspector transaction", () => {
+    const relax = {
+      node_kind: "primitive", id: "eq", stage_kind: "relax", label: "Relax", enabled: true,
+      payload: { relax_algorithm: "tangent_newton", max_steps: "40", torque_tolerance: "0.001" },
+    };
+    const rf = {
+      node_kind: "primitive", id: "rf", stage_kind: "frequency_response", label: "RF",
+      payload: {
+        frequency_solver_method: "lagrange_direct_fp32", frequency_values_hz: [14.263e9],
+        frequency_equilibrium_source: "relax", frequency_include_demag: true,
+        frequency_excitation_field_au_per_m: [0, 0, 795.77], frequency_damping_policy: "include",
+      },
+    };
+    const hydrate = (groupEnabled: boolean, enabled: boolean) => {
+      const group = {
+        node_kind: "group", id: "batch", label: "Batch", enabled: groupEnabled,
+        children: [relax, { ...rf, enabled }],
+      };
+      const scene = { study: { study_pipeline: { version: "study_pipeline.v2", nodes: [group] } } };
+      const stageDrafts = createPipelineStudyStageDrafts(readStudyStageSource(scene.study).entries);
+      const base = stageDrafts[1]!;
+      const baseline = buildHydratedFrequencyResponseBaseline({
+        requestedDevice: "cpu", requestedPrecision: "double",
+        selectedStageDraft: base, selectedStageIndex: 1, stageDrafts,
+        selection: {
+          kind: "study.stage.frequency_response",
+          ref: { type: "study-stage", stageId: "rf", stageIndex: 1 },
+        },
+      });
+      return { scene, stageDrafts, base, baseline };
+    };
+    const disabled = hydrate(false, true);
+    expect(disabled.base.pipelineAncestorsEnabled).toBe(false);
+    expect(disabled.baseline.stageEnabled).toBe(true);
+    expect.soft(disabled.baseline.hasPrecedingRelax).toBe(true);
+    expect(validateStudyWorkflow(disabled.stageDrafts)).toEqual([]);
+    const { scene, base, baseline } = hydrate(true, false);
+    expect(baseline.stageEnabled).toBe(false);
+    const enabled = toFrequencyResponseStudyStageDraft({ ...baseline, stageEnabled: true }, base);
+    expect.soft(enabled.stageEnabled).toBe(true);
+    const patch = buildStudyPipelineStageMergePatch(enabled, 7, scene);
+    expect(patch).toMatchObject({
+      merge_patch: { study: { study_pipeline: { nodes: [{
+        id: "batch", enabled: true, children: [relax, { ...rf, enabled: true }],
+      }] } } },
+    });
   });
 
   it("rejects fractional, excessive or unrelated workspace limits before Apply", () => {

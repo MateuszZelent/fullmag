@@ -22,6 +22,7 @@ export interface MeshBuildHistoryEntry {
   elementCount: number | null;
   gammaMin: number | null;
   generationMode: string | null;
+  sourceSha256?: string | null;
   index: number;
   kind: string | null;
   meshName: string | null;
@@ -139,6 +140,7 @@ export function normalizeMeshBuildHistory(
     if (!record) continue;
     const quality = asRecord(record.quality);
     const provenance = asRecord(record.mesh_provenance) ?? asRecord(record.provenance);
+    const digest = asString(provenance?.source_sha256);
     const buildId = firstString(
       record.build_id,
       record.buildId,
@@ -230,6 +232,7 @@ export function normalizeMeshBuildHistory(
       elementCount,
       gammaMin: asNumber(quality?.gamma_min),
       generationMode: asString(record.generation_mode),
+      sourceSha256: digest && /^[a-f0-9]{64}$/i.test(digest) ? digest : null,
       index: entries.length,
       kind: asString(record.kind),
       meshName: asString(record.mesh_name),

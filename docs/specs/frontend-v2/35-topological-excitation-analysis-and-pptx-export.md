@@ -9,6 +9,12 @@
 
 ---
 
+**Zakres po przebudowie.** [Specyfikacja 36](36-analyze-studio.md#4-katalog-i-mapa-migracji)
+określa podział kart na instancje analiz i wspólny eksport. Poniższy manifest
+oraz układ pięciu kart opisują punkt wyjścia. Nadal obowiązują semantyka
+danych, zachowanie wizualizacji, kontrakty monitorów, API i wymagania
+raportów. Odbiór każdej funkcji poprzedza wycofanie jej poprzedniego widoku.
+
 (spec35-analyze-plugin-manifest)=
 ## 1. Kontrakt modułu-wtyczki `analysis.magnetic-textures`
 
@@ -49,7 +55,7 @@ export const MAGNETIC_TEXTURES_MANIFEST: AnalyzeModuleManifest = {
 
 | Slot / Zakres | Komponent / ID | Odpowiedzialność |
 |---|---|---|
-| `LeftPanel` | `MagneticTexturesLeftPanel` | Wybór źródła i stanu równowagi, przełącznik `Follow live` / `Inspect frame`, pasek inwariantów $(Q, P, C, W, \gamma_{\mathrm{hel}}, r_{\mathrm{core}}, E_{\mathrm{core}})$, filtr `track_id` i liczb kwantowych $(n_r, m, n_z)$, próg czystości $\Pi_{\min}$ oraz wybór par dubletów $+|m| / -|m|$. |
+| `LeftPanel` | `MagneticTexturesLeftPanel` | Wybór źródła i stanu równowagi, przełącznik `Follow live` / `Inspect frame`, pasek inwariantów $(Q, P, C, W, \gamma_{\mathrm{hel}}, r_{\mathrm{core}}, E_{\mathrm{core}})$, filtr `track_id` i liczb kwantowych $(n_r, m, n_z)$, próg czystości $\Pi_{\min}$ oraz wybór par dubletów $+\lvert m\rvert / -\lvert m\rvert$. |
 | `CenterWorkspace` | `MagneticTexturesCenterWorkspace` | Pięć kart domenowych (`Core` \| `Lattice` \| `Waveguide` \| `Modes` \| `Report`), z dwukierunkową synchronizacją wykres $\leftrightarrow$ klatka/trajektoria/mod oraz delegacją widoków 2D/3D/A–B do współdzielonego `SpatialModeViewerPane`. |
 | `RightToolPanels[0]` | `classifier` (`Detector & Classifier`) | Konfiguracja przekroju `TextureSupportV1`, metody środka $\mathbf{R}_0$, pierścienia $[R_{\min}, R_{\max}]$, $M_{\max}$, lokalnej bazy stycznej ($\tilde{\psi}$ z maskowaniem biegunów $\theta_0 \in \{0, \pi\}$ vs $\tilde{m}_z$), progu $\Pi_{\min}$ i kryterium `Standing`. |
 | `RightToolPanels[1]` | `dynamics` (`Dynamics, Thiele & 3MS`) | Ustawienia śledzenia i bramkowania PBC, okna Savitzky–Golay i identyfikowalności równania Thielego, okno Hilberta, parametry segmentacji bikoherencji Welcha $b^2(f_1, f_2)$ z ochroną przed wspólnym napędem RF oraz wybór sektorów Floqueta. |
@@ -185,7 +191,7 @@ Eksporter w `packages/fullmag-py/src/fullmag/analysis/pptx_report.py` generuje s
 | **2** | Stan równowagi, topologia i detekcja (`Core`) | Mapa 2D $\mathbf{m}_0$ z konturami i numerami `track_id`, profil przekroju $m_z(r)$ lub profil grubościowy $Q(z)$, tabela inwariantów $(Q, \text{trust}, P, C, W, \gamma_{\mathrm{hel}}, \mathbf{R}_0, r_{\mathrm{core}}, E_{\mathrm{core}})$. |
 | **3** | Widmo wzbudzeń, multiplety lub struktura (`Modes` / `Lattice`) | Widmo FMR / PSD / $\chi_\pm''(f)$ z dychroizmem kołowym i parabolą multipletów $f(n_r, m)$ oraz opcjonalne zestawienie $g(r)$, $S_R(\mathbf{k})$ i porządku $\psi_6/\psi_4$ dla sieci. |
 | **4** | Tabela klasyfikacji modów lub trajektorii | Zbiorcza tabela $(f, n_r, m, n_z, \text{rotacja}, \Pi_m, \mathcal{A}_{\mathrm{rot}}, \eta_{\mathrm{core}}, E_\nu, \alpha_{\mathrm{eff}}, Q_{\mathrm{factor}}, V_{\mathrm{eff}}/V)$ z oznaczeniem `hybrid_unclassified` — automatyczna paginacja po maksymalnie 14 wierszy na slajd. |
-| **5+** | Karty głębokiej analizy wybranych modów lub rdzeni (2×2) | Układ 2×2: (a) amplituda $|\tilde{\mathbf{m}}|$ lub mapa Voronoia/toru, (b) faza `twilight` z maską amplitudy, (c) mapa rozwinięcia biegunowego $(r, \varphi)$ lub profil $(s, u)$, (d) profil radialny $|c_m(r)|$ + widmo wag $w_m$ (oraz opcjonalny kadr `ui_capture`). |
+| **5+** | Karty głębokiej analizy wybranych modów lub rdzeni (2×2) | Układ 2×2 obejmuje (a) amplitudę $\lvert\tilde{\mathbf{m}}\rvert$ lub mapę Voronoia/toru, (b) fazę `twilight` z maską amplitudy, (c) mapę rozwinięcia biegunowego $(r, \varphi)$ lub profil $(s, u)$, (d) profil radialny $\lvert c_m(r)\rvert$ i widmo wag $w_m$ (oraz opcjonalny kadr `ui_capture`). |
 | **N-1** | Dynamika, transport falowodowy, Thiele i 3MS | Trajektorie wielordzeniowe / falowodowe $(X_c, Y_c)$ i $(s, u)$, dopasowanie Thielego $(G_z, \mathcal{M}, \mathcal{D}, \theta_{\mathrm{SkHE}})$, transmisja/odbicie $T_{ba}(f), R_{ba}(f)$, protokół `W0`–`W5`, foldover Driven-FRC, bikoherencja $b^2(f_1, f_2)$ oraz wykładniki Floqueta. |
 | **N** | Zakres ważności, ograniczenia i bibliografia | Jawne zestawienie modeli analitycznych (`ANALYTIC MODEL`), estymacji (`APPROXIMATE`), niezweryfikowanych ścieżek (`NOT VERIFIED`), tolerancji siatki/czasu, pustych sekcji pominiętych z powodem oraz bibliografii z DOI. |
 

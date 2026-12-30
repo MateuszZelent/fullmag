@@ -1778,6 +1778,10 @@ struct ApiDocParametricCube;
         crate::router_v2::handlers::analysis::trajectory_postprocessing::list_postprocessing_trajectories,
         crate::router_v2::handlers::analysis::trajectory_postprocessing::scan_postprocessing_folder,
         crate::router_v2::handlers::analysis::trajectory_postprocessing::get_postprocessing_trajectory_frame,
+        crate::router_v2::handlers::analysis::fdm_bloch::submit_fdm_bloch_job,
+        crate::router_v2::handlers::analysis::fdm_bloch::get_fdm_bloch_job,
+        crate::router_v2::handlers::analysis::fdm_bloch::cancel_fdm_bloch_job,
+        crate::router_v2::handlers::analysis::fdm_bloch::get_fdm_bloch_mode,
     ),
     components(schemas(
         crate::schemas::analysis_sessionless::WorkspaceBrowseEntryKind,
@@ -1794,6 +1798,13 @@ struct ApiDocParametricCube;
         crate::schemas::trajectory_postprocessing::FolderScanMember,
         crate::schemas::trajectory_postprocessing::DetectedSweepParameter,
         crate::schemas::trajectory_postprocessing::TrajectoryFolderScanResponse,
+        crate::schemas::fdm_bloch::FdmBlochRequest,
+        crate::schemas::fdm_bloch::FdmBlochRoute,
+        crate::schemas::fdm_bloch::FdmBlochJob,
+        crate::schemas::fdm_bloch::FdmBlochState,
+        crate::schemas::fdm_bloch::FdmBlochResult,
+        crate::schemas::fdm_bloch::FdmBlochSample,
+        crate::schemas::fdm_bloch::FdmBlochMode,
     ))
 )]
 struct ApiDocSessionlessAnalysis;
@@ -3377,6 +3388,12 @@ mod tests {
         assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/list"]["get"].is_object());
         assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/scan-folder"]["post"].is_object());
         assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/frame"]["post"].is_object());
+        let jobs = "/v2/analysis/postprocessing/fdm-bloch/jobs";
+        assert!(doc["paths"][jobs]["post"]["responses"]["202"].is_object());
+        assert!(doc["paths"][format!("{jobs}/{{job_id}}")]["get"].is_object());
+        assert!(doc["paths"][format!("{jobs}/{{job_id}}/cancel")]["post"].is_object());
+        let mode = format!("{jobs}/{{job_id}}/modes/{{sample_index}}/{{mode_index}}");
+        assert!(doc["paths"][mode]["get"]["responses"]["200"]["content"]["application/octet-stream"].is_object());
         assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/list"]["get"].is_object());
         assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/scan-folder"]["post"].is_object());
         assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/frame"]["post"].is_object());

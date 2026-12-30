@@ -478,6 +478,8 @@ pub(crate) struct AppState {
     pub feature_flags: crate::feature_flags::FeatureFlags,
     /// P4: binary projection/slice cache decoupled from the session snapshot lock.
     pub quantity_data_plane: Arc<crate::quantity_data_plane::QuantityDataPlaneStore>,
+    /// One cancellable CPU analysis worker per API, independent of any live session.
+    pub fdm_bloch_jobs: Arc<crate::analysis::fdm_bloch::FdmBlochJobs>,
     /// Concurrent live session registry keyed by `session_id`.
     /// Only locked synchronously to clone an `Arc<LiveSessionContext>` or insert/remove; never held across `.await`.
     pub live_sessions: Arc<std::sync::RwLock<HashMap<String, Arc<LiveSessionContext>>>>,

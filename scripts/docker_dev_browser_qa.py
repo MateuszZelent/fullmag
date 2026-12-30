@@ -21,7 +21,7 @@ from pathlib import Path, PurePosixPath
 import re
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 import fullmag_storage as storage
@@ -80,6 +80,7 @@ WOODPILE_SOURCES = {
     "stage_recovery": "apps/control-room/scripts/lib/stage-recovery-browser.mjs",
     "request_budget": "apps/control-room/scripts/lib/inspector-request-budget.mjs",
     "microlab_fixture": "apps/control-room/scripts/lib/microlab-device-fixture.mjs",
+    "workspace_navigation": "apps/control-room/scripts/lib/workspace-navigation-browser.mjs",
     "session_errors": "apps/control-room/scripts/lib/session-error-history-fixture.mjs",
     "commit_trace": "apps/control-room/scripts/lib/inspector-commit-trace.mjs",
     "loopback_proxy": "apps/control-room/scripts/lib/browser-qa-loopback-proxy.mjs",
@@ -2970,6 +2971,66 @@ def _validate_terminal_telemetry_snapshot(
     return api
 
 
+_WORKSPACE_VIEWS = {"3dview", "2dview", "script", "live-charts", "analyze"}
+_WORKSPACE_REPEATABLE = {"section", "closed", "selected", "hide", "chartSection", "chartClosed"}
+_WORKSPACE_QUERY = _WORKSPACE_REPEATABLE | {
+    "context", "left", "right", "tab", "dock", "split", "placement", "focus", "reversed",
+    "tree", "rev", "run", "collapsed", "drawer", "plugin", "tool",
+    "surface", "analysisSplit", "chart", "pane", "chartTab", "ribbonBaseFor",
+}
+
+
+def _session_reload_target(
+    target: object, session_id: str, run_id: str, *, expected_slug: str | None = None,
+) -> bool:
+    """Validate the observed browser path and query against the independently admitted API identity."""
+    if (not isinstance(target, str) or len(target) > 2048
+            or re.search(r"[\x00-\x20\x7f#\\]|%(?![0-9a-fA-F]{2})", target)):
+        return False
+    path, separator, query = target.partition("?")
+    try:
+        encoded_id = quote(session_id, safe="-_.!~*'()")
+    except UnicodeError:
+        return False
+    # Older receipts used a bare slug or the exact session ID for duplicate names.
+    if not separator and re.fullmatch(r"/session/[^/]{1,512}", path):
+        if expected_slug is not None:
+            return path == f"/session/{expected_slug}"
+        return path == f"/session/{encoded_id}" or bool(re.fullmatch(r"/session/[a-zA-Z0-9_-]+", path))
+
+    prefix = f"/session/{encoded_id}~"
+    if not path.startswith(prefix) or (separator and not query):
+        return False
+    slug, _, location = path[len(prefix):].partition("/")
+    view, *tail = location.split("/")
+    if (not re.fullmatch(r"[a-z0-9_-]{1,96}", slug)
+            or (expected_slug is not None and slug != expected_slug) or view not in _WORKSPACE_VIEWS):
+        return False
+
+    def identifier(value: str) -> bool:
+        return (0 < len(value) <= 1024 and value not in {".", ".."}
+                and not re.search(r"[\\/?#\x00-\x1f\x7f-\x9f]", value))
+
+    try:
+        if tail:
+            family, *parts = tail
+            if not (family == "airbox" or (family == "objects" and parts)
+                    or (family == "nodes" and len(parts) == 1)):
+                return False
+            for part in parts:
+                decoded = unquote(part, errors="strict")
+                if not identifier(decoded) or (family != "nodes" and ":" in decoded):
+                    return False
+        params = parse_qs(query, keep_blank_values=True, strict_parsing=True, errors="strict")
+    except ValueError:
+        return False
+    for key, values in params.items():
+        if (key not in _WORKSPACE_QUERY or (key not in _WORKSPACE_REPEATABLE and len(values) != 1)
+                or not all(identifier(value) for value in values)):
+            return False
+    return "run" not in params or params["run"] == [run_id]
+
+
 def _validate_terminal_telemetry(
     value: object,
     session: Mapping[str, object],
@@ -2992,16 +3053,12 @@ def _validate_terminal_telemetry(
     )
     if not isinstance(document_url, str) or len(document_url) > 2048:
         raise BuildControlError("Terminal telemetry document URL is malformed")
-    document, public = urlsplit(document_url), urlsplit(public_url)
-    # The workspace canonicalizes an active simulation to /session/<slug>.
-    # Bind the reload to that actual same-origin document, not its entry alias.
-    if (document.scheme != public.scheme or document.netloc != public.netloc
-            or document.query or document.fragment
-            or not (document.path in {"/", "/workspace"}
-                    or re.fullmatch(r"/session/[^/?#\x00-\x20\x7f]{1,512}", document.path))):
+    public = urlsplit(public_url)
+    target = reload_evidence.get("path")
+    if not isinstance(target, str) or document_url != f"{public.scheme}://{public.netloc}{target}":
         raise BuildControlError("Terminal telemetry did not retain the selected workspace document")
     if (reload_evidence.get("method") != "page.reload" or reload_evidence.get("response_status") != 200
-            or reload_evidence.get("path") != document.path or reload_evidence.get("count") != 1):
+            or reload_evidence.get("count") != 1):
         raise BuildControlError("Terminal telemetry did not prove one real workspace page reload")
     if proof.get("api_identity_preserved") is not True or proof.get("prohibited_mutations") != []:
         raise BuildControlError("Terminal telemetry API continuity or read-only boundary is unproven")
@@ -3016,6 +3073,10 @@ def _validate_terminal_telemetry(
     after = _validate_terminal_telemetry_snapshot(proof["after_reload"], session, after_reload=True)
     if dict(before) != dict(after):
         raise BuildControlError("Terminal telemetry API instance/run/session/source changed across reload")
+    if target not in {"/", "/workspace"} and not _session_reload_target(
+        target, before["session_id"], before["run_id"],
+    ):
+        raise BuildControlError("Terminal telemetry reload did not retain the selected session and run")
 
 
 def _validate_fem_airbox_vector_observation(
@@ -6082,7 +6143,9 @@ def _parse_study_stage_rerun_result(output, public_url, browser_url, expected_so
     reload = payload.get("reload_proof")
     canvas = reload.get("canvas") if isinstance(reload, Mapping) else None
     if (not isinstance(reload, Mapping) or reload.get("status") != 200
-            or reload.get("path") != "/session/p22-three-relax-stages" or reload.get("run_id") != new_run
+            or not _session_reload_target(reload.get("path"), session["session_id"], new_run,
+                                          expected_slug="p22-three-relax-stages")
+            or reload.get("run_id") != new_run
             or type(reload.get("command_count")) is not int or reload["command_count"] != 1
             or type(reload.get("command_attempt_count")) is not int or reload["command_attempt_count"] != 1
             or reload.get("stable_projection") is not True or reload.get("history_identity_preserved") is not True

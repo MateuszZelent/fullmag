@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   ALL_KINDS,
   addRoot,
+  mergeRoots,
   describeScan,
   removeRoot,
   rootIdentity,
@@ -78,5 +79,21 @@ describe("describeScan", () => {
     expect(describeScan({ scanned: 1482, added: 3, updated: 5, missing: 1, skipped: 12 })).toBe(
       "Scanned 1,482: 3 added, 5 updated, 1 missing, 12 skipped.",
     );
+  });
+});
+
+describe("merging a concurrent roots edit", () => {
+  it("keeps independent additions and respects remote deletions", () => {
+    const base = [root("/x"), root("/removed")];
+    const result = mergeRoots(base, [...base, root("/z")], [root("/x"), root("/y")]);
+    expect(result.roots.map(r => r.path)).toEqual(["/x", "/y", "/z"]);
+    expect(result.conflicts).toEqual([]);
+  });
+
+  it("flags a remote deletion of a locally changed root", () => {
+    const local = root("/x", { enabled: false });
+    expect(mergeRoots([root("/x")], [local], [])).toMatchObject({
+      conflicts: ["/x"], roots: [local],
+    });
   });
 });

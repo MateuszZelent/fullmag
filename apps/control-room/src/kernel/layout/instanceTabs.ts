@@ -8,7 +8,7 @@ import { workspaceViewGeneration } from "./localViewGeneration";
  * instance's own session are implicit tabs; this store keeps only the other
  * instances, by Control Room port, and which of them is in front.
  *
- * The list of open tabs is a per-viewer convenience kept in localStorage; a
+ * The list of open tabs is a per-tab convenience kept in sessionStorage; a
  * missing or failing storage only means the tabs are not restored on reload.
  */
 type Listener = () => void;
@@ -45,7 +45,7 @@ function isPort(value: unknown): value is number {
 
 function readStoredPorts(): readonly number[] {
   try {
-    const raw = window.localStorage.getItem(INSTANCE_TABS_STORAGE_KEY);
+    const raw = window.sessionStorage.getItem(INSTANCE_TABS_STORAGE_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -57,7 +57,7 @@ function readStoredPorts(): readonly number[] {
 
 function writeStoredPorts(ports: readonly number[]): void {
   try {
-    window.localStorage.setItem(INSTANCE_TABS_STORAGE_KEY, JSON.stringify(ports));
+    window.sessionStorage.setItem(INSTANCE_TABS_STORAGE_KEY, JSON.stringify(ports));
   } catch {
     // Storage is a convenience; the open tabs stay valid for this page.
   }

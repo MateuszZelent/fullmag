@@ -8,7 +8,9 @@ import {
   MESHING_SUMMARY_PATH,
   MODEL_PLANAR_MONITORS_PATH,
   MODEL_SCENE_PATH,
+  SIMULATION_COMMANDS_PATH,
   SIMULATION_PREPARATION_PATH,
+  SIMULATION_SOLVER_STATUS_PATH,
 } from "@/kernel/api/apiPaths";
 import { KernelContext } from "@/kernel/KernelContext";
 import {
@@ -678,6 +680,46 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
     activeCleanup?.();
     activeCleanup = null;
     crossSectionWorkspaceStore.getSnapshot();
+  });
+
+  it.each([
+    ["Compute", "study.run"],
+    ["Build + Study", "study.build-and-run"],
+  ])("passes current session commands and solver status to %s without polling", async (label, commandId) => {
+    const { kernel, executeCommand } = createMockKernel();
+    const status = {
+      ...(resourceMocks.sessionStatus as object),
+      resources: { scene_revision: 7, commands_revision: 12 },
+    };
+    const queue = { revision: 12, commands: [] };
+    const solver = { runtime_state: "waiting_for_compute" };
+    const list = vi.fn(async () => queue);
+    const readSolver = vi.fn(async () => solver);
+    Object.assign(kernel.api, {
+      commands: { list },
+      sessions: { current: { status: vi.fn(async () => status) } },
+    });
+    Object.assign(kernel.api.simulation.solver, { status: readSolver });
+    const selection: Selection = {
+      kind: "study.root", label: "Study", moduleSource: "explorer",
+      nodeId: "model:study", objectId: null,
+      ref: { kind: "study.root", nodeId: "model:study", type: "study" },
+    };
+    const { host } = mountWithKernel(<StudyRootInspectorPanel selection={selection} />, kernel);
+    const button = findElement(host, (el) =>
+      el.tagName === "BUTTON" && el.textContent?.trim() === label, label);
+    expect(list).not.toHaveBeenCalled();
+    await act(async () => { button.dispatchEvent(new TestEvent("click", { bubbles: true })); });
+    expect(executeCommand).toHaveBeenCalledTimes(1);
+    const [id, context] = executeCommand.mock.calls[0];
+    expect(id).toBe(commandId);
+    expect(context.resourceData[SIMULATION_COMMANDS_PATH]).toBe(queue);
+    expect(context.resourceData[SIMULATION_SOLVER_STATUS_PATH]).toBe(solver);
+    expect(context.feedback).toBe("foreground");
+    expect(context.sessionScopeKey).toContain("sess-1");
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledWith({ sessionScopeKey: context.sessionScopeKey });
+    expect(readSolver).toHaveBeenCalledWith({ sessionScopeKey: context.sessionScopeKey });
   });
 
   function mountFemExecution(order?: "auto" | "linear" | "quadratic") {

@@ -6,6 +6,17 @@
 - **Plan wdrożenia:** [2026-11-26-whole-app-analyze-integration.md](../../superpowers/plans/2026-11-26-whole-app-analyze-integration.md)
 - **Powiązane:** [11 — Explorer](11-explorer-view.md), [13 — Inspector](13-inspector-and-property-editing.md), [16 — Charts/Analysis](16-charts-analysis-module.md), [19 — Module lifecycle](19-feature-flags-module-lifecycle.md), ADR 0011, ADR 0013, ADR 0016, ADR 0022, ADR 0029. **Zastępuje:** ADR 0054.
 
+> **Przebudowa Analyze.** [Specyfikacja 36](36-analyze-studio.md) określa
+> docelowy interfejs, instancje, modele, źródła i zapis. [Plan migracji](../../architecture/analyze-studio-masterplan.md)
+> wskazuje kryteria wycofania dotychczasowych funkcji. Opis Hybrydy A+B
+> poniżej służy do odtworzenia działania starszych analiz. Stałe ikony
+> modułów, automatyczny wybór narzędzia i domyślne krzywe analityczne
+> dotyczą tej wcześniejszej wersji.
+>
+> Dokumenty z 26 listopada wskazane w metryce są dostępne w historii repozytorium
+> jako [projekt Hybrydy A+B](https://github.com/MateuszZelent/fullmag/blob/f0319e483bc4b73ec8c436dc4c5884c9b56a7f16/docs/superpowers/specs/2026-11-26-whole-app-analyze-integration-design.md)
+> i [pierwotny plan](https://github.com/MateuszZelent/fullmag/blob/f0319e483bc4b73ec8c436dc4c5884c9b56a7f16/docs/superpowers/plans/2026-11-26-whole-app-analyze-integration.md).
+
 Specyfikacja opisuje wdrożony kontrakt pluginowy (`apps/control-room/src/kernel/analysis/`), przez który każdy samodzielny moduł analizy dokłada do **`Analyze Studio`** swój lewy panel (`LeftPanel`), widok centralny (`CenterWorkspace`), kontekstowe narzędzia prawej listwy (`RightToolPanels[]`), możliwości przestrzenne oraz komendy — z twardym zakazem krzyżowych importów między wtyczkami i bez mieszania z żywymi widokami `3D View` / `2D View` / `Live Charts`.
 
 ## 1. Pojęcia i zastąpienie ADR 0054
@@ -189,7 +200,7 @@ konflikt z informacją o brakującej geometrii.
 - **Tylko tokeny `--fm-*`:** Zero surowych wartości hex/rgb, zero `shadowBlur`/`shadowColor`, zero `[data-state="active"]`, zero `Math.min/max(...arr)`.
 - **Uczciwość danych:** Referencje analityczne zawsze oznaczone `ANALYTIC MODEL`; brak wsparcia solvera oznaczony `unsupported` lub `APPROXIMATE (Client)`; przypisanie modów do gałęzi zawsze z trackingu, nigdy po surowej kolejności indeksów.
 
-## 9. Bramki odbioru (wspólne dla modułów)
+## 9. Historyczne bramki odbioru Hybrydy A+B
 
 - `analyzeModuleRegistry.architecture.test.ts`: brak importów pluginów w `AnalyzeStudioHost`, brak krzyżowych importów między 8 pluginami core (`CORE_ANALYZE_MODULE_MANIFESTS`, `CoreAnalyzeModuleId`, `CORE_PLUGIN_DIRS`), brak statycznych importów w `analyzeModuleRegistry.ts`, Live-only `CURATED_SPLIT_PRESETS` i `isWebGlViewportModule("viewport-3d")`, brak odwołań do wycofanego `SavedResultsPlaybackViewport`, dynamiczna rejestracja/leniwe ładowanie opcjonalnego pluginu bez zmian w powłoce.
 - `liveChartsOwnershipArchitecture.test.ts` oraz `inspectorDesignSystemContract.test.ts`: 100% PASS.

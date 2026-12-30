@@ -3784,6 +3784,39 @@ class BackendPackageTests(unittest.TestCase):
             self.assertEqual(environment["FULLMAG_BACKEND_CARGO_PROFILE"], "backend-dev")
             self.assertEqual(environment["FULLMAG_RUNNER_WORKSPACE"], str(workspace))
 
+    @patch.dict(os.environ, {
+        backend.DEV_CUDA_ARCHITECTURES_ENV: "86-real",
+        "FULLMAG_DOCKER_DEVICE_ACCESS": "cpu",
+        "LD_LIBRARY_PATH": "/opt/fullmag-deps/lib",
+    })
+    def test_dev_link_and_contract_env_resolve_cpu_cuda_abi_without_changing_parent(self):
+        import entrypoint
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compat = root / "compat"
+            compat.mkdir()
+            native = {
+                "head_commit_full": "a" * 40,
+                "source_snapshot_dirty": False,
+                "source_snapshot_sha256": "b" * 64,
+            }
+
+            def build_env():
+                return backend._build_environment(root / "workspace", root, native, 1)
+
+            with patch.object(entrypoint, "CUDA_COMPATIBILITY_ROOT", compat):
+                (compat / "libcuda.so.1").touch()
+                env = build_env()
+                self.assertEqual(env["LD_LIBRARY_PATH"], f"/opt/fullmag-deps/lib:{compat}")
+                self.assertEqual(env["FULLMAG_DOCKER_DEVICE_ACCESS"], "cpu")
+                self.assertEqual(os.environ["LD_LIBRARY_PATH"], "/opt/fullmag-deps/lib")
+                (compat / "libcuda.so.1").unlink()
+                with self.assertRaisesRegex(backend.BackendBuildError, "CUDA compatibility"):
+                    build_env()
+                with patch.dict(os.environ, {"FULLMAG_DOCKER_DEVICE_ACCESS": "gpu"}):
+                    self.assertEqual(build_env()["LD_LIBRARY_PATH"], "/opt/fullmag-deps/lib")
+
     def test_release_profile_uses_separate_native_target_tree(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

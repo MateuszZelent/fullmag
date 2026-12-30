@@ -2829,6 +2829,11 @@ impl SpatialLayout {
             }
             2 => {
                 let width = shape[1].max(1);
+                let axis_order = if storage_layout.eq_ignore_ascii_case("soa_component_major") {
+                    SpatialAxisOrder::FullmagSoaTCCell
+                } else {
+                    SpatialAxisOrder::FlatTCellC
+                };
                 if width == 3 {
                     return Ok(Self {
                         nt,
@@ -2836,15 +2841,10 @@ impl SpatialLayout {
                         ny: 1,
                         nz: 1,
                         nc: 3,
-                        axis_order: SpatialAxisOrder::FlatTCellC,
+                        axis_order,
                     });
                 }
                 if let Some([gx, gy, gz]) = grid_hint {
-                    let axis_order = if storage_layout.eq_ignore_ascii_case("soa_component_major") {
-                        SpatialAxisOrder::FullmagSoaTCCell
-                    } else {
-                        SpatialAxisOrder::FlatTCellC
-                    };
                     if gx.saturating_mul(gy).saturating_mul(gz).saturating_mul(3) == width {
                         return Ok(Self {
                             nt,
@@ -2873,7 +2873,7 @@ impl SpatialLayout {
                         ny: 1,
                         nz: 1,
                         nc: 3,
-                        axis_order: SpatialAxisOrder::FlatTCellC,
+                        axis_order,
                     })
                 } else {
                     Ok(Self {
@@ -3055,7 +3055,11 @@ fn resolve_grid_hint_from_zarr(
     None
 }
 
-fn resolve_cell_size_m(array: &ZarrArrayMeta, index: &ZarrStoreIndex) -> [f64; 3] {
+fn resolve_cell_size_m(
+    array: &ZarrArrayMeta,
+    index: &ZarrStoreIndex,
+    fallback: [f64; 3],
+) -> [f64; 3] {
     if let Some(arr) = lookup_attr_value(
         array,
         index,
@@ -3087,15 +3091,15 @@ fn resolve_cell_size_m(array: &ZarrArrayMeta, index: &ZarrStoreIndex) -> [f64; 3
     let dx = lookup_attr_value(array, index, &["dx_m", "dx", "Dx"])
         .and_then(Value::as_f64)
         .filter(|&v| v > 0.0)
-        .unwrap_or(DEFAULT_CELL_SIZE_M[0]);
+        .unwrap_or(fallback[0]);
     let dy = lookup_attr_value(array, index, &["dy_m", "dy", "Dy"])
         .and_then(Value::as_f64)
         .filter(|&v| v > 0.0)
-        .unwrap_or(DEFAULT_CELL_SIZE_M[1]);
+        .unwrap_or(fallback[1]);
     let dz = lookup_attr_value(array, index, &["dz_m", "dz", "Dz"])
         .and_then(Value::as_f64)
         .filter(|&v| v > 0.0)
-        .unwrap_or(DEFAULT_CELL_SIZE_M[2]);
+        .unwrap_or(fallback[2]);
     [dx, dy, dz]
 }
 
@@ -3253,19 +3257,83 @@ fn zarr_fem_magnetization(path: &Path, primary: &ZarrArrayMeta, index: &ZarrStor
         })
 }
 
+/// A live results bundle can contain several solver attempts with identical
+/// field lengths. Only the manifest owning this particular store can supply
+/// its missing grid. Never infer dimensions from the cell count or FFT padding.
+fn bundled_fdm_grid(
+    source: &ZarrSource,
+    primary: &ZarrArrayMeta,
+    index: &ZarrStoreIndex,
+) -> Option<([usize; 3], [f64; 3])> {
+    let ZarrSource::Dir(root) = source else { return None };
+    let [_, width] = primary.shape.as_slice() else { return None };
+    let (stage, "m") = stage_field_path(primary)? else { return None };
+    if lookup_attr_value(primary, index, &["scope"]).is_some_and(|v| v != "full")
+        || lookup_attr_value(primary, index, &["component_count"]).is_some_and(|v| v != 3)
+    {
+        return None;
+    }
+    let (store, _) = stage.rsplit_once("/stages/")?;
+    let store = Path::new(store);
+    let name = store.file_name()?.to_str()?;
+    let mut owner = root.clone();
+    for component in store.parent()?.components() {
+        let std::path::Component::Normal(dir) = component else { return None };
+        owner.push(dir);
+        if !fs::symlink_metadata(&owner).ok()?.is_dir() {
+            return None;
+        }
+    }
+    let manifest = read_small_local_json(&owner.join("fullmag-run.json"))?;
+    let outputs = manifest.get("outputs")?.as_array()?;
+    let declares = |kind: &str, path: &str| {
+        outputs.iter().any(|entry| entry["kind"] == kind && entry["path"] == path)
+    };
+    if manifest.get("schema")? != "fullmag.run_manifest.v1"
+        || manifest.pointer("/resolved/backend")? != "fdm"
+        || !declares("zarr_store", name)
+        || !declares("field", "solver/m_final.json")
+        || !fs::symlink_metadata(owner.join("solver")).ok()?.is_dir()
+    {
+        return None;
+    }
+    let field = read_small_local_json(&owner.join("solver/m_final.json"))?;
+    if let Some(hash) = lookup_attr_value(primary, index, &["provenance"])
+        .and_then(|v| v.get("source_hash"))
+    {
+        if field.pointer("/provenance/source_hash")? != hash {
+            return None;
+        }
+    }
+    let layout = field.get("layout")?;
+    let grid: [usize; 3] = serde_json::from_value(layout.get("grid_cells")?.clone()).ok()?;
+    let spacing: [f64; 3] = serde_json::from_value(layout.get("cell_size")?.clone()).ok()?;
+    (layout.get("backend")? == "fdm"
+        && !grid.contains(&0)
+        && grid.into_iter().try_fold(3usize, usize::checked_mul) == Some(*width)
+        && spacing.iter().all(|d| d.is_finite() && *d > 0.0))
+        .then_some((grid, spacing))
+}
+
+struct ResolvedZarrLayout {
+    layout: SpatialLayout,
+    fem_nodal: bool,
+    cell_size_m: [f64; 3],
+}
+
 fn resolve_zarr_spatial_layout(
     path: &Path,
     source: &mut ZarrSource,
     index: &ZarrStoreIndex,
     primary: &ZarrArrayMeta,
-) -> Result<(SpatialLayout, bool), ApiError> {
+) -> Result<ResolvedZarrLayout, ApiError> {
     if zarr_fem_magnetization(path, primary, index) {
         let legacy_component_major = stage_field_path(primary).is_some()
             && matches!(primary.shape.as_slice(), [_, _]);
         let component_major = lookup_attr_value(primary, index, &["storage_layout"])
             .and_then(Value::as_str)
             .map_or(legacy_component_major, |layout| layout == "soa_component_major");
-        return Ok((SpatialLayout {
+        let layout = SpatialLayout {
             nt: primary.shape[0],
             nx: if primary.shape.len() == 2 { primary.shape[1] / 3 } else { primary.shape[1] },
             ny: 1,
@@ -3276,11 +3344,27 @@ fn resolve_zarr_spatial_layout(
             } else {
                 SpatialAxisOrder::FlatTCellC
             },
-        }, true));
+        };
+        return Ok(ResolvedZarrLayout {
+            layout,
+            fem_nodal: true,
+            cell_size_m: resolve_cell_size_m(primary, index, DEFAULT_CELL_SIZE_M),
+        });
     }
-    let grid_hint = resolve_grid_hint_from_zarr(primary, index, source);
+    let mut grid_hint = resolve_grid_hint_from_zarr(primary, index, source);
+    let mut spacing = DEFAULT_CELL_SIZE_M;
+    if grid_hint.is_none() {
+        if let Some((grid, cell_size)) = bundled_fdm_grid(source, primary, index) {
+            grid_hint = Some(grid);
+            spacing = cell_size;
+        }
+    }
     let attrs = merged_zarr_attrs(primary, index);
-    Ok((SpatialLayout::from_shape_attrs_and_hint(&primary.shape, &attrs, grid_hint)?, false))
+    Ok(ResolvedZarrLayout {
+        layout: SpatialLayout::from_shape_attrs_and_hint(&primary.shape, &attrs, grid_hint)?,
+        fem_nodal: false,
+        cell_size_m: resolve_cell_size_m(primary, index, spacing),
+    })
 }
 
 struct FemModeSupport {
@@ -3740,8 +3824,8 @@ pub(crate) fn inspect_trajectory_on_disk(
             };
             let index = index_zarr_store(&mut source, format)?;
             let primary = select_primary_array(&index, array_name)?.clone();
-            let (layout, fem_nodal) = resolve_zarr_spatial_layout(path, &mut source, &index, &primary)?;
-            let cell_size_m = resolve_cell_size_m(&primary, &index);
+            let ResolvedZarrLayout { layout, fem_nodal, cell_size_m } =
+                resolve_zarr_spatial_layout(path, &mut source, &index, &primary)?;
             let ZarrTimeAxis { times, dt_s, uniform: uniform_sampling, method } =
                 read_time_axis(&mut source, &index, &primary)?;
             let nyquist_hz = if dt_s > 0.0 { 0.5 / dt_s } else { 0.0 };
@@ -3889,14 +3973,14 @@ pub(crate) fn read_trajectory_frame_on_disk(
             };
             let index = index_zarr_store(&mut source, format)?;
             let primary = select_primary_array(&index, array_name)?.clone();
-            let (layout, _) = resolve_zarr_spatial_layout(path, &mut source, &index, &primary)?;
+            let ResolvedZarrLayout { layout, cell_size_m, .. } =
+                resolve_zarr_spatial_layout(path, &mut source, &index, &primary)?;
             if frame_index >= layout.nt {
                 return Err(ApiError::bad_request(format!(
                     "frame_index {frame_index} out of bounds for trajectory with {} frames",
                     layout.nt
                 )));
             }
-            let cell_size_m = resolve_cell_size_m(&primary, &index);
             let ZarrTimeAxis { times, dt_s, .. } = read_time_axis(&mut source, &index, &primary)?;
             let time_s = times
                 .get(frame_index)
@@ -4856,10 +4940,22 @@ fn validate_pipeline_spec(spec: &TrajectoryPipelineSpec) -> Result<(), ApiError>
     Ok(())
 }
 
-fn compute_cache_key(path: &Path, spec: &TrajectoryPipelineSpec, axis: Option<&ZarrTimeAxis>) -> String {
+fn compute_cache_key(
+    path: &Path,
+    spec: &TrajectoryPipelineSpec,
+    zarr: Option<(&ZarrTimeAxis, &ResolvedZarrLayout)>,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"trajectory-postprocess-v2|");
-    if let Some(axis) = axis {
+    if let Some((axis, spatial)) = zarr {
+        let layout = spatial.layout;
+        hasher.update(layout.axis_order_label().as_bytes());
+        for len in [layout.nx, layout.ny, layout.nz, layout.nc] {
+            hasher.update((len as u64).to_le_bytes());
+        }
+        for step in spatial.cell_size_m {
+            hasher.update(step.to_le_bytes());
+        }
         hasher.update(axis.method.as_bytes());
         hasher.update(axis.dt_s.to_le_bytes());
         for time in &axis.times {
@@ -4931,10 +5027,15 @@ fn run_trajectory_pipeline_inner(
             let index = index_zarr_store(&mut source, format)?;
             let primary = select_primary_array(&index, spec.array_name.as_deref())?.clone();
             let axis = read_time_axis(&mut source, &index, &primary)?;
-            Some((source, index, primary, axis))
+            let spatial = resolve_zarr_spatial_layout(path, &mut source, &index, &primary)?;
+            Some((source, index, primary, axis, spatial))
         }
     };
-    let cache_key = compute_cache_key(path, spec, zarr_input.as_ref().map(|(_, _, _, axis)| axis));
+    let cache_key = compute_cache_key(
+        path,
+        spec,
+        zarr_input.as_ref().map(|(_, _, _, axis, spatial)| (axis, spatial)),
+    );
 
     let cache_key = if include_fem_mode {
         format!("{cache_key}:fem-mode")
@@ -4976,8 +5077,8 @@ fn run_trajectory_pipeline_inner(
     // 3. Execute out-of-core transform.
     let mut result = match zarr_input {
         None => run_hdf5_pipeline(path, spec, &cache_key)?,
-        Some((mut source, index, primary, axis)) => {
-            let (layout, fem_nodal) = resolve_zarr_spatial_layout(path, &mut source, &index, &primary)?;
+        Some((mut source, index, primary, axis, spatial)) => {
+            let ResolvedZarrLayout { layout, fem_nodal, cell_size_m } = spatial;
             if include_fem_mode && !fem_nodal {
                 return Err(ApiError::conflict("The selected trajectory no longer identifies a FEM magnetization field"));
             }
@@ -4988,7 +5089,6 @@ fn run_trajectory_pipeline_inner(
             {
                 return Err(ApiError::bad_request("FEM nodal trajectories require temporal analysis without regular-grid cropping or spatial resampling"));
             }
-            let cell_size_m = resolve_cell_size_m(&primary, &index);
             let absorber_hint = resolve_absorber_cells_attr(&primary, &index);
             let mut provider = ZarrFrameProvider {
                 reader: ZarrChunkReader::new(&mut source, &primary),
@@ -5417,8 +5517,8 @@ fn load_reference_m0_roi_zyxc(
             };
             let index = index_zarr_store(&mut source, fmt)?;
             let primary = select_primary_array(&index, array_name)?.clone();
-            let (ref_layout, _) =
-                resolve_zarr_spatial_layout(&resolved, &mut source, &index, &primary)?;
+            let ref_layout =
+                resolve_zarr_spatial_layout(&resolved, &mut source, &index, &primary)?.layout;
             if roi.x1 > ref_layout.nx || roi.y1 > ref_layout.ny || roi.z1 > ref_layout.nz {
                 return Err(ApiError::bad_request(format!(
                     "reference_m0 grid ({}x{}x{}) is smaller than ROI",
@@ -9524,6 +9624,122 @@ mod tests {
                 "bin {k}: transverse PSD mismatch across m0=x,y,z: {px} vs {py} vs {pz}"
             );
         }
+    }
+
+    fn write_flat_soa_m(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        let metadata = json!({
+            "zarr_format": 2, "shape": [2, 24], "chunks": [2, 24],
+            "dtype": "<f8", "compressor": null, "fill_value": null, "filters": null,
+            "order": "C", "dimension_separator": "."
+        });
+        let attrs = json!({
+            "quantity": "m", "dimension_order": ["sample", "value"],
+            "component_count": 3, "component_order": "xyz",
+            "storage_layout": "soa_component_major", "time_s": [0.0, 2.0e-11]
+        });
+        fs::write(path.join(".zarray"), serde_json::to_vec(&metadata).unwrap()).unwrap();
+        fs::write(path.join(".zattrs"), serde_json::to_vec(&attrs).unwrap()).unwrap();
+
+        // Each frame stores eight x values, then eight y values, then eight z values.
+        let components = [
+            [1., 1., 1., 1., 0., 0., 0., 0.],
+            [0., 0., 0., 0., 1., 1., 0., 0.],
+            [0., 0., 0., 0., 0., 0., -1., -1.],
+            [-1., -1., 0., 0., 0., 0., 0., 0.],
+            [0., 0., 1., 1., 1., 1., 0., 0.],
+            [0., 0., 0., 0., 0., 0., 1., 1.],
+        ];
+        let bytes: Vec<u8> = components
+            .into_iter()
+            .flatten()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        fs::write(path.join("0.0"), bytes).unwrap();
+    }
+
+    #[test]
+    fn flat_soa_fdm_results_read_grid_from_owning_attempt() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("results.zarr");
+        let run = format!("run-live-{}", "1".repeat(64));
+        let run_dir = store.join(&run);
+        fs::create_dir_all(&run_dir).unwrap();
+        for group in [&store, &run_dir] {
+            fs::write(group.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        }
+
+        // A prior stage has the same run ID and cell count but no trajectory.
+        let cell_size = [4.0e-9, 5.0e-9, 6.0e-9];
+        let write_attempt = |key: &str, grid: [usize; 3], spacing: [f64; 3], has_field: bool| {
+            let attempt = run_dir.join(format!("script-execution-{}-attempt-1", key.repeat(64)));
+            fs::create_dir_all(attempt.join("solver")).unwrap();
+            fs::write(attempt.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+            let mut outputs = vec![json!({"kind": "field", "path": "solver/m_final.json"})];
+            if has_field {
+                outputs.push(json!({"kind": "zarr_store", "path": "excite.zarr"}));
+            }
+            let manifest = json!({
+                "schema": "fullmag.run_manifest.v1", "run_id": format!("{run}-1"),
+                "resolved": {"backend": "fdm"}, "outputs": outputs
+            });
+            let field = json!({
+                "layout": {"backend": "fdm", "grid_cells": grid, "cell_size": spacing}
+            });
+            fs::write(attempt.join("fullmag-run.json"), serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            fs::write(attempt.join("solver/m_final.json"), serde_json::to_vec(&field).unwrap())
+                .unwrap();
+            attempt
+        };
+        write_attempt("1", [4, 2, 1], [1.0e-9; 3], false);
+        let owner = write_attempt("d", [2, 2, 2], cell_size, true);
+        let excite = owner.join("excite.zarr");
+        let stages = excite.join("stages");
+        let stage = stages.join("stage_0000_excite");
+        let fields = stage.join("fields");
+        write_flat_soa_m(&fields.join("m"));
+        for group in [&excite, &stages, &stage, &fields] {
+            fs::write(group.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        }
+        fs::write(
+            excite.join(".zattrs"),
+            r#"{"schema_version":"fullmag.stage_autosave.v1","provenance":{"execution_engine":"cuda_fdm"}}"#,
+        )
+        .unwrap();
+
+        let info = inspect_trajectory_on_disk(&store, None).unwrap();
+        assert_eq!(info.grid_shape, [2, 2, 2]);
+        assert_eq!(info.cell_size_m, cell_size);
+        assert_eq!(info.mean_m_preview, [vec![0.5, -0.25], vec![0.25, 0.5], vec![-0.25, 0.25]]);
+        let frame =
+            read_trajectory_frame_on_disk(&store, Some(&info.selected_array), 1, None).unwrap();
+        assert_eq!(frame.source_grid_shape, [2, 2, 2]);
+        assert_eq!(frame.grid_shape, [2, 2, 2]);
+        assert_eq!(frame.cell_size_m, cell_size);
+        assert_eq!(frame.mean_m, [-0.25, 0.5, 0.25]);
+        assert_eq!(&frame.vectors[0..3], &[-1., 0., 0.]);
+        assert_eq!(&frame.vectors[12..15], &[0., 1., 0.]);
+        assert_eq!(&frame.vectors[21..24], &[0., 0., 1.]);
+
+        // A stale field with a mismatched width must not reshape this trajectory.
+        write_attempt("d", [3, 2, 2], cell_size, true);
+        let stale = inspect_trajectory_on_disk(&store, None).unwrap();
+        assert_eq!(stale.grid_shape, [8, 1, 1]);
+        assert_eq!(stale.mean_m_preview, info.mean_m_preview);
+    }
+
+    #[test]
+    fn flat_soa_without_grid_hint_preserves_component_means() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("m.zarr");
+        write_flat_soa_m(&store);
+
+        let info = inspect_trajectory_on_disk(&store, None).unwrap();
+        assert_eq!(info.mean_m_preview, [vec![0.5, -0.25], vec![0.25, 0.5], vec![-0.25, 0.25]]);
+        let frame = read_trajectory_frame_on_disk(&store, None, 0, None).unwrap();
+        assert_eq!(frame.mean_m, [0.5, 0.25, -0.25]);
+        assert_eq!(&frame.vectors[21..24], &[0., 0., -1.]);
     }
 
     #[test]

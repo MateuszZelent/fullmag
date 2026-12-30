@@ -176,12 +176,8 @@ export function MeshBuildConfirmDialogContent({
   const kpis = [
     { label: "Target", value: compactTargetName(targetLabel) },
     {
-      label: "Global h_max",
-      value:
-        globalHmaxLabel ??
-        (changedCount > 0
-          ? `${changedCount} ${changedCount === 1 ? "change" : "changes"}`
-          : "Policy default"),
+      label: globalHmaxLabel ? "Max size" : "Policy edits",
+      value: globalHmaxLabel || String(changedCount),
     },
     {
       label: objectsCount != null ? "Objects" : "Mesh rev",

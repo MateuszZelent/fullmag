@@ -112,6 +112,23 @@ def close_with_title_bar(connection, window, ui, area):
         raise RuntimeError("Tauri did not exit normally through the title bar")
 
 
+def check_workspace_routes(web: Path, instance: str, fetch) -> None:
+    """Check actual HTTP fallback responses for the same URLs as the ACL and browser tests."""
+    source = Path(__file__).resolve().parents[2]
+    fixture = source / "apps/control-room/src/kernel/layout/tabRoutes.desktop.json"
+    routes = json.loads(fixture.read_text(encoding="utf-8"))
+    shell = (web / "index.html").read_bytes()
+    if not routes or not shell:
+        raise RuntimeError("The desktop navigation fixture or entry point is empty")
+    for route in routes:
+        separator = "&" if "?" in route else "?"
+        headers, body = fetch(f"{route}{separator}fullmag_api_instance={instance}")
+        if (headers.get("x-fullmag-api-instance") != instance
+                or headers.get_content_type() != "text/html" or body != shell):
+            raise RuntimeError(f"Incorrect packaged Control Room fallback for {route}")
+    print(f"Verified {len(routes)} pinned desktop routes on the packaged API")
+
+
 def check_api(root, api):
     env = api.environ()
     if env["FULLMAG_API_BIND_IP"] != "127.0.0.1":
@@ -137,6 +154,7 @@ def check_api(root, api):
     _, workspace = fetch("/workspace/?fullmag_api_instance=" + instance)
     if workspace != (root / ".fullmag/local/web/workspace/index.html").read_bytes():
         raise RuntimeError("The desktop API did not serve the packaged workspace")
+    check_workspace_routes(root / ".fullmag/local/web", instance, fetch)
     _, body = fetch("/v2/platform/capabilities")
     engines = json.loads(body)["engines"]
     expected = [("fdm", "cpu", "cpu-reference")]

@@ -743,7 +743,7 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         request_scope_instance_id: "test-api-instance".to_string(),
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
-
+        fdm_bloch_jobs: Default::default(),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
@@ -3592,7 +3592,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         request_scope_instance_id: "test-api-instance".to_string(),
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
-
+        fdm_bloch_jobs: Default::default(),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),

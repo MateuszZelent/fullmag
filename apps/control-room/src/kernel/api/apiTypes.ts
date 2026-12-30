@@ -1,5 +1,9 @@
 import type { components, paths } from "./generated/openapi-v2-types";
 
+export type FdmBlochRequest = components["schemas"]["FdmBlochRequest"];
+export type FdmBlochJob = components["schemas"]["FdmBlochJob"];
+export type FdmBlochResult = components["schemas"]["FdmBlochResult"];
+
 export type AbsorbingBoundaryConfig = components["schemas"]["AbsorbingBoundaryIR"];
 export type SpatialAbsorbingLayer = components["schemas"]["SpatialAbsorbingLayerIR"];
 export type AbsorbingBoundaryGeometry = components["schemas"]["SpatialAbsorbingGeometryIR"];
@@ -1712,6 +1716,11 @@ export interface RequestOptions {
    * `"high"` for user-initiated actions).
    */
   priority?: "high" | "low" | "auto";
+  /**
+   * Lets the request outlive the page (`fetch` keepalive). Only small JSON
+   * PATCH writes support it: browsers cap keepalive bodies at 64 KiB.
+   */
+  keepalive?: boolean;
 }
 
 export interface BinaryRequestOptions extends RequestOptions {
