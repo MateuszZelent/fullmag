@@ -60,8 +60,9 @@ const KS_SURFACE_RESULT: EvaluateResultDto = {
     ],
   },
   provenance: {
-    model_id: "dispersion.kalinikos_slavin",
-    model_version: "1.0.0",
+    model_id: TEST_KS_MANIFEST.model_id,
+    model_version: TEST_KS_MANIFEST.model_version,
+    contract_version: TEST_KS_MANIFEST.contract_version,
     implementation_version: "0.1.0",
     formulation_id: "diagonal_unpinned",
     enabled_effects: ["dipole_exchange"],
@@ -224,8 +225,9 @@ describe("AnalyticalStudyWorkspace (Stage 1E & 1F standalone workspace, 7-tab ca
         label: "Kittel f0",
       },
       provenance: {
-        model_id: "fmr.kittel",
-        model_version: "1.0.0",
+        model_id: TEST_KITTEL_MANIFEST.model_id,
+        model_version: TEST_KITTEL_MANIFEST.model_version,
+        contract_version: TEST_KITTEL_MANIFEST.contract_version,
         implementation_version: "0.1.0",
         formulation_id: "uniform_saturated",
         enabled_effects: [],
@@ -248,7 +250,9 @@ describe("AnalyticalStudyWorkspace (Stage 1E & 1F standalone workspace, 7-tab ca
     const derived = createDerivedDatasetRegistry();
     const model = workspace.createAnalyticalModelInstance({
       modelInstanceId: "ws-kittel-1",
-      modelId: "fmr.kittel",
+      modelId: TEST_KITTEL_MANIFEST.model_id,
+      modelVersion: TEST_KITTEL_MANIFEST.model_version,
+      contractVersion: TEST_KITTEL_MANIFEST.contract_version,
       label: "Kittel · Permalloy",
       formulationId: "uniform_saturated",
       draftParams: { Ms: 800000, B_ext: 0.1 },

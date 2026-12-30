@@ -741,6 +741,24 @@ describe("Stage 1 fail-closed analytical model restoration & contract versioning
       );
       expect(evalButtonsB.length).toBeGreaterThan(0);
       expect((evalButtonsB[0] as HTMLButtonElement).disabled).toBe(true);
+
+      // A provably migratable record still cannot execute its original v1 payload as v2.
+      const legacyMatrix = makeModelInstance({
+        enabledEffects: ["exchange", "dipolar"],
+        draftParams: { Ms: 800e3, thickness: 100e-9, n_modes: 4 },
+      });
+      await act(async () => {
+        root.render(
+          <AnalyticalStudyWorkspace
+            boundModelInstance={legacyMatrix}
+            executionClient={client}
+            manifests={ALL_MANIFESTS}
+          />,
+        );
+      });
+      expect(container.textContent).toContain("migration_required");
+      expect(container.textContent).toContain("dispersion.kalinikos_slavin_matrix@1.0.0");
+      expect(container.textContent).toContain("n_modes");
       expect(evaluateSpy).toHaveBeenCalledTimes(0);
     } finally {
       await act(async () => {
@@ -830,7 +848,61 @@ describe("Stage 1 fail-closed analytical model restoration & contract versioning
     }
   });
 
-  it("disambiguates legacy 3241 KS 1.0.0 records even when the server manifest reports model_version 1.0.0", () => {
+  it("creates a migrated matrix copy and exports its actual formulation, sampling and SI parameters from the inspector", async () => {
+    const original = makeModelInstance({
+      enabledEffects: ["exchange", "dipolar"],
+      draftParams: { Ms: 800e3, thickness: 100e-9, n_modes: 4 },
+      samplingSpec: { quantity: "f_of_k", mode_index: 0, max_modes: 4 },
+    });
+    const store = new AnalyzeWorkspaceStore({
+      analyticalModels: [original],
+      selection: { kind: "analytical-model", modelInstanceId: original.modelInstanceId },
+    });
+    const writeText = vi.fn(async (_text: string) => undefined);
+    const dom = installSimulationPreparationTestDom({ clipboard: { writeText } });
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const button = (label: string) => {
+      const bar = container.querySelector('[data-slot="commit-bar-immediate-actions"]');
+      return Array.from(bar?.querySelectorAll("button") ?? []).find(
+        (b) => b.textContent?.trim() === label,
+      ) as HTMLButtonElement;
+    };
+    try {
+      await act(async () => {
+        root.render(<AnalyzeStudioInspector catalogManifests={ALL_MANIFESTS} workspaceStore={store} />);
+      });
+      expect(button("Evaluate").disabled).toBe(true);
+      expect(button("Copy Python").disabled).toBe(true);
+      await act(async () => { button("Create migrated copy").click(); });
+      const [old, copy] = store.get().analyticalModels;
+      expect(old).toEqual(original);
+      expect(copy).toMatchObject({
+        modelId: KS_MATRIX_V1_MANIFEST.model_id,
+        contractVersion: ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
+        enabledEffects: [],
+        draftParams: { thickness_m: 100e-9, basis_modes: 4 },
+        samplingSpec: original.samplingSpec,
+        status: "draft",
+        resultDatasetId: null,
+      });
+      expect(container.textContent).toContain("Basis modes");
+      await act(async () => { button("Copy Python").click(); });
+      const script = writeText.mock.calls[0]![0];
+      expect(script).toContain('model_id = "dispersion.kalinikos_slavin_matrix"');
+      expect(script).toContain('formulation="matrix_unpinned"');
+      expect(script).toContain("effects=[]");
+      expect(script).toContain('"basis_modes": 4');
+      expect(script).toContain('quantity="f_of_k"');
+      expect(script).toContain("max_modes");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("blocks legacy 3241 KS migration when the required 2.0.0 target is absent", () => {
     const v1ServerManifests: readonly AnalyticalModelManifestDto[] = ALL_MANIFESTS.map((m) =>
       m.model_id === "dispersion.kalinikos_slavin" ? { ...m, model_version: "1.0.0" } : m,
     );
@@ -851,9 +923,9 @@ describe("Stage 1 fail-closed analytical model restoration & contract versioning
       },
       v1ServerManifests,
     );
-    expect(migratable3241.status).toBe("proven_migration");
-    expect(migratable3241.code).toBe("migrated_ks_3241_diagonal_unpinned_to_v2");
-    expect(migratable3241.migratedParametersSi?.thickness_m).toBe(100e-9);
+    expect(migratable3241.status).toBe("blocked_read_only");
+    expect(migratable3241.code).toBe("unsupported_migration_target");
+    expect(migratable3241.migratedParametersSi).toBeNull();
 
     const incompatible3241 = assessSavedAnalyticalModelRecord(
       {

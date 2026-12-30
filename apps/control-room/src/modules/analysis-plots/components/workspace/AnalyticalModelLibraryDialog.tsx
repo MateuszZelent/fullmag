@@ -17,7 +17,6 @@ import { useCallback, useMemo, useState, type JSX } from "react";
 
 import {
   ANALYZE_MODULE_REGISTRY,
-  ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
   createAnalyzeDraftInstance,
   matchCompatibleAnalyticalModels,
   useAnalysisContextStore,
@@ -41,10 +40,14 @@ import { useAnalyticalModelLibraryResource } from "@/kernel/resources/analytical
 import { AnalyticalModelCard } from "@/shared/analysis/AnalyticalModelCard";
 import {
   applyPresetToAnalyticalStudyDraft,
-  assessSavedAnalyticalModelRecord,
+  assessProjectAnalyticalModel,
+  assessUserAnalyticalModelEntry,
+  buildDefaultSamplingForQuantity,
+  buildDraftFromWorkspaceModel,
   createDefaultAnalyticalStudyDraft,
   formatRecordCompatibilityStatusLabel,
-  fromWireSavedModelCompatibility,
+  getAnalyticalManifestCompatibilityIssue,
+  isCurrentAnalyticalResult,
   toAnalyticalModelCatalogSummary,
   type AnalyticalModelManifestDto,
   type AnalyticalStudyDraft,
@@ -105,17 +108,23 @@ function hasWorkspaceAnalyticalModelsApi(api: unknown): boolean {
 function buildModelInstanceFromManifest(
   manifest: AnalyticalModelManifestDto,
   draft: AnalyticalStudyDraft,
-  options: {
-    readonly label?: string;
-    readonly customLibraryId?: string | null;
-    readonly select?: boolean;
-  } = {},
+  userModel: {
+    readonly entry: UserAnalyticalModelLibraryEntryDto;
+    readonly compatibility: ReturnType<typeof assessUserAnalyticalModelEntry>;
+  } | null,
+  select: boolean,
 ) {
   return {
     modelId: manifest.model_id,
     modelVersion: manifest.model_version,
-    contractVersion: manifest.contract_version ?? ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
-    label: options.label?.trim() || manifest.short_title || manifest.title,
+    contractVersion: manifest.contract_version ?? null,
+    label: userModel?.entry.name.trim() || manifest.short_title || manifest.title,
+    ...(userModel?.compatibility.status === "proven_migration"
+      ? {
+          recordCompatibility: userModel.compatibility,
+          preservedOriginalRecord: { ...userModel.entry },
+        }
+      : {}),
     formulationId: draft.formulationId,
     enabledEffects: [...draft.enabledEffects],
     draftParams: { ...draft.parametersSi },
@@ -124,8 +133,8 @@ function buildModelInstanceFromManifest(
       ...draft.sampling,
     },
     presetId: draft.presetId,
-    customLibraryId: options.customLibraryId ?? null,
-    select: options.select ?? true,
+    customLibraryId: userModel?.entry.id ?? null,
+    select,
   };
 }
 
@@ -290,9 +299,11 @@ function AnalyticalModelLibraryDialogContent({
   const [searchQuery, setSearchQuery] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [selectedModelId, setSelectedModelId] = useState<string>(
-    dialogState.initialModelId ?? "",
+    dialogState.initialSourceTab === "builtin" ? dialogState.initialModelId ?? "" : "",
   );
-  const [selectedUserModelId, setSelectedUserModelId] = useState<string>("");
+  const [selectedUserModelId, setSelectedUserModelId] = useState<string>(
+    dialogState.initialSourceTab === "my-models" ? dialogState.initialModelId ?? "" : "",
+  );
   const [selectedProjectModelId, setSelectedProjectModelId] = useState<string>("");
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
 
@@ -366,28 +377,19 @@ function AnalyticalModelLibraryDialogContent({
   const assessedUserModels = useMemo(
     () =>
       userModels.map((entry) => {
-        const compat = entry.record_compatibility
-          ? fromWireSavedModelCompatibility(entry.record_compatibility)
-          : assessSavedAnalyticalModelRecord(
-              {
-                modelId: entry.model_id,
-                modelVersion: entry.model_version,
-                contractVersion: entry.contract_version ?? null,
-                formulationId: entry.formulation_id,
-                enabledEffects: entry.enabled_effects,
-                parametersSi: entry.parameters_si,
-              },
-              manifests,
-            );
-        return { entry, compatibility: compat };
+        const compatibility = assessUserAnalyticalModelEntry(entry, manifests);
+        const modelId = compatibility.status === "proven_migration"
+          ? compatibility.migratedModelId
+          : entry.model_id;
+        return { entry, compatibility, modelId };
       }),
     [manifests, userModels],
   );
 
   const filteredUserModels = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return assessedUserModels.filter(({ entry }) => {
-      if (compatibleQuantityMap && !compatibleQuantityMap.has(entry.model_id)) {
+    return assessedUserModels.filter(({ entry, modelId }) => {
+      if (compatibleQuantityMap && (!modelId || !compatibleQuantityMap.has(modelId))) {
         return false;
       }
       if (!q) return true;
@@ -406,7 +408,11 @@ function AnalyticalModelLibraryDialogContent({
           : (manifests
               .find((m) => m.model_id === model.modelId)
               ?.outputs.map((o) => o.kind) ?? []);
-        return { model, matchedQuantities };
+        return {
+          model,
+          matchedQuantities,
+          compatibility: assessProjectAnalyticalModel(model, manifests),
+        };
       })
       .filter(({ model, matchedQuantities }) => {
         if (compatibleQuantityMap && matchedQuantities.length === 0) return false;
@@ -417,15 +423,15 @@ function AnalyticalModelLibraryDialogContent({
       });
   }, [compatibleQuantityMap, manifests, searchQuery, workspaceState.analyticalModels]);
 
-  const activeUserModel = useMemo(
-    () =>
-      sourceTab === "my-models"
-        ? (filteredUserModels.find((u) => u.entry.id === selectedUserModelId) ??
-            filteredUserModels[0] ??
-            null)
-        : null,
-    [filteredUserModels, selectedUserModelId, sourceTab],
-  );
+  const activeUserModel = useMemo(() => {
+    if (sourceTab !== "my-models") return null;
+    if (!selectedUserModelId) return filteredUserModels[0] ?? null;
+    const saved = filteredUserModels.find(({ entry }) => entry.id === selectedUserModelId);
+    if (saved) return saved;
+    // Older entrypoints passed a publication ID. Only a unique configuration is identifiable.
+    const candidates = filteredUserModels.filter(({ entry }) => entry.model_id === selectedUserModelId);
+    return candidates.length === 1 ? candidates[0]! : null;
+  }, [filteredUserModels, selectedUserModelId, sourceTab]);
 
   const activeProjectModelEntry = useMemo(
     () =>
@@ -440,22 +446,13 @@ function AnalyticalModelLibraryDialogContent({
   );
 
   const activeManifest = useMemo(() => {
-    if (sourceTab === "my-models" && activeUserModel) {
-      return (
-        manifests.find((m) => m.model_id === activeUserModel.entry.model_id) ?? null
-      );
+    if (sourceTab === "my-models") {
+      return manifests.find((m) => m.model_id === activeUserModel?.modelId) ?? null;
     }
-    if (sourceTab === "project" && activeProjectModelEntry) {
-      return (
-        manifests.find((m) => m.model_id === activeProjectModelEntry.model.modelId) ??
-        null
-      );
+    if (sourceTab === "project") {
+      return manifests.find((m) => m.model_id === activeProjectModelEntry?.model.modelId) ?? null;
     }
-    const exact =
-      filteredManifests.find((m) => m.model_id === selectedModelId) ??
-      manifests.find((m) => m.model_id === selectedModelId) ??
-      null;
-    return exact ?? filteredManifests[0] ?? null;
+    return filteredManifests.find((m) => m.model_id === selectedModelId) ?? filteredManifests[0] ?? null;
   }, [
     activeProjectModelEntry,
     activeUserModel,
@@ -467,47 +464,47 @@ function AnalyticalModelLibraryDialogContent({
 
   const previewDraft = useMemo<AnalyticalStudyDraft | null>(() => {
     if (!activeManifest) return null;
-    if (sourceTab === "my-models" && activeUserModel) {
+    if (activeUserModel) {
+      const { entry, compatibility } = activeUserModel;
       const base = createDefaultAnalyticalStudyDraft(activeManifest);
       return {
         ...base,
-        formulationId: activeUserModel.entry.formulation_id || base.formulationId,
-        enabledEffects: [...activeUserModel.entry.enabled_effects],
-        parametersSi: { ...base.parametersSi, ...activeUserModel.entry.parameters_si },
+        presetId: null,
+        formulationId: compatibility.migratedFormulationId ?? entry.formulation_id,
+        enabledEffects: [...(compatibility.migratedEnabledEffects ?? entry.enabled_effects)],
+        parametersSi: { ...(compatibility.migratedParametersSi ?? entry.parameters_si) },
+        sampling: buildDefaultSamplingForQuantity(activeManifest, base.quantity),
       };
     }
-    if (sourceTab === "project" && activeProjectModelEntry) {
-      const base = createDefaultAnalyticalStudyDraft(activeManifest);
-      return {
-        ...base,
-        formulationId: activeProjectModelEntry.model.formulationId || base.formulationId,
-        enabledEffects: [...activeProjectModelEntry.model.enabledEffects],
-        parametersSi: {
-          ...base.parametersSi,
-          ...activeProjectModelEntry.model.draftParams,
-        },
-      };
+    if (activeProjectModelEntry) {
+      return buildDraftFromWorkspaceModel(activeManifest, activeProjectModelEntry.model);
     }
     const base = createDefaultAnalyticalStudyDraft(activeManifest);
     if (selectedPresetId) {
       return applyPresetToAnalyticalStudyDraft(activeManifest, selectedPresetId, base);
     }
     return base;
-  }, [activeManifest, activeProjectModelEntry, activeUserModel, selectedPresetId, sourceTab]);
+  }, [activeManifest, activeProjectModelEntry, activeUserModel, selectedPresetId]);
 
-  const isSelectedUserModelBlocked =
-    sourceTab === "my-models" &&
-    activeUserModel?.compatibility.status === "blocked_read_only";
+  const selectedCompatibility = activeUserModel?.compatibility ?? activeProjectModelEntry?.compatibility;
+  const blockedReason =
+    dialogState.intent === "attach-reference" && !isAttachMode
+      ? "The selected analysis is unavailable or does not accept analytical references."
+      : selectedCompatibility?.status === "blocked_read_only"
+        ? selectedCompatibility.reason || "This model configuration is incompatible with the library."
+        : activeManifest && getAnalyticalManifestCompatibilityIssue(activeManifest);
 
   const activeProjectEvalResult = useMemo<EvaluateResultDto | null>(() => {
-    const model = activeProjectModelEntry?.model;
-    if (!model) return null;
-    const ds = model.resultDatasetId
-      ? derivedRegistry.get(model.resultDatasetId)
-      : derivedRegistry.getLatestForProducer(model.modelInstanceId);
+    if (!activeProjectModelEntry) return null;
+    const { model } = activeProjectModelEntry;
+    const ds = model.resultDatasetId ? derivedRegistry.get(model.resultDatasetId) : null;
     if (!ds) return null;
-    const payload = derivedRegistry.getPayload<EvaluateResultDto>(ds.payloadLeaseId);
-    return payload && payload.payload && payload.provenance ? payload : null;
+    const result = derivedRegistry.getPayload<EvaluateResultDto>(ds.payloadLeaseId);
+    return result?.payload &&
+      isCurrentAnalyticalResult(model, ds, result) &&
+      activeProjectModelEntry.matchedQuantities.includes(result.quantity)
+      ? result
+      : null;
   }, [activeProjectModelEntry, derivedRegistry]);
 
   const handleClose = useCallback(() => {
@@ -515,17 +512,9 @@ function AnalyticalModelLibraryDialogContent({
   }, []);
 
   const handleAddToProjectModels = useCallback(() => {
-    if (!activeManifest || !previewDraft || isSelectedUserModelBlocked) return;
-    const label =
-      sourceTab === "my-models" && activeUserModel
-        ? activeUserModel.entry.name
-        : activeManifest.short_title || activeManifest.title;
+    if (!activeManifest || !previewDraft || blockedReason) return;
     workspace.createAnalyticalModelInstance(
-      buildModelInstanceFromManifest(activeManifest, previewDraft, {
-        label,
-        customLibraryId: sourceTab === "my-models" ? activeUserModel?.entry.id ?? null : null,
-        select: true,
-      }),
+      buildModelInstanceFromManifest(activeManifest, previewDraft, activeUserModel, true),
     );
     analyzeShellState.setLeftDrawerView("analyze-tree");
     analyzeShellState.setRightAnalyzeToolActive(true);
@@ -534,29 +523,19 @@ function AnalyticalModelLibraryDialogContent({
     activeManifest,
     activeUserModel,
     handleClose,
-    isSelectedUserModelBlocked,
+    blockedReason,
     previewDraft,
-    sourceTab,
     workspace,
   ]);
 
   const handleCreateAnalyticalStudy = useCallback(() => {
-    if (!activeManifest || !previewDraft || isSelectedUserModelBlocked) return;
+    if (!activeManifest || !previewDraft || blockedReason) return;
     let modelInstance: AnalyticalModelInstance;
     if (sourceTab === "project" && activeProjectModelEntry) {
       modelInstance = activeProjectModelEntry.model;
     } else {
-      const label =
-        sourceTab === "my-models" && activeUserModel
-          ? activeUserModel.entry.name
-          : activeManifest.short_title || activeManifest.title;
       modelInstance = workspace.createAnalyticalModelInstance(
-        buildModelInstanceFromManifest(activeManifest, previewDraft, {
-          label,
-          customLibraryId:
-            sourceTab === "my-models" ? activeUserModel?.entry.id ?? null : null,
-          select: false,
-        }),
+        buildModelInstanceFromManifest(activeManifest, previewDraft, activeUserModel, false),
       );
     }
 
@@ -595,7 +574,7 @@ function AnalyticalModelLibraryDialogContent({
     activeUserModel,
     contextStore,
     handleClose,
-    isSelectedUserModelBlocked,
+    blockedReason,
     previewDraft,
     sourceTab,
     workspace,
@@ -603,11 +582,14 @@ function AnalyticalModelLibraryDialogContent({
 
   const handleAttachToHost = useCallback(
     (mode: "link" | "copy" | "pin") => {
-      if (!hostInstance || !activeManifest || !previewDraft || isSelectedUserModelBlocked) {
+      if (!hostInstance || !activeManifest || !previewDraft || blockedReason) {
         return;
       }
       const matched = compatibleQuantityMap?.get(activeManifest.model_id) ?? [];
-      const quantityKind = matched[0] ?? previewDraft.quantity;
+      const quantityKind = mode === "pin"
+        ? activeProjectEvalResult?.quantity
+        : matched.includes(previewDraft.quantity) ? previewDraft.quantity : matched[0];
+      if (!quantityKind || !matched.includes(quantityKind)) return;
 
       if (sourceTab === "project" && activeProjectModelEntry) {
         const model = activeProjectModelEntry.model;
@@ -631,17 +613,15 @@ function AnalyticalModelLibraryDialogContent({
         return;
       }
 
-      const label =
-        sourceTab === "my-models" && activeUserModel
-          ? activeUserModel.entry.name
-          : activeManifest.short_title || activeManifest.title;
+      const attachedDraft = quantityKind === previewDraft.quantity
+        ? previewDraft
+        : {
+            ...previewDraft,
+            quantity: quantityKind,
+            sampling: buildDefaultSamplingForQuantity(activeManifest, quantityKind),
+          };
       const created = workspace.createAnalyticalModelInstance(
-        buildModelInstanceFromManifest(activeManifest, previewDraft, {
-          label,
-          customLibraryId:
-            sourceTab === "my-models" ? activeUserModel?.entry.id ?? null : null,
-          select: false,
-        }),
+        buildModelInstanceFromManifest(activeManifest, attachedDraft, activeUserModel, false),
       );
       workspace.attachAnalyticalReference(
         hostInstance.instanceId,
@@ -659,7 +639,7 @@ function AnalyticalModelLibraryDialogContent({
       compatibleQuantityMap,
       handleClose,
       hostInstance,
-      isSelectedUserModelBlocked,
+      blockedReason,
       previewDraft,
       sourceTab,
       workspace,
@@ -920,7 +900,7 @@ function AnalyticalModelLibraryDialogContent({
 
           {/* Right pane: Wide 7-tab AnalyticalModelCard */}
           <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-            {isSelectedUserModelBlocked && activeUserModel ? (
+            {blockedReason ? (
               <div
                 className="mb-fm-2 flex items-start gap-2 rounded-fm-card border border-fm-danger/40 bg-fm-danger/10 p-fm-3 text-xs text-fm-danger"
                 role="alert"
@@ -929,18 +909,18 @@ function AnalyticalModelLibraryDialogContent({
                 <div className="flex flex-col gap-1">
                   <span className="font-semibold">
                     Record Compatibility:{" "}
-                    {formatRecordCompatibilityStatusLabel(activeUserModel.compatibility.status)}
+                    {formatRecordCompatibilityStatusLabel("blocked_read_only")}
                   </span>
-                  <p className="text-fm-primary">{activeUserModel.compatibility.reason}</p>
+                  <p className="text-fm-primary">{blockedReason}</p>
                 </div>
               </div>
             ) : null}
 
-            {activeManifest && previewDraft ? (
+            {blockedReason ? null : activeManifest && previewDraft ? (
               <AnalyticalModelCard
                 draft={previewDraft}
                 manifest={activeManifest}
-                onApplyPreset={(presetId) => setSelectedPresetId(presetId)}
+                onApplyPreset={sourceTab === "builtin" ? setSelectedPresetId : undefined}
               />
             ) : (
               <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs text-fm-muted">
@@ -960,7 +940,7 @@ function AnalyticalModelLibraryDialogContent({
               sourceTab === "project" && activeProjectModelEntry ? (
                 <>
                   <Button
-                    disabled={!activeManifest || isSelectedUserModelBlocked}
+                    disabled={!activeManifest || Boolean(blockedReason)}
                     size="sm"
                     type="button"
                     variant="secondary"
@@ -970,7 +950,7 @@ function AnalyticalModelLibraryDialogContent({
                     Create Independent Copy
                   </Button>
                   <Button
-                    disabled={!activeProjectEvalResult || isSelectedUserModelBlocked}
+                    disabled={!activeProjectEvalResult || Boolean(blockedReason)}
                     disabledReason={
                       !activeProjectEvalResult
                         ? "Evaluate this project model first before pinning its result."
@@ -985,7 +965,7 @@ function AnalyticalModelLibraryDialogContent({
                     Pin Current Result
                   </Button>
                   <Button
-                    disabled={!activeManifest || isSelectedUserModelBlocked}
+                    disabled={!activeManifest || Boolean(blockedReason)}
                     size="sm"
                     type="button"
                     variant="primary"
@@ -998,7 +978,7 @@ function AnalyticalModelLibraryDialogContent({
               ) : (
                 <>
                   <Button
-                    disabled={!activeManifest || isSelectedUserModelBlocked}
+                    disabled={!activeManifest || Boolean(blockedReason)}
                     size="sm"
                     type="button"
                     variant="secondary"
@@ -1008,7 +988,7 @@ function AnalyticalModelLibraryDialogContent({
                     Attach Independent Copy
                   </Button>
                   <Button
-                    disabled={!activeManifest || isSelectedUserModelBlocked}
+                    disabled={!activeManifest || Boolean(blockedReason)}
                     size="sm"
                     type="button"
                     variant="primary"
@@ -1022,13 +1002,8 @@ function AnalyticalModelLibraryDialogContent({
             ) : (
               <>
                 <Button
-                  disabled={!activeManifest || isSelectedUserModelBlocked}
-                  disabledReason={
-                    isSelectedUserModelBlocked
-                      ? (activeUserModel?.compatibility.reason ??
-                        "Incompatible saved model record.")
-                      : undefined
-                  }
+                  disabled={!activeManifest || Boolean(blockedReason)}
+                  disabledReason={blockedReason ?? undefined}
                   size="sm"
                   type="button"
                   variant="secondary"
@@ -1038,13 +1013,8 @@ function AnalyticalModelLibraryDialogContent({
                   Add Model to Project
                 </Button>
                 <Button
-                  disabled={!activeManifest || isSelectedUserModelBlocked}
-                  disabledReason={
-                    isSelectedUserModelBlocked
-                      ? (activeUserModel?.compatibility.reason ??
-                        "Incompatible saved model record.")
-                      : undefined
-                  }
+                  disabled={!activeManifest || Boolean(blockedReason)}
+                  disabledReason={blockedReason ?? undefined}
                   size="sm"
                   type="button"
                   variant="primary"

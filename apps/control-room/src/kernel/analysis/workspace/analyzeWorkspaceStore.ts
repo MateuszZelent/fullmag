@@ -50,7 +50,6 @@ import {
   type AnalyzeStarterTemplate,
 } from "./analyzeTemplates";
 import {
-  ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
   ENTIRE_DOMAIN_TARGET_SCOPE,
   type AnalysisFolderNode,
   type AnalysisInputBinding,
@@ -1066,10 +1065,7 @@ export class AnalyzeWorkspaceStore {
       modelInstanceId,
       modelId: input.modelId,
       modelVersion: input.modelVersion ?? "1.0.0",
-      contractVersion:
-        input.contractVersion === undefined
-          ? ANALYTICAL_MODEL_CONTRACT_VERSION_V2
-          : input.contractVersion,
+      contractVersion: input.contractVersion ?? null,
       label: input.label.trim() || input.modelId,
       folderId: input.folderId ?? null,
       sortOrder: nextSortOrder(siblings),

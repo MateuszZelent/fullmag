@@ -27,8 +27,10 @@ import {
   AnalyticalModelsReferenceSection,
 } from "@/shared/analysis";
 import {
-  assessSavedAnalyticalModelRecord,
-  inferQuantityForSavedModel,
+  assessProjectAnalyticalModel,
+  buildDefaultSamplingForQuantity,
+  getAnalyticalManifestCompatibilityIssue,
+  isCurrentAnalyticalResult,
   toScientificModelProvenance,
   type AnalyticalModelManifestDto,
   type EvaluateRequestDto,
@@ -283,44 +285,44 @@ function AnalyzeStudioInspectorBody({
     workspace,
   ]);
 
+  const usableManifests = useMemo(
+    () => catalogManifests.filter((m) => !getAnalyticalManifestCompatibilityIssue(m)),
+    [catalogManifests],
+  );
+  const usableProjectModels = useMemo(
+    () => state.analyticalModels.filter(
+      (model) => assessProjectAnalyticalModel(model, usableManifests).status === "compatible",
+    ),
+    [state.analyticalModels, usableManifests],
+  );
+
   const evaluatedResultsByModelId = useMemo<
     Readonly<Record<string, EvaluateResultDto | undefined>>
   >(() => {
     void derivedVersion;
     const map: Record<string, EvaluateResultDto | undefined> = {};
-    for (const model of state.analyticalModels) {
+    for (const model of usableProjectModels) {
       const ds = model.resultDatasetId
         ? derivedRegistry.get(model.resultDatasetId)
         : derivedRegistry.getLatestForProducer(model.modelInstanceId);
       if (ds) {
         const payload = derivedRegistry.getPayload<EvaluateResultDto>(ds.payloadLeaseId);
-        if (payload && payload.payload && payload.provenance) {
+        if (payload?.payload && isCurrentAnalyticalResult(model, ds, payload)) {
           map[model.modelInstanceId] = payload;
         }
       }
     }
     return map;
-  }, [derivedRegistry, derivedVersion, state.analyticalModels]);
+  }, [derivedRegistry, derivedVersion, usableProjectModels]);
 
   const handleEvaluateModel = useCallback(
     async (model: AnalyticalModelInstance) => {
+      // Standalone embeds can supply an evaluator without the API-backed catalog.
       const compatibility =
-        model.recordCompatibility?.status === "blocked_read_only"
+        onEvaluateModel && catalogManifests.length === 0 &&
+        model.contractVersion === ANALYTICAL_MODEL_CONTRACT_VERSION_V2
           ? model.recordCompatibility
-          : catalogManifests.length > 0
-            ? assessSavedAnalyticalModelRecord(
-                {
-                  modelId: model.modelId,
-                  modelVersion: model.modelVersion,
-                  contractVersion: model.contractVersion ?? null,
-                  formulationId: model.formulationId,
-                  enabledEffects: model.enabledEffects,
-                  parametersSi: model.draftParams,
-                  quantity: inferQuantityForSavedModel(model),
-                },
-                catalogManifests,
-              )
-            : null;
+          : assessProjectAnalyticalModel(model, catalogManifests);
       if (compatibility?.status === "blocked_read_only") {
         workspace.markAnalyticalModelFailed(model.modelInstanceId, {
           error:
@@ -682,9 +684,9 @@ function AnalyzeStudioInspectorBody({
         (({ instance, definition, workspace: ws }) => (
           <AnalyticalModelsReferenceSection
             acceptedReferenceQuantities={definition?.acceptedReferenceQuantities ?? []}
-            catalogManifests={catalogManifests}
+            catalogManifests={usableManifests}
             evaluatedResultsByModelId={evaluatedResultsByModelId}
-            projectModels={state.analyticalModels}
+            projectModels={usableProjectModels}
             references={instance.analyticalRefs}
             onBrowseLibrary={() =>
               analyzeShellState.openAnalyticalLibraryDialog({
@@ -709,8 +711,11 @@ function AnalyzeStudioInspectorBody({
               const created = ws.createAnalyticalModelInstance({
                 modelId: manifest.model_id,
                 modelVersion: manifest.model_version,
-                contractVersion:
-                  manifest.contract_version ?? ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
+                contractVersion: manifest.contract_version ?? null,
+                samplingSpec: {
+                  quantity: quantityKind,
+                  ...buildDefaultSamplingForQuantity(manifest, quantityKind),
+                },
                 formulationId:
                   formulations.find((f) => f.is_default)?.id ??
                   formulations[0]?.id ??
@@ -733,12 +738,13 @@ function AnalyzeStudioInspectorBody({
                 createLinkedReferenceBinding(model, quantityKind),
               )
             }
-            onPinResult={(model, quantityKind, result) =>
+            onPinResult={(model, _quantityKind, result) => {
+              if (!definition?.acceptedReferenceQuantities.includes(result.quantity)) return;
               ws.attachAnalyticalReference(
                 instance.instanceId,
-                createPinnedReferenceBinding(model, quantityKind, result),
-              )
-            }
+                createPinnedReferenceBinding(model, result.quantity, result),
+              );
+            }}
             onPresentationChange={(referenceId, patch) =>
               ws.updateReferencePresentation(instance.instanceId, referenceId, patch)
             }
@@ -749,13 +755,14 @@ function AnalyzeStudioInspectorBody({
         )),
     }),
     [
-      catalogManifests,
       derivedRegistry,
       derivedVersion,
       evaluatedResultsByModelId,
       extensions,
-      state.analyticalModels,
+      state.analyticalModels.length,
       state.sourceInspections,
+      usableManifests,
+      usableProjectModels,
     ],
   );
 

@@ -258,6 +258,137 @@ describe("Stage 2 unified Analytical Model Library across all entrypoints", () =
     }
   });
 
+  it("uses the declared quantity and SI dimension when attaching a newly registered model to FFT", async () => {
+    analyzeShellState.resetForTests();
+    const workspace = createAnalyzeWorkspaceStore();
+    const host = workspace.createDraftInstance({ moduleId: "analysis.fft-spectrum", label: "FFT" });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        analyzeShellState.openAnalyticalLibraryDialog({
+          intent: "attach-reference",
+          hostInstanceId: host.instanceId,
+        });
+        root.render(
+          <AnalyticalModelLibraryDialog
+            contextStore={createAnalysisContextStore()}
+            derivedRegistry={createDerivedDatasetRegistry()}
+            manifestsOverride={[DYNAMIC_ELEVENTH_MODEL]}
+            workspaceStore={workspace}
+          />,
+        );
+      });
+      const link = Array.from(document.body.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Add & Link to FFT"),
+      );
+      expect(link?.disabled).toBe(false);
+      await act(async () => { link!.click(); });
+      const model = workspace.get().analyticalModels[0]!;
+      expect(model.samplingSpec).toEqual({ quantity: "f0_scalar" });
+      expect(workspace.get().instances[0]?.analyticalRefs[0]).toMatchObject({
+        bindingMode: "link",
+        targetModelInstanceId: model.modelInstanceId,
+        quantityKind: "f0_scalar",
+      });
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("keeps an empty tab or unversioned catalog inert and applies the proven matrix migration before adding", async () => {
+    analyzeShellState.resetForTests();
+    const workspace = createAnalyzeWorkspaceStore();
+    const context = createAnalysisContextStore();
+    const derived = createDerivedDatasetRegistry();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const matrix = TEN_BUILTIN_MANIFESTS.find((m) =>
+      m.model_id === "dispersion.kalinikos_slavin_matrix",
+    )!;
+    const target = {
+      ...matrix,
+      formulations: [{ ...matrix.formulations[0]!, id: "matrix_unpinned" }],
+      extensions: [],
+      parameters: [
+        { ...matrix.parameters[0]!, id: "thickness_m", default_value_si: 1e-8, min_si: 0 },
+        { ...matrix.parameters[0]!, id: "basis_modes", default_value_si: 2, min_si: 2, max_si: 16 },
+      ],
+    };
+    const source = TEN_BUILTIN_MANIFESTS.find((m) =>
+      m.model_id === "dispersion.kalinikos_slavin",
+    )!;
+    const legacy = {
+      ...SAMPLE_USER_MODELS[0]!,
+      name: "Original matrix",
+      model_id: source.model_id,
+      contract_version: null,
+      formulation_id: "multimode_matrix",
+      enabled_effects: ["exchange", "dipolar"],
+      parameters_si: { thickness: 100e-9, n_modes: 4 },
+    };
+    const open = async (
+      tab: "builtin" | "my-models",
+      manifests: readonly AnalyticalModelManifestDto[],
+      entries: readonly UserAnalyticalModelLibraryEntryDto[],
+    ) => {
+      await act(async () => {
+        analyzeShellState.openAnalyticalLibraryDialog({
+          intent: "add-project-model",
+          initialSourceTab: tab,
+          initialModelId: tab === "my-models" ? legacy.id : null,
+        });
+        root.render(
+          <AnalyticalModelLibraryDialog
+            contextStore={context}
+            derivedRegistry={derived}
+            key={tab}
+            manifestsOverride={manifests}
+            userModelsOverride={entries}
+            workspaceStore={workspace}
+          />,
+        );
+      });
+      return Array.from(document.body.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Add Model to Project"),
+      )!;
+    };
+    try {
+      const unavailable = await open("builtin", [{ ...source, contract_version: null }], []);
+      expect(unavailable.disabled).toBe(true);
+      expect(document.body.textContent).toContain("no contract version");
+      const empty = await open("my-models", [source, target], []);
+      expect(empty.disabled).toBe(true);
+      expect(workspace.get().analyticalModels).toHaveLength(0);
+
+      const other = { ...legacy, id: "another", name: "Other matrix", parameters_si: { thickness: 20e-9, n_modes: 3 } };
+      const add = await open("my-models", [source, target], [other, legacy]);
+      const selected = document.body.querySelector("[data-library-user-model-id][aria-selected=true]");
+      expect(selected?.getAttribute("data-library-user-model-id")).toBe(legacy.id);
+      expect(add.disabled).toBe(false);
+      await act(async () => { add.click(); });
+      const created = workspace.get().analyticalModels[0]!;
+      expect(created).toMatchObject({
+        label: legacy.name,
+        modelId: target.model_id,
+        modelVersion: target.model_version,
+        contractVersion: ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
+        formulationId: "matrix_unpinned",
+        enabledEffects: [],
+        presetId: null,
+        recordCompatibility: { status: "proven_migration" },
+        preservedOriginalRecord: legacy,
+      });
+      expect(created.draftParams).toEqual({ thickness_m: 100e-9, basis_modes: 4 });
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
   it("separates Add Model to Project from Create Analytical Study and supports linking an unknown dynamic 11th model to FFT while filtering out incompatible hosts", async () => {
     analyzeShellState.resetForTests();
     const container = document.createElement("div");
@@ -284,6 +415,19 @@ describe("Stage 2 unified Analytical Model Library across all entrypoints", () =
     );
     expect(fftMatches.some((m) => m.model.modelId === DYNAMIC_ELEVENTH_MODEL.model_id)).toBe(true);
     expect(hystMatches.some((m) => m.model.modelId === DYNAMIC_ELEVENTH_MODEL.model_id)).toBe(false);
+
+    // The same plugin can expose multiple quantities, but no host may infer an undeclared marker.
+    const curveOnly = {
+      ...DYNAMIC_ELEVENTH_MODEL,
+      outputs: DYNAMIC_ELEVENTH_MODEL.outputs.filter((o) => o.kind !== "f0_scalar"),
+    };
+    const curveSummary = toAnalyticalModelCatalogSummary(curveOnly);
+    expect(matchCompatibleAnalyticalModels(fftDef.acceptedReferenceQuantities, [curveSummary])).toHaveLength(0);
+    for (const id of ["analysis.analytical-study", "analysis.comparison"] as const) {
+      const host = ANALYZE_MODULE_REGISTRY.getDefinition(id)!;
+      const matches = matchCompatibleAnalyticalModels(host.acceptedReferenceQuantities, [curveSummary]);
+      expect(matches[0]?.matchedQuantities).toEqual(["f_of_k"]);
+    }
 
     // Reject a malformed model whose output declares wrong SI units for f0_scalar ("T" instead of "Hz")
     const badUnitModel = makeManifest(

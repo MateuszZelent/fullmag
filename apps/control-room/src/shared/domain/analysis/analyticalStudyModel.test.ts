@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   applyParameterImportDiff,
+  assessUserAnalyticalModelEntry,
   buildAnalyticalSurface3DScene,
   buildEvaluateRequest,
   buildFitRequest,
@@ -375,6 +376,74 @@ describe("analyticalStudyModel (Stage 1E & 1F generic manifest logic)", () => {
     );
     expect(py).toContain("dispersion.kalinikos_slavin");
     expect(py).toContain("Kalinikos");
+  });
+
+  it("exports the public Python evaluate signature and preserves sampling strings, nulls and explicit empty effects", () => {
+    const sampling = {
+      sweep_param_id: "true null false",
+      sweep_values_si: [1e-12, 0.02],
+      axis_y: null,
+    };
+    const manifest = {
+      ...TEST_KS_MANIFEST,
+      title: "Test\nprint('metadata')",
+    };
+    const draft = { ...createDefaultAnalyticalStudyDraft(manifest), enabledEffects: [], sampling };
+    const script = generateAnalyticalStudyPythonScript(manifest, draft);
+    expect(script).toContain("fm.analysis.models.get_manifest(model_id)");
+    expect(script).toContain('manifest.get("model_version") != "2.0.0"');
+    expect(script).toContain('manifest.get("contract_version") != "fullmag.analytical_model_contract.v2"');
+    expect(script).toContain('formulation="diagonal_unpinned"');
+    expect(script).toContain("effects=[]");
+    expect(script).toContain("parameters=parameters_si");
+    expect(script).not.toMatch(/formulation_id=|enabled_effects=|parameters_si=parameters_si/);
+    expect(script).not.toContain("\nprint('metadata')");
+    const encoded = script.match(/^sampling = json\.loads\((.*)\)$/m);
+    expect(JSON.parse(JSON.parse(encoded![1]!))).toEqual(sampling);
+
+    for (const invalid of [
+      { ...draft, parametersSi: { Ms: Number.NaN } },
+      { ...draft, sampling: { sweep_values_si: [Number.POSITIVE_INFINITY] } },
+      { ...draft, modelVersion: "1.0.0" },
+    ]) {
+      const badScript = generateAnalyticalStudyPythonScript(manifest, invalid);
+      expect(badScript).toMatch(/^raise /);
+      expect(badScript).not.toContain("models.evaluate");
+    }
+  });
+
+  it("keeps an absent contract absent and rejects an unversioned catalog or a stale compatibility report", () => {
+    const manifest = { ...TEST_KITTEL_MANIFEST, contract_version: null };
+    const draft = createDefaultAnalyticalStudyDraft(manifest);
+    const snapshot = serializeProjectAnalyticalModel(manifest, draft, null, "id", "sample");
+    expect(snapshot.contractVersion).toBeNull();
+    const entry = {
+      id: "saved",
+      revision: 1,
+      name: "Saved",
+      model_id: draft.modelId,
+      model_version: draft.modelVersion,
+      formulation_id: draft.formulationId,
+      enabled_effects: draft.enabledEffects,
+      parameters_si: draft.parametersSi,
+      updated_at_ms: 0,
+      record_compatibility: {
+        status: "compatible" as const,
+        code: "exact_match",
+        original_model_id: draft.modelId,
+        original_model_version: draft.modelVersion,
+      },
+    };
+    expect(assessUserAnalyticalModelEntry(entry, [manifest]).code).toBe("unsupported_manifest_contract");
+    expect(assessUserAnalyticalModelEntry(entry, [TEST_KITTEL_MANIFEST]).status).toBe("compatible");
+    expect(assessUserAnalyticalModelEntry({
+      ...entry,
+      record_compatibility: { ...entry.record_compatibility, original_model_id: "other.model" },
+    }, [TEST_KITTEL_MANIFEST]).code).toBe("inconsistent_compatibility_report");
+    expect(assessUserAnalyticalModelEntry({
+      ...entry,
+      record_compatibility: { ...entry.record_compatibility, status: "blocked_read_only" },
+    }, [TEST_KITTEL_MANIFEST]).status).toBe("blocked_read_only");
   });
 
   it("parses CSV/JSON fit data with unit scaling and builds Z-sorted Canvas2D 3D surfaces for surface2_d", () => {

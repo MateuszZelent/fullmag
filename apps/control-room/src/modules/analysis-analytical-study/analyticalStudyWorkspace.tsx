@@ -25,6 +25,7 @@ import {
 } from "@/shared/charts/ScientificEChart";
 import {
   applyPresetToAnalyticalStudyDraft,
+  assessProjectAnalyticalModel,
   assessSavedAnalyticalModelRecord,
   buildDefaultSamplingForQuantity,
   buildDraftFromWorkspaceModel,
@@ -37,7 +38,7 @@ import {
   formatRecordCompatibilityStatusLabel,
   formatValidationStatusLabel,
   groupParametersByGroup,
-  inferQuantityForSavedModel,
+  getAnalyticalManifestCompatibilityIssue,
   parseTabularDataForFit,
   resolveVisibleParameters,
   serializeProjectAnalyticalModel,
@@ -183,51 +184,34 @@ export function AnalyticalStudyWorkspace({
 
   const recordCompatibility = useMemo(() => {
     if (boundModelInstance) {
-      if (boundModelInstance.recordCompatibility?.status === "blocked_read_only") {
-        return boundModelInstance.recordCompatibility;
-      }
-      if (manifests.length > 0 || boundModelInstance.contractVersion) {
-        return assessSavedAnalyticalModelRecord(
-          {
-            modelId: boundModelInstance.modelId,
-            modelVersion: boundModelInstance.modelVersion,
-            contractVersion: boundModelInstance.contractVersion ?? null,
-            formulationId: boundModelInstance.formulationId,
-            enabledEffects: boundModelInstance.enabledEffects,
-            parametersSi: boundModelInstance.draftParams,
-            quantity: inferQuantityForSavedModel(boundModelInstance),
-          },
-          manifests,
-        );
-      }
-      return boundModelInstance.recordCompatibility ?? null;
+      return assessProjectAnalyticalModel(boundModelInstance, manifests);
     }
     if (restored) {
       if (restored.recordCompatibility?.status === "blocked_read_only") {
         return restored.recordCompatibility;
       }
-      if (manifests.length > 0 || restored.contractVersion) {
-        return assessSavedAnalyticalModelRecord(
-          {
-            modelId: restored.draft.modelId,
-            modelVersion: restored.draft.modelVersion,
-            contractVersion:
-              restored.contractVersion ?? restored.manifestSnapshot.contract_version ?? null,
-            formulationId: restored.draft.formulationId,
-            enabledEffects: restored.draft.enabledEffects,
-            parametersSi: restored.draft.parametersSi,
-            quantity: restored.draft.quantity,
-          },
-          manifests.length > 0 ? manifests : [restored.manifestSnapshot],
-        );
-      }
-      return restored.recordCompatibility ?? null;
+      return assessSavedAnalyticalModelRecord(
+        {
+          modelId: restored.draft.modelId,
+          modelVersion: restored.draft.modelVersion,
+          contractVersion: restored.contractVersion ?? restored.manifestSnapshot.contract_version,
+          formulationId: restored.draft.formulationId,
+          enabledEffects: restored.draft.enabledEffects,
+          parametersSi: restored.draft.parametersSi,
+          quantity: restored.draft.quantity,
+        },
+        manifests.length > 0 ? manifests : [restored.manifestSnapshot],
+      );
     }
     return null;
   }, [boundModelInstance, manifests, restored]);
 
+  const manifestIssue = activeManifest && getAnalyticalManifestCompatibilityIssue(activeManifest);
+  const migrationPending = recordCompatibility?.status === "proven_migration";
   const isRecordBlockedReadOnly =
     recordCompatibility?.status === "blocked_read_only" ||
+    migrationPending ||
+    Boolean(manifestIssue) ||
     (hasExplicitSavedTarget && !activeManifest);
 
   const [draft, setDraft] = useState<AnalyticalStudyDraft | null>(() => {
@@ -609,11 +593,12 @@ export function AnalyticalStudyWorkspace({
     const blockedModelId =
       boundModelInstance?.modelId ?? restored?.draft.modelId ?? effectiveSelectedModelId;
     const blockedModelVersion =
-      boundModelInstance?.modelVersion ?? restored?.draft.modelVersion ?? "unknown";
+      boundModelInstance?.modelVersion ?? restored?.draft.modelVersion ?? activeManifest?.model_version ?? "unknown";
     const blockedContractVersion =
       boundModelInstance?.contractVersion ??
       restored?.contractVersion ??
       recordCompatibility?.originalContractVersion ??
+      (!hasExplicitSavedTarget ? activeManifest?.contract_version : null) ??
       "unspecified (legacy v1)";
     const blockedFormulation =
       boundModelInstance?.formulationId ?? restored?.draft.formulationId ?? "(unspecified)";
@@ -622,6 +607,8 @@ export function AnalyticalStudyWorkspace({
     const blockedParams =
       boundModelInstance?.draftParams ?? restored?.draft.parametersSi ?? {};
     const blockedReason =
+      manifestIssue ??
+      (migrationPending ? "Migrate the saved model before running this study." : null) ??
       recordCompatibility?.reason ??
       `Model "${blockedModelId}@${blockedModelVersion}" is unavailable or incompatible with this contract. Original configuration and saved results are preserved read-only.`;
 
@@ -646,7 +633,9 @@ export function AnalyticalStudyWorkspace({
               <span className="font-semibold">
                 Record Compatibility: {formatRecordCompatibilityStatusLabel("blocked_read_only")}
               </span>
-              <Badge variant="danger">{recordCompatibility?.code ?? "unknown_model_id"}</Badge>
+              <Badge variant="danger">
+                {migrationPending ? "migration_required" : recordCompatibility?.code ?? "unsupported_manifest_contract"}
+              </Badge>
             </div>
             <p className="text-fm-primary">{blockedReason}</p>
             <p className="text-[11px] text-fm-secondary">

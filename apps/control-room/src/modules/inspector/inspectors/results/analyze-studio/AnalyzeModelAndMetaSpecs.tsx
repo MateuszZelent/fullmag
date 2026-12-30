@@ -27,6 +27,7 @@ import type { Selection } from "@/kernel/selection/selectionTypes";
 import {
   assessSavedAnalyticalModelRecord,
   formatRecordCompatibilityStatusLabel,
+  generateAnalyticalStudyPythonScript,
   inferQuantityForSavedModel,
   type AnalyticalModelManifestDto,
 } from "@/shared/domain/analysis/analyticalStudyModel";
@@ -40,6 +41,7 @@ import {
   type InspectorTone,
 } from "../../../template";
 import {
+  buildEvaluateRequestForModel,
   resolveEffectiveModelParametersSi,
   resolveEvaluateQuantityForModel,
 } from "./analyzeStudioInspectorHelpers";
@@ -110,24 +112,26 @@ export function AnalyzeAnalyticalModelInspector({
     }
     const manifestsForCheck =
       catalogManifests.length > 0 ? catalogManifests : manifest ? [manifest] : [];
-    if (manifestsForCheck.length > 0 || model.contractVersion) {
-      return assessSavedAnalyticalModelRecord(
-        {
-          modelId: model.modelId,
-          modelVersion: model.modelVersion,
-          contractVersion: model.contractVersion ?? null,
-          formulationId: model.formulationId,
-          enabledEffects: model.enabledEffects,
-          parametersSi: model.draftParams,
-          quantity: inferQuantityForSavedModel(model),
-        },
-        manifestsForCheck,
-      );
-    }
-    return model.recordCompatibility ?? null;
+    return assessSavedAnalyticalModelRecord(
+      {
+        modelId: model.modelId,
+        modelVersion: model.modelVersion,
+        contractVersion: model.contractVersion,
+        formulationId: model.formulationId,
+        enabledEffects: model.enabledEffects,
+        parametersSi: model.draftParams,
+        quantity: inferQuantityForSavedModel(model),
+      },
+      manifestsForCheck,
+    );
   }, [catalogManifests, manifest, model]);
 
-  const isBlockedReadOnly = compatibilityReport?.status === "blocked_read_only";
+  const migration = compatibilityReport.status === "proven_migration" ? compatibilityReport : null;
+  const isBlockedReadOnly = compatibilityReport.status !== "compatible";
+  // A transient composition error in an editable draft must be repairable.
+  const lockConfiguration = isBlockedReadOnly &&
+    (model.recordCompatibility?.status === "blocked_read_only" ||
+      compatibilityReport.code !== "invalid_saved_configuration");
 
   const draft = useMemo<ModelInspectorDraft>(
     () => ({
@@ -193,6 +197,8 @@ export function AnalyzeAnalyticalModelInspector({
 
   const spec = useMemo<InspectorSpec<ModelInspectorDraft>>(() => {
     const enabledEffectsSet = new Set(model.enabledEffects);
+    const configurationLockReason = () =>
+      lockConfiguration ? compatibilityReport.reason ?? "Configuration is read-only." : null;
     const manifestFormulations = manifest?.formulations ?? [];
     const manifestOutputs = manifest?.outputs ?? [];
     const manifestExtensions = manifest?.extensions ?? [];
@@ -218,6 +224,7 @@ export function AnalyzeAnalyticalModelInspector({
             ? {
                 type: "select",
                 key: "formulationId",
+                disabledReason: configurationLockReason,
                 label: "Formulation",
                 options: manifestFormulations.map((f) => ({
                   value: f.id,
@@ -227,6 +234,7 @@ export function AnalyzeAnalyticalModelInspector({
             : {
                 type: "text",
                 key: "formulationId",
+                disabledReason: configurationLockReason,
                 label: "Formulation",
                 mono: true,
               },
@@ -235,6 +243,7 @@ export function AnalyzeAnalyticalModelInspector({
                 {
                   type: "select" as const,
                   key: "quantity" as const,
+                  disabledReason: configurationLockReason,
                   label: "Output quantity",
                   options: manifestOutputs.map((o) => ({
                     value: o.kind,
@@ -246,6 +255,7 @@ export function AnalyzeAnalyticalModelInspector({
           {
             type: "segmented",
             key: "executionMode",
+            disabledReason: configurationLockReason,
             label: "Execution mode",
             options: [
               { value: "evaluate", label: "Evaluate" },
@@ -291,6 +301,7 @@ export function AnalyzeAnalyticalModelInspector({
                           <NumericDraftInput
                             aria-label={`${param.label} (${param.si_unit})`}
                             data-analyze-model-param={param.id}
+                            disabled={lockConfiguration}
                             max={param.max_si ?? undefined}
                             min={param.min_si ?? undefined}
                             value={currentVal}
@@ -323,6 +334,7 @@ export function AnalyzeAnalyticalModelInspector({
                           aria-label={paramKey}
                           data-analyze-model-param={paramKey}
                           value={effectiveParamsSi[paramKey]}
+                          disabled={lockConfiguration}
                           onCommit={(nextVal) => {
                             if (nextVal === null) return;
                             workspace.updateAnalyticalModelDraft(
@@ -381,6 +393,7 @@ export function AnalyzeAnalyticalModelInspector({
                       <Switch
                         aria-label={ext.label}
                         checked={checked}
+                        disabled={lockConfiguration}
                         onCheckedChange={(nextChecked) => {
                           const nextEffects = nextChecked
                             ? Array.from(new Set([...model.enabledEffects, ext.id]))
@@ -427,7 +440,7 @@ export function AnalyzeAnalyticalModelInspector({
     });
 
     const notices = [
-      ...(isBlockedReadOnly && compatibilityReport?.reason
+      ...(isBlockedReadOnly && !migration && compatibilityReport?.reason
         ? [
             {
               id: "model-record-compatibility-blocked",
@@ -442,7 +455,7 @@ export function AnalyzeAnalyticalModelInspector({
             {
               id: "model-record-compatibility-migrated",
               tone: "info" as const,
-              title: "Proven contract migration available",
+              title: "Create a migrated copy to evaluate this model",
               text: compatibilityReport.reason,
             },
           ]
@@ -488,7 +501,7 @@ export function AnalyzeAnalyticalModelInspector({
         entityId: model.modelInstanceId,
         statePill: () =>
           isBlockedReadOnly
-            ? { tone: "err" as const, label: "Read-only (Incompatible)" }
+            ? { tone: "err" as const, label: migration ? "Migration required" : "Read-only (Incompatible)" }
             : {
                 tone: modelStatusTone(model.status),
                 label: modelStatusLabel(model.status),
@@ -526,6 +539,29 @@ export function AnalyzeAnalyticalModelInspector({
                   ? "SI parameters changed since last Evaluate."
                   : "Standalone analytical model — no simulation session required.",
         actions: [
+          ...(migration ? [{
+            id: "migrate-model",
+            label: "Create migrated copy",
+            variant: "primary" as const,
+            onRun: async () => {
+              if (!migration.migratedModelId || !migration.migratedModelVersion ||
+                  !migration.migratedFormulationId || !migration.migratedContractVersion ||
+                  !migration.migratedParametersSi || !migration.migratedEnabledEffects) return;
+              workspace.createAnalyticalModelInstance({
+                modelId: migration.migratedModelId,
+                modelVersion: migration.migratedModelVersion,
+                contractVersion: migration.migratedContractVersion,
+                formulationId: migration.migratedFormulationId,
+                draftParams: migration.migratedParametersSi,
+                enabledEffects: migration.migratedEnabledEffects,
+                label: `${model.label} (Migrated)`,
+                folderId: model.folderId,
+                samplingSpec: model.samplingSpec,
+                recordCompatibility: migration,
+                preservedOriginalRecord: model.preservedOriginalRecord ?? { ...model },
+              });
+            },
+          }] : []),
           {
             id: "evaluate-model",
             label: "Evaluate",
@@ -551,7 +587,7 @@ export function AnalyzeAnalyticalModelInspector({
             icon: RotateCcw,
             variant: "secondary",
             disabledReason: () =>
-              model.committedParams ? null : "No committed model parameters to revert to.",
+              configurationLockReason() ?? (model.committedParams ? null : "No committed model parameters to revert to."),
             onRun: async () => {
               workspace.revertAnalyticalModel(model.modelInstanceId);
             },
@@ -561,25 +597,38 @@ export function AnalyzeAnalyticalModelInspector({
             label: "Copy Python",
             icon: Code2,
             variant: "outline",
+            disabledReason: () =>
+              !manifest || isBlockedReadOnly ? "Resolve model compatibility before export." : null,
             onRun: async (ctx) => {
-              const code = [
-                "import fullmag as fm",
-                `res = fm.analysis.models.evaluate(${JSON.stringify(model.modelId)}, formulation=${JSON.stringify(model.formulationId)}, params=${JSON.stringify(effectiveParamsSi)})`,
-              ].join("\n");
-              try {
-                if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                  await navigator.clipboard.writeText(code);
-                }
-              } catch {
-                // Clipboard unavailable.
+              if (!manifest || isBlockedReadOnly) return;
+              const request = buildEvaluateRequestForModel(model, manifest);
+              const code = generateAnalyticalStudyPythonScript(manifest, {
+                modelId: model.modelId,
+                modelVersion: model.modelVersion,
+                formulationId: request.formulation_id,
+                enabledEffects: model.enabledEffects,
+                parametersSi: effectiveParamsSi,
+                quantity: request.quantity,
+                sampling: request.sampling ?? {},
+                presetId: model.presetId ?? null,
+                fitParameterModes: model.fitParameterModes,
+              });
+              if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+                ctx.notify("Clipboard unavailable", model.label);
+                return;
               }
-              ctx.notify("Copied Python script", model.label);
+              try {
+                await navigator.clipboard.writeText(code);
+                ctx.notify("Copied Python script", model.label);
+              } catch {
+                ctx.notify("Could not copy Python script", model.label);
+              }
             },
           },
         ],
       },
     };
-  }, [compatibilityReport, effectiveParamsSi, isBlockedReadOnly, manifest, model, onEvaluate, workspace]);
+  }, [compatibilityReport, effectiveParamsSi, isBlockedReadOnly, lockConfiguration, manifest, migration, model, onEvaluate, workspace]);
 
   return (
     <InspectorTemplate

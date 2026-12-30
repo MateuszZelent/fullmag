@@ -1,4 +1,4 @@
-import type { DerivedDatasetRecipeRef } from "@/kernel/analysis/analysisContextTypes";
+import type { DerivedDataset, DerivedDatasetRecipeRef } from "@/kernel/analysis/analysisContextTypes";
 import {
   ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
   LEGACY_ANALYTICAL_MODEL_CONTRACT_VERSION_V1,
@@ -623,6 +623,19 @@ export function toScientificModelProvenance(
   };
 }
 
+/** A saved record may predate v2, but the live catalog must explicitly support it. */
+export function getAnalyticalManifestCompatibilityIssue(
+  manifest: AnalyticalModelManifestDto,
+): string | null {
+  if (!manifest.model_id?.trim() || !manifest.model_version?.trim()) {
+    return "The library did not supply the model ID and version. Reload the library before use.";
+  }
+  if (manifest.contract_version !== ANALYTICAL_MODEL_CONTRACT_VERSION_V2) {
+    return `Model "${manifest.model_id}" requires ${ANALYTICAL_MODEL_CONTRACT_VERSION_V2}. The library reports ${manifest.contract_version || "no contract version"}. Reload the library from a compatible server.`;
+  }
+  return null;
+}
+
 export function fromWireSavedModelCompatibility(
   dto: SavedModelCompatibilityReportDto,
 ): SavedModelCompatibilityReport {
@@ -706,8 +719,8 @@ function paramIsAbsentOrZero(
 }
 
 /**
- * Fail-closed client-side saved model compatibility classifier with 1:1 parity
- * to Rust `fullmag_analytical_models::restoration::assess_saved_model_record`.
+ * Mirrors Rust saved-record classification and verifies the live catalog's contract
+ * and migration targets before allowing the UI to use them.
  *
  * Strictly separated from physics `implementationValidationStatus` and
  * `applicabilityStatus`. Never falls back to `manifests[0]` or a default formulation.
@@ -754,20 +767,31 @@ export function assessSavedAnalyticalModelRecord(
     targetFormulationId: string,
     targetEffects: readonly string[],
     targetParams: Readonly<Record<string, number>>,
-  ): SavedModelCompatibilityReport => ({
-    status: "proven_migration",
-    code,
-    reason,
-    originalModelId: input.modelId,
-    originalModelVersion: input.modelVersion,
-    originalContractVersion: input.contractVersion ?? null,
-    migratedModelId: targetModelId,
-    migratedModelVersion: targetModelVersion,
-    migratedContractVersion: ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
-    migratedFormulationId: targetFormulationId,
-    migratedEnabledEffects: [...targetEffects],
-    migratedParametersSi: { ...targetParams },
-  });
+  ): SavedModelCompatibilityReport => {
+    const expectedVersion = targetModelId === "dispersion.kalinikos_slavin_matrix"
+      ? "1.0.0"
+      : "2.0.0";
+    if (targetModelVersion !== expectedVersion) {
+      return blocked(
+        "unsupported_migration_target",
+        `Migration requires ${targetModelId}@${expectedVersion}. The library offers ${targetModelVersion}. The original record remains read-only.`,
+      );
+    }
+    return {
+      status: "proven_migration",
+      code,
+      reason,
+      originalModelId: input.modelId,
+      originalModelVersion: input.modelVersion,
+      originalContractVersion: input.contractVersion ?? null,
+      migratedModelId: targetModelId,
+      migratedModelVersion: targetModelVersion,
+      migratedContractVersion: ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
+      migratedFormulationId: targetFormulationId,
+      migratedEnabledEffects: [...targetEffects],
+      migratedParametersSi: { ...targetParams },
+    };
+  };
 
   const trimmedContract = input.contractVersion?.trim() ?? "";
   if (
@@ -788,6 +812,9 @@ export function assessSavedAnalyticalModelRecord(
       `Model "${input.modelId}" is not registered in this Fullmag build. Refusing to substitute another model; original configuration and existing results are preserved read-only.`,
     );
   }
+
+  const catalogIssue = getAnalyticalManifestCompatibilityIssue(manifest);
+  if (catalogIssue) return blocked("unsupported_manifest_contract", catalogIssue);
 
   // Unversioned pre-v2 fmr.kittel@1.0.0 ellipticity_of_H is ALWAYS ambiguous across branch
   // conventions (sqrt(B2/B1) vs Verba–Körber (B1+B2)/(2*sqrt(B1*B2))), even if evaluated
@@ -1051,6 +1078,8 @@ export function assessSavedAnalyticalModelRecord(
           'Target model "dispersion.kalinikos_slavin_matrix" is not registered in this build.',
         );
       }
+      const matrixIssue = getAnalyticalManifestCompatibilityIssue(matrixManifest);
+      if (matrixIssue) return blocked("unsupported_manifest_contract", matrixIssue);
       const err = validateSavedRecordAgainstManifest(
         matrixManifest,
         "matrix_unpinned",
@@ -1084,6 +1113,98 @@ export function assessSavedAnalyticalModelRecord(
   return blocked(
     "unsupported_model_version",
     `Saved model "${input.modelId}@${input.modelVersion}" does not match current version "${manifest.model_version}" and has no proven migration rule. Original record and existing results are preserved read-only; recomputation is blocked.`,
+  );
+}
+
+/** Never let a cached server verdict re-enable a record rejected by the current catalog. */
+export function assessUserAnalyticalModelEntry(
+  entry: UserAnalyticalModelLibraryEntryDto,
+  manifests: readonly AnalyticalModelManifestDto[],
+): SavedModelCompatibilityReport {
+  const local = assessSavedAnalyticalModelRecord(
+    {
+      modelId: entry.model_id,
+      modelVersion: entry.model_version,
+      contractVersion: entry.contract_version,
+      formulationId: entry.formulation_id,
+      enabledEffects: entry.enabled_effects,
+      parametersSi: entry.parameters_si,
+    },
+    manifests,
+  );
+  if (!entry.record_compatibility || local.status === "blocked_read_only") return local;
+  const remote = fromWireSavedModelCompatibility(entry.record_compatibility);
+  if (remote.status === "blocked_read_only") return remote;
+  if (
+    local.status !== remote.status ||
+    local.originalModelId !== remote.originalModelId ||
+    local.originalModelVersion !== remote.originalModelVersion ||
+    local.originalContractVersion !== remote.originalContractVersion ||
+    local.migratedModelId !== remote.migratedModelId ||
+    local.migratedModelVersion !== remote.migratedModelVersion ||
+    local.migratedContractVersion !== remote.migratedContractVersion ||
+    local.migratedFormulationId !== remote.migratedFormulationId ||
+    (local.status === "proven_migration" && (
+      !remote.migratedEnabledEffects ||
+      !remote.migratedParametersSi ||
+      local.migratedEnabledEffects?.length !== remote.migratedEnabledEffects.length ||
+      local.migratedEnabledEffects.some((id) => !remote.migratedEnabledEffects?.includes(id)) ||
+      Object.keys(local.migratedParametersSi ?? {}).length !== Object.keys(remote.migratedParametersSi).length ||
+      Object.entries(local.migratedParametersSi ?? {}).some(([id, value]) => remote.migratedParametersSi?.[id] !== value)
+    ))
+  ) {
+    return {
+      ...local,
+      status: "blocked_read_only",
+      code: "inconsistent_compatibility_report",
+      reason: "The server compatibility report disagrees with the current model library. Reload it before using this record.",
+    };
+  }
+  return local;
+}
+
+/** Project instances must be migrated before their stored configuration can be used as-is. */
+export function assessProjectAnalyticalModel(
+  model: AnalyticalModelInstance,
+  manifests: readonly AnalyticalModelManifestDto[],
+): SavedModelCompatibilityReport {
+  if (model.recordCompatibility?.status === "blocked_read_only") return model.recordCompatibility;
+  const report = assessSavedAnalyticalModelRecord(
+    {
+      modelId: model.modelId,
+      modelVersion: model.modelVersion,
+      contractVersion: model.contractVersion,
+      formulationId: model.formulationId,
+      enabledEffects: model.enabledEffects,
+      parametersSi: model.draftParams,
+      quantity: inferQuantityForSavedModel(model),
+    },
+    manifests,
+  );
+  if (report.status !== "proven_migration") return report;
+  return {
+    ...report,
+    status: "blocked_read_only",
+    code: "migration_required",
+    reason: `Migrate this model to ${report.migratedModelId}@${report.migratedModelVersion} before using its configuration.`,
+  };
+}
+
+/** A pin represents the precise output of the last successful invocation. */
+export function isCurrentAnalyticalResult(
+  model: AnalyticalModelInstance,
+  dataset: DerivedDataset,
+  result: EvaluateResultDto,
+): boolean {
+  return (
+    model.status === "ready" &&
+    model.resultDatasetId === dataset.id &&
+    dataset.producerInstanceId === model.modelInstanceId &&
+    dataset.outputRevision === model.computeRevision &&
+    dataset.outputId === result.quantity &&
+    result.provenance?.model_id === model.modelId &&
+    result.provenance.model_version === model.modelVersion &&
+    result.provenance.contract_version === ANALYTICAL_MODEL_CONTRACT_VERSION_V2
   );
 }
 
@@ -1715,7 +1836,7 @@ export function serializeProjectAnalyticalModel(
     contractVersion:
       options?.contractVersion !== undefined
         ? options.contractVersion
-        : (manifest.contract_version ?? ANALYTICAL_MODEL_CONTRACT_VERSION_V2),
+        : (manifest.contract_version ?? null),
     modelInstanceId,
     label,
     savedAtIso: savedAtIso ?? new Date().toISOString(),
@@ -1758,35 +1879,54 @@ export function generateAnalyticalStudyPythonScript(
   manifest: AnalyticalModelManifestDto,
   draft: AnalyticalStudyDraft,
 ): string {
+  const issue = getAnalyticalManifestCompatibilityIssue(manifest);
+  if (issue) return `raise RuntimeError(${JSON.stringify(issue)})`;
+  if (draft.modelId !== manifest.model_id || draft.modelVersion !== manifest.model_version) {
+    return 'raise RuntimeError("The study and catalog use different analytical model versions.")';
+  }
+  let finite = Object.values(draft.parametersSi).every(Number.isFinite);
+  const samplingJson = JSON.stringify(draft.sampling, (_key, value: unknown) => {
+    if (typeof value === "number" && !Number.isFinite(value)) finite = false;
+    return value;
+  });
+  if (!finite) {
+    return 'raise ValueError("Review non-finite parameters or sampling values before export.")';
+  }
   const paramLines = Object.entries(draft.parametersSi)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `    ${JSON.stringify(k)}: ${Number.isFinite(v) ? v : 0},`)
+    .map(([k, v]) => `    ${JSON.stringify(k)}: ${v},`)
     .join("\n");
 
-  const samplingJson = JSON.stringify(draft.sampling, null, 4)
-    .replace(/\btrue\b/g, "True")
-    .replace(/\bfalse\b/g, "False")
-    .replace(/\bnull\b/g, "None");
+  const comment = (value: string) => value.replace(/[\r\n]/g, " ").replaceAll("\0", " ");
 
   const citationComments = (manifest.publications ?? [])
     .map((p) => `# Ref: ${p.authors} (${p.year}), "${p.title}", ${p.journal}${p.doi ? ` [${p.doi}]` : ""}`)
+    .map(comment)
     .join("\n");
 
   return [
+    "import json",
     "import fullmag as fm",
     "",
-    `# Analytical Model: ${manifest.title} (${manifest.model_id} v${manifest.model_version})`,
+    comment(`# Analytical Model: ${manifest.title} (${manifest.model_id} v${manifest.model_version})`),
     citationComments,
     "",
-    `parameters_si = {\n${paramLines}\n}`,
+    `model_id = ${JSON.stringify(draft.modelId)}`,
+    "manifest = fm.analysis.models.get_manifest(model_id)",
+    "if (",
+    `    manifest.get("model_version") != ${JSON.stringify(draft.modelVersion)}`,
+    `    or manifest.get("contract_version") != ${JSON.stringify(manifest.contract_version)}`,
+    "):",
+    '    raise RuntimeError("Install the analytical model and contract versions used by this study.")',
     "",
-    `sampling = ${samplingJson}`,
+    `parameters_si = {\n${paramLines}\n}`,
+    `sampling = json.loads(${JSON.stringify(samplingJson)})`,
     "",
     "result = fm.analysis.models.evaluate(",
-    `    ${JSON.stringify(draft.modelId)},`,
-    `    formulation_id=${JSON.stringify(draft.formulationId)},`,
-    `    enabled_effects=${JSON.stringify([...draft.enabledEffects])},`,
-    "    parameters_si=parameters_si,",
+    "    model_id,",
+    `    formulation=${JSON.stringify(draft.formulationId)},`,
+    `    effects=${JSON.stringify([...draft.enabledEffects])},`,
+    "    parameters=parameters_si,",
     `    quantity=${JSON.stringify(draft.quantity)},`,
     "    sampling=sampling,",
     ")",
@@ -2001,17 +2141,20 @@ export function buildDraftFromWorkspaceModel(
   }
   const quantity = inferQuantityForWorkspaceModel(manifest, model);
   const rawSampling = model.samplingSpec as Partial<SamplingSpecDto> | undefined;
-  const sampling: SamplingSpecDto =
-    rawSampling && (rawSampling.axis_x || rawSampling.axis_y || rawSampling.propagation_angle_rad != null)
-      ? {
-          ...(rawSampling.axis_x ? { axis_x: rawSampling.axis_x } : {}),
-          ...(rawSampling.axis_y ? { axis_y: rawSampling.axis_y } : {}),
-          ...(rawSampling.propagation_angle_rad != null
-            ? { propagation_angle_rad: rawSampling.propagation_angle_rad }
-            : {}),
-          ...(rawSampling.mode_index != null ? { mode_index: rawSampling.mode_index } : {}),
-        }
-      : buildDefaultSamplingForQuantity(manifest, quantity);
+  const savedSampling: SamplingSpecDto = {
+    ...(rawSampling?.axis_x !== undefined ? { axis_x: rawSampling.axis_x } : {}),
+    ...(rawSampling?.axis_y !== undefined ? { axis_y: rawSampling.axis_y } : {}),
+    ...(rawSampling?.propagation_angle_rad !== undefined
+      ? { propagation_angle_rad: rawSampling.propagation_angle_rad }
+      : {}),
+    ...(rawSampling?.mode_index !== undefined ? { mode_index: rawSampling.mode_index } : {}),
+    ...(rawSampling?.max_modes !== undefined ? { max_modes: rawSampling.max_modes } : {}),
+    ...(rawSampling?.sweep_param_id !== undefined ? { sweep_param_id: rawSampling.sweep_param_id } : {}),
+    ...(rawSampling?.sweep_values_si !== undefined ? { sweep_values_si: rawSampling.sweep_values_si } : {}),
+  };
+  const sampling = Object.keys(savedSampling).length > 0
+    ? savedSampling
+    : buildDefaultSamplingForQuantity(manifest, quantity);
 
   return {
     modelId: model.modelId || manifest.model_id,
