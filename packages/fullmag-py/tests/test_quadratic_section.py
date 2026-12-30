@@ -57,6 +57,17 @@ class QuadraticSectionTests(unittest.TestCase):
         self.assertGreater(p[:, 1].max(), .5)
         self.assertFalse(diag.section_mesh(pair(1.), axis=2, offset=-.41)["markers"].count(5))
 
+    def test_tangent_line_with_multiple_subsegments_has_no_section_area(self):
+        obj = pair(1., move=0.)
+        points = obj.nodes[obj.quadratic_geometry.edges].mean(axis=1)
+        # z' = z + (x-1)^2 has determinant one. At z'=0 the upper cell
+        # only touches the plane along the line x=1.
+        for arr in (obj.nodes, points):
+            arr[:, 2] += (arr[:, 0]-1.)**2
+        obj.quadratic_geometry = QuadraticGeometry(obj.quadratic_geometry.edges, points)
+        self.assertEqual(diag.section_mesh(obj, axis=2, offset=0.)["markers"], [0])
+        self.assertIn(5, diag.section_mesh(obj, axis=2, offset=.125)["markers"])
+
     def test_cut_through_vertex_and_interpolated_points(self):
         for offset in (-.4, -.1, 0., .25):
             cut = diag.section_mesh(pair(1.), axis=2, offset=offset)

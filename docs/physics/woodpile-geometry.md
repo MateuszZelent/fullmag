@@ -357,8 +357,11 @@ Na połowiącym podziale odchylenie środka od cięciwy spada czterokrotnie,
 ponieważ pozostaje człon kwadratowy mapy. Po trzech podziałach wynosi
 1/64 początkowej odchyłki w tym kierunku. Nie jest to ograniczenie błędu
 położenia przecięcia przy styczności. Rysujemy ślady ścian rodzica,
-bez siatki pomocniczej w jego wnętrzu. Bardzo płytkie przecięcie
-może być niewidoczne.
+bez siatki pomocniczej w jego wnętrzu. Współliniowe odcinki powstałe
+przy styczności nie mają pola. Dla tej kontroli porównujemy wyznacznik
+dwóch wektorów w płaszczyźnie cięcia z $10^{-14}$ kwadratu najdłuższej
+odległości od wybranego końca śladu. Bardzo płytkie przecięcie może
+być niewidoczne.
 
 Sonda ilościowa używa oddzielnego podziału ścian w rzucie wzdłuż
 prostej, z kontrolą obwiedni Bernsteina. Stosujemy 18 poziomów podziału i limit

@@ -66,7 +66,15 @@ def _cell_lines(points, axis):
     if not any(a[axis] < 0 for a in points) or not any(a[axis] > 0 for a in points):
         if not any(all(points[i][axis] == 0 for i in f) for f in _FACES):
             return []
-    return sorted(lines)
+    # A tangential line may consist of several collinear subsegments.
+    ordered = sorted(lines)
+    origin = ordered[0][0]
+    u, v = (axis+1) % 3, (axis+2) % 3
+    vectors = [(p[u]-origin[u], p[v]-origin[v]) for edge in ordered for p in edge]
+    a, b = max(vectors, key=lambda x: x[0]**2 + x[1]**2)
+    if all(abs(a*y - b*x) <= 1e-14*(a*a + b*b) for x, y in vectors):
+        return []
+    return ordered
 
 
 def _cross(a, b):
