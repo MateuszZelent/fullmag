@@ -1,5 +1,6 @@
 "use client";
 
+import { signalSettingsProblem } from "@/shared/domain/analysis/signalSettings";
 import type { EChartsOption } from "echarts";
 import {
   Activity,
@@ -1292,6 +1293,13 @@ export function WorkspaceBoundFftSpectrumCenter({
       return;
     }
 
+    const problem = signalSettingsProblem(
+      workspaceInstance.moduleId, workspaceInstance.draftParams, workspaceInstance.targetScope, sourceInspection,
+    );
+    if (problem) {
+      setLocalError(problem);
+      return;
+    }
     const validation = validateTargetScope(
       workspaceInstance.targetScope,
       targetCatalog,

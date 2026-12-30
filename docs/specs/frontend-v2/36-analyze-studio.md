@@ -111,7 +111,7 @@ do `Analyze` zachowuje ich ustawienia. Działa z sesją, w `empty-session`,
 |---|---|
 | Lewa listwa | Tylko strefa kontekstowa zmienia się na dwie stałe ikony Mauve, `Analyze Tree` i `＋ Add Analysis`. Globalne `Model`, `Jobs`, `Diagnostics` i `Errors` zachowują miejsca. Niedostępne akcje podają powód. |
 | Lewe drzewo | Nad sekcjami znajduje się wspólny przełącznik `Data Sources` (`Active Study`, `Saved Runs`, `Imported Files` + otwieranie archiwów). Poniżej widoczne są trzy sekcje robocze: `Solver Results` (automatyczne etapy `Study` i produkty archiwów), `Postprocessing` (foldery i ręcznie dodawane instancje z `References`) oraz `Analytical Studies` (modele projektu i samodzielne studia z wejściem do `Analytical Model Library`). |
-| Centrum | Bez aktywnego wyboru pokazuje jednolity ekran startowy (dla aktywnej symulacji, pustej sesji i archiwum) ze wspólnym wyborem źródła nad trzema kartami: `Solver Results`, `Postprocessing` i `Analytical Studies`. Bezpośrednie `Open result`, węzeł `solver-result` lub zapisana instancja otwierają od razu właściwy widok i zachowują go przy powrocie do projektu (`A → B → A` po `stageId`). Formularze parametrów pozostają w prawym Inspectorze. |
+| Centrum | Bez aktywnego wyboru pokazuje jednolity ekran startowy (dla aktywnej symulacji, pustej sesji i archiwum) ze wspólnym wyborem źródła nad trzema kartami: `Solver Results`, `Postprocessing` i `Analytical Studies`. Bezpośrednie `Open result`, węzeł `solver-result` lub zapisana instancja otwierają od razu właściwy widok i zachowują go przy powrocie do projektu (`A → B → A` po `stageId`). Nowa transformacja trajektorii ma okno ustawień. Istniejącą analizę edytuje się w prawym Inspectorze. |
 | Prawy panel | Globalny `Selection` zachowuje stan Model Builder. Aktywny węzeł korzysta ze wspólnego [InspectorTemplate](13-inspector-and-property-editing.md). Ukryty panel jest nieaktywny i poza kolejnością fokusu. |
 | Wstążka, menu i skróty | Uruchamiają te same komendy i pokazują te same przyczyny niedostępności co drzewo. Kontekst pochodzi z panelu mającego fokus. |
 
@@ -147,6 +147,21 @@ Ukrycie widoku zwalnia subskrypcje, dzierżawy danych i pracę renderera.
   Nyquista i zakres `k` podaje tylko z potwierdzonych danych. Czas przyjęty
   umownie (np. `assumed_1ps`) wymaga oznaczenia oraz potwierdzenia skali przed
   ilościowym porównaniem.
+- Dodanie widma FFT, STFT lub dyspersji z ekranu startowego, katalogu, drzewa
+  lub etapu otwiera okno ustawień. `Cancel` i zamknięcie okna niczego nie
+  zapisują. `Create analysis` tworzy tylko szkic. Dopiero `Compute` uruchamia
+  wybraną operację. Kolejne zmiany w Inspectorze pozostają przy tej instancji
+  i wymagają ponownego `Compute`.
+- Okno i Inspector używają tych samych pól. Użytkownik wybiera składowe,
+  zakres czasu, obszar w przestrzeni, usuwanie trendu, okna, dopełnienie
+  zerami, pasmo częstotliwości, usuwanie DC i urządzenie. Granice przedziałów
+  indeksów są prawostronnie otwarte. Filtr zeruje próbki poza pasmem po FFT.
+  STFT ma długość okna i krok. W dyspersji dla osi X średnia obejmuje Y i Z,
+  dla Y obejmuje X i Z, a w przekroju ukośnym oraz na płaszczyźnie obejmuje Z.
+  Średnia sygnału zachowuje względną fazę. Średnia mocy pozwala zobaczyć
+  sygnały, które znoszą się w średniej sygnału. Mod z widma wykorzystuje
+  częstotliwość wybraną na wyniku i parametry obliczonego widma. Zapisane
+  wyniki solvera otwierają się bez tworzenia transformacji.
 - Inspector analizy układa w jednym szablonie `Input`, `Target`, `Quantity & Component`,
   `Time / Sweep Window`, `Method`, `Analytical Models`, ustawienia
   widoku i stopkę `Compute / Revert / Copy Python`. To sekcje warunkowe.

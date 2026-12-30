@@ -22,6 +22,73 @@ export function defaultWavevectorAngleDeg(gridShape?: readonly number[]): number
   return gridShape?.[0] === 1 && gridShape[1] > 1 ? 90 : 0;
 }
 
+/** Index crops shorten the FFT axes. Physical bounds are masks on the original grid. */
+export function selectedGridShape(
+  shape: readonly [number, number, number] | undefined,
+  target: AnalysisTargetScope,
+): readonly [number, number, number] | undefined {
+  if (!shape || (target.kind !== "spatial_roi" && target.kind !== "custom_selection")) return shape;
+  const [x0, x1, y0, y1] = target.roiBox ?? [0, shape[0], 0, shape[1]];
+  const [z0, z1] = target.zRange ?? [0, shape[2]];
+  if (![x0, x1, y0, y1, z0, z1].every(Number.isSafeInteger) ||
+      x0 < 0 || y0 < 0 || z0 < 0 || x1 > shape[0] || y1 > shape[1] || z1 > shape[2] ||
+      x0 >= x1 || y0 >= y1 || z0 >= z1) return [0, 0, 0];
+  return [x1 - x0, y1 - y0, z1 - z0];
+}
+
+export function signalRangeProblem(
+  input: {
+    readonly tStartS?: unknown;
+    readonly tEndS?: unknown;
+    readonly fMinHz?: unknown;
+    readonly fMaxHz?: unknown;
+  },
+  nyquistHz?: number,
+): string | null {
+  const { tStartS: start, tEndS: end, fMinHz: lo, fMaxHz: hi } = input;
+  if ([start, end, lo, hi].some(v => v != null && !Number.isFinite(v))) return "Enter finite bounds.";
+  if (typeof start === "number" && typeof end === "number" && start >= end) {
+    return "End time must be later than start time.";
+  }
+  if ((typeof lo === "number" && lo < 0) || (typeof hi === "number" && hi <= 0) ||
+      (typeof lo === "number" && typeof hi === "number" && lo >= hi)) {
+    return "Choose a non-negative frequency band with maximum above minimum.";
+  }
+  if (nyquistHz && nyquistHz > 0 &&
+      ((typeof lo === "number" && lo > nyquistHz) || (typeof hi === "number" && hi > nyquistHz))) {
+    return `The recording supports frequencies up to ${Number((nyquistHz / 1e9).toPrecision(7))} GHz.`;
+  }
+  return null;
+}
+
+export function dispersionGridProblem(
+  shape: readonly [number, number, number] | undefined,
+  mode: string,
+  angleDeg: number,
+  spaceWindow: unknown,
+): string | null {
+  const angle = angleDeg * Math.PI / 180;
+  const alongX = Math.abs(Math.sin(angle)) < 1e-10;
+  const alongY = Math.abs(Math.cos(angle)) < 1e-10;
+  const map = mode === "dispersion_3d";
+  if (!map && (!Number.isFinite(angle) || (alongX && Math.cos(angle) < 0) ||
+      (alongY && Math.sin(angle) < 0))) {
+    return "Use 0° or 90° for a signed spectrum along a grid axis, or select a finite oblique angle.";
+  }
+  if (!shape) return null;
+  const [nx, ny, nz] = shape;
+  if (nx < 1 || ny < 1 || nz < 1) return "Choose non-empty index ranges inside the recorded grid.";
+  if (nx === 1 && ny === 1) return "Select at least two cells along X or Y.";
+  if (map && (nx === 1 || ny === 1)) return "S(kx, ky, f) requires multiple cells along both X and Y.";
+  if (nx === 1 && !alongY) return "Select 90° for a grid sampled only along Y.";
+  if (ny === 1 && !alongX) return "Select 0° for a grid sampled only along X.";
+  if (spaceWindow === "hann" &&
+      ((nx === 2 && (map || !alongY)) || (ny === 2 && (map || !alongX)))) {
+    return "A two-cell Hann window is zero. Choose Hamming or Rectangular, or expand the region.";
+  }
+  return null;
+}
+
 export interface TimeSamplingUniformityReport {
   readonly status: "uniform" | "irregular" | "insufficient";
   readonly sampleCount: number;

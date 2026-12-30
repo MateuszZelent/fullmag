@@ -89,6 +89,26 @@ describe("AnalyzeStudioInspector (unified InspectorTemplate)", () => {
     expect(store.get().instances[0]?.status).toBe("ready");
   });
 
+  it("offers signal settings before computing and describes which direction is averaged", () => {
+    const store = createAnalyzeWorkspaceStore();
+    const id = store.createDraftInstance({
+      moduleId: "analysis.space-time-fft", label: "Waveguide",
+      draftParams: { operation: "dispersion_1d", axisAngleDeg: 90 },
+    }).instanceId;
+    const render = () => renderToStaticMarkup(
+      <AnalyzeStudioInspector catalogManifests={[]} workspaceStore={store} />,
+    );
+    const html = render();
+    for (const label of ["Start time", "End time", "Detrend", "Minimum frequency",
+      "Maximum frequency", "Remove DC", "Across X and Z", "Mode profile"]) {
+      expect(html).toContain(label);
+    }
+    store.patchInstanceDraftParams(id, { axisAngleDeg: 35 });
+    expect(render()).toContain("Across Z");
+    expect(render()).not.toContain("Across X and Z");
+    expect(store.get().instances[0]?.status).toBe("draft");
+  });
+
   it("renders Analytical Model, Folder, Reference, and Empty selections through InspectorTemplate", () => {
     const store = createAnalyzeWorkspaceStore();
 

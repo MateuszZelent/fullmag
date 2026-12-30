@@ -1,5 +1,6 @@
 "use client";
 
+import { useSignalSetup } from "./SignalSetupDialog";
 import {
   DndContext,
   PointerSensor,
@@ -232,6 +233,7 @@ export function AnalyzeTreePanel({
   );
 
   const state = useAnalyzeWorkspaceSelector((s) => s, { store: workspace });
+  const { configure, dialog } = useSignalSetup(workspace);
   const [expandedInstanceIds, setExpandedInstanceIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -646,11 +648,11 @@ export function AnalyzeTreePanel({
           {fftDraft ? (
             <ContextMenuItem
               onSelect={() =>
-                createAnalyzeDraftInstance(fftDraft, {
+                configure(fftDraft, input => createAnalyzeDraftInstance(input, {
                   analyzeWorkspace: workspace,
                   analysisContext: contextStore,
                   layout: kernel?.layout,
-                })
+                }))
               }
             >
               <Plus aria-hidden="true" size={14} />
@@ -908,6 +910,7 @@ export function AnalyzeTreePanel({
 
   return (
     <TooltipProvider delayDuration={300}>
+      {dialog}
       <div className="fm-analyze-tree" data-analyze-tree-panel="true">
         <div className="fm-analyze-tree__header">
           <div className="fm-analyze-tree__title-row">

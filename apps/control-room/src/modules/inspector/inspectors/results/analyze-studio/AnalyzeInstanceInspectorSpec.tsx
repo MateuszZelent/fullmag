@@ -1,5 +1,7 @@
 "use client";
 
+import { SignalSettingsFields } from "@/shared/analysis/SignalSettingsFields";
+import { isSignalAnalysis, signalSettingsProblem } from "@/shared/domain/analysis/signalSettings";
 import {
   Activity,
   BookOpen,
@@ -120,11 +122,12 @@ function buildPythonSnippetForInstance(instance: AnalysisInstance): string {
   const lines = [
     `# Fullmag Analyze Studio — ${instance.label}`,
     `# Module: ${instance.moduleId} (instance_id=${instance.instanceId})`,
+    "import json",
     "import fullmag as fm",
     "",
-    `source_id = ${JSON.stringify(instance.sourceId)}`,
-    `target_scope = ${JSON.stringify(instance.targetScope)}`,
-    `params = ${JSON.stringify(instance.draftParams, null, 2)}`,
+    `source_id = ${instance.sourceId === null ? "None" : JSON.stringify(instance.sourceId)}`,
+    `target_scope = json.loads(${JSON.stringify(JSON.stringify(instance.targetScope))})`,
+    `params = json.loads(${JSON.stringify(JSON.stringify(instance.draftParams))})`,
   ];
   return lines.join("\n");
 }
@@ -314,11 +317,9 @@ export function AnalyzeInstanceInspector({
         definition?.category !== "analytical-models" &&
         definition?.inputContract !== "multi-input",
     );
-    const showSignalSections =
-      instance.moduleId === "analysis.fft-spectrum" ||
-      instance.moduleId === "analysis.space-time-fft" ||
-      instance.moduleId === "analysis.stft" ||
-      instance.moduleId === "analysis.postprocess";
+    const signal = isSignalAnalysis(instance.moduleId);
+    const inspection = instance.sourceId ? state.sourceInspections[instance.sourceId] : undefined;
+    const signalProblem = signalSettingsProblem(instance.moduleId, instance.draftParams, instance.targetScope, inspection);
     const acceptedQuantities = definition?.acceptedReferenceQuantities ?? [];
     const showAnalyticalModelsSection = acceptedQuantities.length > 0;
 
@@ -357,6 +358,9 @@ export function AnalyzeInstanceInspector({
     ];
 
     const notices: InspectorNotice<InstanceInspectorDraft>[] = [];
+    if (signalProblem) {
+      notices.push({ id: "signal-settings", tone: "err", title: "Check analysis settings", text: signalProblem });
+    }
     if (instance.status === "stale" && instance.staleReason) {
       notices.push({
         id: "stale-notice",
@@ -545,7 +549,25 @@ export function AnalyzeInstanceInspector({
       });
     }
 
-    if (showSignalSections) {
+    if (signal) {
+      sections.push({
+        id: "signal-settings",
+        title: "Analysis settings",
+        icon: SlidersHorizontal,
+        defaultOpen: true,
+        summary: () => draft.component,
+        rows: [{
+          type: "custom",
+          label: "Signal processing",
+          render: () => (
+            <SignalSettingsFields moduleId={instance.moduleId} params={instance.draftParams}
+              inspection={inspection} target={instance.targetScope}
+              onPatch={changes => workspace.patchInstanceDraftParams(instance.instanceId, changes)} />
+          ),
+        }],
+      });
+    }
+    if (instance.moduleId === "analysis.postprocess") {
       sections.push(
         {
           id: "quantity-component",
@@ -589,7 +611,7 @@ export function AnalyzeInstanceInspector({
               type: "select",
               key: "zeroPadFactor",
               label: "Zero-padding factor",
-              options: (instance.moduleId === "analysis.space-time-fft" ? [1, 2, 4] : [1, 2, 4, 8])
+              options: [1, 2, 4, 8]
                 .map((factor) => ({ value: String(factor), label: `×${factor}` })),
             },
             {
@@ -607,35 +629,7 @@ export function AnalyzeInstanceInspector({
       );
     }
 
-    if (instance.moduleId === "analysis.space-time-fft") {
-      sections.push({
-        id: "spatial-window",
-        title: "Spatial window",
-        icon: Waves,
-        defaultOpen: true,
-        rows: [
-          {
-            type: "select", key: "spaceWindow", label: "Window along space",
-            options: [
-              { value: "hann", label: "Hann" },
-              { value: "hamming", label: "Hamming" },
-              { value: "blackman_harris", label: "Blackman–Harris" },
-              { value: "rect", label: "Rectangular" },
-            ],
-          },
-          {
-            type: "select", key: "kZeroPadFactor", label: "Spatial zero-padding",
-            options: [1, 2, 4].map((factor) => ({ value: String(factor), label: `×${factor}` })),
-          },
-          ...(draft.methodId === "dispersion_1d" ? [{
-            type: "number" as const, key: "axisAngleDeg" as const, label: "Wavevector angle (°)",
-            min: -360, max: 360, step: 1,
-          }] : []),
-        ],
-      });
-    }
-
-    if (definition && definition.methods.length > 0) {
+    if (!signal && definition && definition.methods.length > 0) {
       sections.push({
         id: "method",
         title: "Method",
@@ -857,7 +851,7 @@ export function AnalyzeInstanceInspector({
                   label: "Compute",
                   icon: Play,
                   variant: "primary" as const,
-                  disabledReason: () => missingSourceReason,
+                  disabledReason: () => missingSourceReason ?? signalProblem,
                   onRun: async (ctx: InspectorActionContext<InstanceInspectorDraft>) => {
                     if (onCompute) {
                       await onCompute(instance);
@@ -916,6 +910,7 @@ export function AnalyzeInstanceInspector({
     onCompute,
     state.analyticalModels,
     state.instances,
+    state.sourceInspections,
     state.sources,
     workspace,
   ]);
