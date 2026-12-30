@@ -3066,21 +3066,42 @@ dialog.fm-confirm-dialog::backdrop {
 .fm-analyze-tree__scroll,
 .fm-analyze-catalog__scroll {
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
+  width: 100%;
+}
+
+.fm-analyze-tree__scroll > .fm-scroll-area__viewport,
+.fm-analyze-catalog__scroll > .fm-scroll-area__viewport {
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
+
+.fm-analyze-tree__scroll > .fm-scroll-area__viewport > div,
+.fm-analyze-catalog__scroll > .fm-scroll-area__viewport > div {
+  width: 100%;
+  max-width: 100%;
+  table-layout: fixed;
 }
 
 .fm-analyze-tree__body {
   display: flex;
   flex-direction: column;
   gap: var(--fm-space-3);
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: var(--fm-space-2);
   min-width: 0;
+  overflow: hidden;
 }
 
 .fm-analyze-tree__section {
   display: flex;
   flex-direction: column;
   gap: var(--fm-space-1);
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
 }
 
@@ -3089,11 +3110,19 @@ dialog.fm-confirm-dialog::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: var(--fm-space-2);
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 0 var(--fm-space-1);
   min-width: 0;
 }
 
 .fm-analyze-tree__section-title {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--fm-font-size-xs);
   font-weight: 600;
   color: var(--fm-text-secondary);
@@ -3111,10 +3140,14 @@ dialog.fm-confirm-dialog::backdrop {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
 }
 
 .fm-analyze-tree__sortable {
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
 }
 
@@ -3122,6 +3155,9 @@ dialog.fm-confirm-dialog::backdrop {
   display: flex;
   align-items: center;
   gap: var(--fm-space-1);
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   min-height: var(--fm-control-height-compact);
   padding-inline-start: calc(var(--fm-space-1) + var(--fm-tree-depth, 0) * 14px);
   padding-inline-end: var(--fm-space-1);
@@ -3132,6 +3168,7 @@ dialog.fm-confirm-dialog::backdrop {
   font-size: var(--fm-font-size-xs);
   cursor: pointer;
   min-width: 0;
+  overflow: hidden;
   transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
 
@@ -3171,7 +3208,7 @@ dialog.fm-confirm-dialog::backdrop {
 }
 
 .fm-analyze-tree__row-label {
-  flex: 1 1 auto;
+  flex: 1 1 0%;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3179,13 +3216,17 @@ dialog.fm-confirm-dialog::backdrop {
 }
 
 .fm-analyze-tree__rename-input {
-  flex: 1 1 auto;
+  flex: 1 1 0%;
   min-width: 0;
   height: 22px;
 }
 
 .fm-analyze-tree__row-badge {
   flex-shrink: 0;
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 1px 6px;
   border-radius: var(--fm-radius-pill);
   background: var(--fm-field-bg);
@@ -3260,8 +3301,12 @@ dialog.fm-confirm-dialog::backdrop {
   display: flex;
   flex-direction: column;
   gap: var(--fm-space-3);
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: var(--fm-space-3);
   min-width: 0;
+  overflow: hidden;
 }
 
 .fm-analyze-catalog__group {
@@ -3317,6 +3362,14 @@ dialog.fm-confirm-dialog::backdrop {
   font-weight: 600;
   color: var(--fm-text-primary);
   min-width: 0;
+  overflow: hidden;
+}
+
+.fm-analyze-catalog__card-name > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .fm-analyze-catalog__card-desc {

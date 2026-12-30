@@ -97,6 +97,7 @@ import type { TrajectoryPostprocessingClient } from "@/shared/domain/analysis/tr
 
 import {
   FftSpectrumCenterWorkspace,
+  formatFftAxisTick,
   WorkspaceBoundFftSpectrumCenter,
 } from "./fftSpectrumWorkspace";
 
@@ -510,5 +511,17 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       await act(async () => root.unmount());
       dom.restore();
     }
+  });
+
+  it("formats FFT log-scale Y-axis ticks in concise scientific notation instead of 20-digit decimals", () => {
+    expect(formatFftAxisTick(0)).toBe("0");
+    expect(formatFftAxisTick(1e-20)).toBe("1e-20");
+    expect(formatFftAxisTick(1e-10)).toBe("1e-10");
+    expect(formatFftAxisTick(2.5e-14)).toBe("2.5e-14");
+    expect(formatFftAxisTick(0.01)).toBe("0.01");
+    expect(formatFftAxisTick(1)).toBe("1");
+    expect(formatFftAxisTick(100)).toBe("100");
+    expect(formatFftAxisTick(1e6)).toBe("1e6");
+    expect(formatFftAxisTick(Number.NaN)).toBe("");
   });
 });

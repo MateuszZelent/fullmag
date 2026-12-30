@@ -212,7 +212,7 @@ export function AnalyticalModelsReferenceSection({
     <section
       aria-label="Analytical Models"
       className={cn(
-        "flex flex-col gap-fm-2 rounded-fm-card border border-fm-border-subtle bg-fm-panel p-fm-2",
+        "flex min-w-0 flex-col gap-fm-2 overflow-hidden rounded-fm-card border border-fm-border-subtle bg-fm-panel p-fm-2",
         className,
       )}
       data-slot="analytical-models-reference-section"
@@ -327,6 +327,7 @@ export function AnalyticalModelsReferenceSection({
                   </span>
                 </div>
                 <Button
+                  className="shrink-0"
                   onClick={() =>
                     onCreateFromCatalog(model.manifest, matchedQuantities[0]!)
                   }
@@ -371,12 +372,12 @@ export function AnalyticalModelsReferenceSection({
 
             return (
               <div
-                className="flex flex-col gap-fm-1.5 rounded-fm-input border border-fm-border-subtle bg-fm-field p-fm-1.5"
+                className="flex min-w-0 flex-col gap-fm-1.5 overflow-hidden rounded-fm-input border border-fm-border-subtle bg-fm-field p-fm-1.5"
                 data-reference-id={ref.referenceId}
                 key={ref.referenceId}
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex min-w-0 flex-col gap-0.5">
+                <div className="flex min-w-0 items-start justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="truncate text-xs font-medium text-fm-primary">
                       {ref.label}
                     </span>
@@ -398,7 +399,7 @@ export function AnalyticalModelsReferenceSection({
                       )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-1">
                     {onPresentationChange ? (
                       <Button
                         aria-label={
@@ -435,27 +436,37 @@ export function AnalyticalModelsReferenceSection({
                 </div>
 
                 {/* Separate Validation Status vs Applicability Status (Spec 36 §6) */}
-                <div className="flex flex-col gap-1 border-t border-fm-border-subtle pt-1 text-[11px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1 text-fm-secondary">
-                      <ShieldCheck size={12} aria-hidden="true" />
+                <div className="flex min-w-0 flex-col gap-1.5 border-t border-fm-border-subtle pt-1.5 text-[11px]">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                    <span className="flex shrink-0 items-center gap-1 text-fm-secondary">
+                      <ShieldCheck size={12} className="shrink-0" aria-hidden="true" />
                       Validation Status
                     </span>
-                    <Badge variant={validationBadgeVariant(validationStatus)}>
-                      {formatValidationStatusLabel(validationStatus)}
+                    <Badge
+                      className="max-w-full min-w-0"
+                      variant={validationBadgeVariant(validationStatus)}
+                    >
+                      <span className="min-w-0 whitespace-normal break-words text-left leading-tight">
+                        {formatValidationStatusLabel(validationStatus)}
+                      </span>
                     </Badge>
                   </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1 text-fm-secondary">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                    <span className="flex shrink-0 items-center gap-1 text-fm-secondary">
                       {ref.applicabilityStatus === "compatible" ? (
-                        <CheckCircle2 size={12} className="text-fm-success" aria-hidden="true" />
+                        <CheckCircle2 size={12} className="shrink-0 text-fm-success" aria-hidden="true" />
                       ) : (
-                        <AlertTriangle size={12} className="text-fm-warning" aria-hidden="true" />
+                        <AlertTriangle size={12} className="shrink-0 text-fm-warning" aria-hidden="true" />
                       )}
                       Applicability Status
                     </span>
-                    <Badge variant={applicabilityBadgeVariant(ref.applicabilityStatus)}>
-                      {formatApplicabilityStatusLabel(ref.applicabilityStatus)}
+                    <Badge
+                      className="max-w-full min-w-0"
+                      variant={applicabilityBadgeVariant(ref.applicabilityStatus)}
+                    >
+                      <span className="min-w-0 whitespace-normal break-words text-left leading-tight">
+                        {formatApplicabilityStatusLabel(ref.applicabilityStatus)}
+                      </span>
                     </Badge>
                   </div>
                   {ref.applicabilityReasons.length > 0 ? (
@@ -466,17 +477,19 @@ export function AnalyticalModelsReferenceSection({
                     </ul>
                   ) : null}
                   {ref.staleReason ? (
-                    <span className="text-[10px] text-fm-warning">{ref.staleReason}</span>
+                    <span className="break-words text-[10px] text-fm-warning">
+                      {ref.staleReason}
+                    </span>
                   ) : null}
                 </div>
 
                 {/* Presentation-only controls (Live — never marks host Stale) */}
                 {onPresentationChange ? (
-                  <div className="flex items-center justify-between gap-2 border-t border-fm-border-subtle pt-1">
+                  <div className="flex min-w-0 flex-col gap-1 border-t border-fm-border-subtle pt-1.5">
                     <span className="text-[10px] text-fm-muted">Display line (live)</span>
                     <SegmentedControl<AnalyticalLineStyle>
                       aria-label={`Line style for ${ref.label}`}
-                      className="w-40"
+                      className="w-full"
                       columns={3}
                       onValueChange={(lineStyle) =>
                         onPresentationChange(ref.referenceId, { lineStyle })

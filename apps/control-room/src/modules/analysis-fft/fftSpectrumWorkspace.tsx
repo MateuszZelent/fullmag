@@ -107,6 +107,110 @@ import { FFT_SPECTRUM_ACCEPTED_REFERENCE_QUANTITIES } from "./fftMetadata";
 
 const DEFAULT_INSTANCE_ID = "fft-instance-default";
 
+/**
+ * Formats linear and log-scale FFT axis ticks in concise scientific notation
+ * (e.g. `1e-20`, `1e-10`, `0.01`, `1`, `1e6`) instead of 20-digit decimals.
+ */
+export function formatFftAxisTick(value: number): string {
+  if (!Number.isFinite(value)) return "";
+  if (value === 0) return "0";
+  const abs = Math.abs(value);
+  if (abs >= 1e-2 && abs < 1e4) {
+    return Number(value.toPrecision(3)).toString();
+  }
+  const exp = Math.floor(Math.log10(abs));
+  const mantissa = value / Math.pow(10, exp);
+  const roundedMantissa = Math.round(mantissa);
+  if (Math.abs(mantissa - roundedMantissa) < 1e-6 && Math.abs(roundedMantissa) < 10) {
+    return `${roundedMantissa}e${exp}`;
+  }
+  return value.toExponential(1).replace("e+", "e");
+}
+
+interface FftSpectrumChartMarker {
+  readonly label: string;
+  readonly freqGHz: number;
+  readonly stale?: boolean;
+}
+
+function buildFftSpectrumEChartsOption(params: {
+  readonly palette: ResolvedChartThemePalette;
+  readonly series: ReturnType<typeof computeFftDisplaySeries>;
+  readonly yScale: "linear" | "log";
+  readonly instanceLabel: string;
+  readonly markers: readonly FftSpectrumChartMarker[];
+}): EChartsOption {
+  const { palette, series, yScale, instanceLabel, markers } = params;
+  const points: [number, number][] = [];
+  const n = series.frequenciesGHz.length;
+  for (let i = 0; i < n; i += 1) {
+    points.push([series.frequenciesGHz[i]!, series.values[i]!]);
+  }
+  const markLineData = markers.map((m) => ({
+    xAxis: m.freqGHz,
+    name: `${m.label}${m.stale ? " (Stale)" : ""}: ${m.freqGHz.toFixed(2)} GHz`,
+    lineStyle: {
+      color: m.stale ? palette.danger : palette.warning,
+      type: "dashed" as const,
+      width: 1.6,
+    },
+    label: {
+      show: true,
+      position: "end" as const,
+      formatter: `${m.freqGHz.toFixed(2)} GHz`,
+      color: m.stale ? palette.warning : palette.textPrimary,
+      fontSize: 10,
+      distance: 6,
+    },
+  }));
+
+  return {
+    animation: false,
+    grid: { left: 28, right: 20, top: 34, bottom: 30, containLabel: true },
+    tooltip: {
+      trigger: "axis",
+      backgroundColor: palette.tooltipBackground,
+      borderColor: palette.borderSubtle,
+      textStyle: { color: palette.textPrimary, fontSize: 11 },
+    },
+    xAxis: {
+      type: "value",
+      name: "Frequency f (GHz)",
+      nameLocation: "middle",
+      nameGap: 26,
+      nameTextStyle: { color: palette.textSecondary, fontSize: 11 },
+      axisLine: { lineStyle: { color: palette.borderSubtle } },
+      axisLabel: { color: palette.textMuted, fontSize: 10 },
+    },
+    yAxis: {
+      type: yScale === "log" ? "log" : "value",
+      name: `${series.yLabel} [${series.yUnit}]`,
+      nameLocation: "middle",
+      nameGap: 52,
+      nameTextStyle: { color: palette.textSecondary, fontSize: 11 },
+      axisLine: { lineStyle: { color: palette.borderSubtle } },
+      axisLabel: {
+        color: palette.textMuted,
+        fontSize: 10,
+        formatter: (value: number) => formatFftAxisTick(value),
+      },
+      splitLine: { lineStyle: { color: palette.borderSubtle, opacity: 0.4 } },
+    },
+    series: [
+      {
+        name: instanceLabel,
+        type: "line",
+        showSymbol: false,
+        data: points,
+        lineStyle: { color: palette.series[4] ?? palette.accent, width: 1.6 },
+        ...(markLineData.length > 0
+          ? { markLine: { silent: true, symbol: "none", data: markLineData } }
+          : {}),
+      },
+    ],
+  };
+}
+
 let fallbackController: FftSpectrumController | null = null;
 
 function getFallbackFftController(
@@ -590,56 +694,14 @@ export function FftSpectrumCenterWorkspace({
 
   const spectrumOptionBuilder = useMemo(
     () =>
-      (palette: ResolvedChartThemePalette): EChartsOption => {
-        const points: [number, number][] = [];
-        const n = series.frequenciesGHz.length;
-        for (let i = 0; i < n; i += 1) {
-          points.push([series.frequenciesGHz[i]!, series.values[i]!]);
-        }
-        const markLineData = f0MarkersGHz.map((m) => ({
-          xAxis: m.freqGHz,
-          name: `${m.label}: ${m.freqGHz.toFixed(2)} GHz`,
-          lineStyle: { color: palette.warning, type: "dashed" as const, width: 1.5 },
-        }));
-
-        return {
-          animation: false,
-          grid: { left: 64, right: 20, top: 24, bottom: 36 },
-          tooltip: {
-            trigger: "axis",
-            backgroundColor: palette.tooltipBackground,
-            borderColor: palette.borderSubtle,
-            textStyle: { color: palette.textPrimary, fontSize: 11 },
-          },
-          xAxis: {
-            type: "value",
-            name: "Frequency f (GHz)",
-            nameLocation: "middle",
-            nameGap: 24,
-            axisLine: { lineStyle: { color: palette.borderSubtle } },
-            axisLabel: { color: palette.textMuted, fontSize: 10 },
-          },
-          yAxis: {
-            type: yScale === "log" ? "log" : "value",
-            name: `${series.yLabel} [${series.yUnit}]`,
-            axisLine: { lineStyle: { color: palette.borderSubtle } },
-            axisLabel: { color: palette.textMuted, fontSize: 10 },
-            splitLine: { lineStyle: { color: palette.borderSubtle, opacity: 0.4 } },
-          },
-          series: [
-            {
-              name: instanceLabel,
-              type: "line",
-              showSymbol: false,
-              data: points,
-              lineStyle: { color: palette.series[4] ?? palette.accent, width: 1.6 },
-              ...(markLineData.length > 0
-                ? { markLine: { silent: true, symbol: "none", data: markLineData } }
-                : {}),
-            },
-          ],
-        };
-      },
+      (palette: ResolvedChartThemePalette): EChartsOption =>
+        buildFftSpectrumEChartsOption({
+          palette,
+          series,
+          yScale,
+          instanceLabel,
+          markers: f0MarkersGHz,
+        }),
     [f0MarkersGHz, instanceLabel, series, yScale],
   );
 
@@ -1171,60 +1233,14 @@ export function WorkspaceBoundFftSpectrumCenter({
 
   const spectrumOptionBuilder = useMemo(
     () =>
-      (palette: ResolvedChartThemePalette): EChartsOption => {
-        const points: [number, number][] = [];
-        const n = series.frequenciesGHz.length;
-        for (let i = 0; i < n; i += 1) {
-          points.push([series.frequenciesGHz[i]!, series.values[i]!]);
-        }
-        const markLineData = f0Markers.map((m) => ({
-          xAxis: m.freqGHz,
-          name: `${m.label}${m.stale ? " (Stale)" : ""}: ${m.freqGHz.toFixed(2)} GHz`,
-          lineStyle: {
-            color: m.stale ? palette.danger : palette.warning,
-            type: "dashed" as const,
-            width: 1.6,
-          },
-        }));
-
-        return {
-          animation: false,
-          grid: { left: 64, right: 20, top: 24, bottom: 36 },
-          tooltip: {
-            trigger: "axis",
-            backgroundColor: palette.tooltipBackground,
-            borderColor: palette.borderSubtle,
-            textStyle: { color: palette.textPrimary, fontSize: 11 },
-          },
-          xAxis: {
-            type: "value",
-            name: "Frequency f (GHz)",
-            nameLocation: "middle",
-            nameGap: 24,
-            axisLine: { lineStyle: { color: palette.borderSubtle } },
-            axisLabel: { color: palette.textMuted, fontSize: 10 },
-          },
-          yAxis: {
-            type: yScale === "log" ? "log" : "value",
-            name: `${series.yLabel} [${series.yUnit}]`,
-            axisLine: { lineStyle: { color: palette.borderSubtle } },
-            axisLabel: { color: palette.textMuted, fontSize: 10 },
-            splitLine: { lineStyle: { color: palette.borderSubtle, opacity: 0.4 } },
-          },
-          series: [
-            {
-              name: instanceLabel,
-              type: "line",
-              showSymbol: false,
-              data: points,
-              lineStyle: { color: palette.series[4] ?? palette.accent, width: 1.6 },
-              ...(markLineData.length > 0
-                ? { markLine: { silent: true, symbol: "none", data: markLineData } }
-                : {}),
-            },
-          ],
-        };
-      },
+      (palette: ResolvedChartThemePalette): EChartsOption =>
+        buildFftSpectrumEChartsOption({
+          palette,
+          series,
+          yScale,
+          instanceLabel,
+          markers: f0Markers,
+        }),
     [f0Markers, instanceLabel, series, yScale],
   );
 

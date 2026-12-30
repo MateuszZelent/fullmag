@@ -329,7 +329,7 @@ export function AnalysisTargetScopeSection({
     <section
       aria-label="Target scope"
       className={cn(
-        "flex flex-col gap-fm-2 rounded-fm-card border border-fm-border-subtle bg-fm-panel p-fm-2",
+        "flex min-w-0 flex-col gap-fm-2 overflow-hidden rounded-fm-card border border-fm-border-subtle bg-fm-panel p-fm-2",
         className,
       )}
       data-slot="analysis-target-scope-section"
@@ -678,9 +678,9 @@ export function AnalysisTargetScopeSection({
 
       {/* Catalog & Resolved Target Provenance */}
       {catalog || resolvedTarget || simProvText || analysisProvText ? (
-        <div className="flex flex-col gap-1 rounded-fm-input border border-fm-border-subtle bg-fm-field p-fm-1.5 text-[11px]">
+        <div className="flex min-w-0 flex-col gap-1 rounded-fm-input border border-fm-border-subtle bg-fm-field p-fm-1.5 text-[11px]">
           {catalog ? (
-            <div className="flex items-center justify-between gap-2 text-fm-secondary">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-fm-secondary">
               <span>Catalog active / total</span>
               <span className="font-fm-mono text-fm-primary">
                 {catalog.magnetic_sample_count.toLocaleString()} /{" "}
@@ -690,9 +690,9 @@ export function AnalysisTargetScopeSection({
           ) : null}
           {resolvedTarget ? (
             <>
-              <div className="flex items-center justify-between gap-2 text-fm-secondary">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-fm-secondary">
                 <span className="flex items-center gap-1">
-                  <CheckCircle2 size={12} className="text-fm-success" aria-hidden="true" />
+                  <CheckCircle2 size={12} className="shrink-0 text-fm-success" aria-hidden="true" />
                   Resolved active cells/nodes
                 </span>
                 <span className="font-fm-mono font-medium text-fm-primary">
@@ -700,14 +700,14 @@ export function AnalysisTargetScopeSection({
                   {resolvedTarget.total_sample_count.toLocaleString()}
                 </span>
               </div>
-              <div className="flex items-center justify-between gap-2 text-fm-secondary">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-fm-secondary">
                 <span>Resolved weight rule</span>
-                <span className="text-right text-fm-primary">
+                <span className="break-words text-right text-fm-primary">
                   {formatWeightRuleLabel(resolvedTarget.weighting_rule)}
                 </span>
               </div>
               {resolvedTarget.effective_volume_m3 != null ? (
-                <div className="flex items-center justify-between gap-2 text-fm-secondary">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-fm-secondary">
                   <span>Effective FEM volume</span>
                   <span className="font-fm-mono text-fm-primary">
                     {resolvedTarget.effective_volume_m3.toExponential(3)} m³
@@ -715,7 +715,7 @@ export function AnalysisTargetScopeSection({
                 </div>
               ) : null}
               {resolvedTarget.mask_sha256 ? (
-                <div className="flex items-center justify-between gap-2 text-fm-secondary">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-fm-secondary">
                   <span>Mask digest</span>
                   <span className="font-fm-mono text-fm-muted">
                     {resolvedTarget.mask_sha256.slice(0, 12)}
@@ -725,15 +725,15 @@ export function AnalysisTargetScopeSection({
             </>
           ) : null}
           {simProvText ? (
-            <div className="flex items-center justify-between gap-2 border-t border-fm-border-subtle pt-1 text-fm-secondary">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-t border-fm-border-subtle pt-1 text-fm-secondary">
               <span>Simulation execution</span>
-              <span className="font-fm-mono text-fm-primary">{simProvText}</span>
+              <span className="break-all font-fm-mono text-fm-primary">{simProvText}</span>
             </div>
           ) : null}
           {analysisProvText ? (
-            <div className="flex items-center justify-between gap-2 text-fm-secondary">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-fm-secondary">
               <span>Analysis execution</span>
-              <span className="font-fm-mono text-fm-primary">{analysisProvText}</span>
+              <span className="break-all font-fm-mono text-fm-primary">{analysisProvText}</span>
             </div>
           ) : null}
         </div>
