@@ -26,6 +26,43 @@ def _document():
 
 
 class GroupBudgetTests(unittest.TestCase):
+    def test_live_podman_adjustment_requires_the_same_start_and_running_reservation(self):
+        binding = mock.Mock(engine="podman")
+        binding.to_record.return_value = {"store": "private"}
+        control = mock.Mock(namespace="")
+        key, helper = "a" * 64, "b" * 64
+        receipt = dict(attempt="c" * 32, state="starting-services", phase="development",
+                       backend_container=key, backend_started_at="first", engine_binding=binding.to_record(),
+                       disk_helper_id=helper, disk_reservation={"revision": 3})
+        control._inspect_operation_helper.return_value = helper
+        control.operation_script.return_value = "pinned"
+        args = ["-euo", "pipefail", "-c", "pinned"]
+        peer = dict(Config=dict(Cmd=args))
+        with mock.patch("docker_engine_inventory.native_helper", return_value=peer), \
+                mock.patch("podman_admission.validate_reservation") as validate:
+            resources._podman_start(control, binding, receipt, key)
+            validate.assert_called_once_with(binding, receipt, running=True)
+            control._inspect_operation_helper.assert_called_once_with({"receipt": receipt}, expected_id=helper)
+            for change in (dict(state="succeeded"), dict(disk_reservation=None), dict(backend_started_at=""),
+                           dict(backend_container="d"*64), dict(engine_binding={}), dict(disk_helper_id=None)):
+                with self.subTest(change=change), self.assertRaises(BuildControlError):
+                    resources._podman_start(control, binding, dict(receipt, **change), key)
+            with mock.patch.dict(peer["Config"], Cmd=args[:-1]), self.assertRaises(BuildControlError):
+                resources._podman_start(control, binding, receipt, key)
+            validate.side_effect = ValueError("stale")
+            with self.assertRaises(BuildControlError):
+                resources._podman_start(control, binding, receipt, key)
+
+    def test_resource_increase_rechecks_host_headroom_after_fencing(self):
+        for available, allowed in ((18 * GIB, True), (18 * GIB - 1, False), (None, False), (True, False)):
+            with self.subTest(available=available):
+                probe = {"MemAvailable": available}
+                if allowed:
+                    resources._require_headroom(probe, 2 * GIB)
+                else:
+                    with self.assertRaises(BuildControlError):
+                        resources._require_headroom(probe, 2 * GIB)
+
     def test_defaults_let_three_groups_fit_the_vm(self):
         document = _document()
         resources.apply_group_budget(document, {}, VM)

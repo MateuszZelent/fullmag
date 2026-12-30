@@ -523,6 +523,7 @@ class InterpretedAdmissionTests(unittest.TestCase):
         self.assertEqual(len(set(all_names)), len(all_names))
         self.assertEqual(tuple(all_names), checks.STORAGE_CHECKS['storage-lifecycle'])
         self.assertIn('test_podman_admission', checks.STORAGE_CHECKS['storage-p3'])
+        self.assertIn('test_docker_dev_group_budget', checks.STORAGE_CHECKS['storage-p3'])
         self.assertIn('test_docker_storage_writers', checks.STORAGE_CHECKS['storage-p4'])
         for name in all_names:
             self.assertTrue(Path(__file__).with_name(name + '.py').is_file(), name)

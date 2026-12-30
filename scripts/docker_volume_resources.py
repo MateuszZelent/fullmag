@@ -13,6 +13,7 @@ import uuid
 
 from docker_build_control import BuildControl, BuildControlError, bounded_capture, canonical, control_read_script, docker_capture, toolchain_configuration
 from docker_dev_host import require_host
+from docker_engine_inventory import current_engine, managed_engine
 
 SCHEMA = "fullmag.docker-backend-resource-budget.v1"
 PROFILE_PATH = "backend/resource-budget.json"
@@ -333,13 +334,43 @@ def _pause_start(backend_id, probe, *, pause_seconds=30):
                                _RESUME_START, str(probe["pid"]), probe["start_token"], timeout=10)
 
 
+def _podman_start(control, binding, receipt, backend_id):
+    """Revalidate the latest Podman dispatch and its still active reservation."""
+    from docker_engine_inventory import native_helper
+    import podman_admission
+    helper = receipt.get("disk_helper_id")
+    if (receipt.get("phase") != "development" or receipt.get("state") != "starting-services"
+            or receipt.get("engine_binding") != binding.to_record()
+            or receipt.get("backend_container") != backend_id
+            or not receipt.get("backend_started_at") or not receipt.get("disk_reservation")
+            or not isinstance(helper, str) or not re.fullmatch("[a-f0-9]{64}", helper)):
+        raise BuildControlError("Resource increase requires the pinned Podman start")
+    try:
+        podman_admission.validate_reservation(binding, receipt, running=True)
+        if control._inspect_operation_helper({"receipt": receipt}, expected_id=helper) != helper:
+            raise BuildControlError("Podman development helper changed")
+        command = control.operation_script("development", receipt["attempt"])
+        if control.namespace:
+            command = control._namespace_guard(command)
+        peer = native_helper(binding, helper)
+        if peer["Config"]["Cmd"] != ["-euo", "pipefail", "-c", command]:
+            raise BuildControlError("Podman development helper command differs")
+    except (RuntimeError, ValueError, OSError, TypeError, KeyError) as error:
+        raise BuildControlError("Cannot authenticate Podman development lease") from error
+
+
 def _fence(control, attempt, root, selected, identity, backend_id, document, receipt):
     from docker_volume_activation_reconcile import _validate_helper
     from docker_volume_dev import _validate_existing_development_operation, _validate_retained_service
     _validate_existing_development_operation(
         control, {"lease_ready": True, "root": root, "receipt": receipt}, selected, identity
     )
-    _validate_helper(control, receipt["helper_container"], attempt, phase="development")
+    binding = current_engine()
+    podman = binding is not None and binding.engine == "podman"
+    if podman:
+        _podman_start(control, binding, receipt, backend_id)
+    else:
+        _validate_helper(control, receipt["helper_container"], attempt, phase="development")
     active_result = bounded_capture(control.helper_args(
         "test ! -L /control/active; test -f /control/active; head -c 128 /control/active"
     ), data=b"", timeout=30)
@@ -348,7 +379,13 @@ def _fence(control, attempt, root, selected, identity, backend_id, document, rec
     active = active_result.stdout.decode().strip()
     if active != attempt or control.read(root + "/terminal.json", optional=True) is not None:
         raise BuildControlError("Development operation is no longer active")
-    actual = _inspect("inspect", backend_id)
+    if podman:
+        from docker_volume_dev import docker_text
+        actual, = json.loads(docker_text("inspect", backend_id))
+        if actual["State"]["StartedAt"] != receipt["backend_started_at"]:
+            raise BuildControlError("Podman backend restarted after dispatch")
+    else:
+        actual = _inspect("inspect", backend_id)
     if (actual.get("Id") != backend_id or actual.get("Image") != receipt["inputs"]["image_id"]
             or actual.get("State", {}).get("Running") is not True):
         raise BuildControlError("Pinned backend is not the active development container")
@@ -382,6 +419,15 @@ def _resource_lock(control, root, attempt):
             raise BuildControlError("Backend resource adjustment lock did not close cleanly")
 
 
+def _require_headroom(probe, additional_bytes):
+    available = probe.get("MemAvailable")
+    if type(available) is not int or available < 0:
+        raise BuildControlError("Cannot verify available memory before resource increase")
+    if additional_bytes > max(0, available - 16 * GIB):
+        raise BuildControlError("Requested memory increase leaves less than 16 GiB available")
+
+
+@managed_engine
 def increase(args):
     from docker_dev import _select_source, _compose_identity
     require_host()
@@ -395,7 +441,9 @@ def increase(args):
     control = BuildControl(identity, configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"])
     root = "development/attempts/" + args.attempt
     receipt = control.read(root + "/receipt.json")
-    if receipt.get("state") != "starting":
+    binding = current_engine()
+    podman = binding is not None and binding.engine == "podman"
+    if receipt.get("state") != ("starting-services" if podman else "starting"):
         raise BuildControlError("Resource increase requires a live development start")
     document = control.read(root + "/compose.json")
     if document.get("name") != control.project:
@@ -412,8 +460,7 @@ def increase(args):
         info = json.loads(docker_capture("info", "--format", "{{json .}}").stdout)
         if memory > info["MemTotal"] or cpus > info["NCPU"]:
             raise BuildControlError("Requested backend budget exceeds the Docker VM capacity")
-        if memory - old_memory > max(0, probe["MemAvailable"] - 16 * GIB):
-            raise BuildControlError("Requested memory increase leaves less than 16 GiB available")
+        _require_headroom(probe, memory - old_memory)
         # Docker's swap limit includes RAM. Preserve the existing extra swap allowance.
         if old_swap != -1 and old_swap < old_memory:
             raise BuildControlError("Existing backend swap allowance is ambiguous")
@@ -438,6 +485,7 @@ def increase(args):
                 or any(pinned["HostConfig"].get(k, 0) != host.get(k, 0)
                        for k in ("Memory", "NanoCpus", "MemorySwap"))):
             raise BuildControlError("Backend incarnation or resource limits changed before update")
+        _require_headroom(live, memory - old_memory)
         update_error = None
         with _pause_start(actual["Id"], probe) as pause:
             pause["process"].stdin.write(b"ARM\n")

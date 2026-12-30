@@ -1178,6 +1178,13 @@ Zapas swapu ponad RAM pozostaje taki sam. Budżet nie może przekraczać pojemno
 Docker VM, a planowana różnica RAM musi pozostawić co najmniej 16 GiB
 aktualnie dostępnej pamięci. Sam limit nie rezerwuje pamięci ani CPU dla runu.
 
+W rootless Podmanie po uruchomieniu usług launcher czyta stan
+`starting-services`. Porównuje zapis silnika, oryginalny kontener,
+czas jego startu, polecenie kontrolera oraz bieżącą rewizję rezerwacji
+miejsca. Brak któregoś dowodu blokuje operację. Przed wstrzymaniem procesu
+ponownie sprawdza zapas RAM. Rezerwacja miejsca na dysku i dostępność
+RAM są niezależnymi warunkami.
+
 Kontener, obraz, sesje, dane, cache i pierwotne receipty pozostają zachowane.
 Nowy receipt jest zapisywany pod `development/attempts/<uuid>/resource-increases`.
 Profil `backend/resource-budget.json` wskazuje surowy hash tego receipt i jest
