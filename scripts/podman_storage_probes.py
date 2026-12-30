@@ -88,9 +88,19 @@ def rotate():
         case._populate_direct_candidate(package, build_root, candidate)
         records = backend._copy_package(root / "workspace-E", candidate, direct_install=True,
                                         package_root=package, build_root=build_root)
-        _, manifest = case._live_manifest(root, commit="e" * 40, capture_id="interrupted-E")
+        manifest_path, manifest = case._live_manifest(root, commit="e" * 40, capture_id="interrupted-e")
         path = candidate / "backend-build-receipt.json"
-        backend._write_json(path, case._receipt_for_manifest(records, manifest, toolchain), "E")
+        receipt = case._receipt_for_manifest(records, manifest, toolchain)
+        receipt["source"]["manifest_sha256"] = backend._sha256_bytes(manifest_path.read_bytes())
+        backend._write_json(path, receipt, "E")
+        from backend_source import LIVE_MANIFEST_DIRNAME, LIVE_MANIFEST_FILENAME
+        live = build_root / LIVE_MANIFEST_DIRNAME / LIVE_MANIFEST_FILENAME
+        live.parent.mkdir()
+        live.write_bytes(manifest_path.read_bytes())
+        log = backend._begin_failed_make_attempt(build_root, candidate, "install-cli-dev")
+        log.write_bytes(b"fixture E\n")
+        (candidate / backend.FAILED_MAKE_LOG_NAME).write_bytes(log.read_bytes())
+        backend._finish_failed_make_attempt(build_root, candidate, 0)
         # Kill only our child after the journal is durable, before the first rename.
         pid = os.fork()
         if pid == 0:
@@ -99,6 +109,19 @@ def rotate():
             os._exit(74)
         require(os.waitpid(pid, 0)[1] == (73 << 8), "fault not reached")
         backend._recover_pending_package_rotation(package, control, build_root)
+        # A rollback hands a complete E to the normal archival path. Abort
+        # if a second interruption lost its witness or changed either payload.
+        fresh, _ = case._live_manifest(root, commit=f"{4:040x}", capture_id="fresh-d")
+        with patch.object(backend, "BACKEND_CONTROL_ROOT", root / "proof"), \
+                patch.object(backend, "PROVENANCE_PATH", root / "proof/runtime-provenance.json"), \
+                patch.dict(os.environ, {"FULLMAG_RUNTIME_IMAGE_ID": "sha256:" + "e" * 64}):
+            (root / "proof").mkdir()
+            backend._publish_runtime_provenance(package)
+            ready = backend._qualify_ready_candidate_retirements(package, control, build_root, current)
+            require(len(ready) == 1 and ready[0].candidate == candidate, "missing ready E")
+            promotion = backend._classify_ready_candidate_retirements(
+                ready, fresh, toolchain, "backend-dev", current)
+            require(promotion is None, "stale E promoted")
         require(not candidate.exists() and not (control / backend.PACKAGE_ROTATION_JOURNAL_NAME).exists(),
                 "E still pending")
         backend._retain_package_backups(package, control, current[0], current[1])
@@ -106,7 +129,7 @@ def rotate():
                 direct.read_bytes() == b"retention-version-2\n", "D/C changed during retirement")
         require(len(list((control / backend.PACKAGE_BACKUPS_DIRNAME).glob(".backend-package-backup-*"))) == 1,
                 "unexpected backup count")
-        return {"current": "D", "rollback": "C", "removed": ["A", "B"]}
+        return {"current": "D", "rollback": "C", "removed": ["A", "B"], "E": "retired"}
 
 
 def lookup():

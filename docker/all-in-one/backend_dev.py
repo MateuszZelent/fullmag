@@ -3422,7 +3422,9 @@ def _recover_pending_package_rotation(
         return
 
     # No payload moved: this is the prepared journal state.  Validate both
-    # complete generations, then retire only the exact owned candidate/backup.
+    # complete generations. Leave the intact ready candidate for the existing
+    # startup recovery and retirement protocol after journal removal. Recursive
+    # deletion here can strand a partial candidate on the next interruption.
     if not moved_old and not moved_new:
         if candidate_children is None:
             _fail("unpublished pending rotation lost its candidate")
@@ -3448,8 +3450,6 @@ def _recover_pending_package_rotation(
             rotation["new_identity"],
             candidate=True,
         )
-        _remove_owned_tree(candidate)
-        _fsync_directory(candidate.parent, "backend package candidate directory")
         _rotation_remove_empty_backup(rotation)
         finish_journal()
         return
@@ -3489,8 +3489,6 @@ def _recover_pending_package_rotation(
         rotation["new_identity"],
         candidate=True,
     )
-    _remove_owned_tree(candidate)
-    _fsync_directory(candidate.parent, "backend package candidate directory")
     _rotation_remove_empty_backup(rotation)
     _clear_rotation_journal(rotation)
 

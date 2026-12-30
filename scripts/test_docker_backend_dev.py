@@ -3339,7 +3339,9 @@ class BackendPackageTests(unittest.TestCase):
             self.assertTrue(journal.is_file())
             backend._recover_pending_package_rotation(package, control, build_root)
             self.assertFalse(journal.exists())
-            self.assertFalse(candidate.exists())
+            backend._validate_candidate_marker(candidate, package, build_root, state="ready")
+            recovered = backend._validated_package(candidate, "ready after rollback", exclude_candidate_marker=True)
+            self.assertEqual(recovered[1], candidate_bytes)
             self.assertEqual((package / "bin/fullmag-bin").read_bytes(), b"package\n")
             self.assertEqual(tuple((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()), ())
 
@@ -3375,7 +3377,9 @@ class BackendPackageTests(unittest.TestCase):
             self.assertGreaterEqual(calls, 2)
             backend._recover_pending_package_rotation(package, control, build_root)
             self.assertFalse((control / backend.PACKAGE_ROTATION_JOURNAL_NAME).exists())
-            self.assertFalse(candidate.exists())
+            backend._validate_candidate_marker(candidate, package, build_root, state="ready")
+            recovered = backend._validated_package(candidate, "ready after rollback", exclude_candidate_marker=True)
+            self.assertEqual(recovered[1], candidate_bytes)
             self.assertEqual(
                 tuple((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()), ()
             )
@@ -3418,7 +3422,9 @@ class BackendPackageTests(unittest.TestCase):
             self.assertGreaterEqual(calls, 2)
             backend._recover_pending_package_rotation(package, control, build_root)
             self.assertFalse((control / backend.PACKAGE_ROTATION_JOURNAL_NAME).exists())
-            self.assertFalse(candidate.exists())
+            backend._validate_candidate_marker(candidate, package, build_root, state="ready")
+            recovered = backend._validated_package(candidate, "ready after rollback", exclude_candidate_marker=True)
+            self.assertEqual(recovered[1], candidate_bytes)
             self.assertEqual(
                 tuple((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()), ()
             )
@@ -3463,7 +3469,9 @@ class BackendPackageTests(unittest.TestCase):
             self.assertGreaterEqual(calls, 2)
             backend._recover_pending_package_rotation(package, control, build_root)
             self.assertFalse((control / backend.PACKAGE_ROTATION_JOURNAL_NAME).exists())
-            self.assertFalse(candidate.exists())
+            backend._validate_candidate_marker(candidate, package, build_root, state="ready")
+            recovered = backend._validated_package(candidate, "ready after rollback", exclude_candidate_marker=True)
+            self.assertEqual(recovered[1], candidate_bytes)
             self.assertEqual(
                 {child.name for child in package.iterdir()},
                 {backend.PACKAGE_DEVELOPMENT_DIRNAME},

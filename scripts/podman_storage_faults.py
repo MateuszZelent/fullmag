@@ -143,6 +143,53 @@ def retention(root):
     return operation, check
 
 
+def rollback(root):
+    return _interrupted_rotation(root, None)
+
+
+def rollback_old(root):
+    return _interrupted_rotation(root, "old package backup")
+
+
+def rollback_new(root):
+    return _interrupted_rotation(root, "candidate package")
+
+
+def _interrupted_rotation(root, interrupt):
+    case = BackendPackageTests("test_rotation_journal_recovers_crash_before_first_rename")
+    pkg, build, ctrl, cand, old, ready = case._ready_rotation_fixture(
+        root, ".backend-package-candidate-replay-boundaries")
+    rename = bd._rename_package_child
+
+    def stop(source, target, name, label):
+        if interrupt is None:
+            raise KeyboardInterrupt("before transfer")
+        rename(source, target, name, label)
+        if label == interrupt:
+            raise KeyboardInterrupt("partial transfer")
+
+    with patch.object(bd, "_rename_package_child", stop):
+        try:
+            bd._rotate_package(pkg, cand, ctrl, old[2], old[1], ready)
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("rotation did not stop")
+
+    def operation():
+        bd._recover_package_start(pkg, build)
+
+    def check():
+        for _ in range(2):
+            operation()
+            require(not (ctrl / bd.PACKAGE_ROTATION_JOURNAL_NAME).exists(), "journal remains")
+            bd._validate_candidate_marker(cand, pkg, build, state="ready")
+            current = bd._validated_package(pkg, "current", exclude_development_control=True)
+            candidate = bd._validated_package(cand, "candidate", exclude_candidate_marker=True)
+            require(current[1] == old[1] and candidate[1] == ready, "a generation was lost")
+    return operation, check
+
+
 def rotation(root):
     case = BackendPackageTests("test_rotation_journal_recovers_crash_before_first_rename")
     pkg, build, ctrl, cand, previous, ready = case._ready_rotation_fixture(
@@ -192,7 +239,7 @@ def probe(scratch, factory, point=None):
 def run_matrix(scratch):
     os.nice(19)
     report = {}
-    for factory in (close, publication, rotation, eviction, retention):
+    for factory in (close, publication, rotation, rollback, rollback_old, rollback_new, eviction, retention):
         steps = probe(scratch, factory)
         require(steps, "no instrumented calls")
         errors = []
