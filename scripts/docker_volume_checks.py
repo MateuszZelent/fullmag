@@ -1042,6 +1042,8 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     texture_files += ('src/design/styles/texturePlotTokens.ts',
                       'src/modules/analysis-plots/components/SpatialModeViewerPane.tsx')
     texture_overlay_tests = (
+        'src/kernel/performance/computePerformanceAuditScript.test.ts',
+        'src/modules/field-map/FieldMapModule.test.tsx',
         'src/kernel/analysis/analyzeModuleRegistry.architecture.test.ts',
         'src/modules/analysis-plots/components/SpatialModeViewerPane.phase.dom.test.tsx',
         'src/modules/analysis-plots/components/SpatialModeViewerPane.test.ts',
@@ -1056,12 +1058,15 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     texture_tests = ('scripts/lib/texture-detached-dom-proof.mjs',
                      'scripts/lib/texture-detached-dom-proof.node-test.mjs',
                      'scripts/lib/texture-overlay-presentation.mjs',
-                     'scripts/lib/texture-overlay-presentation.node-test.mjs')
+                     'scripts/lib/texture-overlay-presentation.node-test.mjs',
+                     'scripts/prepare-magnetic-texture-review.mjs',
+                     'scripts/prepare-magnetic-texture-review.test.mjs',
+                     'scripts/audit-compute-performance.mjs')
     texture_commands = (*FRONTEND_COMMANDS[:2],
         ('architecture', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:architecture-hygiene')),
         ('api-hygiene', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:api-hygiene')),
         ('texture-dom-proof', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec',
-                               'node', '--test', texture_tests[1], texture_tests[3])),
+                               'node', '--test', texture_tests[1], texture_tests[3], texture_tests[5])),
         ('session-scope-vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
                                   'src/kernel/api/ControlRoomApi.test.ts', '-t', 'texture workspace request scope|session scope|session-scope',
                                   '--pool=threads', '--maxWorkers=1')),
