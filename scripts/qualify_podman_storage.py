@@ -28,6 +28,13 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
+def verify_reader_pair(old, new, previous, current):
+    modules = [row.get("module") for row in (previous, current)]
+    require(old != new and all(isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
+                               for digest in modules) and modules[0] != modules[1],
+            "cross-version qualification requires two distinct images and package readers")
+
+
 def verified_store(binding, expected):
     primary = "unix://" + str(podman_socket(storage_dotenv(binding.main_checkout)))
     require(binding.engine == "podman" and binding.endpoint != primary and binding.store_sha256 == expected,
@@ -357,6 +364,7 @@ class Fixture:
             self.report["T12"] = {"old": self.old, "new": self.image,
                                   "previous": self.probe(3, "image-reader"),
                                   "current": self.probe(0, "image-reader")}
+            verify_reader_pair(self.old, self.image, self.report["T12"]["previous"], self.report["T12"]["current"])
             require(self.report["T12"]["current"]["outcome"] == "verified-restore", "new reader failed")
             self.ping(0)
             self.ping(3)
@@ -376,6 +384,7 @@ def main():
     modes.add_argument("--contracts-only", action="store_true")
     modes.add_argument("--fault-matrix", action="store_true")
     args = parser.parse_args()
+    require(args.old_image != args.image, "old and new image IDs must differ")
     with engine_scope() as binding:
         verified_store(binding, args.store)
         fixture = Fixture(binding, args.image, args.old_image)

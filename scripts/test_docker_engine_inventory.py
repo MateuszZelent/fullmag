@@ -89,6 +89,15 @@ class EngineFixture(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Rootless Podman and WSL use Linux UID and socket paths")
 class EngineInventoryTests(EngineFixture):
+    def test_interoperability_needs_distinct_images_and_reader_hashes(self):
+        from qualify_podman_storage import verify_reader_pair
+        old, new = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+        a, b = {"module": "a" * 64}, {"module": "b" * 64}
+        verify_reader_pair(old, new, a, b)
+        for args in ((old, old, a, b), (old, new, a, a), (old, new, a, {})):
+            with self.subTest(args=args), self.assertRaises(RuntimeError):
+                verify_reader_pair(*args)
+
     def test_activation_proves_subpaths_from_native_inspect(self):
         import docker_volume_activate as activate
         identifier = self.fixture.rows[0]["Id"]
