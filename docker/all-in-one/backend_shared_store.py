@@ -201,7 +201,7 @@ def _index(root):
 
 
 def _publisher(manifest):
-    return manifest["receipt"].get("shared_package") == {
+    return manifest["receipt"].get("operation") != "direct-compose-cache-reuse" and manifest["receipt"].get("shared_package") == {
         "schema": SCHEMA, "key": manifest["key"], "inputs": manifest["inputs"], "reuse": "publisher"}
 
 
@@ -543,6 +543,8 @@ class Entry:
         """Use only under claim(). The old GC fence also protects index reads."""
         manifest = self.read()
         if manifest is not None:
+            if not _publisher(manifest):
+                raise StoreError("missing exact publisher evidence")
             return manifest
         reference = Entry(self.store, self.key, self.identity)
         reference.path = _index(self.store.root) / self.key

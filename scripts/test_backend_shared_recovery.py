@@ -188,7 +188,8 @@ class SharedRecoveryTests(unittest.TestCase):
 
     def test_ready_publisher_and_cache_hit_recover_without_make_attempt(self):
         import backend_shared_recovery as recovery
-        for operation, evicted in (("direct-compose-build", False), ("direct-compose-cache-reuse", False), ("direct-compose-cache-reuse", True)):
+        for operation, evicted in (("direct-compose-build", False), ("direct-compose-build", True),
+                                   ("direct-compose-cache-reuse", False), ("direct-compose-cache-reuse", True)):
             with self.subTest(operation=operation, evicted=evicted), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 fixture = fixtures.BackendPackageTests()
@@ -213,17 +214,30 @@ class SharedRecoveryTests(unittest.TestCase):
                 receipt = fixture._receipt_for_manifest(records, manifest, toolchain)
                 receipt["source"]["runtime_source_digest"] = backend._runtime_source_digest(backend._validate_live_manifest(manifest)[0])
                 identity = backend._shared_package_identity(manifest_path, toolchain, None)
-                receipt["operation"] = operation
-                receipt["shared_package"] = {"schema": shared.SCHEMA, "key": shared.key_for(identity), "inputs": identity}
+                receipt["operation"] = "direct-compose-build"
+                receipt["shared_package"] = {"schema": shared.SCHEMA, "key": shared.key_for(identity),
+                                             "inputs": identity, "reuse": "publisher"}
+                producer = dict(receipt)
+                if operation == "direct-compose-cache-reuse":
+                    receipt["operation"] = operation
+                    receipt["shared_package"] = dict(producer["shared_package"], reuse="verified-hardlinks",
+                        producer_receipt_sha256=backend._sha256_bytes(shared.canonical(producer)))
                 backend._write_json(candidate / "backend-build-receipt.json", receipt, "shared ready receipt")
                 with store.claim(identity) as entry:
-                    entry.publish(candidate, receipt)
+                    entry.publish(candidate, producer)
                 if evicted:
                     store.collect(max_entries=0)
                 # New worktree content must not strand a valid old ready payload.
                 fixture._live_manifest(root, commit="b" * 40, capture_id="new-source")
                 with patch.object(shared, "ROOT", store_root), patch.object(backend, "BACKEND_CONTROL_ROOT", archive), \
                         patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(store_root), "FULLMAG_SHARED_BACKEND_GROUP": group}):
+                    if evicted and operation == "direct-compose-cache-reuse":
+                        with self.assertRaisesRegex(backend.BackendBuildError, "publisher"):
+                            recovery.recover_ready(backend, package, control, build)
+                        self.assertTrue((candidate / "backend-build-receipt.json").is_file())
+                        with store.claim(identity) as other:
+                            self.assertIsNone(other.lookup_exact())
+                        continue
                     recovery.recover_ready(backend, package, control, build)
                 self.assertFalse(candidate.exists())
                 self.assertEqual(backend._candidate_retirement_entries(control), [])

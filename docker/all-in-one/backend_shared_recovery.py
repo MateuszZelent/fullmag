@@ -217,6 +217,9 @@ def recover_ready(b, output, control_root, build_root):
                 b._assert_direct_candidate_inventory(candidate, records, include_receipt=True)
                 cached = entry.lookup_exact()
                 if cached is None:
+                    if (receipt.get("operation") != "direct-compose-build"
+                            or binding.get("reuse") != "publisher"):
+                        b._fail("missing original shared publisher proof, ready restore retained")
                     # GC may have evicted this key since the interrupted start.
                     # Re-publish the validated ready payload before retiring it.
                     entry.publish(alias, receipt)
