@@ -298,29 +298,16 @@ class WorktreeFinishTests(unittest.TestCase):
         with patch.object(finish, 'docker_capture', side_effect=has_vol_capture):
             self.assertFalse(finish._has_no_docker_state(identity, {'worktree_id': 'has-vol'}))
 
-    def test_prune_worktree_images_only_removes_exact_worktree_tags(self):
-        calls = []
-
-        def fake_capture(*args, **kwargs):
-            calls.append(args)
-            if args[:2] == ('image', 'ls'):
-                return SimpleNamespace(stdout=(
-                    'fullmag/fullmag-worktree-demo-base:sha-111\n'
-                    'fullmag/fullmag-worktree-demo-dev:latest\n'
-                    'fullmag/fullmag-worktree-other-base:sha-222\n'
-                    'fullmag/development-dev:inputs-333\n'
-                ))
-            return SimpleNamespace(stdout='')
-
-        with patch.object(finish, 'docker_capture', side_effect=fake_capture):
-            removed = finish._prune_worktree_images('fullmag-worktree-demo')
-            self.assertEqual(removed, [
-                'fullmag/fullmag-worktree-demo-base:sha-111',
-                'fullmag/fullmag-worktree-demo-dev:latest',
-            ])
-            self.assertEqual(finish._prune_worktree_images('fullmag-master'), [])
-        rm_calls = [c for c in calls if c[:2] == ('image', 'rm')]
-        self.assertEqual(len(rm_calls), 2)
+    def test_prune_worktree_images_refuses_prefix_lookalikes_and_unqualified_tags(self):
+        image = "a" * 64
+        listing = ("fullmag/fullmag-worktree-demo-base:sha-111\n"
+                   "fullmag/fullmag-worktree-demo-dev:latest\n"
+                   "fullmag/fullmag-worktree-demo-other-base:sha-" + image + "\n"
+                   "fullmag/development-dev:inputs-333\n")
+        with patch.object(finish, "docker_capture", return_value=SimpleNamespace(stdout=listing)) as capture:
+            self.assertEqual(finish._private_image_references("fullmag-worktree-demo"), [])
+        self.assertEqual(capture.call_count, 1)
+        self.assertEqual(capture.call_args.args[:2], ("image", "ls"))
 
     def test_cli_cleanup_ephemera_flag_validation(self):
         arguments = ['finish', '--task-id', 'task', '--owner', 'owner', '--purpose', 'finished',

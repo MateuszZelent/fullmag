@@ -20,6 +20,11 @@ MAX_ATTEMPTS = 64
 MAX_ITERATION_ATTEMPTS = 128
 MAX_TOOLCHAIN_ATTEMPTS = 128
 MAX_VERIFICATION_ATTEMPTS = 256
+FRONTEND_ACTIVE = "verification/frontend-active.json"
+FRONTEND_HISTORY_SCOPES = (
+    "frontend-woodpile", "frontend-stl", "frontend-bdmm", "frontend-materials",
+    "frontend-materials-full", "frontend-microlab-profile",
+)
 
 # Explicit finite set, including preview and recovery branches. The source
 # contract expands the launcher's expressions independently from this table.
@@ -84,6 +89,18 @@ def _journal(phase):
 
 
 CONTROL_WRITERS = MappingProxyType({phase: _journal(phase) for phase in _PHASES})
+
+
+FRONTEND_HISTORY_WRITERS = MappingProxyType({
+    scope: WriterSpec(
+        writer_id="frontend." + scope, phase="verification", owner="compose_project",
+        lock=FRONTEND_ACTIVE, mount="/control",
+        subpath=f"verification/{scope}-checks/attempts/{{attempt}}",
+        data_kind="frontend-test-history", max_growth_bytes=MAX_LOG_BYTES + 2 * MAX_DOCUMENT_BYTES,
+        max_generations=MAX_VERIFICATION_ATTEMPTS, evidence=("receipt.json", "command-streams"),
+        terminal_event="frontend-exit-and-receipt", consumer_check="frontend-marker-and-worktree-lock",
+    ) for scope in FRONTEND_HISTORY_SCOPES
+})
 
 
 @dataclass(frozen=True)

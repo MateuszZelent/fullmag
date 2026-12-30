@@ -130,30 +130,109 @@ def _stdout_text(result):
     return raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw)
 
 
-def _prune_worktree_images(compose_project):
-    """Remove per-worktree derived image tags (fullmag/<compose_project>-*) safely without -f."""
-    if not isinstance(compose_project, str) or not compose_project.startswith('fullmag-worktree-'):
-        return []
-    prefix = f'fullmag/{compose_project}-'
-    try:
-        listed = _stdout_text(docker_capture(
-            'image', 'ls', '--format', '{{.Repository}}:{{.Tag}}',
-            '--filter', f'reference={prefix}*',
-        ))
-    except (BuildControlError, OSError):
-        return []
-    removed = []
-    for raw in listed.splitlines():
-        ref = raw.strip()
-        if not ref or not ref.startswith(prefix) or ref.endswith(':<none>'):
+def _private_image_references(project):
+    from docker_worktree_images import tag_family
+    if not re.fullmatch("fullmag-worktree-[a-z0-9_-]+", project):
+        raise BuildControlError("Image retirement requires one registered worktree project")
+    raw = _stdout_text(docker_capture("image", "ls", "--format", "{{.Repository}}:{{.Tag}}"))
+    return sorted({ref for ref in raw.splitlines() if tag_family(ref, project)})
+
+
+def _prune_worktree_images(control, operation):
+    """Retire verified secondary aliases only, while this group's lease is live."""
+    from docker_engine_inventory import inspect_consumers
+    from docker_toolchain_catalog import verify_consumer
+    from docker_worktree_images import classify_reference
+
+    project = control.project
+    binding = current_engine()
+    if binding is None:
+        raise BuildControlError("Image retirement needs an active engine binding")
+    plan_sha = operation["receipt"]["inputs"]["plan_sha256"]
+    path = "cache-retirement/image-plan.json"
+    result_path = "cache-retirement/image-result.json"
+    origin = {"schema": "fullmag.worktree-image-retirement.v2", "compose_project": project,
+              "engine_binding": binding.to_record(), "plan_sha256": plan_sha}
+
+    def fence():
+        binding.recheck()
+        control._assert_live_operation_helper(operation)
+        closing = control.read("cache-retirement/closing.json")
+        if closing.get("plan_sha256") != plan_sha or closing.get("compose_project") != project:
+            raise BuildControlError("Private image retirement lost the group fence")
+
+    def inspect(reference):
+        rows = json.loads(_stdout_text(docker_capture("image", "inspect", reference)))
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise BuildControlError("Image retirement requires an unambiguous immutable ID")
+        return rows[0]
+
+    def classify(references):
+        if not references:
+            return []
+        receipt = control.read("toolchain/verified.json", optional=True)
+        pin = receipt.get("toolchain_pin") if isinstance(receipt, dict) else None
+        if pin:
+            verify_consumer(binding, control, receipt)
+        consumers = inspect_consumers(binding).documents
+        return [classify_reference(project, ref, inspect(ref), consumers, pin) for ref in references]
+
+    fence()
+    plan = control.read(path, optional=True)
+    prior = control.read(result_path, optional=True)
+    if plan is None:
+        if prior is not None:
+            raise BuildControlError("Image result exists without its original plan")
+        plan = dict(origin, entries=classify(_private_image_references(project)))
+        control.write(path, plan)
+    if (control.read(path) != plan or not isinstance(plan, dict)
+            or any(plan.get(k) != v for k, v in origin.items()) or not isinstance(plan.get("entries"), list)):
+        raise BuildControlError("Image plan differs from the original group or engine")
+    entries = plan["entries"]
+    removed = [item["reference"] for item in entries if item["state"] == "eligible-alias"]
+    retained = [item for item in entries if item["state"] == "retained"]
+    if len(removed) + len(retained) != len(entries):
+        raise BuildControlError("Image retirement plan contains an unknown state")
+    result = dict(origin, removed_tags=removed, retained=retained, reclaimed_layer_bytes=None)
+    if prior is not None:
+        if prior != result or set(removed).intersection(_private_image_references(project)):
+            raise BuildControlError("Image alias reappeared or the original receipt differs")
+        return prior
+    for target in entries:
+        if target["state"] != "eligible-alias":
             continue
-        try:
-            docker_capture('image', 'rm', ref)
-            removed.append(ref)
-        except (BuildControlError, OSError):
-            # Keep any tag still referenced by an active container or external pin.
-            continue
-    return sorted(set(removed))
+        reference, identifier = target["reference"], target["image_id"]
+        key = hashlib.sha256(reference.encode()).hexdigest()
+        intent_path = "cache-retirement/untag-" + key + ".json"
+        intent = dict(origin, target=target)
+        previous = control.read(intent_path, optional=True)
+        fence()
+        if reference in _private_image_references(project):
+            if previous is not None or classify([reference]) != [target]:
+                raise BuildControlError("Image tag or its pins changed after admission")
+            control.write(intent_path, intent)
+            if control.read(intent_path) != intent or inspect(reference).get("Id") != identifier:
+                raise BuildControlError("Image alias changed before retirement")
+            fence()
+            operation["daemon_pending"] = True
+            if binding.engine == "podman":
+                # Native untag binds the exact ID and one local reference.
+                result_run = bounded_capture(binding.native_argv("untag", identifier, reference), timeout=90)
+                if result_run.returncode:
+                    raise ControlOutcomeUnknown("Podman did not confirm the requested image alias removal")
+            else:
+                docker_capture("image", "rm", "--no-prune", reference)
+        elif previous != intent:
+            raise BuildControlError("Image disappeared before its detachment intent")
+        receipt = control.read("toolchain/verified.json")
+        if (reference in _private_image_references(project)
+                or inspect(receipt["toolchain_pin"]["anchor"]).get("Id") != identifier):
+            raise ControlOutcomeUnknown("The removed tag or its independent layer anchor could not be verified")
+        operation["daemon_pending"] = False
+    if set(_private_image_references(project)) != {row["reference"] for row in retained}:
+        raise BuildControlError("Private image references changed while closing the group")
+    control.write(result_path, result)
+    return result
 
 
 def _has_no_docker_state(identity, layout, *, strict=False):
@@ -192,10 +271,7 @@ def _has_no_docker_state(identity, layout, *, strict=False):
         for vol in all_volumes:
             if vol == control_vol or project in vol or (isinstance(worktree_id, str) and worktree_id and worktree_id in vol):
                 return False
-        if _stdout_text(docker_capture(
-            'image', 'ls', '--format', '{{.Repository}}:{{.Tag}}',
-            '--filter', f'reference=fullmag/{project}-*',
-        )).strip():
+        if _private_image_references(project):
             return False
     except (BuildControlError, OSError, ImportError):
         if strict:
@@ -265,9 +341,9 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None, close_stop
     control.prepare(minimum_free_bytes=MIN_FREE_CONTROL_BYTES)
     cache_project_id = _safe_project_id(layout)
     result = retire(control, layout, task_id, owner, resume=resume, close_stopped=close_stopped,
+        retire_images=_prune_worktree_images,
         retire_namespaces=lambda keys, operation: _retire_groups(
             control, selected, cache_project_id, keys, operation))
-    removed_images = _prune_worktree_images(control.project) if result.get('state') == 'succeeded' else []
     receipt = {
         'state': result['state'],
         'compose_project': control.project,
@@ -278,6 +354,7 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None, close_stop
         receipt["engine_binding"] = current_engine().to_record()
     if close_stopped:
         receipt["container_cleanup"] = result.get("container_cleanup", cleanup_receipt(control.project))
-    if removed_images:
-        receipt['removed_worktree_images'] = removed_images
+    if "image_cleanup" in result:
+        receipt["image_cleanup"] = result["image_cleanup"]
+        receipt["removed_worktree_images"] = result["image_cleanup"]["removed_tags"]
     return receipt

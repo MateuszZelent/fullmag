@@ -27,7 +27,6 @@ class CloseTests(unittest.TestCase):
         cache.setUp()
         self.addCleanup(cache.tearDown)
         self.control, self.docker, self.layout = cache.control, cache.docker, cache.layout
-        self.control.read_bytes = lambda path, **kwargs: canonical(self.control.read(path)) + b"\n"
         self.control._assert_live_operation_helper = mock.Mock(return_value=HELPER_ID)
         self.removed = []
         self.after_remove = None

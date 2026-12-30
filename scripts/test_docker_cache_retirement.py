@@ -117,6 +117,12 @@ class FakeControl:
     def write(self, path, value):
         self.records[path] = copy.deepcopy(value)
 
+    def read_bytes(self, path, *, optional=False):
+        if path not in self.records and optional:
+            return None
+        value = self.records[path]
+        return value if isinstance(value, bytes) else retirement._canonical(value) + b"\n"
+
     @contextmanager
     def operation(self, phase, inputs, *, minimum_free_bytes):
         assert phase == "cache-retirement"
@@ -137,6 +143,22 @@ class FakeControl:
 
 
 class RetirementTests(unittest.TestCase):
+    def test_frontend_checks_block_close_before_inventory_and_again_under_lease(self):
+        marker = "verification/frontend-active.json"
+        for raw in (b"", b"null\n", b'{"state":"outcome-unknown"}'):
+            with self.subTest(raw=raw):
+                self.control.records[marker] = raw
+                with self.assertRaisesRegex(retirement.CacheRetirementError, "frontend verification"):
+                    self._retire(lambda keys, op: self.fail("retirement callback reached"))
+                self.assertEqual(self.control.operations, 0)
+        del self.control.records[marker]
+        self.control.on_operation = lambda: self.control.records.update({marker: b'{"state":"running"}'})
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "frontend verification"):
+            self._retire(lambda keys, op: self.fail("retirement callback reached"))
+        self.assertEqual(self.docker.removed, [])
+        self.assertNotIn(retirement.PLAN_PATH, self.control.records)
+        self.assertNotIn(retirement.CLOSING_PATH, self.control.records)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name).resolve(strict=True)

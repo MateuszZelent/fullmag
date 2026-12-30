@@ -21,6 +21,7 @@ from typing import Any, Callable, Mapping
 
 from docker_build_control import MIN_FREE_CONTROL_BYTES, bounded_capture, docker_capture
 from docker_engine_inventory import EngineError, current_engine, inspect_consumers, managed_engine
+from docker_storage_writers import FRONTEND_ACTIVE
 from docker_named_volume_safety import (
     DockerNamedVolumeSafetyError,
     validate_local_named_volume,
@@ -1649,11 +1650,18 @@ def _require_plan_binding(plan, control):
         raise CacheRetirementError("Retirement engine, store or namespace changed; plan retained")
 
 
+def _require_frontend_idle(control):
+    # Even corrupt, truncated or unparseable records are a fence. Only the
+    # originating frontend writer can confirm termination and release it.
+    if control.read_bytes(FRONTEND_ACTIVE, optional=True) is not None:
+        raise CacheRetirementError("Active or unconfirmed frontend verification blocks group retirement")
+
+
 @managed_engine
 def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
            retire_namespaces: Callable[[list[str], dict[str, Any]], Mapping[str, Any]] | None = None,
            docker: Callable[..., Any] | None = None, resume: str | None = None,
-           close_stopped: bool = False) -> dict[str, Any]:
+           close_stopped: bool = False, retire_images: Callable[..., Any] | None = None) -> dict[str, Any]:
     """Remove exact private cache volumes for one already-registered worktree.
 
     Shared `groups/<unit_key>` paths are delegated to a required guest callback
@@ -1664,6 +1672,7 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
         raise CacheRetirementError("Retirement requires exact nonempty task_id and owner")
     from docker_group_close import check_detach_intents, cleanup_receipt, execute_close, plan_close, verify_detached
     identity = _identity(control, layout)
+    _require_frontend_idle(control)
     initial = _container_inventory(docker) if resume is None else []
     if not close_stopped:
         _check_group_empty(initial, identity)
@@ -1781,6 +1790,13 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
             if _inspect_volume(item["name"], docker) is not None:
                 raise CacheRetirementError("A private volume reappeared after successful retirement; retaining it")
         _check_group_empty(_container_inventory(docker), identity)
+        if "image_cleanup" in previous_result:
+            from docker_worktree_finish import _private_image_references
+            images = control.read("cache-retirement/image-result.json")
+            if (not isinstance(images, Mapping) or images != previous_result["image_cleanup"]
+                    or images.get("plan_sha256") != plan_sha256
+                    or set(images["removed_tags"]).intersection(_private_image_references(control.project))):
+                raise CacheRetirementError("Image retirement receipt differs or a removed alias reappeared")
         return dict(previous_result)
 
     if close is not None and not close_stopped:
@@ -1803,6 +1819,7 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
         minimum_free_bytes=MIN_FREE_CONTROL_BYTES,
     ) as operation:
         helper_ids = _helper_ids(operation)
+        _require_frontend_idle(control)
         _require_plan_binding(current_plan, control)
         _recheck_inventory(control, layout, identity, current_plan, previous_plan, docker)
         # A concurrent caller may have committed between observation and
@@ -1839,6 +1856,7 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
             control.write(PLAN_PATH, current_plan)
         if previous_closing is None:
             control.write(CLOSING_PATH, closing)
+        _require_frontend_idle(control)
         cleanup = None
         if close is not None:
             cleanup = execute_close(current_plan, plan_sha256, control=control, operation=operation,
@@ -1915,6 +1933,8 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
         }
         if private_cleanup is not None:
             result["private_group_cache_retirement"] = private_cleanup
+        if retire_images is not None:
+            result["image_cleanup"] = retire_images(control, operation)
         if cleanup is not None:
             result["container_cleanup"] = cleanup
             _check_group_empty(_container_inventory(docker), identity, helper_ids)
