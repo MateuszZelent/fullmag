@@ -75,6 +75,7 @@ class SharedBackendIntegrationTests(unittest.TestCase):
             manifest_path, manifest = fixture._live_manifest(root)
             toolchain = fixture._toolchain_fixture()
             receipt = fixture._receipt_for_manifest(records, manifest, toolchain)
+            receipt["operation"] = "direct-compose-build"
             group = "groups/" + "a" * 64
             package = store_root / group
             package.mkdir(parents=True)

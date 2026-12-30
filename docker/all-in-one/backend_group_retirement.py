@@ -192,7 +192,7 @@ def _manifest(group, key, volume, mount, plan_sha256, previous):
     return intent, entries
 
 
-def _remove(directory, prefix, entries, mount):
+def _remove(directory, prefix, entries, mount, *, verified_ctimes=None):
     # Process the marker's ancestry last at every level.
     names = sorted(os.listdir(directory), key=lambda n: (
         prefix + n in {str(p) for p in MARKER.parents} or prefix + n == str(MARKER), n))
@@ -204,7 +204,7 @@ def _remove(directory, prefix, entries, mount):
         is_dir = record['type'] == 'directory'
         with _entry(directory, name, mount, directory=is_dir) as fd:
             if is_dir:
-                _remove(fd, relative + '/', entries, mount)
+                _remove(fd, relative + '/', entries, mount, verified_ctimes=verified_ctimes)
             info = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if _identity(info) != record['identity'] or not os.path.samestat(info, os.fstat(fd)):
                 raise StoreError('group entry changed before removal')
@@ -216,9 +216,17 @@ def _remove(directory, prefix, entries, mount):
                 # An open writer can change a sealed inode and restore mtime.
                 # Keep the host lease and consumer fence, then compare bytes
                 # on the opened inode and recheck the directory entry.
-                if (_file_digest(fd) != record['sha256']
-                        or _stamp(os.fstat(fd)) != _stamp(info)
-                        or _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False)) != _stamp(info)):
+                # GC has a fresh digest bound to the exact ctime across
+                # the lock transition. Group retirement and crash replay
+                # always rehash. A changed link count also forces a rehash.
+                fresh = verified_ctimes is not None and verified_ctimes.get(relative) == info.st_ctime_ns
+                if not fresh and _file_digest(fd) != record['sha256']:
+                    raise StoreError('file changed before unlink')
+                opened = os.fstat(fd)
+                named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if (any(_stamp(value) != _stamp(info) for value in (opened, named))
+                        or (verified_ctimes is not None and any(
+                            value.st_ctime_ns != info.st_ctime_ns for value in (opened, named)))):
                     raise StoreError('file changed before unlink')
                 os.unlink(name, dir_fd=directory)
             else:

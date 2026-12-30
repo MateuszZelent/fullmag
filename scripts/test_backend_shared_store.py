@@ -20,7 +20,7 @@ def payload(root, data=b"binary"):
     path = root / "bin" / "worker"
     path.write_bytes(data)
     path.chmod(0o755)
-    return {"state": "succeeded", "artifacts": [{"path": "bin/worker",
+    return {"state": "succeeded", "operation": "direct-compose-build", "artifacts": [{"path": "bin/worker",
         "size": len(data), "mode": "100755", "sha256": hashlib.sha256(data).hexdigest()}]}
 
 
@@ -323,12 +323,12 @@ class SharedStoreTests(unittest.TestCase):
                 observations.append("detach")
                 return original_rename(*args)
 
-            def remove(*args):
+            def remove(*args, **kwargs):
                 with self.assertRaises(shared.StoreBusy):
                     with store.claim({"source": "a"}, timeout=0):
                         pass
                 observations.append("unlink")
-                return original_purge(*args)
+                return original_purge(*args, **kwargs)
 
             with patch.object(shared, "_verify", verify), patch.object(shared.os, "rename", rename), \
                     patch.object(shared, "_purge_gc", remove):
@@ -445,7 +445,7 @@ class SharedStoreTests(unittest.TestCase):
                 synced.append(directory)
                 return original_sync(directory)
 
-            def remove(base, intent):
+            def remove(base, intent, **kwargs):
                 retired = root / "staging" / intent["retired"]
                 self.assertEqual(synced, [root / "maintenance-v1", root / "artifacts", root / "staging"])
                 self.assertTrue((ready / "bin/worker").samefile(retired / "bin/worker"))
@@ -454,7 +454,7 @@ class SharedStoreTests(unittest.TestCase):
                 with self.assertRaises(shared.StoreBusy):
                     with store.claim({"source": "a"}, timeout=0):
                         pass
-                return original_purge(base, intent)
+                return original_purge(base, intent, **kwargs)
 
             with patch.object(shared, "fsync_dir", sync), patch.object(shared, "_purge_gc", remove):
                 self.assertEqual(store.collect(max_entries=0)["evicted"], [entry.key])
@@ -597,6 +597,80 @@ class SharedStoreTests(unittest.TestCase):
                 self.assertIsNone(entry.read())
                 self.assertEqual(list((root / "staging").iterdir()), [])
                 self.assertEqual((root / "group/bin/worker").read_bytes(), b"binary")
+
+    def test_interrupted_journal_publish_retries_only_verified_pending_intent(self):
+        for fault in ("valid", "corrupt", "moved", "unknown-staging"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = shared.Store(root)
+                with store.claim({"source": "a"}) as entry:
+                    entry.publish(root / "group", payload(root / "group"))
+                pid = os.fork()
+                if not pid:
+                    with patch.object(os, "replace", side_effect=lambda *args: os._exit(73)):
+                        store.collect(max_entries=0, bounded=True)
+                    os._exit(74)
+                self.assertEqual(os.waitpid(pid, 0)[1], 73 << 8)
+                pending = shared._intent_path(root).with_suffix(".pending")
+                self.assertTrue(pending.is_file())
+                if fault == "corrupt":
+                    pending.write_bytes(b"{}")
+                elif fault == "moved":
+                    entry.path.rename(root / "held")
+                elif fault == "unknown-staging":
+                    (root / "staging" / "unknown").touch()
+                if fault == "valid":
+                    with self.assertRaises(shared.StoreBusy):
+                        store.collect(max_entries=0, bounded=True, preview=True)
+                    self.assertTrue(pending.is_file())
+                    self.assertEqual(store.collect(max_entries=0, bounded=True)["evicted"], [entry.key])
+                    self.assertFalse(pending.exists())
+                else:
+                    with self.assertRaises(shared.StoreError):
+                        store.collect(max_entries=0, bounded=True)
+                    self.assertTrue(pending.exists())
+                self.assertEqual((root / "group/bin/worker").read_bytes(), b"binary")
+
+    def test_gc_reuses_only_live_verified_ctime_and_rejects_late_payload_changes(self):
+        import backend_group_retirement as retirement
+        for change in (False, True):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = shared.Store(root)
+                with store.claim({"source": "a"}) as entry:
+                    entry.publish(root / "group", payload(root / "group"))
+                original = os.rename
+                def rename(path, retired):
+                    original(path, retired)
+                    if change:
+                        path = retired / "bin/worker"
+                        before = path.stat()
+                        path.chmod(0o755)
+                        path.write_bytes(b"broken")
+                        path.chmod(0o555)
+                        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                with patch.object(os, "rename", side_effect=rename), patch.object(
+                        retirement, "_file_digest", wraps=retirement._file_digest) as hashed:
+                    if change:
+                        with self.assertRaises(shared.StoreError):
+                            store.collect(max_entries=0, bounded=True)
+                        self.assertTrue(hashed.called)
+                    else:
+                        self.assertEqual(store.collect(max_entries=0, bounded=True)["evicted"], [entry.key])
+                        hashed.assert_not_called()
+
+    def test_explicit_producer_operation_is_required_for_shared_lookup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            with store.claim({"source": "a"}) as entry:
+                receipt = payload(root / "group")
+                receipt.pop("operation", None)
+                receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                             "inputs": entry.identity, "reuse": "publisher"}
+                entry.publish(root / "group", receipt)
+                with self.assertRaisesRegex(shared.StoreError, "publisher"):
+                    entry.lookup_exact()
 
     def test_interrupted_gc_resumes_only_its_original_detached_entries(self):
         for fault in ("after-rename", "after-unlink", "new-file", "replacement", "tampered-intent"):

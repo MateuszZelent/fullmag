@@ -201,7 +201,7 @@ def _index(root):
 
 
 def _publisher(manifest):
-    return manifest["receipt"].get("operation") != "direct-compose-cache-reuse" and manifest["receipt"].get("shared_package") == {
+    return manifest["receipt"].get("operation") == "direct-compose-build" and manifest["receipt"].get("shared_package") == {
         "schema": SCHEMA, "key": manifest["key"], "inputs": manifest["inputs"], "reuse": "publisher"}
 
 
@@ -310,14 +310,21 @@ def _publish_detach(root, data):
     fsync_dir(path.parent)
 
 
-def _read_detach(root):
+def _read_detach(root, *, pending=False):
     path = _intent_path(root)
+    if pending:
+        path = path.with_suffix(".pending")
     info = safe_path(path)
     if info.st_nlink != 1 or info.st_size > _INTENT_LIMIT or info.st_uid != os.geteuid():
         raise StoreError("unsafe shared GC detach journal")
-    doc = json.loads(path.read_bytes())
+    try:
+        doc = json.loads(path.read_bytes())
+    except ValueError as error:
+        raise StoreError("incomplete GC detach journal") from error
     intent = doc.get("intent") if isinstance(doc, dict) else None
     if (not isinstance(intent, dict) or intent.get("schema") != _DETACH_SCHEMA
+            or set(doc) != {"intent", "sha256"}
+            or set(intent) != {"schema", "directory_identity", "staging_identity", "retired", "entries"}
             or doc.get("sha256") != hashlib.sha256(canonical(intent)).hexdigest()
             or not isinstance(intent.get("entries"), dict)
             or not re.fullmatch("evicted-[0-9a-f]{64}-[0-9a-f]{32}", str(intent.get("retired")))):
@@ -325,7 +332,7 @@ def _read_detach(root):
     return intent
 
 
-def _purge_gc(root, intent, *, verify_only=False):
+def _purge_gc(root, intent, *, verify_only=False, verified_ctimes=None):
     # Reuse the same descriptor, mount and inode guards as group retirement.
     import backend_group_retirement as retirement
     folder = root / "staging"
@@ -343,7 +350,7 @@ def _purge_gc(root, intent, *, verify_only=False):
                     if any(intent["entries"].get(k) != entry for k, entry in entries.items()):
                         raise StoreError("GC staging changed after interruption")
                     return
-                retirement._remove(child, "", intent["entries"], mount)
+                retirement._remove(child, "", intent["entries"], mount, verified_ctimes=verified_ctimes)
                 if not os.path.samestat(os.fstat(child), os.stat(name, dir_fd=parent, follow_symlinks=False)):
                     raise StoreError("GC detach directory changed before removal")
                 os.rmdir(name, dir_fd=parent)
@@ -357,10 +364,40 @@ def _purge_gc(root, intent, *, verify_only=False):
         fsync_dir(path.parent)
 
 
+def _resume_pending(root, lock, path):
+    # Before replace() the source may never have moved. Authenticate the
+    # original source under SH. Discard only the redundant, unpublished intent.
+    pending = path.with_suffix(".pending")
+    with locked(lock, exclusive=False, timeout=0):
+        intent = _read_detach(root, pending=True)
+        if path.exists() or path.is_symlink() or any((root / "staging").iterdir()):
+            raise StoreError("ambiguous pending detach")
+        before = _gc_stamp(root)
+        key = intent["retired"].split("-")[1]
+        sources = [base / key for base in (root / "artifacts", _index(root))
+                   if base / key in before and list(before[base / key][:5]) == intent["directory_identity"]]
+        if len(sources) != 1:
+            raise StoreError("pending detach source changed")
+        item = Entry(Store(root, existing_only=True), key)
+        item.path, = sources
+        if not item.read() or _detach_plan(item, root / "staging" / intent["retired"], before)[0] != intent:
+            raise StoreError("pending detach inventory changed")
+    with locked(lock, timeout=0):
+        if (path.exists() or path.is_symlink() or _read_detach(root, pending=True) != intent
+                or any((root / "staging").iterdir())
+                or _gc_stamp(root, deadline=time.monotonic() + GC_RECHECK_SECONDS) != before):
+            raise StoreBusy("pending detach changed during recheck")
+        pending.unlink()
+        fsync_dir(path.parent)
+
+
 def _resume_gc(root, lock, preview):
     path = _intent_path(root)
-    if path.with_suffix(".pending").exists():
-        raise StoreError("unconfirmed GC journal write retained")
+    pending = path.with_suffix(".pending")
+    if pending.exists() or pending.is_symlink():
+        if preview:
+            raise StoreBusy("pending GC journal requires managed replay")
+        _resume_pending(root, lock, path)
     if not path.exists() and not path.is_symlink():
         return
     if preview:
@@ -524,7 +561,11 @@ class Store:
                     raise StoreError("retired package identity changed; retained")
                 if retired.parent == index:
                     continue
-                _purge_gc(self.root, plans[path][0])
+                intent = plans[path][0]
+                # Only this live SH verification + EX inventory comparison may
+                # skip a second digest. Never trust a journal for this shortcut.
+                ct = {name: before[path / name][8] for name in intent["entries"]}
+                _purge_gc(self.root, intent, verified_ctimes=ct)
             retained = sorted(path.name for path in (self.root / "staging").iterdir())
         return {"schema": SCHEMA, "evicted": [path.name for path, _ in evictions],
                 "cache_logical_bytes": total, "staging_retained": retained,
