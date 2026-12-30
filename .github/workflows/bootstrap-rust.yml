@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libglu1-mesa
-          python -m pip install -e 'packages/fullmag-py[meshing]'
+          python -m pip install -e 'packages/fullmag-py[meshing,reports]'
 
       - name: Resolve storage for API artifact fixtures
         run: |

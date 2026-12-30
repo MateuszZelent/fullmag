@@ -38732,6 +38732,7 @@ async fn asyncapi_document_matches_realtime_rust_schema_names() {
         RealtimeResourceName::PlanarMonitors,
         RealtimeResourceName::PlanarFields,
         RealtimeResourceName::LiveTextures,
+        RealtimeResourceName::AnalysisTextureJobs,
         RealtimeResourceName::Events,
         RealtimeResourceName::Script,
         RealtimeResourceName::SessionFiles,
