@@ -37,6 +37,19 @@ class InterruptedStartTests(unittest.TestCase):
             with self.assertRaises(BuildControlError):
                 self.check(log)
 
+    def test_observer_requires_the_original_podman_binding(self):
+        from docker_engine_inventory import EngineBinding, engine_scope
+        binding = EngineBinding(Path("/main"), "podman", "unix:///socket", ("docker",),
+                                "a" * 64, "b" * 64, "1000", ("native-inspect",))
+        with patch("docker_engine_inventory.resolve_engine", return_value=binding), engine_scope():
+            with self.assertRaisesRegex(BuildControlError, "engine binding"):
+                self.check()
+            self.receipt["engine_binding"] = dict(binding.to_record(), session_sha256="c" * 64)
+            with self.assertRaisesRegex(BuildControlError, "engine binding"):
+                self.check()
+            self.receipt["engine_binding"] = binding.to_record()
+            self.check()
+
     def test_refuse_cross_group_and_finished_attempts(self):
         for key in ("attempt", "compose_project", "control_volume", "state", "ui_mode",
                     "backend_container", "frontend_container", "ledger_profile", "helper_container"):
