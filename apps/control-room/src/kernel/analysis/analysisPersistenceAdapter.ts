@@ -1,4 +1,7 @@
 import type {
+  AnalysisInputRef,
+  AnalyticalReferenceBindingDto,
+  PostprocessingDataRef,
   PostprocessingDefinition,
   PostprocessingDefinitionCollectionResource,
   PostprocessingDefinitionCreateRequest,
@@ -175,6 +178,100 @@ function savedRecordToDto(record: SavedAnalysisRecord): SavedAnalysisRecordDto {
   };
 }
 
+function toWireInputRef(item: unknown): AnalysisInputRef | null {
+  if (!item || typeof item !== "object") return null;
+  const obj = item as Record<string, unknown>;
+  const kind = obj.kind;
+  if (kind === "source_dataset") {
+    const runId = (obj.run_id ?? obj.runId) as string | undefined;
+    const datasetId = (obj.dataset_id ?? obj.datasetId) as string | undefined;
+    const datasetRevision = (obj.dataset_revision ?? obj.datasetRevision) as string | undefined;
+    if (!runId || !datasetId || !datasetRevision) return null;
+    const sourcePath = (obj.source_path ?? obj.sourcePath) as string | undefined;
+    const label = obj.label as string | undefined;
+    return {
+      kind: "source_dataset",
+      run_id: runId,
+      dataset_id: datasetId,
+      dataset_revision: datasetRevision,
+      ...(sourcePath ? { source_path: sourcePath } : {}),
+      ...(label ? { label } : {}),
+    };
+  }
+  if (kind === "instance_output") {
+    const instanceId = (obj.instance_id ?? obj.instanceId) as string | undefined;
+    const outputId = (obj.output_id ?? obj.outputId) as string | undefined;
+    const outputRevision = (obj.output_revision ?? obj.outputRevision) as string | undefined;
+    if (!instanceId || !outputId || !outputRevision) return null;
+    const label = obj.label as string | undefined;
+    return {
+      kind: "instance_output",
+      instance_id: instanceId,
+      output_id: outputId,
+      output_revision: outputRevision,
+      ...(label ? { label } : {}),
+    };
+  }
+  if (kind === "analytical_model") {
+    const modelInstanceId = (obj.model_instance_id ?? obj.modelInstanceId) as string | undefined;
+    const modelRevision = (obj.model_revision ?? obj.modelRevision) as string | undefined;
+    if (!modelInstanceId || !modelRevision) return null;
+    const quantityId = (obj.quantity_id ?? obj.quantityId) as string | undefined;
+    const label = obj.label as string | undefined;
+    return {
+      kind: "analytical_model",
+      model_instance_id: modelInstanceId,
+      model_revision: modelRevision,
+      ...(quantityId ? { quantity_id: quantityId } : {}),
+      ...(label ? { label } : {}),
+    };
+  }
+  if (kind === "imported_reference") {
+    const referenceId = (obj.reference_id ?? obj.referenceId) as string | undefined;
+    const fileName = (obj.file_name ?? obj.fileName) as string | undefined;
+    if (!referenceId || !fileName) return null;
+    const label = obj.label as string | undefined;
+    return {
+      kind: "imported_reference",
+      reference_id: referenceId,
+      file_name: fileName,
+      ...(label ? { label } : {}),
+    };
+  }
+  return null;
+}
+
+function toWireAnalyticalRef(item: unknown): AnalyticalReferenceBindingDto | null {
+  if (!item || typeof item !== "object") return null;
+  const obj = item as Record<string, unknown>;
+  const referenceId = (obj.reference_id ?? obj.referenceId) as string | undefined;
+  const bindingMode = (obj.binding_mode ?? obj.bindingMode) as string | undefined;
+  if (!referenceId || !bindingMode) return null;
+  const targetModelInstanceId = (obj.target_model_instance_id ??
+    obj.targetModelInstanceId) as string | undefined;
+  const copiedConfig = obj.copied_config ?? obj.copiedConfig;
+  const pinnedSnapshot = obj.pinned_snapshot ?? obj.pinnedSnapshot;
+  const rawPresentation = (obj.presentation ?? {}) as Record<string, unknown>;
+  const colorToken = (rawPresentation.color_token ?? rawPresentation.colorToken) as
+    | string
+    | undefined;
+  const lineStyle = (rawPresentation.line_style ?? rawPresentation.lineStyle) as
+    | string
+    | undefined;
+  return {
+    reference_id: referenceId,
+    binding_mode: bindingMode,
+    ...(targetModelInstanceId ? { target_model_instance_id: targetModelInstanceId } : {}),
+    ...(copiedConfig !== undefined ? { copied_config: copiedConfig } : {}),
+    ...(pinnedSnapshot !== undefined ? { pinned_snapshot: pinnedSnapshot } : {}),
+    presentation: {
+      visible: rawPresentation.visible !== false,
+      ...(colorToken ? { color_token: colorToken } : {}),
+      ...(lineStyle ? { line_style: lineStyle } : {}),
+    },
+  };
+}
+
 function definitionToSavedRecord(
   def: PostprocessingDefinition,
   fallbackSourceId: string,
@@ -201,7 +298,14 @@ function definitionToSavedRecord(
     schemaVersion: def.definition_schema,
     payload: {
       ...settings,
-      data_ref: def.data_ref,
+      ...(def.data_ref !== undefined ? { data_ref: def.data_ref } : {}),
+      ...(def.record_role ? { record_role: def.record_role } : {}),
+      ...(def.folder_id !== undefined ? { folder_id: def.folder_id } : {}),
+      ...(def.sort_order !== undefined ? { sort_order: def.sort_order } : {}),
+      ...(def.input_refs && def.input_refs.length > 0 ? { input_refs: def.input_refs } : {}),
+      ...(def.analytical_refs && def.analytical_refs.length > 0
+        ? { analytical_refs: def.analytical_refs }
+        : {}),
       node_kind: def.node_kind,
     },
     updatedAtIso,
@@ -221,12 +325,28 @@ function savedRecordToDefinition(
   const payload = record.payload as Record<string, unknown>;
   const explicitDataRef =
     payload.data_ref && typeof payload.data_ref === "object"
-      ? (payload.data_ref as PostprocessingDefinition["data_ref"])
+      ? (payload.data_ref as PostprocessingDataRef)
       : undefined;
+  const recordRole = typeof payload.record_role === "string" ? payload.record_role : undefined;
+  const folderId = typeof payload.folder_id === "string" ? payload.folder_id : undefined;
+  const sortOrder = typeof payload.sort_order === "number" ? payload.sort_order : undefined;
+  const inputRefs = Array.isArray(payload.input_refs)
+    ? payload.input_refs.map(toWireInputRef).filter((item): item is AnalysisInputRef => item !== null)
+    : [];
+  const analyticalRefs = Array.isArray(payload.analytical_refs)
+    ? payload.analytical_refs
+        .map(toWireAnalyticalRef)
+        .filter((item): item is AnalyticalReferenceBindingDto => item !== null)
+    : [];
   const runId =
     source.kind === "active-study" || source.kind === "saved-run"
       ? source.runId
       : source.id;
+  const isSourcelessV2 =
+    recordRole === "analytical_model_instance" ||
+    recordRole === "analysis_folder" ||
+    (recordRole === "analysis_instance" &&
+      (inputRefs.length > 0 || payload.sourceless === true));
 
   return {
     definition_id: record.recordId,
@@ -239,13 +359,24 @@ function savedRecordToDefinition(
         ? payload.node_kind
         : `${record.moduleId}.${nodeSuffix}`,
     label: record.label,
-    data_ref: explicitDataRef ?? {
-      run_id: runId,
-      dataset_id:
-        typeof payload.dataset_id === "string" ? payload.dataset_id : record.sourceId,
-      dataset_revision:
-        typeof payload.dataset_revision === "string" ? payload.dataset_revision : "1",
-    },
+    ...(explicitDataRef
+      ? { data_ref: explicitDataRef }
+      : isSourcelessV2
+        ? {}
+        : {
+            data_ref: {
+              run_id: runId,
+              dataset_id:
+                typeof payload.dataset_id === "string" ? payload.dataset_id : record.sourceId,
+              dataset_revision:
+                typeof payload.dataset_revision === "string" ? payload.dataset_revision : "1",
+            },
+          }),
+    ...(recordRole ? { record_role: recordRole } : {}),
+    ...(folderId ? { folder_id: folderId } : {}),
+    ...(sortOrder !== undefined ? { sort_order: sortOrder } : {}),
+    ...(inputRefs.length > 0 ? { input_refs: inputRefs } : {}),
+    ...(analyticalRefs.length > 0 ? { analytical_refs: analyticalRefs } : {}),
     settings: {
       ...payload,
       __analysis_source_id: record.sourceId,

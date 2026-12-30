@@ -1408,8 +1408,8 @@ fn validate_scene_planar_monitors(
     Ok(())
 }
 
-/// User-created Results nodes (ADR 0054): stable ids, module ownership, a
-/// published data identity, and parents that exist and are not cyclic.
+/// User-created Results / Analyze nodes (ADR 0054, ADR 0096): stable ids,
+/// module ownership, validated data/input/analytical references, and acyclic parents.
 fn validate_scene_postprocessing_definitions(
     scene: &SceneDocument,
 ) -> Result<(), SceneDocumentValidationError> {
@@ -1428,14 +1428,159 @@ fn validate_scene_postprocessing_definitions(
             ("definition_schema", &definition.definition_schema),
             ("node_kind", &definition.node_kind),
             ("label", &definition.label),
-            ("data_ref.run_id", &definition.data_ref.run_id),
-            ("data_ref.dataset_id", &definition.data_ref.dataset_id),
-            ("data_ref.dataset_revision", &definition.data_ref.dataset_revision),
         ] {
             if value.trim().is_empty() {
                 return Err(SceneDocumentValidationError::new(format!(
                     "{context} {field} must be non-empty"
                 )));
+            }
+        }
+        if let Some(role) = definition.record_role.as_deref() {
+            if !matches!(
+                role,
+                "analysis_instance" | "analytical_model_instance" | "analysis_folder"
+            ) {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{context}.record_role '{role}' must be one of analysis_instance, analytical_model_instance, analysis_folder"
+                )));
+            }
+        }
+        if let Some(folder_id) = definition.folder_id.as_deref() {
+            if folder_id.trim().is_empty() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{context}.folder_id must be non-empty when present"
+                )));
+            }
+        }
+        if let Some(data_ref) = definition.data_ref.as_ref() {
+            for (field, value) in [
+                ("data_ref.run_id", &data_ref.run_id),
+                ("data_ref.dataset_id", &data_ref.dataset_id),
+                ("data_ref.dataset_revision", &data_ref.dataset_revision),
+            ] {
+                if value.trim().is_empty() {
+                    return Err(SceneDocumentValidationError::new(format!(
+                        "{context} {field} must be non-empty"
+                    )));
+                }
+            }
+        } else if definition.record_role.is_none() && definition.input_refs.is_empty() {
+            return Err(SceneDocumentValidationError::new(format!(
+                "{context} data_ref is required when record_role and input_refs are absent"
+            )));
+        }
+        for (input_idx, input_ref) in definition.input_refs.iter().enumerate() {
+            let input_ctx = format!("{context}.input_refs[{input_idx}]");
+            match input_ref {
+                crate::SceneAnalysisInputRef::SourceDataset {
+                    run_id,
+                    dataset_id,
+                    dataset_revision,
+                    ..
+                } => {
+                    for (field, value) in [
+                        ("run_id", run_id),
+                        ("dataset_id", dataset_id),
+                        ("dataset_revision", dataset_revision),
+                    ] {
+                        if value.trim().is_empty() {
+                            return Err(SceneDocumentValidationError::new(format!(
+                                "{input_ctx}.{field} must be non-empty"
+                            )));
+                        }
+                    }
+                }
+                crate::SceneAnalysisInputRef::InstanceOutput {
+                    instance_id,
+                    output_id,
+                    output_revision,
+                    ..
+                } => {
+                    for (field, value) in [
+                        ("instance_id", instance_id),
+                        ("output_id", output_id),
+                        ("output_revision", output_revision),
+                    ] {
+                        if value.trim().is_empty() {
+                            return Err(SceneDocumentValidationError::new(format!(
+                                "{input_ctx}.{field} must be non-empty"
+                            )));
+                        }
+                    }
+                }
+                crate::SceneAnalysisInputRef::AnalyticalModel {
+                    model_instance_id,
+                    model_revision,
+                    ..
+                } => {
+                    for (field, value) in [
+                        ("model_instance_id", model_instance_id),
+                        ("model_revision", model_revision),
+                    ] {
+                        if value.trim().is_empty() {
+                            return Err(SceneDocumentValidationError::new(format!(
+                                "{input_ctx}.{field} must be non-empty"
+                            )));
+                        }
+                    }
+                }
+                crate::SceneAnalysisInputRef::ImportedReference {
+                    reference_id,
+                    file_name,
+                    ..
+                } => {
+                    for (field, value) in [("reference_id", reference_id), ("file_name", file_name)]
+                    {
+                        if value.trim().is_empty() {
+                            return Err(SceneDocumentValidationError::new(format!(
+                                "{input_ctx}.{field} must be non-empty"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let mut ref_ids = BTreeSet::new();
+        for (ref_idx, binding) in definition.analytical_refs.iter().enumerate() {
+            let ref_ctx = format!("{context}.analytical_refs[{ref_idx}]");
+            if binding.reference_id.trim().is_empty()
+                || !ref_ids.insert(binding.reference_id.as_str())
+            {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{ref_ctx}.reference_id must be non-empty and unique within the definition"
+                )));
+            }
+            match binding.binding_mode.as_str() {
+                "link" => {
+                    if !binding
+                        .target_model_instance_id
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                    {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{ref_ctx}.target_model_instance_id is required for link bindings"
+                        )));
+                    }
+                }
+                "copy" => {
+                    if !binding.copied_config.is_object() {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{ref_ctx}.copied_config must be an object for copy bindings"
+                        )));
+                    }
+                }
+                "pin" => {
+                    if !binding.pinned_snapshot.is_object() {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{ref_ctx}.pinned_snapshot must be an object for pin bindings"
+                        )));
+                    }
+                }
+                other => {
+                    return Err(SceneDocumentValidationError::new(format!(
+                        "{ref_ctx}.binding_mode '{other}' must be one of link, copy, pin"
+                    )));
+                }
             }
         }
         if !definition.module_id.starts_with("analysis.")

@@ -193,3 +193,67 @@ export {
   type LoadSavedStudyStageResultOptions,
   type SavedStudyStageResultSpatialPayload,
 } from "./savedStudyStageResultField";
+
+export {
+  ENTIRE_DOMAIN_TARGET_SCOPE,
+  type AnalysisFolderNode,
+  type AnalysisInputBinding,
+  type AnalysisInstance,
+  type AnalysisInstanceStatus,
+  type AnalysisPresentationSettings,
+  type AnalysisTargetScope,
+  type AnalysisViewNode,
+  type AnalyticalExecutionMode,
+  type AnalyticalLineStyle,
+  type AnalyticalModelApplicabilityStatus,
+  type AnalyticalModelCatalogSummary,
+  type AnalyticalModelCopiedConfig,
+  type AnalyticalModelInstance,
+  type AnalyticalModelValidationStatus,
+  type AnalyticalQuantityKind,
+  type AnalyticalReferenceBinding,
+  type AnalyticalReferenceBindingMode,
+  type AnalyticalReferenceComputeStatus,
+  type AnalyticalReferencePinnedSnapshot,
+  type AnalyticalReferencePresentation,
+  type AnalyzeCatalogCategory,
+  type AnalyzeCatalogModuleDescriptor,
+  type AnalyzeModuleInputContract,
+  type AnalyzeTreeSelection,
+  type AnalyzeWorkspaceState,
+  type FitParameterMode,
+  type ModuleAvailabilityContext,
+  type ModuleAvailabilityStatus,
+  type PublicationCitationRef,
+  type ScientificModelProvenance,
+} from "./workspace/analyzeWorkspaceTypes";
+
+export {
+  applyAnalyticalModelComputeEdit,
+  applyAnalyticalModelPresentationEdit,
+  applyInstanceComputeEdit,
+  applyInstancePresentationEdit,
+  applyReferencePresentationEdit,
+  applySourceRevisionChange,
+  markAnalyticalModelComputed,
+  markInstanceComputed,
+  type AnalyticalModelComputeEditPatch,
+  type InstanceComputeEditPatch,
+  type MarkAnalyticalModelComputedInput,
+  type MarkInstanceComputedInput,
+} from "./workspace/analyzeDependencyGraph";
+
+export {
+  evaluateModuleAvailability,
+  matchCompatibleAnalyticalModels,
+} from "./workspace/analyzeAvailabilityMatcher";
+
+export {
+  ANALYZE_WORKSPACE_FOLDER_SCHEMA_V2,
+  ANALYZE_WORKSPACE_INSTANCE_SCHEMA_V2,
+  ANALYZE_WORKSPACE_MODEL_SCHEMA_V2,
+  deserializeAnalyzeWorkspaceRecords,
+  serializeAnalyzeWorkspaceToRecords,
+  type DeserializedWorkspaceRecords,
+  type SerializedWorkspaceRecords,
+} from "./workspace/analyzeWorkspacePersistence";

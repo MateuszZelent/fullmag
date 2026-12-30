@@ -265,3 +265,114 @@ async fn postprocessing_definitions_reject_foreign_node_kinds_and_owner_changes(
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
 }
+
+#[tokio::test]
+async fn postprocessing_definitions_support_sourceless_analytical_models_multi_input_and_folders() {
+    let app = seeded_app(10).await;
+
+    let analytical_model = serde_json::json!({
+        "definition_id": "amodel-kittel-1",
+        "module_id": "analysis.analytical-model",
+        "module_version": "1.0.0",
+        "definition_schema": "analysis.analytical-model.instance.v1",
+        "node_kind": "analysis.analytical-model.instance",
+        "label": "Kittel · YIG 100 nm",
+        "record_role": "analytical_model_instance",
+        "folder_id": "folder-fmr",
+        "sort_order": 1,
+        "settings": {
+            "model_id": "fmr.kittel",
+            "formulation_id": "uniform_saturated",
+            "parameters": { "Ms": 140000.0 }
+        }
+    });
+    let (status, created_model) = send(
+        &app,
+        "POST",
+        DEFINITIONS,
+        Some(serde_json::json!({
+            "expected_scene_revision": 10,
+            "definition": analytical_model
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created_model}");
+    assert!(created_model["definition"]["data_ref"].is_null());
+    assert_eq!(
+        created_model["definition"]["record_role"],
+        "analytical_model_instance"
+    );
+    let rev1 = created_model["scene_revision"].as_u64().unwrap();
+
+    let comparison = serde_json::json!({
+        "definition_id": "cmp-1",
+        "module_id": "analysis.comparison",
+        "module_version": "1.0.0",
+        "definition_schema": "analysis.comparison.instance.v1",
+        "node_kind": "analysis.comparison.instance",
+        "label": "FDM vs FEM vs Kittel",
+        "record_role": "analysis_instance",
+        "folder_id": "folder-fmr",
+        "sort_order": 2,
+        "input_refs": [
+            {
+                "kind": "instance_output",
+                "instance_id": "fft-fdm",
+                "output_id": "spectrum",
+                "output_revision": "r1",
+                "label": "FFT · FDM"
+            },
+            {
+                "kind": "analytical_model",
+                "model_instance_id": "amodel-kittel-1",
+                "model_revision": "1",
+                "quantity_id": "f0_scalar",
+                "label": "Kittel · YIG 100 nm"
+            }
+        ],
+        "analytical_refs": [
+            {
+                "reference_id": "ref-1",
+                "binding_mode": "link",
+                "target_model_instance_id": "amodel-kittel-1",
+                "presentation": { "visible": true, "color_token": "--fm-chart-peach", "line_style": "dashed" }
+            },
+            {
+                "reference_id": "ref-2",
+                "binding_mode": "pin",
+                "pinned_snapshot": { "model_id": "fmr.kittel", "model_version": "1.0.0", "f0_hz": 8.88e9 },
+                "presentation": { "visible": true, "line_style": "dotted" }
+            }
+        ]
+    });
+    let (status, created_cmp) = send(
+        &app,
+        "POST",
+        DEFINITIONS,
+        Some(serde_json::json!({
+            "expected_scene_revision": rev1,
+            "definition": comparison
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created_cmp}");
+    assert_eq!(created_cmp["definition"]["input_refs"].as_array().unwrap().len(), 2);
+    assert_eq!(created_cmp["definition"]["analytical_refs"].as_array().unwrap().len(), 2);
+    let rev2 = created_cmp["scene_revision"].as_u64().unwrap();
+
+    // Invalid binding mode must be rejected by authoring validation
+    let mut bad_binding = comparison;
+    bad_binding["definition_id"] = serde_json::json!("cmp-bad");
+    bad_binding["analytical_refs"][0]["binding_mode"] = serde_json::json!("magic");
+    let (status, rejected) = send(
+        &app,
+        "POST",
+        DEFINITIONS,
+        Some(serde_json::json!({
+            "expected_scene_revision": rev2,
+            "definition": bad_binding
+        })),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status} {rejected}");
+}

@@ -152,9 +152,11 @@ impl SceneAnalysisState {
     }
 }
 
-/// A Results node owned by an analysis module, e.g. a mode visualization
-/// pinned to a dispersion point (spec frontend-v2/32 §8). Data references use
-/// published identities only, never array indices.
+/// A Results / Analyze node owned by an analysis module (ADR 0054, ADR 0096,
+/// spec frontend-v2/32 §8). Supports legacy single-dataset definitions (`data_ref`),
+/// sourceless analytical model instances (`data_ref = None`), multi-input
+/// comparisons (`input_refs`), linked/copied/pinned analytical references
+/// (`analytical_refs`), and user-organized folders (`folder_id`, `sort_order`).
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ScenePostprocessingDefinition {
@@ -166,11 +168,88 @@ pub struct ScenePostprocessingDefinition {
     pub definition_schema: String,
     pub node_kind: String,
     pub label: String,
-    pub data_ref: ScenePostprocessingDataRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_ref: Option<ScenePostprocessingDataRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_definition_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_refs: Vec<SceneAnalysisInputRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub analytical_refs: Vec<SceneAnalyticalReferenceBinding>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub settings: Value,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SceneAnalysisInputRef {
+    SourceDataset {
+        run_id: String,
+        dataset_id: String,
+        dataset_revision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    InstanceOutput {
+        instance_id: String,
+        output_id: String,
+        output_revision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    AnalyticalModel {
+        model_instance_id: String,
+        model_revision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quantity_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    ImportedReference {
+        reference_id: String,
+        file_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SceneAnalyticalReferencePresentation {
+    #[serde(default = "default_true_bool")]
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_style: Option<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SceneAnalyticalReferenceBinding {
+    pub reference_id: String,
+    /// One of `"link"`, `"copy"`, `"pin"`.
+    pub binding_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_model_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub copied_config: Value,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub pinned_snapshot: Value,
+    #[serde(default)]
+    pub presentation: SceneAnalyticalReferencePresentation,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
