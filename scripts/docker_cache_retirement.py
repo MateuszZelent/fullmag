@@ -1661,7 +1661,8 @@ def _require_frontend_idle(control):
 def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
            retire_namespaces: Callable[[list[str], dict[str, Any]], Mapping[str, Any]] | None = None,
            docker: Callable[..., Any] | None = None, resume: str | None = None,
-           close_stopped: bool = False, retire_images: Callable[..., Any] | None = None) -> dict[str, Any]:
+           close_stopped: bool = False, retire_images: Callable[..., Any] | None = None,
+           preserve_control: Callable[..., Any] | None = None) -> dict[str, Any]:
     """Remove exact private cache volumes for one already-registered worktree.
 
     Shared `groups/<unit_key>` paths are delegated to a required guest callback
@@ -1671,6 +1672,11 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
     if not isinstance(task_id, str) or not task_id.strip() or not isinstance(owner, str) or not owner.strip():
         raise CacheRetirementError("Retirement requires exact nonempty task_id and owner")
     from docker_group_close import check_detach_intents, cleanup_receipt, execute_close, plan_close, verify_detached
+    import docker_group_preservation as preservation
+    if docker is None:
+        # Production always verifies the group. Test adapters may provide
+        # their own sensor for an engine that has no real control helper.
+        preserve_control = preservation.capture
     identity = _identity(control, layout)
     _require_frontend_idle(control)
     initial = _container_inventory(docker) if resume is None else []
@@ -1687,6 +1693,14 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
     frontend = _frontend_volumes(control, identity, docker)
     shared_doc = _shared_package(control, identity, docker)
     private_group = _private_group_registry(control, layout, identity, docker)
+    control_mount = private_group["mountpoint"] if private_group else None
+    if preserve_control is not None and control_mount is None:
+        # Even a toolchain-only volume can be referenced by a foreign bind.
+        volume = _inspect_volume(control.volume, docker)
+        if volume is None and docker is None:
+            raise CacheRetirementError("Missing original control volume")
+        if volume is not None:
+            control_mount = volume["Mountpoint"]
     if private_group is not None and shared_doc is None:
         raise CacheRetirementError("Private group cache registry requires the project-shared package volume")
     if shared_doc is not None and retire_namespaces is None:
@@ -1707,6 +1721,8 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
         if close_stopped:
             targets = [row for row in initial if _group_match(row, identity)]
             current_plan["group_close"] = plan_close(identity, targets, control=control)
+        if preserve_control is not None:
+            current_plan["control_observation_schema"] = preservation.SCHEMA
         _bind_plan(current_plan, control)
     if previous_plan is not None:
         planned = {item["name"]: item for item in previous_plan["volumes"]}
@@ -1748,6 +1764,39 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
         raise CacheRetirementError("Recorded namespace-retirement receipt differs from the durable plan")
     previous_result = control.read(RESULT_PATH, optional=True)
     close = current_plan.get("group_close")
+    requires_pin = "control_observation_schema" in current_plan
+    if requires_pin and (preserve_control is None
+                         or current_plan["control_observation_schema"] != preservation.SCHEMA):
+        raise CacheRetirementError("Retirement requires its original control observation protocol")
+
+    def protect_control(operation, *, before=False):
+        if not before:
+            _check_consumers(_container_inventory(docker), identity, current_plan["volumes"],
+                             current_plan["shared_package_volume"], set(unit_keys),
+                             _helper_ids(operation) if operation is not None else set(), control.volume, control_mount)
+            if _private_group_registry(control, layout, identity, docker) != private_group:
+                raise CacheRetirementError("Private group registry or ownership changed during retirement")
+        observed = preserve_control(control, operation, current_plan, measure=not before, docker=docker)
+        if before and previous_plan is None:
+            control.write(PLAN_PATH, current_plan)
+        baseline = {"schema": preservation.SCHEMA, "plan_sha256": plan_sha256, "pin": observed["pin"]}
+        saved = control.read(preservation.BEFORE, optional=True)
+        if saved is None and before and (previous_closing is None or not requires_pin):
+            control.write(preservation.BEFORE, baseline)
+            saved = control.read(preservation.BEFORE)
+        # A true legacy success has no original witness. Report the newly
+        # observed state without rewriting history or claiming a comparison.
+        if saved is None and not requires_pin and operation is None:
+            observed["verification_scope"] = "legacy-replay-only"
+        elif saved != baseline:
+            raise CacheRetirementError("Missing or changed control or ledger preservation pin")
+        if operation is None and requires_pin:
+            prior = previous_result.get("control_preservation")
+            if (not isinstance(prior, dict) or prior.get("pin") != observed["pin"]
+                    or prior.get("state") != "control_preserved" or prior.get("schema") != preservation.SCHEMA):
+                raise CacheRetirementError("Invalid control or ledger preservation receipt")
+        return observed
+
     if previous_result is not None:
         if previous_plan is None or previous_closing != closing:
             raise CacheRetirementError("Successful retirement lacks the exact plan and closing fence")
@@ -1797,7 +1846,10 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
                     or images.get("plan_sha256") != plan_sha256
                     or set(images["removed_tags"]).intersection(_private_image_references(control.project))):
                 raise CacheRetirementError("Image retirement receipt differs or a removed alias reappeared")
-        return dict(previous_result)
+        result = dict(previous_result)
+        if preserve_control is not None:
+            result["control_preservation"] = protect_control(None)
+        return result
 
     if close is not None and not close_stopped:
         raise CacheRetirementError("The fenced plan requires the registered group close path")
@@ -1846,13 +1898,14 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
                 check_detach_intents(close, plan_sha256, control, allowed)
             _check_consumers([row for row in documents if row["Id"] not in allowed],
                              identity, current_plan["volumes"], current_plan["shared_package_volume"],
-                             set(unit_keys), helper_ids, control.volume,
-                             private_group["mountpoint"] if private_group else None)
+                             set(unit_keys), helper_ids, control.volume, control_mount)
             return allowed
 
         check_empty_registry()
         check(fenced=False)
-        if previous_plan is None:
+        if preserve_control is not None:
+            protect_control(operation, before=True)
+        elif previous_plan is None:
             control.write(PLAN_PATH, current_plan)
         if previous_closing is None:
             control.write(CLOSING_PATH, closing)
@@ -1912,9 +1965,7 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
                 raise CacheRetirementError(f"Private cache volume changed since plan; retained: {name}")
             documents = _container_inventory(docker)
             _check_consumers(documents, identity, [item], current_plan["shared_package_volume"],
-                             set(unit_keys), _helper_ids(operation),
-                             private_group["volume_name"] if private_group else None,
-                             private_group["mountpoint"] if private_group else None)
+                             set(unit_keys), _helper_ids(operation), control.volume, control_mount)
             _run(("volume", "rm", name), docker)
             deleted.append(name)
 
@@ -1938,6 +1989,8 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
         if cleanup is not None:
             result["container_cleanup"] = cleanup
             _check_group_empty(_container_inventory(docker), identity, helper_ids)
+        if preserve_control is not None:
+            result["control_preservation"] = protect_control(operation)
         control.write(RESULT_PATH, result)
         operation["receipt"].update(state="succeeded", result=result)
         return result

@@ -312,6 +312,9 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None, close_stop
         result = {
             'state': 'succeeded',
             'mode': 'no-docker-state',
+            'control_preserved': False, 'retired_control_volume_removed': False,
+            'control_reason': 'no-docker-state',
+            'control_preservation': {'state': 'absent', 'allocated_bytes': 0},
             'compose_project': identity['project_name'],
             'control_helper_image': None,
             'receipt': None,
@@ -344,8 +347,15 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None, close_stop
         retire_images=_prune_worktree_images,
         retire_namespaces=lambda keys, operation: _retire_groups(
             control, selected, cache_project_id, keys, operation))
+    preservation = result.get("control_preservation")
+    if (not isinstance(preservation, dict) or preservation.get("state") != "control_preserved"
+            or not isinstance(preservation.get("pin"), dict)
+            or preservation["pin"].get("control_volume") != control.volume):
+        raise BuildControlError("Missing control preservation receipt after cache retirement")
     receipt = {
         'state': result['state'],
+        'control_preserved': True, 'retired_control_volume_removed': False,
+        'control_reason': preservation["reason"], 'control_preservation': preservation,
         'compose_project': control.project,
         'control_helper_image': control.image,
         'receipt': 'docker-volume://' + control.volume + '/' + control.subpath('cache-retirement/result.json'),

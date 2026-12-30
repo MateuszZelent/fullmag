@@ -166,6 +166,28 @@ def _check_no_active_lease(layout, compose_project: str, *, helper_image: str | 
         raise LifecycleError(f"Worktree close changed nothing. {error}") from error
 
 
+def _control_outcome(receipt, project):
+    """Separate an observed retained control volume from a group with no state."""
+    from bootstrap_docker_toolchain import control_volume_name
+    evidence = receipt.get("control_preservation")
+    if not isinstance(evidence, dict) or receipt.get("retired_control_volume_removed") is not False:
+        raise LifecycleError("No control preservation evidence after cache retirement")
+    if receipt.get("mode") == "no-docker-state":
+        if (receipt.get("control_preserved") is not False or receipt.get("control_reason") != "no-docker-state"
+                or evidence != {"state": "absent", "allocated_bytes": 0} or receipt.get("receipt") is not None):
+            raise LifecycleError("Ambiguous control volume absence proof")
+    elif (receipt.get("control_preserved") is not True
+          or receipt.get("control_reason") != "control-and-ledger-require-independent-archive"
+          or evidence.get("state") != "control_preserved"
+          or evidence.get("external_archive_verified") is not False or evidence.get("removal_authorized") is not False
+          or type(evidence.get("allocated_bytes")) is not int or evidence["allocated_bytes"] < 0
+          or not isinstance(evidence.get("pin"), dict)
+          or evidence["pin"].get("control_volume") != control_volume_name(project)):
+        raise LifecycleError("Retired cache has no verified control and ledger preservation receipt")
+    return {key: receipt[key] for key in ("control_preserved", "control_preservation",
+                                         "control_reason", "retired_control_volume_removed")}
+
+
 def _bound(operation):
     """Pin all nested clients and reject a partial inventory on endpoint drift."""
     @wraps(operation)
@@ -223,8 +245,9 @@ def close_worktree(
             if _git(wt_path, "rev-parse", "HEAD").stdout.strip() != head or \
                     _removal_identity(wt_path, main_repo, allow_unmerged) != (branch, head):
                 raise LifecycleError("Worktree branch or HEAD changed during retirement, keeping checkout")
+            retained = _control_outcome(retirement, compose_project)
             if not remove_containers:
-                return {"state": "retained", "compose_project": compose_project}
+                return {"state": "retained", "compose_project": compose_project, **retained}
             proof = retirement.get("container_cleanup")
             if (not isinstance(proof, dict) or proof.get("compose_project") != compose_project
                     or proof.get("stopped_containers") != []
@@ -237,7 +260,7 @@ def close_worktree(
             from docker_result_archive import stop_workspace_archive
             stop_workspace_archive(compose_project)
             return {**proof, **network, "state": "succeeded", "resources_retired": True,
-                    "branch": branch, "head": head, "control_preserved": True}
+                    "branch": branch, "head": head, **retained}
 
         record = storage.register(
             layout,
@@ -275,10 +298,8 @@ def close_worktree(
         "registry_record": record,
         "worktree_removed": worktree_removed,
         "branch_deleted": branch_deleted,
-        "retired_control_volume_removed": False,
         "removed_control_volume": None,
-        "control_preserved": True,
-        "control_reason": "control-and-ledger-require-independent-archive",
+        **_control_outcome(record["docker_cache_retirement"], compose_project),
         "disk_before": disk_before,
         "disk_after": disk_after,
     }

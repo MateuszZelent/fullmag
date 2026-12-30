@@ -69,7 +69,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
             "def stop_workspace_archive(project): pass\n", encoding="utf-8"
         )
         (scripts / "docker_worktree_finish.py").write_text(
-            "def finish(layout,*args,**kwargs): return {'state':'succeeded','container_cleanup':"
+            "def finish(layout,*args,**kwargs): return {'state':'succeeded','mode':'no-docker-state',"
+            "'control_preserved':False,'retired_control_volume_removed':False,'control_reason':'no-docker-state',"
+            "'control_preservation':{'state':'absent','allocated_bytes':0},'container_cleanup':"
             "{'compose_project': 'fullmag-worktree-'+layout['worktree_id'], 'stopped_containers':[], "
             "'removed_containers':[], 'removed_container_ids':[]}}\n", encoding="utf-8"
         )
@@ -120,6 +122,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 for path in (wt / "target", wt / ".fullmag", Path(layout["build_root"]) / "build-status.json"):
                     self.assertFalse(os.path.lexists(path), path)
         self.assertIn("network ls", self.probe.read_text(encoding="utf-8"))
+        self.assertFalse(result["control_preserved"])
+        self.assertEqual(result["control_reason"], "no-docker-state")
         self.assertEqual(record["state"], "completed")
         self.assertFalse(Path(layout["build_root"]).exists())
 
@@ -274,7 +278,13 @@ class WorktreeLifecycleTests(unittest.TestCase):
         def finish(*args, **kwargs):
             self.assertTrue(kwargs["close_stopped"])
             calls.append("retired")
-            return {"state": "succeeded", "container_cleanup": {
+            return {"state": "succeeded", "control_preserved": True,
+                "control_reason": "control-and-ledger-require-independent-archive",
+                "retired_control_volume_removed": False, "control_preservation": {
+                    "state": "control_preserved", "allocated_bytes": 321,
+                    "pin": {"control_volume": control_volume_name(project)},
+                    "external_archive_verified": False, "removal_authorized": False},
+                "container_cleanup": {
                 "compose_project": project, "removed_containers": ["backend", "frontend"],
                 "removed_container_ids": ["b" * 64, "f" * 64], "stopped_containers": []}}
         def docker(*args, **kwargs):
@@ -289,6 +299,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 patch("docker_worktree_finish.finish", side_effect=finish):
             result = lifecycle.close_worktree(wt, "task-close", "antigravity", "merged PR", remove_worktree=True)
         self.assertIn(("network", "rm"), calls)
+        self.assertTrue(result["control_preserved"])
+        self.assertEqual(result["control_preservation"]["allocated_bytes"], 321)
+        self.assertFalse(result["retired_control_volume_removed"])
         self.assertEqual(result["container_cleanup"]["removed_containers"], ["backend", "frontend"])
         self.assertEqual(result["container_cleanup"]["removed_networks"], [project + "_default"])
         self.assertTrue(result["worktree_removed"])
@@ -301,7 +314,10 @@ class WorktreeLifecycleTests(unittest.TestCase):
         storage.register(layout, "network-busy", "codex", "start")
         ephemera = self._ephemera(layout["worktree_id"])
         project = f"fullmag-worktree-{layout['worktree_id']}"
-        proof = {"state": "succeeded", "container_cleanup": {"compose_project": project,
+        proof = {"state": "succeeded", "mode": "no-docker-state", "control_preserved": False,
+                 "retired_control_volume_removed": False, "control_reason": "no-docker-state",
+                 "control_preservation": {"state": "absent", "allocated_bytes": 0},
+                 "container_cleanup": {"compose_project": project,
                  "removed_containers": [], "removed_container_ids": [], "stopped_containers": []}}
         with patch.object(lifecycle, "_docker", return_value=subprocess.CompletedProcess([], 0, "", "")), \
                 patch("docker_worktree_finish.finish", return_value=proof), \
@@ -313,6 +329,26 @@ class WorktreeLifecycleTests(unittest.TestCase):
         record = json.loads((Path(layout["storage_root"]) / "index" / (layout["worktree_id"] + ".json")).read_text())
         self.assertEqual(record["state"], "blocked")
         self.assertEqual(record["docker_cache_retirement"], proof)
+
+    def test_close_never_infers_control_preservation_from_cache_retirement(self):
+        wt = self._add_worktree("control-pin")
+        layout = storage.resolve_layout(wt)
+        storage.register(layout, "control-pin", "codex", "start")
+        project = "fullmag-worktree-" + layout["worktree_id"]
+        proof = {"state": "succeeded", "control_preserved": True,
+                 "retired_control_volume_removed": False, "control_preservation": {
+                    "state": "control_preserved", "allocated_bytes": 10,
+                    "pin": {"control_volume": "foreign"}, "removal_authorized": False,
+                    "external_archive_verified": False},
+                 "container_cleanup": {"compose_project": project, "removed_containers": [],
+                                       "removed_container_ids": [], "stopped_containers": []}}
+        with patch.object(lifecycle, "_docker", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                patch("docker_worktree_finish.finish", return_value=proof), \
+                patch.object(lifecycle, "_retire_network") as network:
+            with self.assertRaisesRegex(lifecycle.LifecycleError, "control"):
+                lifecycle.close_worktree(wt, "control-pin", "codex", "finish", remove_worktree=True)
+        network.assert_not_called()
+        self.assertTrue(wt.exists())
 
     def test_close_reports_an_existing_lease_before_touching_containers(self):
         wt = self._add_worktree("stale-lease")

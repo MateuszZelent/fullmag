@@ -11,7 +11,7 @@ python -B scripts/test_docker_native_contract_integration.py -v
 python -B -m unittest scripts.test_analyze_accepted_cuda_trace -v
 PYTHONPATH=scripts python -B -m unittest -v test_docker_engine_inventory
 PYTHONPATH=scripts python -B -m unittest -v test_docker_storage_inventory
-PYTHONPATH=scripts python -B -m unittest -v test_docker_group_close
+PYTHONPATH=scripts python -B -m unittest -v test_docker_group_close test_docker_group_preservation
 PYTHONPATH=scripts python -B -m unittest -v test_backend_package_metrics
 PYTHONPATH=scripts python -B -m unittest -v test_backend_package_profile
 PYTHONPATH=scripts python -B -m unittest -v test_backend_package_trial

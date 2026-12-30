@@ -185,12 +185,18 @@ class WorktreeFinishTests(unittest.TestCase):
                 patch.object(finish, '_prune_worktree_images', return_value=[]), \
                 patch.object(finish, 'BuildControl', return_value=instance) as create, \
                 patch('docker_backend_volume_cache._safe_project_id', return_value='project'), \
-                patch('docker_cache_retirement.retire', return_value={'state': 'succeeded'}) as retire:
+                patch('docker_cache_retirement.retire', return_value={
+                    'state': 'succeeded', 'control_preservation': {
+                        'state': 'control_preserved', 'reason': 'control-and-ledger-require-independent-archive',
+                        'pin': {'control_volume': 'control'}, 'allocated_bytes': 456}}) as retire:
             result = finish.finish({}, 'task', 'owner', helper_image=image)
         create.assert_called_once_with(identity, image)
         self.assertEqual(retire.call_args.args[:4], (instance, {}, 'task', 'owner'))
         self.assertEqual(result['state'], 'succeeded')
         self.assertEqual(result['control_helper_image'], image)
+        self.assertTrue(result['control_preserved'])
+        self.assertFalse(result['retired_control_volume_removed'])
+        self.assertEqual(result['control_preservation']['allocated_bytes'], 456)
 
     def test_explicit_helper_must_be_installed_immutable_image_before_prepare(self):
         for image, installed in [('latest', True), ('sha256:' + 'a' * 64, False)]:
@@ -251,6 +257,10 @@ class WorktreeFinishTests(unittest.TestCase):
             result = finish.finish({'worktree_id': 'frontend-only'}, 'task', 'owner')
         self.assertEqual(result['state'], 'succeeded')
         self.assertEqual(result['mode'], 'no-docker-state')
+        self.assertFalse(result['control_preserved'])
+        self.assertFalse(result['retired_control_volume_removed'])
+        self.assertEqual(result["control_preservation"]["state"], "absent")
+        self.assertEqual(result["control_preservation"]["allocated_bytes"], 0)
         self.assertEqual(result['compose_project'], 'fullmag-worktree-frontend-only')
         self.assertIsNone(result['receipt'])
 

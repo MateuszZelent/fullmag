@@ -77,30 +77,34 @@ def _operation(control, phase, pin, previous, config_sha):
     return base, receipt
 
 
-_LEDGER_READ_SCRIPT = r"""test "$(readlink -e /ledger)" = /ledger
-test "$(readlink -e /ledger/ledger)" = /ledger/ledger
-test ! -L /ledger/ledger/WRITER.lock
-test -f /ledger/ledger/WRITER.lock
-test "$(stat -c %h /ledger/ledger/WRITER.lock)" = 1
-ledger_lock_pin=$(stat -c '%d:%i' /ledger/ledger/WRITER.lock)
-exec 9</ledger/ledger/WRITER.lock
+def ledger_read_script(mount="/ledger"):
+    """Read exactly one ledger under the released writer lock."""
+    _require(mount in ("/ledger", "/control/private/ledger"), "invalid ledger mount")
+    return r"""test "$(readlink -e @mount@)" = @mount@
+test "$(readlink -e @mount@/ledger)" = @mount@/ledger
+test ! -L @mount@/ledger/WRITER.lock
+test -f @mount@/ledger/WRITER.lock
+test "$(stat -c %h @mount@/ledger/WRITER.lock)" = 1
+ledger_lock_pin=$(stat -c '%d:%i' @mount@/ledger/WRITER.lock)
+exec 9<@mount@/ledger/WRITER.lock
 flock -n 9
 test "$(stat -Lc '%d:%i' /proc/self/fd/9)" = "$ledger_lock_pin"
-test "$(stat -c '%d:%i' /ledger/ledger/WRITER.lock)" = "$ledger_lock_pin"
-test ! -L /ledger/ledger/HOST_RESOURCE_LEDGER.json
-test -f /ledger/ledger/HOST_RESOURCE_LEDGER.json
-test "$(readlink -e /ledger/ledger/HOST_RESOURCE_LEDGER.json)" = /ledger/ledger/HOST_RESOURCE_LEDGER.json
-test "$(stat -c %h /ledger/ledger/HOST_RESOURCE_LEDGER.json)" = 1
-test "$(stat -c %s /ledger/ledger/HOST_RESOURCE_LEDGER.json)" -gt 0
-test "$(stat -c %s /ledger/ledger/HOST_RESOURCE_LEDGER.json)" -le 8388608
-ledger_file_pin=$(stat -c '%d:%i:%h:%s' /ledger/ledger/HOST_RESOURCE_LEDGER.json)
-exec 10</ledger/ledger/HOST_RESOURCE_LEDGER.json
+test "$(stat -c '%d:%i' @mount@/ledger/WRITER.lock)" = "$ledger_lock_pin"
+test ! -L @mount@/ledger/HOST_RESOURCE_LEDGER.json
+test -f @mount@/ledger/HOST_RESOURCE_LEDGER.json
+test "$(readlink -e @mount@/ledger/HOST_RESOURCE_LEDGER.json)" = @mount@/ledger/HOST_RESOURCE_LEDGER.json
+test "$(stat -c %h @mount@/ledger/HOST_RESOURCE_LEDGER.json)" = 1
+test "$(stat -c %s @mount@/ledger/HOST_RESOURCE_LEDGER.json)" -gt 0
+test "$(stat -c %s @mount@/ledger/HOST_RESOURCE_LEDGER.json)" -le 8388608
+ledger_file_pin=$(stat -c '%d:%i:%h:%s' @mount@/ledger/HOST_RESOURCE_LEDGER.json)
+exec 10<@mount@/ledger/HOST_RESOURCE_LEDGER.json
 test "$(stat -Lc '%d:%i:%h:%s' /proc/self/fd/10)" = "$ledger_file_pin"
 head -c 8388609 <&10
 test "$(stat -Lc '%d:%i:%h:%s' /proc/self/fd/10)" = "$ledger_file_pin"
-test "$(stat -c '%d:%i:%h:%s' /ledger/ledger/HOST_RESOURCE_LEDGER.json)" = "$ledger_file_pin"
-test "$(stat -c '%d:%i' /ledger/ledger/WRITER.lock)" = "$ledger_lock_pin"
-"""
+test "$(stat -c '%d:%i:%h:%s' @mount@/ledger/HOST_RESOURCE_LEDGER.json)" = "$ledger_file_pin"
+test "$(stat -c '%d:%i' @mount@/ledger/WRITER.lock)" = "$ledger_lock_pin"
+""".replace("@mount@", mount)
+
 
 def _ledger_observation(control, document, actual):
     import docker_group_ledger as ledger
@@ -116,7 +120,7 @@ def _ledger_observation(control, document, actual):
              "stopped backend ledger environment differs")
     volume = expected["volume_name"]
     _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}", volume), "ledger volume invalid")
-    script = _LEDGER_READ_SCRIPT
+    script = ledger_read_script()
     args = control.helper_args(script)
     at = args.index("--entrypoint")
     mount = "type=volume,src=" + volume + ",dst=/ledger,readonly,volume-nocopy"

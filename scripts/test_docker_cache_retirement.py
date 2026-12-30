@@ -218,6 +218,63 @@ class RetirementTests(unittest.TestCase):
         return retirement.retire(self.control, self.layout, "task-1", "owner-1",
                                  retire_namespaces=callback, docker=self.docker)
 
+    def _preserving_close(self, capture):
+        def retire(keys, operation):
+            return {"state": "succeeded", "unit_keys": keys}
+        return retirement.retire(self.control, self.layout, "task-1", "owner-1", docker=self.docker,
+                                 retire_namespaces=retire, preserve_control=capture)
+
+    def test_control_pin_is_written_before_deletion_and_checked_on_every_replay(self):
+        import docker_group_preservation as preserve
+        observed = {"schema": preserve.SCHEMA, "state": "control_preserved",
+                    "reason": preserve.REASON, "pin": {"control_volume": self.control.volume,
+                    "ledger_sha256": "a" * 64}, "allocated_bytes": 100}
+        probe = mock.Mock(return_value=copy.deepcopy(observed))
+        result = self._preserving_close(probe)
+        self.assertEqual(self.control.records[preserve.BEFORE]["pin"], observed["pin"])
+        self.assertEqual(result["control_preservation"], observed)
+        self.assertEqual([call.kwargs["measure"] for call in probe.call_args_list], [False, True])
+        self.assertEqual(self._preserving_close(probe), result)
+        self.assertIsNone(probe.call_args.args[1])
+        deleted = list(self.docker.removed)
+        probe.return_value["pin"]["ledger_sha256"] = "b" * 64
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "control or ledger"):
+            self._preserving_close(probe)
+        self.assertEqual(self.docker.removed, deleted)
+
+    def test_replaced_control_or_missing_preflight_never_certifies_retirement(self):
+        import docker_group_preservation as preserve
+        before = {"pin": {"control_volume": self.control.volume}}
+        after = {"pin": {"control_volume": "different"}}
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "control or ledger"):
+            self._preserving_close(mock.Mock(side_effect=[before, after]))
+        self.assertNotIn(retirement.RESULT_PATH, self.control.records)
+        self.assertIn(preserve.BEFORE, self.control.records)
+        del self.control.records[preserve.BEFORE]
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "control or ledger"):
+            self._preserving_close(mock.Mock(return_value=before))
+        self.assertNotIn(retirement.RESULT_PATH, self.control.records)
+
+    def test_replay_blocks_a_foreign_reference_to_the_retained_control(self):
+        import docker_group_preservation as preserve
+        observed = {"schema": preserve.SCHEMA, "state": "control_preserved",
+                    "reason": preserve.REASON, "pin": {"control_volume": self.control.volume}}
+        probe = mock.Mock(return_value=observed)
+        self._preserving_close(probe)
+        self.docker.containers["a" * 64] = {
+            "Id": "a" * 64, "Name": "/foreign", "Config": {"Labels": {}},
+            "Mounts": [{"Type": "volume", "Name": self.control.volume, "Destination": "/foreign"}]}
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "protected group control"):
+            self._preserving_close(probe)
+
+    def test_unavailable_ledger_blocks_before_first_destructive_step(self):
+        probe = mock.Mock(side_effect=retirement.CacheRetirementError("active ledger"))
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "active ledger"):
+            self._preserving_close(probe)
+        self.assertEqual(self.docker.removed, [])
+        self.assertNotIn(retirement.CLOSING_PATH, self.control.records)
+        self.assertNotIn(retirement.PLAN_PATH, self.control.records)
+
     def test_target_identity_accepts_the_resolver_leading_underscore_worktree_id(self):
         worktree_id = "_codex_ci_fix-43689414c43ecd3c"
         compose_project = "fullmag-worktree-" + worktree_id

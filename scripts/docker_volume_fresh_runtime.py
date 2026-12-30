@@ -103,6 +103,31 @@ def pinned_group_archive(control, generation):
     return archive
 
 
+def retained_archive_pin(control):
+    """Pin a local generation for preservation. It never authorizes disposal."""
+    generation = control.read("group-ledger-generation.json", optional=True)
+    if generation is None:
+        return {}
+    archive = pinned_group_archive(control, generation)
+    token = generation["generation"]
+    private = "preserved_group_ledger_subpath" in archive
+    if (archive.get("schema") != "fullmag.docker-fresh-runtime-archive-terminal.v1"
+            or archive.get("control_volume") != control.volume
+            or archive.get("control_namespace", "") != control.namespace
+            or archive.get("mapping") != _archive_mapping(token, private_ledger=private)):
+        _fail("Runtime archive does not belong to this control volume and namespace")
+    keys = ["archived_runtime_control_device_inode"]
+    if private:
+        keys.extend(("archived_group_ledger_device_inode", "fresh_group_ledger_device_inode"))
+    if any(not isinstance(archive.get(key), str) or not _DEVICE_INODE.fullmatch(archive[key])
+           for key in keys):
+        _fail("Runtime archive contains an invalid directory pin")
+    return {
+        "generation": token, "terminal_sha256": generation["archive_terminal_sha256"],
+        "external": False, **{key: archive[key] for key in keys},
+    }
+
+
 def _archive_mapping(token: str, *, private_ledger: bool) -> dict[str, str]:
     mapping = {
         "previous_runtime_control": "runtime-control",
