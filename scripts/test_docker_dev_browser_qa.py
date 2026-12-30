@@ -5969,6 +5969,7 @@ class TerminalFooterSampleClockTests(unittest.TestCase):
         for bad in ("/session/another~ring/3dview", "/session/other%3Aid", "/workspace?dock=logs", "/session/ring?tab=grid",
                     base + "unknown", base + "3dview/nodes", base + "3dview/nodes/a/b",
                     base + "3dview/objects/%2e%2e", base + "3dview/nodes/%FE", base + "3dview#fragment",
+                    base + "script?", base + "analyze?run", base + "analyze?run=",
                     base + "3dview?port=8090", base + "3dview?run=other",
                     base + "3dview/nodes/results?run=r%3A2&run=other", base + "3dview?tab=a&tab=b"):
             with self.subTest(path=bad), self.assertRaises(qa.BuildControlError):

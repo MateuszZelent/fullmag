@@ -3021,7 +3021,9 @@ def _session_reload_target(
                 decoded = unquote(part, errors="strict")
                 if not identifier(decoded) or (family != "nodes" and ":" in decoded):
                     return False
-        params = parse_qs(query, keep_blank_values=True, strict_parsing=True, errors="strict")
+        # Python 3.10 treats an absent query as a malformed empty field in
+        # strict mode. A trailing bare '?' was already rejected above.
+        params = parse_qs(query, keep_blank_values=True, strict_parsing=True, errors="strict") if separator else {}
     except ValueError:
         return False
     for key, values in params.items():
