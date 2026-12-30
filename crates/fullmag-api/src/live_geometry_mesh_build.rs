@@ -1525,6 +1525,43 @@ pub(crate) async fn record_geometry_mesh_progress(
         crate::publish_current_live_realtime_batch_changed(state, &realtime_state, false, 0).await;
 }
 
+/// Only the background build task owns the result after HTTP acceptance.
+/// A busy store has committed nothing. Retry that publication, never the build,
+/// and release both session locks between attempts. Every attempt rechecks
+/// the session epoch and the command, so an earlier terminal result wins.
+pub(crate) async fn finish_geometry_mesh_build(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    command_id: &str,
+    cancelled: bool,
+    error_message: Option<String>,
+) -> Result<bool, ApiError> {
+    use std::time::Duration;
+
+    let mut delay = Duration::from_millis(100);
+    loop {
+        let result = {
+            let _transition = state.current_live_session_transition.lock().await;
+            commit_geometry_mesh_terminal(
+                state,
+                context,
+                command_id,
+                cancelled,
+                error_message.clone(),
+                Duration::ZERO,
+            )
+            .await
+        };
+        match result {
+            Err(error) if error.code.as_deref() == Some("session_store_writer_busy") => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Atomically transition an active geometry-only mesh build command to its
 /// terminal outcome (`Completed`, `Failed`, or `Cancelled`), updating the
 /// command journal, `mesh_workspace`, `engine_log`, and realtime subscribers.
@@ -1537,6 +1574,25 @@ pub(crate) async fn finalize_geometry_mesh_build_terminal_under_transition(
     command_id: &str,
     cancelled: bool,
     error_message: Option<String>,
+) -> Result<bool, ApiError> {
+    commit_geometry_mesh_terminal(
+        state,
+        context,
+        command_id,
+        cancelled,
+        error_message,
+        crate::live_command_journal::LIVE_COMMAND_JOURNAL_WRITER_WAIT,
+    )
+    .await
+}
+
+async fn commit_geometry_mesh_terminal(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    command_id: &str,
+    cancelled: bool,
+    error_message: Option<String>,
+    writer_wait: std::time::Duration,
 ) -> Result<bool, ApiError> {
     remove_active_geometry_mesh_build_handle(state, context, command_id);
     let now_ms = crate::session::unix_time_millis_now();
@@ -1554,32 +1610,37 @@ pub(crate) async fn finalize_geometry_mesh_build_terminal_under_transition(
             .current_live_session_epoch
             .load(std::sync::atomic::Ordering::Acquire),
     )?;
-    let transitioned = crate::live_command_journal::mutate(state, &snapshot_before, |ledger| {
-        let record = ledger
-            .iter_mut()
-            .find(|record| record.command.command_id == command_id)
-            .ok_or_else(|| ApiError::conflict("mesh build command record missing"))?;
-        if record.status != CommandLifecycleState::Accepted {
-            return Ok((false, false));
-        }
-        if cancelled {
-            record.status = CommandLifecycleState::Completed;
-            record.completion_status = Some(CommandCompletionState::Cancelled);
-            record.completed_at_unix_ms = Some(now_ms);
-            record.error = Some("Mesh build cancelled.".to_string());
-        } else if let Some(err) = error_message.as_ref() {
-            record.status = CommandLifecycleState::Failed;
-            record.completion_status = Some(CommandCompletionState::Failed);
-            record.completed_at_unix_ms = Some(now_ms);
-            record.error = Some(err.clone());
-        } else {
-            record.status = CommandLifecycleState::Completed;
-            record.completion_status = Some(CommandCompletionState::Completed);
-            record.completed_at_unix_ms = Some(now_ms);
-            record.error = None;
-        }
-        Ok((true, true))
-    })
+    let transitioned = crate::live_command_journal::mutate_with_writer_wait(
+        state,
+        &snapshot_before,
+        |ledger| {
+            let record = ledger
+                .iter_mut()
+                .find(|record| record.command.command_id == command_id)
+                .ok_or_else(|| ApiError::conflict("mesh build command record missing"))?;
+            if record.status != CommandLifecycleState::Accepted {
+                return Ok((false, false));
+            }
+            if cancelled {
+                record.status = CommandLifecycleState::Completed;
+                record.completion_status = Some(CommandCompletionState::Cancelled);
+                record.completed_at_unix_ms = Some(now_ms);
+                record.error = Some("Mesh build cancelled.".to_string());
+            } else if let Some(err) = error_message.as_ref() {
+                record.status = CommandLifecycleState::Failed;
+                record.completion_status = Some(CommandCompletionState::Failed);
+                record.completed_at_unix_ms = Some(now_ms);
+                record.error = Some(err.clone());
+            } else {
+                record.status = CommandLifecycleState::Completed;
+                record.completion_status = Some(CommandCompletionState::Completed);
+                record.completed_at_unix_ms = Some(now_ms);
+                record.error = None;
+            }
+            Ok((true, true))
+        },
+        writer_wait,
+    )
     .await?;
 
     if !transitioned {
@@ -3006,6 +3067,94 @@ mod tests {
             .iter()
             .all(|stage| stage.get("status").and_then(Value::as_str) == Some("completed")));
         assert!(publication.mesh_workspace["active_build"].is_null());
+    }
+
+    #[tokio::test]
+    async fn geometry_mesh_publication_retries_terminal_journal_after_writer_contention() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let store = fullmag_session::SessionStore::open(&root).unwrap();
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .current_command_journal_store_root = Some(root.clone());
+        let context = crate::capture_current_live_request_context(&state)
+            .await
+            .unwrap();
+        let id = "mesh-terminal-busy";
+        let snapshot = {
+            let mut current = state.current_live_state.write().await;
+            let snapshot = current.as_mut().unwrap();
+            let published = completed_geometry_mesh_fixture();
+            snapshot.fem_mesh = Some(published.fem_mesh.into());
+            snapshot.mesh_workspace = Some(published.mesh_workspace.into());
+            snapshot.clone()
+        };
+        crate::live_command_journal::mutate(&state, &snapshot, |ledger| {
+            ledger.push_back(crate::types::TrackedCommandRecord {
+                command: serde_json::from_value(json!({
+                    "seq": 1, "command_id": id, "kind": "remesh",
+                    "created_at_unix_ms": 1_700_000_000_000_u64,
+                }))
+                .unwrap(),
+                request_id: None,
+                status: CommandLifecycleState::Accepted,
+                dispatched_at_unix_ms: None,
+                completed_at_unix_ms: None,
+                completion_status: None,
+                error: None,
+            });
+            Ok(((), true))
+        })
+        .await
+        .unwrap();
+        let read = || {
+            store
+                .read_live_command_journal(&context.session_id)
+                .unwrap()
+                .unwrap()
+        };
+        let before = read();
+        let (ready, held) = std::sync::mpsc::sync_channel(0);
+        let (release, wait) = std::sync::mpsc::sync_channel(0);
+        let writer = std::thread::spawn(move || {
+            let holder = fullmag_session::SessionStore::open_existing(&root).unwrap();
+            let _lease = holder.write_transaction().unwrap();
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        });
+        held.recv().unwrap();
+        let finish = finish_geometry_mesh_build(&state, &context, id, false, None);
+        tokio::pin!(finish);
+        // Keep the store busy beyond the original five-second submission budget.
+        let pending = timeout(Duration::from_millis(5250), &mut finish).await;
+        let accessible = state.current_live_session_transition.try_lock().is_ok()
+            && state.current_command_ledger.try_lock().is_ok();
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        assert!(pending.is_err(), "completion stopped while writer held: {pending:?}");
+        assert!(accessible, "a deferred write must release both session locks");
+        assert_eq!(read(), before);
+        assert!(timeout(Duration::from_secs(10), finish).await.unwrap().unwrap());
+        let bytes = read();
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        let initial: Value = serde_json::from_slice(&before).unwrap();
+        assert_eq!(saved["revision"], initial["revision"].as_u64().unwrap() + 1);
+        let records: Vec<crate::types::TrackedCommandRecord> =
+            serde_json::from_value(saved["records"].clone()).unwrap();
+        let record = records.iter().find(|r| r.command.command_id == id).unwrap();
+        assert_eq!(record.status, CommandLifecycleState::Completed);
+        assert_eq!(record.completion_status, Some(CommandCompletionState::Completed));
+        assert!(!finish_geometry_mesh_build(&state, &context, id, true, None).await.unwrap());
+        assert_eq!(bytes, read());
+        let current = state.current_live_state.read().await;
+        let current = current.as_ref().unwrap();
+        assert_eq!(current.mesh_revision, snapshot.mesh_revision);
+        assert_eq!(current.mesh_build_revision, snapshot.mesh_build_revision);
+        assert_eq!(current.mesh_workspace.as_deref(), snapshot.mesh_workspace.as_deref());
     }
 
     #[tokio::test]

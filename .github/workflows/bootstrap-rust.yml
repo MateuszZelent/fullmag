@@ -911,6 +911,7 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::accepted_compute_handoff_requires_the_run_command_and_live_scope -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api script::python_command_env_tests::applied_run_config_budget_admits_mesh_payload_without_loosening_authoring -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_geometry_mesh_build::tests::cad_entities_payload_and_build_share_regions_transforms_and_material_bindings -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_geometry_mesh_build::tests::geometry_mesh_publication_retries_terminal_journal_after_writer_contention -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_geometry_mesh_build::tests::geometry_mesh_publication_keeps_explicit_sources_and_checks_ownership -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_geometry_mesh_build::tests::geometry_mesh_publication_resolves_explicit_script_and_scratch_roots -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_geometry_mesh_build::tests::geometry_mesh_publication_import_preserves_quadratic_edge_points -- --exact
