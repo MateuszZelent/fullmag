@@ -7269,8 +7269,18 @@ def _serve(extra: list[str]) -> int:
     return 0
 
 
+def _shared_gc_preview() -> bool:
+    value = os.environ.get("FULLMAG_DEV_SHARED_GC_PREVIEW", "0")
+    if value not in ("0", "1"):
+        _fail("invalid shared GC preview mode")
+    return value == "1"
+
+
 def _maintain_packages(args) -> int:
     """Explicit maintenance: preserve current/direct rollback, never gate startup."""
+    preview = _shared_gc_preview()
+    if preview and not os.environ.get("FULLMAG_SHARED_BACKEND_STORE"):
+        _fail("shared GC preview requires a managed package store")
     if args.max_shared_entries < 0 or args.max_shared_bytes < 0:
         _fail("shared cache limits must be nonnegative")
     output, build_root = PACKAGE_ROOT, BUILD_ROOT
@@ -7301,8 +7311,9 @@ def _maintain_packages(args) -> int:
             if configured != str(shared.ROOT):
                 _fail("shared package maintenance requires the fixed managed volume")
             try:
-                shared_result = shared.Store(Path(configured)).collect(
-                    max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes, bounded=True)
+                shared_result = shared.Store(Path(configured), existing_only=preview).collect(
+                    max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes,
+                    bounded=True, preview=preview)
             except shared.StoreBusy as error:
                 shared_result = {"state": "deferred-busy", "reason": str(error)}
             except shared.StoreError as error:
@@ -7341,6 +7352,7 @@ def _parser() -> argparse.ArgumentParser:
     # image.  The optional path is retained as a bootstrap compatibility
     # argument for older Compose metadata; it is never the restart source of
     # truth.  Archive ``prepare``/``build`` keep their required manifest.
+    start.add_argument("--preview-shared-gc", action="store_true")
     start.add_argument("--manifest", type=Path)
     start.add_argument("--source-root", default=Path("/opt/fullmag/source"), type=Path)
     start.add_argument(
@@ -7380,6 +7392,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.operation == "start":
             if extra:
                 parser.error(f"unexpected arguments for start: {' '.join(extra)}")
+            if args.preview_shared_gc != _shared_gc_preview():
+                _fail("shared GC preview must match the pinned backend environment")
             return _start(args)
         if args.operation == "maintain-packages":
             if extra:

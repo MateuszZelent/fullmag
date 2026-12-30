@@ -142,6 +142,32 @@ ma limit 16 wpisów i 64 GiB logicznych danych. Po zaniku ostatniego
 zewnętrznego dowiązania kolejne GC ponownie ocenia wpis. Ilość miejsca
 odzyskanego po zmianie nazwy lub usunięciu jednego linku może wynosić zero.
 
+### Próba automatycznej retencji bez odpinania wspólnych pakietów
+
+Na współdzielonym hoście podczas kwalifikacji można podać zmienną procesu
+`FULLMAG_DEV_SHARED_GC_PREVIEW=1` przy `just docker-dev` dla swojej grupy.
+Launcher przypina tryb do konfiguracji backendu i dodaje do polecenia startu
+`--preview-shared-gc`. Starszy obraz bez tej opcji odmówi startu. Zmiana
+trybu wymaga zarządzanego odtworzenia usług, dla którego obowiązuje zwykła
+kontrola bezczynności. Restart istniejącego kontenera zachowuje tryb.
+Nowa grupa bez tej opcji ma standardową retencję. Jawne `0` przy ponownym
+`up` wybiera standardową retencję.
+
+**Zakres podglądu obejmuje wyłącznie GC w `artifacts` i indeksie referencji.**
+Obowiązuje też przy ręcznej retencji z wnętrza tak skonfigurowanej usługi.
+Bieżąca grupa nadal publikuje pakiety, utrzymuje rollback i stosuje normalną
+retencję własnych starszych kopii i prywatnych plików kompilacji. Inne grupy
+zachowują swoją politykę. Pełny odczyt bez uruchamiania grupy zapewnia
+`just docker-storage-inventory deep packages`.
+
+Worker sprawdza pierwszą partię, łącznie z hashami kandydatów i ponowną
+kontrolą pod blokadą. W `result.shared_cache` zapisuje stan `no-op`,
+puste listy wykonanych operacji i osobny `preview`. W tym polu
+`remaining_bytes` to przewidywany rozmiar logiczny indeksu po tej partii,
+a `more` sygnalizuje możliwe dalsze partie. Podgląd nie przyznaje prawa
+wycofania wpisów i nie stanowi dowodu odzysku miejsca. Szybki spis
+`control` oznacza udaną próbę polem `shared_preview=true`.
+
 Przed planowaniem zmian sprawdź `just docker-storage-inventory fast all`,
 a dla bloków pakietów `just docker-storage-inventory deep packages`.
 Oba polecenia wykorzystują istniejące usługi. Kod 2 wymaga sprawdzenia

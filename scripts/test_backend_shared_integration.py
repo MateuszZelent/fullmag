@@ -130,6 +130,30 @@ class SharedBackendIntegrationTests(unittest.TestCase):
             self.assertEqual((package / "backend-build-receipt.json").read_bytes(), before)
             self.assertEqual(len(list((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir())), 1)
 
+    def test_shared_preview_keeps_group_retention_and_fails_closed_on_ambiguous_mode(self):
+        fixture = fixtures.BackendPackageTests()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package, control, _ = fixture._rotated_package_fixture(root, versions=3)
+            build = root / "build"
+            build.mkdir(exist_ok=True)
+            shared.Store(root)
+            with patch.object(backend, "PACKAGE_ROOT", package), patch.object(backend, "BUILD_ROOT", build), \
+                    patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(root),
+                                            "FULLMAG_DEV_SHARED_GC_PREVIEW": "invalid"}), \
+                    patch.object(shared, "ROOT", root), patch.object(shared.Store, "collect",
+                        return_value={"state": "no-op", "preview": {}}) as collect, redirect_stdout(io.StringIO()):
+                backups = control / backend.PACKAGE_BACKUPS_DIRNAME
+                before = set(backups.iterdir())
+                self.assertGreater(len(before), 1)
+                self.assertEqual(backend.main(["maintain-packages"]), 2)
+                collect.assert_not_called()
+                self.assertEqual(set(backups.iterdir()), before)
+                os.environ["FULLMAG_DEV_SHARED_GC_PREVIEW"] = "1"
+                self.assertEqual(backend.main(["maintain-packages"]), 0)
+                collect.assert_called_once_with(max_entries=8, max_bytes=64 * 1024**3, bounded=True, preview=True)
+                self.assertEqual(len(list((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir())), 1)
+
     def test_shared_contention_is_deferred_without_repeating_retention(self):
         fixture = fixtures.BackendPackageTests()
         with tempfile.TemporaryDirectory() as temporary:

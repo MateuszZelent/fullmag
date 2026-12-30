@@ -225,6 +225,8 @@ def _automatic_maintenance(root_fd):
             if shared is not None and not isinstance(shared, dict):
                 return {"state": "unknown"}
             scope = (shared or {}).get("state")
+            if isinstance((shared or {}).get("preview"), dict) and scope == "no-op":
+                result["shared_preview"] = True
             if scope == "deferred-busy" or inner.get("state") == "deferred-busy":
                 result["state"] = "deferred-busy"
             elif (inner.get("state") != "succeeded" or scope not in (None, "succeeded", "no-op")

@@ -199,6 +199,63 @@ class SharedStoreTests(unittest.TestCase):
                 self.assertEqual(verify.call_count, 1)
             self.assertEqual((root / "pinned/bin/worker").stat().st_nlink, 2)
 
+    def test_preview_verifies_candidates_without_creating_an_index_or_detaching(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            for i in range(3):
+                with store.claim({"source": str(i)}) as entry:
+                    entry.publish(root / str(i), payload(root / str(i)))
+            def snapshot():
+                return {p.relative_to(root): (p.stat().st_ino, p.stat().st_nlink, p.stat().st_ctime_ns)
+                        for p in root.rglob("*")}
+            before = snapshot()
+            with patch.object(shared, "_verify", wraps=shared._verify) as verify:
+                result = store.collect(max_entries=0, bounded=True, preview=True)
+                self.assertEqual(verify.call_count, shared.GC_BATCH)
+            self.assertEqual(snapshot(), before)
+            self.assertEqual(result["state"], "no-op")
+            self.assertEqual(result["evicted"], [])
+            self.assertEqual(result["released_references"], [])
+            self.assertEqual(result["cache_logical_bytes"], 3 * len(b"binary"))
+            self.assertTrue(result["preview"]["more"])
+            applied = store.collect(max_entries=0, bounded=True)
+            self.assertEqual(result["preview"]["evictions"], applied["evicted"])
+            self.assertEqual(result["preview"]["remaining_bytes"], applied["cache_logical_bytes"])
+
+    def test_preview_never_initializes_an_absent_store_or_missing_lock(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaises(FileNotFoundError):
+                shared.Store(root, existing_only=True)
+            self.assertEqual(list(root.iterdir()), [])
+            shared.Store(root)
+            with self.assertRaises(FileNotFoundError):
+                shared.Store(root, existing_only=True).collect(bounded=True, preview=True)
+            self.assertFalse((root / ".gc.lock").exists())
+            self.assertFalse((root / "maintenance-v1").exists())
+
+    def test_preview_preserves_a_releasable_reference(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            identity = {"source": "a"}
+            with store.claim(identity) as entry:
+                receipt = payload(root / "a")
+                receipt["shared_package"] = {"schema": shared.SCHEMA, "key": entry.key,
+                                             "inputs": identity, "reuse": "publisher"}
+                entry.publish(root / "a", receipt)
+            result = store.collect(max_entries=0, bounded=True, preview=True)
+            self.assertEqual(result["preview"]["index"], [entry.key])
+            self.assertEqual(result["indexed"], [])
+            store.collect(max_entries=0, bounded=True)
+            (root / "a/bin/worker").unlink()
+            observed = store.collect(bounded=True, preview=True)
+            self.assertEqual(observed["preview"]["releases"], [entry.key])
+            self.assertEqual(observed["released_references"], [])
+            with store.claim(identity) as claimed:
+                self.assertIsNotNone(claimed.lookup_exact())
+
     def test_bounded_gc_defers_more_than_one_batch_and_checks_inventory(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

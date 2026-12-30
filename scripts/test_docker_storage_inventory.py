@@ -77,6 +77,10 @@ class InventoryTests(unittest.TestCase):
         proof["result"]["shared_cache"] = {"evicted": []}
         path.write_text(json.dumps(proof))
         self.assertEqual(status()["state"], "succeeded")
+        proof["result"]["shared_cache"] = {"state": "no-op", "preview": {"evictions": ["hidden"]}}
+        path.write_text(json.dumps(proof))
+        self.assertTrue(status()["shared_preview"])
+        self.assertNotIn("hidden", json.dumps(status()))
         os.link(path, self.root / "extra")
         self.assertEqual(status()["state"], "unknown")
         path.unlink()

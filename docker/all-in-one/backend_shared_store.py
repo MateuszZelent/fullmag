@@ -71,9 +71,10 @@ def fsync_dir(path):
 
 
 @contextmanager
-def locked(path, *, exclusive=True, timeout=3600):
+def locked(path, *, exclusive=True, timeout=3600, existing_only=False):
     safe_path(path.parent, directory=True)
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    flags = os.O_RDONLY | os.O_NONBLOCK if existing_only else os.O_RDWR | os.O_CREAT
+    descriptor = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
@@ -255,11 +256,14 @@ def _gc_stamp(root, *, deadline=None):
 
 
 class Store:
-    def __init__(self, root=ROOT):
+    def __init__(self, root=ROOT, *, existing_only=False):
         self.root = Path(root)
         safe_path(self.root, directory=True)
         for name in ("artifacts", "locks", "staging"):
-            mkdir(self.root / name)
+            if existing_only:
+                safe_path(self.root / name, directory=True)
+            else:
+                mkdir(self.root / name)
 
     @contextmanager
     def claim(self, identity, *, timeout=3600):
@@ -284,23 +288,26 @@ class Store:
             raise StoreError("package and shared-volume aliases differ")
         return target
 
-    def collect(self, *, max_entries=8, max_bytes=64 * 1024**3, bounded=False):
+    def collect(self, *, max_entries=8, max_bytes=64 * 1024**3, bounded=False, preview=False):
+        if preview and not bounded:
+            raise StoreError("preview requires bounded maintenance")
         if max_entries < 0 or max_bytes < 0:
             raise StoreError("cache limits must be nonnegative")
         lock = self.root / ".gc.lock"
         index = _index(self.root)
-        with locked(lock, timeout=0):
-            if bounded:
-                for path in (index.parent, index):
-                    mkdir(path)
-        with locked(lock, exclusive=False, timeout=0):
+        if not preview:
+            with locked(lock, timeout=0):
+                if bounded:
+                    for path in (index.parent, index):
+                        mkdir(path)
+        with locked(lock, exclusive=False, timeout=0, existing_only=preview):
             before = _gc_stamp(self.root)
             entries = []
             releases = []
             reference_bytes = 0
             reference_count = 0
             sources = [self.root / "artifacts"]
-            if bounded:
+            if bounded and (not preview or index in before):
                 sources.append(index)
             for source in sources:
                 for path in sorted(source.iterdir()):
@@ -321,7 +328,7 @@ class Store:
                     else:
                         entries.append((free == 0, before[path][7], path.name, item, size,
                                         pinned and _publisher(manifest)))
-            total = sum(row[4] for row in entries)
+            initial_bytes = total = sum(row[4] for row in entries)
             entries.sort(key=lambda row: row[:3])
             evictions = []
             indexed = []
@@ -356,7 +363,7 @@ class Store:
 
         # A publisher may have appeared while SHA-256 verification was in
         # progress. Defer the whole batch before the first rename on any change.
-        with locked(lock, timeout=0):
+        with locked(lock, timeout=0, existing_only=preview):
             deadline = time.monotonic() + GC_RECHECK_SECONDS
             try:
                 after = _gc_stamp(self.root, deadline=deadline)
@@ -364,6 +371,15 @@ class Store:
                 raise StoreBusy("shared package inventory changed; retry maintenance") from error
             if before != after or time.monotonic() >= deadline:
                 raise StoreBusy("shared package inventory changed or recheck expired")
+            if preview:
+                # The recheck and selection are real. No new links, renames
+                # or payload unlinks, including superseded references.
+                return {"schema": SCHEMA, "state": "no-op", "evicted": [], "indexed": [],
+                        "released_references": [], "cache_logical_bytes": initial_bytes,
+                        "staging_retained": sorted(p.name for p in (self.root / "staging").iterdir()),
+                        "preview": {"evictions": [p.name for p, _ in evictions],
+                                    "index": indexed, "releases": [item.key for item in releases],
+                                    "remaining_bytes": total, "more": pending}}
             # A ready candidate may be a hardlink to the cache payload.
             # Legacy publishers compare ctime during recovery, so keep EX
             # through the final unlink, not just the namespace detach.

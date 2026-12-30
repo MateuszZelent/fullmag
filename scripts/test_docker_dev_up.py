@@ -567,6 +567,29 @@ class DockerDevUpReconciliationTests(unittest.TestCase):
         with self.assertRaises(docker_dev_up.BuildInputUnknown):
             self._build_input_match_impl(group)
 
+    def test_invalid_preview_blocks_even_an_independent_image_recreation(self):
+        from docker_build_control import BuildControlError
+        group = _group()
+        with patch.dict("os.environ", {"FULLMAG_DEV_SHARED_GC_PREVIEW": "typo"}), \
+                patch.object(docker_dev_up, "_discover_group", return_value=group), \
+                patch.object(docker_dev_up, "_build_inputs_match", side_effect=docker_dev_up.BuildInputDrift("image")), \
+                patch.object(docker_dev_up, "_recreate_after_drift") as recreate:
+            with self.assertRaisesRegex(BuildControlError, "preview"):
+                docker_dev_up.ensure_up(_args())
+            recreate.assert_not_called()
+
+    def test_shared_preview_never_resumes_an_applying_group(self):
+        group = _group(backend_running=False, frontend_running=False)
+        with patch.dict("os.environ", {"FULLMAG_DEV_SHARED_GC_PREVIEW": "1"}), \
+                patch.object(docker_dev_up, "_discover_group", return_value=group), \
+                patch.object(docker_dev_up, "_script_output_mapping_matches", return_value=True), \
+                patch.object(docker_dev_up, "_image_helpers_match", return_value=True), \
+                patch.object(docker_dev_up, "_recreate_after_drift") as recreate, \
+                patch("docker_volume_dev.resume") as resume:
+            docker_dev_up.ensure_up(_args())
+            resume.assert_not_called()
+            recreate.assert_called_once()
+
     def test_healthy_unchanged_group_is_reused_without_restart(self):
         group = _group()
         args = _args(script=Path("examples/model.py"))

@@ -26,6 +26,26 @@ class NativeContractIntegrationTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
 
+    def test_shared_preview_requires_both_image_support_and_compose_environment(self):
+        service = {"command": ["start"], "environment": {"FULLMAG_AUTO_CACHE_MAINTENANCE": "1"}}
+        with patch.dict(os.environ, {"FULLMAG_DEV_SHARED_GC_PREVIEW": "1"}):
+            volume._pin_shared_gc_preview(service, volume.shared_gc_preview())
+            self.assertEqual(service["environment"]["FULLMAG_DEV_SHARED_GC_PREVIEW"], "1")
+            self.assertEqual(service["command"], ["start", "--preview-shared-gc"])
+            with patch.object(backend, "_start", return_value=0) as start:
+                self.assertEqual(backend.main(["start"]), 2)
+                start.assert_not_called()
+                self.assertEqual(backend.main(service["command"]), 0)
+                start.assert_called_once()
+                os.environ.pop("FULLMAG_DEV_SHARED_GC_PREVIEW")
+                self.assertEqual(backend.main(service["command"]), 2)
+                start.assert_called_once()
+        with patch.dict(os.environ, {"FULLMAG_DEV_SHARED_GC_PREVIEW": "typo"}):
+            with self.assertRaises(volume.BuildControlError):
+                volume.shared_gc_preview()
+        with self.assertRaises(volume.BuildControlError):
+            volume._pin_shared_gc_preview(service, False)
+
     def test_current_ungated_package_cannot_bypass_requested_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

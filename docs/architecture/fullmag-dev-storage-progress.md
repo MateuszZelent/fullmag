@@ -337,6 +337,12 @@ należy zachować oba pokolenia oraz dowody i wyjaśnić przyczynę.
 [Zasady retencji](../guides/shared-build-storage.md) rozdzielają inicjalizację
 metadanych, próbę prywatną, retencję i wycofanie grupy.
 
+Do kwalifikacji na współdzielonym Podmanie służy
+[tryb podglądu wspólnego GC](../guides/shared-build-storage.md#próba-automatycznej-retencji-bez-odpinania-wspólnych-pakietów).
+Steruje on wyłącznie wspólną częścią retencji. Prywatne operacje grupy
+i jej publikacja nadal działają. Przy braku blokady lub katalogu sam
+podgląd nie inicjalizuje magazynu.
+
 ## Punkty kontrolne implementacji
 
 Lokalne commity powstały w izolowanym worktree. Publikacja przez interfejs GitHub
@@ -409,3 +415,4 @@ Status całego etapu wynika z powyższej macierzy.
 | `54417e82d9e7db64eff811d139cc723d0d83aa99` | [`2b1b60d9d4da`](https://github.com/MateuszZelent/fullmag/commit/2b1b60d9d4da205526a241562f13cf1b1bde8524) | P3.4 · pomiar graphRoot przed pobraniem i budowaniem, 192 testy i próby odczytu Podmana |
 | `c104cf6e7af0cab14b268ad5afd467055d3efc63` | [`3a5a217fb681`](https://github.com/MateuszZelent/fullmag/commit/3a5a217fb681017573f2f1c5814ceb7f616d0fcf) | P3.5 · kontrola miejsca dla slotów TestLaba, 54 testy Python, 4 Node oraz odczyt na hoście |
 | `9c86b5ee0640cc061d7d562f0a3dd8999ca738e1` | [`51f997a14486`](https://github.com/MateuszZelent/fullmag/commit/51f997a144862d82a68d1658654372e93a7bb4a6) | P0.1 i P3.5 · gniazdo i sesja spisu TestLaba, kontrola stanu silnika, 47 testów Python i 20 Node |
+| `9966ceb120d1e3909d60489f8ae9eede343028cb` | [`cb2ec5b153f6`](https://github.com/MateuszZelent/fullmag/commit/cb2ec5b153f6fa47874aa6078e898d5bca30cb3b) | P0.1 · oddzielenie testów MicroLaba i odzyskiwania frontendu od wykrywania silnika, 29 testów |
