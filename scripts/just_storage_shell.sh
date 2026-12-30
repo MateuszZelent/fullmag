@@ -101,7 +101,7 @@ case "${recipe}" in
 esac
 
 # Inventory must not create build links, scratch storage or a new engine volume.
-inventory_pattern="^python3? \"[^\"]+/scripts/docker_storage_inventory.py\" --mode '(fast|deep)' --scope '(packages|all|control|cargo|pnpm)'$"
+inventory_pattern="^python3? \"[^\"]+/scripts/docker_storage_inventory.py\" --mode '(fast|deep)' --scope '(packages|all|control|cargo|pnpm|layers)'$"
 metrics_pattern="^python3? \"[^\"]+/scripts/docker_storage_inventory.py\" --measure-project '(fullmag-master|fullmag-worktree-[a-z0-9_-]+)'$"
 if [[ "${recipe}" =~ ${inventory_pattern} ]]; then
   exec "${python_cmd}" -B "${script_dir}/docker_storage_inventory.py" --mode "${BASH_REMATCH[1]}" --scope "${BASH_REMATCH[2]}"

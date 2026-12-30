@@ -244,6 +244,95 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(result["estimated_reclaimable_bytes"], 64_047_095_808)
 
 
+class LayerTests(unittest.TestCase):
+    def setUp(self):
+        import docker_storage_inventory as host
+        from docker_compose_identity import source_labels
+
+        _, self.doc, self.identities = _managed_reader()
+        self.image = "sha256:" + B
+        self.project = "fullmag-master"
+        source = self.identities[self.project]
+        source.update(project_name=self.project, checkout_kind="main-checkout")
+        self.doc["Config"]["Labels"].update(source_labels(source))
+        self.doc["Image"] = self.image
+        self.doc["State"]["Running"] = False
+        self.other = "sha256:" + "c" * 64
+        self.layer = "sha256:" + "d" * 64
+        tag = "localhost/fullmag/development-dev:inputs-"
+        self.tags = {tag + "a" * 24: self.image, tag + "b" * 24: self.image, tag + "c" * 24: self.other}
+        self.sizes = [{"Id": A, "Image": self.image, "State": self.doc["State"], "SizeRw": 1024}]
+        self.images = [{"Id": i, "RepoTags": [ref for ref, key in self.tags.items() if key == i],
+                        "Size": 8192, "RootFS": {"Layers": [self.layer, i]}} for i in [self.other, self.image]]
+        self.host = host
+        self.calls = []
+        self.after = self.doc
+
+    def observe(self, binding, *args, **kwargs):
+        self.calls.append(args)
+        if args[:2] == ("image", "ls"):
+            return "".join(i + "\t" + tag + "\n" for tag, i in self.tags.items()) + A + "\tforeign/tool:dev\n"
+        if args[:2] == ("image", "inspect"):
+            self.assertEqual(set(args[2:]), {self.image, self.other})
+            return json.dumps(self.images)
+        if args == ("container", "inspect", "--size", A):
+            return json.dumps(self.sizes)
+        self.fail("unexpected command " + str(args))
+
+    def scan(self, mode="deep"):
+        binding = SimpleNamespace(to_record=lambda: {}, recheck=lambda: None, main_checkout=Path.cwd())
+        foreign = dict(self.doc, Id="e" * 64, Config={"Labels": {}})
+        with patch.object(self.host, "inspect_consumers",
+                          side_effect=[SimpleNamespace(documents=[d, foreign]) for d in (self.doc, self.after)]), \
+                patch.object(self.host, "volumes", side_effect=AssertionError("volume traversal")), \
+                patch.object(self.host, "_registered", return_value=self.identities), \
+                patch.object(self.host, "_command", side_effect=self.observe):
+            return self.host.scan_storage(binding, "layers", mode)
+
+    def test_layers_distinguish_tags_images_shared_layers_and_stopped_containers(self):
+        report = self.scan()
+        self.assertFalse(report["deletion_approved"])
+        self.assertFalse(report["disk_budget"]["authorizes_writes"])
+        self.assertEqual(report["images"]["quality"], "observed")
+        self.assertEqual(report["images"]["tag_count"], 3)
+        self.assertEqual(len(report["images"]["records"]), 2)
+        self.assertEqual(report["images"]["distinct_layer_digests"], 3)
+        self.assertEqual(report["images"]["shared_layer_digests"], 1)
+        self.assertNotIn("allocated_unique_bytes", report["images"])
+        self.assertEqual(report["writable_layers"]["records"][0]["size_rw_bytes"], 1024)
+        self.assertNotIn("foreign/tool", json.dumps(report))
+        self.assertEqual(report["builder"], "unmeasured")
+
+    def test_podman_reports_docker_io_only_on_inspect_and_keeps_other_registries_distinct(self):
+        self.tags = {tag.removeprefix("localhost/"): image for tag, image in self.tags.items()}
+        for image in self.images:
+            image["RepoTags"] = [ref.replace("localhost/", "docker.io/") for ref in image["RepoTags"]]
+        self.assertEqual(self.scan()["images"]["quality"], "observed")
+        self.images[0]["RepoTags"] = [ref.replace("docker.io/", "other.example/") for ref in self.images[0]["RepoTags"]]
+        self.assertEqual(self.scan()["images"]["quality"], "unknown")
+
+    def test_fast_never_requests_size_walk(self):
+        self.assertEqual(self.scan("fast")["writable_layers"], "unmeasured")
+        self.assertFalse(any("--size" in call for call in self.calls))
+
+    def test_image_or_container_drift_and_missing_size_remain_unknown(self):
+        with patch.dict(self.images[0], RepoTags=[]):
+            self.assertEqual(self.scan()["images"]["quality"], "unknown")
+        with patch.dict(self.images[0], Id=self.image):
+            self.assertEqual(self.scan()["images"]["quality"], "unknown")
+        for value in (None, True, -1):
+            with self.subTest(value=value), patch.dict(self.sizes[0], SizeRw=value):
+                self.assertEqual(self.scan()["writable_layers"]["quality"], "unknown")
+        self.after = dict(self.doc, State={"Running": True, "StartedAt": "changed"})
+        self.assertEqual(self.scan()["writable_layers"]["quality"], "unknown")
+
+    def test_unknown_roles_or_replaced_checkout_cannot_authorize_size_walk(self):
+        self.doc["Mounts"][0]["Source"] = "/foreign"
+        report = self.scan()
+        self.assertEqual(report["writable_layers"]["quality"], "unknown")
+        self.assertFalse(any("--size" in call for call in self.calls))
+
+
 class HostTests(unittest.TestCase):
     def test_capacity_aliases_use_lowest_reading_within_reader_only(self):
         import docker_storage_inventory as host

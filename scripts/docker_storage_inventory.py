@@ -14,6 +14,7 @@ from docker_compose_identity import compose_source_identity
 from docker_engine_inventory import EngineError, engine_scope, inspect_consumers
 from docker_named_volume_safety import validate_local_named_volume
 import docker_disk_budget as disk
+import docker_storage_layers as layers
 import docker_shared_build_storage as shared
 import fullmag_storage as storage
 
@@ -21,7 +22,7 @@ GUEST = Path(__file__).resolve().parents[1] / "docker/all-in-one"
 CONTROL = "/opt/fullmag/control"
 TARGETS = {"packages": shared.SHARED_BACKEND_TARGET, "control": CONTROL,
            "cargo": shared.SHARED_CARGO_TARGET, "pnpm": shared.SHARED_PNPM_TARGET}
-SCOPES = ("packages", "all", "control", "cargo", "pnpm")
+SCOPES = ("packages", "all", "control", "cargo", "pnpm", "layers")
 
 
 def _registered(main):
@@ -264,12 +265,16 @@ def scan_storage(binding, scope="packages", mode="fast"):
         raise ValueError("Invalid inventory scope or mode")
     identities = _registered(binding.main_checkout)
     before = inspect_consumers(binding).documents
-    listing = volumes(binding)
+    listing = [] if scope == "layers" else volumes(binding)
     rows = [_classify(row, identities, before, mode, binding)
             for row in listing if scope == "all" or _role(row) == scope
             or row["Name"].startswith(f"fullmag-shared-{scope}-")]
+    images = writable = "unmeasured"
+    if scope == "layers" or scope == "all" and mode == "deep":
+        images, writable = layers.observe(binding, _command, before, identities, mode)
     after = inspect_consumers(binding).documents
-    fresh = {row["Name"]: row for row in volumes(binding)}
+    writable = layers.recheck(writable, before, after, identities)
+    fresh = {} if scope == "layers" else {row["Name"]: row for row in volumes(binding)}
     readers = {doc["Id"]: doc for doc in after}
     for result in rows:
         name = result["name"]
@@ -286,8 +291,8 @@ def scan_storage(binding, scope="packages", mode="fast"):
     return dict(schema="fullmag.storage-inventory.v1", engine=binding.to_record(),
                 scope=scope, mode=mode, deletion_approved=False, volumes=rows,
                 volume_list_changed=set(fresh) != {v["Name"] for v in listing},
-                reader_coverage="existing-services-only", images="unmeasured", builder="unmeasured",
-                writable_layers="unmeasured", disk_budget=diagnose_capacity(rows))
+                reader_coverage="existing-services-only", images=images, builder="unmeasured",
+                writable_layers=writable, disk_budget=diagnose_capacity(rows))
 
 
 # This deliberately verifies the actual bytes. It is an explicit, heavier
@@ -366,7 +371,9 @@ def main(argv=None):
                 return 0
             result = scan_storage(binding, args.scope, args.mode)
         print(json.dumps(result, indent=2))
-        return 2 if (result["volume_list_changed"] or any(
+        incomplete = any(isinstance(result[key], dict) and result[key]["quality"] == "unknown"
+                         for key in ("images", "writable_layers"))
+        return 2 if (incomplete or result["volume_list_changed"] or any(
             row["classification"] == "unknown" for row in result["volumes"])) else 0
     except (OSError, RuntimeError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         print(f"Storage inventory unavailable: {error}", file=sys.stderr)

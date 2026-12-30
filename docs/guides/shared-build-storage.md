@@ -148,7 +148,17 @@ Oba polecenia wykorzystują istniejące usługi. Kod 2 wymaga sprawdzenia
 brakujących lub niestabilnych odczytów. Szczegóły i zakres kwalifikacji
 zawiera [raport wdrożenia](../architecture/fullmag-dev-storage-progress.md).
 
-Ręczne uruchomienie tej samej retencji na przypiętej zdrowej grupie:
+Polecenie `just docker-storage-inventory fast layers` odczytuje tagi,
+obrazy i skróty warstw z użyciem tego samego gniazda silnika.
+`just docker-storage-inventory deep layers` dodaje próbkę `SizeRw` dla
+zweryfikowanych usług DEV, również zatrzymanych. Nie uruchamia ich
+ani nie montuje wolumenów. Zakres `deep all` łączy oba raporty
+z pomiarem wolumenów. Rozmiary obrazów zawierają wspólne warstwy
+i nie wolno ich sumować. `SizeRw` może się zmienić podczas pomiaru.
+Dane buildera pozostają odrębnym, niezmierzonym kosztem. Raport nie
+upoważnia do usuwania tagów ani przyznania rezerwacji miejsca.
+
+Ręczną retencję na przypiętej zdrowej grupie uruchamia poniższa recepta.
 
 ```sh
 just docker-dev-maintain-cache <attempt> <config_sha256> <source_root>

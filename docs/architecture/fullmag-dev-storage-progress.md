@@ -40,7 +40,7 @@ Tego silnika nie uruchamiano na hoście użytkownika.
 |---|---|---|
 | P0.0 | Domyślny podgląd GC i trim. Blokady szerokiego prune, usuwania control i starych zadań TestLaba. | T07, T11 i T16 z rzeczywistymi konsumentami. |
 | P0.1 | `docker_engine_inventory.py`, weryfikacja podkatalogów, CDI, cgroups i wznowienie obserwacji bez ponawiania buildu. | Pozostałe przypadki odzyskiwania i niezależna kwalifikacja na Docker Engine. |
-| P0.2 | `docker_storage_inventory.py` i `backend_storage_inventory.py`. Przebiegi po deskryptorach, rozdzielenie kosztu wyłącznego, współdzielonego i nieznanego, stan workera. | Brak czytnika zostawia `unknown`. Oddzielne obrazy, builder, warstwy zapisywalne i dysk nadrzędny. |
+| P0.2 | `docker_storage_inventory.py` i `backend_storage_inventory.py`. Przebiegi po deskryptorach, rozdzielenie kosztu wyłącznego, współdzielonego i nieznanego, stan workera. | Brak czytnika zostawia `unknown`. Osobny pomiar obrazów i SizeRw nie ustala łącznej alokacji. Brak pomiaru buildera i dysku nadrzędnego. |
 | P0.3 | `docker_group_close.py` wymaga potwierdzenia bezczynności i zakończenia, sprawdza dokładne ID usług, sieć oraz stan grupy. | Pełne zamknięcie po integracji. Brak automatycznej likwidacji niezakwalifikowanych rekordów przez GC. |
 | P0.4 | Rejestr generacji i właścicieli, dziennik v2 na poziomie pliku, rozpoznanie historycznych namespace i przypadków zajętej blokady. | Dawne grupy bez pełnych dowodów pozostają zablokowane. Odtworzenie po awarii każdego kroku wymaga T08. |
 | P0.5 | Osobne porównanie chronionych rekordów control i ledger przed i po wycofaniu cache. | Brak zweryfikowanego eksportu i odtworzenia całego control. Jego usunięcie pozostaje zablokowane. |
@@ -89,6 +89,16 @@ control po ręcznym sprawdzeniu wykazał cztery automatyczne próby ze stanem
 potwierdzonego czytnika. Kod 2 zachowuje informację o niepełnej obserwacji.
 Podgląd `worktree-gc` nie zakwalifikował żadnego celu. Podgląd
 `docker-cache-trim` wskazał 31 zachowanych i 5 zablokowanych tagów.
+
+Niezależne `deep layers` po zatrzymaniu obu usług wskazało 55 tagów DEV
+i 33 identyfikatory obrazu. Ze znalezionych 353 różnych skrótów warstw
+179 wystąpiło w więcej niż jednym obrazie. W tym zestawieniu są też tagi
+bazowe. Widok `image ls` skracał prefiks `docker.io/fullmag/`, który
+znajdował się w `RepoTags`. Uzgodnienie nazw dotyczy tylko odczytu.
+Suma próbek `SizeRw` z 12 zweryfikowanych usług wyniosła 2 452 607 B.
+Na grupę testową przypadało 232 480 B dla backendu i 26 796 B dla
+frontendu. Wynik nie obejmuje danych w wolumenach i współdzielonych
+warstwach obrazów. Nie wyliczono z niego odzysku miejsca.
 
 ## Próby w środowisku roboczym
 
@@ -200,6 +210,10 @@ przeszło 50/50 testów. Nie zmieniano limitu. Metodę wymagającą Make uruchom
 w backendzie. Dla źródłowych testów interfejsu Docker wybrano konfigurację
 atrap Docker. Nie połączono tych testów z Docker Engine. Po zmianach
 punktowych wykonano ponownie właściwe podzbiory testów.
+Po integracji czytnika Podmana z PR 1033 kolejny przebieg wszystkich
+182 poleceń zgłosił 3857 testów, 6 pominiętych i brak awarii. Po poprawce
+wejścia do wznowienia uruchomiono dodatkowo 257 testów powiązanych
+z wycofaniem. Wyniki zestawów częściowo się pokrywają.
 
 Regresja `test_fifty_retirements_keep_one_pinned_publisher_and_no_unaccounted_payload`
 odtwarza 50 publikacji, podłączeń rollbacku, wycofań i ponownych GC na
@@ -245,6 +259,7 @@ odczyty nie inicjalizują brakującego wolumenu.
 python3 -B scripts/setup_docker.py --check
 just docker-storage-inventory fast control
 just docker-storage-inventory deep packages
+just docker-storage-inventory deep layers
 just docker-storage-inventory deep pnpm
 just docker-package-metrics "$COMPOSE_PROJECT"
 just worktree-gc
@@ -322,3 +337,5 @@ Status całego etapu wynika z powyższej macierzy.
 | `6740af5b5603333865f3d77f99243f8331f236eb` | [`823e578583c6`](https://github.com/MateuszZelent/fullmag/commit/823e578583c6a8cc5b191b87a16b3f7d62559b42) | P0.2 · status automatycznej retencji, testy sanitacji i pomiar na ośmiu wolumenach |
 | `ca40c733d54d049e40049b70a840f5671270c558` | [`b7b5460014d3`](https://github.com/MateuszZelent/fullmag/commit/b7b5460014d34e08f997dbb506073c9e0f18a61f) | P3.2 · 50 syntetycznych cykli, test salda bloków i sąsiedniego konsumenta |
 | `1fb077fd76b79891e596bc22cfd7548ac9ec9013` | [`d7e345327b9b`](https://github.com/MateuszZelent/fullmag/commit/d7e345327b9bd4201231c29e5c5a4ede618dc4b4) | P1.1 · kompletność DWARF na kopii, testy strumienia i osobne próby bazowa oraz zlib w Podmanie |
+| `260bb80ca477a992faa08578fc0a60743e0c44ba` | [`d0872dbecb55`](https://github.com/MateuszZelent/fullmag/commit/d0872dbecb553301f90956db30aad6e143ec512a) | Dokumentacja pomiarów, przegląd odsyłaczy i recept |
+| `127ac3edb89ea22662cdd2f4c41af282be4d4382` | [`d8634a83c212`](https://github.com/MateuszZelent/fullmag/commit/d8634a83c2120fdfeec6812ddf8f88ae28fc74c7) | P0.1 i P0.4 · wznowienie przed planem, testy kontrolera oraz odczyt na Podmanie |
