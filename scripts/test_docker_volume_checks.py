@@ -569,6 +569,9 @@ class FrontendImportCheckTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "durable close"):
                     self.run_checks()
             self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 12 * gib)
+            with mock.patch.object(admission, "coordinator", side_effect=OSError("temporarily unavailable")):
+                self.assertEqual(self.run_checks()[0], 1)
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 12 * gib)
             self.assertEqual(self.run_checks()[0], 0)
             self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 0)
             self.execute.side_effect = OSError("pipe")

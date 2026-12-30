@@ -409,6 +409,18 @@ def validate_attempt_artifacts(entries, prepared=False):
     return names
 
 
+def _observed_engine(args):
+    identifier = docker_capture("info", "--format", "{{.ID}}").stdout.decode().strip()
+    binding = current_engine()
+    if binding is not None and binding.engine == "podman":
+        binding.recheck()
+        require(identifier == "podman-v1-" + binding.store_sha256, "Podman store identity differs")
+    else:
+        require(not identifier.startswith("podman-v1-"), "Podman observation requires a pinned store")
+    require(identifier == args.engine_id, "Container engine identity differs")
+    return identifier
+
+
 def observe(args, *, allowed_helper=None):
     import fullmag_storage as storage
     from docker_compose_identity import compose_project_identity
@@ -422,8 +434,7 @@ def observe(args, *, allowed_helper=None):
     helper_image = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity,helper_image)
     require(control.namespace == "" and _control_volume_exists(control), "Initial verification requires its existing root control volume")
-    engine = docker_capture("info","--format","{{.ID}}").stdout.decode().strip()
-    require(engine == args.engine_id, "Docker engine identity differs")
+    engine = _observed_engine(args)
     root = "verification/attempts/" + args.attempt
     paths = ["active",root+"/receipt.json",root+"/terminal.json",
              "verification/current.json","verification/verified.json",
@@ -665,7 +676,12 @@ def validate_options(args):
         require(re.fullmatch("[0-9a-f]{64}",getattr(args,key,"")) is not None,"Invalid "+key)
     for key in ("engine_id","boot_id"):
         value=getattr(args,key,"")
-        require(str(uuid.UUID(value))==value,"Invalid "+key)
+        if key == "engine_id" and re.fullmatch("podman-v1-[0-9a-f]{64}", value):
+            continue
+        try:
+            require(str(uuid.UUID(value)) == value, "Invalid " + key)
+        except ValueError as error:
+            raise BuildControlError("Invalid " + key) from error
     require(bool(args.apply)==bool(args.expected_plan_sha256),"Apply requires exactly one preview plan digest")
     if args.expected_plan_sha256:
         require(re.fullmatch("[0-9a-f]{64}",args.expected_plan_sha256) is not None,"Invalid prepared plan digest")

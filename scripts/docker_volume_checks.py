@@ -1118,7 +1118,10 @@ def _frontend_accounting(control, binding):
         grant = disk.parse_record(domain, row)
         if grant.attempt.phase != "frontend-checks":
             continue
-        marker = control.read(FRONTEND_DISK_REF, optional=True)
+        reference = control.read(FRONTEND_DISK_REF, optional=True)
+        if not isinstance(reference, dict):
+            raise BuildControlError('Missing frontend disk reference')
+        marker = reference.get("marker", reference)
         if not isinstance(marker, dict) or marker.get('attempt') != grant.attempt.attempt_id:
             raise BuildControlError('Unconfirmed frontend disk reservation')
         scope = marker.get('scope')
@@ -1129,7 +1132,13 @@ def _frontend_accounting(control, binding):
             path += '/attempts/' + grant.attempt.attempt_id
         if marker.get('receipt_path') != path + '/receipt.json' or marker.get('control_volume') != control.volume:
             raise BuildControlError('Frontend disk receipt path changed')
-        receipt = control.read(marker['receipt_path'])
+        if "marker" in reference:
+            receipt = reference.get("terminal")
+            if (not isinstance(receipt, dict)
+                    or reference.get("sha256") != hashlib.sha256(canonical(receipt) + b"\n").hexdigest()):
+                raise BuildControlError('Changed frontend disk terminal')
+        else:
+            receipt = control.read(marker['receipt_path'])
         helper = hashlib.sha256(canonical(marker)).hexdigest()
         if (receipt.get('state') not in ('failed', 'succeeded') or receipt.get('disk_helper_id') != helper
                 or receipt.get('disk_dispatch_confirmed') is not True or receipt.get('disk_reservation') != row
@@ -1356,7 +1365,11 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     control.write(root + '/receipt.json', receipt)
     if receipt['state'] != 'outcome-unknown':
         if 'disk_grant' in operation:
-            control.write(FRONTEND_DISK_REF, marker)
+            # A second failure during reconciliation can overwrite a scope's
+            # current.json or receipt.json. Keep one bounded, independent copy
+            # until a subsequent confirmed dispatch has superseded this grant.
+            control.write(FRONTEND_DISK_REF, dict(marker=marker, terminal=receipt,
+                          sha256=hashlib.sha256(canonical(receipt) + b"\n").hexdigest()))
         _frontend_fence(control, marker, terminal=receipt)
         if 'disk_grant' in operation:
             _settle_frontend(binding, operation, receipt)

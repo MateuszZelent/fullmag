@@ -59,6 +59,27 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(BuildControlError):
             recovery.validate_startup_intent({})
 
+    def test_podman_identity_is_pinned_to_the_store_and_boot_stays_uuid(self):
+        from types import SimpleNamespace
+        uid = "07116e41-40ce-47a2-865f-405f70402df4"
+        args = SimpleNamespace(attempt=TOKEN, development_attempt=TOKEN, apply=False, expected_plan_sha256=None,
+                               receipt_sha256="b" * 64, active_sha256="a" * 64, compose_sha256="c" * 64,
+                               development_terminal_sha256="d" * 64, engine_id="podman-v1-" + "e" * 64, boot_id=uid)
+        recovery.validate_options(args)
+        with patch.object(recovery, "docker_capture", return_value=SimpleNamespace(
+                stdout=(args.engine_id + "\n").encode())), patch.object(recovery, "current_engine") as engine:
+            engine.return_value.engine = "podman"
+            engine.return_value.store_sha256 = "e" * 64
+            self.assertEqual(recovery._observed_engine(args), args.engine_id)
+            engine.return_value.store_sha256 = "f" * 64
+            with self.assertRaises(BuildControlError):
+                recovery._observed_engine(args)
+        args.boot_id = args.engine_id
+        with self.assertRaises(BuildControlError):
+            recovery.validate_options(args)
+        args.engine_id = args.boot_id = uid
+        recovery.validate_options(args)
+
     def test_interruption_confirmation_requires_absence_and_same_stopped_pair(self):
         original = dict(receipt(), disk_helper_id='a' * 64, disk_reservation={'token': 'b' * 64})
         proof = dict(attempt=TOKEN, finished_at=123, receipt_sha256=recovery.sha(canonical(original) + b"\n"),
