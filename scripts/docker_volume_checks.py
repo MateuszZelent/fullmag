@@ -21,6 +21,39 @@ from docker_storage_writers import (
 )
 
 
+# Keep the fast, isolated contract checks independent of application oracles.
+# The separate Podman qualification driver owns multi-group and failure probes.
+STORAGE_CHECKS = {
+    'storage-p0': (
+        'test_docker_engine_inventory', 'test_docker_storage_inventory',
+        'test_docker_group_close', 'test_docker_group_preservation',
+        'test_docker_worktree_finish', 'test_docker_retirement_crash_boundary',
+        'test_docker_volume_verification_interrupted',
+    ),
+    'storage-p1': (
+        'test_backend_package_metrics', 'test_backend_package_profile',
+        'test_backend_package_aliases', 'test_backend_package_trial',
+    ),
+    'storage-p2': (
+        'test_docker_toolchain_catalog', 'test_backend_dev_inputs',
+        'test_backend_shared_store', 'test_backend_shared_integration',
+        'test_backend_shared_recovery', 'test_docker_shared_build_storage',
+    ),
+    'storage-p3': (
+        'test_docker_disk_budget', 'test_podman_admission', 'test_podman_storage_watch',
+        'test_backend_auto_maintenance', 'test_backend_package_backup_retirement',
+        'test_docker_worktree_images', 'test_docker_volume_cache_maintenance',
+    ),
+    'storage-p4': (
+        'test_docker_storage_writers', 'test_backend_compiler_cache',
+        'test_docker_frontend_cache_named_volume',
+        'test_docker_nf_common_volume', 'test_docker_boris_host_admission',
+        'test_docker_volume_checks',
+    ),
+}
+STORAGE_CHECKS['storage-lifecycle'] = tuple(name for group in STORAGE_CHECKS.values() for name in group)
+
+
 BASE_IMPLEMENTATIONS = ('docker_build_control', 'docker_volume_dev', 'docker_volume_activate',
                         'docker_volume_stop_failed', 'docker_volume_checks',
                         'docker_shared_build_storage', 'docker_backend_volume_cache',
@@ -1413,7 +1446,7 @@ def main():
     parser.add_argument('--offline', action='store_true', help='Run interpreted checks in a private group helper when backend is stopped')
     parser.add_argument('--initial-attempt', help='Pinned pre-service development attempt for offline checks')
     parser.add_argument('--modules', nargs='+', help='Explicit unittest modules (offline mode only)')
-    parser.add_argument('--scope', choices=(*woodpile_backend_checks, 'frontend-woodpile', 'fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'storage-integrity', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'), default='all')
+    parser.add_argument('--scope', choices=(*STORAGE_CHECKS, *woodpile_backend_checks, 'frontend-woodpile', 'fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'storage-integrity', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'), default='all')
     args = parser.parse_args()
     if args.initial_attempt is not None and not args.offline:
         raise BuildControlError('--initial-attempt requires --offline')
@@ -1481,12 +1514,16 @@ def _interpreted_service(control, selected, identity, args, oracle_dependency, o
     if observed.get('State', {}).get('Running') is not True:
         raise BuildControlError('Live checks require a running backend')
     admit_backend_mounts(observed, control)
+    modules = STORAGE_CHECKS.get('storage-lifecycle' if args.scope == 'all' else args.scope, ())
+    if modules:
+        operation['receipt']['storage_modules'] = list(modules)
     script = '''import json, os, pathlib, subprocess, sys
 pathlib.Path('/build/verification-tmp').mkdir(exist_ok=True)
 environment = {key:value for key,value in os.environ.items() if not key.startswith('FULLMAG_')}
 environment.update(TMPDIR='/build/verification-tmp', PYTHONDONTWRITEBYTECODE='1', HOME='/build/verification-tmp/home', USER='fullmag-checks', LOGNAME='fullmag-checks')
 pathlib.Path(environment['HOME']).mkdir(exist_ok=True)
-oracle_binding = json.loads(sys.argv[2]) if len(sys.argv) > 2 else None
+oracle_binding = json.loads(sys.argv[2])
+storage_modules = json.loads(sys.argv[3])
 if oracle_binding is not None:
     from docker_volume_checks import _verify_oracle_wheel
     oracle_before = _verify_oracle_wheel(oracle_binding)
@@ -1534,14 +1571,19 @@ if sys.argv[1] == 'gsg-preparation':
         'test_antenna_gsg_convergence_reference.GsgConvergenceBudgetTests.test_corner12p5_cell_limit_profile_is_closed_and_preserves_completeness',
         'test_antenna_gsg_convergence_reference.GsgConvergenceBudgetTests.test_profile_is_exact_immutable_and_default_limits_stay_unchanged',
         'test_docker_volume_checks.FrontendAntennaShellBoundaryTests']
-if sys.argv[1] == 'field-only':
+if storage_modules and sys.argv[1] != 'all':
+    result = subprocess.call([sys.executable, '-B', '-m', 'unittest', *storage_modules],
+                             cwd='/opt/fullmag/source/scripts', env=environment)
+elif sys.argv[1] == 'field-only':
     environment.update(PYTHONPATH='/opt/fullmag/source/packages/fullmag-py/src', FULLMAG_TEST_TEMP_ROOT='/build/verification-tmp')
     result = subprocess.call([sys.executable, '-B', '-m', 'unittest', 'discover',
         '-s', '/opt/fullmag/source/packages/fullmag-py/tests', '-p', 'test_antenna_field_only_nonmagnetic.py', '-v'],
         cwd='/opt/fullmag/source', env=environment)
 else:
+    if sys.argv[1] == 'all':
+        command.extend(name for name in storage_modules if name not in command)
     result = subprocess.call(command,cwd='/opt/fullmag/source/scripts',env=environment) if sys.argv[1] in ('all', 'activation-history', 'frontend-tools', 'network-failure', 'empty-authoring', 'gsg-preparation') else 0
-if result == 0 and sys.argv[1] not in ('field-only', 'activation-history', 'frontend-tools', 'network-failure', 'empty-authoring', 'gsg-preparation'):
+if result == 0 and sys.argv[1] in ('all', 'source-capture'):
     result = subprocess.call([sys.executable, '-B', '/opt/fullmag/source/scripts/verify_accepted_source_scene_capture.py',
                               '--fullmag-root', '/opt/fullmag/source/packages/fullmag-py/src/fullmag',
                               '--output-dir', '/build/verification-tmp'], env=environment)
@@ -1555,7 +1597,7 @@ sys.exit(result)
     result = docker_capture('exec', '--workdir', '/opt/fullmag/source/scripts', ids[0],
                            '/bin/sh', '-c', EXIT_WITNESS, 'qa', nonce,
                            '/usr/local/bin/python3', '-B', '-c', script, args.scope,
-                           *([json.dumps(oracle_dependency, sort_keys=True)] if oracle_dependency is not None else []),
+                           json.dumps(oracle_dependency, sort_keys=True), json.dumps(modules),
                            allow_failure=True, timeout=900)
     _confirm_checks_exit(operation, nonce, result)
     receipt={'schema':'fullmag.volume-dev-interpreted-checks.v1','exit_code':result.returncode,
@@ -1563,7 +1605,10 @@ sys.exit(result)
              'stdout':result.stdout.decode('utf-8','replace'), 'stderr':result.stderr.decode('utf-8','replace')}
     if oracle_dependency is not None:
         receipt['oracle_dependency'] = oracle_dependency
-    control.write('verification/interpreted-gsg-preparation-checks.json' if args.scope == 'gsg-preparation' else
+    if modules:
+        receipt['storage_modules'] = list(modules)
+    control.write(f'verification/interpreted-{args.scope}-checks.json' if args.scope in STORAGE_CHECKS else
+                  'verification/interpreted-gsg-preparation-checks.json' if args.scope == 'gsg-preparation' else
                   'verification/interpreted-activation-history-checks.json' if args.scope == 'activation-history' else
                   'verification/interpreted-empty-authoring-checks.json' if args.scope == 'empty-authoring' else
                   'verification/interpreted-network-failure-checks.json' if args.scope == 'network-failure' else

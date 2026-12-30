@@ -1478,6 +1478,18 @@ Nie ma automatycznego globalnego GC BuildKit, starych obrazów ani nieaktywnych
 grup. Ich usunięcie wymaga osobnego planu właścicieli/referencji i autoryzacji.
 Samo usunięcie kontenera nie odzyskuje wolumenów ani fizycznego VHDX.
 
+W aktywnej grupie Podmana polecenie
+`just docker-dev-control-checks "$PWD" storage-lifecycle` uruchamia w backendzie
+testy kontraktów magazynu. Krótsze zakresy to `storage-p0` dla ochrony danych
+i zamknięcia grup, `storage-p1` dla rozmiaru pakietów, `storage-p2` dla trafień
+cache, `storage-p3` dla rezerwacji i retencji oraz `storage-p4` dla zapisów
+i artefaktów testów. Zakres `all` uwzględnia te moduły bez powtórzeń.
+Każdy zakres ma osobny wynik `verification/interpreted-<zakres>-checks.json`.
+Podman rezerwuje 32 GiB na operację weryfikacji, również dla testów w trybie
+offline. Utrata potwierdzenia zakończenia procesu w kontenerze zachowuje
+rezerwację. Próby wielu grup i awarii wymagają osobnego
+[izolowanego magazynu Podmana](../architecture/fullmag-dev-storage-progress.md).
+
 `just docker-dev-control-checks <source>` w domyślnym zakresie uruchamia
 interpretowane regresje launcherów w istniejącym backendzie. Zakres
 `live-observation-contracts` kompiluje i wykonuje w tym samym backendzie testy

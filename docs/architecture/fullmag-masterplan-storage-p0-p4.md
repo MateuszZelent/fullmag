@@ -455,7 +455,7 @@ Skrót planu liczyć deterministycznie z istotnych dowodów według wersji schem
 
 ### 10.1. Trzy poziomy testów
 
-**Kontrakty i regresje.** Uzupełnić sterowanie `scripts/docker_volume_checks.py` o zakres `storage-lifecycle` i wydzielone krótsze zakresy P0–P4. Do czasu ich wdrożenia korzystać z istniejących zarządzanych wejść dla testów w nich zarejestrowanych. Nie zakładać, że `all` uruchamia każdy plik w `scripts/`. Dla testów złożonych z checkoutów Git wybrać istniejącą trasę CI albo doposażyć zarządzany helper w izolowane dane testowe. Żaden test atrapowy nie może wskazać prawdziwego wolumenu.
+**Kontrakty i regresje.** W aktywnej grupie wykonać `just docker-dev-control-checks "$PWD" storage-lifecycle` lub odpowiedni [krótszy zakres](../guides/docker-volume-development.md) od `storage-p0` do `storage-p4`. Wyniki kontraktów zapisać osobno od testów wielogrupowych i kwalifikacji aplikacji. Nie zakładać, że `all` uruchamia każdy plik w `scripts/`. Dla testów złożonych z checkoutów Git wybrać istniejącą trasę CI albo doposażyć zarządzany helper w izolowane dane testowe. Żaden test atrapowy nie może wskazać prawdziwego wolumenu.
 
 **Integracja w zarządzanym runtime.** Z wybranego zarejestrowanego worktree po weryfikacji mountów, przydziału, miejsca, grupy i możliwości sprzętu obowiązuje istniejąca sekwencja bazowa. W Linux/WSL wygląda ona następująco.
 

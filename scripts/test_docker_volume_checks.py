@@ -496,6 +496,51 @@ class InterpretedAdmissionTests(unittest.TestCase):
     def run_checks(self):
         return checks._run_interpreted(self.control, Path('.'), self.control.identity, self.args, None)
 
+    def check_guest_dispatch(self, *args, **kwargs):
+        if args[0] == 'ps':
+            return self.ps
+        script = args.index('/usr/local/bin/python3') + 3
+        with mock.patch.object(Path, 'mkdir'), mock.patch.object(
+                sys, 'argv', ['-c', *args[script + 1:]]), mock.patch.object(
+                subprocess, 'call', return_value=0) as call, self.assertRaises(SystemExit) as exit:
+            exec(args[script], {})
+        self.assertEqual(exit.exception.code, 0)
+        if self.args.scope in checks.STORAGE_CHECKS:
+            call.assert_called_once()
+            self.assertEqual(tuple(call.call_args.args[0][4:]), checks.STORAGE_CHECKS[self.args.scope])
+        else:
+            self.assertEqual(call.call_count, 2 if self.args.scope == 'all' else 1)
+            if self.args.scope == 'all':
+                command = call.call_args_list[0].args[0]
+                for module in checks.STORAGE_CHECKS['storage-lifecycle']:
+                    self.assertEqual(command.count(module), 1, module)
+            self.assertIn('verify_accepted_source_scene_capture.py', call.call_args.args[0][2])
+        return _completed_guest(subprocess.CompletedProcess([], 0, b'', b'ok'), args)
+
+    def test_storage_scopes_match_executed_modules_and_preserve_distinct_receipts(self):
+        names = [f'storage-p{i}' for i in range(5)]
+        all_names = [name for scope in names for name in checks.STORAGE_CHECKS[scope]]
+        self.assertEqual(len(set(all_names)), len(all_names))
+        self.assertEqual(tuple(all_names), checks.STORAGE_CHECKS['storage-lifecycle'])
+        self.assertIn('test_podman_admission', checks.STORAGE_CHECKS['storage-p3'])
+        self.assertIn('test_docker_storage_writers', checks.STORAGE_CHECKS['storage-p4'])
+        for name in all_names:
+            self.assertTrue(Path(__file__).with_name(name + '.py').is_file(), name)
+
+        self.capture.side_effect = self.check_guest_dispatch
+        for scope in [*names, 'storage-lifecycle']:
+            self.args.scope = scope
+            with self.subTest(scope=scope):
+                self.assertEqual(self.run_checks(), 0)
+                self.assertEqual(self.control.write.call_args.args[0], f'verification/interpreted-{scope}-checks.json')
+
+    def test_all_has_each_contract_once_and_source_capture_stays_separate(self):
+        self.capture.side_effect = self.check_guest_dispatch
+        for scope in ('all', 'source-capture'):
+            self.args.scope = scope
+            with self.subTest(scope=scope):
+                self.assertEqual(self.run_checks(), 0)
+
     def test_denial_precedes_service_selection_and_offline_helper(self):
         self.control.operation.side_effect = checks.BuildControlError('no space')
         for offline in (False, True):
