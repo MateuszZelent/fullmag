@@ -237,6 +237,7 @@ class DockerVolumeIdleStopTests(unittest.TestCase):
             patch.object(docker_backend_volume_cache, "validate_container"),
             patch.object(dev, "_assert_private_restart_network"),
             patch.object(stop, "docker_capture", side_effect=fixture.stop_capture),
+            patch.object(stop, "docker_argv", side_effect=lambda *args: ["docker", *args]),
             patch.object(
                 stop,
                 "_read_terminal_process_receipt",

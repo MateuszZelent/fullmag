@@ -683,7 +683,6 @@ export function App() {
     setHubUpdateStatus(null);
     setProvisionSlots([]);
     setBuildInventories([]);
-    setCleaningNodeId(null);
     setEvictingSlotKey(null);
     setResettingHistory(false);
     setAuthStatus((prev) => ({
@@ -1006,7 +1005,6 @@ export function App() {
     buildsRequestSeq.current++;
     setProvisionSlots([]);
     setBuildInventories([]);
-    setCleaningNodeId(null);
     setEvictingSlotKey(null);
     setResettingHistory(false);
     setSelectedScenario(null);
