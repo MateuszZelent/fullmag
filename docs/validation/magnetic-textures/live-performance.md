@@ -174,6 +174,49 @@ Każdy wiersz to jeden krótki przebieg. Mała liczba próbek i różna szybkoś
 źródła ograniczają porównanie. Ta seria nie osiągnęła planowanego narzutu
 podglądu do 5% ani opóźnienia p95 do 250 ms dla 100 rdzeni przy 5 kl./s.
 
+## Powtórzenie na GPU 30 grudnia 2026
+
+Próba pośrednia obejmowała szybszy podgląd i buforowany zapis do procesu
+analizy. W grupie DEV uruchomiono pakiet z lokalnymi zmianami względem
+`8dee2d3725da36d0a5f75555ab9e2b4d3464c5ab`. Identyfikator zestawu źródeł
+wynosił `47ba7494162397b63849d6f7d5a8e1223e3e5b7e0cdef77fcf0160189cffdc5c`,
+a identyfikator uruchomienia DEV `c00214b5d820463aaf385b6ca4188e10`.
+Późniejsze zmiany segmentacji, pakowania masek i odczytu odpowiedzi
+wymagają osobnego pomiaru.
+
+Na tym samym modelu 512 × 512 i RTX 4080 SUPER ze sterownikiem 617.42
+powtórzono trzy przebiegi FDM GPU w trybie ścisłym i podwójnej precyzji.
+Jeden przebieg miał 300 kroków po 2 fs. Próbki co 50 kroków wraz z polem
+początkowym dały siedem zapisanych chwil. Detektor pracował na CPU.
+
+| Tryb | Do końca Solve [s] | Zmiana czasu Solve | Po Solve [s] | Próbki/s u źródła | Do publikacji p50 / p95 [ms] |
+|---|---:|---:|---:|---:|---:|
+| Wyłączony | 18,176 | — | 0,011 | — | — |
+| Podgląd | 20,092 | +10,5% | 0,016 | 8,08 | 4853 / 5534 |
+| Pełne śledzenie | 21,661 | +19,2% | 69,598 | 7,91 | 50737 / 76714 |
+
+Czas Solve mierzy klient. Osobna wartość `time_overhead_percent_at_equal_steps`
+w raporcie porównuje przedziały z rejestratora procesu obliczeniowego.
+Dla podglądu wyniosła 7,07%, a dla pełnego śledzenia 31,22%.
+W żadnym trybie nie pominięto zapisanej próbki. Skrót rozkodowanego pola
+dla wszystkich trzech przebiegów był taki sam jak w poprzedniej serii GPU.
+
+Porównanie po 100 rdzeni w siedmiu chwilach wykazało 700 przypisań bez zamiany
+torów w każdym z dwóch trybów. Pełne śledzenie dało zerową różnicę położenia
+i lokalnego ładunku względem niezależnego odczytu Zarr. Dla podglądu największe
+różnice wyniosły 4,68 pm i 0,0000495. Do pomiaru ilościowego należy użyć
+pełnego śledzenia. Uproszczony detektor służy do obserwacji ruchu.
+
+Eksport projektu z pełnym śledzeniem utworzył archiwum FMS o rozmiarze
+75 086 427 B. Sprawdzono CRC plików, rozmiary, liczby wierszy i SHA-256
+czterech unikatowych bloków gęstych tablic. Czternaście odwołań korzystało
+z tych bloków. Tożsamość uruchomionego skryptu potwierdził zapis intencji
+biegu. Wygenerowany przez edytor `project/main.py` ma inną treść.
+
+Siedem próbek nie wystarcza do wyznaczenia stabilnego p95 dla długiego biegu.
+W obu powtórzeniach mierzono publikację w API. Czas rysowania wymaga
+[osobnego pomiaru w przeglądarce](browser.md).
+
 ## Kontrola bez API
 
 ```bash
