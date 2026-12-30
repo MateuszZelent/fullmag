@@ -50,7 +50,7 @@ Tego silnika nie uruchamiano na hoście użytkownika.
 | P2.2 | Przy wycofaniu nowy czytnik może zatrzymać zapieczętowany katalog producenta przez rename, gdy wszystkie pliki mają inne dowiązania. Limit 16 wpisów i 64 GiB logicznych w `maintenance-v1/references`. | Nie odzyskuje automatycznie pozbawionych manifestu historycznych wersji. Do potwierdzenia T06 i T12. |
 | P2.3 | Porównanie pochodzenia v2 w trybie obserwacji. `authorizes_reuse=false`. | Przy zmianie commita, profilu lub obrazu pozostaje rygorystyczna decyzja v1. |
 | P2.4 | Odczyt zapieczętowanych plików przez stały deskryptor i kontrola bibliotek FEM w Rust. | Potrzebne pomiary w trakcie pracy solvera i GC. |
-| P3.1–P3.2 | Trwałe ponowienia przy zajętej blokadzie, kod 75, kontrola stanu zagnieżdżonego, wybór maksymalnie dwóch wpisów do wycofania w przebiegu, ponowne porównanie metadanych. | Normalna automatyczna próba na nowym układzie i pomiar opóźnień pod obciążeniem. Koszt spisu metadanych zależy od liczby wpisów. |
+| P3.1–P3.2 | Trwałe ponowienia przy zajętej blokadzie, kod 75, kontrola stanu zagnieżdżonego, wybór maksymalnie dwóch wpisów do wycofania w przebiegu, ponowne porównanie metadanych. | T01 potwierdził automatyczne próby w podglądzie wspólnego GC. Brak próby odpinania na silniku i pomiaru opóźnień pod obciążeniem. Koszt spisu metadanych zależy od liczby wpisów. |
 | P3.3–P3.4 | Dziennik rezerwacji i rozliczenia w `docker_disk_budget.py`, pomiar wolnych bloków i inode w widoku czytnika. W próbie trzech procesów na 100 GiB z rezerwą 32 GiB przyznano dwa razy 30 GiB. Trzeciej próbie brakowało 22 GiB. Zwykłe zatrzymanie bezczynnej grupy ma odrębny próg i dwukrotną kontrolę wolnych inode. | Brak pełnego pokrycia starych klientów, obrazów i VM. W DEV obowiązuje obserwacja, `authorizes_writes=false`. Nie działa jeszcze globalna kolejka wymuszająca rezerwacje. |
 | P3.5 | Usunięcie niezależnych ścieżek GC w TestLabie, spis tagów, bramka dla wtórnego aliasu obrazu. Sprawdzenie pojemności Podmana przed zajęciem slotu i dołączeniem frontendu. | Bez odrębnego dowodu buildera automatyczne przycinanie pozostaje wyłączone. |
 | P4.1–P4.2 | Rejestr zapisujących control, odrębny target QA, protokół potwierdzenia wyjścia gościa, kontrole Cargo oraz MTJ i RKKY. | Do uzupełnienia pokrycie wszystkich zapisujących i limity każdego rodzaju testów. |
@@ -74,7 +74,7 @@ usuwania ani sprzątania obcych grup.
 | Podczas drugiego buildu | 8 | 135 564 057 473 | 96 677 154 816 | 38 758 981 632 |
 | Po drugiej publikacji i ręcznej kontroli | 8 | 148 417 248 284 | 103 097 675 776 | 45 179 420 672 |
 
-Ostatni spis objął 952 wpisy. Skrót metadanych wynosi
+Spis po publikacji B objął 952 wpisy. Skrót metadanych wynosi
 `af6162d5ef5f81ecfbbc1e491758fe01695dae659b3b592b6e55b15a2aa519cb`.
 Dla grupy zadania 151 552 B było wyłącznych, a 12 840 869 888 B miało
 dowiązania poza grupą. Po drugiej publikacji przybyło 12 853 190 811 B
@@ -126,7 +126,7 @@ warstwach obrazów. Nie wyliczono z niego odzysku miejsca.
 Grupa `fullmag-worktree-storage-p0-p4-20261230-0f0f066072a8eefa` używała
 portu loopback 3374 oraz potwierdzonego celu CUDA `89-real`. Baza gałęzi
 to `e66cb6e34cea28c9c88e01f9073e302ed7d06ff8`.
-Obie kompilacje odbyły się na zmieniającej się gałęzi. Każda ma własny
+Pierwsze dwie kompilacje odbyły się na zmieniającej się gałęzi. Każda ma własny
 zapisany commit i skrót źródeł. Nie są porównaniem czasu dla jednakowych
 wejść ani walidacją finalnego HEAD.
 
@@ -177,6 +177,98 @@ danych w celu sprawdzenia tego scenariusza.
   Porównanie wejść wykazało zmianę plików, wyłączeń, obrazu oraz wejść
   toolchaina i buildu. Tryb obserwacji nie dopuścił dodatkowego trafienia.
 
+### T01 na Podmanie po naprawie inicjalizacji
+
+**PASS w tej konfiguracji.** Zimny build aplikacji i dziesięć kolejnych
+restartów bez zmian. Zakres obejmuje zachowanie pakietów przy trafieniu
+oraz pracę automatycznego kontrolera. Wspólne GC działało w trybie podglądu.
+Test nie kwalifikuje rzeczywistego odpinania współdzielonych plików,
+zimnego obrazu zależności, innego silnika ani wydajności solverów.
+
+Próba C odbyła się na czystym lokalnym commicie `f45bc7a75f632e8ad856155caa201ea7be1b37a3`.
+W [PR 1031](https://github.com/MateuszZelent/fullmag/pull/1031) zawartość
+odpowiada commitowi `b17dd66ac6dde3edc4403cf29c31257d448060ab`.
+Drzewo Git obu commitów to `2576575c2c6dfaa47350a7c1a6b1148b8272212f`.
+Skrót zarejestrowanego snapshotu to `b1ca2e1ddea4dd347eeb946683e7d15202b2420baafbbb7cecc76590f6874a04`.
+Publikacja na GitHubie ma własny identyfikator commita. Klucz v1 uwzględnia
+commit, więc zgodność treści nie oznacza trafienia pomiędzy checkoutami.
+
+| Parametr | Wartość |
+|---|---|
+| Podman | rootless 6.1.3, WSL, Compose 2.40.3, RTX 4070, `89-real`, port 3374 |
+| Grupa | `fullmag-worktree-storage-p0-p4-20261230-0f0f066072a8eefa` |
+| Sprawdzenie obrazu zależności | `4462c078a6184eacaec731fd0c5edd74`, trafienie |
+| Odtworzenie zatrzymanych usług B | `67ba20a4515f4a4b971e694eebe17782` |
+| Obraz nowego backendu | `sha256:ee72aed386e2f2f7a29c36f40305f20e0c40bff3fa12f4745561b83f3ed4ed7b`, próba `a068a4af1fb5410694503daa3964446a` |
+| DEV C | `0e4295d8f9b94bcfa0333c6f5229ebed`, `backend_package_cache_hit=false` |
+| Konfiguracja | `e1070bcf11c0d3623a2ac19472ca78653f33a51f22169261ee664a30c170948d` |
+| Backend | `4b5c86f16e558b944c6c28d2816538e1e91a3e1101bde75a8b603f1564e323b7` |
+| Frontend | `e67c2b38ac4de551c6cb5df792c3a92a3c899a940da9f69ba55ab1d5b736ba95` |
+| Klucz grupy | `05a6446a7ab2142769c44a483fad74891f3db81886fe82a74bcef19fafbc0650` |
+| SHA-256 potwierdzenia pakietu | `c4fca048f318ebe3a810fcce5b464dc3e1ac5c81a1cf8c9d455f416230f7c031` |
+| Pierwsza automatyczna kontrola C | `d6aa01b19abf4416876b25d53f35888a`, kod 0 |
+| Weryfikacja integralności C | `52a26a5150a442ceb36579d5d6adf3de`, 77 testów Python i 4 Rust |
+| Zatrzymanie C po testach | `a37b496f37d04e0aa2d9f06324c69319`, obie usługi zakończone z kodem 0 |
+
+Użyto `FULLMAG_DEV_CUDA_ARCHITECTURES=89-real` oraz
+`FULLMAG_DEV_SHARED_GC_PREVIEW=1`. W tym samym katalogu wywołano
+`just docker-dev-toolchain`, `just docker-dev "$PWD" 3374 "" required`,
+następnie po każdorazowej kontroli tożsamości i bezczynności
+`just docker-dev-restart-idle "$attempt" "$config_sha256" "$PWD" 3374`.
+Piny odnoszą się do DEV C. Po każdej iteracji musiały zgadzać się
+kontenery, obraz, commit, snapshot, konfiguracja i potwierdzenie pakietu.
+Każdy wynik workera sprawdzono względem nowego startu i klucza grupy.
+Odczyt przed pierwszym restartem i po ostatnim objął cały wolumen pakietów.
+Na końcu wykonano `just docker-dev-control-checks "$PWD" storage-integrity`
+oraz `just docker-dev-stop-idle "$attempt" "$config_sha256" "$PWD" 3374`.
+
+| Nr | Próba restartu | Próba automatycznej retencji | Start backendu UTC | Polecenie restartu [s] | Kontrola pakietu [ms] |
+|---:|---|---|---|---:|---:|
+| 1 | `0f7b82e8660d400ab27dfebdf817fe33` | `7b30212ddfb64de8a0d87018bcbdedec` | 11:37:50 | 112,22 | 4352 |
+| 2 | `d02dc54b2afb4e58819ac1468a269715` | `54e9377f661343cc96a177517bdb564b` | 11:39:54 | 97,89 | 4103 |
+| 3 | `3a43a9a6c76a42c49c52cb902ffe1a94` | `e8f02a50261b40b6920782313d3b3984` | 11:41:44 | 101,50 | 4301 |
+| 4 | `3f7c1bc6df294a798b860cb8e3f2fd5c` | `2a3f60ebc24e42d29193cc6f25ee2468` | 11:43:39 | 102,43 | 4149 |
+| 5 | `1062b6a5f6924caabedd863d94924652` | `527336db1d70444a8d1778de1a3027f8` | 11:45:33 | 95,63 | 4098 |
+| 6 | `fbebce4425d24d5cb818b9274b291c13` | `b0a69cb577684ca2849d69fc737fd644` | 11:47:20 | 94,68 | 4105 |
+| 7 | `11693c73a9134ca48b62bc05149b73c0` | `1af7a1d082f14265a7ca1dbce6f73ef1` | 11:49:07 | 94,00 | 4093 |
+| 8 | `57310d3eddd7462a8db1b41272e21c0c` | `9795368a7111491581e0d2ecb5fe13e8` | 11:50:54 | 93,94 | 4069 |
+| 9 | `8c92a91e2ec2453cb08fc1d4e4488689` | `c6961658cc464fc9a5bdfaa6a37df396` | 11:52:40 | 93,79 | 4195 |
+| 10 | `395b1b70003f43d887069b230e7518a7` | `b5582a74e07346c1ac80b77f94d72e1c` | 11:54:27 | 93,26 | 4062 |
+
+Log zawiera 11 startów, jeden Make, jedną publikację 25 plików,
+10 zdarzeń `cache-hit` oraz 11 weryfikacji kompletu plików. Czas Make
+wyniósł 1 282 292 ms, pakowania 15 548 ms, pierwszej weryfikacji 4649 ms.
+Mediana czasu polecenia restartu to 95,155 s, a sprawdzenia pakietu
+4104 ms. To dwa różne pomiary. Nie przeprowadzono porównania parami
+z tą samą wersją aplikacji i kontrolowanym obciążeniem.
+
+| Pomiar wolumenu `…042190e38e896216f9ae7148` | Przed restartami [B] | Po 10 restartach [B] |
+|---|---:|---:|
+| Rozmiar logiczny | 167 697 529 236 | 167 697 529 236 |
+| Bloki plików policzone jednokrotnie | 115 939 004 416 | 115 939 004 416 |
+| Bloki grupy C | 12 841 086 976 | 12 841 086 976 |
+| Wyłącznie w grupie C | 172 032 | 172 032 |
+
+Skrót metadanych w obu próbach wyniósł
+`cec53441417773b3cdf131ffa8c4c7b2ecdce15f77b93596ec83bf31529288cd`. Bieżący katalog
+zawierał 27 plików wraz z metadanymi. Pozostał dokładnie jeden rollback.
+Własna retencja grupy działała standardowo. Wspólny indeks `artifacts`
+w pierwszej próbie miał 71 126 293 492 B logicznych. W każdym z 11
+przebiegów worker sprawdził partię dwóch kandydatów i nie odpiął żadnego
+wpisu ani referencji. Zarejestrowano dalsze zaległości. Spis kontrolny
+odczytał `shared_preview=true` i ostatnią próbę. Z dziewięciu wolumenów
+control cztery nie miały potwierdzonego odczytu. Kod 2 zachował tę informację.
+
+Podczas odrębnej kontroli z backendu C odczytano 13 335 plików w widoku
+`home` współdzielonego Cargo, 234 760 577 B logicznych i 267 522 048 B
+w blokach. Odczyt prywatnego control zmienił się pomiędzy przebiegami
+i zawierał dowiązania symboliczne lub pliki specjalne. Pozostał oznaczony
+`unknown`. Po zatrzymaniu C dwa odczyty planu zamknięcia potwierdziły
+te same 16 dowodów i skrót
+`fe81ee7b08ecdc6cacaf74664998b04dbef331f7c50e84ac159548b999f1ad14`.
+Plan nie został wykonany. Oba zatrzymane kontenery, control i sieć
+pozostają przypisane do zadania do czasu integracji.
+
 ## Koszt diagnostyki
 
 W pierwszym obrazie zabrakło `patchelf` do pełnej walidacji publikacji.
@@ -221,6 +313,15 @@ powiązanych z indeksem. Obie prywatne kopie zostały zwolnione przez ich
 własny kontroler. Nie zmieniono wersji domyślnej ani historycznych pakietów.
 
 ## Testy i granice odbioru
+
+W serii po wdrożeniu podglądu wspólnego GC przeszło 3876 z 3882 testów
+w 182 poleceniach. Sześć przypadków pominięto. Dodatkowy test odmowy przed
+odtworzeniem usługi oraz powiązane kontrole startu i odzyskiwania przeszły
+w późniejszym zestawie 69 testów. W CI na wersji C przeszły oba zestawy
+`python-contracts`, kontrola magazynu w Ubuntu i Windows oraz testy
+portalu i solvera TestLaba. W [teście Inspektora](https://github.com/MateuszZelent/fullmag/actions/runs/52737594639/job/163223321703)
+punkt końcowy przeciągnięcia znalazł się poza widocznym obszarem.
+Ten wynik jest odrębny od kwalifikacji T01.
 
 Wykonano lokalny przegląd 182 poleceń skryptu
 [`test_storage_lifecycle.sh`](../../scripts/ci/test_storage_lifecycle.sh).
@@ -295,7 +396,7 @@ niezależnego recenzenta ani potwierdzenia po 14 dniach.
 
 | Próba | Stan pełnej próby na Podmanie | Co sprawdzono i czego brakuje |
 |---|---|---|
-| T01 | NOT VERIFIED | Dwa zimne starty z różnymi wejściami. Brak dziesięciu restartów identycznej aplikacji. |
+| T01 | PASS | [Próba C](#t01-na-podmanie-po-naprawie-inicjalizacji). Jeden build, 10 trafień, te same kontenery i saldo bloków pakietów 0 B. Podgląd wspólnego GC. |
 | T02 | NOT VERIFIED | Trzy procesy i jeden producent w teście magazynu. Brak trzech pustych grup Compose. |
 | T03 | NOT VERIFIED | Niezależne blokady różnych kluczy w teście lokalnym. Brak porównania osi czasu trzech buildów. |
 | T04 | NOT VERIFIED | Porównanie wejść w tle w B, bez pełnej macierzy zmian checkoutu. |
@@ -309,7 +410,7 @@ niezależnego recenzenta ani potwierdzenia po 14 dniach.
 | T12 | NOT VERIFIED | Różne obrazy działały obok siebie. Nie wykonano migracji wstecz istniejącego użytkownika. |
 | T13 | NOT VERIFIED | Kontrola dowodów i ścieżek. Brak niezależnego wznowienia projektu po pełnym zamknięciu. |
 | T14 | NOT VERIFIED | 50 cykli na plikach. Brak salda 50 pełnych środowisk, obrazów i dysku nadrzędnego. |
-| T15 | NOT VERIFIED | Ręczny przebieg przy aktywnym API bez odpinania wpisów. Brak sparowanych pomiarów HMR i solverów. |
+| T15 | NOT VERIFIED | Ręczna próba B i automatyczny podgląd C przy aktywnym API. Brak sparowanych pomiarów HMR i solverów. |
 | T16 | NOT VERIFIED | Testy tagów i spis na żywo. Nie usuwano współdzielonych obrazów. |
 
 ## Jak powtórzyć odczyt
@@ -416,3 +517,4 @@ Status całego etapu wynika z powyższej macierzy.
 | `c104cf6e7af0cab14b268ad5afd467055d3efc63` | [`3a5a217fb681`](https://github.com/MateuszZelent/fullmag/commit/3a5a217fb681017573f2f1c5814ceb7f616d0fcf) | P3.5 · kontrola miejsca dla slotów TestLaba, 54 testy Python, 4 Node oraz odczyt na hoście |
 | `9c86b5ee0640cc061d7d562f0a3dd8999ca738e1` | [`51f997a14486`](https://github.com/MateuszZelent/fullmag/commit/51f997a144862d82a68d1658654372e93a7bb4a6) | P0.1 i P3.5 · gniazdo i sesja spisu TestLaba, kontrola stanu silnika, 47 testów Python i 20 Node |
 | `9966ceb120d1e3909d60489f8ae9eede343028cb` | [`cb2ec5b153f6`](https://github.com/MateuszZelent/fullmag/commit/cb2ec5b153f6fa47874aa6078e898d5bca30cb3b) | P0.1 · oddzielenie testów MicroLaba i odzyskiwania frontendu od wykrywania silnika, 29 testów |
+| `f45bc7a75f632e8ad856155caa201ea7be1b37a3` | [`b17dd66ac6dd`](https://github.com/MateuszZelent/fullmag/commit/b17dd66ac6dde3edc4403cf29c31257d448060ab) | P3.2 · podgląd GC, 182 polecenia, kontrola ustawienia przed odtworzeniem, T01 na Podmanie |
