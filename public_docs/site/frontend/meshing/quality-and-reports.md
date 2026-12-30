@@ -13,6 +13,20 @@ Open **Mesh → Build History** first. Match the successful generation
 to the scene you want to inspect. A failed rebuild can leave the last
 successful mesh visible.
 
+## Check whether a build has finished
+
+Open **Operations → Mesh builds** and compare the published, loaded and
+rendered revisions. Use **Observe current build** to inspect the existing
+job. A published mesh can appear in the viewport while the command still
+shows **Accepted**.
+
+For a geometry-only FEM build, if another operation is writing to the
+session store, Fullmag retries saving the outcome in the background.
+Keep the session open. The retry leaves the mesh unchanged and does
+not start a second build or a simulation. Wait for the command to finish
+before using **Compute**. If it stays pending, record the command ID,
+mesh revision and build log for diagnosis.
+
 ## Check which fields took effect
 
 Open **Mesh → Realized Size Fields**. **Filter by source** narrows the

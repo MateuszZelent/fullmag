@@ -2257,6 +2257,24 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
     .locator('button[data-action-id="builder-tool-move"][data-active="true"]')
     .waitFor({ state: "visible", timeout: 10_000 });
 
+  // The tool can become active before the camera and gizmo finish rendering.
+  // Require a stable projection across painted frames before targeting the shaft.
+  await page.waitForFunction(async () => {
+    const sample = () => {
+      const viewport = document.querySelector(".fm-viewport-3d");
+      const canvas = viewport?.querySelector("canvas");
+      if (!canvas) return null;
+      const { left, top, width, height } = canvas.getBoundingClientRect();
+      return JSON.stringify([left, top, width, height, viewport.dataset.cameraPosition,
+        viewport.dataset.cameraTarget, viewport.dataset.cameraUp]);
+    };
+    const before = sample();
+    for (let frame = 0; frame < 3; frame += 1) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      if (!before || sample() !== before) return false;
+    }
+    return true;
+  }, undefined, { timeout: 10_000 });
   const webglBefore = await assertHealthyViewportCanvas(page, "Object move before drag");
   const initialDiagnostics = await readViewportProjectionDiagnostics(page);
   const renderedObjectIds = initialDiagnostics.primitiveObjectIds
@@ -2312,9 +2330,9 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
   // The inner half overlaps the primitive, whose pointer handler stops propagation.
   // Hit the exposed outer shaft with native input, then drag from the captured handle.
   startWorld[0] += axisLength * 0.9;
-  // Use a longer native drag so the readiness header cannot reduce the
-  // projected movement below the unchanged production 3 px threshold.
-  endWorld[0] += axisLength * 1.5;
+  // Drag the captured shaft inward. Moving outward displaces the next
+  // handle toward the bottom edge and can put the pending drag off-canvas.
+  endWorld[0] += axisLength * 0.3;
   const startPoint = projectViewportWorldPoint(initialDiagnostics, startWorld);
   const endPoint = projectViewportWorldPoint(initialDiagnostics, endWorld);
   assertProjectedPointInCanvas(initialDiagnostics, startPoint, "X-axis drag start");

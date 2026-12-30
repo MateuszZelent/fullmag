@@ -929,8 +929,7 @@ async fn complete_geometry_mesh_build(
             }
         }
     };
-    let _transition = state.current_live_session_transition.lock().await;
-    let _ = crate::live_geometry_mesh_build::finalize_geometry_mesh_build_terminal_under_transition(
+    let _ = crate::live_geometry_mesh_build::finish_geometry_mesh_build(
         state,
         context,
         command_id,
