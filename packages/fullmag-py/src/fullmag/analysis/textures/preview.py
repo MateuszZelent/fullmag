@@ -56,6 +56,25 @@ def _local_components(unit, axes):
     return np.einsum("...j,ij->...i", unit, axes)
 
 
+def _active_boundary(active):
+    # Default binary erosion uses a four-connected cross with a zero border.
+    # This computes the same boundary without a full morphology pass.
+    boundary = active.copy()
+    boundary[1:-1, 1:-1] &= ~(active[1:-1, :-2] & active[1:-1, 2:]
+                               & active[:-2, 1:-1] & active[2:, 1:-1])
+    return boundary
+
+
+def _has_holes(core):
+    # A hole is a four-connected background component with no domain-edge
+    # vertex. Match scipy's default binary_fill_holes connectivity.
+    labels, count = ndimage.label(~core)
+    if count == 0:
+        return False
+    edges = np.concatenate((labels[0], labels[-1], labels[1:-1, 0], labels[1:-1, -1]))
+    return np.count_nonzero(np.unique(edges)) != count
+
+
 def detect_textures_preview(frame: TextureFrameV1, *, config: TextureConfigV1) -> TextureFrameResultV1:
     """Return partial isolated-core measurements or raise for full analysis."""
     support = frame.support
@@ -83,7 +102,7 @@ def detect_textures_preview(frame: TextureFrameV1, *, config: TextureConfigV1) -
     valid = active[:-1, :-1] & active[:-1, 1:] & active[1:, 1:] & active[1:, :-1]
     if not np.any(valid):
         raise PreviewUnavailable("No owned plaquettes")
-    boundary = active & ~ndimage.binary_erosion(active)
+    boundary = _active_boundary(active)
     boundary_values = mn[boundary]
     bg = 1 if float(np.mean(boundary_values)) > 0 else -1
     if (abs(float(np.mean(boundary_values))) < 0.85
@@ -109,7 +128,7 @@ def detect_textures_preview(frame: TextureFrameV1, *, config: TextureConfigV1) -
     q_total = float(np.sum(q0) + np.sum(q1))
     core = active & (-bg * mn >= config.contour_level_mn)
     labels, count = ndimage.label(core, structure=np.array([[1, 1, 0], [1, 1, 1], [0, 1, 1]]))
-    if count > 4096 or np.any(core & boundary) or np.any(ndimage.binary_fill_holes(core) & ~core):
+    if count > 4096 or np.any(core & boundary) or _has_holes(core):
         raise PreviewUnavailable("Preview cannot resolve clipped, ring or crowded textures")
     if count:
         # Only core cells have nonzero labels. Avoid sorting the entire grid
@@ -161,19 +180,17 @@ def detect_textures_preview(frame: TextureFrameV1, *, config: TextureConfigV1) -
         if not 0.6 <= abs(q) <= 1.4 or abs(q) < config.min_local_charge:
             raise PreviewUnavailable("Preview cannot qualify a nonunit or below-threshold charge")
         center = (float(qu[label] / q), float(qv[label] / q))
-        detections.append(TextureDetectionV1(
-            detection_id="pending", frame_id=frame.frame_id, object_id=support.object_id,
-            texture_class="skyrmion", center_m=center, center_xyz_m=support.uv_to_xyz(*center),
-            center_method="signed_charge_moment", q_local=q, polarity=-bg,
-            confidence=0.5, topology_quality="insufficient_reference",
-            fit_quality="insufficient_reference", quality="insufficient_reference",
-            reason_codes=("insufficient_reference",),
-        ))
-    detections.sort(key=lambda d: (round(d.center_m[0], 15), round(d.center_m[1], 15)))
-    from dataclasses import replace
-    detections = tuple(replace(d, detection_id=deterministic_id(
-        "det", frame.frame_id, d.object_id, i, d.texture_class, d.center_m
-    )) for i, d in enumerate(detections))
+        detections.append((center, q))
+    detections.sort(key=lambda item: (round(item[0][0], 15), round(item[0][1], 15)))
+    detections = tuple(TextureDetectionV1(
+        detection_id=deterministic_id("det", frame.frame_id, support.object_id, i, "skyrmion", center),
+        frame_id=frame.frame_id, object_id=support.object_id, texture_class="skyrmion",
+        center_m=center, center_xyz_m=support.uv_to_xyz(*center),
+        center_method="signed_charge_moment", q_local=q, polarity=-bg,
+        confidence=0.5, topology_quality="insufficient_reference",
+        fit_quality="insufficient_reference", quality="insufficient_reference",
+        reason_codes=("insufficient_reference",),
+    ) for i, (center, q) in enumerate(detections))
     assigned = float(np.sum(qs[1:]))
     area = float(np.sum(valid) * du * dv)
     assigned_area = float((np.sum(tail0) + np.sum(tail1)) * du * dv / 2)

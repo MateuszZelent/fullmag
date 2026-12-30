@@ -83,3 +83,22 @@ def test_unresolved_edge_across_tile_boundary_is_rejected_only_when_owned():
     active[32, 9] = False
     masked = replace(frame, support=replace(frame.support, active_mask=active))
     assert detect_textures_preview(masked, config=cfg).detections == ()
+
+
+def test_boundary_and_holes_match_scipy_for_masks_and_diagonal_contacts():
+    from scipy import ndimage
+    from fullmag.analysis.textures.preview import _active_boundary, _has_holes
+
+    rng = np.random.default_rng(1081)
+    masks = [np.zeros((3, 3), dtype=bool), np.ones((3, 3), dtype=bool)]
+    ring = np.ones((9, 9), dtype=bool)
+    ring[2:7, 2:7] = False
+    masks.extend([ring, ~ring])
+    diagonal = np.eye(5, dtype=bool)
+    masks.extend([diagonal, ~diagonal])
+    for shape in ((3, 13), (13, 3), (29, 37)):
+        for probability in (.05, .25, .5, .75, .95):
+            masks.extend(rng.random(shape) < probability for _ in range(10))
+    for mask in masks:
+        np.testing.assert_array_equal(_active_boundary(mask), mask & ~ndimage.binary_erosion(mask))
+        assert _has_holes(mask) == bool(np.any(ndimage.binary_fill_holes(mask) & ~mask))
