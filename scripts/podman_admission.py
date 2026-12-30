@@ -1,0 +1,259 @@
+"""Admission for cooperating rootless Podman writers on one Linux filesystem.
+
+Only the coordinator volume is host-accessible. It contains no package, control,
+user or build files. No engine request or Windows process runs under the lock.
+"""
+from __future__ import annotations
+
+from functools import lru_cache
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import time
+
+import docker_disk_budget as disk
+from docker_dev_host import podman_socket
+from docker_engine_inventory import _capture, _digest, _json, _podman_store, _socket_identity
+from fullmag_storage import storage_dotenv
+
+GIB = 1024**3
+LABEL = "com.fullmag.storage.coordinator"
+# Conservative simultaneous growth, including staging, target, private tests,
+# frontend and logs. These are admission envelopes, not filesystem quotas.
+PROFILES = {
+    "development": ("build", 56), "iteration": ("build", 56),
+    "resume": ("build", 56), "recovery-build": ("build", 56),
+    "recreate-services": ("build", 56), "activation": ("build", 56),
+    "succeeded-namespace-recreate": ("build", 56), "succeeded-namespace-resume": ("build", 56),
+    "verification": ("test", 32), "browser-qa": ("test", 16),
+    "nf-scientific": ("test", 32), "boris-reference": ("test", 32),
+    "gsg-reference": ("test", 32), "gsg-mesh-preparation": ("test", 32),
+    "frontend-recovery": ("frontend", 12), "helper-pull": ("pull", 24),
+    "cache-maintenance": ("maintenance", 1),
+}
+IMAGES = {"toolchain", "image-dev", "image-backend"}
+
+
+def identity(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino
+
+
+def _require(condition, detail):
+    if not condition:
+        raise disk.BudgetError(detail)
+
+
+@lru_cache(maxsize=1)
+def _parent():
+    if "microsoft" not in Path("/proc/sys/kernel/osrelease").read_text().lower():
+        return None
+    # Derive the backing drive from this distribution, never from a guessed C:.
+    distro = os.getenv("WSL_DISTRO_NAME", "")
+    _require(re.fullmatch(r"[a-zA-Z0-9._-]+", distro), "cannot identify WSL distribution")
+    query = r'''$ErrorActionPreference="Stop"
+$d=@(Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss |
+ Get-ItemProperty | Where-Object { $_.DistributionName -ceq "DISTRO" })
+if($d.Count -ne 1){throw "distribution ambiguous"}
+$p=$d[0].BasePath -replace "^\\\\\?\\",""
+if(!(Test-Path -LiteralPath (Join-Path $p "ext4.vhdx") -PathType Leaf)){throw "no VHDX"}
+[System.IO.Path]::GetPathRoot($p)'''.replace("DISTRO", distro)
+    drive = _capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", query]).strip()
+    _require(re.fullmatch(r"[A-Za-z]:\\", drive), "unverified WSL parent drive")
+    path = Path("/mnt") / drive[0].lower()
+    mount = _capture(["findmnt", "-rn", "-o", "TARGET,SOURCE,FSTYPE", "--target", str(path)]).split()
+    _require(len(mount) == 3 and mount[0] == str(path) and mount[1].lower() in
+             {drive.lower(), drive[:2].lower() + r"\x5c"} and mount[2] in {"9p", "drvfs"},
+             "unverified WSL parent mount")
+    return path, identity(path)
+
+
+def _store(endpoint):
+    argv = ["podman", "--remote", "--url", endpoint]
+    info = _json([*argv, "info", "--format", "json"])
+    store = info["store"]
+    graph, volumes = Path(store["graphRoot"]), Path(store["volumePath"])
+    _require(info["host"]["security"]["rootless"] is True and graph.resolve(strict=True) == graph
+             and volumes == graph / "volumes" and volumes.resolve(strict=True) == volumes
+             and graph.stat().st_dev == volumes.stat().st_dev, "unverified Podman volume filesystem")
+    return argv, graph, _podman_store(str(graph)).removeprefix("podman-v1-")
+
+
+def metadata_volume(binding, role, *, create):
+    """Select the main checkout's coordinator even for an isolated graph."""
+    _require(binding.engine == "podman" and role in {"disk-budget", "disk-watch"}, "invalid storage role")
+    socket = podman_socket(storage_dotenv(binding.main_checkout))
+    pinned = _socket_identity(socket, podman=True)
+    endpoint = "unix://" + str(socket)
+    argv, graph, store_id = _store(endpoint)
+    _, selected, selected_id = ((argv, graph, store_id) if endpoint == binding.endpoint
+                                else _store(binding.endpoint))
+    _require(binding.store_sha256 == selected_id and graph.stat().st_dev == selected.stat().st_dev,
+             "Podman graph outside the coordinator domain")
+    filesystem = _capture(["findmnt", "-rn", "-o", "UUID", "--target", str(graph)]).strip()
+    key = _digest("v1", filesystem, os.getuid())
+    name = f"fullmag-shared-{role}-v1-{key[:24]}"
+    label = role + "-v1-" + key
+    names = _capture([*argv, "volume", "ls", "--format", "{{.Name}}"]).splitlines()
+    if name not in names:
+        if not create:
+            return None
+        _require(_socket_identity(socket, podman=True) == pinned, "coordinator endpoint replaced")
+        _capture([*argv, "volume", "create", "--ignore", "--driver", "local", "--label",
+                  f"{LABEL}={label}", name])
+    rows = _json([*argv, "volume", "inspect", name])
+    path = graph / "volumes" / name / "_data"
+    _require(len(rows) == 1 and all(rows[0].get(k) == v for k, v in {
+        "Name": name, "Driver": "local", "Scope": "local", "Labels": {LABEL: label},
+        "Options": {}, "Mountpoint": str(path), "MountCount": 0}.items())
+        and path.resolve(strict=True) == path and path.is_dir() and path.stat().st_uid == os.getuid()
+        and path.stat().st_dev == graph.stat().st_dev and not os.path.ismount(path)
+        and _socket_identity(socket, podman=True) == pinned, "unsafe coordinator volume")
+    binding.recheck()
+    return path, store_id, key, selected
+
+
+def coordinator(binding, *, create=True):
+    volume = metadata_volume(binding, "disk-budget", create=create)
+    if volume is None:
+        return None, None
+    path, store_id, key, graph = volume
+    parent = _parent()
+    if parent:
+        _require(graph.stat().st_dev == Path("/").stat().st_dev, "WSL backing disk not verified")
+    scene = identity(graph)
+    fs = os.statvfs(graph)
+    capacity = fs.f_frsize * fs.f_blocks
+    limit = capacity - disk.MIN_FREE_BUILD_BYTES
+    policy = disk.Policy(limit, limit, limit, limit, disk.MIN_FREE_BUILD_BYTES, 2 * GIB, 1, GIB)
+    terminals = {}
+
+    def observe():
+        _require(identity(graph) == scene, "graph changed")
+        current = os.statvfs(graph)
+        free = current.f_frsize * current.f_bavail
+        _require(current.f_frsize * current.f_blocks == capacity and 0 <= free <= capacity,
+                 "filesystem capacity changed")
+        parent_free = None
+        if parent:
+            drive, pinned = parent
+            _require(identity(drive) == pinned, "WSL parent mount changed")
+            outer = os.statvfs(drive)
+            parent_free = outer.f_frsize * outer.f_bavail
+        # Unknown attribution never earns credit against previous grants.
+        used = capacity - free
+        return disk.Capacity(free, current.f_favail, disk.PeakBytes(used, used, used, used),
+                             "single-domain", True, True, parent_required=bool(parent),
+                             parent_free_bytes=parent_free, terminals=terminals)
+
+    return disk.Domain(f"podman-rootless-{os.getuid()}", store_id, key, policy, observe,
+                       journal_root=path, journal_identity=identity(path)), terminals
+
+
+def _admit(domain, attempt, peak, timeout):
+    deadline = time.monotonic() + timeout
+    queued = False
+    try:
+        while True:
+            result = disk.reserve(domain, attempt, "v1", peak)
+            if isinstance(result, disk.Grant):
+                queued = False
+                return result
+            queued |= result.queued_since_ns is not None
+            if not queued or time.monotonic() >= deadline:
+                raise disk.BudgetError(f"Podman reservation denied ({result.reason}, deficit {result.deficit_bytes} B)")
+            time.sleep(0.25)
+    finally:
+        if queued:
+            disk.withdraw(domain, attempt, "v1")
+
+
+def begin(binding, operation, *, image_miss=False, timeout=15):
+    if binding is None or binding.engine != "podman":
+        return
+    receipt = operation["receipt"]
+    phase = receipt["phase"]
+    profile = ("build", 80) if image_miss and phase in IMAGES else PROFILES.get(phase)
+    if not profile:
+        return
+    _require("disk_grant" not in operation, "duplicate reservation")
+    kind, size = profile
+    domain, terminals = coordinator(binding)
+    holder = _digest(binding.store_sha256, operation["helper_container_id"])
+    attempt = disk.Attempt(receipt["attempt"], receipt["compose_project"], holder, phase, kind)
+    peak = disk.PeakBytes(size * GIB, package_bytes=size * GIB if kind == "build" else 0,
+                          private_test_bytes=size * GIB if kind == "test" else 0,
+                          io_bytes=GIB if kind == "maintenance" else 0)
+    if domain.observe().free_inodes < 1024:
+        raise disk.BudgetError("insufficient free inodes for Podman dispatch")
+    grant = _admit(domain, attempt, peak, timeout)
+    operation.update(disk_grant=grant, disk_terminals=terminals)
+    receipt["disk_reservation"] = grant.to_record()
+
+
+def recheck(operation):
+    grant = operation.get("disk_grant")
+    if grant is None:
+        return
+    updated = disk.checkpoint(grant, disk.PeakBytes(0))
+    if isinstance(updated, disk.Wait):
+        raise disk.BudgetError("cannot dispatch Podman writer (" + updated.reason + ")")
+    operation["disk_grant"] = updated
+    operation["receipt"]["disk_reservation"] = updated.to_record()
+
+
+def finish(binding, operation, terminal):
+    """Called after the logger confirms durable terminal and lease release."""
+    grant = operation["disk_grant"]
+    receipt = operation["receipt"]
+    _require(not operation["daemon_pending"] and terminal == receipt
+             and terminal.get("disk_reservation") == grant.to_record()
+             and terminal.get("state") in {"succeeded", "failed-confirmed"}
+             and terminal["compose_project"] == grant.attempt.group
+             and terminal["attempt"] == grant.attempt.attempt_id and terminal["phase"] == grant.attempt.phase
+             and grant.attempt.holder == _digest(binding.store_sha256, operation["helper_container_id"]),
+             "Podman outcome uncertain, retaining reservation")
+    binding.recheck()
+    digest = hashlib.sha256(json.dumps(terminal, sort_keys=True, separators=(",", ":"),
+                                       ensure_ascii=False, allow_nan=False).encode() + b"\n").hexdigest()
+    proof = disk.TerminalProof(grant.token, grant.revision,
+                               "succeeded" if terminal["state"] == "succeeded" else "failed",
+                               digest, True, True, True)
+    operation["disk_terminals"][grant.token] = proof
+    disk.settle(grant, proof)
+
+
+def pull(binding, project, helper, spec):
+    """Cold bootstrap has no control helper yet. Retain the grant on disconnect."""
+    import uuid
+    from docker_build_control import BuildControlError, compose_capture, docker_capture
+
+    receipt = dict(phase="helper-pull", attempt=uuid.uuid4().hex, compose_project=project, image=helper)
+    op = dict(receipt=receipt, helper_container_id=helper.split("@sha256:")[1], daemon_pending=True)
+    try:
+        begin(binding, op)
+        recheck(op)
+        compose_capture(spec, "pull", "build-control", timeout=1800)
+        images = json.loads(docker_capture("image", "inspect", helper).stdout)
+        _require(len(images) == 1 and re.fullmatch("sha256:[0-9a-f]{64}", images[0]["Id"]),
+                 "cold pull has no pinned local image")
+        receipt.update(state="succeeded", image_id=images[0]["Id"])
+        op["daemon_pending"] = False
+        finish(binding, op, receipt)
+    except (RuntimeError, OSError, ValueError) as error:
+        raise BuildControlError(f"Podman cold pull not confirmed. {error}") from error
+
+
+def effective_capacity(binding, graph):
+    """Read-only preflight for slot allocation. No implicit coordinator creation."""
+    domain, _ = coordinator(binding, create=False)
+    if domain is None:
+        return graph
+    if not (domain.journal_root / "maintenance-v1").exists():
+        return graph
+    ledger = disk.inspect_budget(domain)
+    available = min(domain.observe().available, graph["available_bytes"])
+    return dict(graph, available_bytes=max(0, available - ledger["outstanding_bytes"]),
+                reservations=ledger)

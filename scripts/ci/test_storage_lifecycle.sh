@@ -33,7 +33,7 @@ PYTHONPATH=scripts python -B -m unittest -v \
 PYTHONPATH=scripts python -B -m unittest -v test_rkky_summary
 PYTHONPATH=scripts python -B -m unittest -v test_verify_mtj_qualification
 PYTHONPATH=scripts python -B -m unittest -v test_mtj_authoring_parameter_parity
-PYTHONPATH=scripts python -B -m unittest -v test_docker_volume_cache_maintenance test_docker_worktree_images test_docker_disk_budget
+PYTHONPATH=scripts python -B -m unittest -v test_docker_volume_cache_maintenance test_docker_worktree_images test_docker_disk_budget test_podman_admission
 python -B scripts/test_docker_shared_build_storage.py -v
 python -B scripts/test_backend_shared_store.py -v
 python -B scripts/test_backend_shared_integration.py -v

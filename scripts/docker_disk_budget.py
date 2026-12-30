@@ -252,6 +252,9 @@ class Domain:
     policy: Policy
     observe: Callable[[], Capacity] = field(repr=False, compare=False)
 
+    journal_root: Path | None = field(default=None, repr=False)
+    journal_identity: tuple[int, int] | None = field(default=None, repr=False)
+
     def __post_init__(self):
         _labels(self.engine_id, self.store_id, self.filesystem_id)
         _check(isinstance(self.policy, Policy) and callable(self.observe), "invalid domain")
@@ -333,17 +336,18 @@ def _read(path):
     return state
 
 
-def _journal_room():
+def _journal_room(base=None):
     # The package volume containing the journal can differ from the actual
     # workload location (e.g. BuildKit). Keep the last durable state on ENOSPC.
-    _check(SHARED_ROOT.resolve(strict=True) == SHARED_ROOT, "unsafe shared package root")
-    usage = os.statvfs(SHARED_ROOT)
+    base = base or SHARED_ROOT
+    _check(base.resolve(strict=True) == base, "unsafe shared package root")
+    usage = os.statvfs(base)
     return (usage.f_favail >= JOURNAL_INODES and usage.f_frsize > 0
             and usage.f_bavail * usage.f_frsize >= JOURNAL_BYTES)
 
 
 def _write(path, state):
-    _check(_journal_room(), "journal storage has no emergency headroom")
+    _check(_journal_room(path.parent.parent), "journal storage has no emergency headroom")
     state["revision"] += 1
     data = _bytes({**state, "sha256": _digest(state)})
     _check(len(data) <= JOURNAL_BYTES, "disk budget journal capacity reached")
@@ -378,12 +382,19 @@ def _transaction(domain, *, bootstrap=False):
     import fcntl
 
     try:
-        root = SHARED_ROOT / "maintenance-v1"
-        _check(SHARED_ROOT.resolve(strict=True) == SHARED_ROOT, "unsafe shared package root")
+        base = domain.journal_root or SHARED_ROOT
+        root = base / "maintenance-v1"
+
+        def verify_root():
+            info = base.stat()
+            _check(base.resolve(strict=True) == base and (domain.journal_identity is None or
+                   domain.journal_identity == (info.st_dev, info.st_ino)), "unsafe shared package root")
+
+        verify_root()
         if bootstrap and not root.exists():
             root.mkdir(mode=0o750, exist_ok=True)
-            _sync(SHARED_ROOT)
-        _check(root.resolve(strict=True) == root and root.stat().st_dev == SHARED_ROOT.stat().st_dev,
+            _sync(base)
+        _check(root.resolve(strict=True) == root and root.stat().st_dev == base.stat().st_dev,
                "budget directory must reside in the shared packages volume")
         path = root / ("disk-budget-" + _digest(domain.filesystem_id) + ".json")
         lock = path.with_suffix(".lock")
@@ -416,6 +427,7 @@ def _transaction(domain, *, bootstrap=False):
                          "active": {}, "waiting": {}, "closed": []}
             original = _digest(state)
             yield state
+            verify_root()
             if original != _digest(state):
                 _check(os.path.samestat(info, lock.lstat()) and lock.lstat().st_nlink == 1,
                        "budget lock changed during decision")
@@ -526,7 +538,7 @@ def reserve(domain, attempt, generation, peak) -> Grant | Wait:
         if impossible > 0:
             return Wait("exceeds-policy", impossible)
     try:
-        if not _journal_room():
+        if not _journal_room(domain.journal_root):
             return Wait("journal-unavailable")
     except OSError as error:
         raise BudgetError("managed package volume is unavailable") from error

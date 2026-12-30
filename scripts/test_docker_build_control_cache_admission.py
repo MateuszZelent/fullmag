@@ -533,7 +533,9 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
         self.assertEqual(events, expected)
 
     @unittest.skipIf(control.os.name == "nt", "rootless Podman runs on Linux")
-    def test_podman_cold_pull_and_image_build_require_graph_space_even_without_a_volume(self):
+    @mock.patch("podman_admission.pull", side_effect=lambda _, project, helper, spec:
+                control.compose_capture(spec, "pull", "build-control", timeout=1800))
+    def test_podman_cold_pull_and_image_build_require_graph_space_even_without_a_volume(self, pull):
         binding = mock.Mock(engine="podman")
         floor = control.MIN_FREE_BUILD_BYTES
         for free, nodes, error in ((floor - 1, 1000, "32 GiB"), (floor, 0, "inode"), (floor, 1000, None)):

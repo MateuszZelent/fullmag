@@ -41,8 +41,29 @@ Suma wyników wykonanych osobno dla katalogów zawyża fizyczny koszt.
    silnika, buildera i lease. Krótka blokada rejestru nie obejmuje budowania.
    Rejestr transakcji przestrzeni służy wyłącznie do rozliczania dysku.
    Każda grupa nadal samodzielnie zarządza solverami i pamięcią.
-   Do czasu objęcia istniejących klientów i nośnika nadrzędnego raport
-   pojemności działa wyłącznie obserwacyjnie. Wdrożenie egzekwowania jest otwarte.
+   Na rootless Podmanie launcher używa lokalnego wolumenu technicznego
+   `fullmag-shared-disk-budget-v1-<id>` na gnieździe z konfiguracji głównego
+   checkoutu. Katalog `maintenance-v1` ma wspólną blokadę także dla osobnego
+   magazynu testów na tym samym urządzeniu. Pojemność musi być znana przed
+   pobraniem obrazu i powstaniem pierwszego wolumenu pakietów. Dlatego
+   dziennik jest niezależny od wersji pakietów. Tylko kontroler właściciela
+   rootless otwiera pliki dziennika. Usługi nie montują tego wolumenu.
+   Agent sprawdza gniazdo, tożsamość grafu, etykiety, katalog i inode.
+   W WSL odczytuje też dostępne bajty dysku zawierającego VHDX dystrybucji.
+   Błąd pomiaru zatrzymuje nowy duży zapis. Zwykłe zatrzymanie bezczynnej
+   usługi zachowuje osobną ścieżkę awaryjną.
+
+   Profil przyjmuje 80 GiB na budowę obrazu, 56 GiB na rozwój, 32 GiB na QA,
+   24 GiB na pobranie obrazu bazowego oraz bufor 32 GiB. Pozostałe wartości
+   określa `podman_admission.PROFILES`. Są to szacunki przyrostu. Bez dowodu
+   atrybucji przyrost nie pomniejsza zobowiązania. Do uruchomienia służy
+   wyłącznie trwały przydział. Pomiar TestLaba odejmuje zobowiązania.
+   Po 15 sekundach oczekiwania klient wycofuje własny wniosek bez przydziału.
+   Awaria lub brak potwierdzenia po przydziale wymaga uzgodnienia z terminalem
+   i dzierżawą. Upływ czasu nie zwalnia przydziału. Ta ochrona obejmuje
+   współpracujących klientów w jednej domenie UID i urządzenia. Starsi klienci,
+   zewnętrzne procesy, zapisy działającego solvera i nadmiar ponad szacunek
+   pozostają poza gwarancją. Raport nie przyznaje uprawnień do usuwania.
 6. Zamykanie wymaga potwierdzenia bezczynności i zakończenia runtime. Plan
    przypina prywatne zasoby, właściciela, generację, wybrane kontenery i sieć.
    Wycofanie cache, zachowanie control oraz faktycznie odzyskane miejsce są

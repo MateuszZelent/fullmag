@@ -1,0 +1,97 @@
+"""Run against private fixtures, with no live engine dependency."""
+import dataclasses
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import docker_disk_budget as disk
+import podman_admission as admission
+
+GIB = 1024**3
+
+
+class AdmissionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.binding = Mock(engine="podman", store_sha256="b" * 64)
+        self.terminals = {}
+        self.free = 110
+        self.domain = disk.Domain(
+            "podman", "store", "device", disk.Policy(*[200 * GIB] * 4, 32 * GIB, GIB, 1, GIB),
+            lambda: disk.Capacity(self.free * GIB, 2000000, disk.PeakBytes(0),
+                                  "single-domain", True, True, terminals=self.terminals),
+            journal_root=self.root, journal_identity=admission.identity(self.root))
+        patcher = patch.object(admission, "coordinator", return_value=(self.domain, self.terminals))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def start(self, name="a", phase="development"):
+        op = dict(receipt=dict(phase=phase, attempt=name * 32, compose_project="project-" + name),
+                  helper_container_id=name * 64, daemon_pending=False)
+        admission.begin(self.binding, op, timeout=0)
+        return op
+
+    def test_sibling_store_shares_capacity_and_timeout_withdraws_only_waiter(self):
+        op = self.start()
+        self.binding.store_sha256 = "c" * 64
+        with self.assertRaisesRegex(disk.BudgetError, "insufficient-capacity"):
+            self.start("b")
+        self.assertEqual(disk.inspect_budget(self.domain)["waiting"], 0)
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
+        self.binding.store_sha256 = "b" * 64
+        op["receipt"]["state"] = "succeeded"
+        admission.finish(self.binding, op, op["receipt"].copy())
+        self.start("b")
+
+    def test_ambiguous_termination_and_stale_receipt_keep_commitment(self):
+        op = self.start()
+        op["receipt"]["state"] = "succeeded"
+        op["daemon_pending"] = True
+        with self.assertRaises(disk.BudgetError):
+            admission.finish(self.binding, op, op["receipt"])
+        op["daemon_pending"] = False
+        with self.assertRaises(disk.BudgetError):
+            admission.finish(self.binding, op, dict(op["receipt"], attempt="c" * 32))
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
+
+    def test_no_build_envelope_on_hit_or_stop(self):
+        for phase in ("toolchain", "image-dev", "image-backend", "stop-bootstrap"):
+            self.assertNotIn("disk_reservation", self.start(phase=phase)["receipt"])
+        self.assertFalse((self.root / "maintenance-v1").exists())
+
+    def test_replacement_and_low_space_at_checkpoint_block_dispatch(self):
+        op = self.start()
+        self.free = 33
+        with self.assertRaisesRegex(disk.BudgetError, "insufficient-capacity"):
+            admission.recheck(op)
+        self.free = 110
+        with self.assertRaises(disk.BudgetError):
+            disk.inspect_budget(dataclasses.replace(self.domain, journal_identity=(0, 0)))
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
+
+    def test_settlement_after_failure_requires_same_engine(self):
+        op = self.start()
+        op["receipt"]["state"] = "failed-confirmed"
+        self.binding.store_sha256 = "c" * 64
+        with self.assertRaises(disk.BudgetError):
+            admission.finish(self.binding, op, op["receipt"])
+        self.binding.store_sha256 = "b" * 64
+        admission.finish(self.binding, op, op["receipt"])
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 0)
+
+    def test_testlab_subtracts_the_previous_commitment_without_a_new_lease(self):
+        op = self.start()
+        report = admission.effective_capacity(self.binding, {"available_bytes": 120 * GIB})
+        self.assertEqual(report["available_bytes"], 110 * GIB - op["disk_grant"].peak.total_bytes)
+        self.assertEqual(report["reservations"]["active"], 1)
+
+    def test_miss_gets_an_image_envelope_only_at_dispatch(self):
+        self.free = 120
+        op = self.start(phase="toolchain")
+        admission.begin(self.binding, op, image_miss=True)
+        admission.recheck(op)
+        self.assertEqual(op["receipt"]["disk_reservation"]["revision"], 2)
+        self.assertEqual(disk.inspect_budget(self.domain)["outstanding_bytes"], 80 * GIB)

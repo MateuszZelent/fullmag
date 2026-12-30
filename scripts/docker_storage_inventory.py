@@ -466,7 +466,8 @@ def engine_capacity(binding):
     from docker_build_control import MIN_IDLE_STOP_INODES
     from docker_engine_inventory import podman_graph_capacity
     if binding.engine == "podman":
-        graph = podman_graph_capacity(binding)
+        from podman_admission import effective_capacity
+        graph = effective_capacity(binding, podman_graph_capacity(binding))
     elif binding.engine == "docker":
         # Docker Desktop's VM cannot be inferred from host statvfs. The
         # managed launcher still checks the mounted filesystem before build.

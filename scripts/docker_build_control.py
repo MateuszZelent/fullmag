@@ -1064,6 +1064,19 @@ class BuildControl:
                 f"until test -f '{path}/terminal.json'; do sleep 1; done; "
                 "rm /control/active; sync /control")
 
+    def _reserve(self, operation, *, image_miss=False):
+        binding = current_engine()
+        if binding is None or binding.engine != "podman":
+            return
+        import podman_admission as admission
+        try:
+            admission.begin(binding, operation, image_miss=image_miss)
+            if "disk_grant" in operation:
+                admission.recheck(operation)
+                self.write(operation["root"] + "/receipt.json", operation["receipt"])
+        except (RuntimeError, ValueError, OSError) as error:
+            raise BuildControlError(f"Podman disk admission refused. {error}") from error
+
     def require_build_space(self, *, operation=None):
         """Take a fresh full-reserve measurement immediately before BuildKit."""
         space = dict(self.space())
@@ -1071,6 +1084,8 @@ class BuildControl:
             operation["receipt"]["filesystem_before_build"] = space
         _check_podman_graph_space("image build admission refused", measurement=space)
         _assert_free_space(space, MIN_FREE_BUILD_BYTES, "admission refused")
+        if operation is not None:
+            self._reserve(operation, image_miss=True)
         return space
 
     @contextmanager
@@ -1146,7 +1161,10 @@ class BuildControl:
             self._active_operation = operation
             if idle_stop:
                 receipt["idle_stop_headroom"] = _idle_stop_headroom(self)
-            self.write(root + "/receipt.json", receipt)
+            if not idle_stop:
+                self._reserve(operation)
+            if "disk_grant" not in operation:
+                self.write(root + "/receipt.json", receipt)
             yield operation
         except BaseException as error:
             receipt.update(error=str(error), finished_at=time.time())
@@ -1182,6 +1200,16 @@ class BuildControl:
                     if logger.wait(timeout=30) != 0:
                         raise BuildControlError("Control lease finalization failed")
                     operation["writer_receipt"] = evidence
+                    if "disk_grant" in operation:
+                        import podman_admission as admission
+                        try:
+                            # wait() has confirmed the helper observed terminal.json
+                            # and released the lease. Never exec into it again.
+                            if hashlib.sha256(canonical(receipt) + b"\n").hexdigest() != evidence.sha256:
+                                raise BuildControlError("Changed terminal writer evidence")
+                            admission.finish(current_engine(), operation, receipt)
+                        except (RuntimeError, ValueError, OSError) as error:
+                            raise ControlOutcomeUnknown("Podman reservation settlement not confirmed") from error
                 summary = {key: receipt[key] for key in ("phase", "state", "attempt", "compose_project",
                            "control_volume", "image_id", "cache_hit", "backend_package_cache_hit", "config_sha256", "url", "error") if key in receipt}
                 mirror_console(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
@@ -1274,7 +1302,12 @@ def build_volume_toolchain(repo):
             # The rootless graph is visible before a helper pull on Podman.
             # A separate Docker Desktop VM is not measured by this path.
             graph_before_pull = _check_podman_graph_space("cold helper pull admission refused")
-        compose_capture(probe_spec, "pull", "build-control", timeout=1800)
+        binding = current_engine()
+        if binding and binding.engine == "podman":
+            import podman_admission
+            podman_admission.pull(binding, identity["project_name"], helper, probe_spec)
+        else:
+            compose_capture(probe_spec, "pull", "build-control", timeout=1800)
     # Namespace authentication itself runs a --pull never helper. Resolve it
     # only after the pinned image exists, including when an existing group's
     # control volume survived an operator's image cleanup.
