@@ -766,21 +766,25 @@ async function runMagneticTexturesBrowserQa(page, session) {
     const choose = async (choice, keyboard) => {
       const label = await trackLabel(choice);
       const checkbox = choice.getByRole("checkbox");
+      await checkbox.uncheck({timeout});
       if (keyboard) { await checkbox.focus(); await page.keyboard.press("Space"); }
       else await choice.click({timeout});
       await page.waitForFunction(id => {
         const row = document.querySelector('section[aria-label="Focused track frame samples"] tbody tr th[scope="row"]');
         return row?.textContent?.trim() === id;
       }, label, {timeout});
-      const observed = await focusedTrack();
-      // Restore the selection state while retaining focus on the observed track.
-      if (keyboard) { await checkbox.focus(); await page.keyboard.press("Space"); }
-      else await choice.click({timeout});
-      return observed;
+      if (!await checkbox.isChecked()) throw new Error("Track input did not stay selected.");
+      return focusedTrack();
     };
     if (await choices.count() >= 2 && await choices.nth(1).isVisible()) {
+      // Removing a focused track hands focus to another selection. Keep a
+      // second track checked while exercising each unchecked -> checked edge.
+      const inputs = [0,1].map(i => choices.nth(i).getByRole("checkbox"));
+      const checked = await Promise.all(inputs.map(input => input.isChecked()));
+      await inputs[1].check({timeout});
       const first = await choose(choices.nth(0), true);
       const second = await choose(choices.nth(1), false);
+      for (const [i,input] of inputs.entries()) if (!checked[i]) await input.uncheck({timeout});
       if (!first || !second || first === second) throw new Error("Keyboard and pointer did not select distinct measured tracks.");
       interactions.track_selection = {state:"passed",keyboard_track:first,pointer_track:second};
     } else {

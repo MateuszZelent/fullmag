@@ -3735,6 +3735,48 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
         with self.assertRaises(self.qa.BuildControlError):
             self.qa._parse_result(encoded(invalid_session), payload["public_url"], payload["probe_url"])
 
+    def test_track_focus_requires_positive_selection(self):
+        # Exercise the actual Playwright flow with both fresh and restored selections.
+        source = (ROOT / "apps/control-room/scripts/docker-dev-browser-qa.mjs").read_text()
+        flow = source[source.index("    const choose = async (choice, keyboard)"):
+                      source.index('    const slider = page.getByLabel("Inspect trajectory frame index"')]
+        self.assertIn("interactions.track_selection", flow)
+        script = r"""
+import assert from "node:assert/strict";
+for (const initial of [[true,true],[true,false],[false,true]]) {
+  const selected = [...initial], hits = [], interactions = {}, timeout = 100;
+  let focus = initial.indexOf(true), keyTarget;
+  const toggle = (idx, method) => {
+    if (!selected[idx]) {
+      selected[idx] = true; focus = idx;
+      if (method) hits.push([idx,method]);
+    } else if (selected[1-idx]) {
+      selected[idx] = false; focus = 1-idx;
+    }
+  };
+  const page = {
+    keyboard:{press:key => {assert.equal(key,"Space");toggle(keyTarget,"keyboard");}},
+    waitForFunction:(_,id) => assert.equal(String(focus),id),
+  };
+  const choices = {count:()=>2,nth:i=>({
+    i, isVisible:()=>true, click:()=>toggle(i,"pointer"),
+    getByRole:()=>({
+      focus:()=>{keyTarget=i;}, isChecked:()=>selected[i],
+      check:()=>{if (!selected[i]) toggle(i);},
+      uncheck:()=>{if (selected[i]) toggle(i);assert.equal(selected[i],false);},
+    }),
+  })};
+  const trackLabel = ch=>String(ch.i), focusedTrack = ()=>String(focus);
+  // INSERT_FLOW
+  assert.deepEqual(hits,[[0,"keyboard"],[1,"pointer"]]);
+  assert.deepEqual(selected,initial);
+  assert.equal(interactions.track_selection.state,"passed");
+}
+"""
+        result = subprocess.run([shutil.which("node"), "--input-type=module", "-e",
+                                 script.replace("// INSERT_FLOW", flow)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_magnetic_browser_result_keeps_measured_diagnostics(self):
         source = (ROOT / "apps/control-room/scripts/docker-dev-browser-qa.mjs").read_text(encoding="utf-8")
         flow = source.split("async function runMagneticTexturesBrowserQa", 1)[1].split("const activeFemRunIdentity", 1)[0]
