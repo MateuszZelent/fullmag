@@ -1,0 +1,166 @@
+"""Finite rootless Podman observations. No pruning, service starts or host logs."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import time
+import uuid
+
+import docker_disk_budget as disk
+from docker_engine_inventory import engine_scope, podman_graph_capacity
+from docker_storage_inventory import scan_storage
+from podman_admission import coordinator, identity, metadata_volume
+
+DAYS = 14
+DAY = 86400
+MAX_BYTES = 256 * 1024
+SCHEMA = "fullmag.podman-storage-watch.v1"
+
+
+def slot(start, now):
+    if now < start:
+        raise ValueError("clock predates watch")
+    return min(DAYS, (now - start) // DAY)
+
+
+def summary(samples):
+    missing = sorted(set(range(DAYS + 1)) - samples.keys())
+    uncertain = sorted(k for k, v in samples.items() if v["quality"] != "stable")
+    return dict(observed_days=sorted(samples), missing_days=missing, uncertain_days=uncertain,
+                complete=not missing and not uncertain, authorizes_deletion=False)
+
+
+def path_for(root, day):
+    return root / f"day-{day:02d}.json"
+
+
+def publish(root, day, value):
+    data = json.dumps(value, sort_keys=True, allow_nan=False).encode() + b"\n"
+    if len(data) > MAX_BYTES:
+        raise ValueError("observation too large")
+    temporary = root / (".pending-" + uuid.uuid4().hex)
+    with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as fd:
+        fd.write(data)
+        fd.flush()
+        os.fsync(fd.fileno())
+    os.link(temporary, path_for(root, day), follow_symlinks=False)
+    temporary.unlink()
+    disk._sync(root)
+
+
+def read(root, day):
+    with os.fdopen(os.open(path_for(root, day), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as fd:
+        info = os.fstat(fd.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_BYTES:
+            raise ValueError("untrusted observation")
+        return json.loads(fd.read(MAX_BYTES + 1))
+
+
+def package(row):
+    measurement = row["measurement"] or {}
+    return dict(id=hashlib.sha256(row["name"].encode()).hexdigest()[:24],
+                classification=row["classification"], quality=measurement.get("quality", "unknown"),
+                unresolved=len(row.get("unresolved_groups", ())) if measurement else None,
+                groups=len(measurement.get("groups", {})) if measurement else None,
+                **{k: measurement.get(k) for k in ("allocated_unique_bytes", "logical_bytes",
+                                                   "directory_bytes", "unknown_bytes", "pinned_bytes")})
+
+
+def sample(binding):
+    graph = podman_graph_capacity(binding)
+    report = scan_storage(binding, "packages", "deep")
+    packages = [package(row) for row in report["volumes"]]
+    state = "stable" if (packages and not report["volume_list_changed"]
+                          and all(row["quality"] == "stable" and row["unresolved"] == 0
+                                  for row in packages)) else "partial"
+    ledger = parent = None
+    try:
+        domain, _ = coordinator(binding, create=False)
+        if domain is not None:
+            parent = domain.observe().parent_free_bytes
+            if (domain.journal_root / "maintenance-v1").is_dir():
+                ledger = disk.inspect_budget(domain)
+    except (OSError, ValueError, RuntimeError):
+        state = "partial"
+    binding.recheck()
+    return dict(quality=state, packages=packages, reservations=ledger,
+                graph_available_bytes=graph["available_bytes"], parent_available_bytes=parent,
+                graph_available_inodes=graph["available_inodes"],
+                graph_after_bytes=report["disk_budget"]["podman_graph_root"].get("available_bytes"),
+                volume_list_changed=report["volume_list_changed"])
+
+
+def timestamp(value):
+    return dt.datetime.fromtimestamp(value, dt.timezone.utc).isoformat()
+
+
+def run(binding, args):
+    if (binding.engine != "podman" or binding.store_sha256 != args.store or
+            not re.fullmatch("[a-z0-9-]{1,48}", args.run)):
+        raise ValueError("wrong Podman store or invalid observation name")
+    volume = metadata_volume(binding, "disk-watch", create=args.action == "start")
+    if volume is None or volume[1] != args.store:
+        raise ValueError("watch must use the pinned primary Podman store")
+    base = volume[0]
+    root = base / args.run
+    if args.action == "start":
+        root.mkdir(mode=0o700, exist_ok=True)
+        disk._sync(base)
+    if root.resolve(strict=True) != root or root.stat().st_dev != base.stat().st_dev:
+        raise ValueError("unsafe observation root")
+    fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pinned = os.fstat(fd)
+        if pinned.st_uid != os.getuid() or pinned.st_mode & 0o077:
+            raise ValueError("unsafe observation permissions")
+        samples = {}
+        for day in range(DAYS + 1):
+            try:
+                item = read(root, day)
+            except FileNotFoundError:
+                continue
+            if (item["day"], item["store"], item["schema"]) != (day, args.store, SCHEMA):
+                raise ValueError("observation identity changed")
+            samples[day] = item
+        now = int(time.time())
+        if not samples and args.action != "start":
+            raise ValueError("start the baseline first")
+        start = samples[0]["epoch"] if samples else now
+        day = slot(start, now)
+        if any(slot(start, record["epoch"]) != k for k, record in samples.items()):
+            raise ValueError("observation timestamps disagree")
+        if args.action == "start" and samples and day:
+            raise ValueError("watch already running")
+        if args.action != "status" and day not in samples:
+            item = dict(schema=SCHEMA, day=day, epoch=now, observed_utc=timestamp(now), store=args.store,
+                        late_seconds=now - start - day * DAY, **sample(binding))
+            if identity(root) != (pinned.st_dev, pinned.st_ino) or root.resolve(strict=True) != root:
+                raise ValueError("observation root changed")
+            publish(root, day, item)
+            samples[day] = item
+        return dict(**summary(samples), start_epoch=start, start_utc=timestamp(start),
+                    due_utc=timestamp(start + DAYS * DAY), days=samples)
+    finally:
+        os.close(fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("start", "sample", "status"))
+    parser.add_argument("--store", required=True)
+    parser.add_argument("--main-checkout")
+    parser.add_argument("--run", required=True)
+    args = parser.parse_args()
+    with engine_scope(args.main_checkout) as binding:
+        print(json.dumps(run(binding, args), sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
