@@ -70,7 +70,7 @@ Dividing the induction threshold in tesla by $\mu_0$ gives the equivalent field 
 ## 4. Assumptions and limits of validity
 
 - **Local vs. global minimum**: All four relaxation algorithms converge to a local minimum (or stationary point) of $E[\mathbf{m}]$ within the basin of attraction of the initial state $\mathbf{m}_0$.
-- **Three-consecutive-sample confirmation**: To prevent premature termination during transient zero crossings, `RelaxationTorqueConfirmation::observe` requires at least three consecutive accepted states satisfying $\tau_{\max} \le \varepsilon_{\tau}$ (and $\Delta E \le \varepsilon_E$ when `energy_tolerance_j` is active).
+- **Three-consecutive-sample confirmation**: To prevent premature termination during transient zero crossings, `RelaxationTorqueConfirmation::observe` requires at least three consecutive accepted states satisfying $\tau_{\max} \le \varepsilon_{\tau}$. When `energy_tolerance_j` is active, an energy range within that tolerance over the last 50 accepted states completes the stage independently of torque; see {doc}`/numerical-methods/relaxation/stopping-criteria`.
 - **Direct-minimizer exclusivity with `LLG` dynamics**: Direct energy minimizers (`projected_gradient_bb`, `nonlinear_cg`, `tangent_plane_implicit`) manage their own line-search step sizes and reject an explicit `LLG` dynamics payload.
 
 (python-api-studies-relaxation-python-api)=
