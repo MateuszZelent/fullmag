@@ -11,17 +11,34 @@
         "integrator": "rk45",
         "timestep_policy": "adaptive"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json",
+      "artifact_sha256": "0320410a4283b7b56186629002215d9631b11434f0ea330f418bbe725189b0ff",
+      "runtime_source_inputs_sha256": "805dcd128b19cb38e9cc6d0f2ff72a9e5ae47e051445a77a80384263f52f675e",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "embedded_error_and_controller_failure_matrix",
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "batch_rollback_and_work_to_accuracy_where_applicable",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-30T20:32:28.889782+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -33,17 +50,34 @@
         "integrator": "rk45",
         "timestep_policy": "adaptive"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json",
+      "artifact_sha256": "0320410a4283b7b56186629002215d9631b11434f0ea330f418bbe725189b0ff",
+      "runtime_source_inputs_sha256": "805dcd128b19cb38e9cc6d0f2ff72a9e5ae47e051445a77a80384263f52f675e",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "embedded_error_and_controller_failure_matrix",
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "batch_rollback_and_work_to_accuracy_where_applicable",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-30T20:32:28.889782+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -55,17 +89,32 @@
         "integrator": "rk45",
         "timestep_policy": "fixed"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json",
+      "artifact_sha256": "0320410a4283b7b56186629002215d9631b11434f0ea330f418bbe725189b0ff",
+      "runtime_source_inputs_sha256": "805dcd128b19cb38e9cc6d0f2ff72a9e5ae47e051445a77a80384263f52f675e",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-30T20:32:28.889782+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -77,17 +126,32 @@
         "integrator": "rk45",
         "timestep_policy": "fixed"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json",
+      "artifact_sha256": "0320410a4283b7b56186629002215d9631b11434f0ea330f418bbe725189b0ff",
+      "runtime_source_inputs_sha256": "805dcd128b19cb38e9cc6d0f2ff72a9e5ae47e051445a77a80384263f52f675e",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-30T20:32:28.889782+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -99,17 +163,32 @@
         "integrator": "rk45",
         "timestep_policy": "fixed"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json",
+      "artifact_sha256": "0320410a4283b7b56186629002215d9631b11434f0ea330f418bbe725189b0ff",
+      "runtime_source_inputs_sha256": "805dcd128b19cb38e9cc6d0f2ff72a9e5ae47e051445a77a80384263f52f675e",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-30T20:32:28.889782+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -121,17 +200,32 @@
         "integrator": "rk45",
         "timestep_policy": "fixed"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json",
+      "artifact_sha256": "0320410a4283b7b56186629002215d9631b11434f0ea330f418bbe725189b0ff",
+      "runtime_source_inputs_sha256": "805dcd128b19cb38e9cc6d0f2ff72a9e5ae47e051445a77a80384263f52f675e",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-30T20:32:28.889782+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -143,17 +237,32 @@
         "integrator": "rk45",
         "timestep_policy": "fixed"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json",
+      "artifact_sha256": "0320410a4283b7b56186629002215d9631b11434f0ea330f418bbe725189b0ff",
+      "runtime_source_inputs_sha256": "805dcd128b19cb38e9cc6d0f2ff72a9e5ae47e051445a77a80384263f52f675e",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-30T20:32:28.889782+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -165,17 +274,34 @@
         "integrator": "rk45",
         "timestep_policy": "adaptive"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json",
+      "artifact_sha256": "0320410a4283b7b56186629002215d9631b11434f0ea330f418bbe725189b0ff",
+      "runtime_source_inputs_sha256": "805dcd128b19cb38e9cc6d0f2ff72a9e5ae47e051445a77a80384263f52f675e",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "embedded_error_and_controller_failure_matrix",
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "batch_rollback_and_work_to_accuracy_where_applicable",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-30T20:32:28.889782+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -187,17 +313,34 @@
         "integrator": "rk45",
         "timestep_policy": "adaptive"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json",
+      "artifact_sha256": "0320410a4283b7b56186629002215d9631b11434f0ea330f418bbe725189b0ff",
+      "runtime_source_inputs_sha256": "805dcd128b19cb38e9cc6d0f2ff72a9e5ae47e051445a77a80384263f52f675e",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "embedded_error_and_controller_failure_matrix",
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "batch_rollback_and_work_to_accuracy_where_applicable",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-30T20:32:28.889782+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     },
     {
       "key": {
@@ -209,17 +352,34 @@
         "integrator": "rk45",
         "timestep_policy": "adaptive"
       },
-      "validation_state": "unvalidated",
-      "artifact_path": null,
-      "artifact_sha256": null,
-      "runtime_source_inputs_sha256": null,
-      "runtime_dirty": null,
+      "validation_state": "algebra_validated",
+      "artifact_path": "benchmarks/fem-llg/qualification-evidence/llg-rk45-2026-12-30.json",
+      "artifact_sha256": "0320410a4283b7b56186629002215d9631b11434f0ea330f418bbe725189b0ff",
+      "runtime_source_inputs_sha256": "805dcd128b19cb38e9cc6d0f2ff72a9e5ae47e051445a77a80384263f52f675e",
+      "runtime_dirty": false,
       "runtime_dirty_patch_sha256": null,
-      "validated_scope": null,
-      "validated_at": null,
-      "validator_schema": null,
-      "completed_gates": [],
-      "reason": "The archived RK45 measurements cover earlier source inputs. A clean managed run is required for this source revision."
+      "validated_scope": {
+        "algebra_scope": "rk45_macrospin_tableau_and_observed_order.v1",
+        "fixtures": [
+          "macrospin_constant_field",
+          "rk45_step_policy",
+          "zeeman_energy_dissipation"
+        ],
+        "remaining_gates": [
+          "embedded_error_and_controller_failure_matrix",
+          "exchange_eigenmode_convergence",
+          "nonuniform_field_and_energy_parity",
+          "interaction_tuple_qualification",
+          "batch_rollback_and_work_to_accuracy_where_applicable",
+          "production_release"
+        ]
+      },
+      "validated_at": "2026-12-30T20:32:28.889782+00:00",
+      "validator_schema": "fullmag.llg_timestep_qualification.validator.v1",
+      "completed_gates": [
+        "algebra"
+      ],
+      "reason": "Exact DP tableau and managed macrospin observations only. Full physics remains unqualified."
     }
   ]
 }
