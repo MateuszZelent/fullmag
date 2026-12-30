@@ -573,6 +573,10 @@ describe("study runtime command contributions", () => {
     ["run", true, 500],
     ["relax", true, 500],
     ["relax", false, 503],
+    ["solve", true, 408],
+    ["solve", false, 408],
+    ["run", false, 408],
+    ["relax", true, 408],
   ] as const)("reconciles a lost %s submission response without sending the command again (record found: %s, HTTP status: %s)", async (kind, published, status) => {
     const registry = registryWithStudyRuntimeCommands();
     const sessionScopeKey = "session=A&epoch=A%401&request_scope_epoch=api%3A1";
@@ -591,6 +595,9 @@ describe("study runtime command contributions", () => {
           kind: request.kind,
         };
       }
+      if (status === 408) {
+        throw new ControlRoomApiError("Fullmag API request timed out", 408, "request-a", "REQUEST_TIMEOUT");
+      }
       throw status === 0
         ? new ControlRoomApiError("Connection lost", 0, null, "API_UNAVAILABLE")
         : new ControlRoomApiError("Response publication failed", status, "request-a", "INTERNAL_ERROR");
@@ -598,19 +605,20 @@ describe("study runtime command contributions", () => {
     const list = vi.fn(async () => ({ commands: entry ? [entry] : [] }));
     const detail = vi.fn(async () => entry);
 
-    const result = await registry.execute("study.execute-stage", {
+    const wholeStudy = kind === "solve";
+    const result = await registry.execute(wholeStudy ? "study.run" : "study.execute-stage", {
       api: { commands: { submit, list, detail } } as never,
       bus,
-      input: { stageId: "chosen-stage" },
+      input: wholeStudy ? undefined : { stageId: "chosen-stage" },
       resourceData: {
         ...runtimeResourceData({ sceneRevision: 9, meshRevision: 4 }),
         [MODEL_SCENE_PATH]: {
           scene_revision: 9,
-          study: { stages: [{ kind, stage_id: "chosen-stage" }] },
+          study: { stages: [{ kind: wholeStudy ? "relax" : kind, stage_id: "chosen-stage" }] },
         },
       },
       sessionScopeKey,
-      source: "explorer",
+      source: wholeStudy ? "ribbon" : "explorer",
     });
 
     expect(submit).toHaveBeenCalledTimes(1);
@@ -633,6 +641,7 @@ describe("study runtime command contributions", () => {
 
   it.each([
     [409, "command_current_run_changed"],
+    [408, "command_precondition_expired"],
     [503, "accepted_preparation_pending"],
     [503, "accepted_execution_store_unavailable"],
     [503, "accepted_held_supersession_pending"],

@@ -148,6 +148,12 @@ At a material boundary, inspect the coverage as well as the cell count.
 only one side. Check the material assignments, then refine the missing
 side or widen the zone. Rebuild before comparing local sizes.
 
+When the browser times out waiting for **Compute**, the job may already
+be in preparation. Keep the same session open and check **Operations**
+and **Telemetry**. Fullmag checks the original submission in the session
+command history. A pending confirmation does not trigger a second
+submission. Wait for the status of the first command before retrying.
+
 If **Compute** stops at preparation or worker startup, open the stage
 failure and expand **Technical details**. A busy resource ledger can
 prevent the solver from starting. The reported count measures busy

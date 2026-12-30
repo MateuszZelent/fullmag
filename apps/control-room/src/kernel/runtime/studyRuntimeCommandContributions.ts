@@ -1887,6 +1887,8 @@ function isAmbiguousRuntimeCommandSubmitError(error: unknown, kind: string): boo
   if (error instanceof Error && error.name === "AbortError") return isStudyCompute(kind);
   if (!(error instanceof ControlRoomApiError)) return false;
   if (error.code === "API_UNAVAILABLE" || error.status === 0) return true;
+  // The browser's timer can expire while the server is preparing a durable Compute.
+  if (error.status === 408 && error.code === "REQUEST_TIMEOUT") return isStudyCompute(kind);
   // Compute can be durable even when the API fails to publish its response.
   // Preserve explicit pre-admission errors so the user can resolve them.
   return isStudyCompute(kind) && error.status >= 500 && error.status < 600 &&
