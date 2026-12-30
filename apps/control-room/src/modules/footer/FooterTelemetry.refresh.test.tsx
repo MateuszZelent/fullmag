@@ -21,6 +21,9 @@ import { type FooterTelemetryStatus } from "./FooterTelemetry.model";
 
 const hooks = vi.hoisted(() => ({
   copied: [] as string[],
+  commands: [] as { kind: string; status: string }[],
+  commandsRevision: 3,
+  refreshing: false,
   scene: null as { data: unknown; status: string } | null,
   scalarColumns: [] as string[][],
   scalarLatest: null as ScalarWindowResource | null,
@@ -43,6 +46,10 @@ vi.mock("@/kernel/selection/useSelection", () => ({
   useSelectionSelector: () => null,
 }));
 
+vi.mock("@/kernel/resources/useSessionStatus", () => ({
+  useSessionStatusSelector: () => hooks.commandsRevision,
+}));
+
 vi.mock("@/kernel/resources/studyRuntimeResources", () => {
   const emptyResource = () => ({
     data: null,
@@ -53,6 +60,11 @@ vi.mock("@/kernel/resources/studyRuntimeResources", () => {
   });
 
   return {
+    useCommandQueueResource: ({ enabled }: { enabled: boolean }) => ({
+      ...emptyResource(),
+      data: enabled ? { revision: 3, commands: hooks.commands } : null,
+      status: !enabled ? "idle" : hooks.refreshing ? "stale" : "ready",
+    }),
     useCurrentRunResource: () => emptyResource(),
     useFrequencyDomainResponseProgressResource: () => emptyResource(),
     useFrequencyDomainResponseSweepResource: () => emptyResource(),
@@ -119,6 +131,76 @@ function cardLabels(container: TestElement): string[] {
 }
 
 describe("FooterTelemetry scene refresh stability", () => {
+  it("shows a pending Compute during submission, then the solver, without asking twice", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const bus = new EventBus<KernelEventMap>();
+    const current = telemetryStatus();
+    hooks.scene = { data: null, status: "idle" };
+    const pendingExecution = {
+      session_id: "session-1",
+      session_epoch: "session-1@1",
+      request_scope_epoch: "scope-1",
+      run_id: "run-1",
+      runtime_state: "running",
+      active_stage_index: null,
+      completed_stage_indexes: [],
+      total_stages: 1,
+      stage_statuses: ["pending"],
+      stages: [{ index: 0, stage_id: "stage-1", status: "pending" }],
+      revision: 36,
+    } as StageExecutionResource;
+    const render = async (state: string, execution: StageExecutionResource | null = null) => {
+      await act(async () => root.render(
+        <FooterTelemetry
+          bus={bus}
+          status={{ ...current, solver: { ...current.solver, state } }}
+          stageExecution={{ data: execution, status: execution ? "ready" : "idle" }}
+          view="overview"
+        />,
+      ));
+      return container.querySelector(".fm-footer-telemetry__status-title")?.textContent;
+    };
+    try {
+      expect(await render("waiting_for_compute")).toBe("Model ready — waiting for Compute");
+      hooks.commands = [{ kind: "solve", status: "accepted" }];
+      expect(await render("waiting_for_compute")).toBe("Compute accepted");
+      expect(await render("waiting_for_compute", pendingExecution)).toBe("Compute accepted");
+      expect(container.querySelector(".fm-footer-telemetry__status-online")?.textContent)
+        .toBe("Session / Preparing");
+      expect(await render("running")).toBe("Running");
+      expect(await render("failed")).toBe("Failed");
+      hooks.commands = [{ kind: "relax", status: "queued" }];
+      expect(await render("waiting_for_compute")).toBe("Preparing model");
+      hooks.commands = [{ kind: "run", status: "dispatched" }];
+      expect(await render("waiting_for_compute")).toBe("Compute accepted");
+      hooks.solverStatus = {
+        runtime_state: "waiting_for_compute",
+        run_id: "run-1",
+        revision: 4,
+      } as SolverStatusResource;
+      expect(await render("waiting_for_compute")).toBe("Compute accepted");
+      hooks.refreshing = true;
+      expect(await render("waiting_for_compute")).toBe("Compute accepted");
+      hooks.commandsRevision = 4;
+      expect(await render("waiting_for_compute")).toBe("Checking Compute status");
+      hooks.commandsRevision = 3;
+      hooks.refreshing = false;
+      hooks.solverStatus = null;
+      hooks.commands = [{ kind: "solve", status: "completed" }, { kind: "remesh", status: "accepted" }];
+      expect(await render("waiting_for_compute")).toBe("Model ready — waiting for Compute");
+    } finally {
+      await act(async () => root.unmount());
+      hooks.commands = [];
+      hooks.commandsRevision = 3;
+      hooks.refreshing = false;
+      hooks.solverStatus = null;
+      dom.restore();
+    }
+  });
+
   it("keeps the exact run active and its physical clock through a stage handoff", async () => {
     const dom = installSimulationPreparationTestDom();
     const container = dom.document.createElement("div");

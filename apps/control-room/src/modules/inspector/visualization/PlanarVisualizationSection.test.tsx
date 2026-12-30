@@ -79,6 +79,8 @@ const mocks = vi.hoisted(() => ({
   section: null as unknown,
   scene: null as SceneResource | null,
   metaUnavailable: false,
+  noMesh: false,
+  metaOptions: vi.fn(),
   fieldCatalogAvailable: true,
   optimisticPlanar: null as unknown,
   queuePatch: vi.fn(),
@@ -182,7 +184,10 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
 
 vi.mock("@/kernel/resources/planarFieldResources", () => ({
   planarFieldQueryFromMeta: () => ({ ok: true, query: { sample_token: "planar-sample-v2:sample" } }),
-  usePlanarFieldMetaResource: () => mocks.metaUnavailable
+  usePlanarFieldMetaResource: (_quantity: unknown, _source: unknown, _query: unknown, options: { enabled: boolean }) => {
+    mocks.metaOptions(options);
+    if (!options.enabled) return { data: null, error: null, status: "idle" };
+    return mocks.metaUnavailable
     ? {
         data: null,
         error: new Error("quantity_not_materialized: This quantity has no published data yet."),
@@ -210,7 +215,8 @@ vi.mock("@/kernel/resources/planarFieldResources", () => ({
         },
         error: null,
         status: "ready",
-      },
+      };
+  },
   usePlanarMaskResource: () => mocks.metaUnavailable
     ? { data: null, error: null, status: "idle" }
     : { data: new ArrayBuffer(1), error: null, status: "ready" },
@@ -283,7 +289,8 @@ vi.mock("@/kernel/resources/useSessionStatus", () => ({
   useSessionStatusSelector: (selector: (status: unknown) => unknown) =>
     selector({
       data: {
-        domain: { discretization: mocks.discretization },
+        domain: { discretization: mocks.discretization, cell_count: mocks.noMesh ? 0 : 1 },
+        resources: { mesh_revision: mocks.noMesh ? 0 : 1 },
         capabilities: mocks.meshQualityEnabled
           ? {
               explicit_topology: true,
@@ -400,9 +407,21 @@ describe("PlanarVisualizationSection", () => {
     mocks.section = null;
     mocks.scene = null;
     mocks.metaUnavailable = false;
+    mocks.noMesh = false;
+    mocks.metaOptions.mockClear();
     mocks.fieldCatalogAvailable = true;
     for (const fn of [mocks.queuePatch, mocks.queuePlanarFieldOverlayPatch, mocks.queuePlanarTargetOverride,
       mocks.queuePlanarCropPatch, mocks.flushNow, mocks.execute]) fn.mockClear();
+  });
+
+  it("leaves planar sampling idle for the empty scene even with the 2D Inspector open", () => {
+    mocks.noMesh = true;
+    mocks.scene = { objects: [] };
+    const html = renderToStaticMarkup(<PlanarVisualizationSection selection={sceneSelection} />);
+    expect(mocks.metaOptions).toHaveBeenLastCalledWith({ enabled: false });
+    expect(html).toContain('data-tone="neutral">No objects');
+    expect(html).toContain('data-tone="neutral">No mesh');
+    expect(html).not.toContain("Loading frame");
   });
 
   it("shows one status line instead of four overview tiles", () => {

@@ -84,6 +84,13 @@ See {doc}`../visualization/charts-and-playback` for the analysis tools.
 - **Recent work** lists projects, scripts and saved results.
 - **Other instances on this computer** lists other local FullMag services.
 
+Use the expand button on an active simulation to inspect its 3D preview.
+Home shows a captured viewport image when one is available for that
+geometry. Otherwise, for a built FEM mesh, Home frames the material
+surfaces and includes curved edge points. The exterior of the surrounding
+air stays out of that view. Open the workspace and use **Mesh View** to
+inspect individual elements or check the air mesh.
+
 ```{image} /_static/images/ui/start-screen-recent-sessions.png
 :alt: Start Screen active simulations, recent projects and scripts, and sibling Control Room instances on the host
 :align: center
@@ -118,6 +125,7 @@ Check **Active simulations** to find the connected session. Follow
 | Problem/template/import launch tiles | `apps/control-room/src/modules/start/home/LaunchTiles.tsx` | `LaunchTiles` |
 | Checkpoint recovery card | `apps/control-room/src/modules/start/home/ContinueCard.tsx` | `ContinueCard` |
 | Open sessions in current instance | `apps/control-room/src/modules/start/home/ActiveSessions.tsx` | `ActiveSessions` |
+| FEM preview before a viewport capture | `crates/fullmag-api/src/router_v2/handlers/sessions/thumbnail_render/fem.rs` | `render` |
 | Sibling instance discovery list | `apps/control-room/src/modules/start/home/OtherInstances.tsx` | `OtherInstances` |
 | Template script preview & project creation | `apps/control-room/src/modules/start/inspector/TemplateDetails.tsx` | `TemplateDetails` |
 | Tab routing & `?port=` resolution | `apps/control-room/src/kernel/layout/tabRoutes.ts` | `parseTabRoute`, `formatTabRoute` |

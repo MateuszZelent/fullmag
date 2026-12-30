@@ -2204,7 +2204,7 @@ def _native_contracts(values):
                                     "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                     "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
                                     "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                                    "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"}
+                                    "fem-cudss-poisson-budget", "fdm-distributed-demag-fft", "cpu-mpi"}
                    for value in values)
             or len(values) > 1
             or len(set(values)) != len(values)):
@@ -2456,6 +2456,8 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
         )
     from docker_dev import _resolve_gpu_access, _verify_docker_gpu_access
     policy = getattr(args, "gpu_access", None) or "auto"
+    if native_contracts == ("cpu-mpi",) and policy != "disabled":
+        raise BuildControlError("CPU MPI qualification requires --gpu-access disabled")
     if retained_device_access is not None and (
             policy not in ("auto", "required", "disabled")
             or (policy == "required" and retained_device_access != "gpu")

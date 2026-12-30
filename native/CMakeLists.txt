@@ -58,3 +58,28 @@ add_subdirectory("${FULLMAG_BACKENDS_ROOT}/fem" "${CMAKE_BINARY_DIR}/backends/fe
 if(EXISTS "${FULLMAG_BACKENDS_ROOT}/postprocess/CMakeLists.txt")
     add_subdirectory("${FULLMAG_BACKENDS_ROOT}/postprocess" "${CMAKE_BINARY_DIR}/backends/postprocess")
 endif()
+
+if(TARGET fdm_mpi_exchange_contract)
+    find_package(MPI REQUIRED COMPONENTS CXX)
+    find_package(Threads REQUIRED)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/mpi/worker.cmake")
+    target_link_libraries(fdm_mpi_exchange_contract PRIVATE fullmag_cpu_mpi_worker)
+endif()
+
+# The normal DEV package includes GPU MFEM. Keep its imports, flags and
+# libraries out of the CPU test executables even when GPU access is disabled.
+if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_SOURCE_SNAPSHOT_SHA256 AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/run_cpu_mpi_dev_contract.py")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/../scripts/run_cpu_mpi_dev_contract.py"
+        "${CMAKE_BINARY_DIR}/backends/fem/cpu_mpi_dev_contract" COPYONLY
+        FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+    set(cpu_mpi_root "${CMAKE_BINARY_DIR}/cpu-mpi")
+    add_custom_target(cpu_mpi_dev_contract
+        COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/mpi" -B "${cpu_mpi_root}"
+            -DCMAKE_BUILD_TYPE=Release -UMFEM_DIR
+            "-DFULLMAG_FEM_ROOT:PATH=${FULLMAG_BACKENDS_ROOT}/fem"
+            "-DFULLMAG_FEM_SOURCE_SNAPSHOT_SHA256:STRING=${FULLMAG_FEM_SOURCE_SNAPSHOT_SHA256}"
+        COMMAND "${CMAKE_COMMAND}" --build "${cpu_mpi_root}"
+            --target cpu_mpi_runtime_contract fem_mpi_exchange_contract
+        USES_TERMINAL VERBATIM)
+endif()

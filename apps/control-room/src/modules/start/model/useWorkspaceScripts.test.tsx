@@ -114,6 +114,18 @@ describe("workspace hooks", () => {
     expect(hook.current().readOnly).toBe(true);
   });
 
+  it("does not lose a quick return inside the cooldown", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      host.listWorkspace.mockResolvedValue(list(1));
+      await mountScripts();
+      now += 100;
+      await fire(windowListeners, "focus");
+      await act(async () => { await vi.advanceTimersByTimeAsync(650); });
+      expect(host.listWorkspace).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("re-reads on focus, merging focus events closer than 750 ms", async () => {
     host.listWorkspace.mockResolvedValue(list(1));
     await mountScripts();

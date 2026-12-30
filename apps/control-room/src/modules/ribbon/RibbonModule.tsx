@@ -17,6 +17,8 @@ import type { ModuleProps } from "@/kernel/types";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { useLayoutActions, useLayoutSelector } from "@/kernel/layout/useLayout";
+import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
+import { workspaceNavigation } from "@/kernel/layout/workspaceNavigation";
 import { WorkspaceRenderProfiler } from "@/kernel/performance/reactRenderProfiler";
 import {
   useFdmMultilayerLayoutResource,
@@ -119,7 +121,6 @@ import {
   ribbonRuntimeStatusEquals,
   contextualAnalysisModuleIdForSelection,
   resolveContextualAnalyzeModuleTitle,
-  type ContextualTabDismissalState,
   contextualTabDismissalForModuleChange,
   contextualRibbonTabIsActive,
 } from "./RibbonModule.model";
@@ -482,16 +483,27 @@ export default function RibbonModule({ kernel }: ModuleProps) {
       : activeAnalyzeModuleId
     : selectionContextModuleId;
   const contextModuleTitle = resolveContextualAnalyzeModuleTitle(contextModuleId);
-  const [contextualTabDismissal, setContextualTabDismissal] =
-    useState<ContextualTabDismissalState>(() => ({
-      contextModuleId,
-      dismissed: false,
-    }));
-  if (contextualTabDismissal.contextModuleId !== contextModuleId) {
-    setContextualTabDismissal((state) =>
-      contextualTabDismissalForModuleChange(state, contextModuleId)
-    );
-  }
+  // A standalone Analyze tab must not change the live session's ribbon.
+  const [standaloneScope] = useState(() => ({}));
+  const navigation = workspaceNavigation(useWorkspaceSessionMode() === "live-session" ? kernel : standaloneScope);
+  const dismissedFor = useSyncExternalStore(navigation.subscribe, () => {
+    const state = navigation.getSnapshot();
+    return state.restore ? null : state.ribbonBaseFor;
+  }, () => null);
+  const contextualTabDismissal = contextualTabDismissalForModuleChange(
+    { contextModuleId: dismissedFor, dismissed: dismissedFor !== null },
+    contextModuleId,
+  );
+  useEffect(() => {
+    if (!dismissedFor || (contextModuleId === dismissedFor && contextModuleTitle)) return;
+    const state = navigation.getSnapshot();
+    if (state.restore || state.ribbonBaseFor !== dismissedFor) return;
+    // Analyze's rail can change the active plugin in the same commit.
+    if (isAnalyzeViewportActive && kernel.analysisContext &&
+        kernel.analysisContext.get().activeModuleId !== activeAnalyzeModuleId) return;
+    navigation.setRibbonBaseFor(null, true);
+  }, [activeAnalyzeModuleId, contextModuleId, contextModuleTitle, dismissedFor,
+    isAnalyzeViewportActive, kernel.analysisContext, navigation]);
   const contextTabActive = contextualRibbonTabIsActive(
     contextualTabDismissal,
     contextModuleId,
@@ -509,14 +521,13 @@ export default function RibbonModule({ kernel }: ModuleProps) {
   }, [contextModuleTitle, visibleRibbonTabs]);
   const handleTabClick = useCallback(
     (tabId: RibbonStripTabId) => {
+      const pending = navigation.getSnapshot().restore;
+      if (pending) navigation.cancelRestore(pending.id);
       if (tabId === ANALYSIS_CONTEXT_TAB_ID) {
-        setContextualTabDismissal({ contextModuleId, dismissed: false });
+        navigation.setRibbonBaseFor(null);
         return;
       }
-      setContextualTabDismissal({
-        contextModuleId,
-        dismissed: contextModuleId !== null,
-      });
+      navigation.setRibbonBaseFor(contextModuleId);
       setActiveTab(tabId);
       if (tabId === "results") {
         kernel.layout.setPanelVisible("left", true);
@@ -534,7 +545,7 @@ export default function RibbonModule({ kernel }: ModuleProps) {
         }
       }
     },
-    [contextModuleId, kernel, setActiveTab],
+    [contextModuleId, kernel, navigation, setActiveTab],
   );
 
   const tabContent = useMemo(

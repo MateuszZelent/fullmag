@@ -37,6 +37,7 @@ import {
 } from "../../../panels/StudyStageAuthoringModel";
 import {
   ENERGY_JOULE_UNITS_SI,
+  MU0_SI,
   PipelineStrip,
   TIME_UNITS_SI,
   TORQUE_APM_UNITS_SI,
@@ -60,6 +61,12 @@ import {
   DEFAULT_RELAX_AUTOSAVE,
   toRelaxStudyStageDraft,
 } from "./stageShared";
+
+function preferAmperesPerMetre(draft: RelaxStageDraft): boolean {
+  // Millitesla rounded to three decimals hides sub-microtesla tolerances.
+  return draft.method === "tangent_newton" || draft.torqueToleranceApm * MU0_SI < 1e-6;
+}
+
 export function RelaxStageInspectorPanel({ selection }: InspectorPanelProps) {
   const kernel = useContext(KernelContext);
   if (kernel) {
@@ -91,6 +98,7 @@ function ConnectedRelaxStageInspectorPanel({ selection }: InspectorPanelProps) {
         ? selection.ref.stageId
         : `relax_${selectedStageIndex + 1}`);
     const method: RelaxStageDraft["method"] =
+      d.algorithm === "tangent_newton" ||
       d.algorithm === "nonlinear_cg" ||
       d.algorithm === "llg_overdamped" ||
       d.algorithm === "tangent_plane_implicit"
@@ -263,6 +271,7 @@ function RelaxStageInspectorPanelView({
     [stageId],
   );
   const baseline = hydratedBaseline ?? fallbackBaseline;
+  const importedNewton = baseline.method === "tangent_newton";
 
   const resolvedSteps = useMemo<readonly PipelineStripStep[]>(
     () =>
@@ -320,19 +329,20 @@ function RelaxStageInspectorPanelView({
         {
           id: "method",
           label: "Method",
-          value:
-            d.method === "projected_gradient_bb"
-              ? "Projected grad BB"
-              : d.method === "nonlinear_cg"
-                ? "Nonlinear CG"
-                : d.method === "tangent_plane_implicit"
-                  ? "Tangent implicit"
-                  : "Damped LLG",
+          value: {
+            tangent_newton: "Tangent Newton",
+            projected_gradient_bb: "Projected grad BB",
+            nonlinear_cg: "Nonlinear CG",
+            tangent_plane_implicit: "Tangent implicit",
+            llg_overdamped: "Damped LLG",
+          }[d.method],
         },
         {
           id: "tol",
-          label: "Stop |m×B|",
-          value: `${(d.torqueToleranceApm * 4 * Math.PI * 1e-7 * 1e3).toFixed(3)} mT`,
+          label: preferAmperesPerMetre(d) ? "Stop |m×H|" : "Stop |m×B|",
+          value: preferAmperesPerMetre(d)
+            ? `${d.torqueToleranceApm} A/m`
+            : `${(d.torqueToleranceApm * MU0_SI * 1e3).toFixed(3)} mT`,
         },
         { id: "dev", label: "Device", value: d.deviceLabel },
       ],
@@ -414,8 +424,15 @@ function RelaxStageInspectorPanelView({
           defaultOpen: true,
           rows: [
             {
+              label: "Method",
+              type: "readonly",
+              showWhen: () => importedNewton,
+              format: () => "Tangent Newton (P2, set in Python)",
+            },
+            {
               key: "method",
               label: "Method",
+              showWhen: () => !importedNewton,
               type: "select",
               structural: true,
               options: [
@@ -443,7 +460,7 @@ function RelaxStageInspectorPanelView({
             },
             {
               key: "torqueToleranceApm",
-              label: "Max torque |m × B|",
+              label: preferAmperesPerMetre(baseline) ? "Max torque |m × H|" : "Max torque |m × B|",
               symbol: (
                 <>
                   τ<sub>tol</sub>
@@ -451,13 +468,15 @@ function RelaxStageInspectorPanelView({
               ),
               type: "quantity",
               units: TORQUE_APM_UNITS_SI,
-              defaultDisplayUnit: "mT",
+              defaultDisplayUnit: preferAmperesPerMetre(baseline) ? "A/m" : "mT",
+              max: importedNewton ? 0.003 : undefined,
               min: 0,
               minExclusive: true,
               scrub: "log",
             },
             {
               key: "energyToleranceJ",
+              showWhen: () => !importedNewton,
               label: "Energy tolerance (0 = unset)",
               symbol: (
                 <>
@@ -513,6 +532,7 @@ function RelaxStageInspectorPanelView({
             },
             {
               key: "maxPseudotimeS",
+              showWhen: () => !importedNewton,
               label: "Max pseudotime (0 = unset)",
               symbol: (
                 <>
@@ -831,6 +851,8 @@ function RelaxStageInspectorPanelView({
       },
     }),
     [
+      baseline,
+      importedNewton,
       index,
       initialChoice,
       kernel,

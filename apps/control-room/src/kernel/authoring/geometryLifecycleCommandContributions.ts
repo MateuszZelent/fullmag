@@ -931,13 +931,31 @@ async function observeMeshBuildOperation(
     });
     operation.announced = true;
   }
+  const requestOptions: RequestOptions | undefined = operation.scopeKey || context.signal
+    ? {
+        ...(operation.scopeKey ? { sessionScopeKey: operation.scopeKey } : {}),
+        ...(context.signal ? { signal: context.signal } : {}),
+      }
+    : undefined;
   const terminal = await awaitMeshCommandTerminal(api, commandId, {
     baseMeshRevision: operation.baseMeshRevision,
+    isCurrentSessionScope: context.isCurrentSessionScope,
     // FDM sizing assigns the mesh revision before materialization. The terminal
     // command still has to attest publication at that revision or a later one.
     // The compound command separately checks which build owns the published domain.
     allowSameMeshRevision: operation.commandKind === "fdm_grid_refresh" || Boolean(context.meshBuildPin),
-    requestOptions: operation.scopeKey ? { sessionScopeKey: operation.scopeKey } : undefined,
+    requestOptions,
+    // A repeat build of the same mesh can advance only the build history.
+    // Require a matching owner and original scene before accepting that case.
+    confirmSameMeshRevision: async (detail, revision) => {
+      const pin = detail.precondition;
+      if (!operation.scopeKey || operation.objectId || detail.mesh_target?.kind !== "study_domain" ||
+          pin?.mesh_revision !== revision || pin.scene_revision == null ||
+          detail.completion_status !== "completed") return false;
+      const { provenance } = await context.api!.meshing.builds.current(requestOptions);
+      return !!provenance?.build_id && provenance.command_id === commandId &&
+        provenance.mesh_revision === revision && provenance.source_scene_revision === pin.scene_revision;
+    },
   });
   const obsoleteAfterPoll = obsoleteSessionResult(context);
   if (obsoleteAfterPoll) return obsoleteAfterPoll;

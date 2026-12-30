@@ -495,6 +495,8 @@ export interface InspectorSpec<TDraft> {
   identity: InspectorIdentitySpec<TDraft>;
   facts: (draft: TDraft) => readonly InspectorFact[];
   modeTabs?: readonly InspectorModeTab[];
+  /** A resource placeholder cannot yet validate the requested mode tab. */
+  modeTabsPending?: boolean;
   notices?: (draft: TDraft) => readonly InspectorNotice<TDraft>[];
   sections: readonly InspectorSectionSpec<TDraft>[];
   details?: (draft: TDraft) => readonly {

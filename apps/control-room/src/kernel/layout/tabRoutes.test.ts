@@ -1,9 +1,17 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DiscoveredInstance, SessionListResource } from "../api/apiTypes";
+import { resolveApiInstancePin } from "../api/apiInstancePin";
 import { SESSIONS_PATH } from "../api/apiPaths";
+import { EventBus } from "../events/EventBus";
+import type { KernelEventMap } from "../events/eventTypes";
+import { SelectionController } from "../selection/SelectionController";
+import { toastStore } from "@/shared/ui/toastStore";
 import { KernelContext } from "../KernelContext";
 import { resourceRuntimeKeyForClientScope } from "../resources/resourceClientScope";
 import { sharedResourceRuntimeStore } from "../resources/ResourceRuntimeStore";
@@ -12,7 +20,11 @@ import { homeView } from "./homeView";
 import { microLabModule } from "../remote/microLabModule";
 import { remoteBackends } from "../remote/remoteBackends";
 import { installSimulationPreparationTestDom } from "./simulationPreparationTestDom.test-support";
+import desktopRoutes from "./tabRoutes.desktop.json";
 import { TabRouteSync } from "./TabRouteSync";
+import { LayoutController } from "./LayoutController";
+import { sessionSwitchBlocked } from "./workspaceHistory";
+import { workspaceNavigation } from "./workspaceNavigation";
 import {
   activeTabRoute,
   bindShownTabRouteSessionId,
@@ -69,12 +81,56 @@ describe("tab addresses", () => {
     for (const pathname of ["/", "/workspace", "/instance/99999", "/session/%E0%A4%A", "/unknown"]) {
       expect(parseTabRoute(pathname, "")).toEqual({ kind: "default" });
     }
-    expect(parseTabRoute("/session/x", "?port=0")).toEqual({ kind: "session", slug: "x", port: null });
 
     expect(formatTabRoute({ kind: "home" })).toBe("/home");
     expect(formatTabRoute({ kind: "session", slug: "rings-fdm", port: null })).toBe("/session/rings-fdm");
     expect(formatTabRoute({ kind: "session", slug: "rings-fdm", port: 3219 })).toBe("/session/rings-fdm?port=3219");
     expect(formatTabRoute({ kind: "instance", port: 3201 })).toBe("/instance/3201");
+  });
+
+  it.each(desktopRoutes)("keeps the launcher pin when opening %s", (path) => {
+    const pin = "11111111-1111-4111-8111-111111111111";
+    const target = new URL(path, "http://127.0.0.1:8083");
+    const route = parseTabRoute(target.pathname, target.search);
+    if (route.kind === "default") throw new Error(`Missing route for ${path}`);
+    const url = new URL(tabRouteHref(route, `?fullmag_api_instance=${pin}&port=3222&tab=old`), target);
+    expect(resolveApiInstancePin(url.search)).toBe(pin);
+    expect(parseTabRoute(url.pathname, url.search)).toEqual(route);
+    url.searchParams.delete("fullmag_api_instance");
+    expect(url.pathname + url.search).toBe(path);
+  });
+
+  it("rejects malformed or conflicting peer addresses without choosing a local namesake", () => {
+    for (const search of ["?port=0", "?port=65536", "?port=", "?port=3201&port=3202", "?port=3201&port=3201"]) {
+      expect(parseTabRoute("/session/rings", search)).toEqual({ kind: "home" });
+    }
+    expect(parseTabRoute("/session/rings/3dview", "?port=3201")).toEqual({ kind: "home" });
+    expect(parseTabRoute("/instance/3201", "?port=3202")).toEqual({ kind: "home" });
+  });
+
+  it("never embeds its own page outside the discovery port window", () => {
+    for (const address of ["/instance/3301", "/session/rings?port=3301"]) {
+      const url = new URL(address, "http://127.0.0.1:3301");
+      const route = parseTabRoute(url.pathname, url.search);
+      const context = { currentSessionName: null, pagePort: 3301 };
+      expect(resolveTabRoute(route, { ...context, instances: [] })).toEqual({ kind: "home" });
+      expect(resolveTabRoute(route, { ...context, instances: null })).toEqual({ kind: "home" });
+    }
+  });
+
+  it("excludes this API and refuses ambiguous names across peers", () => {
+    const context = {
+      currentSessionName: null,
+      instances: [instance(3201, "Local", true), instance(3202, "Rings"), instance(3203, "Rings")],
+    };
+    for (const path of ["/instance/3201", "/session/local?port=3201", "/session/rings"]) {
+      const url = new URL(path, "http://localhost:3201");
+      const route = parseTabRoute(url.pathname, url.search);
+      expect(resolveTabRoute(route, { ...context, instances: null })).toBe("wait");
+      expect(resolveTabRoute(route, context)).toEqual({ kind: "home" });
+    }
+    expect(resolveTabRoute(parseTabRoute("/session/rings", "?port=3202"), context))
+      .toEqual({ kind: "instance", port: 3202 });
   });
 
   it("addresses independent preview tabs by ID and falls back after close", () => {
@@ -511,6 +567,23 @@ describe("tab addresses", () => {
       expect(pushState).toHaveBeenCalledTimes(0);
       expect(replaceState).toHaveBeenCalledWith(null, "", "/session/gamma");
       expect(locationState.pathname).toBe("/session/gamma");
+
+      // Another browser closes C. A remaining session, even with the same name,
+      // must not take over C's history entry or leave the client pinned to C.
+      currentSessions = [
+        { current: true, name: "Gamma", session_id: "sess-d", status: "awaiting_command" },
+      ];
+      await act(async () => {
+        sharedResourceRuntimeStore.updateData<SessionListResource>(
+          sessionsKey,
+          { schema_version: "2.0", sessions: currentSessions } as SessionListResource,
+          "closed-c",
+        );
+      });
+      expect(activeSessionId).toBeNull();
+      expect(homeView.isOpen()).toBe(true);
+      expect(locationState.pathname).toBe("/home");
+      expect(pushState).not.toHaveBeenCalled();
     } finally {
       await act(async () => root.unmount());
       dom.restore();
@@ -835,6 +908,140 @@ describe("tab addresses", () => {
       await act(async () => root.unmount());
       dom.restore();
     }
+  });
+
+  it("waits for the linked node, records tab changes and undoes a blocked Back without losing Forward", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const root = createRoot(dom.document.createElement("div") as unknown as Element);
+    const notify = vi.spyOn(toastStore, "notify").mockReturnValue("test");
+    const path = "/session/sess-1~disk/2dview/objects/disk/material";
+    const initial = path + "?tab=details&dock=logs";
+    const location = new URL(initial, "https://example.test");
+    let position = 7;
+    let dirty = false;
+    const write = (value: { fullmagPosition: number }, _title: string, href: string) => {
+      position = value.fullmagPosition;
+      location.href = new URL(href, location).href;
+    };
+    const listeners = new Set<() => void>();
+    const history = {
+      get state() { return { fullmagPosition: position }; },
+      pushState: vi.fn(write), replaceState: vi.fn(write), go: vi.fn(),
+    };
+    const traverse = async (target: number, href: string) => {
+      await act(async () => {
+        write({ fullmagPosition: target }, "", href);
+        for (const listener of listeners) listener();
+      });
+    };
+    Object.defineProperties(window, {
+      location: { configurable: true, value: location },
+      history: { configurable: true, value: history },
+      addEventListener: { configurable: true, value: (type: string, cb: () => void) => {
+        if (type === "popstate") listeners.add(cb);
+      } },
+      removeEventListener: { configurable: true, value: (type: string, cb: () => void) => {
+        if (type === "popstate") listeners.delete(cb);
+      } },
+    });
+    const bus = new EventBus<KernelEventMap>();
+    const clientScope = "linked-workspace-back-test";
+    const collection = {
+      schema_version: "2.0",
+      sessions: [{ current: true, name: "Disk", session_id: "sess-1", status: "awaiting_command" }],
+    } as SessionListResource;
+    const kernel = {
+      bus, layout: new LayoutController(bus), selection: new SelectionController(bus),
+      pendingForms: { getTransitionSnapshot: () => ({ computeDirtyOwnerCount: dirty ? 1 : 0 }) },
+      api: {
+        resourceCacheScope: clientScope,
+        getActiveSessionId: () => "sess-1", setActiveSessionId: vi.fn(),
+        subscribeActiveSessionId: () => () => undefined,
+        sessions: { list: async () => collection }, platform: { instances: async () => ({ instances: [] }) },
+      },
+      diagnosticRecorder: { mark: vi.fn(), record: vi.fn() },
+      resources: { getRevision: () => null, invalidate: vi.fn(), subscribe: () => () => undefined },
+    } as unknown as KernelApi;
+    const nav = workspaceNavigation(kernel);
+    sharedResourceRuntimeStore.updateData(resourceRuntimeKeyForClientScope(SESSIONS_PATH, clientScope), collection, "1");
+    try {
+      await act(async () => root.render(createElement(KernelContext.Provider, { value: kernel }, createElement(TabRouteSync))));
+      expect(kernel.layout.get()).toMatchObject({ activeViewportMainModuleId: "field-map", activeBottomPanelTab: "logs" });
+      expect(history.replaceState).not.toHaveBeenCalled();
+      const request = nav.getSnapshot().restore!;
+      expect(request.nodeId).toBe("model:object:disk:material");
+      await act(async () => {
+        kernel.selection.set({ nodeId: request.nodeId }, "explorer");
+        nav.finishExplorer(request.id, nav.getSnapshot().explorer);
+      });
+      expect(history.pushState).not.toHaveBeenCalled();
+      await act(async () => nav.publishInspector({ tab: "magnetic" }));
+      await act(async () => nav.publishInspector({ sections: ["exchange"] }));
+      expect(history.pushState).toHaveBeenCalledTimes(1);
+      expect(history.replaceState).toHaveBeenCalledTimes(1);
+      expect(position).toBe(8);
+      const latest = location.href;
+      dirty = true;
+      await traverse(7, initial);
+      expect(history.go).toHaveBeenCalledWith(1);
+      expect(notify).toHaveBeenCalledTimes(1);
+      await traverse(8, latest);
+      expect(nav.getSnapshot().inspector.tab).toBe("magnetic");
+
+      // Home covers the mounted draft. Returning to that exact view is safe.
+      expect(sessionSwitchBlocked(kernel, "sess-1", "sess-1")).toBe(false);
+      expect(sessionSwitchBlocked(kernel, "sess-1", "sess-2")).toBe(true);
+      await act(async () => homeView.open());
+      expect(location.pathname).toBe("/home");
+      await traverse(8, latest);
+      expect(homeView.isOpen()).toBe(false);
+      expect(nav.getSnapshot().restore).toBeNull();
+      expect(nav.getSnapshot().inspector.tab).toBe("magnetic");
+      expect(history.go).toHaveBeenCalledTimes(1);
+      dirty = false;
+      await traverse(7, initial);
+      expect(nav.getSnapshot().inspector.tab).toBe("details");
+      await act(async () => nav.finishExplorer(nav.getSnapshot().restore!.id, nav.getSnapshot().explorer));
+      expect(history.pushState).toHaveBeenCalledTimes(2);
+      expect(position).toBe(7);
+
+      // The inspector resolved later and no longer offers the linked tab.
+      await act(async () => nav.publishInspector({ tab: null }, true));
+      expect(position).toBe(7);
+      expect(location.search).toBe("?dock=logs");
+      expect(history.pushState).toHaveBeenCalledTimes(2);
+
+      // Forward starts loading the Explorer, then the target disappears.
+      await traverse(8, latest);
+      const pending = nav.getSnapshot().restore!;
+      expect(pending.sessionId).toBe("sess-1");
+      await act(async () => {
+        sharedResourceRuntimeStore.updateData<SessionListResource>(
+          resourceRuntimeKeyForClientScope(SESSIONS_PATH, clientScope),
+          { ...collection, sessions: [{ ...collection.sessions[0], session_id: "sess-2" }] },
+          "closed-during-restore",
+        );
+      });
+      expect(nav.getSnapshot().restore).toBeNull();
+      expect(location.pathname).toBe("/home");
+      expect(position).toBe(8);
+      expect(history.pushState).toHaveBeenCalledTimes(2);
+      await act(async () => nav.finishExplorer(pending.id, pending));
+      expect(location.pathname).toBe("/home");
+    } finally {
+      await act(async () => root.unmount());
+      notify.mockRestore();
+      dom.restore();
+    }
+  });
+
+  it("is the only source file that writes browser history", () => {
+    const root = fileURLToPath(new URL("../../", import.meta.url));
+    const writers = readdirSync(root, { encoding: "utf8", recursive: true })
+      .filter((path) => /\.tsx?$/.test(path) && !/\.test\.tsx?$/.test(path))
+      .filter((path) => /\bhistory\s*\.\s*(?:push|replace)State\b/.test(readFileSync(join(root, path), "utf8")))
+      .map((path) => path.replaceAll("\\", "/"));
+    expect(writers).toEqual(["kernel/layout/TabRouteSync.tsx"]);
   });
 
   it("synchronizes /home/<section> cold loads and rail clicks even while the backend is returning 502 (collection unavailable), without clobbering /session/* routes", async () => {

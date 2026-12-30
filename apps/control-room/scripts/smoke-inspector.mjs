@@ -5,6 +5,7 @@ import { PerspectiveCamera, Vector3 } from "three";
 import { resolve } from "node:path";
 import { startBrowserQaLoopbackProxy } from "./lib/browser-qa-loopback-proxy.mjs";
 import { installInspectorCommitTrace } from "./lib/inspector-commit-trace.mjs";
+import { verifyPendingMeshHistory, verifyReadOnlyNavigation } from "./lib/workspace-navigation-browser.mjs";
 
 import {
   countInspectorActionRequests,
@@ -773,6 +774,9 @@ try {
       viewportAfterPanelHide.width >= viewportBeforePanelToggle.width,
     "Hiding Inspector did not preserve or expand the viewport.",
   );
+  // The object-move reload retains Geometry. Panel belongs to Workspace.
+  await page.locator("#fm-ribbon-tab-home").click();
+  await page.locator('#fm-ribbon-tab-home[aria-selected="true"]').waitFor({ state: "visible" });
   const panelAction = page.locator('[data-action-id="ws-panel"]').first();
   assert(await panelAction.count() === 1, "Ribbon Panel action is unavailable.");
   await panelAction.click();
@@ -1171,62 +1175,38 @@ try {
   const visualizationStabilityObservations = await qualifyVisualizationMutationStability(page, inspector, fixture);
   const planarLayerStabilityObservations = await qualifyPlanarLayerListStability(page, inspector, fixture);
 
-  await reloadInspectorDocument(page, fixture, {
-    waitUntil: "domcontentloaded",
-    timeout: 60_000,
-  }, "mesh-policy-reset");
-  await inspector.waitFor({ state: "visible" });
-  await expandInspectorNode(page, "model:objects", fixture);
-  await expandInspectorNode(page, "model:object:film", fixture);
-  const objectMeshNode = page.locator('[data-node-id="model:object:film:mesh"]').first();
+  const pendingHistory = await verifyReadOnlyNavigation(page, () =>
+    verifyPendingMeshHistory(page, inspector, selectInspectorNode, () =>
+      reloadInspectorDocument(page, fixture, {
+        waitUntil: "domcontentloaded",
+        timeout: 60_000,
+      }, "mesh-policy-reset"),
+    ),
+  );
   const geometryNode = page.locator('[data-node-id="model:object:film:geometry"]').first();
-  if (await objectMeshNode.count()) {
-    await selectInspectorNode(page, inspector, "model:object:film:mesh", {
-      owner: "object-mesh-policy",
-      label: "Film Mesh",
-    });
-    const customPolicyOption = inspector.getByRole("radio", {
-      name: "Custom object policy",
-      exact: true,
-    });
-    await customPolicyOption.click();
-    await page.waitForTimeout(150);
-    const stagedApplyBtn = inspector
-      .locator('[data-slot="commit-bar-staged-actions"] button')
-      .last();
-    assert(
-      !(await stagedApplyBtn.isDisabled()),
-      "A valid object-mesh draft did not enable Apply.",
-    );
-    assert(
-      !(await inspector.getByRole("button", { name: "Revert", exact: true }).isDisabled()),
-      "A dirty object-mesh draft did not enable Revert.",
-    );
+  await geometryNode.click();
+  const dirtyDialog = page.locator('[role="alertdialog"], [role="dialog"]').filter({
+    hasText: /Unapplied Inspector changes/,
+  });
+  await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
+  assert(
+    (await inspector.getAttribute("data-inspector-owner")) === "object-mesh-policy",
+    "Dirty selection changed before the user decided what to do.",
+  );
+  const keepEditingBtn = dirtyDialog.getByRole("button", {
+    name: /^(?:Keep editing|Cancel)$/,
+  });
+  await keepEditingBtn.click();
+  await dirtyDialog.waitFor({ state: "hidden", timeout: 5_000 });
 
-    await geometryNode.click();
-    const dirtyDialog = page.locator('[role="alertdialog"], [role="dialog"]').filter({
-      hasText: /Unapplied Inspector changes/,
-    });
-    await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
-    assert(
-      (await inspector.getAttribute("data-inspector-owner")) === "object-mesh-policy",
-      "Dirty selection changed before the user decided what to do.",
-    );
-    const keepEditingBtn = dirtyDialog.getByRole("button", {
-      name: /^(?:Keep editing|Cancel)$/,
-    });
-    await keepEditingBtn.click();
-    await dirtyDialog.waitFor({ state: "hidden", timeout: 5_000 });
-
-    await geometryNode.click();
-    await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
-    await dirtyDialog.getByRole("button", { name: /^Discard\b/ }).click();
-    await page.waitForFunction(
-      () => document.querySelector(".fm-inspector")?.getAttribute("data-inspector-owner") === "geometry-object",
-      undefined,
-      { timeout: 5_000 },
-    );
-  }
+  await geometryNode.click();
+  await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
+  await dirtyDialog.getByRole("button", { name: /^Discard\b/ }).click();
+  await page.waitForFunction(
+    () => document.querySelector(".fm-inspector")?.getAttribute("data-inspector-owner") === "geometry-object",
+    undefined,
+    { timeout: 5_000 },
+  );
 
   const webglPreFinal = await assertHealthyViewportCanvas(page, "pre-physics-guard");
   objectMoveProof.objectAndAirboxStability =
@@ -1248,6 +1228,7 @@ try {
         visualizationStabilityObservations,
         planarLayerStabilityObservations,
         dirtySelectionGuard: "verified",
+        pendingHistory,
         webglHealth: webglPreFinal,
       },
       null,
@@ -1331,6 +1312,7 @@ try {
         optionalResponseAbsenceProof,
         objectMoveGesture: objectMoveProof,
         dirtySelectionGuard: "verified",
+        pendingHistory,
         inspectorPanelToggle: "verified; header icon and ribbon restore",
         previewRequests: previewRequests.length,
         physicsScopeExclusivity: "verified; both directions blocked before mutation",
@@ -2275,6 +2257,24 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
     .locator('button[data-action-id="builder-tool-move"][data-active="true"]')
     .waitFor({ state: "visible", timeout: 10_000 });
 
+  // The tool can become active before the camera and gizmo finish rendering.
+  // Require a stable projection across painted frames before targeting the shaft.
+  await page.waitForFunction(async () => {
+    const sample = () => {
+      const viewport = document.querySelector(".fm-viewport-3d");
+      const canvas = viewport?.querySelector("canvas");
+      if (!canvas) return null;
+      const { left, top, width, height } = canvas.getBoundingClientRect();
+      return JSON.stringify([left, top, width, height, viewport.dataset.cameraPosition,
+        viewport.dataset.cameraTarget, viewport.dataset.cameraUp]);
+    };
+    const before = sample();
+    for (let frame = 0; frame < 3; frame += 1) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      if (!before || sample() !== before) return false;
+    }
+    return true;
+  }, undefined, { timeout: 10_000 });
   const webglBefore = await assertHealthyViewportCanvas(page, "Object move before drag");
   const initialDiagnostics = await readViewportProjectionDiagnostics(page);
   const renderedObjectIds = initialDiagnostics.primitiveObjectIds
@@ -2330,9 +2330,9 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
   // The inner half overlaps the primitive, whose pointer handler stops propagation.
   // Hit the exposed outer shaft with native input, then drag from the captured handle.
   startWorld[0] += axisLength * 0.9;
-  // Use a longer native drag so the readiness header cannot reduce the
-  // projected movement below the unchanged production 3 px threshold.
-  endWorld[0] += axisLength * 1.5;
+  // Drag the captured shaft inward. Moving outward displaces the next
+  // handle toward the bottom edge and can put the pending drag off-canvas.
+  endWorld[0] += axisLength * 0.3;
   const startPoint = projectViewportWorldPoint(initialDiagnostics, startWorld);
   const endPoint = projectViewportWorldPoint(initialDiagnostics, endWorld);
   assertProjectedPointInCanvas(initialDiagnostics, startPoint, "X-axis drag start");
@@ -2644,8 +2644,14 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
   fixture.geometryPatchDelayMs = 0;
   fixture.geometryMutationBodies.length = 0;
   fixture.requestCounts.clear();
+  const geometryTab = page.locator('#fm-ribbon-tab-geometry[aria-selected="true"]');
+  await geometryTab.waitFor({ state: "visible", timeout: 30_000 });
+  await page.waitForURL((url) => url.searchParams.get("context") === "geometry");
   await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
   await waitForPresentedWorkspace(page);
+  await geometryTab.waitFor({ state: "visible", timeout: 30_000 });
+  assert(new URL(page.url()).searchParams.get("context") === "geometry",
+    "Object move reload lost the Geometry ribbon tab address.");
   await inspector.waitFor({ state: "visible", timeout: 30_000 });
   return proof;
 }
@@ -6079,7 +6085,7 @@ async function installInspectorFixtureApi(page, fixture) {
       return fulfillJson(route, { size_field: null, revision: 7 });
     }
     if (/^\/v2\/sessions\/current\/meshing\/meshes\/objects\/[^/]+\/topology$/.test(path)) {
-      return fulfillJson(route, { topology: null, revision: 7 });
+      return fulfillTopology(route, fixture.topology, fixture.manifest);
     }
     if (path === "/v2/sessions/current/meshing/builds/current") {
       const failedCandidate = process.env.CONTROL_ROOM_INSPECTOR_RETAINED_MESH === "1";

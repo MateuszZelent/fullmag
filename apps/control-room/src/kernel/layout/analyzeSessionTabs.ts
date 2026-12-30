@@ -61,7 +61,6 @@ interface LiveSessionAnalysisBackup {
 }
 
 interface PersistedAnalyzeSessionTabs {
-  readonly nextOrdinal: number;
   readonly tabs: readonly AnalyzeSessionTab[];
 }
 
@@ -85,7 +84,6 @@ export interface ReconcileAnalyzeTabsLiveScopeInput {
 
 const listeners = new Set<Listener>();
 let snapshot: AnalyzeSessionTabsSnapshot = EMPTY_SNAPSHOT;
-let nextOrdinal = 1;
 let restored = false;
 let swapping = false;
 let closedTabId: string | null = null;
@@ -247,7 +245,12 @@ function resolveTabTitle(
   };
 }
 
-function isValidPersistedTab(value: unknown): value is AnalyzeSessionTab {
+function createAnalyzeTabId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return "analyze-" + Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export function isValidPersistedTab(value: unknown): value is AnalyzeSessionTab {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Partial<AnalyzeSessionTab>;
   return (
@@ -281,18 +284,7 @@ function readStoredTabs(): PersistedAnalyzeSessionTabs | null {
           tab.leftDrawerView === "explorer" ? "explorer" : "analyze-module",
         rightAnalyzeToolActive: Boolean(tab.rightAnalyzeToolActive),
       })) as AnalyzeSessionTab[];
-    const highestOrdinal = validTabs.reduce((max, tab) => {
-      const match = /^analyze-(\d+)$/.exec(tab.id);
-      return match ? Math.max(max, Number(match[1])) : max;
-    }, 0);
-    const storedNext =
-      typeof parsed.nextOrdinal === "number" && Number.isInteger(parsed.nextOrdinal)
-        ? parsed.nextOrdinal
-        : highestOrdinal + 1;
-    return {
-      nextOrdinal: Math.max(storedNext, highestOrdinal + 1, 1),
-      tabs: validTabs,
-    };
+    return { tabs: validTabs };
   } catch {
     return null;
   }
@@ -305,7 +297,7 @@ function writeStoredTabs(tabs: readonly AnalyzeSessionTab[]): void {
       window.sessionStorage.removeItem(ANALYZE_SESSION_TABS_STORAGE_KEY);
       return;
     }
-    const payload: PersistedAnalyzeSessionTabs = { nextOrdinal, tabs };
+    const payload: PersistedAnalyzeSessionTabs = { tabs };
     window.sessionStorage.setItem(
       ANALYZE_SESSION_TABS_STORAGE_KEY,
       JSON.stringify(payload),
@@ -320,7 +312,6 @@ function ensureRestored(): void {
   restored = true;
   const stored = readStoredTabs();
   if (stored && stored.tabs.length > 0) {
-    nextOrdinal = stored.nextOrdinal;
     let restoredTabs = stored.tabs;
     let mutated = false;
     if (lastKnownLiveScopeByBackend.size > 0) {
@@ -524,8 +515,7 @@ export const analyzeSessionTabs = {
       input.title,
     );
 
-    const id = `analyze-${nextOrdinal}`;
-    nextOrdinal += 1;
+    const id = createAnalyzeTabId();
 
     const newTab: AnalyzeSessionTab = {
       id,
@@ -544,6 +534,27 @@ export const analyzeSessionTabs = {
     homeView.close();
     publish({ tabs: nextTabs, activeTabId: newTab.id });
     return newTab;
+  },
+
+  /** A pasted address creates an independent copy. Never evict another open tab. */
+  importCopy: (tab: AnalyzeSessionTab): string | null => {
+    ensureRestored();
+    if (snapshot.tabs.length >= MAX_ANALYZE_SESSION_TABS) return null;
+    const copy = {
+      ...tab,
+      id: createAnalyzeTabId(),
+      // Derived payloads and their leases belong to the originating window.
+      analysisState: buildInitialAnalysisState({
+        ...tab.analysisState,
+        activeDerivedDatasetId: null,
+        parametricCubeDatasetId: null,
+        focus: tab.analysisState.activeDerivedDatasetId ? null : tab.analysisState.focus,
+      }),
+    };
+    const checked = sanitizeTabForKnownScopes(copy, snapshot.tabs, lastKnownLiveScopeByBackend.values());
+    if (checked.detached) return null;
+    publish({ ...snapshot, tabs: [...snapshot.tabs, checked.tab] });
+    return checked.tab.id;
   },
 
   /** Brings an existing Analyze tab to the front, isolating its state from other tabs. */
@@ -728,7 +739,6 @@ export const analyzeSessionTabs = {
     storeSyncUnsubscribe = null;
     boundAnalysisContext = analysisContextStore;
     snapshot = EMPTY_SNAPSHOT;
-    nextOrdinal = 1;
     restored = false;
     swapping = false;
     closedTabId = null;

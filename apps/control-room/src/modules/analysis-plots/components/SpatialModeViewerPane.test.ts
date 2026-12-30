@@ -411,6 +411,45 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
     expect(snap.analyticOnlyNoticeMessage).toBe(DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE);
   });
 
+  it("keeps FDM support gaps in interpolated slices, chord traces and zero crossing counts", () => {
+    const zeros = new Float64Array(10);
+    const field: SpatialRegularGridFieldData = {
+      kind: "fdm-grid", nx: 5, ny: 1, nz: 2,
+      vector: {
+        reX: [1, 1, 0, -1, 1, 3, 0, 3, -1, 1],
+        imX: zeros, reY: zeros, imY: zeros, reZ: zeros, imZ: zeros,
+      },
+      supportMask: Uint8Array.of(1, 1, 0, 1, 1, 1, 0, 1, 1, 1),
+    };
+    const source = toComplexMode3DSource(field);
+    const mid = sliceComplexMode2D(source, "xy", 0.5);
+    expect(Array.from(mid.occupancyMask)).toEqual([1, 0, 0, 1, 1]);
+    expect(Array.from(mid.vector.reX)).toEqual([2, 0, 0, -1, 1]);
+    expect(Array.from(sliceComplexMode2D(source, "xz").occupancyMask)).toEqual(Array.from(field.supportMask!));
+    expect(Array.from(sliceComplexMode2D(source, "yz", 0.5).occupancyMask)).toEqual([0, 1]);
+    const { slice, chord } = buildSpatialSliceAndChord(field, "xy", 0, "u", 0.5, 0, 48, { component: "x" });
+    expect(Array.from(slice.occupancyMask)).toEqual([1, 1, 0, 1, 1]);
+    expect(chord.zeroCrossings).toBe(1);
+
+    // All three traces restart at the far side of the gap, at the original x position.
+    const { ctx } = createMockCanvas2D();
+    const starts: number[] = [];
+    ctx.moveTo = (x) => { starts.push(x); };
+    renderModeChordCutToCanvas(ctx, chord, 116, 72);
+    expect(starts).toEqual([8, 8, 83, 8, 83, 8, 83]);
+
+    const unmasked = toComplexMode3DSource({ ...field, supportMask: undefined });
+    expect(Array.from(sliceComplexMode2D(unmasked, "xy", 0).occupancyMask)).toEqual([1, 1, 1, 1, 1]);
+    const truncated = toComplexMode3DSource({ ...field, supportMask: Uint8Array.of(1) });
+    expect(() => sliceComplexMode2D(truncated)).toThrow(/mask length/);
+
+    const square = {
+      ...makeFdmDiskField(4, 4), circularDisk: undefined, label: "Mode 1",
+      supportMask: Uint8Array.of(0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0),
+    };
+    expect(isCircularNanodiskGeometry(square, sliceComplexMode2D(toComplexMode3DSource(square)))).toBe(false);
+  });
+
   it("renders regular FDM/Zarr 2D slice, Marching Squares nodal lines, 1D chord cut, and all 4 scalar representations", () => {
     const fdm = spatialRegularGridFromModeSlice2D({
       nx: 12,
