@@ -460,6 +460,8 @@ CASES = {
             "test_backend_shared_recovery", "test_docker_group_preservation",
             "test_docker_worktree_finish.WorktreeFinishTests.test_preflight_validates_installed_modules_without_storage_before_binding_plan",
             "test_docker_build_control_cache_admission.ComposeBuilderTests",
+            "test_docker_backend_dev.BackendPackageTests.test_rotation_recovers_only_a_journal_bound_metadata_temporary",
+            "test_docker_backend_dev.BackendPackageTests.test_write_json_cannot_unlink_a_preexisting_temporary",
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_crash_before_first_rename",
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_after_first_old_backup_rename",
             "test_docker_backend_dev.BackendPackageTests.test_rotation_journal_recovers_after_first_new_publish_rename"],

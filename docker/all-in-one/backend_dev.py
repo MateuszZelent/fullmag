@@ -1441,7 +1441,9 @@ def _remove_generated_build_output(
         _remove_owned_tree(child)
 
 
-def _stage_tree_inventory(stage: Path) -> tuple[set[str], set[str]]:
+def _stage_tree_inventory(
+    stage: Path, *, exclude_development_control: bool = False
+) -> tuple[set[str], set[str]]:
     """Inventory the already verified extraction and reject links/specials."""
 
     files: set[str] = set()
@@ -1460,6 +1462,10 @@ def _stage_tree_inventory(stage: Path) -> tuple[set[str], set[str]]:
                 _fail(f"extracted source contains a link or reparse point: {child}")
             child_relative = relative / child.name
             key = child_relative.as_posix()
+            if exclude_development_control and key == PACKAGE_DEVELOPMENT_DIRNAME:
+                if not stat.S_ISDIR(metadata.st_mode):
+                    _fail("published package control entry is not a directory")
+                continue
             if child_relative.parts[0] in PERSISTENT_WORKSPACE_DIRS:
                 _fail(f"extracted source attempts to replace persistent mount: {key}")
             if stat.S_ISDIR(metadata.st_mode):
@@ -1954,9 +1960,11 @@ def _write_json(path: Path, value: Mapping[str, Any], name: str) -> None:
     parent = _ensure_directory(path.parent, f"{name} parent")
     data = _canonical(value)
     temporary = parent / f".{path.name}.{os.getpid()}.tmp"
+    created = None
     try:
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
         try:
+            created = os.fstat(descriptor)
             view = memoryview(data)
             while view:
                 written = os.write(descriptor, view)
@@ -1966,10 +1974,13 @@ def _write_json(path: Path, value: Mapping[str, Any], name: str) -> None:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+        if not os.path.samestat(created, temporary.lstat()):
+            _fail(f"temporary file changed while publishing {name}")
         os.replace(temporary, path)
     except OSError as error:
         try:
-            temporary.unlink()
+            if created is not None and os.path.samestat(created, temporary.lstat()):
+                temporary.unlink()
         except OSError:
             pass
         _fail(f"cannot publish {name}: {error}")
@@ -2290,14 +2301,14 @@ def _validated_package(
 
 
 def _assert_exact_backup_inventory(
-    root: Path, receipt: Mapping[str, Any], name: str
+    root: Path, receipt: Mapping[str, Any], name: str, *, metadata_file: str = "rotation.json"
 ) -> None:
     """Reject unrecorded package files before an obsolete backup is removed."""
 
     artifacts = receipt.get("artifacts")
     if not isinstance(artifacts, list):
         _fail(f"{name} receipt artifact inventory is invalid")
-    allowed_files = {"backend-build-receipt.json", "rotation.json"}
+    allowed_files = {"backend-build-receipt.json", metadata_file}
     for index, artifact in enumerate(artifacts):
         if not isinstance(artifact, Mapping) or not isinstance(artifact.get("path"), str):
             _fail(f"{name} receipt artifact {index} has no safe path")
@@ -3070,6 +3081,50 @@ def _rotation_children(
     )
 
 
+def _metadata_temporary(rotation: Mapping[str, Any], children: set[str]) -> str | None:
+    """A synced metadata file can precede its rename in a prepared rotation."""
+    if rotation.get("state") != "prepared" or "rotation.json" in children:
+        return None
+    extras = children - set(rotation["old_children"])
+    if len(extras) == 1:
+        name, = extras
+        if re.fullmatch(r"\.rotation\.json\.[1-9][0-9]{0,9}\.tmp", name):
+            return name
+    return None
+
+
+def _finish_rotation_metadata(root: Path, temporary: str, expected: Mapping[str, Any]) -> None:
+    """Publish only the canonical bytes bound to both verified generations."""
+    import ctypes
+
+    path = root / temporary
+    data, owner = _read_regular(path, "pending rotation metadata", 1024 * 1024)
+    if (data != _canonical(expected) or owner.st_nlink != 1 or owner.st_uid != os.geteuid()
+            or stat.S_IMODE(owner.st_mode) & ~0o660):
+        _fail("pending rotation metadata temporary differs from its journal or owner")
+    # Never overwrite a rotation.json that appeared during verification.
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        _fail("atomic no-replace rotation recovery is unavailable")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    try:
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            current = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+            if _file_signature(current) != _file_signature(owner):
+                _fail("pending rotation metadata temporary changed before recovery")
+            if rename(directory, os.fsencode(temporary), directory, b"rotation.json", 1) != 0:
+                _fail("cannot publish recovered rotation metadata without replacing another file")
+            os.fsync(directory)
+            if not os.path.samestat(owner, os.stat("rotation.json", dir_fd=directory, follow_symlinks=False)):
+                _fail("recovered rotation metadata identity changed")
+        finally:
+            os.close(directory)
+    except OSError as error:
+        _fail(f"cannot recover rotation metadata: {error}")
+
+
 def _rotation_validate_full(
     root: Path,
     name: str,
@@ -3090,15 +3145,19 @@ def _rotation_validate_full(
     )
     if _sha256_bytes(receipt_bytes) != expected_sha256 or set(children) != expected_children:
         _fail(f"{name} differs from the pending rotation receipt")
-    identity_names = expected_children - ({"rotation.json"} if backup else set())
+    temporary = _metadata_temporary(rotation, expected_children) if backup else None
+    identity_names = expected_children - ({temporary or "rotation.json"} if backup else set())
     _rotation_validate_identity_map(root, identity_names, identity, name)
-    if candidate:
+    if candidate or output:
         _assert_direct_candidate_inventory(
-            root, receipt["artifacts"], include_receipt=True
+            root, receipt["artifacts"], include_receipt=True, published=output
         )
     if backup:
         metadata_path = root / "rotation.json"
         expected = _rotation_metadata_document(rotation)
+        if temporary is not None:
+            _assert_exact_backup_inventory(root, receipt, name, metadata_file=temporary)
+            _finish_rotation_metadata(root, temporary, expected)
         try:
             metadata_path.lstat()
         except FileNotFoundError:
@@ -3158,7 +3217,8 @@ def _rotation_validate_partitions(
         if backup is not None
         else None
     )
-    backup_payload = (backup_children or set()) - {"rotation.json"}
+    temporary = _metadata_temporary(rotation, backup_children or set())
+    backup_payload = (backup_children or set()) - {temporary or "rotation.json"}
     if output_children - old_names - new_names:
         _fail("pending rotation has unknown current children")
     if candidate_children is not None and candidate_children - new_names:
@@ -3247,6 +3307,8 @@ def _rotation_validate_partitions(
 
     moved_old = {name for name, location in old_locations.items() if location == "backup"}
     moved_new = {name for name, location in new_locations.items() if location == "output"}
+    if temporary is not None and (moved_old != old_names or moved_new != new_names):
+        _fail("rotation metadata temporary precedes a complete package transfer")
     return moved_old, moved_new, output_children, candidate_children, backup_children
 
 
@@ -3271,12 +3333,19 @@ def _recover_pending_package_rotation(output: Path, control_root: Path, build_ro
     # the only published state.  Candidate marker cleanup is then the final
     # idempotent step; no payload is removed from an unknown location.
     if moved_new == new_names and moved_old == old_names:
+        current, _ = _rotation_validate_full(
+            output,
+            "published backend package",
+            rotation,
+            new_sha256,
+            new_names,
+            rotation["new_identity"],
+            output=True,
+        )
         if old_names:
             if backup is None:
                 _fail("published pending rotation has no verified rollback namespace")
-            backup_expected = old_names | (
-                {"rotation.json"} if backup_children and "rotation.json" in backup_children else set()
-            )
+            backup_expected = old_names | (backup_children or set())
             _rotation_validate_full(
                 backup,
                 "pending backend package backup",
@@ -3288,15 +3357,6 @@ def _recover_pending_package_rotation(output: Path, control_root: Path, build_ro
             )
         elif backup_children:
             _fail("first published pending rotation has an unexpected backup")
-        current, _ = _rotation_validate_full(
-            output,
-            "published backend package",
-            rotation,
-            new_sha256,
-            new_names,
-            rotation["new_identity"],
-            output=True,
-        )
         if candidate.exists() or candidate.is_symlink():
             if candidate_children:
                 _fail("published pending candidate still contains payload")
@@ -4111,15 +4171,19 @@ def _assert_direct_candidate_inventory(
     records: list[dict[str, Any]],
     *,
     include_receipt: bool = False,
+    published: bool = False,
 ) -> None:
-    """Reject Make leftovers before the candidate can enter package rotation."""
+    """Reject unrecorded payloads before rotation or journal replay."""
 
     optional_files = set(PACKAGE_CANDIDATE_OPTIONAL_FILES)
+    if published:
+        optional_files.discard(PACKAGE_CANDIDATE_MARKER)
+        optional_files.add("bin/fullmag")
     if include_receipt:
         optional_files.add("backend-build-receipt.json")
     allowed_files = set(optional_files)
     allowed_files.update(str(record["path"]) for record in records)
-    actual_files, actual_directories = _stage_tree_inventory(root)
+    actual_files, actual_directories = _stage_tree_inventory(root, exclude_development_control=published)
     allowed_directories: set[str] = set()
     for relative in allowed_files:
         parts = PurePosixPath(relative).parts

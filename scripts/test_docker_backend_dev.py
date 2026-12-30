@@ -3425,6 +3425,62 @@ class BackendPackageTests(unittest.TestCase):
                 {backend.PACKAGE_DEVELOPMENT_DIRNAME},
             )
 
+    def test_write_json_cannot_unlink_a_preexisting_temporary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "rotation.json"
+            other = output.with_name(f".rotation.json.{os.getpid()}.tmp")
+            other.write_bytes(b"belongs to another publisher")
+            with self.assertRaises(backend.BackendBuildError):
+                backend._write_json(output, {"key": "value"}, "metadata")
+            self.assertEqual(other.read_bytes(), b"belongs to another publisher")
+            self.assertFalse(output.exists())
+
+    def test_rotation_recovers_only_a_journal_bound_metadata_temporary(self):
+        for fault in ("valid", "corrupt", "linked", "duplicate", "unexpected", "nested", "current-changed"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                package, build, control, candidate, old, ready = self._ready_rotation_fixture(
+                    Path(directory), ".backend-package-candidate-metadata-replay"
+                )
+                replace = os.replace
+
+                def interrupt_before_metadata(source, target):
+                    if Path(target).name == "rotation.json":
+                        raise KeyboardInterrupt("metadata synced before rename")
+                    return replace(source, target)
+
+                with patch.object(os, "replace", interrupt_before_metadata), self.assertRaises(KeyboardInterrupt):
+                    backend._rotate_package(package, candidate, control, old[2], old[1], ready)
+                backup, = (control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir()
+                temporary = backup / f".rotation.json.{os.getpid()}.tmp"
+                original = temporary.read_bytes()
+                published = backup / "rotation.json"
+                journal = control / backend.PACKAGE_ROTATION_JOURNAL_NAME
+                if fault == "valid":
+                    for _ in range(2):
+                        backend._recover_pending_package_rotation(package, control, build)
+                    self.assertFalse(journal.exists() or temporary.exists() or candidate.exists())
+                    self.assertEqual(published.read_bytes(), original)
+                    self.assertEqual((backup / "backend-build-receipt.json").read_bytes(), old[1])
+                    self.assertEqual((package / "backend-build-receipt.json").read_bytes(), ready)
+                    continue
+                if fault == "corrupt":
+                    temporary.write_bytes(original + b" ")
+                elif fault == "linked":
+                    os.link(temporary, Path(directory) / "foreign")
+                elif fault == "duplicate":
+                    (backup / f".rotation.json.{os.getpid()+1}.tmp").write_bytes(original)
+                elif fault == "unexpected":
+                    (backup / "foreign").write_bytes(b"do not touch")
+                elif fault == "nested":
+                    (package / "bin" / "foreign").write_bytes(b"keep")
+                else:
+                    (package / "backend-build-receipt.json").write_bytes(b"{}")
+                before = temporary.read_bytes(), journal.read_bytes()
+                with self.assertRaises(backend.BackendBuildError):
+                    backend._recover_pending_package_rotation(package, control, build)
+                self.assertEqual((temporary.read_bytes(), journal.read_bytes()), before)
+                self.assertFalse(published.exists())
+
     def test_rotation_journal_preserves_unknown_partition_without_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
