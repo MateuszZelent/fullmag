@@ -217,6 +217,47 @@ Siedem próbek nie wystarcza do wyznaczenia stabilnego p95 dla długiego biegu.
 W obu powtórzeniach mierzono publikację w API. Czas rysowania wymaga
 [osobnego pomiaru w przeglądarce](browser.md).
 
+## Powtórzenie po zmianie przesyłania pól i wyników
+
+W wersji `6e0726ca6ab0bdabb868755fe73069b4f5e6e31e` porównano dwie serie
+na siatce FDM 512 × 512 ze 100 rdzeniami. Solver korzystał z RTX 4080 SUPER
+w trybie GPU `strict` z precyzją FP64. Detekcja działała na CPU.
+Krok wynosił 2 fs. W pierwszej serii zapisywano co 50 kroków, w drugiej
+co 100. W każdej serii były trzy oddzielne obliczenia tej samej konfiguracji
+fizycznej. Czas po Solve obejmuje oczekiwanie na pozostałe wyniki analizy.
+
+| Kroki i tryb | Czas Solve [s] | Zmiana | Źródło [kl./s] | Opóźnienie do API p50 / p95 [s] | Czas po Solve [s] |
+|---|---:|---:|---:|---:|---:|
+| 300, wyłączony | 18,255 | — | — | — | 0,009 |
+| 300, podgląd | 17,582 | −3,68% | 9,68 | 1,652 / 1,863 | 0,008 |
+| 300, pełne śledzenie | 17,302 | −5,22% | 10,03 | 26,717 / 39,583 | 33,102 |
+| 600, wyłączony | 19,688 | — | — | — | 0,013 |
+| 600, podgląd | 20,844 | +5,87% | 5,96 | 3,023 / 3,141 | 0,010 |
+| 600, pełne śledzenie | 21,943 | +11,46% | 3,83 | 31,992 / 45,242 | 36,330 |
+
+W pierwszej serii p95 publikacji podglądu spadło z pierwotnych 11,700 s do
+1,863 s. Dla pełnego śledzenia skróciło się ze 130,642 s do 39,583 s, a czas
+opróżnienia kolejki ze 123,03 s do 33,10 s. Każdy wariant obejmował siedem
+chwil pomiarowych z polem początkowym włącznie. Z takiej próby nie można
+wnioskować o stabilnym p95 ani o przyspieszeniu solvera przez monitor.
+
+W drugiej serii źródło dostarczało podglądowi około sześciu próbek na sekundę.
+Przyrost czasu Solve z perspektywy klienta wyniósł 5,87%. W krótszym oknie
+rejestratora procesu obliczeniowego koszt tej samej liczby kroków wzrósł
+o 45,35%. Nie osiągnięto celów 5% narzutu i 250 ms do znacznika. Sama
+publikacja w API trwała dłużej, a tabela nie uwzględnia rysowania w przeglądarce.
+
+Dla każdego z dwóch przebiegów z pełnym śledzeniem porównano 700 położeń
+i ładunków z niezależnym odczytem Zarr. Wszystkie wartości były identyczne,
+bez braków i zamiany torów. Maksymalne różnice dla podglądu wyniosły 4,68 pm
+i 0,0000495 w Q. Skrót SHA-256 rozkodowanego pola był wspólny dla trzech
+wariantów w każdej serii.
+
+| Kroki | SHA-256 rozkodowanego pola |
+|---|---|
+| 300 | `44f3cf3654dd68609ad7078441b7d4eca3bb10424771624f8d3565169b11c09e` |
+| 600 | `454a7003fa34c4f85530b6e34813770f0555fa7bb1b8532840f29948fd783806` |
+
 ## Kontrola bez API
 
 ```bash
