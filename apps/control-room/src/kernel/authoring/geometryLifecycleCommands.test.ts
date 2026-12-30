@@ -287,7 +287,7 @@ describe("geometry lifecycle command adapters", () => {
     expect(detail).not.toHaveBeenCalled();
   });
 
-  it("completes when allowSameMeshRevision is true even if resource_invalidations is empty (B3-3)", async () => {
+  it("keeps completion unconfirmed without a published mesh revision even when unchanged revisions are allowed", async () => {
     const detail = vi.fn().mockResolvedValue({
       command_id: "cmd-idempotent",
       status: "completed",
@@ -299,7 +299,30 @@ describe("geometry lifecycle command adapters", () => {
       baseMeshRevision: 7,
       pollDelaysMs: [0],
     });
-    expect(result).toMatchObject({ commandId: "cmd-idempotent", status: "completed" });
+    expect(result).toMatchObject({
+      commandId: "cmd-idempotent", status: "pending", observation: "publication-unconfirmed",
+    });
+  });
+
+  it.each([
+    [7, true, "completed"],
+    [7, false, "pending"],
+    [6, true, "pending"],
+    [8, false, "completed"],
+  ] as const)("checks published revision %i with allowSameMeshRevision=%s", async (revision, allowSameMeshRevision, status) => {
+    const detail = vi.fn().mockResolvedValue({
+      command_id: "cmd-idempotent",
+      status: "completed",
+      completion_status: "completed",
+      resource_invalidations: [{ resource_key: "data/domain/topology", revision }],
+    });
+    const result = await awaitMeshCommandTerminal({ detail } as never, "cmd-idempotent", {
+      allowSameMeshRevision,
+      baseMeshRevision: 7,
+      pollDelaysMs: [0],
+    });
+    expect(result.status).toBe(status);
+    if (status === "pending") expect(result.observation).toBe("publication-unconfirmed");
   });
 
   it("keeps a missing command unconfirmed and avoids raw 'unknown' on disconnect", async () => {

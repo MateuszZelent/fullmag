@@ -1986,7 +1986,7 @@ describe("geometry lifecycle command contributions", () => {
       expect(await result).toEqual({ commandId: "cmd-slow", status: "completed" });
       expect(submit).toHaveBeenCalledOnce();
       expect(detail).toHaveBeenLastCalledWith("cmd-slow", { sessionScopeKey: "session=A&epoch=1" });
-      expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(3);
+      expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe("mesh-completion:cmd-slow:3");
       expect(resources.getRevision(DATA_DOMAIN_TOPOLOGY_PATH)).toBe("mesh-completion:cmd-slow:3");
       expect(vi.getTimerCount()).toBe(0);
     } finally {
