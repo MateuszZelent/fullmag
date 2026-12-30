@@ -1,0 +1,415 @@
+{
+  "document": {
+    "path": "docs/physics/0710-analytical-reference-models-kittel-and-kalinikos-slavin.md"
+  },
+  "backend_matrix": [
+    { "solver": "FEM", "device": "CPU", "status": "documented" },
+    { "solver": "FEM", "device": "GPU", "status": "documented" },
+    { "solver": "FDM", "device": "CPU", "status": "documented" },
+    { "solver": "FDM", "device": "GPU", "status": "documented" }
+  ],
+  "equations": [
+    {
+      "id": "eq-kittel-free-energy",
+      "symbols": ["E", "M_s", "m", "m_x", "m_y", "m_z", "B_ext_vec", "mu_0", "N_x", "N_y", "N_z", "K_u_par", "K_u_perp"],
+      "sources": ["src-kittel-energy"]
+    },
+    {
+      "id": "eq-kittel-uniform-fmr",
+      "symbols": ["f_Kittel", "gamma_over_2pi", "B_1", "B_2", "B_ext", "mu_0", "M_s", "N_x", "N_y", "N_z", "K_u_par", "K_u_perp"],
+      "sources": ["src-kittel-uniform"]
+    },
+    {
+      "id": "eq-kittel-ellipticity",
+      "symbols": ["ellipticity", "B_1", "B_2", "H_tan"],
+      "sources": ["src-kittel-uniform", "src-smit-beljers"]
+    },
+    {
+      "id": "eq-smit-beljers-fmr",
+      "symbols": ["f_SB", "gamma_over_2pi", "M_s", "theta_0", "E_tt", "E_pp", "E_tp"],
+      "sources": ["src-smit-beljers"]
+    },
+    {
+      "id": "eq-smit-beljers-tangent",
+      "symbols": ["H_tan", "e_a", "m_0", "delta_ab", "f_SB", "gamma_over_2pi", "M_s", "E"],
+      "sources": ["src-smit-beljers", "src-ks-equilibrium"]
+    },
+    {
+      "id": "eq-ks-diagonal-dispersion",
+      "symbols": ["F_ab", "gamma_over_2pi", "B_ab", "f_M", "alpha_ex", "k", "kappa_sq", "delta_ab", "P_nn", "e_a", "k_hat", "z_hat", "f_n", "df_dmi"],
+      "sources": ["src-ks-diagonal", "src-ks-equilibrium"]
+    },
+    {
+      "id": "eq-ks-pnn-unpinned",
+      "symbols": ["P_nn", "k", "d", "n", "kappa_n"],
+      "sources": ["src-ks-pnn"]
+    },
+    {
+      "id": "eq-ks-pnn-pinned",
+      "symbols": ["P_nn", "k", "d", "n", "kappa_n"],
+      "sources": ["src-ks-pnn"]
+    },
+    {
+      "id": "eq-ks-dmi-shift",
+      "symbols": ["df_dmi", "gamma_over_2pi", "D_ind", "D_bulk", "M_s", "z_hat", "m_0", "k_vec"],
+      "sources": ["src-ks-diagonal"]
+    },
+    {
+      "id": "eq-ks-group-velocity",
+      "symbols": ["v_g", "f_n", "k", "varphi_k"],
+      "sources": ["src-ks-vg"]
+    }
+  ],
+  "symbols": [
+    { "id": "M_s", "latex": "M_s", "meaning": "Saturation magnetization", "si_unit": "\\mathrm{A\\,m^{-1}}" },
+    { "id": "A_ex", "latex": "A_{\\mathrm{ex}}", "meaning": "Isotropic exchange stiffness constant", "si_unit": "\\mathrm{J\\,m^{-1}}" },
+    { "id": "gamma_over_2pi", "latex": "\\gamma/(2\\pi)", "meaning": "Reduced gyromagnetic ratio", "si_unit": "\\mathrm{Hz\\,T^{-1}}" },
+    { "id": "mu_0", "latex": "\\mu_0", "meaning": "Vacuum magnetic permeability", "si_unit": "\\mathrm{H\\,m^{-1}}" },
+    { "id": "B_ext", "latex": "B_{\\mathrm{ext}}", "meaning": "Static external magnetic induction magnitude", "si_unit": "\\mathrm{T}" },
+    { "id": "B_ext_vec", "latex": "\\mathbf{B}_{\\mathrm{ext}}", "meaning": "Static external magnetic induction vector", "si_unit": "\\mathrm{T}" },
+    { "id": "B_1", "latex": "B_1", "meaning": "In-plane transverse stiffness field along y", "si_unit": "\\mathrm{T}" },
+    { "id": "B_2", "latex": "B_2", "meaning": "Out-of-plane transverse stiffness field along z", "si_unit": "\\mathrm{T}" },
+    { "id": "B_ab", "latex": "B_{ab}", "meaning": "Static tangent-plane stiffness field tensor component", "si_unit": "\\mathrm{T}" },
+    { "id": "m", "latex": "\\mathbf{m}", "meaning": "Unit magnetization direction vector", "si_unit": "1" },
+    { "id": "m_0", "latex": "\\mathbf{m}_0", "meaning": "Static equilibrium unit magnetization vector", "si_unit": "1" },
+    { "id": "m_x", "latex": "m_x", "meaning": "Magnetization x-component", "si_unit": "1" },
+    { "id": "m_y", "latex": "m_y", "meaning": "Magnetization y-component", "si_unit": "1" },
+    { "id": "m_z", "latex": "m_z", "meaning": "Magnetization z-component", "si_unit": "1" },
+    { "id": "theta", "latex": "\\theta", "meaning": "Magnetization polar angle from film normal z", "si_unit": "\\mathrm{rad}" },
+    { "id": "phi", "latex": "\\phi", "meaning": "Magnetization in-plane azimuth angle from x", "si_unit": "\\mathrm{rad}" },
+    { "id": "theta_0", "latex": "\\theta_0", "meaning": "Equilibrium magnetization polar angle from z", "si_unit": "\\mathrm{rad}" },
+    { "id": "phi_0", "latex": "\\phi_0", "meaning": "Equilibrium magnetization azimuth angle from x", "si_unit": "\\mathrm{rad}" },
+    { "id": "theta_H", "latex": "\\theta_H", "meaning": "External field polar angle from film normal z", "si_unit": "\\mathrm{deg}" },
+    { "id": "phi_H", "latex": "\\phi_H", "meaning": "External field in-plane azimuth angle from x", "si_unit": "\\mathrm{deg}" },
+    { "id": "N_x", "latex": "N_x", "meaning": "Ellipsoidal demagnetization factor along x", "si_unit": "1" },
+    { "id": "N_y", "latex": "N_y", "meaning": "Ellipsoidal demagnetization factor along y", "si_unit": "1" },
+    { "id": "N_z", "latex": "N_z", "meaning": "Ellipsoidal demagnetization factor along z", "si_unit": "1" },
+    { "id": "K_u_par", "latex": "K_{u,\\parallel}", "meaning": "In-plane uniaxial anisotropy energy density", "si_unit": "\\mathrm{J\\,m^{-3}}" },
+    { "id": "K_u_perp", "latex": "K_{u,\\perp}", "meaning": "Perpendicular uniaxial anisotropy energy density", "si_unit": "\\mathrm{J\\,m^{-3}}" },
+    { "id": "E", "latex": "E(\\mathbf{m})", "meaning": "Macrospin free-energy density", "si_unit": "\\mathrm{J\\,m^{-3}}" },
+    { "id": "E_tt", "latex": "E_{\\theta\\theta}", "meaning": "Second polar derivative of free-energy density", "si_unit": "\\mathrm{J\\,m^{-3}}" },
+    { "id": "E_pp", "latex": "E_{\\phi\\phi}", "meaning": "Second azimuthal derivative of free-energy density", "si_unit": "\\mathrm{J\\,m^{-3}}" },
+    { "id": "E_tp", "latex": "E_{\\theta\\phi}", "meaning": "Mixed angular derivative of free-energy density", "si_unit": "\\mathrm{J\\,m^{-3}}" },
+    { "id": "e_a", "latex": "\\mathbf{e}_a", "meaning": "Orthonormal tangent basis vector at equilibrium", "si_unit": "1" },
+    { "id": "delta_ab", "latex": "\\delta_{ab}", "meaning": "Kronecker delta symbol", "si_unit": "1" },
+    { "id": "H_tan", "latex": "\\mathbf{H}_{\\mathrm{tan}}", "meaning": "Riemannian tangent-plane energy Hessian", "si_unit": "\\mathrm{J\\,m^{-3}}" },
+    { "id": "f_Kittel", "latex": "f_{\\mathrm{Kittel}}", "meaning": "Uniform saturated Kittel FMR frequency", "si_unit": "\\mathrm{Hz}" },
+    { "id": "f_SB", "latex": "f_{\\mathrm{SB}}", "meaning": "Smit-Beljers equilibrium FMR frequency", "si_unit": "\\mathrm{Hz}" },
+    { "id": "ellipticity", "latex": "\\varepsilon", "meaning": "Verba-Korber LLG precession ellipticity factor", "si_unit": "1" },
+    { "id": "d", "latex": "d", "meaning": "Ferromagnetic film thickness along z", "si_unit": "\\mathrm{m}" },
+    { "id": "k_vec", "latex": "\\mathbf{k}", "meaning": "In-plane spin-wave wavevector", "si_unit": "\\mathrm{rad\\,m^{-1}}" },
+    { "id": "k", "latex": "k", "meaning": "In-plane spin-wave wavevector magnitude", "si_unit": "\\mathrm{rad\\,m^{-1}}" },
+    { "id": "k_hat", "latex": "\\hat{\\mathbf{k}}", "meaning": "Unit in-plane wavevector direction", "si_unit": "1" },
+    { "id": "varphi_k", "latex": "\\varphi_k", "meaning": "In-plane wavevector propagation angle from x", "si_unit": "\\mathrm{deg}" },
+    { "id": "n", "latex": "n", "meaning": "Perpendicular standing spin-wave subband index", "si_unit": "1" },
+    { "id": "kappa_n", "latex": "\\kappa_n", "meaning": "Quantized perpendicular spin-wave wavenumber", "si_unit": "\\mathrm{rad\\,m^{-1}}" },
+    { "id": "kappa_sq", "latex": "\\kappa_n^{\\mathrm{sq}}", "meaning": "Signed squared perpendicular wavenumber", "si_unit": "\\mathrm{rad^2\\,m^{-2}}" },
+    { "id": "f_M", "latex": "f_M", "meaning": "Characteristic magnetization frequency", "si_unit": "\\mathrm{Hz}" },
+    { "id": "alpha_ex", "latex": "\\alpha_{\\mathrm{ex}}", "meaning": "Squared exchange length", "si_unit": "\\mathrm{m^2}" },
+    { "id": "P_nn", "latex": "P_{nn}(kd)", "meaning": "Kalinikos-Slavin diagonal dipolar matrix element", "si_unit": "1" },
+    { "id": "F_ab", "latex": "F_{ab}", "meaning": "Diagonal dipole-exchange dynamic stiffness matrix", "si_unit": "\\mathrm{Hz}" },
+    { "id": "f_n", "latex": "f_n(\\mathbf{k})", "meaning": "Spin-wave dispersion frequency of subband n", "si_unit": "\\mathrm{Hz}" },
+    { "id": "D_ind", "latex": "D_{\\mathrm{ind}}", "meaning": "Interfacial Dzyaloshinskii-Moriya interaction constant", "si_unit": "\\mathrm{J\\,m^{-2}}" },
+    { "id": "D_bulk", "latex": "D_{\\mathrm{bulk}}", "meaning": "Bulk Dzyaloshinskii-Moriya interaction constant", "si_unit": "\\mathrm{J\\,m^{-2}}" },
+    { "id": "K_s", "latex": "K_s", "meaning": "Symmetric surface pinning anisotropy constant", "si_unit": "\\mathrm{J\\,m^{-2}}" },
+    { "id": "df_dmi", "latex": "\\Delta f_{\\mathrm{DMI}}", "meaning": "Linear DMI nonreciprocal frequency shift", "si_unit": "\\mathrm{Hz}" },
+    { "id": "v_g", "latex": "v_g(k)", "meaning": "Directional spin-wave group velocity", "si_unit": "\\mathrm{m\\,s^{-1}}" },
+    { "id": "z_hat", "latex": "\\hat{\\mathbf{z}}", "meaning": "Unit film normal vector", "si_unit": "1" }
+  ],
+  "sources": [
+    {
+      "id": "src-kittel-energy",
+      "path": "crates/fullmag-analytical-models/src/models/fmr/kittel.rs",
+      "symbol": "free_energy_density",
+      "responsibility": "Compute macrospin Zeeman, demagnetization, and uniaxial anisotropy energy density."
+    },
+    {
+      "id": "src-kittel-uniform",
+      "path": "crates/fullmag-analytical-models/src/models/fmr/kittel.rs",
+      "symbol": "evaluate_uniform_saturated",
+      "responsibility": "Evaluate closed-form Kittel FMR frequency and Verba-Korber precession ellipticity."
+    },
+    {
+      "id": "src-smit-beljers",
+      "path": "crates/fullmag-analytical-models/src/models/fmr/kittel.rs",
+      "symbol": "evaluate_smit_beljers",
+      "responsibility": "Minimize macrospin free energy on S^2 and evaluate coordinate-free tangent-plane Hessian FMR."
+    },
+    {
+      "id": "src-ks-equilibrium",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/kalinikos_slavin.rs",
+      "symbol": "solve_thin_film_equilibrium",
+      "responsibility": "Solve thin-film Smit-Beljers equilibrium and tangent-plane stiffness tensor for arbitrary field tilt."
+    },
+    {
+      "id": "src-ks-pnn",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/kalinikos_slavin.rs",
+      "symbol": "kalinikos_slavin_p_nn",
+      "responsibility": "Compute Kalinikos-Slavin diagonal dipolar matrix element P_nn(kd) and Rado-Weertman perpendicular quantization."
+    },
+    {
+      "id": "src-ks-diagonal",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/kalinikos_slavin.rs",
+      "symbol": "evaluate_ks_diagonal_hz",
+      "responsibility": "Evaluate diagonal dipole-exchange spin-wave frequency f_n(kx, ky) with interfacial and bulk DMI."
+    },
+    {
+      "id": "src-ks-vg",
+      "path": "crates/fullmag-analytical-models/src/models/dispersion/kalinikos_slavin.rs",
+      "symbol": "evaluate_ks_group_velocity_m_per_s",
+      "responsibility": "Evaluate directional spin-wave group velocity v_g(k) = 2*pi * df/dk."
+    },
+    {
+      "id": "src-fitting",
+      "path": "crates/fullmag-analytical-models/src/fitting.rs",
+      "symbol": "run_model_fit",
+      "responsibility": "Run branch-scoped bounded Levenberg-Marquardt fitting with asymptotic covariance uncertainties."
+    },
+    {
+      "id": "src-python-api",
+      "path": "packages/fullmag-py/src/fullmag/analysis/models/__init__.py",
+      "symbol": "evaluate",
+      "responsibility": "Expose fm.analysis.models evaluation via _fullmag_analytical or HTTP API v2."
+    },
+    {
+      "id": "src-api-evaluate",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analytical_models.rs",
+      "symbol": "evaluate_analytical_model",
+      "responsibility": "Serve sessionless POST /v2/analysis/analytical-models/{model_id}/evaluate."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "fmr.kittel.Ms",
+        "type": "float",
+        "default": "140000.0",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "1 <= Ms <= 3e6",
+        "meaning": "Saturation magnetization",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ms\"]"
+      },
+      {
+        "python": "fmr.kittel.gamma_over_2pi",
+        "type": "float",
+        "default": "28024951424.2",
+        "si_unit": "\\mathrm{Hz\\,T^{-1}}",
+        "validation": "1e9 <= gamma_over_2pi <= 1e11",
+        "meaning": "Reduced gyromagnetic ratio",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"gamma_over_2pi\"]"
+      },
+      {
+        "python": "fmr.kittel.B_ext",
+        "type": "float",
+        "default": "0.1",
+        "si_unit": "\\mathrm{T}",
+        "validation": "-20 <= B_ext <= 20",
+        "meaning": "Static bias induction for f0_scalar",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"B_ext\"]"
+      },
+      {
+        "python": "fmr.kittel.Nx",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "1",
+        "validation": "0 <= Nx <= 1",
+        "meaning": "Ellipsoidal demag factor Nx",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Nx\"]"
+      },
+      {
+        "python": "fmr.kittel.Ny",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "1",
+        "validation": "0 <= Ny <= 1",
+        "meaning": "Ellipsoidal demag factor Ny",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ny\"]"
+      },
+      {
+        "python": "fmr.kittel.Nz",
+        "type": "float",
+        "default": "1.0",
+        "si_unit": "1",
+        "validation": "0 <= Nz <= 1",
+        "meaning": "Ellipsoidal demag factor Nz",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Nz\"]"
+      },
+      {
+        "python": "fmr.kittel.Ku_in_plane",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-3}}",
+        "validation": "-5e6 <= Ku_in_plane <= 5e6",
+        "meaning": "In-plane uniaxial anisotropy along x",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ku_in_plane\"]"
+      },
+      {
+        "python": "fmr.kittel.Ku_perp",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-3}}",
+        "validation": "-5e6 <= Ku_perp <= 5e6",
+        "meaning": "Perpendicular uniaxial anisotropy along z",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ku_perp\"]"
+      },
+      {
+        "python": "fmr.kittel.field_polar_angle_deg",
+        "type": "float",
+        "default": "90.0",
+        "si_unit": "\\mathrm{deg}",
+        "validation": "0 <= field_polar_angle_deg <= 180",
+        "meaning": "External field polar angle from z",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"field_polar_angle_deg\"]"
+      },
+      {
+        "python": "fmr.kittel.field_azimuth_deg",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{deg}",
+        "validation": "-180 <= field_azimuth_deg <= 180",
+        "meaning": "External field azimuth from x",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"field_azimuth_deg\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.Ms",
+        "type": "float",
+        "default": "800000.0",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "1 <= Ms <= 3e6",
+        "meaning": "Film saturation magnetization",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ms\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.Aex",
+        "type": "float",
+        "default": "1.3e-11",
+        "si_unit": "\\mathrm{J\\,m^{-1}}",
+        "validation": "0 <= Aex <= 2e-10",
+        "meaning": "Exchange stiffness constant",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Aex\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.gamma_over_2pi",
+        "type": "float",
+        "default": "28024951424.2",
+        "si_unit": "\\mathrm{Hz\\,T^{-1}}",
+        "validation": "1e9 <= gamma_over_2pi <= 1e11",
+        "meaning": "Reduced gyromagnetic ratio",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"gamma_over_2pi\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.B_ext",
+        "type": "float",
+        "default": "0.1",
+        "si_unit": "\\mathrm{T}",
+        "validation": "0 <= B_ext <= 20",
+        "meaning": "Static external bias induction magnitude",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"B_ext\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.thickness_m",
+        "type": "float",
+        "default": "5e-08",
+        "si_unit": "\\mathrm{m}",
+        "validation": "2e-10 <= thickness_m <= 1e-3",
+        "meaning": "Ferromagnetic film thickness",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"thickness_m\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.propagation_angle_deg",
+        "type": "float",
+        "default": "90.0",
+        "si_unit": "\\mathrm{deg}",
+        "validation": "-180 <= propagation_angle_deg <= 180",
+        "meaning": "In-plane propagation angle from x",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"propagation_angle_deg\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.Ku_in_plane",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-3}}",
+        "validation": "-5e6 <= Ku_in_plane <= 5e6",
+        "meaning": "In-plane uniaxial anisotropy along x",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ku_in_plane\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.Ku_perp",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-3}}",
+        "validation": "-5e6 <= Ku_perp <= 5e6",
+        "meaning": "Perpendicular uniaxial anisotropy along z",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ku_perp\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.field_polar_angle_deg",
+        "type": "float",
+        "default": "90.0",
+        "si_unit": "\\mathrm{deg}",
+        "validation": "0 <= field_polar_angle_deg <= 180",
+        "meaning": "External field polar angle from z",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"field_polar_angle_deg\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.field_azimuth_deg",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{deg}",
+        "validation": "-180 <= field_azimuth_deg <= 180",
+        "meaning": "External field azimuth from x",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"field_azimuth_deg\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.D_ind",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "-0.02 <= D_ind <= 0.02",
+        "meaning": "Interfacial DMI constant",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"D_ind\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.D_bulk",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "-0.02 <= D_bulk <= 0.02",
+        "meaning": "Bulk DMI constant",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"D_bulk\"]"
+      },
+      {
+        "python": "dispersion.kalinikos_slavin.Ks_surf",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "-0.01 <= Ks_surf <= 0.01",
+        "meaning": "Surface pinning anisotropy constant",
+        "backend_support": "FEM/FDM CPU/GPU (reference)",
+        "problem_ir": "provenance.effective_parameters_si[\"Ks_surf\"]"
+      }
+    ]
+  }
+}
