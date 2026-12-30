@@ -30,6 +30,7 @@ import {
   type AnalyzeWorkspaceStore,
 } from "@/kernel/analysis";
 import type { Selection } from "@/kernel/selection/selectionTypes";
+import { copyTextToClipboard } from "@/shared/browser/copyTextToClipboard";
 import { defaultWavevectorAngleDeg, effectiveSpaceTimeGridShape } from "@/shared/domain/analysis/stage2SignalPipeline";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
@@ -43,7 +44,7 @@ import {
   type InspectorSpec,
   type InspectorTone,
 } from "../../../template";
-import { createLinkedReferenceBinding } from "./analyzeStudioInspectorHelpers";
+import { buildPythonSnippetForInstance, createLinkedReferenceBinding } from "./analyzeStudioInspectorHelpers";
 
 export interface AnalyzeInstanceInspectorExtensions {
   /** Optional Stage 1D Target Scope section provided by shared analysis UI. */
@@ -116,20 +117,6 @@ function statusLabelForInstance(status: AnalysisInstance["status"]): string {
     case "draft":
       return "Draft";
   }
-}
-
-function buildPythonSnippetForInstance(instance: AnalysisInstance): string {
-  const lines = [
-    `# Fullmag Analyze Studio — ${instance.label}`,
-    `# Module: ${instance.moduleId} (instance_id=${instance.instanceId})`,
-    "import json",
-    "import fullmag as fm",
-    "",
-    `source_id = ${instance.sourceId === null ? "None" : JSON.stringify(instance.sourceId)}`,
-    `target_scope = json.loads(${JSON.stringify(JSON.stringify(instance.targetScope))})`,
-    `params = json.loads(${JSON.stringify(JSON.stringify(instance.draftParams))})`,
-  ];
-  return lines.join("\n");
 }
 
 function draftFromInstance(
@@ -892,15 +879,12 @@ export function AnalyzeInstanceInspector({
             icon: Code2,
             variant: "outline",
             onRun: async (ctx: InspectorActionContext<InstanceInspectorDraft>) => {
-              const snippet = buildPythonSnippetForInstance(instance);
               try {
-                if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                  await navigator.clipboard.writeText(snippet);
-                }
+                await copyTextToClipboard(buildPythonSnippetForInstance(instance));
+                ctx.notify("Copied Python configuration", instance.label);
               } catch {
-                // Clipboard unavailable in headless environments.
+                ctx.notify("Could not copy Python configuration", instance.label, { variant: "error" });
               }
-              ctx.notify("Copied Python script", instance.label);
             },
           },
         ],

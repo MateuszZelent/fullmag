@@ -156,6 +156,25 @@ export function createPinnedReferenceBinding(
   };
 }
 
+export function buildPythonSnippetForInstance(instance: AnalysisInstance): string {
+  // Decode JSON as data so nested booleans and nulls work in Python and
+  // literal text (including quotes and line breaks in labels) stays intact.
+  const value = (data: unknown) => `json.loads(${JSON.stringify(JSON.stringify(data))})`;
+  return [
+    "# Fullmag Analyze Studio — editable draft configuration",
+    "import json",
+    "",
+    `label = ${JSON.stringify(instance.label)}`,
+    `module_id = ${JSON.stringify(instance.moduleId)}`,
+    `instance_id = ${JSON.stringify(instance.instanceId)}`,
+    `source_id = ${value(instance.sourceId)}`,
+    `source_revision = ${value(instance.sourceRevision)}`,
+    `input_bindings = ${value(instance.inputBindings)}`,
+    `target_scope = ${value(instance.targetScope)}`,
+    `params = ${value(instance.draftParams)}`,
+  ].join("\n");
+}
+
 export function resolveOperationForInstance(
   instance: AnalysisInstance,
 ): TrajectoryOperation {
