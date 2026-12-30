@@ -335,6 +335,87 @@ class AdmissionTests(AdmissionFixture):
             admission.finish(self.binding, op, op["receipt"])
         self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
 
+    def _failed_start(self, *, change=None, log_end=None, health=True):
+        import copy
+        import json
+        import docker_volume_dev as dev
+        import docker_volume_resources as resources
+
+        self.binding.to_record.return_value = {"engine": "podman", "store_sha256": self.binding.store_sha256}
+        control = Mock(project="project-a")
+        op = self.start()
+        op.update(disk_producer_pending=True, root="development/attempts/" + "a" * 32)
+        receipt = op["receipt"]
+        del receipt["disk_dispatch_confirmed"]
+        start = "2026-12-30T21:23:31.504767394Z"
+        receipt.update(state="starting-services", ui_mode="gui", control_volume="control",
+                       backend_container="b" * 64, frontend_container="c" * 64,
+                       backend_started_at=start, frontend_started_at=start, engine_binding=self.binding.to_record())
+        control.volume = "control"
+        control._assert_live_operation_helper.return_value = op["helper_container_id"]
+        doc = {"name": control.project, "services": {}}
+        rows = []
+        for name in ("backend", "frontend"):
+            image = "sha256:" + "d" * 64
+            doc["services"][name] = {"image": image}
+            state = dict(StartedAt=start, Running=False, Status="exited", ExitCode=2, Pid=0, Dead=False,
+                         OOMKilled=True, Paused=False, Restarting=False, FinishedAt="2026-12-30T22:05:19.717031308Z")
+            if name == "frontend":
+                state.update(Running=True, Status="running", Health={"Status": "healthy"}, OOMKilled=False, Pid=12)
+            labels = {"com.docker.compose.project": control.project, "com.docker.compose.service": name}
+            rows.append(dict(Id=receipt[name + "_container"], State=state, Config=dict(Labels=labels), Image=image,
+                             RestartCount=0, HostConfig=dict(RestartPolicy=dict(Name="no", MaximumRetryCount=0))))
+        original = copy.deepcopy(rows[0])
+        if change:
+            change(rows)
+        log = ("backend-dev: phase=make state=complete exit_code=2 duration_ms=2477221\n"
+               + (log_end or "backend-dev: canonical Make target failed with exit code 2\n"))
+        control.read.return_value = doc
+        with patch.object(dev, "current_engine", return_value=self.binding), \
+                patch.object(dev, "docker_text", side_effect=[json.dumps([original]), log]), \
+                patch.object(resources, "_podman_start"), patch.object(resources, "_resource_lock"), \
+                patch.object(resources, "_assert_no_unresolved_increases"), \
+                patch.object(dev, "inspect_consumers", return_value=Mock(documents=tuple(rows))), \
+                patch.object(dev, "_validate_retained_service"), patch.object(dev, "_run_podman_healthcheck", return_value=health), \
+                patch.object(dev, "docker_capture", return_value=Mock(stdout=b'[{"Config":{}}]')):
+            with self.assertRaisesRegex(dev.BuildControlError, "Backend exited during build"):
+                dev._wait_for_publication(control, op, original["Id"], timeout=10)
+        return op
+
+    def test_pinned_make_oom_can_finish_only_after_control_publishes_failure(self):
+        op = self._failed_start()
+        self.assertFalse(op.get("disk_producer_pending"))
+        self.assertTrue(op["receipt"]["builder_exit"]["oom_killed"])
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
+        op["receipt"].update(state="failed-confirmed", disk_dispatch_confirmed=True)
+        admission.finish(self.binding, op, op["receipt"])
+        self.assertEqual(disk.inspect_budget(self.domain)["active"], 0)
+
+    def test_failed_build_with_drift_keeps_its_claim(self):
+        op = self._failed_start(change=lambda rows: rows[0]["State"].update(StartedAt="new"))
+        self.assertTrue(op["disk_producer_pending"])
+        self.assertNotIn("builder_exit", op["receipt"])
+
+    def test_restarted_frontend_keeps_its_claim(self):
+        op = self._failed_start(change=lambda rows: rows[1]["State"].update(StartedAt="other"))
+        self.assertTrue(op["disk_producer_pending"])
+
+    def test_backend_with_live_pid_keeps_its_claim(self):
+        op = self._failed_start(change=lambda rows: rows[0]["State"].update(Pid=7))
+        self.assertTrue(op["disk_producer_pending"])
+
+    def test_stale_healthy_frontend_does_not_override_a_failed_probe(self):
+        op = self._failed_start(health=False)
+        self.assertTrue(op["disk_producer_pending"])
+
+    def test_restart_policy_keeps_its_claim(self):
+        op = self._failed_start(change=lambda rows: rows[0]["HostConfig"]["RestartPolicy"].update(Name="always"))
+        self.assertTrue(op["disk_producer_pending"])
+
+    def test_incomplete_make_tail_keeps_its_claim(self):
+        op = self._failed_start(log_end="backend-dev: phase=start state=handoff\n")
+        self.assertTrue(op["disk_producer_pending"])
+
     def test_claimed_checks_reserve_cargo_test_target(self):
         op = self.start(phase="claimed-runtime-checks")
         self.assertGreaterEqual(op["disk_grant"].peak.private_test_bytes, 32 * GIB)

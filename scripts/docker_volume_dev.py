@@ -3263,6 +3263,83 @@ def _read_publication_observation(read, *, deadline):
 _PUBLICATION_PHASE_SECONDS = 4 * 60 * 60
 
 
+def _confirm_failed_make(control, operation, backend, logs):
+    """Distinguish a stopped producer from loss of the detached Compose client."""
+    from docker_volume_development_interrupted import _docker_timestamp_ns
+    import docker_volume_resources as resources
+
+    receipt = operation["receipt"]
+    if (not operation.get("disk_producer_pending") or operation.get("daemon_pending") is not False
+            or receipt.get("phase") != "development" or receipt.get("state") != "starting-services"
+            or receipt.get("ui_mode") != "gui" or receipt.get("control_volume") != control.volume
+            or receipt.get("compose_project") != control.project or "disk_grant" not in operation
+            or "phase=start state=handoff" in logs
+            or not re.search(r"(?m)^backend-dev: phase=make state=complete exit_code=2 duration_ms=\d+\r?\n"
+                             r"backend-dev: canonical Make target failed with exit code 2\s*\Z", logs)):
+        return
+    binding = current_engine()
+    if binding is None or binding.engine != "podman":
+        return
+    ids = [receipt.get(name + "_container") for name in ("backend", "frontend")]
+    if (not all(isinstance(i, str) and re.fullmatch("[a-f0-9]{64}", i) for i in ids)
+            or ids[0] == ids[1] or backend.get("Id") != ids[0]):
+        return
+    root = operation["root"]
+    with resources._resource_lock(control, root, receipt["attempt"]):
+        resources._assert_no_unresolved_increases(control, root)
+        resources._podman_start(control, binding, receipt, ids[0])
+        if (control._assert_live_operation_helper(operation) != receipt["disk_helper_id"]
+                or receipt["disk_reservation"] != operation["disk_grant"].to_record()):
+            return
+        document = control.read(root + "/compose.json")
+        if document["name"] != control.project:
+            return
+
+        def observe():
+            rows = inspect_consumers(binding, ids).documents
+            if len(rows) != 2:
+                raise BuildControlError("Incomplete DEV producer inspection")
+            for role, pin, row in zip(("backend", "frontend"), ids, rows):
+                labels = row["Config"]["Labels"]
+                if (row["Id"] != pin or row["Image"] != document["services"][role]["image"]
+                        or labels["com.docker.compose.project"] != control.project
+                        or labels["com.docker.compose.service"] != role
+                        or row["State"]["StartedAt"] != receipt[role + "_started_at"]
+                        or row["HostConfig"]["RestartPolicy"]["Name"] != "no" or row["RestartCount"] != 0):
+                    raise BuildControlError("DEV producer incarnation changed")
+            state = rows[0]["State"]
+            fields = ("StartedAt", "FinishedAt", "Status", "Running", "Pid", "ExitCode", "OOMKilled")
+            if (any(state[k] != backend["State"][k] for k in fields)
+                    or state["Status"] != "exited" or state["ExitCode"] != 2 or state["Pid"] != 0
+                    or type(state["OOMKilled"]) is not bool
+                    or any(state[k] is not False for k in ("Running", "Dead", "Paused", "Restarting"))
+                    or state.get("Error")
+                    or _docker_timestamp_ns(state["FinishedAt"]) <= _docker_timestamp_ns(state["StartedAt"])):
+                raise BuildControlError("Backend Make exit is not proven")
+            return rows
+
+        stopped, frontend = observe()
+        for role, row in (("backend", stopped), ("frontend", frontend)):
+            image, = json.loads(docker_capture("image", "inspect", row["Image"]).stdout)
+            _validate_retained_service(document, row, role, image["Config"],
+                                       expected_started_at=receipt[role + "_started_at"])
+        # A concurrent frontend install is a producer too. Require the image's
+        # own liveness probe and recheck both incarnations after running it.
+        if not _run_podman_healthcheck(frontend, ids[1]):
+            return
+        stopped, frontend = observe()
+        if (frontend["State"]["Running"] is not True
+                or frontend["State"]["Health"]["Status"] != "healthy"):
+            return
+        resources._podman_start(control, binding, receipt, ids[0])
+        state = stopped["State"]
+        evidence = {"finished_at": state["FinishedAt"], "exit_code": state["ExitCode"],
+                    "oom_killed": state["OOMKilled"], "log_sha256": hashlib.sha256(logs.encode()).hexdigest()}
+    # Only BuildControl may settle after durable LOGGED, terminal and lease exit.
+    receipt["builder_exit"] = evidence
+    operation.pop("disk_producer_pending")
+
+
 def _wait_for_publication(control, operation, backend_id, *, timeout=None, publication_pins=None,
                           defer_handoff_log=False):
     """A previous succeeded package is not evidence that this start finished."""
@@ -3290,6 +3367,11 @@ def _wait_for_publication(control, operation, backend_id, *, timeout=None, publi
                 combined=True, timeout=budget), deadline=deadline)
             control.write(operation["root"] + "/backend-failure-log.json",
                           {"started_at": started_at, "log": logs})
+            if not handoff_seen and operation.get("disk_producer_pending"):
+                try:
+                    _confirm_failed_make(control, operation, actual, logs)
+                except (BuildControlError, EngineError, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+                    mirror_console("Make exit unconfirmed, retaining Podman reservation: " + type(error).__name__ + "\n")
             raise BuildControlError("Backend exited during build; logs and volumes retained: " + logs[-4000:])
         if not handoff_seen:
             logs = _read_publication_observation(lambda budget: docker_text(
@@ -3368,6 +3450,7 @@ def _run_podman_healthcheck(observed, expected_id):
     if result.returncode not in (0, 1):
         raise BuildControlError("Podman could not execute the DEV healthcheck: "
                                 + result.stderr.decode("utf-8", "replace")[-2048:])
+    return result.returncode == 0
 
 
 def _finish(control, operation, document, backend_id, frontend_id, selected, state,
