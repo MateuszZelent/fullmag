@@ -6,7 +6,6 @@ import hashlib
 import stat
 import os
 import shutil
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +18,109 @@ import docker_dev_codegen as codegen  # noqa: E402
 
 
 class DockerDevCodegenTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "guest probe uses Linux directory semantics")
+    def test_source_probe_refuses_borrowed_paths_and_removes_only_its_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = Path(temporary).resolve()
+            parent = fixture / "codegen-source-probe"
+            outside = fixture / "outside"
+            outside.mkdir()
+            token = "d"*32
+            sentinel = outside / token / "retained"
+            sentinel.parent.mkdir()
+            sentinel.write_bytes(b"only copy")
+            (fixture / "backend_source.py").write_text("""
+def capture_live_source_manifest(source, git, root):
+    target = root / '.fullmag-live-source' / 'manifest.json'
+    target.parent.mkdir()
+    target.write_bytes(b'{}')
+    return target
+""")
+            source = codegen.SOURCE_PROBE_SCRIPT.replace("/build/codegen-source-probe", str(parent))
+            source = source.replace('"/opt/fullmag"', repr(str(fixture)))
+            def probe():
+                return subprocess.run([sys.executable, "-B", "-c", source, token], cwd=fixture,
+                                      capture_output=True, timeout=5)
+            parent.symlink_to(outside, target_is_directory=True)
+            self.assertNotEqual(probe().returncode, 0)
+            self.assertEqual(sentinel.read_bytes(), b"only copy")
+            parent.unlink()
+            (parent / token).mkdir(parents=True)
+            borrowed = parent / token / "existing"
+            borrowed.write_bytes(b"retained")
+            self.assertNotEqual(probe().returncode, 0)
+            self.assertEqual(borrowed.read_bytes(), b"retained")
+            token = "a"*32 + "-f"
+            fresh = probe()
+            self.assertEqual(fresh.returncode, 0, fresh.stderr)
+            self.assertEqual(fresh.stdout, b"{}\n")
+            self.assertFalse((parent / token).exists())
+
+    @unittest.skipUnless(os.name == "posix", "guest staging uses Linux directory semantics")
+    def test_frontend_stage_binds_owner_and_does_not_remove_unknown_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve() / "stage"
+            outside = root.parent / "outside"
+            outside.mkdir()
+            token, owner = "a"*64, "b"*32
+            stage = root / token
+            source = codegen.STAGE_SCRIPT.replace("/state/development/codegen", str(root))
+            def execute(mode, filename="", key=owner, data=b"payload"):
+                return subprocess.run([sys.executable, "-B", "-c", source, token, key, mode, filename],
+                                      input=data, capture_output=True, timeout=5)
+            root.symlink_to(outside)
+            self.assertNotEqual(execute("write", "stdout.raw.json").returncode, 0)
+            self.assertFalse(list(outside.iterdir()))
+            root.unlink()
+            write = execute("write", "stdout.raw.json")
+            self.assertEqual(write.returncode, 0, write.stderr)
+            self.assertNotEqual(execute("write", "stdout.raw.json", data=b"foreign").returncode, 0)
+            self.assertEqual((stage/"stdout.raw.json").read_bytes(), b"payload")
+            self.assertEqual(execute("write", "codegen-proof.json").returncode, 0)
+            self.assertNotEqual(execute("cleanup", key="c"*32).returncode, 0)
+            generated = stage/"openapi-v2.json"
+            before = outside/"results"
+            before.write_bytes(b"retained")
+            generated.symlink_to(before)
+            self.assertNotEqual(execute("read", generated.name).returncode, 0)
+            self.assertNotEqual(execute("cleanup").returncode, 0)
+            generated.unlink()
+            generated.write_bytes(b"generated")
+            self.assertEqual(execute("read", generated.name).stdout, b"generated")
+            unknown = stage/"other"
+            unknown.write_bytes(b"foreign")
+            self.assertNotEqual(execute("cleanup").returncode, 0)
+            self.assertEqual(unknown.read_bytes(), b"foreign")
+            self.assertEqual(generated.read_bytes(), b"generated")
+            unknown.rename(outside/"other")
+            cleanup = execute("cleanup")
+            self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
+            self.assertFalse(stage.exists())
+            self.assertEqual(before.read_bytes(), b"retained")
+
+    @unittest.skipUnless(os.name == "posix", "uses Linux symlinks")
+    def test_codegen_refuses_redirected_checkout_or_control_ancestors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary).resolve()
+            outside = source/"other"
+            outside.mkdir()
+            (source/"apps").symlink_to(outside)
+            (outside/"control-room/src/kernel/api/generated").mkdir(parents=True)
+            names = ("openapi-v2.json", "openapi-v2-types.ts", "openapi-v2-client.ts", "openapi-v2-paths.ts")
+            with self.assertRaises(codegen.CodegenError):
+                codegen._output_baseline(source, names)
+            with self.assertRaises(codegen.CodegenError):
+                codegen._publish_outputs(source, dict.fromkeys(names, b"foreign"), dict.fromkeys(names))
+            control = source / "control"
+            control.mkdir()
+            (control/"backend").symlink_to(outside)
+            script = codegen.ATOMIC_CONTROL_WRITE_SCRIPT.replace("/opt/fullmag/control", str(control))
+            receipt = control/"backend/codegen/openapi-v2/last-failure.json"
+            result = subprocess.run([sys.executable, "-B", "-c", script, str(receipt)],
+                                    input=b"{}", capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((outside/"codegen").exists())
+
     @unittest.skipUnless(os.name == "posix", "guest check uses POSIX shell")
     def test_frontend_checks_preserve_guest_exit_and_detect_lost_transport(self):
         def fixture(_container, argv, **_kwargs):
