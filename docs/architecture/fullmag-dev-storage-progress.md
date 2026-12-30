@@ -731,13 +731,124 @@ dlatego ważniejszy jest odczyt treści. Przedział dla tego odczytu
 obejmuje wartości powyżej granicy 1,05. Ten pomiar nie zamyka bramki
 wydajności, nie obejmuje WebGL i nie stanowi pomiaru solvera.
 
+### Powtórzenie T02–T16 w magazynie B
+
+W przebiegu `ae0dfa25b16443f5` użyto kodu
+`d500291c95e038120d1c143bdf3b133b7f14c566` i dwóch obrazów.
+Nowy miał ID `sha256:89090565af174cbf4372f057206abad8a2cffdd5181c346f556be7595f9ad809`,
+poprzedni `sha256:9890a96e48f0e9c2d4453b5c4c23eb2689df96bc2b11de6a9a13ec5303f4d892`.
+Oba czytniki zwróciły `verified-restore` na tym samym pakiecie. W próbie
+`78ae2f7d553b411d` na tych obrazach porównano wersje i SHA-256 plików
+rustc, cargo, gcc, g++, nvcc, cmake, ld oraz bibliotek LLVM i rustc_driver.
+Wszystkie były identyczne. Wersja Rust to `1.103.0-nightly` z commita
+`087137af9877bea8fb2762d1d50d3930e220acb5`, LLVM 23.1.8.
+Sama zgodność tych plików nie wystarcza do ponownego użycia pakietu.
+
+- 214 testów kontraktów zakończyło się pomyślnie, bez pominięć.
+  T02 na portach 36151, 46269 i 34661 dał jednego producenta,
+  dwa odtworzenia i ten sam inode 2356067. W T03 trzy niezależne
+  publikacje miały wspólny przedział 397,44 ms.
+- Przy równoległym QA w T10 GC wycofał dwa wpisy. Sąsiad zachował
+  identyfikator i czas startu 21:59:13.174839593 UTC. W T07 wykryto dwa
+  działające kontenery i jeden zatrzymany. W T16 trzy grupy przetrwały
+  dwa cykle usunięcia i przywrócenia testowego aliasu obrazu.
+- W T13 odtworzono pięć rekordów o skrócie
+  `10f522597fb63854b7ed28e9181737ebb7ddbd6f202a0a3496a16780ec461094`.
+  Odczyt syntetycznego Zarr dał ten sam SHA-256 jak w A.
+  Zgoda na usuwanie pozostaje wyłączona.
+- W T14 `c2ee10ece70846e1` po każdym z 50 cykli odnotowano
+  16 384 B przypiętych danych i 0 B niesklasyfikowanych pakietów.
+  W cyklach 10, 25 i 50 archiwum zajęło odpowiednio 40, 100 i 200 KiB,
+  a liczba inode blokad i plików wyniosła 4, 14 i 39.
+  Wcześniejszy przebieg `58a9133c5b20492f` miał błąd T09. Atrapa
+  konfiguracji sięgała do niezamontowanego katalogu Git gospodarza.
+  Naprawiono dane testowe i powtórzono serię.
+- W T15 dla 120 par mediana ilorazów czasu weryfikacji pakietu
+  wyniosła 1,0045 z przedziałem 95% od 0,9971 do 1,0089.
+  418 skanów zakończyło się, 532 odłożono. To pomiar lokalnego
+  czytnika plików. Nie obejmuje API ani kroków solvera.
+
+W rozszerzonym zestawie 34 modułów błędy ujawniły założenia o prawach
+roota, dostępie do Git oraz rozłączności UID operatora i UID 65532.
+Po zmianie danych testowych próba `c29461211d8d4e3a` przeszła jako
+UID 65532 w 110,18 s. Z 556 testów 555 przeszło, jeden wymagał zmiany
+UID. Próbę inicjalizacji oraz zmianę UID potwierdzono oddzielnie
+w `675d6a76a7104376` w przestrzeni użytkownika rootless Podmana,
+bez sieci i z osobnym wolumenem, bez podniesienia praw usług aplikacji.
+Zestaw na WSL obejmujący ACL i tożsamość silnika dał 48/48.
+
+### OOM i odzyskanie rezerwacji w B
+
+Próba `7e74a35bd13447c1988ee91a39e59aa9` zakończyła się błędem.
+O 22:02:56 UTC odczyty rustc osiągnęły 1 707 470 286 848 B przy
+niezmienionym liczniku zapisu. Cgroup dysponowała 10 GiB i niemal
+w całości wypełniała ją pamięć anonimowa. 30 grudnia o 22:05:19 UTC
+Podman zarejestrował `OOMKilled=true`, rustc zakończył się sygnałem 9,
+Cargo kodem 101, Make i backend kodem 2. Czas Make wyniósł 2477,221 s.
+To realna awaria przy presji innych grup. Nie można traktować tej próby
+jako poprawnego startu. Nie zmieniano limitu w czasie jej działania.
+
+Pierwotny zapis miał stan `outcome-unknown-resources-retained`.
+Wykonano jednostkowe rozliczenie izolowanego eksperymentu, korzystając
+z transakcji `active_helper_transaction_script` i natywnego potwierdzenia
+oryginalnego kontrolera. Powtórzono sprawdzenie pełnego ID, polecenia,
+czasu startu, obrazu, mountów, obu usług, treści logu i stanu hosta.
+Poza certyfikatem, znacznikiem właściciela i plikiem kontrolnym
+katalog sesji nie zawierał plików. Nie wykryto handoff, API ani Solve.
+Zachowano oryginał. Po ponownym sprawdzeniu planu pod blokadą zapisano
+`failed-confirmed`. Po wyjściu oryginalnego helpera oraz porównaniu
+terminala z bieżącym i historycznym wpisem próby rozliczono wyłącznie
+56 GiB z rewizji 3. Suma otwartych zobowiązań spadła wtedy do zera.
+Odzyskanie nastąpiło w wydzielonym magazynie. Odtworzenie po utracie
+klienta nadal wymaga ustalenia wyniku i tożsamości producenta.
+
+| Dowód | SHA-256 |
+|---|---|
+| Oryginał | `9af391ca4ca3a90b4c3bbe5aac7139649441cb98dac6d73e5a9c4fe7d5779ad0` |
+| Plan | `21cb8df33add32945fcfb2c2e8a2f30eb9e862ded6d759e46bae99b51dd34ead` |
+| Log błędu | `111afc24124b23d5e8821f5532bcfb750bb1786f6dbb5f2034431eb02e07bc6e` |
+| Terminal błędu | `a3d6c8faa11db7d61db4c4f6a10114e253df111f8ff1f2f9f2c4706aa6eade7f` |
+
+W kolejnym starcie użyto `docker-dev-recreate-volume` z nowym stanem.
+Zachowano stary katalog sesji i wolumeny. Odtworzenie
+`37a004dc29af4737b46d7a4a0f061cd5` poprzedziło próbę
+`c394c31d10a44390bf185f6718d55c4c` z kodem
+`63255ed0736f2a2c957b0a51e6eda977b8c23737`. W środowisku tej jednej
+próby ustawiono 2 CPU i dotychczasowe 10 GiB. Budżet frontendu to 3 CPU
+i 8 GiB. Zachowano wymaganie GPU i port 3374. Oba obrazy odczytano z cache.
+Wyniki należy porównywać przy zgodnym budżecie CPU.
+
+| Dowód | Wartość |
+|---|---|
+| Compose SHA-256 | `cbd1a58c7d18c72fcefb5992d3542c6a5a816a794eca48a4c052db069723dbd7` |
+| Backend od 22:12:40.218494833 UTC | `bdb97e365da865d5e35951adcbec1391c2192da43671c75a23c553ecda799d2c` |
+| Frontend od 22:12:40.392329254 UTC | `9aae3385349cee0da51bfe6281614bc9c744ed8b387863accb3891bc702e5cad` |
+
+Po awarii dodano w `d4bdd907bb8ddbe4c85c7b00470544541daa687c`
+obsługę przyszłych błędów Make w uruchomieniach GUI Podmana. Wymaga
+ona działającego oryginalnego kontrolera, rezerwacji i rozpoznanej
+końcówki logu przed handoff. Pod blokadą zasobów trzeba potwierdzić
+wyjście procesu, brak restartu i gotowość frontendu po instalacji.
+Po sprawdzeniu obu inkarnacji kontroler może zapisać błąd. Samo
+zakończenie klienta, zmiana inkarnacji lub nieudany healthcheck
+nie wystarczą do zwolnienia rezerwacji. Nie dodano automatycznego
+ponowienia kompilacji ani zmiany globalnych limitów.
+
+Na hoście przeszło 211 testów. W próbie `379c9fe72e874a12`
+Python 3.10 odrzucił czas z dziewięcioma cyframi ułamkowymi.
+W `2bb5a070c9f643a0` sprawdzono przyczynę na rzeczywistym obrazie.
+Po użyciu istniejącego parsera czasu Podmana próba `d546e92b9af24516`
+dała 221/221, w tym 62 testy T09. Przegląd statyczny nie wykazał
+blokerów. Doświadczenie z OOM poprzedzało poprawkę. Po zmianie
+nie wymuszano kolejnego wyczerpania pamięci na hoście.
+
 ### Macierz T01–T16
 
 Status dotyczy pełnego kryterium z [rozdziału 10](fullmag-masterplan-storage-p0-p4.md#testy).
 Środowiskiem odbioru jest Podman. Niezależny przegląd kodu do
 `c584b22558621f9a34a2bce57f49e8c5df9a187d` wykazał problemy z odzyskiwaniem,
 wyścigiem zamknięcia i wiarygodnością pomiarów. Poprawki mają testy regresji.
-Ostatnie zmiany i wyniki runtime oczekują na ponowną recenzję.
+Po kolejnych zmianach wykonano dodatkowe przeglądy statyczne. Odbiór wyników runtime pozostaje otwarty.
 
 | Próba | Stan pełnej próby na Podmanie | Dowód i ograniczenie |
 |---|---|---|
@@ -749,7 +860,7 @@ Ostatnie zmiany i wyniki runtime oczekują na ponowną recenzję.
 | T06 | PASS | Inna grupa odtworzyła pakiet z referencji po wycofaniu wpisu. Po ukryciu drugiego indeksu nastąpiło chybienie bez dowodu producenta. Po jego przywróceniu identyczny inode 1793271 i niezmienione SHA rollbacku. |
 | T07 | NOT VERIFIED | Dwa żywe i jeden zatrzymany kontener w spisie. Podmiana endpointu i pozostałe role na atrapach. |
 | T08 | NOT VERIFIED | 59 testów, w tym odtworzenie po rename oraz pierwszym unlink. Część awarii odtworzona na plikach. Brak przerwań na każdej granicy rzeczywistego zamknięcia. |
-| T09 | NOT VERIFIED | 49 testów, FIFO, zanik klienta, zmiana rewizji, brak wolnego miejsca i inode. Rzeczywiste przydziały na obu magazynach. Brak kontroli procesów spoza protokołu. |
+| T09 | NOT VERIFIED | 62 testy, FIFO, zanik klienta, zmiana rewizji, brak wolnego miejsca i inode. Rzeczywiste przydziały na obu magazynach. Brak kontroli procesów spoza protokołu. |
 | T10 | NOT VERIFIED | GC wycofał dwa wpisy podczas QA. ID i czas startu sąsiada były identyczne przed i po. Brakuje pełnej równoległej sesji Solve. |
 | T11 | NOT VERIFIED | Operacja na katalogu utraconego worktree zwróciła `namespace-present`, obca historia `unresolved-history`. Trzy testy odmowy pustego sukcesu. Nie modyfikowano historii hosta. |
 | T12 | NOT VERIFIED | Oba obrazy odtworzyły te same bajty przez własne czytniki. Nie wykonano migracji wstecz istniejącego użytkownika. |
@@ -904,3 +1015,8 @@ Status całego etapu wynika z powyższej macierzy.
 | `61af87703e5ad5a0c6131c46aa25bf8a9f782209` | [`05cc463a7a51`](https://github.com/MateuszZelent/fullmag/commit/05cc463a7a514b0af29e912f22034b4c3686ec74) | Spójny odczyt zatrzymanej pary usług przed odzyskaniem. 181 testów i potwierdzony odczyt montowań. |
 | `3d07d5718d3454cf2f1ba3aa032db02d170a6c89` | [`5b477b3ab10c`](https://github.com/MateuszZelent/fullmag/commit/5b477b3ab10c84d5f18f4a693d9f05ec2297f2d9) | Połączenie dwóch równoległych zmian z PR. 240 testów, ponowna próba poza ext4 i kontrola Compose. |
 | `fc9258c5e119c637b16f473346342ef7364facc6` | [`f8ced2b3f4fa`](https://github.com/MateuszZelent/fullmag/commit/f8ced2b3f4faa74898af799c46223fae9c4a1ed5) | Kontrola rewizji, tożsamości i pamięci przy zmianie budżetu startującej grupy. 205 testów i podgląd w B. |
+| `6c5dc660898ac1a53006b56a0cb1b64463040294` | [`cd5220a9fdb6`](https://github.com/MateuszZelent/fullmag/commit/cd5220a9fdb6f37ab16cea01518a3c984347a87c) | Stan kwalifikacji Podmana i pomiary HMR. Kontrola tabel i odsyłaczy. |
+| `d500291c95e038120d1c143bdf3b133b7f14c566` | [`0923bd286b54`](https://github.com/MateuszZelent/fullmag/commit/0923bd286b54ceb916b500865f789c5bca1163e9) | Odseparowanie atrapy T09 od Git hosta. Dwie serie po 214 testów w B i 50 cykli. |
+| `0dc577fb8c9808d6cb0ab1ab5e34ba444beb9b1b` | [`eccd3ac68909`](https://github.com/MateuszZelent/fullmag/commit/eccd3ac68909140842b7108c13ee87bfba6cb8c3) | Przenośne dane testów UID i ACL. 48 testów na WSL, zakres 556 w B z kontrolą inicjalizatora. |
+| `63255ed0736f2a2c957b0a51e6eda977b8c23737` | [`71727d187a21`](https://github.com/MateuszZelent/fullmag/commit/71727d187a218fdeec598189977a2d0ec1604518) | Zmiany równoległej recenzji 0bfe4b70960af1edf12774d85abbfd31c3782973. Testy POSIX i handshaku, 155/155. |
+| `d4bdd907bb8ddbe4c85c7b00470544541daa687c` | [`19d2f297afcc`](https://github.com/MateuszZelent/fullmag/commit/19d2f297afccc1600267d25129de87e0645594ae) | Rozliczenie potwierdzonego błędu Make pod oryginalną blokadą. 211 testów lokalnych oraz 221/221 w B. |
