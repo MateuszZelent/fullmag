@@ -17,6 +17,7 @@ ARG FULLMAG_DOCKER_HELPERS=""
 COPY ${FULLMAG_DOCKER_HELPERS}backend_dev.py /opt/fullmag/backend_dev.py
 # Root-owned modules imported by UID 65532 must be readable regardless of checkout umask.
 COPY --chmod=0644 ${FULLMAG_DOCKER_HELPERS}backend_package_metrics.py /opt/fullmag/backend_package_metrics.py
+COPY --chmod=0644 ${FULLMAG_DOCKER_HELPERS}backend_package_profile.py /opt/fullmag/backend_package_profile.py
 COPY --chmod=0644 ${FULLMAG_DOCKER_HELPERS}backend_native_contracts.py /opt/fullmag/backend_native_contracts.py
 # The source extractor is supplied by the image-runtime integration worker.
 # Keep it image-owned and immutable; backend_dev.py remains the command
@@ -64,6 +65,8 @@ LABEL org.fullmag.direct-development.context-schema="${FULLMAG_DIRECT_DEVELOPMEN
       org.fullmag.direct-development.runtime-context-sha256="${FULLMAG_DIRECT_DEVELOPMENT_RUNTIME_CONTEXT_SHA256}" \
       org.fullmag.direct-development.receipt-schema="${FULLMAG_DIRECT_DEVELOPMENT_RECEIPT_SCHEMA}"
 
+# A compact profile can only be promoted with reviewed, image-owned evidence.
+ENV FULLMAG_DEV_PACKAGE_PROFILE=baseline-v1
 ENV FULLMAG_RUNTIME_ROOT=/opt/fullmag/package \
     FULLMAG_REPO_ROOT=/opt/fullmag/source \
     FULLMAG_WEB_STATIC_DIR=/opt/fullmag/package/web \

@@ -43,6 +43,7 @@ except ImportError:  # pragma: no cover - direct backend images are Linux
     fcntl = None  # type: ignore[assignment]
 
 import backend_candidate_retirement as candidate_retirement
+import backend_package_profile as package_policy
 from backend_source import (
     BackendSourceError,
     _live_non_runtime,
@@ -2399,6 +2400,7 @@ def _expected_backend_build_identity(cargo_profile: str) -> dict[str, Any]:
 
     cargo_profile = _validate_cargo_profile(cargo_profile)
     return {
+        **({"package_profile": package_policy.baseline()} if cargo_profile == BACKEND_CARGO_PROFILE else {}),
         "cargo_profile": cargo_profile,
         "cargo_target_profile_dir": cargo_profile,
         "mode": "cuda-fem-gpu",
@@ -2407,6 +2409,13 @@ def _expected_backend_build_identity(cargo_profile: str) -> dict[str, Any]:
         "fem_gpu_required": True,
         "libceed_required": True,
     }
+
+
+def _dev_package_profile(toolchain: Mapping[str, Any], architectures: str | None) -> dict[str, Any]:
+    try:
+        return package_policy.resolve(toolchain, architectures)
+    except package_policy.PackageProfileError as error:
+        _fail(str(error))
 
 
 def _runtime_source_digest(capsule: Mapping[str, Any]) -> str:
@@ -2528,6 +2537,13 @@ def _package_matches_source_identity(
     ):
         return False
     if receipt.get("toolchain") != dict(toolchain):
+        return False
+    # Historical receipts predate the optional DEV packing policy. Only
+    # the original baseline can admit their unmodified diagnostics.
+    if cargo_profile == BACKEND_CARGO_PROFILE and (
+        build.get("package_profile", package_policy.baseline())
+        != _dev_package_profile(toolchain, _dev_cuda_architectures())
+    ):
         return False
     expected_build = _expected_backend_build_identity(cargo_profile)
     if not all(build.get(field) == expected_build[field] for field in BACKEND_BUILD_IDENTITY_FIELDS):
@@ -5994,7 +6010,9 @@ def _shared_package_identity(manifest: Path, toolchain: Mapping[str, Any], archi
     # The commit and native snapshot are compiled into fullmag-build-info.
     # Never relabel a package from another commit as a newly compiled binary.
     helpers = {}
-    names = ("backend_dev.py", "backend_source.py", "backend_shared_store.py", "backend_shared_recovery.py", "backend_group_cache_cleanup.py")
+    names = ("backend_dev.py", "backend_source.py", "backend_shared_store.py",
+             "backend_shared_recovery.py", "backend_group_cache_cleanup.py",
+             "backend_package_profile.py", "backend_package_metrics.py")
     if required_native_contracts:
         names += ("backend_native_contracts.py",)
     for name in names:
@@ -6006,7 +6024,8 @@ def _shared_package_identity(manifest: Path, toolchain: Mapping[str, Any], archi
         "native_source_identity": native,
         "toolchain": dict(toolchain),
         "build": {**_expected_backend_build_identity(BACKEND_CARGO_PROFILE),
-                  "cuda_architectures": architectures},
+                  "cuda_architectures": architectures,
+                  "package_profile": _dev_package_profile(toolchain, architectures)},
         "builder_helpers": helpers,
         "compiler_environment": {key: os.environ.get(key, "") for key in (
             "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CFLAGS", "CXXFLAGS", "CPPFLAGS",
@@ -6190,6 +6209,9 @@ def _prepare_locked(
         _fail("native contract qualification requires the backend-dev profile")
     # _requested_native_contracts already validates one allowlisted selector.
     environment = _build_environment(workspace, build_root, native, jobs, cargo_profile)
+    package_profile = (_dev_package_profile(toolchain, environment.get("FULLMAG_CUDA_ARCHITECTURES"))
+                       if direct_install else None)
+    package_policy.configure_make(environment, package_profile)
     # These selectors and paths are internal Make inputs. Never trust inherited
     # values from the host or Compose environment.
     environment.pop("FULLMAG_INTERNAL_NATIVE_CONTRACTS", None)
@@ -6241,6 +6263,14 @@ def _prepare_locked(
         _fail(f"canonical Make target failed with exit code {return_code}")
     if source_mode == LIVE_SOURCE_MODE:
         _verify_shadow_source(workspace, capsule)
+    # Make finishes link and RPATH operations. Verify the private outputs
+    # before contract checks, final hashing, sealing and package publication.
+    if package_profile and package_profile["name"] == package_policy.COMPACT:
+        _validate_candidate_marker(output, PACKAGE_ROOT, build_root, state="building")
+        try:
+            package_policy.validate_linked_candidate(output, REQUIRED_PACKAGE_PATHS)
+        except package_policy.PackageProfileError as error:
+            _fail(str(error))
     native_contract_report = None
     if required_contracts:
         _flatten_package_library_aliases(output)
@@ -6287,6 +6317,7 @@ def _prepare_locked(
         package_root=PACKAGE_ROOT if direct_install else None,
         build_root=build_root if direct_install else None,
         cuda_architectures=environment.get("FULLMAG_CUDA_ARCHITECTURES"),
+        package_profile=package_profile,
         **({"native_contract_report": native_contract_report} if native_contract_report is not None else {}),
     )
     if direct_install:
@@ -6317,6 +6348,7 @@ def _publish_completed_build(
     build_root: Path | None = None,
     cuda_architectures: str | None = None,
     native_contract_report: Mapping[str, Any] | None = None,
+    package_profile: Mapping[str, Any] | None = None,
 ) -> int:
     """Publish verified artifacts after the canonical Make invocation succeeded."""
     started = time.monotonic()
@@ -6370,6 +6402,7 @@ def _publish_completed_build(
             "fem_gpu_required": True,
             "libceed_required": True,
             "make_log": "direct-backend-build.log",
+            **({"package_profile": dict(package_profile)} if package_profile is not None else {}),
             # Informational: DEV packages may target only the local GPU.
             "cuda_architectures": cuda_architectures,
         },

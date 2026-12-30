@@ -134,7 +134,7 @@ def _elf(fd: int, size: int) -> dict[str, Any]:
     names = read(strings[4], strings[5])
     compression, build_ids = set(), set()
     note_bytes = 0
-    for name_index, kind, flags, _, start, length, *_ in entries[1:]:
+    for name_index, kind, flags, address, start, length, *_ in entries[1:]:
         end = names.find(b"\0", name_index, name_index + 256)
         if end == -1:
             raise PackageMetricsError("invalid ELF section name")
@@ -146,7 +146,7 @@ def _elf(fd: int, size: int) -> dict[str, Any]:
             raise PackageMetricsError("ELF section exceeds artifact")
         if flags & SHF_ALLOC:
             result["allocated_section_bytes"] += length
-            result["loadable_sections"].append({"name": name, "bytes": length})
+            result["loadable_sections"].append({"name": name, "bytes": length, "address": address})
         if kind == SHT_SYMTAB:
             result["symbol_table_bytes"] += length
         elif kind == SHT_DYNSYM:
