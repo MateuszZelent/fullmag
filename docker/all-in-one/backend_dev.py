@@ -7259,14 +7259,21 @@ def _maintain_packages(args) -> int:
         if (control / PACKAGE_ROTATION_JOURNAL_NAME).exists():
             _fail("package rotation is pending; retention refused")
         receipt, raw, _ = _validated_package(output, "current backend package", exclude_development_control=True)
-        cache_identity = (
-            _backend_cache_receipt()
-            if os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") == "group-volume-v1"
-            else None
-        )
-        _retain_package_backups(
-            output, control, receipt, raw, cache_identity=cache_identity
-        )
+        current = _sha256_bytes(raw)
+        retry_shared = args.retry_current == current
+        compiler_result = None
+        if not retry_shared:
+            cache_identity = (
+                _backend_cache_receipt()
+                if os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") == "group-volume-v1"
+                else None
+            )
+            _retain_package_backups(output, control, receipt, raw, cache_identity=cache_identity)
+            from backend_compiler_cache import BackendCompilerCacheError, collect as collect_compiler_cache
+            try:
+                compiler_result = collect_compiler_cache(build_root / "workspace")
+            except BackendCompilerCacheError as error:
+                _fail(str(error))
         shared_result = None
         configured = os.environ.get("FULLMAG_SHARED_BACKEND_STORE", "")
         if configured:
@@ -7280,16 +7287,13 @@ def _maintain_packages(args) -> int:
                 shared_result = {"state": "deferred-busy", "reason": str(error)}
             except shared.StoreError as error:
                 _fail(str(error))
-        from backend_compiler_cache import BackendCompilerCacheError, collect as collect_compiler_cache
-        try:
-            compiler_result = collect_compiler_cache(build_root / "workspace")
-        except BackendCompilerCacheError as error:
-            _fail(str(error))
-        print(json.dumps({"schema": "fullmag.package-maintenance.v1", "state": "succeeded",
-                  "current_receipt_sha256": _sha256_bytes(raw),
+        deferred = (shared_result or {}).get("state") == "deferred-busy"
+        print(json.dumps({"schema": "fullmag.package-maintenance.v1",
+                  "state": "deferred-busy" if deferred else "succeeded",
+                  "current_receipt_sha256": current, "local_rechecked": not retry_shared,
                   "retained": ["current", "direct-rollback"], "shared_cache": shared_result,
                   "compiler_cache": compiler_result}, sort_keys=True))
-    return 0
+    return 75 if deferred else 0
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -7331,6 +7335,7 @@ def _parser() -> argparse.ArgumentParser:
                        choices=tuple(sorted(backend_native_contracts.ALLOWED_CONTRACTS)),
                        help="require an allowlisted native contract before package publication and API start")
     maintenance = subparsers.add_parser("maintain-packages", help="retain current/direct rollback and bound shared package cache")
+    maintenance.add_argument("--retry-current", help=argparse.SUPPRESS)
     maintenance.add_argument("--max-shared-entries", type=int, default=8)
     maintenance.add_argument("--max-shared-bytes", type=int, default=64 * 1024**3)
     trial = subparsers.add_parser("measure-package", help="measure a private copy of the current DEV package")

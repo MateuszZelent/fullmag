@@ -339,6 +339,20 @@ class WorktreeFinishTests(unittest.TestCase):
                 self.assertEqual(storage.main(bad), 2)
                 resolve.assert_not_called()
 
+    def test_guest_partial_results_and_busy_exit_are_never_success(self):
+        for code, partial in ((0, True), (75, False), (75, True)):
+            proof = {"schema": "fullmag.package-maintenance.v1", "state": "succeeded",
+                     "shared_cache": {"state": "deferred-busy"}}
+            process = SimpleNamespace(stdout=io.BytesIO(json.dumps(proof).encode() if partial else b"busy"),
+                                      wait=lambda:code)
+            operation = {"receipt": {}, "logger": SimpleNamespace(stdin=io.BytesIO())}
+            with patch.object(maintenance, "docker_argv", return_value=["docker", "exec"]), \
+                    patch.object(maintenance.subprocess, "Popen", return_value=process):
+                result = maintenance.run_guest_maintenance(operation, "a"*64)
+            self.assertEqual(result["state"], "deferred-busy")
+            self.assertEqual(operation["receipt"]["exit_code"], 75)
+            self.assertFalse(operation["daemon_pending"])
+
     def test_guest_maintenance_propagates_success_and_failure(self):
         proof = {'schema':'fullmag.package-maintenance.v1', 'state':'succeeded', 'retained':['current','direct-rollback']}
         for code in (0, 1):

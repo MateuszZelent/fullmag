@@ -8,8 +8,10 @@ import subprocess
 from docker_build_control import (BuildControl, BuildControlError, MIN_FREE_CONTROL_BYTES,
                                   canonical, docker_capture, toolchain_configuration)
 from docker_dev_host import docker_argv, require_host
+from docker_engine_inventory import engine_scope, inspect_consumers, managed_engine
 
 
+@managed_engine
 def maintain(args):
     from docker_dev import _select_source, _compose_identity
     from docker_volume_dev import _validate_retained_service
@@ -34,10 +36,8 @@ def maintain(args):
         raise BuildControlError("Cache maintenance requires the recorded backend incarnation")
 
     def attest():
-        actual = json.loads(docker_capture("inspect", backend_id).stdout)
-        if len(actual) != 1:
-            raise BuildControlError("Backend inspection is ambiguous")
-        actual = actual[0]
+        with engine_scope() as binding:
+            actual, = inspect_consumers(binding, ids=[backend_id]).documents
         labels = actual.get("Config", {}).get("Labels", {})
         if (actual.get("Id") != backend_id or actual.get("Image") != previous["inputs"]["image_id"]
                 or actual.get("State", {}).get("Running") is not True
@@ -58,8 +58,9 @@ def maintain(args):
         result = run_guest_maintenance(operation, backend_id,
             max_shared_entries=args.max_shared_entries, max_shared_bytes=args.max_shared_bytes)
         control.write(operation["root"] + "/result.json", result)
-        operation["receipt"].update(state="succeeded", result=result)
-    return 0
+        deferred = result["state"] == "deferred-busy"
+        operation["receipt"].update(state="failed-confirmed" if deferred else "succeeded", result=result)
+    return 75 if deferred else 0
 
 
 def run_guest_maintenance(operation, backend_id, *, max_shared_entries=8, max_shared_bytes=64 * 1024**3):
@@ -82,12 +83,26 @@ def run_guest_maintenance(operation, backend_id, *, max_shared_entries=8, max_sh
     code = process.wait()
     operation["daemon_pending"] = False
     operation["receipt"]["exit_code"] = code
-    if code:
+    if code not in (0, 75):
         raise BuildControlError("Package maintenance failed; inspect the retained operation log")
     try:
         result = json.loads(bytes(tail).splitlines()[-1])
-    except (ValueError, IndexError) as error:
-        raise BuildControlError("Package maintenance returned no result receipt") from error
-    if result.get("schema") != "fullmag.package-maintenance.v1" or result.get("state") != "succeeded":
+    except (ValueError, IndexError):
+        result = None
+    valid = isinstance(result, dict) and result.get("schema") == "fullmag.package-maintenance.v1"
+    if code == 75 and not valid:
+        return {"schema": "fullmag.package-maintenance.v1", "state": "deferred-busy",
+                "reason": "group build lock is held"}
+    if not valid:
+        raise BuildControlError("Package maintenance returned no result receipt")
+    shared = result.get("shared_cache")
+    if shared is not None and not isinstance(shared, dict):
+        raise BuildControlError("Invalid shared-cache result")
+    scope = (shared or {}).get("state")
+    if code == 75 or result.get("state") == "deferred-busy" or scope == "deferred-busy":
+        # Older images report outer success despite deferring the shared store.
+        operation["receipt"]["exit_code"] = 75
+        return {**result, "state": "deferred-busy"}
+    if result.get("state") != "succeeded" or scope not in (None, "succeeded", "no-op"):
         raise BuildControlError("Package maintenance result is invalid")
     return result

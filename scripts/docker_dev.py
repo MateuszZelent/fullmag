@@ -3336,7 +3336,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             refresh_frontend(args)
         elif args.action == "maintain-cache":
             from docker_volume_cache_maintenance import maintain
-            maintain(args)
+            return maintain(args)
         elif args.action == "restart-idle-volume":
             from docker_volume_dev import restart_idle
             result = restart_idle(args)

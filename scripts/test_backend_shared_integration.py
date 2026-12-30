@@ -130,6 +130,28 @@ class SharedBackendIntegrationTests(unittest.TestCase):
             self.assertEqual((package / "backend-build-receipt.json").read_bytes(), before)
             self.assertEqual(len(list((control / backend.PACKAGE_BACKUPS_DIRNAME).iterdir())), 1)
 
+    def test_shared_contention_is_deferred_without_repeating_retention(self):
+        fixture = fixtures.BackendPackageTests()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package, _, _ = fixture._rotated_package_fixture(root, versions=3)
+            build = root / "build"
+            build.mkdir(exist_ok=True)
+            with patch.object(backend, "PACKAGE_ROOT", package), patch.object(backend, "BUILD_ROOT", build), \
+                    patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(root)}), \
+                    patch.object(shared, "ROOT", root), patch.object(shared.Store, "collect",
+                        side_effect=[shared.StoreBusy("busy"), {"evicted": []}, {"evicted": []}]), \
+                    patch.object(backend, "_retain_package_backups", wraps=backend._retain_package_backups) as retain, \
+                    redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(backend.main(["maintain-packages"]), 75)
+                partial = json.loads(output.getvalue().splitlines()[-1])
+                self.assertEqual(partial["state"], "deferred-busy")
+                digest = partial["current_receipt_sha256"]
+                self.assertEqual(backend.main(["maintain-packages", "--retry-current", digest]), 0)
+                self.assertEqual(retain.call_count, 1)
+                self.assertEqual(backend.main(["maintain-packages", "--retry-current", "e"*64]), 0)
+                self.assertEqual(retain.call_count, 2)
+
     def test_retention_accepts_cuda_target_changes_in_the_verified_rotation_chain(self):
         fixture = fixtures.BackendPackageTests()
         original = fixture._receipt_for_manifest
