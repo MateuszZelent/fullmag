@@ -326,7 +326,7 @@ _INITIALIZER_PYTHON = textwrap.dedent(r'''
             os.close(descriptor)
 
     def initialize_guest_storage(package_root, cargo_root, pnpm_root, unit_key,
-                                 uid=_OWNER_UID, gid=_OWNER_GID):
+                                 uid=_OWNER_UID, gid=_OWNER_GID, *, maintenance_only=False):
         if not isinstance(unit_key, str) or _UNIT.fullmatch(unit_key) is None:
             raise InitError("shared backend unit key is invalid")
         roots = []
@@ -334,13 +334,16 @@ _INITIALIZER_PYTHON = textwrap.dedent(r'''
         try:
             package = _open_absolute_directory(package_root)
             roots.append(package)
-            cargo = _open_absolute_directory(cargo_root)
-            roots.append(cargo)
-            pnpm = _open_absolute_directory(pnpm_root)
-            roots.append(pnpm)
+            if not maintenance_only:
+                cargo = _open_absolute_directory(cargo_root)
+                roots.append(cargo)
+                pnpm = _open_absolute_directory(pnpm_root)
+                roots.append(pnpm)
 
             lock_name = ".fullmag-shared-build-storage.init.lock"
-            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _CLOEXEC
+            flags = os.O_RDWR | os.O_NOFOLLOW | _CLOEXEC
+            if not maintenance_only:
+                flags |= os.O_CREAT
             lock_descriptor = os.open(lock_name, flags, 0o600, dir_fd=package)
             lock = os.fstat(lock_descriptor)
             lock_owner = (os.geteuid(), os.getegid())
@@ -349,6 +352,22 @@ _INITIALIZER_PYTHON = textwrap.dedent(r'''
                     or stat.S_IMODE(lock.st_mode) != 0o600):
                 raise InitError("shared build storage lock is unsafe")
             fcntl.flock(lock_descriptor, fcntl.LOCK_EX)
+
+            if maintenance_only:
+                # A running legacy group must already own an initialized store.
+                # Never create a missing group, lock, dependency or cache entry.
+                parent = package
+                for component in ("groups", unit_key):
+                    parent = os.open(component, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _CLOEXEC,
+                                     dir_fd=parent)
+                    roots.append(parent)
+                    meta = os.fstat(parent)
+                    if ((meta.st_uid, meta.st_gid) != (uid, gid)
+                            or meta.st_dev != os.fstat(package).st_dev):
+                        raise InitError("existing package group ownership differs")
+                os.close(_ensure_directory(package, "maintenance-v1", uid, gid))
+                return {"schema": "fullmag.shared-maintenance-initializer.v1",
+                        "state": "ready", "unit_key": unit_key, "owner_uid": uid, "owner_gid": gid}
 
             groups = _ensure_directory(package, "groups", uid, gid)
             try:
@@ -389,6 +408,8 @@ _INITIALIZER_PYTHON = textwrap.dedent(r'''
                 os.close(descriptor)
 
     def main():
+        if sys.argv[1:] not in ([], ["--maintenance-only"]):
+            raise InitError("unknown shared initializer mode")
         unit_key = os.environ.get("FULLMAG_SHARED_BACKEND_UNIT_KEY", "")
         group = os.environ.get("FULLMAG_SHARED_BACKEND_GROUP", "")
         if group != "groups/" + unit_key:
@@ -410,6 +431,7 @@ _INITIALIZER_PYTHON = textwrap.dedent(r'''
             unit_key,
             uid,
             gid,
+            maintenance_only=sys.argv[1:] == ["--maintenance-only"],
         )
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
 

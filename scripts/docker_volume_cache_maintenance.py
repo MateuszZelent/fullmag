@@ -9,9 +9,47 @@ from uuid import uuid4
 from docker_qa_target import EXIT_WITNESS
 
 from docker_build_control import (BuildControl, BuildControlError, ControlOutcomeUnknown, MIN_FREE_CONTROL_BYTES,
-                                  canonical, docker_capture, toolchain_configuration)
+                                  bounded_capture, canonical, docker_capture, toolchain_configuration)
 from docker_dev_host import docker_argv, require_host
 from docker_engine_inventory import engine_scope, inspect_consumers, managed_engine
+
+
+def prepare_metadata(control, document, project):
+    """Backfill one directory for a running group without launching GC or touching dependencies."""
+    import docker_shared_build_storage as shared
+
+    backend = document["services"]["backend"]
+    env = backend["environment"]
+    key = env.get("FULLMAG_SHARED_BACKEND_UNIT_KEY")
+    descriptor = shared.volume_descriptors(project)[shared.PACKAGE_ROLE]
+    name = descriptor["name"]
+    if (not re.fullmatch(r"[a-f0-9]{64}", str(key))
+            or env.get("FULLMAG_SHARED_BACKEND_VOLUME") != name
+            or env.get("FULLMAG_SHARED_BACKEND_GROUP") != shared.shared_group(key)
+            or env.get("FULLMAG_SHARED_BACKEND_STORE") != descriptor["target"]
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", str(backend.get("image")))):
+        raise BuildControlError("Shared package metadata requires the pinned group and image")
+    rows = json.loads(docker_capture("volume", "inspect", name).stdout)
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise BuildControlError("Existing shared package volume is ambiguous")
+    try:
+        shared.validate_volume_document(rows[0], project, shared.PACKAGE_ROLE)
+    except shared.SharedBuildStorageError as error:
+        raise BuildControlError("Existing shared package volume differs") from error
+    command = control.helper_args(shared.INITIALIZER_SCRIPT + " --maintenance-only", initialize=True)
+    extra = ["--mount", f"type=volume,src={name},dst={descriptor['target']},volume-nocopy"]
+    for k, v in shared.initializer_environment(key).items():
+        extra.extend(["--env", k + "=" + v])
+    for k, v in shared.initializer_labels(project, key).items():
+        extra.extend(["--label", k + "=" + v])
+    command[command.index("--entrypoint"):command.index("--entrypoint")] = extra
+    command[command.index(control.image)] = backend["image"]
+    result = bounded_capture(command, data=b"", timeout=180)
+    expected = {"schema": "fullmag.shared-maintenance-initializer.v1", "state": "ready", "unit_key": key,
+                "owner_uid": shared.OWNER_UID, "owner_gid": shared.OWNER_GID}
+    if result.returncode or json.loads(result.stdout) != expected:
+        raise BuildControlError("Could not verify the maintenance directory")
+    return expected
 
 
 @managed_engine
@@ -55,11 +93,18 @@ def maintain(args):
         _validate_retained_service(document, actual, "backend", image[0]["Config"])
 
     trial = args.profile if getattr(args, "action", "") == "measure-package" else None
+    initialize = getattr(args, "initialize_only", False)
     with control.operation("cache-maintenance", {"attempt": args.attempt, "trial_profile": trial,
+            "initialize_only": initialize,
             "config_sha256": args.config_sha256, "backend_container": backend_id},
             minimum_free_bytes=MIN_FREE_CONTROL_BYTES) as operation:
         attest()
-        if trial:
+        if initialize:
+            from docker_backend_volume_cache import _safe_project_id
+            result = prepare_metadata(control, document, _safe_project_id(layout))
+            attest()
+            print(json.dumps(result, sort_keys=True))
+        elif trial:
             result = run_guest_maintenance(operation, backend_id, trial=trial)
             if result["state"] == "measured":
                 if result.get("source_receipt_sha256") != previous.get("backend_build_receipt_sha256"):

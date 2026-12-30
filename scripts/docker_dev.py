@@ -2736,6 +2736,8 @@ def _parser() -> argparse.ArgumentParser:
     maintenance.add_argument("--attempt", required=True)
     maintenance.add_argument("--config-sha256", required=True)
     maintenance.add_argument("--source-root", type=Path, required=True)
+    maintenance.add_argument("--initialize-only", action="store_true",
+                             help="prepare maintenance metadata in the existing store without collecting any cache")
     maintenance.add_argument("--max-shared-entries", type=int, default=8)
     maintenance.add_argument("--max-shared-bytes", type=int, default=64 * 1024**3)
     trial = subparsers.add_parser("measure-package", help="measure a private copy under the pinned DEV group lease")

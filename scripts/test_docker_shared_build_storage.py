@@ -166,6 +166,7 @@ class SharedBuildStorageTests(unittest.TestCase):
             pnpm.mkdir()
             uid, gid = os.getuid(), os.getgid()
             if os.geteuid() == 0:
+                uid, gid = storage.OWNER_UID, storage.OWNER_GID
                 os.chown(package, 0, 0)
                 os.chown(cargo, 0, 0)
                 os.chown(pnpm, 0, 0)
@@ -213,7 +214,7 @@ class SharedBuildStorageTests(unittest.TestCase):
             self.assertEqual(os.stat(gc_lock).st_mode & 0o777, 0o600)
             lock = package / ".fullmag-shared-build-storage.init.lock"
             self.assertTrue(lock.is_file())
-            self.assertEqual((lock.stat().st_uid, lock.stat().st_gid), (uid, gid))
+            self.assertEqual((lock.stat().st_uid, lock.stat().st_gid), (os.geteuid(), os.getegid()))
             self.assertEqual(os.stat(lock).st_mode & 0o777, 0o600)
 
     @unittest.skipUnless(os.geteuid() == 0, "requires root to exercise UID 65532 access")
@@ -301,6 +302,34 @@ else:
                     *map(str, roots[:3]), "c" * 64, os.getuid(), os.getgid()
                 )
             self.assertEqual(list(roots[3].iterdir()), [])
+
+    def test_maintenance_backfill_requires_existing_lock_and_group_and_preserves_everything_else(self):
+        namespace = {"__name__": "shared_initializer_test"}
+        exec(compile(storage._INITIALIZER_PYTHON, "<shared-initializer>", "exec"), namespace)
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            key = "a" * 64
+            def prepare():
+                return namespace["initialize_guest_storage"](
+                    temporary, None, None, key, os.getuid(), os.getgid(), maintenance_only=True)
+            with self.assertRaises(FileNotFoundError):
+                prepare()
+            self.assertEqual(list(package.iterdir()), [])
+            lock = package / ".fullmag-shared-build-storage.init.lock"
+            lock.touch(mode=0o600)
+            with self.assertRaises(FileNotFoundError):
+                prepare()
+            self.assertEqual(list(package.iterdir()), [lock])
+            group = package / "groups" / key
+            group.mkdir(parents=True)
+            proof = prepare()
+            self.assertEqual(proof["schema"], "fullmag.shared-maintenance-initializer.v1")
+            marker = package / "maintenance-v1" / "existing"
+            marker.write_bytes(b"untouched")
+            self.assertEqual(prepare(), proof)
+            self.assertEqual(marker.read_bytes(), b"untouched")
+            self.assertEqual(set(package.iterdir()), {lock, group.parent, marker.parent})
+            self.assertEqual(list(group.iterdir()), [])
 
     def test_initializer_receipt_is_exact(self):
         key = "d" * 64
