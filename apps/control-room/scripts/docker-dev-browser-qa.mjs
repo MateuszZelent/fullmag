@@ -34,7 +34,7 @@ const fixtureDataPath = fileURLToPath(new URL("./fixtures/scratch-authoring/fdm.
 const cameraSourcePath = fileURLToPath(new URL("./lib/viewport-camera-browser-qa.mjs", import.meta.url));
 const terminalTelemetrySourcePath = fileURLToPath(new URL("./docker-dev-terminal-telemetry.mjs", import.meta.url));
 const planarFieldEvidenceSourcePath = fileURLToPath(new URL("./lib/planar-field-evidence.mjs", import.meta.url));
-const pinnedPlaywrightVersion = "1.65.2";
+const pinnedPlaywrightVersion = "1.66.1";
 const expectedVersion = process.env.CONTROL_ROOM_EXPECTED_PLAYWRIGHT_VERSION ?? pinnedPlaywrightVersion;
 // Leave room for bounded UI restoration and result publication before the
 // managed outer runtime deadline expires.
