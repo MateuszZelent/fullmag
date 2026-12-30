@@ -7,7 +7,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import docker_volume_checks as checks
 
 
+def _completed_guest(result, command):
+    import subprocess
+    nonce = command[command.index("qa") + 1]
+    marker = f"\nFULLMAG_QA_EXIT={nonce}:{result.returncode}\n".encode()
+    return subprocess.CompletedProcess(command, result.returncode, result.stdout, result.stderr + marker)
+
+
 class FdmCudaPackageBindingTests(unittest.TestCase):
+    def test_unconfirmed_backend_exit_never_releases_the_operation(self):
+        import docker_authoring_contract_checks as authoring
+        from docker_build_control import ControlOutcomeUnknown
+
+        for code, stderr in ((0, b""), (1, b"client disconnected"), (0, b"\nFULLMAG_QA_EXIT=wrong:0\n")):
+            operation = {"daemon_pending":False, "receipt":{}}
+            with mock.patch.object(authoring, "docker_capture", return_value=mock.Mock(
+                    returncode=code, stderr=stderr, stdout=b"")):
+                with self.assertRaises(ControlOutcomeUnknown):
+                    authoring._run_guest(operation, "b"*64, "/build/cargo", ("fixture",), 5)
+            self.assertTrue(operation["daemon_pending"])
+
     def test_build_mount_requires_current_namespace_and_unshadowed_qa_directory(self):
         import docker_qa_target as qa
 
@@ -188,7 +207,7 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
                     with mock.patch.object(authoring.codegen, "_running_service", return_value=("a"*12, backend)), \
                             mock.patch.object(authoring, "_source_hashes", return_value={}), \
                             mock.patch.object(authoring, "_fdm_cuda_build", return_value={}), \
-                            mock.patch.object(authoring, "docker_capture", return_value=result):
+                            mock.patch.object(authoring, "docker_capture", side_effect=lambda *a, **k: _completed_guest(result, a)):
                         code = authoring.run(control, Path("."), {}, scope=scope)
                     self.assertEqual(code, 75 if blocked else 1)
                     self.assertEqual(receipt["exit_code"], code)
@@ -286,10 +305,11 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
         control.subpath.side_effect = lambda name: name
         receipt = {}
         control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
+        sequence = iter(results)
         with mock.patch.object(authoring.codegen, '_running_service', return_value=('a'*12, backend)), \
                 mock.patch.object(authoring, '_source_hashes', return_value={}), \
                 mock.patch.object(authoring, '_fdm_cuda_build', return_value={}) as package, \
-                mock.patch.object(authoring, 'docker_capture', side_effect=results) as capture, mock.patch('builtins.print'):
+                mock.patch.object(authoring, 'docker_capture', side_effect=lambda *a, **k: _completed_guest(next(sequence), a)) as capture, mock.patch('builtins.print'):
             self.assertEqual(authoring.run(control, Path('.'), {}, scope=scope), expected)
         self.assertIn(backend["Id"], capture.call_args.args)
         self.assertEqual(package.call_args_list, [mock.call(backend["Id"], Path('.'), include_fem=True)] * (2 if native else 0))

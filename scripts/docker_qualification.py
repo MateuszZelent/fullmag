@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from capture_mtj_source_identity import capture
 import docker_dev_codegen as codegen
+from fullmag_storage import resolve_layout
 from docker_authoring_contract_checks import CHECK_SCRIPT
 from docker_build_control import BuildControl, BuildControlError, ControlOutcomeUnknown
 from docker_compose_identity import compose_source_identity
@@ -122,7 +123,7 @@ def qualification(root: Path, source: dict, scope: str, backend: str | None, fro
         ui = _service(root, identity, "frontend", frontend) if frontend is not None else None
         control = BuildControl(identity, actual["Image"])
         admit_backend_mounts(actual, control)
-        home = admit_cargo_home(actual, identity)
+        home = admit_cargo_home(actual, resolve_layout(root, "docker-all-gpu"))
         if ui:
             for path, subpath in (("/state/development", role_subpath(control, "frontend")),
                                   ("/opt/fullmag/control", control.subpath("frontend"))):

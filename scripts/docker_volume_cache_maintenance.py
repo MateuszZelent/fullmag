@@ -4,8 +4,11 @@ import hashlib
 import json
 import re
 import subprocess
+from uuid import uuid4
 
-from docker_build_control import (BuildControl, BuildControlError, MIN_FREE_CONTROL_BYTES,
+from docker_qa_target import EXIT_WITNESS
+
+from docker_build_control import (BuildControl, BuildControlError, ControlOutcomeUnknown, MIN_FREE_CONTROL_BYTES,
                                   canonical, docker_capture, toolchain_configuration)
 from docker_dev_host import docker_argv, require_host
 from docker_engine_inventory import engine_scope, inspect_consumers, managed_engine
@@ -74,7 +77,9 @@ def maintain(args):
 
 def run_guest_maintenance(operation, backend_id, *, max_shared_entries=8, max_shared_bytes=64 * 1024**3, trial=None):
     """Run after API readiness under the existing group lease, without stopping it."""
-    command = [*docker_argv("exec"), backend_id, "/usr/local/bin/python3", "-B",
+    nonce = uuid4().hex
+    command = [*docker_argv("exec"), backend_id, "/bin/sh", "-c", EXIT_WITNESS, "qa", nonce,
+               "/usr/local/bin/python3", "-B",
                "/opt/fullmag/backend_dev.py", "maintain-packages",
                "--max-shared-entries", str(max_shared_entries),
                "--max-shared-bytes", str(max_shared_bytes)]
@@ -94,6 +99,10 @@ def run_guest_maintenance(operation, backend_id, *, max_shared_entries=8, max_sh
         operation["logger"].stdin.write(chunk)
         operation["logger"].stdin.flush()
     code = process.wait()
+    marker = f"\nFULLMAG_QA_EXIT={nonce}:{code}\n".encode()
+    if not tail.endswith(marker):
+        raise ControlOutcomeUnknown("Package maintenance lost its guest completion record")
+    del tail[-len(marker):]
     operation["daemon_pending"] = False
     operation["receipt"]["exit_code"] = code
     if code not in (0, 75):

@@ -10,8 +10,8 @@ from uuid import uuid4
 
 from fullmag_storage import git
 
-from docker_build_control import BuildControlError, docker_capture
-from docker_qa_target import QA_TARGET, admit_backend_mounts, admit_cargo_home, apply_qa_environment
+from docker_build_control import BuildControlError, ControlOutcomeUnknown, docker_capture
+from docker_qa_target import EXIT_WITNESS, QA_TARGET, admit_backend_mounts, admit_cargo_home, apply_qa_environment
 import docker_dev_codegen as codegen
 
 COMMAND = ('/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
@@ -598,6 +598,22 @@ def _check_timeout(scope, command):
     return 30 * 60
 
 
+def _run_guest(operation, backend, cargo_home, command, timeout):
+    nonce = uuid4().hex
+    operation['daemon_pending'] = True
+    result = docker_capture('exec', '-e', 'CARGO_HOME=' + cargo_home, backend,
+                            '/bin/sh', '-c', EXIT_WITNESS, 'qa', nonce,
+                            '/usr/local/bin/python3', '-B', '-c', CHECK_SCRIPT, *command,
+                            allow_failure=True, timeout=timeout)
+    marker = f"\nFULLMAG_QA_EXIT={nonce}:{result.returncode}\n".encode()
+    if not result.stderr.endswith(marker):
+        raise ControlOutcomeUnknown("Backend QA client lost its guest exit record")
+    result.stderr = result.stderr[:-len(marker)]
+    operation['daemon_pending'] = False
+    operation['receipt'].setdefault('confirmed_guest_exits', []).append(result.returncode)
+    return result
+
+
 def run(control, selected: Path, identity, *, scope="authoring-contracts", layout=None) -> int:
     commands = {
         **WOODPILE_COMMANDS,
@@ -1001,11 +1017,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts", layou
         exit_code = 0
         harness_error = None
         for command in commands:
-            operation['daemon_pending'] = True
-            result = docker_capture('exec', '-e', 'CARGO_HOME=' + cargo_home, backend, '/usr/local/bin/python3', '-B', '-c',
-                                    CHECK_SCRIPT, *command, allow_failure=True,
-                                    timeout=_check_timeout(scope, command))
-            operation['daemon_pending'] = False
+            result = _run_guest(operation, backend, cargo_home, command, _check_timeout(scope, command))
             outputs.append((result.stdout, result.stderr))
             if result.returncode:
                 exit_code = result.returncode

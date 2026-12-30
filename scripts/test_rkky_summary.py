@@ -32,7 +32,8 @@ class SummaryTests(unittest.TestCase):
             with self.subTest(drift=drift), patch.object(qa, "compose_source_identity", return_value=identity), \
                     patch.object(qa, "capture", side_effect=[source, {} if drift else source]), \
                     patch.object(qa, "engine_scope"), patch.object(qa, "admit_backend_mounts"), \
-                    patch.object(qa, "admit_cargo_home", return_value="/build/cargo"), \
+                    patch.object(qa, "resolve_layout", return_value={"project_id":"cache"}), \
+                    patch.object(qa, "admit_cargo_home", return_value="/build/cargo") as admit, \
                     patch.object(qa.codegen, "_running_service", return_value=(actual["Id"], actual)), \
                     patch.object(qa.codegen, "_backend_documents", return_value=({}, {}, "e" * 64, "hashes")), \
                     patch.object(qa.codegen, "_validate_backend", return_value=({"commit": "c" * 40}, "", "")), \
@@ -43,6 +44,7 @@ class SummaryTests(unittest.TestCase):
                 controller.return_value.operation.return_value.__enter__.return_value = operation
                 def check():
                     with qa.qualification(root, source, "rkky", None) as session:
+                        admit.assert_called_once_with(actual, {"project_id":"cache"})
                         self.assertEqual(session.backend, actual["Id"])
                         self.assertEqual(operation["receipt"]["state"], "running")
                         session.finish(0)
