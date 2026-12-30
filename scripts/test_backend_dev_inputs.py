@@ -1,0 +1,287 @@
+"""DEV shadow evidence never changes the package, its v1 key or its provenance."""
+from contextlib import ExitStack
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "docker/all-in-one"))
+import backend_dev as backend
+import backend_dev_inputs as shadow
+import backend_source as source
+import backend_shared_store as shared
+import test_docker_backend_dev as fixtures
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class ShadowTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.source = self.root / "source"
+        self.package = self.root / "package"
+        self.control = self.root / "control/backend"
+        for path in (self.source, self.package, self.control):
+            path.mkdir(parents=True)
+        for key, value in (("BACKEND_CONTROL_ROOT", self.control), ("PACKAGE_ROOT", self.package),
+                           ("PROVENANCE_PATH", self.control / "runtime-provenance.json")):
+            stack.enter_context(patch.object(backend, key, value))
+        stack.enter_context(patch.dict(os.environ, {
+            "FULLMAG_PRIVATE_GROUP_STORAGE": "group-volume-v1",
+            "FULLMAG_BACKEND_CACHE_UNIT_KEY": "a" * 64, "FULLMAG_DEV_CUDA_ARCHITECTURES": "86-real",
+            "FULLMAG_RUNTIME_IMAGE_ID": "sha256:" + "6" * 64,
+            "FULLMAG_SHARED_BACKEND_STORE": str(shared.ROOT),
+        }, clear=True))
+        self.fixture = fixtures.BackendPackageTests()
+        self.toolchain = self.fixture._toolchain_fixture()
+        self.relative = "crates/fullmag-api/src/main.rs"
+        (self.source / self.relative).parent.mkdir(parents=True)
+        self.report = self.control / shadow.REPORT
+        self.provenance = self.control / "runtime-provenance.json"
+        self.provenance.write_bytes(b"existing bound runtime evidence\n")
+
+    def capture(self, *, status=None, commit="1", content=b"rust", extra=None, executable=False,
+                deleted=None, excluded=None, unknown=False, untracked=False):
+        path, document = self.fixture._live_manifest(self.root, commit=commit * 40, capture_id="selected")
+        entry = self.source / self.relative
+        entry.write_bytes(content)
+        entry.chmod(0o755 if executable else 0o644)
+        files = {self.relative: content, **(extra or {})}
+        inventory = [{"path": name, "size": len(data), "sha256": digest(data), "type": "file",
+                      "mode": "100755" if name == self.relative and executable else "100644"}
+                     for name, data in sorted(files.items())]
+        capsule = document["source_manifest"]
+        capsule.update({"files": inventory, "deleted": deleted or [], "excluded": excluded or [],
+                        "included_untracked": [self.relative] if untracked else []})
+        if unknown:
+            capsule["new_generator"] = "unknown"
+        capsule["source_digest"] = backend._source_manifest_digest(capsule)
+        index = [{"stage": 0, "mode": "100644", "object_id": ("a" if status == " M" else "b") * 40}]
+        native = source._live_native_identity(
+            self.source, self.root / "git", commit * 40, commit.encode(),
+            [{"status": status, "paths": [self.relative]}] if status else [],
+            {} if untracked else {self.relative: index}, set())
+        document.update({"source_digest": capsule["source_digest"], "native_source_identity": native,
+                         "source_snapshot_sha256": native["source_snapshot_sha256"],
+                         "source_manifest_sha256": digest(backend._canonical(capsule))})
+        del document["live_manifest_sha256"]
+        document["live_manifest_sha256"] = digest(backend._canonical(document))
+        backend._write_json(path, document, "source fixture")
+        identity = backend._shared_package_identity(path, self.toolchain, "86-real")
+        records = [{"path": "bin/fullmag-api", "mode": "100755", "size": 6, "sha256": digest(b"binary")}]
+        receipt = self.fixture._receipt_for_manifest(records, document, self.toolchain)
+        receipt["source"].update({"manifest_sha256": digest(path.read_bytes()),
+                                  "runtime_source_digest": identity["runtime_source_digest"]})
+        receipt["operation"] = "direct-compose-build"
+        receipt["build"] = identity["build"]
+        receipt["shared_package"] = {"schema": shared.SCHEMA, "key": shared.key_for(identity),
+                                     "inputs": identity, "reuse": "publisher"}
+        return path, receipt, backend._canonical(receipt)
+
+    def launch(self, selected, previous=None, action="published", contracts=()):
+        manifest, receipt, raw = selected
+        receipt_path = self.package / "backend-build-receipt.json"
+        receipt_path.write_bytes(raw)
+        old = None if previous is None else (previous[1], previous[2], {})
+        backend._record_dev_inputs_shadow(manifest, self.toolchain, old, (receipt, raw), action, contracts)
+        self.assertEqual(self.provenance.read_bytes(), b"existing bound runtime evidence\n")
+        self.assertEqual(receipt_path.read_bytes(), raw)
+        result = json.loads(self.report.read_bytes())
+        self.assertFalse(result["authorizes_reuse"])
+        self.assertEqual(result["mode"], "shadow-only")
+        self.assertEqual(result["launch_binding"]["v1_decision"], action)
+        return result
+
+    def test_index_only_change_matches_effective_sources_without_becoming_a_real_cache_hit(self):
+        first = self.capture(status=" M")
+        original = self.launch(first)
+        self.assertIsNone(original["comparison"]["projected_match"])
+        staged = self.capture(status="M ")
+        self.assertFalse(backend._package_matches_fresh_live_manifest(
+            first[1], staged[0], self.toolchain, "backend-dev"))
+        self.assertNotEqual(first[1]["shared_package"]["key"], staged[1]["shared_package"]["key"])
+        report = self.launch(staged, first)
+        self.assertTrue(report["comparison"]["projected_match"])
+        self.assertTrue(report["comparison"]["index_changed"])
+        self.assertEqual(report["comparison"]["previous_build_origin"], original["build_origin"])
+        self.assertNotEqual(original["build_origin"]["snapshot"], report["build_origin"]["snapshot"])
+        self.assertNotEqual(original["dev_inputs_v2"]["index_sha256"], report["dev_inputs_v2"]["index_sha256"])
+        self.assertEqual(original["dev_inputs_v2"]["effective_sha256"], report["dev_inputs_v2"]["effective_sha256"])
+        self.assertEqual(report["qualification"], "NOT VERIFIED")
+
+    def test_matching_untracked_then_staged_file_has_identical_effective_input(self):
+        first = self.capture(status="??", untracked=True)
+        self.launch(first)
+        selected = self.capture(status="A ")
+        self.assertTrue(self.launch(selected, first)["comparison"]["projected_match"])
+
+    def test_narrow_presentation_change_keeps_actual_build_origin_and_raw_hashes_distinct(self):
+        ui = "apps/control-room/src/modules/chart/Chart.tsx"
+        first = self.capture(extra={ui: b"old", "docs/guides/usage.md": b"old"})
+        original = self.launch(first)
+        self.assertEqual(original["build_origin"]["raw_receipt_sha256"], digest(first[2]))
+        self.assertEqual(original["build_origin"]["shared_canonical_sha256"], digest(shared.canonical(first[1])))
+        self.assertNotEqual(original["build_origin"]["raw_receipt_sha256"],
+                            original["build_origin"]["shared_canonical_sha256"])
+        second = self.capture(commit="2", extra={ui: b"new", "docs/guides/usage.md": b"new"})
+        report = self.launch(second, first)
+        self.assertTrue(report["comparison"]["projected_match"])
+        self.assertTrue(report["comparison"]["presentation_changed"])
+        self.assertEqual(report["comparison"]["previous_build_origin"]["commit"], "1" * 40)
+        self.assertEqual(report["launch_binding"]["checkout_commit"], "2" * 40)
+        self.assertEqual(report["build_origin"]["commit"], "2" * 40)
+        self.assertEqual(report["build_origin"]["codec"]["shared"], "json-ascii-sorted-compact-no-lf-v1")
+
+    def test_runtime_changes_modes_removals_gitlinks_unknowns_and_dirty_transition_do_not_match(self):
+        for mutation in (
+                {"content": b"different rust"}, {"executable": True}, {"deleted": ["crates/removed.rs"]},
+                {"excluded": [{"path": "external_solvers/3", "type": "gitlink", "pinned_commit": "a" * 40}]},
+                {"status": " M"}, {"unknown": True},
+                *({"extra": {path: b"source"}} for path in (
+                    "Makefile", "scripts/resolve_llg_rk45_build_binding.py", "crates/generated/build.rs",
+                    "examples/model.py", "examples/output/fixture.zarr/0", "docs/diagram.png",
+                    "docs/physics/method.md", "apps/control-room/schema.json", "Cargo.lock",
+                    "backends/fdm/CMakeLists.txt", "benchmarks/fem-llg/qualification-registry-v1.json"))):
+            with self.subTest(mutation=mutation):
+                first = self.capture()
+                self.launch(first)
+                self.assertFalse(self.launch(self.capture(**mutation), first)["comparison"]["projected_match"])
+
+    def test_build_inputs_and_strict_qualifications_never_relax(self):
+        for name, value in (("CFLAGS", "-O1"), ("RUSTFLAGS", "-Cdebuginfo=0"), ("CUDACXX", "other"),
+                            ("FULLMAG_LLG_RK45_CONFIGURATION_SHA256", "9" * 64),
+                            ("FULLMAG_SOURCE_GIT_COMMIT", "1" * 40), ("SOURCE_DATE_EPOCH", "1234"),
+                            ("FULLMAG_RUNTIME_IMAGE_ID", "sha256:" + "3" * 64)):
+            with self.subTest(name=name):
+                first = self.capture()
+                self.launch(first)
+                with patch.dict(os.environ, {name: value}):
+                    self.assertFalse(self.launch(self.capture(), first)["comparison"]["projected_match"])
+        first = self.capture()
+        self.launch(first)
+        self.assertFalse(self.launch(self.capture(), first, action="recovery")["comparison"]["projected_match"])
+        self.assertFalse(self.launch(self.capture(), first, contracts=("fem-cpu-threads",))[
+            "comparison"]["projected_match"])
+
+    def test_legacy_or_restored_consumer_cannot_invent_producer_inputs_from_launch(self):
+        first = self.capture()
+        result = self.launch(first, first, action="cache-hit")
+        self.assertIsNone(result["dev_inputs_v2"])
+        self.assertIsNone(result["comparison"]["projected_match"])
+        self.launch(first)
+        same = self.launch(first, first, action="cache-hit")
+        self.assertTrue(same["comparison"]["projected_match"])
+        restored = copy.deepcopy(first[1])
+        restored["operation"] = "direct-compose-cache-reuse"
+        restored["shared_package"].update({"reuse": "verified-hardlinks",
+                                            "producer_receipt_sha256": "c" * 64})
+        observed = self.launch((first[0], restored, backend._canonical(restored)), first)
+        self.assertIsNone(observed["dev_inputs_v2"])
+        self.assertEqual(observed["build_origin"]["kind"], "producer-reference")
+        self.assertEqual(observed["build_origin"]["producer_receipt_sha256"], "c" * 64)
+        self.assertNotIn("commit", observed["build_origin"])
+
+    def test_stale_sidecar_changed_manifest_and_unknown_control_state_fail_without_poisoning_v1(self):
+        first = self.capture()
+        self.launch(first)
+        report = json.loads(self.report.read_bytes())
+        report["dev_inputs_v2"]["effective_sha256"] = "d" * 64
+        self.report.write_text(json.dumps(report))
+        result = self.launch(self.capture(status=" M"), first)
+        self.assertIsNone(result["comparison"]["projected_match"])
+        self.report.unlink()
+        self.report.symlink_to(self.provenance)
+        backend._record_dev_inputs_shadow(first[0], self.toolchain, None, first[1:], "published", ())
+        self.assertTrue(self.report.is_symlink())
+        self.assertEqual(self.provenance.read_bytes(), b"existing bound runtime evidence\n")
+
+    def test_manifest_drift_after_first_read_leaves_no_fresh_comparison(self):
+        manifest, receipt, raw = self.capture()
+        (self.package / "backend-build-receipt.json").write_bytes(raw)
+        original = backend._shared_package_identity
+        def drift(*args, **kwargs):
+            result = original(*args, **kwargs)
+            manifest.write_bytes(manifest.read_bytes() + b" ")
+            return result
+        with patch.object(backend, "_shared_package_identity", side_effect=drift):
+            backend._record_dev_inputs_shadow(manifest, self.toolchain, None, (receipt, raw), "published", ())
+        self.assertFalse(self.report.exists())
+
+    def test_only_generated_untracked_output_is_filtered_and_tracked_results_remain_bound(self):
+        output = "examples/output/fixture.zarr/0"
+        with patch.dict(os.environ, {"FULLMAG_SCRIPT_OUTPUT_ROOT": "/opt/fullmag/script-output",
+                                     "FULLMAG_SCRIPT_OUTPUT_SOURCE_DIR": "/opt/fullmag/source/examples/output"}):
+            files, _ = source._live_untracked_records((output + "\0examples/output/source.py\0").encode())
+            self.assertEqual(files, ["examples/output/source.py"])
+            previous = self.capture(extra={output: b"old"})
+            self.launch(previous)
+            report = self.launch(self.capture(extra={output: b"updated"}), previous)
+            self.assertFalse(report["comparison"]["projected_match"])
+
+    def test_start_keeps_strict_cache_hit_when_shadow_storage_fails(self):
+        workspace = self.fixture._package_workspace(self.root)
+        records = backend._copy_package(workspace, self.package)
+        manifest, receipt, _ = self.capture()
+        receipt["artifacts"] = records
+        raw = backend._canonical(receipt)
+        (self.package / "backend-build-receipt.json").write_bytes(raw)
+        store = self.root / "shared"
+        store.mkdir()
+        events = []
+        def comparison(*args):
+            events.append("compare")
+            raise OSError("no space")
+        with (patch.dict(os.environ, {"FULLMAG_SHARED_BACKEND_STORE": str(store)}),
+              patch.object(shared, "ROOT", store),
+              patch.object(backend, "_capture_start_manifest", return_value=manifest),
+              patch.object(backend, "_toolchain_identity", return_value=("image", self.toolchain)),
+              patch.object(backend, "_backend_cache_receipt"),
+              patch.object(backend, "_prepare_locked", side_effect=AssertionError("unexpected build")),
+              patch.object(backend, "_publish_runtime_provenance", side_effect=lambda *a: events.append("publish")),
+              patch.object(backend, "_serve", side_effect=lambda *a: events.append("serve") or 0),
+              patch.object(shadow, "record", side_effect=comparison)):
+            result = backend.main(["start", "--output", str(self.package), "--build-root", str(self.root / "build")])
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ["publish", "compare", "serve"])
+        self.assertEqual((self.package / "backend-build-receipt.json").read_bytes(), raw)
+
+    def test_changed_cuda_and_unknown_producer_are_strict_even_on_identical_files(self):
+        first = self.capture()
+        self.launch(first)
+        with patch.dict(os.environ, {"FULLMAG_DEV_CUDA_ARCHITECTURES": "75-real"}):
+            self.assertFalse(self.launch(self.capture(), first)["comparison"]["projected_match"])
+        self.launch(first)
+        receipt = copy.deepcopy(first[1])
+        receipt["operation"] = "unknown"
+        result = self.launch((first[0], receipt, backend._canonical(receipt)), first)
+        self.assertFalse(result["comparison"]["projected_match"])
+        self.assertIsNone(result["dev_inputs_v2"])
+
+    def test_image_delivery_and_observer_failure_are_independent_of_serving(self):
+        from docker_dev import RUNTIME_IMAGE_CONTEXT_FILES
+        from docker_dev_up import IMAGE_HELPER_SOURCES
+        name = "backend_dev_inputs.py"
+        pair = (name, "docker/all-in-one/" + name)
+        self.assertIn(pair, RUNTIME_IMAGE_CONTEXT_FILES)
+        self.assertIn(pair, IMAGE_HELPER_SOURCES)
+        docker = ROOT / "docker/all-in-one"
+        self.assertIn(" /opt/fullmag/" + name, (docker / "Dockerfile.backend").read_text())
+        self.assertIn("!" + pair[1], (docker / "Dockerfile.backend.dockerignore").read_text().splitlines())
+        first = self.capture()
+        with patch.object(shadow, "record", side_effect=OSError("disk full")):
+            backend._record_dev_inputs_shadow(first[0], self.toolchain, None, first[1:], "published", ())
+        self.assertFalse(self.report.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

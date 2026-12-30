@@ -88,6 +88,7 @@ RUNTIME_IMAGE_CONTEXT_FILES = (
     ("backend_package_profile.py", "docker/all-in-one/backend_package_profile.py"),
     ("backend_package_trial.py", "docker/all-in-one/backend_package_trial.py"),
     ("backend_package_aliases.py", "docker/all-in-one/backend_package_aliases.py"),
+    ("backend_dev_inputs.py", "docker/all-in-one/backend_dev_inputs.py"),
     ("backend_native_contracts.py", "docker/all-in-one/backend_native_contracts.py"),
     ("backend_source.py", "docker/all-in-one/backend_source.py"),
     ("backend_shared_store.py", "docker/all-in-one/backend_shared_store.py"),

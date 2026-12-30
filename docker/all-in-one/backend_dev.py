@@ -6614,6 +6614,20 @@ def _restore_bound_provenance(data: bytes) -> None:
     _write_bound_bytes(PROVENANCE_PATH, data, "runtime provenance rollback")
 
 
+def _record_dev_inputs_shadow(manifest, toolchain, previous, selected, decision, contracts) -> None:
+    """Observe a completed v1 decision. This helper never gates serving or reuse."""
+    if os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") != "group-volume-v1":
+        return
+    try:
+        import backend_dev_inputs
+        backend_dev_inputs.record(
+            sys.modules[__name__], manifest, toolchain, previous, selected, decision, contracts)
+    except Exception as error:
+        # Keep the verified package and bound provenance even if telemetry is
+        # unavailable, stale, malformed or the private control volume is full.
+        _log_phase("dev-inputs-shadow", "unavailable", error=type(error).__name__)
+
+
 def _start(args: argparse.Namespace) -> int:
     """Build and hand off to the API in this same backend container."""
 
@@ -6714,6 +6728,9 @@ def _start(args: argparse.Namespace) -> int:
                 provenance_before = _snapshot_bound_provenance()
                 provenance_publish_started = True
                 _publish_runtime_provenance(output)
+                _record_dev_inputs_shadow(
+                    start_args.manifest, toolchain, previous_receipt, previous_receipt[:2],
+                    "cache-hit", required_contracts)
                 _log_phase("start", "handoff", cache="hit")
                 return _serve([])
             if promotion_spec is None:
@@ -6807,6 +6824,9 @@ def _start(args: argparse.Namespace) -> int:
             _publish_runtime_provenance(output)
             publication_committed = True
             _finalize_published_candidate(candidate, rotation)
+            _record_dev_inputs_shadow(
+                start_args.manifest, toolchain, previous_receipt, (_candidate_receipt, candidate_receipt_bytes),
+                "recovery" if promotion_spec is not None else "published", required_contracts)
             candidate = None
             journal_cleared = True
             try:

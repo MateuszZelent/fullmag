@@ -20,6 +20,7 @@ COPY --chmod=0644 ${FULLMAG_DOCKER_HELPERS}backend_package_metrics.py /opt/fullm
 COPY --chmod=0644 ${FULLMAG_DOCKER_HELPERS}backend_package_profile.py /opt/fullmag/backend_package_profile.py
 COPY --chmod=0644 ${FULLMAG_DOCKER_HELPERS}backend_package_trial.py /opt/fullmag/backend_package_trial.py
 COPY --chmod=0644 ${FULLMAG_DOCKER_HELPERS}backend_package_aliases.py /opt/fullmag/backend_package_aliases.py
+COPY --chmod=0644 ${FULLMAG_DOCKER_HELPERS}backend_dev_inputs.py /opt/fullmag/backend_dev_inputs.py
 COPY --chmod=0644 ${FULLMAG_DOCKER_HELPERS}backend_native_contracts.py /opt/fullmag/backend_native_contracts.py
 # The source extractor is supplied by the image-runtime integration worker.
 # Keep it image-owned and immutable; backend_dev.py remains the command
