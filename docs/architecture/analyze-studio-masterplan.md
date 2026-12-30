@@ -6,13 +6,31 @@ analitycznego w wielu miejscach. [Specyfikacja 36](../specs/frontend-v2/36-analy
 definiuje zachowanie produktu, szczególnie mapę migracji w rozdziale 4.
 Ten plan określa kolejność zmian, właścicieli i wymagane dowody.
 
-**Stan na 30 grudnia 2026** — Etapy 1A–4 wdrożone i zweryfikowane po cięciu UI
-Etapu 4 w grupie Podman/Docker DEV
-`fullmag-worktree-analyze-studio-v2-d79806db3f658dc7` (baza
-`fd656add18f7f71da8501b2795efaee25a7c2888`, gałąź `antigravity/analyze-studio-v2`;
-backend `b0113d8def9c4ab0ad111fe35375e71d`, frontend `b31220eef8d748469c5a55bd3db42d08`).
-Szczegółowe dowody, dokładne liczby testów i jawne granice `unsupported` /
-`NOT VERIFIED` znajdują się w [Macierzy dowodów odbioru](#macierz-dowodów-odbioru).
+**Stan integracji na 30 grudnia 2026** — trwa weryfikacja wspólnej wersji Analyze.
+Punktem wyjścia jest `antigravity/analyze-studio-v2` z commita
+`e472f961e7d182454d2cc8feb9487543ea731806`. Druga gałąź,
+`antigravity/modular-analyze-stage1` z commita
+`9e12f75604b90ef9c6c62a52e8d2abfd9dea0dba`, dostarcza przypadków
+zgodności biblioteki i zapisanych konfiguracji. Wspólna implementacja ma jeden
+katalog, jedno drzewo, jeden Inspector oraz jeden format metadanych domen
+`fullmag.zarr_target_domains.v1`. Zgodność z archiwami zapisanymi w starszym
+formacie `fullmag.target_domains.v1` wymaga osobnego dowodu.
+
+Odbiór wymaga wykonania następujących prób na tym samym wydaniu.
+
+1. W dwóch etapach Eigenmodes rozróżnić FMR i ścieżkę k. Z drugiego etapu
+   wrócić do Study i porównać ID, tryb oraz liczbę modów z edycją przez Model.
+2. Przełączyć kartę archiwum LLG, kartę pustą i aktywne FEM. Po powrocie
+   sprawdzić źródło, wybrany produkt, wyniki, rewizję i cel zapisu.
+3. Dla zapisanego LLG otworzyć przebiegi, magnetyzację i listę pól.
+   Powiązać każdy odczyt z właściwym przebiegiem i etapem. Osobno dodać dwa
+   szkice FFT z różnymi parametrami. Nawigacja nie może zlecać obliczeń.
+4. W pustej karcie wybrać dwie konfiguracje jednego modelu. Zweryfikować
+   wersję, parametry, wielkość fizyczną i eksport Python. Potwierdzić, że
+   migracja zachowuje oryginalny rekord i wcześniejszy wynik.
+
+[Macierz dowodów odbioru](#macierz-dowodów-odbioru) rejestruje wcześniejsze
+pomiary z portu 3255. Wyniki dla obecnej integracji należy oznaczać osobno.
 
 **Architektura** — Rust definiuje kontrakty, obliczenia oraz trwałość.
 Python i API v2 udostępniają jedną implementację modelu. React i TypeScript
@@ -229,6 +247,8 @@ Do wyniku odbioru dołączyć pełny SHA, metodę, identyfikatory danych i opis
 niewspieraną oznaczyć `unsupported` z uzasadnieniem oraz testem odmowy.
 
 ## Macierz dowodów odbioru
+
+Poniższe wyniki są historyczne i dotyczą wskazanej wersji gałęzi Antigravity.
 
 - **Środowisko:** WSL2 Linux, rootless Podman (`fullmag-worktree-analyze-studio-v2-d79806db3f658dc7`, port loopback `3255`), GPU NVIDIA RTX 4070 + MKL, gałąź `antigravity/analyze-studio-v2` po scaleniu z `origin/master` `e12d27db95014cf33c18540ac190212d7c4f3540` (PR #1027 i #1028; merge commit `219adc73ea85896c443967296820f39741b30314`; backend `b0113d8def9c4ab0ad111fe35375e71d`, frontend `b31220eef8d748469c5a55bd3db42d08`).
 

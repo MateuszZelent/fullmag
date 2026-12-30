@@ -1,6 +1,6 @@
 # 36 — Analyze Studio. Moduły, instancje i wyniki
 
-**Kontrakt wdrożony (Etapy 1A–4) • 30 grudnia 2026 • macierz dowodów i granice weryfikacji w [planie migracji](../../architecture/analyze-studio-masterplan.md#macierz-dowodów-odbioru)**
+**Kontrakt etapów 1A–4 w trakcie integracji • 30 grudnia 2026 • [kryteria odbioru i historyczne wyniki weryfikacji](../../architecture/analyze-studio-masterplan.md)**
 
 Użytkownik dodaje analizy do własnego drzewa. Może policzyć widmo całej próbki,
 zduplikować analizę dla jednej warstwy, porównać wyniki i dołączyć do obu
@@ -8,7 +8,7 @@ ten sam model analityczny. Każda analiza zachowuje własne ustawienia i wynik.
 Otwarcie istniejącego wykresu nigdy nie zleca nowych obliczeń.
 
 To główna specyfikacja wieloinstancyjnego `Analyze Studio`. [Plan migracji i macierz dowodów](../../architecture/analyze-studio-masterplan.md)
-dokumentuje wykonane etapy (1A–4), wyniki testów (Rust, Python/PyO3, OpenAPI v2,
+dokumentuje zakres etapów 1A–4, wcześniejsze wyniki testów (Rust, Python/PyO3, OpenAPI v2,
 Vitest, RTX 4070 Live API, Playwright Browser/WebGL E2E) oraz jawne granice
 `unsupported` / `NOT VERIFIED` (w szczególności: wymuszone GPU dla ważonego
 postprocessingu FEM oraz analizy tekstur v1 pozostają `unsupported` z jawnym
