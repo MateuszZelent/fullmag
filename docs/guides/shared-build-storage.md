@@ -68,6 +68,50 @@ chroni grupy przed modyfikacją wspólnych plików przez skrypty instalacyjne.
 Blokada pnpm pozostaje zajęta przy niepewnym zakończeniu procesu aż do dowodu,
 że jego grupa procesów jest pusta. Next działa już bez tej blokady.
 
+## Kontrola retencji na Podmanie
+
+Po sprawdzeniu konfiguracji głównego checkoutu przez
+`python3 -B scripts/setup_docker.py --check` użyj
+`just docker-storage-inventory fast control`. Historyczna nazwa polecenia
+obowiązuje również przy wyborze rootless Podmana. Sprawdź pole
+`engine.engine` oraz `automatic_maintenance` własnej grupy. Status dotyczy
+ostatniej próby automatycznej. Udana operacja ręczna ma osobny dowód.
+Brak potwierdzonego czytnika pozostawia wolumen w stanie `unknown`.
+Raport nie uruchamia zatrzymanej usługi ani inicjalizacji.
+
+W nowej grupie inicjalizator zakłada `maintenance-v1` pod blokadą magazynu.
+Przy błędzie praw do tego katalogu w istniejącej, zdrowej grupie można
+wykonać poniższy krok z jej worktree. Przypnij `attempt` i `config_sha256`
+z udanego startu tej grupy. Krok sprawdza istniejący wolumen, katalog grupy
+oraz blokadę inicjalizatora. Tworzy wyłącznie brakujący katalog na metadane.
+Nie wykonuje GC i nie nadpisuje właściciela istniejącego katalogu.
+
+```sh
+python3 -B scripts/docker_dev.py --repo-root "$PWD" maintain-cache \
+  --source-root "$PWD" --attempt "$attempt" --config-sha256 "$config_sha256" --initialize-only
+```
+
+Dla pomiaru działającego pakietu użyj `just docker-package-metrics "$COMPOSE_PROJECT"`.
+Do eksperymentu na prywatnej kopii służy
+`just docker-package-trial "$attempt" "$config_sha256" "$PWD" baseline-v1`
+oraz ten sam wariant z `candidate-zlib-v1`. Zarezerwuj czas i wolne miejsce
+na prywatną kopię. Nie uruchamiaj prób w trakcie publikacji. Poniższe
+wywołanie QA korzysta z trzech modułów pomiarowych wybranego checkoutu
+przypiętych przez SHA zamiast modułów starszego obrazu. Kontroler, odczyt
+potwierdzenia, narzędzia ELF i blokady należą do działającego backendu.
+Oba pomiary należy wykonać z identycznym zestawem modułów.
+
+```sh
+python3 -B scripts/docker_dev.py --repo-root "$PWD" measure-package \
+  --source-root "$PWD" --attempt "$attempt" --config-sha256 "$config_sha256" \
+  --checkout-probe --profile candidate-zlib-v1
+```
+
+Skróty rozpakowanych sekcji DWARF potwierdzają zachowanie ich treści.
+Odtworzenie stosów i uruchomienie programów wymagają oddzielnej kwalifikacji.
+Próba nie publikuje zmienionych binariów. Nieznany katalog poprzedniej
+próby wymaga sprawdzenia właściciela i blokad.
+
 ## Retencja i zakończenie pracy
 
 Historyczny helper ograniczał prywatny Cargo incremental. Ta reguła nie uzasadnia już
@@ -77,41 +121,32 @@ Zachowanie pakietu current plus jednego rollbacku oraz globalnych shared volumes
 pozostaje częścią tego przewodnika. Nowa automatyka jest **NOT VERIFIED** bez
 receiptu i dowodu z docelowego runtime.
 
-Poniższy opis automatycznego `FULLMAG_AUTO_CACHE_MAINTENANCE` i limitu 8 GiB
-dokumentuje starszy helper. Jego prywatna retencja Cargo incremental nie jest
-obecnym kontraktem `.fullmag-build`; retencja pakietu current/rollback i shared
-packages opisana niżej pozostaje odrębną regułą.
+W nowym obrazie backend z `FULLMAG_AUTO_CACHE_MAINTENANCE=1` po gotowości
+API uruchamia pojedynczy nadzorowany proces. Zajęta blokada grupy lub
+wspólnego magazynu daje `deferred-busy`. Kolejne próby następują po około
+5, 15, 45, 120 i najwyżej 300 sekundach z losowym przesunięciem.
+`runtime-service/cache-maintenance.json` zapisuje m.in. próbę, liczbę ponowień,
+termin i wynik. Po restarcie odczytywana jest zgodna zaległość. Sprawdzaj
+też stan `shared_cache` starszego receiptu. Potwierdzenie lokalnej części
+nie wystarcza do zamknięcia odroczonej operacji. Ręczna komenda sygnalizuje
+odroczenie kodem 75. Przy utracie odpowiedzi gościa najpierw ustal wynik
+i sprawdź lease. Nie kasuj znacznika aktywnej operacji.
 
-Kontener backendu z `FULLMAG_AUTO_CACHE_MAINTENANCE=1` automatycznie uruchamia
-retencję po zapisaniu gotowości API/runtime. Obejmuje to również zwykły Start lub
-Restart w Docker Desktop. Nadzorowany proces działa z niskim priorytetem; API
-pozostaje dostępne, a launcher nie uruchamia drugiej kopii sprzątania.
-Pod nieblokującą blokadą buildu zachowuje current oraz
-bezpośredni rollback, usuwa starszy zweryfikowany łańcuch i ogranicza prywatny
-Cargo incremental do 8 GiB zaalokowanych bloków plików. Usuwa najstarsze całe
-katalogi cache crate; następny build może odtworzyć brakujący incremental.
-Nie usuwa `deps`, native CMake ani źródeł. Zmiana układu Cargo, symlink lub obcy
-owner zatrzymuje operację zamiast rozszerzać zakres kasowania. Wynik trafia do
-`runtime-service/cache-maintenance.json` w technicznym runtime control.
-Receipt zawiera identyfikator próby, PID API, klucz cache i rzeczywisty wynik;
-hostowy receipt zawiera odwołanie, nie deklaruje zakończenia przed workerem.
-Zajęta blokada grupy oznacza `deferred-busy`, błąd oznacza `failed`. Kolejny start
-ponawia próbę. Zatrzymanie kontenera najpierw zamyka admission API, następnie
-kończy maintenance w ograniczonym czasie i wykonuje zwykły native drain.
-Przerwane usuwanie historycznego backupu jest wznawiane z trwałego intentu;
-obce pliki lub zmieniona tożsamość zatrzymują sprzątanie. Bieżący pakiet i
-bezpośredni rollback pozostają nietknięte.
+Limit 8 wpisów i 64 GiB logicznych danych obowiązuje dla `artifacts`.
+Bieżące wersje, bezpośrednie rollbacki, staging i otwarte operacje mają
+własne zasady. Podczas ograniczonego przebiegu GC sprawdza metadane,
+a pełne hashe wylicza dla wybranych kandydatów. Katalog producenta,
+którego wszystkie pliki mają inne dowiązania, może przejść do
+`maintenance-v1/references` bez kopiowania plików. Ten dodatkowy indeks
+ma limit 16 wpisów i 64 GiB logicznych danych. Po zaniku ostatniego
+zewnętrznego dowiązania kolejne GC ponownie ocenia wpis. Ilość miejsca
+odzyskanego po zmianie nazwy lub usunięciu jednego linku może wynosić zero.
 
-Ta funkcja wymaga nowego obrazu oraz konfiguracji kontenera. `docker restart`
-nie zmienia obrazu, zmiennych ani mountów istniejącego kontenera. Stare grupy
-muszą przejść zarządzaną migrację; w szczególności działającej grupy nie wolno
-odtwarzać w trakcie pracy innego wątku.
-
-Wspólny cache gotowych pakietów zachowuje domyślnie do 8 wpisów i 64 GiB
-logicznych payloadów. Aktywna publikacja/użycie przez inną grupę odkłada globalny
-GC (`deferred-busy` w receipcie); kolejny start kontenera ponawia próbę.
-Usunięcie wpisu cache nie usuwa hardlinków current/rollback innych grup. Te
-limity nie są kwotą całego dysku Docker ani całego Cargo target.
+Przed planowaniem zmian sprawdź `just docker-storage-inventory fast all`,
+a dla bloków pakietów `just docker-storage-inventory deep packages`.
+Oba polecenia wykorzystują istniejące usługi. Kod 2 wymaga sprawdzenia
+brakujących lub niestabilnych odczytów. Szczegóły i zakres kwalifikacji
+zawiera [raport wdrożenia](../architecture/fullmag-dev-storage-progress.md).
 
 Ręczne uruchomienie tej samej retencji na przypiętej zdrowej grupie:
 
@@ -119,14 +154,17 @@ Ręczne uruchomienie tej samej retencji na przypiętej zdrowej grupie:
 just docker-dev-maintain-cache <attempt> <config_sha256> <source_root>
 ```
 
-Przed usunięciem zakończonego worktree zatrzymaj z drain i usuń dokładnie jego
-kontenery. Następnie, jeszcze z istniejącego worktree, uruchom:
+Zapisz projekt i zakończ symulację. Z worktree zadania przeprowadź
+kontrolowane zatrzymanie bezczynnej grupy. Po potwierdzeniu integracji,
+właściciela, czystego checkoutu i braku obcych użytkowników wykonaj zamknięcie.
+Dla grupy bez usług pomiń polecenie zatrzymania.
 
 ```sh
-just worktree-finish <task_id> <owner> <powód_i_dowód_integracji> completed
+just docker-dev-stop-idle "$attempt" "$config_sha256" "$PWD" "$port"
+just worktree-close "$task_id" "$owner" "$purpose"
 ```
 
-`finish` wymaga dokładnego właściciela z rejestru i działa pod lease grupy.
+`worktree-close` ponownie sprawdza dowód zatrzymania i dokładne ID usług.
 Może usunąć wyłącznie zakwalifikowane cache `private/backend` i
 `private/frontend` oraz dokładny namespace `groups/<unit_key>` po kontroli
 odbiorców. Nie usuwa całego `BuildControl.volume`: zachowuje root control,
@@ -192,8 +230,8 @@ technicznym materiałem do rollbacku; sama nazwa nie czyni go wynikiem
 naukowym. Nie usuwaj bieżącego pakietu, bezpośredniego rollbacku, aktywnego
 kandydata ani artefaktu wskazywanego przez uruchomionego konsumenta.
 
-Scaloną i nieużywaną grupę wycofaj po potwierdzonym drain, braku kontenerów i
-braku innych konsumentów przez `worktree-finish ... completed`. Oczekiwany
+Scaloną i nieużywaną grupę wycofaj przez `worktree-close` po potwierdzonym
+drain i sprawdzeniu braku innych konsumentów. Oczekiwany
 zakres obejmuje jej prywatne backend build/package i frontend namespace, także
 pozostałe po wcześniejszej konfiguracji, oraz tylko jej wpisy `groups/<unit_key>`.
 Zachowaj współdzielone Cargo/pnpm i payloady innych grup, control, ledger,

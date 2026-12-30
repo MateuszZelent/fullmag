@@ -680,8 +680,7 @@ worktree-finish task_id owner purpose state="completed" retirement_resume="" cle
 worktree-cleanup-ephemera dry_run="false":
     @{{storage_python}} "{{repo_root}}/scripts/fullmag_storage.py" cleanup-ephemera --repo-root "{{repo_root}}"{{if dry_run == "true" { " --dry-run" } else { "" } }}
 
-# One-command worktree closeout: stop/rm this worktree's Compose containers,
-# retire private Docker volumes & worktree image tags, and clean host ephemera.
+# Close the integrated, drained worktree. Verify service IDs and preserve control and ledger.
 worktree-close task_id owner purpose remove_worktree="false":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" close --repo-root "{{repo_root}}" --task-id {{quote(task_id)}} --owner {{quote(owner)}} --purpose {{quote(purpose)}}{{if remove_worktree == "true" { " --remove-worktree" } else { "" } }}
 
@@ -689,7 +688,7 @@ worktree-close task_id owner purpose remove_worktree="false":
 worktree-gc apply="false":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" gc --repo-root "{{repo_root}}"{{if apply == "true" { " --apply" } else { "" } }}
 
-# Read only through already running, attested backends. No volume bootstrap.
+# Read only through already running, attested services. No volume bootstrap.
 docker-storage-inventory mode="fast" scope="packages":
     @{{storage_python}} "{{repo_root}}/scripts/docker_storage_inventory.py" --mode {{quote(mode)}} --scope {{quote(scope)}}
 

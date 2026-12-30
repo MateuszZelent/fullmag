@@ -1,6 +1,6 @@
 # Fullmag · Masterplan ograniczenia zajętości dysku w DEV · P0–P4
 
-> Plan wdrożenia dla zespołu pracującego równolegle. Status **do realizacji**. Dokument nie uruchamia retencji i nie stanowi zgody na kasowanie historycznych danych. Przy realizacji poszczególnych zadań stosować `executing-plans` lub `subagent-driven-development` zgodnie z regułami repozytorium. Pola wyboru oznaczają przyszłe kroki.
+> Plan wdrożenia dla zespołu pracującego równolegle. Status **w realizacji**. [Stan kodu, weryfikacja i pozostałe warunki odbioru](fullmag-dev-storage-progress.md). Dokument nie uruchamia retencji i nie stanowi zgody na kasowanie historycznych danych. Przy realizacji poszczególnych zadań stosować `executing-plans` lub `subagent-driven-development` zgodnie z regułami repozytorium. Pola wyboru dotyczą całych warunków odbioru. Częściowe wyniki zapisujemy w raporcie.
 
 **Cel** — po rozgrzaniu cache i zamknięciu kolejnych worktree koszt odtwarzalnych danych ma zależeć od czynnych grup, utrzymywanych pakietów i ustalonego budżetu. Liczba zakończonych zadań nie powinna wpływać na rozmiar pakietów. Użytkownik zachowuje wyniki, możliwość wznowienia pracy i identyfikację kodu, a agenci nadal budują równolegle.
 

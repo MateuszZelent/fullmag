@@ -443,50 +443,32 @@ weryfikacji obrazu. Główny checkout zachowuje nazwy `fullmag/<obraz>:inputs-<s
 Przy ponownym użyciu obrazu kontroler sprawdza jego niezmienny identyfikator
 i zapisuje go w polu `image` receiptu. Starsze obrazy nie wymagają zmiany tagu.
 
-Aby zapobiegać zapychaniu dysku WSL2 i Docker Desktop:
+### Zamknięcie grupy i spis na Podmanie oraz Dockerze
 
-1. **`just worktree-close <task_id> <owner> <purpose>`** (`scripts/worktree_lifecycle.py close`)
-   łączy w jednym poleceniu zatrzymanie i usunięcie wszystkich kontenerów grupy
-   `fullmag-worktree-<worktree_id>` (łącznie z `Exited`) oraz wywołanie
-   `scripts/fullmag_storage.py finish --state completed --cleanup-ephemera`.
-   Polecenia `worktree-register`, `worktree-finish` i `worktree-close`
-   korzystają z blokady rejestru dla danego worktree. Uruchomienie ich przez
-   `just` nie uruchamia kompilacji, nie tworzy dowiązań `.fullmag` ani
-   `target` i nie zapisuje `build-status.json`. Przed pierwszym zatrzymaniem
-   usługi `worktree-close` sprawdza właściciela, identyfikator zadania,
-   ścieżkę checkoutu i plan usuwania danych tymczasowych. Dowiązanie
-   `target` pozostawione przez starszy skrypt wstrzymuje operację.
-   Sprawdź jego cel, wpis w `storage/index/<worktree_id>.links.json`
-   i konsumentów przed odłączeniem samego dowiązania. Nie usuwaj jego
-   celu przez dowiązanie.
-   Jeżeli do grupy nadal należy proces `build-control`, polecenie zatrzymuje
-   się przed wyłączeniem pierwszej usługi. Sprawdź operację w wolumenie
-   grupy. Aktywną blokadę zwalnia jej właściciel po potwierdzeniu wyniku.
-   Nie zatrzymuj tego kontenera przez Dockera.
-   Polecenie zatrzymuje się także wtedy, gdy w wolumenie pozostał marker
-   `/control/active` bez helpera. Komunikat podaje próbę, fazę i naprawę;
-   procedurę opisuje [cykl życia storage](docker-build-storage-lifecycle.md#osierocony-marker-active-przy-zamykaniu-worktree).
-   Dla worktree czysto źródłowych (bez żadnych kontenerów, wolumenów ani obrazów
-   w Dockerze) `docker_worktree_finish.py` korzysta z szybkiej ścieżki
-   `no-docker-state` bez zakładania nowego wolumenu `fullmag-build-control-*`.
-   Dla grup z artefaktami Dockera wycofuje prywatne wolumeny, usuwa nieużywane
-   tagi `fullmag/fullmag-worktree-<worktree_id>-*` oraz czyści efemeryczne
-   katalogi hostowe wyłącznie tego `<worktree_id>`: `storage/builds/<id>`,
-   `storage/runtimes/<id>`, `storage/runs/<id>`, `storage/tmp/<id>` i
-   `apps/control-room/.next*`. Dane użytkownika (`storage/user-data`,
-   `storage/results`), ustawienia, indeksy oraz współdzielone wolumeny
-   `fullmag-shared-*` (`cargo`, `pnpm`, `packages`) pozostają chronione.
-2. **`just worktree-gc`** (`apply=false` domyślnie) oraz **`just docker-cache-trim`**
-   (`apply=false` domyślnie, `keep_images=2`, `keep_buildkit=25GB`) zapewniają
-   bezpieczne, audytowalne sprzątanie osieroconych lub zmergowanych worktree po
-   urwanych sesjach oraz przycinanie starszych nieużywanych tagów
-   `fullmag/development-*:inputs-*` i nadmiaru cache BuildKit — wyłącznie w granicach
-   zasobów Fullmaga, bez globalnego `docker system prune` i bez dotykania obcych
-   kontenerów lub dirty/niezmergowanych worktree.
-   `worktree-gc` zachowuje całą grupę, jeżeli jej marker `/control/active` istnieje,
-   jest nieczytelny albo checkout grupy zniknął. Pole `retained` podaje przyczynę
-   i następny krok; szczegóły opisuje
-   [cykl życia storage](docker-build-storage-lifecycle.md#marker-active-w-just-worktree-gc).
+1. Dla aktywnej pary usług zapisz projekt, zakończ obliczenia i wywołaj
+   `just docker-dev-stop-idle "$attempt" "$config_sha256" "$PWD" "$port"`
+   w wybranym worktree. Użyj danych tej samej próby development.
+   Sprawdź potwierdzenie native drain i zatrzymane ID obu usług.
+   Po integracji i weryfikacji czystego checkoutu wykonaj
+   `just worktree-close "$task_id" "$owner" "$purpose"`. Zamykanie wymaga
+   zgodnego właściciela i generacji. Sprawdza stan Git, blokady, obce mounty,
+   procesy oraz plan wycofania. Aktywna operacja, niezidentyfikowany
+   kontener lub `target` wymagający zgody wstrzymuje procedurę. Przy przerwaniu
+   sprawdź [marker active](docker-build-storage-lifecycle.md#osierocony-marker-active-przy-zamykaniu-worktree).
+   Dla worktree bez zasobów silnika ścieżka `no-docker-state` nie tworzy
+   wolumenu. Dla pozostałych sprawdź wynik `resources_retired`,
+   `control_preservation` i `retired_control_volume_removed` oddzielnie.
+   Po wycofaniu cache root control i ledger pozostają chronione z powodu
+   braku niezależnie zweryfikowanego archiwum. Użytkownik zachowuje również
+   sesje, ustawienia, wyniki i wolumeny `fullmag-shared-*`.
+2. `just worktree-gc` oraz `just docker-cache-trim` sporządzają spis.
+   Zgłoszenie celu nie daje prawa do jego usunięcia. Grupy wymagają
+   kwalifikowanego zamknięcia. Liczba zachowanych obrazów dotyczy
+   poszczególnych repozytoriów. Starsze tagi bez dowodu niezależnego
+   przypięcia i współdzielony builder pozostają chronione. Nie ma globalnego
+   przycinania BuildKit. Do pomiaru bloków użyj
+   `just docker-storage-inventory deep packages`. [Stan wdrożenia](../architecture/fullmag-dev-storage-progress.md)
+   rozróżnia pomiar logiczny, zajęte bloki i potwierdzony odzysk.
 3. `scripts/docker_cache_retirement.py` klasyfikuje jawne montowania WSL2 UNC
    (`\\wsl.localhost\<distro>\<path>` oraz `\\wsl$\<distro>\<path>`) z obcych
    dystrybucji użytkownika (np. `Ubuntu2`) poprzez normalizację do ścieżki POSIX
@@ -626,8 +608,9 @@ pełna ochrona wymaga kontrolowanych uprawnień i mountów hosta. Dodatkowo skry
 `scripts/rust/cargo_target_guard.rs`, który fail-closed odrzuca zapis artefaktów
 Cargo do `<repo-root>/target` poza CI i jawnym `FULLMAG_ALLOW_IN_TREE_TARGET=1`,
 `Cargo.toml` wymusza kompaktowy `[profile.dev]` (`debug = "line-tables-only"`,
-`[profile.dev.package."*"] debug = 0`), a `cleanup_worktree_ephemera` oraz
-`worktree-gc` wykrywają i sprzątają zbłąkane `<worktree>/target`.
+`[profile.dev.package."*"] debug = 0`), a `worktree-gc` raportuje
+zbłąkane `<worktree>/target`. Przed usunięciem wymagana jest weryfikacja
+mountów i bieżąca zgoda każdego agenta korzystającego z targetu.
 
 Obecność adapterów nie dowodzi działania wszystkich
 launcherów, `justfile`, Make, Compose i helperów Linux. Przed oznaczeniem

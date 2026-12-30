@@ -1,5 +1,9 @@
 # Development Fullmaga z danymi builda w Dockerze
 
+> Aktualizacja z 30 grudnia 2026 r. Dla Podmana i Dockera obowiązuje
+> [procedura wycofania cache i zachowania control](shared-build-storage.md#retencja-i-zakończenie-pracy).
+> [Raport P0–P4](../architecture/fullmag-dev-storage-progress.md) podaje zmierzone wartości i otwarte bramki.
+
 Codzienny build używa grupy Compose wybranego checkoutu. Stały `backend`
 kompiluje aplikację i uruchamia API oraz runtime; `frontend` obsługuje Next/HMR.
 Obrazy zależności i helperów przygotowuje BuildKit w tym samym projekcie.
