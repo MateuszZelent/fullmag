@@ -126,6 +126,22 @@ def _toolchain_config(repo, *, cuda_target="86-real"):
 
 
 class ComposeBuilderTests(unittest.TestCase):
+    def test_podman_client_failure_never_confirms_daemon_exit(self):
+        for code in (-9, 1, 125):
+            with self.subTest(code=code):
+                process = mock.Mock()
+                process.stdout.read1.return_value = b""
+                process.wait.return_value = code
+                operation = {"receipt": {}}
+                with mock.patch.object(control, "current_engine", return_value=mock.Mock(engine="podman")), \
+                        mock.patch.object(control, "docker_argv", return_value=["compose"]), \
+                        mock.patch.object(control.subprocess, "Popen", return_value=process):
+                    with self.assertRaises(control.ControlOutcomeUnknown):
+                        control.BuildControl.build(mock.Mock(project="task"), operation, {}, "backend")
+                self.assertTrue(operation["daemon_pending"])
+                self.assertNotEqual(operation["receipt"].get("state"), "failed-confirmed")
+
+
     def test_only_pinned_podman_selects_the_native_build_path(self):
         for engine in ("docker", "podman"):
             process = mock.Mock()

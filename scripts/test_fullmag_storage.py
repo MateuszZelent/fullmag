@@ -892,6 +892,36 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(receipt.read_bytes(), b"retained")
         self.assertFalse(scratch.exists())
 
+    def test_worktree_start_and_close_are_serialized_across_generations(self):
+        from docker_compose_identity import compose_project_identity
+        from docker_build_control import BuildControlError, _startup_gate
+        from types import SimpleNamespace
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)
+        wt = self.project / "worktrees" / "task-gate"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--quiet",
+                        "-b", "codex/task-gate", str(wt)], check=True)
+        layout = storage.resolve_layout(wt, "test", environ={})
+        instance = SimpleNamespace(identity=compose_project_identity(layout))
+        record = storage.register(layout, "task-gate", "codex", "start")
+        close = dict(state="succeeded", mode="no-docker-state")
+        with patch.object(storage, "resolve_layout", return_value=layout), patch(
+                "docker_worktree_finish.finish", return_value=close):
+            with _startup_gate(instance):
+                with self.assertRaisesRegex(storage.StorageError, "busy"):
+                    storage.register(layout, "task-gate", "codex", "close", state="completed")
+            storage.register(layout, "task-gate", "codex", "close", state="completed")
+            with self.assertRaisesRegex(BuildControlError, "registry"):
+                with _startup_gate(instance):
+                    self.fail("completed worktree started")
+            next_record = storage.register(layout, "task-gate", "codex", "reopen")
+            self.assertNotEqual(record["generation"], next_record["generation"])
+            with self.assertRaisesRegex(BuildControlError, "generation"):
+                with _startup_gate(instance):
+                    self.fail("old control instance reused")
+            with _startup_gate(SimpleNamespace(identity=instance.identity)):
+                pass
+
     def test_cleanup_worktree_ephemera_removes_only_target_worktree_artifacts(self):
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
                         "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)

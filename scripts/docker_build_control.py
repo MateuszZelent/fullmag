@@ -6,7 +6,7 @@ network, Docker socket, host writes, or application execution responsibility.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from collections.abc import Mapping
 import errno
 import hashlib
@@ -492,6 +492,47 @@ def toolchain_configuration(repo, identity, *, direct_dev=False, cuda_target=Non
     return document
 
 
+@contextmanager
+def _startup_gate(control):
+    """Use the same lock inode as register/close, without inheriting a CLI token."""
+    import fullmag_storage as storage
+    from docker_compose_identity import compose_project_identity
+
+    identity = control.identity
+    layout = storage.resolve_layout(identity["source_root"])
+    root = Path(layout["storage_root"])
+    key = layout["worktree_id"]
+    path = storage.validate_path(root / "index" / (key + ".json"), root, "worktree registry")
+    lock = storage.validate_path(root / "locks" / (key + ".lock"), root, "worktree lock")
+    if not path.is_file() or path.is_symlink() or lock.is_symlink():
+        raise BuildControlError("Worktree registry or lock is unavailable")
+    with storage.file_lock(lock, key):
+        current = compose_project_identity(layout)
+        record = json.loads(path.read_bytes())
+        if (any(identity.get(k) != current[k] for k in ("project_name", "source_root", "worktree_id"))
+                or record.get("schema") != storage.SCHEMA or record.get("worktree_id") != key
+                or record.get("repo_root") != layout["repo_root"]
+                or record.get("state") not in {"active", "blocked", "review"}
+                or any(k in record for k in ("docker_cache_retirement", "ephemera_cleanup", "group_close"))):
+            raise BuildControlError("Worktree registry is closing, completed or belongs to a different checkout")
+        generation = record.get("generation")
+        if generation is None:
+            generation = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()[:32]
+        if (not re.fullmatch("[a-f0-9]{32}", generation)
+                or getattr(control, "_worktree_generation", generation) != generation):
+            raise BuildControlError("Worktree generation changed before dispatch")
+        control._worktree_generation = generation
+        yield
+
+
+def _worktree_writer(control):
+    identity = getattr(control, "identity", None)
+    if not isinstance(identity, dict) or identity.get("checkout_kind") != "worktree":
+        return False
+    binding = current_engine(for_command=True)
+    return binding is not None and binding.engine == "podman"
+
+
 class BuildControl:
     def __init__(self, identity, helper_image, *, pending_namespace_read=None):
         self.identity = dict(identity)
@@ -534,7 +575,13 @@ class BuildControl:
         # must not invalidate an existing canonical volume.
         return {key: value for key, value in self.labels.items() if key.startswith("com.fullmag.")}
 
-    def prepare(self, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES, existing_only=False):
+    def prepare(self, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES, existing_only=False, retirement=False):
+        with ExitStack() as stack:
+            if not existing_only and not retirement and _worktree_writer(self):
+                stack.enter_context(_startup_gate(self))
+            return BuildControl._prepare_volume(self, minimum_free_bytes, existing_only)
+
+    def _prepare_volume(self, minimum_free_bytes, existing_only):
         if type(minimum_free_bytes) is not int or minimum_free_bytes < MIN_FREE_CONTROL_BYTES:
             raise BuildControlError("Invalid build-space admission for control preparation")
         observed = docker_capture("volume", "inspect", self.volume, allow_failure=True)
@@ -1092,11 +1139,14 @@ class BuildControl:
     def operation(self, phase, inputs, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES):
         # Direct QA and recovery entry points also use this path. A decorator on
         # the generator alone would release the binding before its first IO.
-        with command_scope(), BuildControl._operation(self, phase, inputs, minimum_free_bytes) as operation:
-            yield operation
+        with command_scope(), ExitStack() as gate:
+            if phase != "cache-retirement" and _worktree_writer(self):
+                gate.enter_context(_startup_gate(self))
+            with BuildControl._operation(self, phase, inputs, minimum_free_bytes, gate) as operation:
+                yield operation
 
     @contextmanager
-    def _operation(self, phase, inputs, minimum_free_bytes):
+    def _operation(self, phase, inputs, minimum_free_bytes, gate):
         if not isinstance(phase, str) or phase not in CONTROL_WRITERS:
             raise BuildControlError("Unregistered build phase")
         idle_stop = _idle_stop_request(phase, inputs) and minimum_free_bytes == MIN_FREE_CONTROL_BYTES
@@ -1166,6 +1216,9 @@ class BuildControl:
                 raise ControlOutcomeUnknown("Control writer could not bind its lease") from error
             operation["writer_lease"] = writer
             self._active_operation = operation
+            # The pinned control helper now owns the operation lease. Never
+            # hold the host registry lock during allocation or compilation.
+            gate.close()
             if idle_stop:
                 receipt["idle_stop_headroom"] = _idle_stop_headroom(self)
             if not idle_stop and current_engine() is not None:
@@ -1263,8 +1316,10 @@ class BuildControl:
             # Terminating this client would not prove BuildKit stopped. Retain
             # the durable active marker and lease for explicit reconciliation.
             raise
-        operation["daemon_pending"] = False
         operation["receipt"]["exit_code"] = code
+        if code and binding and binding.engine == "podman":
+            raise ControlOutcomeUnknown(f"Podman build client exited {code}, engine outcome unknown")
+        operation["daemon_pending"] = False
         if code:
             operation["receipt"]["state"] = "failed-confirmed"
             raise BuildControlError(f"Compose build failed (exit {code}); Docker data retained")
@@ -1308,6 +1363,7 @@ def build_volume_toolchain(repo):
         "image": helper, "runtime": "runc", "environment": {"NVIDIA_VISIBLE_DEVICES": "void"}}}}
     helper_present = not docker_capture("image", "inspect", helper, allow_failure=True).returncode
     graph_before_pull = None
+    cold_generation = None
     if not helper_present:
         if os.name == "nt":
             BuildControl.assert_windows_pre_pull_space()
@@ -1318,13 +1374,21 @@ def build_volume_toolchain(repo):
         binding = current_engine()
         if binding and binding.engine == "podman":
             import podman_admission
-            podman_admission.pull(binding, identity["project_name"], helper, probe_spec)
+            from types import SimpleNamespace
+            with ExitStack() as cold:
+                if identity.get("checkout_kind") == "worktree":
+                    opening = SimpleNamespace(identity=identity)
+                    cold.enter_context(_startup_gate(opening))
+                    cold_generation = opening._worktree_generation
+                podman_admission.pull(binding, identity["project_name"], helper, probe_spec)
         else:
             compose_capture(probe_spec, "pull", "build-control", timeout=1800)
     # Namespace authentication itself runs a --pull never helper. Resolve it
     # only after the pinned image exists, including when an existing group's
     # control volume survived an operator's image cleanup.
     control = BuildControl(identity, helper)
+    if cold_generation is not None:
+        control._worktree_generation = cold_generation
     control.prepare(minimum_free_bytes=(MIN_FREE_CONTROL_BYTES if helper_present
                                         else MIN_FREE_BUILD_BYTES))
 
