@@ -1064,7 +1064,7 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     });
     expect(executeCommand).toHaveBeenCalledWith(
       "study.run",
-      expect.anything(),
+      expect.objectContaining({ source: "inspector", feedback: "foreground" }),
     );
     expect(
       executeCommand.mock.calls.some(
@@ -1288,7 +1288,7 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     expect(commitTransaction).toHaveBeenCalledTimes(0);
     expect(executeCommand).toHaveBeenCalledWith(
       "study.execute-stage",
-      expect.anything(),
+      expect.objectContaining({ source: "inspector", feedback: "foreground" }),
       expect.objectContaining({ stageId: "relax_1" }),
     );
     executeCommand.mockClear();
@@ -1340,7 +1340,7 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     });
     expect(executeCommand).toHaveBeenCalledWith(
       "study.execute-stage",
-      expect.anything(),
+      expect.objectContaining({ source: "inspector", feedback: "foreground" }),
       expect.objectContaining({ stageId: "run_1" }),
     );
 
@@ -2142,6 +2142,20 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     expect(rootText).toContain("fdm · cpu (double)");
     expect(rootText).toContain("2.500e-9 s");
     expect(rootText).toContain("420");
+    const computeStudy = findElement(
+      container,
+      (el) => el.tagName === "BUTTON" && (el.textContent ?? "").includes("Compute Study"),
+    );
+    expect(computeStudy).not.toBeNull();
+    await act(async () => {
+      computeStudy?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    expect(executeCommand).toHaveBeenCalledWith(
+      "study.run",
+      expect.objectContaining({ source: "inspector", feedback: "foreground" }),
+      undefined,
+    );
+    executeCommand.mockClear();
 
     // 2. study.stages: 0-stage connected study omits fake k0_sinc summary and omits Mask Field Drive from Add Stage
     await act(async () => {

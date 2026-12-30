@@ -597,6 +597,15 @@ residual in double precision after using a single-precision factorization.
    calculations. A single sample cannot establish the position or width
    of a peak. Repeat the field scan at each angle to construct the map.
 
+**Case Table** in a parametric sweep shows the requested inputs, including
+the order of the field samples. The Inspector disables **Run Pilot Case**
+and **Preview Case in 3D** when those actions are unavailable. A row in
+the table alone does not establish that the solver accepted a job.
+When testing locally one field at a time, keep a separate result for
+each field, angle and drive frequency. Confirm the relaxation and the
+RF stage in **Results** before adding the complex integral to the plot.
+Leave any points that failed or have no solution blank.
+
 ### Check a driven response
 
 The earlier P1 check below uses the squared magnitude |Q|² in m⁶.

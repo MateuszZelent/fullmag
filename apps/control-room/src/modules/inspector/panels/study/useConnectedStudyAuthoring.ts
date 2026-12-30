@@ -166,6 +166,11 @@ export function buildStudyCommandContext(
   });
 }
 
+// The Inspector launches Compute without presenting its pending or terminal outcome inline.
+function computeFeedback(context: ReturnType<typeof buildStudyCommandContext>) {
+  return { ...context, feedback: "foreground" as const };
+}
+
 export function buildPipelineStripStepsFromDrafts(
   drafts: readonly StudyStageDraft[],
 ): PipelineStripStep[] {
@@ -868,7 +873,10 @@ export function useKernelStudyAuthoring(selection: Selection) {
         commandId.startsWith("study."),
         "study",
       );
-      await kernel.commands.execute(commandId, commandContext, resolvedInput);
+      const context = commandId === "study.run" || commandId === "study.execute-stage"
+        ? computeFeedback(commandContext)
+        : commandContext;
+      await kernel.commands.execute(commandId, context, resolvedInput);
     },
     [kernel.commands, resolveFreshStudyCommandContext],
   );
@@ -892,13 +900,13 @@ export function useKernelStudyAuthoring(selection: Selection) {
       const resolvedKind =
         explicitKind ?? matched?.kind ?? selectedStageDraft?.kind;
       if (resolvedKind === "run" || resolvedKind === "relax") {
-        await kernel.commands.execute("study.execute-stage", commandContext, {
+        await kernel.commands.execute("study.execute-stage", computeFeedback(commandContext), {
           initialState: initialState ?? { kind: "default_for_target" },
           stageId,
         });
         return;
       }
-      await kernel.commands.execute("study.run", commandContext);
+      await kernel.commands.execute("study.run", computeFeedback(commandContext));
     },
     [
       kernel.commands,
