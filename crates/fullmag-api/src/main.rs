@@ -8635,13 +8635,14 @@ mod preparation_materialization_route_tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-        let temporary = std::env::temp_dir().join(format!(
-            "fullmag-api-public-preparation-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&temporary).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let temporary = directory.path();
         let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
-        Arc::get_mut(&mut state).unwrap().repo_root = temporary.clone();
+        // The helper writes its scene to the workspace before updating the
+        // session store. Both must be private even on a read-only checkout.
+        let fixture = Arc::get_mut(&mut state).unwrap();
+        fixture.repo_root = temporary.to_owned();
+        fixture.current_workspace_root = temporary.to_owned();
         set_active_preparation(&state, "prep-contract-test").await;
         if let Some(snapshot) = state.current_live_state.write().await.as_mut() {
             snapshot.scene_document = Some(scene_document_with_region_marker(7));
@@ -8680,17 +8681,17 @@ mod preparation_materialization_route_tests {
             .oneshot(request)
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let resource: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(resource["disposition"], "accepted");
         assert_eq!(resource["preparation_id"], "prep-contract-test");
         assert_eq!(resource["scene_revision"], 7);
         assert_eq!(resource["run_id"], "test-run");
         assert!(resource["receipt_sha256"].as_str().is_some());
-        std::fs::remove_dir_all(&temporary).unwrap();
     }
 }
 

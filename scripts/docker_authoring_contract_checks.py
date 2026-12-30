@@ -810,7 +810,12 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         # Source-only tests keep native solver/runtime packages untouched.
         # Disable debug output and incremental duplication in this private target.
         "magnetic-textures-contracts": tuple(
-            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', 'CARGO_INCREMENTAL=0',
+            # The session fixtures own their temporary stores. Never resolve
+            # their accepted runs through the development service or its state.
+            ('/usr/bin/env', '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_STATE_ROOT',
+             '-u', 'FULLMAG_SESSION_STORAGE_PROFILE', '-u', 'FULLMAG_RUNS_ROOT',
+             'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
+             'CARGO_INCREMENTAL=0',
              'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', 'CARGO_PROFILE_BACKEND_DEV_OPT_LEVEL=0',
              'CARGO_BUILD_JOBS=6',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev', *target)
@@ -837,7 +842,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                 ('-p', 'fullmag-plan', '--lib', '--', 'texture_stage_matches_only_its_verified_script_execution',
                  'texture_probe_drives_the_certified_object_even_without_region_markers'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', '--',
-                 '--test-threads=2', 'topological_charge', 'skyrmion_trajectory', 'core_tracking'),
+                 '--test-threads=2', 'topological_charge', 'skyrmion_trajectory', 'core_tracking',
+                 'asyncapi_document_matches_realtime_rust_schema_names'),
             )
         ),
         "live-observation-contracts": (
