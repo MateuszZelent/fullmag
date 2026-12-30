@@ -61,10 +61,24 @@ class CpuMpiGateTests(unittest.TestCase):
             with patch.dict(gate.os.environ, env, clear=True), patch.object(
                     gate, "run_case", side_effect=lambda path, name, _: calls.append((path, name))):
                 gate.main()
-                self.assertEqual(len(set(calls)), 15)
+                self.assertEqual(len(set(calls)), 55)
                 self.assertIn((fem / "cpu-mpi", "cpu_mpi_rejects_singleton_world"), calls)
                 self.assertIn((fem / "cpu-mpi/backends/fem", "fem_mpi_air_only_rank"), calls)
+                self.assertIn((fem / "cpu-mpi/backends/fem", "fem_mpi_rk4_collective_reject"), calls)
                 self.assertIn((fdm / "backends/fdm", "fdm_mpi_exchange_4"), calls)
+                self.assertIn((fdm / "backends/fdm", "fdm_endpoint_failure"), calls)
+                self.assertIn((fdm / "backends/fdm", "fdm_endpoint_failure_3"), calls)
+                self.assertIn((fdm / "backends/fdm", "fdm_demag_remote_impulse_3"), calls)
+                for case in ("fdm_fft_film", "fdm_fft_3d", "fdm_fft_llg", "fdm_newell_far_field",
+                             "fdm_llg_operator_binding", "fdm_adaptive_one_rank", "fdm_fft_film_far"):
+                    for suffix in ("", "_3"):
+                        self.assertIn((fdm / "backends/fdm", case + suffix), calls)
+                self.assertIn((fem / "cpu-mpi/backends/fem", "fem_mpi_rk4_100_steps"), calls)
+                self.assertIn((fem / "cpu-mpi/backends/fem", "fem_mpi_rk4_uniform_precession"), calls)
+                for suffix in ("", "_air_only_rank", "_collective_reject"):
+                    self.assertIn((fem / "cpu-mpi/backends/fem", "fem_mpi_rk4_demag" + suffix), calls)
+                for case in ("accept", "air_only_rank", "retry", "endpoint_failure", "collective_reject"):
+                    self.assertIn((fem / "cpu-mpi/backends/fem", "fem_mpi_rk45_" + case), calls)
                 (fem / "cpu-mpi/CMakeCache.txt").unlink()
                 with self.assertRaises(SystemExit):
                     gate.main()
@@ -84,7 +98,7 @@ class CpuMpiGateTests(unittest.TestCase):
             with patch.dict(gate.os.environ, env, clear=True), patch.object(
                     gate, "run_case", side_effect=lambda path, name, _: calls.append(name)):
                 gate.main(early=True)
-                self.assertEqual(tuple(calls), gate.RUNTIME_CASES + gate.FEM_CASES)
+                self.assertEqual(tuple(calls), gate.RUNTIME_CASES + gate.FEM_CASES + gate.FDM_EXCHANGE_CASES)
                 # The final gate must still require the FDM build.
                 with self.assertRaises((KeyError, SystemExit)):
                     gate.main()
