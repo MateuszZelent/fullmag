@@ -42,7 +42,7 @@ concurrency:
 
 jobs:
   fdm-cpu-mpi-contract:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full' || inputs.contract_scope == 'fdm-cpu-mpi' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') || inputs.contract_scope == 'fdm-cpu-mpi' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -782,6 +782,7 @@ jobs:
       - python-contracts
       - fdm-relaxation-qualification
       - native-modal-cabi-contract
+      - fdm-cpu-mpi-contract
       - api-hygiene-rg13
       - inspector-actions-browser-smoke
       - python-live-client-contracts
