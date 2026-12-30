@@ -73,16 +73,47 @@ def _cross(a, b):
     return a[0]*b[1]-a[1]*b[0]
 
 
-def _crossings(p, depth, hits, work):
-    # The first two coordinates vanish on the infinite line. The third is t.
+def _refine(p, u, v):
+    # Newton in the small patch's local coordinates removes the planar bias at
+    # a probe endpoint. These three interpolants also give the two derivatives.
+    a, b, c, ab, ac, bc = p
+    if min(1-u-v, u, v) < -.1:
+        return None
+    for _ in range(5):
+        w = 1-u-v
+        def blend(x, y, z):
+            return tuple(w*i+u*j+v*k for i, j, k in zip(x, y, z))
+        l = blend(a, ab, ac)
+        m = blend(ab, b, bc)
+        n = blend(ac, bc, c)
+        r = blend(l, m, n)
+        x = (2*(m[0]-l[0]), 2*(m[1]-l[1]))
+        y = (2*(n[0]-l[0]), 2*(n[1]-l[1]))
+        det = _cross(x, y)
+        if abs(det) <= 1e-14*max(*map(abs, x), *map(abs, y))**2:
+            raise ValueError(_AMBIGUOUS)
+        du, dv = _cross(r, y)/det, _cross(x, r)/det
+        if max(abs(du), abs(dv)) < 1e-13:
+            return (r[2], det > 0) if min(w, u, v) >= -1e-9 else None
+        u -= du
+        v -= dv
+        if min(1-u-v, u, v) < -.1:
+            return None
+    raise ValueError(_AMBIGUOUS)
+
+
+def _crossings(p, depth, hits, work, finite):
+    # The first two coordinates vanish on the line. The third is t.
     if not _straddles(p, 0) or not _straddles(p, 1):
+        return
+    if finite and (all(q[2] < 0 for q in p) or all(q[2] > 1 for q in p)):
         return
     work[0] += 1
     if work[0] > 4096:
         raise ValueError(_AMBIGUOUS)
     if depth:
         for child in _split(p):
-            _crossings(child, depth-1, hits, work)
+            _crossings(child, depth-1, hits, work, finite)
         return
     a, b, c = p[:3]
     x, y, z = _cross(b, c), _cross(c, a), _cross(a, b)
@@ -92,14 +123,15 @@ def _crossings(p, depth, hits, work):
         if max(abs(x), abs(y), abs(z)) <= 1e-14*scale**2:
             raise ValueError(_AMBIGUOUS)
         return
-    if min(x/det, y/det, z/det) >= -1e-9:
-        hits.append(((x*a[2]+y*b[2]+z*c[2])/det, det > 0))
+    hit = _refine(p, y/det, z/det)
+    if hit is not None and (not finite or _EPS < hit[0] < 1-_EPS):
+        hits.append(hit)
 
 
-def _intervals(points):
+def _hits(points, finite):
     hits = []
     for face in _FACES:
-        _crossings([points[i] for i in face], 18, hits, [0])
+        _crossings([points[i] for i in face], 18, hits, [0], finite)
     crossings = []
     for t, direction in sorted(hits):
         if crossings and t-crossings[-1][0] <= _EPS:
@@ -109,12 +141,44 @@ def _intervals(points):
         if crossings and crossings[-1][1] == direction:
             raise ValueError(_AMBIGUOUS)
         crossings.append((t, direction))
-    if len(crossings) % 2:
+    return [t for t, _ in crossings]
+
+
+def _inside(points, t):
+    # A finite probe can lie entirely inside a cell. Cast a transverse ray
+    # from a point strictly between boundary hits, scaling each axis first.
+    sx, sy, st = (max(a[i] for a in points)-min(a[i] for a in points) for i in range(3))
+    if min(sx, sy, st) <= 0:
         raise ValueError(_AMBIGUOUS)
-    for (lo, _), (hi, _) in zip(crossings[::2], crossings[1::2]):
-        lo, hi = max(0., lo), min(1., hi)
-        if hi-lo > _EPS:
+    for k, h in ((.37, -.61), (-.71, .31), (.83, .91)):
+        ray = [(y/sy-k*x/sx, (z-t)/st-h*x/sx, x/sx) for x, y, z in points]
+        try:
+            hits = _hits(ray, False)
+        except ValueError:
+            continue
+        if len(hits) % 2 == 0 and all(abs(v) > _EPS for v in hits):
+            return sum(v > 0 for v in hits) % 2 == 1
+    raise ValueError(_AMBIGUOUS)
+
+
+def _intervals(points):
+    hits = _hits(points, True)
+    bounds = [0., *hits, 1.]
+    start_outside = all(p[2] > _EPS for p in points)
+    end_outside = all(p[2] < 1-_EPS for p in points)
+    if start_outside:
+        if end_outside and len(hits) % 2:
+            raise ValueError(_AMBIGUOUS)
+        inside = False
+    elif end_outside:
+        inside = bool(len(hits) % 2)
+    else:
+        i = max(range(len(bounds)-1), key=lambda k: bounds[k+1]-bounds[k])
+        inside = _inside(points, .5*(bounds[i]+bounds[i+1])) != bool(i % 2)
+    for lo, hi in zip(bounds, bounds[1:]):
+        if inside:
             yield lo, hi
+        inside = not inside
 
 
 def controls(mesh, batches):

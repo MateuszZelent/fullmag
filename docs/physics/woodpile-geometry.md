@@ -365,8 +365,12 @@ prostej, z kontrolą obwiedni Bernsteina. Stosujemy 18 poziomów podziału i lim
 4096 pasujących fragmentów na ścianę. Przekroczenie limitu przerywa pomiar.
 Rozróżniamy przecięcia odległe o więcej niż 1e-10 długości sondy.
 Przy styczności wynik może być niejednoznaczny lub pomijać płytki kontakt.
-Po uporządkowaniu wejść i wyjść przycinamy przedziały do odcinka
-i łączymy sąsiadujące fragmenty o wspólnym markerze. W każdym fragmencie
+Pomijamy fragmenty poza końcami sondy. Położenie przecięcia poprawiamy
+metodą Newtona na kwadratowej ścianie w lokalnych współrzędnych podziału.
+Jeśli obwiednia obejmuje oba końce sondy, sprawdzamy wnętrze w środku
+najdłuższego przedziału pomiędzy kolejnymi przecięciami lub końcami.
+W tym celu liczymy parzystość przejść na dodatkowym promieniu poprzecznym.
+Po uporządkowaniu wejść i wyjść łączymy sąsiadujące fragmenty o wspólnym markerze. W każdym fragmencie
 liczymy różne komórki macierzyste. Ten sam czworościan może wystąpić
 w dwóch rozłącznych fragmentach. Niepełny rejestr geometrii albo
 niejednoznaczny przebieg wzdłuż wspólnej ściany wymaga diagnostyki.

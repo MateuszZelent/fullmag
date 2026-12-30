@@ -94,6 +94,25 @@ class QuadraticSectionTests(unittest.TestCase):
         self.assertEqual([r["marker"] for r in runs], [0, 5, 0])
         self.assertGreater(runs[1]["length_m"], .1)
 
+    def test_tangency_on_extension_outside_segment_does_not_invalidate_probe(self):
+        for move in [1., 1e-9]:
+            obj = pair(move)
+            a = np.array([.1, .25, -.30625])*move
+            b = np.array([.3, .25, -.30625])*move
+            for start, end in [(a, b), (b, a)]:
+                runs = diag.line_probe(obj, start=start, end=end)
+                self.assertEqual([r["marker"] for r in runs], [0])
+                self.assertAlmostEqual(runs[0]["length_m"]/move, .2, places=10)
+
+    def test_scan_rejects_clipped_ends_very_close_to_non_affine_face(self):
+        for scale in [1., 1e-9]:
+            a = np.array([.78101, 1.21099, -.002189627998])*scale
+            b = np.array([.78101, 1.21099, .015])*scale
+            for start, end in [(a, b), (b, a)]:
+                result = diag.minimum_chord(pair(scale), start=start, end=end, axis=0,
+                                            span=.002*scale, count=3, marker=5)
+                self.assertEqual((result["measured"], result["clipped"], result["best"]), (0, 3, None))
+
     def test_affine_edge_points_and_an_oblique_line(self):
         obj = pair(1e-9, move=0.)
         points = dict(start=(-1e-9, .18e-9, -1e-9), end=(1.5e-9, .39e-9, 1.2e-9))
