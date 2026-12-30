@@ -15,6 +15,7 @@ from backend_package_metrics import PackageMetricsError, _elf, _open_artifact, _
 PROFILE_ENV = "FULLMAG_DEV_PACKAGE_PROFILE"
 BASELINE = "baseline-v1"
 COMPACT = "link-zlib-v1"
+CANDIDATE = "candidate-zlib-v1"
 SCHEMA = "fullmag.dev-package-profile.v1"
 TOOLS = ("gcc", "ld.bfd", "patchelf", "addr2line")
 FLAGS = ("-Clinker=/usr/bin/gcc", "-Clink-arg=-fuse-ld=bfd",
@@ -36,7 +37,7 @@ class PackageProfileError(RuntimeError):
 
 
 def _run(name: str, arguments: list[str], *, pass_fds: tuple[int, ...] = ()) -> str:
-    if name not in TOOLS:
+    if name not in (*TOOLS, "objcopy"):
         raise PackageProfileError("unknown packaging tool")
     try:
         result = subprocess.run(
@@ -73,17 +74,34 @@ def baseline() -> dict:
     return {"schema": SCHEMA, "name": BASELINE, "algorithm": "none", "rustflags": [], "tools": {}}
 
 
+def _pinned_versions(toolchain, cuda_architectures):
+    if (not isinstance(cuda_architectures, str) or not re.fullmatch(r"[1-9][0-9]{1,2}-real", cuda_architectures)
+            or not re.fullmatch("sha256:[0-9a-f]{64}", str(toolchain.get("image_id", "")))
+            or any(os.environ.get(key) for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"))):
+        raise PackageProfileError("compact DEV packaging requires a pinned single target and unmodified flags")
+    return tool_versions()
+
+
+def trial_profile(requested, toolchain, cuda_architectures) -> dict:
+    """A private post-link trial never authorizes publishing its output."""
+    if requested not in (BASELINE, CANDIDATE):
+        raise PackageProfileError("unknown DEV packaging experiment")
+    versions = _pinned_versions(toolchain, cuda_architectures)
+    version = _run("objcopy", ["--version"]).splitlines()
+    if not version or not 0 < len(version[0]) <= 256:
+        raise PackageProfileError("invalid objcopy version")
+    return {**baseline(), "name": requested, "tools": {**versions, "objcopy": version[0]}, "trial_only": True,
+            "algorithm": "none" if requested == BASELINE else "zlib-gabi",
+            "objcopy_flags": [] if requested == BASELINE else ["--compress-debug-sections=zlib"]}
+
+
 def resolve(toolchain, cuda_architectures) -> dict:
     requested = os.environ.get(PROFILE_ENV, BASELINE)
     if requested == BASELINE:
         return baseline()
     if requested != COMPACT:
         raise PackageProfileError("unknown DEV package profile")
-    if (not isinstance(cuda_architectures, str) or not re.fullmatch(r"[1-9][0-9]{1,2}-real", cuda_architectures)
-            or not re.fullmatch("sha256:[0-9a-f]{64}", str(toolchain.get("image_id", "")))
-            or any(os.environ.get(key) for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"))):
-        raise PackageProfileError("compact DEV packaging requires a pinned single target and unmodified flags")
-    versions = tool_versions()
+    versions = _pinned_versions(toolchain, cuda_architectures)
     key = qualification_key(toolchain, cuda_architectures, versions)
     proof = REVIEWED_QUALIFICATIONS.get(key)
     if (not isinstance(proof, dict) or set(proof) != set(CHECKS)
@@ -120,7 +138,7 @@ def _check_symbols(fd: int, elf: dict, path: str) -> None:
         raise PackageProfileError(f"offline function/file/line lookup failed in {path}")
 
 
-def validate_linked_candidate(root: Path, paths: tuple[str, ...]) -> None:
+def validate_linked_candidate(root: Path, paths: tuple[str, ...], *, compact: bool = True) -> None:
     """Check Rust outputs after all Make link/RPATH operations, before hashing."""
     for path in paths:
         if not path.startswith("bin/") and path != "_fullmag_core.so":
@@ -131,10 +149,10 @@ def validate_linked_candidate(root: Path, paths: tuple[str, ...]) -> None:
                     raise PackageProfileError(f"DEV candidate must be private: {path}")
                 elf = _elf(fd, info.st_size)
                 if (elf["state"] != "measured" or not elf["build_id"]
-                        or not elf["symbol_table_bytes"] or elf["compression"] != ["zlib"]
+                        or not elf["symbol_table_bytes"] or (compact and elf["compression"] != ["zlib"])
                         or not any(section["name"] == ".debug_line" and section["uncompressed_bytes"]
                                    for section in elf["dwarf_sections"])):
-                    raise PackageProfileError(f"missing compressed DEV debug information in {path}")
+                    raise PackageProfileError(f"missing required DEV debug information in {path}")
                 _check_symbols(fd, elf, path)
                 with _open_artifact(root, path) as (_, current):
                     if _stamp(info) != _stamp(current) or _stamp(info) != _stamp(os.fstat(fd)):

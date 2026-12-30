@@ -7337,6 +7337,8 @@ def _parser() -> argparse.ArgumentParser:
     maintenance = subparsers.add_parser("maintain-packages", help="retain current/direct rollback and bound shared package cache")
     maintenance.add_argument("--max-shared-entries", type=int, default=8)
     maintenance.add_argument("--max-shared-bytes", type=int, default=64 * 1024**3)
+    trial = subparsers.add_parser("measure-package", help="measure a private copy of the current DEV package")
+    trial.add_argument("--profile", required=True, choices=(package_policy.BASELINE, package_policy.CANDIDATE))
     subparsers.add_parser("serve", help="serve the receipt-validated package")
     return parser
 
@@ -7349,6 +7351,11 @@ def main(argv: list[str] | None = None) -> int:
             if extra:
                 parser.error(f"unexpected arguments for {args.operation}: {' '.join(extra)}")
             return _prepare(args)
+        if args.operation == "measure-package":
+            if extra:
+                parser.error("unexpected package trial arguments")
+            import backend_package_trial
+            return backend_package_trial.run(sys.modules[__name__], args)
         if args.operation == "start":
             if extra:
                 parser.error(f"unexpected arguments for start: {' '.join(extra)}")

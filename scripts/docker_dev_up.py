@@ -49,6 +49,7 @@ IMAGE_HELPER_SOURCES = (
     ("backend_dev.py", "docker/all-in-one/backend_dev.py"),
     ("backend_package_metrics.py", "docker/all-in-one/backend_package_metrics.py"),
     ("backend_package_profile.py", "docker/all-in-one/backend_package_profile.py"),
+    ("backend_package_trial.py", "docker/all-in-one/backend_package_trial.py"),
     ("backend_native_contracts.py", "docker/all-in-one/backend_native_contracts.py"),
     ("backend_source.py", "docker/all-in-one/backend_source.py"),
     ("backend_group_cache_cleanup.py", "docker/all-in-one/backend_group_cache_cleanup.py"),
