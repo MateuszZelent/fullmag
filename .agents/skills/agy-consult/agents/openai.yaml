@@ -1,0 +1,6 @@
+interface:
+  display_name: "Fullmag – konsultacja z Antigravity"
+  short_description: "Druga opinia i powrót do tej samej rozmowy agy"
+
+policy:
+  allow_implicit_invocation: false
