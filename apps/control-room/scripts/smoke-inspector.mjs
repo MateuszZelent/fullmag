@@ -6067,7 +6067,7 @@ async function installInspectorFixtureApi(page, fixture) {
       return fulfillJson(route, { size_field: null, revision: 7 });
     }
     if (/^\/v2\/sessions\/current\/meshing\/meshes\/objects\/[^/]+\/topology$/.test(path)) {
-      return fulfillJson(route, { topology: null, revision: 7 });
+      return fulfillTopology(route, fixture.topology, fixture.manifest);
     }
     if (path === "/v2/sessions/current/meshing/builds/current") {
       const failedCandidate = process.env.CONTROL_ROOM_INSPECTOR_RETAINED_MESH === "1";
