@@ -144,11 +144,15 @@ impl Default for SceneDocument {
 pub struct SceneAnalysisState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub postprocessing_definitions: Vec<ScenePostprocessingDefinition>,
+    /// Preserved original v1 definitions retained for recovery after a v2 migration (spec 36 §8).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_v1_recovery_definitions: Vec<ScenePostprocessingDefinition>,
 }
 
 impl SceneAnalysisState {
     pub fn is_empty(&self) -> bool {
         self.postprocessing_definitions.is_empty()
+            && self.legacy_v1_recovery_definitions.is_empty()
     }
 }
 
@@ -194,7 +198,23 @@ pub enum SceneAnalysisInputRef {
         dataset_id: String,
         dataset_revision: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         source_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
@@ -203,19 +223,51 @@ pub enum SceneAnalysisInputRef {
         output_id: String,
         output_revision: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
     AnalyticalModel {
         model_instance_id: String,
         model_revision: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         quantity_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
     ImportedReference {
         reference_id: String,
         file_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
@@ -243,7 +295,19 @@ pub struct SceneAnalyticalReferenceBinding {
     /// One of `"link"`, `"copy"`, `"pin"`.
     pub binding_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_model_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub copied_config: Value,
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -266,6 +330,8 @@ pub struct ScenePostprocessingDataRef {
     pub branch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]

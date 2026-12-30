@@ -38,74 +38,145 @@ export type AnalyzeModuleInputContract =
   | "multi-input"
   | "parent-output";
 
+export type TargetDiscretizationKind =
+  | "fdm"
+  | "fdm_multilayer"
+  | "fem_nodal"
+  | "sample_only";
+
+export type TargetCoordinateFrame = "world_cartesian_m" | "object_local_m";
+
+export type TargetWeightRule =
+  | "auto"
+  | "fdm_uniform_active_mask"
+  | "fem_p1_lumped_volume_clipped"
+  | "uniform_all_recorded_samples";
+
+export interface PhysicalRoiBoxM {
+  readonly minM: readonly [number, number, number];
+  readonly maxM: readonly [number, number, number];
+  readonly coordinateFrame?: TargetCoordinateFrame;
+  readonly referenceObjectId?: string;
+}
+
 export type AnalysisTargetScope =
-  | { readonly kind: "entire_domain" }
+  | {
+      readonly kind: "entire_domain" | "entire_magnetic_domain";
+      readonly physicalRoiM?: PhysicalRoiBoxM | null;
+      readonly coordinateFrame?: TargetCoordinateFrame;
+      readonly topologyFingerprint?: string;
+      readonly weightRule?: TargetWeightRule;
+    }
+  | {
+      readonly kind: "all_recorded_samples";
+      readonly weightRule?: TargetWeightRule;
+    }
   | {
       readonly kind: "ferromagnet";
       readonly objectId: string;
       readonly objectLabel?: string;
+      readonly layerId?: string;
+      readonly physicalRoiM?: PhysicalRoiBoxM | null;
+      readonly coordinateFrame?: TargetCoordinateFrame;
+      readonly topologyFingerprint?: string;
+      readonly weightRule?: TargetWeightRule;
     }
   | {
       readonly kind: "region";
       readonly regionId: string;
       readonly regionLabel?: string;
       readonly objectId?: string;
+      readonly layerId?: string;
+      readonly physicalRoiM?: PhysicalRoiBoxM | null;
+      readonly coordinateFrame?: TargetCoordinateFrame;
+      readonly topologyFingerprint?: string;
+      readonly weightRule?: TargetWeightRule;
     }
   | {
       readonly kind: "spatial_roi";
       readonly roiBox: readonly [number, number, number, number];
       readonly zRange?: readonly [number, number] | null;
+      readonly topologyFingerprint?: string;
+      readonly weightRule?: TargetWeightRule;
     }
   | {
       readonly kind: "physical_box";
       readonly minM: readonly [number, number, number];
       readonly maxM: readonly [number, number, number];
+      readonly coordinateFrame?: TargetCoordinateFrame;
+      readonly referenceObjectId?: string;
+      readonly topologyFingerprint?: string;
+      readonly weightRule?: TargetWeightRule;
     }
   | {
       readonly kind: "custom_selection";
       readonly objectId?: string;
       readonly regionId?: string;
+      readonly layerId?: string;
       readonly roiBox?: readonly [number, number, number, number] | null;
       readonly zRange?: readonly [number, number] | null;
       readonly minM?: readonly [number, number, number] | null;
       readonly maxM?: readonly [number, number, number] | null;
+      readonly physicalRoiM?: PhysicalRoiBoxM | null;
+      readonly coordinateFrame?: TargetCoordinateFrame;
+      readonly referenceObjectId?: string;
       readonly nodeIndices?: readonly number[];
+      readonly customIndices?: readonly number[];
+      readonly topologyFingerprint?: string;
+      readonly weightRule?: TargetWeightRule;
     };
 
 export const ENTIRE_DOMAIN_TARGET_SCOPE: AnalysisTargetScope = Object.freeze({
   kind: "entire_domain",
 });
 
+/**
+ * Carbon #2 stable selection identities shared across datasets, comparisons,
+ * analytical model outputs, pinned references, and views (never array indices).
+ */
+export interface StableSelectionIdentity {
+  readonly sampleId?: string;
+  readonly itemId?: string;
+  readonly branchId?: string;
+  readonly fieldId?: string;
+  readonly modeId?: string;
+}
+
 export type AnalysisInputBinding =
-  | {
+  | ({
       readonly kind: "source_dataset";
       readonly runId: string;
       readonly datasetId: string;
       readonly datasetRevision: string;
+      readonly role?: string;
+      readonly stageId?: string;
       readonly sourceId?: string;
       readonly sourcePath?: string;
       readonly label?: string;
-    }
-  | {
+    } & StableSelectionIdentity)
+  | ({
       readonly kind: "instance_output";
       readonly instanceId: string;
       readonly outputId: string;
       readonly outputRevision: string;
+      readonly role?: string;
       readonly label?: string;
-    }
-  | {
+    } & StableSelectionIdentity)
+  | ({
       readonly kind: "analytical_model";
       readonly modelInstanceId: string;
       readonly modelRevision: string;
+      readonly role?: string;
       readonly quantityId?: AnalyticalQuantityKind;
       readonly label?: string;
-    }
-  | {
+    } & Omit<StableSelectionIdentity, "fieldId">)
+  | ({
       readonly kind: "imported_reference";
       readonly referenceId: string;
       readonly fileName: string;
+      readonly role?: string;
       readonly label?: string;
-    };
+    } & Omit<StableSelectionIdentity, "fieldId">);
 
 export type AnalyticalReferenceBindingMode = "link" | "copy" | "pin";
 
@@ -166,6 +237,13 @@ export interface AnalyticalReferencePinnedSnapshot {
   readonly provenance: ScientificModelProvenance;
   readonly quantityKind: AnalyticalQuantityKind;
   readonly evaluatedData: Readonly<Record<string, unknown>>;
+  readonly branchId?: string;
+  readonly modeId?: string;
+  readonly sampleId?: string;
+  readonly sampleIds?: readonly string[];
+  readonly itemId?: string;
+  readonly artifactPath?: string;
+  readonly artifactSha256?: string;
   readonly pinnedAtIso: string;
 }
 
@@ -176,7 +254,12 @@ export interface AnalyticalReferenceBinding {
   readonly label: string;
   readonly bindingMode: AnalyticalReferenceBindingMode;
   readonly quantityKind: AnalyticalQuantityKind;
+  readonly role?: string;
   readonly targetModelInstanceId?: string;
+  readonly branchId?: string;
+  readonly modeId?: string;
+  readonly sampleId?: string;
+  readonly itemId?: string;
   readonly copiedConfig?: AnalyticalModelCopiedConfig;
   readonly pinnedSnapshot?: AnalyticalReferencePinnedSnapshot;
   readonly presentation: AnalyticalReferencePresentation;
@@ -208,8 +291,44 @@ export interface AnalysisViewNode {
    */
   readonly requiresCompute: boolean;
   readonly datasetId?: string | null;
+  readonly outputRevision?: string | null;
   readonly fieldRefId?: string | null;
+  /** Carbon #2 stable selection identity (never use floating-point labels or row indices as identity). */
+  readonly sampleId?: string | null;
+  readonly itemId?: string | null;
+  readonly branchId?: string | null;
+  readonly fieldId?: string | null;
+  readonly modeId?: string | null;
+  /** Optional display subtitle metadata only; never used as view identity. */
   readonly frequencyHz?: number | null;
+}
+
+/**
+ * Frozen invocation-time configuration captured when Compute starts (Carbon #4).
+ * Mid-run draft edits never mutate this snapshot.
+ */
+export interface AnalysisInvocationSnapshot {
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly targetScope: AnalysisTargetScope;
+  readonly sourceId: string | null;
+  readonly sourceRevision: string | null;
+  readonly inputBindings: readonly AnalysisInputBinding[];
+  readonly methodVersion?: string;
+}
+
+export interface AnalysisComputeAttempt {
+  readonly attemptId: string;
+  readonly operation: string;
+  readonly startedAtIso: string;
+  readonly invocationSnapshot: AnalysisInvocationSnapshot;
+}
+
+export interface AnalysisCommittedSnapshot extends AnalysisInvocationSnapshot {
+  readonly operation?: string;
+  readonly computeRevision: number;
+  readonly resultDatasetId: string | null;
+  readonly resultRevision: number;
+  readonly computedAtIso: string;
 }
 
 export interface AnalysisPresentationSettings {
@@ -234,6 +353,10 @@ export interface AnalysisInstance {
   readonly targetScope: AnalysisTargetScope;
   readonly draftParams: Readonly<Record<string, unknown>>;
   readonly committedParams: Readonly<Record<string, unknown>> | null;
+  /** Full invocation-time snapshot of the last successful Compute (Carbon #4). */
+  readonly committedSnapshot?: AnalysisCommittedSnapshot | null;
+  /** Active in-flight Compute attempt freezing invocation-time params/inputs (Carbon #4). */
+  readonly activeAttempt?: AnalysisComputeAttempt | null;
   readonly computeRevision: number;
   readonly status: AnalysisInstanceStatus;
   readonly staleReason: string | null;
@@ -259,6 +382,29 @@ export type FitParameterMode =
       readonly upperBound?: number;
     };
 
+export interface AnalyticalModelInvocationSnapshot {
+  readonly formulationId: string;
+  readonly enabledEffects: readonly string[];
+  readonly params: Readonly<Record<string, number>>;
+  readonly samplingSpec: Readonly<Record<string, unknown>>;
+  readonly executionMode: AnalyticalExecutionMode;
+  readonly fitParameterModes: Readonly<Record<string, FitParameterMode>>;
+}
+
+export interface AnalyticalModelComputeAttempt {
+  readonly attemptId: string;
+  readonly operation: string;
+  readonly startedAtIso: string;
+  readonly invocationSnapshot: AnalyticalModelInvocationSnapshot;
+}
+
+export interface AnalyticalModelCommittedSnapshot extends AnalyticalModelInvocationSnapshot {
+  readonly computeRevision: number;
+  readonly resultDatasetId: string | null;
+  readonly provenance: ScientificModelProvenance | null;
+  readonly computedAtIso: string;
+}
+
 export interface AnalyticalModelInstance {
   readonly modelInstanceId: string;
   readonly modelId: string;
@@ -270,6 +416,10 @@ export interface AnalyticalModelInstance {
   readonly enabledEffects: readonly string[];
   readonly draftParams: Readonly<Record<string, number>>;
   readonly committedParams: Readonly<Record<string, number>> | null;
+  /** Full invocation-time snapshot of the last successful Evaluate/Fit/Validate (Carbon #4). */
+  readonly committedSnapshot?: AnalyticalModelCommittedSnapshot | null;
+  /** Active in-flight attempt freezing invocation-time model configuration (Carbon #4). */
+  readonly activeAttempt?: AnalyticalModelComputeAttempt | null;
   readonly executionMode: AnalyticalExecutionMode;
   readonly fitParameterModes: Readonly<Record<string, FitParameterMode>>;
   readonly samplingSpec: Readonly<Record<string, unknown>>;
@@ -284,6 +434,19 @@ export interface AnalyticalModelInstance {
   readonly lastError: string | null;
   readonly createdAtIso: string;
   readonly updatedAtIso: string;
+}
+
+export interface WorkspaceGraphValidationIssue {
+  readonly code:
+    | "duplicate_id"
+    | "compute_cycle"
+    | "folder_cycle"
+    | "dangling_reference"
+    | "role_mismatch"
+    | "invalid_analytical_ref"
+    | "conflicting_v1_v2";
+  readonly nodeId: string;
+  readonly message: string;
 }
 
 export interface AnalysisFolderNode {

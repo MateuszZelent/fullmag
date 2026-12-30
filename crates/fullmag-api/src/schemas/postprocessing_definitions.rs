@@ -25,6 +25,8 @@ pub struct PostprocessingDataRef {
     pub branch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -35,7 +37,23 @@ pub enum AnalysisInputRef {
         dataset_id: String,
         dataset_revision: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         source_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
@@ -44,19 +62,51 @@ pub enum AnalysisInputRef {
         output_id: String,
         output_revision: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
     AnalyticalModel {
         model_instance_id: String,
         model_revision: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         quantity_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
     ImportedReference {
         reference_id: String,
         file_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
@@ -82,7 +132,19 @@ pub struct AnalyticalReferenceBinding {
     /// One of `"link"`, `"copy"`, `"pin"`.
     pub binding_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_model_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub copied_config: Value,
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -125,6 +187,36 @@ pub struct PostprocessingDefinition {
     pub settings: BTreeMap<String, Value>,
 }
 
+impl From<PostprocessingDataRef> for ScenePostprocessingDataRef {
+    fn from(data_ref: PostprocessingDataRef) -> Self {
+        Self {
+            run_id: data_ref.run_id,
+            dataset_id: data_ref.dataset_id,
+            dataset_revision: data_ref.dataset_revision,
+            sample_id: data_ref.sample_id,
+            item_id: data_ref.item_id,
+            branch_id: data_ref.branch_id,
+            field_id: data_ref.field_id,
+            mode_id: data_ref.mode_id,
+        }
+    }
+}
+
+impl From<ScenePostprocessingDataRef> for PostprocessingDataRef {
+    fn from(data_ref: ScenePostprocessingDataRef) -> Self {
+        Self {
+            run_id: data_ref.run_id,
+            dataset_id: data_ref.dataset_id,
+            dataset_revision: data_ref.dataset_revision,
+            sample_id: data_ref.sample_id,
+            item_id: data_ref.item_id,
+            branch_id: data_ref.branch_id,
+            field_id: data_ref.field_id,
+            mode_id: data_ref.mode_id,
+        }
+    }
+}
+
 impl From<AnalysisInputRef> for SceneAnalysisInputRef {
     fn from(value: AnalysisInputRef) -> Self {
         match value {
@@ -132,44 +224,92 @@ impl From<AnalysisInputRef> for SceneAnalysisInputRef {
                 run_id,
                 dataset_id,
                 dataset_revision,
+                role,
+                stage_id,
+                source_id,
                 source_path,
+                sample_id,
+                item_id,
+                branch_id,
+                field_id,
+                mode_id,
                 label,
             } => Self::SourceDataset {
                 run_id,
                 dataset_id,
                 dataset_revision,
+                role,
+                stage_id,
+                source_id,
                 source_path,
+                sample_id,
+                item_id,
+                branch_id,
+                field_id,
+                mode_id,
                 label,
             },
             AnalysisInputRef::InstanceOutput {
                 instance_id,
                 output_id,
                 output_revision,
+                role,
+                sample_id,
+                item_id,
+                branch_id,
+                field_id,
+                mode_id,
                 label,
             } => Self::InstanceOutput {
                 instance_id,
                 output_id,
                 output_revision,
+                role,
+                sample_id,
+                item_id,
+                branch_id,
+                field_id,
+                mode_id,
                 label,
             },
             AnalysisInputRef::AnalyticalModel {
                 model_instance_id,
                 model_revision,
+                role,
                 quantity_id,
+                branch_id,
+                mode_id,
+                sample_id,
+                item_id,
                 label,
             } => Self::AnalyticalModel {
                 model_instance_id,
                 model_revision,
+                role,
                 quantity_id,
+                branch_id,
+                mode_id,
+                sample_id,
+                item_id,
                 label,
             },
             AnalysisInputRef::ImportedReference {
                 reference_id,
                 file_name,
+                role,
+                sample_id,
+                item_id,
+                branch_id,
+                mode_id,
                 label,
             } => Self::ImportedReference {
                 reference_id,
                 file_name,
+                role,
+                sample_id,
+                item_id,
+                branch_id,
+                mode_id,
                 label,
             },
         }
@@ -183,44 +323,92 @@ impl From<SceneAnalysisInputRef> for AnalysisInputRef {
                 run_id,
                 dataset_id,
                 dataset_revision,
+                role,
+                stage_id,
+                source_id,
                 source_path,
+                sample_id,
+                item_id,
+                branch_id,
+                field_id,
+                mode_id,
                 label,
             } => Self::SourceDataset {
                 run_id,
                 dataset_id,
                 dataset_revision,
+                role,
+                stage_id,
+                source_id,
                 source_path,
+                sample_id,
+                item_id,
+                branch_id,
+                field_id,
+                mode_id,
                 label,
             },
             SceneAnalysisInputRef::InstanceOutput {
                 instance_id,
                 output_id,
                 output_revision,
+                role,
+                sample_id,
+                item_id,
+                branch_id,
+                field_id,
+                mode_id,
                 label,
             } => Self::InstanceOutput {
                 instance_id,
                 output_id,
                 output_revision,
+                role,
+                sample_id,
+                item_id,
+                branch_id,
+                field_id,
+                mode_id,
                 label,
             },
             SceneAnalysisInputRef::AnalyticalModel {
                 model_instance_id,
                 model_revision,
+                role,
                 quantity_id,
+                branch_id,
+                mode_id,
+                sample_id,
+                item_id,
                 label,
             } => Self::AnalyticalModel {
                 model_instance_id,
                 model_revision,
+                role,
                 quantity_id,
+                branch_id,
+                mode_id,
+                sample_id,
+                item_id,
                 label,
             },
             SceneAnalysisInputRef::ImportedReference {
                 reference_id,
                 file_name,
+                role,
+                sample_id,
+                item_id,
+                branch_id,
+                mode_id,
                 label,
             } => Self::ImportedReference {
                 reference_id,
                 file_name,
+                role,
+                sample_id,
+                item_id,
+                branch_id,
+                mode_id,
                 label,
             },
         }
@@ -232,7 +420,13 @@ impl From<AnalyticalReferenceBinding> for SceneAnalyticalReferenceBinding {
         Self {
             reference_id: value.reference_id,
             binding_mode: value.binding_mode,
+            role: value.role,
+            quantity_id: value.quantity_id,
             target_model_instance_id: value.target_model_instance_id,
+            branch_id: value.branch_id,
+            mode_id: value.mode_id,
+            sample_id: value.sample_id,
+            item_id: value.item_id,
             copied_config: value.copied_config,
             pinned_snapshot: value.pinned_snapshot,
             presentation: SceneAnalyticalReferencePresentation {
@@ -249,7 +443,13 @@ impl From<SceneAnalyticalReferenceBinding> for AnalyticalReferenceBinding {
         Self {
             reference_id: value.reference_id,
             binding_mode: value.binding_mode,
+            role: value.role,
+            quantity_id: value.quantity_id,
             target_model_instance_id: value.target_model_instance_id,
+            branch_id: value.branch_id,
+            mode_id: value.mode_id,
+            sample_id: value.sample_id,
+            item_id: value.item_id,
             copied_config: value.copied_config,
             pinned_snapshot: value.pinned_snapshot,
             presentation: AnalyticalReferencePresentation {
@@ -271,15 +471,7 @@ impl From<PostprocessingDefinition> for ScenePostprocessingDefinition {
             definition_schema: value.definition_schema,
             node_kind: value.node_kind,
             label: value.label,
-            data_ref: value.data_ref.map(|data_ref| ScenePostprocessingDataRef {
-                run_id: data_ref.run_id,
-                dataset_id: data_ref.dataset_id,
-                dataset_revision: data_ref.dataset_revision,
-                sample_id: data_ref.sample_id,
-                item_id: data_ref.item_id,
-                branch_id: data_ref.branch_id,
-                field_id: data_ref.field_id,
-            }),
+            data_ref: value.data_ref.map(Into::into),
             parent_definition_id: value.parent_definition_id,
             record_role: value.record_role,
             folder_id: value.folder_id,
@@ -305,15 +497,7 @@ impl From<ScenePostprocessingDefinition> for PostprocessingDefinition {
             definition_schema: value.definition_schema,
             node_kind: value.node_kind,
             label: value.label,
-            data_ref: value.data_ref.map(|data_ref| PostprocessingDataRef {
-                run_id: data_ref.run_id,
-                dataset_id: data_ref.dataset_id,
-                dataset_revision: data_ref.dataset_revision,
-                sample_id: data_ref.sample_id,
-                item_id: data_ref.item_id,
-                branch_id: data_ref.branch_id,
-                field_id: data_ref.field_id,
-            }),
+            data_ref: value.data_ref.map(Into::into),
             parent_definition_id: value.parent_definition_id,
             record_role: value.record_role,
             folder_id: value.folder_id,
