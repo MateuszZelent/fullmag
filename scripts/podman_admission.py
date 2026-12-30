@@ -31,7 +31,7 @@ PROFILES = {
     "nf-scientific": ("test", 32), "boris-reference": ("test", 32),
     "gsg-reference": ("test", 32), "gsg-mesh-preparation": ("test", 32),
     "frontend-recovery": ("frontend", 12), "helper-pull": ("pull", 24),
-    "cache-maintenance": ("maintenance", 1),
+    "cache-maintenance": ("maintenance", 1), "cache-retirement": ("recovery", 1),
 }
 IMAGES = {"toolchain", "image-dev", "image-backend"}
 
@@ -228,6 +228,13 @@ def begin(binding, operation, *, control=None, image_miss=False, timeout=15):
     _require("disk_grant" not in operation, "duplicate reservation")
     kind, size = profile
     domain, terminals = coordinator(binding)
+    if phase == "cache-maintenance":
+        # A private copy may transiently contain both representations of
+        # the 6.43 GB measured package. It cannot consume the recovery pool.
+        if receipt.get("inputs", {}).get("trial_profile") is not None:
+            kind, size = "test", 16
+        elif domain.observe().available < domain.policy.min_free_bytes + GIB:
+            kind = "recovery"
     if control is not None:
         recover(binding, domain, terminals, control, operation)
     holder = _digest(binding.store_sha256, operation["helper_container_id"])

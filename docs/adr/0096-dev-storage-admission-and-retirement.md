@@ -54,7 +54,11 @@ Suma wyników wykonanych osobno dla katalogów zawyża fizyczny koszt.
    usługi zachowuje osobną ścieżkę awaryjną.
 
    Profil przyjmuje 80 GiB na budowę obrazu, 56 GiB na rozwój, 32 GiB na QA,
-   24 GiB na pobranie obrazu bazowego oraz bufor 32 GiB. Pozostałe wartości
+   24 GiB na pobranie obrazu bazowego oraz bufor 32 GiB. Kopia diagnostyczna
+   pakietu otrzymuje 16 GiB. Pomiar dwóch reprezentacji po 6,43 GB mieści się
+   w tym przydziale. Przy mniej niż 33 GiB wolnego miejsca tylko ograniczona
+   obsługa metadanych i retencji może sięgnąć po 1 GiB z puli ratunkowej.
+   Pozostałe wartości
    określa `podman_admission.PROFILES`. Są to szacunki przyrostu. Bez dowodu
    atrybucji przyrost nie pomniejsza zobowiązania. Do uruchomienia służy
    wyłącznie trwały przydział. Pomiar TestLaba odejmuje zobowiązania.

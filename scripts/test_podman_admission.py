@@ -20,7 +20,7 @@ class AdmissionTests(unittest.TestCase):
         self.terminals = {}
         self.free = 110
         self.domain = disk.Domain(
-            "podman", "store", "device", disk.Policy(*[200 * GIB] * 4, 32 * GIB, GIB, 1, GIB),
+            "podman", "store", "device", disk.Policy(*[200 * GIB] * 4, 32 * GIB, 2 * GIB, 1, GIB),
             lambda: disk.Capacity(self.free * GIB, 2000000, disk.PeakBytes(0),
                                   "single-domain", True, True, terminals=self.terminals),
             journal_root=self.root, journal_identity=admission.identity(self.root))
@@ -137,3 +137,18 @@ class AdmissionTests(unittest.TestCase):
             self.assertEqual(compose.call_count, 1)
             self.assertFalse(op["daemon_pending"])
             self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
+
+    def test_large_package_trial_is_not_a_small_metadata_sweep(self):
+        op = dict(receipt=dict(phase="cache-maintenance", attempt="a" * 32,
+                               compose_project="project-a", inputs={"trial_profile": "baseline-v1"}),
+                  helper_container_id="a" * 64, daemon_pending=False)
+        admission.begin(self.binding, op, timeout=0)
+        self.assertGreaterEqual(op["disk_grant"].peak.total_bytes, 2 * 6426660864)
+        self.assertEqual(op["disk_grant"].attempt.kind, "test")
+
+    def test_metadata_recovery_can_run_below_build_floor(self):
+        self.free = 3
+        op = self.start(phase="cache-maintenance")
+        self.assertEqual(op["disk_grant"].attempt.kind, "recovery")
+        with self.assertRaises(disk.BudgetError):
+            self.start("b", "verification")
