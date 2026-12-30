@@ -212,12 +212,13 @@ def main() -> int:
         if lane.endswith(" single"):
             continue
         for kind, tilt in (("resolvable", RESOLVABLE_TILT_RAD), ("near_roundoff", CONTROL_TILT_RAD)):
-            # Measure the identical initial state on CUDA with a deliberately
-            # satisfied torque stop. This also proves the initial sample is step 0.
-            probe = run(build(tilt, PROBE_TORQUE_APM, None, 1),
+            # Read step zero from the same tilted state. A moving film needs
+            # three fresh samples to confirm torque, even at a loose tolerance.
+            # Only the negative control below has a one-step budget.
+            probe = run(build(tilt, PROBE_TORQUE_APM, None, 3),
                         minimum_initial_torque_apm=UNREACHABLE_TORQUE_APM)
             if not probe["converged"] or probe["reason"] != "torque":
-                raise RuntimeError(f"initial CUDA torque probe did not converge: {lane} {kind}")
+                raise RuntimeError(f"initial CUDA torque probe did not converge: {lane} {kind} {probe}")
             completion = run(build(tilt, UNREACHABLE_TORQUE_APM, None, 1),
                              minimum_initial_torque_apm=UNREACHABLE_TORQUE_APM)
             reason = completion["reason"]

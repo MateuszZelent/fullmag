@@ -74,6 +74,33 @@ class FdmCudaRelaxStopChecks(unittest.TestCase):
                 module.cuda_line_search_diagnostic(invalid, 1e-9)
 
 
+    def test_probe_can_confirm_three_samples_without_extending_controls(self):
+        import importlib.util
+        source = Path(__file__).resolve().parents[1] / 'examples/validation/fdm_gpu_relax_stop_independence.py'
+        spec = importlib.util.spec_from_file_location('relax_stop_budget', source)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {'fullmag': mock.Mock()}):
+            spec.loader.exec_module(module)
+        budgets = []
+
+        def build(tilt, tolerance, energy, steps=200):
+            return tilt, tolerance, steps
+
+        def execute(case, **kwargs):
+            tilt, tolerance, steps = case
+            if tilt:
+                budgets.append((tolerance, steps))
+            # A tilted, moving state requires three distinct fresh samples.
+            converged = tolerance > 1.0 and steps >= 3
+            return dict(converged=converged, reason='torque' if converged else 'max_steps',
+                        evidence=dict(initial_torque_apm=1.0, initial_step=0, execution_engine='fdm_cuda'))
+
+        with mock.patch.object(module, 'multilayer_ir', build), \
+                mock.patch.object(module, 'single_layer_ir', lambda alg, prec, *args: build(*args)), \
+                mock.patch.object(module, 'run', execute), mock.patch('builtins.print'):
+            self.assertEqual(module.main(), 0)
+        self.assertEqual(budgets, [(module.PROBE_TORQUE_APM, 3), (module.UNREACHABLE_TORQUE_APM, 1)] * 6)
+
     def test_source_probe_requires_cuda_and_initial_step(self):
         import importlib.util
         source = Path(__file__).resolve().parents[1] / 'examples/validation/fdm_gpu_relax_stop_independence.py'
