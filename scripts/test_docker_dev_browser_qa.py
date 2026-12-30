@@ -656,6 +656,32 @@ def _mock_browser_qa_reconciliation(qa, case):
 
 
 class DockerDevBrowserQaContractTests(unittest.TestCase):
+    def test_podman_browser_uses_native_subpaths_only_with_an_identical_compatibility_mount(self):
+        import docker_engine_inventory as inventory
+        from unittest.mock import Mock
+        qa = self.qa
+        binding = Mock(engine="podman")
+        identifier = "b" * 64
+        volume = dict(Mountpoint="/store/v/_data")
+        control = SimpleNamespace(volume="v")
+        mount = dict(Type="volume", Name="v", Destination="/state/development",
+                     Source=volume["Mountpoint"], Driver="local", RW=False)
+        doc = dict(Id=identifier, HostConfig={}, Mounts=[mount])
+        expected = {"/state/development": ("private/frontend", True)}
+        native = dict(Id=identifier, Mounts=[dict(mount, SubPath="private/frontend")])
+        with patch.object(inventory, "current_engine", return_value=binding), patch.object(
+                inventory, "native_helper", return_value=native) as observe:
+            qa._validate_group_volume_mounts(doc, control, volume, expected)
+            observe.assert_called_once_with(binding, identifier)
+            for changed in (dict(SubPath="private/backend"), dict(SubPath=""), dict(RW=True),
+                            dict(Name="other"), dict(Source="/elsewhere"), dict(Destination="/other")):
+                native["Mounts"] = [dict({**mount, "SubPath": "private/frontend"}, **changed)]
+                with self.subTest(changed=changed), self.assertRaises(qa.BuildControlError):
+                    qa._validate_group_volume_mounts(doc, control, volume, expected)
+            native.update(Id="a" * 64, Mounts=[dict(mount, SubPath="private/frontend")])
+            with self.assertRaises(qa.BuildControlError):
+                qa._validate_group_volume_mounts(doc, control, volume, expected)
+
     def test_prestart_probe_refuses_exec_browser_presence_and_host_controller(self):
         qa=self.qa
         import docker_volume_activation_reconcile as reconcile

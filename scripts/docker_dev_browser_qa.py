@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 import fullmag_storage as storage
+import docker_engine_inventory as inventory
 from docker_build_control import (
     BuildControl,
     BuildControlError,
@@ -345,6 +346,45 @@ def _volume_mount_source(mountpoint: object, subpath: str) -> str:
     return str(root.joinpath(*subpath.split("/"))) if subpath else str(root)
 
 
+def _mount_declarations(document):
+    """Libpod exposes effective volume subpaths outside Docker HostConfig."""
+    host = document.get("HostConfig") or {}
+    binding = inventory.current_engine()
+    if binding is None or binding.engine != "podman":
+        return host.get("Mounts"), False
+    identifier = document.get("Id")
+    if not isinstance(identifier, str) or not SHA256_RE.fullmatch(identifier):
+        raise BuildControlError("Podman browser validation requires a complete container ID")
+    try:
+        # Join the actual engine and compatibility records, including RW,
+        # source, name and duplicate targets. Never infer a missing subpath.
+        native = inventory.native_helper(binding, identifier)
+        if native.get("Id") != identifier:
+            raise BuildControlError("Podman browser observation changed container")
+        checked = dict(document, Mounts=[dict(row) for row in document["Mounts"]])
+        inventory._normalize(checked, native)
+        binding.recheck()
+    except (inventory.EngineError, KeyError, TypeError, ValueError) as error:
+        raise BuildControlError("Podman browser mount observations disagree") from error
+    declarations = []
+    for row in native["Mounts"]:
+        volume = row["Type"] == "volume"
+        declarations.append(dict(Type=row["Type"], Target=row["Destination"],
+                                 Source=row["Name"] if volume else row.get("Source"),
+                                 ReadOnly=not row["RW"], SubPath=row.get("SubPath", "")))
+    return declarations, True
+
+
+def _matches_volume_options(mount, subpath, native):
+    # NoCopy is a creation option in the pinned Compose declaration.
+    # Libpod exposes the resulting mount but does not echo that option.
+    if native:
+        return mount.get("SubPath") == subpath
+    options = mount.get("VolumeOptions")
+    return (isinstance(options, Mapping) and set(options) == {"NoCopy", "Subpath"}
+            and options["NoCopy"] is True and options["Subpath"] == subpath)
+
+
 def _validate_group_volume_mounts(
     document: Mapping[str, object],
     control: BuildControl,
@@ -355,7 +395,7 @@ def _validate_group_volume_mounts(
     host = document.get("HostConfig")
     if not isinstance(host, Mapping):
         raise BuildControlError("Selected service HostConfig is malformed")
-    host_mounts = host.get("Mounts")
+    host_mounts, native = _mount_declarations(document)
     actual_mounts = document.get("Mounts")
     if not isinstance(host_mounts, list) or not isinstance(actual_mounts, list):
         raise BuildControlError("Selected service does not expose both configured and resolved mounts")
@@ -381,7 +421,6 @@ def _validate_group_volume_mounts(
     for mount in declared:
         target = mount.get("Target")
         subpath, read_only = expected[target]
-        options = mount.get("VolumeOptions")
         observed_read_only = mount.get("ReadOnly")
         read_only_matches = (
             observed_read_only is True if read_only
@@ -389,10 +428,7 @@ def _validate_group_volume_mounts(
         )
         if (mount.get("Type") != "volume" or mount.get("Source") != control.volume
                 or not read_only_matches
-                or not isinstance(options, Mapping)
-                or set(options) != {"NoCopy", "Subpath"}
-                or options.get("NoCopy") is not True
-                or options.get("Subpath") != subpath):
+                or not _matches_volume_options(mount, subpath, native)):
             raise BuildControlError("Selected service group-volume options differ")
 
     resolved = [
@@ -865,12 +901,13 @@ def _validate_shared_frontend_pnpm(document, identity):
             or matches[0].get("Destination") != target or matches[0].get("Name") != descriptor["name"]
             or matches[0].get("RW") is not True):
         raise BuildControlError("Frontend shared pnpm mount identity differs")
-    declarations = [m for m in document.get("HostConfig", {}).get("Mounts", [])
+    configured, native = _mount_declarations(document)
+    declarations = [m for m in configured or []
                     if isinstance(m, Mapping) and m.get("Target") == target]
     if (len(declarations) != 1 or declarations[0].get("Type") != "volume"
             or declarations[0].get("Source") != descriptor["name"]
             or declarations[0].get("ReadOnly", False) is not False
-            or declarations[0].get("VolumeOptions") != {"NoCopy": True, "Subpath": "store"}):
+            or not _matches_volume_options(declarations[0], "store", native)):
         raise BuildControlError("Frontend shared pnpm subpath declaration differs")
     volume = _inspect_existing_volume(descriptor["name"], "Shared frontend pnpm")
     try:
@@ -1716,8 +1753,7 @@ def _compose_document(
 
 
 def _validate_browser_helper_source_mount(document, selected: Path, relative_source: str, target: str) -> None:
-    host = document.get("HostConfig") or {}
-    host_mounts = host.get("Mounts")
+    host_mounts, _ = _mount_declarations(document)
     resolved_mounts = document.get("Mounts") or []
     configured = [mount for mount in host_mounts or [] if isinstance(mount, Mapping) and mount.get("Target") == target]
     resolved = [mount for mount in resolved_mounts if isinstance(mount, Mapping) and mount.get("Destination") == target]
@@ -2070,7 +2106,7 @@ def _validate_browser_helper(
             })
         except BuildControlError as error:
             raise ControlOutcomeUnknown(str(error)) from error
-        host_mounts = host.get("Mounts")
+        host_mounts, _ = _mount_declarations(document)
         expected_mount_count = 4 if study_stage_rerun is not None else 2
         if not isinstance(host_mounts, list) or len(host_mounts) != expected_mount_count:
             raise ControlOutcomeUnknown("Browser helper has a missing or unknown configured mount")
@@ -2112,7 +2148,7 @@ def _validate_browser_helper(
             raise ControlOutcomeUnknown(str(error)) from error
         if _study_stage_rerun_source_sha256(selected, study_stage_rerun) != study_stage_rerun_source_sha256:
             raise ControlOutcomeUnknown("Browser helper Study stage source pins changed")
-        configured_mounts = host.get("Mounts")
+        configured_mounts, _ = _mount_declarations(document)
         if (not isinstance(configured_mounts, list) or len(configured_mounts) != 4
                 or {mount.get("Target") for mount in configured_mounts if isinstance(mount, Mapping)} != expected):
             raise ControlOutcomeUnknown("Browser helper configured mount inventory differs from the pinned P22 sources")
@@ -7448,6 +7484,7 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         "output_lost": True, "lease_released": True, "verification": "NOT VERIFIED"}) + "\n")
 
 
+@inventory.managed_engine
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, required=True)
