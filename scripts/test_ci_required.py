@@ -71,6 +71,9 @@ class ChangedPathTests(unittest.TestCase):
 class GatePlanTests(unittest.TestCase):
     def test_shared_cache_changes_run_testlab_contracts(self):
         for path in ("scripts/docker_shared_build_storage.py", "scripts/docker_engine_inventory.py",
+                     "scripts/worktree_lifecycle.py", "scripts/docker_worktree_finish.py",
+                     "scripts/docker_storage_inventory.py", "scripts/docker_storage_layers.py",
+                     "scripts/docker_retirement_podman.py", "docker/all-in-one/backend_storage_inventory.py",
                      "docker/all-in-one/backend_shared_store.py", "scripts/docker_cache_retirement.py"):
             with self.subTest(path=path):
                 self.assertTrue(ci_required.select_gates([path], ci_required.load_rules())["testlab"])
