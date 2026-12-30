@@ -6,7 +6,7 @@ import type { Viewport3DColors } from "../viewport3dTypes";
 import { Button } from "@/shared/ui/Button";
 import type { MeshSection, Probe, SectionInput, SectionReply } from "./localMeshSection";
 
-type Cut = MeshSection & { generation: string; axis: number; offset: number; owner: string; probe?: Probe };
+type Cut = MeshSection & { quadratic: boolean; generation: string; axis: number; offset: number; owner: string; probe?: Probe };
 type Mode = "A" | "B" | "Overlay";
 
 export function useMeshSections(topology: Viewport3DTopologyRenderModel | null | undefined, owner: string) {
@@ -46,7 +46,7 @@ export function useMeshSections(topology: Viewport3DTopologyRenderModel | null |
         if (job !== current.current) return;
         cancel();
         if ("error" in data) { fail(data.error); return; }
-        const cut = { ...data, generation, owner, axis, offset, probe };
+        const cut = { ...data, generation, owner, axis, offset, probe, quadratic: Boolean(topology.quadraticGeometry) };
         if (compare) { setB(cut); show("Overlay"); }
         else { setA(cut); setB(undefined); show("A"); }
       };
@@ -54,7 +54,8 @@ export function useMeshSections(topology: Viewport3DTopologyRenderModel | null |
         if (job === current.current) { cancel(); fail("Section worker failed. Previous cut retained."); }
       };
       // The render model keeps ownership of its buffers. Never transfer them.
-      job.postMessage({ axis, offset, positions: topology.positions, nodes: data.cellNodes ?? data.indices,
+      job.postMessage({ axis, offset, positions: data.positions ?? topology.positions, nodes: data.cellNodes ?? data.indices,
+        quadraticGeometry: topology.quadraticGeometry,
         offsets: data.cellOffsets, types: data.cellTypes, probe,
         markers: probe ? data.cellMarkers ?? data.elementMarkers : undefined } satisfies SectionInput);
     } catch {
@@ -92,7 +93,7 @@ export function SectionControls({ cuts, center, stale }: {
   const line = probe ? { start:coords.slice(0,3).map(v => v*1e-9), end:coords.slice(3).map(v => v*1e-9), scan } : undefined;
   const { before, after, pending, generation } = cuts;
   return <div className="flex flex-wrap items-center gap-2">
-    {cuts.quadratic && <span role="status">Sections and probes approximate curved elements with straight corner edges.</span>}
+    {cuts.quadratic && <span role="status">Q2 · Eight subdivisions per face edge for display. Probes follow curved faces.</span>}
     <label>Section normal <select value={axis} onChange={e => setAxis(Number(e.target.value))}>
       {["X","Y","Z"].map((s,i) => <option key={s} value={i}>{s}</option>)}
     </select></label>
@@ -130,9 +131,9 @@ export function SectionControls({ cuts, center, stale }: {
         disabled={!cuts.available || pending || generation === before.generation || stale}
         onClick={() => cuts.build(before.axis,before.offset,true,before.probe)}>Compare B</Button>
       <span>A · {"XYZ"[before.axis]} = {(before.offset*1e9).toPrecision(5)} nm · {before.cells} cells
-        {" · "}{before.generation}{before.generation !== generation && " (previous)"}</span>
+        {" · "}{before.quadratic ? "Q2" : "Linear"} · {before.generation}{before.generation !== generation && " (previous)"}</span>
       {after && <>
-        <span>B · {after.cells} cells · {after.generation}</span>
+        <span>B · {after.cells} cells · {after.quadratic ? "Q2" : "Linear"} · {after.generation}</span>
         <label>Show <select value={cuts.mode} onChange={e => cuts.show(e.target.value as Mode)}>
           {["A","B","Overlay"].map(m => <option key={m}>{m}</option>)}
         </select></label>

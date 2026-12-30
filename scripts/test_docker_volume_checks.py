@@ -913,6 +913,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         commands = dict(checks.WOODPILE_COMMANDS)
         for path in ("src/kernel/api/ControlRoomApi.ts", "src/kernel/resources/geometryLifecycleResources.ts",
                      "src/modules/viewport-3d/layers/localMeshPicking.test.ts",
+                     "src/modules/viewport-3d/layers/quadraticMeshSection.ts",
                      "src/modules/viewport-3d/layers/LocalMeshLayer.tsx"):
             self.assertIn(path, commands["eslint"])
         self.assertIn("src/modules/viewport-3d/layers/localMeshPicking.test.ts", commands["vitest"])
@@ -1014,6 +1015,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertTrue(any('test_live_command_preparation.py' in cmd for cmd in python))
         for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_native_comparison.py', 'test_verify_ni_caps.py',
                        'test_fem_cache_writer_lock.py', 'test_gpu_reservation_ledger.py', 'test_mesh_section.py',
+                       'test_quadratic_section.py',
                        'test_stl_inspection.py', 'test_cad_entities.py', 'test_cad_measurements.py'):
             self.assertTrue(any(module in cmd for cmd in python))
         for device in ('cpu', 'gpu'):

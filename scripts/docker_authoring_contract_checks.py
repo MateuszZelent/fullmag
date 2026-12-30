@@ -203,7 +203,8 @@ def _woodpile_commands():
                        'test_local_mesh_rules.py', 'test_mesh_size_field_json.py',
                        'test_mesh_bulk_fields.py',
                        'test_airbox_feature_refinement.py', 'test_mesh_diagnostics.py', 'test_stl_inspection.py',
-                       'test_geometry_mesh_build.py', 'test_script_builder_roundtrip.py', 'test_mesh_section.py')
+                       'test_geometry_mesh_build.py', 'test_script_builder_roundtrip.py', 'test_mesh_section.py',
+                       'test_quadratic_section.py')
     )
     cargo = ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',

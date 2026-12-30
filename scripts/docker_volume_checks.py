@@ -557,6 +557,7 @@ WOODPILE_FILES = (
     'src/modules/viewport-3d/layers/PrimitiveObjectLayer.tsx',
     'src/modules/viewport-3d/layers/MeshPartLayer.tsx',
     'src/modules/viewport-3d/layers/localMeshSection.ts',
+    'src/modules/viewport-3d/layers/quadraticMeshSection.ts',
     'src/modules/viewport-3d/layers/MeshSections.tsx',
     'src/modules/viewport-3d/layers/ruleAtPoint.ts',
     'src/shared/domain/mesh/localRulePreview.ts',

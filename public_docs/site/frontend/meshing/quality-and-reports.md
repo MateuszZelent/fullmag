@@ -101,6 +101,16 @@ If the segment runs along a shared face, offset it slightly and pin the
 section again. Counts depend on the chosen line. Sample several places
 along a curved wall.
 
+The label next to a saved cut describes the geometry of that mesh.
+**Linear** uses the four corner vertices. **Q2** includes the stored
+edge points on the material and air cells. The display samples each
+face edge in eight steps. Very shallow crossings can be hard to see.
+For a length, use the probe readout. It refines the intersections with
+the curved faces independently of the drawing. Each interval counts
+distinct original tetrahedra. One curved cell can appear in separate
+intervals. Move the probe away from grazing contact before interpreting
+very short intervals.
+
 For a neck, a coating or a narrow gap, turn on **Scan for minimum
 thickness**. Point the probe through the wall, extend its ends past
 both boundaries and select a different axis under **Shift along**.
@@ -119,7 +129,8 @@ that the marker still identifies the same material after a geometry edit.
 
 Sections and probes require tetrahedral volume connectivity. A surface
 preview alone cannot supply it. The viewer limits a section to 100,000
-intersected cells and a probe to 100,000 intersections. Choose a smaller
+intersected cells, a Q2 cut to 1,000,000 line segments and a probe to
+100,000 intersections. Choose a smaller
 cut or a shorter line if you reach a limit. Use **Cancel cut** to stop
 a lengthy calculation. A failed cut retains the previous result.
 
@@ -156,4 +167,6 @@ until the change is small enough for your study.
 | `apps/control-room/src/modules/inspector/inspectors/mesh/MeshSizeFieldSpec.tsx` | `MeshSizeFieldsInspectorSpecPanel` | Field status and report availability |
 | `apps/control-room/src/modules/inspector/inspectors/mesh/LocalMeasurementView.tsx` | `LocalMeasurementView` | Comparison, weak groups and export |
 | `apps/control-room/src/modules/viewport-3d/layers/MeshSections.tsx` | `SectionControls` | Section and line probe controls |
+| `apps/control-room/src/modules/viewport-3d/layers/localMeshSection.ts` | `sectionMesh` | Compare complete intervals on a saved plane |
+| `apps/control-room/src/modules/viewport-3d/layers/quadraticMeshSection.ts` | `quadraticQuery` | Apply the quadratic geometry to sections and probes |
 | `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `measure_hits` | Local Tet4 measurements and coverage |
