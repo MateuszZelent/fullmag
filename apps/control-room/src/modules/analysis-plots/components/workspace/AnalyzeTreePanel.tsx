@@ -1214,6 +1214,7 @@ export function AnalyzeTreePanel({
                                 row.selected && "fm-analyze-tree__row--selected",
                               )}
                               data-analyze-tree-kind={row.kind}
+                              data-study-stage={row.kind === "solver-stage" && row.subtitle ? "true" : undefined}
                               data-analyze-tree-row={row.rowKey}
                               data-selected={row.selected ? "true" : undefined}
                               data-status={row.status ?? undefined}
@@ -1288,6 +1289,9 @@ export function AnalyzeTreePanel({
                                 </span>
                               )}
 
+                              {row.kind === "solver-stage" && row.subtitle ? (
+                                <span className="fm-analyze-tree__stage-detail">{row.subtitle}</span>
+                              ) : null}
                               {row.badgeText ? (
                                 <span
                                   className="fm-analyze-tree__row-badge"

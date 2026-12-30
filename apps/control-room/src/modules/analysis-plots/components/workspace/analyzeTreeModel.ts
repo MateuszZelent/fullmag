@@ -168,6 +168,15 @@ export function formatSolverStageLabel(stage: SolverResultStageNode): string {
   return `${stage.label} · ${qualifier}`;
 }
 
+export function formatSolverStageDetail(stage: SolverResultStageNode): string | undefined {
+  if (stage.isArchiveBacked) return undefined;
+  const count = stage.metadata?.modeCount;
+  const ordinal = `Stage ${stage.entryIndex + 1}`;
+  return typeof count === "number"
+    ? `${ordinal} · ${count} ${count === 1 ? "mode" : "modes"}`
+    : ordinal;
+}
+
 export function formatSolverStageStatusLabel(status: SolverResultStageStatus): string {
   switch (status) {
     case "pending":
@@ -272,9 +281,11 @@ export function buildAnalyzeTreeProjection(
   const solverRows: AnalyzeTreeFlatRow[] = [];
   for (const stage of filteredSolverStages) {
     const label = formatSolverStageLabel(stage);
+    const detail = formatSolverStageDetail(stage);
     const selfMatch = matchesQuery(
       query,
       label,
+      detail,
       stage.targetModuleId,
       stage.stageId,
       stage.stageKind,
@@ -309,9 +320,9 @@ export function buildAnalyzeTreeProjection(
         badgeText:
           product.status === "unavailable"
             ? "No fields"
-            : product.status === "pending"
+            : product.status === "pending" && stage.status !== "pending"
               ? "Pending"
-              : product.status === "running"
+              : product.status === "running" && stage.status !== "running"
                 ? "Running"
                 : undefined,
         disabledReason: product.unavailableReason ?? null,
@@ -357,7 +368,7 @@ export function buildAnalyzeTreeProjection(
       selected: isSelectedStage,
       status: stage.status,
       badgeText: formatSolverStageStatusLabel(stage.status),
-      subtitle: stage.isMultiK ? `${stage.stageKind} · multi-k` : stage.stageKind,
+      subtitle: detail,
       disabledReason: stage.statusReason ?? null,
       solverStage: stage,
       selection: stageSel,

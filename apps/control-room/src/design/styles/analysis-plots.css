@@ -3215,6 +3215,29 @@ dialog.fm-confirm-dialog::backdrop {
   white-space: nowrap;
 }
 
+.fm-analyze-tree__row[data-study-stage] {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  row-gap: 0;
+}
+
+.fm-analyze-tree__row[data-study-stage] .fm-analyze-tree__row-label {
+  grid-column: 3 / -1;
+}
+
+.fm-analyze-tree__stage-detail {
+  grid-column: 2 / 4;
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-help);
+  line-height: var(--fm-line-height-normal);
+}
+
+.fm-analyze-tree__row[data-analyze-tree-kind="solver-product"] .fm-analyze-tree__row-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: var(--fm-line-height-normal);
+}
+
 .fm-analyze-tree__rename-input {
   flex: 1 1 0%;
   min-width: 0;

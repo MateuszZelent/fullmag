@@ -807,6 +807,9 @@ export function projectSolverResults(
           entry.payload,
         ).moduleId;
 
+        const requestedModes = target === "analysis.eigensolve"
+          ? entry.payload.count ?? entry.payload.eigen_count
+          : null;
         const supportsMag = latestResult?.supports_magnetization_input ?? false;
         const hasSavedFields = fieldRetention !== "spectrum_only" &&
           (target === "analysis.eigensolve" || supportsMag);
@@ -845,7 +848,10 @@ export function projectSolverResults(
           metadata: {
             groupIds: entry.groupIds,
             calculationMode: readString(entry.payload, ["calculation_mode", "eigen_calculation_mode"]),
-            modeCount: entry.payload.count ?? entry.payload.eigen_count,
+            modeCount: typeof requestedModes === "number" &&
+              Number.isSafeInteger(requestedModes) && requestedModes > 0
+              ? requestedModes
+              : null,
             authoredSource: readString(entry.payload, ["source", "origin"]),
             ...(latestResult?.completion ? { completion: latestResult.completion } : {}),
           },

@@ -71,7 +71,7 @@ describe("Analyze entry and catalog", () => {
               stage_kind: "eigenmodes",
               label: "Eigensolve",
               enabled: true,
-              payload: { calculation_mode: mode },
+              payload: { calculation_mode: mode, count: mode === "fmr_modal" ? 4 : 10 },
             })),
           },
         },
@@ -110,6 +110,17 @@ describe("Analyze entry and catalog", () => {
       expect(container.querySelector('[data-entry-solver-stage="dispersion_modal"]')?.textContent)
         .toContain("Eigensolve · Multi-k");
       expect(container.querySelector("[data-eigensolve-unavailable]")).toBeNull();
+
+      expect(container.querySelector('[data-entry-solver-stage="fmr_modal"] button')?.ariaLabel)
+        .toContain("Stage 1 · 4 modes");
+      expect(container.querySelector('[data-entry-solver-stage="dispersion_modal"] button')?.ariaLabel)
+        .toContain("Stage 2 · 10 modes");
+      await act(async () => {
+        root.render(<AnalyzeTreePanel contextStore={context} workspaceStore={workspace} />);
+      });
+      const stageDetails = container.querySelectorAll(".fm-analyze-tree__stage-detail");
+      expect(Array.from(stageDetails, (node) => node.textContent))
+        .toEqual(["Stage 1 · 4 modes", "Stage 2 · 10 modes"]);
 
       await renderSource(archive);
       expect(container.querySelector('[data-entry-solver-stage="fmr_modal"]')).toBeNull();

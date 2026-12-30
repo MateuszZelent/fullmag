@@ -356,6 +356,9 @@ export function AnalyzeSolverResultInspector({
       },
       facts: () => [
         { id: "stage-id", label: "Stage ID", value: stage.stageId },
+        ...(typeof stage.metadata?.modeCount === "number"
+          ? [{ id: "mode-count", label: "Requested modes", value: String(stage.metadata.modeCount) }]
+          : []),
         { id: "retention", label: "Field retention", value: stage.fieldRetentionPolicy },
         ...(stage.isMultiK ? [{ id: "multi-k", label: "Wavevectors", value: "Multi-k" }] : []),
         ...(stage.artifactId ? [{ id: "artifact", label: "Artifact", value: stage.artifactId }] : []),

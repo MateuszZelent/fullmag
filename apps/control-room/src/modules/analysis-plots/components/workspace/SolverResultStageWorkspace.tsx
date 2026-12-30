@@ -39,7 +39,11 @@ import {
 } from "../analyzeStudioHostModel";
 import { SolverTimeDomainResult, isTimeProduct } from "./SolverTimeDomainResult";
 import { buildAnalyzeAvailabilityContext, resolveStageFftDraft } from "./analyzeCatalogModel";
-import { formatSolverStageStatusLabel } from "./analyzeTreeModel";
+import {
+  formatSolverStageDetail,
+  formatSolverStageLabel,
+  formatSolverStageStatusLabel,
+} from "./analyzeTreeModel";
 
 export interface SolverResultStageWorkspaceProps {
   readonly stage: SolverResultStageNode;
@@ -295,8 +299,9 @@ export function SolverResultStageWorkspace({
 
         <div className="fm-analyze-stage__header-row">
           <div>
-            <h2 className="fm-analyze-stage__heading">{stage.label}</h2>
+            <h2 className="fm-analyze-stage__heading">{formatSolverStageLabel(stage)}</h2>
             <p className="fm-analyze-stage__copy">
+              {!stage.isArchiveBacked ? `${formatSolverStageDetail(stage)} · ` : ""}
               Stage ID <code>{stage.stageId}</code>
               {source ? ` · Source: ${source.label}` : ""}
               {stage.artifactId ? ` · Artifact: ${stage.artifactId}` : ""}

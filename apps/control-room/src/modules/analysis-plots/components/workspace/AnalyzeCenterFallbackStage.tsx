@@ -53,6 +53,7 @@ import {
 import { buildAnalyzeAvailabilityContext } from "./analyzeCatalogModel";
 import {
   formatInstanceStatusLabel,
+  formatSolverStageDetail,
   formatSolverStageLabel,
   formatSolverStageStatusLabel,
   resolveAnalyzeSource,
@@ -425,6 +426,9 @@ export function AnalyzeCenterFallbackStage({
           {solverStages.length ? (
             solverStages.map((stage) => {
               const label = formatSolverStageLabel(stage);
+              const detail = formatSolverStageDetail(stage);
+              const description = [detail, formatSolverStageStatusLabel(stage.status)]
+                .filter(Boolean).join(" · ");
               return (
                 <div
                   className="fm-analyze-entry__solver"
@@ -433,7 +437,7 @@ export function AnalyzeCenterFallbackStage({
                   key={stage.nodeId}
                 >
                   <Button
-                    aria-label={`Open ${label} · ${formatSolverStageStatusLabel(stage.status)}`}
+                    aria-label={`Open ${label} · ${description}`}
                     className="fm-analyze-entry__solver-open"
                     size="sm"
                     title={stage.statusReason || label}
@@ -449,7 +453,7 @@ export function AnalyzeCenterFallbackStage({
                   >
                     <span>{label}</span>
                     <span className="fm-analyze-entry__solver-status">
-                      {formatSolverStageStatusLabel(stage.status)}
+                      {description}
                       {stage.fieldRetentionPolicy === "spectrum_only" ? " · Spectrum only" : ""}
                     </span>
                   </Button>
