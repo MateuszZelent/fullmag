@@ -797,8 +797,16 @@ just docker-dev-control-checks "$PWD" frontend-microlab-profile
 ```
 
 Obraz narzędzi zawiera biblioteki podwójnej precyzji FFTW i FFTW MPI.
-Kompilacja FDM z MPI wymaga pliku `fftw3-mpi.h` oraz obu bibliotek.
+Profil `cpu-mpi` wymaga plików `fftw3.h`, `fftw3-mpi.h` oraz obu bibliotek.
+Brak któregokolwiek składnika zatrzymuje kwalifikację. W pozostałych profilach
+bez FFTW MPI dostępne są wymiana na siatce FDM i mechanika MPI. Rozproszony
+krok LLG z demagnetyzacją FFT jest wówczas niedostępny.
 W razie zmiany tych zależności zbuduj obraz narzędzi w tej samej grupie DEV.
+
+W GitHub Actions profil `fdm-cpu-mpi` zadania `bootstrap` sprawdza obie
+konfiguracje na jednym hoście bez GPU. Dla układu bez nagłówka MPI biblioteki
+FFTW uruchamia cztery testy wymiany. Z kompletem bibliotek wymaga wszystkich
+28 przypadków FDM. Test ten nie kwalifikuje sieci klastra ani obrazu DEV.
 
 W profilu `cpu-mpi` przed kompilacją aplikacji uruchamiamy 53 testy.
 Sześć sprawdza własność sesji MPI. Dziewiętnaście obejmuje wymianę, rozwiązanie

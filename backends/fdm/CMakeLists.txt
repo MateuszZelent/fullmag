@@ -371,17 +371,12 @@ if(FULLMAG_FDM_ENABLE_MPI)
     find_package(MPI COMPONENTS CXX QUIET)
     if(MPI_CXX_FOUND)
         include("${CMAKE_CURRENT_SOURCE_DIR}/../../native/mpi/fdm_exchange.cmake")
-        fullmag_require_fdm_fftw_mpi()
-        target_include_directories(fullmag_fdm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../native/include")
-        target_link_libraries(fullmag_fdm PRIVATE MPI::MPI_CXX fullmag_fftw_mpi)
-        target_sources(fullmag_fdm PRIVATE
-            cpu/distributed/grid.cpp
-            cpu/distributed/halo.cpp
-            cpu/distributed/exchange.cpp
-            cpu/distributed/llg.cpp
-            cpu/distributed/newell.cpp
-            cpu/distributed/demag_fft.cpp
-        )
+        if("$ENV{FULLMAG_INTERNAL_NATIVE_CONTRACTS}" STREQUAL "cpu-mpi")
+            fullmag_find_fdm_fftw_mpi(REQUIRED)
+        else()
+            fullmag_find_fdm_fftw_mpi()
+        endif()
+        fullmag_add_fdm_mpi_sources(fullmag_fdm "${CMAKE_CURRENT_SOURCE_DIR}")
         target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_HAS_MPI=1)
     else()
         target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_HAS_MPI=0)
@@ -405,7 +400,6 @@ set_target_properties(fullmag_fdm PROPERTIES
 enable_testing()
 
 if(FULLMAG_FDM_ENABLE_MPI AND MPI_CXX_FOUND)
-    include("${CMAKE_CURRENT_SOURCE_DIR}/../../native/mpi/fdm_exchange.cmake")
     fullmag_add_fdm_mpi_exchange("${CMAKE_CURRENT_SOURCE_DIR}")
     find_package(Threads REQUIRED)
     add_executable(fdm_mpi_elastic_halo_reject tests/mpi_elastic_halo_reject.cpp)

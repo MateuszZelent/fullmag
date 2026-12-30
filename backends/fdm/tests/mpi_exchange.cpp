@@ -1,8 +1,10 @@
 #include "../cpu/distributed/exchange.hpp"
+#ifdef FULLMAG_FDM_HAS_FFTW_MPI
 #include "../cpu/distributed/llg.hpp"
 #include "../cpu/distributed/demag_fft.hpp"
 #include "../cpu/distributed/newell.hpp"
 #include "mpi_demag_oracle.hpp"
+#endif
 
 #include "fullmag_cpu_mpi.h"
 #include "fullmag_mpi_consensus.hpp"
@@ -61,8 +63,10 @@ Result reference(const GridPlan& p, const std::vector<CellMaterial>& mat,
     return r;
 }
 
+#ifdef FULLMAG_FDM_HAS_FFTW_MPI
 #include "mpi_llg_cases.hpp"
 #include "mpi_demag_cases.hpp"
+#endif
 
 bool run_case(MPI_Comm comm, const GridPlan& plan, int rank, int size, bool hole, bool constant) {
     const auto part = build_grid_partition(plan, rank, size);
@@ -176,12 +180,16 @@ int main(int argc, char** argv) {
     const int rank = info.rank, size = info.size;
     bool ok = true;
     if (argc == 3) {
+#ifdef FULLMAG_FDM_HAS_FFTW_MPI
         if (std::strcmp(argv[2], "--newell-far") == 0)
             ok = demag_test::far_field_contract();
         else if (std::strncmp(argv[2], "--demag-", 8) == 0)
             ok = demag_test::run(comm, rank, size, argv[2]);
         else
             ok = llg_test::run(comm, rank, size, argv[2]);
+#else
+        ok = false;
+#endif
     } else for (const GridPlan p : {GridPlan{{17, 13, 1}, {2e-9, 3e-9, 4e-9}},
                              GridPlan{{11, 9, 5}, {2e-9, 3e-9, 4e-9}},
                              GridPlan{{4, 3, 2}, {2e-9, 3e-9, 4e-9}}}) {

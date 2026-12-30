@@ -1,6 +1,8 @@
 """Lightweight tests for the managed CPU MPI gate; no MPI or Docker required."""
 import io
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +13,34 @@ import run_cpu_mpi_dev_contract as gate
 
 
 class CpuMpiGateTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cmake"), "CMake script interpreter is unavailable")
+    def test_fftw_is_optional_for_exchange_but_required_for_cpu_mpi(self):
+        # Script mode only. No project, compiler, host library lookup or build.
+        module = Path(__file__).resolve().parents[1] / "native/mpi/fdm_exchange.cmake"
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "probe.cmake"
+            script.write_text(
+                'cmake_minimum_required(VERSION 3.18)\n'
+                'set(CMAKE_FIND_USE_CMAKE_PATH FALSE)\n'
+                'set(CMAKE_FIND_USE_CMAKE_ENVIRONMENT_PATH FALSE)\n'
+                'set(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH FALSE)\n'
+                'set(CMAKE_FIND_USE_CMAKE_SYSTEM_PATH FALSE)\n'
+                f'include("{module.as_posix()}")\n'
+                'fullmag_find_fdm_fftw_mpi(${mode})\n'
+            )
+            for mode in ("", "REQUIRED"):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(
+                        ["cmake", f"-Dmode={mode}", "-P", str(script)], cwd=directory,
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    if mode:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("fftw3-mpi.h", result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("exchange only", result.stdout)
+
     def test_requires_exact_cases_and_rejects_skipped_results(self):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / "results.xml"
