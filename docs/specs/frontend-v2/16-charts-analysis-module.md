@@ -1,8 +1,8 @@
 # Frontend v2 — Live Charts, Analysis, and Quick Chart
 
-**Status:** Implemented ownership contract; pure shadcn/ui Live Charts redesign, unified data plane, and Hybrid A+B Modular Analyze Studio implemented (browser qualification in Docker DEV pending)
+**Status:** Implemented ownership contract; pure shadcn/ui Live Charts redesign, unified data plane, and ADR 0096 Modular Analyze Studio + Analytical Model Library (Stage 1A–4 implemented; monolithic `analysis.postprocess` retired from active UI; acceptance evidence in `docs/architecture/analyze-studio-masterplan.md`)
 
-**Date:** 2026-11-26
+**Date:** 2026-12-30
 
 **Phase:** 6 — modules/parity; this document does not declare global cutover
 
@@ -80,9 +80,13 @@ persist scientific payloads.
 - **Trustworthy states, provenance badges, and safety (Decision 2B & Call E):**
   Missing, unsupported, degraded, stale, loading, refreshing, and ready states
   remain distinct; a background refresh retains the previous plot and does not
-  replace it with a blocking loading surface. Automatic analytic model layers
-  (Kalinikos–Slavin + DMI, Kittel, Gilbert) rendered from known material
-  parameters always carry an explicit **`ANALYTIC MODEL`** badge, a visibility
+  replace it with a blocking loading surface. Analytical model references
+  (Kittel / Smit–Beljers, Kalinikos–Slavin, Damon–Eshbach, Herring–Kittel,
+  Exchange-only, SAF Bilayer, Gilbert, Two-Magnon Arias–Mills, Thiele / Vortex
+  Gyration) are strictly opt-in (`analyticOverlayEnabled` defaults to `false`;
+  explicit `Link` / `Copy` / `Pin` bindings via the shared Analytical Model
+  Library) and always carry an explicit **`ANALYTIC MODEL`** badge, separate
+  `Validation Status` vs `Applicability Status`, a visibility
   toggle, and a clear click notice when no simulated spatial eigenmode exists;
   client-side stiffness estimates without solver terms are marked strictly
   `unsupported` or **`APPROXIMATE (Client)`**. Bulk `FMVP v5` mode loading is

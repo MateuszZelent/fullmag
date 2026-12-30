@@ -1,0 +1,527 @@
+import { act, createContext, useContext, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("echarts", () => ({
+  init: vi.fn(() => ({
+    dispose: vi.fn(),
+    off: vi.fn(),
+    on: vi.fn(),
+    resize: vi.fn(),
+    setOption: vi.fn(),
+  })),
+}));
+
+vi.mock("@/shared/ui/Tabs", () => {
+  const TabsCtx = createContext<{
+    value: string;
+    onValueChange: (next: string) => void;
+  }>({ value: "", onValueChange: () => {} });
+
+  function Tabs({
+    value,
+    onValueChange,
+    children,
+  }: {
+    value: string;
+    onValueChange: (next: string) => void;
+    children?: ReactNode;
+  }) {
+    return (
+      <TabsCtx.Provider value={{ value, onValueChange }}>
+        <div data-tabs-value={value}>{children}</div>
+      </TabsCtx.Provider>
+    );
+  }
+
+  function TabsList({ children }: { children?: ReactNode }) {
+    return <div role="tablist">{children}</div>;
+  }
+
+  function TabsTrigger({
+    value,
+    children,
+  }: {
+    value: string;
+    children?: ReactNode;
+  }) {
+    const ctx = useContext(TabsCtx);
+    return (
+      <button
+        aria-selected={ctx.value === value}
+        onClick={() => ctx.onValueChange(value)}
+        role="tab"
+        type="button"
+      >
+        {children}
+      </button>
+    );
+  }
+
+  function TabsContent({
+    value,
+    children,
+  }: {
+    value: string;
+    children?: ReactNode;
+  }) {
+    const ctx = useContext(TabsCtx);
+    return ctx.value === value ? <div role="tabpanel">{children}</div> : null;
+  }
+
+  return { Tabs, TabsList, TabsTrigger, TabsContent };
+});
+
+import { KernelContext } from "@/kernel/KernelContext";
+import {
+  createAnalysisContextStore,
+  createAnalyzeWorkspaceStore,
+  createDerivedDatasetRegistry,
+} from "@/kernel/analysis";
+import type { KernelApi } from "@/kernel/types";
+import {
+  findElement,
+  installSimulationPreparationTestDom,
+} from "@/kernel/layout/simulationPreparationTestDom.test-support";
+import {
+  toScientificModelProvenance,
+  type EvaluateResultDto,
+} from "@/shared/domain/analysis/analyticalStudyModel";
+import { createLinkedReferenceBinding } from "@/shared/domain/analysis/comparisonModel";
+import { FftSpectrumController } from "@/shared/domain/analysis/fftSpectrumModel";
+import type {
+  TrajectoryPipelineSpecWithTarget,
+  TrajectoryPostprocessResultWithTarget,
+} from "@/shared/domain/analysis/targetScopeModel";
+import type { TrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+
+import {
+  FftSpectrumCenterWorkspace,
+  formatFftAxisTick,
+  WorkspaceBoundFftSpectrumCenter,
+} from "./fftSpectrumWorkspace";
+
+function makeResult(
+  spec: TrajectoryPipelineSpecWithTarget,
+  peakFreqHz: number,
+  activeCells: number,
+): TrajectoryPostprocessResultWithTarget {
+  return {
+    cache_key: `k:${activeCells}:${spec.focus_frequency_hz ?? 0}`,
+    cached: false,
+    operation: "temporal_fft",
+    frequencies_hz: [4e9, peakFreqHz, 16e9],
+    psd: [0.02, 1.0, 0.01],
+    chi_real: [0, 0, 0],
+    chi_imag: [0, 0, 0],
+    peaks: [
+      { frequency_hz: peakFreqHz, power: 1.0, fwhm_hz: 0.2e9, q_factor: 40 },
+      { frequency_hz: 16e9, power: 0.01, fwhm_hz: 0.4e9, q_factor: 40 },
+    ],
+    k_axis_rad_per_m: [],
+    k2_axis_rad_per_m: [],
+    stft_times_s: [],
+    python_script: "# fft script",
+    psd_unit: "1/Hz",
+    amplitude_spectrum: [0.1, 1.0, 0.08],
+    power_spectrum: [0.002, 0.1, 0.001],
+    spectrum_quantity: "magnetization_fft_uncalibrated",
+    ...(spec.focus_frequency_hz != null
+      ? {
+          mode_slice_2d: {
+            amplitude: [1, 0.5, 0.5, 0.2],
+            phase: [0, 0.1, -0.1, 0],
+            nx: 2,
+            ny: 2,
+            focus_frequency_hz: spec.focus_frequency_hz,
+          },
+        }
+      : {}),
+    resolved_target: {
+      requested_scope: spec.target_scope ?? { kind: "entire_magnetic_domain" },
+      discretization: "fdm_multilayer",
+      domain_source: "target_domains.json",
+      total_sample_count: 1000,
+      active_sample_count: activeCells,
+      weighting_rule: "fdm_uniform_active_mask",
+    },
+    simulation_provenance: {
+      discretization: "fdm",
+      requested_device: "gpu",
+      resolved_device: "gpu",
+    },
+    compute_telemetry: {
+      requested_device: "auto",
+      resolved_device: "cpu",
+      executed_mode: "cpu",
+      backend_label: "rust-fft",
+      estimated_vram_bytes: 0,
+      free_vram_bytes: 0,
+      usable_vram_bytes: 0,
+      tile_count: 1,
+      elapsed_ms: 3.2,
+    },
+  };
+}
+
+describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)", () => {
+  it("mounts 2 independent FFT workspaces with 0 auto-computes, runs 2 explicit computes, 0 on Peaks/peak clicks, and 1 on Extract Spatial Mode", async () => {
+    const runTrajectoryPipeline = vi.fn(
+      async (spec: TrajectoryPipelineSpecWithTarget) => {
+        const isFree = spec.target_scope?.object_id === "obj_free";
+        return makeResult(spec, isFree ? 8.88e9 : 11.4e9, isFree ? 400 : 800);
+      },
+    );
+    const client = {
+      listTrajectories: vi.fn(),
+      inspectTrajectory: vi.fn(),
+      runTrajectoryPipeline,
+    } as unknown as TrajectoryPostprocessingClient;
+
+    const controller = new FftSpectrumController({ client });
+    controller.ensureInstance({
+      instanceId: "fft-full",
+      label: "FFT · Full",
+      sourcePath: "/runs/film/m.zarr",
+      targetScope: { kind: "entire_magnetic_domain" },
+    });
+    controller.ensureInstance({
+      instanceId: "fft-free",
+      label: "FFT · Free Layer",
+      sourcePath: "/runs/film/m.zarr",
+      targetScope: {
+        kind: "ferromagnet",
+        objectId: "obj_free",
+        objectLabel: "Free Layer",
+      },
+    });
+
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          <div>
+            <FftSpectrumCenterWorkspace controller={controller} instanceId="fft-full" />
+            <FftSpectrumCenterWorkspace controller={controller} instanceId="fft-free" />
+          </div>,
+        );
+      });
+
+      // ZERO computes on mount!
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(0);
+
+      // Click Compute on both independent instances
+      const fullHost = findElement(
+        container,
+        (el) => el.getAttribute("data-instance-id") === "fft-full",
+        "FFT Full workspace",
+      );
+      const freeHost = findElement(
+        container,
+        (el) => el.getAttribute("data-instance-id") === "fft-free",
+        "FFT Free Layer workspace",
+      );
+
+      const computeFullBtn = findElement(
+        fullHost,
+        (el) => el.tagName === "BUTTON" && el.textContent.trim() === "Compute",
+        "Compute button for Full",
+      );
+      const computeFreeBtn = findElement(
+        freeHost,
+        (el) => el.tagName === "BUTTON" && el.textContent.trim() === "Compute",
+        "Compute button for Free Layer",
+      );
+
+      await act(async () => {
+        computeFullBtn.click();
+        computeFreeBtn.click();
+      });
+
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(2);
+      expect(fullHost.textContent).toContain("800 / 1,000 active cells/nodes");
+      expect(freeHost.textContent).toContain("400 / 1,000 active cells/nodes");
+      expect(freeHost.textContent).toContain("FDM · GPU");
+      expect(freeHost.textContent).toContain("auto → cpu · rust-fft");
+
+      // Click Peaks tab & click peak row -> ZERO computes!
+      const peaksTabBtn = findElement(
+        freeHost,
+        (el) => el.getAttribute("role") === "tab" && el.textContent.includes("Peaks"),
+        "Peaks tab trigger",
+      );
+      await act(async () => {
+        peaksTabBtn.click();
+      });
+      const peakRow = findElement(
+        freeHost,
+        (el) => el.tagName === "TR" && el.getAttribute("data-peak-sample-id") !== null,
+        "Peak row in Free Layer",
+      );
+      await act(async () => {
+        peakRow.click();
+      });
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(2);
+
+      // Must show explicit `＋ Extract Spatial Mode (Compute)` button
+      const extractBtn = findElement(
+        freeHost,
+        (el) =>
+          el.tagName === "BUTTON" &&
+          el.textContent.includes("＋ Extract Spatial Mode (Compute)"),
+        "Extract Spatial Mode button",
+      );
+      await act(async () => {
+        extractBtn.click();
+      });
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(3);
+      expect(runTrajectoryPipeline.mock.calls[2]![0].focus_frequency_hz).toBeCloseTo(8.88e9);
+      expect(runTrajectoryPipeline.mock.calls[2]![0].target_scope?.object_id).toBe("obj_free");
+      expect(freeHost.textContent).toContain("Mode field ready");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("binds WorkspaceBoundFftSpectrumCenter to AnalyzeWorkspaceStore + DerivedDatasetRegistry with isolated instances and live Stale f0 markers", async () => {
+    const runTrajectoryPipeline = vi.fn(
+      async (spec: TrajectoryPipelineSpecWithTarget) => {
+        const isFree = spec.target_scope?.object_id === "obj_free";
+        return makeResult(spec, isFree ? 8.88e9 : 11.4e9, isFree ? 400 : 800);
+      },
+    );
+    const client = {
+      listTrajectories: vi.fn(),
+      inspectTrajectory: vi.fn(),
+      runTrajectoryPipeline,
+    } as unknown as TrajectoryPostprocessingClient;
+
+    const workspace = createAnalyzeWorkspaceStore();
+    const derivedDatasets = createDerivedDatasetRegistry();
+    const analysisContext = createAnalysisContextStore();
+    const src = workspace.registerSource({
+      kind: "saved-run",
+      id: "saved:bilayer",
+      runId: "bilayer",
+      folderPath: "/runs/bilayer",
+      label: "Bilayer",
+    });
+    workspace.setSourceInspection(src.id, {
+      status: "ready",
+      capabilities: null,
+      datasets: [],
+      isFemNodalTrajectory: false,
+      spatialAxisCount: 3,
+      isPartial: false,
+      isSynthetic: false,
+      inspectedRevision: "r1",
+      errorMessage: null,
+      trajectoryPath: "/runs/bilayer/m.zarr",
+      targetCatalog: {
+        discretization: "fdm_multilayer",
+        domain_source: "target_domains.json",
+        has_verified_magnetic_domain: true,
+        total_sample_count: 1000,
+        magnetic_sample_count: 800,
+        coordinate_frame: "world_cartesian_m",
+        default_target_kind: "entire_magnetic_domain",
+        supports_index_roi: true,
+        supports_physical_roi: true,
+        supports_z_slice: true,
+        objects: [
+          {
+            object_id: "obj_free",
+            name: "Free Layer",
+            active_sample_count: 400,
+          },
+        ],
+        regions: [],
+        allowed_target_kinds: ["entire_magnetic_domain", "ferromagnet"],
+        method_support: [],
+        warnings: [],
+      },
+    });
+
+    const kittelModel = workspace.createAnalyticalModelInstance({
+      modelInstanceId: "amodel-kittel",
+      modelId: "fmr.kittel",
+      label: "Kittel · Free Layer",
+      draftParams: { Ms: 800000, B_ext: 0.1 },
+      select: false,
+    });
+    const evalPayload: EvaluateResultDto = {
+      quantity: "f0_scalar",
+      payload: {
+        kind: "scalar",
+        branch_id: "kittel_f0",
+        value_si: 8.88e9,
+        unit_si: "Hz",
+        label: "Kittel f0",
+      },
+      provenance: {
+        model_id: "fmr.kittel",
+        model_version: "1.0.0",
+        implementation_version: "0.1.0",
+        formulation_id: "uniform_saturated",
+        enabled_effects: [],
+        effective_parameters_si: { Ms: 800000, B_ext: 0.1 },
+        sampling: {},
+        publications: [],
+        implementation_validation_status: "verified_publication_reproduction",
+        applicability_status: "compatible",
+        input_sha256: "kittel-sha-1",
+      },
+    };
+    const modelDataset = derivedDatasets.register({
+      id: "derived:model:amodel-kittel:f0_scalar:kittel-sha-1",
+      cacheKey: "kittel-sha-1",
+      label: "Kittel f0",
+      parentSourceId: kittelModel.modelInstanceId,
+      parentSourceKind: "standalone-file",
+      producerInstanceId: kittelModel.modelInstanceId,
+      outputId: "f0_scalar",
+      outputRevision: 1,
+      datasetKind: "fmr_spectrum",
+      recipe: {
+        kind: "analytical-model",
+        analyticalModelId: "fmr.kittel",
+        spec: {
+          path: "analytical://fmr.kittel",
+          baseline: "raw",
+          roi_crop_absorber: false,
+          window: "rect",
+          zero_pad_factor: 1,
+          component: "mz",
+          operation: "temporal_fft",
+          persist_to_results: false,
+        },
+      },
+      payload: evalPayload,
+    });
+    workspace.beginAnalyticalModelCompute(kittelModel.modelInstanceId, {
+      attemptId: "att-k1",
+      operation: "evaluate",
+    });
+    workspace.markAnalyticalModelComputed(kittelModel.modelInstanceId, {
+      attemptId: "att-k1",
+      resultDatasetId: modelDataset.id,
+      provenance: toScientificModelProvenance(evalPayload.provenance),
+    });
+
+    const fftFull = workspace.createDraftInstance({
+      instanceId: "ws-fft-full",
+      moduleId: "analysis.fft-spectrum",
+      label: "FFT · Full",
+      sourceId: src.id,
+      targetScope: { kind: "entire_magnetic_domain" },
+    });
+    const fftFree = workspace.createDraftInstance({
+      instanceId: "ws-fft-free",
+      moduleId: "analysis.fft-spectrum",
+      label: "FFT · Free Layer",
+      sourceId: src.id,
+      targetScope: { kind: "ferromagnet", objectId: "obj_free", objectLabel: "Free Layer" },
+      analyticalRefs: [
+        createLinkedReferenceBinding({
+          referenceId: "ref-kittel",
+          modelInstance: workspace
+            .get()
+            .analyticalModels.find((m) => m.modelInstanceId === kittelModel.modelInstanceId)!,
+          quantityKind: "f0_scalar",
+          evaluatedDatasetId: modelDataset.id,
+        }),
+      ],
+    });
+
+    const mockKernel = {
+      analyzeWorkspace: workspace,
+      derivedDatasets,
+      analysisContext,
+    } as unknown as KernelApi;
+
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={mockKernel}>
+            <WorkspaceBoundFftSpectrumCenter client={client} instanceId={fftFull.instanceId} />
+            <WorkspaceBoundFftSpectrumCenter client={client} instanceId={fftFree.instanceId} />
+          </KernelContext.Provider>,
+        );
+      });
+
+      // ZERO auto-computes on mount
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(0);
+
+      const fullEl = findElement(
+        container,
+        (el) => el.getAttribute("data-instance-id") === fftFull.instanceId,
+        "Workspace FFT Full",
+      );
+      const freeEl = findElement(
+        container,
+        (el) => el.getAttribute("data-instance-id") === fftFree.instanceId,
+        "Workspace FFT Free Layer",
+      );
+
+      expect(freeEl.textContent).toContain("8.880 GHz");
+      expect(freeEl.textContent).not.toContain("· Stale");
+
+      // Compute both instances explicitly
+      const computeFull = findElement(
+        fullEl,
+        (el) => el.tagName === "BUTTON" && el.textContent.trim() === "Compute",
+        "Compute Full",
+      );
+      const computeFree = findElement(
+        freeEl,
+        (el) => el.tagName === "BUTTON" && el.textContent.trim() === "Compute",
+        "Compute Free",
+      );
+      await act(async () => {
+        computeFull.click();
+        computeFree.click();
+      });
+
+      expect(runTrajectoryPipeline).toHaveBeenCalledTimes(2);
+      expect(runTrajectoryPipeline.mock.calls[0]![0].path).toBe("/runs/bilayer/m.zarr");
+      expect(fullEl.textContent).toContain("800 / 1,000 active cells/nodes");
+      expect(freeEl.textContent).toContain("400 / 1,000 active cells/nodes");
+
+      // Editing linked Kittel Ms marks ONLY linked marker Stale while FFT · Free Layer stays Ready!
+      await act(async () => {
+        workspace.updateAnalyticalModelDraft(kittelModel.modelInstanceId, {
+          draftParams: { Ms: 920000, B_ext: 0.1 },
+        });
+      });
+      expect(freeEl.textContent).toContain("· Stale");
+      expect(
+        workspace.get().instances.find((i) => i.instanceId === fftFree.instanceId)?.status,
+      ).toBe("ready");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("formats FFT log-scale Y-axis ticks in concise scientific notation instead of 20-digit decimals", () => {
+    expect(formatFftAxisTick(0)).toBe("0");
+    expect(formatFftAxisTick(1e-20)).toBe("1e-20");
+    expect(formatFftAxisTick(1e-10)).toBe("1e-10");
+    expect(formatFftAxisTick(2.5e-14)).toBe("2.5e-14");
+    expect(formatFftAxisTick(0.01)).toBe("0.01");
+    expect(formatFftAxisTick(1)).toBe("1");
+    expect(formatFftAxisTick(100)).toBe("100");
+    expect(formatFftAxisTick(1e6)).toBe("1e6");
+    expect(formatFftAxisTick(Number.NaN)).toBe("");
+  });
+});

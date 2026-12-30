@@ -141,12 +141,16 @@ export function WorkspaceShellClient() {
     const unbindAnalysisContext = kernel.analysisContext
       ? analyzeSessionTabs.bindAnalysisContext(kernel.analysisContext)
       : () => {};
+    const unbindAnalyzeWorkspace = kernel.analyzeWorkspace
+      ? analyzeSessionTabs.bindAnalyzeWorkspace(kernel.analyzeWorkspace)
+      : () => {};
     const unbindViewport = analyzeSessionTabs.bindViewportRestore(
       () => kernel.layout.get().activeViewportMainModuleId,
       (moduleId) => kernel.layout.setActiveViewportMainModule(moduleId),
     );
     return () => {
       unbindAnalysisContext();
+      unbindAnalyzeWorkspace();
       unbindViewport();
       kernel.layout.setCommandExecutor(null);
     };
@@ -483,7 +487,7 @@ function UnifiedWorkspaceShell({
         kernel.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
       }
       analyzeShellState.setForcedAnalyzeByNonLiveMode(true);
-      analyzeShellState.setLeftDrawerView("analyze-module");
+      analyzeShellState.setLeftDrawerView("analyze-tree");
       setBottomDockExpanded(false, { persist: false });
       return;
     }

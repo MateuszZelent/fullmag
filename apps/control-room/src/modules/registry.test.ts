@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import { ANALYZE_MODULE_REGISTRY } from "@/kernel/analysis";
 
-import { OPTIONAL_ANALYZE_MANIFESTS } from "./analysis-postprocess/optionalPluginsCatalog";
 import { ALL_MODULES, resolveControlRoomModules } from "./registry";
 
 describe("control room module registry", () => {
@@ -35,7 +34,7 @@ describe("control room module registry", () => {
     ]);
   });
 
-  it("retires legacy results-navigator and seeds optional Analyze Studio manifests", () => {
+  it("retires legacy results-navigator, OPTIONAL_ANALYZE_MANIFESTS rail popovers, and monolithic analysis.postprocess in favor of modular Spec 36 §4 catalog definitions", () => {
     expect(
       ALL_MODULES.find((module) => module.id === "results-navigator"),
     ).toBeUndefined();
@@ -45,18 +44,26 @@ describe("control room module registry", () => {
       ),
     ).toEqual(["explorer"]);
 
-    const optionalManifests = ANALYZE_MODULE_REGISTRY.listOptionalManifests();
-    expect(optionalManifests.length).toBeGreaterThanOrEqual(
-      OPTIONAL_ANALYZE_MANIFESTS.length,
-    );
-    for (const manifest of OPTIONAL_ANALYZE_MANIFESTS) {
-      expect(ANALYZE_MODULE_REGISTRY.getManifest(manifest.id)).toMatchObject({
-        id: manifest.id,
-        core: false,
-      });
-      expect(ANALYZE_MODULE_REGISTRY.isOptionalModuleEnabled(manifest.id)).toBe(
-        false,
-      );
+    // Stage 4 cutover: no legacy OPTIONAL_ANALYZE_MANIFESTS seeded into rail popovers,
+    // and monolithic analysis.postprocess is retired from the active registry.
+    expect(ANALYZE_MODULE_REGISTRY.listOptionalManifests()).toEqual([]);
+    expect(ANALYZE_MODULE_REGISTRY.getManifest("analysis.postprocess")).toBeUndefined();
+    expect(ANALYZE_MODULE_REGISTRY.getDefinition("analysis.postprocess")).toBeUndefined();
+
+    // Spec 36 §4 modular successors live declaratively in listDefinitions().
+    const defIds = ANALYZE_MODULE_REGISTRY.listDefinitions().map((d) => d.id);
+    for (const successor of [
+      "analysis.fft-spectrum",
+      "analysis.analytical-study",
+      "analysis.comparison",
+      "analysis.space-time-fft",
+      "analysis.stft",
+      "analysis.sweep-map",
+      "analysis.mfm-lift-scan",
+      "analysis.core-tracking",
+      "analysis.report-export",
+    ] as const) {
+      expect(defIds).toContain(successor);
     }
   });
 

@@ -1,17 +1,20 @@
 # 32 — Moduły analizy wyników (Results analysis feature modules — Hybryda A+B)
 
-- **Status:** Wdrożony kontrakt modularny (Hybryda A+B — **zastępuje ADR 0054 `kernel/analysis-modules/`**; kwalifikacja przeglądarkowa w Docker DEV w toku)
-- **Data:** 2026-11-26
-- **Specyfikacja nadrzędna:** [2026-11-26-whole-app-analyze-integration-design.md](../../superpowers/specs/2026-11-26-whole-app-analyze-integration-design.md)
+- **Status:** Kontrakt historycznej bazy pluginowej (Hybryda A+B) — **zastąpiony w aktywnym UI przez wieloinstancyjne `Analyze Studio` i `Analytical Model Library` ([Specyfikacja 36](36-analyze-studio.md), ADR 0096, Etapy 1A–4 wdrożone)**; monolityczny `analysis.postprocess` wycofany z aktywnego katalogu z zachowaniem odczytu/migracji starszych ID, tras `/v2/analysis/postprocessing/...` i współdzielonego `SpatialModeViewerPane`.
+- **Data:** 2026-12-30
+- **Specyfikacja nadrzędna:** [2026-11-26-whole-app-analyze-integration-design.md](../../superpowers/specs/2026-11-26-whole-app-analyze-integration-design.md) oraz [ADR 0096](../../adr/0096-modular-analyze-studio-and-analytical-model-library.md)
 - **Plan wdrożenia:** [2026-11-26-whole-app-analyze-integration.md](../../superpowers/plans/2026-11-26-whole-app-analyze-integration.md)
 - **Powiązane:** [11 — Explorer](11-explorer-view.md), [13 — Inspector](13-inspector-and-property-editing.md), [16 — Charts/Analysis](16-charts-analysis-module.md), [19 — Module lifecycle](19-feature-flags-module-lifecycle.md), ADR 0011, ADR 0013, ADR 0016, ADR 0022, ADR 0029. **Zastępuje:** ADR 0054.
 
-> **Przebudowa Analyze.** [Specyfikacja 36](36-analyze-studio.md) określa
-> docelowy interfejs, instancje, modele, źródła i zapis. [Plan migracji](../../architecture/analyze-studio-masterplan.md)
-> wskazuje kryteria wycofania dotychczasowych funkcji. Opis Hybrydy A+B
-> poniżej służy do odtworzenia działania starszych analiz. Stałe ikony
-> modułów, automatyczny wybór narzędzia i domyślne krzywe analityczne
-> dotyczą tej wcześniejszej wersji.
+> **Stan po Etapie 4 (2026-12-30).** [Specyfikacja 36](36-analyze-studio.md) określa
+> bieżący, wdrożony interfejs wieloinstancyjny (`Analyze Tree`, stałe 2 ikony lewej
+> listwy, wspólny Inspector, `Target Scope`, `Analytical Model Library`, zapis v2).
+> [Plan migracji i macierz dowodów](../../architecture/analyze-studio-masterplan.md)
+> dokumentuje wyniki odbioru Etapów 1A–4. Monolityczny moduł `analysis.postprocess`
+> został wycofany z aktywnego katalogu i akcji ribbonu przy zachowaniu zgodności
+> odczytu historycznych rekordów (`analyzeLegacyMigration.ts`), tras API v2 oraz
+> bibliotek współdzielonych. Opis Hybrydy A+B poniżej służy jako dokumentacja
+> historycznej architektury wyjściowej.
 >
 > Dokumenty z 26 listopada wskazane w metryce są dostępne w historii repozytorium
 > jako [projekt Hybrydy A+B](https://github.com/MateuszZelent/fullmag/blob/f0319e483bc4b73ec8c436dc4c5884c9b56a7f16/docs/superpowers/specs/2026-11-26-whole-app-analyze-integration-design.md)

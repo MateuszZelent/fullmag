@@ -38,9 +38,12 @@ import {
   sameControlRoomApiBaseUrl,
 } from "@/kernel/api/apiRuntimeTarget";
 import type {
+  AnalysisInputRef,
   AnalysisResultDatasetCatalogResource,
   AnalysisResultDatasetManifestResource,
   AnalysisResultItemPageResource,
+  AnalyticalReferenceBindingDto,
+  PostprocessingDataRef,
   TableListResource,
   TableRowsResource,
 } from "@/kernel/api/apiTypes";
@@ -425,19 +428,51 @@ export interface TrajectoryFolderScanResponse {
   warnings: string[];
 }
 
+export interface AnalysisSidecarSourceEntry {
+  source_id: string;
+  kind: string;
+  label: string;
+  run_id?: string | null;
+  stage_id?: string | null;
+  path?: string | null;
+  dataset_revision?: string | null;
+  topology_fingerprint?: string | null;
+}
+
+export interface AnalysisSidecarPersistedResultRef {
+  result_id: string;
+  producer_instance_id: string;
+  output_id: string;
+  output_revision: string;
+  artifact_path: string;
+  sha256?: string | null;
+  byte_size?: number | null;
+}
+
 export interface SavedAnalysisRecordDto {
   record_id: string;
   kind: "postprocess-recipe" | "pinned-view" | "reference-overlay" | string;
-  source_id: string;
+  source_id?: string | null;
   module_id: string;
   label: string;
   schema_version: string;
+  record_role?: "analysis_instance" | "analytical_model_instance" | "analysis_folder" | string | null;
+  folder_id?: string | null;
+  sort_order?: number | null;
+  data_ref?: PostprocessingDataRef | null;
+  input_refs?: AnalysisInputRef[];
+  analytical_refs?: AnalyticalReferenceBindingDto[];
   payload: Record<string, unknown>;
   updated_at_iso: string;
 }
 
 export interface AnalysisSidecarDocument {
   schema_version: string;
+  document_id?: string | null;
+  revision?: number;
+  expected_revision?: number | null;
+  sources?: AnalysisSidecarSourceEntry[];
+  persisted_results?: AnalysisSidecarPersistedResultRef[];
   records: SavedAnalysisRecordDto[];
 }
 

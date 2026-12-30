@@ -323,7 +323,7 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
       byStageId.get("eigen_free")?.contextCommandLabels?.[OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID],
     ).toBe("Open in Analyze → Eigensolve");
 
-    expect(byStageId.get("eigen_disp")?.stageResultLink?.moduleId).toBe("analysis.dispersion");
+    expect(byStageId.get("eigen_disp")?.stageResultLink?.moduleId).toBe("analysis.eigensolve");
     expect(byStageId.get("fmr_sweep")?.stageResultLink).toMatchObject({
       moduleId: "analysis.resonance",
       status: "partial",
@@ -337,7 +337,7 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
       status: "partial",
     });
     expect(byStageId.get("run_zarr")?.stageResultLink).toMatchObject({
-      moduleId: "analysis.postprocess",
+      moduleId: "analysis.fft-spectrum",
       badgeLabel: "512 frames (live) ↗",
       status: "partial",
     });

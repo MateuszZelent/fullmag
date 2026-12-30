@@ -117,8 +117,11 @@ function mountDom(element: ReactElement) {
 }
 
 describe("analysis.magnetic-textures Analyze Studio core plugin", () => {
-  it("registers as the 8th core module at order 58 and lazily loads with 4 right tool panels and 6 commands", async () => {
-    expect(CORE_ANALYZE_MODULE_MANIFESTS).toHaveLength(8);
+  it("registers among the 7 non-monolithic core manifests at order 58 (after Stage 4 retirement of analysis.postprocess) and lazily loads with 4 right tool panels and 6 commands", async () => {
+    expect(CORE_ANALYZE_MODULE_MANIFESTS).toHaveLength(7);
+    expect(
+      CORE_ANALYZE_MODULE_MANIFESTS.some((m) => m.id === "analysis.postprocess"),
+    ).toBe(false);
     const manifest = CORE_ANALYZE_MODULE_MANIFESTS.find(
       (m) => m.id === "analysis.magnetic-textures",
     );

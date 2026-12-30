@@ -272,10 +272,33 @@ export type PlanarFieldProbeResource =
 export type PlanarFieldProfileResource =
   components["schemas"]["PlanarFieldProfileResource"];
 export type PostprocessingDataRef = components["schemas"]["PostprocessingDataRef"];
+export type AnalysisInputRef = components["schemas"]["AnalysisInputRef"];
+export type AnalyticalReferencePresentationDto =
+  components["schemas"]["AnalyticalReferencePresentation"];
+export type AnalyticalReferenceBindingDto =
+  components["schemas"]["AnalyticalReferenceBinding"];
 export type PostprocessingDefinition = components["schemas"]["PostprocessingDefinition"];
 export type AnalyticReferenceModelCollectionResource =
   components["schemas"]["AnalyticReferenceModelCollectionResource"];
 export type AnalyticReferenceModelResource = components["schemas"]["AnalyticReferenceModelResource"];
+export type AnalyticalModelLibraryResource =
+  components["schemas"]["AnalyticalModelLibraryResource"];
+export type UserAnalyticalModelWriteRequest =
+  components["schemas"]["UserAnalyticalModelWriteRequest"];
+export type UserAnalyticalModelMutationResource =
+  components["schemas"]["UserAnalyticalModelMutationResource"];
+export type AnalyticalModelLibraryUpdateRequest =
+  components["schemas"]["AnalyticalModelLibraryUpdateRequest"];
+export type AnalyticalModelLibraryDeleteRequest =
+  components["schemas"]["AnalyticalModelLibraryDeleteRequest"];
+export type AnalyticalModelLibraryDeleteResource =
+  components["schemas"]["AnalyticalModelLibraryDeleteResource"];
+export type AnalyticalModelEvaluateRequest = components["schemas"]["EvaluateRequest"];
+export type AnalyticalModelEvaluateResult = components["schemas"]["EvaluateResult"];
+export type AnalyticalModelFitRequest = components["schemas"]["FitRequest"];
+export type AnalyticalModelFitResult = components["schemas"]["FitResult"];
+export type AnalyticalModelValidateRequest = components["schemas"]["ValidateRequest"];
+export type AnalyticalModelValidateResult = components["schemas"]["ValidateResult"];
 export type PostprocessingDefinitionCollectionResource =
   components["schemas"]["PostprocessingDefinitionCollectionResource"];
 export type PostprocessingDefinitionCreateRequest =

@@ -149,7 +149,7 @@ export function PostprocessingModelInspectorView({
         createCommandContext("inspector", kernel, {
           input: {
             source: activeSource,
-            moduleId: "analysis.postprocess",
+            moduleId: "analysis.fft-spectrum",
           },
           sourceDetail: idPrefix,
         }),

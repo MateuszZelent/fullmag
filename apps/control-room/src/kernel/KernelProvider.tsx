@@ -121,8 +121,11 @@ import { ModeCompositionController } from "./visualization/ModeCompositionContro
 import {
   buildDerivedDatasetOwnerKey,
   createAnalysisContextStore,
+  createAnalyzeOpenIntentCommands,
+  createAnalyzeWorkspaceStore,
   createDerivedDatasetRegistry,
   createOpenAnalyzeForSourceCommand,
+  createSaveAnalyzeWorkspaceCommand,
   isExplicitNonLiveSourceForBackend,
   isStaleActiveStudySource,
   isStaleSessionBoundSavedRunSource,
@@ -375,14 +378,20 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
     commands.register(cmd);
   }
   const analysisContext = createAnalysisContextStore();
+  const analyzeWorkspace = createAnalyzeWorkspaceStore();
   const derivedDatasets = createDerivedDatasetRegistry();
-  commands.register(
-    createOpenAnalyzeForSourceCommand({
-      analysisContext,
-      api,
-      layout,
-    }),
-  );
+  const analyzeIntentDeps = {
+    analysisContext,
+    analyzeWorkspace,
+    api,
+    derivedRegistry: derivedDatasets,
+    layout,
+  };
+  commands.register(createOpenAnalyzeForSourceCommand(analyzeIntentDeps));
+  for (const intentCmd of createAnalyzeOpenIntentCommands(analyzeIntentDeps)) {
+    commands.register(intentCmd);
+  }
+  commands.register(createSaveAnalyzeWorkspaceCommand(analyzeIntentDeps));
 
   commands.register({
     id: "workspace.open-results-folder", title: "Open Saved Results",
@@ -436,6 +445,7 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
     savedResultsPlayback,
     api,
     analysisContext,
+    analyzeWorkspace,
     derivedDatasets,
     analysisFieldOverlay,
     authoringHistory,
@@ -1650,6 +1660,14 @@ export function KernelProvider({
       });
       if (options.transition || staleActiveStudy || staleSessionSavedRun) {
         kernel.analysisContext?.reset();
+        const nextOwnerKey =
+          buildDerivedDatasetOwnerKey({
+            api: kernel.api,
+            ...(effectiveScopeKey !== undefined
+              ? { sessionScopeKey: effectiveScopeKey }
+              : {}),
+          }) ?? null;
+        kernel.analyzeWorkspace?.switchDocumentOwner(nextOwnerKey);
       }
     };
 

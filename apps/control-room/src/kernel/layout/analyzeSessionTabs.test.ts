@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { analysisContextStore } from "../analysis/analysisContextStore";
 import type { AnalysisSource } from "../analysis/analysisContextTypes";
+import { analyzeWorkspaceStore } from "../analysis/workspace/analyzeWorkspaceStore";
 import { analyzeShellState } from "./analyzeShellState";
 import { analyzeSessionTabs } from "./analyzeSessionTabs";
 import { homeView } from "./homeView";
@@ -34,6 +35,7 @@ const LIVE_SOURCE: AnalysisSource = {
 afterEach(() => {
   analyzeSessionTabs.resetForTests();
   analysisContextStore.reset();
+  analyzeWorkspaceStore.reset();
   analyzeShellState.resetForTests();
   homeView.resetForTests();
   instanceTabs.resetForTests();
@@ -168,5 +170,56 @@ describe("analyzeSessionTabs", () => {
     analyzeSessionTabs.close(tab1.id);
     expect(analyzeSessionTabs.getSnapshot()).toEqual({ tabs: [], activeTabId: null });
     expect(analysisContextStore.get().activeSource).toBeNull();
+  });
+
+  it("isolates AnalyzeWorkspaceStore (tree instances, folders, analytical models, drafts, selection) per Analyze tab", () => {
+    const tab1 = analyzeSessionTabs.openNew({
+      mode: "standalone-folder",
+      initialAnalysisState: { activeSource: SOURCE_A },
+    });
+    const folder1 = analyzeWorkspaceStore.createFolder({
+      label: "Tab 1 Folder",
+      section: "analyses",
+    });
+    const inst1 = analyzeWorkspaceStore.createDraftInstance({
+      moduleId: "analysis.fft-spectrum",
+      label: "FFT Tab 1",
+      sourceId: SOURCE_A.id,
+      folderId: folder1.folderId,
+      draftParams: { window: "blackman" },
+    });
+    expect(analyzeWorkspaceStore.get().instances).toHaveLength(1);
+    expect(analyzeWorkspaceStore.get().folders).toHaveLength(1);
+
+    // Open Tab 2 -> completely isolated workspace tree with zero leakage from Tab 1
+    const tab2 = analyzeSessionTabs.openNew({
+      mode: "standalone-folder",
+      initialAnalysisState: { activeSource: SOURCE_B },
+    });
+    expect(analyzeWorkspaceStore.get().instances).toHaveLength(0);
+    expect(analyzeWorkspaceStore.get().folders).toHaveLength(0);
+    expect(analyzeWorkspaceStore.get().sources.map((s) => s.id)).toEqual([SOURCE_B.id]);
+
+    const model2 = analyzeWorkspaceStore.createAnalyticalModelInstance({
+      modelId: "kittel_fmr",
+      modelVersion: "1.0.0",
+      formulationId: "in_plane_thin_film",
+      label: "Kittel Tab 2",
+    });
+    expect(analyzeWorkspaceStore.get().analyticalModels).toHaveLength(1);
+
+    // Switching back to Tab 1 restores Tab 1's exact tree & unsaved draft
+    analyzeSessionTabs.activate(tab1.id);
+    expect(analyzeWorkspaceStore.get().instances.map((i) => i.instanceId)).toEqual([inst1.instanceId]);
+    expect(analyzeWorkspaceStore.get().instances[0]?.draftParams.window).toBe("blackman");
+    expect(analyzeWorkspaceStore.get().folders.map((f) => f.label)).toEqual(["Tab 1 Folder"]);
+    expect(analyzeWorkspaceStore.get().analyticalModels).toHaveLength(0);
+
+    // Switching back to Tab 2 restores Tab 2's analytical model
+    analyzeSessionTabs.activate(tab2.id);
+    expect(analyzeWorkspaceStore.get().analyticalModels.map((m) => m.modelInstanceId)).toEqual([
+      model2.modelInstanceId,
+    ]);
+    expect(analyzeWorkspaceStore.get().instances).toHaveLength(0);
   });
 });
