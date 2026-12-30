@@ -507,7 +507,8 @@ try {
     waitUntil: "domcontentloaded",
     timeout: 60_000,
   }, "initial-workspace");
-  const inspector = page.locator(".fm-inspector");
+  // Inactive Inspector tabs retain their drafts in hidden, inert panels.
+  const inspector = page.locator(".fm-inspector:visible");
   try {
     await inspector.waitFor({ state: "visible", timeout: 30_000 });
   } catch (error) {
@@ -2941,7 +2942,7 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
     waitUntil: "domcontentloaded",
     timeout: 60_000,
   }, "texture-mutation-reset");
-  await page.locator(".fm-inspector").waitFor({ state: "visible", timeout: 60_000 });
+  await page.locator(".fm-inspector:visible").waitFor({ state: "visible", timeout: 60_000 });
   const resetBrowserErrors = await classifyInspectorBrowserErrors();
   assert(
     resetBrowserErrors.unexpected404Responses.length === 0 &&
@@ -3429,7 +3430,7 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
         { waitUntil: "domcontentloaded", timeout: 60_000 },
         `resonance-leaf-${resultCase.id}`,
       );
-      const inspector = page.locator(".fm-inspector");
+      const inspector = page.locator(".fm-inspector:visible");
       await inspector.waitFor({ state: "visible", timeout: 30_000 });
       await openAnalysisPlotsForResonanceLeafProof(page);
       const before = await inspectorResonanceLeafRoutingState(page);
@@ -3701,7 +3702,9 @@ async function inspectorResonanceLeafRoutingState(page, expectedNodeId = null) {
       : document.querySelector(
           '.fm-explorer [role="treeitem"][aria-selected="true"]',
         );
-    const inspector = document.querySelector(".fm-inspector");
+    const inspector = document.querySelector(
+      ".fm-inspector-contexts__content:not([hidden]):not([inert]) .fm-inspector",
+    );
     return {
       storedSurface,
       entrySections,
@@ -4652,7 +4655,10 @@ async function selectResultInspectorNode(page, inspector, nodeId, { owner, headi
     { timeout: 60_000 },
   );
   await page.waitForFunction(
-    (expectedOwner) => document.querySelector(".fm-inspector")?.getAttribute("data-inspector-owner") === expectedOwner,
+    (expectedOwner) =>
+      document
+        .querySelector(".fm-inspector-contexts__content:not([hidden]):not([inert]) .fm-inspector")
+        ?.getAttribute("data-inspector-owner") === expectedOwner,
     owner,
     { timeout: 60_000 },
   );
