@@ -57,7 +57,8 @@ def preflight_retirement_helper(control, helper):
         raise BuildControlError('Retirement preflight control namespace changed')
     probe.namespace = ""
     command = shlex.join(['/usr/local/bin/python3', '-I', '-B', '-S', '-c',
-                          _GUEST_IMPORT + 'print("verified")', json.dumps(helper["source_sha256"])])
+                          _GUEST_IMPORT + "sys.stdout.buffer.write(b'verified\\n')",
+                          json.dumps(helper["source_sha256"])])
     args = probe.helper_args(command, name='fullmag-retirement-check-' + uuid.uuid4().hex)
     while '--mount' in args:
         index = args.index('--mount')

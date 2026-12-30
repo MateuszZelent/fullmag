@@ -1,5 +1,6 @@
 """Run against private fixtures, with no live engine dependency."""
 import dataclasses
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -16,7 +17,7 @@ def _wait_without_helper(domain):
                      disk.PeakBytes(24 * GIB), 60, "store")
 
 
-class AdmissionTests(unittest.TestCase):
+class AdmissionFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -40,6 +41,56 @@ class AdmissionTests(unittest.TestCase):
         admission.begin(self.binding, op, timeout=0)
         return op
 
+
+class AdmissionPolicyTests(AdmissionFixture):
+    def test_each_control_writer_has_an_explicit_growth_decision(self):
+        from docker_storage_writers import CONTROL_WRITERS
+        classified = (set(admission.PROFILES) - {"helper-pull", "frontend-checks"})
+        self.assertTrue(classified.isdisjoint(admission.IMAGES | admission.CONTROL_ONLY))
+        self.assertTrue(admission.IMAGES.isdisjoint(admission.CONTROL_ONLY))
+        self.assertEqual(classified | admission.IMAGES | admission.CONTROL_ONLY, set(CONTROL_WRITERS))
+        with self.assertRaisesRegex(disk.BudgetError, "unclassified"):
+            self.start(phase="new-heavy-writer")
+
+    def test_no_build_envelope_on_hit_or_stop(self):
+        for phase in ("toolchain", "image-dev", "image-backend", "stop-bootstrap"):
+            self.assertNotIn("disk_reservation", self.start(phase=phase)["receipt"])
+        self.assertFalse((self.root / "maintenance-v1").exists())
+
+    def test_inventory_before_initialization_limits_disk_without_creating_a_journal(self):
+        graph = {"available_bytes": 100 * GIB, "authorizes_writes": False}
+        tiny = Mock(f_frsize=4096, f_bavail=5 * GIB // 4096)
+        parent = self.root, admission.identity(self.root)
+        with patch.object(admission, "coordinator", return_value=(None, None)) as observe, \
+                patch.object(admission, "_store", return_value=([], Path("/"), self.binding.store_sha256)), \
+                patch.object(admission, "_parent", return_value=parent), \
+                patch.object(admission.os, "statvfs", return_value=tiny, create=True):
+            report = admission.effective_capacity(self.binding, graph)
+            observe.assert_called_once_with(self.binding, create=False)
+            self.assertEqual(report["available_bytes"], 5 * GIB)
+            self.assertEqual(graph["available_bytes"], 100 * GIB)
+            self.assertNotIn("reservations", report)
+            with patch.object(admission, "identity", return_value=(0, 0)):
+                with self.assertRaises(disk.BudgetError):
+                    admission.effective_capacity(self.binding, graph)
+        domain = dataclasses.replace(self.domain, observe=lambda: dataclasses.replace(
+            self.domain.observe(), parent_required=True, parent_free_bytes=7 * GIB))
+        with patch.object(admission, "coordinator", return_value=(domain, self.terminals)):
+            self.assertEqual(admission.effective_capacity(self.binding, graph)["available_bytes"], 7 * GIB)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_inventory_before_initialization_keeps_native_disk_and_refuses_unverified_wsl(self):
+        graph = {"available_bytes": 100 * GIB}
+        with patch.object(admission, "coordinator", return_value=(None, None)), \
+                patch.object(admission, "_parent", return_value=None):
+            self.assertEqual(admission.effective_capacity(self.binding, graph), graph)
+            with patch.object(admission, "_parent", side_effect=disk.BudgetError("unknown drive")):
+                with self.assertRaises(disk.BudgetError):
+                    admission.effective_capacity(self.binding, graph)
+
+
+@unittest.skipUnless(os.name == "posix", "Podman journal reservations require POSIX ownership and flock")
+class AdmissionTests(AdmissionFixture):
     def test_interrupted_verification_must_match_live_reservation_revision(self):
         op = self.start(phase="verification")
         receipt = op["receipt"]
@@ -118,15 +169,6 @@ class AdmissionTests(unittest.TestCase):
             admission.finish(self.binding, op, dict(op["receipt"], attempt="c" * 32))
         self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
 
-    def test_each_control_writer_has_an_explicit_growth_decision(self):
-        from docker_storage_writers import CONTROL_WRITERS
-        classified = (set(admission.PROFILES) - {"helper-pull", "frontend-checks"})
-        self.assertTrue(classified.isdisjoint(admission.IMAGES | admission.CONTROL_ONLY))
-        self.assertTrue(admission.IMAGES.isdisjoint(admission.CONTROL_ONLY))
-        self.assertEqual(classified | admission.IMAGES | admission.CONTROL_ONLY, set(CONTROL_WRITERS))
-        with self.assertRaisesRegex(disk.BudgetError, "unclassified"):
-            self.start(phase="new-heavy-writer")
-
     def test_snapshot_reserves_pinned_tree_sizes_and_rejects_missing_inventory(self):
         op = dict(receipt=dict(phase="isolated-session-snapshot", attempt="a" * 32,
                                compose_project="project"), helper_container_id="b" * 64, daemon_pending=False)
@@ -141,11 +183,6 @@ class AdmissionTests(unittest.TestCase):
         self.free = 150
         admission.begin(self.binding, op, timeout=0)
         self.assertEqual(disk.inspect_budget(self.domain)["outstanding_bytes"], 76 * GIB + 45)
-
-    def test_no_build_envelope_on_hit_or_stop(self):
-        for phase in ("toolchain", "image-dev", "image-backend", "stop-bootstrap"):
-            self.assertNotIn("disk_reservation", self.start(phase=phase)["receipt"])
-        self.assertFalse((self.root / "maintenance-v1").exists())
 
     def test_replacement_and_low_space_at_checkpoint_block_dispatch(self):
         op = self.start()
@@ -172,37 +209,6 @@ class AdmissionTests(unittest.TestCase):
         report = admission.effective_capacity(self.binding, {"available_bytes": 120 * GIB})
         self.assertEqual(report["available_bytes"], 110 * GIB - op["disk_grant"].peak.total_bytes)
         self.assertEqual(report["reservations"]["active"], 1)
-
-    def test_inventory_before_initialization_limits_disk_without_creating_a_journal(self):
-        graph = {"available_bytes": 100 * GIB, "authorizes_writes": False}
-        tiny = Mock(f_frsize=4096, f_bavail=5 * GIB // 4096)
-        parent = self.root, admission.identity(self.root)
-        with patch.object(admission, "coordinator", return_value=(None, None)) as observe, \
-                patch.object(admission, "_store", return_value=([], Path("/"), self.binding.store_sha256)), \
-                patch.object(admission, "_parent", return_value=parent), \
-                patch.object(admission.os, "statvfs", return_value=tiny):
-            report = admission.effective_capacity(self.binding, graph)
-            observe.assert_called_once_with(self.binding, create=False)
-            self.assertEqual(report["available_bytes"], 5 * GIB)
-            self.assertEqual(graph["available_bytes"], 100 * GIB)
-            self.assertNotIn("reservations", report)
-            with patch.object(admission, "identity", return_value=(0, 0)):
-                with self.assertRaises(disk.BudgetError):
-                    admission.effective_capacity(self.binding, graph)
-        domain = dataclasses.replace(self.domain, observe=lambda: dataclasses.replace(
-            self.domain.observe(), parent_required=True, parent_free_bytes=7 * GIB))
-        with patch.object(admission, "coordinator", return_value=(domain, self.terminals)):
-            self.assertEqual(admission.effective_capacity(self.binding, graph)["available_bytes"], 7 * GIB)
-        self.assertEqual(list(self.root.iterdir()), [])
-
-    def test_inventory_before_initialization_keeps_native_disk_and_refuses_unverified_wsl(self):
-        graph = {"available_bytes": 100 * GIB}
-        with patch.object(admission, "coordinator", return_value=(None, None)), \
-                patch.object(admission, "_parent", return_value=None):
-            self.assertEqual(admission.effective_capacity(self.binding, graph), graph)
-            with patch.object(admission, "_parent", side_effect=disk.BudgetError("unknown drive")):
-                with self.assertRaises(disk.BudgetError):
-                    admission.effective_capacity(self.binding, graph)
 
     def test_inventory_exposes_the_smaller_disk_and_promises_from_the_same_revision(self):
         self.start(phase="verification")
