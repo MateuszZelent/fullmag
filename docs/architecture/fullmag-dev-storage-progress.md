@@ -606,6 +606,131 @@ wykonano osobno w kontenerze. Po dodaniu zakresów P0–P4 wykonano
 dodatkowo 94 testy wyboru zakresów i rejestru zapisów. Wyniki lokalne
 i kontenerowe częściowo pokrywają te same przypadki.
 
+### Przerwanie budowy obrazu i przywrócenie w drugim magazynie
+
+W pierwszym magazynie 30 grudnia o 21:05:44 UTC proces sterujący
+budową zakończył się kodem 143. Próba `9333b31f399443489d88baaf9b0bbfdb`
+była w trakcie przygotowania Pythona. Obraz docelowy nie powstał.
+Kontroler zachował blokadę i rezerwację 80 GiB. Tego testu nie wolno
+zaliczać do udanych zimnych buildów.
+
+Podman zarejestrował jedno zdarzenie końca budowania o czasie
+`1798664752613954345` ns. Samo zdarzenie nie zawierało ID obrazu.
+Dwie obserwacje wykazały brak klienta na sockecie, procesu, cgroup
+i użytkowników jedynego zewnętrznego kontenera Buildah
+`84b2e649b765e94fbfb14dfb8c86e362826ecac61b567a7f3200dbd4fa62345c`.
+Po zwykłym odmontowaniu przez Podman pozostało tylko montowanie
+właściciela blokady. Nie usunięto zawartości warstwy.
+
+Sprawdzono numer próby, polecenie i pełny identyfikator oryginalnego
+kontrolera, jego PID, czas startu, wolumen, dokładny skład Compose,
+log o wielkości 938 949 B oraz brak poprzedniego wyniku i obrazu.
+Wczesna wersja rezerwacji z tej próby używała generacji `v1`.
+Potwierdzono jej niezmienny token, rewizję 2, rozmiar i skrót
+właściciela wyprowadzony z ID magazynu i kontrolera. To jednostkowa
+procedura dla przypiętej próby w wyłącznym magazynie. Nie dodano
+ogólnej zgody na zwalnianie dawnych rezerwacji.
+
+| Dowód | SHA-256 |
+|---|---|
+| Oryginał zachowany jako `unknown-receipt.json` | `eb333d215e62459949379ffbcaef7423484ed7604d2674723213da3f80bd2256` |
+| Zamknięty log | `3d87ae3058cfe71549d3602866b54c0825efe34ebb6f6c115b4b15d359bd1724` |
+| Powtórnie zweryfikowany plan | `9f2095af72e71971a572b474117fb6c4e34ea2151831bb5e09ac56e39d3e2b8d` |
+| Końcowy wynik `failed-confirmed`, kwalifikacja `NOT VERIFIED` | `1920338f03615481a46ae1acfed98e6cf2d748e9093cfc9ffb19402ce3d5aa73` |
+
+Publikacja warunkowa zachowała oryginał. Kontroler sam zakończył
+operację po zaobserwowaniu pliku końcowego. Powtórny odczyt potwierdził
+zgodność zapisów, brak kontrolera i brak aktywnej blokady. Po rozliczeniu
+pozostało 0 B przydziałów. Nie przypisano kompilatorowi nieznanego kodu
+wyjścia. Nie uruchomiono ponownie przerwanej operacji.
+
+Drugi rootless Podman korzysta z osobnego graph root,
+sieci i socketu. ID magazynu to
+`865c66c29985d1f4ad509a000f676809e1de64563db0ccd473277c3fa1d1518d`.
+Ta sama partycja ext4 i dysk nadrzędny oznaczają jeden wspólny budżet.
+Przydział 64 GiB na odtworzenie obrazu rozliczono po potwierdzeniu
+zakończenia obu końców strumienia i porównaniu pełnego ID.
+
+- Przez strumień przeniesiono obraz grupy o wielkości 15 707 766 420 B,
+  `sha256:49d61f46b7709d3e7e20c524ff99f4feee76edbecc5c3527f73a9d5edfb9c2ed`. Tag jest przypisany
+  do tej samej grupy i tych samych wejść.
+- W pustym wolumenie przywrócono sześć dokumentów próby
+  `429e3e4627834a6bb0803dae6cd9220b` z głównego magazynu. Weryfikacja
+  i odczyt zwrotny odbyły się w ramach próby
+  `5dd1ba584e3f41fd9d056e5dbb21ab9f`. Oryginalny wynik ma SHA-256
+  `dbbf40142e2f15a8f707305184a578a4dc43e8ddce30b364c63641f82ffb4890`.
+  Zakres kopii obejmował konfigurację, potwierdzenia obrazu i manifest
+  zależności. Nie obejmował sesji użytkowników ani całego wolumenu.
+- Zarządzane próby `f91b1a67ff4343ab9f31b071ddd02393` oraz
+  `130e164177e94e54bf0dbf0e9cb8697b` ponownie sprawdziły zależności
+  i zwróciły `cache_hit=true`. Dla próby mieszanej przywrócono również
+  obraz `sha256:9890a96e48f0e9c2d4453b5c4c23eb2689df96bc2b11de6a9a13ec5303f4d892`.
+- Przy starcie DEV odczyt wspólnego dziennika pokazał 60 129 542 144 B
+  zobowiązań. Z 730 467 295 232 B wolnej przestrzeni fizycznej kolejne
+  operacje widziały 670 337 753 088 B przed odjęciem rezerwy systemowej.
+  W czasie równoległego uruchomienia testu i DEV obserwowano 88 GiB.
+- W magazynie A test `ace5df97423d4a7f` zakończył się wynikiem 212/212.
+  Dla zatrzymanego backendu i frontendu z próby
+  `0e4295d8f9b94bcfa0333c6f5229ebed` potwierdzono wszystkie 11
+  montowań wolumenów. Próbny kontroler w magazynie B potwierdził
+  efektywny podkatalog `private/ledger` w libpod pomimo braku pola
+  w widoku zgodności. Kontroler `bc502ae62cab` zakończył się kodem 0
+  bez publikowania danych odzyskiwania.
+
+### Pomiary w trakcie budowy aplikacji w magazynie B
+
+W próbie `7e74a35bd13447c1988ee91a39e59aa9` portem frontendu był 3374.
+Backend korzystał z obrazu `sha256:89090565af174cbf4372f057206abad8a2cffdd5181c346f556be7595f9ad809`,
+architektury `89-real` i dostępu GPU w trybie `required`. Kompilacja rozpoczęła
+się z rewizją `0870fbf604d2eac78cb880205efa99f7e6630bad`. Późniejsze
+poprawki dotyczące uruchamiania na hoście sprawdzano niezależnie.
+Wynik kompilacji musi zachować rzeczywistą wersję źródeł. Tych samych
+wyników nie należy automatycznie przypisywać innym rewizjom.
+
+| Usługa | ID kontenera | Uruchomienie UTC |
+|---|---|---|
+| Backend | `a9ade97a76fc7ffb53555ce9aad448ed9cac32db2fc9e52a2577c8622431d827` | 21:23:31.504767394 |
+| Frontend | `4bebbae1a0f6d3e774a174c36740cde157a33a5edfb5b64a7ea37eb3a0456c8b` | 21:23:31.664881659 |
+
+Kontrola deklaracji Compose dla nowego startu potwierdziła `userns_mode=host`
+oraz `65532:65532`. Działające usługi powstały przed dodaniem jawnej
+deklaracji. Ich mapy UID odczytane w WSL prowadziły do tego samego
+użytkownika hosta 165531. Dostęp sprawdzano w wybranym podkatalogu,
+z zachowaniem efektywnych uprawnień użytkowników sąsiedniego pliku.
+
+Podczas zimnej kompilacji `fullmag-api` limit grupy wyniósł 8 CPU oraz
+10 GiB RAM. Swap WSL był pełny. Między 21:38:17 a 21:39:00 UTC
+licznik odczytów `rustc` wzrósł z 266 992 726 016 do 312 075 628 544 B.
+W tym czasie licznik zapisu nie zmienił się i wynosił 1 044 205 568 B.
+Tych odczytów nie wolno dodawać do trwałej alokacji. Szczyt pamięci
+wyniósł 10 737 418 240 B. Do chwili pomiaru licznik `oom_kill` wynosił 0.
+
+W podglądzie `increase-resources` potwierdzono poprawną obsługę stanu
+`starting-services`, wersji 3 rezerwacji i PID kontrolera. Plan dla
+dotychczasowego budżetu zwrócił `planned`. Plan zwiększenia do 12 GiB
+został odrzucony, ponieważ nie pozostawiłby 16 GiB dostępnego RAM.
+Sprawdzono brak zmian limitów w operacji podglądu.
+
+**T15 w czasie kompilacji.** Próba `265dc8929c3d492f` na Next.js 16.4.6
+z webpackiem objęła 30 par z przemienną kolejnością wariantów. Test
+łączył się z `/_next/hmr`, zmieniał wyłącznie swój plik i po każdym
+zdarzeniu sprawdzał w HTTP nowy znacznik strony. Oddzielny proces
+z priorytetem nice 19 w sąsiedniej grupie wykonywał ograniczony podgląd
+GC trzech wpisów syntetycznych z odstępem 10 ms w aktywnym wariancie.
+Potwierdzono 1700 skanów, 60 nowych odpowiedzi, zachowanie ID i czasu
+startu obu usług oraz usunięcie próbnej trasy. Przedziały 95% wyznaczono
+z 4000 losowań całych par ze zwracaniem i ziarnem 1031.
+
+| Miara | Mediana bez pracy GC [ms] | Mediana z GC [ms] | Stosunek | Przedział 95% |
+|---|---:|---:|---:|---:|
+| Pierwsze zdarzenie końca przeładowania | 582,29 | 626,37 | 1,0757 | 0,9023–1,2019 |
+| Potwierdzona nowa treść po przeładowaniu | 919,13 | 939,82 | 1,0225 | 0,8765–1,1145 |
+
+Zdarzenia `built` i `serverComponentChanges` mają różną semantykę,
+dlatego ważniejszy jest odczyt treści. Przedział dla tego odczytu
+obejmuje wartości powyżej granicy 1,05. Ten pomiar nie zamyka bramki
+wydajności, nie obejmuje WebGL i nie stanowi pomiaru solvera.
+
 ### Macierz T01–T16
 
 Status dotyczy pełnego kryterium z [rozdziału 10](fullmag-masterplan-storage-p0-p4.md#testy).
@@ -630,7 +755,7 @@ Ostatnie zmiany i wyniki runtime oczekują na ponowną recenzję.
 | T12 | NOT VERIFIED | Oba obrazy odtworzyły te same bajty przez własne czytniki. Nie wykonano migracji wstecz istniejącego użytkownika. |
 | T13 | NOT VERIFIED | Odczyt syntetycznego Zarr i skalarów projektu w dwóch grupach, zgodne SHA przez 50 cykli. Odtworzono pięć rekordów technicznych. Brakuje wznowienia rzeczywistej sesji i metryk siatki FEM. |
 | T14 | NOT VERIFIED | Bilans pakietów potwierdzony po każdym z 50 cykli. Brakuje pełnych środowisk z obrazami, kompilacjami i budżetem archiwów. |
-| T15 | NOT VERIFIED | Pomiar 120 par dla weryfikacji plików. Brak pełnego zestawu czterech solverów, API i HMR. |
+| T15 | NOT VERIFIED | Pomiar 120 par dla weryfikacji plików. Pomiar 30 par HMR pod presją RAM nie rozstrzyga o regresji. Brak pełnego zestawu solverów i API. |
 | T16 | PASS | Dwukrotne dodanie i wycofanie wyłącznie własnego testowego tagu przy trzech użytkownikach obrazu. Zachowane oryginalne tagi, ID i odpowiedzi usług. |
 
 ## Jak powtórzyć odczyt
@@ -771,3 +896,11 @@ Status całego etapu wynika z powyższej macierzy.
 | `18fb0ab27a0b604ae3170beb0cf215d4070fe74d` | [`9126fce9186d`](https://github.com/MateuszZelent/fullmag/commit/9126fce9186dcde6e50d14efc67a7460225c6bf9) | Sprawdzenie podkatalogów przeglądarkowej grupy QA w obu interfejsach silnika. 104 testy i kontrola mountów. |
 | `bb43c566e841453aff7fec7428ac696aed1c4bc1` | [`5bd5f9cac755`](https://github.com/MateuszZelent/fullmag/commit/5bd5f9cac755af64471dfd50b0251c824e27e22a) | Rezerwacja 32 GiB i dowód zakończenia gościa dla testów w backendzie i offline. 208 testów Podmana. |
 | `05b7a1f10a9ec001a692f97812e8aced134285df` | [`dc01ff064719`](https://github.com/MateuszZelent/fullmag/commit/dc01ff06471944d517ec98a4a491b35bfa3ba64a) | Zarządzane zakresy storage-p0 do storage-p4 i storage-lifecycle. 94 testy uruchamiania i rejestru zapisów. |
+| `ccd833498a2ad6e12485995154f83b1f277379d2` | [`3ab64a58166e`](https://github.com/MateuszZelent/fullmag/commit/3ab64a58166e126c4647a63338a85a5957e61070) | Druga seria macierzy T01–T16 i opis kontroli rezerwacji. Sprawdzono odnośniki i tabele. |
+| `fb1e7c06d40a8ea600cd056b58f087dce1c3a8a3` | [`e07478e8f159`](https://github.com/MateuszZelent/fullmag/commit/e07478e8f15919fa67bd28d5b9e9317807870f47) | Spis Buildah i wspólny budżet w CLI. 104 testy, odczyt 82 kontenerów Buildah w trakcie budowy. |
+| `34e982e61396470cdfabf022f86ddabaeeb3f9ea` | [`2fe725e705f7`](https://github.com/MateuszZelent/fullmag/commit/2fe725e705f706cc9c4537e1c4676b956480a16a) | Hostowy odpowiednik UID 65532 w rootless Podmanie. 139 testów i odczyt ACL na ext4. |
+| `f41c94c462cb646087dcdcea584532859117c4b5` | [`fc54d165c6db`](https://github.com/MateuszZelent/fullmag/commit/fc54d165c6db9ab4c2c54b7fde2c19dc3cc1085d) | Odrębny zapis odmowy przydziału frontendu i podwójna walidacja pomocnika. 202 testy i próba w B. |
+| `0870fbf604d2eac78cb880205efa99f7e6630bad` | [`f6b34efed5ed`](https://github.com/MateuszZelent/fullmag/commit/f6b34efed5edb4703de74f5e0e72df46833a27a6) | Odtworzenie dokładnego przydziału producenta obrazu. 101 testów oraz odrzucenie starej generacji. |
+| `61af87703e5ad5a0c6131c46aa25bf8a9f782209` | [`05cc463a7a51`](https://github.com/MateuszZelent/fullmag/commit/05cc463a7a514b0af29e912f22034b4c3686ec74) | Spójny odczyt zatrzymanej pary usług przed odzyskaniem. 181 testów i potwierdzony odczyt montowań. |
+| `3d07d5718d3454cf2f1ba3aa032db02d170a6c89` | [`5b477b3ab10c`](https://github.com/MateuszZelent/fullmag/commit/5b477b3ab10c84d5f18f4a693d9f05ec2297f2d9) | Połączenie dwóch równoległych zmian z PR. 240 testów, ponowna próba poza ext4 i kontrola Compose. |
+| `fc9258c5e119c637b16f473346342ef7364facc6` | [`f8ced2b3f4fa`](https://github.com/MateuszZelent/fullmag/commit/f8ced2b3f4faa74898af799c46223fae9c4a1ed5) | Kontrola rewizji, tożsamości i pamięci przy zmianie budżetu startującej grupy. 205 testów i podgląd w B. |
