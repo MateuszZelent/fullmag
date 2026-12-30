@@ -4,10 +4,13 @@ import {
   type TargetDiscretizationKind,
 } from "@/kernel/analysis/workspace/analyzeWorkspaceTypes";
 import {
+  defaultWavevectorAngleDeg,
+  effectiveSpaceTimeGridShape,
   inspectTimeSamplingUniformity,
   serializeTargetScopeForPipeline,
   type TargetScopeWirePayload,
 } from "@/shared/domain/analysis/stage2SignalPipeline";
+import type { TrajectoryTargetCatalogWire } from "@/shared/domain/analysis/targetScopeModel";
 import type {
   TrajectoryBaseline,
   TrajectoryComponent,
@@ -43,7 +46,8 @@ export interface SpaceTimeFftInstanceParams {
   readonly spaceWindow: TrajectoryWindow;
   readonly spaceWindowParam?: number;
   readonly kZeroPadFactor: 1 | 2 | 4;
-  readonly axisAngleDeg: number;
+  /** Omit to use the first sampled in-plane axis of the selected target. */
+  readonly axisAngleDeg?: number;
   readonly orthAvgMode: TrajectoryOrthAvgMode;
   readonly foldPeriodM: number | null;
   readonly foldAgg: TrajectoryFoldAgg;
@@ -66,7 +70,6 @@ export const DEFAULT_SPACE_TIME_FFT_PARAMS: Readonly<SpaceTimeFftInstanceParams>
   zeroPadFactor: 2,
   spaceWindow: "hann",
   kZeroPadFactor: 2,
-  axisAngleDeg: 0,
   orthAvgMode: "coherent_magnetization",
   foldPeriodM: null,
   foldAgg: "sum",
@@ -80,6 +83,7 @@ export const DEFAULT_SPACE_TIME_FFT_PARAMS: Readonly<SpaceTimeFftInstanceParams>
 export interface SpaceTimeFftPreflightInput {
   readonly discretization: TargetDiscretizationKind;
   readonly gridShape: readonly [number, number, number];
+  readonly targetCatalog?: TrajectoryTargetCatalogWire | null;
   readonly timeSamplesS?: readonly number[];
   readonly uniformSamplingHint?: boolean;
 }
@@ -88,6 +92,7 @@ export type SpaceTimeFftSpecBuildResult =
   | {
       readonly ok: true;
       readonly spec: TrajectoryPipelineSpec & { readonly target_scope: TargetScopeWirePayload };
+      readonly effectiveGridShape: readonly [number, number, number];
       readonly outputKind: "dsf_1d" | "dsf_3d";
     }
   | {
@@ -158,7 +163,18 @@ export function buildSpaceTimeFftSpec(
     }
   }
 
-  const [nx, ny] = preflight.gridShape;
+  const grid = effectiveSpaceTimeGridShape(preflight.gridShape, params.targetScope, preflight.targetCatalog);
+  if (!grid || (preflight.discretization === "fdm_multilayer" &&
+      preflight.targetCatalog?.discretization !== "fdm_multilayer")) {
+    return {
+      ok: false,
+      code: "invalid_target_scope",
+      message: preflight.discretization === "fdm_multilayer"
+        ? "Select one ferromagnet or region with a verified native layer grid."
+        : "Select non-empty integer ROI and Z intervals that overlap the trajectory grid.",
+    };
+  }
+  const [nx, ny] = grid;
   const activeInPlaneAxes = (nx > 1 ? 1 : 0) + (ny > 1 ? 1 : 0);
   if (params.mode === "dispersion_3d" && activeInPlaneAxes < 2) {
     return {
@@ -176,8 +192,9 @@ export function buildSpaceTimeFftSpec(
     };
   }
 
+  const axisAngleDeg = params.axisAngleDeg ?? defaultWavevectorAngleDeg(grid);
   if (params.mode === "dispersion_1d") {
-    const angle = (params.axisAngleDeg * Math.PI) / 180;
+    const angle = (axisAngleDeg * Math.PI) / 180;
     // The native cardinal-axis FFT uses increasing coordinates. A reversed
     // cardinal direction would silently report the opposite sign of k.
     const alongX = Math.abs(Math.sin(angle)) < 1e-5;
@@ -197,6 +214,7 @@ export function buildSpaceTimeFftSpec(
   const serializedTarget = serializeTargetScopeForPipeline(
     params.targetScope,
     preflight.discretization,
+    preflight.targetCatalog,
   );
   if (!serializedTarget.ok) {
     return {
@@ -222,7 +240,7 @@ export function buildSpaceTimeFftSpec(
     k_zero_pad_factor: params.kZeroPadFactor,
     component: params.component,
     operation: params.mode,
-    axis_angle_deg: params.axisAngleDeg,
+    axis_angle_deg: axisAngleDeg,
     orth_avg_mode: params.orthAvgMode,
     ...(params.foldPeriodM !== null && params.foldPeriodM > 0
       ? { fold_period_m: params.foldPeriodM, fold_agg: params.foldAgg }
@@ -240,8 +258,19 @@ export function buildSpaceTimeFftSpec(
   return {
     ok: true,
     spec,
+    effectiveGridShape: grid,
     outputKind: params.mode === "dispersion_3d" ? "dsf_3d" : "dsf_1d",
   };
+}
+
+export function assertSpaceTimeResultGrid(
+  result: TrajectoryPostprocessResult,
+  expected: readonly [number, number, number],
+): void {
+  const actual = result.effective_grid_shape;
+  if (actual && (actual.length !== 3 || expected.some((n, axis) => actual[axis] !== n))) {
+    throw new Error("The returned FFT grid does not match the selected layer and ROI.");
+  }
 }
 
 export interface SpaceTimeFftComputeRunner {
@@ -276,6 +305,7 @@ export async function executeSpaceTimeFftCompute(
     throw new Error(`${built.code}: ${built.message}`);
   }
   const result = await runner.runPipeline(built.spec, { signal });
+  assertSpaceTimeResultGrid(result, built.effectiveGridShape);
   return {
     outputKind: built.outputKind,
     cacheKey: result.cache_key,
@@ -303,7 +333,7 @@ export function generateSpaceTimeFftPythonScript(
     `SPACE_WINDOW = ${JSON.stringify(params.spaceWindow)}`,
     `ZERO_PAD_FACTOR = ${params.zeroPadFactor}`,
     `K_ZERO_PAD_FACTOR = ${params.kZeroPadFactor}`,
-    `AXIS_ANGLE_DEG = ${params.axisAngleDeg}`,
+    `AXIS_ANGLE_DEG = ${params.axisAngleDeg ?? "None"}`,
     `TARGET_SCOPE = ${JSON.stringify(targetScopeWire)}`,
     `COMPUTE_DEVICE = ${JSON.stringify(params.computeDevice)}`,
     "",

@@ -4,6 +4,7 @@ import type {
   TargetDiscretizationKind,
   TargetWeightRule,
 } from "@/kernel/analysis/workspace/analyzeWorkspaceTypes";
+import type { TrajectoryTargetCatalogWire } from "@/shared/domain/analysis/targetScopeModel";
 import type {
   TrajectoryBaseline,
   TrajectoryDetrend,
@@ -20,6 +21,48 @@ import type {
 
 export function defaultWavevectorAngleDeg(gridShape?: readonly number[]): number {
   return gridShape?.[0] === 1 && gridShape[1] > 1 ? 90 : 0;
+}
+
+/**
+ * Lattice transformed by Space-Time FFT (unit strides, no absorber crop).
+ * Index intervals crop the lattice. Physical bounds and sample masks only
+ * change which cells contribute, leaving the sampled coordinates intact.
+ */
+export function effectiveSpaceTimeGridShape(
+  gridShape: readonly [number, number, number] | undefined,
+  scope: AnalysisTargetScope,
+  catalog?: TrajectoryTargetCatalogWire | null,
+): readonly [number, number, number] | undefined {
+  if (catalog?.discretization === "fem_nodal") return undefined;
+  let shape = gridShape;
+  if (catalog?.discretization === "fdm_multilayer") {
+    // The trajectory stores concatenated layers, each with its own native grid.
+    if (scope.kind !== "ferromagnet" && scope.kind !== "region") return undefined;
+    if (scope.kind === "ferromagnet" && !scope.objectId) return undefined;
+    const regionOwners = scope.kind === "region"
+      ? new Set(catalog.regions.filter((r) => r.region_id === scope.regionId).map((r) => r.object_id))
+      : undefined;
+    const layers = catalog.objects.filter((entry) =>
+      (!scope.layerId || entry.layer_id === scope.layerId) &&
+      (!scope.objectId || entry.object_id === scope.objectId) &&
+      (!regionOwners || regionOwners.has(entry.object_id)));
+    if (layers.length !== 1) return undefined;
+    shape = layers[0]?.native_grid_shape ?? undefined;
+  }
+  if (!shape || shape.length !== 3 || !shape.every((n) => Number.isSafeInteger(n) && n > 0)) {
+    return undefined;
+  }
+  if (scope.kind !== "spatial_roi" && scope.kind !== "custom_selection") return shape;
+
+  const [nx, ny, nz] = shape;
+  const [x0, x1, y0, y1] = scope.roiBox ?? [0, nx, 0, ny];
+  const [z0, z1] = scope.zRange ?? [0, nz];
+  if (![x0, x1, y0, y1, z0, z1].every((v) => Number.isSafeInteger(v) && v >= 0)) {
+    return undefined;
+  }
+  // Match compute_spatial_roi: clip half-open intervals at the grid edge.
+  const cropped = [Math.min(nx, x1) - x0, Math.min(ny, y1) - y0, Math.min(nz, z1) - z0] as const;
+  return cropped.every((n) => n > 0) ? cropped : undefined;
 }
 
 export interface TimeSamplingUniformityReport {
@@ -394,6 +437,7 @@ export interface SerializedTargetScopeError {
 export function serializeTargetScopeForPipeline(
   scope: AnalysisTargetScope,
   discretization: TargetDiscretizationKind = "fdm",
+  catalog?: TrajectoryTargetCatalogWire | null,
 ): SerializedTargetScopeResult | SerializedTargetScopeError {
   const isFem = discretization === "fem_nodal";
 
@@ -532,7 +576,7 @@ export function serializeTargetScopeForPipeline(
       return {
         ok: true,
         target_scope: {
-          kind: "entire_magnetic_domain",
+          kind: catalog?.has_verified_magnetic_domain === false ? "all_recorded_samples" : "entire_magnetic_domain",
           ...(scope.topologyFingerprint ? { topology_fingerprint: scope.topologyFingerprint } : {}),
           ...(scope.weightRule ? { weight_rule: scope.weightRule } : {}),
         },

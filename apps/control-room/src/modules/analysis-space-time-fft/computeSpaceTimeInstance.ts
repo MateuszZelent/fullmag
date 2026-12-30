@@ -6,7 +6,6 @@ import {
   type SourceInspectionRecord,
 } from "@/kernel/analysis";
 import { normalizeFftDraftParams } from "@/shared/domain/analysis/fftSpectrumModel";
-import { defaultWavevectorAngleDeg } from "@/shared/domain/analysis/stage2SignalPipeline";
 import { validateTargetScope } from "@/shared/domain/analysis/targetScopeModel";
 import {
   createTrajectoryPostprocessingClient,
@@ -15,6 +14,7 @@ import {
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 import {
+  assertSpaceTimeResultGrid,
   buildSpaceTimeFftSpec,
   DEFAULT_SPACE_TIME_FFT_PARAMS,
   type SpaceTimeFftComputeRunner,
@@ -65,7 +65,7 @@ function buildInstanceSpec(
     window: time.window,
     zeroPadFactor: time.zeroPadFactor,
     spaceWindow: normalizeFftDraftParams({ window: raw.spaceWindow }).window,
-    axisAngleDeg: typeof raw.axisAngleDeg === "number" ? raw.axisAngleDeg : defaultWavevectorAngleDeg(meta.grid_shape),
+    ...(typeof raw.axisAngleDeg === "number" ? { axisAngleDeg: raw.axisAngleDeg } : {}),
     kZeroPadFactor: raw.kZeroPadFactor === 1 || raw.kZeroPadFactor === 4 ? raw.kZeroPadFactor : 2,
     orthAvgMode: raw.orthAvgMode === "incoherent_power" ? "incoherent_power" : "coherent_magnetization",
     focusFrequencyHz: mode === "dispersion_3d" && typeof raw.focusFrequencyHz === "number"
@@ -77,6 +77,7 @@ function buildInstanceSpec(
   }, {
     discretization: catalog?.discretization === "fdm_multilayer" ? "fdm_multilayer" : "fdm",
     gridShape: meta.grid_shape,
+    targetCatalog: catalog,
     uniformSamplingHint: meta.uniform_sampling,
   });
   if (!built.ok) throw new Error(built.message);
@@ -133,7 +134,7 @@ export async function computeSpaceTimeFft(
     workspace.get().instances.find((row) => row.instanceId === instanceId)?.activeAttempt?.attemptId === attemptId;
   try {
     if (!source) throw new Error("Select a recorded spatial trajectory.");
-    const { spec, outputKind } = buildInstanceSpec(instance, state.sourceInspections[source.id], mode);
+    const { spec, outputKind, effectiveGridShape } = buildInstanceSpec(instance, state.sourceInspections[source.id], mode);
     const ownerKey = buildDerivedDatasetOwnerKey({ api });
     const options = { signal: controller.signal };
     const result = await (runner
@@ -145,6 +146,7 @@ export async function computeSpaceTimeFft(
     if (workspace.get().sourceRevisions[source.id] !== state.sourceRevisions[source.id]) {
       throw new Error("Trajectory changed during Compute. Inspect the new revision first.");
     }
+    assertSpaceTimeResultGrid(result, effectiveGridShape);
     checkSpectrum(result, mode);
     const revision = instance.resultRevision + 1;
     const id = `derived:${instanceId}:dsf:${result.cache_key}:r${revision}`;

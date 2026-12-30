@@ -28,7 +28,7 @@ import {
   type AnalyzeWorkspaceStore,
 } from "@/kernel/analysis";
 import type { Selection } from "@/kernel/selection/selectionTypes";
-import { defaultWavevectorAngleDeg } from "@/shared/domain/analysis/stage2SignalPipeline";
+import { defaultWavevectorAngleDeg, effectiveSpaceTimeGridShape } from "@/shared/domain/analysis/stage2SignalPipeline";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 
@@ -135,6 +135,11 @@ function draftFromInstance(
   inspections: AnalyzeWorkspaceRuntimeState["sourceInspections"],
 ): InstanceInspectorDraft {
   const params = instance.draftParams;
+  const inspection = instance.sourceId ? inspections[instance.sourceId] : undefined;
+  const meta = inspection?.trajectoryInspect;
+  const gridShape = effectiveSpaceTimeGridShape(
+    meta?.grid_shape, instance.targetScope, inspection?.targetCatalog ?? meta?.target_catalog,
+  );
   return {
     label: instance.label,
     sourceId: instance.sourceId ?? "__none__",
@@ -146,7 +151,7 @@ function draftFromInstance(
     kZeroPadFactor: String(params.kZeroPadFactor ?? 2),
     axisAngleDeg: typeof params.axisAngleDeg === "number"
       ? params.axisAngleDeg
-      : defaultWavevectorAngleDeg(instance.sourceId ? inspections[instance.sourceId]?.trajectoryInspect?.grid_shape : undefined),
+      : defaultWavevectorAngleDeg(gridShape),
     baselineMode: typeof params.baseline === "string" ? params.baseline : "mean",
     methodId:
       typeof params.methodId === "string"
@@ -299,12 +304,18 @@ export function AnalyzeInstanceInspector({
 
   const handleRevertField = useCallback(
     (fieldKey: string) => {
+      if (fieldKey === "axisAngleDeg" && typeof instance.committedParams?.axisAngleDeg !== "number") {
+        const draftParams = { ...instance.draftParams };
+        delete draftParams.axisAngleDeg;
+        workspace.updateInstanceDraft(instance.instanceId, { draftParams });
+        return;
+      }
       if (fieldKey in baseline) {
         const k = fieldKey as keyof InstanceInspectorDraft & string;
         handleFieldChange(k, baseline[k]);
       }
     },
-    [baseline, handleFieldChange],
+    [baseline, handleFieldChange, instance, workspace],
   );
 
   const spec = useMemo<InspectorSpec<InstanceInspectorDraft>>(() => {

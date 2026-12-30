@@ -5,6 +5,7 @@ import {
   createDerivedDatasetRegistry,
   type SourceInspectionRecord,
 } from "@/kernel/analysis";
+import type { TrajectoryTargetCatalogWire } from "@/shared/domain/analysis/targetScopeModel";
 import type { TrajectoryPostprocessResult } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 import { cancelSpaceTimeFft, computeSpaceTimeFft, readSpaceTimeFft } from "./computeSpaceTimeInstance";
@@ -17,6 +18,15 @@ const sample: TrajectoryPostprocessResult = {
   chi_real: [], chi_imag: [], peaks: [], stft_times_s: [], python_script: "",
   k_axis_rad_per_m: [-1e6, 0], k2_axis_rad_per_m: [],
   heatmap_2d: { shape: [3, 2], values: [0, 0, 1, 3, 0, 0] },
+};
+
+const catalog: TrajectoryTargetCatalogWire = {
+  discretization: "fdm", domain_source: "zarr_target_domains", has_verified_magnetic_domain: true,
+  coordinate_frame: "world_cartesian_m", total_sample_count: 32, magnetic_sample_count: 32,
+  default_target_kind: "entire_magnetic_domain",
+  allowed_target_kinds: ["entire_magnetic_domain", "all_recorded_samples", "custom_selection"],
+  supports_index_roi: true, supports_physical_roi: true, supports_z_slice: false,
+  objects: [], regions: [], method_support: [], warnings: [],
 };
 
 function setup(change?: Partial<SourceInspectionRecord>, gridShape: [number, number, number] = [8, 4, 1]) {
@@ -49,6 +59,71 @@ function setup(change?: Partial<SourceInspectionRecord>, gridShape: [number, num
 }
 
 describe("Space-Time FFT in the Analyze tree", () => {
+  it("chooses the sampled axis after clipping the ROI, without committing it as a manual angle", async () => {
+    const { workspace, id, run, instance } = setup({ targetCatalog: catalog });
+    const runPipeline = vi.fn<SpaceTimeFftComputeRunner["runPipeline"]>().mockResolvedValue(sample);
+    workspace.updateInstanceDraft(id, { targetScope: { kind: "spatial_roi", roiBox: [7, 12, 0, 4] } });
+    await run({ runPipeline });
+    expect(runPipeline.mock.calls[0]?.[0]).toMatchObject({
+      axis_angle_deg: 90, roi_box: [7, 12, 0, 4], target_scope: { kind: "entire_magnetic_domain" },
+    });
+    expect(instance().committedParams).not.toHaveProperty("axisAngleDeg");
+
+    workspace.updateInstanceDraft(id, { targetScope: { kind: "spatial_roi", roiBox: [0, 8, 2, 3] } });
+    await run({ runPipeline });
+    expect(runPipeline.mock.calls[1]?.[0].axis_angle_deg).toBe(0);
+    workspace.patchInstanceDraftParams(id, { axisAngleDeg: 90 });
+    await run({ runPipeline });
+    expect(runPipeline).toHaveBeenCalledTimes(2);
+    expect(instance().status).toBe("failed");
+  });
+
+  it("keeps an index ROI on legacy grids bound to recorded samples without assuming a magnetic mask", async () => {
+    const { workspace, id, run } = setup({ targetCatalog: {
+      ...catalog, has_verified_magnetic_domain: false, allowed_target_kinds: ["all_recorded_samples"],
+      default_target_kind: "all_recorded_samples", magnetic_sample_count: 0,
+    } });
+    workspace.updateInstanceDraft(id, { targetScope: { kind: "spatial_roi", roiBox: [2, 3, 0, 4] } });
+    const runPipeline = vi.fn<SpaceTimeFftComputeRunner["runPipeline"]>().mockResolvedValue(sample);
+    await run({ runPipeline });
+    expect(runPipeline.mock.calls[0]?.[0]).toMatchObject({
+      axis_angle_deg: 90, roi_box: [2, 3, 0, 4], target_scope: { kind: "all_recorded_samples" },
+    });
+  });
+
+  it("does not publish a spectrum reporting the full grid instead of the selected column", async () => {
+    const { workspace, id, run, instance, registry } = setup({ targetCatalog: catalog });
+    workspace.updateInstanceDraft(id, { targetScope: { kind: "spatial_roi", roiBox: [2, 3, 0, 4] } });
+    await run({ runPipeline: async () => ({ ...sample, effective_grid_shape: [8, 4, 1] }) });
+    expect(instance().status).toBe("failed");
+    expect(registry.listAll()).toHaveLength(0);
+  });
+
+  it("uses the selected region's layer grid instead of the flattened multilayer sample count", async () => {
+    const { workspace, id, run, instance } = setup({ targetCatalog: {
+      ...catalog, discretization: "fdm_multilayer", allowed_target_kinds: ["ferromagnet", "region"],
+      objects: [{ object_id: "free", layer_id: "L1", name: "Free", active_sample_count: 16,
+        native_grid_shape: [1, 16, 1], native_cell_size_m: [2e-9, 5e-9, 1e-9] }],
+      regions: [{ object_id: "free", region_id: "center", name: "Center", active_sample_count: 8 }],
+    } }, [32, 1, 1]);
+    workspace.updateInstanceDraft(id, { targetScope: { kind: "region", regionId: "center" } });
+    const runPipeline = vi.fn<SpaceTimeFftComputeRunner["runPipeline"]>().mockResolvedValue(sample);
+    await run({ runPipeline });
+    expect(runPipeline.mock.calls[0]?.[0]).toMatchObject({
+      axis_angle_deg: 90, target_scope: { kind: "region", region_id: "center" },
+    });
+    workspace.patchInstanceDraftParams(id, { methodId: "dispersion_3d" });
+    await run({ runPipeline });
+    expect(runPipeline).toHaveBeenCalledTimes(1);
+    workspace.patchInstanceDraftParams(id, { methodId: "dispersion_1d" });
+    workspace.updateInstanceDraft(id, {
+      targetScope: { kind: "ferromagnet", objectId: "free", layerId: "missing" },
+    });
+    await run({ runPipeline });
+    expect(runPipeline).toHaveBeenCalledTimes(1);
+    expect(instance().status).toBe("failed");
+  });
+
   it("uses +Y for a single column and refuses an explicitly incompatible direction", async () => {
     const { workspace, id, run, instance } = setup(undefined, [1, 32, 1]);
     const runPipeline = vi.fn<SpaceTimeFftComputeRunner["runPipeline"]>().mockResolvedValue(sample);
