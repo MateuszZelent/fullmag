@@ -210,6 +210,42 @@ class PodmanRetirementTests(unittest.TestCase):
                     self.assertRaises(self.builds.ControlOutcomeUnknown):
                 self.verify()
 
+    def test_podman_restarts_both_inspections_after_a_container_disappears(self):
+        expired = "e" * 64
+        replacement = "a" * 64
+        peer = {**self.row, "Id": replacement}
+        native = {**self.native, "Id": replacement}
+        for stage in ("docker", "native"):
+            with self.subTest(stage=stage):
+                first = (retirement.CacheRetirementError("inspect failed") if stage == "docker"
+                         else json.dumps([self.row, {**self.row, "Id": expired}]))
+                self.native_cli.side_effect = (
+                    ([Completed(code=1)] if stage == "native" else [])
+                    + [Completed(stdout=json.dumps([self.native, native]).encode())]
+                )
+                with mock.patch.object(retirement, "_run", side_effect=[
+                    HELPER_ID + "\n" + expired, first,
+                    HELPER_ID + "\n" + replacement, json.dumps([self.row, peer]),
+                ]) as run:
+                    consumers = retirement._container_inventory(None)
+                self.assertEqual([doc["Id"] for doc in consumers], [HELPER_ID, replacement])
+                self.assertEqual(run.call_args.args[0], ("inspect", HELPER_ID, replacement))
+                self.assertEqual(self.native_cli.call_args.args[0][-2:], [HELPER_ID, replacement])
+
+    def test_podman_incomplete_inspection_never_skips_stable_or_continuously_changing_consumers(self):
+        for ids, count in (([HELPER_ID, HELPER_ID], 1), (["a" * 64, "b" * 64, "c" * 64], 3)):
+            sequence = iter(ids)
+
+            def observe(args, docker):
+                if args[0] == "ps":
+                    return next(sequence)
+                raise retirement.CacheRetirementError("inspect failed")
+
+            with self.subTest(ids=ids), mock.patch.object(retirement, "_run", side_effect=observe) as run:
+                with self.assertRaises(retirement.CacheRetirementError):
+                    retirement._container_inventory(None)
+                self.assertEqual(sum(call.args[0][0] == "inspect" for call in run.call_args_list), count)
+
     def test_consumer_subpath_requires_agreement_of_both_inventories(self):
         self.native["Mounts"][0]["SubPath"] = "groups/" + "a" * 64
 

@@ -8,6 +8,10 @@ import re
 import docker_build_control as builds
 
 
+class InspectFailed(RuntimeError):
+    """The CLI could not inspect all requested IDs, e.g. after helper exit."""
+
+
 def selected():
     return os.environ.get("FULLMAG_CONTAINER_ENGINE") == "podman"
 
@@ -24,7 +28,7 @@ def _inspect(ids):
     result = builds.bounded_capture(
         ["podman", "--remote", "--url", endpoint, "container", "inspect", *ids], timeout=60)
     if result.returncode:
-        raise ValueError("Native Podman inspect failed")
+        raise InspectFailed("Native Podman inspect failed")
     rows = json.loads(result.stdout)
     if not isinstance(rows, list) or len(rows) != len(ids) or {row["Id"] for row in rows} != set(ids):
         raise ValueError("Podman inventory changed during inspection")

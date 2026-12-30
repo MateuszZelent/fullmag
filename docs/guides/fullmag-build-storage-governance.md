@@ -549,6 +549,9 @@ W Linux/WSL dla Podmana 6.1 z lokalnym gniazdem ustaw
 Pozostaw `DOCKER_CONTEXT` nieustawiony. Potrzebne są klient Docker i klient
 Podman. Narzędzie porównuje wynik obu inspekcji na tym samym gnieździe,
 w tym podkatalogi wolumenów dostępne w natywnym wyniku Podmana.
+Gdy w trakcie inspekcji zniknie kontener, narzędzie może ponowić całą
+inwentaryzację najwyżej dwa razy. Każda próba uwzględnia nowe kontenery.
+Niezgodność danych lub błąd przy stałej liście zatrzymuje operację.
 Domyślna ścieżka Docker zachowuje sprawdzanie `HostConfig.Mounts`.
 
 Użyj poniższych poleceń `worktree-finish` i `worktree-close`. Gdy zamykasz

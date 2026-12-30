@@ -163,14 +163,53 @@ def _inspect_volume(name: str, docker: Callable[..., Any] | None) -> dict[str, A
     return document
 
 
-def _container_inventory(docker: Callable[..., Any] | None) -> list[dict[str, Any]]:
+def _container_ids(docker: Callable[..., Any] | None) -> list[str]:
     ids = [line.strip() for line in _run(("ps", "--all", "--no-trunc", "--quiet"), docker).splitlines()
            if line.strip()]
     if len(ids) > 8192 or len(ids) != len(set(ids)) or any(_CONTAINER_ID.fullmatch(item) is None for item in ids):
         raise CacheRetirementError("Docker container inventory is oversized or ambiguous")
-    if not ids:
-        return []
-    raw = _run(("inspect", *ids), docker)
+    return ids
+
+
+def _container_inventory(docker: Callable[..., Any] | None) -> list[dict[str, Any]]:
+    import docker_retirement_podman as podman
+
+    native = docker is None and podman.selected()
+    ids = _container_ids(docker)
+    for attempt in range(3):
+        if not ids:
+            return []
+        try:
+            raw = _run(("inspect", *ids), docker)
+        except CacheRetirementError as error:
+            if not native or error.__cause__ is not None:
+                raise
+            failure = error
+        else:
+            documents = _validate_container_inventory(ids, raw)
+            if not native:
+                return documents
+            try:
+                podman.attest_mounts(documents)
+                return documents
+            except podman.InspectFailed as error:
+                failure = error
+            except Exception as error:
+                raise CacheRetirementError("Native Podman volume inventory was not confirmed") from error
+
+        # A concurrent short-lived helper can exit between ps and either
+        # inspect. Never filter it out or combine snapshots. Retry only after
+        # a fresh listing proves an ID vanished, including any new consumers.
+        if attempt == 2:
+            break
+        current = _container_ids(docker)
+        if not set(ids).difference(current):
+            break
+        ids = current
+    raise CacheRetirementError("Podman container inspection failed: " + str(failure)) from failure
+
+
+def _validate_container_inventory(ids: list[str], raw: str) -> list[dict[str, Any]]:
     try:
         values = json.loads(raw)
     except json.JSONDecodeError as error:
@@ -198,12 +237,6 @@ def _container_inventory(docker: Callable[..., Any] | None) -> list[dict[str, An
         documents.append(normalized)
     if {item["Id"] for item in documents} != set(ids):
         raise CacheRetirementError("Docker container inventory changed during inspection")
-    import docker_retirement_podman as podman
-    if docker is None and podman.selected():
-        try:
-            podman.attest_mounts(documents)
-        except Exception as error:
-            raise CacheRetirementError("Native Podman volume inventory was not confirmed") from error
     return documents
 
 
