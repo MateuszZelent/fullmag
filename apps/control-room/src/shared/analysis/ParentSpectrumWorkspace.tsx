@@ -31,7 +31,7 @@ export function ParentSpectrumWorkspace({ instanceId, moduleId, view: View, chil
   }
   return (
     <section className="flex min-w-0 flex-col gap-fm-2 p-fm-3">
-      <p className="text-xs text-fm-secondary">
+      <p className="truncate text-xs text-fm-secondary" title={input.dataset.recipe.spec.path}>
         {input.producer.label} · r{input.producer.resultRevision} · {input.dataset.recipe.spec.path}
       </p>
       <View key={JSON.stringify([instanceId, input.dataset.id, input.producer.resultRevision])} {...input} />

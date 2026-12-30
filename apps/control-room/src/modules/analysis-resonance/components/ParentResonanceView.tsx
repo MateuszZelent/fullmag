@@ -42,7 +42,8 @@ export function ParentResonanceView({ producer, result }: ParentSpectrum) {
     },
     yAxis: {
       type: "value", name: `PSD (${calibration.unitLabel})`,
-      axisLabel: { color: palette.textMuted }, nameTextStyle: { color: palette.textSecondary },
+      axisLabel: { color: palette.textMuted, formatter: (v: number) => formatTooltipValue(v, "") },
+      nameTextStyle: { color: palette.textSecondary },
       splitLine: { lineStyle: { color: palette.borderSubtle } },
     },
     series: [
@@ -86,7 +87,7 @@ export function ParentResonanceView({ producer, result }: ParentSpectrum) {
   return (
     <div className="flex min-w-0 flex-col gap-fm-2 rounded-fm-card border border-fm-border-subtle bg-fm-panel p-fm-3 text-xs text-fm-secondary">
       <h3 className="text-fm-primary">{calibration.quantityLabel}</h3>
-      <ScientificEChart ariaLabel="FMR power spectrum and FFT peaks" height="clamp(250px, 42vh, 500px)"
+      <ScientificEChart ariaLabel="FMR power spectrum and FFT peaks" height="clamp(240px, 34vh, 440px)"
         optionBuilder={optionBuilder}
         onPointSelect={({ seriesIndex, dataIndex }) => { if (seriesIndex === 1) selectPeak(dataIndex); }}
       />

@@ -124,10 +124,12 @@ export function AnalyzeFolderInspector({
   );
 }
 
-export function AnalyzeSpectrumInspector({ instance, source, revision }: {
+export function AnalyzeSpectrumInspector({ instance, source, revision, status, stale }: {
   readonly instance: AnalysisInstance;
   readonly source: string;
   readonly revision: string | null;
+  readonly status: string;
+  readonly stale: boolean;
 }) {
   const draft = useMemo(() => ({ label: instance.label }), [instance.label]);
   const selection = useMemo<Selection>(() => ({
@@ -143,7 +145,7 @@ export function AnalyzeSpectrumInspector({ instance, source, revision }: {
     identity: {
       domain: "study", icon: Link2, title: (value) => value.label,
       kindLabel: "Spectrum view", entityId: instance.instanceId,
-      statePill: () => ({ tone: "neutral", label: revision ? "Linked" : "Awaiting input" }),
+      statePill: () => ({ tone: stale ? "stale" : "neutral", label: status }),
     },
     facts: () => [
       { id: "input", label: "Input", value: source },
@@ -155,7 +157,7 @@ export function AnalyzeSpectrumInspector({ instance, source, revision }: {
         instance.moduleId === "analysis.resonance" ? "Temporal FFT" : "Space-Time FFT" }],
     }],
     commitBar: { mode: "readOnly", statusMessage: () => "Edit the transform in the input analysis." },
-  }), [instance, revision, source]);
+  }), [instance, revision, source, stale, status]);
 
   return (
     <InspectorTemplate

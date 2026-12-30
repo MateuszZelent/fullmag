@@ -30,6 +30,23 @@ export function spectrumViewInput(instance: AnalysisInstance | null) {
   return { producerId, label: undefined, revision: null };
 }
 
+export function describeSpectrumView(instance: AnalysisInstance, instances: readonly AnalysisInstance[]) {
+  const link = spectrumViewInput(instance);
+  if (!link) return null;
+  const parent = instances.find((candidate) => candidate.instanceId === link.producerId);
+  const stale = Boolean(link.revision && (
+    !parent || parent.status !== "ready" || link.revision !== String(parent.resultRevision) ||
+    parent.sourceId !== instance.sourceId || parent.sourceRevision !== instance.sourceRevision
+  ));
+  const status = stale ? "Stale" : link.revision ? "Linked" :
+    parent?.status === "ready" ? "Bind input" : "Awaiting input";
+  return {
+    source: parent?.label ?? link.label ?? "Missing input",
+    revision: link.revision, status, stale,
+    singleAxis: parent?.committedSnapshot?.operation === "dispersion_1d",
+  };
+}
+
 export type AnalyzeInputBindingKind =
   | "source_dataset"
   | "instance_output"
@@ -151,7 +168,11 @@ export function evaluateDefinitionAvailability(
       }
       return {
         status: "unavailable",
-        reason: `${definition.title} requires a compatible parent analysis output or published source dataset (${definition.requiredDatasetKinds.join(", ")}).`,
+        reason: definition.id === "analysis.resonance"
+          ? "Compute FFT Spectrum for this source or open a saved resonance spectrum."
+          : definition.id === "analysis.dispersion"
+            ? "Compute Space-Time FFT for this source or open a saved dispersion dataset."
+            : `${definition.title} requires a compatible published output.`,
         missingRequirements: [...definition.requiredDatasetKinds],
       };
     }

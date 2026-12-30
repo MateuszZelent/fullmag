@@ -317,6 +317,7 @@ export function AnalyzeTreePanel({
 
   const handleSelectRow = useCallback(
     (row: AnalyzeTreeFlatRow) => {
+      if (row.kind === "analysis-view" && row.disabledReason) return;
       workspace.select(row.selection);
       if (row.kind === "source" && row.source) {
         contextStore.setActiveSource(row.source);
@@ -1221,6 +1222,7 @@ export function AnalyzeTreePanel({
 
                           const rowNode = (
                             <div
+                              aria-disabled={row.kind === "analysis-view" && row.disabledReason ? true : undefined}
                               aria-expanded={row.expandable ? row.expanded : undefined}
                               aria-level={row.depth + 1}
                               aria-selected={row.selected}

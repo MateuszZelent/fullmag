@@ -1,4 +1,4 @@
-import { spectrumViewInput } from "@/kernel/analysis";
+import { describeSpectrumView } from "@/kernel/analysis";
 import type {
   AnalysisFolderNode,
   AnalysisInstance,
@@ -393,12 +393,13 @@ export function buildAnalyzeTreeProjection(
       inst.status,
     );
 
-    const spectrum = spectrumViewInput(inst);
+    const spectrum = describeSpectrumView(inst, state.instances);
     const viewRows: AnalyzeTreeFlatRow[] = [];
     for (const view of inst.views) {
       const viewMatch =
         selfMatch || matchesQuery(query, view.label, view.kind, view.outputKey, view.viewId);
       if (isSearching && !viewMatch) continue;
+      const unavailableIfc = view.kind === "ifc" && spectrum?.singleAxis;
       const viewSel: AnalyzeTreeSelection = {
         kind: "analysis-instance",
         instanceId: inst.instanceId,
@@ -416,7 +417,8 @@ export function buildAnalyzeTreeProjection(
         expanded: false,
         selected: isSelectionMatch(state.selection, viewSel),
         requiresCompute: !spectrum && view.requiresCompute,
-        badgeText: !spectrum && view.requiresCompute ? "Compute" : undefined,
+        badgeText: unavailableIfc ? "Needs 2D k" : !spectrum && view.requiresCompute ? "Compute" : undefined,
+        disabledReason: unavailableIfc ? "IFC requires two wavevector axes. Choose S(kx, ky, f)." : null,
         instance: inst,
         view,
         selection: viewSel,
@@ -459,11 +461,11 @@ export function buildAnalyzeTreeProjection(
       return [];
     }
 
+    const expanded = hasChildren && (isSearching || expandedNodeIds.has(inst.instanceId));
     const isSelectedParent =
       state.selection.kind === "analysis-instance" &&
       state.selection.instanceId === inst.instanceId &&
-      (state.selection.viewId == null || inst.views.length === 0);
-    const expanded = hasChildren && (isSearching || expandedNodeIds.has(inst.instanceId));
+      (state.selection.viewId == null || !expanded || inst.views.length === 0);
     const instSel: AnalyzeTreeSelection = {
       kind: "analysis-instance",
       instanceId: inst.instanceId,
@@ -482,9 +484,9 @@ export function buildAnalyzeTreeProjection(
         expandable: hasChildren,
         expanded,
         selected: isSelectedParent,
-        status: inst.status,
-        badgeText: spectrum && inst.status === "draft"
-          ? (spectrum.revision ? `Linked · r${spectrum.revision}` : "Awaiting input")
+        status: spectrum?.stale ? "stale" : inst.status,
+        badgeText: spectrum
+          ? spectrum.revision ? `${spectrum.status} · r${spectrum.revision}` : spectrum.status
           : formatInstanceStatusLabel(inst.status),
         subtitle: inst.moduleId,
         instance: inst,

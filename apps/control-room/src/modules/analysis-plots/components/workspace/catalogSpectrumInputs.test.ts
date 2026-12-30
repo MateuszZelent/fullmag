@@ -11,6 +11,7 @@ import {
 } from "@/kernel/analysis";
 
 import { buildAnalyzeAvailabilityContext, catalogSpectrumChoices } from "./analyzeCatalogModel";
+import { buildAnalyzeTreeProjection } from "./analyzeTreeModel";
 
 function fixture() {
   const workspace = createAnalyzeWorkspaceStore();
@@ -39,8 +40,8 @@ function fixture() {
         k_axis_rad_per_m: [-1, 0], heatmap_2d: { shape: [2, 2], values: [0, 0, 1, 0] },
       },
     });
-    workspace.beginInstanceCompute(id, { attemptId: id });
-    workspace.markInstanceComputed(id, { attemptId: id, resultDatasetId: id });
+    workspace.beginInstanceCompute(id, { attemptId: id, operation: spec.operation });
+    workspace.markInstanceComputed(id, { attemptId: id, operation: spec.operation, resultDatasetId: id });
   }
   return { workspace, registry, source, other, publish };
 }
@@ -82,6 +83,25 @@ describe("catalog inputs from computed FFT instances", () => {
     expect(dsf[0]?.input.inputBindings?.[0]).toMatchObject({
       kind: "instance_output", role: "dispersion_input", instanceId: "DSF", outputId: "dsf",
     });
+  });
+
+  it("shows a linked result as stale as soon as its producer changes and identifies the unavailable IFC", () => {
+    const { workspace, source, registry, publish } = fixture();
+    publish("DSF", true);
+    const context = buildAnalyzeAvailabilityContext(workspace.get(), source, modules, false, registry);
+    const [option] = catalogSpectrumChoices(modules.getDefinition("analysis.dispersion")!, context);
+    const { instance } = createAnalyzeDraftInstance(option!.input, {
+      analyzeWorkspace: workspace, analysisContext: createAnalysisContextStore(), moduleRegistry: modules,
+    });
+    const rows = () => buildAnalyzeTreeProjection(workspace.get(), new Set([instance.instanceId])).sections[1]!.rows;
+    const link = () => rows().find((row) => row.id === instance.instanceId);
+    expect(link()?.badgeText).toBe("Linked · r1");
+    expect(rows().find((row) => row.view?.kind === "ifc")?.disabledReason).toMatch(/two wavevector axes/);
+    workspace.patchInstanceDraftParams("DSF", { window: "hamming" });
+    expect(link()).toMatchObject({ status: "stale", badgeText: "Stale · r1" });
+    workspace.beginInstanceCompute("DSF", { attemptId: "next" });
+    workspace.markInstanceComputed("DSF", { attemptId: "next", resultDatasetId: "second" });
+    expect(link()?.badgeText).toBe("Stale · r1");
   });
 
   it("lets a raw LLG study add a resonance view only after a temporal FFT is published", () => {
