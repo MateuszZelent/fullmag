@@ -47,7 +47,7 @@ Tego silnika nie uruchamiano na hoście użytkownika.
 | P1.1 | Inwentaryzacja ELF, SHA i bloków, eksperymenty na odrębnej kopii pod blokadą w przypiętym backendzie. | Porównanie wariantu linkera, wydzielonych symboli, narzędzi i diagnostyki we wszystkich rolach. |
 | P1.2–P1.3 | Profil `link-zlib-v1`, wersje narzędzi i zasady aliasów SONAME mają bramki kwalifikacji. | Brak zatwierdzonych dowodów dla produkcji. Domyślna publikacja pozostaje bazowa. |
 | P2.1 | Opcjonalny katalog obrazów, pojedynczy producent na klucz. Stary obraz zachowuje status `legacy-private`. | Równoległe zimne wejścia i odtworzenie po awarii rzeczywistego producenta. |
-| P2.2 | Przy wycofaniu nowy czytnik może zatrzymać zapieczętowany katalog producenta przez rename, gdy wszystkie pliki mają inne dowiązania. Limit 16 wpisów i 64 GiB logicznych w `maintenance-v1/references`. | Nie odzyskuje automatycznie pozbawionych manifestu historycznych wersji. Do potwierdzenia T06 i T12. |
+| P2.2 | Przy wycofaniu nowy czytnik może zatrzymać zapieczętowany katalog producenta przez rename, gdy wszystkie pliki mają inne dowiązania. Limit 16 wpisów i 64 GiB logicznych w `maintenance-v1/references`. | Utrata wszystkich dowodów producenta daje chybienie. Pełny powrót do poprzedniego czytnika w T12 pozostaje do sprawdzenia. |
 | P2.3 | Porównanie pochodzenia v2 w trybie obserwacji. `authorizes_reuse=false`. | Przy zmianie commita, profilu lub obrazu pozostaje rygorystyczna decyzja v1. |
 | P2.4 | Odczyt zapieczętowanych plików przez stały deskryptor i kontrola bibliotek FEM w Rust. | Potrzebne pomiary w trakcie pracy solvera i GC. |
 | P3.1–P3.2 | Ponowienia przy zajętej blokadzie, kod 75, weryfikacja metadanych i trwały spis plików odpinanych do stagingu. Wznowienie po przerwaniu po pierwszym unlink. | Nieprzypisany staging blokuje GC. Potrzebny pomiar pod pełnym obciążeniem. |
@@ -404,7 +404,7 @@ spisu nadal dotyczy samego odczytu. Zgody na konkretną operację udziela
 | Przygotowanie backendu DEV z możliwością kompilacji | 56 GiB |
 | Testy kodu i kwalifikacja magazynu | 32 GiB |
 | Testy przeglądarkowe lub pomiar prywatnej kopii pakietu | 16 GiB |
-| Odtworzenie frontendu | 12 GiB |
+| Odtworzenie frontendu lub kontrola kodu w uruchomionym frontendzie | 12 GiB |
 | Operacja metadanych | 1 GiB |
 
 Budżet chroni 32 GiB wolnego miejsca, z odrębną rezerwą odzyskiwania
@@ -483,7 +483,26 @@ wycofaniem sprawdzano dokładne ID, etykiety, mounty i konsumentów.
 | Drzewo Git | `f703e6372cab9f9b0446a592e03d7c589e3cacf0` |
 | Seria 50 cykli po poprawce GC | `8cfc21bcd46e4c7c` |
 
-W obu seriach przeszło po 190 testów kontraktowych bez pominięć.
+W tych dwóch seriach przeszło po 190 testów kontraktowych bez pominięć.
+Po kolejnych poprawkach przeprowadzono trzy kolejne próby. Każda zakończyła
+się kodem 0 bez pomijania testów. W tabeli podano commit lokalny odpowiadający
+kodowi sondy. Odpowiedniki na GitHubie mają te same drzewa Git.
+
+| Próba | Kod sondy | Testy | Zakres potwierdzenia |
+|---|---|---:|---|
+| `baff6d67090249c3` | `5393870f5fd77c2685e83e5f07fb7716ff2e0634` | 200 | T02–T16 z dodatkową odmową przy braku dowodu producenta |
+| `f68afce1763342d4` | `5393870f5fd77c2685e83e5f07fb7716ff2e0634` | 200 | 50 cykli po zmianie blokady GC. Identyczny bilans jak poniżej |
+| `84168b42a9804ab9` | `b4c5822b771d25c83333b7effd903dd9b80786fa` | 201 | T02–T16 z odczytem kontrolnym T13 i próbami 120 par |
+
+W ostatniej próbie T13 pierwszy prywatny wolumen był źródłem pięciu
+syntetycznych rekordów. Obejmowały blokady, ledger i potwierdzenia bieżącego
+oraz zakończonego uruchomienia. Osobny proces odtworzył je ze wspólnego
+wolumenu prób na drugim prywatnym wolumenie. Skrót spisu przypięty przed
+odczytem wyniósł `a4acfe713bfed285a171823da597f73f6378ce28213d161f1ef336ce3793f3b7`.
+Zmieniony skrót, brak rekordu i aktywna rezerwacja powodują odmowę.
+Zakres obejmuje wyłącznie próbki. Właściwe zamknięcie zachowuje control
+i ledger, a wynik odczytu ma `removal_authorized=false`.
+
 [Próby w kontenerze](../../scripts/podman_storage_probes.py) korzystają
 z modułów z podmontowanego checkoutu tylko do odczytu. W T12 ładowany jest
 dodatkowo kod z każdego obrazu. Testy nie kompilują aplikacji w pomocniczych
@@ -515,8 +534,10 @@ kontrolera. Wyniki zawierają również słabszy wariant uruchomiony w wątku.
 | `a88c33ea2d574174` | Wątek w tym samym procesie | 30 | 1,0957 | 1,0437–1,1327 | 44 / 334 | 21 |
 | `ad70af85771f40c1` | Osobny proces, nice 19 | 30 | 1,0152 | 0,9616–1,0543 | 46 / 276 | 28 |
 | `225b0fa3e08345d8` | Osobny proces, nice 19 | 120 | 1,0068 | 0,9676–1,0365 | 239 / 978 | 109 |
+| `baff6d67090249c3` | Osobny proces, nice 19 | 120 | 1,0003 | 0,9857–1,0125 | 335 / 683 | 120 |
+| `84168b42a9804ab9` | Osobny proces, nice 19 | 120 | 1,0027 | 0,9939–1,0139 | 347 / 652 | 120 |
 
-W rozszerzonej próbie mediany czasów wyniosły 2,489 ms i 2,437 ms.
+W ostatniej próbie mediany czasów wyniosły 1,803 ms i 1,827 ms.
 Wskaźnik liczono z ilorazu median w każdej parze. Przedział pochodzi
 z 20 000 losowań par ze zwracaniem. Wariant z osobnym procesem używa
 priorytetu workera DEV. Wynik nie wyznacza p95 API, czasu HMR ani szybkości Solve.
@@ -545,6 +566,22 @@ jednego silnika dla obu etapów budowania i montowania po odtworzeniu grupy.
 Pomiar magazynów współdzielonych nie pozwala wnioskować o zawartości całego
 wolumenu kontrolnego z widoku pojedynczej przestrzeni nazw.
 
+Przegląd do `f8fda6997095db3b5d052c283bae1a1b62f98cda` wykrył podwójny
+flock dla kontroli frontendu, lukę w bezpośrednim prepare oraz pominięte
+przypadki rezerwacji i GC. Obecnie odczyty generacji są współdzielone,
+a zamknięcie wymaga wyłączności. Kontrola frontendu rezerwuje 12 GiB
+przed pierwszym exec. Nieznany wynik zachowuje przydział i blokadę.
+Kolejna operacja może rozliczyć zweryfikowany wynik po awarii między
+zwolnieniem blokady a zapisem w dzienniku przydziałów.
+
+Przy wznowieniu GC porównuje także nieopublikowany plik `.pending` z oryginalnym
+katalogiem i spisem. Uszkodzenie lub podmiana pozostawia dane. Podczas
+zwykłego GC ponowne odczytanie całego pliku pod blokadą wyłączną jest wymagane
+po zmianie ctime. Przy odtwarzaniu przerwanego wycofania weryfikacja SHA
+pozostaje obowiązkowa. Na hoście wykonano 182 polecenia kontraktowe z atrapami,
+łącznie 3930 testów w tym 6 pominiętych. Osobny test instalatora Make wykonał
+się wewnątrz Podmana. Dodatkowy test odczytu archiwum przeszedł później.
+
 ### Macierz T01–T16
 
 Status dotyczy pełnego kryterium z [rozdziału 10](fullmag-masterplan-storage-p0-p4.md#testy).
@@ -556,18 +593,18 @@ Ostatnie zmiany i wyniki runtime oczekują na ponowną recenzję.
 | Próba | Stan pełnej próby na Podmanie | Dowód i ograniczenie |
 |---|---|---|
 | T01 | PASS | [Próba C](#t01-na-podmanie-po-naprawie-inicjalizacji) przed wdrożeniem rezerwacji. Jedna publikacja, 10 trafień, bez zmiany ID i wzrostu bloków. |
-| T02 | NOT VERIFIED | Trzy grupy na portach 43133, 37709 i 42901. Jeden producent testowego pakietu, dwa odtworzenia przez dowiązania, trzy cele prywatne. Brak trzech pełnych startów usług DEV. |
-| T03 | NOT VERIFIED | Trzy niezależne publikacje nałożyły się przez 446,2 ms. Mierzono operacje magazynu bez kompilatorów. |
+| T02 | NOT VERIFIED | Trzy grupy na portach 45419, 42681 i 37111. Jeden producent testowego pakietu, dwa odtworzenia przez dowiązania, trzy cele prywatne. Brak trzech pełnych startów usług DEV. |
+| T03 | NOT VERIFIED | Trzy niezależne publikacje nałożyły się przez 457,7 ms. Mierzono operacje magazynu bez kompilatorów. |
 | T04 | NOT VERIFIED | 12 testów tożsamości wejść w kontenerze. Brakuje całej serii edycji z weryfikacją wersji działającej aplikacji. |
 | T05 | PASS | Na testowych generacjach A–E po przerwaniu procesu pozostały D i rollback C. A i B wycofano. |
-| T06 | PASS | Inna grupa odtworzyła pakiet z referencji po wycofaniu wpisu. Identyczny inode 1983605 jak w rollbacku. |
+| T06 | PASS | Inna grupa odtworzyła pakiet z referencji po wycofaniu wpisu. Po ukryciu drugiego indeksu nastąpiło chybienie bez dowodu producenta. Po jego przywróceniu identyczny inode 1793271 i niezmienione SHA rollbacku. |
 | T07 | NOT VERIFIED | Dwa żywe i jeden zatrzymany kontener w spisie. Podmiana endpointu i pozostałe role na atrapach. |
-| T08 | NOT VERIFIED | 56 testów, w tym odtworzenie po rename oraz pierwszym unlink. Część awarii odtworzona na plikach. Brak przerwań na każdej granicy rzeczywistego zamknięcia. |
-| T09 | NOT VERIFIED | 39 testów, FIFO, zanik klienta, zmiana rewizji, brak wolnego miejsca i inode. Rzeczywiste przydziały na obu magazynach. Brak kontroli procesów spoza protokołu. |
+| T08 | NOT VERIFIED | 59 testów, w tym odtworzenie po rename oraz pierwszym unlink. Część awarii odtworzona na plikach. Brak przerwań na każdej granicy rzeczywistego zamknięcia. |
+| T09 | NOT VERIFIED | 42 testy, FIFO, zanik klienta, zmiana rewizji, brak wolnego miejsca i inode. Rzeczywiste przydziały na obu magazynach. Brak kontroli procesów spoza protokołu. |
 | T10 | NOT VERIFIED | GC wycofał dwa wpisy podczas QA. ID i czas startu sąsiada były identyczne przed i po. Brakuje pełnej równoległej sesji Solve. |
 | T11 | NOT VERIFIED | Operacja na katalogu utraconego worktree zwróciła `namespace-present`, obca historia `unresolved-history`. Trzy testy odmowy pustego sukcesu. Nie modyfikowano historii hosta. |
 | T12 | NOT VERIFIED | Oba obrazy odtworzyły te same bajty przez własne czytniki. Nie wykonano migracji wstecz istniejącego użytkownika. |
-| T13 | NOT VERIFIED | Oddzielny odczyt syntetycznego Zarr i skalarów projektu, zgodne SHA przez 50 cykli. Brakuje wznowienia rzeczywistej sesji i metryk siatki FEM. |
+| T13 | NOT VERIFIED | Odczyt syntetycznego Zarr i skalarów projektu w dwóch grupach, zgodne SHA przez 50 cykli. Odtworzono pięć rekordów technicznych. Brakuje wznowienia rzeczywistej sesji i metryk siatki FEM. |
 | T14 | NOT VERIFIED | Bilans pakietów potwierdzony po każdym z 50 cykli. Brakuje pełnych środowisk z obrazami, kompilacjami i budżetem archiwów. |
 | T15 | NOT VERIFIED | Pomiar 120 par dla weryfikacji plików. Brak pełnego zestawu czterech solverów, API i HMR. |
 | T16 | PASS | Dwukrotne dodanie i wycofanie wyłącznie własnego testowego tagu przy trzech użytkownikach obrazu. Zachowane oryginalne tagi, ID i odpowiedzi usług. |
@@ -695,3 +732,11 @@ Status całego etapu wynika z powyższej macierzy.
 | `5b087a6406c4c7052fe2168475b5b0e878c4807c` | [`4b0cee4b7232`](https://github.com/MateuszZelent/fullmag/commit/4b0cee4b72324cc20dcba58d6fb66adcb0ad3354) | Wycena bloków QA i ochrona historii. 116 testów. |
 | `2f3fd06b59a36a412af4c21d74f8a9706a3a33c5` | [`65f59fa59a99`](https://github.com/MateuszZelent/fullmag/commit/65f59fa59a990b13c38ebe9277c322369aba9951) | Osobny proces o priorytecie workera. Pomiar 30 par. |
 | `ce2913908b7399b3634a53be5c68d17f8c80e448` | [`7780f52634fc`](https://github.com/MateuszZelent/fullmag/commit/7780f52634fcddce45233408dbf203a3ed2c2bfe) | Rozszerzony pomiar 120 par. 190 testów w Podmanie. |
+| `f8fda6997095db3b5d052c283bae1a1b62f98cda` | [`5e77c14264a3`](https://github.com/MateuszZelent/fullmag/commit/5e77c14264a315a1b10ea3552924ec6a1c357d87) | Raport przydziałów, prób i początku obserwacji. Kontrola odsyłaczy i tabel. |
+| `896437bd2aecaaa9707ec765337cdbcbb7c3e4ea` | [`811c88e14e5a`](https://github.com/MateuszZelent/fullmag/commit/811c88e14e5a67c30ff65f372c6723b5ca2bcdde) | Włączenie czterech równoległych commitów PR. Przeszły 264 testy. |
+| `4083dcf8e4cd32f4c45aee0d4455af8380032023` | [`bb66b05ebdea`](https://github.com/MateuszZelent/fullmag/commit/bb66b05ebdeaf61c652c6a5507ef670f76fa3744) | Wspólny odczyt blokady przez frontend i backend. Test z rzeczywistym flock. |
+| `39fcd7cbaff5ecdf3ae68213939c4a78952cd7a9` | [`324370ec8644`](https://github.com/MateuszZelent/fullmag/commit/324370ec8644060aeb6dae9daaa919f5d6c4c71d) | Rezerwacje frontendu i odzyskanie po zapisie wyniku. 97 testów. |
+| `957b32a4f27c5f53ddd17e10e2c9ee8d5be5239d` | [`1d1c9406c00f`](https://github.com/MateuszZelent/fullmag/commit/1d1c9406c00fd41c293cdaf096f42beff0f4260a) | Weryfikacja potwierdzeń przy wznawianiu. 62 testy z przypadkiem starej rewizji. |
+| `6ea2b4ab7857d4b1cea4078cdec77e8ff3327a54` | [`3e344b77b7ae`](https://github.com/MateuszZelent/fullmag/commit/3e344b77b7ae9af1b32a9c1365e109e12f657353) | Wznowienie przed publikacją dziennika GC, dowód producenta i kontrola ctime. 74 testy. |
+| `5393870f5fd77c2685e83e5f07fb7716ff2e0634` | [`25d45fc25ccf`](https://github.com/MateuszZelent/fullmag/commit/25d45fc25ccfe5b55f46f61c2aa422a2cacbaeb4) | Odmowa bez dowodu producenta i potwierdzony rollback. 200 testów oraz 50 cykli. |
+| `b4c5822b771d25c83333b7effd903dd9b80786fa` | [`6fcd096a2142`](https://github.com/MateuszZelent/fullmag/commit/6fcd096a21420da33ff9ad465cef36e4be9d6d8c) | Odczyt pięciu rekordów i danych FEM między grupami. 201 testów w Podmanie. |
