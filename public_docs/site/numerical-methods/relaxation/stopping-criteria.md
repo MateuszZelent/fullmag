@@ -4,7 +4,7 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-11-26
+last_updated: 2026-12-22
 reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 source_of_truth: /physics/foundations/effective-field, /physics/foundations/micromagnetic-energy
 ---
@@ -15,9 +15,10 @@ source_of_truth: /physics/foundations/effective-field, /physics/foundations/micr
 (numerical-methods-relaxation-stopping-problem-statement)=
 ## Scope and purpose
 
-All relaxation algorithms use the same accepted-state completion test. Torque convergence is
-required; energy plateau confirmation is optional. Step and time limits are budgets, not evidence
-of equilibrium. This page also explains output cadence and the diagnostic handoff of a non-converged
+All relaxation algorithms use the same accepted-state completion test. It has two independent
+criteria, torque and energy plateau, and either enabled criterion is enough. The torque criterion is
+on by default; the energy criterion is off until you set it. Step and time limits are budgets, not
+evidence of equilibrium. This page also explains output cadence and the diagnostic handoff of a non-converged
 state to an eigenmode stage.
 
 (numerical-methods-relaxation-stopping-governing-equations)=
@@ -48,22 +49,31 @@ implementation window $W_E = 50$ accepted samples:
 
 This range is the difference between the largest and smallest energies in the recent accepted-state window. The optional threshold checks for a plateau.
 
-The combined torque predicate (and, when configured, the 50-sample energy-window predicate) is
-observed on fresh accepted states. `torque_confirmed` becomes true only after at least three
-consecutive accepted samples satisfy the combined predicate; a failed sample resets the consecutive
-counter to zero. Confirmation is independent of output cadence so sparse saving never alters
-authoritative completion.
+The torque criterion is observed on fresh accepted states. It is confirmed only after three
+consecutive samples satisfy $\tau_{\max}\leq\varepsilon_\tau$; a failed sample resets the
+consecutive counter to zero. The energy criterion needs no such repetition because its window
+already spans 50 accepted states. Both are independent of output cadence, so sparse saving never
+alters authoritative completion.
 
-The completion rule requires torque convergence and, when configured, an energy plateau.
+The completion rule is a disjunction of the enabled criteria. A criterion that is not set counts as
+false.
 
 ```{math}
 :label: eq-relax-stop-completion
 \mathrm{converged}
-=\left(\tau_{\max}\leq\varepsilon_\tau\right)
-\land\left(\varepsilon_E\ \mathrm{unset}\ \lor\Delta E_{W_E}\leq\varepsilon_E\right).
+=\left(\tau_{\max}\leq\varepsilon_\tau\right)_{3\ \mathrm{consecutive\ samples}}
+\lor\left(\Delta E_{W_E}\leq\varepsilon_E\right).
 ```
 
-The formula gives the combined predicate. The implementation also requires the consecutive-sample confirmation described above before reporting convergence.
+| Enabled criteria and observed result | Reason | Converged |
+|---|---|---|
+| Torque confirmed, with or without an energy plateau | `torque` | true |
+| Energy plateau only, torque above its threshold or not set | `energy` | true |
+| Neither enabled criterion satisfied | budget, stagnation, or error reason | false |
+
+`torque` has reporting priority when both criteria hold. An energy plateau shows that the energy no
+longer falls measurably; it does not bound the remaining torque. If you need a torque bound, leave
+`energy_tolerance_j` unset, or check that the reported reason is `torque`.
 
 `max_steps` and `max_relaxation_time_s` are ceilings: exhausting either before the residual rule
 holds records a budget-exhausted non-converged stage, never converged by budget alone.
@@ -190,7 +200,7 @@ study.stages.add_relax(
 ## Control Room workflow
 
 Use the stage editor to configure torque, optional energy, and work-budget fields, then inspect the
-resolved completion reason (`torque`, `max_steps`, `max_physical_time`, `gradient`, `backend_error`,
+resolved completion reason (`torque`, `energy`, `max_steps`, `max_physical_time`, `gradient`, `backend_error`,
 `user_cancelled`) and provenance metrics.
 
 (numerical-methods-relaxation-stopping-round-trip-and-failure-semantics)=
@@ -202,15 +212,21 @@ resolved completion reason (`torque`, `max_steps`, `max_physical_time`, `gradien
   conflicting stop aliases, empty `RelaxStop`, legacy `tol`, or unsupported combinations such as
   relaxation-time limits attached to direct minimizers fail validation without weakening completion
   rules.
-- **Authoritative completion reasons**: `torque` (at-least-three-sample confirmation plus optional
-  energy plateau), `max_steps`, `max_physical_time`, `gradient` (stagnation), `backend_error`,
-  `user_cancelled`, or unset while incomplete. Energy alone never produces convergence.
+- **Authoritative completion reasons**: `torque` (three-sample confirmation), `energy` (50-sample
+  plateau), `max_steps`, `max_physical_time`, `gradient` (stagnation), `backend_error`,
+  `user_cancelled`, or unset while incomplete. Only `torque` and `energy` mean convergence.
+- **No further step possible**: A start that already satisfies the torque threshold, such as a
+  saturated film along its field, can leave the line search without a representable lower energy.
+  FDM and native FEM direct minimizers, on CPU and GPU, then confirm the torque on the unchanged
+  state and report `torque` after zero accepted steps, whether or not an energy tolerance is set. A
+  state above the torque threshold is never promoted this way: it ends as `gradient` with
+  `converged=false`, or with a line-search error.
 
 (numerical-methods-relaxation-stopping-validation)=
 ## Validation
 
-Unit and runner tests verify `tolT` $\to$ $\mathrm{A\,m^{-1}}$ conversion, torque/energy
-conjunction, rejection of budget-only completion, 3-sample confirmation, non-finite failure
+Unit and runner tests verify `tolT` $\to$ $\mathrm{A\,m^{-1}}$ conversion, independent torque and
+energy criteria, rejection of budget-only completion, 3-sample confirmation, non-finite failure
 rejection, `equilibrium_acceptance="force"` handoff certificates, and round-trip preservation.
 
 (numerical-methods-relaxation-stopping-limitations)=
@@ -218,6 +234,10 @@ rejection, `equilibrium_acceptance="force"` handoff certificates, and round-trip
 
 The stop contract certifies local stationarity within the discrete tolerance budget; it does not
 prove global energy optimality, uniqueness of equilibrium, or cross-mesh trajectory identity.
+
+A direct minimizer that has only an energy tolerance cannot converge from a start with zero
+gradient: without accepted steps there is no 50-sample energy plateau. Set `torque_tolerance_apm` as
+well for starts that may already be in equilibrium.
 
 (numerical-methods-relaxation-stopping-scientific-bibliography)=
 ## Scientific bibliography
@@ -233,8 +253,8 @@ prove global energy optimality, uniqueness of equilibrium, or cross-mesh traject
 |---|---|---|---|---|---|
 | Stop object validation and IR | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L831) | [`class RelaxStop`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L831) | canonical criterion validation and serialization | public API | Python contract tests |
 | Flat stage stop normalization | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L3321) | [`_resolve_flat_relax_stop`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L3321) | `tolT`/`tolA` conversion and alias conflict handling | public API | stage tests |
-| Accepted-state completion | [`crates/fullmag-runner/src/relaxation/convergence.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L63) | [`relaxation_converged`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L63) | torque/energy conjunction and budget semantics | FDM/FEM orchestration | Rust tests |
+| Accepted-state completion | [`crates/fullmag-runner/src/relaxation/convergence.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L63) | [`relaxation_converged`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L63) | independent torque and energy criteria | FDM/FEM orchestration | Rust tests |
 | Pure-damping mode selection | [`crates/fullmag-runner/src/relaxation/convergence.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L193) | [`llg_overdamped_uses_pure_damping`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L193) | distinguishes overdamped LLG from full dynamics | FDM/FEM orchestration | runner tests |
 | Energy plateau window | [`crates/fullmag-runner/src/relaxation/convergence.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L18) | [`RelaxationEnergyPlateauWindow`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L18) | fixed 50-sample accepted-energy range | shared orchestration | runner tests |
-| Torque confirmation | [`crates/fullmag-runner/src/relaxation/convergence.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L93) | [`RelaxationTorqueConfirmation`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L93) | at least three consecutive accepted samples satisfying the combined predicate | shared orchestration | runner tests |
-| Final reason mapping | [`crates/fullmag-runner/src/relaxation/convergence.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L235) | [`resolve_stage_completion`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L235) | maps torque, budgets, stagnation, and backend status | shared orchestration | runner tests |
+| Torque confirmation | [`crates/fullmag-runner/src/relaxation/convergence.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L93) | [`RelaxationTorqueConfirmation`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L93) | three consecutive samples below the torque threshold, or a satisfied energy plateau | shared orchestration | runner tests |
+| Final reason mapping | [`crates/fullmag-runner/src/relaxation/convergence.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L235) | [`resolve_stage_completion`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/relaxation/convergence.rs#L235) | maps torque, energy, stagnation, budgets, and backend status | shared orchestration | runner tests |

@@ -4,7 +4,7 @@
 
 **Architektura i narzędzia.** Wspólny Python → ProblemIR → plan Rust. FDM CPU działa w silniku Rust, FDM CUDA w natywnym backendzie, FEM CPU i CUDA w C++/MFEM. Zachować rozróżnienie żądanego i wykonanego urządzenia. Obowiązują [0960 LLG](../../physics/0960-canonical-llg-time-domain-solver-and-qualification-contract.md), [0960 SOT](../../physics/0960-spin-torque-sign-units-and-prescribed-sot.md), [0406](../../physics/0406-thermal-noise.md) i [0480](../../physics/0480-fdm-higher-order-and-adaptive-time-integrators.md). Testy Rust i C++ podłączyć przez `Makefile` i `scripts/run_llg_dev_contract.py`. Uruchomić profil `llg-cpu-cuda` w grupie Docker wybranego worktree z GPU wymaganym i celem `89-real`. Weryfikować status wyjścia, tożsamość źródeł i konkretne wyniki.
 
-**Stan wykonania.** Wyniki dla czterech realizacji, pomiary, kryteria akceptacji i ograniczenia zawiera [raport drugiego etapu](../../validation/llg-fem-fdm-kwalifikacja-2026-12-29.md). 30 grudnia ponowiono pomiary i [potwierdzono aktywację wszystkich dziesięciu wpisów RK45](../../validation/llg-fem-fdm-kwalifikacja-2026-12-29.md#aktywacja-rk45-30-grudnia-2026) na poziomie `algebra_validated` dla sprawdzonej wersji i konfiguracji. Identyczność bitową wielowątkowego FEM i przyspieszenie O1 oceniono doświadczalnie. Oba efekty nie były powtarzalne we wszystkich próbach.
+**Stan wykonania.** Wyniki dla czterech realizacji, pomiary, kryteria akceptacji i ograniczenia zawiera [raport drugiego etapu](../../validation/llg-fem-fdm-kwalifikacja-2026-12-29.md). Poziom `algebra_validated` osiągnięto dla dziesięciu wariantów RK45 w wersji pomiarowej. Późniejsza poprawka testu zmieniła identyfikator wejść i unieważniła te wpisy dla aktualnego kodu. Identyczność bitową wielowątkowego FEM i przyspieszenie O1 oceniono doświadczalnie. Oba efekty nie były powtarzalne we wszystkich próbach.
 
 ## P1. Czas fizyczny i stan zaakceptowanego kroku
 
@@ -28,6 +28,7 @@
 
 - [x] Zachować wyniki z WSL i tabelę czterech realizacji. W raporcie Markdown wyszczególnić przypadki wykonane, nieobsługiwane, niezweryfikowane i rozbieżne. Sprawdzić noty, mapy, linki, regresje i walidatory.
 - [x] Przejrzeć osobno ryzyka brzegowe czasu, utraty historii, mylenia ponowień z nowymi losowaniami, cichego użycia CPU i awansu wpisu bez danych.
-- [x] Po poprawce testu wyboru silnika FEM ponowić pomiar dla bieżącego identyfikatora wejść. Wygenerować pakiet i rejestr oraz sprawdzić w kolejnej kompilacji `LLG_RK45_BUILD_BINDING matched=10 total=10`.
+
+- [ ] Po poprawce testu wyboru silnika FEM ponowić pomiar dla bieżącego identyfikatora wejść. Wygenerować pakiet i rejestr oraz sprawdzić w kolejnej kompilacji `LLG_RK45_BUILD_BINDING matched=10 total=10`.
 
 Po testach i review przeprowadzić integrację z master, zachowując cudze zmiany. W dzienniku operacyjnym zapisać stan PR, potwierdzenie retencji i zamknięcia wyłącznie grupy tego zadania.
