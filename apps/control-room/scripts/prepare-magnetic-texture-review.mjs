@@ -127,8 +127,13 @@ function validProof(p) {
 // Only fixed phase names and local script line numbers are safe in retained logs.
 let phase = "config";
 let blockedAt = null;
-function localFrame(error) {
-  return String(error?.stack ?? "").match(/prepare-magnetic-texture-review\.mjs:(\d+):\d+/)?.[1] ?? "unknown";
+export function localFrame(error) {
+  for (const line of String(error?.stack ?? "").split("\n")) {
+    if (!/^\s*at /.test(line) || /^\s*at (?:fail|requireValue) \(/.test(line)) continue;
+    const match = line.match(/prepare-magnetic-texture-review\.mjs:(\d+):\d+/);
+    if (match) return match[1];
+  }
+  return "unknown";
 }
 
 async function main() {
@@ -194,6 +199,8 @@ async function main() {
     let jobIssued = false, jobId = null, resultId = null, proof = null;
     const created = new Set();
     let guardError = null;
+    let reportBlock;
+    const blocked = new Promise(resolve => { reportBlock = resolve; });
     await context.route("**/*", async route => {
       const request = route.request(), url = new URL(request.url()), method = request.method();
       if (url.origin !== options.origin) return route.abort("blockedbyclient");
@@ -227,6 +234,7 @@ async function main() {
           // Forward exactly once and bind the result to this newly accepted job.
           const headers = {...await request.allHeaders(), "x-fullmag-session-scope":options.scope};
           const response = await route.fetch({headers, maxRetries:0, maxRedirects:0, timeout:30000});
+          if (!response.ok()) phase = "track-http-" + response.status();
           requireValue(response.ok(), "Track submission returned " + response.status());
           const job = await response.json();
           requireValue(job.operation === "track" && ID.test(job.job_id ?? "") && job.cache_hit === false,
@@ -273,6 +281,7 @@ async function main() {
       } catch (error) {
         blockedAt ??= localFrame(error);
         guardError = String(error.message ?? error);
+        reportBlock();
         return route.abort("blockedbyclient");
       }
     });
@@ -316,10 +325,11 @@ async function main() {
     await page.getByLabel("Object ID",{exact:true}).fill(options.objectId);
     phase = "load-tracks";
     await page.getByRole("button",{name:"Load tracks",exact:true}).click();
-    await page.waitForFunction(() => {
+    await Promise.race([blocked, page.waitForFunction(() => {
       const el = document.querySelector('[data-testid="magtex-measurement-summary"]');
       return Number(el?.dataset.trackCount ?? 0) > 0 && Boolean(el?.dataset.resultId);
-    }, null, {timeout});
+    }, null, {timeout})]);
+    checkGuard();
     phase = "save-recipe";
     await waitForSchemas([SCHEMAS[0]]);
     phase = "choose-track";

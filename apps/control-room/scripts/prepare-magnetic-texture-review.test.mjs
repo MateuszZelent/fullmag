@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {parseOptions, checkOwner, checkJob, checkDefinition, proofFromManifest} from "./prepare-magnetic-texture-review.mjs";
+import {localFrame, parseOptions, checkOwner, checkJob, checkDefinition, proofFromManifest} from "./prepare-magnetic-texture-review.mjs";
 
 const argv = ["--origin","http://127.0.0.1:3197","--session-id","slot-1",
   "--scope","session=slot-1&epoch=slot-1%401&request_scope_epoch=instance%3A1",
@@ -16,6 +16,15 @@ const schemas = ["analysis.magnetic-textures.analysis-recipe.v1",
   "analysis.magnetic-textures.track-corrections.v1","analysis.magnetic-textures.workspace-settings.v1"];
 const proof = {kind:"active_session",sha256:"a".repeat(64),scopeSha256:"b".repeat(64),
   discretization:"fdm",execution:"c".repeat(64)};
+
+test("guard diagnostics identify the failed check without leaking request content", () => {
+  const err = {stack:`Error: private payload
+    at fail (file:///opt/prepare-magnetic-texture-review.mjs:20:35)
+    at requireValue (file:///opt/prepare-magnetic-texture-review.mjs:21:62)
+    at checkJob (file:///opt/prepare-magnetic-texture-review.mjs:66:3)`};
+  assert.equal(localFrame(err),"66");
+  assert.equal(localFrame({stack:"Error: private payload"}),"unknown");
+});
 
 test("requires explicit distinct slot and canonical scope", () => {
   assert.equal(options.sessionId,"slot-1");
