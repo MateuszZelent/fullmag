@@ -69,6 +69,12 @@ class ChangedPathTests(unittest.TestCase):
 
 
 class GatePlanTests(unittest.TestCase):
+    def test_shared_cache_changes_run_testlab_contracts(self):
+        for path in ("scripts/docker_shared_build_storage.py", "scripts/docker_engine_inventory.py",
+                     "docker/all-in-one/backend_shared_store.py", "scripts/docker_cache_retirement.py"):
+            with self.subTest(path=path):
+                self.assertTrue(ci_required.select_gates([path], ci_required.load_rules())["testlab"])
+
     def test_testlab_changes_select_portal_and_solver_contracts(self):
         rules = ci_required.load_rules()
         for path in ("testlab/portal/api/src/server.ts", "testlab/deploy/Dockerfile.solver"):

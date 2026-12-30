@@ -9,6 +9,27 @@ python -B scripts/test_docker_volume_preowner_probe_stop.py -v
 python -B scripts/test_backend_native_contracts.py -v
 python -B scripts/test_docker_native_contract_integration.py -v
 python -B -m unittest scripts.test_analyze_accepted_cuda_trace -v
+PYTHONPATH=scripts python -B -m unittest -v test_docker_engine_inventory
+PYTHONPATH=scripts python -B -m unittest -v test_docker_storage_inventory
+PYTHONPATH=scripts python -B -m unittest -v test_docker_group_close
+PYTHONPATH=scripts python -B -m unittest -v test_backend_package_metrics
+PYTHONPATH=scripts python -B -m unittest -v test_backend_package_profile
+PYTHONPATH=scripts python -B -m unittest -v test_backend_package_trial
+PYTHONPATH=scripts python -B -m unittest -v test_backend_package_aliases
+PYTHONPATH=scripts python -B -m unittest -v test_backend_dev_inputs
+PYTHONPATH=scripts python -B -m unittest -v test_docker_storage_writers
+PYTHONPATH=scripts python -B -m unittest -v test_docker_toolchain_catalog
+PYTHONPATH=scripts python -B -m unittest -v test_docker_volume_verification_interrupted
+PYTHONPATH=scripts python -B -m unittest -v test_docker_nf_common_volume
+# The full GSG study uses operator-owned mesh inputs outside the git checkout.
+PYTHONPATH=scripts python -B -m unittest -v \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_lost_client_retains_pending_and_never_retries \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_absent_reap_proof_after_client_exit_retains_pending \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_missing_guest_completion_preserves_bootstrap_error_and_pending_lease
+PYTHONPATH=scripts python -B -m unittest -v test_rkky_summary
+PYTHONPATH=scripts python -B -m unittest -v test_verify_mtj_qualification
+PYTHONPATH=scripts python -B -m unittest -v test_mtj_authoring_parameter_parity
+PYTHONPATH=scripts python -B -m unittest -v test_docker_volume_cache_maintenance test_docker_worktree_images test_docker_disk_budget
 python -B scripts/test_docker_shared_build_storage.py -v
 python -B scripts/test_backend_shared_store.py -v
 python -B scripts/test_backend_shared_integration.py -v
