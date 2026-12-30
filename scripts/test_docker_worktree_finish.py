@@ -349,6 +349,17 @@ class WorktreeFinishTests(unittest.TestCase):
             "removed_containers": [], "stopped_containers": [],
         })
 
+    def test_no_docker_state_recognizes_non_compose_helper_labels(self):
+        identity = {"checkout_kind": "worktree", "project_name": "fullmag-worktree-new",
+                    "worktree_id": "new", "source_root": "/worktrees/new"}
+        for label in ("org.fullmag.compose.project=fullmag-worktree-new", "org.fullmag.source.worktree-id=new"):
+            def probe(*args):
+                found = args[:2] == ("ps", "-a") and "label=" + label in args
+                return SimpleNamespace(stdout=b"retained-helper\n" if found else b"")
+
+            with self.subTest(label=label), patch.object(finish, "docker_capture", side_effect=probe):
+                self.assertFalse(finish._has_no_docker_state(identity, {}, strict=True))
+
     def test_no_docker_state_requires_independent_namespace_proof_before_prepare(self):
         identity = {"checkout_kind": "worktree", "project_name": "fullmag-worktree-new",
                     "worktree_id": "new", "source_root": "/worktrees/new"}

@@ -281,11 +281,16 @@ def _has_no_docker_state(identity, layout, *, strict=False):
         from docker_backend_volume_cache import LABEL_WORKTREE
         from docker_frontend_cache import VOLUME_PROJECT_LABEL
         control_vol = control_volume_name(project)
-        if _stdout_text(docker_capture(
-            'ps', '-a', '--format', '{{.ID}}',
-            '--filter', f'label=com.docker.compose.project={project}',
-        )).strip():
-            return False
+        # Match the same service and helper identities as retirement, even
+        # when only the Fullmag label survived or a helper has already exited.
+        labels = [f'com.docker.compose.project={project}', f'org.fullmag.compose.project={project}']
+        if isinstance(worktree_id, str) and worktree_id:
+            labels.append(f'org.fullmag.source.worktree-id={worktree_id}')
+        for label in labels:
+            if _stdout_text(docker_capture(
+                'ps', '-a', '--format', '{{.ID}}', '--filter', 'label=' + label,
+            )).strip():
+                return False
         for label_filter in (
             f'label=com.docker.compose.project={project}',
             f'label=org.fullmag.compose.project={project}',
