@@ -201,6 +201,8 @@ def _candidate_file_records(
         _fail(b, "candidate retirement contains an unowned directory")
     records: list[dict[str, Any]] = []
     for relative in sorted(files):
+        if relative.startswith("lib/") and not b._known_failed_candidate_path(relative):
+            _fail(b, f"candidate retirement has an unknown library: {relative}")
         path = candidate.joinpath(*PurePosixPath(relative).parts)
         metadata = path.lstat()
         if (

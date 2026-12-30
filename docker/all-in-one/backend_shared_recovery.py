@@ -209,10 +209,12 @@ def recover_ready(b, output, control_root, build_root):
         records = receipt["artifacts"]
         if marker["artifact_inventory_sha256"] != b._sha256_bytes(b._canonical(records)):
             b._fail("ready shared candidate marker inventory differs")
-        b._assert_direct_candidate_inventory(candidate, records, include_receipt=True)
         alias = store.private_alias(output, candidate, b.os.environ.get("FULLMAG_SHARED_BACKEND_GROUP", ""))
         try:
             with store.claim(inputs) as entry:
+                import backend_package_aliases
+                backend_package_aliases.transact(b, output, build_root, candidate, receipt, recover=True)
+                b._assert_direct_candidate_inventory(candidate, records, include_receipt=True)
                 cached = entry.read()
                 if cached is None:
                     # GC may have evicted this key since the interrupted start.

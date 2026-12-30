@@ -43,6 +43,7 @@ except ImportError:  # pragma: no cover - direct backend images are Linux
     fcntl = None  # type: ignore[assignment]
 
 import backend_candidate_retirement as candidate_retirement
+import backend_package_aliases as package_aliases
 import backend_package_profile as package_policy
 from backend_source import (
     BackendSourceError,
@@ -1674,20 +1675,10 @@ PACKAGE_LIBRARY_PREFIXES = ("libfullmag_fdm.so", "libfullmag_fem.so", "libfullma
 
 
 def _resolve_package_library_alias(source_lib: Path, child: Path) -> Path:
-    if child.parent != source_lib or not any(
-        child.name.startswith(prefix) for prefix in PACKAGE_LIBRARY_PREFIXES
-    ):
-        _fail(f"package contains an unsupported symlink: {child}")
     try:
-        target = child.resolve(strict=True)
-    except (OSError, RuntimeError) as error:
-        _fail(f"package library symlink cannot be resolved: {child}: {error}")
-    if target == source_lib or source_lib not in target.parents:
-        _fail(f"package library symlink escapes its lib directory: {child}")
-    metadata = target.lstat()
-    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
-        _fail(f"package library symlink target is not a regular file: {child}")
-    return target
+        return package_aliases.resolve_sibling(sys.modules[__name__], source_lib, child)
+    except OSError as error:
+        _fail(f"cannot resolve private SONAME alias {child}: {error}")
 
 
 def _copy_package_tree(source: Path, destination: Path) -> None:
@@ -4042,10 +4033,16 @@ def _flatten_package_library_aliases(root: Path) -> None:
     metadata = library_root.lstat()
     if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
         _fail("direct backend package library directory is unsafe")
+    # Resolve the original chain first so flattening cannot hide a bad edge.
+    aliases = []
     for child in sorted(library_root.iterdir(), key=lambda path: path.name):
-        if not child.is_symlink():
-            continue
-        source = _resolve_package_library_alias(library_root, child)
+        if child.name not in package_aliases.LIBRARIES:
+            _fail(f"unknown direct native library name: {child.name}")
+        if child.is_symlink():
+            aliases.append((child, _resolve_package_library_alias(library_root, child)))
+        elif not child.is_file() or child.lstat().st_nlink != 1:
+            _fail("direct native Make output is not one private regular file")
+    for child, source in aliases:
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=f".{child.name}.flatten-", dir=library_root
         )
@@ -4157,12 +4154,7 @@ def _known_failed_candidate_path(relative: str) -> bool:
         }
     if not relative.startswith("lib/") or "/" in relative[4:]:
         return False
-    return bool(
-        re.fullmatch(
-            r"libfullmag_(?:fdm|fem|postprocess)\.so(?:\.[A-Za-z0-9._-]+)?",
-            relative[4:],
-        )
-    )
+    return relative[4:] in package_aliases.LIBRARIES
 
 
 def _shared_restore_inventory_is_known(candidate: Path, intent: Mapping[str, Any]) -> bool:
@@ -6012,12 +6004,12 @@ def _shared_package_identity(manifest: Path, toolchain: Mapping[str, Any], archi
     helpers = {}
     names = ("backend_dev.py", "backend_source.py", "backend_shared_store.py",
              "backend_shared_recovery.py", "backend_group_cache_cleanup.py",
-             "backend_package_profile.py", "backend_package_metrics.py")
+             "backend_package_profile.py", "backend_package_metrics.py", "backend_package_aliases.py")
     if required_native_contracts:
         names += ("backend_native_contracts.py",)
     for name in names:
         helpers[name] = _sha256_file(Path(__file__).with_name(name), "trusted builder helper")[0]
-    return {
+    identity = {
         **({"native_contracts": list(required_native_contracts)} if required_native_contracts else {}),
         "runtime_source_digest": _runtime_source_digest(capsule),
         "resolved_commit": capsule["resolved_commit"],
@@ -6032,6 +6024,9 @@ def _shared_package_identity(manifest: Path, toolchain: Mapping[str, Any], archi
             "LDFLAGS", "CMAKE_BUILD_TYPE", "CUDAHOSTCXX", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS",
         )},
     }
+    if approval := package_aliases.approval(identity):
+        identity["soname_aliases"] = approval
+    return identity
 
 
 def _cleanup_group_build_outputs(workspace: Path, *, phase: str) -> dict[str, Any]:
@@ -6159,6 +6154,7 @@ def _prepare_with_shared_package(
                     **({"required_native_contracts": required_contracts} if required_contracts else {})):
                     _fail("shared package producer receipt identity does not match its claimed source")
                 _write_json(output / "backend-build-receipt.json", receipt, "shared package producer receipt")
+                package_aliases.transact(sys.modules[__name__], PACKAGE_ROOT, build_root, output, receipt)
                 entry.publish(alias, receipt)
                 _log_phase("shared-package", "published", key=entry.key)
             return result
