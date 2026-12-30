@@ -1027,6 +1027,30 @@ class DockerDevUpReconciliationTests(unittest.TestCase):
 
 
 class RetainedSemanticBuildReceiptTests(unittest.TestCase):
+    def test_only_the_ordered_podman_cdi_override_is_an_admissible_duplicate(self):
+        env = ["NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_VISIBLE_DEVICES=void"]
+        group = SimpleNamespace(backend={"Config": {"Env": env}},
+                                document={"services": {"backend": {"devices": ["nvidia.com/gpu=all"]}}})
+        with patch.object(docker_dev_up, "current_engine", return_value=SimpleNamespace(engine="podman")):
+            self.assertEqual(docker_dev_up._backend_environment(group), {"NVIDIA_VISIBLE_DEVICES": "void"})
+            for bad in (env[::-1], env + env[1:], env + ["A=1", "A=1"], ["NVIDIA_VISIBLE_DEVICES=0", env[1]]):
+                group.backend["Config"]["Env"] = bad
+                with self.assertRaises(docker_dev_up.BuildInputUnknown):
+                    docker_dev_up._backend_environment(group)
+            group.backend["Config"]["Env"] = env
+            group.document["services"]["backend"]["devices"] = []
+            with self.assertRaises(docker_dev_up.BuildInputUnknown):
+                docker_dev_up._backend_environment(group)
+        group.document["services"]["backend"]["devices"] = ["nvidia.com/gpu=all"]
+        with self.assertRaises(docker_dev_up.BuildInputUnknown):
+            docker_dev_up._backend_environment(group)
+
+    def test_reconciliation_includes_the_same_podman_ignore_file_as_the_builder(self):
+        with patch.object(docker_dev_up, "current_engine", return_value=SimpleNamespace(engine="podman")), \
+                patch("bootstrap_docker_toolchain.read_input", return_value=b"context"):
+            manifest = docker_dev_up._image_input_manifest(Path("/repo"), (("a", "helper"),), "Dockerfile.dockerignore")
+        self.assertEqual([entry["path"] for entry in manifest], [".dockerignore", "Dockerfile.dockerignore", "helper"])
+
     def fixtures(self):
         token='9c4bc6be2de043d1b87c56648fa2f189'
         payloads={

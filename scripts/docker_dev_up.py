@@ -23,7 +23,7 @@ from pathlib import Path
 import re
 from types import SimpleNamespace
 
-from docker_dev_host import validate_compose_binds
+from docker_dev_host import PODMAN_GPU_DEVICE, validate_compose_binds
 from docker_engine_inventory import current_engine, inspect_consumers, managed_engine
 
 from docker_build_control import (
@@ -36,6 +36,7 @@ from docker_build_control import (
     docker_capture,
     DEV_CUDA_TARGET_ENV,
     receipt_dev_cuda_target,
+    runtime_context_paths,
     toolchain_configuration,
 )
 
@@ -811,10 +812,7 @@ def _image_input_manifest(
     try:
         from bootstrap_docker_toolchain import read_input
 
-        names = sorted(
-            {relative for _, relative in inventory}
-            | {dockerignore}
-        )
+        names = runtime_context_paths(inventory, dockerignore, current_engine())
         return [
             {
                 "path": relative,
@@ -848,8 +846,8 @@ def _toolchain_identity(group: RetainedGroup) -> Mapping[str, object]:
     }
 
 
-def _backend_environment(container: Mapping[str, object]) -> Mapping[str, str]:
-    config = container.get("Config")
+def _backend_environment(group: RetainedGroup) -> Mapping[str, str]:
+    config = group.backend.get("Config")
     environment = config.get("Env") if isinstance(config, Mapping) else None
     if not isinstance(environment, list):
         raise BuildInputUnknown("Retained backend environment is missing image identity bindings")
@@ -858,6 +856,14 @@ def _backend_environment(container: Mapping[str, object]) -> Mapping[str, str]:
         if not isinstance(item, str) or "=" not in item:
             raise BuildInputUnknown("Retained backend environment is malformed")
         key, value = item.split("=", 1)
+        # NVIDIA CDI appends void to the CUDA base image default to prevent
+        # double injection. Never treat this variable as evidence of GPU use.
+        if key == "NVIDIA_VISIBLE_DEVICES" and values.get(key) == "all" and value == "void":
+            binding = current_engine()
+            if (binding is not None and binding.engine == "podman"
+                    and group.document.get("services", {}).get("backend", {}).get("devices") == [PODMAN_GPU_DEVICE]):
+                values[key] = value
+                continue
         if not key or key in values:
             raise BuildInputUnknown("Retained backend environment has duplicate or empty keys")
         values[key] = value
@@ -886,7 +892,7 @@ def _build_inputs_match(group: RetainedGroup) -> bool:
     ):
         raise BuildInputUnknown("Retained Docker build receipt lineage is not authenticated")
     actual_image = group.backend.get("Image")
-    environment = _backend_environment(group.backend)
+    environment = _backend_environment(group)
     if actual_image != backend_image:
         # Preparing a new wrapper advances verified.json before replacing the
         # running services. Authenticate the old image against its saved Compose
@@ -1258,7 +1264,7 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
             ) from error
         _recreate_after_drift(group, args, drain=group.backend_running)
         return
-    pinned_environment = _backend_environment(group.backend)
+    pinned_environment = _backend_environment(group)
     pinned_allowlist = parse_include_untracked_json(
         pinned_environment.get(INCLUDE_UNTRACKED_ENV, "[]")
     )

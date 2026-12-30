@@ -1302,6 +1302,14 @@ def build_volume_toolchain(repo):
 
 
 @managed_engine
+def runtime_context_paths(inventory, dockerignore, binding):
+    """The builder and the warm-start check must fingerprint exactly the same files."""
+    names = {relative for _, relative in inventory} | {dockerignore}
+    if binding and binding.engine == "podman":
+        names.add(".dockerignore")
+    return sorted(names)
+
+
 def build_volume_runtime_images(repo, control, toolchain, *, helper_source_binding=None):
     """Prepare trusted wrapper layers through this project's BuildKit only."""
     from docker_dev import BASE_CONTEXT_FILES, RUNTIME_IMAGE_CONTEXT_FILES
@@ -1331,11 +1339,8 @@ def build_volume_runtime_images(repo, control, toolchain, *, helper_source_bindi
     for kind, inventory in (("dev", BASE_CONTEXT_FILES), ("backend", RUNTIME_IMAGE_CONTEXT_FILES)):
         if any((repo / name).exists() for name, _ in inventory):
             raise BuildControlError("Unexpected flat helper at checkout root; DEV context must use canonical helper paths")
-        context = {f"docker/all-in-one/Dockerfile.{kind}.dockerignore"}
         binding = current_engine()
-        if binding and binding.engine == "podman":
-            context.add(".dockerignore")
-        names = sorted({relative for _, relative in inventory} | context)
+        names = runtime_context_paths(inventory, f"docker/all-in-one/Dockerfile.{kind}.dockerignore", binding)
         def inputs():
             return [{"path": name, "sha256": hashlib.sha256(read_input(repo, name)).hexdigest()}
                     for name in names]
