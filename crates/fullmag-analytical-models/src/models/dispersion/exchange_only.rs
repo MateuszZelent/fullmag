@@ -70,6 +70,7 @@ impl AnalyticalModel for ExchangeOnlyModel {
         AnalyticalModelManifest {
             model_id: EXCHANGE_ONLY_MODEL_ID.into(),
             model_version: EXCHANGE_ONLY_MODEL_VERSION.into(),
+            contract_version: crate::ANALYTICAL_CONTRACT_VERSION.into(),
             title: "Exchange-Only Quadratic Kittel (1958)".into(),
             short_title: "Exchange Quadratic".into(),
             category: AnalyticalModelCategory::SpinWaveDispersion,

@@ -67,6 +67,7 @@ impl AnalyticalModel for GilbertDampingModel {
         AnalyticalModelManifest {
             model_id: GILBERT_MODEL_ID.into(),
             model_version: GILBERT_MODEL_VERSION.into(),
+            contract_version: crate::ANALYTICAL_CONTRACT_VERSION.into(),
             title: "Gilbert (2004) / Verba (2018) FMR Linewidth".into(),
             short_title: "Gilbert Linewidth".into(),
             category: AnalyticalModelCategory::DampingLinewidth,

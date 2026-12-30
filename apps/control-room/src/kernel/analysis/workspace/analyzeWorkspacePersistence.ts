@@ -171,11 +171,15 @@ export function serializeAnalyzeWorkspaceToRecords(
   }
 
   for (const model of state.analyticalModels) {
-    const persistedModel: AnalyticalModelInstance = {
-      ...model,
-      // Active in-flight attempt is transient runtime state, never persisted.
-      activeAttempt: null,
-    };
+    const persistedModelPayload =
+      model.recordCompatibility?.status === "blocked_read_only" &&
+      model.preservedOriginalRecord
+        ? { ...model.preservedOriginalRecord }
+        : {
+            ...model,
+            // Active in-flight attempt is transient runtime state, never persisted.
+            activeAttempt: null,
+          };
     records.push({
       recordId: `amodel:${model.modelInstanceId}`,
       kind: "reference-overlay",
@@ -189,7 +193,7 @@ export function serializeAnalyzeWorkspaceToRecords(
         node_kind: "analysis.analytical-model.instance",
         ...(model.folderId ? { folder_id: model.folderId } : {}),
         sort_order: model.sortOrder,
-        analyticalModel: persistedModel,
+        analyticalModel: persistedModelPayload,
       },
     });
   }
@@ -283,6 +287,11 @@ export function serializeAnalyzeWorkspaceToSidecarDocument(
   }
 
   for (const model of state.analyticalModels) {
+    const persistedModelPayload =
+      model.recordCompatibility?.status === "blocked_read_only" &&
+      model.preservedOriginalRecord
+        ? { ...model.preservedOriginalRecord }
+        : { ...model, activeAttempt: null };
     dtoRecords.push({
       record_id: model.modelInstanceId,
       kind: "reference-overlay",
@@ -294,7 +303,7 @@ export function serializeAnalyzeWorkspaceToSidecarDocument(
         ? { folder_id: model.folderId }
         : {}),
       sort_order: model.sortOrder,
-      payload: { analyticalModel: { ...model, activeAttempt: null } },
+      payload: { analyticalModel: persistedModelPayload },
       updated_at_iso: model.updatedAtIso || ts,
     });
   }
@@ -474,6 +483,7 @@ export function deserializeAnalyzeWorkspaceRecords(
       payload.analyticalModel &&
       typeof payload.analyticalModel === "object"
     ) {
+      const rawModelObj = payload.analyticalModel as Record<string, unknown>;
       const m = payload.analyticalModel as Partial<AnalyticalModelInstance>;
       if (typeof m.modelInstanceId === "string" && typeof m.modelId === "string") {
         const restoredStatus =
@@ -482,14 +492,25 @@ export function deserializeAnalyzeWorkspaceRecords(
               ? "stale"
               : "draft"
             : (m.status ?? "draft");
+        const contractVersion =
+          typeof m.contractVersion === "string"
+            ? m.contractVersion
+            : typeof (rawModelObj as { contract_version?: unknown }).contract_version === "string"
+              ? ((rawModelObj as { contract_version: string }).contract_version)
+              : (m.provenance?.contractVersion ?? null);
+        const preservedOriginalRecord =
+          m.preservedOriginalRecord && typeof m.preservedOriginalRecord === "object"
+            ? { ...m.preservedOriginalRecord }
+            : (JSON.parse(JSON.stringify(rawModelObj)) as Record<string, unknown>);
         analyticalModels.push({
           modelInstanceId: m.modelInstanceId,
           modelId: m.modelId,
           modelVersion: typeof m.modelVersion === "string" ? m.modelVersion : "1.0.0",
+          contractVersion,
           label: typeof m.label === "string" ? m.label : record.label,
           folderId: typeof m.folderId === "string" ? m.folderId : null,
           sortOrder: typeof m.sortOrder === "number" ? m.sortOrder : analyticalModels.length,
-          formulationId: typeof m.formulationId === "string" ? m.formulationId : "default",
+          formulationId: typeof m.formulationId === "string" ? m.formulationId : "",
           enabledEffects: Array.isArray(m.enabledEffects) ? [...m.enabledEffects] : [],
           draftParams:
             m.draftParams && typeof m.draftParams === "object"
@@ -520,6 +541,8 @@ export function deserializeAnalyzeWorkspaceRecords(
           resultDatasetId:
             typeof m.resultDatasetId === "string" ? m.resultDatasetId : null,
           provenance: m.provenance ?? null,
+          recordCompatibility: m.recordCompatibility ?? null,
+          preservedOriginalRecord,
           customLibraryId: m.customLibraryId ?? null,
           presetId: m.presetId ?? null,
           presentation: m.presentation ?? { visible: true },

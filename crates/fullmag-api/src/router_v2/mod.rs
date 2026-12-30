@@ -1627,6 +1627,10 @@ fn build_visualization_and_workspace_routes() -> Router<Arc<AppState>> {
                 .delete(handlers::analytical_models::delete_analytical_model),
         )
         .route(
+            "/v2/analysis/analytical-models/inspect-record",
+            post(handlers::analytical_models::inspect_saved_analytical_model_record),
+        )
+        .route(
             "/v2/analysis/analytical-models/:model_id/evaluate",
             post(handlers::analytical_models::evaluate_analytical_model),
         )

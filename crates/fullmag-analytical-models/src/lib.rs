@@ -10,6 +10,7 @@ pub mod manifest;
 pub mod models;
 pub mod quantities;
 pub mod registry;
+pub mod restoration;
 
 pub use compatibility::{
     ApplicabilityStatus, ImplementationValidationStatus, SimulationApplicabilityReport,
@@ -30,7 +31,17 @@ pub use quantities::{
     EvaluatedQuantityPayload, SamplingSpec,
 };
 pub use registry::{AnalyticalModel, AnalyticalModelRegistry};
+pub use restoration::{
+    assess_saved_model_record, SavedModelCompatibilityReport, SavedModelCompatibilityStatus,
+    SavedModelRecordInput,
+};
+
+/// Canonical contract version disambiguating physical definitions, parameter schemas,
+/// and restoration compatibility across Fullmag analytical models.
+pub const ANALYTICAL_CONTRACT_VERSION: &str = "fullmag.analytical_model_contract.v2";
+
+/// Legacy pre-disambiguation contract marker for records saved before v2 contract versioning.
+pub const LEGACY_ANALYTICAL_CONTRACT_VERSION_V1: &str = "fullmag.analytical_model_contract.v1";
 
 /// Implementation version recorded in immutable scientific provenance.
-pub const IMPLEMENTATION_VERSION: &str =
-    concat!("fullmag-analytical-models/", env!("CARGO_PKG_VERSION"));
+pub const IMPLEMENTATION_VERSION: &str = "fullmag-analytical-models/0.2.0";

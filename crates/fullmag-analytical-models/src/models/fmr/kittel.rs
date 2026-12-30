@@ -31,7 +31,7 @@ pub const MU0: f64 = 4.0e-7 * PI;
 pub const DEFAULT_GAMMA_OVER_2PI_HZ_PER_T: f64 = 28.024_951_424_2e9;
 
 pub const KITTEL_MODEL_ID: &str = "fmr.kittel";
-pub const KITTEL_MODEL_VERSION: &str = "1.0.0";
+pub const KITTEL_MODEL_VERSION: &str = "2.0.0";
 pub const KITTEL_PRIMARY_BRANCH_ID: &str = "kittel-fmr-0";
 pub const KITTEL_PRIMARY_MODE_ID: &str = "kittel-fmr-uniform";
 
@@ -370,6 +370,7 @@ impl AnalyticalModel for KittelModel {
         AnalyticalModelManifest {
             model_id: KITTEL_MODEL_ID.into(),
             model_version: KITTEL_MODEL_VERSION.into(),
+            contract_version: crate::ANALYTICAL_CONTRACT_VERSION.into(),
             title: "Kittel & Smit–Beljers FMR".into(),
             short_title: "Kittel FMR".into(),
             category: AnalyticalModelCategory::FerromagneticResonance,

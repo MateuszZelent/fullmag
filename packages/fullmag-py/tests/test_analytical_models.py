@@ -66,7 +66,10 @@ class TestAnalyticalModels(unittest.TestCase):
         self.assertTrue(expected_ids.issubset(ids))
 
         kittel = fm.analysis.models.get_manifest("fmr.kittel")
-        self.assertEqual(kittel["model_version"], "1.0.0")
+        self.assertEqual(kittel["model_version"], "2.0.0")
+        self.assertEqual(
+            kittel["contract_version"], "fullmag.analytical_model_contract.v2"
+        )
         self.assertEqual(
             kittel["implementation_validation_status"],
             "verified_publication_reproduction",
@@ -75,10 +78,9 @@ class TestAnalyticalModels(unittest.TestCase):
         self.assertTrue({"f_of_H", "f0_scalar", "ellipticity_of_H"}.issubset(output_kinds))
 
         ks = fm.analysis.models.get_manifest("dispersion.kalinikos_slavin")
-        self.assertEqual(ks["model_version"], "1.0.0")
+        self.assertEqual(ks["model_version"], "2.0.0")
         ks_outputs = {q["kind"] for q in ks["outputs"]}
-        self.assertEqual(ks_outputs, {"f_of_k", "f_of_kx_ky", "v_g_of_k"})
-        self.assertNotIn("f0_scalar", ks_outputs)
+        self.assertEqual(ks_outputs, {"f_of_k", "f_of_kx_ky", "v_g_of_k", "f0_scalar"})
 
     def test_kittel_f0_scalar_vs_f_of_h_units_and_composition_legality(self):
         preset = fm.analysis.models.load_preset(
@@ -240,14 +242,29 @@ class TestAnalyticalModels(unittest.TestCase):
         self.assertGreater(z0[2], z0[0])
         self.assertGreater(z0[0], z0[1])
 
-        # Incompatible quantity f0_scalar and forbidden Ks_surf on unpinned fail closed
+        # KS v2.0.0 supports exact k=0 f0_scalar marker; unsupported linewidth delta_f_of_f and forbidden Ks_surf fail closed
+        ks_f0 = fm.analysis.models.evaluate(
+            "dispersion.kalinikos_slavin",
+            formulation="diagonal_unpinned",
+            effects=["dipole_exchange"],
+            parameters=de_preset["parameters_si"],
+            quantity="f0_scalar",
+        )
+        self.assertEqual(ks_f0["payload"]["kind"], "scalar")
+        self.assertTrue(
+            math.isclose(
+                ks_f0["payload"]["value_si"],
+                de_preset["expected_reference_points"][0]["y_si"],
+                rel_tol=1e-10,
+            )
+        )
         with self.assertRaises(ValueError):
             fm.analysis.models.evaluate(
                 "dispersion.kalinikos_slavin",
                 formulation="diagonal_unpinned",
                 effects=["dipole_exchange"],
                 parameters=de_preset["parameters_si"],
-                quantity="f0_scalar",
+                quantity="delta_f_of_f",
             )
         with self.assertRaisesRegex(ValueError, "diagonal_partial_pinning"):
             fm.analysis.models.evaluate(
@@ -625,6 +642,114 @@ class TestAnalyticalModels(unittest.TestCase):
                 effects=[],
                 parameters={"topological_charge_q": 0.0},
                 quantity="f0_scalar",
+            )
+
+
+    def test_saved_record_fail_closed_restoration_and_proven_migration(self):
+        # 1. 3255 KS diagonal 1.0.0 -> proven migration to 2.0.0
+        ks_3255 = fm.analysis.models.restore_saved_record(
+            {
+                "model_id": "dispersion.kalinikos_slavin",
+                "model_version": "1.0.0",
+                "formulation_id": "diagonal_unpinned",
+                "enabled_effects": ["dipole_exchange"],
+                "parameters_si": {
+                    "Ms": 800e3,
+                    "Aex": 13e-12,
+                    "B_ext": 0.1,
+                    "thickness_m": 50e-9,
+                },
+                "quantity": "f_of_k",
+            }
+        )
+        self.assertEqual(ks_3255["model_version"], "2.0.0")
+        self.assertEqual(ks_3255["compatibility"]["status"], "proven_migration")
+
+        # 2. 3241 KS unpinned multimode_matrix -> proven migration to kalinikos_slavin_matrix
+        ks_3241_mat = fm.analysis.models.restore_saved_record(
+            {
+                "model_id": "dispersion.kalinikos_slavin",
+                "model_version": "1.0.0",
+                "formulation_id": "multimode_matrix",
+                "enabled_effects": ["exchange", "dipolar"],
+                "parameters_si": {
+                    "Ms": 800e3,
+                    "Aex": 13e-12,
+                    "B_ext": 0.1,
+                    "thickness": 100e-9,
+                    "n_modes": 4,
+                },
+                "quantity": "f_of_k",
+            }
+        )
+        self.assertEqual(ks_3241_mat["model_id"], "dispersion.kalinikos_slavin_matrix")
+        self.assertEqual(ks_3241_mat["formulation_id"], "matrix_unpinned")
+
+        # 3. 3241 KS with phenomenological pinning or D_int -> blocked read-only
+        with self.assertRaises(fm.analysis.models.AnalyticalModelCompatibilityError):
+            fm.analysis.models.restore_saved_record(
+                {
+                    "model_id": "dispersion.kalinikos_slavin",
+                    "model_version": "1.0.0",
+                    "formulation_id": "multimode_matrix",
+                    "enabled_effects": ["exchange", "dipolar", "surface_pinning"],
+                    "parameters_si": {
+                        "Ms": 800e3,
+                        "Aex": 13e-12,
+                        "B_ext": 0.1,
+                        "thickness": 100e-9,
+                        "n_modes": 4,
+                        "pinning_parameter": 0.5,
+                    },
+                    "quantity": "f_of_k",
+                }
+            )
+
+        # 4. fmr.kittel@1.0.0 f_of_H migrates, while ellipticity_of_H is blocked read-only
+        kittel_fh = fm.analysis.models.restore_saved_record(
+            {
+                "model_id": "fmr.kittel",
+                "model_version": "1.0.0",
+                "formulation_id": "uniform_saturated",
+                "enabled_effects": ["demagnetization_shape"],
+                "parameters_si": {"Ms": 140e3, "B_ext": 0.1},
+                "quantity": "f_of_H",
+            }
+        )
+        self.assertEqual(kittel_fh["model_version"], "2.0.0")
+        with self.assertRaises(fm.analysis.models.AnalyticalModelCompatibilityError):
+            fm.analysis.models.restore_saved_record(
+                {
+                    "model_id": "fmr.kittel",
+                    "model_version": "1.0.0",
+                    "formulation_id": "uniform_saturated",
+                    "enabled_effects": ["demagnetization_shape"],
+                    "parameters_si": {"Ms": 140e3, "B_ext": 0.1},
+                    "quantity": "ellipticity_of_H",
+                }
+            )
+
+        # 5. Unknown model and unknown contract version are blocked without substitution
+        with self.assertRaises(fm.analysis.models.AnalyticalModelCompatibilityError):
+            fm.analysis.models.restore_saved_record(
+                {
+                    "model_id": "unknown.missing_model",
+                    "model_version": "1.0.0",
+                    "formulation_id": "default",
+                    "enabled_effects": [],
+                    "parameters_si": {},
+                }
+            )
+        with self.assertRaises(fm.analysis.models.AnalyticalModelCompatibilityError):
+            fm.analysis.models.restore_saved_record(
+                {
+                    "model_id": "fmr.kittel",
+                    "model_version": "2.0.0",
+                    "contract_version": "fullmag.analytical_model_contract.v99",
+                    "formulation_id": "uniform_saturated",
+                    "enabled_effects": ["demagnetization_shape"],
+                    "parameters_si": {"Ms": 140e3, "B_ext": 0.1},
+                }
             )
 
 

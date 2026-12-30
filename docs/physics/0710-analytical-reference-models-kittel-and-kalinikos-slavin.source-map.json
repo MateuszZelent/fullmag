@@ -176,6 +176,12 @@
       "path": "crates/fullmag-api/src/router_v2/handlers/analytical_models.rs",
       "symbol": "evaluate_analytical_model",
       "responsibility": "Serve sessionless POST /v2/analysis/analytical-models/{model_id}/evaluate."
+    },
+    {
+      "id": "src-restoration",
+      "path": "crates/fullmag-analytical-models/src/restoration.rs",
+      "symbol": "assess_saved_model_record",
+      "responsibility": "Classify saved analytical model records fail-closed across My Models, project, sidecar, and Python API."
     }
   ],
   "public_api": {

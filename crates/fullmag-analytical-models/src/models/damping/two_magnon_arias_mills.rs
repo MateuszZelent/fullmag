@@ -84,6 +84,7 @@ impl AnalyticalModel for TwoMagnonAriasMillsModel {
         AnalyticalModelManifest {
             model_id: TMS_MODEL_ID.into(),
             model_version: TMS_MODEL_VERSION.into(),
+            contract_version: crate::ANALYTICAL_CONTRACT_VERSION.into(),
             title: "Arias–Mills (1999) / Lenz (2006) Two-Magnon Scattering".into(),
             short_title: "Two-Magnon (Arias–Mills)".into(),
             category: AnalyticalModelCategory::DampingLinewidth,

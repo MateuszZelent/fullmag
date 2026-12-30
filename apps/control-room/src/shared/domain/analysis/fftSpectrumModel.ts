@@ -325,8 +325,30 @@ export function buildFftSpectrumPipelineSpec(params: {
 export function buildFftSpectrumPythonScript(
   state: FftSpectrumInstanceState,
 ): string {
+  const markerLines: string[] = [];
+  for (const ref of state.analyticalRefs) {
+    if (!ref.presentation.visible || ref.quantityKind !== "f0_scalar") continue;
+    const evalData = ref.pinnedSnapshot?.evaluatedData as
+      | { readonly value_si?: number }
+      | undefined;
+    const modelId =
+      ref.pinnedSnapshot?.provenance.modelId ??
+      ref.copiedConfig?.modelId ??
+      ref.targetModelInstanceId ??
+      "analytical_model";
+    const f0Text =
+      evalData && typeof evalData.value_si === "number" && Number.isFinite(evalData.value_si)
+        ? ` · f0 = ${(evalData.value_si / 1e9).toFixed(4)} GHz`
+        : "";
+    markerLines.push(
+      `# Analytical reference: ${ref.label} [${ref.bindingMode}] (${modelId})${f0Text}`,
+    );
+  }
+
   if (state.result?.python_script && state.result.python_script.trim().length > 0) {
-    return state.result.python_script;
+    return markerLines.length > 0
+      ? [state.result.python_script, "", ...markerLines].join("\n")
+      : state.result.python_script;
   }
   const spec = buildFftSpectrumPipelineSpec({
     sourcePath: state.sourcePath,
@@ -341,6 +363,7 @@ export function buildFftSpectrumPythonScript(
     `# Target scope: ${formatTargetScopeSummary(state.targetScope, state.inspectMeta?.target_catalog)}`,
     `TARGET_SCOPE = ${targetJson.replace(/\bnull\b/g, "None").replace(/\btrue\b/g, "True").replace(/\bfalse\b/g, "False")}`,
     baseScript,
+    ...(markerLines.length > 0 ? ["", ...markerLines] : []),
   ].join("\n");
 }
 

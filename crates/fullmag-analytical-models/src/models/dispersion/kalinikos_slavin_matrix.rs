@@ -438,6 +438,7 @@ impl AnalyticalModel for KalinikosSlavinMatrixModel {
         AnalyticalModelManifest {
             model_id: KS_MATRIX_MODEL_ID.into(),
             model_version: KS_MATRIX_MODEL_VERSION.into(),
+            contract_version: crate::ANALYTICAL_CONTRACT_VERSION.into(),
             title: "Kalinikos–Slavin (1986) Multi-Mode Hybridization Matrix".into(),
             short_title: "KS Matrix (N-mode)".into(),
             category: AnalyticalModelCategory::SpinWaveDispersion,

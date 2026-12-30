@@ -65,6 +65,8 @@ pub struct UserAnalyticalModelEntry {
     pub name: String,
     pub model_id: String,
     pub model_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_version: Option<String>,
     pub formulation_id: String,
     #[serde(default)]
     pub enabled_effects: Vec<String>,
@@ -84,6 +86,8 @@ pub struct UserAnalyticalModelWriteRequest {
     pub name: String,
     pub model_id: String,
     pub model_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_version: Option<String>,
     pub formulation_id: String,
     #[serde(default)]
     pub enabled_effects: Vec<String>,
@@ -267,6 +271,10 @@ impl AnalyticalModelLibraryStore {
             name: request.name.trim().to_string(),
             model_id: request.model_id.trim().to_string(),
             model_version: request.model_version.trim().to_string(),
+            contract_version: request
+                .contract_version
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
             formulation_id: request.formulation_id.trim().to_string(),
             enabled_effects: request.enabled_effects,
             parameters_si: request.parameters_si,
@@ -321,6 +329,10 @@ impl AnalyticalModelLibraryStore {
             name: request.name.trim().to_string(),
             model_id: request.model_id.trim().to_string(),
             model_version: request.model_version.trim().to_string(),
+            contract_version: request
+                .contract_version
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
             formulation_id: request.formulation_id.trim().to_string(),
             enabled_effects: request.enabled_effects,
             parameters_si: request.parameters_si,
@@ -389,7 +401,8 @@ mod tests {
                 id: Some("user:yig-kittel".into()),
                 name: "YIG 100nm Kittel".into(),
                 model_id: "fmr.kittel".into(),
-                model_version: "1.0.0".into(),
+                model_version: "2.0.0".into(),
+                contract_version: Some("fullmag.analytical_model_contract.v2".into()),
                 formulation_id: "uniform_saturated".into(),
                 enabled_effects: vec!["demagnetization_shape".into()],
                 parameters_si: params.clone(),
@@ -407,7 +420,8 @@ mod tests {
                 id: None,
                 name: "Updated".into(),
                 model_id: "fmr.kittel".into(),
-                model_version: "1.0.0".into(),
+                model_version: "2.0.0".into(),
+                contract_version: Some("fullmag.analytical_model_contract.v2".into()),
                 formulation_id: "uniform_saturated".into(),
                 enabled_effects: vec!["demagnetization_shape".into()],
                 parameters_si: params.clone(),
@@ -425,7 +439,8 @@ mod tests {
                     id: None,
                     name: "YIG 100nm Kittel v2".into(),
                     model_id: "fmr.kittel".into(),
-                    model_version: "1.0.0".into(),
+                    model_version: "2.0.0".into(),
+                    contract_version: Some("fullmag.analytical_model_contract.v2".into()),
                     formulation_id: "uniform_saturated".into(),
                     enabled_effects: vec!["demagnetization_shape".into()],
                     parameters_si: params,

@@ -1,12 +1,16 @@
 import type { DerivedDatasetRecipeRef } from "@/kernel/analysis/analysisContextTypes";
-import type {
-  AnalyticalModelApplicabilityStatus,
-  AnalyticalModelCatalogSummary,
-  AnalyticalModelInstance,
-  AnalyticalModelValidationStatus,
-  AnalyticalQuantityKind,
-  FitParameterMode,
-  ScientificModelProvenance,
+import {
+  ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
+  LEGACY_ANALYTICAL_MODEL_CONTRACT_VERSION_V1,
+  type AnalyticalModelApplicabilityStatus,
+  type AnalyticalModelCatalogSummary,
+  type AnalyticalModelInstance,
+  type AnalyticalModelValidationStatus,
+  type AnalyticalQuantityKind,
+  type FitParameterMode,
+  type SavedModelCompatibilityReport,
+  type SavedModelCompatibilityStatus,
+  type ScientificModelProvenance,
 } from "@/kernel/analysis/workspace/analyzeWorkspaceTypes";
 import { minMaxFinite } from "@/shared/charts/ScientificEChart";
 
@@ -149,6 +153,7 @@ export interface ModelDocumentationDto {
 export interface AnalyticalModelManifestDto {
   readonly model_id: string;
   readonly model_version: string;
+  readonly contract_version?: string | null;
   readonly title: string;
   readonly short_title: string;
   readonly category: AnalyticalModelCategoryDto;
@@ -165,12 +170,41 @@ export interface AnalyticalModelManifestDto {
   readonly documentation: ModelDocumentationDto;
 }
 
+export type SavedModelCompatibilityStatusDto = SavedModelCompatibilityStatus;
+
+export interface SavedModelCompatibilityReportDto {
+  readonly status: SavedModelCompatibilityStatusDto;
+  readonly code: string;
+  readonly reason?: string | null;
+  readonly original_model_id: string;
+  readonly original_model_version: string;
+  readonly original_contract_version?: string | null;
+  readonly migrated_model_id?: string | null;
+  readonly migrated_model_version?: string | null;
+  readonly migrated_contract_version?: string | null;
+  readonly migrated_formulation_id?: string | null;
+  readonly migrated_enabled_effects?: readonly string[] | null;
+  readonly migrated_parameters_si?: Readonly<Record<string, number>> | null;
+}
+
+export interface SavedModelRecordInputDto {
+  readonly model_id: string;
+  readonly model_version: string;
+  readonly contract_version?: string | null;
+  readonly implementation_version?: string | null;
+  readonly formulation_id: string;
+  readonly enabled_effects?: readonly string[];
+  readonly parameters_si?: Readonly<Record<string, number>>;
+  readonly quantity?: AnalyticalQuantityKind | null;
+}
+
 export interface UserAnalyticalModelEntryDto {
   readonly id: string;
   readonly revision: number;
   readonly name: string;
   readonly model_id: string;
   readonly model_version: string;
+  readonly contract_version?: string | null;
   readonly formulation_id: string;
   readonly enabled_effects: readonly string[];
   readonly parameters_si: Readonly<Record<string, number>>;
@@ -179,11 +213,16 @@ export interface UserAnalyticalModelEntryDto {
   readonly updated_at_ms: number;
 }
 
+export interface UserAnalyticalModelLibraryEntryDto extends UserAnalyticalModelEntryDto {
+  readonly record_compatibility?: SavedModelCompatibilityReportDto | null;
+}
+
 export interface UserAnalyticalModelWriteRequestDto {
   readonly id?: string | null;
   readonly name: string;
   readonly model_id: string;
   readonly model_version: string;
+  readonly contract_version?: string | null;
   readonly formulation_id: string;
   readonly enabled_effects?: readonly string[];
   readonly parameters_si?: Readonly<Record<string, number>>;
@@ -197,9 +236,10 @@ export interface UserAnalyticalModelMutationDto extends UserAnalyticalModelEntry
 
 export interface AnalyticalModelLibraryDto {
   readonly revision: number;
+  readonly contract_version?: string | null;
   readonly implementation_version: string;
   readonly models: readonly AnalyticalModelManifestDto[];
-  readonly user_models: readonly UserAnalyticalModelEntryDto[];
+  readonly user_models: readonly UserAnalyticalModelLibraryEntryDto[];
 }
 
 export interface AnalyticalModelLibraryUpdateRequestDto
@@ -241,6 +281,7 @@ export interface SimulationApplicabilityReportDto {
 }
 
 export interface ScientificModelProvenanceDto {
+  readonly contract_version?: string | null;
   readonly model_id: string;
   readonly model_version: string;
   readonly implementation_version: string;
@@ -484,12 +525,15 @@ export interface AnalyticalFitDataMapping {
 
 export interface ProjectAnalyticalModelSnapshot {
   readonly schemaVersion: "fullmag.analytical-model-project-copy.v1";
+  readonly contractVersion?: string | null;
   readonly modelInstanceId: string;
   readonly label: string;
   readonly savedAtIso: string;
   readonly manifestSnapshot: AnalyticalModelManifestDto;
   readonly draft: AnalyticalStudyDraft;
   readonly committedResult: EvaluateResultDto | null;
+  readonly recordCompatibility?: SavedModelCompatibilityReport | null;
+  readonly preservedOriginalRecord?: Readonly<Record<string, unknown>> | null;
 }
 
 export const ANALYTICAL_UNIT_SCALES: Readonly<Record<string, { readonly label: string; readonly toSiFactor: number; readonly siUnit: string }>> = {
@@ -546,6 +590,7 @@ export function toScientificModelProvenance(
   evaluatedAtIso?: string,
 ): ScientificModelProvenance {
   return {
+    ...(wire.contract_version ? { contractVersion: wire.contract_version } : {}),
     modelId: wire.model_id,
     modelVersion: wire.model_version,
     implementationVersion: wire.implementation_version,
@@ -568,6 +613,486 @@ export function toScientificModelProvenance(
       : {}),
     ...(evaluatedAtIso ? { evaluatedAtIso } : {}),
   };
+}
+
+export function fromWireSavedModelCompatibility(
+  dto: SavedModelCompatibilityReportDto,
+): SavedModelCompatibilityReport {
+  return {
+    status: dto.status,
+    code: dto.code,
+    reason: dto.reason ?? null,
+    originalModelId: dto.original_model_id,
+    originalModelVersion: dto.original_model_version,
+    originalContractVersion: dto.original_contract_version ?? null,
+    migratedModelId: dto.migrated_model_id ?? null,
+    migratedModelVersion: dto.migrated_model_version ?? null,
+    migratedContractVersion: dto.migrated_contract_version ?? null,
+    migratedFormulationId: dto.migrated_formulation_id ?? null,
+    migratedEnabledEffects: dto.migrated_enabled_effects
+      ? [...dto.migrated_enabled_effects]
+      : null,
+    migratedParametersSi: dto.migrated_parameters_si
+      ? { ...dto.migrated_parameters_si }
+      : null,
+  };
+}
+
+export interface AssessSavedAnalyticalModelRecordInput {
+  readonly modelId: string;
+  readonly modelVersion: string;
+  readonly contractVersion?: string | null;
+  readonly formulationId: string;
+  readonly enabledEffects: readonly string[];
+  readonly parametersSi: Readonly<Record<string, number>>;
+  readonly quantity?: AnalyticalQuantityKind | null;
+}
+
+function validateSavedRecordAgainstManifest(
+  manifest: AnalyticalModelManifestDto,
+  formulationId: string,
+  enabledEffects: readonly string[],
+  parametersSi: Readonly<Record<string, number>>,
+  quantity?: AnalyticalQuantityKind | null,
+): string | null {
+  const comp = validateManifestComposition(manifest, formulationId, enabledEffects);
+  if (!comp.valid) {
+    return comp.errors[0] ?? "Invalid formulation or physical effects.";
+  }
+  const knownParamIds = new Set((manifest.parameters ?? []).map((p) => p.id));
+  for (const [key, val] of Object.entries(parametersSi)) {
+    if (!knownParamIds.has(key)) {
+      return `Unknown SI parameter "${key}" for model "${manifest.model_id}".`;
+    }
+    if (typeof val !== "number" || !Number.isFinite(val)) {
+      return `Parameter "${key}" must be a finite SI number.`;
+    }
+    const desc = (manifest.parameters ?? []).find((p) => p.id === key);
+    if (desc?.min_si != null && val < desc.min_si) {
+      return `${desc.label} must be >= ${desc.min_si} ${desc.si_unit}.`;
+    }
+    if (desc?.max_si != null && val > desc.max_si) {
+      return `${desc.label} must be <= ${desc.max_si} ${desc.si_unit}.`;
+    }
+  }
+  if (quantity && !(manifest.outputs ?? []).some((o) => o.kind === quantity)) {
+    return `Model "${manifest.model_id}" does not support output quantity "${quantity}".`;
+  }
+  if (
+    manifest.model_id === "fmr.kittel" &&
+    formulationId === "uniform_saturated" &&
+    typeof parametersSi.B_ext === "number" &&
+    parametersSi.B_ext < 0
+  ) {
+    return "uniform_saturated requires B_ext >= 0; switch explicitly to smit_beljers_equilibrium.";
+  }
+  return null;
+}
+
+function paramIsAbsentOrZero(
+  params: Readonly<Record<string, number>>,
+  key: string,
+): boolean {
+  const v = params[key];
+  return v === undefined || (Number.isFinite(v) && Math.abs(v) <= 1e-18);
+}
+
+/**
+ * Fail-closed client-side saved model compatibility classifier with 1:1 parity
+ * to Rust `fullmag_analytical_models::restoration::assess_saved_model_record`.
+ *
+ * Strictly separated from physics `implementationValidationStatus` and
+ * `applicabilityStatus`. Never falls back to `manifests[0]` or a default formulation.
+ */
+export function assessSavedAnalyticalModelRecord(
+  input: AssessSavedAnalyticalModelRecordInput,
+  manifests: readonly AnalyticalModelManifestDto[],
+): SavedModelCompatibilityReport {
+  const blocked = (code: string, reason: string): SavedModelCompatibilityReport => ({
+    status: "blocked_read_only",
+    code,
+    reason,
+    originalModelId: input.modelId,
+    originalModelVersion: input.modelVersion,
+    originalContractVersion: input.contractVersion ?? null,
+    migratedModelId: null,
+    migratedModelVersion: null,
+    migratedContractVersion: null,
+    migratedFormulationId: null,
+    migratedEnabledEffects: null,
+    migratedParametersSi: null,
+  });
+
+  const compatible = (code: string): SavedModelCompatibilityReport => ({
+    status: "compatible",
+    code,
+    reason: null,
+    originalModelId: input.modelId,
+    originalModelVersion: input.modelVersion,
+    originalContractVersion: input.contractVersion ?? null,
+    migratedModelId: null,
+    migratedModelVersion: null,
+    migratedContractVersion: null,
+    migratedFormulationId: null,
+    migratedEnabledEffects: null,
+    migratedParametersSi: null,
+  });
+
+  const migrated = (
+    code: string,
+    reason: string,
+    targetModelId: string,
+    targetModelVersion: string,
+    targetFormulationId: string,
+    targetEffects: readonly string[],
+    targetParams: Readonly<Record<string, number>>,
+  ): SavedModelCompatibilityReport => ({
+    status: "proven_migration",
+    code,
+    reason,
+    originalModelId: input.modelId,
+    originalModelVersion: input.modelVersion,
+    originalContractVersion: input.contractVersion ?? null,
+    migratedModelId: targetModelId,
+    migratedModelVersion: targetModelVersion,
+    migratedContractVersion: ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
+    migratedFormulationId: targetFormulationId,
+    migratedEnabledEffects: [...targetEffects],
+    migratedParametersSi: { ...targetParams },
+  });
+
+  const trimmedContract = input.contractVersion?.trim() ?? "";
+  if (
+    trimmedContract.length > 0 &&
+    trimmedContract !== ANALYTICAL_MODEL_CONTRACT_VERSION_V2 &&
+    trimmedContract !== LEGACY_ANALYTICAL_MODEL_CONTRACT_VERSION_V1
+  ) {
+    return blocked(
+      "unknown_contract_version",
+      `Saved contract_version "${trimmedContract}" is unrecognized or newer than "${ANALYTICAL_MODEL_CONTRACT_VERSION_V2}". Original configuration and existing results are preserved read-only; recomputation is blocked.`,
+    );
+  }
+
+  const manifest = manifests.find((m) => m.model_id === input.modelId) ?? null;
+  if (!manifest) {
+    return blocked(
+      "unknown_model_id",
+      `Model "${input.modelId}" is not registered in this Fullmag build. Refusing to substitute another model; original configuration and existing results are preserved read-only.`,
+    );
+  }
+
+  // Unversioned pre-v2 fmr.kittel@1.0.0 ellipticity_of_H is ALWAYS ambiguous across branch
+  // conventions (sqrt(B2/B1) vs Verba–Körber (B1+B2)/(2*sqrt(B1*B2))), even if evaluated
+  // against a 1.0.0 server manifest.
+  if (
+    trimmedContract !== ANALYTICAL_MODEL_CONTRACT_VERSION_V2 &&
+    input.modelId === "fmr.kittel" &&
+    input.modelVersion === "1.0.0" &&
+    input.quantity === "ellipticity_of_H"
+  ) {
+    return blocked(
+      "ambiguous_v1_kittel_ellipticity",
+      "Saved fmr.kittel@1.0.0 ellipticity_of_H record is ambiguous between pre-release branch conventions (semi-axis ratio sqrt(B2/B1) vs Verba–Körber LLG ellipticity factor (B1+B2)/(2*sqrt(B1*B2))). Existing results are preserved read-only; recomputation is blocked.",
+    );
+  }
+
+  if (input.modelVersion === manifest.model_version) {
+    const err = validateSavedRecordAgainstManifest(
+      manifest,
+      input.formulationId,
+      input.enabledEffects,
+      input.parametersSi,
+      input.quantity,
+    );
+    if (!err) return compatible("exact_match");
+    return blocked(
+      "invalid_saved_configuration",
+      `Saved configuration for "${input.modelId}@${input.modelVersion}" is invalid (${err}). Refusing to substitute defaults; original record and results are preserved read-only.`,
+    );
+  }
+
+  // Legacy fmr.kittel@1.0.0
+  if (input.modelId === "fmr.kittel" && input.modelVersion === "1.0.0") {
+    if (input.quantity === "ellipticity_of_H") {
+      return blocked(
+        "ambiguous_v1_kittel_ellipticity",
+        "Saved fmr.kittel@1.0.0 ellipticity_of_H record is ambiguous between pre-release branch conventions (semi-axis ratio sqrt(B2/B1) vs Verba–Körber LLG ellipticity factor (B1+B2)/(2*sqrt(B1*B2))). Existing results are preserved read-only; recomputation is blocked.",
+      );
+    }
+    const err = validateSavedRecordAgainstManifest(
+      manifest,
+      input.formulationId,
+      input.enabledEffects,
+      input.parametersSi,
+      input.quantity,
+    );
+    if (!err) {
+      return migrated(
+        "migrated_kittel_v1_to_v2",
+        "fmr.kittel@1.0.0 shares identical SI parameters and governing f(H)/f0 equations with fmr.kittel@2.0.0.",
+        manifest.model_id,
+        manifest.model_version,
+        input.formulationId,
+        input.enabledEffects,
+        input.parametersSi,
+      );
+    }
+    return blocked(
+      "incompatible_v1_kittel",
+      `Saved fmr.kittel@1.0.0 configuration cannot be verified against fmr.kittel@2.0.0 (${err}). Existing record and results are preserved read-only; recomputation is blocked.`,
+    );
+  }
+
+  // Legacy dispersion.kalinikos_slavin@1.0.0 (3255 diagonal vs 3241 diagonal/multimode_matrix)
+  if (input.modelId === "dispersion.kalinikos_slavin" && input.modelVersion === "1.0.0") {
+    const legacy3241OnlyKeys = ["thickness", "D_int", "n_modes", "pinning_parameter"];
+    const canonical3255OnlyKeys = ["thickness_m", "D_ind", "Ks_surf"];
+    const has3241 = legacy3241OnlyKeys.some((k) => k in input.parametersSi);
+    const has3255 = canonical3255OnlyKeys.some((k) => k in input.parametersSi);
+    if (has3241 && has3255) {
+      return blocked(
+        "incompatible_v1_kalinikos_slavin",
+        "Saved dispersion.kalinikos_slavin@1.0.0 mixes incompatible 3241 and 3255 parameter keys; original record is preserved read-only and recomputation is blocked.",
+      );
+    }
+
+    if (
+      input.formulationId === "diagonal_unpinned" ||
+      input.formulationId === "diagonal_pinned" ||
+      input.formulationId === "diagonal_partial_pinning"
+    ) {
+      if (has3241) {
+        return blocked(
+          "incompatible_v1_kalinikos_slavin",
+          "Saved dispersion.kalinikos_slavin@1.0.0 combines a v2-style formulation with legacy 3241 parameter names; recomputation is blocked.",
+        );
+      }
+      const err = validateSavedRecordAgainstManifest(
+        manifest,
+        input.formulationId,
+        input.enabledEffects,
+        input.parametersSi,
+        input.quantity,
+      );
+      if (!err) {
+        return migrated(
+          "migrated_ks_3255_v1_to_v2",
+          "dispersion.kalinikos_slavin@1.0.0 (3255 diagonal schema) has identical equations and SI parameter schema in v2.0.0.",
+          manifest.model_id,
+          manifest.model_version,
+          input.formulationId,
+          input.enabledEffects,
+          input.parametersSi,
+        );
+      }
+      return blocked(
+        "incompatible_v1_kalinikos_slavin",
+        `Saved dispersion.kalinikos_slavin@1.0.0 failed strict validation (${err}); original record is preserved read-only.`,
+      );
+    }
+
+    if (input.formulationId === "diagonal" || input.formulationId === "multimode_matrix") {
+      if (has3255) {
+        return blocked(
+          "incompatible_v1_kalinikos_slavin",
+          "Saved dispersion.kalinikos_slavin@1.0.0 mixes legacy 3241 formulation with 3255 parameter keys; recomputation is blocked.",
+        );
+      }
+      const allowed3241Keys = new Set([
+        "Ms",
+        "Aex",
+        "gamma_over_2pi",
+        "B_ext",
+        "thickness",
+        "propagation_angle_deg",
+        "field_polar_angle_deg",
+        "Ku_perp",
+        "D_int",
+        "D_bulk",
+        "pinning_parameter",
+        "mode_index",
+        "n_modes",
+      ]);
+      for (const k of Object.keys(input.parametersSi)) {
+        if (!allowed3241Keys.has(k)) {
+          return blocked(
+            "incompatible_v1_kalinikos_slavin",
+            `Saved dispersion.kalinikos_slavin@1.0.0 contains unrecognized parameter "${k}"; recomputation is blocked.`,
+          );
+        }
+      }
+      const effectsSet = new Set(input.enabledEffects);
+      for (const eff of effectsSet) {
+        if (eff !== "dipolar" && eff !== "exchange") {
+          return blocked(
+            "incompatible_v1_kalinikos_slavin",
+            "Saved 3241 dispersion.kalinikos_slavin@1.0.0 enables effects (such as phenomenological surface_pinning, interfacial/bulk DMI, uniaxial anisotropy, or oblique field) without a proven lossless 1:1 mapping to v2 parameters. Original configuration and results are preserved read-only; recomputation is blocked.",
+          );
+        }
+      }
+      if (!effectsSet.has("dipolar")) {
+        return blocked(
+          "incompatible_v1_kalinikos_slavin",
+          "Saved 3241 dispersion.kalinikos_slavin@1.0.0 disables dipolar interaction without a proven 1:1 v2 formulation; original record is preserved read-only.",
+        );
+      }
+      if (
+        !paramIsAbsentOrZero(input.parametersSi, "pinning_parameter") ||
+        !paramIsAbsentOrZero(input.parametersSi, "D_int") ||
+        !paramIsAbsentOrZero(input.parametersSi, "D_bulk") ||
+        !paramIsAbsentOrZero(input.parametersSi, "Ku_perp")
+      ) {
+        return blocked(
+          "incompatible_v1_kalinikos_slavin",
+          "Saved 3241 dispersion.kalinikos_slavin@1.0.0 carries non-zero pinning_parameter, DMI, or anisotropy parameters that cannot be migrated without ambiguity; original record is preserved read-only.",
+        );
+      }
+      const thetaH = input.parametersSi.field_polar_angle_deg;
+      if (thetaH !== undefined && (!Number.isFinite(thetaH) || Math.abs(thetaH - 90) > 1e-9)) {
+        return blocked(
+          "incompatible_v1_kalinikos_slavin",
+          "Saved 3241 dispersion.kalinikos_slavin@1.0.0 specifies an oblique field_polar_angle_deg without proven v2 equilibrium parity; original record is preserved read-only.",
+        );
+      }
+      const modeIdx = input.parametersSi.mode_index;
+      if (modeIdx !== undefined && (!Number.isFinite(modeIdx) || Math.abs(modeIdx) > 1e-9)) {
+        return blocked(
+          "incompatible_v1_kalinikos_slavin",
+          "Saved 3241 dispersion.kalinikos_slavin@1.0.0 stores non-zero mode_index inside parameters_si; original record is preserved read-only.",
+        );
+      }
+      const thickness = input.parametersSi.thickness;
+      if (typeof thickness !== "number" || !Number.isFinite(thickness) || thickness <= 0) {
+        return blocked(
+          "incompatible_v1_kalinikos_slavin",
+          "Saved 3241 dispersion.kalinikos_slavin@1.0.0 is missing explicit finite SI thickness; refusing to substitute default film thickness.",
+        );
+      }
+      const mappedParams: Record<string, number> = { thickness_m: thickness };
+      for (const key of ["Ms", "Aex", "gamma_over_2pi", "B_ext", "propagation_angle_deg"]) {
+        const val = input.parametersSi[key];
+        if (val !== undefined) mappedParams[key] = val;
+      }
+
+      if (input.formulationId === "diagonal") {
+        const nModes = input.parametersSi.n_modes;
+        if (nModes !== undefined && (!Number.isFinite(nModes) || Math.abs(nModes - 1) > 1e-9)) {
+          return blocked(
+            "incompatible_v1_kalinikos_slavin",
+            "Saved 3241 diagonal KS record specifies n_modes != 1; original record is preserved read-only.",
+          );
+        }
+        const targetEffects = effectsSet.has("exchange") ? ["dipole_exchange"] : [];
+        const err = validateSavedRecordAgainstManifest(
+          manifest,
+          "diagonal_unpinned",
+          targetEffects,
+          mappedParams,
+          input.quantity,
+        );
+        if (!err) {
+          return migrated(
+            "migrated_ks_3241_diagonal_unpinned_to_v2",
+            "Proven 1:1 migration from 3241 unpinned diagonal KS (thickness -> thickness_m) to dispersion.kalinikos_slavin@2.0.0.",
+            manifest.model_id,
+            manifest.model_version,
+            "diagonal_unpinned",
+            targetEffects,
+            mappedParams,
+          );
+        }
+        return blocked(
+          "incompatible_v1_kalinikos_slavin",
+          `Mapped 3241 diagonal KS failed validation (${err}); original record is preserved read-only.`,
+        );
+      }
+
+      // 3241 unpinned multimode_matrix -> dispersion.kalinikos_slavin_matrix@1.0.0
+      if (!effectsSet.has("exchange")) {
+        return blocked(
+          "incompatible_v1_kalinikos_slavin",
+          "Saved 3241 multimode_matrix KS disables exchange without a lossless matrix mapping; original record is preserved read-only.",
+        );
+      }
+      const nModes = input.parametersSi.n_modes;
+      if (
+        typeof nModes !== "number" ||
+        !Number.isFinite(nModes) ||
+        Math.abs(nModes - Math.round(nModes)) > 1e-9 ||
+        nModes < 2 ||
+        nModes > 16
+      ) {
+        return blocked(
+          "incompatible_v1_kalinikos_slavin",
+          "Saved 3241 multimode_matrix KS requires explicit integer n_modes in 2..=16; refusing to substitute default basis size.",
+        );
+      }
+      mappedParams.basis_modes = Math.round(nModes);
+      const matrixManifest =
+        manifests.find((m) => m.model_id === "dispersion.kalinikos_slavin_matrix") ?? null;
+      if (!matrixManifest) {
+        return blocked(
+          "missing_migration_target",
+          'Target model "dispersion.kalinikos_slavin_matrix" is not registered in this build.',
+        );
+      }
+      const err = validateSavedRecordAgainstManifest(
+        matrixManifest,
+        "matrix_unpinned",
+        [],
+        mappedParams,
+        input.quantity,
+      );
+      if (!err) {
+        return migrated(
+          "migrated_ks_3241_matrix_unpinned_to_matrix_v1",
+          "Proven 1:1 migration from 3241 unpinned multimode_matrix KS (thickness -> thickness_m, n_modes -> basis_modes) to dispersion.kalinikos_slavin_matrix@1.0.0.",
+          matrixManifest.model_id,
+          matrixManifest.model_version,
+          "matrix_unpinned",
+          [],
+          mappedParams,
+        );
+      }
+      return blocked(
+        "incompatible_v1_kalinikos_slavin",
+        `Mapped 3241 multimode_matrix KS failed validation (${err}); original record is preserved read-only.`,
+      );
+    }
+
+    return blocked(
+      "incompatible_v1_kalinikos_slavin",
+      `Unrecognized formulation "${input.formulationId}" on saved dispersion.kalinikos_slavin@1.0.0; refusing to substitute a default formulation. Original record and results are preserved read-only.`,
+    );
+  }
+
+  return blocked(
+    "unsupported_model_version",
+    `Saved model "${input.modelId}@${input.modelVersion}" does not match current version "${manifest.model_version}" and has no proven migration rule. Original record and existing results are preserved read-only; recomputation is blocked.`,
+  );
+}
+
+export function inferQuantityForSavedModel(
+  model: AnalyticalModelInstance,
+): AnalyticalQuantityKind | null {
+  const specQty = model.samplingSpec?.quantity;
+  if (typeof specQty === "string" && specQty.trim().length > 0) {
+    return specQty as AnalyticalQuantityKind;
+  }
+  return null;
+}
+
+export function formatRecordCompatibilityStatusLabel(
+  status: SavedModelCompatibilityStatus,
+): string {
+  switch (status) {
+    case "compatible":
+      return "Compatible (v2)";
+    case "proven_migration":
+      return "Proven migration";
+    case "blocked_read_only":
+      return "Blocked (Read-Only)";
+  }
 }
 
 export function validateManifestComposition(
@@ -1164,9 +1689,18 @@ export function serializeProjectAnalyticalModel(
   modelInstanceId: string,
   label: string,
   savedAtIso?: string,
+  options?: {
+    readonly contractVersion?: string | null;
+    readonly recordCompatibility?: SavedModelCompatibilityReport | null;
+    readonly preservedOriginalRecord?: Readonly<Record<string, unknown>> | null;
+  },
 ): ProjectAnalyticalModelSnapshot {
   return {
     schemaVersion: "fullmag.analytical-model-project-copy.v1",
+    contractVersion:
+      options?.contractVersion !== undefined
+        ? options.contractVersion
+        : (manifest.contract_version ?? ANALYTICAL_MODEL_CONTRACT_VERSION_V2),
     modelInstanceId,
     label,
     savedAtIso: savedAtIso ?? new Date().toISOString(),
@@ -1175,6 +1709,12 @@ export function serializeProjectAnalyticalModel(
     committedResult: committedResult
       ? (JSON.parse(JSON.stringify(committedResult)) as EvaluateResultDto)
       : null,
+    ...(options?.recordCompatibility !== undefined
+      ? { recordCompatibility: options.recordCompatibility }
+      : {}),
+    ...(options?.preservedOriginalRecord !== undefined
+      ? { preservedOriginalRecord: options.preservedOriginalRecord }
+      : {}),
   };
 }
 
@@ -1431,12 +1971,14 @@ export function buildDraftFromWorkspaceModel(
   model: AnalyticalModelInstance,
 ): AnalyticalStudyDraft {
   const base = createDefaultAnalyticalStudyDraft(manifest, model.presetId);
-  const formulationId = manifest.formulations.some((f) => f.id === model.formulationId)
-    ? model.formulationId
-    : base.formulationId;
-  const enabledEffects =
-    model.enabledEffects.length > 0 ? [...model.enabledEffects] : [...base.enabledEffects];
-  const parametersSi: Record<string, number> = { ...base.parametersSi };
+  // Fail-closed restoration invariant: NEVER substitute default formulation when a saved
+  // formulationId is present (even if unrecognized), NEVER overwrite explicit enabledEffects
+  // (including an explicit empty `[]`), and NEVER drop unknown legacy SI parameter keys.
+  const formulationId =
+    model.formulationId.trim().length > 0 ? model.formulationId : base.formulationId;
+  const enabledEffects = [...model.enabledEffects];
+  const isBlockedReadOnly = model.recordCompatibility?.status === "blocked_read_only";
+  const parametersSi: Record<string, number> = isBlockedReadOnly ? {} : { ...base.parametersSi };
   for (const [key, val] of Object.entries(model.draftParams)) {
     if (typeof val === "number" && Number.isFinite(val)) {
       parametersSi[key] = val;
@@ -1457,8 +1999,8 @@ export function buildDraftFromWorkspaceModel(
       : buildDefaultSamplingForQuantity(manifest, quantity);
 
   return {
-    modelId: manifest.model_id,
-    modelVersion: manifest.model_version,
+    modelId: model.modelId || manifest.model_id,
+    modelVersion: model.modelVersion || manifest.model_version,
     formulationId,
     enabledEffects,
     parametersSi,

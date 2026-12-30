@@ -375,6 +375,7 @@ impl AnalyticalModel for ThieleVortexGyrationModel {
         AnalyticalModelManifest {
             model_id: THIELE_MODEL_ID.into(),
             model_version: THIELE_MODEL_VERSION.into(),
+            contract_version: crate::ANALYTICAL_CONTRACT_VERSION.into(),
             title: "Thiele (1973) / Guslienko (2002) Vortex & Skyrmion Gyration".into(),
             short_title: "Thiele / Vortex Gyration".into(),
             category: AnalyticalModelCategory::MagneticTextures,

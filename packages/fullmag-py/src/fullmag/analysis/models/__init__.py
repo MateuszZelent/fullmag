@@ -21,13 +21,32 @@ except ImportError:
     _native = None
 
 
+CONTRACT_VERSION = "fullmag.analytical_model_contract.v2"
+
+
 class AnalyticalModelsUnavailableError(RuntimeError):
     """Raised when neither `_fullmag_analytical` nor an explicit `api_base_url` is available."""
+
+
+class AnalyticalModelCompatibilityError(ValueError):
+    """Raised when a saved model record cannot be safely restored or migrated without guessing."""
+
+    def __init__(self, report: Mapping[str, Any]) -> None:
+        self.report = dict(report)
+        reason = report.get("reason") or f"Incompatible saved model record ({report.get('code')})"
+        super().__init__(str(reason))
 
 
 def has_native_backend() -> bool:
     """Return True when the lightweight `_fullmag_analytical` PyO3 extension is importable."""
     return _native is not None
+
+
+def contract_version() -> str:
+    """Return the canonical analytical model contract version string."""
+    if _native is not None and hasattr(_native, "contract_version"):
+        return str(_native.contract_version())
+    return CONTRACT_VERSION
 
 
 def implementation_version() -> str:
@@ -275,14 +294,90 @@ def validate(
     return dict(json.loads(_native.validate_json(model_id, json.dumps(payload))))
 
 
+def inspect_saved_record(
+    record: Mapping[str, Any],
+    *,
+    api_base_url: str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed compatibility & proven-migration inspection for a saved analytical model record."""
+    payload: dict[str, Any] = {
+        "model_id": str(record.get("model_id", "")),
+        "model_version": str(record.get("model_version", "")),
+        "formulation_id": str(record.get("formulation_id", "")),
+        "enabled_effects": [str(e) for e in record.get("enabled_effects", [])],
+        "parameters_si": {
+            str(k): float(v) for k, v in dict(record.get("parameters_si", {})).items()
+        },
+    }
+    if record.get("contract_version") is not None:
+        payload["contract_version"] = str(record["contract_version"])
+    if record.get("implementation_version") is not None:
+        payload["implementation_version"] = str(record["implementation_version"])
+    if record.get("quantity") is not None:
+        payload["quantity"] = str(record["quantity"])
+
+    if api_base_url:
+        return dict(
+            _http_json(
+                api_base_url,
+                "POST",
+                "/v2/analysis/analytical-models/inspect-record",
+                payload,
+            )
+        )
+    if _native is None:
+        raise AnalyticalModelsUnavailableError(
+            "Install 'fullmag[analytical]' or pass api_base_url to inspect saved model records."
+        )
+    return dict(json.loads(_native.inspect_saved_record_json(json.dumps(payload))))
+
+
+def restore_saved_record(
+    record: Mapping[str, Any],
+    *,
+    api_base_url: str | None = None,
+) -> dict[str, Any]:
+    """Restore a saved model record only if exact-compatible or proven-migrated; raises otherwise."""
+    report = inspect_saved_record(record, api_base_url=api_base_url)
+    status = report.get("status")
+    if status == "blocked_read_only":
+        raise AnalyticalModelCompatibilityError(report)
+    if status == "proven_migration":
+        return {
+            "model_id": report["migrated_model_id"],
+            "model_version": report["migrated_model_version"],
+            "contract_version": report["migrated_contract_version"],
+            "formulation_id": report["migrated_formulation_id"],
+            "enabled_effects": list(report.get("migrated_enabled_effects", [])),
+            "parameters_si": dict(report.get("migrated_parameters_si", {})),
+            "compatibility": report,
+            "original_record": dict(record),
+        }
+    return {
+        "model_id": str(record["model_id"]),
+        "model_version": str(record["model_version"]),
+        "contract_version": report.get("original_contract_version") or CONTRACT_VERSION,
+        "formulation_id": str(record["formulation_id"]),
+        "enabled_effects": list(record.get("enabled_effects", [])),
+        "parameters_si": dict(record.get("parameters_si", {})),
+        "compatibility": report,
+        "original_record": dict(record),
+    }
+
+
 __all__ = [
+    "CONTRACT_VERSION",
+    "AnalyticalModelCompatibilityError",
     "AnalyticalModelsUnavailableError",
+    "contract_version",
     "evaluate",
     "fit",
     "get_manifest",
     "has_native_backend",
     "implementation_version",
+    "inspect_saved_record",
     "list_models",
     "load_preset",
+    "restore_saved_record",
     "validate",
 ]

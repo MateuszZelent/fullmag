@@ -209,7 +209,35 @@ export interface PublicationCitationRef {
   readonly equations?: readonly string[];
 }
 
+export const ANALYTICAL_MODEL_CONTRACT_VERSION_V2 = "fullmag.analytical_model_contract.v2";
+export const LEGACY_ANALYTICAL_MODEL_CONTRACT_VERSION_V1 = "fullmag.analytical_model_contract.v1";
+
+/**
+ * Record-level restoration compatibility (strictly separated from physics
+ * `AnalyticalModelValidationStatus` and `AnalyticalModelApplicabilityStatus`).
+ */
+export type SavedModelCompatibilityStatus =
+  | "compatible"
+  | "proven_migration"
+  | "blocked_read_only";
+
+export interface SavedModelCompatibilityReport {
+  readonly status: SavedModelCompatibilityStatus;
+  readonly code: string;
+  readonly reason: string | null;
+  readonly originalModelId: string;
+  readonly originalModelVersion: string;
+  readonly originalContractVersion?: string | null;
+  readonly migratedModelId?: string | null;
+  readonly migratedModelVersion?: string | null;
+  readonly migratedContractVersion?: string | null;
+  readonly migratedFormulationId?: string | null;
+  readonly migratedEnabledEffects?: readonly string[] | null;
+  readonly migratedParametersSi?: Readonly<Record<string, number>> | null;
+}
+
 export interface ScientificModelProvenance {
+  readonly contractVersion?: string | null;
   readonly modelId: string;
   readonly modelVersion: string;
   readonly implementationVersion: string;
@@ -225,12 +253,15 @@ export interface ScientificModelProvenance {
 }
 
 export interface AnalyticalModelCopiedConfig {
+  readonly contractVersion?: string | null;
   readonly modelId: string;
   readonly modelVersion: string;
   readonly formulationId: string;
   readonly enabledEffects: readonly string[];
   readonly parametersSi: Readonly<Record<string, number>>;
   readonly label?: string;
+  readonly recordCompatibility?: SavedModelCompatibilityReport | null;
+  readonly preservedOriginalRecord?: Readonly<Record<string, unknown>> | null;
 }
 
 export interface AnalyticalReferencePinnedSnapshot {
@@ -409,6 +440,7 @@ export interface AnalyticalModelInstance {
   readonly modelInstanceId: string;
   readonly modelId: string;
   readonly modelVersion: string;
+  readonly contractVersion?: string | null;
   readonly label: string;
   readonly folderId: string | null;
   readonly sortOrder: number;
@@ -428,6 +460,10 @@ export interface AnalyticalModelInstance {
   readonly staleReason: string | null;
   readonly resultDatasetId: string | null;
   readonly provenance: ScientificModelProvenance | null;
+  /** Record-level restoration compatibility (separate from physics validation & applicability). */
+  readonly recordCompatibility?: SavedModelCompatibilityReport | null;
+  /** Original raw saved model payload preserved verbatim when record restoration is blocked read-only. */
+  readonly preservedOriginalRecord?: Readonly<Record<string, unknown>> | null;
   readonly customLibraryId?: string | null;
   readonly presetId?: string | null;
   readonly presentation: AnalyticalReferencePresentation;

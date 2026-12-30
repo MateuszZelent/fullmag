@@ -277,6 +277,7 @@ impl AnalyticalModel for DamonEshbachModel {
         AnalyticalModelManifest {
             model_id: DE_MODEL_ID.into(),
             model_version: DE_MODEL_VERSION.into(),
+            contract_version: crate::ANALYTICAL_CONTRACT_VERSION.into(),
             title: "Damon–Eshbach (1961) Pure Magnetostatic".into(),
             short_title: "Damon–Eshbach".into(),
             category: AnalyticalModelCategory::SpinWaveDispersion,

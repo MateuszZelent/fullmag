@@ -14,7 +14,8 @@ Rather than duplicating formulas across UI panels, scripts, and tests, each anal
 - declared physical output quantities (`f_of_H`, `f0_scalar`, `ellipticity_of_H`, `f_of_k`, `f_of_kx_ky`, `v_g_of_k`, etc.) enabling automatic compatibility matching across all `Analyze` modules without publication-specific consumer branches;
 - stable branch, mode, and sample identifiers (`branch_id`, `mode_id`, `sample_id`, `sample_ids`, `x_sample_ids`, `y_sample_ids`) for overlays, comparisons, fitting, validation, and pinned snapshots;
 - three execution modes: **Evaluate** (curves, markers, 2D surfaces, parameter sweeps), **Fit** (bounded nonlinear least-squares with asymptotic parameter uncertainties), and **Validate** (quantitative residual analysis + assumption-based applicability grading);
-- immutable scientific provenance (`model_id`, `model_version`, `implementation_version`, `formulation_id`, `enabled_effects`, effective SI parameters, citations, and SHA-256 input fingerprint).
+- immutable scientific provenance (`contract_version`, `model_id`, `model_version`, `implementation_version`, `formulation_id`, `enabled_effects`, effective SI parameters, citations, and SHA-256 input fingerprint);
+- fail-closed saved-record restoration (`assess_saved_model_record`): restoring legacy or external records never substitutes another model or default formulation, migrates only proven mathematically equivalent v1 configurations, and otherwise preserves original parameters and results read-only while blocking recomputation with an explicit reason (strictly separated from `ImplementationValidationStatus` and `ApplicabilityStatus`).
 
 ### Solver Lane Support and Qualification Matrix
 
@@ -187,7 +188,7 @@ v_g(k) = 2\pi\frac{\partial f_n(k\cos\varphi_k, k\sin\varphi_k)}{\partial k}
 - **Low Gilbert damping:** Damping-induced frequency pull $\mathcal{O}(\alpha^2)$ is omitted; simulations with $\alpha > 0.1$ are flagged as `outside_validity_range`.
 - **Fail-closed composition legality:**
   - In `fmr.kittel`, combining `uniform_saturated` with `oblique_field_tilt` or passing $B_{\mathrm{ext}} < 0$ is rejected; callers must select `smit_beljers_equilibrium`.
-  - In `dispersion.kalinikos_slavin`, combining `surface_pinning_ks` with `diagonal_unpinned` or `diagonal_pinned` is rejected; callers must select `diagonal_partial_pinning`. Requesting `f0_scalar` on `dispersion.kalinikos_slavin` is rejected to prevent wavevector-axis models from being overlaid onto frequency-only FFT views.
+  - In `dispersion.kalinikos_slavin` v2.0.0 (`fullmag.analytical_model_contract.v2`), combining `surface_pinning_ks` with `diagonal_unpinned` or `diagonal_pinned` is rejected; callers must select `diagonal_partial_pinning`. Requesting `f0_scalar` evaluates the exact $k = 0$ fundamental standing mode frequency $f_0(0)$ (reducing identically to Equation {eq}`eq-smit-beljers-tangent` for unpinned spins), whereas incompatible output quantities such as `delta_f_of_f` or `core_orbit_xy_t` fail closed.
 
 (python-api)=
 ## 5. Python API
@@ -280,9 +281,10 @@ Analytical reference evaluations do not mutate solver `ProblemIR`; instead, ever
 
 ```json
 {
+  "contract_version": "fullmag.analytical_model_contract.v2",
   "model_id": "dispersion.kalinikos_slavin",
-  "model_version": "1.0.0",
-  "implementation_version": "fullmag-analytical-models/0.1.0",
+  "model_version": "2.0.0",
+  "implementation_version": "fullmag-analytical-models/0.2.0",
   "formulation_id": "diagonal_unpinned",
   "enabled_effects": ["dipole_exchange"],
   "effective_parameters_si": {
@@ -310,7 +312,8 @@ Analytical reference evaluations do not mutate solver `ProblemIR`; instead, ever
 ## 7. Round-Trip and Failure Semantics
 
 - **Requested intent vs. resolved execution:** Callers specify requested intent (`model_id`, `formulation_id`, `enabled_effects`, `parameters_si`, `quantity`, `sampling`); resolved execution records the exact normalized `enabled_effects`, effective SI parameters (with explicit defaults filled), `model_version`, `implementation_version`, and SHA-256 `input_sha256` inside `ScientificModelProvenance`.
-- **Unsupported combinations:** Unknown formulations, unknown effects, mathematically forbidden combinations (`uniform_saturated` + `oblique_field_tilt`, `diagonal_unpinned`/`diagonal_pinned` + `surface_pinning_ks`), or unsupported output quantities (`f0_scalar` on `dispersion.kalinikos_slavin`) fail closed with HTTP `400 Bad Request` / Python `ValueError` and an explicit physical remediation message.
+- **Unsupported combinations:** Unknown formulations, unknown effects, mathematically forbidden combinations (`uniform_saturated` + `oblique_field_tilt`, `diagonal_unpinned`/`diagonal_pinned` + `surface_pinning_ks`), or unsupported output quantities (`delta_f_of_f` on `dispersion.kalinikos_slavin`) fail closed with HTTP `400 Bad Request` / Python `ValueError` and an explicit physical remediation message.
+- **Fail-closed restoration and contract versioning (`fullmag.analytical_model_contract.v2`):** Both `fmr.kittel@2.0.0` (canonical Verba–Körber ellipticity $\varepsilon \ge 1$) and `dispersion.kalinikos_slavin@2.0.0` (SI schema `thickness_m`, `D_ind`, `Ks_surf`, plus $k = 0$ `f0_scalar`) carry `contract_version = "fullmag.analytical_model_contract.v2"`. Saved `1.0.0` records are inspected by `assess_saved_model_record` across SQLite `My Models`, project/scene files, `.fullmag-analysis.json` sidecars, and Python `fm.analysis.models.inspect_saved_record`: proven mathematically equivalent subsets migrate explicitly, whereas ambiguous legacy records (such as `fmr.kittel@1.0.0` `ellipticity_of_H` or legacy `3241` `dispersion.kalinikos_slavin@1.0.0` with `pinning_parameter` / `D_int`), unknown model IDs, or unrecognized contract versions are classified `blocked_read_only` (preserving original configuration and saved results read-only without substituting defaults or another model).
 - **Validation errors:** Non-finite numbers, unknown parameter keys, out-of-range SI values, negative `B_ext` in `uniform_saturated`, mismatched `sample_ids` lengths, unknown `branch_id`/`mode_id` fit/validate selectors, or empty/mismatched `x_si`/`y_si` arrays fail closed with deterministic validation errors before evaluation or fitting.
 - **Pinned result immutability:** Pinned analytical overlays preserve `model_version`, `implementation_version`, `effective_parameters_si`, `branch_id`, `mode_id`, `sample_ids`, and `input_sha256` so library updates never silently rewrite historical project results (ADR 0083 & ADR 0096).
 
@@ -327,7 +330,7 @@ Analytical reference evaluations do not mutate solver `ProblemIR`; instead, ever
 - Kittel / Smit–Beljers core: `crates/fullmag-analytical-models/src/models/fmr/kittel.rs` (`KittelModel`, `evaluate_uniform_saturated`, `evaluate_smit_beljers`, `free_energy_density`).
 - Kalinikos–Slavin diagonal core: `crates/fullmag-analytical-models/src/models/dispersion/kalinikos_slavin.rs` (`KalinikosSlavinModel`, `solve_thin_film_equilibrium`, `kalinikos_slavin_p_nn`, `evaluate_ks_diagonal_hz`, `evaluate_ks_group_velocity_m_per_s`).
 - Fitting & validation engine: `crates/fullmag-analytical-models/src/fitting.rs` (`run_model_fit`, `run_model_validate`).
-- Registry, quantities & legality checks: `crates/fullmag-analytical-models/src/manifest.rs` (`AnalyticalModelManifest`), `crates/fullmag-analytical-models/src/quantities.rs` (`EvaluatedBranch`, `EvaluatedGrid2D`), `crates/fullmag-analytical-models/src/registry.rs` (`AnalyticalModelRegistry`).
+- Registry, quantities, restoration & legality checks: `crates/fullmag-analytical-models/src/manifest.rs` (`AnalyticalModelManifest`), `crates/fullmag-analytical-models/src/quantities.rs` (`EvaluatedBranch`, `EvaluatedGrid2D`), `crates/fullmag-analytical-models/src/registry.rs` (`AnalyticalModelRegistry`), `crates/fullmag-analytical-models/src/restoration.rs` (`assess_saved_model_record`).
 - Lightweight PyO3 & Python API: `crates/fullmag-analytical-py/src/lib.rs` (`evaluate_json`), `packages/fullmag-py/src/fullmag/analysis/models/__init__.py` (`evaluate`, `fit`, `validate`).
 - HTTP API v2 & SQLite `My Models`: `crates/fullmag-api/src/router_v2/handlers/analytical_models.rs` (`evaluate_analytical_model`), `crates/fullmag-workspace/src/analytical_model_catalog.rs` (`AnalyticalModelLibraryStore`).
 
@@ -337,13 +340,14 @@ Analytical reference evaluations do not mutate solver `ProblemIR`; instead, ever
 - **Kittel (1948) & Smit–Beljers (1955):** `kittel_1948_thin_film_matches_closed_form_to_machine_precision` ($< 10^{-12}$ rel. error), `smit_beljers_1955_preset_matches_independent_reference_points` ($< 10^{-9}$), `smit_beljers_matches_kittel_in_plane_and_perpendicular_limits` ($< 10^{-11}$), and `ellipticity_matches_between_kittel_and_smit_beljers_for_positive_and_negative_meff` ($< 10^{-11}$).
 - **Kalinikos–Slavin (1986) & Moon et al. (2013):** `all_ks_publication_presets_match_expected_reference_points` (DE, BV, OOP FVMSW, and Pt/CoFeB iDMI to $< 10^{-10}$), `p_nn_matches_direct_2d_quadrature_for_unpinned_and_pinned` ($< 5\times 10^{-6}$ against 400-point 2D numerical quadrature + partial Rado–Weertman convergence to unpinned/pinned limits), `k_zero_limit_matches_kittel_fmr_to_machine_precision` ($< 10^{-11}$), `surface_2d_fvmsw_is_isotropic_and_inplane_shows_de_bv_anisotropy`, and `group_velocity_is_positive_for_de_and_negative_for_low_k_bv`.
 - **Composition legality, branch-scoped fitting & applicability:** `forbidden_combination_uniform_saturated_plus_oblique_tilt_is_rejected`, `uniform_saturated_rejects_negative_b_ext_fail_closed`, `forbidden_surface_pinning_composition_and_unsupported_f0_are_rejected`, `bounded_fit_recovers_ms_and_pma_from_synthetic_fmr_data`, `bounded_fit_recovers_aex_and_dind_on_selected_branch_with_sample_ids`, and `applicability_flags_thick_film_hybridization_and_omitted_dmi`.
-- **Python packaging, offline error & API v2 ↔ PyO3 parity:** `test_clear_actionable_error_when_native_extension_absent`, `test_kittel_f0_scalar_vs_f_of_h_units_and_composition_legality`, `test_kalinikos_slavin_presets_2d_surface_vg_and_python_reproduction`, and `test_api_v2_and_pyo3_numerical_parity` (`rtol = 1e-12, atol = 1e-15`).
+- **Contract restoration & legacy compatibility (`restoration.rs`):** `unknown_model_and_unknown_contract_are_blocked_without_substitution`, `kittel_v1_migrates_f_of_h_and_blocks_ambiguous_ellipticity`, `kalinikos_slavin_v1_distinguishes_3255_3241_proven_and_3241_ambiguous_records`, and `proven_3241_ks_migrations_match_closed_form_equations_to_1e_11` ($< 10^{-11}$ rel. error).
+- **Python packaging, offline error & API v2 ↔ PyO3 parity:** `test_clear_actionable_error_when_native_extension_absent`, `test_kittel_f0_scalar_vs_f_of_h_units_and_composition_legality`, `test_kalinikos_slavin_presets_2d_surface_vg_and_python_reproduction`, `test_saved_record_inspection_and_fail_closed_restoration`, and `test_api_v2_and_pyo3_numerical_parity` (`rtol = 1e-12, atol = 1e-15`).
 
 (limitations)=
 ## 11. Limitations
 
-- `fmr.kittel` v1.0.0 omits cubic magnetocrystalline anisotropy, higher-order uniaxial $K_{u2}$, and $\mathcal{O}(\alpha^2)$ Gilbert frequency pull.
-- `dispersion.kalinikos_slavin` v1.0.0 implements the diagonal approximation; off-diagonal DE–PSSW mode hybridization ($P_{nn'}, Q_{nn'}$ avoided crossings in thick films) requires the Stage 2 `dispersion.kalinikos_slavin_matrix` model.
+- `fmr.kittel` v2.0.0 omits cubic magnetocrystalline anisotropy, higher-order uniaxial $K_{u2}$, and $\mathcal{O}(\alpha^2)$ Gilbert frequency pull.
+- `dispersion.kalinikos_slavin` v2.0.0 implements the diagonal approximation; off-diagonal DE–PSSW mode hybridization ($P_{nn'}, Q_{nn'}$ avoided crossings in thick films) requires `dispersion.kalinikos_slavin_matrix`.
 - Both models neglect finite lateral confinement (waveguide width quantization) and bulk-DMI top/bottom boundary twist.
 
 (scientific-bibliography)=
@@ -370,3 +374,4 @@ Analytical reference evaluations do not mutate solver `ProblemIR`; instead, ever
 | Bounded Fit & Validate | `crates/fullmag-analytical-models/src/fitting.rs` | `run_model_fit` | Branch-scoped bounded Levenberg–Marquardt fitting | Reference (all lanes) | `bounded_fit_recovers_aex_and_dind_on_selected_branch_with_sample_ids` | verified |
 | Python `fm.analysis.models` | `packages/fullmag-py/src/fullmag/analysis/models/__init__.py` | `evaluate` | Public Python entry point backed by `_fullmag_analytical` or API v2 | Reference (all lanes) | `test_kalinikos_slavin_presets_2d_surface_vg_and_python_reproduction` | verified |
 | API v2 Evaluate Route | `crates/fullmag-api/src/router_v2/handlers/analytical_models.rs` | `evaluate_analytical_model` | Sessionless HTTP v2 evaluation endpoint | Reference (all lanes) | `analytical_model_evaluate_fit_validate_routes_work_without_live_session` | verified |
+| Contract Restoration | `crates/fullmag-analytical-models/src/restoration.rs` | `assess_saved_model_record` | Fail-closed saved model compatibility assessment and proven v1 migration | Reference (all lanes) | `proven_3241_ks_migrations_match_closed_form_equations_to_1e_11` | verified |

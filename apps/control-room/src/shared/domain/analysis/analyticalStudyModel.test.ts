@@ -18,7 +18,8 @@ import {
 
 export const TEST_KITTEL_MANIFEST: AnalyticalModelManifestDto = {
   model_id: "fmr.kittel",
-  model_version: "1.0.0",
+  model_version: "2.0.0",
+  contract_version: "fullmag.analytical_model_contract.v2",
   title: "Kittel / Smit–Beljers FMR",
   short_title: "Kittel FMR",
   category: "ferromagnetic_resonance",
@@ -178,7 +179,8 @@ export const TEST_KITTEL_MANIFEST: AnalyticalModelManifestDto = {
 
 export const TEST_KS_MANIFEST: AnalyticalModelManifestDto = {
   model_id: "dispersion.kalinikos_slavin",
-  model_version: "1.0.0",
+  model_version: "2.0.0",
+  contract_version: "fullmag.analytical_model_contract.v2",
   title: "Kalinikos–Slavin Dipole-Exchange Spin Waves",
   short_title: "Kalinikos–Slavin",
   category: "spin_wave_dispersion",

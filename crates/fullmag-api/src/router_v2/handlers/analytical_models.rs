@@ -9,8 +9,10 @@ use axum::extract::{rejection::JsonRejection, Path as AxumPath};
 use axum::http::StatusCode;
 use axum::Json;
 use fullmag_analytical_models::{
-    AnalyticalModelError, AnalyticalModelManifest, AnalyticalModelRegistry, EvaluateRequest,
-    EvaluateResult, FitRequest, FitResult, ValidateRequest, ValidateResult, IMPLEMENTATION_VERSION,
+    assess_saved_model_record, AnalyticalModelError, AnalyticalModelManifest,
+    AnalyticalModelRegistry, EvaluateRequest, EvaluateResult, FitRequest, FitResult,
+    SavedModelCompatibilityReport, SavedModelRecordInput, ValidateRequest, ValidateResult,
+    ANALYTICAL_CONTRACT_VERSION, IMPLEMENTATION_VERSION,
 };
 use fullmag_workspace::analytical_model_catalog::{
     default_analytical_model_library_path, AnalyticalModelLibraryError,
@@ -23,11 +25,19 @@ use utoipa::ToSchema;
 use crate::error::ApiError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UserAnalyticalModelLibraryEntry {
+    #[serde(flatten)]
+    pub entry: UserAnalyticalModelEntry,
+    pub record_compatibility: SavedModelCompatibilityReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AnalyticalModelLibraryResource {
     pub revision: u64,
+    pub contract_version: String,
     pub implementation_version: String,
     pub models: Vec<AnalyticalModelManifest>,
-    pub user_models: Vec<UserAnalyticalModelEntry>,
+    pub user_models: Vec<UserAnalyticalModelLibraryEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -86,10 +96,25 @@ async fn run_store<T: Send + 'static>(
         .map_err(|error| ApiError::internal(format!("analytical model library task failed: {error}")))?
 }
 
-fn validate_against_registry(entry: &UserAnalyticalModelWriteRequest) -> Result<(), ApiError> {
+fn validate_against_registry(entry: &mut UserAnalyticalModelWriteRequest) -> Result<(), ApiError> {
     let registry = AnalyticalModelRegistry::new_builtin();
     let model = registry.get(&entry.model_id).map_err(map_model_error)?;
     let manifest = model.manifest();
+    if entry.model_version.trim() != manifest.model_version {
+        return Err(ApiError::bad_request(format!(
+            "model_version '{}' does not match current version '{}' for '{}'",
+            entry.model_version, manifest.model_version, manifest.model_id
+        )));
+    }
+    if let Some(ref cv) = entry.contract_version {
+        let trimmed = cv.trim();
+        if !trimmed.is_empty() && trimmed != ANALYTICAL_CONTRACT_VERSION {
+            return Err(ApiError::bad_request(format!(
+                "contract_version '{trimmed}' does not match current contract '{ANALYTICAL_CONTRACT_VERSION}'"
+            )));
+        }
+    }
+    entry.contract_version = Some(ANALYTICAL_CONTRACT_VERSION.to_string());
     manifest
         .validate_composition(&entry.formulation_id, &entry.enabled_effects)
         .map_err(map_model_error)?;
@@ -124,8 +149,8 @@ pub async fn list_analytical_models() -> Result<Json<AnalyticalModelLibraryResou
 pub async fn create_analytical_model(
     request: Result<Json<UserAnalyticalModelWriteRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<UserAnalyticalModelMutationResource>), ApiError> {
-    let request = json_request(request)?;
-    validate_against_registry(&request)?;
+    let mut request = json_request(request)?;
+    validate_against_registry(&mut request)?;
     let created = run_store(move |db| create_at(db, request)).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -146,8 +171,8 @@ pub async fn update_analytical_model(
     AxumPath(id): AxumPath<String>,
     request: Result<Json<AnalyticalModelLibraryUpdateRequest>, JsonRejection>,
 ) -> Result<Json<UserAnalyticalModelMutationResource>, ApiError> {
-    let request = json_request(request)?;
-    validate_against_registry(&request.entry)?;
+    let mut request = json_request(request)?;
+    validate_against_registry(&mut request.entry)?;
     run_store(move |db| update_at(db, &id, request))
         .await
         .map(Json)
@@ -252,15 +277,61 @@ pub async fn validate_analytical_model(
     Ok(Json(res))
 }
 
+#[utoipa::path(
+    post, path = "/v2/analysis/analytical-models/inspect-record",
+    request_body = SavedModelRecordInput,
+    responses(
+        (status = 200, description = "Fail-closed saved model compatibility & proven migration assessment", body = SavedModelCompatibilityReport),
+        (status = 400, description = "Malformed saved model record payload", body = crate::schemas::common::ApiErrorResponse),
+    ),
+    tag = "analysis"
+)]
+pub async fn inspect_saved_analytical_model_record(
+    request: Result<Json<SavedModelRecordInput>, JsonRejection>,
+) -> Result<Json<SavedModelCompatibilityReport>, ApiError> {
+    let request = json_request(request)?;
+    let report = tokio::task::spawn_blocking(move || {
+        let registry = AnalyticalModelRegistry::new_builtin();
+        assess_saved_model_record(&registry, &request)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("analytical record inspection failed: {e}")))?;
+    Ok(Json(report))
+}
+
 pub(crate) fn list_at(db: &Path) -> Result<AnalyticalModelLibraryResource, ApiError> {
     let store = AnalyticalModelLibraryStore::open(db).map_err(map_library_error)?;
     let listed = store.list().map_err(map_library_error)?;
     let registry = AnalyticalModelRegistry::new_builtin();
+    let user_models = listed
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let compatibility = assess_saved_model_record(
+                &registry,
+                &SavedModelRecordInput {
+                    model_id: entry.model_id.clone(),
+                    model_version: entry.model_version.clone(),
+                    contract_version: entry.contract_version.clone(),
+                    implementation_version: None,
+                    formulation_id: entry.formulation_id.clone(),
+                    enabled_effects: entry.enabled_effects.clone(),
+                    parameters_si: entry.parameters_si.clone(),
+                    quantity: None,
+                },
+            );
+            UserAnalyticalModelLibraryEntry {
+                entry,
+                record_compatibility: compatibility,
+            }
+        })
+        .collect();
     Ok(AnalyticalModelLibraryResource {
         revision: listed.revision,
+        contract_version: ANALYTICAL_CONTRACT_VERSION.to_string(),
         implementation_version: IMPLEMENTATION_VERSION.to_string(),
         models: registry.list_manifests(),
-        user_models: listed.entries,
+        user_models,
     })
 }
 
@@ -416,7 +487,8 @@ mod tests {
                 id: Some("user:test-kittel".into()),
                 name: "Test Kittel".into(),
                 model_id: "fmr.kittel".into(),
-                model_version: "1.0.0".into(),
+                model_version: "2.0.0".into(),
+                contract_version: Some(ANALYTICAL_CONTRACT_VERSION.into()),
                 formulation_id: "uniform_saturated".into(),
                 enabled_effects: vec!["demagnetization_shape".into()],
                 parameters_si: params,
@@ -426,5 +498,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(created.entry.id, "user:test-kittel");
+
+        // Legacy incompatible My Models entry persisted directly in SQLite must still list
+        // read-only with explicit `blocked_read_only` compatibility instead of crashing GET.
+        let _legacy = create_at(
+            &db,
+            UserAnalyticalModelWriteRequest {
+                id: Some("user:legacy-3241-ks-dmi".into()),
+                name: "Legacy 3241 KS DMI".into(),
+                model_id: "dispersion.kalinikos_slavin".into(),
+                model_version: "1.0.0".into(),
+                contract_version: None,
+                formulation_id: "diagonal".into(),
+                enabled_effects: vec!["exchange".into(), "dipolar".into(), "interfacial_dmi".into()],
+                parameters_si: BTreeMap::from([
+                    ("Ms".into(), 1200e3),
+                    ("Aex".into(), 15e-12),
+                    ("B_ext".into(), 0.2),
+                    ("thickness".into(), 20e-9),
+                    ("D_int".into(), 1.2e-3),
+                ]),
+                notes: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+        let listed_after = list_at(&db).unwrap();
+        assert_eq!(listed_after.contract_version, ANALYTICAL_CONTRACT_VERSION);
+        let legacy_listed = listed_after
+            .user_models
+            .iter()
+            .find(|u| u.entry.id == "user:legacy-3241-ks-dmi")
+            .unwrap();
+        assert_eq!(
+            legacy_listed.record_compatibility.status,
+            fullmag_analytical_models::SavedModelCompatibilityStatus::BlockedReadOnly
+        );
     }
 }

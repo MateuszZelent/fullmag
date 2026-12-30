@@ -25,6 +25,7 @@ import {
 } from "@/shared/charts/ScientificEChart";
 import {
   applyPresetToAnalyticalStudyDraft,
+  assessSavedAnalyticalModelRecord,
   buildDefaultSamplingForQuantity,
   buildDraftFromWorkspaceModel,
   buildEvaluateRequest,
@@ -33,8 +34,10 @@ import {
   createDefaultAnalyticalStudyDraft,
   deserializeProjectAnalyticalModel,
   formatApplicabilityStatusLabel,
+  formatRecordCompatibilityStatusLabel,
   formatValidationStatusLabel,
   groupParametersByGroup,
+  inferQuantityForSavedModel,
   parseTabularDataForFit,
   resolveVisibleParameters,
   serializeProjectAnalyticalModel,
@@ -167,14 +170,65 @@ export function AnalyticalStudyWorkspace({
   );
 
   const effectiveSelectedModelId = boundModelInstance?.modelId ?? selectedModelId;
+  const hasExplicitSavedTarget = Boolean(boundModelInstance || restored);
 
-  const activeManifest = useMemo(
-    () =>
-      availableManifests.find((m) => m.model_id === effectiveSelectedModelId) ??
-      availableManifests[0] ??
-      null,
-    [availableManifests, effectiveSelectedModelId],
-  );
+  // Fail-closed restoration invariant: when bound to a saved workspace model or
+  // reopened project snapshot, NEVER fall back to `availableManifests[0]`.
+  const activeManifest = useMemo(() => {
+    const exact =
+      availableManifests.find((m) => m.model_id === effectiveSelectedModelId) ?? null;
+    if (exact) return exact;
+    return hasExplicitSavedTarget ? null : (availableManifests[0] ?? null);
+  }, [availableManifests, effectiveSelectedModelId, hasExplicitSavedTarget]);
+
+  const recordCompatibility = useMemo(() => {
+    if (boundModelInstance) {
+      if (boundModelInstance.recordCompatibility?.status === "blocked_read_only") {
+        return boundModelInstance.recordCompatibility;
+      }
+      if (manifests.length > 0 || boundModelInstance.contractVersion) {
+        return assessSavedAnalyticalModelRecord(
+          {
+            modelId: boundModelInstance.modelId,
+            modelVersion: boundModelInstance.modelVersion,
+            contractVersion: boundModelInstance.contractVersion ?? null,
+            formulationId: boundModelInstance.formulationId,
+            enabledEffects: boundModelInstance.enabledEffects,
+            parametersSi: boundModelInstance.draftParams,
+            quantity: inferQuantityForSavedModel(boundModelInstance),
+          },
+          manifests,
+        );
+      }
+      return boundModelInstance.recordCompatibility ?? null;
+    }
+    if (restored) {
+      if (restored.recordCompatibility?.status === "blocked_read_only") {
+        return restored.recordCompatibility;
+      }
+      if (manifests.length > 0 || restored.contractVersion) {
+        return assessSavedAnalyticalModelRecord(
+          {
+            modelId: restored.draft.modelId,
+            modelVersion: restored.draft.modelVersion,
+            contractVersion:
+              restored.contractVersion ?? restored.manifestSnapshot.contract_version ?? null,
+            formulationId: restored.draft.formulationId,
+            enabledEffects: restored.draft.enabledEffects,
+            parametersSi: restored.draft.parametersSi,
+            quantity: restored.draft.quantity,
+          },
+          manifests.length > 0 ? manifests : [restored.manifestSnapshot],
+        );
+      }
+      return restored.recordCompatibility ?? null;
+    }
+    return null;
+  }, [boundModelInstance, manifests, restored]);
+
+  const isRecordBlockedReadOnly =
+    recordCompatibility?.status === "blocked_read_only" ||
+    (hasExplicitSavedTarget && !activeManifest);
 
   const [draft, setDraft] = useState<AnalyticalStudyDraft | null>(() => {
     if (boundModelInstance && activeManifest) {
@@ -304,6 +358,13 @@ export function AnalyticalStudyWorkspace({
   };
 
   const handleEvaluate = async (): Promise<void> => {
+    if (isRecordBlockedReadOnly) {
+      setErrorMsg(
+        recordCompatibility?.reason ??
+          "Saved analytical model record is read-only and blocked from recomputation.",
+      );
+      return;
+    }
     if (!activeManifest || !effectiveDraft || !executionClient) return;
     if (!compositionCheck.valid || paramErrors.length > 0) {
       setErrorMsg(compositionCheck.errors[0] ?? paramErrors[0]?.message ?? "Invalid model state.");
@@ -328,6 +389,13 @@ export function AnalyticalStudyWorkspace({
   };
 
   const handleFit = async (): Promise<void> => {
+    if (isRecordBlockedReadOnly) {
+      setErrorMsg(
+        recordCompatibility?.reason ??
+          "Saved analytical model record is read-only and blocked from fitting.",
+      );
+      return;
+    }
     if (!activeManifest || !effectiveDraft || !executionClient) return;
     if (!compositionCheck.valid) {
       setErrorMsg(compositionCheck.errors[0] ?? "Invalid composition.");
@@ -371,6 +439,13 @@ export function AnalyticalStudyWorkspace({
   };
 
   const handleValidate = async (): Promise<void> => {
+    if (isRecordBlockedReadOnly) {
+      setErrorMsg(
+        recordCompatibility?.reason ??
+          "Saved analytical model record is read-only and blocked from validation.",
+      );
+      return;
+    }
     if (!activeManifest || !effectiveDraft || !executionClient) return;
     const xCol =
       parsedTable.columns.find((c) => c.name === effectiveXColumn) ?? parsedTable.columns[0];
@@ -529,6 +604,158 @@ export function AnalyticalStudyWorkspace({
       ],
     });
   }, [evalResult]);
+
+  if (isRecordBlockedReadOnly) {
+    const blockedModelId =
+      boundModelInstance?.modelId ?? restored?.draft.modelId ?? effectiveSelectedModelId;
+    const blockedModelVersion =
+      boundModelInstance?.modelVersion ?? restored?.draft.modelVersion ?? "unknown";
+    const blockedContractVersion =
+      boundModelInstance?.contractVersion ??
+      restored?.contractVersion ??
+      recordCompatibility?.originalContractVersion ??
+      "unspecified (legacy v1)";
+    const blockedFormulation =
+      boundModelInstance?.formulationId ?? restored?.draft.formulationId ?? "(unspecified)";
+    const blockedEffects =
+      boundModelInstance?.enabledEffects ?? restored?.draft.enabledEffects ?? [];
+    const blockedParams =
+      boundModelInstance?.draftParams ?? restored?.draft.parametersSi ?? {};
+    const blockedReason =
+      recordCompatibility?.reason ??
+      `Model "${blockedModelId}@${blockedModelVersion}" is unavailable or incompatible with this contract. Original configuration and saved results are preserved read-only.`;
+
+    return (
+      <div
+        className={cn(
+          "flex h-full min-w-0 flex-col gap-fm-3 overflow-y-auto bg-fm-app p-fm-3",
+          className,
+        )}
+        data-compatibility-status="blocked_read_only"
+        data-model-id={blockedModelId}
+        data-slot="analytical-study-blocked-readonly"
+      >
+        <div
+          className="flex items-start gap-2 rounded-fm-card border border-fm-danger/40 bg-fm-danger/10 p-fm-3 text-xs text-fm-danger"
+          data-slot="analytical-record-compatibility-blocked"
+          role="alert"
+        >
+          <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <div className="flex flex-col gap-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-semibold">
+                Record Compatibility: {formatRecordCompatibilityStatusLabel("blocked_read_only")}
+              </span>
+              <Badge variant="danger">{recordCompatibility?.code ?? "unknown_model_id"}</Badge>
+            </div>
+            <p className="text-fm-primary">{blockedReason}</p>
+            <p className="text-[11px] text-fm-secondary">
+              Record compatibility is strictly separate from physics validation and simulation
+              applicability. Original SI parameters, formulation, effects, and any saved results
+              remain preserved read-only; recomputation is blocked.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-fm-card border border-fm-border-subtle bg-fm-panel px-fm-3 py-fm-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-medium text-fm-primary">
+              {boundModelInstance?.label ?? restored?.label ?? blockedModelId}
+            </span>
+            <Badge variant="secondary">{blockedModelId}@{blockedModelVersion}</Badge>
+            <Badge variant="secondary">Contract: {blockedContractVersion}</Badge>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button disabled disabledReason={blockedReason} size="sm" variant="primary">
+              <Play size={12} data-icon="inline-start" aria-hidden="true" />
+              Evaluate
+            </Button>
+          </div>
+        </div>
+
+        <section
+          aria-label="Preserved original model record"
+          className="flex flex-col gap-fm-2 rounded-fm-card border border-fm-border-subtle bg-fm-panel p-fm-3 text-xs"
+        >
+          <span className="font-medium text-fm-primary">
+            Preserved Original Record (Read-Only)
+          </span>
+          <div className="grid gap-1.5 sm:grid-cols-2">
+            <div>
+              <span className="text-fm-muted">Formulation: </span>
+              <span className="font-fm-mono text-fm-primary">{blockedFormulation}</span>
+            </div>
+            <div>
+              <span className="text-fm-muted">Enabled effects: </span>
+              <span className="font-fm-mono text-fm-primary">
+                {blockedEffects.length > 0 ? blockedEffects.join(", ") : "(none)"}
+              </span>
+            </div>
+          </div>
+          <div className="overflow-x-auto rounded-fm-input border border-fm-border-subtle bg-fm-field p-fm-2">
+            <table className="w-full border-collapse text-left text-[11px]">
+              <thead>
+                <tr className="border-b border-fm-border-subtle text-fm-muted">
+                  <th className="px-2 py-1 font-medium">SI Parameter</th>
+                  <th className="px-2 py-1 font-medium">Preserved Value</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Object.entries(blockedParams).map(([k, v]) => (
+                  <tr className="border-b border-fm-border-subtle/50 last:border-b-0" key={k}>
+                    <td className="px-2 py-1 font-fm-mono text-fm-primary">{k}</td>
+                    <td className="px-2 py-1 font-fm-mono text-fm-primary">{String(v)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {evalResult ? (
+          <section
+            aria-label="Preserved saved analytical result"
+            className="flex flex-col gap-fm-2 rounded-fm-card border border-fm-border-subtle bg-fm-panel p-fm-3"
+            data-payload-kind={evalResult.payload.kind}
+            data-slot="analytical-evaluate-output-readonly"
+          >
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="font-medium text-fm-primary">
+                Preserved Saved Result (Read-Only) · {evalResult.quantity}
+              </span>
+              <Badge variant="secondary">
+                {formatValidationStatusLabel(
+                  evalResult.provenance.implementation_validation_status,
+                )}
+              </Badge>
+            </div>
+            {evalResult.payload.kind === "scalar" ? (
+              <div className="flex items-baseline justify-between rounded-fm-input border border-fm-border-subtle bg-fm-field p-fm-3">
+                <span className="text-xs text-fm-secondary">{evalResult.payload.label}</span>
+                <span className="font-fm-mono text-base font-semibold text-fm-primary">
+                  {evalResult.payload.value_si.toPrecision(6)} {evalResult.payload.unit_si}
+                </span>
+              </div>
+            ) : evalResult.payload.kind === "curve1_d" && curve1DOptionBuilder ? (
+              <div className="h-64 w-full">
+                <ScientificEChart
+                  ariaLabel="Preserved analytical curve (read-only)"
+                  optionBuilder={curve1DOptionBuilder}
+                />
+              </div>
+            ) : evalResult.payload.kind === "surface2_d" && surface2DMapOptionBuilder ? (
+              <div className="h-72 w-full">
+                <ScientificEChart
+                  ariaLabel="Preserved analytical surface (read-only)"
+                  optionBuilder={surface2DMapOptionBuilder}
+                />
+              </div>
+            ) : null}
+          </section>
+        ) : null}
+      </div>
+    );
+  }
 
   if (!activeManifest || !effectiveDraft) {
     return (

@@ -113,6 +113,7 @@ impl AnalyticalModel for HerringKittelModel {
         AnalyticalModelManifest {
             model_id: HK_MODEL_ID.into(),
             model_version: HK_MODEL_VERSION.into(),
+            contract_version: crate::ANALYTICAL_CONTRACT_VERSION.into(),
             title: "Herring–Kittel (1951) Bulk 3D Dipole–Exchange".into(),
             short_title: "Herring–Kittel".into(),
             category: AnalyticalModelCategory::SpinWaveDispersion,

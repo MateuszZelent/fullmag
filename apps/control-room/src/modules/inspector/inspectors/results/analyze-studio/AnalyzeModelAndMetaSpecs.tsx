@@ -23,7 +23,12 @@ import type {
   AnalyzeWorkspaceStore,
 } from "@/kernel/analysis";
 import type { Selection } from "@/kernel/selection/selectionTypes";
-import type { AnalyticalModelManifestDto } from "@/shared/domain/analysis/analyticalStudyModel";
+import {
+  assessSavedAnalyticalModelRecord,
+  formatRecordCompatibilityStatusLabel,
+  inferQuantityForSavedModel,
+  type AnalyticalModelManifestDto,
+} from "@/shared/domain/analysis/analyticalStudyModel";
 import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { Switch } from "@/shared/ui/Switch";
 
@@ -83,11 +88,13 @@ interface ModelInspectorDraft {
 export function AnalyzeAnalyticalModelInspector({
   model,
   manifest = null,
+  catalogManifests = [],
   workspace,
   onEvaluate,
 }: {
   readonly model: AnalyticalModelInstance;
   readonly manifest?: AnalyticalModelManifestDto | null;
+  readonly catalogManifests?: readonly AnalyticalModelManifestDto[];
   readonly workspace: AnalyzeWorkspaceStore;
   readonly onEvaluate?: (model: AnalyticalModelInstance) => Promise<void> | void;
 }) {
@@ -95,6 +102,31 @@ export function AnalyzeAnalyticalModelInspector({
     () => resolveEffectiveModelParametersSi(model, manifest),
     [manifest, model],
   );
+
+  const compatibilityReport = useMemo(() => {
+    if (model.recordCompatibility?.status === "blocked_read_only") {
+      return model.recordCompatibility;
+    }
+    const manifestsForCheck =
+      catalogManifests.length > 0 ? catalogManifests : manifest ? [manifest] : [];
+    if (manifestsForCheck.length > 0 || model.contractVersion) {
+      return assessSavedAnalyticalModelRecord(
+        {
+          modelId: model.modelId,
+          modelVersion: model.modelVersion,
+          contractVersion: model.contractVersion ?? null,
+          formulationId: model.formulationId,
+          enabledEffects: model.enabledEffects,
+          parametersSi: model.draftParams,
+          quantity: inferQuantityForSavedModel(model),
+        },
+        manifestsForCheck,
+      );
+    }
+    return model.recordCompatibility ?? null;
+  }, [catalogManifests, manifest, model]);
+
+  const isBlockedReadOnly = compatibilityReport?.status === "blocked_read_only";
 
   const draft = useMemo<ModelInspectorDraft>(
     () => ({
@@ -394,6 +426,26 @@ export function AnalyzeAnalyticalModelInspector({
     });
 
     const notices = [
+      ...(isBlockedReadOnly && compatibilityReport?.reason
+        ? [
+            {
+              id: "model-record-compatibility-blocked",
+              tone: "err" as const,
+              title: "Saved record blocked (read-only)",
+              text: compatibilityReport.reason,
+            },
+          ]
+        : []),
+      ...(compatibilityReport?.status === "proven_migration" && compatibilityReport.reason
+        ? [
+            {
+              id: "model-record-compatibility-migrated",
+              tone: "info" as const,
+              title: "Proven contract migration available",
+              text: compatibilityReport.reason,
+            },
+          ]
+        : []),
       ...(model.status === "stale" && model.staleReason
         ? [
             {
@@ -433,14 +485,26 @@ export function AnalyzeAnalyticalModelInspector({
         renameFieldKey: "label",
         kindLabel: manifest?.title ?? "Analytical Model",
         entityId: model.modelInstanceId,
-        statePill: () => ({
-          tone: modelStatusTone(model.status),
-          label: modelStatusLabel(model.status),
-        }),
+        statePill: () =>
+          isBlockedReadOnly
+            ? { tone: "err" as const, label: "Read-only (Incompatible)" }
+            : {
+                tone: modelStatusTone(model.status),
+                label: modelStatusLabel(model.status),
+              },
       },
       facts: () => [
         { id: "model", label: "Model", value: model.modelId },
         { id: "version", label: "Version", value: model.modelVersion },
+        ...(compatibilityReport
+          ? [
+              {
+                id: "record-compatibility",
+                label: "Record compatibility",
+                value: formatRecordCompatibilityStatusLabel(compatibilityReport.status),
+              },
+            ]
+          : []),
         { id: "mode", label: "Mode", value: model.executionMode },
         ...(model.computeRevision > 0
           ? [{ id: "rev", label: "Revision", value: `r${model.computeRevision}` }]
@@ -451,20 +515,28 @@ export function AnalyzeAnalyticalModelInspector({
       commitBar: {
         mode: "immediate",
         statusMessage: () =>
-          model.status === "running"
-            ? "Evaluating analytical model…"
-            : model.status === "ready"
-              ? `Evaluated at revision r${model.computeRevision}.`
-              : model.status === "stale"
-                ? "SI parameters changed since last Evaluate."
-                : "Standalone analytical model — no simulation session required.",
+          isBlockedReadOnly
+            ? "Saved record preserved read-only — recomputation is blocked."
+            : model.status === "running"
+              ? "Evaluating analytical model…"
+              : model.status === "ready"
+                ? `Evaluated at revision r${model.computeRevision}.`
+                : model.status === "stale"
+                  ? "SI parameters changed since last Evaluate."
+                  : "Standalone analytical model — no simulation session required.",
         actions: [
           {
             id: "evaluate-model",
             label: "Evaluate",
             icon: Play,
             variant: "primary",
+            disabledReason: () =>
+              isBlockedReadOnly
+                ? (compatibilityReport?.reason ??
+                  "Saved record is read-only and blocked from recomputation.")
+                : null,
             onRun: async (ctx) => {
+              if (isBlockedReadOnly) return;
               if (onEvaluate) {
                 await onEvaluate(model);
               } else {
@@ -506,7 +578,7 @@ export function AnalyzeAnalyticalModelInspector({
         ],
       },
     };
-  }, [effectiveParamsSi, manifest, model, onEvaluate, workspace]);
+  }, [compatibilityReport, effectiveParamsSi, isBlockedReadOnly, manifest, model, onEvaluate, workspace]);
 
   return (
     <InspectorTemplate

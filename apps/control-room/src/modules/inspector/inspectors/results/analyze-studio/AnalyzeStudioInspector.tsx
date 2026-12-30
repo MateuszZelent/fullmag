@@ -24,6 +24,8 @@ import {
   AnalyticalModelsReferenceSection,
 } from "@/shared/analysis";
 import {
+  assessSavedAnalyticalModelRecord,
+  inferQuantityForSavedModel,
   toScientificModelProvenance,
   type AnalyticalModelManifestDto,
   type EvaluateRequestDto,
@@ -453,6 +455,32 @@ function AnalyzeStudioInspectorBody({
 
   const handleEvaluateModel = useCallback(
     async (model: AnalyticalModelInstance) => {
+      const compatibility =
+        model.recordCompatibility?.status === "blocked_read_only"
+          ? model.recordCompatibility
+          : catalogManifests.length > 0 || model.contractVersion
+            ? assessSavedAnalyticalModelRecord(
+                {
+                  modelId: model.modelId,
+                  modelVersion: model.modelVersion,
+                  contractVersion: model.contractVersion ?? null,
+                  formulationId: model.formulationId,
+                  enabledEffects: model.enabledEffects,
+                  parametersSi: model.draftParams,
+                  quantity: inferQuantityForSavedModel(model),
+                },
+                catalogManifests,
+              )
+            : null;
+      if (compatibility?.status === "blocked_read_only") {
+        workspace.markAnalyticalModelFailed(model.modelInstanceId, {
+          error:
+            compatibility.reason ??
+            "Saved analytical model record is read-only and blocked from recomputation.",
+        });
+        return;
+      }
+
       if (onEvaluateModel) {
         await onEvaluateModel(model);
         return;
@@ -704,6 +732,7 @@ function AnalyzeStudioInspectorBody({
       catalogManifests.find((m) => m.model_id === activeModel.modelId) ?? null;
     return (
       <AnalyzeAnalyticalModelInspector
+        catalogManifests={catalogManifests}
         manifest={matchedManifest}
         model={activeModel}
         workspace={workspace}

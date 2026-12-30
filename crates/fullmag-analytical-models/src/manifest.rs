@@ -179,11 +179,17 @@ pub struct ModelDocumentation {
     pub python_example: String,
 }
 
+fn default_contract_version() -> String {
+    crate::ANALYTICAL_CONTRACT_VERSION.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AnalyticalModelManifest {
     pub model_id: String,
     pub model_version: String,
+    #[serde(default = "default_contract_version")]
+    pub contract_version: String,
     pub title: String,
     pub short_title: String,
     pub category: AnalyticalModelCategory,
@@ -335,6 +341,8 @@ impl AnalyticalModelManifest {
 pub struct ScientificModelProvenance {
     pub model_id: String,
     pub model_version: String,
+    #[serde(default = "default_contract_version")]
+    pub contract_version: String,
     pub implementation_version: String,
     pub formulation_id: String,
     pub enabled_effects: Vec<String>,
@@ -361,6 +369,7 @@ impl ScientificModelProvenance {
         let fingerprint_payload = serde_json::json!({
             "model_id": &manifest.model_id,
             "model_version": &manifest.model_version,
+            "contract_version": &manifest.contract_version,
             "implementation_version": crate::IMPLEMENTATION_VERSION,
             "formulation_id": formulation_id,
             "enabled_effects": enabled_effects,
@@ -374,6 +383,7 @@ impl ScientificModelProvenance {
         Self {
             model_id: manifest.model_id.clone(),
             model_version: manifest.model_version.clone(),
+            contract_version: manifest.contract_version.clone(),
             implementation_version: crate::IMPLEMENTATION_VERSION.to_string(),
             formulation_id: formulation_id.to_string(),
             enabled_effects: enabled_effects.to_vec(),

@@ -364,6 +364,7 @@ impl AnalyticalModel for SafBilayerModel {
         AnalyticalModelManifest {
             model_id: SAF_MODEL_ID.into(),
             model_version: SAF_MODEL_VERSION.into(),
+            contract_version: crate::ANALYTICAL_CONTRACT_VERSION.into(),
             title: "Gallardo (2019) SAF / Coupled Bilayer".into(),
             short_title: "SAF Bilayer".into(),
             category: AnalyticalModelCategory::CoupledMagneticLayers,

@@ -50,6 +50,7 @@ import {
   type AnalyzeStarterTemplate,
 } from "./analyzeTemplates";
 import {
+  ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
   ENTIRE_DOMAIN_TARGET_SCOPE,
   type AnalysisFolderNode,
   type AnalysisInputBinding,
@@ -63,6 +64,7 @@ import {
   type AnalyticalReferencePresentation,
   type AnalyzeTreeSelection,
   type AnalyzeWorkspaceState,
+  type SavedModelCompatibilityReport,
 } from "./analyzeWorkspaceTypes";
 
 export interface SourceInspectionMetadata {
@@ -168,6 +170,7 @@ export interface CreateAnalyticalModelInstanceInput {
   readonly modelInstanceId?: string;
   readonly modelId: string;
   readonly modelVersion?: string;
+  readonly contractVersion?: string | null;
   readonly label: string;
   readonly folderId?: string | null;
   readonly formulationId?: string;
@@ -175,6 +178,8 @@ export interface CreateAnalyticalModelInstanceInput {
   readonly draftParams?: Readonly<Record<string, number>>;
   readonly executionMode?: AnalyticalExecutionMode;
   readonly samplingSpec?: Readonly<Record<string, unknown>>;
+  readonly recordCompatibility?: SavedModelCompatibilityReport | null;
+  readonly preservedOriginalRecord?: Readonly<Record<string, unknown>> | null;
   readonly customLibraryId?: string | null;
   readonly presetId?: string | null;
   readonly presentation?: AnalyticalReferencePresentation;
@@ -990,6 +995,10 @@ export class AnalyzeWorkspaceStore {
       modelInstanceId,
       modelId: input.modelId,
       modelVersion: input.modelVersion ?? "1.0.0",
+      contractVersion:
+        input.contractVersion === undefined
+          ? ANALYTICAL_MODEL_CONTRACT_VERSION_V2
+          : input.contractVersion,
       label: input.label.trim() || input.modelId,
       folderId: input.folderId ?? null,
       sortOrder: nextSortOrder(siblings),
@@ -1007,6 +1016,12 @@ export class AnalyzeWorkspaceStore {
       staleReason: null,
       resultDatasetId: null,
       provenance: null,
+      ...(input.recordCompatibility !== undefined
+        ? { recordCompatibility: input.recordCompatibility }
+        : {}),
+      ...(input.preservedOriginalRecord !== undefined
+        ? { preservedOriginalRecord: input.preservedOriginalRecord }
+        : {}),
       customLibraryId: input.customLibraryId ?? null,
       presetId: input.presetId ?? null,
       presentation: input.presentation ? { ...input.presentation } : { visible: true },

@@ -44,7 +44,7 @@ use crate::quantities::{
 use crate::registry::AnalyticalModel;
 
 pub const KS_MODEL_ID: &str = "dispersion.kalinikos_slavin";
-pub const KS_MODEL_VERSION: &str = "1.0.0";
+pub const KS_MODEL_VERSION: &str = "2.0.0";
 
 pub const FORMULATION_DIAGONAL_UNPINNED: &str = "diagonal_unpinned";
 pub const FORMULATION_DIAGONAL_PINNED: &str = "diagonal_pinned";
@@ -757,6 +757,7 @@ impl AnalyticalModel for KalinikosSlavinModel {
         AnalyticalModelManifest {
             model_id: KS_MODEL_ID.into(),
             model_version: KS_MODEL_VERSION.into(),
+            contract_version: crate::ANALYTICAL_CONTRACT_VERSION.into(),
             title: "Kalinikos–Slavin (1986) Diagonal Dipole–Exchange".into(),
             short_title: "Kalinikos–Slavin".into(),
             category: AnalyticalModelCategory::SpinWaveDispersion,
@@ -1077,12 +1078,13 @@ impl AnalyticalModel for KalinikosSlavinModel {
                     description: "Symmetric surface pinning anisotropy energy density (d_pin = K_s / A_ex).".into(),
                 },
             ],
-            // Deliberately exposes wavevector-domain outputs only (f_of_k, f_of_kx_ky, v_g_of_k)
-            // so frequency-axis FFT views reject incompatible f(k) overlays automatically.
+            // Exposes wavevector-domain dispersion quantities (f_of_k, f_of_kx_ky, v_g_of_k)
+            // plus the exact k=0 uniform/PSSW scalar frequency marker (f0_scalar) for FFT overlays.
             outputs: vec![
                 AnalyticalQuantityKind::FOfK.descriptor(),
                 AnalyticalQuantityKind::FOfKxKy.descriptor(),
                 AnalyticalQuantityKind::VgOfK.descriptor(),
+                AnalyticalQuantityKind::F0Scalar.descriptor(),
             ],
             publications: vec![
                 PublicationCitation {
@@ -1395,6 +1397,24 @@ impl AnalyticalModel for KalinikosSlavinModel {
         );
 
         let payload = match request.quantity {
+            AnalyticalQuantityKind::F0Scalar => {
+                let n = mode_indices[0];
+                let f0_hz = evaluate_ks_diagonal_hz(&eval_params, &eq, 0.0, 0.0, n);
+                let branch_id = ks_branch_id(eval_params.pinning, n);
+                let mode_id = ks_mode_id(eval_params.pinning, n);
+                EvaluatedQuantityPayload::Scalar {
+                    branch_id: branch_id.clone(),
+                    mode_id: Some(mode_id),
+                    sample_id: format!("{branch_id}:k0"),
+                    value_si: f0_hz,
+                    unit_si: "Hz".into(),
+                    label: format!(
+                        "KS f0 (k=0, n={n}, {}) @ {:.1} mT",
+                        eval_params.pinning.tag(),
+                        eval_params.b_ext * 1e3
+                    ),
+                }
+            }
             AnalyticalQuantityKind::FOfK | AnalyticalQuantityKind::VgOfK => {
                 let axis = request
                     .sampling
@@ -2137,7 +2157,7 @@ mod tests {
             AnalyticalModelError::InvalidComposition(_)
         ));
 
-        let err_qty = model
+        let f0_res = model
             .evaluate(&EvaluateRequest {
                 formulation_id: FORMULATION_DIAGONAL_UNPINNED.into(),
                 enabled_effects: vec![EFFECT_DIPOLE_EXCHANGE.into()],
@@ -2146,7 +2166,22 @@ mod tests {
                 sampling: SamplingSpec::default(),
                 simulation_context: None,
             })
-            .expect_err("KS does not emit f0_scalar to prevent FFT axis misuse");
+            .expect("KS v2.0.0 emits exact k=0 f0_scalar frequency marker");
+        assert!(matches!(
+            f0_res.payload,
+            EvaluatedQuantityPayload::Scalar { value_si, .. } if value_si > 0.0
+        ));
+
+        let err_qty = model
+            .evaluate(&EvaluateRequest {
+                formulation_id: FORMULATION_DIAGONAL_UNPINNED.into(),
+                enabled_effects: vec![EFFECT_DIPOLE_EXCHANGE.into()],
+                parameters_si: model.manifest().default_parameters_si(),
+                quantity: AnalyticalQuantityKind::DeltaFOfF,
+                sampling: SamplingSpec::default(),
+                simulation_context: None,
+            })
+            .expect_err("KS must reject unsupported linewidth quantity delta_f_of_f");
         assert!(matches!(
             err_qty,
             AnalyticalModelError::UnsupportedQuantity(_)
