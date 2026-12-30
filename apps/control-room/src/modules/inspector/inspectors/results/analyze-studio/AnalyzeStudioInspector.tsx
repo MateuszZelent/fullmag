@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import {
+  ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
   buildDerivedDatasetOwnerKey,
   selectActiveAnalyticalModel,
   selectActiveFolder,
@@ -18,6 +19,7 @@ import {
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
 import { useOptionalKernel } from "@/kernel/KernelContext";
+import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { useAnalyticalModelLibraryResource } from "@/kernel/resources/analyticalModelLibraryResources";
 import {
   AnalysisTargetScopeSection,
@@ -630,6 +632,14 @@ function AnalyzeStudioInspectorBody({
             evaluatedResultsByModelId={evaluatedResultsByModelId}
             projectModels={state.analyticalModels}
             references={instance.analyticalRefs}
+            onBrowseLibrary={() =>
+              analyzeShellState.openAnalyticalLibraryDialog({
+                intent: "attach-reference",
+                initialSourceTab:
+                  state.analyticalModels.length > 0 ? "builtin" : "builtin",
+                hostInstanceId: instance.instanceId,
+              })
+            }
             onCopyModel={(model, quantityKind) =>
               ws.attachAnalyticalReference(
                 instance.instanceId,
@@ -645,6 +655,8 @@ function AnalyzeStudioInspectorBody({
               const created = ws.createAnalyticalModelInstance({
                 modelId: manifest.model_id,
                 modelVersion: manifest.model_version,
+                contractVersion:
+                  manifest.contract_version ?? ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
                 formulationId:
                   formulations.find((f) => f.is_default)?.id ??
                   formulations[0]?.id ??

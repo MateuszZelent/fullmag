@@ -575,9 +575,17 @@ export function toAnalyticalModelCatalogSummary(
   return {
     modelId: manifest.model_id,
     modelVersion: manifest.model_version,
+    contractVersion: manifest.contract_version ?? null,
     title: manifest.title,
     category: manifest.category,
     outputQuantities: (manifest.outputs ?? []).map((o) => o.kind),
+    outputDescriptors: (manifest.outputs ?? []).map((o) => ({
+      kind: o.kind,
+      xUnitSi: o.x_unit_si ?? null,
+      yUnitSi: o.y_unit_si,
+      zUnitSi: o.z_unit_si ?? null,
+      dimensionality: o.dimensionality,
+    })),
     supportsEvaluate: manifest.capabilities.evaluate,
     supportsFit: manifest.capabilities.fit,
     supportsValidate: manifest.capabilities.validate,

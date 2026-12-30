@@ -17,6 +17,7 @@ import {
   ANALYZE_INSTANTIATE_TEMPLATE_COMMAND_ID,
   ANALYZE_MODULE_REGISTRY,
   ANALYZE_STARTER_TEMPLATES,
+  ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
   createAnalyzeDraftInstance,
   instantiateAnalyzeTemplate,
   openAnalyzeSource,
@@ -35,6 +36,13 @@ import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useOptionalKernel } from "@/kernel/KernelContext";
 import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
+import { useAnalyticalModelLibraryResource } from "@/kernel/resources/analyticalModelLibraryResources";
+import {
+  createDefaultAnalyticalStudyDraft,
+  toAnalyticalModelCatalogSummary,
+  type AnalyticalModelManifestDto,
+  type UserAnalyticalModelLibraryEntryDto,
+} from "@/shared/domain/analysis/analyticalStudyModel";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import {
@@ -64,33 +72,34 @@ export interface AnalyzeCatalogPanelProps {
   readonly contextStore?: AnalysisContextStore;
   readonly registry?: AnalyzeModuleRegistry;
   readonly analyticalModelsCatalog?: readonly AnalyticalModelCatalogSummary[];
+  readonly analyticalModelManifests?: readonly AnalyticalModelManifestDto[];
+  readonly userAnalyticalModels?: readonly UserAnalyticalModelLibraryEntryDto[];
   readonly initialTab?: "modules" | "templates" | "models";
 }
 
-const DEFAULT_BUILTIN_MODEL_SUMMARIES: readonly AnalyticalModelCatalogSummary[] = [
-  {
-    modelId: "fmr.kittel",
-    modelVersion: "1.0.0",
-    title: "Kittel / Smit–Beljers FMR",
-    category: "FMR & Resonance",
-    outputQuantities: ["f0_scalar", "f_of_H", "ellipticity_of_H"],
-    supportsEvaluate: true,
-    supportsFit: true,
-    supportsValidate: true,
-    supportsParameterSweep: true,
-  },
-  {
-    modelId: "dispersion.kalinikos_slavin",
-    modelVersion: "1.0.0",
-    title: "Kalinikos–Slavin Diagonal Spin-Wave Dispersion",
-    category: "Spin Waves",
-    outputQuantities: ["f_of_k", "f_of_kx_ky", "v_g_of_k"],
-    supportsEvaluate: true,
-    supportsFit: true,
-    supportsValidate: true,
-    supportsParameterSweep: true,
-  },
-];
+function hasWorkspaceAnalyticalModelsApi(api: unknown): boolean {
+  if (!api || typeof api !== "object") return false;
+  const ws = (api as { workspace?: { analyticalModels?: { list?: unknown } } }).workspace;
+  return typeof ws?.analyticalModels?.list === "function";
+}
+
+function ConnectedAnalyzeCatalogPanel(
+  props: AnalyzeCatalogPanelProps,
+) {
+  const library = useAnalyticalModelLibraryResource({ enabled: true });
+  return (
+    <AnalyzeCatalogPanelBody
+      {...props}
+      analyticalModelManifests={
+        props.analyticalModelManifests ?? library.data?.models ?? []
+      }
+      userAnalyticalModels={
+        props.userAnalyticalModels ?? library.data?.user_models ?? []
+      }
+      libraryLoading={library.status === "loading" && !library.data}
+    />
+  );
+}
 
 function useRegistryRevision(registry: AnalyzeModuleRegistry): number {
   return useSyncExternalStore(
@@ -102,18 +111,35 @@ function useRegistryRevision(registry: AnalyzeModuleRegistry): number {
 
 /**
  * `＋ Add Analysis` catalog drawer (Spec 36 §2 & §4):
- * - Searches across module names, physical quantities, methods, templates, and analytical models;
+ * - Searches across module names, physical quantities, methods, templates, and the live
+ *   Analytical Model Library (`useAnalyticalModelLibraryResource` + `My Models`);
  * - Local preview source selector evaluates module availability WITHOUT rebinding other instances;
  * - Unavailable modules display explicit concrete reasons & missing requirements;
  * - Adding a module or template creates draft instances only (ZERO automatic Compute).
  */
-export function AnalyzeCatalogPanel({
+export function AnalyzeCatalogPanel(props: AnalyzeCatalogPanelProps = {}) {
+  const kernel = useOptionalKernel();
+  if (
+    props.analyticalModelManifests === undefined &&
+    props.analyticalModelsCatalog === undefined &&
+    kernel &&
+    hasWorkspaceAnalyticalModelsApi(kernel.api)
+  ) {
+    return <ConnectedAnalyzeCatalogPanel {...props} />;
+  }
+  return <AnalyzeCatalogPanelBody {...props} libraryLoading={false} />;
+}
+
+function AnalyzeCatalogPanelBody({
   workspaceStore: explicitWorkspaceStore,
   contextStore: explicitContextStore,
   registry = ANALYZE_MODULE_REGISTRY,
-  analyticalModelsCatalog = DEFAULT_BUILTIN_MODEL_SUMMARIES,
+  analyticalModelsCatalog,
+  analyticalModelManifests = [],
+  userAnalyticalModels = [],
+  libraryLoading = false,
   initialTab = "modules",
-}: AnalyzeCatalogPanelProps = {}) {
+}: AnalyzeCatalogPanelProps & { readonly libraryLoading?: boolean }) {
   const kernel = useOptionalKernel();
   const workspace = useAnalyzeWorkspaceStore(
     explicitWorkspaceStore ?? kernel?.analyzeWorkspace,
@@ -237,10 +263,32 @@ export function AnalyzeCatalogPanel({
     [searchQuery],
   );
 
-  const visibleModels = useMemo(
-    () => filterCatalogAnalyticalModels(analyticalModelsCatalog, searchQuery),
-    [analyticalModelsCatalog, searchQuery],
+  const resolvedModelSummaries = useMemo<readonly AnalyticalModelCatalogSummary[]>(() => {
+    if (analyticalModelManifests.length > 0) {
+      return analyticalModelManifests.map((m) => toAnalyticalModelCatalogSummary(m));
+    }
+    return analyticalModelsCatalog ?? [];
+  }, [analyticalModelManifests, analyticalModelsCatalog]);
+
+  const manifestById = useMemo(
+    () => new Map(analyticalModelManifests.map((m) => [m.model_id, m])),
+    [analyticalModelManifests],
   );
+
+  const visibleModels = useMemo(
+    () => filterCatalogAnalyticalModels(resolvedModelSummaries, searchQuery),
+    [resolvedModelSummaries, searchQuery],
+  );
+
+  const visibleUserModels = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return userAnalyticalModels;
+    return userAnalyticalModels.filter((entry) =>
+      `${entry.name} ${entry.model_id} ${entry.formulation_id} ${(entry.tags ?? []).join(" ")}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [searchQuery, userAnalyticalModels]);
 
   const handleAddModule = useCallback(
     (definition: AnalyzeModuleDefinition) => {
@@ -306,31 +354,49 @@ export function AnalyzeCatalogPanel({
 
   const handleAddAnalyticalModel = useCallback(
     (model: AnalyticalModelCatalogSummary) => {
-      const defaultFormulationId =
-        model.modelId === "fmr.kittel"
-          ? "uniform_saturated"
-          : model.modelId === "dispersion.kalinikos_slavin"
-            ? "diagonal_unpinned"
-            : "default";
-      const defaultEnabledEffects =
-        model.modelId === "fmr.kittel"
-          ? ["demagnetization_shape"]
-          : model.modelId === "dispersion.kalinikos_slavin"
-            ? ["dipole_exchange"]
-            : [];
-      workspace.createAnalyticalModelInstance({
-        modelId: model.modelId,
-        modelVersion: model.modelVersion,
-        formulationId: defaultFormulationId,
-        enabledEffects: defaultEnabledEffects,
-        label: model.title,
-        select: true,
-      });
+      const manifest = manifestById.get(model.modelId);
+      if (manifest) {
+        const defaultDraft = createDefaultAnalyticalStudyDraft(manifest);
+        workspace.createAnalyticalModelInstance({
+          modelId: manifest.model_id,
+          modelVersion: manifest.model_version,
+          contractVersion:
+            manifest.contract_version ?? ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
+          formulationId: defaultDraft.formulationId,
+          enabledEffects: [...defaultDraft.enabledEffects],
+          draftParams: { ...defaultDraft.parametersSi },
+          samplingSpec: {
+            quantity: defaultDraft.quantity,
+            ...defaultDraft.sampling,
+          },
+          presetId: defaultDraft.presetId,
+          label: manifest.short_title || manifest.title,
+          select: true,
+        });
+      } else {
+        workspace.createAnalyticalModelInstance({
+          modelId: model.modelId,
+          modelVersion: model.modelVersion,
+          contractVersion: model.contractVersion ?? ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
+          formulationId: "default",
+          enabledEffects: [],
+          label: model.title,
+          select: true,
+        });
+      }
       analyzeShellState.setLeftDrawerView("analyze-tree");
       analyzeShellState.setRightAnalyzeToolActive(true);
     },
-    [workspace],
+    [manifestById, workspace],
   );
+
+  const handleOpenModelCard = useCallback((modelId?: string | null) => {
+    analyzeShellState.openAnalyticalLibraryDialog({
+      intent: "browse",
+      initialSourceTab: "builtin",
+      initialModelId: modelId ?? null,
+    });
+  }, []);
 
   return (
     <div className="fm-analyze-catalog" data-analyze-catalog-panel="true">
@@ -528,37 +594,104 @@ export function AnalyzeCatalogPanel({
           </TabsContent>
 
           <TabsContent className="fm-analyze-catalog__content" value="models">
-            <div className="fm-analyze-catalog__cards">
-              {visibleModels.map((model) => (
-                <div
-                  className="fm-analyze-catalog__card"
-                  data-catalog-analytical-model-id={model.modelId}
-                  key={model.modelId}
-                >
-                  <div className="fm-analyze-catalog__card-head">
-                    <span className="fm-analyze-catalog__card-name">
-                      <BookOpen aria-hidden="true" size={14} />
-                      <span>{model.title}</span>
-                    </span>
-                    <Badge variant="secondary">v{model.modelVersion}</Badge>
-                  </div>
-                  <p className="fm-analyze-catalog__card-desc">
-                    Outputs: {model.outputQuantities.join(", ")}
-                  </p>
-                  <div className="fm-analyze-catalog__card-actions">
-                    <Button
-                      size="sm"
-                      type="button"
-                      variant="secondary"
-                      onClick={() => handleAddAnalyticalModel(model)}
-                    >
-                      <Plus aria-hidden="true" data-icon="inline-start" size={13} />
-                      <span>Add model</span>
-                    </Button>
-                  </div>
-                </div>
-              ))}
+            <div className="mb-fm-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] text-fm-secondary">
+                {visibleModels.length} library · {visibleUserModels.length} My Models
+              </span>
+              <Button
+                size="sm"
+                type="button"
+                variant="secondary"
+                onClick={() => handleOpenModelCard(null)}
+              >
+                <BookOpen aria-hidden="true" data-icon="inline-start" size={13} />
+                <span>Open Full Library…</span>
+              </Button>
             </div>
+            {libraryLoading ? (
+              <p className="fm-analyze-catalog__empty">
+                Loading Analytical Model Library…
+              </p>
+            ) : visibleModels.length === 0 && visibleUserModels.length === 0 ? (
+              <p className="fm-analyze-catalog__empty">
+                No analytical models match &ldquo;{searchQuery}&rdquo;.
+              </p>
+            ) : (
+              <div className="fm-analyze-catalog__cards">
+                {visibleModels.map((model) => (
+                  <div
+                    className="fm-analyze-catalog__card"
+                    data-catalog-analytical-model-id={model.modelId}
+                    key={model.modelId}
+                  >
+                    <div className="fm-analyze-catalog__card-head">
+                      <span className="fm-analyze-catalog__card-name">
+                        <BookOpen aria-hidden="true" size={14} />
+                        <span>{model.title}</span>
+                      </span>
+                      <Badge variant="secondary">v{model.modelVersion}</Badge>
+                    </div>
+                    <p className="fm-analyze-catalog__card-desc">
+                      Outputs: {model.outputQuantities.join(", ")}
+                    </p>
+                    <div className="fm-analyze-catalog__card-actions">
+                      <Button
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                        onClick={() => handleOpenModelCard(model.modelId)}
+                      >
+                        <span>Inspect Card</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        type="button"
+                        variant="secondary"
+                        onClick={() => handleAddAnalyticalModel(model)}
+                      >
+                        <Plus aria-hidden="true" data-icon="inline-start" size={13} />
+                        <span>Add model</span>
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+
+                {visibleUserModels.map((entry) => (
+                  <div
+                    className="fm-analyze-catalog__card"
+                    data-catalog-user-model-id={entry.id}
+                    key={entry.id}
+                  >
+                    <div className="fm-analyze-catalog__card-head">
+                      <span className="fm-analyze-catalog__card-name">
+                        <BookOpen aria-hidden="true" size={14} />
+                        <span>{entry.name}</span>
+                      </span>
+                      <Badge variant="secondary">My Models</Badge>
+                    </div>
+                    <p className="fm-analyze-catalog__card-desc">
+                      {entry.model_id}@{entry.model_version} · {entry.formulation_id}
+                    </p>
+                    <div className="fm-analyze-catalog__card-actions">
+                      <Button
+                        size="sm"
+                        type="button"
+                        variant="secondary"
+                        onClick={() =>
+                          analyzeShellState.openAnalyticalLibraryDialog({
+                            intent: "browse",
+                            initialSourceTab: "my-models",
+                            initialModelId: entry.model_id,
+                          })
+                        }
+                      >
+                        <span>Inspect in Library</span>
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </TabsContent>
         </ScrollArea>
       </Tabs>

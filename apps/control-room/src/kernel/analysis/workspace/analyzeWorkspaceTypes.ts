@@ -536,12 +536,22 @@ export interface AnalyzeCatalogModuleDescriptor {
   readonly isLegacyBridge?: boolean;
 }
 
+export interface AnalyticalModelOutputUnitSignature {
+  readonly kind: AnalyticalQuantityKind;
+  readonly xUnitSi?: string | null;
+  readonly yUnitSi: string;
+  readonly zUnitSi?: string | null;
+  readonly dimensionality: number;
+}
+
 export interface AnalyticalModelCatalogSummary {
   readonly modelId: string;
   readonly modelVersion: string;
+  readonly contractVersion?: string | null;
   readonly title: string;
   readonly category: string;
   readonly outputQuantities: readonly AnalyticalQuantityKind[];
+  readonly outputDescriptors?: readonly AnalyticalModelOutputUnitSignature[];
   readonly supportsEvaluate: boolean;
   readonly supportsFit: boolean;
   readonly supportsValidate: boolean;

@@ -51,6 +51,7 @@ import { formatAnalyzeModuleFallbackLabel } from "./analyzeTopBarModel";
 import { LiveSessionAnalysisWorkbench } from "./LiveSessionAnalysisWorkbench";
 import { SpatialModeViewerPane } from "./SpatialModeViewerPane";
 import { AnalyzeCenterFallbackStage } from "./workspace/AnalyzeCenterFallbackStage";
+import { AnalyticalModelLibraryDialog } from "./workspace/AnalyticalModelLibraryDialog";
 
 export {
   extractErrorMessage,
@@ -588,6 +589,11 @@ export function AnalyzeStudioHost({
           </ResizablePanelGroup>
         )}
       </div>
+      <AnalyticalModelLibraryDialog
+        contextStore={activeStore}
+        derivedRegistry={datasetRegistry}
+        workspaceStore={workspace}
+      />
     </div>
   );
 }

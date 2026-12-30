@@ -81,6 +81,8 @@ export interface AnalyticalModelsReferenceSectionProps {
     manifest: AnalyticalModelManifestDto,
     quantityKind: AnalyticalQuantityKind,
   ) => void;
+  /** Opens the unified wide 7-tab Analytical Model Library modal scoped to this host. */
+  readonly onBrowseLibrary?: () => void;
   /** Display-only update (`visible`, `lineStyle`, `colorToken`). NEVER marks host analysis Stale. */
   readonly onPresentationChange?: (
     referenceId: string,
@@ -148,6 +150,7 @@ export function AnalyticalModelsReferenceSection({
   onCopyModel,
   onPinResult,
   onCreateFromCatalog,
+  onBrowseLibrary,
   onPresentationChange,
   onRemoveReference,
   onApplyImportedParameters,
@@ -222,9 +225,21 @@ export function AnalyticalModelsReferenceSection({
           <BookOpen size={14} aria-hidden="true" />
           <span className="text-xs font-medium">Analytical Models</span>
         </div>
-        <Badge variant="secondary">
-          {compatibleCatalogMatches.length} compatible
-        </Badge>
+        <div className="flex items-center gap-fm-1">
+          <Badge variant="secondary">
+            {compatibleCatalogMatches.length} compatible
+          </Badge>
+          {onBrowseLibrary ? (
+            <Button
+              onClick={onBrowseLibrary}
+              size="sm"
+              type="button"
+              variant="ghost"
+            >
+              Browse Library…
+            </Button>
+          ) : null}
+        </div>
       </div>
 
       {/* Attach from existing project analytical models (Link / Copy / Pin) */}

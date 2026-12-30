@@ -2,11 +2,66 @@ import type { AnalysisDatasetKind } from "../analysisContextTypes";
 
 import type {
   AnalyticalModelCatalogSummary,
+  AnalyticalModelOutputUnitSignature,
   AnalyticalQuantityKind,
   AnalyzeCatalogModuleDescriptor,
   ModuleAvailabilityContext,
   ModuleAvailabilityStatus,
 } from "./analyzeWorkspaceTypes";
+
+/**
+ * Canonical SI unit & dimensionality contract per `AnalyticalQuantityKind`.
+ * Ensures host reference compatibility checks BOTH output quantity AND physical SI units.
+ */
+export const CANONICAL_QUANTITY_UNIT_SIGNATURES: Readonly<
+  Record<
+    AnalyticalQuantityKind,
+    {
+      readonly dimensionality: number;
+      readonly xUnitSi?: string;
+      readonly yUnitSi: string;
+      readonly zUnitSi?: string;
+    }
+  >
+> = {
+  f_of_H: { dimensionality: 1, xUnitSi: "T", yUnitSi: "Hz" },
+  f_of_k: { dimensionality: 1, xUnitSi: "rad/m", yUnitSi: "Hz" },
+  f_of_kx_ky: { dimensionality: 2, xUnitSi: "rad/m", yUnitSi: "rad/m", zUnitSi: "Hz" },
+  delta_f_of_f: { dimensionality: 1, xUnitSi: "Hz", yUnitSi: "Hz" },
+  f0_scalar: { dimensionality: 0, yUnitSi: "Hz" },
+  core_orbit_xy_t: { dimensionality: 1, xUnitSi: "m", yUnitSi: "m" },
+  chi_of_f: { dimensionality: 1, xUnitSi: "Hz", yUnitSi: "1" },
+  v_g_of_k: { dimensionality: 1, xUnitSi: "rad/m", yUnitSi: "m/s" },
+  ellipticity_of_H: { dimensionality: 1, xUnitSi: "T", yUnitSi: "1" },
+};
+
+function normalizeSiUnit(unit: string | null | undefined): string {
+  return (unit ?? "").trim().replace(/\s+/g, "");
+}
+
+export function isOutputDescriptorCompatibleWithQuantity(
+  descriptor: AnalyticalModelOutputUnitSignature,
+  expectedKind: AnalyticalQuantityKind,
+): boolean {
+  if (descriptor.kind !== expectedKind) return false;
+  const sig = CANONICAL_QUANTITY_UNIT_SIGNATURES[expectedKind];
+  if (!sig) return true;
+  if (descriptor.dimensionality !== sig.dimensionality) return false;
+  if (normalizeSiUnit(descriptor.yUnitSi) !== normalizeSiUnit(sig.yUnitSi)) return false;
+  if (
+    sig.xUnitSi &&
+    normalizeSiUnit(descriptor.xUnitSi) !== normalizeSiUnit(sig.xUnitSi)
+  ) {
+    return false;
+  }
+  if (
+    sig.zUnitSi &&
+    normalizeSiUnit(descriptor.zUnitSi) !== normalizeSiUnit(sig.zUnitSi)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 const DATASET_KIND_HUMAN_LABELS: Readonly<Record<AnalysisDatasetKind, string>> = {
   dispersion_1d: "1D dispersion f(k)",
@@ -140,7 +195,15 @@ export function matchCompatibleAnalyticalModels<TModel extends AnalyticalModelCa
   }[] = [];
 
   for (const model of catalogModels) {
-    const matchedQuantities = model.outputQuantities.filter((qty) => accepted.has(qty));
+    const matchedQuantities = model.outputDescriptors && model.outputDescriptors.length > 0
+      ? model.outputDescriptors
+          .filter(
+            (desc) =>
+              accepted.has(desc.kind) &&
+              isOutputDescriptorCompatibleWithQuantity(desc, desc.kind),
+          )
+          .map((desc) => desc.kind)
+      : model.outputQuantities.filter((qty) => accepted.has(qty));
     if (matchedQuantities.length > 0) {
       matches.push({ model, matchedQuantities });
     }

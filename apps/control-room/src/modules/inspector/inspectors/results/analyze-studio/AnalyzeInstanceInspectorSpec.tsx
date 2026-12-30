@@ -614,12 +614,20 @@ export function AnalyzeInstanceInspector({
     }
 
     if (showAnalyticalModelsSection) {
+      const primaryModelBindingsCount = instance.inputBindings.filter(
+        (b) => b.kind === "analytical_model",
+      ).length;
+      const refSummary =
+        instance.moduleId === "analysis.analytical-study" &&
+        primaryModelBindingsCount > 0
+          ? `${primaryModelBindingsCount} primary · ${instance.analyticalRefs.length} overlays`
+          : `${instance.analyticalRefs.length} attached`;
       sections.push({
         id: "analytical-models",
         title: "Analytical Models",
         icon: BookOpen,
         defaultOpen: instance.analyticalRefs.length > 0,
-        summary: () => `${instance.analyticalRefs.length} attached`,
+        summary: () => refSummary,
         rows: extensions?.renderAnalyticalModelsSection
           ? [
               {

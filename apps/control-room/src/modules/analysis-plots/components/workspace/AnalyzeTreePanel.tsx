@@ -398,15 +398,11 @@ export function AnalyzeTreePanel({
   );
 
   const handleAddAnalyticalModel = useCallback(() => {
-    workspace.createAnalyticalModelInstance({
-      modelId: "fmr.kittel",
-      label: `Analytical Model ${state.analyticalModels.length + 1}`,
-      formulationId: "uniform_saturated",
-      enabledEffects: ["demagnetization_shape"],
-      select: true,
+    analyzeShellState.openAnalyticalLibraryDialog({
+      intent: "add-project-model",
+      initialSourceTab: "builtin",
     });
-    analyzeShellState.setRightAnalyzeToolActive(true);
-  }, [state.analyticalModels.length, workspace]);
+  }, []);
 
   const handleCreateFolder = useCallback(() => {
     workspace.createFolder({

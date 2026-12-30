@@ -336,16 +336,12 @@ export function AnalyzeCenterFallbackStage({
             size="sm"
             type="button"
             variant="ghost"
-            onClick={() => {
-              workspace.createAnalyticalModelInstance({
-                modelId: "fmr.kittel",
-                label: "Kittel · Free Layer",
-                formulationId: "uniform_saturated",
-                enabledEffects: ["demagnetization_shape"],
-                select: true,
-              });
-              analyzeShellState.setRightAnalyzeToolActive(true);
-            }}
+            onClick={() =>
+              analyzeShellState.openAnalyticalLibraryDialog({
+                intent: "add-project-model",
+                initialSourceTab: "builtin",
+              })
+            }
           >
             <BookOpen aria-hidden="true" data-icon="inline-start" size={14} />
             <span>New Analytical Model</span>
