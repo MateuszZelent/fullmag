@@ -198,6 +198,40 @@ class WorktreeFinishTests(unittest.TestCase):
         self.assertFalse(result['retired_control_volume_removed'])
         self.assertEqual(result['control_preservation']['allocated_bytes'], 456)
 
+    def test_preplan_resume_reaches_reconciliation_on_the_existing_control_only(self):
+        from unittest.mock import Mock
+        import docker_cache_retirement as retirement
+
+        identity = {"checkout_kind": "worktree", "source_root": "/existing"}
+        instance = Mock(project="fullmag-worktree-task", volume="control")
+        instance.read.return_value = None
+        resume = "1" * 32 + "@" + "2" * 64
+        with patch.object(finish, "compose_project_identity", return_value=identity), \
+                patch.object(finish, "control_helper_image", return_value="image"), \
+                patch.object(finish, "BuildControl", return_value=instance), \
+                patch.object(finish, "current_engine", return_value=Mock()), \
+                patch("bootstrap_docker_toolchain.control_volume_name", return_value="control"), \
+                patch.object(finish, "docker_capture", return_value=SimpleNamespace(stdout=b"control\n")), \
+                patch("docker_backend_volume_cache._safe_project_id", return_value="project"), \
+                patch.object(retirement, "retire", side_effect=retirement.CacheRetirementError("proof needed")) as check:
+            with self.assertRaisesRegex(retirement.CacheRetirementError, "proof needed"):
+                finish.finish({}, "task", "owner", resume=resume)
+        instance.prepare.assert_called_once_with(minimum_free_bytes=control.MIN_FREE_CONTROL_BYTES, existing_only=True)
+        self.assertEqual(check.call_args.kwargs["resume"], resume)
+
+    def test_recovery_never_creates_or_initializes_a_control_volume(self):
+        test = SimpleNamespace(volume="control", shared_labels={},
+                               space=lambda: {"available_bytes": control.MIN_FREE_CONTROL_BYTES})
+        for present in (False, True):
+            with self.subTest(present=present), patch.object(control, "docker_capture") as capture, \
+                    patch.object(control, "bounded_capture", side_effect=AssertionError("unexpected chmod")):
+                capture.return_value = SimpleNamespace(returncode=0 if present else 1,
+                    stdout=json.dumps([{"Name": "control", "Driver": "local"}]).encode())
+                with nullcontext() if present else self.assertRaises(control.BuildControlError):
+                    control.BuildControl.prepare(test, minimum_free_bytes=control.MIN_FREE_CONTROL_BYTES,
+                                                 existing_only=True)
+                capture.assert_called_once_with("volume", "inspect", "control", allow_failure=True)
+
     def test_explicit_helper_must_be_installed_immutable_image_before_prepare(self):
         for image, installed in [('latest', True), ('sha256:' + 'a' * 64, False)]:
             with self.subTest(image=image, installed=installed), \

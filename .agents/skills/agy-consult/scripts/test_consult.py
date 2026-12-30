@@ -1,0 +1,760 @@
+"""Offline behavior checks. Only a temporary fake CLI can run."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import runpy
+import select
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+
+SCRIPT = Path(__file__).with_name("consult.py")
+CID = str(uuid.UUID(int=1))
+
+FAKE = r'''#!/usr/bin/python3 -I
+import json, os, sys, uuid
+from pathlib import Path
+
+home = Path.home() / ".gemini/antigravity-cli"
+mode = (home / "mode").read_text()
+args = sys.argv[1:]
+def flag(name):
+    return args[args.index(name) + 1]
+
+assert "GITHUB_TOKEN" not in os.environ and "GEMINI_API_KEY" not in os.environ
+assert "GOOGLE_API_KEY" not in os.environ and "GOOGLE_GEMINI_BASE_URL" not in os.environ
+if args == ["usage","--json"]:
+    buckets = [{"id":"gemini-"+w, "window":w, "remaining_fraction":0.8} for w in ("weekly","5h")]
+    if mode == "exhausted": buckets[0]["remaining_fraction"] = 0
+    if mode == "zero-hourly": buckets[1]["remaining_fraction"] = 0
+    if mode == "incomplete": buckets.pop()
+    if mode == "unknown": buckets[1]["remaining_fraction"] = "1"
+    if mode == "duplicates": buckets.append(buckets[0])
+    description = "Your weekly limit is tied directly to your individual tier."
+    group = "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium"
+    groups = [{"name":"Gemini Models","description":group,"buckets":buckets}]
+    if mode == "payg": groups[0]["description"] += ", pay-as-you-go"
+    if mode == "excluded": groups[0]["description"] = "Models within this group: Gemini Carbon excluded"
+    if mode == "tier": description = "Not included in your individual tier."
+    if mode == "credits": buckets[0]["description"] = "AI credits enabled"
+    if mode == "other": groups[0]["description"] = "Unrelated"
+    if mode == "no-quota": groups=[]
+    if mode == "quota-error": sys.exit(1)
+    if mode == "bad-format": print("bad"); sys.exit(0)
+    print(json.dumps({"status":"SUCCESS","command":{"name":"usage","data":{
+        "description":description, "groups":groups}}}))
+    sys.exit(0)
+
+if args == ["models"]:
+    if mode == "signed-out":
+        sys.exit(1)
+    print("gemini-4-neon-xhigh\tGemini Neon (XHigh)")
+    if mode != "missing":
+        print("gemini-4-carbon-high\tGemini Carbon (High)")
+    sys.exit(0)
+
+assert flag("--input-format") == flag("--output-format") == "stream-json"
+assert "--sandbox" in args and "--disable-slash-commands" in args
+assert not set(args) & {"--continue", "--dangerously-skip-permissions", "-c", "--remote-agent"}
+opts = json.loads(flag("--settings"))
+assert opts["agentMode"] == "" and opts["allowNonWorkspaceAccess"] is False
+assert opts["modelProvider"] == "" and opts["useG1Credits"] is False
+assert {"write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)","download_url(*)"} <= set(opts["permissions"]["deny"])
+approved = opts["permissions"].get("allow", [])
+assert opts["toolPermission"] == ("request-review" if approved else "strict")
+if not approved:
+    assert "read_file(*)" in opts["permissions"]["deny"]
+    if mode=="legacy":
+        assert not any(Path.cwd().iterdir()) and not os.access(Path.cwd(),os.W_OK)
+msg = json.loads(sys.stdin.read())
+assert msg["event"] == "user"
+body = msg["message"]["content"]
+with (home / "calls").open("a") as out:
+    print(json.dumps([args, body, os.getcwd()]), file=out)
+cid = str(uuid.UUID(int=1))
+init = {"permission_mode":opts["toolPermission"], "cwd":os.getcwd(), "model":flag("--model")}
+if mode == "auto": init["permission_mode"] = "always-proceed"
+if mode == "wrong-model": init["model"] = "gemini-4-neon-low"
+if mode == "wrong-dir": init["cwd"] = str(home)
+if mode == "failed":
+    print("private diagnostic", file=sys.stderr)
+    sys.exit(1)
+if mode == "verbose":
+    print("private diagnostic" * 10000, file=sys.stderr)
+if mode == "changed-init": cid = str(uuid.UUID(int=2))
+print(json.dumps({"event":"init", "conversation_id":cid, "init":init}), flush=True)
+if mode == "hold":
+    import time
+    deadline = time.monotonic() + 6
+    while not (home / "release").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+if mode == "cli-timeout":
+    print("Print mode: print timeout after 5m0s with turn in progress. private diagnostic", file=sys.stderr)
+    sys.exit(1)
+if mode == "noisy-timeout":
+    print("Print mode: print timeout after 5m0s." + "x" * 100000, file=sys.stderr)
+for step in ("user_input", "system_message", "agent_response"):
+    print(json.dumps({"event":"step_update","step_update":{"conversation_id":cid,"state":"DONE","step_type":step}}))
+if approved and mode != "unread":
+    if mode == "small-nofile":
+        import resource
+        assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] == 64
+        assert len(os.listdir("/proc/self/fd")) < 16
+    assert "read_file(*)" not in opts["permissions"]["deny"]
+    roots = [Path(rule.removeprefix("read_file(").removesuffix(")")) for rule in approved]
+    assert roots[0] == Path.cwd() and "--read" not in args
+    assert [str(p) for p in roots[1:]] == [a for i,a in enumerate(args) if args[i-1]=="--add-dir"]
+    def emit(target):
+        path=str(target) if mode != "outside" else str(home / "mode")
+        name="read_file" if mode!="edit" else "edit_file"
+        detail={"name":name,"parameters":{"Path":path}}
+        if mode=="read-error": detail["error"]={"type":"failed"}
+        print(json.dumps({"event":"step_update","step_update":{
+            "conversation_id":cid,"step_type":"tool","state":"DONE","tool_name":name,"tool_info":detail}}))
+    for root in roots:
+        assert root.is_absolute() and not os.access(root,os.W_OK)
+        for hidden in (".env",".git/config","secret.py","src/hidden.py","src/secret.py",
+                       "src/ignored.py","src/tracked-ignored.py","src/ignored-creds.py",
+                       "src/link.py","src/private.md","../other.py"):
+            try:
+                (root/hidden).read_bytes()
+            except (FileNotFoundError,PermissionError,NotADirectoryError):
+                continue
+            raise AssertionError(hidden)
+        index=root/"AGY_INDEX.txt"
+        listing=root/"AGY_PATHS.txt"
+        assert index.is_file() and index.read_text() and listing.is_file()
+        emit(index)
+        choices=listing.read_text().splitlines()
+        assert "src/hidden.py" not in choices
+        emit(listing)
+        if mode=="index-only": continue
+        if mode=="existing-code":
+            assert "notes.md" not in choices
+            try:
+                (root/"notes.md").read_bytes()
+            except (FileNotFoundError,PermissionError):
+                pass
+            else:
+                raise AssertionError("expanded a code-only topic")
+        if mode in ("read-docs", "partial-docs"):
+            assert sorted(choices) == ["docs/36-spec.md", "docs/plan.md"]
+            for other in ("docs/other.md", "src/main.py"):
+                try:
+                    (root/other).read_bytes()
+                except (FileNotFoundError,PermissionError):
+                    continue
+                raise AssertionError(other)
+            for rel in choices[:1] if mode=="partial-docs" else choices:
+                target = root / rel
+                assert target.read_text() == "# Próba 987654\n" and not os.access(target,os.W_OK)
+                assert str(target) in body and "987654" not in body
+                emit(target)
+            continue
+        target=root/next(x for x in choices if x.endswith("main.py"))
+        assert str(target) not in body and "987654" not in body
+        expected="uncommitted change\n" if mode=="working-change" else "value = 987654\n"
+        assert target.read_text()==expected and not os.access(target,os.W_OK)
+        emit(target)
+if mode == "tool":
+    print(json.dumps({"event":"step_update","step_update":{"conversation_id":cid,"step_type":"tool","tool_name":"run_command"}}))
+if mode == "malformed": print("corrupt")
+if mode == "new-id": cid = str(uuid.UUID(int=2))
+res = {"conversation_id":cid, "status":"ERROR" if mode == "error" else "SUCCESS", "response":"fake advice"}
+if mode == "denied": res["denied_actions"] = ["read_file"]
+if mode == "empty": res["response"] = " "
+if mode == "long": res["response"] = "a" * 32769
+if mode == "limit": res["response"] = "a" * 32768
+if mode == "silent-timeout": res.update(response="", duration_seconds=3600.04)
+if mode == "partial-timeout": res.update(response="fake advice", duration_seconds=3600.2)
+if mode == "error-timeout": res.update(status="ERROR", error="deadline exceeded. private diagnostic")
+if mode == "failed-timeout": res.update(status="TIMEOUT")
+if mode == "no-id": del res["conversation_id"]
+if mode == "no-result": sys.exit(0)
+print(json.dumps({"event":"result","result":res}))
+if mode == "twice": print(json.dumps({"event":"result","result":res}))
+if mode in ("exit", "failed-timeout"): sys.exit(2)
+'''
+
+
+class Consult(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.env = {"HOME": tmp.name, "PATH": "/usr/bin:/bin", "CODEX_THREAD_ID": "thread1",
+                    "GITHUB_TOKEN": "should-not-be-sent", "GEMINI_API_KEY": "test-only",
+                    "GOOGLE_GEMINI_BASE_URL": "unused","GOOGLE_API_KEY": "unused"}
+        self.profile = self.home / ".gemini/antigravity-cli"
+        self.profile.mkdir(parents=True)
+        self.cwd = self.home / "project"
+        self.cwd.mkdir()
+        self.binary = self.home / ".local/bin/agy"
+        self.binary.parent.mkdir(parents=True)
+        self.binary.write_text(FAKE)
+        self.binary.chmod(0o700)
+        self.assertTrue(os.access(self.binary, os.X_OK), "Tests require an executable temporary directory")
+        self.state = self.home / ".local/state/agy-consult"
+        self.mode("ok")
+
+    def mode(self, name):
+        (self.profile / "mode").write_text(name)
+
+    def invoke(self, *args, question="A neutral question", ok=True, script=SCRIPT):
+        p = subprocess.run([sys.executable, "-IB", script, *args],
+                           env=self.env, cwd=self.cwd, input=question, text=True,
+                           capture_output=True, timeout=8)
+        self.assertNotIn("private diagnostic", p.stdout + p.stderr)
+        self.assertEqual(p.returncode == 0, ok, (p.returncode, p.stdout, p.stderr))
+        self.assertNotIn("Traceback", p.stderr)
+        if ok:
+            return json.loads(p.stdout)
+        self.assertNotIn("fake advice", p.stdout + p.stderr)
+        if p.returncode != 2:  # argparse reports usage errors as plain text
+            return json.loads(p.stderr.splitlines()[-1])
+
+    def calls(self):
+        record = self.profile / "calls"
+        return [json.loads(l) for l in record.read_text().splitlines()] if record.exists() else []
+
+    def project(self):
+        subprocess.run(["git","init","-q"], cwd=self.cwd, env=self.env, check=True)
+        (self.cwd / "src").mkdir()
+        for file in ("src/main.py", "other.py", "keys.pem", "notes.md", "secret.py", ".env"):
+            (self.cwd / file).write_text("value = 987654\n")
+        (self.cwd / "linked.py").symlink_to(self.cwd / "other.py")
+        subprocess.run(["git","add","."], cwd=self.cwd, env=self.env, check=True)
+        (self.cwd / "sibling.py").write_text("private\n")
+        self.state.mkdir(mode=0o700,parents=True,exist_ok=True)
+        (self.state / "project-access.json").write_text(json.dumps({"git_common_dir":str(self.cwd/".git")}))
+
+    def install_repo_helper(self):
+        # A fresh checkout contains only the two runtime scripts and fake source.
+        local = self.cwd / ".agents/skills/agy-consult/scripts"
+        local.mkdir(parents=True)
+        for script in (SCRIPT, SCRIPT.with_name("project_guard.py")):
+            (local / script.name).write_bytes(script.read_bytes())
+        (self.cwd / "src").mkdir()
+        (self.cwd / "src/main.py").write_text("value = 987654\n")
+        for args in (["init", "-q"], ["add", "."],
+                     ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                      "commit", "-qm", "test fixture"]):
+            subprocess.run(["git", *args], cwd=self.cwd, env=self.env, check=True)
+        return local / SCRIPT.name
+
+    def test_registration_is_local_and_shared_with_linked_worktrees(self):
+        script = self.install_repo_helper()
+        self.invoke("start", "unregistered", "--project", ".", "--send", script=script, ok=False)
+        self.assertFalse(self.calls())
+        self.env.pop("CODEX_THREAD_ID")
+        self.mode("quota-error")
+        config = self.state / "project-access.json"
+        for _ in range(2):
+            self.assertEqual(self.invoke("register-project", script=script), {"status": "registered"})
+        self.assertEqual(json.loads(config.read_text()), {"git_common_dir": str(self.cwd / ".git")})
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
+        self.assertFalse(self.calls())
+        self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"],
+                                                 cwd=self.cwd, env=self.env), b"")
+        self.mode("ok")
+        self.env["CODEX_THREAD_ID"] = "new-thread"
+        worktree = self.home / "linked checkout"
+        subprocess.run(["git", "worktree", "add", "--detach", "-q", worktree],
+                       cwd=self.cwd, env=self.env, check=True)
+        linked = worktree / script.relative_to(self.cwd)
+        self.cwd = worktree / "src"
+        first = self.invoke("start", "review", "--project", ".", "--send", script=linked)
+        self.assertEqual(first["directories"], [str(self.cwd)])
+        self.assertEqual(first["files_read"], ["src/main.py"])
+        self.assertEqual(self.invoke("ask", "review", "--send", script=linked)["turns"], 2)
+
+    def test_registration_rejects_foreign_helper_and_preserves_existing_selection(self):
+        script = self.install_repo_helper()
+        self.invoke("register-project", ok=False)
+        self.assertFalse(self.state.exists())
+        self.invoke("register-project", script=script)
+        config = self.state / "project-access.json"
+        original = config.read_bytes()
+        self.cwd = self.home / "other"
+        self.cwd.mkdir()
+        other = self.install_repo_helper()
+        self.invoke("register-project", script=other, ok=False)
+        self.invoke("start", "other", "--project", ".", "--send", script=other, ok=False)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertFalse(self.calls())
+
+    def test_discovery_at_root_and_resume(self):
+        self.project()
+        (self.cwd / "src/tracked-ignored.py").write_text("ignored after staging")
+        subprocess.run(["git","add","src/tracked-ignored.py"],cwd=self.cwd,env=self.env,check=True)
+        (self.cwd / ".gitignore").write_text("src/ignored.py\nsrc/tracked-ignored.py\n")
+        (self.cwd / "src/ignored-creds.py").write_text('token = "sample-value"')
+        (self.cwd / "src/ignored.py").write_text("do not expose")
+        (self.cwd / "src/hidden.py").write_text("-----BEGIN PRIVATE KEY-----")
+        (self.cwd / "src/secret.py").write_text("do not expose")
+        (self.cwd / "src/private.md").write_text("do not expose")
+        (self.cwd / "src/link.py").symlink_to(self.home/"mode")
+        before=set(self.cwd.rglob("*"))
+        preview=self.invoke("start","read","--project",".")
+        self.assertEqual(preview["workspace"],"project")
+        self.assertEqual(preview["directories"],[str(self.cwd)])
+        self.assertNotIn("files",preview)
+        self.assertFalse(self.calls())
+        first=self.invoke("start","read","--project",".","--send")
+        self.assertEqual(first["files_read"],["src/main.py"])
+        self.assertEqual(self.invoke("ask","read","--send")["turns"],2)
+        a,b=self.calls()
+        self.assertTrue(all(cwd == str(self.cwd) for _,_,cwd in (a,b)))
+        self.assertEqual(b[0][b[0].index("--conversation") + 1], CID)
+        self.assertNotIn("987654",str(self.calls()))
+        self.assertEqual(before,set(self.cwd.rglob("*")))
+
+    def test_source_discovery_filters_and_project_code_extensions(self):
+        self.project()
+        src=self.cwd/"src"
+        safe={"main.py","storage.rs","target_tests.rs","CMakeLists.txt","tool.ps1","smoke.cjs",
+              "nested dir/[id]/page.tsx","plan.md","polskie/Założenia projektu.MD",
+              "schema.json","workflow.yml","Cargo.toml","CONTRIBUTING","model.custom"}
+        for rel in safe - {"main.py"}:
+            (src/rel).parent.mkdir(exist_ok=True,parents=True)
+            (src/rel).write_text("print(1)")
+        (src/"state.ts").write_text("interface State { readonly token: number }")
+        safe.add("state.ts")
+        denied={"config.py":b'{"api_key": "example_only"}',
+                "login.py":b'url = "https://someone:example@localhost/"',
+                "mail.py":b'# placeholder@example.invalid',
+                "binary.py":b'\x00hello',
+                ".dot.py":b'print(4)',
+                "private.md":b'private',
+                "api-key.md":b'private',
+                "config.env":b'private',
+                "cert.pem":b'private',
+                "id_rsa":b'private',
+                "config.yaml":b'password: a-sample',
+                "config.yml":b'token: sample-value',
+                "utf8.md":b'\xff\xfe',
+                "blob.txt":b'abc\x01',
+                "AGY_PATHS.txt":b'not an index',
+                "AGY_INDEX.txt":b'not an index',
+                "node_modules/pack/index.js":b'3',
+                "target/gen.rs":b'generated',
+                "oversize.py":b' '*(4*1024*1024+1)}
+        for rel,content in denied.items():
+            (src/rel).parent.mkdir(exist_ok=True,parents=True)
+            (src/rel).write_bytes(content)
+        os.link(self.cwd/"other.py",src/"hard-link.py")
+        (src/"sym.py").symlink_to(self.cwd/"other.py")
+        scan=runpy.run_path(str(SCRIPT))["discover"]
+        self.assertEqual({str(path.relative_to(src)) for path in scan(src)},safe)
+
+    def test_scoped_documents_read_all_and_resume_without_expansion(self):
+        self.project()
+        docs = self.cwd / "docs"
+        docs.mkdir()
+        for name in ("plan.md", "36-spec.md", "other.md"):
+            (docs / name).write_text("# Próba 987654\n")
+        subprocess.run(["git","add","docs/plan.md"],cwd=self.cwd,env=self.env,check=True)
+        paths = ["docs/36-spec.md", "docs/plan.md"]
+        args = ("--project", ".", "--read", paths[1], "--read", paths[0], "--read", paths[1])
+        self.mode("read-docs")
+        self.assertEqual(self.invoke("start","docs",*args)["required_files"], paths)
+        self.assertFalse(self.calls())
+        first = self.invoke("start","docs",*args,"--send")
+        self.assertEqual(first["files_read"], paths)
+        self.assertEqual(self.invoke("ask","docs","--send")["files_read"], paths)
+        self.invoke("ask","docs","--read","docs/other.md","--send",ok=False)
+        (docs/"plan.md").write_text("password: never-share")
+        self.invoke("ask","docs","--send",ok=False)
+        self.assertEqual(len(self.calls()),2)
+
+    def test_missing_document_read_prevents_success(self):
+        self.project()
+        (self.cwd/"docs").mkdir()
+        for name in ("plan.md","36-spec.md"):
+            (self.cwd/"docs"/name).write_text("# Próba 987654\n")
+        self.mode("partial-docs")
+        error = self.invoke("start","docs","--project",".","--read","docs/plan.md",
+                            "--read","docs/36-spec.md","--send",ok=False)
+        self.assertEqual(error["code"], "incomplete_reads")
+        self.assertEqual(self.invoke("status","docs")["status"],"unconfirmed")
+        self.assertEqual(len(self.calls()),1)
+
+    def test_requested_documents_must_pass_scope_and_sensitivity_checks(self):
+        self.project()
+        for rel in ("../mode", "/etc/passwd", "src/../other.py", "src", "src/lost.md",
+                    "src/*.md", "notes.md", "other.py"):
+            self.invoke("start","bad","--project","src","--read",rel,ok=False)
+        for rel in ("linked.py", ".env", "secret.py", "keys.pem"):
+            self.invoke("start","bad","--project",".","--read",rel,ok=False)
+        self.invoke("start","bad","--read","notes.md",ok=False)
+        self.assertFalse(self.calls())
+
+    def test_large_scope_restores_process_limits_and_respects_the_hard_limit(self):
+        self.project()
+        self.mode("small-nofile")
+        for i in range(120):
+            (self.cwd / "src" / f"part-{i}.py").write_text("x = 0\n")
+
+        def consult(limit, topic):
+            return subprocess.run(
+                ["/usr/bin/prlimit", f"--nofile={limit}", "--", sys.executable, "-IB",
+                 SCRIPT, "start", topic, "--project", ".", "--send"],
+                env=self.env, cwd=self.cwd, input="Test", text=True, capture_output=True, timeout=8)
+
+        refused = consult("64:64", "hard-limit")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertFalse(self.calls())
+        accepted = consult("64:", "soft-limit")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(json.loads(accepted.stdout)["files_read"], ["src/main.py"])
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_subfolder_and_multiple_scopes(self):
+        self.project()
+        (self.cwd/"extra").mkdir()
+        (self.cwd/"extra/main.py").write_text("value = 987654\n")
+        first=self.invoke("start","src","--project","src","--send")
+        self.assertEqual(first["directories"],[str(self.cwd/"src")])
+        self.assertEqual(first["files_read"],["src/main.py"])
+        self.invoke("ask","src","--project",".","--send",ok=False)
+        self.invoke("ask","src","--send")
+        both=self.invoke("start","two","--project","src","--project","extra","--send")
+        self.assertEqual(both["files_read"],["extra/main.py","src/main.py"])
+        self.assertEqual(self.calls()[-1][2],str(self.cwd/"src"))
+
+    def test_current_subfolder_live_changes_and_branch_guard(self):
+        self.project()
+        self.cwd /= "src"
+        (self.cwd / "main.py").write_text("uncommitted change\n")
+        self.mode("working-change")
+        self.assertEqual(self.invoke("start","inside","--project",".","--send")["files_read"],
+                         ["src/main.py"])
+        self.assertEqual(self.calls()[-1][2],str(self.cwd))
+        (self.cwd / "main.py").write_text("value = 987654\n")
+        self.mode("ok")
+        self.invoke("ask","inside","--send")
+        subprocess.run(["git","switch","-q","-c","different-branch"],
+                       cwd=self.cwd, env=self.env,check=True)
+        self.invoke("ask","inside","--send",ok=False)
+        self.assertEqual(len(self.calls()),2)
+
+    def test_legacy_project_topic_cannot_gain_folder_access(self):
+        self.project()
+        self.invoke("start","old-code","--project","src","--send")
+        path=next(self.state.glob("*/old-code/state.json"))
+        data=json.loads(path.read_text())
+        for field in ("root","directories","identities","checkout"):
+            data.pop(field,None)
+        path.write_text(json.dumps(data))
+        self.invoke("ask","old-code","--project",".","--send",ok=False)
+        self.mode("legacy")
+        reply=self.invoke("ask","old-code","--send")
+        self.assertEqual(reply["files_read"],[])
+        self.assertEqual(reply["conversation_id"],CID)
+        self.assertEqual(self.calls()[-1][2],str(self.cwd))
+
+    def test_existing_directory_topic_keeps_its_code_only_scope(self):
+        self.project()
+        self.invoke("start","legacy-dir","--project",".","--send")
+        path=next(self.state.glob("*/legacy-dir/state.json"))
+        data=json.loads(path.read_text())
+        data.pop("file_scope", None)
+        path.write_text(json.dumps(data))
+        self.mode("existing-code")
+        self.assertEqual(self.invoke("ask","legacy-dir","--send")["files_read"],["src/main.py"])
+
+    def test_registered_worktree_and_no_fallback(self):
+        self.project()
+        subprocess.run(["git","-c","user.name=Test","-c","user.email=test@localhost",
+                        "commit","-qm","init"],cwd=self.cwd,env=self.env,check=True)
+        other=self.home/"worktree"
+        subprocess.run(["git","worktree","add","--detach","-q",other],cwd=self.cwd,env=self.env,check=True)
+        main=self.cwd
+        (main/"src/main.py").write_text("different\n")
+        self.cwd=other
+        self.invoke("start","wt","--project",".","--send")
+        self.assertEqual(self.calls()[-1][2],str(other))
+        self.invoke("start","mismatch","--project",str(main),"--send",ok=False)
+        self.invoke("start","sub","--project","src","--send")
+        (other/"src").rename(other/"stale")
+        (other/"src").mkdir()
+        (other/"src/main.py").write_text("value = 987654\n")
+        self.invoke("ask","sub","--send",ok=False)
+        self.assertEqual(len(self.calls()),2)
+
+    def test_reject_escape_without_expanding_scope(self):
+        self.project()
+        (self.cwd/"link").symlink_to(self.cwd/"src")
+        (self.cwd/"escape").symlink_to(self.home)
+        for path in ["..","/etc","src/main.py",".git","link","escape/..","missing"]:
+            self.invoke("start","bad","--project",path,"--send",ok=False)
+        self.invoke("start","overlap","--project",".","--project","src","--send",ok=False)
+        self.invoke("start","ok","--project",".","--send")
+        (self.state/"project-access.json").unlink()
+        self.invoke("ask","ok","--send",ok=False)
+        self.invoke("start","other","--project",".","--send",ok=False)
+        self.assertEqual(len(self.calls()),1)
+
+    def test_no_access_escalation_on_legacy_resume(self):
+        self.invoke("start","old","--send")
+        self.project()
+        path=next(self.state.glob("*/old/state.json"))
+        data=json.loads(path.read_text())
+        data.pop("workspace",None)
+        path.write_text(json.dumps(data))
+        self.invoke("ask","old","--project",".","--send",ok=False)
+        self.invoke("ask","old","--send")
+        self.assertEqual(self.calls()[0][2],self.calls()[1][2])
+        self.assertNotEqual(self.calls()[1][2],str(self.cwd))
+
+    def test_unexpected_project_actions_fail_closed(self):
+        self.project()
+        for mode in ("tool","unread","edit","outside","read-error","wrong-dir","denied","auto","index-only"):
+            self.mode(mode)
+            self.invoke("start",mode,"--project",".","--send",ok=False)
+            self.assertEqual(self.invoke("status",mode)["status"],"unconfirmed")
+
+    def test_subscription_only_before_every_send(self):
+        self.invoke("start","subs","--send")
+        for mode in ("zero-hourly","exhausted","no-quota","incomplete","unknown","payg",
+                     "bad-format","other","duplicates","quota-error","excluded","tier","credits","missing"):
+            self.mode(mode)
+            self.invoke("ask","subs","--send",ok=False)
+            self.invoke("start","new","--send",ok=False)
+        self.mode("ok")
+        for overrides in ({"useG1Credits":True},{"modelProvider":"gemini"},{"useG1Credits":"false"},
+                          {"payAsYouGo":True},{"billingProject":"private"},{"customModelsConfig":[{}]}):
+            (self.profile/"settings.json").write_text(json.dumps(overrides))
+            self.invoke("ask","subs","--send",ok=False)
+        self.assertEqual(len(self.calls()),1)
+        self.assertEqual(self.invoke("status","subs")["turns"],1)
+
+    def test_stricter_global_permissions_remain_in_force(self):
+        self.project()
+        (self.profile/"settings.json").write_text(json.dumps({"toolPermission":"strict"}))
+        self.invoke("start","check","--project",".","--send",ok=False)
+        self.assertFalse(self.calls())
+
+    def test_quota_block_in_project_mode(self):
+        self.project()
+        self.mode("exhausted")
+        self.invoke("start","code","--project",".","--send",ok=False)
+        self.assertFalse(self.calls())
+        self.assertEqual(self.invoke("status")["topics"],[])
+
+    def test_exact_model_checked_again_on_resume(self):
+        self.invoke("start","probe","--send")
+        self.mode("missing")
+        self.invoke("ask","probe","--send",ok=False)
+        self.assertEqual(len(self.calls()),1)
+        self.assertEqual(self.invoke("status","probe")["turns"],1)
+
+    def test_negative_quota_labels_do_not_confirm_inclusion(self):
+        for mode in ("excluded","tier"):
+            self.mode(mode)
+            self.invoke("start",mode,"--send",ok=False)
+        self.assertFalse(self.calls())
+
+    def test_exact_resume_across_processes(self):
+        first = self.invoke("start", "topic", "--send", question="Coral sunrise")
+        self.assertEqual(first["conversation_id"], CID)
+        self.assertEqual(first["advice"], "fake advice")
+        second = self.invoke("ask", "topic", "--send", question="Which color?")
+        self.assertEqual(second["conversation_id"], CID)
+        a, b = self.calls()
+        self.assertNotIn("--conversation", a[0])
+        self.assertEqual(b[0][b[0].index("--conversation") + 1], CID)
+        self.assertEqual(a[2], b[2])
+        self.assertNotIn(str(self.cwd), a[2])
+        self.assertIn("gemini-4-carbon-high", b[0])
+        self.assertNotIn("Coral sunrise", str(a[0]) + str(b))
+        self.assertIn("Which color?", b[1])
+        self.assertEqual(self.invoke("status", "topic")["turns"], 2)
+        for f in self.state.rglob("*"):
+            self.assertFalse(f.stat().st_mode & 0o077)
+            if f.is_file():
+                self.assertNotIn("Coral sunrise", f.read_text())
+                self.assertNotIn("fake advice", f.read_text())
+
+    def test_neon(self):
+        self.invoke("start", "deep", "--model", "neon", "--send")
+        self.assertIn("gemini-4-neon-xhigh", self.calls()[0][0])
+
+    def test_deadlines_follow_the_model_and_allow_a_per_turn_override(self):
+        for model, seconds in (("carbon", 3600), ("neon", 7200)):
+            self.invoke("start", model, "--model", model, "--send")
+            self.invoke("ask", model, "--timeout-minutes", "180", "--send")
+            self.invoke("ask", model, "--send")
+            for (args, _, _), expected in zip(self.calls()[-3:], [seconds, 10800, seconds]):
+                self.assertEqual(args[args.index("--print-timeout") + 1], f"{expected}s")
+        for value in ("0", "-1", "1.5", "35791"):
+            p = subprocess.run([sys.executable, "-IB", SCRIPT, "start", "bad", "--send",
+                                "--timeout-minutes", value], env=self.env, cwd=self.cwd,
+                               input="Test", text=True, capture_output=True, timeout=5)
+            self.assertEqual(p.returncode, 2)
+        self.assertEqual(len(self.calls()), 6)
+
+    def test_id_available_before_result_and_only_once(self):
+        self.mode("hold")
+        with subprocess.Popen([sys.executable, "-IB", SCRIPT, "start", "live", "--send"],
+                              env=self.env, cwd=self.cwd, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+            p.stdin.write("Test live ID")
+            p.stdin.close()
+            p.stdin = None
+            try:
+                self.assertTrue(select.select([p.stderr], [], [], 2)[0], "no early resume command")
+                init = json.loads(p.stderr.readline())
+                self.assertEqual(init["resume_command"], f"agy --resume {CID}")
+                state = self.invoke("status", "live")
+                self.assertEqual(state["conversation_id"], CID)
+                self.assertEqual(state["status"], "unconfirmed")
+                self.assertEqual(state["turns"], 0)
+                self.assertIsNone(p.poll())
+            finally:
+                (self.profile / "release").touch()
+                stdout, stderr = p.communicate(timeout=4)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(json.loads(stdout)["status"], "ready")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_timeout_empty_and_long_are_distinct_and_never_automatically_retried(self):
+        for mode, code in (("silent-timeout", "timeout"), ("partial-timeout", "timeout"),
+                           ("cli-timeout", "timeout"), ("error-timeout", "timeout"),
+                           ("noisy-timeout", "timeout"), ("failed-timeout", "timeout"),
+                           ("empty", "empty_response"), ("long", "response_too_long")):
+            with self.subTest(mode=mode):
+                self.mode(mode)
+                err = self.invoke("start", mode, "--send", ok=False)
+                self.assertEqual(err["code"], code)
+                state = self.invoke("status", mode)
+                self.assertEqual(state["conversation_id"], CID)
+                self.assertEqual(state["status"], "unconfirmed")
+                self.assertEqual(state["turns"], 0)
+                self.invoke("ask", mode, "--send", ok=False)
+        self.assertEqual(len(self.calls()), 8)
+        self.mode("limit")
+        self.assertEqual(len(self.invoke("start", "limit", "--send")["advice"]), 32768)
+
+    def test_unsafe_init_never_advertises_an_id(self):
+        for mode in ("auto", "wrong-model", "wrong-dir"):
+            self.mode(mode)
+            self.invoke("start", mode, "--send", ok=False)
+            self.assertIsNone(self.invoke("status", mode)["conversation_id"])
+        self.mode("ok")
+        self.invoke("start", "pinned", "--send")
+        self.mode("changed-init")
+        self.invoke("ask", "pinned", "--send", ok=False)
+        self.assertEqual(self.invoke("status", "pinned")["conversation_id"], CID)
+
+    def test_watchdog_also_stops_a_child_that_closed_its_pipes(self):
+        helper = runpy.run_path(str(SCRIPT))
+        child = "import os,time\nos.close(1)\nos.close(2)\ntime.sleep(5)"
+        review = helper["Review"](None, {}, self.cwd, 0.3)
+        with self.assertRaises(helper["Stop"]) as stopped:
+            helper["run"]([sys.executable, "-IB", "-c", child], self.cwd, b"test\n",
+                          0.3, review)
+        self.assertEqual(stopped.exception.code, "timeout")
+
+    def test_streams_large_input_and_drains_diagnostics(self):
+        self.mode("verbose")
+        self.assertEqual(self.invoke("start", "big", "--send", question="ą" * 8192)["advice"],
+                         "fake advice")
+
+    def test_preview_offline(self):
+        preview = self.invoke("start", "draft")
+        self.assertEqual(preview["status"], "preview")
+        self.assertEqual(preview["timeout_seconds"], 3600)
+        override = self.invoke("start", "draft", "--timeout-minutes", "240")
+        self.assertEqual(override["timeout_seconds"], 14400)
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.calls())
+
+    def test_preview_counts_reviewer_instruction_and_question(self):
+        text = "Czy to jest właściwy pomiar?"
+        preview = self.invoke("start", "p", question=text)
+        self.invoke("start", "p", "--send", question=text)
+        body = self.calls()[0][1]
+        self.assertEqual(preview["bytes"], len(body.encode()))
+        self.assertEqual(preview["question_bytes"], len(text.encode()))
+        self.assertTrue(body.endswith(text))
+
+    def test_send_requires_exact_flag(self):
+        self.invoke("start", "draft", "--s", ok=False)
+        self.assertFalse(self.calls())
+
+    def test_status_finds_topics_only_in_this_scope(self):
+        self.assertEqual(self.invoke("status")["topics"], [])
+        self.invoke("start", "review", "--send")
+        self.assertEqual(self.invoke("status")["topics"], ["review"])
+        self.env["CODEX_THREAD_ID"] = "elsewhere"
+        self.assertEqual(self.invoke("status")["topics"], [])
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_private_state(self):
+        self.state.mkdir(parents=True, mode=0o700)
+        self.state.chmod(0o755)
+        self.invoke("start", "shared", "--send", ok=False)
+        self.assertFalse(self.calls())
+
+    def test_scope_and_collision(self):
+        self.invoke("ask", "other", "--send", ok=False)
+        self.invoke("start", "a", "--send")
+        self.invoke("start", "a", "--send", ok=False)
+        self.env["CODEX_THREAD_ID"] = "thread2"
+        self.invoke("ask", "a", "--send", ok=False)
+        self.env["CODEX_THREAD_ID"] = "thread1"
+        self.cwd = self.home
+        self.invoke("ask", "a", "--send", ok=False)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_filters(self):
+        for text in ["", " ", "s" * 25000, "Authorization: Bearer abc",
+                     "token = alpha", "sk-" + "proj-" + "x" * 16, "read @private",
+                     "-----BEGIN PRIVATE KEY-----", "see .env.local", "a\x00b"]:
+            with self.subTest(text=text[:15]):
+                self.invoke("start", "s", "--send", question=text, ok=False)
+        self.invoke("start", "../escape", "--send", ok=False)
+        self.assertFalse(self.calls())
+
+    def test_model_and_login_stop_before_message(self):
+        for mode in ("missing", "signed-out"):
+            self.mode(mode)
+            self.invoke("start", mode, "--send", ok=False)
+        self.assertFalse(self.calls())
+
+    def test_no_retry_or_release_of_bad_result(self):
+        for mode in ("failed", "error", "exit", "auto", "tool", "denied", "empty",
+                     "no-id", "no-result", "wrong-model", "wrong-dir", "twice", "malformed"):
+            with self.subTest(mode=mode):
+                self.mode(mode)
+                before = len(self.calls())
+                self.invoke("start", mode, "--send", ok=False)
+                self.invoke("ask", mode, "--send", ok=False)
+                self.assertEqual(len(self.calls()), before + 1)
+
+    def test_id_mismatch_suspends_topic(self):
+        self.invoke("start", "a", "--send")
+        self.mode("new-id")
+        self.invoke("ask", "a", "--send", ok=False)
+        status = self.invoke("status", "a")
+        self.assertEqual(status["conversation_id"], CID)
+        self.assertNotEqual(status["status"], "ready")
+        self.invoke("ask", "a", "--send", ok=False)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_second_call_while_busy(self):
+        self.invoke("start", "a", "--send")
+        with (self.state / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.invoke("ask", "a", "--send", ok=False)
+        self.assertEqual(len(self.calls()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

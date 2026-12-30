@@ -328,6 +328,8 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None, close_stop
     selected = Path(identity['source_root'])
     helper_image = control_helper_image(identity, helper_image)
     control = BuildControl(identity, helper_image)
+    if resume is not None:
+        control.prepare(minimum_free_bytes=MIN_FREE_CONTROL_BYTES, existing_only=True)
     if current_engine() is not None:
         # Never initialize a different store when retrying a pinned operation.
         from docker_cache_retirement import PLAN_PATH, _require_plan_binding
@@ -337,11 +339,12 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None, close_stop
             plan = control.read(PLAN_PATH, optional=True)
             if plan is not None:
                 _require_plan_binding(plan, control)
-            elif resume is not None:
-                raise BuildControlError("No matching retirement plan for this resume")
+            # A failed helper admission can precede the plan. retire() checks
+            # the original receipt, lease and absence of every later output.
         elif resume is not None:
             raise BuildControlError("Missing original control volume for retirement resume")
-    control.prepare(minimum_free_bytes=MIN_FREE_CONTROL_BYTES)
+    if resume is None:
+        control.prepare(minimum_free_bytes=MIN_FREE_CONTROL_BYTES)
     cache_project_id = _safe_project_id(layout)
     result = retire(control, layout, task_id, owner, resume=resume, close_stopped=close_stopped,
         retire_images=_prune_worktree_images,

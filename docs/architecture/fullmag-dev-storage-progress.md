@@ -120,6 +120,17 @@ Sprawdzono 16 dowodów, obie zatrzymane usługi, brak znacznika aktywnej
 operacji i zgodność rejestru prywatnej grupy. Był to podgląd bez odłączania
 kontenerów i bez kasowania cache.
 
+Po włączeniu poprawek z [PR 1033](https://github.com/MateuszZelent/fullmag/pull/1033)
+trzeci odczyt planu dał ten sam skrót. Krótkotrwały proces kontrolny grupy
+potwierdził zgodność natywnego odczytu Podmana i widoku przez API Docker
+dla obrazu, komendy, uprawnień i montowań. Zakończył się z kodem 0.
+Sprawdzenie `existing_only` potwierdziło obecność oryginalnego wolumenu
+i brak aktywnej próby, zapisanego planu i znacznika zamknięcia.
+Testy z atrapami pokryły odmowę po spóźnionym zapisie, wznowienie
+sprzed utworzenia planu oraz pełne ponowienie spisu po zniknięciu
+kontenera. Na rzeczywistym hoście nie wywoływano awarii ani wycofania
+danych w celu sprawdzenia tego scenariusza.
+
 **Identyfikacja kompilacji**
 
 - A powstała dla `fcf870c271083ab01d306a50b84ba3421374f315`,

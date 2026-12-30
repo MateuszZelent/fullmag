@@ -99,6 +99,50 @@ class EngineInventoryTests(unittest.TestCase):
                 self.assertIn(pin.endpoint, argv)
             self.assertEqual(json.loads(json.dumps(pin.to_record())), pin.to_record())
 
+    def test_retirement_restarts_whole_snapshot_after_a_consumer_exits(self):
+        original, inspected = engine._json, []
+
+        def observe(argv):
+            if "inspect" in argv and argv[0] == "podman":
+                inspected.append(argv)
+                if len(inspected) == 1:
+                    self.fixture.rows[0] = backend(ID)
+                    self.fixture.native = [native(row) for row in self.fixture.rows]
+                    raise engine._InspectionFailed("vanished")
+            return original(argv)
+
+        with engine.engine_scope(self.repo) as pin, patch.object(engine, "_json", side_effect=observe):
+            snap = engine.inspect_consumers(pin, retry_vanished=True)
+        self.assertEqual(len(inspected), 2)
+        self.assertNotIn(ID, inspected[0])
+        self.assertIn(ID, inspected[1])
+        self.assertEqual([row["Id"] for row in snap.documents], [row["Id"] for row in self.fixture.rows])
+
+    def test_retirement_retry_requires_exit_and_cli_failure_and_is_bounded(self):
+        original = engine._json
+        for reason, attempts in (("churn", 3), ("stable", 1), ("malformed", 1),
+                                 ("pinned", 1), ("default", 1)):
+            self.fixture = Fixture()
+            inspected = []
+
+            def observe(argv):
+                if "inspect" in argv:
+                    inspected.append(argv)
+                    if reason != "stable":
+                        self.fixture.rows.pop()
+                    if reason == "malformed":
+                        return []
+                    raise engine._InspectionFailed("inspect failed")
+                return original(argv)
+
+            ids = [self.fixture.rows[-1]["Id"]] if reason == "pinned" else None
+            with self.subTest(reason=reason), engine.engine_scope(self.repo) as pin, \
+                    patch.object(engine, "_json", side_effect=observe), \
+                    patch.object(engine, "_capture", self.fixture):
+                with self.assertRaises(engine.EngineError):
+                    engine.inspect_consumers(pin, ids, retry_vanished=reason != "default")
+                self.assertEqual(len(inspected), attempts)
+
     def test_podman_denies_conflicting_context_wrong_engine_and_unsupported_version(self):
         for key in ("DOCKER_CONTEXT", "DOCKER_HOST"):
             with self.subTest(key=key), patch.dict(os.environ, {key: "another"}), self.assertRaises(engine.EngineError):
@@ -217,7 +261,7 @@ class EngineInventoryTests(unittest.TestCase):
         name = "fullmag-control-" + token
         with patch("docker_control_namespace.resolve_namespace"):
             lease = control.BuildControl(identity, image)
-        op = {"receipt": {"attempt": token, "phase": "cache-retirement", "helper_container": name}}
+        op = {"receipt": {"attempt": token, "phase": "verification", "helper_container": name}}
         mount = {"Type": "volume", "Name": lease.volume, "Destination": "/control", "RW": True,
                  "Source": "/daemon/control"}
         entry = {"Id": ID, "Name": name, "Image": image[7:], "State": {"Running": True, "Pid": 37},
@@ -227,7 +271,7 @@ class EngineInventoryTests(unittest.TestCase):
                      "Labels": {**lease.labels, **source_labels(identity),
                                 "com.docker.compose.project": lease.project,
                                 "com.docker.compose.service": "build-control"},
-                     "Cmd": ["-euo", "pipefail", "-c", lease.operation_script("cache-retirement", token)]}}
+                     "Cmd": ["-euo", "pipefail", "-c", lease.operation_script("verification", token)]}}
         with engine.engine_scope(self.repo), patch.object(control, "docker_capture") as capture:
             capture.return_value.stdout = json.dumps([{"Id": image}]).encode()
             self.fixture.native = [entry]

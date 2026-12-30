@@ -30,6 +30,10 @@ class EngineError(RuntimeError):
     """No authoritative evidence for the selected endpoint or consumer."""
 
 
+class _InspectionFailed(EngineError):
+    """The CLI failed before a container inventory could be decoded."""
+
+
 def _windows():
     return os.name == "nt"
 
@@ -39,6 +43,8 @@ def _capture(argv):
 
     process = bounded_capture(argv, timeout=30, maximum=16 * 1024 * 1024)
     if process.returncode:
+        if any(a == "container" and b == "inspect" for a, b in zip(argv, argv[1:])):
+            raise _InspectionFailed("Cannot inspect the selected consumers")
         raise EngineError("Cannot observe the selected container engine or one of its consumers")
     return process.stdout.decode("utf-8", "strict")
 
@@ -321,35 +327,59 @@ def _ids(binding, include_stopped):
     return _capture([*binding.prefix, "ps", *options, "--no-trunc", "--quiet"]).split()
 
 
-def inspect_consumers(binding, ids=None, include_stopped=True) -> ConsumerSnapshot:
+def _check_ids(requested):
+    if (len(requested) > 8192 or len(set(requested)) != len(requested)
+            or any(not isinstance(i, str) or not _ID.fullmatch(i) for i in requested)):
+        raise EngineError("Ambiguous or truncated container inventory")
+
+
+def _inspect_once(binding, requested, include_stopped):
+    documents = []
+    for offset in range(0, len(requested), 32):
+        batch = requested[offset:offset + 32]
+        rows = _indexed(_json([*binding.prefix, "container", "inspect", *batch]), "Id")
+        if rows.keys() != set(batch):
+            raise EngineError("One or more containers vanished during inspection")
+        native = None
+        if binding.engine == "podman":
+            native = _indexed(_json(binding.native_argv("container", "inspect", *batch)), "Id")
+            if native.keys() != set(batch):
+                raise EngineError("One or more containers vanished during native inspection")
+        for identifier in batch:
+            row = rows[identifier]
+            if not isinstance(row.get("Config"), dict) or type(row["State"]["Running"]) is not bool:
+                raise EngineError("Incomplete consumer metadata")
+            row["Config"].setdefault("Labels", {})
+            if row["Config"]["Labels"] is None:
+                row["Config"]["Labels"] = {}
+            if not isinstance(row["Config"]["Labels"], dict):
+                raise EngineError("Malformed container labels")
+            _normalize(row, native[identifier] if native is not None else None)
+            if include_stopped or row["State"]["Running"]:
+                documents.append(row)
+    return documents
+
+
+def inspect_consumers(binding, ids=None, include_stopped=True, *, retry_vanished=False) -> ConsumerSnapshot:
     """Join by full ID and destination. Never accept a partially observed set."""
     binding.recheck()
     try:
         requested = list(ids) if ids is not None else _ids(binding, include_stopped)
-        if (len(requested) > 8192 or len(set(requested)) != len(requested)
-                or any(not isinstance(i, str) or not _ID.fullmatch(i) for i in requested)):
-            raise EngineError("Ambiguous or truncated container inventory")
-        documents = []
-        for offset in range(0, len(requested), 32):
-            batch = requested[offset:offset + 32]
-            rows = _indexed(_json([*binding.prefix, "container", "inspect", *batch]), "Id")
-            native = None
-            if binding.engine == "podman":
-                native = _indexed(_json(binding.native_argv("container", "inspect", *batch)), "Id")
-            if rows.keys() != set(batch) or native is not None and native.keys() != set(batch):
-                raise EngineError("One or more containers vanished during inspection")
-            for identifier in batch:
-                row = rows[identifier]
-                if not isinstance(row.get("Config"), dict) or type(row["State"]["Running"]) is not bool:
-                    raise EngineError("Incomplete consumer metadata")
-                row["Config"].setdefault("Labels", {})
-                if row["Config"]["Labels"] is None:
-                    row["Config"]["Labels"] = {}
-                if not isinstance(row["Config"]["Labels"], dict):
-                    raise EngineError("Malformed container labels")
-                _normalize(row, native[identifier] if native is not None else None)
-                if include_stopped or row["State"]["Running"]:
-                    documents.append(row)
+        _check_ids(requested)
+        for attempt in range(3):
+            try:
+                documents = _inspect_once(binding, requested, include_stopped)
+                break
+            except _InspectionFailed:
+                if not retry_vanished or binding.engine != "podman" or ids is not None or attempt == 2:
+                    raise
+                binding.recheck()
+                fresh = _ids(binding, include_stopped)
+                _check_ids(fresh)
+                if not set(requested).difference(fresh):
+                    raise
+                # Discard all prior batches and include new consumers too.
+                requested = fresh
         if ids is None and sorted(requested) != sorted(_ids(binding, include_stopped)):
             raise EngineError("Consumer inventory changed during inspection")
         binding.recheck()

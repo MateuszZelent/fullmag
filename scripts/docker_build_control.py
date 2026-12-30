@@ -494,11 +494,13 @@ class BuildControl:
         # must not invalidate an existing canonical volume.
         return {key: value for key, value in self.labels.items() if key.startswith("com.fullmag.")}
 
-    def prepare(self, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES):
+    def prepare(self, *, minimum_free_bytes=MIN_FREE_BUILD_BYTES, existing_only=False):
         if type(minimum_free_bytes) is not int or minimum_free_bytes < MIN_FREE_CONTROL_BYTES:
             raise BuildControlError("Invalid build-space admission for control preparation")
         observed = docker_capture("volume", "inspect", self.volume, allow_failure=True)
         if observed.returncode:
+            if existing_only:
+                raise BuildControlError("Cannot confirm the original control volume for recovery")
             # An absent exact volume is the only creation case. A daemon error
             # must not be interpreted as permission to replace existing data.
             names = docker_capture("volume", "ls", "--format", "{{.Name}}").stdout.decode().splitlines()
@@ -517,6 +519,11 @@ class BuildControl:
                 or volume.get("Options") or any((volume.get("Labels") or {}).get(k) != v
                                                 for k, v in self.shared_labels.items())):
             raise BuildControlError("Control volume ownership/driver differs; existing data retained")
+        if existing_only:
+            # A previous helper may still hold the lease. Do not initialize
+            # permissions or change the protected records while recovering.
+            _assert_free_space(self.space(), minimum_free_bytes, "existing data retained")
+            return volume
         initialize = ("test $(stat -c %u /control) = 0 -o $(stat -c %u /control) = 65532; "
             "chown 65532:65532 /control; chmod 0750 /control; "
             "for namespace in toolchain image-dev image-backend development iteration recreate-services resume verification frontend; do "
@@ -659,8 +666,12 @@ class BuildControl:
                 or name != "fullmag-control-" + attempt):
             raise ControlOutcomeUnknown("Active operation has no exact control-helper identity")
         target = expected_id or name
+        import docker_retirement_podman as retirement_podman
         binding = current_engine()
-        podman = binding is not None and binding.engine == "podman"
+        native_retirement = receipt.get("phase") == "cache-retirement" and retirement_podman.selected()
+        # Retirement compares both observations by immutable ID. Other DEV
+        # operations consume the native image and subpaths directly.
+        podman = binding is not None and binding.engine == "podman" and not native_retirement
         try:
             if podman:
                 rows = [native_helper(binding, target)]
@@ -693,7 +704,7 @@ class BuildControl:
         if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{64}", identifier)
                 or (expected_id is not None and identifier != expected_id)
                 or row.get("Name") != (name if podman else "/" + name)
-                or not isinstance(config, dict) or (not podman and config.get("Image") != self.image)
+                or not isinstance(config, dict) or (not podman and not native_retirement and config.get("Image") != self.image)
                 or config.get("Entrypoint") != ["/bin/bash"]
                 or config.get("User") != "65532:65532"
                 or not isinstance(labels, dict)
@@ -724,6 +735,24 @@ class BuildControl:
                 raise ControlOutcomeUnknown(
                     "Active operation control helper has a different namespace-registry mount; resources retained"
                 )
+        command = config.get("Cmd")
+        phase = receipt.get("phase")
+        expected_command = [
+            "-euo", "pipefail", "-c",
+            self._namespace_guard(self.operation_script(phase, attempt)),
+        ] if isinstance(phase, str) else None
+        if command != expected_command:
+            raise ControlOutcomeUnknown(
+                "Active operation control helper command no longer matches its lease; resources retained"
+            )
+        if native_retirement:
+            try:
+                retirement_podman.verify_helper(row, self.image, self.namespace)
+            except Exception as error:
+                raise ControlOutcomeUnknown(
+                    "Podman could not confirm the retirement helper identity; resources retained"
+                ) from error
+            return identifier
         # Docker carries the requested subpath in HostConfig. Libpod reports
         # effective subpaths directly and canonicalizes the configured image.
         if podman:
@@ -764,16 +793,6 @@ class BuildControl:
                 raise ControlOutcomeUnknown(
                     "Active operation helper HostConfig mount differs from its pinned namespace; resources retained"
                 )
-        command = config.get("Cmd")
-        phase = receipt.get("phase")
-        expected_command = [
-            "-euo", "pipefail", "-c",
-            self._namespace_guard(self.operation_script(phase, attempt)),
-        ] if isinstance(phase, str) else None
-        if command != expected_command:
-            raise ControlOutcomeUnknown(
-                "Active operation control helper command no longer matches its lease; resources retained"
-            )
         return identifier
 
     def _pin_operation_helper(self, operation):
