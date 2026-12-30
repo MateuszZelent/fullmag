@@ -685,13 +685,11 @@ worktree-cleanup-ephemera dry_run="false":
 worktree-close task_id owner purpose remove_worktree="false":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" close --repo-root "{{repo_root}}" --task-id {{quote(task_id)}} --owner {{quote(owner)}} --purpose {{quote(purpose)}}{{if remove_worktree == "true" { " --remove-worktree" } else { "" } }}
 
-# Safe audit (default dry-run) or cleanup (apply="true") of merged clean
-# worktrees and orphaned fullmag-worktree-* containers/volumes/images/ephemera.
+# Inventory only. Unqualified targets block apply and require targeted close.
 worktree-gc apply="false":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" gc --repo-root "{{repo_root}}"{{if apply == "true" { " --apply" } else { "" } }}
 
-# Safe audit (default dry-run) or Fullmag-scoped trim (apply="true") of old
-# unused fullmag/development-*:inputs-* tags and BuildKit cache cap.
+# Inventory old image tags. Shared builders and unverified tags are retained.
 docker-cache-trim apply="false" keep_images="2" keep_buildkit="25GB":
     @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" trim-cache --repo-root "{{repo_root}}" --keep-images {{quote(keep_images)}} --keep-buildkit {{quote(keep_buildkit)}}{{if apply == "true" { " --apply" } else { "" } }}
 

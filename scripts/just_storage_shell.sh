@@ -103,7 +103,7 @@ esac
 # Worktree administration owns its storage lock and lifecycle receipt. The
 # generic build runner would create a target link before cleanup and rewrite
 # build-status.json after the build directory had already been retired.
-worktree_recipe='^python3? "[^"]+/scripts/(fullmag_storage[.]py|worktree_lifecycle[.]py)" (register|finish|close) '
+worktree_recipe='^python3? "[^"]+/scripts/(fullmag_storage[.]py|worktree_lifecycle[.]py)" (register|finish|close|gc|trim-cache) '
 if [[ "${recipe}" =~ ${worktree_recipe} ]]; then
   exec "${python_cmd}" -B "${script_dir}/just_worktree.py" "${recipe}"
 fi
