@@ -23,6 +23,10 @@ PYTHONPATH=scripts python -B -m unittest -v test_docker_volume_verification_inte
 PYTHONPATH=scripts python -B -m unittest -v test_docker_nf_common_volume
 # The full GSG study uses operator-owned mesh inputs outside the git checkout.
 PYTHONPATH=scripts python -B -m unittest -v \
+  test_docker_gsg_reference \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_prepared_request_readback_rejects_replaced_compact_mesh \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_retained_host_receipt_does_not_claim_old_input_validation \
+  test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_guest_output_cannot_escape_through_an_intermediate_directory \
   test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_lost_client_retains_pending_and_never_retries \
   test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_absent_reap_proof_after_client_exit_retains_pending \
   test_docker_gsg_mesh_preparation.JunctionPreparationTests.test_missing_guest_completion_preserves_bootstrap_error_and_pending_lease
