@@ -11,6 +11,7 @@ import { OrbitControls as DreiOrbitControls } from "@react-three/drei";
 
 interface Viewport3DCameraFit {
   far: number;
+  orthographicScale: number | null;
   near: number;
   position: [number, number, number];
   target: [number, number, number];
@@ -309,14 +310,42 @@ export function applyViewport3DWorldUp(camera: Camera): void {
   camera.up.set(...VIEWPORT_3D_WORLD_UP);
 }
 
+export const ORTHOGRAPHIC_FIT_MARGIN = 1.6;
+
+// The registry retains one orthographic scale across projection switches.
+// Explicit fits update it in either projection. Initial fits preserve saved zoom.
+export function viewport3DCameraFitChange(
+  fit: Viewport3DCameraFit,
+  explicit: boolean,
+): Viewport3DCameraChange {
+  return {
+    position: fit.position,
+    target: fit.target,
+    up: VIEWPORT_3D_WORLD_UP,
+    ...(explicit ? { orthographicScale: fit.orthographicScale } : {}),
+  };
+}
+
 export function resolveViewport3DCameraFit(
   bounds: Viewport3DBounds | null,
   {
     aspect = 1,
     fovDegrees = DEFAULT_VIEWPORT_3D_CAMERA_FOV_DEGREES,
-  }: { aspect?: number; fovDegrees?: number } = {},
+    selectionBounds,
+  }: {
+    aspect?: number;
+    fovDegrees?: number;
+    selectionBounds?: Viewport3DBounds | null;
+  } = {},
 ): Viewport3DCameraFit {
-  const activeBounds = bounds ?? FALLBACK_CAMERA_BOUNDS;
+  const selection = selectionBounds &&
+    selectionBounds !== bounds &&
+    selectionBounds.center.every(Number.isFinite) &&
+    Number.isFinite(selectionBounds.radius) &&
+    selectionBounds.radius > 0
+    ? selectionBounds
+    : null;
+  const activeBounds = selection ?? bounds ?? FALLBACK_CAMERA_BOUNDS;
   const [x, y, z] = activeBounds.center;
   const radius = Math.max(activeBounds.radius, 1e-12);
   const resolvedFov = resolveViewport3DCameraFovDegrees(fovDegrees);
@@ -332,8 +361,9 @@ export function resolveViewport3DCameraFit(
   const cameraDistance =
     (radius * CAMERA_FIT_MARGIN) / Math.sin(limitingHalfFov);
   const distance = cameraDistance / CAMERA_FIT_OFFSET_LENGTH;
+  // Frame the selection while retaining the depth range of the surrounding scene.
   const { near, far } = resolveViewport3DCameraDepthRange(
-    activeBounds,
+    bounds ?? activeBounds,
     { x: x + distance, y: y + distance * 0.72, z: z + distance },
     { x: -distance, y: -distance * 0.72, z: -distance },
     cameraDistance,
@@ -342,6 +372,9 @@ export function resolveViewport3DCameraFit(
   return {
     far,
     near,
+    orthographicScale: selection
+      ? (2 * radius * ORTHOGRAPHIC_FIT_MARGIN) / Math.min(1, safeAspect)
+      : null,
     position: [
       x + distance,
       y + distance * 0.72,
