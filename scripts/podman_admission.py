@@ -455,6 +455,6 @@ def effective_capacity(binding, graph):
     if not (domain.journal_root / "maintenance-v1").exists():
         return graph
     ledger = disk.inspect_budget(domain)
-    available = min(domain.observe().available, graph["available_bytes"])
+    available = min(ledger["available_bytes"], graph["available_bytes"])
     return dict(graph, available_bytes=max(0, available - ledger["outstanding_bytes"]),
                 reservations=ledger)

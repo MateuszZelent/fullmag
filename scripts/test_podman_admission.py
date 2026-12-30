@@ -173,6 +173,19 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(report["available_bytes"], 110 * GIB - op["disk_grant"].peak.total_bytes)
         self.assertEqual(report["reservations"]["active"], 1)
 
+    def test_inventory_exposes_the_smaller_disk_and_promises_from_the_same_revision(self):
+        self.start(phase="verification")
+        parent = 80 * GIB
+        domain = dataclasses.replace(self.domain, observe=lambda: dataclasses.replace(
+            self.domain.observe(), parent_required=True, parent_free_bytes=parent))
+        with patch.object(admission, "coordinator", return_value=(domain, self.terminals)):
+            view = admission.effective_capacity(self.binding, {"available_bytes": 100 * GIB})
+        self.assertEqual(view["available_bytes"], 48 * GIB)
+        self.assertEqual(view["reservations"]["parent_free_bytes"], parent)
+        self.assertEqual(view["reservations"]["min_free_bytes"], 32 * GIB)
+        self.assertEqual(view["reservations"]["outstanding_by_phase"], {"verification": 32 * GIB})
+        self.assertNotIn("project-a", str(view))
+
     def test_miss_gets_an_image_envelope_only_at_dispatch(self):
         self.free = 120
         op = self.start(phase="toolchain")

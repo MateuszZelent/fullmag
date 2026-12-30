@@ -342,6 +342,30 @@ class LayerTests(unittest.TestCase):
             with self.assertRaises(self.host.EngineError):
                 self.host.engine_capacity(binding)
 
+    def test_builder_never_attributes_store_totals_or_reclaimable_bytes_to_a_group(self):
+        from unittest.mock import Mock
+        binding = Mock(engine="podman")
+        external = [{"Id": A, "ImageID": B, "State": "storage", "Command": ["buildah"], "Names": ["private"]},
+                    {"Id": B, "State": "running", "Command": ["buildah"], "Names": ["foreign"]}]
+        images = [{"Type": "Images", "RawSize": 900, "RawReclaimable": 899, "Total": 2, "Active": 1}]
+        with patch("docker_engine_inventory._json", side_effect=[external, images, external]):
+            result = self.host.layers.builder(binding, "deep")
+        self.assertEqual(result["quality"], "observed")
+        self.assertEqual(result["buildah_containers"], 1)
+        self.assertEqual(result["store_images"]["reported_size_bytes"], 900)
+        self.assertFalse(result["additive"])
+        self.assertFalse(result["deletion_approved"])
+        self.assertIsNone(result["builder_cache_bytes"])
+        for secret in ("899", "private", "foreign", A, B):
+            self.assertNotIn(secret, json.dumps(result))
+        with patch("docker_engine_inventory._json", return_value=external) as capture:
+            self.assertEqual(self.host.layers.builder(binding, "fast")["store_images"], "unmeasured")
+            capture.assert_called_once()
+        for bad in ([external, images, []], [external, images * 2, external],
+                    [external, [dict(images[0], RawSize=True)], external], [external * 2]):
+            with patch("docker_engine_inventory._json", side_effect=bad):
+                self.assertEqual(self.host.layers.builder(binding, "deep")["quality"], "unknown")
+
     def test_graph_observation_never_adds_space_or_grants_an_admission(self):
         sample = dict(quality="observed", available_bytes=1024, available_inodes=500)
         with patch("docker_engine_inventory.podman_graph_capacity", return_value=sample) as read:

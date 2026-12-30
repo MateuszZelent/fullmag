@@ -192,8 +192,23 @@ zweryfikowanych usług DEV, również zatrzymanych. Nie uruchamia ich
 ani nie montuje wolumenów. Zakres `deep all` łączy oba raporty
 z pomiarem wolumenów. Rozmiary obrazów zawierają wspólne warstwy
 i nie wolno ich sumować. `SizeRw` może się zmienić podczas pomiaru.
-Dane buildera pozostają odrębnym, niezmierzonym kosztem. Raport nie
-upoważnia do usuwania tagów ani przyznania rezerwacji miejsca.
+Na Podmanie `just docker-storage-inventory fast builder` zlicza osobno
+zewnętrzne kontenery i obszary robocze Buildah. Takie same liczniki
+zawiera zakres `all`. Opcjonalne `just docker-storage-inventory deep builder`
+uruchamia też odczyt `podman system df` dla całego magazynu. Może on być
+kosztowny przy dużych wolumenach. Przed pomiarem i po nim zestaw zewnętrznych
+kontenerów musi pozostać taki sam. Liczba i rozmiar obrazów obejmują
+również obce projekty i współdzielone warstwy. Podman nie podał liczby
+bloków wyłącznych dla Buildah, więc `builder_cache_bytes` pozostaje
+`null`. Wskaźnik `RawReclaimable` może obejmować obrazy w użyciu.
+Raport pomija tę wartość i nie upoważnia do usuwania danych.
+
+W zakresach `builder` i `all` pole `disk_budget.podman_after_reservations`
+uwzględnia nierozliczone zobowiązania z istniejącego rejestru. W sekcji
+`reservations` są kwoty według fazy, wolne bajty dysku nadrzędnego WSL
+i chronione minimum. Pole `available_bytes` zewnętrznego rekordu podaje
+pozostałe miejsce przed odjęciem chronionego minimum. Brak rejestru
+oznacza sam pomiar systemu plików. Odczyt nie tworzy blokad ani wolumenów.
 
 Na rootless Podmanie `disk_budget.podman_graph_root` pokazuje wolne
 bajty i inode nawet bez uruchomionej usługi DEV. Wynik może obejmować

@@ -283,6 +283,20 @@ class DockerVolumeChecksShellBoundaryTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), ['--source-root', '/registered/checkout', '--scope', scope])
 
+    def test_storage_scopes_and_builder_are_closed_sets(self):
+        for scope in ("storage-lifecycle", *(f"storage-p{i}" for i in range(5))):
+            result = self.dispatch(f" --scope '{scope}'")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)[-2:], ['--scope', scope])
+        for invalid in ("storage-p5", "storage-p0 --offline", "storage-p0'; true; echo '"):
+            self.assertEqual(self.dispatch(f" --scope '{invalid}'").returncode, 2)
+        source = Path(__file__).with_name('just_storage_shell.sh').read_text(encoding='utf8')
+        pattern = next(line for line in source.splitlines() if line.startswith("inventory_pattern="))
+        for scope in ('builder', 'layers', 'builder-foreign', 'builder --apply'):
+            recipe = f"""python3 "/selected/scripts/docker_storage_inventory.py" --mode 'deep' --scope '{scope}'"""
+            result = subprocess.run(['/bin/bash', '-c', pattern + '\n[[ "$1" =~ $inventory_pattern ]]', 'qa', recipe])
+            self.assertEqual(result.returncode, 0 if scope in ('builder', 'layers') else 1)
+
     def test_offline_check_dispatches_exactly_one_module_without_live_scope(self):
         result = self.dispatch(" --offline --modules 'test_docker_startup_script'")
         self.assertEqual(result.returncode, 0, result.stderr)

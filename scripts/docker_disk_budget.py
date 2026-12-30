@@ -714,6 +714,12 @@ def settle(grant, terminal_proof):
 def inspect_budget(domain):
     with _transaction(domain) as state:
         current = domain.observe()
+        by_phase = {}
+        for row in state["active"].values():
+            phase = row["attempt"]["phase"]
+            by_phase[phase] = by_phase.get(phase, 0) + _outstanding(current, row).total_bytes
         return {**domain.binding(), "revision": state["revision"], "active": len(state["active"]),
                 "waiting": len(state["waiting"]), "closed": len(state["closed"]),
-                "outstanding_bytes": sum(_outstanding(current, row).total_bytes for row in state["active"].values())}
+                "available_bytes": current.available, "parent_free_bytes": current.parent_free_bytes,
+                "min_free_bytes": domain.policy.min_free_bytes,
+                "outstanding_by_phase": by_phase, "outstanding_bytes": sum(by_phase.values())}

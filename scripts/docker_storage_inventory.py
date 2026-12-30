@@ -22,7 +22,7 @@ GUEST = Path(__file__).resolve().parents[1] / "docker/all-in-one"
 CONTROL = "/opt/fullmag/control"
 TARGETS = {"packages": shared.SHARED_BACKEND_TARGET, "control": CONTROL,
            "cargo": shared.SHARED_CARGO_TARGET, "pnpm": shared.SHARED_PNPM_TARGET}
-SCOPES = ("packages", "all", "control", "cargo", "pnpm", "layers")
+SCOPES = ("packages", "all", "control", "cargo", "pnpm", "layers", "builder")
 
 
 def _registered(main):
@@ -346,7 +346,7 @@ def scan_storage(binding, scope="packages", mode="fast"):
         raise ValueError("Invalid inventory scope or mode")
     identities = _registered(binding.main_checkout)
     before = inspect_consumers(binding).documents
-    listing = [] if scope == "layers" else volumes(binding)
+    listing = [] if scope in ("layers", "builder") else volumes(binding)
     projects = set()
     if scope in ("all", "packages") and mode == "deep":
         for row in listing:
@@ -358,12 +358,15 @@ def scan_storage(binding, scope="packages", mode="fast"):
     rows = [_classify(row, identities, before, mode, binding)
             for row in listing if scope == "all" or _role(row) == scope
             or row["Name"].startswith(f"fullmag-shared-{scope}-")]
-    images = writable = "unmeasured"
+    images = writable = builder = "unmeasured"
+    if scope == "builder" or scope == "all" and getattr(binding, "engine", None) == "podman":
+        # A store-wide size walk is opt-in. It can compete with active builders.
+        builder = layers.builder(binding, mode if scope == "builder" else "fast")
     if scope == "layers" or scope == "all" and mode == "deep":
         images, writable = layers.observe(binding, _command, before, identities, mode)
     after = inspect_consumers(binding).documents
     writable = layers.recheck(writable, before, after, identities)
-    fresh = {} if scope == "layers" else {row["Name"]: row for row in volumes(binding)}
+    fresh = {} if scope in ("layers", "builder") else {row["Name"]: row for row in volumes(binding)}
     readers = {doc["Id"]: doc for doc in after}
     current = _owners(binding.main_checkout, _registered(binding.main_checkout), projects) if projects else {}
     controls = (_control_users(before), _control_users(after)) if projects else ({}, {})
@@ -405,11 +408,17 @@ def scan_storage(binding, scope="packages", mode="fast"):
             budget["podman_graph_root"] = podman_graph_capacity(binding)
         except EngineError:
             budget["podman_graph_root"] = dict(quality="unknown", reason="graph-filesystem-unavailable")
+        if scope in ("builder", "all") and budget["podman_graph_root"]["quality"] == "observed":
+            from podman_admission import effective_capacity
+            try:
+                budget["podman_after_reservations"] = effective_capacity(binding, budget["podman_graph_root"])
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                budget["podman_after_reservations"] = dict(quality="unknown", reason="unverified-disk-budget")
     binding.recheck()
     return dict(schema="fullmag.storage-inventory.v1", engine=binding.to_record(),
                 scope=scope, mode=mode, deletion_approved=False, volumes=rows,
                 volume_list_changed=set(fresh) != {v["Name"] for v in listing},
-                reader_coverage="existing-services-only", images=images, builder="unmeasured",
+                reader_coverage="existing-services-only", images=images, builder=builder,
                 writable_layers=writable, disk_budget=budget)
 
 
@@ -515,7 +524,8 @@ def main(argv=None):
             result = scan_storage(binding, args.scope, args.mode)
         print(json.dumps(result, indent=2))
         incomplete = any(isinstance(result[key], dict) and result[key]["quality"] == "unknown"
-                         for key in ("images", "writable_layers"))
+                         for key in ("images", "writable_layers", "builder"))
+        incomplete |= result["disk_budget"].get("podman_after_reservations", {}).get("quality") == "unknown"
         graph = result["disk_budget"]["podman_graph_root"]
         return 2 if (incomplete or isinstance(graph, dict) and graph["quality"] == "unknown"
                      or result["volume_list_changed"] or any(

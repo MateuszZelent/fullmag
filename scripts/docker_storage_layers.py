@@ -136,3 +136,43 @@ def recheck(writable, before, after, identities):
     if writable != "unmeasured" and _services(before, identities) != _services(after, identities):
         return dict(quality="unknown", reason="services-changed-during-scan", deletion_approved=False)
     return writable
+
+
+def builder(binding, mode):
+    """Report only aggregate counters. Buildah external rows lack SizeRw and owner pins."""
+    from docker_engine_inventory import _json
+
+    def snapshot():
+        rows = _json(binding.native_argv("ps", "--all", "--external", "--no-trunc", "--format", "json"))
+        _require(isinstance(rows, list) and len(rows) <= 8192, "invalid container inventory")
+        seen, external = set(), {}
+        for row in rows:
+            key = row["Id"]
+            _require(re.fullmatch("[0-9a-f]{64}", key) and key not in seen and row["State"],
+                     "missing or duplicate container")
+            seen.add(key)
+            if row["State"] == "storage":
+                external[key] = (row["ImageID"], row["Command"] == ["buildah"])
+        return external
+
+    if binding.engine != "podman":
+        return dict(quality="unknown", reason="requires-podman", deletion_approved=False)
+    try:
+        binding.recheck()
+        before = snapshot()
+        images = "unmeasured"
+        if mode == "deep":
+            # Never propagate RawReclaimable. It can cover images referenced by
+            # active external build containers, and includes unrelated projects.
+            rows = _json(binding.native_argv("system", "df", "--format", "json"))
+            image, = [row for row in rows if row["Type"] == "Images"]
+            _require(all(type(image[k]) is int and image[k] >= 0 for k in ("Total", "Active", "RawSize"))
+                     and image["Active"] <= image["Total"], "invalid image counters")
+            images = dict(total=image["Total"], active=image["Active"], reported_size_bytes=image["RawSize"])
+            _require(snapshot() == before, "external storage changed")
+        binding.recheck()
+        return dict(quality="observed", scope="podman-store", external_containers=len(before),
+                    buildah_containers=sum(known for _, known in before.values()), store_images=images,
+                    builder_cache_bytes=None, additive=False, deletion_approved=False)
+    except _ERRORS:
+        return dict(quality="unknown", reason="incomplete-or-changing-builder-metadata", deletion_approved=False)
