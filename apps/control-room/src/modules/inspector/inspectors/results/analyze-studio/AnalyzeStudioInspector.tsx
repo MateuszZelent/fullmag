@@ -1,0 +1,782 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+
+import {
+  buildDerivedDatasetOwnerKey,
+  selectActiveAnalyticalModel,
+  selectActiveFolder,
+  selectActiveInstance,
+  selectActiveReference,
+  selectActiveSource,
+  useAnalyzeWorkspaceSelector,
+  useAnalyzeWorkspaceStore,
+  useDerivedDatasetRegistry,
+  type AnalysisInstance,
+  type AnalyticalModelInstance,
+  type AnalyzeWorkspaceStore,
+  type DerivedDatasetRegistry,
+} from "@/kernel/analysis";
+import { useOptionalKernel } from "@/kernel/KernelContext";
+import { useAnalyticalModelLibraryResource } from "@/kernel/resources/analyticalModelLibraryResources";
+import {
+  AnalysisTargetScopeSection,
+  AnalyticalModelsReferenceSection,
+} from "@/shared/analysis";
+import {
+  toScientificModelProvenance,
+  type AnalyticalModelManifestDto,
+  type EvaluateRequestDto,
+  type EvaluateResultDto,
+} from "@/shared/domain/analysis/analyticalStudyModel";
+import {
+  formatTargetScopeSummary,
+  type TrajectoryInspectWithTarget,
+  type TrajectoryPostprocessResultWithTarget,
+} from "@/shared/domain/analysis/targetScopeModel";
+import {
+  createTrajectoryPostprocessingClient,
+  type ControlRoomApiTargetLike,
+} from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+
+import {
+  AnalyzeInstanceInspector,
+  type AnalyzeInstanceInspectorExtensions,
+} from "./AnalyzeInstanceInspectorSpec";
+import {
+  AnalyzeAnalyticalModelInspector,
+  AnalyzeEmptyInspector,
+  AnalyzeFolderInspector,
+  AnalyzeReferenceInspector,
+} from "./AnalyzeModelAndMetaSpecs";
+import { AnalyzeSourceInspector } from "./AnalyzeSourceInspectorSpec";
+import {
+  buildAnalyticalModelRecipeFallbackSpec,
+  buildEvaluateRequestForModel,
+  buildTrajectoryPipelineSpecForInstance,
+  createCopiedReferenceBinding,
+  createLinkedReferenceBinding,
+  createPinnedReferenceBinding,
+  datasetKindForAnalyticalQuantity,
+  resolveOperationForInstance,
+  resolveTrajectoryPathForInstance,
+} from "./analyzeStudioInspectorHelpers";
+
+export type { AnalyzeInstanceInspectorExtensions };
+
+export interface AnalyzeStudioInspectorProps {
+  readonly workspaceStore?: AnalyzeWorkspaceStore;
+  readonly derivedRegistry?: DerivedDatasetRegistry;
+  readonly extensions?: AnalyzeInstanceInspectorExtensions;
+  /** Optional pre-fetched analytical model manifests (for tests or standalone embeds). */
+  readonly catalogManifests?: readonly AnalyticalModelManifestDto[];
+  readonly onComputeInstance?: (instance: AnalysisInstance) => Promise<void> | void;
+  readonly onEvaluateModel?: (model: AnalyticalModelInstance) => Promise<void> | void;
+}
+
+interface AnalyticalModelsEvaluateApiLike {
+  evaluate(
+    modelId: string,
+    request: EvaluateRequestDto,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<EvaluateResultDto>;
+}
+
+function hasWorkspaceAnalyticalModelsApi(api: unknown): boolean {
+  if (!api || typeof api !== "object") return false;
+  const ws = (api as { workspace?: { analyticalModels?: { list?: unknown } } }).workspace;
+  return typeof ws?.analyticalModels?.list === "function";
+}
+
+function getAnalyticalModelsEvaluateApi(
+  api: unknown,
+): AnalyticalModelsEvaluateApiLike | null {
+  if (!api || typeof api !== "object") return null;
+  const evalApi = (
+    api as { analysis?: { analyticalModels?: AnalyticalModelsEvaluateApiLike } }
+  ).analysis?.analyticalModels;
+  return typeof evalApi?.evaluate === "function" ? evalApi : null;
+}
+
+function extractErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message;
+  }
+  if (typeof error === "string" && error.trim().length > 0) {
+    return error;
+  }
+  return fallback;
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    error instanceof DOMException
+      ? error.name === "AbortError"
+      : error instanceof Error &&
+        (error.name === "AbortError" ||
+          error.message.toLowerCase().includes("abort"))
+  );
+}
+
+let inspectorAttemptNonce = 0;
+
+function nextInspectorAttemptId(prefix: string, id: string): string {
+  inspectorAttemptNonce += 1;
+  return `${prefix}:${id}:${Date.now().toString(36)}:${inspectorAttemptNonce}`;
+}
+
+/**
+ * Isolated hook wrapper rendered ONLY when `KernelContext` exposes
+ * `api.workspace.analyticalModels`, keeping standalone unit tests crash-free.
+ */
+function ConnectedAnalyzeStudioInspectorContent({
+  workspace,
+  derivedRegistry,
+  api,
+  extensions,
+  onComputeInstance,
+  onEvaluateModel,
+}: {
+  readonly workspace: AnalyzeWorkspaceStore;
+  readonly derivedRegistry: DerivedDatasetRegistry;
+  readonly api: ControlRoomApiTargetLike | null;
+  readonly extensions?: AnalyzeInstanceInspectorExtensions;
+  readonly onComputeInstance?: (instance: AnalysisInstance) => Promise<void> | void;
+  readonly onEvaluateModel?: (model: AnalyticalModelInstance) => Promise<void> | void;
+}) {
+  const library = useAnalyticalModelLibraryResource({ enabled: true });
+  return (
+    <AnalyzeStudioInspectorBody
+      api={api}
+      catalogManifests={library.data?.models ?? []}
+      derivedRegistry={derivedRegistry}
+      extensions={extensions}
+      workspace={workspace}
+      onComputeInstance={onComputeInstance}
+      onEvaluateModel={onEvaluateModel}
+    />
+  );
+}
+
+function AnalyzeStudioInspectorBody({
+  workspace,
+  derivedRegistry,
+  api,
+  extensions,
+  catalogManifests,
+  onComputeInstance,
+  onEvaluateModel,
+}: {
+  readonly workspace: AnalyzeWorkspaceStore;
+  readonly derivedRegistry: DerivedDatasetRegistry;
+  readonly api: ControlRoomApiTargetLike | null;
+  readonly extensions?: AnalyzeInstanceInspectorExtensions;
+  readonly catalogManifests: readonly AnalyticalModelManifestDto[];
+  readonly onComputeInstance?: (instance: AnalysisInstance) => Promise<void> | void;
+  readonly onEvaluateModel?: (model: AnalyticalModelInstance) => Promise<void> | void;
+}) {
+  const state = useAnalyzeWorkspaceSelector((s) => s, { store: workspace });
+  const derivedVersion = useSyncExternalStore(
+    useCallback((cb) => derivedRegistry.subscribe(cb), [derivedRegistry]),
+    useCallback(() => derivedRegistry.getRevision(), [derivedRegistry]),
+    useCallback(() => derivedRegistry.getRevision(), [derivedRegistry]),
+  );
+
+  const abortByInstanceRef = useRef<Map<string, AbortController>>(new Map());
+  const abortByModelRef = useRef<Map<string, AbortController>>(new Map());
+  const inspectedSourcePathsRef = useRef<Set<string>>(new Set());
+
+  const activeSource = useMemo(
+    () => (state.selection.kind === "source" ? selectActiveSource(state) : null),
+    [state],
+  );
+  const activeInstance = useMemo(
+    () =>
+      state.selection.kind === "analysis-instance" ? selectActiveInstance(state) : null,
+    [state],
+  );
+  const activeModel = useMemo(() => selectActiveAnalyticalModel(state), [state]);
+  const activeFolder = useMemo(() => selectActiveFolder(state), [state]);
+  const activeReference = useMemo(() => selectActiveReference(state), [state]);
+
+  // Read-only lazy `inspectTrajectory` backfill when an instance's source was restored
+  // (e.g. from sidecar) without `targetCatalog` populated yet — ZERO compute requests.
+  const activeInstanceSourceId = activeInstance?.sourceId ?? null;
+  const activeSourceHasTargetCatalog = Boolean(
+    activeInstanceSourceId &&
+      state.sourceInspections[activeInstanceSourceId]?.targetCatalog,
+  );
+  const activeInstanceTrajPath = activeInstance
+    ? resolveTrajectoryPathForInstance(activeInstance, state)
+    : null;
+
+  useEffect(() => {
+    if (!api || !activeInstanceSourceId || activeSourceHasTargetCatalog || !activeInstanceTrajPath) {
+      return;
+    }
+    const dedupeKey = `${activeInstanceSourceId}:${activeInstanceTrajPath}`;
+    if (inspectedSourcePathsRef.current.has(dedupeKey)) return;
+    inspectedSourcePathsRef.current.add(dedupeKey);
+
+    const controller = new AbortController();
+    const client = createTrajectoryPostprocessingClient({
+      api,
+      sessionless: true,
+      fallbackToLocal: false,
+    });
+    void client
+      .inspectTrajectory({ path: activeInstanceTrajPath }, { signal: controller.signal })
+      .then((inspectedRaw) => {
+        if (controller.signal.aborted) {
+          inspectedSourcePathsRef.current.delete(dedupeKey);
+          return;
+        }
+        const inspected = inspectedRaw as TrajectoryInspectWithTarget;
+        const latest = workspace.get().sourceInspections[activeInstanceSourceId];
+        workspace.setSourceInspection(activeInstanceSourceId, {
+          status: latest?.status ?? "ready",
+          capabilities: latest?.capabilities ?? null,
+          datasets: latest?.datasets ?? null,
+          isFemNodalTrajectory:
+            latest?.isFemNodalTrajectory ||
+            inspected.target_catalog?.discretization === "fem_nodal" ||
+            inspected.axis_order === "fem_nodal",
+          spatialAxisCount: latest?.spatialAxisCount ?? null,
+          isPartial: latest?.isPartial ?? false,
+          isSynthetic: Boolean(inspected.synthetic_fallback),
+          inspectedRevision: latest?.inspectedRevision ?? null,
+          errorMessage: latest?.errorMessage ?? null,
+          trajectoryPath: activeInstanceTrajPath,
+          trajectoryInspect: inspected,
+          targetCatalog: inspected.target_catalog ?? null,
+          simulationProvenance: inspected.simulation_provenance ?? null,
+          metadata: {
+            ...(latest?.metadata ?? {}),
+            dtS: inspected.dt_s,
+            nyquistHz: inspected.nyquist_hz,
+            kMaxRadPerM: inspected.k_max_rad_per_m,
+            uniformSampling: inspected.uniform_sampling,
+            sampleCount: inspected.total_frames ?? null,
+            domainCount: inspected.target_catalog?.objects?.length ?? null,
+          },
+        });
+      })
+      .catch(() => {
+        inspectedSourcePathsRef.current.delete(dedupeKey);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    activeInstanceSourceId,
+    activeInstanceTrajPath,
+    activeSourceHasTargetCatalog,
+    api,
+    workspace,
+  ]);
+
+  const evaluatedResultsByModelId = useMemo<
+    Readonly<Record<string, EvaluateResultDto | undefined>>
+  >(() => {
+    void derivedVersion;
+    const map: Record<string, EvaluateResultDto | undefined> = {};
+    for (const model of state.analyticalModels) {
+      const ds = model.resultDatasetId
+        ? derivedRegistry.get(model.resultDatasetId)
+        : derivedRegistry.getLatestForProducer(model.modelInstanceId);
+      if (ds) {
+        const payload = derivedRegistry.getPayload<EvaluateResultDto>(ds.payloadLeaseId);
+        if (payload && payload.payload && payload.provenance) {
+          map[model.modelInstanceId] = payload;
+        }
+      }
+    }
+    return map;
+  }, [derivedRegistry, derivedVersion, state.analyticalModels]);
+
+  const handleComputeInstance = useCallback(
+    async (instance: AnalysisInstance) => {
+      if (onComputeInstance) {
+        await onComputeInstance(instance);
+        return;
+      }
+
+      const attemptId = nextInspectorAttemptId("compute", instance.instanceId);
+
+      // Multi-input comparison updates its committed comparison revision directly from bound outputs.
+      if (instance.moduleId === "analysis.comparison") {
+        workspace.beginInstanceCompute(instance.instanceId, {
+          attemptId,
+          operation: "compare",
+        });
+        workspace.markInstanceComputed(instance.instanceId, {
+          attemptId,
+          resultDatasetId: instance.resultDatasetId,
+          views: instance.views.map((v) => ({ ...v, requiresCompute: false })),
+          operation: "compare",
+        });
+        return;
+      }
+
+      if (!api) {
+        workspace.markInstanceFailed(instance.instanceId, {
+          error: "Control Room API is unavailable for explicit Compute.",
+        });
+        return;
+      }
+
+      const latestState = workspace.get();
+      const trajectoryPath = resolveTrajectoryPathForInstance(instance, latestState);
+      if (!trajectoryPath) {
+        workspace.markInstanceFailed(instance.instanceId, {
+          error:
+            "Select a trajectory data source (.zarr / .h5) in Input before running Compute.",
+        });
+        return;
+      }
+
+      const inspection = instance.sourceId
+        ? latestState.sourceInspections[instance.sourceId] ?? null
+        : null;
+      const spec = buildTrajectoryPipelineSpecForInstance(
+        instance,
+        trajectoryPath,
+        inspection?.targetCatalog,
+        inspection?.trajectoryInspect?.axis_order,
+      );
+
+      const prevAbort = abortByInstanceRef.current.get(instance.instanceId);
+      if (prevAbort && !prevAbort.signal.aborted) {
+        prevAbort.abort("Superseded by new Compute");
+      }
+      const abortCtrl = new AbortController();
+      abortByInstanceRef.current.set(instance.instanceId, abortCtrl);
+
+      workspace.beginInstanceCompute(instance.instanceId, {
+        attemptId,
+        operation: spec.operation,
+      });
+
+      try {
+        const client = createTrajectoryPostprocessingClient({
+          api,
+          sessionless: true,
+          fallbackToLocal: false,
+        });
+        const result = (await client.runTrajectoryPipeline(spec, {
+          signal: abortCtrl.signal,
+        })) as TrajectoryPostprocessResultWithTarget;
+
+        if (abortCtrl.signal.aborted) {
+          workspace.cancelInstanceCompute(instance.instanceId, attemptId);
+          return;
+        }
+
+        const ownerKey = buildDerivedDatasetOwnerKey({ api });
+        const boundSource = instance.sourceId
+          ? workspace.get().sources.find((s) => s.id === instance.sourceId) ?? null
+          : null;
+        const nextRevision = instance.resultRevision + 1;
+        const derivedId = `derived:${result.cache_key}`;
+        const registered = derivedRegistry.register({
+          id: derivedId,
+          ...(ownerKey ? { ownerKey } : {}),
+          cacheKey: result.cache_key,
+          label: `${instance.label} (${formatTargetScopeSummary(instance.targetScope, inspection?.targetCatalog)})`,
+          parentSourceId: instance.sourceId ?? `standalone-file:${trajectoryPath}`,
+          parentSourceKind: boundSource?.kind ?? "standalone-file",
+          producerInstanceId: instance.instanceId,
+          outputId: "spectrum",
+          outputRevision: nextRevision,
+          datasetKind: "fmr_spectrum",
+          compatibleModules: [
+            "analysis.fft-spectrum",
+            "analysis.comparison",
+            "analysis.resonance",
+          ],
+          recipe: {
+            kind: "single-trajectory",
+            spec,
+          },
+          hasSpatialModeSlice: Boolean(result.mode_slice_2d),
+          persistedArtifactPath: result.persisted_artifact_path,
+          isSynthetic: Boolean(result.synthetic_fallback),
+          payload: result,
+        });
+
+        const updatedViews = instance.views.map((view) =>
+          view.outputKey === "spectrum" || view.kind === "spectrum" || view.kind === "peaks"
+            ? {
+                ...view,
+                requiresCompute: false,
+                datasetId: registered.id,
+                outputRevision: String(nextRevision),
+              }
+            : view,
+        );
+
+        workspace.markInstanceComputed(instance.instanceId, {
+          attemptId,
+          resultDatasetId: registered.id,
+          views: updatedViews,
+          operation: spec.operation,
+        });
+      } catch (error) {
+        if (abortCtrl.signal.aborted || isAbortError(error)) {
+          workspace.cancelInstanceCompute(instance.instanceId, attemptId);
+          return;
+        }
+        workspace.markInstanceFailed(instance.instanceId, {
+          attemptId,
+          error: extractErrorMessage(error, "Explicit Compute request failed."),
+        });
+      } finally {
+        if (abortByInstanceRef.current.get(instance.instanceId) === abortCtrl) {
+          abortByInstanceRef.current.delete(instance.instanceId);
+        }
+      }
+    },
+    [api, derivedRegistry, onComputeInstance, workspace],
+  );
+
+  const handleCancelInstance = useCallback(
+    (instance: AnalysisInstance) => {
+      const activeAbort = abortByInstanceRef.current.get(instance.instanceId);
+      if (activeAbort && !activeAbort.signal.aborted) {
+        activeAbort.abort("Cancelled by user");
+      }
+      abortByInstanceRef.current.delete(instance.instanceId);
+    },
+    [],
+  );
+
+  const handleEvaluateModel = useCallback(
+    async (model: AnalyticalModelInstance) => {
+      if (onEvaluateModel) {
+        await onEvaluateModel(model);
+        return;
+      }
+
+      const evalApi = getAnalyticalModelsEvaluateApi(api);
+      if (!evalApi) {
+        workspace.markAnalyticalModelFailed(model.modelInstanceId, {
+          error: "Analytical Models evaluation API is unavailable in this environment.",
+        });
+        return;
+      }
+
+      const manifest =
+        catalogManifests.find((m) => m.model_id === model.modelId) ?? null;
+      const request = buildEvaluateRequestForModel(model, manifest);
+      const attemptId = nextInspectorAttemptId("eval", model.modelInstanceId);
+
+      const prevAbort = abortByModelRef.current.get(model.modelInstanceId);
+      if (prevAbort && !prevAbort.signal.aborted) {
+        prevAbort.abort("Superseded by new Evaluate");
+      }
+      const abortCtrl = new AbortController();
+      abortByModelRef.current.set(model.modelInstanceId, abortCtrl);
+
+      workspace.beginAnalyticalModelCompute(model.modelInstanceId, {
+        attemptId,
+        operation: model.executionMode,
+      });
+
+      try {
+        const evalResult = await evalApi.evaluate(model.modelId, request, {
+          signal: abortCtrl.signal,
+        });
+
+        if (abortCtrl.signal.aborted) {
+          workspace.cancelAnalyticalModelCompute(model.modelInstanceId, attemptId);
+          return;
+        }
+
+        const ownerKey = buildDerivedDatasetOwnerKey({ api });
+        const nextRevision = model.computeRevision + 1;
+        const cacheKey = `model:${model.modelInstanceId}:${evalResult.quantity}:${evalResult.provenance.input_sha256}`;
+        const derivedId = `derived:${cacheKey}`;
+        const registered = derivedRegistry.register({
+          id: derivedId,
+          ...(ownerKey ? { ownerKey } : {}),
+          cacheKey,
+          label: `${model.label} (${evalResult.quantity})`,
+          parentSourceId: model.modelInstanceId,
+          parentSourceKind: "standalone-file",
+          producerInstanceId: model.modelInstanceId,
+          outputId: evalResult.quantity,
+          outputRevision: nextRevision,
+          parentInputs: [
+            {
+              kind: "analytical_model",
+              id: model.modelInstanceId,
+              outputId: evalResult.quantity,
+              revision: String(nextRevision),
+              role: "model",
+            },
+          ],
+          datasetKind: datasetKindForAnalyticalQuantity(evalResult.quantity),
+          compatibleModules: [
+            "analysis.analytical-study",
+            "analysis.fft-spectrum",
+            "analysis.comparison",
+          ],
+          recipe: {
+            kind: "analytical-model",
+            spec: buildAnalyticalModelRecipeFallbackSpec(model),
+            analyticalModelId: model.modelId,
+            analyticalQuantity: evalResult.quantity,
+          },
+          payload: evalResult,
+        });
+
+        workspace.markAnalyticalModelComputed(model.modelInstanceId, {
+          attemptId,
+          resultDatasetId: registered.id,
+          provenance: toScientificModelProvenance(evalResult.provenance),
+        });
+      } catch (error) {
+        if (abortCtrl.signal.aborted || isAbortError(error)) {
+          workspace.cancelAnalyticalModelCompute(model.modelInstanceId, attemptId);
+          return;
+        }
+        workspace.markAnalyticalModelFailed(model.modelInstanceId, {
+          attemptId,
+          error: extractErrorMessage(error, "Analytical model evaluation failed."),
+        });
+      } finally {
+        if (abortByModelRef.current.get(model.modelInstanceId) === abortCtrl) {
+          abortByModelRef.current.delete(model.modelInstanceId);
+        }
+      }
+    },
+    [api, catalogManifests, derivedRegistry, onEvaluateModel, workspace],
+  );
+
+  const resolvedExtensions = useMemo<AnalyzeInstanceInspectorExtensions>(
+    () => ({
+      renderTargetScopeSection:
+        extensions?.renderTargetScopeSection ??
+        (({ instance, workspace: ws }) => {
+          void derivedVersion;
+          const inspection = instance.sourceId
+            ? state.sourceInspections[instance.sourceId] ?? null
+            : null;
+          const axisOrder =
+            inspection?.trajectoryInspect?.axis_order ??
+            (inspection?.isFemNodalTrajectory ? "fem_nodal" : undefined);
+          const resultDs = instance.resultDatasetId
+            ? derivedRegistry.get(instance.resultDatasetId)
+            : derivedRegistry.getLatestForProducer(instance.instanceId, "spectrum");
+          const resultPayload = resultDs
+            ? derivedRegistry.getPayload<TrajectoryPostprocessResultWithTarget>(
+                resultDs.payloadLeaseId,
+              )
+            : undefined;
+          return (
+            <AnalysisTargetScopeSection
+              analysisTelemetry={resultPayload?.compute_telemetry ?? null}
+              axisOrder={axisOrder}
+              catalog={inspection?.targetCatalog ?? null}
+              operation={resolveOperationForInstance(instance)}
+              resolvedTarget={resultPayload?.resolved_target ?? null}
+              simulationProvenance={
+                resultPayload?.simulation_provenance ??
+                inspection?.simulationProvenance ??
+                null
+              }
+              value={instance.targetScope}
+              onChange={(nextScope) =>
+                ws.updateInstanceDraft(instance.instanceId, { targetScope: nextScope })
+              }
+            />
+          );
+        }),
+      renderAnalyticalModelsSection:
+        extensions?.renderAnalyticalModelsSection ??
+        (({ instance, definition, workspace: ws }) => (
+          <AnalyticalModelsReferenceSection
+            acceptedReferenceQuantities={definition?.acceptedReferenceQuantities ?? []}
+            catalogManifests={catalogManifests}
+            evaluatedResultsByModelId={evaluatedResultsByModelId}
+            projectModels={state.analyticalModels}
+            references={instance.analyticalRefs}
+            onCopyModel={(model, quantityKind) =>
+              ws.attachAnalyticalReference(
+                instance.instanceId,
+                createCopiedReferenceBinding(model, quantityKind),
+              )
+            }
+            onCreateFromCatalog={(manifest, quantityKind) => {
+              const defaultParams: Record<string, number> = {};
+              for (const p of manifest.parameters ?? []) {
+                defaultParams[p.id] = p.default_value_si;
+              }
+              const formulations = manifest.formulations ?? [];
+              const created = ws.createAnalyticalModelInstance({
+                modelId: manifest.model_id,
+                modelVersion: manifest.model_version,
+                formulationId:
+                  formulations.find((f) => f.is_default)?.id ??
+                  formulations[0]?.id ??
+                  "default",
+                enabledEffects: (manifest.extensions ?? [])
+                  .filter((ext) => ext.default_enabled)
+                  .map((ext) => ext.id),
+                draftParams: defaultParams,
+                label: manifest.title,
+                select: false,
+              });
+              ws.attachAnalyticalReference(
+                instance.instanceId,
+                createLinkedReferenceBinding(created, quantityKind),
+              );
+            }}
+            onLinkModel={(model, quantityKind) =>
+              ws.attachAnalyticalReference(
+                instance.instanceId,
+                createLinkedReferenceBinding(model, quantityKind),
+              )
+            }
+            onPinResult={(model, quantityKind, result) =>
+              ws.attachAnalyticalReference(
+                instance.instanceId,
+                createPinnedReferenceBinding(model, quantityKind, result),
+              )
+            }
+            onPresentationChange={(referenceId, patch) =>
+              ws.updateReferencePresentation(instance.instanceId, referenceId, patch)
+            }
+            onRemoveReference={(referenceId) =>
+              ws.detachAnalyticalReference(instance.instanceId, referenceId)
+            }
+          />
+        )),
+    }),
+    [
+      catalogManifests,
+      derivedRegistry,
+      derivedVersion,
+      evaluatedResultsByModelId,
+      extensions,
+      state.analyticalModels,
+      state.sourceInspections,
+    ],
+  );
+
+  if (state.selection.kind === "source" && activeSource) {
+    return (
+      <AnalyzeSourceInspector
+        inspection={state.sourceInspections[activeSource.id] ?? null}
+        revision={state.sourceRevisions[activeSource.id] ?? null}
+        source={activeSource}
+        workspace={workspace}
+      />
+    );
+  }
+
+  if (state.selection.kind === "analysis-reference" && activeReference) {
+    return (
+      <AnalyzeReferenceInspector
+        instance={activeReference.instance}
+        reference={activeReference.reference}
+        workspace={workspace}
+      />
+    );
+  }
+
+  if (state.selection.kind === "analysis-instance" && activeInstance) {
+    return (
+      <AnalyzeInstanceInspector
+        extensions={resolvedExtensions}
+        instance={activeInstance}
+        state={state}
+        workspace={workspace}
+        onCancel={handleCancelInstance}
+        onCompute={handleComputeInstance}
+      />
+    );
+  }
+
+  if (state.selection.kind === "analytical-model" && activeModel) {
+    const matchedManifest =
+      catalogManifests.find((m) => m.model_id === activeModel.modelId) ?? null;
+    return (
+      <AnalyzeAnalyticalModelInspector
+        manifest={matchedManifest}
+        model={activeModel}
+        workspace={workspace}
+        onEvaluate={handleEvaluateModel}
+      />
+    );
+  }
+
+  if (state.selection.kind === "folder" && activeFolder) {
+    const childCount =
+      state.instances.filter((i) => i.folderId === activeFolder.folderId).length +
+      state.analyticalModels.filter((m) => m.folderId === activeFolder.folderId).length +
+      state.folders.filter((f) => f.parentFolderId === activeFolder.folderId).length;
+    return (
+      <AnalyzeFolderInspector
+        childCount={childCount}
+        folder={activeFolder}
+        workspace={workspace}
+      />
+    );
+  }
+
+  return <AnalyzeEmptyInspector />;
+}
+
+/**
+ * Single unified Right Inspector dispatcher for Modular Analyze Studio (Spec 36 §2 & Spec 13 §1a).
+ *
+ * Every Analyze Tree selection kind (`source`, `analysis-instance`, `analytical-model`,
+ * `folder`, `analysis-reference`, `none`) renders through the canonical 8-slot
+ * `InspectorTemplate` with zero divergent headers or custom panel chrome, wiring
+ * Stage 1D `AnalysisTargetScopeSection`, Stage 1E `AnalyticalModelsReferenceSection`,
+ * and live Compute / Evaluate execution cleanly inside the shared template.
+ */
+export function AnalyzeStudioInspector({
+  workspaceStore: explicitWorkspaceStore,
+  derivedRegistry: explicitDerivedRegistry,
+  extensions,
+  catalogManifests,
+  onComputeInstance,
+  onEvaluateModel,
+}: AnalyzeStudioInspectorProps = {}) {
+  const kernel = useOptionalKernel();
+  const workspace = useAnalyzeWorkspaceStore(
+    explicitWorkspaceStore ?? kernel?.analyzeWorkspace,
+  );
+  const derivedRegistry = useDerivedDatasetRegistry(
+    explicitDerivedRegistry ?? kernel?.derivedDatasets,
+  );
+  const api = (kernel?.api ?? null) as ControlRoomApiTargetLike | null;
+
+  if (catalogManifests === undefined && kernel && hasWorkspaceAnalyticalModelsApi(kernel.api)) {
+    return (
+      <ConnectedAnalyzeStudioInspectorContent
+        api={api}
+        derivedRegistry={derivedRegistry}
+        extensions={extensions}
+        workspace={workspace}
+        onComputeInstance={onComputeInstance}
+        onEvaluateModel={onEvaluateModel}
+      />
+    );
+  }
+
+  return (
+    <AnalyzeStudioInspectorBody
+      api={api}
+      catalogManifests={catalogManifests ?? []}
+      derivedRegistry={derivedRegistry}
+      extensions={extensions}
+      workspace={workspace}
+      onComputeInstance={onComputeInstance}
+      onEvaluateModel={onEvaluateModel}
+    />
+  );
+}

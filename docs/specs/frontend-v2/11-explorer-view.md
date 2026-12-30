@@ -1,7 +1,7 @@
 # Frontend v2 - Explorer View
 
-**Status:** Implemented (Hybrid A+B contextual rails + COMSOL living links; browser qualification in Docker DEV pending)
-**Date:** 2026-11-26
+**Status:** Implemented (ADR 0096 Modular Analyze Studio Stage 1–4 + 2-icon Mauve Analyze rail + 5 opening intents; verified in Podman/Docker DEV Playwright E2E)
+**Date:** 2026-12-30
 
 ## 1. Purpose
 
@@ -16,7 +16,7 @@ Since 2026-11-26 (**Hybrid A+B**), the left rail uses a fixed **3-zone anatomy**
 | Zone | When a Live tab is active (`3D View` / `2D View` / `Live Charts`) | When `Analyze` is active (`--fm-workspace-surface: analyze`, Mauve) |
 |---|---|---|
 | **Top (Global, always present)** | `Model` (Model Builder) | `Model` (always reachable without leaving `Analyze`; `aria-disabled="true"` with reason in `empty-session` / `standalone-folder` modes) |
-| **Middle (Contextual)** | Preserved Live tabs: `Resources`, `Live charts`, `Helper` (Blue/Teal/Green; `FieldMapModule`'s Phase 1 `PlanarToolbar` stays intact with zero extracted `2D Layers` panel) | **ADR 0096 Modular Analyze (2 fixed Mauve icons):** **`Analyze Tree`** (`Data Sources`, `Analytical Models`, `Analyses`, user folders, ordering, search) and **`＋ Add Analysis`** (searchable module catalog, study templates, and `Analytical Model Library` browser). Legacy plugins remain reachable via catalog bridge during staged migration. |
+| **Middle (Contextual)** | Preserved Live tabs: `Resources`, `Live charts`, `Helper` (Blue/Teal/Green; `FieldMapModule`'s Phase 1 `PlanarToolbar` stays intact with zero extracted `2D Layers` panel) | **ADR 0096 Modular Analyze (2 fixed Mauve icons):** **`Analyze Tree`** (`Data Sources`, `Analytical Models`, `Analyses`, user folders, ordering, search, Save Workspace) and **`＋ Add Analysis`** (searchable module catalog, 5 starter templates, and `Analytical Model Library` browser). Monolithic `analysis.postprocess` is retired from active UI in Stage 4; legacy saved definitions migrate non-destructively on read. |
 | **Bottom (Global footer, always present)** | `Jobs`, `Diagnostics`, `Errors` (with `sessionErrorCount` badge) | `Jobs`, `Diagnostics`, `Errors` (with `sessionErrorCount` badge) |
 
 Tabs filter the same canonical resource graph and `AnalysisContextStore` rather than creating disconnected state models. The panel header shows the active tab or module name, a filter field, and a collapse action. Tree rows use the shared selection rule from `09-css-design-system.md` §1a (selected row raised, domain icon, dirty/error dot for nodes with unapplied changes or validation errors).
@@ -186,7 +186,7 @@ Session Model
     ├── Dispersion f(k)                             (when present -> analysis.dispersion)
     ├── FMR / χ(f)                                  (when present -> analysis.resonance)
     ├── Hysteresis M(H)                             (when present -> analysis.hysteresis)
-    ├── Time-Domain .zarr / .h5                     (when present -> analysis.postprocess)
+    ├── Time-Domain .zarr / .h5                     (when present -> analysis.fft-spectrum draft / source open)
     └── All Runs & Folders…                         (always -> analysis.runs)
 ```
 
@@ -232,7 +232,7 @@ apply to Home, Study, stage badges, menus and the ribbon. A generic link selects
 the source, a module-specific link creates a draft and a result link opens the
 specified existing revision. None of these actions runs a computation.
 
-### Hybrid A+B entry points to migrate
+### Implemented entry points (`analyze.openSource` / `createDraftInstance` / `openResult`)
 
 To maintain a zero-friction link between defining/running a `Study` and inspecting its outputs without turning `Model Builder` into a deep storage browser:
 

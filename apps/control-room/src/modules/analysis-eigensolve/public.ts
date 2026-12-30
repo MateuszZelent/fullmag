@@ -55,3 +55,12 @@ export { SignedStiffnessCard } from "./components/SignedStiffnessCard";
 export { OverlapMatrixCard } from "./components/OverlapMatrixCard";
 export { EigensolveLeftPanel } from "./components/EigensolveLeftPanel";
 export { EIGENSOLVE_RIGHT_TOOL_PANELS } from "./components/EigensolveRightToolPanels";
+export {
+  EIGENMODE_ANALYSIS_MODULE_DESCRIPTOR,
+  evaluateEigenModeFieldReadGate,
+  sortEigenModesPreservingSelection,
+  type EigenTableSortKey,
+  type SortDirection,
+  type SortedEigenTableResult,
+  type StableEigenModeRow,
+} from "./eigenmodeInstanceModel";

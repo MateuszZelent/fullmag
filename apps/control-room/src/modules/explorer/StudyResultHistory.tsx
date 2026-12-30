@@ -68,7 +68,7 @@ export function StudyResultHistory({ runId, onPreviewRun }: { runId?: string; on
         discretization: activeResultFieldRef.discretization === "fem" ? "fem" : "fdm",
         label: `${stageLabel} · ${result.source.case_id} · ${result.source.run_id}`,
       },
-      moduleId: "analysis.postprocess",
+      moduleId: "analysis.fft-spectrum",
       focus: { stageId: stageLabel },
       viewSurface: "analyze-3d",
       activeResultFieldRef,

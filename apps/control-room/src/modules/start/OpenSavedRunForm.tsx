@@ -3,7 +3,11 @@
 import { ChartSpline, ChevronDown, FolderOpen, Folders, Plus, X } from "lucide-react";
 import { lazy, Suspense, useId, useRef, useState, type FormEvent } from "react";
 
-import { ANALYZE_VIEWPORT_MODULE_ID, type AnalysisSource } from "@/kernel/analysis";
+import {
+  ANALYZE_VIEWPORT_MODULE_ID,
+  openAnalyzeSource,
+  type AnalysisSource,
+} from "@/kernel/analysis";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
 import { readReport } from "@/kernel/persistence/skyrmionWorkspace";
@@ -126,18 +130,39 @@ function indexedSource(item: ApiWorkspaceItem): AnalysisSource {
 }
 
 function openAnalyze(kernel: KernelApi, source?: AnalysisSource, comparison?: AnalysisSource) {
+  const initialSources: AnalysisSource[] = [
+    ...(source ? [source] : []),
+    ...(comparison && comparison.id !== source?.id ? [comparison] : []),
+  ];
   analyzeSessionTabs.openNew({
     mode: !source ? "empty-session" : source.kind === "saved-run" && !source.folderPath ? "project-readonly" : "standalone-folder",
     title: source?.label,
+    leftDrawerView: "analyze-tree",
     initialAnalysisState: {
       ...(source ? { activeSource: source } : {}),
       ...(comparison ? { pinnedCompareSources: [comparison] } : {}),
-      activeModuleId: source?.kind === "standalone-file" || source?.kind === "folder-batch" ? "analysis.postprocess" : "analysis.runs",
+      activeModuleId: "analysis.runs",
+    },
+    initialWorkspaceState: {
+      sources: initialSources,
+      selection: source ? { kind: "source", sourceId: source.id } : { kind: "none" },
     },
   });
   kernel.layout?.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
   kernel.layout?.setFocusedSlot("viewport-main");
   homeView.close();
+  if (source && kernel.api && kernel.analyzeWorkspace) {
+    void openAnalyzeSource(
+      { source },
+      {
+        api: kernel.api,
+        analysisContext: kernel.analysisContext,
+        analyzeWorkspace: kernel.analyzeWorkspace,
+        derivedRegistry: kernel.derivedDatasets,
+        layout: kernel.layout,
+      },
+    );
+  }
 }
 
 export function EmptyAnalyzeSessionButton({ kernel }: { readonly kernel: KernelApi }) {

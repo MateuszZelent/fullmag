@@ -23,12 +23,20 @@ import {
 } from "./analyzeModuleRegistry";
 import {
   ANALYZE_VIEWPORT_MODULE_ID,
+  createAnalyzeDraftInstance,
+  createAnalyzeOpenIntentCommands,
   createOpenAnalyzeForSourceCommand,
+  instantiateAnalyzeTemplate,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
+  openAnalyzeResult,
+  openAnalyzeSource,
+  openSavedAnalysis,
   resolveDefaultModuleForSource,
   resolveStageAnalyzeTarget,
+  saveAnalyzeWorkspace,
 } from "./openAnalyzeForSource";
+import { createAnalyzeWorkspaceStore } from "./workspace/analyzeWorkspaceStore";
 
 describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module registry", () => {
   it("maps every study stage kind & config 1:1 to its canonical AnalyzeModuleId", () => {
@@ -57,7 +65,7 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
       moduleId: "analysis.hysteresis",
     });
     expect(resolveStageAnalyzeTarget("run")).toEqual({
-      moduleId: "analysis.postprocess",
+      moduleId: "analysis.fft-spectrum",
     });
     expect(resolveStageAnalyzeTarget("antenna_field_solve")).toEqual({
       moduleId: "analysis.resonance",
@@ -187,7 +195,8 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
       label: "traj.zarr",
     });
     expect(fileCaps.availableDatasets).toContain("time_trajectory");
-    expect(fileCaps.supportedModules).toContain("analysis.postprocess");
+    expect(fileCaps.supportedModules).toContain("analysis.fft-spectrum");
+    expect(fileCaps.supportedModules).not.toContain("analysis.postprocess");
 
     // ActiveStudySourceAdapter must NEVER assign foreign-run trajectories to active run-A
     const scopedAdapters = createAnalysisSourceAdapterRegistry({
@@ -298,7 +307,7 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
     expect(observedAuth).toEqual(["Bearer remote-adapter-tok", "Bearer remote-adapter-tok"]);
   });
 
-  it("pre-seeds 8 core lazy manifests and supports dynamic optional module registration, toggling, and lazy plugin loading", async () => {
+  it("pre-seeds 7 non-monolithic core lazy manifests (retiring analysis.postprocess) and supports dynamic optional module registration, toggling, and lazy plugin loading", async () => {
     const registry = createAnalyzeModuleRegistry();
     expect(registry.listCoreManifests().map((m) => m.id)).toEqual([
       "analysis.runs",
@@ -308,8 +317,10 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
       "analysis.hysteresis",
       "analysis.time-tables",
       "analysis.magnetic-textures",
-      "analysis.postprocess",
     ]);
+    expect(registry.listCoreManifests().map((m) => m.id)).not.toContain(
+      "analysis.postprocess",
+    );
     expect(registry.listOptionalManifests()).toEqual([]);
 
     const fakePlugin = {
@@ -620,5 +631,302 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
     expect(outcome.cancelled).toBeUndefined();
     expect(outcome.moduleId).toBe("analysis.eigensolve");
     expect(store.get().parametricCubeDatasetId).toBe("ds_param_cube_77");
+  });
+
+  it("enforces all 5 Spec 36 §3 opening intents with ZERO compute requests, idempotence, stale-inspection guard, and missing-artifact diagnostics", async () => {
+    const computeSpy = vi.fn();
+    const workspace = createAnalyzeWorkspaceStore();
+    const contextStore = createAnalysisContextStore();
+    const setActiveViewportMainModule = vi.fn();
+    const layout = { setActiveViewportMainModule };
+
+    const source: AnalysisSource = {
+      kind: "saved-run",
+      id: "saved-run:run-stage1c",
+      runId: "run-stage1c",
+      folderPath: "/runs/run-stage1c",
+      label: "Run Stage 1C",
+      discretization: "fdm",
+    };
+
+    const adapters = createAnalysisSourceAdapterRegistry({
+      fetchRunDatasets: async () => ({
+        items: [
+          {
+            dataset_id: "ds-traj",
+            dataset_revision: "rev-7",
+            item_count: 1,
+            manifest_resource_key: "res:traj",
+            product_kind: "time_trajectory",
+            run_id: "run-stage1c",
+            sample_count: 256,
+            stage_id: "run_1",
+            status: {
+              completeness: "complete",
+              execution: "ready",
+              qualification: "verified",
+              resource: "ready",
+            },
+            title: "Trajectory",
+          },
+        ],
+        revision: "rev-7",
+        run_id: "run-stage1c",
+        schema_version: "1",
+        status: "ready",
+        total_count: 1,
+      }),
+    });
+
+    // 1. analyze.openSource — idempotent, selects Data Source, never creates an instance or computes
+    const open1 = await openAnalyzeSource(
+      { source, revision: "rev-7" },
+      { analyzeWorkspace: workspace, analysisContext: contextStore, adapterRegistry: adapters, layout },
+    );
+    const open2 = await openAnalyzeSource(
+      { source, revision: "rev-7" },
+      { analyzeWorkspace: workspace, analysisContext: contextStore, adapterRegistry: adapters, layout },
+    );
+    expect(open1.cancelled).toBeUndefined();
+    expect(open2.cancelled).toBeUndefined();
+    expect(workspace.get().sources).toHaveLength(1);
+    expect(workspace.get().instances).toHaveLength(0);
+    expect(workspace.get().selection).toEqual({ kind: "source", sourceId: source.id });
+
+    // 2. analyze.createDraftInstance — repeated invocations create distinct independent drafts
+    const d1 = createAnalyzeDraftInstance(
+      { moduleId: "analysis.fft-spectrum", source, sourceRevision: "rev-7", draftParams: { window: "hann" } },
+      { analyzeWorkspace: workspace, analysisContext: contextStore, layout },
+    );
+    const d2 = createAnalyzeDraftInstance(
+      { moduleId: "analysis.fft-spectrum", source, sourceRevision: "rev-7", draftParams: { window: "blackman" } },
+      { analyzeWorkspace: workspace, analysisContext: contextStore, layout },
+    );
+    expect(d1.instance.instanceId).not.toBe(d2.instance.instanceId);
+    expect(d1.instance.status).toBe("draft");
+    expect(d2.instance.status).toBe("draft");
+    expect(workspace.get().instances).toHaveLength(2);
+
+    // 3. analyze.openSavedAnalysis — idempotent without overwriting unsaved draftParams
+    workspace.patchInstanceDraftParams(d1.instance.instanceId, { zeroPadFactor: 8 });
+    const reopened = openSavedAnalysis(
+      { instanceId: d1.instance.instanceId },
+      { analyzeWorkspace: workspace, analysisContext: contextStore, layout },
+    );
+    expect(reopened.instance?.instanceId).toBe(d1.instance.instanceId);
+    expect(reopened.instance?.draftParams.zeroPadFactor).toBe(8);
+    expect(reopened.missingInput).toBe(false);
+
+    // 4. analyze.openResult — exact revision idempotence + missing-artifact explicit error (never substitutes newer)
+    const res1 = openAnalyzeResult(
+      { source, resultId: "eigen_stage_1", moduleId: "analysis.eigensolve", datasetRevision: "rev-3" },
+      { analyzeWorkspace: workspace, analysisContext: contextStore, layout },
+    );
+    const res2 = openAnalyzeResult(
+      { source, resultId: "eigen_stage_1", moduleId: "analysis.eigensolve", datasetRevision: "rev-3" },
+      { analyzeWorkspace: workspace, analysisContext: contextStore, layout },
+    );
+    expect(res1.instance?.instanceId).toBe(res2.instance?.instanceId);
+    expect(res1.instance?.sourceRevision).toBe("rev-3");
+
+    const missing = openAnalyzeResult(
+      { source, resultId: "eigen_deleted_99", datasetRevision: "rev-1", artifactMissing: true },
+      { analyzeWorkspace: workspace, analysisContext: contextStore, layout },
+    );
+    expect(missing.missingArtifact).toBe(true);
+    expect(missing.instance).toBeNull();
+    expect(workspace.get().openNotice?.code).toBe("missing_result_artifact");
+    expect(workspace.get().openNotice?.requestedId).toBe("eigen_deleted_99");
+    expect(workspace.get().openNotice?.requestedRevision).toBe("rev-1");
+
+    // 5. analyze.instantiateTemplate — independent copies on repeat
+    const t1 = instantiateAnalyzeTemplate(
+      { templateId: "template.spin-wave-study", source, sourceRevision: "rev-7" },
+      { analyzeWorkspace: workspace, analysisContext: contextStore, layout },
+    );
+    const t2 = instantiateAnalyzeTemplate(
+      { templateId: "template.spin-wave-study", source, sourceRevision: "rev-7" },
+      { analyzeWorkspace: workspace, analysisContext: contextStore, layout },
+    );
+    expect(t1.ok).toBe(true);
+    expect(t2.ok).toBe(true);
+    expect(t1.folderId).not.toBe(t2.folderId);
+
+    // All 5 intent commands are registered cleanly
+    expect(createAnalyzeOpenIntentCommands().map((c) => c.id)).toEqual([
+      "analyze.openSource",
+      "analyze.createDraftInstance",
+      "analyze.openSavedAnalysis",
+      "analyze.openResult",
+      "analyze.instantiateTemplate",
+    ]);
+
+    // Stale-inspection guard: project/owner switch mid-inspection discards delayed metadata
+    let releaseInspect!: () => void;
+    let enteredInspect!: () => void;
+    const inspectGate = new Promise<void>((r) => {
+      releaseInspect = r;
+    });
+    const inspectStarted = new Promise<void>((r) => {
+      enteredInspect = r;
+    });
+    const slowAdapters = createAnalysisSourceAdapterRegistry({
+      fetchRunDatasets: async () => {
+        enteredInspect();
+        await inspectGate;
+        return {
+          items: [],
+          revision: "late-rev",
+          run_id: "run-stage1c",
+          schema_version: "1",
+          status: "ready",
+          total_count: 0,
+        };
+      },
+    });
+    const delayed = openAnalyzeSource(
+      { source },
+      { analyzeWorkspace: workspace, analysisContext: contextStore, adapterRegistry: slowAdapters, layout },
+    );
+    await inspectStarted;
+    workspace.switchDocumentOwner("project:switched-mid-flight");
+    releaseInspect();
+    const staleOutcome = await delayed;
+    expect(staleOutcome.cancelled).toBe(true);
+    expect(workspace.get().sources).toHaveLength(0);
+    expect(computeSpy).not.toHaveBeenCalled();
+  });
+
+  it("populates targetCatalog on openAnalyzeSource and round-trips Save & Reopen sidecar with ZERO compute requests", async () => {
+    const workspaceA = createAnalyzeWorkspaceStore();
+    const contextA = createAnalysisContextStore();
+    const savedDocs = new Map<string, import("@/shared/domain/analysis/trajectoryPostprocessingApi").AnalysisSidecarDocument>();
+
+    const sidecarApi = {
+      getAnalysisSidecar: vi.fn(async (folderPath: string) => {
+        const doc = savedDocs.get(folderPath);
+        if (!doc) {
+          throw Object.assign(new Error("Not found"), { status: 404 });
+        }
+        return doc;
+      }),
+      putAnalysisSidecar: vi.fn(
+        async (
+          folderPath: string,
+          doc: import("@/shared/domain/analysis/trajectoryPostprocessingApi").AnalysisSidecarDocument,
+        ) => {
+          const next = { ...doc, revision: (doc.expected_revision ?? 0) + 1 };
+          savedDocs.set(folderPath, next);
+          return next;
+        },
+      ),
+    };
+
+    const inspectTrajectorySpy = vi.fn(async (req: { path: string }) => ({
+      format: "zarr_v3" as const,
+      path: req.path,
+      selected_array: "m_t",
+      arrays: [
+        { name: "m_t", shape: [64, 16, 16, 2, 3], chunks: [32, 16, 16, 2, 3], dtype: "float32", size_bytes: 4096 },
+      ],
+      dt_s: 2e-12,
+      uniform_sampling: true,
+      nyquist_hz: 250e9,
+      k_max_rad_per_m: Math.PI / 4e-9,
+      cell_size_m: [4e-9, 4e-9, 5e-9] as [number, number, number],
+      time_s_preview: [0, 2e-12],
+      mean_m_preview: [[1, 1], [0, 0], [0, 0]] as [number[], number[], number[]],
+      target_catalog: {
+        discretization: "fdm_multilayer" as const,
+        domain_source: "zarr_domains_v1",
+        has_verified_magnetic_domain: true,
+        coordinate_frame: "world_cartesian_m" as const,
+        total_sample_count: 512,
+        magnetic_sample_count: 512,
+        default_target_kind: "entire_magnetic_domain" as const,
+        allowed_target_kinds: ["entire_magnetic_domain" as const, "ferromagnet" as const],
+        supports_index_roi: true,
+        supports_physical_roi: true,
+        supports_z_slice: true,
+        objects: [
+          { object_id: "free_layer", name: "Free Layer", active_sample_count: 256 },
+          { object_id: "fixed_layer", name: "Fixed Layer", active_sample_count: 256 },
+        ],
+        regions: [],
+        method_support: [],
+        warnings: [],
+      },
+    }));
+
+    const source: AnalysisSource = {
+      kind: "standalone-file",
+      id: "standalone-file:/runs/bilayer/m_t.zarr",
+      path: "/runs/bilayer/m_t.zarr",
+      format: "zarr_v3",
+      label: "m_t.zarr",
+    };
+
+    const adapters = createAnalysisSourceAdapterRegistry({
+      inspectTrajectory: inspectTrajectorySpy,
+    });
+
+    const opened = await openAnalyzeSource(
+      { source },
+      {
+        analyzeWorkspace: workspaceA,
+        analysisContext: contextA,
+        adapterRegistry: adapters,
+        inspectTrajectory: inspectTrajectorySpy,
+        sidecarApi,
+      },
+    );
+    expect(opened.inspection?.targetCatalog?.objects.map((o) => o.name)).toEqual([
+      "Free Layer",
+      "Fixed Layer",
+    ]);
+
+    const fft = workspaceA.createDraftInstance({
+      moduleId: "analysis.fft-spectrum",
+      label: "FFT · Free Layer",
+      sourceId: source.id,
+      targetScope: { kind: "ferromagnet", objectId: "free_layer", objectLabel: "Free Layer" },
+    });
+    const model = workspaceA.createAnalyticalModelInstance({
+      modelId: "fmr.kittel",
+      label: "Kittel · Free Layer",
+      formulationId: "uniform_saturated",
+      draftParams: { ms_a_per_m: 800000, h_ext_t: 0.1 },
+    });
+
+    const saved = await saveAnalyzeWorkspace({
+      analyzeWorkspace: workspaceA,
+      sidecarApi,
+    });
+    expect(saved.ok).toBe(true);
+    expect(saved.scope).toBe("folder-sidecar");
+    expect(saved.revision).toBe(1);
+
+    // Reopen in a brand-new workspace store: hydrates exact IDs/targetScope/params with ZERO compute calls
+    const workspaceB = createAnalyzeWorkspaceStore();
+    const contextB = createAnalysisContextStore();
+    const reopened = await openAnalyzeSource(
+      { source },
+      {
+        analyzeWorkspace: workspaceB,
+        analysisContext: contextB,
+        adapterRegistry: adapters,
+        inspectTrajectory: inspectTrajectorySpy,
+        sidecarApi,
+      },
+    );
+    expect(reopened.hydratedFromSidecar).toBe(true);
+    expect(reopened.sidecarRevision).toBe(1);
+    expect(workspaceB.get().instances.find((i) => i.instanceId === fft.instanceId)?.targetScope).toMatchObject({
+      kind: "ferromagnet",
+      objectId: "free_layer",
+    });
+    expect(
+      workspaceB.get().analyticalModels.find((m) => m.modelInstanceId === model.modelInstanceId)?.draftParams,
+    ).toMatchObject({ ms_a_per_m: 800000, h_ext_t: 0.1 });
   });
 });

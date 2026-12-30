@@ -4935,7 +4935,7 @@ describe("ribbon structure", () => {
     );
     expect(analyzeGroup?.actions.map((action) => action.id)).toEqual([
       "results-open-analyze",
-      "results-postprocess",
+      "results-add-analysis",
       "results-open-folder-batch",
     ]);
     for (const action of analyzeGroup?.actions ?? []) {

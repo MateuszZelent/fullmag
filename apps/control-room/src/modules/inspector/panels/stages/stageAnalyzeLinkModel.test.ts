@@ -54,7 +54,8 @@ describe("stageAnalyzeLinkModel", () => {
     expect(stageAnalyzeModuleLabel("analysis.dispersion")).toBe("Dispersion");
     expect(stageAnalyzeModuleLabel("analysis.resonance")).toBe("FMR & Resonance");
     expect(stageAnalyzeModuleLabel("analysis.hysteresis")).toBe("Hysteresis");
-    expect(stageAnalyzeModuleLabel("analysis.postprocess")).toBe("Postprocess");
+    expect(stageAnalyzeModuleLabel("analysis.fft-spectrum")).toBe("FFT Spectrum");
+    expect(stageAnalyzeModuleLabel("analysis.postprocess")).toBe("FFT Spectrum");
   });
 
   it("builds partial active-study Analyze CTA during running stages and includes Live Charts for time-domain", () => {
@@ -62,7 +63,7 @@ describe("stageAnalyzeLinkModel", () => {
       { kind: "run", label: "Time Run", stageId: "run-1", status: "running" },
       { runId: "run-7", sessionId: "sess-1" },
     );
-    expect(runningRun.moduleLabel).toBe("Postprocess");
+    expect(runningRun.moduleLabel).toBe("FFT Spectrum");
     expect(runningRun.isTimeDomain).toBe(true);
     expect(runningRun.input.source.kind).toBe("active-study");
     if (runningRun.input.source.kind === "active-study") {
@@ -91,7 +92,7 @@ describe("stageAnalyzeLinkModel", () => {
     const savedResult = makeSavedResult({ authored_stage_id: "relax-1" });
     const input = buildSavedStageResultAnalyzeInput(savedResult);
     expect(input.source.kind).toBe("saved-run");
-    expect(input.moduleId).toBe("analysis.postprocess");
+    expect(input.moduleId).toBe("analysis.fft-spectrum");
     expect(input.viewSurface).toBe("analyze-3d");
     expect(input.focus?.stageId).toBe("relax-1");
     expect(input.activeResultFieldRef?.sourceKind).toBe("saved-field");
@@ -227,7 +228,7 @@ describe("stageAnalyzeLinkModel", () => {
     // Entering Analyze 3D preserves activeResultFieldRef and does NOT clear it for a new source.
     const nextState = analysisContext.get();
     expect(nextState.viewSurface).toBe("analyze-3d");
-    expect(nextState.activeModuleId).toBe("analysis.postprocess");
+    expect(nextState.activeModuleId).toBe("analysis.fft-spectrum");
     expect(nextState.activeResultFieldRef).not.toBeNull();
     expect(nextState.activeResultFieldRef?.discretization).toBe("fem");
     expect(nextState.activeResultFieldRef?.label).toContain("step 42");

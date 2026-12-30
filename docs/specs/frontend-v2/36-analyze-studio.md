@@ -1,20 +1,23 @@
 # 36 — Analyze Studio. Moduły, instancje i wyniki
 
-**Kontrakt docelowy • 29 grudnia 2026 • stan wdrożenia wymaga osobnych dowodów**
+**Kontrakt wdrożony (Etapy 1A–4) • 30 grudnia 2026 • macierz dowodów i granice weryfikacji w [planie migracji](../../architecture/analyze-studio-masterplan.md#macierz-dowodów-odbioru)**
 
 Użytkownik dodaje analizy do własnego drzewa. Może policzyć widmo całej próbki,
 zduplikować analizę dla jednej warstwy, porównać wyniki i dołączyć do obu
 ten sam model analityczny. Każda analiza zachowuje własne ustawienia i wynik.
 Otwarcie istniejącego wykresu nigdy nie zleca nowych obliczeń.
 
-To punkt wejścia do przebudowy całego `Analyze`. [Plan migracji i odbioru](../../architecture/analyze-studio-masterplan.md)
-wskazuje kolejność, testy i warunki wycofania starego interfejsu. [Specyfikacja 32](32-results-analysis-feature-modules.md)
-opisuje architekturę wyjściową. Poniższe zasady zastępują docelowo jej nawigację,
-aktywację wtyczek, stan i zapis. Pozostają w mocy kontrakty danych, izolacja
-modułów oraz granice [Live Charts i Quick Chart](16-charts-analysis-module.md).
+To główna specyfikacja wieloinstancyjnego `Analyze Studio`. [Plan migracji i macierz dowodów](../../architecture/analyze-studio-masterplan.md)
+dokumentuje wykonane etapy (1A–4), wyniki testów (Rust, Python/PyO3, OpenAPI v2,
+Vitest, RTX 4070 Live API, Playwright Browser/WebGL E2E) oraz jawne granice
+`unsupported` / `NOT VERIFIED` (w szczególności: wymuszone GPU dla ważonego
+postprocessingu FEM oraz analizy tekstur v1 pozostają `unsupported` z jawnym
+błędem HTTP 422 bez fallbacku CPU). [Specyfikacja 32](32-results-analysis-feature-modules.md)
+dokumentuje historyczną bazę Hybrydy A+B, której nawigację, stan i monolityczny
+wpis `analysis.postprocess` zastąpił niniejszy kontrakt przy zachowaniu odczytu
+starszych identyfikatorów, tras API v2 oraz granic [Live Charts i Quick Chart](16-charts-analysis-module.md).
 Wersje zasobów określają [API v2](../resource-first-control-room-api-v2.md) i OpenAPI.
 Znaczenie wielkości definiują [noty naukowe](../../physics/).
-Nazwy nowych pól i komend opisują wymagania dla implementacji.
 
 **Skróty** · [Praca w interfejsie](#2-jedna-powierzchnia-pracy) · [Otwieranie](#3-pięć-intencji-otwierania) · [Katalog](#4-katalog-i-mapa-migracji) · [Zależności](#5-stan-zależności-i-wykonanie) · [Modele](#6-modele-z-publikacji-we-wszystkich-analizach) · [Target](#7-target-od-zapisu-danych-do-obliczeń) · [Zapis](#8-dokument-api-i-odtwarzanie)
 

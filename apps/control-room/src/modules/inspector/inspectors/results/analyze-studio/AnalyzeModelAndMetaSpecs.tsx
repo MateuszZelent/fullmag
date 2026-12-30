@@ -1,0 +1,848 @@
+"use client";
+
+import {
+  BookOpen,
+  Code2,
+  Eye,
+  Folder,
+  Link2,
+  Play,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+} from "lucide-react";
+import { useCallback, useMemo } from "react";
+
+import type {
+  AnalysisFolderNode,
+  AnalysisInstance,
+  AnalyticalExecutionMode,
+  AnalyticalLineStyle,
+  AnalyticalModelInstance,
+  AnalyticalReferenceBinding,
+  AnalyzeWorkspaceStore,
+} from "@/kernel/analysis";
+import type { Selection } from "@/kernel/selection/selectionTypes";
+import type { AnalyticalModelManifestDto } from "@/shared/domain/analysis/analyticalStudyModel";
+import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
+import { Switch } from "@/shared/ui/Switch";
+
+import {
+  InspectorTemplate,
+  type InspectorSectionSpec,
+  type InspectorSpec,
+  type InspectorTone,
+} from "../../../template";
+import {
+  resolveEffectiveModelParametersSi,
+  resolveEvaluateQuantityForModel,
+} from "./analyzeStudioInspectorHelpers";
+
+const EMPTY_SET: ReadonlySet<string> = new Set();
+const EMPTY_ERRORS: ReadonlyMap<string, string> = new Map();
+
+function modelStatusTone(status: AnalyticalModelInstance["status"]): InspectorTone {
+  switch (status) {
+    case "ready":
+      return "ok";
+    case "running":
+      return "live";
+    case "stale":
+      return "stale";
+    case "failed":
+      return "err";
+    case "draft":
+      return "neutral";
+  }
+}
+
+function modelStatusLabel(status: AnalyticalModelInstance["status"]): string {
+  switch (status) {
+    case "ready":
+      return "Ready";
+    case "running":
+      return "Running";
+    case "stale":
+      return "Stale";
+    case "failed":
+      return "Failed";
+    case "draft":
+      return "Draft";
+  }
+}
+
+interface ModelInspectorDraft {
+  readonly label: string;
+  readonly formulationId: string;
+  readonly quantity: string;
+  readonly executionMode: AnalyticalExecutionMode;
+  readonly visible: boolean;
+  readonly lineStyle: AnalyticalLineStyle;
+}
+
+export function AnalyzeAnalyticalModelInspector({
+  model,
+  manifest = null,
+  workspace,
+  onEvaluate,
+}: {
+  readonly model: AnalyticalModelInstance;
+  readonly manifest?: AnalyticalModelManifestDto | null;
+  readonly workspace: AnalyzeWorkspaceStore;
+  readonly onEvaluate?: (model: AnalyticalModelInstance) => Promise<void> | void;
+}) {
+  const effectiveParamsSi = useMemo(
+    () => resolveEffectiveModelParametersSi(model, manifest),
+    [manifest, model],
+  );
+
+  const draft = useMemo<ModelInspectorDraft>(
+    () => ({
+      label: model.label,
+      formulationId: model.formulationId,
+      quantity: resolveEvaluateQuantityForModel(model, manifest),
+      executionMode: model.executionMode,
+      visible: model.presentation.visible,
+      lineStyle: model.presentation.lineStyle ?? "dashed",
+    }),
+    [manifest, model],
+  );
+
+  const selection = useMemo<Selection>(
+    () => ({
+      kind: "results.postprocessing.definition",
+      nodeId: `analyze:model:${model.modelInstanceId}`,
+      label: model.label,
+      objectId: null,
+      ref: null,
+      moduleSource: "analysis-plots",
+    }),
+    [model.label, model.modelInstanceId],
+  );
+
+  const handleFieldChange = useCallback(
+    <K extends keyof ModelInspectorDraft & string>(
+      key: K,
+      value: ModelInspectorDraft[K],
+    ) => {
+      if (key === "label" && typeof value === "string") {
+        workspace.renameAnalyticalModelInstance(model.modelInstanceId, value);
+      } else if (key === "formulationId" && typeof value === "string") {
+        workspace.updateAnalyticalModelDraft(model.modelInstanceId, {
+          formulationId: value,
+        });
+      } else if (key === "quantity" && typeof value === "string") {
+        workspace.updateAnalyticalModelDraft(model.modelInstanceId, {
+          samplingSpec: { ...model.samplingSpec, quantity: value },
+        });
+      } else if (
+        key === "executionMode" &&
+        (value === "evaluate" || value === "fit" || value === "validate")
+      ) {
+        workspace.updateAnalyticalModelDraft(model.modelInstanceId, {
+          executionMode: value,
+        });
+      } else if (key === "visible" && typeof value === "boolean") {
+        workspace.updateAnalyticalModelPresentation(model.modelInstanceId, {
+          visible: value,
+        });
+      } else if (
+        key === "lineStyle" &&
+        (value === "solid" || value === "dashed" || value === "dotted")
+      ) {
+        workspace.updateAnalyticalModelPresentation(model.modelInstanceId, {
+          lineStyle: value,
+        });
+      }
+    },
+    [model.modelInstanceId, model.samplingSpec, workspace],
+  );
+
+  const spec = useMemo<InspectorSpec<ModelInspectorDraft>>(() => {
+    const enabledEffectsSet = new Set(model.enabledEffects);
+    const manifestFormulations = manifest?.formulations ?? [];
+    const manifestOutputs = manifest?.outputs ?? [];
+    const manifestExtensions = manifest?.extensions ?? [];
+    const visibleParameters = manifest
+      ? (manifest.parameters ?? []).filter(
+          (param) =>
+            !param.visible_when_effects ||
+            param.visible_when_effects.length === 0 ||
+            param.visible_when_effects.some((eff) => enabledEffectsSet.has(eff)),
+        )
+      : [];
+    const fallbackParamKeys =
+      visibleParameters.length === 0 ? Object.keys(effectiveParamsSi) : [];
+
+    const sections: InspectorSectionSpec<ModelInspectorDraft>[] = [
+      {
+        id: "model-config",
+        title: "Formulation & Mode",
+        icon: SlidersHorizontal,
+        defaultOpen: true,
+        rows: [
+          manifestFormulations.length > 0
+            ? {
+                type: "select",
+                key: "formulationId",
+                label: "Formulation",
+                options: manifestFormulations.map((f) => ({
+                  value: f.id,
+                  label: f.label,
+                })),
+              }
+            : {
+                type: "text",
+                key: "formulationId",
+                label: "Formulation",
+                mono: true,
+              },
+          ...(manifestOutputs.length > 0
+            ? [
+                {
+                  type: "select" as const,
+                  key: "quantity" as const,
+                  label: "Output quantity",
+                  options: manifestOutputs.map((o) => ({
+                    value: o.kind,
+                    label: o.label,
+                  })),
+                },
+              ]
+            : []),
+          {
+            type: "segmented",
+            key: "executionMode",
+            label: "Execution mode",
+            options: [
+              { value: "evaluate", label: "Evaluate" },
+              { value: "fit", label: "Fit" },
+              { value: "validate", label: "Validate" },
+            ],
+          },
+        ],
+      },
+      {
+        id: "model-parameters",
+        title: "Parameters (SI)",
+        icon: Sparkles,
+        defaultOpen: true,
+        summary: () =>
+          `${visibleParameters.length || fallbackParamKeys.length} SI params`,
+        rows: [
+          {
+            type: "custom",
+            render: () => (
+              <div
+                className="flex flex-col gap-2"
+                data-analyze-model-params={model.modelInstanceId}
+              >
+                {visibleParameters.length > 0 ? (
+                  visibleParameters.map((param) => {
+                    const currentVal =
+                      effectiveParamsSi[param.id] ?? param.default_value_si;
+                    return (
+                      <div
+                        className="flex items-center justify-between gap-2"
+                        key={param.id}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-xs font-medium">
+                            {param.label}
+                          </div>
+                          <div className="font-mono text-xs text-[var(--fm-text-muted)]">
+                            {param.symbol} ({param.si_unit})
+                          </div>
+                        </div>
+                        <div className="w-28 shrink-0">
+                          <NumericDraftInput
+                            aria-label={`${param.label} (${param.si_unit})`}
+                            data-analyze-model-param={param.id}
+                            max={param.max_si ?? undefined}
+                            min={param.min_si ?? undefined}
+                            value={currentVal}
+                            onCommit={(nextVal) => {
+                              if (nextVal === null) return;
+                              workspace.updateAnalyticalModelDraft(
+                                model.modelInstanceId,
+                                {
+                                  draftParams: {
+                                    ...effectiveParamsSi,
+                                    [param.id]: nextVal,
+                                  },
+                                },
+                              );
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })
+                ) : fallbackParamKeys.length > 0 ? (
+                  fallbackParamKeys.map((paramKey) => (
+                    <div
+                      className="flex items-center justify-between gap-2"
+                      key={paramKey}
+                    >
+                      <span className="truncate font-mono text-xs">{paramKey}</span>
+                      <div className="w-28 shrink-0">
+                        <NumericDraftInput
+                          aria-label={paramKey}
+                          data-analyze-model-param={paramKey}
+                          value={effectiveParamsSi[paramKey]}
+                          onCommit={(nextVal) => {
+                            if (nextVal === null) return;
+                            workspace.updateAnalyticalModelDraft(
+                              model.modelInstanceId,
+                              {
+                                draftParams: {
+                                  ...effectiveParamsSi,
+                                  [paramKey]: nextVal,
+                                },
+                              },
+                            );
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <p className="text-xs text-[var(--fm-text-muted)]">
+                    Loading SI parameter schema from analytical model library…
+                  </p>
+                )}
+              </div>
+            ),
+          },
+        ],
+      },
+    ];
+
+    if (manifestExtensions.length > 0) {
+      sections.push({
+        id: "model-extensions",
+        title: "Physical Effects",
+        icon: BookOpen,
+        defaultOpen: false,
+        summary: () => `${model.enabledEffects.length} active`,
+        rows: [
+          {
+            type: "custom",
+            render: () => (
+              <div className="flex flex-col gap-2">
+                {manifestExtensions.map((ext) => {
+                  const checked = enabledEffectsSet.has(ext.id);
+                  return (
+                    <div
+                      className="flex items-center justify-between gap-2"
+                      key={ext.id}
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-medium">
+                          {ext.label}
+                        </div>
+                        <div className="text-xs text-[var(--fm-text-muted)]">
+                          {ext.description}
+                        </div>
+                      </div>
+                      <Switch
+                        aria-label={ext.label}
+                        checked={checked}
+                        onCheckedChange={(nextChecked) => {
+                          const nextEffects = nextChecked
+                            ? Array.from(new Set([...model.enabledEffects, ext.id]))
+                            : model.enabledEffects.filter((id) => id !== ext.id);
+                          workspace.updateAnalyticalModelDraft(
+                            model.modelInstanceId,
+                            { enabledEffects: nextEffects },
+                          );
+                        }}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            ),
+          },
+        ],
+      });
+    }
+
+    sections.push({
+      id: "model-presentation",
+      title: "View",
+      icon: Eye,
+      live: true,
+      defaultOpen: false,
+      rows: [
+        {
+          type: "switch",
+          key: "visible",
+          label: "Visible in linked plots",
+        },
+        {
+          type: "segmented",
+          key: "lineStyle",
+          label: "Line style",
+          options: [
+            { value: "solid", label: "Solid" },
+            { value: "dashed", label: "Dashed" },
+            { value: "dotted", label: "Dotted" },
+          ],
+        },
+      ],
+    });
+
+    const notices = [
+      ...(model.status === "stale" && model.staleReason
+        ? [
+            {
+              id: "model-stale",
+              tone: "warn" as const,
+              title: "Model evaluation is stale",
+              text: model.staleReason,
+            },
+          ]
+        : []),
+      ...(model.status === "failed" && model.lastError
+        ? [
+            {
+              id: "model-failed",
+              tone: "err" as const,
+              title: "Evaluation failed",
+              text: model.lastError,
+            },
+          ]
+        : []),
+    ];
+
+    return {
+      id: "analyze-analytical-model-inspector",
+      header: {
+        breadcrumbs: [
+          { id: "analyze-root", label: "Analyze" },
+          { id: "models-root", label: "Analytical Models" },
+          { id: model.modelInstanceId, label: model.label },
+        ],
+        searchable: true,
+      },
+      identity: {
+        domain: "physics",
+        icon: BookOpen,
+        title: (d) => d.label,
+        renameFieldKey: "label",
+        kindLabel: manifest?.title ?? "Analytical Model",
+        entityId: model.modelInstanceId,
+        statePill: () => ({
+          tone: modelStatusTone(model.status),
+          label: modelStatusLabel(model.status),
+        }),
+      },
+      facts: () => [
+        { id: "model", label: "Model", value: model.modelId },
+        { id: "version", label: "Version", value: model.modelVersion },
+        { id: "mode", label: "Mode", value: model.executionMode },
+        ...(model.computeRevision > 0
+          ? [{ id: "rev", label: "Revision", value: `r${model.computeRevision}` }]
+          : []),
+      ],
+      notices: () => notices,
+      sections,
+      commitBar: {
+        mode: "immediate",
+        statusMessage: () =>
+          model.status === "running"
+            ? "Evaluating analytical model…"
+            : model.status === "ready"
+              ? `Evaluated at revision r${model.computeRevision}.`
+              : model.status === "stale"
+                ? "SI parameters changed since last Evaluate."
+                : "Standalone analytical model — no simulation session required.",
+        actions: [
+          {
+            id: "evaluate-model",
+            label: "Evaluate",
+            icon: Play,
+            variant: "primary",
+            onRun: async (ctx) => {
+              if (onEvaluate) {
+                await onEvaluate(model);
+              } else {
+                ctx.notify("Evaluate queued", model.label);
+              }
+            },
+          },
+          {
+            id: "revert-model",
+            label: "Revert",
+            icon: RotateCcw,
+            variant: "secondary",
+            disabledReason: () =>
+              model.committedParams ? null : "No committed model parameters to revert to.",
+            onRun: async () => {
+              workspace.revertAnalyticalModel(model.modelInstanceId);
+            },
+          },
+          {
+            id: "copy-model-python",
+            label: "Copy Python",
+            icon: Code2,
+            variant: "outline",
+            onRun: async (ctx) => {
+              const code = [
+                "import fullmag as fm",
+                `res = fm.analysis.models.evaluate(${JSON.stringify(model.modelId)}, formulation=${JSON.stringify(model.formulationId)}, params=${JSON.stringify(effectiveParamsSi)})`,
+              ].join("\n");
+              try {
+                if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                  await navigator.clipboard.writeText(code);
+                }
+              } catch {
+                // Clipboard unavailable.
+              }
+              ctx.notify("Copied Python script", model.label);
+            },
+          },
+        ],
+      },
+    };
+  }, [effectiveParamsSi, manifest, model, onEvaluate, workspace]);
+
+  return (
+    <InspectorTemplate
+      baseline={draft}
+      dirtyFields={EMPTY_SET}
+      draft={draft}
+      invalidFields={EMPTY_ERRORS}
+      selection={selection}
+      spec={spec}
+      touchedFields={EMPTY_SET}
+      onFieldChange={handleFieldChange}
+      onFieldTouch={() => undefined}
+      onRevertField={() => undefined}
+    />
+  );
+}
+
+interface FolderInspectorDraft {
+  readonly label: string;
+}
+
+export function AnalyzeFolderInspector({
+  folder,
+  childCount,
+  workspace,
+}: {
+  readonly folder: AnalysisFolderNode;
+  readonly childCount: number;
+  readonly workspace: AnalyzeWorkspaceStore;
+}) {
+  const draft = useMemo<FolderInspectorDraft>(() => ({ label: folder.label }), [folder.label]);
+  const selection = useMemo<Selection>(
+    () => ({
+      kind: "results.root",
+      nodeId: `analyze:folder:${folder.folderId}`,
+      label: folder.label,
+      objectId: null,
+      ref: null,
+      moduleSource: "analysis-plots",
+    }),
+    [folder.folderId, folder.label],
+  );
+
+  const spec = useMemo<InspectorSpec<FolderInspectorDraft>>(
+    () => ({
+      id: "analyze-folder-inspector",
+      header: {
+        breadcrumbs: [
+          { id: "analyze-root", label: "Analyze" },
+          { id: folder.folderId, label: folder.label },
+        ],
+        searchable: false,
+        deleteAction: {
+          label: "Delete folder",
+          confirmTitle: `Delete folder "${folder.label}"?`,
+          confirmDescription:
+            "Deleting this folder moves its contained analyses one level up without deleting any instances.",
+          onDelete: () => {
+            workspace.deleteFolder(folder.folderId);
+          },
+        },
+      },
+      identity: {
+        domain: "definition",
+        icon: Folder,
+        title: (d) => d.label,
+        renameFieldKey: "label",
+        kindLabel: "Analysis Folder",
+        entityId: folder.folderId,
+        statePill: () => ({ tone: "neutral", label: `${childCount} items` }),
+      },
+      facts: () => [
+        { id: "section", label: "Section", value: folder.section },
+        { id: "items", label: "Direct items", value: String(childCount) },
+      ],
+      sections: [
+        {
+          id: "folder-info",
+          title: "Organization",
+          icon: Folder,
+          defaultOpen: true,
+          rows: [
+            {
+              type: "readonly",
+              label: "Behavior",
+              format: () => "Visual grouping only (no source or execution side effects).",
+            },
+          ],
+        },
+      ],
+      commitBar: {
+        mode: "readOnly",
+        statusMessage: () => "Rename applies directly to the Analyze Tree.",
+      },
+    }),
+    [childCount, folder, workspace],
+  );
+
+  return (
+    <InspectorTemplate
+      baseline={draft}
+      dirtyFields={EMPTY_SET}
+      draft={draft}
+      invalidFields={EMPTY_ERRORS}
+      selection={selection}
+      spec={spec}
+      touchedFields={EMPTY_SET}
+      onFieldChange={(key, value) => {
+        if (key === "label" && typeof value === "string") {
+          workspace.renameFolder(folder.folderId, value);
+        }
+      }}
+      onFieldTouch={() => undefined}
+      onRevertField={() => undefined}
+    />
+  );
+}
+
+interface ReferenceInspectorDraft {
+  readonly visible: boolean;
+  readonly lineStyle: AnalyticalLineStyle;
+}
+
+export function AnalyzeReferenceInspector({
+  instance,
+  reference,
+  workspace,
+}: {
+  readonly instance: AnalysisInstance;
+  readonly reference: AnalyticalReferenceBinding;
+  readonly workspace: AnalyzeWorkspaceStore;
+}) {
+  const draft = useMemo<ReferenceInspectorDraft>(
+    () => ({
+      visible: reference.presentation.visible,
+      lineStyle: reference.presentation.lineStyle ?? "dashed",
+    }),
+    [reference],
+  );
+
+  const selection = useMemo<Selection>(
+    () => ({
+      kind: "results.postprocessing.definition",
+      nodeId: `analyze:ref:${instance.instanceId}:${reference.referenceId}`,
+      label: reference.label,
+      objectId: null,
+      ref: null,
+      moduleSource: "analysis-plots",
+    }),
+    [instance.instanceId, reference.label, reference.referenceId],
+  );
+
+  const spec = useMemo<InspectorSpec<ReferenceInspectorDraft>>(
+    () => ({
+      id: "analyze-reference-inspector",
+      header: {
+        breadcrumbs: [
+          { id: "analyze-root", label: "Analyze" },
+          { id: instance.instanceId, label: instance.label },
+          { id: reference.referenceId, label: reference.label },
+        ],
+        searchable: false,
+        deleteAction: {
+          label: "Detach reference",
+          confirmTitle: `Detach "${reference.label}"?`,
+          confirmDescription:
+            "Detaches this analytical reference from the host analysis without deleting the source model.",
+          onDelete: () => {
+            workspace.detachAnalyticalReference(
+              instance.instanceId,
+              reference.referenceId,
+            );
+          },
+        },
+      },
+      identity: {
+        domain: "physics",
+        icon: Link2,
+        title: () => reference.label,
+        kindLabel: `Analytical Reference (${reference.bindingMode})`,
+        entityId: reference.referenceId,
+        statePill: () => ({
+          tone:
+            reference.status === "ready"
+              ? "ok"
+              : reference.status === "stale"
+                ? "stale"
+                : reference.status === "error"
+                  ? "err"
+                  : "neutral",
+          label: reference.status,
+        }),
+      },
+      facts: () => [
+        { id: "mode", label: "Binding", value: reference.bindingMode },
+        { id: "quantity", label: "Quantity", value: reference.quantityKind },
+        ...(reference.applicabilityStatus !== "unknown"
+          ? [{ id: "app", label: "Applicability", value: reference.applicabilityStatus }]
+          : []),
+      ],
+      sections: [
+        {
+          id: "ref-presentation",
+          title: "Overlay Display",
+          icon: Eye,
+          live: true,
+          defaultOpen: true,
+          rows: [
+            { type: "switch", key: "visible", label: "Visible on plot" },
+            {
+              type: "segmented",
+              key: "lineStyle",
+              label: "Line style",
+              options: [
+                { value: "solid", label: "Solid" },
+                { value: "dashed", label: "Dashed" },
+                { value: "dotted", label: "Dotted" },
+              ],
+            },
+          ],
+        },
+      ],
+      commitBar: {
+        mode: "liveViewport",
+        statusMessage: "Presentation updates apply immediately without marking results stale.",
+        hasOverrides: () => false,
+        onResetDisplay: () => {
+          workspace.updateReferencePresentation(
+            instance.instanceId,
+            reference.referenceId,
+            { visible: true, lineStyle: "dashed" },
+          );
+        },
+      },
+    }),
+    [instance.instanceId, instance.label, reference, workspace],
+  );
+
+  return (
+    <InspectorTemplate
+      baseline={draft}
+      dirtyFields={EMPTY_SET}
+      draft={draft}
+      invalidFields={EMPTY_ERRORS}
+      selection={selection}
+      spec={spec}
+      touchedFields={EMPTY_SET}
+      onFieldChange={(key, value) => {
+        if (key === "visible" && typeof value === "boolean") {
+          workspace.updateReferencePresentation(
+            instance.instanceId,
+            reference.referenceId,
+            { visible: value },
+          );
+        } else if (
+          key === "lineStyle" &&
+          (value === "solid" || value === "dashed" || value === "dotted")
+        ) {
+          workspace.updateReferencePresentation(
+            instance.instanceId,
+            reference.referenceId,
+            { lineStyle: value },
+          );
+        }
+      }}
+      onFieldTouch={() => undefined}
+      onRevertField={() => undefined}
+    />
+  );
+}
+
+export function AnalyzeEmptyInspector() {
+  const emptyDraft = useMemo(() => ({}), []);
+  const selection = useMemo<Selection>(
+    () => ({
+      kind: "results.root",
+      nodeId: "analyze:empty",
+      label: "Analyze Studio",
+      objectId: null,
+      ref: null,
+      moduleSource: "analysis-plots",
+    }),
+    [],
+  );
+
+  const spec = useMemo<InspectorSpec<Record<string, never>>>(
+    () => ({
+      id: "analyze-empty-inspector",
+      header: {
+        breadcrumbs: [{ id: "analyze-root", label: "Analyze" }],
+        searchable: false,
+      },
+      identity: {
+        domain: "study",
+        icon: Sparkles,
+        title: () => "Analyze Studio",
+        kindLabel: "Workspace",
+        statePill: () => ({ tone: "neutral", label: "Idle" }),
+      },
+      facts: () => [],
+      sections: [
+        {
+          id: "empty-guide",
+          title: "Selection",
+          icon: Sparkles,
+          defaultOpen: true,
+          rows: [
+            {
+              type: "readonly",
+              label: "Next step",
+              format: () =>
+                "Select a Data Source, Analytical Model, or Analysis Instance in Analyze Tree.",
+            },
+          ],
+        },
+      ],
+      commitBar: {
+        mode: "readOnly",
+        statusMessage: () => "No active Analyze Tree selection.",
+      },
+    }),
+    [],
+  );
+
+  return (
+    <InspectorTemplate
+      baseline={emptyDraft}
+      dirtyFields={EMPTY_SET}
+      draft={emptyDraft}
+      invalidFields={EMPTY_ERRORS}
+      selection={selection}
+      spec={spec}
+      touchedFields={EMPTY_SET}
+      onFieldChange={() => undefined}
+      onFieldTouch={() => undefined}
+      onRevertField={() => undefined}
+    />
+  );
+}

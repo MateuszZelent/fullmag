@@ -26,7 +26,14 @@ const STAGE_ANALYZE_MODULE_LABELS: Readonly<Record<string, string>> = {
   "analysis.resonance": "FMR & Resonance",
   "analysis.eigensolve": "Eigensolve",
   "analysis.hysteresis": "Hysteresis",
-  "analysis.postprocess": "Postprocess",
+  "analysis.fft-spectrum": "FFT Spectrum",
+  "analysis.time-traces": "Time Traces",
+  "analysis.space-time-fft": "Space-Time FFT",
+  "analysis.stft": "STFT / Wavelet",
+  "analysis.core-tracking": "Core Tracking",
+  "analysis.comparison": "Comparison",
+  "analysis.analytical-study": "Analytical Study",
+  "analysis.postprocess": "FFT Spectrum",
 };
 
 const TIME_DOMAIN_LIVE_CHART_STAGES = new Set<string>([
@@ -63,10 +70,12 @@ export function buildSavedStageResultAnalyzeInput(
       discretization: fieldRef.discretization === "fem" ? "fem" : "fdm",
       label: `${stageLabel} · ${result.source.case_id} · ${result.source.run_id}`,
     },
-    // Previewing a saved stage magnetization state always targets Postprocess
+    openIntent: "open-result",
+    resultId: stageResultKey,
+    // Previewing a saved stage magnetization state always targets Analyze 3D
     // with the selected saved state's published field reference — never a
     // destination stage's eigenmodes/resonance module.
-    moduleId: "analysis.postprocess",
+    moduleId: "analysis.fft-spectrum",
     focus: { stageId: stageLabel },
     viewSurface: "analyze-3d",
     activeResultFieldRef: fieldRef,
@@ -152,6 +161,11 @@ export function buildStageLiveTelemetryAnalyzeAction(
   const runId = options.runId?.trim() || "current";
   const sessionId = options.sessionId?.trim() || "current";
   const stageId = stageModel.stageId ?? undefined;
+  const isRawTimeTrajectoryStage =
+    normalizedKind === "run" ||
+    normalizedKind === "autosave" ||
+    normalizedKind === "table_autosave" ||
+    normalizedKind === "time_domain";
   return {
     input: {
       source: {
@@ -168,6 +182,10 @@ export function buildStageLiveTelemetryAnalyzeAction(
         status: sourceStatus,
         label: stageModel.label || stageId || "Active Study",
       },
+      openIntent: isRawTimeTrajectoryStage ? "open-source" : "open-result",
+      ...(!isRawTimeTrajectoryStage
+        ? { resultId: `${target.moduleId}:${stageId ?? normalizedKind}` }
+        : {}),
       moduleId: target.moduleId,
       ...(stageId ? { focus: { stageId } } : {}),
       ...(target.rightToolId ? { rightToolId: target.rightToolId } : {}),

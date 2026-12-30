@@ -337,7 +337,7 @@ describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultL
       status: "partial",
     });
     expect(byStageId.get("run_zarr")?.stageResultLink).toMatchObject({
-      moduleId: "analysis.postprocess",
+      moduleId: "analysis.fft-spectrum",
       badgeLabel: "512 frames (live) ↗",
       status: "partial",
     });

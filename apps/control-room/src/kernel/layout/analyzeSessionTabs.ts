@@ -9,6 +9,15 @@ import {
   isStaleActiveStudySource,
   MAX_PINNED_COMPARE_SOURCES,
 } from "../analysis/analysisContextStore";
+import {
+  AnalyzeWorkspaceStore,
+  analyzeWorkspaceStore,
+  DEFAULT_ANALYZE_WORKSPACE_STATE,
+} from "../analysis/workspace/analyzeWorkspaceStore";
+import type {
+  AnalysisInstance,
+  AnalyzeWorkspaceState,
+} from "../analysis/workspace/analyzeWorkspaceTypes";
 import { normalizeControlRoomApiBase } from "../api/apiRuntimeTarget";
 import type {
   AnalysisContextState,
@@ -16,6 +25,7 @@ import type {
 } from "../analysis/analysisContextTypes";
 import {
   analyzeShellState,
+  normalizeAnalyzeLeftDrawerView,
   type AnalyzeLeftDrawerView,
 } from "./analyzeShellState";
 import { homeView } from "./homeView";
@@ -34,6 +44,7 @@ export interface AnalyzeSessionTab {
   readonly customTitle: boolean;
   readonly mode: AnalyzeSessionTabMode;
   readonly analysisState: AnalysisContextState;
+  readonly workspaceState: AnalyzeWorkspaceState;
   readonly leftDrawerView: AnalyzeLeftDrawerView;
   readonly rightAnalyzeToolActive: boolean;
 }
@@ -47,6 +58,7 @@ export interface OpenAnalyzeSessionTabInput {
   readonly title?: string;
   readonly mode?: AnalyzeSessionTabMode;
   readonly initialAnalysisState?: Partial<AnalysisContextState>;
+  readonly initialWorkspaceState?: Partial<AnalyzeWorkspaceState>;
   readonly leftDrawerView?: AnalyzeLeftDrawerView;
   readonly rightAnalyzeToolActive?: boolean;
   /** Optional saved-run metadata for legacy saved-run route compatibility. */
@@ -55,6 +67,7 @@ export interface OpenAnalyzeSessionTabInput {
 
 interface LiveSessionAnalysisBackup {
   readonly analysisState: AnalysisContextState;
+  readonly workspaceState: AnalyzeWorkspaceState;
   readonly leftDrawerView: AnalyzeLeftDrawerView;
   readonly rightAnalyzeToolActive: boolean;
   readonly activeViewportMainModuleId: string | null;
@@ -108,6 +121,115 @@ function normalizeBackendKey(apiBaseUrl?: string | null): string {
   return normalizeControlRoomApiBase(apiBaseUrl) ?? apiBaseUrl.trim();
 }
 
+function cloneWorkspaceState(state?: Partial<AnalyzeWorkspaceState> | null): AnalyzeWorkspaceState {
+  if (!state) {
+    return {
+      ...DEFAULT_ANALYZE_WORKSPACE_STATE,
+      sources: [],
+      sourceRevisions: {},
+      folders: [],
+      analyticalModels: [],
+      instances: [],
+      selection: { kind: "none" },
+      searchQuery: "",
+    };
+  }
+  return {
+    sources: Array.isArray(state.sources) ? state.sources.map((s) => ({ ...s })) : [],
+    sourceRevisions: state.sourceRevisions ? { ...state.sourceRevisions } : {},
+    folders: Array.isArray(state.folders) ? state.folders.map((f) => ({ ...f })) : [],
+    analyticalModels: Array.isArray(state.analyticalModels)
+      ? state.analyticalModels.map((m) => ({
+          ...m,
+          enabledEffects: [...m.enabledEffects],
+          draftParams: { ...m.draftParams },
+          committedParams: m.committedParams ? { ...m.committedParams } : null,
+          activeAttempt: null,
+          samplingSpec: { ...m.samplingSpec },
+          presentation: { ...m.presentation },
+        }))
+      : [],
+    instances: Array.isArray(state.instances)
+      ? state.instances.map((i) => ({
+          ...i,
+          inputBindings: i.inputBindings.map((b: AnalysisInstance["inputBindings"][number]) => ({ ...b })),
+          targetScope: { ...i.targetScope },
+          draftParams: { ...i.draftParams },
+          committedParams: i.committedParams ? { ...i.committedParams } : null,
+          activeAttempt: null,
+          views: i.views.map((v: AnalysisInstance["views"][number]) => ({ ...v })),
+          analyticalRefs: i.analyticalRefs.map((r: AnalysisInstance["analyticalRefs"][number]) => ({ ...r })),
+          presentation: { ...i.presentation },
+        }))
+      : [],
+    selection: state.selection ? { ...state.selection } : { kind: "none" },
+    searchQuery: typeof state.searchQuery === "string" ? state.searchQuery : "",
+  };
+}
+
+function buildInitialWorkspaceState(
+  analysisState: AnalysisContextState,
+  patch?: Partial<AnalyzeWorkspaceState>,
+): AnalyzeWorkspaceState {
+  const base = cloneWorkspaceState(patch);
+  if (
+    analysisState.activeSource &&
+    !base.sources.some((s) => s.id === analysisState.activeSource!.id)
+  ) {
+    return {
+      ...base,
+      sources: [analysisState.activeSource, ...base.sources],
+      selection:
+        base.selection.kind === "none"
+          ? { kind: "source", sourceId: analysisState.activeSource.id }
+          : base.selection,
+    };
+  }
+  return base;
+}
+
+function sanitizeWorkspaceForKnownScopes(
+  workspaceState: AnalyzeWorkspaceState,
+  scopes: Iterable<{
+    readonly apiBaseUrl?: string | null;
+    readonly sessionId?: string | null;
+    readonly sessionScopeKey?: string | null;
+    readonly confirmedNoSession?: boolean;
+  }>,
+): { readonly workspaceState: AnalyzeWorkspaceState; readonly changed: boolean } {
+  const staleSourceIds = new Set<string>();
+  for (const source of workspaceState.sources) {
+    for (const scope of scopes) {
+      if (isStaleActiveStudySource(source, { ...scope, requireExplicitScope: true })) {
+        staleSourceIds.add(source.id);
+        break;
+      }
+    }
+  }
+  if (staleSourceIds.size === 0) {
+    return { workspaceState, changed: false };
+  }
+  const nextSources = workspaceState.sources.filter((s) => !staleSourceIds.has(s.id));
+  const nextRevisions = { ...workspaceState.sourceRevisions };
+  for (const id of staleSourceIds) {
+    delete nextRevisions[id];
+  }
+  const nextSelection =
+    workspaceState.selection.kind === "source" &&
+    staleSourceIds.has(workspaceState.selection.sourceId)
+      ? ({ kind: "none" } as const)
+      : workspaceState.selection;
+  return {
+    changed: true,
+    workspaceState: {
+      ...workspaceState,
+      sources: nextSources,
+      sourceRevisions: nextRevisions,
+      selection: nextSelection,
+    },
+  };
+}
+
 function sanitizeTabForKnownScopes(
   tab: AnalyzeSessionTab,
   allTabs: readonly AnalyzeSessionTab[],
@@ -136,6 +258,8 @@ function sanitizeTabForKnownScopes(
     }
   }
 
+  const sanitizedWorkspace = sanitizeWorkspaceForKnownScopes(tab.workspaceState, scopes);
+
   if (activeSourceStale) {
     return {
       changed: true,
@@ -148,11 +272,12 @@ function sanitizeTabForKnownScopes(
           ...DEFAULT_ANALYSIS_CONTEXT_STATE,
           pinnedCompareSources: nextPinned,
         }),
+        workspaceState: sanitizedWorkspace.workspaceState,
       },
     };
   }
 
-  if (pinnedChanged) {
+  if (pinnedChanged || sanitizedWorkspace.changed) {
     return {
       changed: true,
       detached: false,
@@ -162,6 +287,7 @@ function sanitizeTabForKnownScopes(
           ...tab.analysisState,
           pinnedCompareSources: nextPinned,
         }),
+        workspaceState: sanitizedWorkspace.workspaceState,
       },
     };
   }
@@ -273,14 +399,17 @@ function readStoredTabs(): PersistedAnalyzeSessionTabs | null {
     const validTabs = parsed.tabs
       .filter(isValidPersistedTab)
       .slice(0, MAX_ANALYZE_SESSION_TABS)
-      .map((tab) => ({
-        ...tab,
-        customTitle: Boolean(tab.customTitle),
-        analysisState: buildInitialAnalysisState(tab.analysisState),
-        leftDrawerView:
-          tab.leftDrawerView === "explorer" ? "explorer" : "analyze-module",
-        rightAnalyzeToolActive: Boolean(tab.rightAnalyzeToolActive),
-      })) as AnalyzeSessionTab[];
+      .map((tab) => {
+        const analysisState = buildInitialAnalysisState(tab.analysisState);
+        return {
+          ...tab,
+          customTitle: Boolean(tab.customTitle),
+          analysisState,
+          workspaceState: buildInitialWorkspaceState(analysisState, tab.workspaceState),
+          leftDrawerView: normalizeAnalyzeLeftDrawerView(tab.leftDrawerView),
+          rightAnalyzeToolActive: Boolean(tab.rightAnalyzeToolActive),
+        };
+      }) as AnalyzeSessionTab[];
     const highestOrdinal = validTabs.reduce((max, tab) => {
       const match = /^analyze-(\d+)$/.exec(tab.id);
       return match ? Math.max(max, Number(match[1])) : max;
@@ -361,9 +490,14 @@ function publish(next: AnalyzeSessionTabsSnapshot): void {
 }
 
 let boundAnalysisContext: AnalysisContextStore = analysisContextStore;
+let boundAnalyzeWorkspace: AnalyzeWorkspaceStore = analyzeWorkspaceStore;
 
 function getAnalysisStore(): AnalysisContextStore {
   return boundAnalysisContext;
+}
+
+function getWorkspaceStore(): AnalyzeWorkspaceStore {
+  return boundAnalyzeWorkspace;
 }
 
 function ensureStoreSyncSubscribed(): void {
@@ -375,13 +509,15 @@ function ensureStoreSyncSubscribed(): void {
     if (index < 0) return;
     const currentTab = snapshot.tabs[index]!;
     const currentAnalysis = getAnalysisStore().get();
+    const currentWorkspace = getWorkspaceStore().getWorkspaceState();
     const shell = analyzeShellState.getSnapshot();
-    const nextMode = currentAnalysis.activeSource
-      ? inferModeFromSource(currentAnalysis.activeSource, currentTab.mode)
+    const primarySource = currentAnalysis.activeSource ?? currentWorkspace.sources[0] ?? null;
+    const nextMode = primarySource
+      ? inferModeFromSource(primarySource, currentTab.mode)
       : "empty-session";
     const nextTitle = currentTab.customTitle
       ? currentTab.title
-      : currentAnalysis.activeSource?.label?.trim() ||
+      : primarySource?.label?.trim() ||
         (currentTab.analysisState.activeSource
           ? defaultUntitledAnalyzeTitle(snapshot.tabs, currentTab.id)
           : currentTab.title);
@@ -391,6 +527,7 @@ function ensureStoreSyncSubscribed(): void {
       title: nextTitle,
       mode: nextMode,
       analysisState: cloneAnalysisState(currentAnalysis),
+      workspaceState: cloneWorkspaceState(currentWorkspace),
       leftDrawerView: shell.leftDrawerView,
       rightAnalyzeToolActive: shell.rightAnalyzeToolActive,
     };
@@ -401,9 +538,11 @@ function ensureStoreSyncSubscribed(): void {
   };
 
   const unsubAnalysis = getAnalysisStore().subscribe(syncFromLiveStores);
+  const unsubWorkspace = getWorkspaceStore().subscribe(syncFromLiveStores);
   const unsubShell = analyzeShellState.subscribe(syncFromLiveStores);
   storeSyncUnsubscribe = () => {
     unsubAnalysis();
+    unsubWorkspace();
     unsubShell();
     storeSyncUnsubscribe = null;
   };
@@ -414,6 +553,7 @@ function captureCurrentActiveTab(): readonly AnalyzeSessionTab[] {
     const shell = analyzeShellState.getSnapshot();
     liveSessionBackup = {
       analysisState: cloneAnalysisState(getAnalysisStore().get()),
+      workspaceState: cloneWorkspaceState(getWorkspaceStore().getWorkspaceState()),
       leftDrawerView: shell.leftDrawerView,
       rightAnalyzeToolActive: shell.rightAnalyzeToolActive,
       activeViewportMainModuleId: viewportModuleReader?.() ?? null,
@@ -426,11 +566,13 @@ function captureCurrentActiveTab(): readonly AnalyzeSessionTab[] {
   if (index < 0) return snapshot.tabs;
   const currentTab = snapshot.tabs[index]!;
   const currentAnalysis = getAnalysisStore().get();
+  const currentWorkspace = getWorkspaceStore().getWorkspaceState();
   const shell = analyzeShellState.getSnapshot();
   const nextTabs = [...snapshot.tabs];
   nextTabs[index] = {
     ...currentTab,
     analysisState: cloneAnalysisState(currentAnalysis),
+    workspaceState: cloneWorkspaceState(currentWorkspace),
     leftDrawerView: shell.leftDrawerView,
     rightAnalyzeToolActive: shell.rightAnalyzeToolActive,
   };
@@ -441,6 +583,10 @@ function applyTabIntoStores(tab: AnalyzeSessionTab): void {
   swapping = true;
   try {
     getAnalysisStore().replaceState(tab.analysisState);
+    getWorkspaceStore().replaceWorkspaceState(tab.workspaceState, {
+      documentOwnerKey: `analyze-tab:${tab.id}`,
+      sourceInspections: {},
+    });
     analyzeShellState.setLeftDrawerView(tab.leftDrawerView);
     analyzeShellState.setRightAnalyzeToolActive(tab.rightAnalyzeToolActive);
     analyzeShellState.closeEmptySessionAnalyze();
@@ -454,6 +600,9 @@ function restoreLiveSessionFromBackup(): void {
   try {
     if (liveSessionBackup) {
       getAnalysisStore().replaceState(liveSessionBackup.analysisState);
+      getWorkspaceStore().replaceWorkspaceState(liveSessionBackup.workspaceState, {
+        documentOwnerKey: "live-session",
+      });
       analyzeShellState.setLeftDrawerView(liveSessionBackup.leftDrawerView);
       analyzeShellState.setRightAnalyzeToolActive(
         liveSessionBackup.rightAnalyzeToolActive,
@@ -465,7 +614,8 @@ function restoreLiveSessionFromBackup(): void {
       liveSessionBackup = null;
     } else {
       getAnalysisStore().reset();
-      analyzeShellState.setLeftDrawerView("analyze-module");
+      getWorkspaceStore().reset("live-session");
+      analyzeShellState.setLeftDrawerView("analyze-tree");
       analyzeShellState.setRightAnalyzeToolActive(false);
     }
     analyzeShellState.closeEmptySessionAnalyze();
@@ -475,9 +625,10 @@ function restoreLiveSessionFromBackup(): void {
 }
 
 /**
- * First-class independent Analyze Studio session tabs (each with its own
- * isolated `AnalysisContextState`, drawer state, URL `/analyze/<id>`, and
- * close lifecycle — completely separate from `Home` and any live simulation).
+ * First-class independent Analyze Studio session tabs — each tab isolates its
+ * own `AnalyzeWorkspaceState` (tree, instances, analytical models, selection),
+ * `AnalysisContextState`, drawer state, URL `/analyze/<id>`, and close lifecycle
+ * completely from `Home`, other tabs, and any live simulation (Spec 36 §5).
  */
 export const analyzeSessionTabs = {
   getSnapshot: (): AnalyzeSessionTabsSnapshot => {
@@ -493,10 +644,6 @@ export const analyzeSessionTabs = {
     return snapshot.tabs.find((tab) => tab.id === tabId) ?? null;
   },
 
-  /**
-   * Registers optional viewport-tab read/write callbacks so switching from a
-   * live simulation (`3D View`) to an Analyze tab and back restores `3D View`.
-   */
   bindViewportRestore: (
     reader: (() => string | null) | null,
     writer: ((moduleId: string) => void) | null,
@@ -516,6 +663,10 @@ export const analyzeSessionTabs = {
     const preservedTabs = captureCurrentActiveTab();
 
     const analysisState = buildInitialAnalysisState(input.initialAnalysisState);
+    const workspaceState = buildInitialWorkspaceState(
+      analysisState,
+      input.initialWorkspaceState,
+    );
     const mode =
       input.mode ?? inferModeFromSource(analysisState.activeSource, "empty-session");
     const { title, customTitle } = resolveTabTitle(
@@ -533,7 +684,8 @@ export const analyzeSessionTabs = {
       customTitle,
       mode,
       analysisState,
-      leftDrawerView: input.leftDrawerView ?? "analyze-module",
+      workspaceState,
+      leftDrawerView: normalizeAnalyzeLeftDrawerView(input.leftDrawerView ?? "analyze-tree"),
       rightAnalyzeToolActive: input.rightAnalyzeToolActive ?? false,
     };
 
@@ -666,14 +818,34 @@ export const analyzeSessionTabs = {
     };
   },
 
-  /**
-   * Reconciles all Analyze tabs (including tabs restored from `sessionStorage` and
-   * the live-session backup) against a confirmed live session scope:
-   * - Explicit non-live tabs (`saved-run` `project-readonly`, `standalone-file`,
-   *   `folder-batch`) are preserved untouched.
-   * - Stale `active-study` tabs whose embedded scope disagrees with the live session
-   *   are detached to `empty-session` before analyzers can read them.
-   */
+  bindAnalyzeWorkspace: (store: AnalyzeWorkspaceStore): (() => void) => {
+    const wasSubscribed = storeSyncUnsubscribe !== null;
+    if (wasSubscribed) {
+      storeSyncUnsubscribe?.();
+    }
+    boundAnalyzeWorkspace = store;
+    if (wasSubscribed) {
+      ensureStoreSyncSubscribed();
+    }
+    if (snapshot.activeTabId !== null) {
+      const activeTab = snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId);
+      if (activeTab) {
+        applyTabIntoStores(activeTab);
+      }
+    }
+    return () => {
+      if (boundAnalyzeWorkspace !== store) return;
+      const subscribed = storeSyncUnsubscribe !== null;
+      if (subscribed) {
+        storeSyncUnsubscribe?.();
+      }
+      boundAnalyzeWorkspace = analyzeWorkspaceStore;
+      if (subscribed) {
+        ensureStoreSyncSubscribed();
+      }
+    };
+  },
+
   reconcileLiveSessionScope: (input: ReconcileAnalyzeTabsLiveScopeInput): boolean => {
     if (input.isRemote) return false;
     const scopeRecord = {
@@ -685,19 +857,32 @@ export const analyzeSessionTabs = {
     lastKnownLiveScopeByBackend.set(normalizeBackendKey(scopeRecord.apiBaseUrl), scopeRecord);
     ensureRestored();
 
-    if (
-      liveSessionBackup &&
-      isStaleActiveStudySource(liveSessionBackup.analysisState.activeSource, scopeRecord)
-    ) {
-      liveSessionBackup = {
-        ...liveSessionBackup,
-        analysisState: cloneAnalysisState({
-          ...DEFAULT_ANALYSIS_CONTEXT_STATE,
-          pinnedCompareSources: liveSessionBackup.analysisState.pinnedCompareSources.filter(
-            (source) => !isStaleActiveStudySource(source, scopeRecord),
-          ),
-        }),
-      };
+    if (liveSessionBackup) {
+      const staleLive = isStaleActiveStudySource(
+        liveSessionBackup.analysisState.activeSource,
+        scopeRecord,
+      );
+      const sanitizedBackupWs = sanitizeWorkspaceForKnownScopes(
+        liveSessionBackup.workspaceState,
+        [scopeRecord],
+      );
+      if (staleLive || sanitizedBackupWs.changed) {
+        liveSessionBackup = {
+          ...liveSessionBackup,
+          ...(staleLive
+            ? {
+                analysisState: cloneAnalysisState({
+                  ...DEFAULT_ANALYSIS_CONTEXT_STATE,
+                  pinnedCompareSources:
+                    liveSessionBackup.analysisState.pinnedCompareSources.filter(
+                      (source) => !isStaleActiveStudySource(source, scopeRecord),
+                    ),
+                }),
+              }
+            : {}),
+          workspaceState: sanitizedBackupWs.workspaceState,
+        };
+      }
     }
 
     let anyChanged = false;
@@ -727,6 +912,7 @@ export const analyzeSessionTabs = {
     storeSyncUnsubscribe?.();
     storeSyncUnsubscribe = null;
     boundAnalysisContext = analysisContextStore;
+    boundAnalyzeWorkspace = analyzeWorkspaceStore;
     snapshot = EMPTY_SNAPSHOT;
     nextOrdinal = 1;
     restored = false;

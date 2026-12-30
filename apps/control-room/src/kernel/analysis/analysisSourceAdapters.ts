@@ -156,7 +156,12 @@ export function deriveSupportedModules(
     has("folder_sweep_map") ||
     has("folder_overlay_bundle")
   ) {
-    modules.add("analysis.postprocess");
+    modules.add("analysis.fft-spectrum");
+    modules.add("analysis.time-traces");
+    modules.add("analysis.space-time-fft");
+    modules.add("analysis.stft");
+    modules.add("analysis.sweep-map");
+    modules.add("analysis.comparison");
   }
 
   if (
@@ -171,6 +176,8 @@ export function deriveSupportedModules(
     has("stft_spectrogram") ||
     has("folder_sweep_map")
   ) {
+    modules.add("analysis.core-tracking");
+    modules.add("analysis.topological-charge");
     modules.add("analysis.magnetic-textures");
   }
 

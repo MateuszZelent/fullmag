@@ -6,6 +6,8 @@ import type {
   AnalysisSource,
   AnalyzeModuleId,
   DerivedDataset,
+  DerivedDatasetArtifactIntegrity,
+  DerivedDatasetParentRef,
   DerivedDatasetRecipeRef,
 } from "./analysisContextTypes";
 
@@ -42,10 +44,23 @@ export function buildDerivedDatasetOwnerKey(
 
 export const DEFAULT_DERIVED_PAYLOAD_CACHE_MAX_BYTES = 256 * 1024 * 1024;
 
+export type DerivedDatasetAvailability =
+  | "in-cache"
+  | "persisted-artifact"
+  | "evicted-unavailable"
+  | "missing";
+
 export interface DerivedPayloadCacheStats {
   readonly entryCount: number;
   readonly usedBytes: number;
   readonly maxBytes: number;
+}
+
+export interface DerivedPayloadPutOptions {
+  /** Optional time-to-live in milliseconds for automatic lease expiration. */
+  readonly ttlMs?: number;
+  /** Optional wall-clock override (ms since epoch) for deterministic testing. */
+  readonly nowMs?: number;
 }
 
 export interface DerivedPayloadPutResult {
@@ -53,6 +68,7 @@ export interface DerivedPayloadPutResult {
   readonly byteSize: number;
   readonly stored: boolean;
   readonly evictedLeaseIds: readonly string[];
+  readonly expiresAtMs: number | null;
 }
 
 export interface RegisterDerivedDatasetInput<TPayload = unknown> {
@@ -62,16 +78,27 @@ export interface RegisterDerivedDatasetInput<TPayload = unknown> {
   readonly label: string;
   readonly parentSourceId: string;
   readonly parentSourceKind: AnalysisSource["kind"];
+  /** Producing analysis or analytical model instance ID (Spec 36 §5/§8). */
+  readonly producerInstanceId?: string;
+  /** Logical output identifier (e.g. `"spectrum"`, `"peaks"`, `"mode_slice"`). */
+  readonly outputId?: string;
+  /** Output revision number (defaults to `1`, or increments per producer/output). */
+  readonly outputRevision?: number;
+  /** Explicit multi-parent descriptor list; auto-populated from `parentSourceId` when omitted. */
+  readonly parentInputs?: readonly DerivedDatasetParentRef[];
   readonly datasetKind: AnalysisDatasetKind;
   readonly compatibleModules?: readonly AnalyzeModuleId[];
   readonly recipe: DerivedDatasetRecipeRef;
   readonly hasSpatialModeSlice?: boolean;
   readonly persistedArtifactPath?: string;
+  readonly persistedArtifactIntegrity?: DerivedDatasetArtifactIntegrity;
   readonly createdAtIso?: string;
   readonly isSynthetic?: boolean;
   readonly payloadLeaseId?: string;
   readonly payload?: TPayload;
   readonly payloadByteSize?: number;
+  readonly leaseTtlMs?: number;
+  readonly nowMs?: number;
 }
 
 export interface DerivedDatasetRegistryOptions {
@@ -86,32 +113,45 @@ export function compatibleModulesForDatasetKind(
     case "dispersion_2d_ifc":
     case "dsf_1d":
     case "dsf_3d":
-      return ["analysis.dispersion", "analysis.postprocess", "analysis.runs"];
+      return [
+        "analysis.dispersion",
+        "analysis.space-time-fft",
+        "analysis.comparison",
+        "analysis.runs",
+      ];
     case "fmr_spectrum":
     case "fmr_field_map":
-      return ["analysis.resonance", "analysis.magnetic-textures", "analysis.runs"];
+      return [
+        "analysis.fft-spectrum",
+        "analysis.resonance",
+        "analysis.linewidth-damping",
+        "analysis.comparison",
+        "analysis.runs",
+      ];
     case "folder_sweep_map":
       return [
+        "analysis.sweep-map",
         "analysis.resonance",
         "analysis.dispersion",
-        "analysis.magnetic-textures",
-        "analysis.postprocess",
+        "analysis.comparison",
         "analysis.runs",
       ];
     case "folder_overlay_bundle":
       return [
+        "analysis.comparison",
+        "analysis.sweep-map",
         "analysis.resonance",
         "analysis.hysteresis",
-        "analysis.time-tables",
+        "analysis.time-traces",
         "analysis.dispersion",
-        "analysis.magnetic-textures",
-        "analysis.postprocess",
         "analysis.runs",
       ];
     case "eigen_spectrum":
       return [
         "analysis.eigensolve",
-        "analysis.magnetic-textures",
+        "analysis.mode-overlap",
+        "analysis.topological-modes",
+        "analysis.comparison",
         "analysis.dispersion",
         "analysis.resonance",
         "analysis.runs",
@@ -120,14 +160,21 @@ export function compatibleModulesForDatasetKind(
       return ["analysis.eigensolve", "analysis.dispersion", "analysis.runs"];
     case "hysteresis_loop":
     case "saved_scalar_trace":
-      return ["analysis.hysteresis", "analysis.time-tables", "analysis.runs"];
+      return [
+        "analysis.hysteresis",
+        "analysis.time-traces",
+        "analysis.comparison",
+        "analysis.runs",
+      ];
     case "time_trajectory":
     case "stft_spectrogram":
     case "core_trajectory":
       return [
-        "analysis.magnetic-textures",
-        "analysis.postprocess",
-        "analysis.time-tables",
+        "analysis.fft-spectrum",
+        "analysis.space-time-fft",
+        "analysis.stft",
+        "analysis.core-tracking",
+        "analysis.time-traces",
         "analysis.runs",
       ];
   }
@@ -176,11 +223,14 @@ export function estimatePayloadBytes(payload: unknown): number {
 interface CacheEntry {
   readonly value: unknown;
   readonly byteSize: number;
+  readonly expiresAtMs: number | null;
+  activeLeases: number;
 }
 
 /**
  * Byte-budgeted LRU cache storing heavy numeric arrays/heatmaps/FMVP payloads
- * outside React state and `localStorage`.
+ * outside React state and `localStorage`, supporting explicit lease expiry and
+ * cleanup when analysis views are hidden (Spec 36 §2 & §8).
  */
 export class DerivedPayloadCache {
   private maxBytes: number;
@@ -191,12 +241,28 @@ export class DerivedPayloadCache {
     this.maxBytes = Math.max(0, Math.floor(maxBytes));
   }
 
-  put<T>(leaseId: string, payload: T, explicitByteSize?: number): DerivedPayloadPutResult {
+  private isExpired(entry: CacheEntry, nowMs: number): boolean {
+    return entry.expiresAtMs !== null && nowMs >= entry.expiresAtMs;
+  }
+
+  put<T>(
+    leaseId: string,
+    payload: T,
+    explicitByteSize?: number,
+    options: DerivedPayloadPutOptions = {},
+  ): DerivedPayloadPutResult {
+    const now = options.nowMs ?? Date.now();
+    const ttlMs =
+      options.ttlMs !== undefined && Number.isFinite(options.ttlMs) && options.ttlMs > 0
+        ? Math.floor(options.ttlMs)
+        : null;
+    const expiresAtMs = ttlMs !== null ? now + ttlMs : null;
+
     const byteSize = Math.max(
       1,
       Math.floor(explicitByteSize ?? estimatePayloadBytes(payload)),
     );
-    const evictedLeaseIds: string[] = [];
+    const evictedLeaseIds: string[] = [...this.pruneExpired(now)];
 
     // Reject entries exceeding maxBytes BEFORE touching any unrelated cached entries.
     if (byteSize > this.maxBytes) {
@@ -206,10 +272,11 @@ export class DerivedPayloadCache {
         this.entries.delete(leaseId);
         evictedLeaseIds.push(leaseId);
       }
-      return { leaseId, byteSize, stored: false, evictedLeaseIds };
+      return { leaseId, byteSize, stored: false, evictedLeaseIds, expiresAtMs };
     }
 
     const existing = this.entries.get(leaseId);
+    const preservedLeaseCount = existing?.activeLeases ?? 0;
     if (existing) {
       this.usedBytes = Math.max(0, this.usedBytes - existing.byteSize);
       this.entries.delete(leaseId);
@@ -223,22 +290,78 @@ export class DerivedPayloadCache {
       evictedLeaseIds.push(oldest[0]);
     }
 
-    this.entries.set(leaseId, { value: payload, byteSize });
+    this.entries.set(leaseId, {
+      value: payload,
+      byteSize,
+      expiresAtMs,
+      activeLeases: preservedLeaseCount,
+    });
     this.usedBytes += byteSize;
-    return { leaseId, byteSize, stored: true, evictedLeaseIds };
+    return { leaseId, byteSize, stored: true, evictedLeaseIds, expiresAtMs };
   }
 
-  get<T = unknown>(leaseId: string): T | undefined {
+  get<T = unknown>(leaseId: string, nowMs = Date.now()): T | undefined {
     const entry = this.entries.get(leaseId);
     if (!entry) return undefined;
+    if (this.isExpired(entry, nowMs)) {
+      this.entries.delete(leaseId);
+      this.usedBytes = Math.max(0, this.usedBytes - entry.byteSize);
+      return undefined;
+    }
     // Refresh LRU recency by reinserting at tail
     this.entries.delete(leaseId);
     this.entries.set(leaseId, entry);
     return entry.value as T;
   }
 
-  has(leaseId: string): boolean {
-    return this.entries.has(leaseId);
+  has(leaseId: string, nowMs = Date.now()): boolean {
+    const entry = this.entries.get(leaseId);
+    if (!entry) return false;
+    if (this.isExpired(entry, nowMs)) {
+      this.entries.delete(leaseId);
+      this.usedBytes = Math.max(0, this.usedBytes - entry.byteSize);
+      return false;
+    }
+    return true;
+  }
+
+  acquireLease(leaseId: string, nowMs = Date.now()): boolean {
+    const entry = this.entries.get(leaseId);
+    if (!entry) return false;
+    if (this.isExpired(entry, nowMs)) {
+      this.entries.delete(leaseId);
+      this.usedBytes = Math.max(0, this.usedBytes - entry.byteSize);
+      return false;
+    }
+    entry.activeLeases += 1;
+    return true;
+  }
+
+  releaseLease(
+    leaseId: string,
+    options: { readonly evictWhenUnused?: boolean } = {},
+  ): boolean {
+    const entry = this.entries.get(leaseId);
+    if (!entry) return false;
+    entry.activeLeases = Math.max(0, entry.activeLeases - 1);
+    if (options.evictWhenUnused && entry.activeLeases === 0) {
+      this.entries.delete(leaseId);
+      this.usedBytes = Math.max(0, this.usedBytes - entry.byteSize);
+      return true;
+    }
+    return false;
+  }
+
+  pruneExpired(nowMs = Date.now()): readonly string[] {
+    const evicted: string[] = [];
+    for (const [leaseId, entry] of Array.from(this.entries.entries())) {
+      if (this.isExpired(entry, nowMs)) {
+        this.entries.delete(leaseId);
+        this.usedBytes = Math.max(0, this.usedBytes - entry.byteSize);
+        evicted.push(leaseId);
+      }
+    }
+    return evicted;
   }
 
   evict(leaseId: string): boolean {
@@ -271,7 +394,8 @@ export class DerivedPayloadCache {
     return evicted;
   }
 
-  stats(): DerivedPayloadCacheStats {
+  stats(nowMs = Date.now()): DerivedPayloadCacheStats {
+    this.pruneExpired(nowMs);
     return {
       entryCount: this.entries.size,
       usedBytes: this.usedBytes,
@@ -283,18 +407,20 @@ export class DerivedPayloadCache {
 type RegistryListener = () => void;
 
 /**
- * Chaining registry connecting outputs from `analysis-postprocess` /
- * `FolderBatchOrchestrator` (`dsf_3d`, `folder_sweep_map`, etc.) to downstream
- * modules (`analysis.dispersion`, `analysis.resonance`, `analysis.eigensolve`,
- * `SpatialModeViewerPane`).
+ * Chaining registry connecting outputs from Analyze instances and analytical
+ * models (`fft_spectrum`, `dsf_3d`, `folder_sweep_map`, `comparison`, etc.) to
+ * downstream consumers.
  *
- * Metadata identities are stored independently of the byte-budgeted LRU
- * `DerivedPayloadCache`, so payload eviction NEVER mutates active identities.
+ * Metadata identities (including multi-parent provenance and output revisions)
+ * are stored independently of the byte-budgeted LRU/TTL `DerivedPayloadCache`,
+ * so payload eviction or lease expiry NEVER mutates active identities or triggers
+ * silent recomputation (Spec 36 §8).
  */
 export class DerivedDatasetRegistry {
   private readonly datasets = new Map<string, DerivedDataset>();
   private readonly payloadCache: DerivedPayloadCache;
   private readonly listeners = new Set<RegistryListener>();
+  private revision = 0;
 
   constructor(options: DerivedDatasetRegistryOptions = {}) {
     this.payloadCache = new DerivedPayloadCache(
@@ -310,6 +436,25 @@ export class DerivedDatasetRegistry {
         ? [...input.compatibleModules]
         : [...compatibleModulesForDatasetKind(input.datasetKind)];
 
+    const parentInputs: readonly DerivedDatasetParentRef[] =
+      input.parentInputs && input.parentInputs.length > 0
+        ? input.parentInputs.map((ref) => ({ ...ref }))
+        : input.parentSourceId.trim().length > 0
+          ? [
+              {
+                kind: "source_dataset",
+                id: input.parentSourceId,
+                revision: input.cacheKey,
+                role: "primary",
+              },
+            ]
+          : [];
+
+    const outputRevision =
+      input.outputRevision !== undefined && Number.isInteger(input.outputRevision) && input.outputRevision >= 1
+        ? input.outputRevision
+        : 1;
+
     const record: DerivedDataset = {
       id,
       ...(input.ownerKey ? { ownerKey: input.ownerKey } : {}),
@@ -317,12 +462,19 @@ export class DerivedDatasetRegistry {
       label: input.label,
       parentSourceId: input.parentSourceId,
       parentSourceKind: input.parentSourceKind,
+      ...(input.producerInstanceId ? { producerInstanceId: input.producerInstanceId } : {}),
+      ...(input.outputId ? { outputId: input.outputId } : {}),
+      outputRevision,
+      parentInputs,
       datasetKind: input.datasetKind,
       compatibleModules,
       recipe: input.recipe,
       hasSpatialModeSlice: input.hasSpatialModeSlice === true,
       ...(input.persistedArtifactPath
         ? { persistedArtifactPath: input.persistedArtifactPath }
+        : {}),
+      ...(input.persistedArtifactIntegrity
+        ? { persistedArtifactIntegrity: { ...input.persistedArtifactIntegrity } }
         : {}),
       createdAtIso: input.createdAtIso ?? new Date().toISOString(),
       ...(input.isSynthetic ? { isSynthetic: true } : {}),
@@ -336,7 +488,10 @@ export class DerivedDatasetRegistry {
     this.datasets.set(id, record);
 
     if (input.payload !== undefined) {
-      this.payloadCache.put(payloadLeaseId, input.payload, input.payloadByteSize);
+      this.payloadCache.put(payloadLeaseId, input.payload, input.payloadByteSize, {
+        ...(input.leaseTtlMs !== undefined ? { ttlMs: input.leaseTtlMs } : {}),
+        ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
+      });
     }
 
     this.notify();
@@ -365,11 +520,79 @@ export class DerivedDatasetRegistry {
   listForSource(sourceId: string, ownerKey?: string): readonly DerivedDataset[] {
     const results: DerivedDataset[] = [];
     for (const dataset of this.datasets.values()) {
-      if (dataset.parentSourceId !== sourceId) continue;
+      const matchesPrimary = dataset.parentSourceId === sourceId;
+      const matchesMultiParent =
+        dataset.parentInputs?.some(
+          (parent) => parent.kind === "source_dataset" && parent.id === sourceId,
+        ) ?? false;
+      if (!matchesPrimary && !matchesMultiParent) continue;
       if (!this.matchesOwner(dataset, ownerKey)) {
         continue;
       }
       results.push(dataset);
+    }
+    return results;
+  }
+
+  listForProducer(producerInstanceId: string, ownerKey?: string): readonly DerivedDataset[] {
+    const results: DerivedDataset[] = [];
+    for (const dataset of this.datasets.values()) {
+      if (dataset.producerInstanceId !== producerInstanceId) continue;
+      if (!this.matchesOwner(dataset, ownerKey)) continue;
+      results.push(dataset);
+    }
+    return results;
+  }
+
+  getLatestForProducer(
+    producerInstanceId: string,
+    outputId?: string,
+    ownerKey?: string,
+  ): DerivedDataset | null {
+    let latest: DerivedDataset | null = null;
+    for (const dataset of this.datasets.values()) {
+      if (dataset.producerInstanceId !== producerInstanceId) continue;
+      if (outputId !== undefined && dataset.outputId !== outputId) continue;
+      if (!this.matchesOwner(dataset, ownerKey)) continue;
+      if (
+        !latest ||
+        (dataset.outputRevision ?? 1) >= (latest.outputRevision ?? 1)
+      ) {
+        latest = dataset;
+      }
+    }
+    return latest;
+  }
+
+  getByOutputRevision(
+    producerInstanceId: string,
+    outputId: string,
+    outputRevision: number,
+    ownerKey?: string,
+  ): DerivedDataset | null {
+    for (const dataset of this.datasets.values()) {
+      if (
+        dataset.producerInstanceId === producerInstanceId &&
+        dataset.outputId === outputId &&
+        (dataset.outputRevision ?? 1) === outputRevision &&
+        this.matchesOwner(dataset, ownerKey)
+      ) {
+        return dataset;
+      }
+    }
+    return null;
+  }
+
+  listConsumersOfParent(parentId: string, ownerKey?: string): readonly DerivedDataset[] {
+    const results: DerivedDataset[] = [];
+    for (const dataset of this.datasets.values()) {
+      if (!this.matchesOwner(dataset, ownerKey)) continue;
+      const matches =
+        dataset.parentSourceId === parentId ||
+        (dataset.parentInputs?.some((parent) => parent.id === parentId) ?? false);
+      if (matches) {
+        results.push(dataset);
+      }
     }
     return results;
   }
@@ -391,7 +614,14 @@ export class DerivedDatasetRegistry {
   ): readonly DerivedDataset[] {
     const results: DerivedDataset[] = [];
     for (const dataset of this.datasets.values()) {
-      if (sourceId !== undefined && dataset.parentSourceId !== sourceId) continue;
+      if (sourceId !== undefined) {
+        const matchesSource =
+          dataset.parentSourceId === sourceId ||
+          (dataset.parentInputs?.some(
+            (parent) => parent.kind === "source_dataset" && parent.id === sourceId,
+          ) ?? false);
+        if (!matchesSource) continue;
+      }
       if (!this.matchesOwner(dataset, ownerKey)) {
         continue;
       }
@@ -402,26 +632,74 @@ export class DerivedDatasetRegistry {
     return results;
   }
 
-  getPayload<T = unknown>(leaseId: string): T | undefined {
-    return this.payloadCache.get<T>(leaseId);
+  /**
+   * Reports whether a dataset's numeric payload is currently resident in memory,
+   * recoverable from a persisted artifact, or evicted/expired and unavailable.
+   */
+  getAvailability(
+    datasetId: string,
+    ownerKey?: string,
+    nowMs = Date.now(),
+  ): DerivedDatasetAvailability {
+    const dataset = this.get(datasetId, ownerKey);
+    if (!dataset) return "missing";
+    if (this.payloadCache.has(dataset.payloadLeaseId, nowMs)) {
+      return "in-cache";
+    }
+    if (dataset.persistedArtifactPath || dataset.persistedArtifactIntegrity?.path) {
+      return "persisted-artifact";
+    }
+    return "evicted-unavailable";
   }
 
-  getPayloadForDataset<T = unknown>(datasetId: string, ownerKey?: string): T | undefined {
+  getPayload<T = unknown>(leaseId: string, nowMs = Date.now()): T | undefined {
+    return this.payloadCache.get<T>(leaseId, nowMs);
+  }
+
+  getPayloadForDataset<T = unknown>(
+    datasetId: string,
+    ownerKey?: string,
+    nowMs = Date.now(),
+  ): T | undefined {
     const dataset = this.get(datasetId, ownerKey);
     if (!dataset) return undefined;
-    return this.payloadCache.get<T>(dataset.payloadLeaseId);
+    return this.payloadCache.get<T>(dataset.payloadLeaseId, nowMs);
   }
 
-  hasPayload(leaseId: string): boolean {
-    return this.payloadCache.has(leaseId);
+  hasPayload(leaseId: string, nowMs = Date.now()): boolean {
+    return this.payloadCache.has(leaseId, nowMs);
   }
 
   putPayload<T>(
     leaseId: string,
     payload: T,
     explicitByteSize?: number,
+    options?: DerivedPayloadPutOptions,
   ): DerivedPayloadPutResult {
-    return this.payloadCache.put(leaseId, payload, explicitByteSize);
+    return this.payloadCache.put(leaseId, payload, explicitByteSize, options);
+  }
+
+  acquirePayloadLease(leaseId: string, nowMs = Date.now()): boolean {
+    return this.payloadCache.acquireLease(leaseId, nowMs);
+  }
+
+  releasePayloadLease(
+    leaseId: string,
+    options: { readonly evictWhenUnused?: boolean } = {},
+  ): boolean {
+    const evicted = this.payloadCache.releaseLease(leaseId, options);
+    if (evicted) {
+      this.notify();
+    }
+    return evicted;
+  }
+
+  pruneExpiredPayloads(nowMs = Date.now()): readonly string[] {
+    const evicted = this.payloadCache.pruneExpired(nowMs);
+    if (evicted.length > 0) {
+      this.notify();
+    }
+    return evicted;
   }
 
   remove(id: string): boolean {
@@ -485,8 +763,12 @@ export class DerivedDatasetRegistry {
     return this.payloadCache.setMaxBytes(maxBytes);
   }
 
-  cacheStats(): DerivedPayloadCacheStats {
-    return this.payloadCache.stats();
+  cacheStats(nowMs = Date.now()): DerivedPayloadCacheStats {
+    return this.payloadCache.stats(nowMs);
+  }
+
+  getRevision(): number {
+    return this.revision;
   }
 
   subscribe(listener: RegistryListener): () => void {
@@ -497,6 +779,7 @@ export class DerivedDatasetRegistry {
   }
 
   private notify(): void {
+    this.revision += 1;
     for (const listener of this.listeners) {
       listener();
     }

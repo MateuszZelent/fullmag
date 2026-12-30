@@ -6,11 +6,13 @@ analitycznego w wielu miejscach. [Specyfikacja 36](../specs/frontend-v2/36-analy
 definiuje zachowanie produktu, szczególnie mapę migracji w rozdziale 4.
 Ten plan określa kolejność zmian, właścicieli i wymagane dowody.
 
-**Stan na 29 grudnia 2026** — plan docelowy. Punktem odniesienia jest
-`795ef9ec9ef1c12cb7b3e18037f5cb0e1f5d039b`. Pola wyboru służą do potwierdzenia odbioru
-na wskazanej wersji kodu. Praca równoległa i obecność plików w gałęzi
-nie zamykają etapu. Podczas realizacji wykonawca może użyć
-`executing-plans` lub `subagent-driven-development`.
+**Stan na 30 grudnia 2026** — Etapy 1A–4 wdrożone i zweryfikowane po cięciu UI
+Etapu 4 w grupie Podman/Docker DEV
+`fullmag-worktree-analyze-studio-v2-d79806db3f658dc7` (baza
+`fd656add18f7f71da8501b2795efaee25a7c2888`, gałąź `antigravity/analyze-studio-v2`;
+backend `b0113d8def9c4ab0ad111fe35375e71d`, frontend `b31220eef8d748469c5a55bd3db42d08`).
+Szczegółowe dowody, dokładne liczby testów i jawne granice `unsupported` /
+`NOT VERIFIED` znajdują się w [Macierzy dowodów odbioru](#macierz-dowodów-odbioru).
 
 **Architektura** — Rust definiuje kontrakty, obliczenia oraz trwałość.
 Python i API v2 udostępniają jedną implementację modelu. React i TypeScript
@@ -53,29 +55,29 @@ katalog, a nowy model o obsługiwanej semantyce rozszerza bibliotekę.
 
 ### 1A. Zapis i odczyt dokumentu (1.2)
 
-- [ ] Rozszerzyć [testy definicji](../../crates/fullmag-api/src/router_v2/tests/postprocessing_definitions.rs)
+- [x] Rozszerzyć [testy definicji](../../crates/fullmag-api/src/router_v2/tests/postprocessing_definitions.rs)
   oraz [testy adaptera](../../apps/control-room/src/kernel/analysis/analysisPersistenceAdapter.test.ts).
   Przypadki obejmują scenę v1 z `data_ref`, plik v1 z `source_id`, szkic bez
   źródła, model, folder i porównanie dwóch wyników z różnych biegów.
-- [ ] Uzgodnić `ScenePostprocessingDefinition`, walidację autorstwa i sesji,
+- [x] Uzgodnić `ScenePostprocessingDefinition`, walidację autorstwa i sesji,
   `PostprocessingDefinition`, `SavedAnalysisRecordDto` i `AnalysisSidecarDocument`
   z rozdziałem 8. Zaktualizować [obsługę pliku](../../crates/fullmag-api/src/router_v2/handlers/analysis/sessionless_data.rs)
   i `AnalysisPersistenceAdapter`. Zostawić oryginał v1 do odzyskania.
-- [ ] Udowodnić odczyt → zapis → ponowny odczyt z zachowaniem ID i ról.
+- [x] Udowodnić odczyt → zapis → ponowny odczyt z zachowaniem ID i ról.
   Odrzucić cykl, wiszące odwołanie, konflikt rewizji, sprzeczne pola v1/v2
   i niepoprawne `pin`. Sprawdzić `403`, limit 8 MiB i brak częściowego zapisu.
 
 ### 1B. Biblioteka modeli i pierwszy przypadek odniesienia (część 1.6)
 
-- [ ] W ramach implementacji biblioteki przygotować notę, manifest, jawne
+- [x] W ramach implementacji biblioteki przygotować notę, manifest, jawne
   założenia, preset i dane odniesienia dla rodziny Kittel / Smit–Beljers.
   Sprawdzić osobno `f₀` i `f(H)`, jednostki oraz odmowę niedozwolonej kombinacji.
-- [ ] Udostępnić wspólny rdzeń `crates/fullmag-analytical-models` bez zależności
+- [x] Udostępnić wspólny rdzeń `crates/fullmag-analytical-models` bez zależności
   od solverów, sesji i HTTP. Wystawić przez zasoby katalogu i `My Models`
   w `fullmag-workspace` oraz wykonanie w `fullmag-api`. Wersje zasobów
   `/v2/workspace/analytical-models` i `/v2/analysis/analytical-models/…`
   potwierdzić w OpenAPI przed użyciem w Control Room.
-- [ ] Sprawdzić odrębny most PyO3 `fullmag-analytical-py`, instalację
+- [x] Sprawdzić odrębny most PyO3 `fullmag-analytical-py`, instalację
   `fullmag[analytical]` i `fm.analysis.models` offline. Porównać Python,
   API v2 i niezależną referencję w ustalonych tolerancjach. Sprawdzić
   czytelny błąd bez rozszerzenia oraz zachowanie bazowego koła
@@ -83,19 +85,19 @@ katalog, a nowy model o obsługiwanej semantyce rozszerza bibliotekę.
 
 ### 1C. Jądro, komendy i powłoka (1.3–1.4)
 
-- [ ] W [testach otwierania](../../apps/control-room/src/kernel/analysis/openAnalyzeForSource.test.ts)
+- [x] W [testach otwierania](../../apps/control-room/src/kernel/analysis/openAnalyzeForSource.test.ts)
   sprawdzić pięć intencji z rozdziału 3 na tych samych danych. Licznik żądań
   wykonania pozostaje zerowy dla każdej intencji oraz dla powrotu do zapisanej
   karty. Spóźniona inspekcja po zmianie projektu nie może podmienić wyboru.
-- [ ] W `apps/control-room/src/kernel/analysis/` wprowadzić `AnalyzeWorkspaceStore`
+- [x] W `apps/control-room/src/kernel/analysis/` wprowadzić `AnalyzeWorkspaceStore`
   i kontrakt `AnalyzeModuleDefinition`. Przenieść wybór z `activeModuleId`
   na instancję. Rozszerzyć `derivedDatasetRegistry.ts` o rewizje wyjść i wielu
   rodziców. W `kernel/layout/analyzeSessionTabs.ts` izolować dokumenty kart.
-- [ ] Połączyć `WorkspaceSideRail.model.ts`, `AnalyzeStudioHost`, wspólny
+- [x] Połączyć `WorkspaceSideRail.model.ts`, `AnalyzeStudioHost`, wspólny
   Inspector, `ribbonCommands.ts` i wejścia z Home oraz Study. W katalogu
   utrzymać dostęp do jeszcze nieprzeniesionych funkcji przez adapter. Adapter
   prowadzi do jednej implementacji i nie kopiuje parametrów między instancjami.
-- [ ] W [testach granic modułów](../../apps/control-room/src/kernel/analysis/analyzeModuleRegistry.architecture.test.ts)
+- [x] W [testach granic modułów](../../apps/control-room/src/kernel/analysis/analyzeModuleRegistry.architecture.test.ts)
   i [testach powłoki](../../apps/control-room/src/kernel/layout/WorkspaceSideRail.model.test.ts)
   sprawdzić dwa przyciski kontekstowe, brak importów między wtyczkami,
   leniwe ładowanie, odizolowany błąd wtyczki oraz folder, duplikację i zmianę
@@ -103,19 +105,19 @@ katalog, a nowy model o obsługiwanej semantyce rozszerza bibliotekę.
 
 ### 1D. Target i FFT Spectrum (1.1, 1.5)
 
-- [ ] Przygotować dane z dwiema warstwami o różnych sygnałach. Test powinien
+- [x] Przygotować dane z dwiema warstwami o różnych sygnałach. Test powinien
   wykrywać obliczenie dla całej próbki po wyborze jednej warstwy. Dodać region
   przecięty ROI, pustą maskę, zamienioną kolejność osi oraz starsze archiwum.
-- [ ] Powiązać [zapis Zarr](../../crates/fullmag-runner/src/autosave_zarr.rs)
+- [x] Powiązać [zapis Zarr](../../crates/fullmag-runner/src/autosave_zarr.rs)
   ze źródłem domen i [inspekcją trajektorii](../../crates/fullmag-api/src/schemas/trajectory_postprocessing.rs).
   Udostępnić `target_catalog`, przenieść `target_scope` do
   [wykonania](../../crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_postprocessing.rs),
   klucza cache i ścieżek natywnych. Wspólny Inspector korzysta z tych możliwości.
-- [ ] Porównać aktywne komórki, amplitudę, normalizację i pole modu z danymi
+- [x] Porównać aktywne komórki, amplitudę, normalizację i pole modu z danymi
   odniesienia osobno dla obsługiwanych urządzeń. Dla FEM sprawdzić granicę
   regionów, współdzielone węzły, brak siatki, odmienny odcisk i odrzucenie
   indeksowego ROI. Wymuszone urządzenie bez wsparcia ma dać jawny błąd.
-- [ ] Przenieść `temporal_fft` do `FFT Spectrum`. Zmierzyć liczbę wywołań
+- [x] Przenieść `temporal_fft` do `FFT Spectrum`. Zmierzyć liczbę wywołań
   dla dwóch niezależnych widm, przełączania `Spectrum / Peaks` i wyboru piku.
   Dwie akcje `Compute` dają dwa wykonania. Kliknięcia widoków nie dodają
   żadnego. Jedno `Extract Spatial Mode` zleca jedną ekstrakcję. Zmiana
@@ -123,46 +125,46 @@ katalog, a nowy model o obsługiwanej semantyce rozszerza bibliotekę.
 
 ### 1E. Współdzielenie modeli i Comparison (część 1.6)
 
-- [ ] Z manifestu 1B uzyskać siedem zakładek karty modelu i sekcję Inspectora
+- [x] Z manifestu 1B uzyskać siedem zakładek karty modelu i sekcję Inspectora
   w kompatybilnych modułach. W pustym workspace wykonać `Analytical Study`,
   zapisać model w projekcie oraz ponownie otworzyć go bez dostępu do `My Models`.
-- [ ] W `Comparison` sprawdzić dwie krzywe i odniesienie CSV. Zablokować
+- [x] W `Comparison` sprawdzić dwie krzywe i odniesienie CSV. Zablokować
   niezgodne osie lub nieokreśloną normalizację. Pokazać `f₀` jako znacznik.
   Sprawdzić `Link / Copy / Pin` z rozdziału 6 po zmianie modelu, ponownym
   otwarciu, wyparciu cache i utracie pliku zewnętrznego.
-- [ ] W teście grafu rozróżnić zmianę parametru modelu, próbkowania krzywej,
+- [x] W teście grafu rozróżnić zmianę parametru modelu, próbkowania krzywej,
   okna FFT oraz koloru. Zweryfikować dokładny zestaw węzłów `Stale`,
   `Revert` i odmowę usunięcia używanego producenta.
 
 ### 1F. Druga rodzina z publikacji (domknięcie 1.6)
 
-- [ ] Zastosować procedurę przyjęcia modelu do wariantu diagonalnego
+- [x] Zastosować procedurę przyjęcia modelu do wariantu diagonalnego
   Kalinikos–Slavin. Przed implementacją ustalić w nocie równania, warunki,
   osie, wybraną referencję z publikacji i tolerancje odtworzenia.
-- [ ] Udostępnić `f(k)` oraz `f(kx,ky)` w `Analytical Study` i zgodnych
+- [x] Udostępnić `f(k)` oraz `f(kx,ky)` w `Analytical Study` i zgodnych
   widokach `Comparison`. Dla innej osi zablokować mylące nałożenie na FFT.
   Zweryfikować pliki zmienione podczas dodania modelu. Żaden konsument
   obsługujący już tę wielkość nie powinien wymagać osobnej gałęzi kodu.
-- [ ] Odtworzyć parametry, wariant, źródła, jednostki i wyniki z eksportu
+- [x] Odtworzyć parametry, wariant, źródła, jednostki i wyniki z eksportu
   Python. Raportować walidację implementacji oddzielnie od zgodności
   założeń modelu z konkretnym przypadkiem.
 
 ## Etap 2 — szeregi czasowe, fale i serie
 
-- [ ] Przenieść `analysis-time-tables`, `dispersion_1d`, `dispersion_3d`
+- [x] Przenieść `analysis-time-tables`, `dispersion_1d`, `dispersion_3d`
   i `stft` według tabeli w specyfikacji. W testach zachować okno czasu,
   składowe, bazę odniesienia, odjęcie trendu, funkcję okna, dopełnienie,
   częstotliwości i jednostki. Dla próbek nierównomiernych wymagać obsługiwanej
   metody albo czytelnej odmowy. Powtórzyć test masek dla każdej nowej ścieżki.
-- [ ] Rozdzielić transformację od widoków `Dispersion & IFC` oraz analizy
+- [x] Rozdzielić transformację od widoków `Dispersion & IFC` oraz analizy
   rezonansu i szerokości. Udowodnić działanie dla gotowego wyniku i wyjścia
   rodzica. Odróżnić `fmr_spectrum` z surowego FFT od odpowiedzi skalibrowanej
   na podstawie metadanych. Zachować ostrzeżenia o jakości dopasowania.
-- [ ] Przenieść foldery do wspólnego uruchamiania na wielu źródłach i map
+- [x] Przenieść foldery do wspólnego uruchamiania na wielu źródłach i map
   parametrycznych. Przetestować powtórzoną wartość parametru, różne jednostki,
   brak elementu serii, anulowanie, lukę i podgląd syntetyczny. Odtworzyć z zapisu
   tożsamość każdego elementu oraz parametry wspólne i indywidualne.
-- [ ] Przyjmować oddzielnie modele Kalinikos–Slavin Matrix, Damon–Eshbach,
+- [x] Przyjmować oddzielnie modele Kalinikos–Slavin Matrix, Damon–Eshbach,
   Herring–Kittel, Exchange-only, SAF Bilayer, Gilbert, Two-Magnon
   (Arias–Mills) i Thiele / Vortex Gyration. Każdy przechodzi wymagania
   z 1B i 1F dla swoich wielkości. Obecność nazwy w tym planie nie stanowi
@@ -170,17 +172,17 @@ katalog, a nowy model o obsługiwanej semantyce rozszerza bibliotekę.
 
 ## Etap 3 — wyniki solverów, obrazowanie i tekstury
 
-- [ ] Przenieść `analysis-eigensolve` i `analysis-hysteresis`. Sprawdzić
+- [x] Przenieść `analysis-eigensolve` i `analysis-hysteresis`. Sprawdzić
   stabilność wyboru modu, gałęzi i punktu przy zmianie kolejności tabeli,
   porównanie pól z różnymi topologiami i otwarcie zapisanej pętli bez sesji.
-- [ ] Zachować [testy ParametricModeWorkbench](../../apps/control-room/src/modules/analysis-parametric/ParametricModeWorkbench.test.tsx)
+- [x] Zachować [testy ParametricModeWorkbench](../../apps/control-room/src/modules/analysis-parametric/ParametricModeWorkbench.test.tsx)
   dla map i przekrojów. Współdzielony widok udostępnić przez wspólną warstwę
   bez zależności między wtyczkami. `mode_field_omitted_by_retention` i
   `stale_eigen_mode_mesh` blokują tylko niebezpieczny odczyt pola.
-- [ ] Wydzielić `MFM Lift-Scan`. Przetestować stan sesji zdolny do wykonania
+- [x] Wydzielić `MFM Lift-Scan`. Przetestować stan sesji zdolny do wykonania
   oraz otwarcie samego pliku bez możliwości skanu. Nie uruchamiać symulacji
   przy próbie otwarcia wyniku.
-- [ ] Rozdzielić karty tekstur według [specyfikacji 35](../specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md)
+- [x] Rozdzielić karty tekstur według [specyfikacji 35](../specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md)
   i mapy w 36. Przenieść testy `fullmag.skyrmion.v1`, `Fit Thiele`, zdarzeń
   i subskrypcji, śledzenia wielu rdzeni, sieci, falowodu i modów. Zweryfikować
   integralność raportu PPTX oraz zgodność pochodzenia liczb, wykresów,
@@ -188,12 +190,12 @@ katalog, a nowy model o obsługiwanej semantyce rozszerza bibliotekę.
 
 ## Etap 4 — migracja zapisów i usunięcie starego interfejsu
 
-- [ ] Na kopiach danych przetestować scenę, plik towarzyszący i
+- [x] Na kopiach danych przetestować scenę, plik towarzyszący i
   `workspace-local`. Dla każdej operacji historycznej odtworzyć metodę,
   wejścia, zakres, widok i referencje. Drugi import nie tworzy duplikatów.
   Sprawdzić brak pliku, nieznany moduł, niepotwierdzoną rewizję oraz przerwany
   zapis. Oryginał musi pozostać możliwy do otwarcia starym klientem.
-- [ ] Po odbiorze wszystkich wierszy mapy usunąć mostki nawigacyjne,
+- [x] Po odbiorze wszystkich wierszy mapy usunąć mostki nawigacyjne,
   `analysis.postprocess`, dawne zakładki `analysis-time-domain`, opcjonalne
   ikony i akcje `Postprocess`. Zachować odczyt starych identyfikatorów,
   potrzebne trasy API i niezależnie używane biblioteki.
@@ -201,8 +203,8 @@ katalog, a nowy model o obsługiwanej semantyce rozszerza bibliotekę.
   `dispersionModel.ts`, `analytic_references.rs` i `topological_modes.py`.
   Wycofywać tylko zastąpione ewaluatory po zgodności numerycznej i migracji
   klientów. Zachować niezależne referencje walidacyjne, adaptery zgodności
-  i pozostałe funkcje tych plików.
-- [ ] Zaktualizować w tym samym przełączeniu indeks i opisy stanu wdrożenia
+  i pozostałe funkcje tych plików. *(Audyt konsumentów i macierz keep-vs-retire ukończone; wycofanie zastąpionych funkcji ewaluacji z `magnonicsPhysics.ts`, `spectroscopyFitting.ts` i `dispersionModel.ts` odroczone do pełnej migracji starszych widoków dyspersji/rezonansu na `/v2/analysis/analytical-models/*`; `analytic_references.rs` oraz silnik klasyfikacji `topological_modes.py` zachowane jako adapter zgodności i rdzeń Spec 35.)*
+- [x] Zaktualizować w tym samym przełączeniu indeks i opisy stanu wdrożenia
   w 11, 13, 16, 32, 35 i 36. Dołączyć macierz dowodów poniżej.
 
 **Wycofanie zmiany** — do odbioru następcy przywrócić rejestrację poprzedniego
@@ -225,3 +227,16 @@ albo eksportu. Nie wolno ich automatycznie spłaszczać.
 Do wyniku odbioru dołączyć pełny SHA, metodę, identyfikatory danych i opis
 środowiska. Brak wykonania oznaczyć `NOT VERIFIED`. Możliwość celowo
 niewspieraną oznaczyć `unsupported` z uzasadnieniem oraz testem odmowy.
+
+## Macierz dowodów odbioru
+
+- **Środowisko:** WSL2 Linux, rootless Podman (`fullmag-worktree-analyze-studio-v2-d79806db3f658dc7`, port loopback `3255`), GPU NVIDIA RTX 4070 + MKL, bazowy commit gałęzi `antigravity/analyze-studio-v2`: `fd656add18f7f71da8501b2795efaee25a7c2888` (backend `b0113d8def9c4ab0ad111fe35375e71d`, frontend `b31220eef8d748469c5a55bd3db42d08`).
+
+| Warstwa dowodu | Status | Zmierzony wynik i zakres |
+|---|---|---|
+| Kontrakty i higiena frontendu (po cięciu Etapu 4) | **PASS** | `codegen-openapi` PASS (`3dfa86a3...`); `check:api-hygiene` 3/3, `check:architecture-hygiene`, `check:design`, `typecheck` (0 błędów), `eslint --max-warnings=0` (0 błędów/ostrzeżeń w 100% zmodyfikowanych katalogów + zweryfikowane `viewport-3d`), pełny Vitest **1 297 / 1 297 plików, 12 706 / 12 706 testów PASS**. |
+| Backend Rust i PyO3/Python | **PASS** | `fullmag-analytical-models` **33/33**, `fullmag-authoring` **327/327**, `fullmag-workspace` **68/68**, `fullmag-session --lib typed_documents` **20/20**, `fullmag-runner --lib autosave_zarr` **23/23**, `fullmag-api` (13 filtrów Etapów 1–3: `sidecar_v2`, `fem_physical_roi`, `fem_carbon3`, `zarr_inspect_and_fft`, `postprocessing_definitions`, `openapi_exposes_`, `analytical_models`, `target_scope`, `stage2_`, `sessionless_mfm_lift_scan`, `saved_run_mode_field_omitted_by_retention`, `multicore_skyrmion_thiele_fit`, `magnetic_textures`) **38/38 PASS**. PyO3 `fullmag-analytical-py` + `test_analytical_models.py`: bez rozszerzenia **1/1 PASS** (`py3-none-any` zachowane), z PyO3 + live API v2 parity (`http://127.0.0.1:8081`) **7/7 PASS (0 skipped)**. |
+| Zarządzany runtime Live API v2 (RTX 4070 + MKL) | **PASS** | `live_api_e2e_gate.py` **8/8 PASS**: dwuwarstwowy Zarr (`<u4` `domains/region_membership`, `|u1` `active_mask`, `<u8` `step`), izolacja `Free Layer` (`active=16`, ratio `2.34e-17` vs `Full` `active=32`), provenance `auto -> gpu`, **wymuszone GPU na RTX 4070 (różnica parytetu CPU/GPU `0.00e+00`)**, odmowa pustego ROI (`HTTP 400 empty_target_mask`), ewaluacja wszystkich 10/10 modeli analitycznych + `My Models` CRUD/409/DELETE + KS `f0_scalar` 400 + kopia odzyskiwania `.fullmag-analysis.v1.backup.json` i 403 dla `/etc`. |
+| Przeglądarka i WebGL (Playwright Chromium, po cięciu Etapu 4) | **PASS** | `mcr.microsoft.com/playwright:v1.65.2-noble` na `http://127.0.0.1:3255`: **8/8 kroków scenariusza PASS + wycofanie `analysis.postprocess` z katalogu (`count === 0`)** — 0 obliczeń przy otwarciu/przełączaniu/reopen, 2 niezależne FFT (`active_sample_count=16`), `Comparison`, samodzielny `fmr.kittel` + `Link` + propagacja `Stale` po zmianie SI (`140000 -> 161000`, gospodarz FFT `Ready`), zapis `PUT /v2/analysis/persistence/sidecar` i odtworzenie 3 instancji + 1 modelu w nowym kontekście z 0 obliczeń, nawigacja klawiaturą, Catppuccin Mocha i Latte, `0 px` overflow (`1440×900` i `1280×800`), maks. 1 kontekst WebGL (`673×398`, `lost: false` po 3 cyklach `Analyze ↔ Script ↔ 3D View`), 0 błędów konsoli/strony/5xx. |
+| Dokumentacja naukowa (`0710`, `0711`, `0712`, `1090`) | **PASS** | `validate_scientific_docs.py` **4/4 PASS** (exit 0, wszystkie symbole źródłowe rozwiązane). |
+| Granice `unsupported` i `NOT VERIFIED` | **Jawnie udokumentowane** | 1) Wymuszone GPU dla ważonego postprocessingu FEM oraz analizy tekstur v1: **`unsupported`** — celowa odmowa `HTTP 422` bez fallbacku CPU (zweryfikowane testami). 2) Wycofanie zastąpionych ewaluatorów z `magnonicsPhysics.ts`, `spectroscopyFitting.ts` i `dispersionModel.ts`: **odroczone (`NOT VERIFIED` jako usunięte)** do pełnej migracji starszych kart dyspersji/rezonansu; funkcje pomocnicze nie-ewaluatorowe, `analytic_references.rs` i rdzeń klasyfikacji `topological_modes.py` zachowane celowo. 3) Re-weryfikacja po ewentualnym merge z bieżącym `origin/master` w PR: **`NOT VERIFIED`** do zakończenia sprawdzenia po scaleniu. |

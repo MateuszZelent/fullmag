@@ -1,7 +1,7 @@
 # Frontend v2 - Inspector and Property Editing
 
-**Status:** Proposed architecture, presentation revised 2026-11-20
-**Date:** 2026-05-11
+**Status:** Implemented (`InspectorTemplate` unified across Model, Study, Results, and Modular Analyze Studio; updated 2026-12-30)
+**Date:** 2026-12-30
 
 ## 1. Purpose
 
@@ -58,7 +58,8 @@ Examples:
 - `shared-domain-mesh-report-panel`;
 - `study-stage-panel`;
 - `run-provenance-panel`;
-- `field-resource-panel`.
+- `field-resource-panel`;
+- `analyze-studio-inspector` (`modules/inspector/inspectors/results/analyze-studio/AnalyzeStudioInspector.tsx`: unified `InspectorTemplate` owner for `Analyze Tree` selections — `source`, `analysis-instance`, `analytical-model`, `analysis-reference`, `folder` — embedding shared `AnalysisTargetScopeSection` and `AnalyticalModelsReferenceSection` from `@/shared/analysis`).
 
 The Airbox subtree has one panel owner per semantic selection:
 
