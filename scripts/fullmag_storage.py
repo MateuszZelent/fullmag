@@ -1630,6 +1630,43 @@ def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True, inclu
     }
 
 
+def _registry_generation(previous, path, layout, task_id, owner, state):
+    """Preserve completed ownership and proof independently from the next generation."""
+    if not isinstance(previous, dict) or any(
+        name in previous and previous[name] != layout[name] for name in ("worktree_id", "repo_root")
+    ):
+        raise StorageError("Worktree registry identity differs")
+    if not previous:
+        return {"generation": uuid.uuid4().hex}
+    generation = previous.get("generation")
+    if generation is None:
+        # Legacy readers need not know this ID. A retry of the same migration
+        # reconstructs the same archive name, even after a crash.
+        generation = hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest()[:32]
+    if not isinstance(generation, str) or not re.fullmatch("[a-f0-9]{32}", generation):
+        raise StorageError("Invalid worktree registry generation")
+    same = previous.get("task_id") == task_id and previous.get("owner") == owner
+    if state == "active" and previous.get("state") == "completed":
+        proof = previous.get("docker_cache_retirement")
+        if not isinstance(proof, dict) or proof.get("state") != "succeeded":
+            raise StorageError("Reusing a completed checkout requires a verified retirement record")
+        relative = Path("generations") / layout["worktree_id"] / (generation + ".json")
+        target = validate_path(path.parent / relative, layout["storage_root"], "registry history")
+        if any(is_link(item) for item in (target, target.parent, target.parent.parent)):
+            raise StorageError("Registry history cannot use links")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        archived = {**previous, "generation": generation}
+        if target.exists():
+            if json.loads(target.read_text(encoding="utf-8")) != archived:
+                raise StorageError("Archived worktree generation differs")
+        else:
+            atomic_json(target, archived)
+        return {"generation": uuid.uuid4().hex, "previous_generation": relative.as_posix()}
+    if not same:
+        raise StorageError("Worktree requires the exact registered task and owner until retirement")
+    return {**previous, "generation": generation}
+
+
 def register(layout, task_id, owner, purpose, state="active", *, retirement_resume=None,
              retirement_helper_image=None, cleanup_ephemera=False):
     if not task_id.strip() or not owner.strip() or not purpose.strip():
@@ -1643,11 +1680,9 @@ def register(layout, task_id, owner, purpose, state="active", *, retirement_resu
         raise StorageError("--cleanup-ephemera is only valid for completed state")
     initialize(layout)
     path = validate_path(Path(layout["storage_root"]) / "index" / f"{layout['worktree_id']}.json", layout["storage_root"], "worktree registry")
-    ephemera = None
     with build_lock(layout):
         previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        if previous and previous.get("task_id") != task_id and (previous.get("state") == "active" or state != "active"):
-            raise StorageError(f"Worktree is owned by active task {previous['task_id']}: {layout['repo_root']}")
+        previous = _registry_generation(previous, path, layout, task_id, owner, state)
         cleanup = None
         if state == "completed":
             if previous.get("task_id") != task_id or previous.get("owner") != owner:
@@ -1660,20 +1695,26 @@ def register(layout, task_id, owner, purpose, state="active", *, retirement_resu
                 cleanup = finish_docker_worktree(layout, task_id, owner, **options)
             except RuntimeError as error:
                 raise StorageError("Docker cache retirement blocked completion: " + str(error)) from error
-        record = {"schema": SCHEMA, "worktree_id": layout["worktree_id"], "repo_root": layout["repo_root"],
+        record = {**previous, "schema": SCHEMA, "worktree_id": layout["worktree_id"], "repo_root": layout["repo_root"],
                   "task_id": task_id, "owner": owner, "purpose": purpose, "state": state,
                   "branch": git(layout["repo_root"], "branch", "--show-current"),
                   "head": git(layout["repo_root"], "rev-parse", "HEAD"), "updated_at": now(),
                   "base_commit": previous.get("base_commit", git(layout["repo_root"], "rev-parse", "HEAD")),
                   "created_at": previous.get("created_at", now())}
         if cleanup is not None:
+            if not isinstance(cleanup, dict) or cleanup.get("state") != "succeeded":
+                raise StorageError("Docker retirement returned no successful terminal")
             record["docker_cache_retirement"] = cleanup
+        if cleanup_ephemera and state == "completed":
+            # Never expose "completed" while the host cleanup can still fail.
+            atomic_json(path, {**record, "state": "blocked", "ephemera_cleanup": {"state": "pending"}})
+            try:
+                record["ephemera_cleanup"] = cleanup_worktree_ephemera(layout)
+            except (OSError, StorageError, ValueError, subprocess.SubprocessError) as error:
+                atomic_json(path, {**record, "state": "blocked",
+                                   "ephemera_cleanup": {"state": "blocked", "reason": str(error)}})
+                raise
         atomic_json(path, record)
-    if cleanup_ephemera and state == "completed":
-        ephemera = cleanup_worktree_ephemera(layout)
-        with build_lock(layout):
-            record["ephemera_cleanup"] = ephemera
-            atomic_json(path, record)
     return record
 
 

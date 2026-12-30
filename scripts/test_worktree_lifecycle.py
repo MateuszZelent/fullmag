@@ -146,6 +146,48 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertFalse(result["ephemera_cleanup"]["dry_run"])
         self.assertFalse(Path(layout["build_root"]).exists())
 
+    def test_registry_preserves_generation_receipt_and_blocks_takeover(self):
+        wt = self._add_worktree("history")
+        layout = storage.resolve_layout(wt)
+        initial = storage.register(layout, "one", "codex", "start")
+        for change in ("review", "blocked", "wip"):
+            storage.register(layout, "one", "codex", "wait", change)
+            for task, owner in (("two", "codex"), ("one", "foreign")):
+                with self.assertRaises(storage.StorageError):
+                    storage.register(layout, task, owner, "new")
+        with patch("docker_worktree_finish.finish", return_value={"state": "succeeded", "mode": "no-docker-state"}):
+            first = storage.register(layout, "one", "codex", "complete", "completed")
+        preserved = storage.register(layout, "one", "codex", "pending git", "blocked")
+        self.assertEqual(preserved["generation"], initial["generation"])
+        self.assertEqual(preserved["docker_cache_retirement"], first["docker_cache_retirement"])
+        with self.assertRaises(storage.StorageError):
+            storage.register(layout, "two", "codex", "not closed")
+        with patch("docker_worktree_finish.finish", return_value=first["docker_cache_retirement"]):
+            storage.register(layout, "one", "codex", "complete", "completed")
+        _git(wt, "commit", "--allow-empty", "-m", "fresh")
+        second = storage.register(layout, "two", "codex", "start")
+        self.assertNotEqual(second["generation"], first["generation"])
+        self.assertNotEqual(second["created_at"], first["created_at"])
+        self.assertNotEqual(second["base_commit"], first["base_commit"])
+        self.assertNotIn("docker_cache_retirement", second)
+        old = Path(layout["storage_root"]) / "index" / second["previous_generation"]
+        self.assertEqual(json.loads(old.read_text())["docker_cache_retirement"], first["docker_cache_retirement"])
+
+    def test_cleanup_error_does_not_complete_or_unlock_a_generation(self):
+        wt = self._add_worktree("partially-retired")
+        layout = storage.resolve_layout(wt)
+        storage.register(layout, "task", "codex", "start")
+        proof = {"state": "succeeded", "mode": "no-docker-state"}
+        with patch("docker_worktree_finish.finish", return_value=proof), \
+                patch.object(storage, "cleanup_worktree_ephemera", side_effect=storage.StorageError("locked")):
+            with self.assertRaisesRegex(storage.StorageError, "locked"):
+                storage.register(layout, "task", "codex", "finish", "completed", cleanup_ephemera=True)
+        record = json.loads((Path(layout["storage_root"]) / "index" / (layout["worktree_id"] + ".json")).read_text())
+        self.assertEqual(record["state"], "blocked")
+        self.assertEqual(record["docker_cache_retirement"], proof)
+        self.assertTrue(wt.exists())
+        self.assertIn("codex/partially-retired", self._branches())
+
     def test_close_checks_task_ownership_before_touching_services(self):
         wt = self._add_worktree("protected")
         layout = storage.resolve_layout(wt)
