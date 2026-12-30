@@ -2168,6 +2168,15 @@ def _build_environment(
         }
     )
     if cargo_profile == BACKEND_CARGO_PROFILE:
+        # The native link and contract run happen before entrypoint preflight.
+        # libCEED needs the image-owned driver ABI even on a CPU-only host.
+        if environment.get("FULLMAG_DOCKER_DEVICE_ACCESS") == "cpu":
+            import entrypoint
+
+            try:
+                entrypoint._configure_device_access(environment)
+            except RuntimeError as error:
+                _fail(str(error))
         architectures = _dev_cuda_architectures()
         if architectures is None:
             _fail(f"DEV compilation requires {DEV_CUDA_ARCHITECTURES_ENV} from the managed launcher")

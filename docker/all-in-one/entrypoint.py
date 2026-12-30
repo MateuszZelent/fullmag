@@ -270,7 +270,7 @@ def _api_environment_with_operator_capability(api_environment, control_root=BUIL
     return environment
 
 
-def _configure_device_access():
+def _configure_device_access(environment=None):
     """Validate the minted device mode and prepare the CPU CUDA ABI path.
 
     The full image contains the real user-mode CUDA driver compatibility
@@ -281,7 +281,8 @@ def _configure_device_access():
     image's existing loader environment and is checked by ``preflight`` below.
     """
 
-    access = os.environ.get("FULLMAG_DOCKER_DEVICE_ACCESS", DEVICE_ACCESS_GPU)
+    env = os.environ if environment is None else environment
+    access = env.get("FULLMAG_DOCKER_DEVICE_ACCESS", DEVICE_ACCESS_GPU)
     if access not in {DEVICE_ACCESS_CPU, DEVICE_ACCESS_GPU}:
         raise RuntimeError("FULLMAG_DOCKER_DEVICE_ACCESS must be cpu or gpu")
     if access == DEVICE_ACCESS_CPU:
@@ -291,9 +292,9 @@ def _configure_device_access():
             raise RuntimeError(
                 "CPU device access requires the image-owned CUDA compatibility library"
             )
-        current = [item for item in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+        current = [item for item in env.get("LD_LIBRARY_PATH", "").split(os.pathsep)
                    if item]
-        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
             dict.fromkeys([*current, str(CUDA_COMPATIBILITY_ROOT)])
         )
     return access
