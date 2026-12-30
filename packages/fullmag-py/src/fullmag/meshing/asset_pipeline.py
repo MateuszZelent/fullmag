@@ -5676,8 +5676,6 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 report, operation_statuses=[*report.operation_statuses, *stl_measurements],
             )
         if swept_inherited_defaults_adapted:
-            from ._mesh_targets import MeshOperationStatus
-
             report = _dc_replace(
                 report,
                 operation_statuses=[
