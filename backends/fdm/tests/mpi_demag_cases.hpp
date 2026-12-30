@@ -20,7 +20,9 @@ public:
                     static_cast<std::ptrdiff_t>(x)-static_cast<std::ptrdiff_t>(nx-1),
                     static_cast<std::ptrdiff_t>(y)-static_cast<std::ptrdiff_t>(ny-1),
                     static_cast<std::ptrdiff_t>(z)-static_cast<std::ptrdiff_t>(nz-1)};
-                tensor_[x+sx_*(y+sy_*z)] = demag_oracle::newell_tensor(p_.spacing,d);
+                tensor_[x+sx_*(y+sy_*z)] = nz == 1
+                    ? demag_oracle::film_tensor(p_.spacing,d)
+                    : demag_oracle::newell_tensor(p_.spacing,d);
             }
     }
     Field field(const Field& magnetization) const {
@@ -120,19 +122,55 @@ bool far_field_contract() {
             lag[0],lag[1],lag[2],relative,error,reference_norm);
         ok = ok && relative < 0.005;
     }
-    // A one-layer film retains the exact integral even past the 40h cutoff.
-    const std::array<std::ptrdiff_t,3> film_lag{80,0,0};
-    const auto film = fullmag::fdm::distributed::detail::newell_tensor(spacing, film_lag, false);
-    const auto film_exact = demag_oracle::newell_tensor(spacing, film_lag);
-    const auto film_dipole = fullmag::fdm::distributed::detail::newell_tensor(spacing, film_lag, true);
-    double film_delta = 0.0, dipole_delta = 0.0;
-    for (int i=0; i<3; ++i) for (int j=0; j<3; ++j) {
-        const double a = film[i][j]-film_exact[i][j], b = film_dipole[i][j]-film_exact[i][j];
-        film_delta += a*a; dipole_delta += b*b;
+    // Independent 80-decimal Newell corner sums, rounded to binary64.
+    // Order is xx, yy, zz, xy, xz, yz. The sign is N, so H = -N M.
+    struct FilmCase {
+        Vec3 spacing;
+        std::array<std::ptrdiff_t,3> lag;
+        std::array<double,6> expected;
+        double tolerance;
+    };
+    const FilmCase film_cases[] = {
+        {{1,1,.01},{1,0,0},{-0.008136759451019793,0.0010601115812442495,0.0070766478697755436,0,0,0},2e-8},
+        {{1,1,.01},{2,0,0},{-0.00022606718458550126,0.00010413798870337411,0.00012192919588212715,0,0,0},2e-8},
+        {{1,1,.01},{3,0,0},{-6.2324197088363924e-5,3.019792143332077e-5,3.2126275655043154e-5,0,0,0},2e-10},
+        {{1,1,.01},{4,0,0},{-2.5657941234729362e-5,1.2615802670209339e-5,1.3042138564520023e-5,0,0,0},2e-11},
+        {{1,1,.01},{15,0,0},{-4.7261919862664408e-7,2.3604589095964962e-7,2.3657330766699446e-7,0,0,0},2e-11},
+        {{1,1,.01},{16,0,0},{-3.8932144981565681e-7,1.9446990219555017e-7,1.9485154762010664e-7,0,0,0},2e-11},
+        {{1,1,.01},{12,-12,0},{-8.1621607336471045e-8,-8.1621607336471045e-8,1.6324321467294209e-7,2.4458156307328694e-7,0,0},2e-11},
+        {{2,3,4},{24,16,0},{-3.0547290156756471e-6,-3.0414982482856114e-6,6.0962272639612585e-6,-9.1506275398173492e-6,0,0},2e-11},
+        {{2,3,4},{80,0,0},{-9.3223894818089704e-7,4.6615132963518711e-7,4.6608761854570994e-7,0,0,0},2e-11},
+        {{1,1,1},{1000,0,0},{-1.5915494309182571e-10,7.9577471545912853e-11,7.9577471545912853e-11,0,0,0},2e-11},
+        {{2,3,4},{1000,1000,0},{3.1343090922926256e-12,-4.3880418910545976e-11,4.0746109818253351e-11,-5.6417711215200335e-11,0,0},2e-11}
+    };
+    for (const auto& test : film_cases) {
+        const auto tensor = fullmag::fdm::distributed::detail::newell_tensor(test.spacing,test.lag,false);
+        const double values[] = {tensor[0][0],tensor[1][1],tensor[2][2],
+                                 tensor[0][1],tensor[0][2],tensor[1][2]};
+        double error=0.0, norm=0.0;
+        for (int i=0; i<6; ++i) {
+            const double weight=i<3 ? 1.0 : 2.0;
+            error += weight*(values[i]-test.expected[i])*(values[i]-test.expected[i]);
+            norm += weight*test.expected[i]*test.expected[i];
+        }
+        const double relative=std::sqrt(error/norm);
+        if (!(relative <= test.tolerance)) std::fprintf(stderr,
+            "Newell film lag=(%td,%td,%td) relative_F=%.17g\n",
+            test.lag[0],test.lag[1],test.lag[2],relative);
+        ok = relative <= test.tolerance && ok;
+        for (int axis=0; axis<3; ++axis) {
+            auto reflected=test.lag;
+            reflected[axis]=-reflected[axis];
+            const auto mirror=fullmag::fdm::distributed::detail::newell_tensor(test.spacing,reflected,false);
+            for (int i=0; i<3; ++i) for (int j=0; j<3; ++j) {
+                ok = tensor[i][j] == tensor[j][i] && ok;
+                const double expected = (i==axis) != (j==axis) ? -tensor[i][j] : tensor[i][j];
+                ok = mirror[i][j] == expected && ok;
+                if (i!=j && (test.lag[i]==0 || test.lag[j]==0))
+                    ok = tensor[i][j] == 0.0 && ok;
+            }
+        }
     }
-    if (!(film_delta < 1e-28 && dipole_delta > 1e-24))
-        std::fprintf(stderr, "Newell film exact error2=%.17g dipole error2=%.17g\n", film_delta,dipole_delta);
-    ok = ok && film_delta < 1e-28 && dipole_delta > 1e-24;
     const auto distant = fullmag::fdm::distributed::detail::newell_tensor(spacing, {1000000,0,0});
     const double expected = -2.0*3.0/(4.0*demag_oracle::pi*1e18);
     const double trace = distant[0][0]+distant[1][1]+distant[2][2];

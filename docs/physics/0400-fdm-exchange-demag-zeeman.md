@@ -450,8 +450,9 @@ field is $\mathbf{H}_{\mathrm{demag},i}=-\sum_j\mathsf{N}_{ij}\mathbf{M}_j$,
 where $\mathsf{N}_{ij}$ is the dimensionless cell-averaged demagnetizing
 tensor. The energy is $-\mu_0 V\sum_i\mathbf{M}_i\cdot
 \mathbf{H}_{\mathrm{demag},i}/2$ in J. Inactive sources are zero. The test
-uses the Newell 27-point stencil and compensated summation on uniform
-rectangular cells. Its work grows quadratically with cell count, so it is
+uses the Newell 27-point stencil for nearby cells and a split Gauss–Legendre
+volume integral for separated cells in a film. The latter avoids cancellation
+in the stencil at large lags. Its work grows quadratically with cell count, so it is
 limited to small validation fixtures. It is not a production solver or an FFT
 implementation. The distributed FFT, its normalization, and its memory
 scaling remain unqualified.
@@ -1009,16 +1010,45 @@ zerowe. Bajty w metryce operatora obejmują jawne przekazanie komórek między
 właścicielami i pasami. Wewnętrzne transpozycje FFTW wymagają osobnego pomiaru.
 Dla dużych odległości dokładna suma 27 składników traci cyfry znaczące.
 Dla 3D przy odległości co najmniej 40 największych wymiarów komórki operator
-używa wiodącego członu dipolowego, zgodnie z progiem referencji 3D. Film
-jednowarstwowy zachowuje dokładną całkę Newella dla wszystkich przesunięć.
-Przy dużych przesunięciach filmu odejmowanie składników może ograniczać
-dokładność nawet przy sumowaniu kompensowanym.
+używa wiodącego członu dipolowego, zgodnie z progiem referencji 3D.
+Dla filmu jednowarstwowego zachowuje całkę objętościową Newella. Przy
+oddalonych komórkach oblicza ją kwadraturą, ponieważ odejmowanie narożników
+traci cyfry znaczące, szczególnie dla cienkich komórek. Różnica dwóch
+niezależnych współrzędnych jednostajnych ma gęstość $1-|t_d|$ na $[-1,1]$.
+Po uśrednieniu po obu komórkach daje to poniższą całkę jądra dipolowego.
+Dla odległości mniejszej niż dwie największe szerokości stosowany jest
+27-punktowy wzór Newella. Od dwóch szerokości używa się 12 węzłów Gaussa
+na oś, od czterech ośmiu, a od 16 pięciu. Kwadratury obejmują momenty
+wielomianowe do stopnia odpowiednio 23, 15 i 9. Momenty parzyste gęstości
+wynoszą $2/((k+1)(k+2))$ dla parzystego $k$, a nieparzyste znikają.
+Węzły i wagi wyznacza się dla tej gęstości. Przy większych odległościach
+jądro jest gładkie, a pominięte momenty maleją wraz z potęgami stosunku
+rozmiaru komórki do odległości. Nie jest to przybliżenie punktowym dipolem.
 
 ```{math}
 :label: fdm-mpi-dipole
 \mathsf N(\mathbf r) \simeq \frac{\Delta V}{4\pi |\mathbf r|^3}
 \left[\mathsf I - 3\frac{\mathbf r\otimes\mathbf r}{|\mathbf r|^2}\right].
 ```
+
+```{math}
+:label: fdm-mpi-film-average
+\mathsf N(\mathbf r)=\frac{\Delta V}{4\pi}\int_{[-1,1]^3}
+\prod_{d=1}^3(1-|t_d|)
+\left[\frac{\mathsf I}{|\mathbf q|^3}
+-3\frac{\mathbf q\otimes\mathbf q}{|\mathbf q|^5}\right]\,d^3t,
+\qquad q_d=r_d+h_dt_d .
+```
+
+Tutaj $h_d$ jest szerokością komórki w osi $d$, $t_d$ bezwymiarową
+różnicą współrzędnych wewnątrz komórek, a $q_d$ składową odległości
+między punktami obu komórek. Wzór całkowy obowiązuje dla rozłącznych
+komórek. Odbicia osi zmieniają znak odpowiednich składowych mieszanych;
+składowe mieszane na osiach są zerowe. Testy obejmują wartości referencyjne
+z 80-cyfrowego wzoru Newella po obu stronach progów i niezależną
+kwadraturę Gaussa–Legendre'a w splocie bezpośrednim. Błąd kwadratury
+zależy od kierunku i proporcji komórki. Dla dowolnie cienkich komórek
+bliskiego pola dokładność odejmowania narożników wymaga osobnej kontroli.
 
 Wektor $\mathbf r$ oznacza przesunięcie środków komórek, a $\mathsf I$
 macierz jednostkową. Wiodący względny błąd geometryczny maleje jak kwadrat
@@ -1034,6 +1064,10 @@ dalszej kontroli błędu.
 | $\mathbf r$ | przesunięcie środków komórek | $\mathrm{m}$ |
 | $\mathsf I$ | macierz jednostkowa | $1$ |
 | $\mathsf N$ | tensor odmagnesowania w przestrzeni | $1$ |
+| $h_d$ | szerokość komórki w osi $d$ | $\mathrm{m}$ |
+| $t_d$ | różnica znormalizowanych współrzędnych w osi $d$ | $1$ |
+| $q_d$ | składowa odległości między punktami obu komórek | $\mathrm{m}$ |
+| $d^3t$ | element bezwymiarowej objętości całkowania | $1$ |
 
 Testy porównują pole po indeksie globalnym i energię z bezpośrednim splotem,
 uwzględniają źródła zdalne, wszystkie kierunki, otwory, anizotropowe komórki
@@ -1387,6 +1421,8 @@ For this topic, `Exchange + Demag + Zeeman` are now executable in the public FDM
 | fdm_mpi_exchange | `backends/fdm/cpu/distributed/exchange.cpp` | `ExchangeOperator::apply` | Computes owned face fields and single-counted local exchange energy. | FDM CPU MPI candidate | Single host, 1–4 ranks |
 | fdm_mpi_llg | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::rk4` | Collective projected RK4 with stage-specific exchange and final observables. | FDM CPU MPI candidate | Focused 2/3-rank serial comparison pending |
 | fdm_mpi_rk45 | `backends/fdm/cpu/distributed/llg.cpp` | `LlgStepper::rk45` | Projected embedded attempt with maximum vector error and atomic commit. | FDM CPU MPI candidate | Focused rejection tests pending |
+| fdm_mpi_film_average | `backends/fdm/cpu/distributed/newell.cpp` | `film_average` | Całkuje jądro filmu kwadraturą dla różnic współrzędnych komórek. | FDM CPU MPI | Kwalifikacja wymagana |
+| fdm_mpi_film_oracle | `backends/fdm/tests/mpi_demag_oracle.hpp` | `film_tensor` | Integruje jądro filmu niezależną kwadraturą Gaussa–Legendre’a. | FDM CPU MPI test | Kontrola liczbowa |
 | fdm_mpi_demag_oracle | `backends/fdm/tests/mpi_demag_oracle.hpp` | `newell_tensor` | Test-only compensated Newell cell-pair tensor. | FDM CPU MPI test | Numerical qualification pending |
 | fdm_mpi_demag_ring | `backends/fdm/tests/mpi_demag_oracle.hpp` | `ring_field` | Streams source blocks for small-grid test convolution. | FDM CPU MPI test | Numerical qualification pending |
 | fdm_mpi_test | `backends/fdm/tests/mpi_exchange.cpp` | `main` | Compares local fields and global energy with a serial face reference. | FDM CPU MPI candidate | Single host, 1–4 ranks |

@@ -33,6 +33,7 @@
     }
   ],
   "equations": [
+    {"id": "fdm-mpi-film-average", "symbols": ["mpi_fdm_sym_2", "mpi_fdm_r", "mpi_fdm_I", "mpi_fdm_N", "mpi_fdm_h", "mpi_fdm_t", "mpi_fdm_q", "mpi_fdm_dt"], "sources": ["fdm_mpi_newell", "fdm_mpi_film_average", "fdm_mpi_film_oracle"]},
     {"id": "fdm-mpi-dipole", "symbols": ["mpi_fdm_sym_2", "mpi_fdm_r", "mpi_fdm_I", "mpi_fdm_N"], "sources": ["fdm_mpi_newell"]},
     {"id": "fdm-mpi-demag-transform", "symbols": ["mpi_fdm_sym_0", "mpi_fdm_sym_1", "Hdemag"], "sources": ["fdm_mpi_fft", "fdm_mpi_newell", "fdm_mpi_fft_layout"]},
     {"id": "fdm-mpi-demag-energy", "symbols": ["mpi_fdm_sym_2", "Hdemag"], "sources": ["fdm_mpi_fft"]},
@@ -116,6 +117,10 @@
     }
   ],
   "symbols": [
+    {"id": "mpi_fdm_h", "latex": "h_d", "meaning": "szerokość komórki w osi $d$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "mpi_fdm_t", "latex": "t_d", "meaning": "różnica znormalizowanych współrzędnych w osi $d$", "si_unit": "$1$"},
+    {"id": "mpi_fdm_q", "latex": "q_d", "meaning": "składowa odległości między punktami obu komórek", "si_unit": "$\\mathrm{m}$"},
+    {"id": "mpi_fdm_dt", "latex": "d^3t", "meaning": "element bezwymiarowej objętości całkowania", "si_unit": "$1$"},
     {"id": "mpi_fdm_r", "latex": "\\mathbf r", "meaning": "przesunięcie środków komórek", "si_unit": "$\\mathrm{m}$"},
     {"id": "mpi_fdm_I", "latex": "\\mathsf I", "meaning": "macierz jednostkowa", "si_unit": "$1$"},
     {"id": "mpi_fdm_N", "latex": "\\mathsf N", "meaning": "tensor odmagnesowania w przestrzeni", "si_unit": "$1$"},
@@ -283,6 +288,8 @@
     {"id": "fdm_mpi_fft_layout", "path": "backends/fdm/cpu/distributed/demag_fft.cpp", "symbol": "real_index", "responsibility": "Wyznacza pozycję komórki w pasie FFTW.", "backend": "FDM CPU MPI candidate", "evidence_status": "source-visible; runtime qualification pending"},
     {"id": "fdm_mpi_llg_rhs", "path": "backends/fdm/cpu/distributed/llg.cpp", "symbol": "LlgStepper::rhs", "responsibility": "Składa pola i oblicza pochodną LLG.", "backend": "FDM CPU MPI candidate", "evidence_status": "source-visible; runtime qualification pending"},
     {"id": "fdm_mpi_fft_test", "path": "backends/fdm/tests/mpi_demag_cases.hpp", "symbol": "serial_step", "responsibility": "Porównuje krok z bezpośrednim splotem.", "backend": "FDM CPU MPI candidate", "evidence_status": "source-visible; runtime qualification pending"},
+    {"id": "fdm_mpi_film_average", "path": "backends/fdm/cpu/distributed/newell.cpp", "symbol": "film_average", "responsibility": "Integrate the volume-averaged film kernel with triangular-density Gaussian rules.", "backend": "FDM CPU MPI candidate", "evidence_status": "source-visible; runtime qualification pending"},
+    {"id": "fdm_mpi_film_oracle", "path": "backends/fdm/tests/mpi_demag_oracle.hpp", "symbol": "film_tensor", "responsibility": "Integrate the cell-pair kernel using split Gauss-Legendre rules.", "backend": "FDM CPU MPI test"},
     {"id": "fdm_mpi_demag_oracle", "path": "backends/fdm/tests/mpi_demag_oracle.hpp", "symbol": "newell_tensor", "responsibility": "Evaluate the test-only compensated Newell tensor.", "backend": "FDM CPU MPI test"},
     {"id": "fdm_mpi_demag_ring", "path": "backends/fdm/tests/mpi_demag_oracle.hpp", "symbol": "ring_field", "responsibility": "Stream source blocks for a small-grid test convolution.", "backend": "FDM CPU MPI test"},
     {"id": "fdm_mpi_llg", "path": "backends/fdm/cpu/distributed/llg.cpp", "symbol": "LlgStepper::rk4", "responsibility": "Advance one projected collective RK4 step with stage-specific exchange.", "backend": "FDM CPU MPI candidate"},

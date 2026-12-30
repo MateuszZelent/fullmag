@@ -83,6 +83,45 @@ inline Tensor newell_tensor(const Vec3& spacing, const std::array<std::ptrdiff_t
     return {{{sum[0],sum[3],sum[4]}, {sum[3],sum[1],sum[5]}, {sum[4],sum[5],sum[2]}}};
 }
 
+// Independent volume-average oracle for separated film cells. Split the
+// triangular difference density at zero and use ordinary Gauss-Legendre on
+// each half. This avoids cancellation in the corner sum at large lags.
+inline Tensor film_tensor(const Vec3& spacing, const std::array<std::ptrdiff_t,3>& delta) {
+    const double scale = std::max({spacing[0], spacing[1], spacing[2]});
+    const Vec3 h{spacing[0]/scale, spacing[1]/scale, spacing[2]/scale};
+    Vec3 x{};
+    for (int d=0; d<3; ++d) x[d]=static_cast<double>(delta[d])*h[d];
+    if (std::hypot(x[0],x[1],x[2]) < 2.0) return newell_tensor(spacing,delta);
+    static const auto rule = [] {
+        constexpr double nodes[] = {0.18343464249564980494, 0.52553240991632898582,
+                                    0.79666647741362673959, 0.96028985649753623168};
+        constexpr double weights[] = {0.36268378337836198297, 0.31370664587788728734,
+                                      0.22238103445337447054, 0.10122853629037625915};
+        std::array<std::array<double,2>,16> points{};
+        int n=0;
+        for (int i=0; i<4; ++i) for (double side : {-1.0,1.0})
+            for (double sign : {-1.0,1.0}) {
+                const double t=(1.0+side*nodes[i])/2.0;
+                points[n++]={sign*t, weights[i]*(1.0-t)/2.0};
+            }
+        return points;
+    }();
+    const double volume = h[0]*h[1]*h[2]/(4.0*pi);
+    Tensor result{};
+    for (const auto& a : rule) for (const auto& b : rule) for (const auto& c : rule) {
+        const Vec3 q{x[0]+h[0]*a[0], x[1]+h[1]*b[0], x[2]+h[2]*c[0]};
+        const double r=std::hypot(q[0],q[1],q[2]);
+        const double factor=volume*a[1]*b[1]*c[1]/(r*r*r);
+        for (int i=0; i<3; ++i) for (int j=i; j<3; ++j)
+            result[i][j] += factor*((i==j ? 1.0 : 0.0)-3.0*(q[i]/r)*(q[j]/r));
+    }
+    for (int i=0; i<3; ++i) for (int j=i+1; j<3; ++j) {
+        if (delta[i]==0 || delta[j]==0) result[i][j]=0.0;
+        result[j][i]=result[i][j];
+    }
+    return result;
+}
+
 inline std::array<std::ptrdiff_t,3> delta(const GridPlan& p, std::size_t i, std::size_t j) {
     const auto nx=p.shape[0], ny=p.shape[1];
     return {static_cast<std::ptrdiff_t>(i%nx)-static_cast<std::ptrdiff_t>(j%nx),
