@@ -198,6 +198,12 @@ def _container_inventory(docker: Callable[..., Any] | None) -> list[dict[str, An
         documents.append(normalized)
     if {item["Id"] for item in documents} != set(ids):
         raise CacheRetirementError("Docker container inventory changed during inspection")
+    import docker_retirement_podman as podman
+    if docker is None and podman.selected():
+        try:
+            podman.attest_mounts(documents)
+        except Exception as error:
+            raise CacheRetirementError("Native Podman volume inventory was not confirmed") from error
     return documents
 
 
@@ -1373,6 +1379,9 @@ def _recheck_empty_group_intents(control, operation, docker):
     control._assert_live_operation_helper(operation)
 
 
+_PREPLAN_OUTPUTS = (PLAN_PATH, CLOSING_PATH, PRIVATE_GROUP_RESULT_PATH)
+
+
 def _publish_interrupted_terminal(control, helper_id, attempt, terminal_path, terminal, pins, docker):
     checks = []
     for relative, raw in pins.items():
@@ -1382,6 +1391,8 @@ def _publish_interrupted_terminal(control, helper_id, attempt, terminal_path, te
                       f'test "$(stat -c %h {path})" = 1; '
                       f'test "$(sha256sum {path} | cut -d " " -f1)" = {digest}')
     absent = [terminal_path, NAMESPACE_RESULT_PATH, RESULT_PATH]
+    if "preplan_recovery" in terminal:
+        absent.extend(_PREPLAN_OUTPUTS)
     if "group_store_busy_recovery" in terminal:
         checks.append(_empty_group_intents_guard(control))
     else:
@@ -1464,7 +1475,7 @@ def _group_store_busy_helper(receipt: Mapping[str, Any]) -> str | None:
 
 
 def _reconcile_private_cleanup(control, identity, plan, closing, inputs, resume, docker):
-    """Return private receipt bytes and the recovery kind proven under the original lease."""
+    """Return prior private receipt bytes, if any, and the proven failure stage."""
     if re.fullmatch(r"[0-9a-f]{32}@[0-9a-f]{64}", resume) is None:
         raise CacheRetirementError("Retirement resume pin must be an exact attempt@receipt_sha256")
     attempt, receipt_sha = resume.split("@")
@@ -1483,55 +1494,74 @@ def _reconcile_private_cleanup(control, identity, plan, closing, inputs, resume,
         expected.update(control_namespace=control.namespace,
                         namespace_registry_sha256=control.namespace_registry_sha256)
     if (any(receipt.get(key) != value for key, value in expected.items())
-            or {"private_cleanup_recovery", "group_preflight_recovery", "group_store_busy_recovery"} & receipt.keys()
+            or {"preplan_recovery", "private_cleanup_recovery", "group_preflight_recovery",
+                "group_store_busy_recovery"} & receipt.keys()
             or receipt.get("state") not in {"starting", "outcome-unknown-resources-retained"}):
         raise CacheRetirementError("Retirement attempt is not the interrupted operation for this plan")
 
-    private_raw = control.read_bytes(PRIVATE_GROUP_RESULT_PATH)
-    private = _mapping(json.loads(private_raw), "Interrupted private cache receipt")
     group = plan["private_group_cache"]
-    private_expected = {
-        "schema": PRIVATE_GROUP_CLEANUP_SCHEMA, "plan_sha256": inputs["plan_sha256"],
-        **{key: group[key] for key in ("unit_key", "registry_sha256", "owner_sha256")},
-    }
-    if "attempt" in private or receipt["state"] == "starting":
-        private_expected["attempt"] = attempt
-    busy_helper = _group_store_busy_helper(receipt)
-    failed_helper = busy_helper or _legacy_group_preflight_helper(receipt)
-    if failed_helper is not None:
-        if (not plan["shared_package_volume"] or group["unit_key"] not in plan["namespaces_pending"]
-                or not _valid_private_group_cleanup_receipt(private, group, inputs["plan_sha256"])):
-            raise CacheRetirementError("Group preflight recovery requires a completed private cleanup for this plan")
-        recovery_key = "group_store_busy_recovery" if busy_helper else "group_preflight_recovery"
-        recovery_fields = {
-            "schema": ("fullmag.interrupted-group-retirement-store-busy.v1" if busy_helper
-                       else "fullmag.interrupted-group-retirement-preflight.v1"),
-            "failed_group_helper": failed_helper,
-            "completed_private_receipt_sha256": hashlib.sha256(private_raw).hexdigest(),
-        }
+    pins = {receipt_path: receipt_raw}
+    if closing is None:
+        # BuildControl pins the helper before yielding to the retirement body.
+        metadata = {"state", "error", "started_at", "finished_at", "log_byte_limit", "attempt_limit",
+                    "build_data_qualification", "minimum_free_bytes", "filesystem_before"}
+        if (set(receipt) != set(expected) | metadata
+                or receipt["error"] != "Active operation control helper no longer matches its pinned identity; resources retained"
+                or receipt["state"] != "outcome-unknown-resources-retained"
+                or any(control.read_bytes(path, optional=True) is not None for path in (*_PREPLAN_OUTPUTS, "cache-retirement/group-intents"))):
+            raise CacheRetirementError("Retirement is not an unstarted helper identity failure")
+        log = f"{root}/build.log"
+        if control.read_bytes(log, optional=True) != b"":
+            raise CacheRetirementError("Unstarted retirement requires an empty build log")
+        pins[log] = b""
+        private_raw = failed_helper = None
+        recovery_key = "preplan_recovery"
+        recovery_fields = {"schema": "fullmag.retirement-helper-admission-failure.v1"}
     else:
-        if str(receipt.get("error", "")).startswith("Group retirement "):
-            raise CacheRetirementError("Unconfirmed package retirement cannot resume as a private cleanup")
-        if (set(private) != {*private_expected, "state"}
-                or any(private.get(key) != value for key, value in private_expected.items())
-                or private.get("state") not in {"started", "outcome-unknown"}):
-            raise CacheRetirementError("Interrupted private cache receipt does not bind the exact attempt and plan")
-        recovery_key = "private_cleanup_recovery"
-        recovery_fields = {
-            "schema": "fullmag.interrupted-private-cache-retirement.v1",
-            "interrupted_private_receipt_sha256": hashlib.sha256(private_raw).hexdigest(),
-            "interrupted_private_receipt": dict(private),
+        private_raw = control.read_bytes(PRIVATE_GROUP_RESULT_PATH)
+        private = _mapping(json.loads(private_raw), "Interrupted private cache receipt")
+        private_expected = {
+            "schema": PRIVATE_GROUP_CLEANUP_SCHEMA, "plan_sha256": inputs["plan_sha256"],
+            **{key: group[key] for key in ("unit_key", "registry_sha256", "owner_sha256")},
         }
+        if "attempt" in private or receipt["state"] == "starting":
+            private_expected["attempt"] = attempt
+        busy_helper = _group_store_busy_helper(receipt)
+        failed_helper = busy_helper or _legacy_group_preflight_helper(receipt)
+        if failed_helper is not None:
+            if (not plan["shared_package_volume"] or group["unit_key"] not in plan["namespaces_pending"]
+                    or not _valid_private_group_cleanup_receipt(private, group, inputs["plan_sha256"])):
+                raise CacheRetirementError("Group preflight recovery requires a completed private cleanup for this plan")
+            recovery_key = "group_store_busy_recovery" if busy_helper else "group_preflight_recovery"
+            recovery_fields = {
+                "schema": ("fullmag.interrupted-group-retirement-store-busy.v1" if busy_helper
+                           else "fullmag.interrupted-group-retirement-preflight.v1"),
+                "failed_group_helper": failed_helper,
+                "completed_private_receipt_sha256": hashlib.sha256(private_raw).hexdigest(),
+            }
+        else:
+            if str(receipt.get("error", "")).startswith("Group retirement "):
+                raise CacheRetirementError("Unconfirmed package retirement cannot resume as a private cleanup")
+            if (set(private) != {*private_expected, "state"}
+                    or any(private.get(key) != value for key, value in private_expected.items())
+                    or private.get("state") not in {"started", "outcome-unknown"}):
+                raise CacheRetirementError("Interrupted private cache receipt does not bind the exact attempt and plan")
+            recovery_key = "private_cleanup_recovery"
+            recovery_fields = {
+                "schema": "fullmag.interrupted-private-cache-retirement.v1",
+                "interrupted_private_receipt_sha256": hashlib.sha256(private_raw).hexdigest(),
+                "interrupted_private_receipt": dict(private),
+            }
+        pins[PRIVATE_GROUP_RESULT_PATH] = private_raw
+        for relative, document in ((PLAN_PATH, plan), (CLOSING_PATH, closing)):
+            raw = control.read_bytes(relative)
+            if json.loads(raw) != document:
+                raise CacheRetirementError("Retirement plan or closing marker changed during reconciliation")
+            pins[relative] = raw
     if (control.read(NAMESPACE_RESULT_PATH, optional=True) is not None
             or control.read(RESULT_PATH, optional=True) is not None):
         raise CacheRetirementError("Interrupted retirement has already reached a later phase")
 
-    pins = {receipt_path: receipt_raw, PRIVATE_GROUP_RESULT_PATH: private_raw}
-    for relative, document in ((PLAN_PATH, plan), (CLOSING_PATH, closing)):
-        raw = control.read_bytes(relative)
-        if json.loads(raw) != document:
-            raise CacheRetirementError("Retirement plan or closing marker changed during reconciliation")
-        pins[relative] = raw
     for relative, key in ((GROUP_STORAGE_REGISTRY_PATH, "registry_sha256"),
                           (GROUP_STORAGE_OWNER_PATH, "owner_sha256")):
         raw = control.read_bytes(relative)
@@ -1708,11 +1738,12 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
     resumed_private_raw = None
     recovery_key = None
     if resume is not None:
-        if previous_plan is None or previous_closing is None or private_group is None or previous_namespace is not None:
-            raise CacheRetirementError("Resume requires a durable plan interrupted before package retirement")
+        if ((previous_plan is not None and previous_closing is None)
+                or private_group is None or previous_namespace is not None):
+            raise CacheRetirementError("Resume requires a private group before package retirement and matching plan/closing records")
         _recheck_inventory(control, layout, identity, current_plan, previous_plan, docker)
         resumed_private_raw, recovery_key = _reconcile_private_cleanup(
-            control, identity, current_plan, closing, operation_inputs, resume, docker
+            control, identity, current_plan, previous_closing, operation_inputs, resume, docker
         )
         _check_group_empty(_container_inventory(docker), identity)
 
@@ -1728,6 +1759,11 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
                          current_plan["shared_package_volume"], set(unit_keys), helper_ids,
                          private_group["volume_name"] if private_group else None,
                          private_group["mountpoint"] if private_group else None)
+        if recovery_key == "preplan_recovery":
+            # Never overwrite output created between the old and new leases.
+            for path in (*_PREPLAN_OUTPUTS, NAMESPACE_RESULT_PATH, RESULT_PATH, "cache-retirement/group-intents"):
+                if control.read_bytes(path, optional=True) is not None:
+                    raise CacheRetirementError("Retirement output appeared after helper admission recovery")
         if previous_plan is None:
             control.write(PLAN_PATH, current_plan)
         if previous_closing is None:

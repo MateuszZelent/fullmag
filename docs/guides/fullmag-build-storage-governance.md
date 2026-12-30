@@ -530,6 +530,42 @@ sprawdza też tożsamość wolumenu i przestrzeni kontrolnej. Brak pliku lub
 niezgodność sum podczas pierwszego sprawdzenia zatrzymuje operację przed utworzeniem
 `group-intents`. Niepewny wynik po rozpoczęciu operacji pozostawia blokadę do wyjaśnienia.
 
+#### Wznowienie po odmowie przed zapisaniem planu
+
+Gdy proces kontrolny nadal trzyma blokadę, zachowaj go razem z wolumenem.
+Sprawdź nazwę grupy, właściciela, identyfikator próby i SHA-256 oryginalnego
+pliku `cache-retirement/attempts/<attempt>/receipt.json`. Ten tryb obsługuje
+wyłącznie błąd `Active operation control helper no longer matches its pinned identity; resources retained`
+w stanie `outcome-unknown-resources-retained` dla prywatnego wolumenu grupy.
+
+Narzędzie odtwarza plan z bieżących zasobów. Jego suma musi odpowiadać
+`inputs.plan_sha256`. Sprawdza też tożsamość procesu, komendę, obraz, dziennik
+(`READY`, `LOGGED` i pusty `build.log`), właściciela, montowania i konsumentów.
+Przed potwierdzeniem błędu i po uzyskaniu kolejnej blokady wymaga braku planu,
+znacznika zamykania, wyników wycofania oraz katalogu `group-intents`.
+
+W Linux/WSL dla Podmana 6.1 z lokalnym gniazdem ustaw
+`FULLMAG_CONTAINER_ENGINE=podman` i `DOCKER_HOST=unix:///…` dla obu poleceń.
+Pozostaw `DOCKER_CONTEXT` nieustawiony. Potrzebne są klient Docker i klient
+Podman. Narzędzie porównuje wynik obu inspekcji na tym samym gnieździe,
+w tym podkatalogi wolumenów dostępne w natywnym wyniku Podmana.
+Domyślna ścieżka Docker zachowuje sprawdzanie `HostConfig.Mounts`.
+
+Użyj poniższych poleceń `worktree-finish` i `worktree-close`. Gdy zamykasz
+starszy checkout, uruchom najpierw aktualne narzędzie z zachowanego checkoutu
+i jawnie wskaż ścieżkę zamykanego worktree.
+
+```bash
+python3 -B scripts/fullmag_storage.py finish --repo-root "$worktree" \
+  --task-id "$task" --owner "$owner" --purpose "$purpose" \
+  --state completed --retirement-resume "$attempt@$receipt_sha256"
+```
+
+Dopiero po sukcesie wykonaj `just worktree-close` w zamykanym worktree.
+Proces kontrolny sam zwalnia blokadę po otrzymaniu `failed-confirmed`
+z dowodem `preplan_recovery`. Nowa próba wykonuje pełne czyszczenie.
+Przy odmowie zachowaj blokadę i dane do wyjaśnienia.
+
 #### Wznowienie przed wycofaniem pakietów
 
 Zachowaj pierwotny proces kontrolny i wolumen. Sprawdź zapis
