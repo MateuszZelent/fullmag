@@ -917,6 +917,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                      "src/modules/viewport-3d/layers/LocalMeshLayer.tsx"):
             self.assertIn(path, commands["eslint"])
         self.assertIn("src/modules/viewport-3d/layers/localMeshPicking.test.ts", commands["vitest"])
+        self.assertIn("src/modules/viewport-3d/layers/MeshSections.dom.test.tsx", commands["vitest"])
         for test in ("src/kernel/api/codecs/cadEntitiesCodec.test.ts", "src/shared/domain/mesh/cadSelection.test.ts"):
             self.assertIn(test, commands["vitest"])
             self.assertIn(test.replace(".test.ts", ".ts"), commands["eslint"])

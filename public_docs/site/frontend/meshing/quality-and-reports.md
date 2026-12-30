@@ -81,6 +81,9 @@ The schema is `fullmag.local-mesh-measurements.v1`.
 
 1. Open the object's **Mesh → Refinement & Fields** with a built Tet4
    volume. Select a rule with a center or choose a Woodpile crossing.
+   For a **Woodpile shell**, the measurement tools appear under the
+   current region preview and use the object center. You can measure
+   the built volume with **Cap sizing** selected, even without regions.
    Check **Section normal** (X, Y or Z). The plane passes through the
    active center, selected crossing or object center in world coordinates.
 2. Optionally enable **Line probe**. Enter distinct **From** and **To**
@@ -100,6 +103,10 @@ each material marker and **Outside**. It needs complete cell markers.
 If the segment runs along a shared face, offset it slightly and pin the
 section again. Counts depend on the chosen line. Sample several places
 along a curved wall.
+
+Wait for the current mesh before pinning or replacing a section. If a
+probe or scan fails, the previous pair stays pinned. Adjust the probe
+and retry. The error describes the last attempt.
 
 The label next to a saved cut describes the geometry of that mesh.
 **Linear** uses the four corner vertices. **Q2** includes the stored

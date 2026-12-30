@@ -47,6 +47,23 @@ function trace(p:Net, axis:number, depth:number, segments:Map<string,Net>) {
   if (a !== b) segments.set(a < b ? a+"|"+b : b+"|"+a, points);
 }
 
+/** Subdivision can split one line of tangency into many collinear segments. */
+function spansArea(segments:Map<string,Net>, axis:number) {
+  const u=(axis+1)%3, v=(axis+2)%3;
+  const points=Array.from(segments.values()).flat();
+  const origin=points.reduce((a,b) => (a[0]-b[0] || a[1]-b[1] || a[2]-b[2]) <= 0 ? a : b);
+  let length2=0, dx=0, dy=0;
+  for (const p of points) {
+    const x=p[u]-origin[u], y=p[v]-origin[v], radius2=x*x + y*y;
+    if (radius2 > length2) {
+      dx=x;
+      dy=y;
+      length2=radius2;
+    }
+  }
+  return points.some(p => Math.abs(dx*(p[v]-origin[v])-dy*(p[u]-origin[u])) > 1e-14*length2);
+}
+
 function drawCell(net:Net, axis:number, offset:number, lines:number[]) {
   for (const point of net) point[axis] -= offset;
   const area = net.some(a => a[axis] < 0) && net.some(a => a[axis] > 0);
@@ -55,7 +72,7 @@ function drawCell(net:Net, axis:number, offset:number, lines:number[]) {
   for (const face of faces) {
     if (face.some(i => net[i][axis] !== 0)) trace(face.map(i => net[i]),axis,3,segments);
   }
-  if (segments.size < 3) return false;
+  if (segments.size < 3 || !spansArea(segments,axis)) return false;
   if (lines.length/6 + segments.size > 1_000_000) {
     throw new Error("Section display limit exceeded (1,000,000 segments). Select a smaller cross-section.");
   }

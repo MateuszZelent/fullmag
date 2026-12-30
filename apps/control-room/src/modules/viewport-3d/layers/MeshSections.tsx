@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { Viewport3DTopologyRenderModel } from "../viewport3dRenderModel";
 import type { Viewport3DColors } from "../viewport3dTypes";
 import { Button } from "@/shared/ui/Button";
@@ -9,7 +9,7 @@ import type { MeshSection, Probe, SectionInput, SectionReply } from "./localMesh
 type Cut = MeshSection & { quadratic: boolean; generation: string; axis: number; offset: number; owner: string; probe?: Probe };
 type Mode = "A" | "B" | "Overlay";
 
-export function useMeshSections(topology: Viewport3DTopologyRenderModel | null | undefined, owner: string) {
+export function useMeshSections(topology: Viewport3DTopologyRenderModel | null | undefined, owner: string, fresh: boolean) {
   const generation = topology?.meshGenerationId ?? topology?.meshTopologyHash;
   const [a, setA] = useState<Cut>();
   const [b, setB] = useState<Cut>();
@@ -24,17 +24,17 @@ export function useMeshSections(topology: Viewport3DTopologyRenderModel | null |
     current.current = null;
     setPending(false);
   }
-  useEffect(() => {
+  useLayoutEffect(() => {
     return () => {
       current.current?.terminate();
       current.current = null;
       setPending(false);
     };
-  }, [owner, generation]);
+  }, [owner, generation, fresh]);
 
   function build(axis: number, offset: number, compare: boolean, probe?: Probe) {
     const data = topology?.sectionCells;
-    if (!data || !generation || !topology) return;
+    if (!fresh || !data || !generation || !topology) return;
     cancel();
     fail("");
     try {
@@ -46,6 +46,7 @@ export function useMeshSections(topology: Viewport3DTopologyRenderModel | null |
         if (job !== current.current) return;
         cancel();
         if ("error" in data) { fail(data.error); return; }
+        if (data.probeError) { fail(data.probeError); return; }
         const cut = { ...data, generation, owner, axis, offset, probe, quadratic: Boolean(topology.quadraticGeometry) };
         if (compare) { setB(cut); show("Overlay"); }
         else { setA(cut); setB(undefined); show("A"); }
@@ -66,13 +67,14 @@ export function useMeshSections(topology: Viewport3DTopologyRenderModel | null |
   return { before, after, mode, show, pending, error, generation, build, cancel,
     clear: () => { cancel(); setA(undefined); setB(undefined); fail(""); },
     quadratic: Boolean(topology?.quadraticGeometry),
-    available: Boolean(generation && topology?.sectionCells) };
+    stale: !fresh && Boolean(generation && topology?.sectionCells),
+    available: Boolean(fresh && generation && topology?.sectionCells) };
 }
 
 type Sections = ReturnType<typeof useMeshSections>;
 
-export function SectionControls({ cuts, center, stale }: {
-  cuts: Sections; center: readonly number[]; stale: boolean;
+export function SectionControls({ cuts, center }: {
+  cuts: Sections; center: readonly number[];
 }) {
   const [axis, setAxis] = useState(2);
   const [probe, setProbe] = useState(false);
@@ -128,7 +130,7 @@ export function SectionControls({ cuts, center, stale }: {
       onClick={() => cuts.build(axis,center[axis],false,line)}>{before ? "Replace A" : "Pin section A"}</Button>
     {before && <>
       <Button size="sm" type="button"
-        disabled={!cuts.available || pending || generation === before.generation || stale}
+        disabled={!cuts.available || pending || generation === before.generation}
         onClick={() => cuts.build(before.axis,before.offset,true,before.probe)}>Compare B</Button>
       <span>A · {"XYZ"[before.axis]} = {(before.offset*1e9).toPrecision(5)} nm · {before.cells} cells
         {" · "}{before.quadratic ? "Q2" : "Linear"} · {before.generation}{before.generation !== generation && " (previous)"}</span>
@@ -142,7 +144,6 @@ export function SectionControls({ cuts, center, stale }: {
     </>}
     {[before, after].map((cut,i) => cut?.probe && <div className="w-full" key={i}>
       <strong>{i ? "B" : "A"} · Probe</strong>
-      {cut.probeError && <p role="alert">{cut.probeError}</p>}
       {cut.minimum && cut.probe.scan && <div>
         <p>Marker {cut.probe.scan.marker} · {cut.minimum.measured}/{cut.minimum.count} probes with a full interval
           {" · "}{cut.minimum.clipped} clipped intervals</p>
@@ -156,14 +157,16 @@ export function SectionControls({ cuts, center, stale }: {
       </ol>}
     </div>)}
     {pending && <Button type="button" size="sm" onClick={cuts.cancel}>Cancel cut</Button>}
-    {!cuts.available && <span>Build a volume mesh to cut a section.</span>}
+    {!cuts.available && <span>{cuts.stale
+      ? "Wait for the current mesh or rebuild it to measure this selection."
+      : "Build a volume mesh to cut a section."}</span>}
     {cuts.error && <span role="alert">{cuts.error}</span>}
   </div>;
 }
 
 function Segments({ cut, color }: { cut: Cut; color: Viewport3DColors["accent"] }) {
   const best = cut.minimum?.best;
-  const probe = cut.probe && !cut.probeError
+  const probe = cut.probe
     ? Float32Array.from(best ? [...best.start, ...best.end] : [...cut.probe.start, ...cut.probe.end]) : null;
   return <><lineSegments renderOrder={1100} userData={{ meshRuleZone: true }}>
     <bufferGeometry>

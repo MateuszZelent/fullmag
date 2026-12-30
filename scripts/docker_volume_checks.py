@@ -425,6 +425,7 @@ WOODPILE_TESTS = (
     'src/modules/viewport-3d/layers/woodpilePreview.test.ts',
     'src/modules/viewport-3d/layers/localMeshPicking.test.ts',
     'src/modules/viewport-3d/layers/localMeshSection.test.ts',
+    'src/modules/viewport-3d/layers/MeshSections.dom.test.tsx',
     'src/modules/viewport-3d/layers/ruleAtPoint.test.ts',
     'src/modules/viewport-3d/model/localMagnetizationAngle.test.ts',
 )

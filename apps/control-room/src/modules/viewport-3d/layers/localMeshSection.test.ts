@@ -101,6 +101,17 @@ describe("quadratic sections of a conforming material interface", () => {
     for (let i=2; i<cut.lines.length; i+=3) expect(cut.lines[i]).toBeCloseTo(-.2,6);
     expect(() => sectionMesh(sample,1)).toThrow(/limit/);
   });
+  it("skips a tangent line even if display subdivision splits it into several segments", () => {
+    const corners = positions.map((x, i) => i%3 === 2 ? x + (positions[i-2]-1)**2 : x);
+    const midpoints = pointsM.map((_, i) => {
+      const j = 2*Math.floor(i/3), k = i%3;
+      const mid = (n:number) => (positions[3*edges[j]+n]+positions[3*edges[j+1]+n])/2;
+      return k === 2 ? mid(k) + (mid(0)-1)**2 : mid(k);
+    });
+    const data = { ...sample, positions:corners, quadraticGeometry:{ edges, pointsM:midpoints } };
+    expect(sectionMesh({ ...data, offset:0 }).cells).toBe(1);
+    expect(sectionMesh({ ...data, offset:.125 }).cells).toBe(2);
+  });
   it("ignores a tangency on the extension beyond the finite segment", () => {
     const a = [.1,.25,-.30625], b = [.3,.25,-.30625];
     for (const [start,end] of [[a,b],[b,a]]) {
