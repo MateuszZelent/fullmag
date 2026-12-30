@@ -73,6 +73,22 @@ describe("AnalyzeStudioInspector (unified InspectorTemplate)", () => {
     expect(html).toContain('value="90"');
   });
 
+  it("shows a linked spectrum as a read-only input without a second compute action", () => {
+    const store = createAnalyzeWorkspaceStore();
+    store.createDraftInstance({
+      moduleId: "analysis.resonance", label: "FMR · Pulse", inputBindings: [{
+        kind: "instance_output", instanceId: "pulse", outputId: "spectrum", outputRevision: "4", label: "Pulse FFT",
+      }],
+    });
+    const html = renderToStaticMarkup(
+      <AnalyzeStudioInspector catalogManifests={[]} workspaceStore={store} />,
+    );
+    expect(html).toContain("Pulse FFT");
+    expect(html).toContain("r4");
+    expect(html).not.toContain("Compute");
+    expect(html).not.toContain("Copy Python");
+  });
+
   it("renders Analysis Instance through canonical 8-slot InspectorTemplate with Target, Analytical Models, View, and Compute CommitBar", () => {
     const store = createAnalyzeWorkspaceStore();
     store.registerSource(

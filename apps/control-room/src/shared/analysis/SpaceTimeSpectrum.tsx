@@ -8,11 +8,10 @@ import { ScientificEChart, type ResolvedChartThemePalette } from "@/shared/chart
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Slider } from "@/shared/ui/Slider";
 
-import type { SpaceTimeFftPublishedOutput } from "../spaceTimeFftModel";
-import { buildSpectrumMap, sliceFrequencyHz, type SpectrumCell, type SpectrumView } from "./spaceTimeSpectrumMap";
+import { buildSpectrumMap, sliceFrequencyHz, type SpaceTimeSpectrumData, type SpectrumCell, type SpectrumView } from "./spaceTimeSpectrumMap";
 
 interface SpectrumProps {
-  readonly output: SpaceTimeFftPublishedOutput;
+  readonly output: SpaceTimeSpectrumData;
   readonly draftFrequencyHz?: number;
   readonly renderProfileAction?: (frequencyBin: number) => JSX.Element | null;
   readonly onSelectFrequencyHz?: (hz: number) => void;
@@ -24,8 +23,8 @@ function frequencyLabel(hz: number): string {
 
 function SlicePicker({ output, draftFrequencyHz, onSelectFrequencyHz }: SpectrumProps): JSX.Element | null {
   const bins = useMemo(
-    () => output.frequenciesHz.filter((hz) => Number.isFinite(hz) && hz > 0),
-    [output.frequenciesHz],
+    () => output.result.frequencies_hz.filter((hz) => Number.isFinite(hz) && hz > 0),
+    [output.result.frequencies_hz],
   );
   const draftHz = draftFrequencyHz && Number.isFinite(draftFrequencyHz) ? draftFrequencyHz : undefined;
   const initialIndex = () => Math.max(0, bins.indexOf(sliceFrequencyHz(output, draftHz) ?? 0));
@@ -150,7 +149,7 @@ const SpectrumChart = memo(function SpectrumChart({
   }
   const selectedIndex = selected ?? map.peakIndex;
   const frequencyBin = plane
-    ? (focusHz && view === "power" ? output.frequenciesHz.indexOf(focusHz) : -1)
+    ? (focusHz && view === "power" ? output.result.frequencies_hz.indexOf(focusHz) : -1)
     : map.frequencyBins[selectedIndex];
   return (
     <>
@@ -163,7 +162,7 @@ const SpectrumChart = memo(function SpectrumChart({
       <div className="flex flex-wrap items-center gap-fm-2 text-xs">
         <span className="text-fm-secondary">{selected === null ? "Maximum" : "Selected bin"}</span>
         <output className="font-fm-mono text-fm-primary">{readout(map.cells[selectedIndex])}</output>
-        {output.frequenciesHz[frequencyBin] > 0 && renderProfileAction?.(frequencyBin)}
+        {output.result.frequencies_hz[frequencyBin] > 0 && renderProfileAction?.(frequencyBin)}
         {map.reduced && <span className="text-fm-muted">Showing the maximum in each block</span>}
       </div>
     </>
@@ -203,5 +202,5 @@ function SpectrumPanel({ output, draftFrequencyHz, onSelectFrequencyHz, renderPr
 }
 
 export function SpaceTimeSpectrum(props: SpectrumProps): JSX.Element {
-  return <SpectrumPanel key={props.output.cacheKey} {...props} />;
+  return <SpectrumPanel key={props.output.result.cache_key} {...props} />;
 }

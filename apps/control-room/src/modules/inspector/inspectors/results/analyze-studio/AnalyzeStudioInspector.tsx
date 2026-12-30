@@ -11,6 +11,7 @@ import {
   selectActiveReference,
   selectActiveSolverResult,
   selectActiveSource,
+  spectrumViewInput,
   useAnalyzeWorkspaceSelector,
   useAnalyzeWorkspaceStore,
   useDerivedDatasetRegistry,
@@ -61,6 +62,7 @@ import { AnalyzeAnalyticalModelInspector } from "./AnalyzeModelAndMetaSpecs";
 import {
   AnalyzeEmptyInspector,
   AnalyzeFolderInspector,
+  AnalyzeSpectrumInspector,
   AnalyzeReferenceInspector,
   AnalyzeSolverResultInspector,
 } from "./AnalyzeTreeInspectors";
@@ -841,6 +843,12 @@ function AnalyzeStudioInspectorBody({
   }
 
   if (state.selection.kind === "analysis-instance" && activeInstance) {
+    const spectrum = spectrumViewInput(activeInstance);
+    if (spectrum) {
+      const parent = state.instances.find((row) => row.instanceId === spectrum.producerId);
+      const source = parent?.label ?? spectrum.label ?? "Missing input";
+      return <AnalyzeSpectrumInspector instance={activeInstance} source={source} revision={spectrum.revision} />;
+    }
     return (
       <AnalyzeInstanceInspector
         extensions={resolvedExtensions}

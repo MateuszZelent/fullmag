@@ -1,3 +1,4 @@
+import { spectrumViewInput } from "@/kernel/analysis";
 import type {
   AnalysisFolderNode,
   AnalysisInstance,
@@ -392,6 +393,7 @@ export function buildAnalyzeTreeProjection(
       inst.status,
     );
 
+    const spectrum = spectrumViewInput(inst);
     const viewRows: AnalyzeTreeFlatRow[] = [];
     for (const view of inst.views) {
       const viewMatch =
@@ -413,8 +415,8 @@ export function buildAnalyzeTreeProjection(
         expandable: false,
         expanded: false,
         selected: isSelectionMatch(state.selection, viewSel),
-        requiresCompute: view.requiresCompute,
-        badgeText: view.requiresCompute ? "Compute" : undefined,
+        requiresCompute: !spectrum && view.requiresCompute,
+        badgeText: !spectrum && view.requiresCompute ? "Compute" : undefined,
         instance: inst,
         view,
         selection: viewSel,
@@ -481,7 +483,9 @@ export function buildAnalyzeTreeProjection(
         expanded,
         selected: isSelectedParent,
         status: inst.status,
-        badgeText: formatInstanceStatusLabel(inst.status),
+        badgeText: spectrum && inst.status === "draft"
+          ? (spectrum.revision ? `Linked · r${spectrum.revision}` : "Awaiting input")
+          : formatInstanceStatusLabel(inst.status),
         subtitle: inst.moduleId,
         instance: inst,
         selection: instSel,

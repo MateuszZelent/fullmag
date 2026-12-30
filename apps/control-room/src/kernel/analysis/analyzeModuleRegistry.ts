@@ -690,7 +690,7 @@ export const BUILTIN_ANALYZE_MODULE_DEFINITIONS: readonly AnalyzeModuleDefinitio
     icon: Activity,
     order: 32,
     configVersion: "1.0.0",
-    inputContract: "single-source",
+    inputContract: "parent-output",
     requiredDatasetKinds: [
       "fmr_spectrum",
       "fmr_field_map",

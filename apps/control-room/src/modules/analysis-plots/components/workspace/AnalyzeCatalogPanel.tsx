@@ -24,6 +24,8 @@ import {
   useAnalysisContextStore,
   useAnalyzeWorkspaceSelector,
   useAnalyzeWorkspaceStore,
+  useDerivedDatasetRegistry,
+  type DerivedDatasetRegistry,
   type AnalysisContextStore,
   type AnalyticalModelCatalogSummary,
   type AnalyzeModuleDefinition,
@@ -64,6 +66,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 import {
   buildAnalyzeAvailabilityContext,
   buildAnalyzeCatalogGroups,
+  catalogSpectrumChoices,
   filterCatalogAnalyticalModels,
   filterCatalogTemplates,
 } from "./analyzeCatalogModel";
@@ -103,7 +106,7 @@ function ConnectedAnalyzeCatalogPanel(
   );
 }
 
-function useRegistryRevision(registry: AnalyzeModuleRegistry): number {
+function useRegistryRevision(registry: AnalyzeModuleRegistry | DerivedDatasetRegistry): number {
   return useSyncExternalStore(
     useCallback((cb) => registry.subscribe(cb), [registry]),
     useCallback(() => registry.getRevision(), [registry]),
@@ -153,6 +156,9 @@ function AnalyzeCatalogPanelBody({
 
   const state = useAnalyzeWorkspaceSelector((s) => s, { store: workspace });
   const registryRev = useRegistryRevision(registry);
+  const derived = useDerivedDatasetRegistry(kernel?.derivedDatasets);
+  const derivedRev = useRegistryRevision(derived);
+  const [chosenInputs, setChosenInputs] = useState<Record<string, string>>({});
 
   const [tab, setTab] = useState<"modules" | "templates" | "models">(initialTab);
   const [searchQuery, setSearchQuery] = useState("");
@@ -200,16 +206,13 @@ function AnalyzeCatalogPanelBody({
     workspace,
   ]);
 
-  const availabilityContext = useMemo(
-    () =>
-      buildAnalyzeAvailabilityContext(
-        state,
-        resolvedPreviewSource,
-        registry,
-        sessionMode === "live-session",
-      ),
-    [registry, resolvedPreviewSource, sessionMode, state],
-  );
+  const availabilityContext = useMemo(() => {
+    void registryRev;
+    void derivedRev;
+    return buildAnalyzeAvailabilityContext(
+      state, resolvedPreviewSource, registry, sessionMode === "live-session", derived,
+    );
+  }, [derived, derivedRev, registry, registryRev, resolvedPreviewSource, sessionMode, state]);
 
   const definitions = useMemo(() => {
     void registryRev;
@@ -263,26 +266,22 @@ function AnalyzeCatalogPanelBody({
   }, [searchQuery, userAnalyticalModels]);
 
   const handleAddModule = useCallback(
-    (definition: AnalyzeModuleDefinition) => {
-      const targetSource =
-        definition.inputContract === "none" ? null : resolvedPreviewSource;
+    (definition: AnalyzeModuleDefinition, choiceId?: string) => {
+      if (workspace.get() !== state || derived.getRevision() !== derivedRev) return;
+      const choice = catalogSpectrumChoices(definition, availabilityContext).find((row) => row.id === choiceId);
+      if (choiceId && !choice) return;
+      const input = choice?.input ?? {
+        moduleId: definition.id, source: definition.inputContract === "none" ? null : resolvedPreviewSource,
+      };
       if (kernel?.commands?.get?.(ANALYZE_CREATE_DRAFT_INSTANCE_COMMAND_ID)) {
         void kernel.commands.execute(
           ANALYZE_CREATE_DRAFT_INSTANCE_COMMAND_ID,
-          createCommandContext("analysis-plots", kernel, {
-            input: {
-              moduleId: definition.id,
-              source: targetSource,
-            },
-          }),
+          createCommandContext("analysis-plots", kernel, { input }),
         );
         return;
       }
       createAnalyzeDraftInstance(
-        {
-          moduleId: definition.id,
-          source: targetSource,
-        },
+        input,
         {
           analyzeWorkspace: workspace,
           analysisContext: contextStore,
@@ -291,7 +290,7 @@ function AnalyzeCatalogPanelBody({
         },
       );
     },
-    [contextStore, kernel, registry, resolvedPreviewSource, workspace],
+    [availabilityContext, contextStore, derived, derivedRev, kernel, registry, resolvedPreviewSource, state, workspace],
   );
 
   const handleInstantiateTemplate = useCallback(
@@ -454,6 +453,11 @@ function AnalyzeCatalogPanelBody({
                       const ModIcon = definition.icon;
                       const isAvailable = availability.status === "available";
                       const isInspecting = availability.status === "inspecting";
+                      const inputs = isAvailable ? catalogSpectrumChoices(definition, availabilityContext) : [];
+                      const selectedId = chosenInputs[definition.id];
+                      const choice = inputs.find((row) => row.id === selectedId) ??
+                        (!selectedId && inputs.length === 1 ? inputs[0] : undefined);
+                      const needsChoice = inputs.length > 0 && !choice;
                       return (
                         <div
                           className="fm-analyze-catalog__card"
@@ -491,18 +495,35 @@ function AnalyzeCatalogPanelBody({
                             </div>
                           ) : null}
 
+                          {inputs.length === 1 && choice ? (
+                            <span className="fm-analyze-catalog__card-desc">Input · {choice.label}</span>
+                          ) : inputs.length > 0 ? (
+                            <Select
+                              value={choice?.id ?? ""}
+                              onValueChange={(id) => setChosenInputs((old) => ({ ...old, [definition.id]: id }))}
+                            >
+                              <SelectTrigger aria-label={`Input for ${definition.title}`}>
+                                <SelectValue placeholder="Choose a spectrum" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {inputs.map((option) => (
+                                  <SelectItem key={option.id} value={option.id}>{option.label}</SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          ) : null}
                           <div className="fm-analyze-catalog__card-actions">
                             <Button
-                              disabled={!isAvailable}
+                              disabled={!isAvailable || needsChoice}
                               disabledReason={
                                 availability.status !== "available"
                                   ? availability.reason
-                                  : undefined
+                                  : needsChoice ? "Choose an input spectrum first." : undefined
                               }
                               size="sm"
                               type="button"
                               variant={isAvailable ? "secondary" : "ghost"}
-                              onClick={() => handleAddModule(definition)}
+                              onClick={() => handleAddModule(definition, choice?.id)}
                             >
                               <Plus aria-hidden="true" data-icon="inline-start" size={13} />
                               <span>Add</span>

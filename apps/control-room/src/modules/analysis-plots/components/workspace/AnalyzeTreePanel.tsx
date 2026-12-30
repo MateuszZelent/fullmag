@@ -56,6 +56,7 @@ import {
 import {
   ANALYZE_CREATE_DRAFT_INSTANCE_COMMAND_ID,
   ANALYZE_MODULE_REGISTRY,
+  spectrumViewInput,
   ANALYZE_NODE_INSPECTOR_TOOL_ID,
   ANALYZE_SAVE_WORKSPACE_COMMAND_ID,
   createAnalyzeDraftInstance,
@@ -750,21 +751,24 @@ export function AnalyzeTreePanel({
     }
 
     if (row.kind === "analysis-instance" && row.instance) {
+      const spectrum = spectrumViewInput(row.instance);
       const canRevert =
         row.instance.status === "stale" || row.instance.committedParams !== null;
       return (
         <>
           <ContextMenuItem onSelect={() => handleSelectRow(row)}>
             <Play aria-hidden="true" size={14} />
-            <span>Inspect &amp; Compute</span>
+            <span>{spectrum ? "Inspect linked spectrum" : "Inspect & Compute"}</span>
           </ContextMenuItem>
-          <ContextMenuItem
-            disabled={!canRevert}
-            onSelect={() => workspace.revertInstance(row.id)}
-          >
-            <RotateCcw aria-hidden="true" size={14} />
-            <span>Revert to last Compute</span>
-          </ContextMenuItem>
+          {!spectrum && (
+            <ContextMenuItem
+              disabled={!canRevert}
+              onSelect={() => workspace.revertInstance(row.id)}
+            >
+              <RotateCcw aria-hidden="true" size={14} />
+              <span>Revert to last Compute</span>
+            </ContextMenuItem>
+          )}
           <ContextMenuItem onSelect={() => handleDuplicateRow(row)}>
             <Copy aria-hidden="true" size={14} />
             <span>Duplicate</span>

@@ -124,6 +124,48 @@ export function AnalyzeFolderInspector({
   );
 }
 
+export function AnalyzeSpectrumInspector({ instance, source, revision }: {
+  readonly instance: AnalysisInstance;
+  readonly source: string;
+  readonly revision: string | null;
+}) {
+  const draft = useMemo(() => ({ label: instance.label }), [instance.label]);
+  const selection = useMemo<Selection>(() => ({
+    kind: "results.root", nodeId: `analyze:instance:${instance.instanceId}`,
+    label: instance.label, objectId: null, ref: null, moduleSource: "analysis-plots",
+  }), [instance.instanceId, instance.label]);
+  const spec = useMemo<InspectorSpec<typeof draft>>(() => ({
+    id: "analyze-spectrum-inspector",
+    header: {
+      breadcrumbs: [{ id: "analyze-root", label: "Analyze" }, { id: instance.instanceId, label: instance.label }],
+      searchable: false,
+    },
+    identity: {
+      domain: "study", icon: Link2, title: (value) => value.label,
+      kindLabel: "Spectrum view", entityId: instance.instanceId,
+      statePill: () => ({ tone: "neutral", label: revision ? "Linked" : "Awaiting input" }),
+    },
+    facts: () => [
+      { id: "input", label: "Input", value: source },
+      { id: "revision", label: "Revision", value: revision ? `r${revision}` : "Unbound" },
+    ],
+    sections: [{
+      id: "spectrum-input", title: "Spectrum", icon: Link2, defaultOpen: true,
+      rows: [{ type: "readonly", label: "Transform", format: () =>
+        instance.moduleId === "analysis.resonance" ? "Temporal FFT" : "Space-Time FFT" }],
+    }],
+    commitBar: { mode: "readOnly", statusMessage: () => "Edit the transform in the input analysis." },
+  }), [instance, revision, source]);
+
+  return (
+    <InspectorTemplate
+      baseline={draft} draft={draft} dirtyFields={EMPTY_SET} invalidFields={EMPTY_ERRORS}
+      selection={selection} spec={spec} touchedFields={EMPTY_SET}
+      onFieldChange={() => undefined} onFieldTouch={() => undefined} onRevertField={() => undefined}
+    />
+  );
+}
+
 interface ReferenceInspectorDraft {
   readonly visible: boolean;
   readonly lineStyle: AnalyticalLineStyle;

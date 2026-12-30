@@ -19,7 +19,7 @@ import { EmptyState } from "@/shared/ui/EmptyState";
 
 import { cancelSpaceTimeFft, computeSpaceTimeFft, readSpaceTimeFft } from "../computeSpaceTimeInstance";
 import type { SpaceTimeFftPublishedOutput } from "../spaceTimeFftModel";
-import { SpaceTimeSpectrum } from "./SpaceTimeSpectrum";
+import { SpaceTimeSpectrum } from "@/shared/analysis/SpaceTimeSpectrum";
 
 export interface SpaceTimeFftWorkspaceProps extends AnalyzeModuleWorkspaceProps {
   readonly output?: SpaceTimeFftPublishedOutput | null;

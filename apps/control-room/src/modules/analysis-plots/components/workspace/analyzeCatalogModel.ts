@@ -1,6 +1,9 @@
 import {
   evaluateDefinitionAvailability,
+  type AnalysisInstance,
   type AnalysisSource,
+  type DerivedDataset,
+  type DerivedDatasetRegistry,
   type AnalyzeCatalogCategory,
   type AnalyzeModuleDefinition,
   type AnalyzeModuleRegistry,
@@ -12,6 +15,7 @@ import {
   type ModuleAvailabilityStatus,
   type SolverResultStageNode,
 } from "@/kernel/analysis";
+import { getPublishedSpectrum } from "@/shared/analysis/useParentSpectrum";
 
 export const ANALYZE_CATALOG_CATEGORY_LABELS: Readonly<Record<AnalyzeCatalogCategory, string>> = {
   "spectroscopy": "Spectroscopy",
@@ -48,13 +52,26 @@ export interface AnalyzeCatalogCategoryGroup {
   readonly items: readonly EvaluatedCatalogModuleItem[];
 }
 
+interface CatalogContext extends ExtendedModuleAvailabilityContext {
+  readonly publishedSpectra: readonly { producer: AnalysisInstance; dataset: DerivedDataset }[];
+}
+
 /** Entry shortcuts and catalog cards must evaluate the same source and evidence. */
 export function buildAnalyzeAvailabilityContext(
   state: AnalyzeWorkspaceRuntimeState,
   source: AnalysisSource | null,
   registry: AnalyzeModuleRegistry,
   hasLiveSessionScene: boolean,
-): ExtendedModuleAvailabilityContext {
+  derived?: DerivedDatasetRegistry,
+): CatalogContext {
+  const publishedSpectra = source && derived ? state.instances.flatMap((producer) => {
+    if (producer.sourceId !== source.id) return [];
+    const dataset = getPublishedSpectrum(state, derived, producer);
+    if (!dataset || !registry.getDefinition(producer.moduleId)?.outputKinds.includes(dataset.datasetKind)) {
+      return [];
+    }
+    return [{ producer, dataset }];
+  }) : [];
   const inspection = source ? state.sourceInspections[source.id] : undefined;
   const discretization =
     source?.kind === "active-study" || source?.kind === "saved-run"
@@ -75,11 +92,62 @@ export function buildAnalyzeAvailabilityContext(
     solverResults: state.solverResults,
     availableInstanceCount: state.instances.length,
     availableAnalyticalModelCount: state.analyticalModels.length,
-    availableParentOutputKinds: state.instances.flatMap((instance) => {
-      if (instance.status !== "ready" && instance.status !== "stale") return [];
-      return registry.getDefinition(instance.moduleId)?.outputKinds ?? [];
-    }),
+    publishedSpectra,
+    availableParentOutputKinds: publishedSpectra.map(({ dataset }) => dataset.datasetKind),
   };
+}
+
+export interface CatalogSpectrumChoice {
+  readonly id: string;
+  readonly label: string;
+  readonly input: CreateDraftInstanceIntentInput;
+}
+
+/** Give each output revision a stable identity even when two spectra have identical names. */
+export function catalogSpectrumChoices(
+  definition: AnalyzeModuleDefinition,
+  context: CatalogContext,
+): readonly CatalogSpectrumChoice[] {
+  const source = context.activeSource;
+  if (!source || definition.inputContract !== "parent-output") return [];
+  const matches = context.publishedSpectra.filter(({ dataset }) =>
+    definition.requiredDatasetKinds.includes(dataset.datasetKind));
+  if (!matches.length) return [];
+  const choices: CatalogSpectrumChoice[] = [];
+  const labels = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { producer } of matches) {
+    if (labels.has(producer.label)) duplicates.add(producer.label);
+    labels.add(producer.label);
+  }
+  if (definition.requiredDatasetKinds.some((kind) =>
+    context.capabilities?.availableDatasets.includes(kind) ||
+    context.datasets?.some((d) => d.sourceId === source.id && d.kind === kind))) {
+    choices.push({
+      id: JSON.stringify(["source", source.id]),
+      label: `Source · ${source.label}`,
+      input: { moduleId: definition.id, source },
+    });
+  }
+  matches.forEach(({ producer, dataset }, index) => {
+    if (!dataset.outputId) return;
+    const label = duplicates.has(producer.label)
+      ? `${producer.label} (${index + 1})` : producer.label;
+    choices.push({
+      id: JSON.stringify([source.id, producer.instanceId, dataset.outputId, producer.resultRevision, dataset.id]),
+      label: `${label} · r${producer.resultRevision}`,
+      input: {
+        moduleId: definition.id, label: `${definition.title} · ${label}`, source,
+        sourceRevision: producer.sourceRevision, targetScope: producer.targetScope,
+        inputBindings: [{
+          kind: "instance_output", role: definition.inputRoles[0]?.role, label: producer.label,
+          instanceId: producer.instanceId, outputId: dataset.outputId,
+          outputRevision: String(producer.resultRevision),
+        }],
+      },
+    });
+  });
+  return choices;
 }
 
 /** A shortcut on a stage must bind a specific time series, even in a multi-stage run. */

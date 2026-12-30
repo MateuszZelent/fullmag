@@ -172,6 +172,7 @@ export {
 export {
   definitionAcceptsQuantity,
   evaluateDefinitionAvailability,
+  spectrumViewInput,
   type AnalyzeInputBindingKind,
   type AnalyzeInputRoleCardinality,
   type AnalyzeModuleDefinition,
