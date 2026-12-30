@@ -90,6 +90,7 @@ import {
 } from "@/kernel/selection/selectionTypes";
 import { useScriptEditorState } from "@/modules/script-editor/public";
 import { selectExplorerNode, selectionFromExplorerNode } from "./explorerSelection";
+import { readExplorerPosition } from "./explorerLayout";
 import { explorerStatusClassName, explorerStatusLabel } from "./explorerStatusClass";
 import { cn } from "@/shared/utils/className";
 import {
@@ -919,7 +920,7 @@ export function ExplorerTreeView({
   tabId,
 }: ExplorerTreeViewProps) {
   const treeRef = useRef<HTMLDivElement | null>(null);
-  const scrollKey = sessionScopeKey ? `fullmag.explorer.scroll.v1:${tabId}:${sessionScopeKey}` : null;
+  const scrollKey = sessionScopeKey ? `fullmag.explorer.scroll.v2:${tabId}:${sessionScopeKey}` : null;
   const position = useRef<{ pending: number | null; latest: number | null }>({ pending: null, latest: null });
   const previousRevealTarget = useRef<{
     activeNodeId: string | null;
@@ -1029,25 +1030,22 @@ export function ExplorerTreeView({
   }, []);
 
   useLayoutEffect(() => {
-    previousRevealTarget.current = { activeNodeId: null, materialized: false };
-    position.current = { pending: null, latest: null };
-    const memory = position.current;
+    const saved = scrollKey ? readExplorerPosition(scrollKey) : null;
+    // The same linked selection was already revealed before the user scrolled
+    // away from it. Only a different selection should move the restored view.
+    previousRevealTarget.current = {
+      activeNodeId: saved?.nodeId ?? null,
+      materialized: saved?.nodeId != null,
+    };
+    position.current = { pending: scrollKey ? saved?.top ?? 0 : null, latest: null };
     if (!scrollKey) return;
-    let restored = 0;
-    try {
-      const saved = Number(window.sessionStorage.getItem(scrollKey));
-      if (Number.isFinite(saved) && saved > 0) restored = saved;
-    } catch {
-      // Storage can be blocked. Selection reveal still works.
-    }
-    memory.pending = restored;
-    // Keep storage off the scroll path and never persist a temporary clamp
-    // from an incomplete tree while the URL is being resolved.
+    const memory = position.current;
     const save = () => {
-      if (memory.latest === null || memory.pending !== null || memory.latest === restored) return;
+      if (memory.latest === null || memory.pending !== null) return;
       try {
-        window.sessionStorage.setItem(scrollKey, String(memory.latest));
-        restored = memory.latest;
+        window.sessionStorage.setItem(scrollKey, JSON.stringify({
+          top: memory.latest, nodeId: previousRevealTarget.current.activeNodeId,
+        }));
       } catch {
         // A layout preference must not block navigation.
       }
@@ -1098,12 +1096,12 @@ export function ExplorerTreeView({
       materialized: activeNodeId !== null && (wasMaterialized || isMaterialized),
     };
     const memory = position.current;
+    if (selectionChanged && memory.latest !== null) memory.pending = null;
     if (memory.pending !== null) {
-      // A short tree can clamp the initial offset before its rows arrive.
-      // Stop retrying when the linked row is ready or the user scrolls.
+      // The selected row can exist before later rows make the offset reachable.
       tree.scrollTop = memory.pending;
       memory.latest = tree.scrollTop;
-      if (isMaterialized || Math.abs(tree.scrollTop - memory.pending) < 1) memory.pending = null;
+      if (selectionChanged || Math.abs(tree.scrollTop - memory.pending) < 1) memory.pending = null;
     }
     if (!shouldReveal) return;
     const nextScrollTop = resolveExplorerRevealScrollTop({

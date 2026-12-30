@@ -364,9 +364,6 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     (explorer) => explorer.resultContextRunId,
   );
   const previousSelectedNodeId = useRef<string | null>(null);
-  const rememberRestoredSelection = useCallback((nodeId: string | null) => {
-    previousSelectedNodeId.current = nodeId;
-  }, []);
   const lastRevealedSelectionPath = useRef<string | null>(null);
   const parentWithoutAbsorbingBoundary = useRef<string | null>(null);
   const previousCurrentRunId = useRef<string | null>(null);
@@ -1027,6 +1024,13 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
           [currentRun, commandQueue, commandDetails, stageExecution].some(explorerResourceLoading)
   );
   const revision = resolveSceneResourceRevision(modelResource.data);
+  const rememberRestoredSelection = useCallback((nodeId: string | null, path: string[] | null) => {
+    previousSelectedNodeId.current = nodeId;
+    // URL navigation has already handled expansion, including explicit collapses.
+    lastRevealedSelectionPath.current = path
+      ? JSON.stringify([modelResource.sessionScopeKey, activeTab, path])
+      : null;
+  }, [activeTab, modelResource.sessionScopeKey]);
   useExplorerSelectionNavigation(navigation, {
     baseNodes,
     loading: loadingTarget,

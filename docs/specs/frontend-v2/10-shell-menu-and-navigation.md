@@ -194,9 +194,16 @@ przekroczenie limitu 256 Ki znaków albo zapełnienie listy kart prowadzą do
 Home. Późniejszy wybór użytkownika ma pierwszeństwo. Adres nie służy do
 przenoszenia połączeń zdalnych ani udostępniania danych innym osobom.
 
-Explorer zapisuje pionową pozycję osobno dla sesji, drzewa i karty
-przeglądarki. Po odtworzeniu adresu odsłania wybrany wiersz, jeśli byłby
-poza widoczną częścią drzewa. Przy pustej scenie bez siatki domyślny widok
+Explorer w obrębie karty przeglądarki pamięta filtr sesji, rozwinięte
+gałęzie i pionową pozycję każdego drzewa. Po F5 z tym samym wyborem
+odtwarza przewinięcie również wtedy, gdy użytkownik przewinął zaznaczony
+wiersz poza ekran lub zwinął jego gałąź. Uwzględnia wiersze doładowane
+podczas startu. Jeśli drzewo jest krótsze, przeglądarka ogranicza pozycję
+do jego końca. Ręczne przewinięcie przerywa przywracanie. Wejście do
+innego węzła nadal rozwija ścieżkę i odsłania wybór. Pozycja, rozwinięcia
+i filtr nie wchodzą do adresu udostępnianego innym osobom.
+
+Przy pustej scenie bez siatki domyślny widok
 2D wyświetla wskazówkę o dodaniu obiektu i pomija pobieranie przekroju.
 Monitory, zapisane wyniki i błędy zasobów zachowują własną obsługę.
 

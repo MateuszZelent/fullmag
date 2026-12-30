@@ -321,7 +321,7 @@ describe("ExplorerTreeView branch interaction", () => {
 });
 
 describe("ExplorerTreeView selected-row reveal", () => {
-  it("restores each session and tree after reload, then gives the linked row and manual scrolling priority", async () => {
+  function mountTree() {
     const dom = installSimulationPreparationTestDom();
     const container = dom.document.createElement("div");
     const root = createRoot(container as unknown as Element);
@@ -342,7 +342,9 @@ describe("ExplorerTreeView selected-row reveal", () => {
     const rows: ExplorerNode[] = Array.from({ length: 60 }, (_, index) => ({
       id: `row-${index}`, kind: "object.root", label: `Row ${index}`, parentId: null,
     }));
-    const render = async (session: string, tab: "model" | "results", selected: string | null, restoring = false) => {
+    const render = async (
+      session: string, tab: "model" | "results", selected: string | null, restoring = false, count = rows.length,
+    ) => {
       await act(async () => root.render(
         <ExplorerTreeView
           activeNodeId={selected}
@@ -350,7 +352,7 @@ describe("ExplorerTreeView selected-row reveal", () => {
           keyboardRowId={null}
           kernel={{} as KernelApi}
           moduleId="explorer"
-          nodes={rows}
+          nodes={rows.slice(0, count)}
           restoring={restoring}
           sceneResourceData={null}
           sessionScopeKey={session}
@@ -364,6 +366,11 @@ describe("ExplorerTreeView selected-row reveal", () => {
       tree.scrollTop = position;
       await act(async () => { tree.dispatchEvent(new TestEvent("scroll")); });
     };
+    return { dom, root, storage, pagehide, render, scroll };
+  }
+
+  it("restores each session and tree after reload, then gives the linked row and manual scrolling priority", async () => {
+    const { dom, root, storage, pagehide, render, scroll } = mountTree();
     try {
       const tree = await render("A", "model", null, true);
       tree.clientHeight = 420;
@@ -371,7 +378,7 @@ describe("ExplorerTreeView selected-row reveal", () => {
       await scroll(tree, 455);
       tree.scrollTop = 460;
       for (const listener of pagehide) listener();
-      expect([...storage.values()]).toEqual(["460"]);
+      expect(JSON.parse([...storage.values()][0])).toMatchObject({ top: 460, nodeId: "row-23" });
       await act(async () => root.render(null));
       expect(pagehide.size).toBe(0);
       const reloaded = await render("A", "model", null, true);
@@ -390,6 +397,43 @@ describe("ExplorerTreeView selected-row reveal", () => {
       const pending = await render("A", "results", null, true);
       await scroll(pending, 220);
       expect((await render("A", "results", null)).scrollTop).toBe(220);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it.each([
+    { target: "row-52", top: 0, clamp: 900, manual: null },
+    { target: "row-52", top: 81, clamp: 900, manual: null },
+    { target: "row-16", top: 281, clamp: 173, manual: null },
+    { target: "row-16", top: 281, clamp: 173, manual: 70 },
+  ])("restores $top for $target after an initial limit of $clamp unless scrolled to $manual", async ({
+    target, top, clamp, manual,
+  }) => {
+    const { dom, root, render, scroll } = mountTree();
+    try {
+      const tree = await render("A", "model", null, true);
+      tree.clientHeight = 420;
+      await render("A", "model", target);
+      await scroll(tree, top);
+      await act(async () => root.render(null));
+
+      const reloaded = await render("A", "model", null, true);
+      reloaded.clientHeight = 420;
+      let y = 0;
+      let limit = clamp;
+      Object.defineProperty(reloaded, "scrollTop", {
+        get: () => y,
+        set: (value: number) => { y = Math.min(value, limit); },
+      });
+      await render("A", "model", target, false, clamp < top ? 21 : 60);
+      expect(y).toBe(Math.min(clamp, top));
+      if (manual !== null) reloaded.scrollTop = manual;
+      await act(async () => { reloaded.dispatchEvent(new TestEvent("scroll")); });
+      limit = 1200;
+      await render("A", "model", target);
+      expect(y).toBe(manual ?? top);
     } finally {
       await act(async () => root.unmount());
       dom.restore();

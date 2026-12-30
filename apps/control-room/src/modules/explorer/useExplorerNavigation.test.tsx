@@ -19,6 +19,7 @@ import {
   resetExplorerStoreForTests,
   setExplorerActiveTab,
   setExplorerFilterText,
+  toggleExplorerNode,
   useExplorerStoreSelector,
 } from "./explorerStore";
 import { useExplorerNavigation, useExplorerSelectionNavigation } from "./useExplorerNavigation";
@@ -88,6 +89,44 @@ afterEach(() => {
 });
 
 describe("Explorer address restoration", () => {
+  it("restores the filter and unrelated branches before resolving a link, without reopening a collapsed selection", async () => {
+    const storage = new Map<string, string>();
+    const mountWithStorage = () => {
+      const probe = mount();
+      Object.defineProperty(window, "sessionStorage", { value: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+      } });
+      return probe;
+    };
+    const first = mountWithStorage();
+    try {
+      first.request(geometry);
+      await first.render();
+      setExplorerFilterText("disk");
+      toggleExplorerNode("model", "model:object:film");
+      collapseExplorerNodes("model", ["model:object:disk"]);
+    } finally {
+      await first.dispose();
+    }
+    resetExplorerStoreForTests();
+    const next = mountWithStorage();
+    try {
+      next.request(geometry);
+      await next.render({ ready: false });
+      expect(explorerStore.getSnapshot().filterText).toBe("disk");
+      expect(explorerStore.getSnapshot().expandedIds.model.has("model:object:film")).toBe(true);
+      await next.render();
+      expect(next.selection.get().nodeId).toBe(geometry);
+      expect(explorerStore.getSnapshot().expandedIds.model.has("model:object:disk")).toBe(false);
+      await act(async () => next.request("model:object:disk:material"));
+      await next.render();
+      expect(explorerStore.getSnapshot().expandedIds.model.has("model:object:disk")).toBe(true);
+    } finally {
+      await next.dispose();
+    }
+  });
+
   it("waits for the confirmed live model, restores the exact node under a filter and reveals its path", async () => {
     const probe = mount();
     try {
