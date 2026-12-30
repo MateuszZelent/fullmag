@@ -109,16 +109,13 @@ function activeTabValue(tab: {
   return tab.awaitingSession ? "" : HOME_TAB;
 }
 
-function focusAdjacentTabAfterClose(element: HTMLElement): void {
-  const item = element.closest(".fm-instance-tabs__item");
-  const next =
-    item?.nextElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]') ??
-    item?.previousElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]') ??
-    element
-      .closest(".fm-instance-tabs")
-      ?.querySelector<HTMLButtonElement>('[data-tab-kind="home"]');
+function focusSelectedTabAfterClose(element: HTMLElement): void {
+  const strip = element.closest(".fm-instance-tabs");
   const frame = element.closest(".fm-workspace-frame");
   requestAnimationFrame(() => {
+    // Radix activates on focus. Follow the selection made by the tab store
+    // after React commits the close, including when a background tab closed.
+    const next = strip?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]');
     if (next?.getClientRects().length) {
       next.focus();
       return;
@@ -137,17 +134,17 @@ function focusAdjacentTabAfterClose(element: HTMLElement): void {
 }
 
 function closeInstanceTab(port: number, element: HTMLElement): void {
-  focusAdjacentTabAfterClose(element);
+  focusSelectedTabAfterClose(element);
   instanceTabs.close(port);
 }
 
 function closeAnalyzeTab(tabId: string, element: HTMLElement): void {
-  focusAdjacentTabAfterClose(element);
+  focusSelectedTabAfterClose(element);
   analyzeSessionTabs.close(tabId);
 }
 
 function closeRemoteTab(remoteId: string, element: HTMLElement): void {
-  focusAdjacentTabAfterClose(element);
+  focusSelectedTabAfterClose(element);
   remoteBackends.remove(remoteId);
 }
 
