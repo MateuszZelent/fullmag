@@ -334,6 +334,8 @@ export interface LocalSessionSummaryLike {
 }
 
 export interface TabRouteContext {
+  /** The current UI port can lie outside the discovery window. */
+  readonly pagePort?: number;
   readonly analyzeTabIds?: ReadonlySet<string>;
   readonly previewIds?: ReadonlySet<string>;
   /** All live sessions on this backend (for multi-session `/session/<id>` routing). */
@@ -346,8 +348,9 @@ export interface TabRouteContext {
 
 function resolveInstancePort(
   port: number,
-  instances: TabRouteContext["instances"],
+  { instances, pagePort }: TabRouteContext,
 ): TabRouteAction | "wait" {
+  if (port === pagePort) return { kind: "home" };
   if (instances === null) return "wait";
   // A missing peer still owns an unavailable tab (ADR 0069). A port serving
   // this very API, including an alias, must never cover the local workspace.
@@ -384,9 +387,9 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
     case "preview":
       return context.previewIds?.has(route.id) ? route : { kind: "home" };
     case "instance":
-      return resolveInstancePort(route.port, context.instances);
+      return resolveInstancePort(route.port, context);
     case "session": {
-      if (route.port !== null) return resolveInstancePort(route.port, context.instances);
+      if (route.port !== null) return resolveInstancePort(route.port, context);
       if (route.sessionId) {
         if (!context.localSessions) return "wait";
         const exists = context.localSessions.some((entry) =>
@@ -418,7 +421,7 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
       if (context.instances === null) return "wait";
       const matches = context.instances.filter((instance) => {
         const session = instanceSession(instance);
-        return !instance.is_self && session !== undefined && sessionSlug(session.name) === route.slug;
+        return !instance.is_self && instance.port !== context.pagePort && session !== undefined && sessionSlug(session.name) === route.slug;
       });
       return matches.length === 1 ? { kind: "instance", port: matches[0].port } : { kind: "home" };
     }

@@ -275,6 +275,7 @@ export function TabRouteSync() {
       if (local && requested.kind === "analyze" && !analyzeTabIds.has(requested.id)) return;
       const action = resolveTabRoute(requested, {
         analyzeTabIds,
+        pagePort: Number(window.location.port || (window.location.protocol === "https:" ? 443 : 80)),
         currentSessionName,
         instances,
         localSessions: liveSessions,

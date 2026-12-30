@@ -108,6 +108,16 @@ describe("tab addresses", () => {
     expect(parseTabRoute("/instance/3201", "?port=3202")).toEqual({ kind: "home" });
   });
 
+  it("never embeds its own page outside the discovery port window", () => {
+    for (const address of ["/instance/3301", "/session/rings?port=3301"]) {
+      const url = new URL(address, "http://127.0.0.1:3301");
+      const route = parseTabRoute(url.pathname, url.search);
+      const context = { currentSessionName: null, pagePort: 3301 };
+      expect(resolveTabRoute(route, { ...context, instances: [] })).toEqual({ kind: "home" });
+      expect(resolveTabRoute(route, { ...context, instances: null })).toEqual({ kind: "home" });
+    }
+  });
+
   it("excludes this API and refuses ambiguous names across peers", () => {
     const context = {
       currentSessionName: null,
