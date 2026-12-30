@@ -95,6 +95,41 @@ export const DEV_BACKEND_IMAGE_RE =
   /^fullmag\/(?:development-backend|fullmag-worktree-valid-slot-[1-9][0-9]*-[0-9a-f]{16}-development-backend):inputs-[0-9a-f]+$/;
 const SHA1_RE = /^[0-9a-f]{40}$/i;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+
+/** The host provisioner must not use a different CLI default for its periodic scan. */
+export async function bindInventoryEngine(mainRepo, execCommand = defaultBuildExecCommand) {
+  async function observe() {
+    const result = await execCommand("python3", ["-B", "scripts/docker_storage_inventory.py", "--engine-capacity"],
+      { cwd: mainRepo, timeoutMs: 30_000 });
+    let row;
+    if (result?.exitCode === 0 && !result.stdoutTruncated && typeof result.stdout === "string" &&
+        result.stdout.length <= 4096) {
+      try { row = JSON.parse(result.stdout); } catch { /* Invalid evidence stays unknown. */ }
+    }
+    if (row?.schema !== "fullmag.engine-capacity.v1" || row.authorizes_writes !== false ||
+        !["podman", "docker"].includes(row.engine) || typeof row.endpoint !== "string" ||
+        !/^unix:\/\/\/[^\\\0\r\n]+$/.test(row.endpoint) || path.normalize(row.endpoint.slice(7)) !== row.endpoint.slice(7) ||
+        ![row.store_sha256, row.session_sha256].every((v) => typeof v === "string" && SHA256_RE.test(v))) {
+      throw new Error("INVENTORY_ENGINE_UNKNOWN");
+    }
+    return { endpoint: row.endpoint, key: JSON.stringify([row.engine, row.endpoint, row.store_sha256, row.session_sha256]) };
+  }
+  const pin = await observe();
+  const recheck = async () => {
+    if ((await observe()).key !== pin.key) throw new Error("INVENTORY_ENGINE_CHANGED");
+  };
+  return {
+    key: pin.key,
+    recheck,
+    async execCommand(bin, args, options) {
+      if (bin !== "docker") return execCommand(bin, args, options);
+      if (["exec", "run", "rm"].includes(args[0])) await recheck();
+      const request = args[0] === "run" ? ["run", "--pull", "never", ...args.slice(1)] : args;
+      return execCommand(bin, ["--host", pin.endpoint, ...request], options);
+    },
+  };
+}
+
 const RESOLVE_CONTEXT_PY = [
   "import json, os, pathlib, sys",
   "repo = pathlib.Path(sys.argv[1]).resolve()",

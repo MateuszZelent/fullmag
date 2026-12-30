@@ -298,13 +298,14 @@ class LayerTests(unittest.TestCase):
 
     def test_provisioner_probe_rechecks_engine_without_service_or_artifact_inspection(self):
         from unittest.mock import Mock
-        binding = Mock(engine="podman", store_sha256=A)
+        binding = Mock(engine="podman", store_sha256=A, session_sha256=B, endpoint="unix:///podman.sock")
         with patch("docker_engine_inventory.podman_graph_capacity", return_value={"store_sha256": A}) as probe, \
                 patch.object(self.host, "inspect_consumers", side_effect=AssertionError("service probe")), \
                 patch.object(self.host, "volumes", side_effect=AssertionError("volume traversal")):
             snapshot = self.host.engine_capacity(binding)
             binding.recheck.assert_called_once_with()
             self.assertEqual(snapshot["graph"]["store_sha256"], snapshot["store_sha256"])
+            self.assertEqual((snapshot["session_sha256"], snapshot["endpoint"]), (B, "unix:///podman.sock"))
             self.assertEqual(snapshot["minimum_bytes"], 32 * 1024**3)
             self.assertGreaterEqual(snapshot["minimum_inodes"], 256)
             self.assertFalse(snapshot["authorizes_writes"])

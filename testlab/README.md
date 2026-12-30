@@ -27,6 +27,12 @@ przygotowanie. Sprawny backend można nadal wykorzystać bez zmian.
 Dla Docker Desktop sprawdzenie wnętrza VM należy do launchera.
 Kontrola wstępna nie rezerwuje miejsca na cały czas pracy kilku agentów.
 
+Okresowy spis pakietów stosuje lokalne gniazdo wskazane przez launcher
+Fullmaga. Przed wywołaniem polecenia w kontenerze, uruchomieniem albo
+usunięciem kontenera pomocniczego i przed wysłaniem spisu porównuje silnik,
+magazyn i sesję. Przy zmianie połączenia odrzuca spis oraz pamięć podręczną
+poprzedniego magazynu. Pomocnik spisu wymaga lokalnego obrazu.
+
 W trybach `solver_headless` oraz `ui` dla konkretnego commita Fullmaga wykonawca czeka
 do 8 godzin na podjęcie pierwszego zlecenia przygotowania środowiska przez
 provisioner. Po podjęciu zlecenia obowiązuje limit 20 godzin liczony od

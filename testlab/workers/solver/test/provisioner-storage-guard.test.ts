@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { scanBuiltPackages } from "../../../adapters/fullmag-provisioner/build-inventory.mjs";
+import { bindInventoryEngine, scanBuiltPackages } from "../../../adapters/fullmag-provisioner/build-inventory.mjs";
 import { SlotPoolManager, managedDiskProbe } from "../../../adapters/fullmag-provisioner/slot-pool.mjs";
 
 const GiB = 1024 ** 3;
@@ -90,4 +90,39 @@ test("inventory leaves pressure unknown after the engine probe fails", async () 
   });
   assert.equal(snapshot.free_disk_bytes, null);
   assert.equal(snapshot.disk_used_pct, null);
+});
+
+test("inventory commands remain on the launcher socket and reject drift before service or helper actions", async () => {
+  const commands: string[][] = [];
+  const pin = { ...report, endpoint: "unix:///run/user/1010/podman.sock", session_sha256: "e".repeat(64) };
+  let snapshot = pin;
+  const bound = await bindInventoryEngine("/repo", async (bin: string, args: string[]) => {
+    if (bin === "python3") {
+      assert.deepEqual(args, ["-B", "scripts/docker_storage_inventory.py", "--engine-capacity"]);
+      return reply(snapshot);
+    }
+    commands.push([bin, ...args]);
+    return reply({});
+  });
+  await bound.execCommand("docker", ["volume", "ls"]);
+  await bound.execCommand("git", ["show"]);
+  await bound.execCommand("docker", ["run", "--rm", "image"]);
+  assert.deepEqual(commands, [
+    ["docker", "--host", pin.endpoint, "volume", "ls"],
+    ["git", "show"],
+    ["docker", "--host", pin.endpoint, "run", "--pull", "never", "--rm", "image"],
+  ]);
+  for (const change of [{ endpoint: "unix:///new.sock" }, { session_sha256: "b".repeat(64) },
+    { store_sha256: "c".repeat(64) }, { engine: "docker" }]) {
+    snapshot = { ...pin, ...change };
+    for (const action of ["rm", "exec", "run"]) {
+      await assert.rejects(() => bound.execCommand("docker", [action, "id"]), /INVENTORY_ENGINE_CHANGED/);
+    }
+    await assert.rejects(() => bound.recheck(), /INVENTORY_ENGINE_CHANGED/);
+  }
+  assert.equal(commands.length, 3);
+  for (const endpoint of ["tcp://example", "unix:///old/../other", "", "unix:///socket\\n", "unix:///socket\n"]) {
+    await assert.rejects(() => bindInventoryEngine("/repo", async () => reply({ ...pin, endpoint })),
+      /INVENTORY_ENGINE_UNKNOWN/);
+  }
 });

@@ -869,14 +869,19 @@ describe("Provisioner helper container lifecycle", () => {
       buildInventoryIntervalMs: 5_000,
       fetchImpl: async () => new Response(null, { status: 204 }),
       signal: ac.signal,
-      execCommand: async (bin: string, args: string[]) =>
-        bin === "python3"
-          ? {
-              exitCode: 0,
-              stdout: JSON.stringify({ project_id: STORAGE_CTX.projectId, volumes: STORAGE_CTX.volumes }),
-              stderr: "",
-            }
-          : docker.execCommand(bin, args),
+      execCommand: async (bin: string, args: string[]) => {
+        if (bin === "python3") {
+          const result = args.includes("--engine-capacity")
+            ? { schema: "fullmag.engine-capacity.v1", engine: "docker", endpoint: "unix:///docker.sock",
+                store_sha256: "a".repeat(64), session_sha256: "b".repeat(64),
+                graph: "deferred-to-launcher", authorizes_writes: false }
+            : { project_id: STORAGE_CTX.projectId, volumes: STORAGE_CTX.volumes };
+          return { exitCode: 0, stdout: JSON.stringify(result), stderr: "" };
+        }
+        assert.equal(bin, "docker");
+        assert.deepEqual(args.slice(0, 2), ["--host", "unix:///docker.sock"]);
+        return docker.execCommand(bin, args.slice(2));
+      },
     });
     const until = async (done: () => boolean) => {
       const deadline = Date.now() + 15_000;

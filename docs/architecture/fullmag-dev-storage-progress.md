@@ -257,6 +257,15 @@ Testy podmiany katalogu, rozbieżnych liczników i odmowy przed pobraniem
 użyły danych syntetycznych. Brak pomiaru nośnika nadrzędnego pozostaje
 ograniczeniem w WSL.
 
+Odczyt TestLaba na hoście wskazał 800 669 483 008 B dostępnego
+miejsca i brak deficytu. W osobnej próbie sprawdzono wskazanie tego
+samego wolumenu pakietów przez klienta Node i launcher. Pięć testów
+Node sprawdza m.in. odmowę przy zmianie magazynu, ochronę ciepłego
+backendu i odroczenie uruchomienia frontendu. Lokalnie wykonano również
+15 testów spisu i cyklu kontenerów pomocniczych. Zależny od skompilowanych
+pakietów portalu test integracyjny jest częścią oddzielnej kontroli CI.
+Próba nie kwalifikuje pracy całej stacji TestLab pod obciążeniem.
+
 Regresja `test_fifty_retirements_keep_one_pinned_publisher_and_no_unaccounted_payload`
 odtwarza 50 publikacji, podłączeń rollbacku, wycofań i ponownych GC na
 prywatnym drzewie testowym. W każdym cyklu inna grupa trzyma klucz przy
@@ -386,3 +395,4 @@ Status całego etapu wynika z powyższej macierzy.
 | `4cc2f14c1d636979550a0d374603a3601bb1d581` | [`97d523434c87`](https://github.com/MateuszZelent/fullmag/commit/97d523434c87e9ddd2c67f12dd3cabf38118ef4f) | P0.2 · właściciele historyczni i konsumenci control, testy i zgodne odczyty pakietów Podmana |
 | `243af90d6bee43e59f94d41e2c68c09ac65ad100` | [`3483d063523f`](https://github.com/MateuszZelent/fullmag/commit/3483d063523fbfa98aeac47934f422e857a24b9f) | P3.4 · miejsce i inode dla samego zatrzymania, 182 polecenia i odczyt potwierdzenia na Podmanie |
 | `54417e82d9e7db64eff811d139cc723d0d83aa99` | [`2b1b60d9d4da`](https://github.com/MateuszZelent/fullmag/commit/2b1b60d9d4da205526a241562f13cf1b1bde8524) | P3.4 · pomiar graphRoot przed pobraniem i budowaniem, 192 testy i próby odczytu Podmana |
+| `c104cf6e7af0cab14b268ad5afd467055d3efc63` | [`3a5a217fb681`](https://github.com/MateuszZelent/fullmag/commit/3a5a217fb681017573f2f1c5814ceb7f616d0fcf) | P3.5 · kontrola miejsca dla slotów TestLaba, 54 testy Python, 4 Node oraz odczyt na hoście |

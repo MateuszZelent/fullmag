@@ -475,6 +475,7 @@ def engine_capacity(binding):
         raise EngineError("Unknown storage engine")
     binding.recheck()
     return dict(schema="fullmag.engine-capacity.v1", engine=binding.engine, store_sha256=binding.store_sha256,
+                endpoint=binding.endpoint, session_sha256=binding.session_sha256,
                 minimum_bytes=disk.MIN_FREE_BUILD_BYTES, minimum_inodes=MIN_IDLE_STOP_INODES,
                 graph=graph, authorizes_writes=False)
 

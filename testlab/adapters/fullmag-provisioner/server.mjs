@@ -23,6 +23,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyGpuVisibility, parseNvidiaSmiGpuList } from "../../workers/common/src/gpu-visibility.mjs";
 import {
+  bindInventoryEngine,
   createInventoryScanState,
   defaultBuildExecCommand,
   findLocalDevBackendImage,
@@ -2594,7 +2595,8 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const withBuildCleanupLock = createSerialMutex();
   const withBuildSyncLock = createSerialMutex();
   const gitMetaCache = new Map();
-  const inventoryScanState = createInventoryScanState();
+  let inventoryScanState = createInventoryScanState();
+  let inventoryEngineKey = null;
   let cachedStorageContext = null;
   let lastCleanupReport = null;
 
@@ -2617,13 +2619,19 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   let deferredPostBuildCleanup = false;
   let deferredPostBuildMeta = null;
 
-  async function ensureStorageContext() {
-    if (cachedStorageContext) return cachedStorageContext;
-    cachedStorageContext = await resolveSharedStorageContext({
+  async function inventoryContext() {
+    const engine = await bindInventoryEngine(repoDir, buildExecCmd);
+    if (engine.key !== inventoryEngineKey) {
+      inventoryScanState = createInventoryScanState();
+      lastCleanupReport = null;
+      cachedStorageContext = null;
+      inventoryEngineKey = engine.key;
+    }
+    cachedStorageContext ??= await resolveSharedStorageContext({
       mainRepo: repoDir,
-      execCommand: buildExecCmd,
+      execCommand: engine.execCommand,
     });
-    return cachedStorageContext;
+    return { engine, storageCtx: cachedStorageContext };
   }
 
   const syncBuildsToHub = (explicitInventory = null) =>
@@ -2632,17 +2640,18 @@ export async function runConcurrentProvisionerLoops(config = {}) {
       try {
         let inventory = explicitInventory;
         if (!inventory) {
-          const storageCtx = await ensureStorageContext();
+          const { engine, storageCtx } = await inventoryContext();
           inventory = await scanBuiltPackages({
             mainRepo: repoDir,
             nodeId,
             slots: slotPool.listSlots(),
-            execCommand: buildExecCmd,
+            execCommand: engine.execCommand,
             gitMetaCache,
             lastCleanup: lastCleanupReport,
             storageContext: storageCtx,
             scanState: inventoryScanState,
           });
+          await engine.recheck();
         }
         await portalRequest(
           "/api/provisioner/builds/sync",
@@ -2651,20 +2660,24 @@ export async function runConcurrentProvisionerLoops(config = {}) {
         ).catch(() => {});
         return inventory;
       } catch {
+        // The helper may have updated the cached package list before a
+        // failed final engine check. Discard that generation on the next scan.
+        inventoryEngineKey = null;
         cachedStorageContext = null;
         return null;
       }
     });
 
   // Cheap enough to run beside a leased benchmark slot, when full inventory scans are paused.
-  const sweepHelperContainers = async () => {
+  const sweepHelperContainers = () => withBuildSyncLock(async () => {
     if (config.enableBuildInventory === false) return;
-    const storageCtx = await ensureStorageContext();
+    const { engine, storageCtx } = await inventoryContext();
     await sweepNeverStartedHelpers({
       packagesVolume: storageCtx.volumes.packages,
-      execCommand: buildExecCmd,
+      execCommand: engine.execCommand,
     });
-  };
+    await engine.recheck();
+  });
 
   const runBuildCacheCleanup = ({ trigger = "post_build" } = {}) =>
     withBuildCleanupLock(async () => {
