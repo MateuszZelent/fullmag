@@ -118,6 +118,30 @@ class AdmissionTests(unittest.TestCase):
             admission.finish(self.binding, op, dict(op["receipt"], attempt="c" * 32))
         self.assertEqual(disk.inspect_budget(self.domain)["active"], 1)
 
+    def test_each_control_writer_has_an_explicit_growth_decision(self):
+        from docker_storage_writers import CONTROL_WRITERS
+        classified = (set(admission.PROFILES) - {"helper-pull", "frontend-checks"})
+        self.assertTrue(classified.isdisjoint(admission.IMAGES | admission.CONTROL_ONLY))
+        self.assertTrue(admission.IMAGES.isdisjoint(admission.CONTROL_ONLY))
+        self.assertEqual(classified | admission.IMAGES | admission.CONTROL_ONLY, set(CONTROL_WRITERS))
+        with self.assertRaisesRegex(disk.BudgetError, "unclassified"):
+            self.start(phase="new-heavy-writer")
+
+    def test_snapshot_reserves_pinned_tree_sizes_and_rejects_missing_inventory(self):
+        op = dict(receipt=dict(phase="isolated-session-snapshot", attempt="a" * 32,
+                               compose_project="project"), helper_container_id="b" * 64, daemon_pending=False)
+        for size in (None, True, -1):
+            with self.subTest(size=size), self.assertRaises(disk.BudgetError):
+                op["receipt"]["inputs"] = {"copy_bytes": size}
+                admission.begin(self.binding, op, timeout=0)
+        op["receipt"]["inputs"] = {"copy_bytes": 75 * GIB + 45}
+        self.free = 108
+        with self.assertRaisesRegex(disk.BudgetError, "insufficient-capacity"):
+            admission.begin(self.binding, op, timeout=0)
+        self.free = 150
+        admission.begin(self.binding, op, timeout=0)
+        self.assertEqual(disk.inspect_budget(self.domain)["outstanding_bytes"], 76 * GIB + 45)
+
     def test_no_build_envelope_on_hit_or_stop(self):
         for phase in ("toolchain", "image-dev", "image-backend", "stop-bootstrap"):
             self.assertNotIn("disk_reservation", self.start(phase=phase)["receipt"])

@@ -32,9 +32,33 @@ PROFILES = {
     "nf-scientific": ("test", 32), "boris-reference": ("test", 32),
     "gsg-reference": ("test", 32), "gsg-mesh-preparation": ("test", 32),
     "frontend-checks": ("frontend", 12), "frontend-recovery": ("frontend", 12), "helper-pull": ("pull", 24),
+    "recovery-promotion": ("restore", 16), "package-recovery": ("restore", 16),
+    "isolated-session-snapshot": ("restore", 1), "snapshot-control-prepare": ("restore", 1),
+    "succeeded-namespace-layer-snapshot": ("restore", 16),
+    "succeeded-namespace-snapshot": ("restore", 1), "succeeded-namespace-native": ("restore", 1),
     "cache-maintenance": ("maintenance", 1), "cache-retirement": ("recovery", 1),
 }
 IMAGES = {"toolchain", "image-dev", "image-backend"}
+
+# These paths journal metadata, stop/drain or reconcile retained state.
+# A stop must remain possible under pressure. Require explicit review of
+# every new BuildControl phase instead of treating typos as zero growth.
+CONTROL_ONLY = frozenset("""
+api-exit-stop api-exit-stop-preview cancel-failed-no-spawn candidate-history capture-failure-reconcile
+claimed-interruption-collect claimed-interruption-complete claimed-interruption-prepare
+claimed-interruption-request-collect claimed-interruption-verify-prepare
+cold-stored-budget-stop cold-stored-budget-stop-preview console-shutdown container-recovery-preparation
+drained-writer-stop drained-writer-stop-preview group-ledger-bootstrap group-ledger-finish
+group-ledger-promote group-ledger-relocation group-ledger-relocation-inspect host-device-reattest
+linux-host-readmission observed-exit-settle observed-exit-verify pending-recovery-candidate
+pending-recovery-publication pre-ack-retry pre-api-capture-checkpoint pre-api-finalization preclaim-cancellation
+preowner-drained-stop preowner-drained-stop-preview preowner-policy-stop preowner-policy-stop-preview
+preowner-probe-stop preowner-probe-stop-preview retire-empty-capture startup-diagnostic-stop
+startup-diagnostic-stop-preview startup-recovery-stop startup-recovery-stop-preview stop-bootstrap
+stop-bootstrap-frontend stop-diagnostic stop-diagnostic-preview stop-empty-api-abort stop-failed-runtime
+stop-fenced-idle stop-linux-oom-ready stop-scheduler-timeout stop-unadmitted succeeded-namespace-preview
+succeeded-namespace-retirement succeeded-namespace-stop
+""".split())
 
 
 def identity(path):
@@ -265,6 +289,7 @@ def begin(binding, operation, *, control=None, image_miss=False, timeout=15, acc
     phase = receipt["phase"]
     profile = ("build", 80) if image_miss and phase in IMAGES else PROFILES.get(phase)
     if not profile:
+        _require(phase in CONTROL_ONLY or phase in IMAGES, "unclassified Podman writer")
         return
     _require("disk_grant" not in operation, "duplicate reservation")
     kind, size = profile
@@ -281,7 +306,12 @@ def begin(binding, operation, *, control=None, image_miss=False, timeout=15, acc
     holder = _digest(binding.store_sha256, operation["helper_container_id"])
     shared_key = operation["helper_container_id"] if phase == "helper-pull" else ""
     attempt = disk.Attempt(receipt["attempt"], receipt["compose_project"], holder, phase, kind, shared_key)
-    peak = disk.PeakBytes(size * GIB, package_bytes=size * GIB if kind == "build" else 0,
+    growth = size * GIB
+    if phase == "isolated-session-snapshot":
+        copy_bytes = receipt.get("inputs", {}).get("copy_bytes")
+        _require(type(copy_bytes) is int and copy_bytes >= 0, "missing snapshot size inventory")
+        growth += copy_bytes
+    peak = disk.PeakBytes(growth, package_bytes=size * GIB if kind == "build" else 0,
                           private_test_bytes=size * GIB if kind == "test" else 0,
                           io_bytes=GIB if kind == "maintenance" else 0)
     if domain.observe().free_inodes < 1024:
