@@ -31,7 +31,7 @@ PROFILES = {
     "claimed-runtime-checks": ("test", 32), "verification": ("test", 32), "browser-qa": ("test", 16),
     "nf-scientific": ("test", 32), "boris-reference": ("test", 32),
     "gsg-reference": ("test", 32), "gsg-mesh-preparation": ("test", 32),
-    "frontend-recovery": ("frontend", 12), "helper-pull": ("pull", 24),
+    "frontend-checks": ("frontend", 12), "frontend-recovery": ("frontend", 12), "helper-pull": ("pull", 24),
     "cache-maintenance": ("maintenance", 1), "cache-retirement": ("recovery", 1),
 }
 IMAGES = {"toolchain", "image-dev", "image-backend"}
@@ -199,7 +199,7 @@ def recover(binding, domain, terminals, control, operation):
         grant = disk.parse_record(domain, row)
         attempt = grant.attempt
         name = "fullmag-control-" + attempt.attempt_id
-        if name in helpers or attempt.phase == "helper-pull":
+        if name in helpers or attempt.phase in {"helper-pull", "frontend-checks"}:
             continue
         path = f"{attempt.phase}/attempts/{attempt.attempt_id}/terminal.json"
         terminal = control.read(path, optional=True)

@@ -1102,6 +1102,54 @@ sync /control/verification
         raise BuildControlError("Cannot confirm frontend verification fence: " + reason)
 
 
+FRONTEND_DISK_REF = "verification/frontend-disk-terminal.json"
+
+
+def _frontend_accounting(control, binding):
+    """The successor has acquired the fence. Reconcile only the last confirmed receipt."""
+    if binding is None or binding.engine != "podman":
+        return None
+    import podman_admission as admission
+    import docker_disk_budget as disk
+
+    accounting = domain, terminals = admission.coordinator(binding)
+    rows, _ = disk.pending_for(domain, control.project, binding.store_sha256)
+    for row in rows:
+        grant = disk.parse_record(domain, row)
+        if grant.attempt.phase != "frontend-checks":
+            continue
+        marker = control.read(FRONTEND_DISK_REF, optional=True)
+        if not isinstance(marker, dict) or marker.get('attempt') != grant.attempt.attempt_id:
+            raise BuildControlError('Unconfirmed frontend disk reservation')
+        scope = marker.get('scope')
+        if not isinstance(scope, str) or not re.fullmatch("frontend-[a-z-]+", scope):
+            raise BuildControlError('Invalid frontend disk reference')
+        path = f'verification/{scope}-checks'
+        if scope in FRONTEND_HISTORY_SCOPES:
+            path += '/attempts/' + grant.attempt.attempt_id
+        if marker.get('receipt_path') != path + '/receipt.json' or marker.get('control_volume') != control.volume:
+            raise BuildControlError('Frontend disk receipt path changed')
+        receipt = control.read(marker['receipt_path'])
+        helper = hashlib.sha256(canonical(marker)).hexdigest()
+        if (receipt.get('state') not in ('failed', 'succeeded') or receipt.get('disk_helper_id') != helper
+                or receipt.get('disk_dispatch_confirmed') is not True or receipt.get('disk_reservation') != row
+                or receipt.get('scope') != scope or receipt.get('compose_project') != control.project):
+            raise BuildControlError('Frontend disk receipt differs')
+        operation = dict(disk_grant=grant, disk_terminals=terminals, helper_container_id=helper,
+                         daemon_pending=False, receipt={key: receipt[key] for key in
+                         ('phase', 'attempt', 'compose_project', 'disk_helper_id', 'disk_reservation')})
+        _settle_frontend(binding, operation, receipt)
+    return accounting
+
+
+def _settle_frontend(binding, operation, receipt):
+    import podman_admission as admission
+    operation['receipt'].update(state='succeeded' if receipt['state'] == 'succeeded' else 'failed-confirmed',
+                                disk_dispatch_confirmed=receipt['disk_dispatch_confirmed'],
+                                frontend_proof_sha256=hashlib.sha256(canonical(receipt) + b"\n").hexdigest())
+    admission.finish(binding, operation, operation['receipt'])
+
+
 def frontend_import_checks(control, selected, identity, *, scope='frontend-import'):
     import hashlib
     import time
@@ -1191,7 +1239,13 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                  'src/kernel/api/generated/openapi-v2.json', 'src/kernel/api/generated/openapi-v2-types.ts',
                  'src/kernel/api/generated/openapi-v2-client.ts', 'src/kernel/api/generated/openapi-v2-paths.ts')
         return {name: hashlib.sha256((selected / 'apps/control-room' / name).read_bytes()).hexdigest() for name in files}
+    import podman_admission as admission
+    from docker_engine_inventory import current_engine
+    binding = current_engine()
+    operation = dict(receipt=dict(phase="frontend-checks", attempt=token, compose_project=control.project),
+                     helper_container_id=hashlib.sha256(canonical(marker)).hexdigest(), daemon_pending=False)
     try:
+        admission.begin(binding, operation, accounting=_frontend_accounting(control, binding))
         before = services()
         pins = receipt['services_before'] = service_pins(before)
         volumes = codegen._inspect_technical_volumes(control.project, before['backend'][1], before['frontend'][1])
@@ -1215,6 +1269,10 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         for name, arguments in commands:
             if receipt['log_bytes'] + FRONTEND_LOG_RESERVE > receipt['log_byte_limit']:
                 raise BuildControlError('Frontend verification log budget reached; previous streams retained')
+            if 'disk_grant' in operation:
+                admission.recheck(operation)
+                receipt.update(operation['receipt'])
+                control.write(root + '/receipt.json', receipt)
             item = {'name': name, 'arguments': list(arguments), 'state': 'running'}
             receipt['commands'].append(item)
             started = time.monotonic()
@@ -1225,8 +1283,10 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                 'CI=1', 'FULLMAG_TEST_SOURCE_ROOT=/opt/fullmag/source', *arguments)
             try:
                 timeout = 1800 if scope == 'frontend-materials-full' and name in {'lint', 'vitest-full'} else 600
+                operation['daemon_pending'] = True
                 stdout, stderr = codegen._run_frontend(before['frontend'][0], command, timeout=timeout,
                                                        stdout_limit=FRONTEND_STDOUT_BYTES, confirm_exit=True)
+                operation['daemon_pending'] = False
                 for stream, raw in (('stdout', stdout), ('stderr', stderr)):
                     relative = root + '/' + name + '.' + stream + '.log'
                     control.write_bytes(relative, raw)
@@ -1236,6 +1296,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
             except codegen.CodegenError as error:
                 # A timed-out Docker exec may still own the per-command flock; never continue or retry it.
                 unknown = bool(error.reconciliation_required)
+                operation['daemon_pending'] = unknown
                 item['reconciliation_required'] = unknown
                 raw = str(error).encode('utf-8')
                 control.write_bytes(root + '/' + name + '.error.log', raw[:65536])
@@ -1289,9 +1350,16 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
             item.get('reconciliation_required') for item in receipt['commands'])
         receipt.update(state='outcome-unknown' if unknown else 'failed', exit_code=2 if unknown else 1,
                        error=str(error)[:4096], reconciliation_required=unknown)
+    if 'disk_grant' in operation:
+        receipt.update(operation['receipt'])
+        receipt['disk_dispatch_confirmed'] = receipt['state'] != 'outcome-unknown' and not operation['daemon_pending']
     control.write(root + '/receipt.json', receipt)
     if receipt['state'] != 'outcome-unknown':
+        if 'disk_grant' in operation:
+            control.write(FRONTEND_DISK_REF, marker)
         _frontend_fence(control, marker, terminal=receipt)
+        if 'disk_grant' in operation:
+            _settle_frontend(binding, operation, receipt)
     print(json.dumps(receipt, indent=2))
     return receipt['exit_code']
 

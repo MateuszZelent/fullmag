@@ -534,6 +534,49 @@ class FrontendImportCheckTests(unittest.TestCase):
             identity or {'worktree_id': 'selected'}, scope=scope)
         return result, self.control.write.call_args.args[1]
 
+    def test_podman_frontend_checks_reserve_before_exec_and_keep_unknown_grant(self):
+        import docker_engine_inventory as engine
+        import docker_disk_budget as disk
+        import podman_admission as admission
+
+        gib = 1024**3
+        terminal = {}
+        free = 38
+        domain = disk.Domain(
+            "podman", "store", "device", disk.Policy(*[200 * gib] * 4, 32 * gib, 2 * gib, 1, gib),
+            lambda: disk.Capacity(free * gib, 2000000, disk.PeakBytes(0), "single-domain",
+                                  True, True, terminals=terminal),
+            journal_root=self.root, journal_identity=admission.identity(self.root))
+        binding = mock.Mock(engine="podman", store_sha256="b" * 64)
+        with mock.patch.object(engine, "current_engine", return_value=binding), \
+                mock.patch.object(admission, "coordinator", return_value=(domain, terminal)), \
+                mock.patch.object(admission.time, "sleep", side_effect=disk.BudgetError("denied")):
+            self.assertEqual(self.run_checks()[0], 1)
+            self.execute.assert_not_called()
+            free = 128
+            calls = []
+            def execute(*args, **kwargs):
+                calls.append(disk.inspect_budget(domain)["outstanding_bytes"])
+                return b"ok", b""
+            self.execute.side_effect = execute
+            self.assertEqual(self.run_checks()[0], 0)
+            self.assertTrue(calls and set(calls) == {12 * gib})
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 0)
+            durable = {}
+            self.control.write.side_effect = lambda path, record: durable.update({path: dict(record)})
+            self.control.read.side_effect = lambda path, optional=False: durable.get(path)
+            with mock.patch.object(admission, "finish", side_effect=OSError("lost after durable close")):
+                with self.assertRaisesRegex(OSError, "durable close"):
+                    self.run_checks()
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 12 * gib)
+            self.assertEqual(self.run_checks()[0], 0)
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 0)
+            self.execute.side_effect = OSError("pipe")
+            status, failed = self.run_checks("frontend-stl")
+            self.assertEqual(status, 2)
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 12 * gib)
+            self.assertEqual(failed["disk_reservation"]["attempt"]["attempt_id"], failed["attempt"])
+
     def test_all_frontend_histories_share_a_bound_and_a_durable_close_fence(self):
         self.assertEqual(set(checks.FRONTEND_HISTORY_SCOPES), {"frontend-woodpile", "frontend-stl",
             "frontend-bdmm", "frontend-materials", "frontend-materials-full", "frontend-microlab-profile"})
