@@ -56,11 +56,9 @@ import {
 } from "@/shared/domain/analysis/comparisonModel";
 import {
   buildDefaultFftViews,
-  buildFftSpatialModeView,
   buildFftSpectrumPipelineSpec,
   buildFftSpectrumPythonScript,
   computeFftDisplaySeries,
-  extractFftSpatialField,
   extractStableFftPeaks,
   FftSpectrumController,
   normalizeFftDraftParams,
@@ -104,7 +102,8 @@ import { Switch } from "@/shared/ui/Switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 import { cn } from "@/shared/utils/className";
 
-import { FftSpatialModeView, type FftSpatialPayload } from "./FftSpatialModeView";
+import { extractFftFieldView, readFftField } from "@/shared/analysis/fftFieldOutput";
+import { FftSpatialModeView, type FftSpatialPayload } from "@/shared/analysis/FftSpatialModeView";
 import { FFT_SPECTRUM_ACCEPTED_REFERENCE_QUANTITIES } from "./fftMetadata";
 
 const DEFAULT_INSTANCE_ID = "fft-instance-default";
@@ -1163,18 +1162,8 @@ export function WorkspaceBoundFftSpectrumCenter({
     const cached = new Map<string, DerivedDataset>();
     if (!workspaceInstance || !spectrum || sourceChanged || !registryRevision) return cached;
     for (const view of workspaceInstance.views) {
-      if (view.kind !== "spatial-mode" || !view.sampleId || !view.datasetId ||
-          view.outputRevision !== String(workspaceInstance.resultRevision)) continue;
-      const child = derivedRegistry.get(view.datasetId);
-      if (child?.datasetKind === "fft_spatial_mode" && child.producerInstanceId === workspaceInstance.instanceId &&
-          child.outputId === view.viewId && child.outputRevision === workspaceInstance.resultRevision &&
-          child.parentSourceId === spectrum.parentSourceId && !child.isSynthetic && child.hasSpatialModeSlice &&
-          child.recipe.spec.focus_frequency_hz === view.frequencyHz &&
-          child.parentInputs?.some((ref) => ref.kind === "instance_output" &&
-            ref.id === spectrum.id && ref.revision === view.outputRevision) &&
-          derivedRegistry.hasPayload(child.payloadLeaseId)) {
-        cached.set(view.sampleId, child);
-      }
+      const child = readFftField(derivedRegistry, spectrum, workspaceInstance, view);
+      if (child && view.sampleId) cached.set(view.sampleId, child);
     }
     return cached;
   }, [derivedRegistry, registryRevision, sourceChanged, spectrum, workspaceInstance]);
@@ -1429,64 +1418,16 @@ export function WorkspaceBoundFftSpectrumCenter({
       return;
     }
 
-    // Reuse the exact input path, target and sampling of the committed FFT, never the latest draft.
-    const spec = {
-      ...spectrum.recipe.spec,
-      focus_frequency_hz: peak.frequencyHz,
-      focus_frequencies_hz: [],
-      extract_mode_3d: normalizeFftDraftParams(snapshot.params).extractMode3d,
-    };
-    const { instanceId: producerId, resultRevision } = workspaceInstance;
-    const generation = workspace.getResetGeneration();
-    const { selection, documentOwnerKey } = workspace.get();
-    const isCurrent = () => {
-      const current = workspace.get();
-      const producer = current.instances.find((item) => item.instanceId === producerId);
-      return generation === workspace.getResetGeneration() && current.documentOwnerKey === documentOwnerKey &&
-        producer?.status === "ready" && producer.resultRevision === resultRevision &&
-        producer.resultDatasetId === spectrum.id && producer.sourceId === snapshot.sourceId &&
-        (!producer.sourceId || (current.sourceRevisions[producer.sourceId] ?? producer.sourceRevision) === sourceRevision) &&
-        derivedRegistry.get(spectrum.id) === spectrum;
-    };
     setExtractingPeakId(peakSampleId);
     setModeExtractError(null);
     try {
       const isFemNodal = Boolean(result.fem_nodal) ||
         isFemNodalCatalog(targetCatalog, sourceInspection?.isFemNodalTrajectory ? "fem_nodal" : undefined);
-      const mode = await extractFftSpatialField(createClient(), spec, peak, resultRevision, isFemNodal);
-      if (!isCurrent()) return;
-
-      const id = `${spectrum.id}:mode:${peakSampleId}`;
-      const view = buildFftSpatialModeView(mode, id);
-      const child = derivedRegistry.register({
-        id,
-        ownerKey: spectrum.ownerKey,
-        payloadLeaseId: `lease:${id}`,
-        cacheKey: `${spectrum.cacheKey}:mode:${peakSampleId}`,
-        label: `${workspaceInstance.label} · ${view.label}`,
-        parentSourceId: spectrum.parentSourceId,
-        parentSourceKind: spectrum.parentSourceKind,
-        parentInputs: [{
-          kind: "instance_output", id: spectrum.id, outputId: "spectrum", revision: String(resultRevision),
-        }],
-        producerInstanceId: producerId,
-        outputId: view.viewId,
-        outputRevision: resultRevision,
-        datasetKind: "fft_spatial_mode",
-        compatibleModules: ["analysis.fft-spectrum"],
-        recipe: { kind: "single-trajectory", spec },
-        hasSpatialModeSlice: true,
-        payload: mode.femMode ?? mode.modeVolume3D ?? mode.modeSlice2D,
-      });
-      if (!derivedRegistry.hasPayload(child.payloadLeaseId)) {
-        derivedRegistry.remove(id);
-        throw new Error("The spatial field does not fit in the results cache. Reduce the target region and retry.");
-      }
-      if (!workspace.publishInstanceResultView(producerId, spectrum.id, view, workspace.get().selection === selection)) {
-        derivedRegistry.remove(id);
-      }
+      await extractFftFieldView(workspace, derivedRegistry, workspaceInstance, spectrum, createClient(), peak, isFemNodal);
     } catch (error) {
-      if (isCurrent()) setModeExtractError(error instanceof Error ? error.message : String(error));
+      if (derivedRegistry.get(spectrum.id) === spectrum) {
+        setModeExtractError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
       setExtractingPeakId(null);
     }

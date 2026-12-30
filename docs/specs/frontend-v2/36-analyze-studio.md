@@ -61,7 +61,11 @@ Analyze Studio
 │  ├─ ＋ Add Analysis
 │  ├─ FFT · Full                              Ready
 │  │  ├─ Spectrum
-│  │  └─ Peaks
+│  │  ├─ Peaks
+│  │  └─ Mode · 31.25 GHz
+│  ├─ Space-Time FFT
+│  │  ├─ Dispersion · S(k, f)
+│  │  └─ Profile · 31.25 GHz · all k
 │  ├─ FFT · Free Layer                        Ready
 │  │  ├─ Spectrum
 │  │  ├─ Peaks
@@ -77,6 +81,23 @@ Analyze Studio
 2. **Postprocessing** grupuje ręcznie dodawane instancje transformacji nad plikami `.zarr`, `.zarr.zip` i `.h5` (wiele niezależnych instancji `FFT Spectrum`, `STFT`, `Space-Time FFT`, ekstrakcja modów, `Comparison`) z własnym Inspectorem i jawnym `Compute`.
 3. **Analytical Studies** działa również w pustej sesji bez solvera i pliku. Wspólna biblioteka `Analytical Model Library` (`useAnalyticalModelLibraryResource`, wszystkie modele z API + `My Models`, 7-zakładkowa karta modelu) zasila wszystkie punkty wejścia. Modele podlegają wersjonowaniu kontraktu `fullmag.analytical_model_contract.v2` oraz bezpiecznemu odtwarzaniu fail-closed (migracja wyłącznie przy wykazanej równoważności numerycznej; w przeciwnym razie zachowanie oryginału i wyników tylko do odczytu z blokadą przeliczenia).
 4. Kliknięcie piku wybiera próbkę. Gdy brakuje pola modu, użytkownik widzi `＋ Extract Spatial Mode (Compute)`. Dopiero ta akcja zleca ekstrakcję dla wybranego piku i rewizji. Po sukcesie `Mode · …` otwiera gotowe pole.
+
+### Rozróżnienie wyników modalnych i transformacji trajektorii
+
+| Wybór użytkownika | Źródło i warunek dostępności | Tożsamość wyniku |
+|---|---|---|
+| `Solver Results → Eigensolve · FMR` | Etap modalny FMR lub odpowiadający mu zapisany wynik | Etap, rewizja, identyfikator modu własnego. |
+| `Solver Results → Eigensolve · Multi-k → Modal Dispersion` | Etap dla wielu punktów k lub zapisane widmo modalne na ścieżce k | Etap, rewizja, punkt k i identyfikator modu. Widok pola wymaga zapisanych wektorów. |
+| `Postprocessing → FFT Spectrum → Peaks → Extract Spatial Mode` | Widmo czasowe. Do ekstrakcji potrzebna jest trajektoria przestrzenna. | Instancja, rewizja widma i próbka piku. Pole jest zespoloną składową czasową odpowiedzi w wybranej częstotliwości. |
+| `Postprocessing → Space-Time FFT → Dispersion → Extract profile · all k` | Trajektoria na regularnej siatce z równomiernym próbkowaniem czasu. Wybór punktu na mapie lub dodatniej częstotliwości bieżącego przekroju. | Instancja, rewizja mapy i indeks częstotliwości. W polu sumują się wkłady wszystkich k dla tej częstotliwości. |
+
+Samo LLG z zapisanymi polami wystarcza do dodania obu transformacji.
+Przy samym średnim przebiegu czasowym brakuje informacji o rozkładzie przestrzennym.
+Pole przy wybranym f pochodzi z ponownego odczytu oryginalnej trajektorii na jawne
+żądanie. Z mapy mocy nie odtwarza się fazy. Wybór innego k w tym samym wierszu
+mapy daje ten sam profil `all k`. Izolacja jednej fali lub jednej gałęzi przy
+wspólnej częstotliwości wymaga osobnego filtru przestrzennego i walidacji.
+Takiego rozdzielenia nie wolno wnioskować z etykiety piku ani z wyniku Eigensolve.
 
 ## 2. Jedna powierzchnia pracy
 

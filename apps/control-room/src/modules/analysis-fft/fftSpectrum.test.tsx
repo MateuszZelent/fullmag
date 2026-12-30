@@ -13,8 +13,8 @@ vi.mock("echarts", () => ({
 }));
 
 // Only canvas drawing is stubbed. The public field adapter and tree projection are real.
-vi.mock("@/modules/analysis-plots/public", async (importOriginal) => {
-  const plots = await importOriginal<typeof import("@/modules/analysis-plots/public")>();
+vi.mock("@/modules/analysis-plots/components/SpatialModeViewerPane", async (importOriginal) => {
+  const plots = await importOriginal<typeof import("@/modules/analysis-plots/components/SpatialModeViewerPane")>();
   return {
     ...plots,
     SpatialModeViewerPane: ({ mode, primaryData }: SpatialModeViewerPaneProps) => (
@@ -91,6 +91,8 @@ import {
   createAnalyzeWorkspaceStore,
   createDerivedDatasetRegistry,
 } from "@/kernel/analysis";
+import { FftFieldRenderer } from "@/modules/analysis-plots/components/FftFieldRenderer";
+import { FftFieldRendererContext } from "@/shared/analysis/FftSpatialModeView";
 import { buildAnalyzeTreeProjection, type SpatialModeViewerPaneProps } from "@/modules/analysis-plots/public";
 import type { KernelApi } from "@/kernel/types";
 import {
@@ -109,6 +111,7 @@ import type {
 } from "@/shared/domain/analysis/targetScopeModel";
 import type { TrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
+import { extractFftFieldView, readFftField } from "@/shared/analysis/fftFieldOutput";
 import {
   FftSpectrumCenterWorkspace,
   formatFftAxisTick,
@@ -218,10 +221,10 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
     try {
       await act(async () => {
         root.render(
-          <div>
+          <FftFieldRendererContext.Provider value={FftFieldRenderer}>
             <FftSpectrumCenterWorkspace controller={controller} instanceId="fft-full" />
             <FftSpectrumCenterWorkspace controller={controller} instanceId="fft-free" />
-          </div>,
+          </FftFieldRendererContext.Provider>,
         );
       });
 
@@ -554,7 +557,9 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       workspace.selectInstanceView(id, viewId);
       root.render(
         <KernelContext.Provider value={kernel}>
-          <WorkspaceBoundFftSpectrumCenter key={id} client={client} instanceId={id} />
+          <FftFieldRendererContext.Provider value={FftFieldRenderer}>
+            <WorkspaceBoundFftSpectrumCenter key={id} client={client} instanceId={id} />
+          </FftFieldRendererContext.Provider>
         </KernelContext.Provider>,
       );
     });
@@ -643,6 +648,49 @@ describe("FftSpectrumCenterWorkspace (Stage 1D UI compute counting & isolation)"
       await act(async () => root.unmount());
       dom.restore();
     }
+  });
+
+  it("extracts a frequency profile from the dispersion source, with all k and a parent revision", async () => {
+    const workspace = createAnalyzeWorkspaceStore();
+    const registry = createDerivedDatasetRegistry();
+    const source = workspace.registerSource({
+      kind: "standalone-file", id: "data", path: "wave.h5", label: "wave", format: "hdf5",
+    });
+    const instance = workspace.createDraftInstance({
+      moduleId: "analysis.space-time-fft", label: "Space-time", sourceId: source.id,
+    });
+    const { instanceId } = instance;
+    const parent = registry.register({
+      id: "dsf", cacheKey: "key", label: "S(k,f)", parentSourceId: source.id,
+      parentSourceKind: source.kind, producerInstanceId: instanceId, outputId: "dsf",
+      outputRevision: 1, datasetKind: "dsf_1d", recipe: { kind: "single-trajectory", spec: {
+        path: "wave.h5", operation: "dispersion_1d", component: "mz", baseline: "mean",
+        t_start_s: 2e-10, window: "hann", zero_pad_factor: 2, roi_crop_absorber: false,
+        persist_to_results: false,
+      } },
+    });
+    workspace.beginInstanceCompute(instanceId, { attemptId: "line" });
+    workspace.markInstanceComputed(instanceId, { attemptId: "line", resultDatasetId: parent.id });
+    const runTrajectoryPipeline = vi.fn(async (spec: TrajectoryPipelineSpecWithTarget) => makeResult(spec, 8e9, 4));
+    const client = { runTrajectoryPipeline } as unknown as TrajectoryPostprocessingClient;
+    const current = () => workspace.get().instances[0]!;
+    const sample = { sampleId: "frequency-bin:1", frequencyHz: 8e9 };
+    await extractFftFieldView(workspace, registry, current(), parent, client, sample, false);
+    expect(runTrajectoryPipeline.mock.calls[0]?.[0]).toMatchObject({
+      path: "wave.h5", operation: "temporal_fft", component: "mz", t_start_s: 2e-10, focus_frequency_hz: 8e9,
+    });
+    const view = current().views.find((item) => item.sampleId === sample.sampleId)!;
+    expect(view.label).toContain("8 GHz · all k");
+    expect(readFftField(registry, parent, current(), view)).toMatchObject({
+      datasetKind: "fft_spatial_mode", parentInputs: [{ id: "dsf", outputId: "dsf", revision: "1" }],
+    });
+    workspace.selectInstanceView(instanceId, "space-time-heatmap");
+    workspace.selectInstanceView(instanceId, view.viewId);
+    expect(runTrajectoryPipeline).toHaveBeenCalledTimes(1);
+    expect(current().resultRevision).toBe(1);
+    workspace.beginInstanceCompute(instanceId, { attemptId: "line-2" });
+    workspace.markInstanceComputed(instanceId, { attemptId: "line-2", resultDatasetId: "dsf:rev2" });
+    expect(readFftField(registry, parent, current(), view)).toBeNull();
   });
 
   it("rejects a mismatched frequency, incomplete grid or non-finite spatial sample", () => {

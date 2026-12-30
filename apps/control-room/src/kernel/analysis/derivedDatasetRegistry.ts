@@ -120,7 +120,7 @@ export function compatibleModulesForDatasetKind(
         "analysis.runs",
       ];
     case "fft_spatial_mode":
-      return ["analysis.fft-spectrum"];
+      return ["analysis.fft-spectrum", "analysis.space-time-fft"];
     case "fmr_spectrum":
     case "fmr_field_map":
       return [

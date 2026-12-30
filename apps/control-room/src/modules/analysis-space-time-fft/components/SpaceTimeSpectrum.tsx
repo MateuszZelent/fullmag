@@ -14,6 +14,7 @@ import { buildSpectrumMap, sliceFrequencyHz, type SpectrumCell, type SpectrumVie
 interface SpectrumProps {
   readonly output: SpaceTimeFftPublishedOutput;
   readonly draftFrequencyHz?: number;
+  readonly renderProfileAction?: (frequencyBin: number) => JSX.Element | null;
   readonly onSelectFrequencyHz?: (hz: number) => void;
 }
 
@@ -54,8 +55,8 @@ function SlicePicker({ output, draftFrequencyHz, onSelectFrequencyHz }: Spectrum
 }
 
 const SpectrumChart = memo(function SpectrumChart({
-  output, view,
-}: { readonly output: SpaceTimeFftPublishedOutput; readonly view: SpectrumView }): JSX.Element {
+  output, view, renderProfileAction,
+}: SpectrumProps & { readonly view: SpectrumView }): JSX.Element {
   const map = useMemo(() => buildSpectrumMap(output, view), [output, view]);
   const [selected, setSelected] = useState<number | null>(null);
   const plane = output.outputKind === "dsf_3d";
@@ -147,6 +148,10 @@ const SpectrumChart = memo(function SpectrumChart({
       </p>
     );
   }
+  const selectedIndex = selected ?? map.peakIndex;
+  const frequencyBin = plane
+    ? (focusHz && view === "power" ? output.frequenciesHz.indexOf(focusHz) : -1)
+    : map.frequencyBins[selectedIndex];
   return (
     <>
       <ScientificEChart
@@ -157,14 +162,15 @@ const SpectrumChart = memo(function SpectrumChart({
       />
       <div className="flex flex-wrap items-center gap-fm-2 text-xs">
         <span className="text-fm-secondary">{selected === null ? "Maximum" : "Selected bin"}</span>
-        <output className="font-fm-mono text-fm-primary">{readout(map.cells[selected ?? map.peakIndex])}</output>
+        <output className="font-fm-mono text-fm-primary">{readout(map.cells[selectedIndex])}</output>
+        {output.frequenciesHz[frequencyBin] > 0 && renderProfileAction?.(frequencyBin)}
         {map.reduced && <span className="text-fm-muted">Showing the maximum in each block</span>}
       </div>
     </>
   );
-}, (previous, next) => previous.output.result === next.output.result && previous.view === next.view);
+});
 
-function SpectrumPanel({ output, draftFrequencyHz, onSelectFrequencyHz }: SpectrumProps): JSX.Element {
+function SpectrumPanel({ output, draftFrequencyHz, onSelectFrequencyHz, renderProfileAction }: SpectrumProps): JSX.Element {
   const [view, setView] = useState<SpectrumView>("power");
   const plane = output.outputKind === "dsf_3d";
   const hasAlternative = plane
@@ -188,7 +194,7 @@ function SpectrumPanel({ output, draftFrequencyHz, onSelectFrequencyHz }: Spectr
           ]}
         />
       )}
-      <SpectrumChart key={view} output={output} view={view} />
+      <SpectrumChart key={view} output={output} view={view} renderProfileAction={renderProfileAction} />
       {plane && view === "power" && (
         <SlicePicker output={output} draftFrequencyHz={draftFrequencyHz} onSelectFrequencyHz={onSelectFrequencyHz} />
       )}

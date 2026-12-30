@@ -5,23 +5,12 @@ import { useEffect, useMemo } from "react";
 import {
   useAnalysisContextStore,
   type ActiveResultFieldRef,
-  type AnalysisViewNode,
 } from "@/kernel/analysis";
-import { SpatialModeViewerPane, resolveSpatialFieldDataFromPayload } from "@/modules/analysis-plots/public";
-import type {
-  TrajectoryFemMode,
-  TrajectoryModeSlice2D,
-  TrajectoryModeVolume3D,
-} from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import type { FftSpatialModeViewProps } from "@/shared/analysis/FftSpatialModeView";
 
-export type FftSpatialPayload = TrajectoryModeSlice2D | TrajectoryModeVolume3D | TrajectoryFemMode;
+import { SpatialModeViewerPane, resolveSpatialFieldDataFromPayload } from "./SpatialModeViewerPane";
 
-export function FftSpatialModeView({ view, sourceId, payload, leaseId }: {
-  view: AnalysisViewNode;
-  sourceId: string;
-  payload?: FftSpatialPayload | null;
-  leaseId?: string;
-}) {
+export function FftFieldRenderer({ view, sourceId, payload, leaseId }: FftSpatialModeViewProps) {
   const store = useAnalysisContextStore();
   const field = useMemo((): ActiveResultFieldRef | null => {
     if (!payload || !view.sampleId || !view.outputRevision || view.frequencyHz == null) return null;
@@ -53,12 +42,15 @@ export function FftSpatialModeView({ view, sourceId, payload, leaseId }: {
       // The previous view may be looking at a different component or plane.
       store.patchSpatialVisualization({ plane: "xy", component: "magnitude", showArrows: field.showArrows });
     }
+    return () => {
+      if (field && store.get().activeResultFieldRef?.id === field.id) store.setActiveResultFieldRef(null);
+    };
   }, [data, field, leaseId, store]);
 
   if (!data || !field) {
     return (
       <p className="p-fm-3 text-xs text-fm-warning" role="status">
-        This mode field is unavailable for the selected spectrum revision. Return to Peaks to extract it again.
+        This mode field is unavailable for the selected spectrum revision. Return to the spectrum to extract it again.
       </p>
     );
   }

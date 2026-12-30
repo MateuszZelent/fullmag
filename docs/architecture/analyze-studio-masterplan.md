@@ -28,6 +28,12 @@ Odbiór wymaga wykonania następujących prób na tym samym wydaniu.
 4. W pustej karcie wybrać dwie konfiguracje jednego modelu. Zweryfikować
    wersję, parametry, wielkość fizyczną i eksport Python. Potwierdzić, że
    migracja zachowuje oryginalny rekord i wcześniejszy wynik.
+5. Otworzyć samą trajektorię LLG z falą o znanych f i k. Oddzielnie dodać
+   widmo czasowe oraz mapę czasoprzestrzenną. Sprawdzić położenie maksimum,
+   [pochodzenie pól](../specs/frontend-v2/36-analyze-studio.md#rozróżnienie-wyników-modalnych-i-transformacji-trajektorii)
+   i ponowne otwarcie dwóch profili bez kolejnego żądania obliczeń. Brak etapu
+   Eigensolve nie blokuje tych transformacji. Profil `all k` nie kwalifikuje
+   ekstrakcji pojedynczej gałęzi przy zadanym k.
 
 [Macierz dowodów odbioru](#macierz-dowodów-odbioru) rejestruje wcześniejsze
 pomiary z portu 3255. Wyniki dla obecnej integracji należy oznaczać osobno.

@@ -13,6 +13,7 @@ export interface SpectrumMap {
   readonly yTicks: number[];
   readonly cells: SpectrumCell[];
   readonly peakIndex: number;
+  readonly frequencyBins: readonly number[];
   readonly reduced: boolean;
 }
 
@@ -59,6 +60,7 @@ export function buildSpectrumMap(output: SpaceTimeFftPublishedOutput, view: Spec
   const xAt = (i: number) => x[i] / 1e6;
   const yAt = (i: number) => y[i] / (plane ? 1e6 : 1e9);
   const cells: SpectrumCell[] = [];
+  const frequencyBins: number[] = [];
   let peakIndex = 0;
   for (let j = 0; j < height; j++) {
     for (let i = 0; i < width; i++) {
@@ -79,6 +81,7 @@ export function buildSpectrumMap(output: SpaceTimeFftPublishedOutput, view: Spec
       }
       const value = view === "ridge" ? best / 1e9 : best;
       if (value > (cells[peakIndex]?.value ?? -Infinity)) peakIndex = cells.length;
+      if (!plane) frequencyBins.push(by);
       cells.push({ x: xAt(bx), y: yAt(by), value });
     }
   }
@@ -87,6 +90,7 @@ export function buildSpectrumMap(output: SpaceTimeFftPublishedOutput, view: Spec
     xTicks: Array.from({ length: width }, (_, i) => (xAt(xEdge(i)) + xAt(xEdge(i + 1) - 1)) / 2),
     yTicks: Array.from({ length: height }, (_, i) => (yAt(yEdge(i)) + yAt(yEdge(i + 1) - 1)) / 2),
     cells,
+    frequencyBins,
     peakIndex,
     reduced: width < x.length || height < y.length,
   };

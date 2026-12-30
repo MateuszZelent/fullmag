@@ -87,7 +87,27 @@ it("keeps the original bin coordinates of a narrow peak when reducing a large ma
     heatmap_2d: { shape: [3, axis.length], values },
   }), "power");
   expect(map?.reduced).toBe(true);
+  expect(map && map.frequencyBins[map.peakIndex]).toBe(1);
   expect(map && map.cells[map.peakIndex]).toEqual({ x: 371, y: 2, value: 15 });
+});
+
+it("requests a line profile only on click and uses the selected frequency instead of the maximum", async () => {
+  const request = vi.fn();
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(
+      <SpaceTimeSpectrum output={output(false)} renderProfileAction={(bin) => (
+        <button type="button" onClick={() => request(bin)}>Extract</button>
+      )} />,
+    ));
+    await act(async () => chart.onPointSelect?.({ dataIndex: 2, seriesIndex: 0, value: [0, 1, 3] }));
+    expect(request).not.toHaveBeenCalled();
+    await act(async () => container.querySelector("button")?.click());
+    expect(request).toHaveBeenCalledWith(1);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });
 
 it("plots [kx, ky] as x and y, preserves the displayed slice when choosing a new bin and separates the ridge", async () => {

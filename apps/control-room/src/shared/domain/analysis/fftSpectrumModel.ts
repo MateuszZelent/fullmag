@@ -544,7 +544,7 @@ export function hasFftSpatialField(mode: FftCachedSpatialMode): boolean {
 export async function extractFftSpatialField(
   client: TrajectoryPostprocessingClient,
   spec: TrajectoryPipelineSpecWithTarget,
-  peak: FftPeakItem,
+  peak: Pick<FftPeakItem, "sampleId" | "frequencyHz">,
   resultRevision: number,
   isFemNodal: boolean,
   signal?: AbortSignal,

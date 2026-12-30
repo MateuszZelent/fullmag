@@ -43,6 +43,7 @@ import {
   getActiveWebglContextCount,
   subscribeWebglContextCount,
 } from "@/kernel/visualization/webglContextTracker";
+import { FftFieldRendererContext } from "@/shared/analysis/FftSpatialModeView";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/shared/ui/Resizable";
 import { cn } from "@/shared/utils/className";
 
@@ -54,6 +55,7 @@ import {
   type AnalyzePluginLoadState,
 } from "./analyzeStudioHostModel";
 import { formatAnalyzeModuleFallbackLabel } from "./analyzeTopBarModel";
+import { FftFieldRenderer } from "./FftFieldRenderer";
 import { SpatialModeViewerPane } from "./SpatialModeViewerPane";
 import { AnalyzeCenterFallbackStage } from "./workspace/AnalyzeCenterFallbackStage";
 import { AnalyticalModelLibraryDialog } from "./workspace/AnalyticalModelLibraryDialog";
@@ -504,13 +506,15 @@ export function AnalyzeStudioHost({
           data-analyze-model-instance-id={selectedModel?.modelInstanceId ?? undefined}
           data-analyze-plugin-master={activeModuleId}
         >
-          <CenterWorkspace
-            instanceId={selectedInstance?.instanceId}
-            modelInstanceId={selectedModel?.modelInstanceId}
-            moduleId={activeModuleId}
-            splitMode={splitMode}
-            viewSurface={viewSurface}
-          />
+          <FftFieldRendererContext.Provider value={FftFieldRenderer}>
+            <CenterWorkspace
+              instanceId={selectedInstance?.instanceId}
+              modelInstanceId={selectedModel?.modelInstanceId}
+              moduleId={activeModuleId}
+              splitMode={splitMode}
+              viewSurface={viewSurface}
+            />
+          </FftFieldRendererContext.Provider>
         </div>
       </PluginErrorBoundary>
     );
