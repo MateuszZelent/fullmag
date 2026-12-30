@@ -8134,7 +8134,7 @@ fn run_dispersion_1d(
     let cos_t = theta.cos();
     let sin_t = theta.sin();
     let use_pure_x = ny == 1 || sin_t.abs() < 1.0e-5;
-    let use_pure_y = !use_pure_x && nx > 1 && ny > 1 && cos_t.abs() < 1.0e-5;
+    let use_pure_y = !use_pure_x && ny > 1 && cos_t.abs() < 1.0e-5;
 
     let mut planner = FftPlanner::<f64>::new();
     let ifft_t = planner.plan_fft_inverse(n_fft);
@@ -10349,6 +10349,46 @@ mod tests {
             (best_k - k0).abs() < 1.0e6,
             "expected +k0={k0:.3e}, got {best_k:.3e}"
         );
+    }
+
+    #[test]
+    fn dispersion_y_only_recovers_the_signed_fft_bin() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("wave_y.zarr");
+        let (nt, ny) = (64usize, 32usize);
+        let (dt, dy) = (2.0e-12, 5.0e-9);
+        let k0 = 2.0 * PI * 4.0 / (ny as f64 * dy);
+        let f0 = 5.0 / (nt as f64 * dt);
+        write_zarr_v2_store(
+            &store,
+            [nt, 1, ny, 1, 3],
+            [16, 1, ny, 1, 3],
+            dt,
+            [2.0e-9, dy, 3.0e-9],
+            false,
+            |t, _x, y, _z| {
+                let phase = k0 * dy * y as f64 - 2.0 * PI * f0 * dt * t as f64;
+                [1.0, 0.0, phase.cos() as f32]
+            },
+        );
+        let mut spec = base_spec(&store, TrajectoryOperation::Dispersion1d);
+        spec.axis_angle_deg = Some(90.0);
+        spec.zero_pad_factor = 1;
+        spec.window = TrajectoryWindow::Rect;
+        spec.component = TrajectoryComponent::Mz;
+        spec.compute_device = TrajectoryComputeDevice::Cpu;
+        let result = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+        let map = result.heatmap_2d.as_ref().unwrap();
+        assert_eq!(map.shape, [nt / 2 + 1, ny]);
+        let (peak, amplitude) = map
+            .values
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap();
+        assert!(*amplitude > 0.0);
+        assert!((result.frequencies_hz[peak / ny] - f0).abs() < 1.0);
+        assert!((result.k_axis_rad_per_m[peak % ny] - k0).abs() < 1.0);
     }
 
     #[test]

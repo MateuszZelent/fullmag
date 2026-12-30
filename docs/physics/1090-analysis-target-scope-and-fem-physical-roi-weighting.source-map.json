@@ -310,6 +310,27 @@
       "evidence_status": "source_only_unqualified"
     },
     {
+      "id": "rust-fdm-disp",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_postprocessing.rs",
+      "symbol": "run_dispersion_1d",
+      "responsibility": "Dobór osi przestrzennej i prążków dyspersji FDM na siatce regularnej",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "cuda-fdm-disp",
+      "path": "backends/postprocess/gpu/cuda/postprocess_cuda.cu",
+      "symbol": "cuda_run_dispersion",
+      "responsibility": "Jednowymiarowa transformata wzdłuż wybranej osi na CUDA",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
+      "id": "fdm-disp-axis-test",
+      "path": "backends/postprocess/tests/postprocess_contract_test.cpp",
+      "symbol": "void test_dispersion_y_only_grid",
+      "responsibility": "Próba fali biegnącej na siatce o jednej kolumnie",
+      "evidence_status": "source_only_unqualified"
+    },
+    {
       "id": "native-cpp-fem-disp",
       "path": "backends/postprocess/cpu/postprocess_cpu.cpp",
       "symbol": "fullmag_pp_fem_dispersion",

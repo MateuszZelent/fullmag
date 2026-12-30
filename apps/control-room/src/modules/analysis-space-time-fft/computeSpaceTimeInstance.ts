@@ -6,6 +6,7 @@ import {
   type SourceInspectionRecord,
 } from "@/kernel/analysis";
 import { normalizeFftDraftParams } from "@/shared/domain/analysis/fftSpectrumModel";
+import { defaultWavevectorAngleDeg } from "@/shared/domain/analysis/stage2SignalPipeline";
 import { validateTargetScope } from "@/shared/domain/analysis/targetScopeModel";
 import {
   createTrajectoryPostprocessingClient,
@@ -64,7 +65,7 @@ function buildInstanceSpec(
     window: time.window,
     zeroPadFactor: time.zeroPadFactor,
     spaceWindow: normalizeFftDraftParams({ window: raw.spaceWindow }).window,
-    axisAngleDeg: typeof raw.axisAngleDeg === "number" ? raw.axisAngleDeg : 0,
+    axisAngleDeg: typeof raw.axisAngleDeg === "number" ? raw.axisAngleDeg : defaultWavevectorAngleDeg(meta.grid_shape),
     kZeroPadFactor: raw.kZeroPadFactor === 1 || raw.kZeroPadFactor === 4 ? raw.kZeroPadFactor : 2,
     orthAvgMode: raw.orthAvgMode === "incoherent_power" ? "incoherent_power" : "coherent_magnetization",
     focusFrequencyHz: mode === "dispersion_3d" && typeof raw.focusFrequencyHz === "number"

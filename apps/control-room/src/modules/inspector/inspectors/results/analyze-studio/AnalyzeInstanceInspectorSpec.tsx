@@ -28,6 +28,7 @@ import {
   type AnalyzeWorkspaceStore,
 } from "@/kernel/analysis";
 import type { Selection } from "@/kernel/selection/selectionTypes";
+import { defaultWavevectorAngleDeg } from "@/shared/domain/analysis/stage2SignalPipeline";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 
@@ -131,6 +132,7 @@ function buildPythonSnippetForInstance(instance: AnalysisInstance): string {
 function draftFromInstance(
   instance: AnalysisInstance,
   definition: AnalyzeModuleDefinition | null,
+  inspections: AnalyzeWorkspaceRuntimeState["sourceInspections"],
 ): InstanceInspectorDraft {
   const params = instance.draftParams;
   return {
@@ -142,7 +144,9 @@ function draftFromInstance(
     zeroPadFactor: String(params.zeroPadFactor ?? 2),
     spaceWindow: typeof params.spaceWindow === "string" ? params.spaceWindow : "hann",
     kZeroPadFactor: String(params.kZeroPadFactor ?? 2),
-    axisAngleDeg: typeof params.axisAngleDeg === "number" ? params.axisAngleDeg : 0,
+    axisAngleDeg: typeof params.axisAngleDeg === "number"
+      ? params.axisAngleDeg
+      : defaultWavevectorAngleDeg(instance.sourceId ? inspections[instance.sourceId]?.trajectoryInspect?.grid_shape : undefined),
     baselineMode: typeof params.baseline === "string" ? params.baseline : "mean",
     methodId:
       typeof params.methodId === "string"
@@ -180,8 +184,8 @@ export function AnalyzeInstanceInspector({
   );
 
   const draft = useMemo(
-    () => draftFromInstance(instance, definition),
-    [definition, instance],
+    () => draftFromInstance(instance, definition, state.sourceInspections),
+    [definition, instance, state.sourceInspections],
   );
 
   const baseline = useMemo(() => {
@@ -198,8 +202,9 @@ export function AnalyzeInstanceInspector({
           : {}),
       },
       definition,
+      state.sourceInspections,
     );
-  }, [definition, draft, instance]);
+  }, [definition, draft, instance, state.sourceInspections]);
 
   const dirtyFields = useMemo(() => {
     const dirty = new Set<string>();

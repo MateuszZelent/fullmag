@@ -1245,7 +1245,7 @@ fullmag_pp_status_t cuda_run_dispersion(
     if (req.dim_mode == 1) {
         const double theta = req.axis_angle_deg * (kPi / 180.0);
         const bool pure_x = (ny == 1) || (std::abs(std::sin(theta)) < 1.0e-5);
-        const bool pure_y = !pure_x && (nx > 1 && ny > 1 && std::abs(std::cos(theta)) < 1.0e-5);
+        const bool pure_y = !pure_x && (ny > 1 && std::abs(std::cos(theta)) < 1.0e-5);
         if (pure_x || pure_y) {
             const size_t n_prop = pure_x ? nx : ny;
             const size_t n_orth_xy = pure_x ? ny : nx;

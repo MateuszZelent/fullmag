@@ -98,6 +98,7 @@ export type SpaceTimeFftSpecBuildResult =
         | "irregular_time_sampling"
         | "insufficient_spatial_axes"
         | "invalid_target_scope"
+        | "invalid_wavevector_angle"
         | "invalid_time_window";
       readonly message: string;
     };
@@ -173,6 +174,24 @@ export function buildSpaceTimeFftSpec(
       code: "insufficient_spatial_axes",
       message: "1D Space-Time FFT S(k, f) requires at least one spatial axis with > 1 cell.",
     };
+  }
+
+  if (params.mode === "dispersion_1d") {
+    const angle = (params.axisAngleDeg * Math.PI) / 180;
+    // The native cardinal-axis FFT uses increasing coordinates. A reversed
+    // cardinal direction would silently report the opposite sign of k.
+    const alongX = Math.abs(Math.sin(angle)) < 1e-5;
+    const alongY = Math.abs(Math.cos(angle)) < 1e-5;
+    if (!Number.isFinite(angle) || (alongX && Math.cos(angle) < 0) || (alongY && Math.sin(angle) < 0) ||
+        (nx === 1 && !alongY) || (ny === 1 && !alongX)) {
+      return {
+        ok: false,
+        code: "invalid_wavevector_angle",
+        message: nx === 1 ? "Select 90° for a grid sampled only along Y."
+          : ny === 1 ? "Select 0° for a grid sampled only along X."
+          : "Use 0° or 90° for a signed spectrum along a grid axis, or select a finite oblique angle.",
+      };
+    }
   }
 
   const serializedTarget = serializeTargetScopeForPipeline(

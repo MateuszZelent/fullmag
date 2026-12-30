@@ -667,7 +667,7 @@ void cpu_run_dispersion(const fullmag_pp_dispersion_req_v1 &req,
         const double cos_t = std::cos(theta);
         const double sin_t = std::sin(theta);
         const bool pure_x = (ny == 1) || (std::abs(sin_t) < 1.0e-5);
-        const bool pure_y = !pure_x && (nx > 1 && ny > 1 && std::abs(cos_t) < 1.0e-5);
+        const bool pure_y = !pure_x && (ny > 1 && std::abs(cos_t) < 1.0e-5);
 
         if (pure_x || pure_y) {
             const size_t n_prop = pure_x ? nx : ny;
@@ -1413,7 +1413,7 @@ FULLMAG_PP_API fullmag_pp_status_t fullmag_pp_resolve_effective_dims(
     if (dim_mode == 1) {
         const double theta = axis_angle_deg * (kPi / 180.0);
         const bool pure_x = (eg.ny_eff == 1) || (std::abs(std::sin(theta)) < 1.0e-5);
-        const bool pure_y = !pure_x && (eg.nx_eff > 1 && eg.ny_eff > 1 && std::abs(std::cos(theta)) < 1.0e-5);
+        const bool pure_y = !pure_x && (eg.ny_eff > 1 && std::abs(std::cos(theta)) < 1.0e-5);
         if (pure_x) nk1 = eg.nx_eff * k_zp;
         else if (pure_y) nk1 = eg.ny_eff * k_zp;
         else nk1 = std::max(eg.nx_eff, eg.ny_eff) * k_zp;

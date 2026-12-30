@@ -18,6 +18,10 @@ import type {
  * share exact numerical & contract semantics with zero cross-plugin imports.
  */
 
+export function defaultWavevectorAngleDeg(gridShape?: readonly number[]): number {
+  return gridShape?.[0] === 1 && gridShape[1] > 1 ? 90 : 0;
+}
+
 export interface TimeSamplingUniformityReport {
   readonly status: "uniform" | "irregular" | "insufficient";
   readonly sampleCount: number;

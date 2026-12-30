@@ -371,6 +371,17 @@ grubościowe `mode_slice_2d` dzieli wyłącznie przez liczbę aktywnych komórek
 osi $z$ dla danego $(i_x, i_y)$. W dyspersji `incoherent_orth` / `incoherent_z`
 mianownik uwzględnia wyłącznie linie/warstwy zawierające aktywne komórki.
 
+Dla jednowymiarowej dyspersji FDM na siatce o jednej kolumnie i wielu
+wierszach domyślny kierunek to dodatnia oś $y$ (90°). Próbki w kolejnych
+wierszach dzieli $d_y$. Dla tego kierunku Rust, CPU i CUDA wykonują
+jednowymiarową FFT wzdłuż wierszy siatki z krokiem $d_y$. Oś wektora
+falowego powstaje przez przesunięcie częstości przestrzennych FFT do
+porządku rosnącego w rad/m. Interpolacja przekroju widma 2D zmieniłaby
+położenie prążków na tej siatce. Gdy jedyną zmienną osią jest $x$,
+domyślny kąt wynosi 0° i obowiązuje krok $d_x$. Wybór jawnego kąta
+niezgodnego z jedyną dostępną osią zatrzymuje obliczenie w Analyze.
+Siatka rozciągnięta tylko wzdłuż $z$ nie dostarcza próbek w płaszczyźnie.
+
 ### 8.2. Realizacja FEM CPU (oraz granica FEM GPU)
 
 Dla `fem_nodal` przed jakąkolwiek transformatą czasową wyznaczana jest tablica
@@ -407,6 +418,11 @@ w rozdziale 13 (`source-code-index`) oraz pliku sąsiednim `.source-map.json`.
    - Dokładność średniej pola liniowego na przyciętym `Tet4` ($< 10^{-12}$).
    - Odrzucenie indeksowego `roi_box`, braku siatki, niezgodnego `topology_fingerprint`,
      pustego ROI, błędnego `coordinate_frame` oraz wymuszonego niewspieranego GPU.
+4. **Fala wzdłuż osi Y**. Dla 32 próbek przestrzennych i 64 czasowych
+   maksimum fali biegnącej w dodatnim kierunku osi Y ma trafić w dodatni
+   czwarty prążek przestrzenny i piąty czasowy. Krok wzdłuż X różni się
+   od kroku wzdłuż Y. Sprawdzamy położenie maksimum w rad/m i Hz
+   oraz porównujemy natywny wynik CUDA z CPU na tym samym wejściu.
 
 (analysis-target-roi-limitations)=
 ## 11. Ograniczenia
@@ -448,6 +464,9 @@ w rozdziale 13 (`source-code-index`) oraz pliku sąsiednim `.source-map.json`.
 | `native-disp-bridge` | `crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_postprocessing_native.rs` | `try_native_dispersion` | Most FFI przekazujący `active_mask` do natywnej dyspersji CPU/CUDA | `source_only_unqualified` |
 | `native-cpp-fft` | `backends/postprocess/cpu/postprocess_cpu.cpp` | `fullmag_pp_temporal_fft` | Natywna realizacja CPU/CUDA czasowego FFT z obsługą `active_mask` | `source_only_unqualified` |
 | `native-cpp-disp` | `backends/postprocess/cpu/postprocess_cpu.cpp` | `fullmag_pp_dispersion` | Natywna realizacja CPU/CUDA dyspersji 1D/2D z obsługą `active_mask` | `source_only_unqualified` |
+| `rust-fdm-disp` | `crates/fullmag-api/src/router_v2/handlers/analysis/trajectory_postprocessing.rs` | `run_dispersion_1d` | Dobór osi przestrzennej i prążków dyspersji FDM na siatce regularnej | `source_only_unqualified` |
+| `cuda-fdm-disp` | `backends/postprocess/gpu/cuda/postprocess_cuda.cu` | `cuda_run_dispersion` | Jednowymiarowa transformata wzdłuż wybranej osi na CUDA | `source_only_unqualified` |
+| `fdm-disp-axis-test` | `backends/postprocess/tests/postprocess_contract_test.cpp` | `void test_dispersion_y_only_grid` | Próba fali biegnącej na siatce o jednej kolumnie | `source_only_unqualified` |
 | `native-cpp-fem-disp` | `backends/postprocess/cpu/postprocess_cpu.cpp` | `fullmag_pp_fem_dispersion` | Ważona dyspersja nieustrukturyzowana FEM (OpenMP GEMM + CUDA cuBLAS ZGEMM) | `source_only_unqualified` |
 | `fem-mag-node-set` | `crates/fullmag-api/src/router_v2/handlers/data/fields.rs` | `magnetic_node_index_set` | Wyznaczanie magnetycznych węzłów kanonicznych FEM | `source_only_unqualified` |
 | `fem-lumped-ref` | `crates/fullmag-runner/src/hysteresis.rs` | `fem_accumulate_cell_nodal_moment_weights` | Referencyjne skupione wagi objętościowe dla nieprzycinanych `Tet4`/`Prism6`/`Pyramid5`/`Hex8` | `source_only_unqualified` |

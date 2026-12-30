@@ -19,7 +19,7 @@ const sample: TrajectoryPostprocessResult = {
   heatmap_2d: { shape: [3, 2], values: [0, 0, 1, 3, 0, 0] },
 };
 
-function setup(change?: Partial<SourceInspectionRecord>) {
+function setup(change?: Partial<SourceInspectionRecord>, gridShape: [number, number, number] = [8, 4, 1]) {
   const workspace = createAnalyzeWorkspaceStore();
   const registry = createDerivedDatasetRegistry();
   const sourceId = "standalone-file:/ringdown.h5";
@@ -32,7 +32,7 @@ function setup(change?: Partial<SourceInspectionRecord>) {
     trajectoryInspect: {
       format: "hdf5", path: "/ringdown.h5", selected_array: "m", arrays: [],
       uniform_sampling: true, dt_s: 2e-12, nyquist_hz: 2.5e11, k_max_rad_per_m: 1e9,
-      cell_size_m: [2e-9, 2e-9, 1e-9], grid_shape: [8, 4, 1],
+      cell_size_m: [2e-9, 2e-9, 1e-9], grid_shape: gridShape,
       time_s_preview: [], mean_m_preview: [[], [], []],
     },
     ...change,
@@ -49,6 +49,17 @@ function setup(change?: Partial<SourceInspectionRecord>) {
 }
 
 describe("Space-Time FFT in the Analyze tree", () => {
+  it("uses +Y for a single column and refuses an explicitly incompatible direction", async () => {
+    const { workspace, id, run, instance } = setup(undefined, [1, 32, 1]);
+    const runPipeline = vi.fn<SpaceTimeFftComputeRunner["runPipeline"]>().mockResolvedValue(sample);
+    await run({ runPipeline });
+    expect(runPipeline.mock.calls[0]?.[0].axis_angle_deg).toBe(90);
+    workspace.patchInstanceDraftParams(id, { axisAngleDeg: 0 });
+    await run({ runPipeline });
+    expect(runPipeline).toHaveBeenCalledTimes(1);
+    expect(instance().status).toBe("failed");
+  });
+
   it("binds two equal cache keys to separate outputs and reopens either map without recomputing", async () => {
     const { workspace, registry, run, create, instance } = setup();
     const runPipeline = vi.fn<SpaceTimeFftComputeRunner["runPipeline"]>().mockResolvedValue(sample);
