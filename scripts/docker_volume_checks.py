@@ -1072,6 +1072,16 @@ MICROLAB_PROFILE_COMMANDS = (
 )
 
 
+def _frontend_terminal_path(terminal, root):
+    if terminal.get("admission_refused") is True:
+        if (terminal.get("scope") in FRONTEND_HISTORY_SCOPES or terminal.get("commands") != []
+                or terminal.get("state") not in ("failed", "outcome-unknown")):
+            raise ControlOutcomeUnknown("Invalid frontend admission failure")
+        # A legacy grant may still point to the mutable scope receipt.
+        return "verification/frontend-admission-failure.json"
+    return root + "/receipt.json"
+
+
 def _frontend_fence(control, marker, *, terminal=None):
     """Reserve a bounded history before any exec, without acquiring the backend lock."""
     scope = marker["scope"]
@@ -1135,8 +1145,9 @@ sync "$active" /control/verification
                 or terminal.get("state") not in ("failed", "succeeded")):
             raise ControlOutcomeUnknown("No confirmed frontend result for this lease")
         proof = hashlib.sha256(canonical(terminal) + b"\n").hexdigest()
+        receipt_path = _frontend_terminal_path(terminal, relative)
         script = common + f'''
-receipt=/control/{relative}/receipt.json
+receipt=/control/{receipt_path}
 for path in "$active" "$receipt"; do
   test "$(readlink -f -- "$path")" = "$path"
   test -f "$path"
@@ -1305,8 +1316,10 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     binding = current_engine()
     operation = dict(receipt=dict(phase="frontend-checks", attempt=token, compose_project=control.project),
                      helper_container_id=hashlib.sha256(canonical(marker)).hexdigest(), daemon_pending=False)
+    accounting_ready = False
     try:
         accounting = _frontend_accounting(control, binding)
+        accounting_ready = True
         if accounting is not None:
             # The prior owner is settled. Pin this attempt before admission, even
             # if the client disappears before it can inspect the first service.
@@ -1422,7 +1435,9 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     if 'disk_grant' in operation:
         receipt.update(operation['receipt'])
         receipt['disk_dispatch_confirmed'] = receipt['state'] != 'outcome-unknown' and not operation['daemon_pending']
-    control.write(root + '/receipt.json', receipt)
+    if not accounting_ready and scope not in FRONTEND_HISTORY_SCOPES:
+        receipt['admission_refused'] = True
+    control.write(_frontend_terminal_path(receipt, root), receipt)
     if receipt['state'] != 'outcome-unknown':
         if 'disk_grant' in operation:
             # A second failure during reconciliation can overwrite a scope's

@@ -735,6 +735,21 @@ class FrontendImportCheckTests(unittest.TestCase):
             self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 12 * gib)
             self.assertEqual(self.run_checks()[0], 0)
             self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 0)
+            # Pre-upgrade references only pointed to a mutable scope receipt.
+            with mock.patch.object(admission, "finish", side_effect=OSError("interrupted settlement")):
+                with self.assertRaisesRegex(OSError, "interrupted settlement"):
+                    self.run_checks("frontend-antenna")
+            legacy = durable[checks.FRONTEND_DISK_REF]["marker"]
+            durable[checks.FRONTEND_DISK_REF] = legacy
+            old = dict(durable[legacy["receipt_path"]])
+            with mock.patch.object(admission, "coordinator", side_effect=OSError("unavailable")):
+                code, failed = self.run_checks("frontend-antenna")
+                self.assertEqual(code, 1)
+                self.assertEqual(durable[legacy["receipt_path"]], old)
+                self.assertIn("frontend-admission-failure.json", self.control.write.call_args.args[0])
+                self.assertIn("frontend-admission-failure.json", self.control.helper_args.call_args.args[0])
+            self.assertEqual(self.run_checks("frontend-antenna")[0], 0)
+            self.assertEqual(disk.inspect_budget(domain)["outstanding_bytes"], 0)
             self.execute.side_effect = OSError("pipe")
             status, failed = self.run_checks("frontend-stl")
             self.assertEqual(status, 2)

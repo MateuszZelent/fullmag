@@ -205,6 +205,48 @@ class ReceiptTests(unittest.TestCase):
                 next(m for m in altered['HostConfig']['Mounts'] if m['Target']==target)[key]=value
                 with self.subTest(target=target,key=key),self.assertRaises(BuildControlError):validate(altered)
 
+    def test_rootless_helper_checks_effective_mounts_caps_and_image_on_both_interfaces(self):
+        from types import SimpleNamespace
+        from docker_compose_identity import source_labels
+        from unittest.mock import Mock
+        identity = dict(project_name=PROJECT, project_id="project-example", worktree_id="example", checkout_kind="worktree")
+        control = SimpleNamespace(project=PROJECT, volume=VOLUME, image=IMAGE, labels={}, identity=identity)
+        name, command, key = "selected", "observe", "c" * 64
+        labels = {**source_labels(identity), "com.docker.compose.project": PROJECT,
+                  "com.docker.compose.service": "build-control"}
+        mounts = [dict(Type="volume", Name=VOLUME, Source="/data/vol", Destination="/control", RW=True),
+                  dict(Type="volume", Name=VOLUME, Source="/data/vol", Destination="/host-ledger", RW=False),
+                  dict(Type="bind", Source="/data/store", Destination="/store", RW=False)]
+        row = dict(Id=key, Name="/"+name, Image=IMAGE,
+                   Config=dict(User="65532:65532", Image="localhost/selected:latest", Labels=labels,
+                               Entrypoint=["/bin/bash"], Cmd=["-euo","pipefail","-c",command]),
+                   State=dict(Running=True, Pid=123),
+                   HostConfig=dict(NetworkMode="none", ReadonlyRootfs=True, Privileged=False, SecurityOpt=["no-new-privileges"],
+                                   Binds=[VOLUME+":/control:rw", VOLUME+":/host-ledger:ro", "/data/store:/store:ro"]),
+                   Mounts=mounts)
+        native = copy.deepcopy(row)
+        native.update(Name=name, Image=IMAGE[7:], EffectiveCaps=None)
+        native["Mounts"][1]["SubPath"] = "private/ledger"
+        binding = Mock(engine="podman")
+        def observe():
+            with patch.object(recovery, "docker_capture", return_value=SimpleNamespace(stdout=json.dumps([row]).encode())), \
+                    patch.object(recovery, "current_engine", return_value=binding), \
+                    patch("docker_engine_inventory.native_helper", return_value=native) as fetch:
+                result = recovery._validate_helper(control, name, command, Path("/data/store"))
+                fetch.assert_called_once_with(binding, key)
+                return result
+        self.assertEqual(observe(), key)
+        for obj, field, changed in (
+            (native, "Id", "a" * 64), (native, "Image", "a" * 64), (native, "EffectiveCaps", ["CAP_CHOWN"]),
+            (native["Config"], "Cmd", ["other"]), (native["HostConfig"], "SecurityOpt", []),
+            (native["HostConfig"], "Binds", ["/elsewhere:/store:ro"]),
+            (native["Mounts"][1], "SubPath", ""), (native["Mounts"][0], "RW", False),
+            (native["Mounts"][2], "Source", "/elsewhere"), (row["Mounts"][2], "RW", True),
+            (native, "Mounts", native["Mounts"] * 2), (row["Mounts"][1], "SubPath", "private/backend"),
+        ):
+            with self.subTest(field=field), patch.dict(obj, {field: changed}), self.assertRaises(BuildControlError):
+                observe()
+
     def test_generated_guest_handshake_accepts_real_commit_lf(self):
         import ast
         import subprocess

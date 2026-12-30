@@ -595,24 +595,62 @@ def _validate_helper(control, name, command, store_root):
     from run_managed_browser import host_path
     rows=json.loads(docker_capture("inspect",name).stdout)
     require(len(rows)==1,"Recovery helper identity is ambiguous")
-    value=rows[0];config=value.get("Config",{});host=value.get("HostConfig",{});state=value.get("State",{})
+    value = rows[0]
+    state = value.get("State", {})
     expected={**control.labels,**source_labels(control.identity),"com.docker.compose.project":control.project,
               "com.docker.compose.service":"build-control"}
-    labels=config.get("Labels",{})
-    require(value.get("Name")=="/"+name and value.get("Image")==control.image
-            and config.get("Image")==control.image and config.get("User")=="65532:65532"
-            and config.get("Entrypoint")==["/bin/bash"]
-            and config.get("Cmd")==["-euo","pipefail","-c",command]
-            and all(labels.get(key)==val for key,val in expected.items())
-            and state.get("Running") is True and type(state.get("Pid")) is int and state["Pid"]>0
-            and host.get("NetworkMode")=="none" and host.get("ReadonlyRootfs") is True
-            and host.get("Privileged") is False and "ALL" in (host.get("CapDrop") or [])
-            and not host.get("Binds") and not host.get("Tmpfs"), "Recovery helper isolation differs")
-    mounts=host.get("Mounts",[])
-    require(len(mounts)==3,"Recovery helper mount set differs")
     expected_mounts={"/control":("volume",control.volume,False,""),
                      "/store":("bind",str(store_root),True,""),
                      "/host-ledger":("volume",control.volume,True,"private/ledger")}
+    binding = current_engine()
+    podman = binding is not None and binding.engine == "podman"
+    documents = [value]
+    identifier = value.get("Id")
+    require(isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{64}", identifier)
+            and value.get("Name") == "/" + name and value.get("Image") == control.image,
+            "Recovery helper identity differs")
+    if podman:
+        from docker_engine_inventory import EngineError, _normalize, native_helper
+        peer = native_helper(binding, identifier)
+        require(peer.get("Id") == identifier and peer.get("Name") == name
+                and "sha256:" + str(peer.get("Image")).removeprefix("sha256:") == control.image
+                and peer.get("State", {}).get("Pid") == state.get("Pid")
+                and peer.get("EffectiveCaps", False) in (None, []), "Recovery helper identity or capabilities differ")
+        try:
+            _normalize(value, peer)
+        except (EngineError, KeyError, TypeError, ValueError) as error:
+            raise BuildControlError("Recovery helper mount observations conflict") from error
+        documents.append(peer)
+    for doc in documents:
+        config, host, state = doc.get("Config", {}), doc.get("HostConfig", {}), doc.get("State", {})
+        labels = config.get("Labels", {})
+        require(config.get("User") == "65532:65532" and config.get("Entrypoint") == ["/bin/bash"]
+                and config.get("Cmd") == ["-euo", "pipefail", "-c", command]
+                and all(labels.get(key) == val for key, val in expected.items())
+                and state.get("Running") is True and type(state.get("Pid")) is int and state["Pid"] > 0
+                and host.get("NetworkMode") == "none" and host.get("ReadonlyRootfs") is True
+                and host.get("Privileged") is False and not host.get("Tmpfs"), "Recovery helper isolation differs")
+        if podman:
+            binds = host.get("Binds")
+            expected_binds = {source + ":" + target for target, (_, source, _, _) in expected_mounts.items()}
+            require("no-new-privileges" in (host.get("SecurityOpt") or []) and not host.get("Mounts")
+                    and isinstance(binds, list) and len(binds) == len(expected_binds)
+                    and all(isinstance(item, str) for item in binds)
+                    and {item.rsplit(":", 1)[0] for item in binds} == expected_binds, "Podman helper binds differ")
+        else:
+            require(config.get("Image") == control.image and "ALL" in (host.get("CapDrop") or [])
+                    and not host.get("Binds"), "Recovery helper isolation differs")
+    if podman:
+        require(len(value["Mounts"]) == len(expected_mounts), "Podman helper mount set differs")
+        for mount in value["Mounts"]:
+            pin = expected_mounts.get(mount["Destination"])
+            require(pin is not None and mount["RW"] is not pin[2] and mount["Type"] == pin[0]
+                    and mount.get("SubPath", "") == pin[3]
+                    and (mount.get("Name") if pin[0] == "volume" else mount["Source"]) == pin[1],
+                    "Podman helper mount identity/mode differs")
+        return identifier
+    mounts = host.get("Mounts", [])
+    require(len(mounts) == 3, "Recovery helper mount set differs")
     for mount in mounts:
         target=mount.get("Target");expected_mount=expected_mounts.pop(target,None)
         require(expected_mount is not None,"Unexpected recovery helper mount")
@@ -653,7 +691,8 @@ def run(args):
         helper_id=_validate_helper(probe,name,command,context["store_root"])
         fresh=observe(args,allowed_helper=helper_id)
         require(fresh["payload"]==payload,"Pinned Docker/control observations changed under recovery lock")
-        _validate_helper(probe,name,command,context["store_root"])
+        require(_validate_helper(probe,name,command,context["store_root"]) == helper_id,
+                "Recovery helper changed under the operation lock")
         process.stdin.write(b"COMMIT\n");process.stdin.flush()
         require(_line(process,timeout=60)=="COMPLETED","Recovery commit acknowledgement is unknown; records retained")
         process.stdin.close()
