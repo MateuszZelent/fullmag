@@ -488,6 +488,11 @@ function captureGuardSnapshot(
   if (!inspectionOnly) openSequenceByWorkspace.set(workspace, capturedWorkspaceSeq);
   const capturedContextSeq = (openSequenceByContext.get(contextStore) ?? 0) + 1;
   if (!inspectionOnly) openSequenceByContext.set(contextStore, capturedContextSeq);
+  // Restoring a file tab reads metadata through the sessionless client. A live
+  // simulation can finish connecting in the background without owning that file.
+  const standaloneRead = inspectionOnly && source?.kind === "standalone-file" &&
+    capturedOwnerKey?.startsWith("analyze-tab:");
+  const capturedApiInstance = deps.api?.getExpectedApiInstance?.() ?? null;
   const capturedBaseUrl = deps.api?.getBaseUrl?.() ?? null;
   const capturedSessionId = deps.api?.getActiveSessionId?.() ?? null;
   const capturedSessionScopeKey = deps.api?.getSessionScopeKey?.() ?? null;
@@ -504,15 +509,13 @@ function captureGuardSnapshot(
     if (!inspectionOnly && openSequenceByContext.get(contextStore) !== capturedContextSeq) return false;
     if (deps.api) {
       if ((deps.api.getBaseUrl?.() ?? null) !== capturedBaseUrl) return false;
-      if ((deps.api.getActiveSessionId?.() ?? null) !== capturedSessionId) return false;
-      const liveScopeKey = deps.api.getSessionScopeKey?.() ?? null;
-      if (liveScopeKey !== capturedSessionScopeKey) return false;
-      if (
-        embeddedActiveStudyScope &&
-        liveScopeKey &&
-        embeddedActiveStudyScope !== liveScopeKey
-      ) {
-        return false;
+      if (standaloneRead) {
+        if ((deps.api.getExpectedApiInstance?.() ?? null) !== capturedApiInstance) return false;
+      } else {
+        if ((deps.api.getActiveSessionId?.() ?? null) !== capturedSessionId) return false;
+        const liveScopeKey = deps.api.getSessionScopeKey?.() ?? null;
+        if (liveScopeKey !== capturedSessionScopeKey) return false;
+        if (embeddedActiveStudyScope && liveScopeKey && embeddedActiveStudyScope !== liveScopeKey) return false;
       }
     }
     if (deps.shouldApply && !deps.shouldApply()) return false;
