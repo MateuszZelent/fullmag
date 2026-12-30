@@ -92,7 +92,7 @@ export const DEFAULT_FFT_SPECTRUM_DRAFT_PARAMS: FftSpectrumDraftParams = Object.
   alsP: null,
   computeDevice: "auto",
   vramBudgetMb: null,
-  persistToResults: true,
+  persistToResults: false,
   extractMode3d: false,
 });
 

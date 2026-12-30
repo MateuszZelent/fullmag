@@ -302,6 +302,135 @@ function AnalyzeStudioInspectorBody({
     return map;
   }, [derivedRegistry, derivedVersion, state.analyticalModels]);
 
+  const handleEvaluateModel = useCallback(
+    async (model: AnalyticalModelInstance) => {
+      const compatibility =
+        model.recordCompatibility?.status === "blocked_read_only"
+          ? model.recordCompatibility
+          : catalogManifests.length > 0
+            ? assessSavedAnalyticalModelRecord(
+                {
+                  modelId: model.modelId,
+                  modelVersion: model.modelVersion,
+                  contractVersion: model.contractVersion ?? null,
+                  formulationId: model.formulationId,
+                  enabledEffects: model.enabledEffects,
+                  parametersSi: model.draftParams,
+                  quantity: inferQuantityForSavedModel(model),
+                },
+                catalogManifests,
+              )
+            : null;
+      if (compatibility?.status === "blocked_read_only") {
+        workspace.markAnalyticalModelFailed(model.modelInstanceId, {
+          error:
+            compatibility.reason ??
+            "Saved analytical model record is read-only and blocked from recomputation.",
+        });
+        return;
+      }
+
+      if (onEvaluateModel) {
+        await onEvaluateModel(model);
+        return;
+      }
+
+      const evalApi = getAnalyticalModelsEvaluateApi(api);
+      if (!evalApi) {
+        workspace.markAnalyticalModelFailed(model.modelInstanceId, {
+          error: "Analytical Models evaluation API is unavailable in this environment.",
+        });
+        return;
+      }
+
+      const manifest =
+        catalogManifests.find((m) => m.model_id === model.modelId) ?? null;
+      const request = buildEvaluateRequestForModel(model, manifest);
+      const attemptId = nextInspectorAttemptId("eval", model.modelInstanceId);
+
+      const prevAbort = abortByModelRef.current.get(model.modelInstanceId);
+      if (prevAbort && !prevAbort.signal.aborted) {
+        prevAbort.abort("Superseded by new Evaluate");
+      }
+      const abortCtrl = new AbortController();
+      abortByModelRef.current.set(model.modelInstanceId, abortCtrl);
+
+      workspace.beginAnalyticalModelCompute(model.modelInstanceId, {
+        attemptId,
+        operation: model.executionMode,
+      });
+
+      try {
+        const evalResult = await evalApi.evaluate(model.modelId, request, {
+          signal: abortCtrl.signal,
+        });
+
+        if (abortCtrl.signal.aborted) {
+          workspace.cancelAnalyticalModelCompute(model.modelInstanceId, attemptId);
+          return;
+        }
+
+        const ownerKey = buildDerivedDatasetOwnerKey({ api });
+        const nextRevision = model.computeRevision + 1;
+        const cacheKey = `model:${model.modelInstanceId}:${evalResult.quantity}:${evalResult.provenance.input_sha256}`;
+        const derivedId = `derived:${cacheKey}`;
+        const registered = derivedRegistry.register({
+          id: derivedId,
+          ...(ownerKey ? { ownerKey } : {}),
+          cacheKey,
+          label: `${model.label} (${evalResult.quantity})`,
+          parentSourceId: model.modelInstanceId,
+          parentSourceKind: "standalone-file",
+          producerInstanceId: model.modelInstanceId,
+          outputId: evalResult.quantity,
+          outputRevision: nextRevision,
+          parentInputs: [
+            {
+              kind: "analytical_model",
+              id: model.modelInstanceId,
+              outputId: evalResult.quantity,
+              revision: String(nextRevision),
+              role: "model",
+            },
+          ],
+          datasetKind: datasetKindForAnalyticalQuantity(evalResult.quantity),
+          compatibleModules: [
+            "analysis.analytical-study",
+            "analysis.fft-spectrum",
+            "analysis.comparison",
+          ],
+          recipe: {
+            kind: "analytical-model",
+            spec: buildAnalyticalModelRecipeFallbackSpec(model),
+            analyticalModelId: model.modelId,
+            analyticalQuantity: evalResult.quantity,
+          },
+          payload: evalResult,
+        });
+
+        workspace.markAnalyticalModelComputed(model.modelInstanceId, {
+          attemptId,
+          resultDatasetId: registered.id,
+          provenance: toScientificModelProvenance(evalResult.provenance),
+        });
+      } catch (error) {
+        if (abortCtrl.signal.aborted || isAbortError(error)) {
+          workspace.cancelAnalyticalModelCompute(model.modelInstanceId, attemptId);
+          return;
+        }
+        workspace.markAnalyticalModelFailed(model.modelInstanceId, {
+          attemptId,
+          error: extractErrorMessage(error, "Analytical model evaluation failed."),
+        });
+      } finally {
+        if (abortByModelRef.current.get(model.modelInstanceId) === abortCtrl) {
+          abortByModelRef.current.delete(model.modelInstanceId);
+        }
+      }
+    },
+    [api, catalogManifests, derivedRegistry, onEvaluateModel, workspace],
+  );
+
   const handleComputeInstance = useCallback(
     async (instance: AnalysisInstance) => {
       if (onComputeInstance) {
@@ -310,6 +439,57 @@ function AnalyzeStudioInspectorBody({
       }
 
       const attemptId = nextInspectorAttemptId("compute", instance.instanceId);
+
+      // Standalone Analytical Study evaluates its bound AnalyticalModelInstance directly — never requires a .zarr/.h5 trajectory!
+      if (instance.moduleId === "analysis.analytical-study") {
+        const modelBinding = instance.inputBindings.find(
+          (binding) => binding.kind === "analytical_model",
+        );
+        const boundModel = modelBinding
+          ? workspace
+              .get()
+              .analyticalModels.find(
+                (m) => m.modelInstanceId === modelBinding.modelInstanceId,
+              ) ?? null
+          : null;
+        if (!boundModel) {
+          workspace.markInstanceFailed(instance.instanceId, {
+            error:
+              "Bind an Analytical Model from Analytical Model Library before running Compute.",
+          });
+          return;
+        }
+        workspace.beginInstanceCompute(instance.instanceId, {
+          attemptId,
+          operation: boundModel.executionMode,
+        });
+        await handleEvaluateModel(boundModel);
+        const updatedModel = workspace
+          .get()
+          .analyticalModels.find(
+            (m) => m.modelInstanceId === boundModel.modelInstanceId,
+          );
+        if (updatedModel?.status === "ready") {
+          workspace.markInstanceComputed(instance.instanceId, {
+            attemptId,
+            resultDatasetId: updatedModel.resultDatasetId,
+            views: instance.views.map((v) => ({
+              ...v,
+              requiresCompute: false,
+              datasetId: updatedModel.resultDatasetId,
+            })),
+            operation: boundModel.executionMode,
+          });
+        } else {
+          workspace.markInstanceFailed(instance.instanceId, {
+            attemptId,
+            error:
+              updatedModel?.lastError ??
+              "Analytical model evaluation did not complete.",
+          });
+        }
+        return;
+      }
 
       // Multi-input comparison updates its committed comparison revision directly from bound outputs.
       if (instance.moduleId === "analysis.comparison") {
@@ -444,7 +624,7 @@ function AnalyzeStudioInspectorBody({
         }
       }
     },
-    [api, derivedRegistry, onComputeInstance, workspace],
+    [api, derivedRegistry, handleEvaluateModel, onComputeInstance, workspace],
   );
 
   const handleCancelInstance = useCallback(
@@ -456,135 +636,6 @@ function AnalyzeStudioInspectorBody({
       abortByInstanceRef.current.delete(instance.instanceId);
     },
     [],
-  );
-
-  const handleEvaluateModel = useCallback(
-    async (model: AnalyticalModelInstance) => {
-      const compatibility =
-        model.recordCompatibility?.status === "blocked_read_only"
-          ? model.recordCompatibility
-          : catalogManifests.length > 0 || model.contractVersion
-            ? assessSavedAnalyticalModelRecord(
-                {
-                  modelId: model.modelId,
-                  modelVersion: model.modelVersion,
-                  contractVersion: model.contractVersion ?? null,
-                  formulationId: model.formulationId,
-                  enabledEffects: model.enabledEffects,
-                  parametersSi: model.draftParams,
-                  quantity: inferQuantityForSavedModel(model),
-                },
-                catalogManifests,
-              )
-            : null;
-      if (compatibility?.status === "blocked_read_only") {
-        workspace.markAnalyticalModelFailed(model.modelInstanceId, {
-          error:
-            compatibility.reason ??
-            "Saved analytical model record is read-only and blocked from recomputation.",
-        });
-        return;
-      }
-
-      if (onEvaluateModel) {
-        await onEvaluateModel(model);
-        return;
-      }
-
-      const evalApi = getAnalyticalModelsEvaluateApi(api);
-      if (!evalApi) {
-        workspace.markAnalyticalModelFailed(model.modelInstanceId, {
-          error: "Analytical Models evaluation API is unavailable in this environment.",
-        });
-        return;
-      }
-
-      const manifest =
-        catalogManifests.find((m) => m.model_id === model.modelId) ?? null;
-      const request = buildEvaluateRequestForModel(model, manifest);
-      const attemptId = nextInspectorAttemptId("eval", model.modelInstanceId);
-
-      const prevAbort = abortByModelRef.current.get(model.modelInstanceId);
-      if (prevAbort && !prevAbort.signal.aborted) {
-        prevAbort.abort("Superseded by new Evaluate");
-      }
-      const abortCtrl = new AbortController();
-      abortByModelRef.current.set(model.modelInstanceId, abortCtrl);
-
-      workspace.beginAnalyticalModelCompute(model.modelInstanceId, {
-        attemptId,
-        operation: model.executionMode,
-      });
-
-      try {
-        const evalResult = await evalApi.evaluate(model.modelId, request, {
-          signal: abortCtrl.signal,
-        });
-
-        if (abortCtrl.signal.aborted) {
-          workspace.cancelAnalyticalModelCompute(model.modelInstanceId, attemptId);
-          return;
-        }
-
-        const ownerKey = buildDerivedDatasetOwnerKey({ api });
-        const nextRevision = model.computeRevision + 1;
-        const cacheKey = `model:${model.modelInstanceId}:${evalResult.quantity}:${evalResult.provenance.input_sha256}`;
-        const derivedId = `derived:${cacheKey}`;
-        const registered = derivedRegistry.register({
-          id: derivedId,
-          ...(ownerKey ? { ownerKey } : {}),
-          cacheKey,
-          label: `${model.label} (${evalResult.quantity})`,
-          parentSourceId: model.modelInstanceId,
-          parentSourceKind: "standalone-file",
-          producerInstanceId: model.modelInstanceId,
-          outputId: evalResult.quantity,
-          outputRevision: nextRevision,
-          parentInputs: [
-            {
-              kind: "analytical_model",
-              id: model.modelInstanceId,
-              outputId: evalResult.quantity,
-              revision: String(nextRevision),
-              role: "model",
-            },
-          ],
-          datasetKind: datasetKindForAnalyticalQuantity(evalResult.quantity),
-          compatibleModules: [
-            "analysis.analytical-study",
-            "analysis.fft-spectrum",
-            "analysis.comparison",
-          ],
-          recipe: {
-            kind: "analytical-model",
-            spec: buildAnalyticalModelRecipeFallbackSpec(model),
-            analyticalModelId: model.modelId,
-            analyticalQuantity: evalResult.quantity,
-          },
-          payload: evalResult,
-        });
-
-        workspace.markAnalyticalModelComputed(model.modelInstanceId, {
-          attemptId,
-          resultDatasetId: registered.id,
-          provenance: toScientificModelProvenance(evalResult.provenance),
-        });
-      } catch (error) {
-        if (abortCtrl.signal.aborted || isAbortError(error)) {
-          workspace.cancelAnalyticalModelCompute(model.modelInstanceId, attemptId);
-          return;
-        }
-        workspace.markAnalyticalModelFailed(model.modelInstanceId, {
-          attemptId,
-          error: extractErrorMessage(error, "Analytical model evaluation failed."),
-        });
-      } finally {
-        if (abortByModelRef.current.get(model.modelInstanceId) === abortCtrl) {
-          abortByModelRef.current.delete(model.modelInstanceId);
-        }
-      }
-    },
-    [api, catalogManifests, derivedRegistry, onEvaluateModel, workspace],
   );
 
   const resolvedExtensions = useMemo<AnalyzeInstanceInspectorExtensions>(

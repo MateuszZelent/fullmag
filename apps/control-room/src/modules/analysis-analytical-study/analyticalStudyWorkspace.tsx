@@ -1120,14 +1120,14 @@ export function AnalyticalStudyWorkspace({
         {/* SI Parameters Editor (+ Fit free/fixed toggles in Fit mode) */}
         <section
           aria-label="SI parameters"
-          className="flex flex-col gap-fm-2 rounded-fm-card border border-fm-border-subtle bg-fm-panel p-fm-3"
+          className="flex min-w-0 flex-col gap-2 rounded-fm-card border border-fm-border-subtle bg-fm-panel p-3"
         >
           <span className="text-xs font-medium text-fm-primary">
             Physical Parameters (SI)
           </span>
-          <div className="flex max-h-80 flex-col gap-fm-2 overflow-y-auto pr-1">
+          <div className="flex max-h-80 flex-col gap-2 overflow-y-auto pr-1">
             {groupedParams.map(({ group, parameters }) => (
-              <div className="flex flex-col gap-1" key={group}>
+              <div className="flex flex-col gap-1.5" key={group}>
                 <span className="text-[10px] font-medium uppercase tracking-wide text-fm-muted">
                   {group}
                 </span>
@@ -1140,11 +1140,11 @@ export function AnalyticalStudyWorkspace({
                   const paramErr = paramErrors.find((e) => e.parameterId === param.id);
                   return (
                     <div
-                      className="flex flex-col gap-1 rounded-fm-input border border-fm-border-subtle bg-fm-field p-fm-1.5"
+                      className="flex min-w-0 flex-col gap-1.5 rounded-fm-input border border-fm-border-subtle bg-fm-field p-2"
                       key={param.id}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs text-fm-primary">
+                        <span className="min-w-0 truncate text-xs leading-normal text-fm-primary">
                           <em className="mr-1 font-serif">{param.symbol}</em>
                           {param.label}{" "}
                           <span className="text-[10px] text-fm-muted">[{param.si_unit}]</span>

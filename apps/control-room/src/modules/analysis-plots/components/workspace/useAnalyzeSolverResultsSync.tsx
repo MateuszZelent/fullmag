@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 
 import {
   buildActiveStudySourceId,
+  openAnalyzeSource,
   projectSolverResults,
+  useAnalysisContextStore,
   useAnalyzeWorkspaceSelector,
   type ActiveStudyAnalysisSource,
   type AnalyzeWorkspaceStore,
@@ -41,15 +43,19 @@ function hasLiveStudyResourcesApi(kernel: KernelApi | null | undefined): boolean
 
 function LiveStudySolverResultsBridge({
   workspace,
+  kernel,
   apiBaseUrl,
 }: {
   readonly workspace: AnalyzeWorkspaceStore;
+  readonly kernel: KernelApi;
   readonly apiBaseUrl: string | null;
 }) {
+  const contextStore = useAnalysisContextStore(kernel.analysisContext);
   const sources = useAnalyzeWorkspaceSelector((s) => s.sources, { store: workspace });
   const sourceInspections = useAnalyzeWorkspaceSelector((s) => s.sourceInspections, {
     store: workspace,
   });
+  const inspectedRunSourceIdsRef = useRef<Set<string>>(new Set());
 
   const sessionMeta = useSessionStatusSelector(
     ({ data }) => ({
@@ -73,9 +79,9 @@ function LiveStudySolverResultsBridge({
   const sceneResource = useSceneResource({ enabled: true });
   const stageExecution = useStageExecutionResource({ enabled: true });
   const stageResults = useStudyStageResultsResource({
-    limit: 200,
+    limit: 25,
     sceneRevision: sceneResource.data?.scene_revision ?? null,
-    enabled: true,
+    enabled: sceneResource.data?.scene_revision != null,
   });
 
   const activeStudySourceId = useMemo(() => {
@@ -129,9 +135,34 @@ function LiveStudySolverResultsBridge({
           : null,
       select: false,
     });
+
+    // When a real run_id exists, run read-only metadata inspection (0 Compute calls)
+    // so Active Study automatically discovers its published datasets & results.zarr path.
+    if (
+      sessionMeta.runId &&
+      !inspectedRunSourceIdsRef.current.has(activeStudySourceId)
+    ) {
+      inspectedRunSourceIdsRef.current.add(activeStudySourceId);
+      void openAnalyzeSource(
+        {
+          source: activeSource,
+          preserveDrawerView: true,
+          skipSidecarHydrate: true,
+        },
+        {
+          api: kernel.api,
+          analysisContext: contextStore,
+          analyzeWorkspace: workspace,
+          derivedRegistry: kernel.derivedDatasets,
+          layout: kernel.layout,
+        },
+      );
+    }
   }, [
     activeStudySourceId,
     apiBaseUrl,
+    contextStore,
+    kernel,
     parsedStageCount,
     sceneResource.data?.scene_revision,
     sessionMeta.domainKind,
@@ -214,10 +245,16 @@ export function AnalyzeSolverResultsSync({
   const kernel = explicitKernel ?? contextKernel;
   const sessionMode = useWorkspaceSessionMode();
 
-  if (sessionMode === "live-session" && hasLiveStudyResourcesApi(kernel)) {
-    const rawApi = kernel?.api as unknown as { readonly baseUrl?: unknown } | undefined;
+  if (sessionMode === "live-session" && kernel && hasLiveStudyResourcesApi(kernel)) {
+    const rawApi = kernel.api as unknown as { readonly baseUrl?: unknown } | undefined;
     const apiBaseUrl = typeof rawApi?.baseUrl === "string" ? rawApi.baseUrl : null;
-    return <LiveStudySolverResultsBridge apiBaseUrl={apiBaseUrl} workspace={workspace} />;
+    return (
+      <LiveStudySolverResultsBridge
+        apiBaseUrl={apiBaseUrl}
+        kernel={kernel}
+        workspace={workspace}
+      />
+    );
   }
 
   return <ArchiveOnlySolverResultsBridge workspace={workspace} />;

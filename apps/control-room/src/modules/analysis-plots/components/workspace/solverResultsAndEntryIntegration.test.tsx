@@ -19,6 +19,8 @@ import {
 import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 
 import { AnalyzeStudioHost } from "../AnalyzeStudioHost";
+import { AnalyzeStudioInspector } from "@/modules/inspector/inspectors/results/analyze-studio/AnalyzeStudioInspector";
+import { DEFAULT_FFT_SPECTRUM_DRAFT_PARAMS } from "@/shared/domain/analysis/fftSpectrumModel";
 import { AnalyzeCenterFallbackStage } from "./AnalyzeCenterFallbackStage";
 import { AnalyzeTreePanel } from "./AnalyzeTreePanel";
 import { buildAnalyzeTreeProjection } from "./analyzeTreeModel";
@@ -561,5 +563,79 @@ describe("Stage 3 unified Analyze entry, Shared Source Switcher, and automatic S
 
     expect(computeSpy).toHaveBeenCalledTimes(0);
     expect(evaluateSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("Regression: FFT Spectrum defaults persistToResults=false (no 409 on archives) and Analytical Study Compute evaluates its bound model without requiring a .zarr/.h5 trajectory", async () => {
+    expect(DEFAULT_FFT_SPECTRUM_DRAFT_PARAMS.persistToResults).toBe(false);
+
+    const workspace = createAnalyzeWorkspaceStore();
+    const model = workspace.createAnalyticalModelInstance({
+      modelId: "dispersion.kalinikos_slavin",
+      modelVersion: "2.0.0",
+      contractVersion: ANALYTICAL_MODEL_CONTRACT_VERSION_V2,
+      formulationId: "diagonal_unpinned",
+      enabledEffects: ["dipole_exchange"],
+      draftParams: { Ms: 140e3, thickness_m: 100e-9 },
+      label: "Kalinikos–Slavin",
+      select: false,
+    });
+    const study = workspace.createDraftInstance({
+      moduleId: "analysis.analytical-study",
+      label: "Study · Kalinikos–Slavin",
+      inputBindings: [
+        {
+          kind: "analytical_model",
+          modelInstanceId: model.modelInstanceId,
+          modelRevision: "0",
+          role: "model",
+          label: model.label,
+        },
+      ],
+      select: true,
+    });
+
+    const evalSpy = vi.fn(async (m: { readonly modelInstanceId: string }) => {
+      workspace.beginAnalyticalModelCompute(m.modelInstanceId, {
+        attemptId: "att-eval-1",
+        operation: "evaluate",
+      });
+      workspace.markAnalyticalModelComputed(m.modelInstanceId, {
+        attemptId: "att-eval-1",
+        resultDatasetId: "derived:ks-eval-1",
+      });
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <AnalyzeStudioInspector
+            workspaceStore={workspace}
+            onEvaluateModel={evalSpy}
+          />,
+        );
+      });
+      const computeBtn = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Compute",
+      ) as HTMLButtonElement | undefined;
+      expect(computeBtn).toBeDefined();
+
+      await act(async () => {
+        computeBtn!.click();
+      });
+
+      expect(evalSpy).toHaveBeenCalledTimes(1);
+      const updatedStudy = workspace
+        .get()
+        .instances.find((i) => i.instanceId === study.instanceId)!;
+      expect(updatedStudy.status).toBe("ready");
+      expect(updatedStudy.lastError).toBeNull();
+      expect(updatedStudy.resultDatasetId).toBe("derived:ks-eval-1");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
   });
 });

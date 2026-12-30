@@ -3295,6 +3295,38 @@ dialog.fm-confirm-dialog::backdrop {
 .fm-analyze-catalog__tablist {
   margin: var(--fm-space-2) var(--fm-space-3) 0;
   flex-shrink: 0;
+  width: calc(100% - var(--fm-space-3) * 2);
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.fm-analyze-catalog__tablist [role="tab"] {
+  min-width: 0;
+  padding-inline: 6px;
+  gap: 4px;
+  font-size: var(--fm-font-size-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-analyze-tree .fm-select-trigger,
+.fm-analyze-studio .fm-select-trigger,
+.fm-analyze-catalog .fm-select-trigger {
+  overflow: hidden;
+  min-width: 0;
+}
+
+.fm-analyze-tree .fm-select-trigger > span,
+.fm-analyze-studio .fm-select-trigger > span,
+.fm-analyze-catalog .fm-select-trigger > span {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
 }
 
 .fm-analyze-catalog__content {
