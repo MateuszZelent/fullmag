@@ -1652,7 +1652,8 @@ def _require_plan_binding(plan, control):
 @managed_engine
 def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
            retire_namespaces: Callable[[list[str], dict[str, Any]], Mapping[str, Any]] | None = None,
-           docker: Callable[..., Any] | None = None, resume: str | None = None) -> dict[str, Any]:
+           docker: Callable[..., Any] | None = None, resume: str | None = None,
+           close_stopped: bool = False) -> dict[str, Any]:
     """Remove exact private cache volumes for one already-registered worktree.
 
     Shared `groups/<unit_key>` paths are delegated to a required guest callback
@@ -1661,9 +1662,11 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
     """
     if not isinstance(task_id, str) or not task_id.strip() or not isinstance(owner, str) or not owner.strip():
         raise CacheRetirementError("Retirement requires exact nonempty task_id and owner")
+    from docker_group_close import check_detach_intents, cleanup_receipt, execute_close, plan_close, verify_detached
     identity = _identity(control, layout)
-    if resume is None:
-        _check_group_empty(_container_inventory(docker), identity)
+    initial = _container_inventory(docker) if resume is None else []
+    if not close_stopped:
+        _check_group_empty(initial, identity)
 
     previous_plan = control.read(PLAN_PATH, optional=True)
     if previous_plan is not None:
@@ -1682,8 +1685,19 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
     volumes = sorted([*backend, *frontend], key=lambda item: (item["kind"], item["name"]))
     unit_keys = sorted(set(observed_units) | ({private_group["unit_key"]} if private_group else set())) \
         if shared_doc is not None else []
+    def check_empty_registry():
+        binding = current_engine()
+        if binding is not None and shared_doc is not None and not unit_keys:
+            from docker_completed_cache_reconcile import require_namespace_absence
+            require_namespace_absence(binding, identity, layout, {shared_doc["name"]})
+
+    if previous_plan is None or not previous_plan["namespaces_pending"]:
+        check_empty_registry()
     current_plan = _plan(identity, task_id, owner, volumes, unit_keys, shared_doc, private_group)
     if previous_plan is None:
+        if close_stopped:
+            targets = [row for row in initial if _group_match(row, identity)]
+            current_plan["group_close"] = plan_close(identity, targets, control=control)
         _bind_plan(current_plan, control)
     if previous_plan is not None:
         planned = {item["name"]: item for item in previous_plan["volumes"]}
@@ -1724,7 +1738,15 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
     ):
         raise CacheRetirementError("Recorded namespace-retirement receipt differs from the durable plan")
     previous_result = control.read(RESULT_PATH, optional=True)
+    close = current_plan.get("group_close")
     if previous_result is not None:
+        if previous_plan is None or previous_closing != closing:
+            raise CacheRetirementError("Successful retirement lacks the exact plan and closing fence")
+        if close is not None:
+            if (not isinstance(previous_result, Mapping)
+                    or previous_result.get("container_cleanup") != cleanup_receipt(control.project, close)):
+                raise CacheRetirementError("Recorded detachment receipt differs from the durable plan")
+            verify_detached(close, plan_sha256, control)
         if (not isinstance(previous_result, Mapping)
                 or previous_result.get("schema") != RESULT_SCHEMA
                 or previous_result.get("state") != "succeeded"
@@ -1761,6 +1783,8 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
         _check_group_empty(_container_inventory(docker), identity)
         return dict(previous_result)
 
+    if close is not None and not close_stopped:
+        raise CacheRetirementError("The fenced plan requires the registered group close path")
     operation_inputs = {"task_id": task_id, "owner": owner, **identity, "plan_sha256": plan_sha256}
     resumed_private_raw = None
     recovery_key = None
@@ -1781,15 +1805,44 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
         helper_ids = _helper_ids(operation)
         _require_plan_binding(current_plan, control)
         _recheck_inventory(control, layout, identity, current_plan, previous_plan, docker)
-        documents = _container_inventory(docker)
-        _check_consumers(documents, identity, current_plan["volumes"],
-                         current_plan["shared_package_volume"], set(unit_keys), helper_ids,
-                         private_group["volume_name"] if private_group else None,
-                         private_group["mountpoint"] if private_group else None)
+        # A concurrent caller may have committed between observation and
+        # operation.lock. Never overwrite another plan or replay its mutations.
+        if (control.read(PLAN_PATH, optional=True) != previous_plan
+                or control.read(CLOSING_PATH, optional=True) != previous_closing
+                or control.read(RESULT_PATH, optional=True) is not None
+                or control.read(NAMESPACE_RESULT_PATH, optional=True) != previous_namespace):
+            raise CacheRetirementError("Retirement records changed during lease admission")
+
+        def check(*, fenced=True):
+            documents = _container_inventory(docker)
+            targets = []
+            if close is not None:
+                if fenced:
+                    if control.read(PLAN_PATH) != current_plan or control.read(CLOSING_PATH) != closing:
+                        raise CacheRetirementError("Retirement plan or closing fence changed")
+                    _require_plan_binding(current_plan, control)
+                    _recheck_inventory(control, layout, identity, current_plan, previous_plan, docker)
+                targets = [row for row in documents if row["Id"] not in helper_ids and _group_match(row, identity)]
+                plan_close(identity, targets, control=control, previous=close)
+            allowed = {row["Id"] for row in targets}
+            if close is not None:
+                check_detach_intents(close, plan_sha256, control, allowed)
+            _check_consumers([row for row in documents if row["Id"] not in allowed],
+                             identity, current_plan["volumes"], current_plan["shared_package_volume"],
+                             set(unit_keys), helper_ids, control.volume,
+                             private_group["mountpoint"] if private_group else None)
+            return allowed
+
+        check_empty_registry()
+        check(fenced=False)
         if previous_plan is None:
             control.write(PLAN_PATH, current_plan)
         if previous_closing is None:
             control.write(CLOSING_PATH, closing)
+        cleanup = None
+        if close is not None:
+            cleanup = execute_close(current_plan, plan_sha256, control=control, operation=operation,
+                                    check=check, docker=docker)
 
         private_cleanup = None
         if private_group is not None:
@@ -1862,6 +1915,9 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
         }
         if private_cleanup is not None:
             result["private_group_cache_retirement"] = private_cleanup
+        if cleanup is not None:
+            result["container_cleanup"] = cleanup
+            _check_group_empty(_container_inventory(docker), identity, helper_ids)
         control.write(RESULT_PATH, result)
         operation["receipt"].update(state="succeeded", result=result)
         return result

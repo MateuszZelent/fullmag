@@ -69,7 +69,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
             "def stop_workspace_archive(project): pass\n", encoding="utf-8"
         )
         (scripts / "docker_worktree_finish.py").write_text(
-            "def finish(*args, **kwargs): return {'state': 'succeeded'}\n", encoding="utf-8"
+            "def finish(layout,*args,**kwargs): return {'state':'succeeded','container_cleanup':"
+            "{'compose_project': 'fullmag-worktree-'+layout['worktree_id'], 'stopped_containers':[], "
+            "'removed_containers':[], 'removed_container_ids':[]}}\n", encoding="utf-8"
         )
         (scripts / "docker_engine_inventory.py").write_text(
             (SCRIPT_DIR / "docker_engine_inventory.py").read_text() +
@@ -89,6 +91,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
             'echo "$@" >> "$WORKTREE_PROBE"\n', encoding="utf-8",
         )
         (tools / "docker").chmod(0o755)
+        _git(wt, "add", "scripts", "justfile")
+        _git(wt, "commit", "-m", "recipe fixture")
+        _git(self.main, "merge", "--ff-only", "codex/recipe")
         self.probe = tools / "calls"
         os.environ.update(
             PYTHONPATH=str(SCRIPT_DIR), FULLMAG_STORAGE_PYTHON=str(python),
@@ -193,7 +198,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         layout = storage.resolve_layout(wt)
         storage.register(layout, "protected", "codex", "active")
         for task, owner in (("other", "codex"), ("protected", "antigravity")):
-            with self.subTest(task=task, owner=owner), patch.object(lifecycle, "_stop_and_remove_group_containers") as stop, \
+            with self.subTest(task=task, owner=owner), patch.object(lifecycle, "_retire_network") as stop, \
                     patch("docker_result_archive.stop_workspace_archive"):
                 with self.assertRaises((storage.StorageError, lifecycle.LifecycleError)):
                     lifecycle.close_worktree(wt, task, owner, "done")
@@ -206,7 +211,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         outside = self.project / "foreign"
         outside.mkdir()
         (wt / "target").symlink_to(outside)
-        with patch.object(lifecycle, "_stop_and_remove_group_containers") as stop, \
+        with patch.object(lifecycle, "_retire_network") as stop, \
                 patch("docker_result_archive.stop_workspace_archive"), \
                 patch("docker_worktree_finish.finish", return_value={"state": "succeeded"}) as finish:
             with self.assertRaisesRegex(storage.StorageError, "symlinked Cargo target"):
@@ -260,47 +265,54 @@ class WorktreeLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(lifecycle.LifecycleError, "main checkout"):
             lifecycle.close_worktree(self.main, "task", "antigravity", "done")
 
-    def test_close_stops_and_removes_only_target_group_containers_and_removes_clean_merged_worktree(self):
+    def test_close_uses_fenced_retirement_and_only_then_retires_network(self):
         wt = self._add_worktree("task-close")
-        wt_layout = storage.resolve_layout(wt)
-        storage.register(wt_layout, "task-close", "antigravity", "test close")
-        compose_project = f"fullmag-worktree-{wt_layout['worktree_id']}"
-
-        docker_calls: list[tuple[str, ...]] = []
-
-        def fake_docker(*args: str, allow_failure: bool = False, timeout: int = 120):
-            docker_calls.append(args)
-            if args[:2] == ("ps", "-a"):
-                return subprocess.CompletedProcess(
-                    ["docker", *args], 0,
-                    f"cid-run\trunning\t{compose_project}-backend-1\tbackend\n"
-                    f"cid-exit\texited\t{compose_project}-frontend-1\tfrontend\n",
-                    "",
-                )
-            if args[:2] == ("network", "ls"):
-                return subprocess.CompletedProcess(["docker", *args], 0, f"{'f' * 64}\t{compose_project}_default\n", "")
-            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
-
-        with patch.object(lifecycle, "_docker", side_effect=fake_docker), \
-                patch("docker_worktree_finish.finish", return_value={"state": "succeeded", "mode": "no-docker-state"}):
-            result = lifecycle.close_worktree(
-                wt,
-                "task-close",
-                "antigravity",
-                "merged PR",
-                remove_containers=True,
-                remove_worktree=True,
-            )
-
-        self.assertEqual(result["container_cleanup"]["stopped_containers"], [f"{compose_project}-backend-1"])
-        self.assertEqual(
-            result["container_cleanup"]["removed_containers"],
-            [f"{compose_project}-backend-1", f"{compose_project}-frontend-1"],
-        )
-        self.assertEqual(result["container_cleanup"]["removed_networks"], [f"{compose_project}_default"])
+        layout = storage.resolve_layout(wt)
+        storage.register(layout, "task-close", "antigravity", "test close")
+        project = f"fullmag-worktree-{layout['worktree_id']}"
+        calls = []
+        def finish(*args, **kwargs):
+            self.assertTrue(kwargs["close_stopped"])
+            calls.append("retired")
+            return {"state": "succeeded", "container_cleanup": {
+                "compose_project": project, "removed_containers": ["backend", "frontend"],
+                "removed_container_ids": ["b" * 64, "f" * 64], "stopped_containers": []}}
+        def docker(*args, **kwargs):
+            self.assertNotIn(args[0], ("rm", "stop"))
+            if args[0] != "volume":
+                self.assertIn("retired", calls)
+            calls.append(args[:2])
+            listing = "a" * 64 + "\t" + project + "_default\n" if args[:2] == ("network", "ls") else ""
+            return subprocess.CompletedProcess(args, 0, listing, "")
+        with patch.object(lifecycle, "_docker", side_effect=docker), \
+                patch("docker_result_archive.stop_workspace_archive"), \
+                patch("docker_worktree_finish.finish", side_effect=finish):
+            result = lifecycle.close_worktree(wt, "task-close", "antigravity", "merged PR", remove_worktree=True)
+        self.assertIn(("network", "rm"), calls)
+        self.assertEqual(result["container_cleanup"]["removed_containers"], ["backend", "frontend"])
+        self.assertEqual(result["container_cleanup"]["removed_networks"], [project + "_default"])
         self.assertTrue(result["worktree_removed"])
         self.assertEqual(result["branch_deleted"], "codex/task-close")
         self.assertFalse(wt.exists())
+
+    def test_close_does_not_remove_git_or_ephemera_after_network_failure(self):
+        wt = self._add_worktree("network-busy")
+        layout = storage.resolve_layout(wt)
+        storage.register(layout, "network-busy", "codex", "start")
+        ephemera = self._ephemera(layout["worktree_id"])
+        project = f"fullmag-worktree-{layout['worktree_id']}"
+        proof = {"state": "succeeded", "container_cleanup": {"compose_project": project,
+                 "removed_containers": [], "removed_container_ids": [], "stopped_containers": []}}
+        with patch.object(lifecycle, "_docker", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                patch("docker_worktree_finish.finish", return_value=proof), \
+                patch.object(lifecycle, "_retire_network", side_effect=lifecycle.LifecycleError("network busy")):
+            with self.assertRaisesRegex(lifecycle.LifecycleError, "network busy"):
+                lifecycle.close_worktree(wt, "network-busy", "codex", "finish", remove_worktree=True)
+        self.assertTrue(wt.exists() and ephemera.exists())
+        self.assertIn("codex/network-busy", self._branches())
+        record = json.loads((Path(layout["storage_root"]) / "index" / (layout["worktree_id"] + ".json")).read_text())
+        self.assertEqual(record["state"], "blocked")
+        self.assertEqual(record["docker_cache_retirement"], proof)
 
     def test_close_reports_an_existing_lease_before_touching_containers(self):
         wt = self._add_worktree("stale-lease")
@@ -335,8 +347,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
                         f"helper-id\t{state}\tretirement-helper\tbuild-control\n")
                 with patch.object(lifecycle, "_docker", return_value=subprocess.CompletedProcess(
                         ["docker"], 0, rows, "")) as docker:
-                    with self.assertRaisesRegex(lifecycle.LifecycleError, "build-control"):
-                        lifecycle._stop_and_remove_group_containers(project)
+                    with self.assertRaisesRegex(lifecycle.LifecycleError, "remain"):
+                        lifecycle._retire_network(project)
                 self.assertEqual(docker.call_count, 1)
                 self.assertIn('com.docker.compose.service', docker.call_args.args[-1])
 
@@ -345,7 +357,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         with patch.object(lifecycle, "_docker", return_value=subprocess.CompletedProcess(
                 ["docker"], 0, rows, "")) as docker:
             with self.assertRaisesRegex(lifecycle.LifecycleError, "Incomplete"):
-                lifecycle._stop_and_remove_group_containers("fullmag-worktree-truncated")
+                lifecycle._retire_network("fullmag-worktree-truncated")
         self.assertEqual(docker.call_count, 1)
 
     def test_close_removes_only_the_exact_labelled_network_by_id(self):
@@ -363,7 +375,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 empty = subprocess.CompletedProcess(["docker"], 0, "", "")
                 listing = subprocess.CompletedProcess(["docker"], 0, lines, "")
                 with patch.object(lifecycle, "_docker", side_effect=[empty, listing, empty]) as docker:
-                    result = lifecycle._stop_and_remove_group_containers(project)
+                    result = lifecycle._retire_network(project)
 
                 _, query, removal = docker.call_args_list
                 self.assertEqual(query.args[:2], ("network", "ls"))
@@ -382,7 +394,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 with patch("docker_dev_host.container_settings", return_value={}), \
                         patch.object(subprocess, "run", side_effect=[empty, listing, busy]) as run:
                     with self.assertRaisesRegex(lifecycle.LifecycleError, reason):
-                        lifecycle._stop_and_remove_group_containers(project)
+                        lifecycle._retire_network(project)
                 self.assertEqual(run.call_count, 2 if net_id == "abc123" else 3)
 
     def test_close_refuses_remove_worktree_when_unmerged_commits_exist(self):
@@ -424,7 +436,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
 
     def _ephemera(self, worktree_id: str) -> Path:
         path = Path(storage.resolve_layout(self.main)["storage_root"]) / "builds" / worktree_id
-        path.mkdir(parents=True)
+        path.mkdir(parents=True, exist_ok=True)
         (path / "old.o").write_bytes(b"x")
         return path
 

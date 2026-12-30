@@ -156,7 +156,7 @@ def _prune_worktree_images(compose_project):
     return sorted(set(removed))
 
 
-def _has_no_docker_state(identity, layout):
+def _has_no_docker_state(identity, layout, *, strict=False):
     """Return True only when read-only Docker probes confirm zero containers, volumes, or images for this worktree."""
     project = identity.get('project_name')
     worktree_id = identity.get('worktree_id') or layout.get('worktree_id')
@@ -164,6 +164,8 @@ def _has_no_docker_state(identity, layout):
         return False
     try:
         from bootstrap_docker_toolchain import control_volume_name
+        from docker_backend_volume_cache import LABEL_WORKTREE
+        from docker_frontend_cache import VOLUME_PROJECT_LABEL
         control_vol = control_volume_name(project)
         if _stdout_text(docker_capture(
             'ps', '-a', '--format', '{{.ID}}',
@@ -173,8 +175,10 @@ def _has_no_docker_state(identity, layout):
         for label_filter in (
             f'label=com.docker.compose.project={project}',
             f'label=org.fullmag.compose.project={project}',
+            f'label={VOLUME_PROJECT_LABEL}={project}',
+            f'label=com.fullmag.toolchain.control.project={project}',
             *(
-                (f'label=org.fullmag.source.worktree-id={worktree_id}',)
+                (f'label=org.fullmag.source.worktree-id={worktree_id}', f'label={LABEL_WORKTREE}={worktree_id}')
                 if isinstance(worktree_id, str) and worktree_id else ()
             ),
         ):
@@ -194,7 +198,12 @@ def _has_no_docker_state(identity, layout):
         )).strip():
             return False
     except (BuildControlError, OSError, ImportError):
+        if strict:
+            raise
         return False
+    if any(v.startswith(shared.PACKAGE_VOLUME_PREFIX + "-") for v in all_volumes):
+        from docker_completed_cache_reconcile import require_namespace_absence
+        require_namespace_absence(current_engine(), identity, layout, set(all_volumes))
     return True
 
 
@@ -215,21 +224,28 @@ def control_helper_image(identity, helper_image=None):
 
 
 @managed_engine
-def finish(layout, task_id, owner, *, resume=None, helper_image=None):
+def finish(layout, task_id, owner, *, resume=None, helper_image=None, close_stopped=False):
     """Called under storage's worktree lock after exact registry owner validation."""
     from docker_backend_volume_cache import _safe_project_id
     from docker_cache_retirement import retire
+    from docker_group_close import cleanup_receipt
     identity = compose_project_identity(layout)
     if identity['checkout_kind'] != 'worktree':
         raise BuildControlError('Automatic worktree completion cannot retire the main checkout')
-    if resume is None and helper_image is None and _has_no_docker_state(identity, layout):
-        return {
+    if resume is None and helper_image is None and _has_no_docker_state(identity, layout, strict=True):
+        result = {
             'state': 'succeeded',
             'mode': 'no-docker-state',
             'compose_project': identity['project_name'],
             'control_helper_image': None,
             'receipt': None,
         }
+        if close_stopped:
+            result["container_cleanup"] = cleanup_receipt(identity["project_name"])
+        if current_engine() is not None:
+            current_engine().recheck()
+            result["engine_binding"] = current_engine().to_record()
+        return result
     selected = Path(identity['source_root'])
     helper_image = control_helper_image(identity, helper_image)
     control = BuildControl(identity, helper_image)
@@ -248,7 +264,7 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None):
             raise BuildControlError("Missing original control volume for retirement resume")
     control.prepare(minimum_free_bytes=MIN_FREE_CONTROL_BYTES)
     cache_project_id = _safe_project_id(layout)
-    result = retire(control, layout, task_id, owner, resume=resume,
+    result = retire(control, layout, task_id, owner, resume=resume, close_stopped=close_stopped,
         retire_namespaces=lambda keys, operation: _retire_groups(
             control, selected, cache_project_id, keys, operation))
     removed_images = _prune_worktree_images(control.project) if result.get('state') == 'succeeded' else []
@@ -260,6 +276,8 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None):
     }
     if current_engine() is not None:
         receipt["engine_binding"] = current_engine().to_record()
+    if close_stopped:
+        receipt["container_cleanup"] = result.get("container_cleanup", cleanup_receipt(control.project))
     if removed_images:
         receipt['removed_worktree_images'] = removed_images
     return receipt

@@ -254,6 +254,32 @@ class WorktreeFinishTests(unittest.TestCase):
         self.assertEqual(result['compose_project'], 'fullmag-worktree-frontend-only')
         self.assertIsNone(result['receipt'])
 
+    def test_close_empty_group_also_reports_empty_detachment(self):
+        identity = {"checkout_kind": "worktree", "project_name": "fullmag-worktree-new",
+                    "worktree_id": "new", "source_root": "/worktrees/new"}
+        with patch.object(finish, "compose_project_identity", return_value=identity), \
+                patch.object(finish, "docker_capture", return_value=SimpleNamespace(stdout=b"")), \
+                patch.object(finish, "BuildControl") as create:
+            result = finish.finish({}, "task", "owner", close_stopped=True)
+        create.assert_not_called()
+        self.assertEqual(result["container_cleanup"], {
+            "compose_project": identity["project_name"], "removed_container_ids": [],
+            "removed_containers": [], "stopped_containers": [],
+        })
+
+    def test_no_docker_state_requires_independent_namespace_proof_before_prepare(self):
+        identity = {"checkout_kind": "worktree", "project_name": "fullmag-worktree-new",
+                    "worktree_id": "new", "source_root": "/worktrees/new"}
+        def probe(*args):
+            volumes = args[:2] == ("volume", "ls") and "--filter" not in args
+            return SimpleNamespace(stdout=b"fullmag-shared-packages-v1-abc\n" if volumes else b"")
+        with patch.object(finish, "compose_project_identity", return_value=identity), \
+                patch.object(finish, "docker_capture", side_effect=probe), \
+                patch.object(finish, "BuildControl") as create:
+            with self.assertRaisesRegex(control.BuildControlError, "namespace"):
+                finish.finish({}, "task", "owner")
+        create.assert_not_called()
+
     def test_no_docker_state_fails_closed_when_control_volume_or_probe_error_exists(self):
         identity = {
             'checkout_kind': 'worktree',

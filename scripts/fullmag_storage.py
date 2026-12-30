@@ -1668,7 +1668,7 @@ def _registry_generation(previous, path, layout, task_id, owner, state):
 
 
 def register(layout, task_id, owner, purpose, state="active", *, retirement_resume=None,
-             retirement_helper_image=None, cleanup_ephemera=False):
+             retirement_helper_image=None, cleanup_ephemera=False, close_stopped=False, after_retirement=None):
     if not task_id.strip() or not owner.strip() or not purpose.strip():
         raise StorageError("Task id, owner and purpose must be nonempty")
     if retirement_resume is not None and (state != "completed"
@@ -1676,7 +1676,7 @@ def register(layout, task_id, owner, purpose, state="active", *, retirement_resu
         raise StorageError("Retirement resume requires completed state and an exact attempt@receipt_sha256")
     if retirement_helper_image is not None and state != "completed":
         raise StorageError("A retirement helper image is only valid for completed state")
-    if cleanup_ephemera and state != "completed":
+    if (cleanup_ephemera or close_stopped or after_retirement is not None) and state != "completed":
         raise StorageError("--cleanup-ephemera is only valid for completed state")
     initialize(layout)
     path = validate_path(Path(layout["storage_root"]) / "index" / f"{layout['worktree_id']}.json", layout["storage_root"], "worktree registry")
@@ -1690,6 +1690,8 @@ def register(layout, task_id, owner, purpose, state="active", *, retirement_resu
             from docker_worktree_finish import finish as finish_docker_worktree
             try:
                 options = {"resume": retirement_resume}
+                if close_stopped:
+                    options["close_stopped"] = True
                 if retirement_helper_image is not None:
                     options["helper_image"] = retirement_helper_image
                 cleanup = finish_docker_worktree(layout, task_id, owner, **options)
@@ -1705,6 +1707,9 @@ def register(layout, task_id, owner, purpose, state="active", *, retirement_resu
             if not isinstance(cleanup, dict) or cleanup.get("state") != "succeeded":
                 raise StorageError("Docker retirement returned no successful terminal")
             record["docker_cache_retirement"] = cleanup
+        if after_retirement is not None:
+            atomic_json(path, {**record, "state": "blocked", "group_close": {"state": "pending"}})
+            record["group_close"] = after_retirement(cleanup)
         if cleanup_ephemera and state == "completed":
             # Never expose "completed" while the host cleanup can still fail.
             atomic_json(path, {**record, "state": "blocked", "ephemera_cleanup": {"state": "pending"}})

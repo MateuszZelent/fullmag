@@ -119,7 +119,13 @@ def _ledger_observation(control, document, actual):
     script = _LEDGER_READ_SCRIPT
     args = control.helper_args(script)
     at = args.index("--entrypoint")
-    args[at:at] = ["--mount", "type=volume,src=" + volume + ",dst=/ledger,readonly,volume-nocopy"]
+    mount = "type=volume,src=" + volume + ",dst=/ledger,readonly,volume-nocopy"
+    if expected.get("ledger_subpath"):
+        _require(volume == control.volume
+                 and expected["ledger_subpath"] == control.subpath("private/ledger"),
+                 "drain ledger namespace differs from the leased group")
+        mount += ",volume-subpath=" + expected["ledger_subpath"]
+    args[at:at] = ["--mount", mount]
     result = bounded_capture(args, data=b"", timeout=90)
     _require(result.returncode == 0, "ledger observation unavailable or writer active")
     _require(isinstance(result.stdout, bytes) and 0 < len(result.stdout) <= 8 * 1024**2,

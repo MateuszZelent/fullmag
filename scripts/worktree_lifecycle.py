@@ -79,23 +79,9 @@ def _list_group_containers(compose_project: str) -> list[dict[str, str]]:
     return items
 
 
-def _stop_and_remove_group_containers(compose_project: str, *, stop_timeout: int = 15) -> dict[str, Any]:
-    containers = _list_group_containers(compose_project)
-    # A retained lease must exit through its own terminal, never docker stop.
-    for item in containers:
-        if item["service"] == "build-control" or item["name"].startswith("fullmag-control-"):
-            raise LifecycleError(
-                f"Retained build-control helper {item['name']}. Inspect its receipt and use the pinned "
-                "recovery for that operation before closing the worktree."
-            )
-    stopped: list[str] = []
-    removed: list[str] = []
-    for item in containers:
-        if item["state"].lower() == "running":
-            _docker("stop", "-t", str(stop_timeout), item["id"])
-            stopped.append(item["name"])
-        _docker("rm", item["id"])
-        removed.append(item["name"])
+def _retire_network(compose_project: str) -> dict[str, Any]:
+    if _list_group_containers(compose_project):
+        raise LifecycleError("Containers remain after fenced retirement, preserving network and checkout")
     # Long Compose project names use a hashed bridge alias. Retain the
     # historical default network but never match another project by prefix.
     owned_names = {compose_network_name(compose_project), f"{compose_project}_default"}
@@ -114,8 +100,6 @@ def _stop_and_remove_group_containers(compose_project: str, *, stop_timeout: int
             removed_networks.append(net_name)
     return {
         "compose_project": compose_project,
-        "stopped_containers": stopped,
-        "removed_containers": removed,
         "removed_networks": removed_networks,
     }
 
@@ -210,7 +194,7 @@ def close_worktree(
     cleanup_ephemera: bool = True,
     remove_retired_control_volume: bool = False,
 ) -> dict[str, Any]:
-    """Close one non-main worktree end-to-end: stop/rm group containers, retire volumes/images, clean ephemera, optionally remove worktree."""
+    """Retire an already drained group. Never issue an unfenced stop or repeat a Solve."""
     if remove_retired_control_volume:
         raise LifecycleError("Removal of control and ledger requires a separate verified external archive")
     layout = storage.resolve_layout(repo_root)
@@ -226,20 +210,34 @@ def close_worktree(
     # register() and cleanup_worktree_ephemera() re-enter it for this worktree.
     with storage.build_lock(layout):
         _check_close_owner(layout, task_id, owner, purpose)
-        if remove_worktree:
-            main_repo = _find_main_repo(layout["repo_root"])
-            wt_path = Path(layout["repo_root"]).resolve()
-            branch, head = _removal_identity(wt_path, main_repo, allow_unmerged)
         if cleanup_ephemera:
-            storage.cleanup_worktree_ephemera(layout, dry_run=True)
+            preflight = storage.cleanup_worktree_ephemera(layout, dry_run=True)
+            if any(row["category"] == "in-tree-cargo-target" for row in preflight["removed"]):
+                raise LifecycleError("Cargo target requires current confirmation from each agent before cleanup")
+        main_repo = _find_main_repo(layout["repo_root"])
+        wt_path = Path(layout["repo_root"]).resolve()
+        branch, head = _removal_identity(wt_path, main_repo, allow_unmerged)
         _check_no_active_lease(layout, compose_project, helper_image=retirement_helper_image,
                                retirement_resume=retirement_resume)
-        container_cleanup = None
-        if remove_containers:
-            container_cleanup = _stop_and_remove_group_containers(compose_project)
+        def finalize(retirement):
+            if _git(wt_path, "rev-parse", "HEAD").stdout.strip() != head or \
+                    _removal_identity(wt_path, main_repo, allow_unmerged) != (branch, head):
+                raise LifecycleError("Worktree branch or HEAD changed during retirement, keeping checkout")
+            if not remove_containers:
+                return {"state": "retained", "compose_project": compose_project}
+            proof = retirement.get("container_cleanup")
+            if (not isinstance(proof, dict) or proof.get("compose_project") != compose_project
+                    or proof.get("stopped_containers") != []
+                    or not isinstance(proof.get("removed_container_ids"), list)
+                    or not isinstance(proof.get("removed_containers"), list)
+                    or len(proof["removed_containers"]) != len(proof["removed_container_ids"])
+                    or any(not re.fullmatch(r"[a-f0-9]{64}", item) for item in proof["removed_container_ids"])):
+                raise LifecycleError("Retirement returned no verified service detach receipt")
+            network = _retire_network(compose_project)
             from docker_result_archive import stop_workspace_archive
-
             stop_workspace_archive(compose_project)
+            return {**proof, **network, "state": "succeeded", "resources_retired": True,
+                    "branch": branch, "head": head, "control_preserved": True}
 
         record = storage.register(
             layout,
@@ -250,7 +248,10 @@ def close_worktree(
             retirement_resume=retirement_resume,
             retirement_helper_image=retirement_helper_image,
             cleanup_ephemera=cleanup_ephemera,
+            close_stopped=remove_containers,
+            after_retirement=finalize,
         )
+        container_cleanup = record["group_close"] if remove_containers else None
 
         worktree_removed = False
         branch_deleted: str | None = None
