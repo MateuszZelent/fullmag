@@ -168,6 +168,7 @@ pub(super) async fn login(sessions: &MicroLabSessions, path: &Path, headers: &He
     }
     let (upstream, user) = sessions.authenticate(token).await?;
     let account_id = user.id.to_string();
+    let pending = sessions.reserve_session(upstream, user)?;
     // Only persist after both login and account validation succeeded. A concurrent
     // logout or settings change must win over the in-flight upstream request.
     let mut body = json!({"op":"temporary", "port":port, "revision":current.revision});
@@ -177,7 +178,7 @@ pub(super) async fn login(sessions: &MicroLabSessions, path: &Path, headers: &He
         body["account_id"] = json!(account_id);
     }
     let saved = request(path, body).await?;
-    let created = sessions.register(upstream, user, Some(saved.revision), Some(saved.auth_revision), saved.saved)?;
+    let created = pending.publish(Some(saved.revision), Some(saved.auth_revision), saved.saved)?;
     if remember {
         sessions.vault.write_shm_grant(port, &created.session_handle);
     } else {
@@ -224,9 +225,10 @@ pub(super) async fn resume(sessions: &MicroLabSessions, path: &Path, headers: &H
         }
         Err(error) => return Err(error),
     };
+    let pending = sessions.reserve_session(upstream, user)?;
     let op = if loaded.signed_out { "unlock" } else { "status" };
     let current = request(path, json!({"op":op, "port":port, "revision":loaded.revision})).await?;
-    let created = sessions.register(upstream, user, Some(current.revision), Some(current.auth_revision), current.saved)?;
+    let created = pending.publish(Some(current.revision), Some(current.auth_revision), current.saved)?;
     sessions.vault.write_shm_grant(port, &created.session_handle);
     Ok(Json(created).into_response())
 }

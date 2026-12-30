@@ -371,6 +371,7 @@ struct SessionEntry {
 #[derive(Default)]
 struct SessionRegistry {
     entries: HashMap<String, Arc<SessionEntry>>,
+    pending: usize,
 }
 
 impl SessionRegistry {
@@ -378,7 +379,7 @@ impl SessionRegistry {
         self.entries.retain(|_, entry| entry.expires_at > now);
     }
 
-    fn insert(
+    fn insert_reserved(
         &mut self,
         upstream: UpstreamToken,
         user_id: i64,
@@ -396,14 +397,6 @@ impl SessionRegistry {
             .checked_add(Duration::from_millis(remaining_ms))
             .ok_or_else(upstream_response_error)?;
 
-        self.prune_expired(now);
-        if self.entries.len() >= MAX_SESSIONS {
-            return Err(ApiError::with_status_and_code(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "microlab_session_capacity_reached",
-                "Fullmag cannot open another MicroLab session right now.",
-            ));
-        }
         let handle = loop {
             let candidate = Uuid::new_v4().to_string();
             if !self.entries.contains_key(&candidate) {
@@ -432,6 +425,51 @@ impl SessionRegistry {
             return Err(expired_session_error());
         }
         Ok(Arc::clone(entry))
+    }
+}
+
+/// Reserve capacity before the profile bridge changes a saved login. No handle
+/// is visible and no registry lock is held during the asynchronous exchange.
+struct PendingSession<'a> {
+    registry: &'a Mutex<SessionRegistry>,
+    identity: Option<(UpstreamToken, MicroLabUser)>,
+}
+
+impl PendingSession<'_> {
+    fn publish(
+        mut self,
+        profile_revision: Option<String>,
+        auth_revision: Option<String>,
+        host_token_saved: bool,
+    ) -> Result<CreateSessionResponse, ApiError> {
+        let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
+        let (upstream_token, user) = self.identity.take().ok_or_else(registry_unavailable)?;
+        registry.pending -= 1;
+        let expires_at_ms = upstream_token.expires_at_ms;
+        let username = user.username;
+        let user_id = user.id;
+        let handle = registry.insert_reserved(
+            upstream_token, user_id, profile_revision.clone(), auth_revision, host_token_saved,
+        )?;
+        Ok(CreateSessionResponse {
+            user_id,
+            username,
+            expires_at_ms,
+            session_handle: handle,
+            host_token_saved,
+            profile_revision,
+        })
+    }
+}
+
+impl Drop for PendingSession<'_> {
+    fn drop(&mut self) {
+        // A failed bridge exchange or cancelled request never reaches publish.
+        if self.identity.is_some() {
+            if let Ok(mut registry) = self.registry.lock() {
+                registry.pending -= 1;
+            }
+        }
     }
 }
 
@@ -609,19 +647,29 @@ impl MicroLabSessions {
         auth_revision: Option<String>,
         host_token_saved: bool,
     ) -> Result<CreateSessionResponse, ApiError> {
-        let expires_at_ms = upstream_token.expires_at_ms;
-        let username = user.username;
-        let user_id = user.id;
+        self.reserve_session(upstream_token, user)?
+            .publish(profile_revision, auth_revision, host_token_saved)
+    }
+
+    fn reserve_session(
+        &self,
+        upstream: UpstreamToken,
+        user: MicroLabUser,
+    ) -> Result<PendingSession<'_>, ApiError> {
+        if upstream.expires_at_ms <= unix_time_ms() {
+            return Err(upstream_response_error());
+        }
         let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
-        let handle = registry.insert(upstream_token, user_id, profile_revision.clone(), auth_revision, host_token_saved)?;
-        Ok(CreateSessionResponse {
-            user_id,
-            username,
-            expires_at_ms,
-            session_handle: handle,
-            host_token_saved,
-            profile_revision,
-        })
+        registry.prune_expired(Instant::now());
+        if registry.entries.len() + registry.pending >= MAX_SESSIONS {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "microlab_session_capacity_reached",
+                "Fullmag cannot open another MicroLab session right now.",
+            ));
+        }
+        registry.pending += 1;
+        Ok(PendingSession { registry: &self.registry, identity: Some((upstream, user)) })
     }
 
     fn profile_revision(&self, handle: &str) -> Result<Option<String>, ApiError> {
@@ -1911,6 +1959,73 @@ mod tests {
         let handle = reply["session_handle"].as_str().unwrap();
         assert!(!sessions.status(handle).await.unwrap().host_token_saved);
         assert!(vault.load_token().as_deref() == Some(TEST_CLI_TOKEN));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_registry_refuses_shared_profile_save_and_unlock_before_writing() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.sock");
+        let sessions = MicroLabSessions::with_authenticator_and_vault(
+            Arc::new(MockUpstream::active(future_expiry_ms())),
+            device::HostVault::for_profile_tests(path.clone(), true),
+        );
+        for _ in 0..MAX_SESSIONS {
+            sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:3281"));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        for resume in [false, true] {
+            let socket = dir.path().join(if resume { "resume.sock" } else { "login.sock" });
+            let listener = UnixListener::bind(&socket).unwrap();
+            let bridge = tokio::spawn(async move {
+                // Serve exactly one read. A second request would fail as
+                // profile-unavailable instead of returning the capacity error.
+                let (stream, _) = listener.accept().await.unwrap();
+                drop(listener);
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let body: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(body["op"], if resume { "load" } else { "status" });
+                let mut reply = serde_json::json!({
+                    "enabled": true, "remember": true, "saved": true, "signed_out": true,
+                    "auto_sign_in": true, "revision": "a".repeat(32), "auth_revision": "c".repeat(32),
+                });
+                if resume {
+                    reply["token"] = serde_json::json!(TEST_CLI_TOKEN);
+                }
+                reader.get_mut().write_all(reply.to_string().as_bytes()).await.unwrap();
+            });
+            let error = if resume {
+                profile::resume(&sessions, &socket, &headers, 3281, true).await.err()
+            } else {
+                profile::login(&sessions, &socket, &headers, TEST_CLI_TOKEN, true).await.err()
+            }.expect("a full registry must refuse the profile operation");
+            assert_eq!(error.code.as_deref(), Some("microlab_session_capacity_reached"));
+            bridge.await.unwrap();
+        }
+        assert!(sessions.vault.read_shm_grant().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_pending_profile_login_holds_one_slot_and_releases_it_on_cancellation() {
+        let sessions = service(MockUpstream::active(future_expiry_ms()));
+        for _ in 1..MAX_SESSIONS {
+            sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        }
+        let (token, user) = sessions.authenticate(TEST_CLI_TOKEN).await.unwrap();
+        let pending = sessions.reserve_session(token, user).unwrap();
+        assert_eq!(sessions.registry.try_lock().unwrap().entries.len(), MAX_SESSIONS - 1);
+        let error = sessions.create(TEST_CLI_TOKEN).await.err().expect("last slot reserved");
+        assert_eq!(error.code.as_deref(), Some("microlab_session_capacity_reached"));
+        drop(pending);
+        sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        assert_eq!(sessions.registry.lock().unwrap().entries.len(), MAX_SESSIONS);
     }
 
     #[tokio::test]
