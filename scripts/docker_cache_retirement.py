@@ -1696,13 +1696,16 @@ def _reconcile_private_cleanup(control, identity, plan, closing, inputs, resume,
     raise CacheRetirementError("Original retirement helper has not released the reconciled lease")
 
 
-def _bind_plan(plan, control):
+def _bind_plan(plan, control, *, preflight=True):
     binding = current_engine()
     if binding is not None:
         binding.recheck()
         if plan.get("namespaces_pending"):
-            from docker_worktree_finish import retirement_helper_binding
-            plan["retirement_helper"] = retirement_helper_binding(control, Path(plan["source_root"]))
+            from docker_worktree_finish import retirement_helper_binding, preflight_retirement_helper
+            helper = retirement_helper_binding(control, Path(plan["source_root"]))
+            if preflight:
+                preflight_retirement_helper(control, helper)
+            plan["retirement_helper"] = helper
         plan["engine_binding"] = binding.to_record()
         plan["namespace_binding"] = {
             "namespace": control.namespace,
@@ -1714,7 +1717,7 @@ def _require_plan_binding(plan, control):
     if "engine_binding" not in plan and "namespace_binding" not in plan:
         return  # Historical plans remain subject to exact v1 inventory and identity checks.
     expected = {key: plan[key] for key in ("namespaces_pending", "source_root") if key in plan}
-    _bind_plan(expected, control)
+    _bind_plan(expected, control, preflight=False)
     if "engine_binding" not in expected:
         raise CacheRetirementError("Retirement requires the original engine binding")
     if not expected or any(plan.get(key) != value for key, value in expected.items()):

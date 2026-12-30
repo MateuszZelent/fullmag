@@ -1566,7 +1566,7 @@ def _reject_scientific_runs(root):
 
 
 def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True, include_target=True):
-    """Remove only ephemeral builds, runtimes, runs, tmp, .next*, and stray in-tree target/ owned by one non-main worktree.
+    """Remove worktree ephemera. Only report an in-tree Cargo target in dry runs.
 
     Never touches user-data, results, settings, shared cache, index, or any sibling worktree.
     """
@@ -1630,6 +1630,11 @@ def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True, inclu
     removed = []
     reclaimed_bytes = 0
     with build_lock(layout):
+        # Even a direct cleanup call has no proof from the current agents or
+        # mount owners. Never pass a Cargo target to the recursive remover.
+        if not dry_run and (any(item[0] == "in-tree-cargo-target" for item in candidates)
+                            or (include_target and os.path.lexists(repo_root / "target"))):
+            raise StorageError("Cargo target requires current confirmation from each agent and a mount audit")
         for category, target, _ in candidates:
             if category == "runs":
                 _reject_scientific_runs(target)
@@ -1711,6 +1716,8 @@ def register(layout, task_id, owner, purpose, state="active", *, retirement_resu
         if state == "completed":
             if previous.get("task_id") != task_id or previous.get("owner") != owner:
                 raise StorageError("Completion requires the exact registered task and owner")
+            if cleanup_ephemera and os.path.lexists(Path(layout["repo_root"]) / "target"):
+                raise StorageError("Cargo target requires current confirmation from each agent and a mount audit")
             from docker_worktree_finish import finish as finish_docker_worktree
             try:
                 options = {"resume": retirement_resume}

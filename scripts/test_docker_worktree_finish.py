@@ -18,7 +18,7 @@ import fullmag_storage as storage
 
 
 class WorktreeFinishTests(unittest.TestCase):
-    def _namespace_helper(self, root, operation, *, fault=None):
+    def _namespace_helper(self, root, operation, *, fault=None, preflight=False):
         image = 'sha256:' + 'd' * 64
         project = 'fullmag-worktree-sample'
         volume = finish.shared.shared_volume_names('project')[finish.shared.PACKAGE_ROLE]
@@ -70,7 +70,11 @@ class WorktreeFinishTests(unittest.TestCase):
             index = command.index('-c') + 1
             command[index] = command[index].replace('/opt/fullmag', packaged.as_posix()).replace(
                 '/control/cache-retirement/group-intents', (root / 'intents').as_posix())
-            self.assertIn((root / 'intents').as_posix(), command[index])
+            if preflight:
+                self.assertNotIn((root / 'intents').as_posix(), command[index])
+                self.assertNotIn("--mount", args)
+            else:
+                self.assertIn((root / 'intents').as_posix(), command[index])
             # Reproduce Windows text translation on every test runner. The refusal
             # handshake is a byte protocol, including its single LF terminator.
             if fault in ('missing', 'mismatch'):
@@ -87,9 +91,29 @@ class WorktreeFinishTests(unittest.TestCase):
         with patch.object(finish, 'docker_capture', side_effect=observed), \
                 patch.object(finish, 'BuildControl', return_value=guest) as probe, \
                 patch.object(finish, 'bounded_capture', side_effect=launch):
+            if preflight:
+                import docker_cache_retirement as retirement
+                with patch.object(retirement, "current_engine", return_value=SimpleNamespace(
+                        recheck=lambda: None, to_record=lambda: {})):
+                    retirement._bind_plan(operation, current)
+                return operation
             result = finish._retire_groups(current, root, 'project', ['a' * 64], operation)
             probe.assert_called_once_with(current.identity, image)
             return result
+
+    def test_preflight_validates_installed_modules_without_storage_before_binding_plan(self):
+        for fault in ("missing", "mismatch", None):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                plan = dict(source_root=folder, namespaces_pending=True)
+                if fault:
+                    with self.assertRaisesRegex(control.BuildControlError, "preflight"):
+                        self._namespace_helper(root, plan, fault=fault, preflight=True)
+                    self.assertNotIn("retirement_helper", plan)
+                else:
+                    self._namespace_helper(root, plan, preflight=True)
+                    self.assertEqual(plan["retirement_helper"]["image_id"], "sha256:" + 64 * "d")
+                self.assertFalse((root / "intents").exists())
 
     def test_namespace_uses_matching_image_modules_without_mounting_checkout(self):
         with tempfile.TemporaryDirectory() as folder:

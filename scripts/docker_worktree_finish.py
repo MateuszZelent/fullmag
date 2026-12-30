@@ -32,6 +32,41 @@ def retirement_helper_binding(control, selected):
     return {"image_id": receipt["image_id"], "source_sha256": hashes}
 
 
+_GUEST_IMPORT = '''import hashlib,json,pathlib,sys
+source=pathlib.Path('/opt/fullmag')
+expected=json.loads(sys.argv[1])
+def hashes(): return {name:hashlib.sha256((source/name).read_bytes()).hexdigest() for name in expected}
+try:
+    if hashes()!=expected: raise ValueError('retirement helper sources differ')
+except (OSError,ValueError):
+    sys.stdout.buffer.write(b'fullmag.retirement-helper-source-rejected.v1\\n')
+    sys.exit(78)
+sys.path.insert(0,str(source))
+import backend_group_retirement as guest
+if guest.SCHEMA!='fullmag.shared-group-retirement.v2':
+    sys.stdout.buffer.write(b'fullmag.retirement-helper-source-rejected.v1\\n')
+    sys.exit(78)
+'''
+
+
+def preflight_retirement_helper(control, helper):
+    """Prove the installed pair without exposing the control or package volumes."""
+    probe = BuildControl(control.identity, helper['image_id'])
+    if (probe.volume != control.volume or probe.namespace != control.namespace
+            or probe.namespace_registry_sha256 != control.namespace_registry_sha256):
+        raise BuildControlError('Retirement preflight control namespace changed')
+    probe.namespace = ""
+    command = shlex.join(['/usr/local/bin/python3', '-I', '-B', '-S', '-c',
+                          _GUEST_IMPORT + 'print("verified")', json.dumps(helper["source_sha256"])])
+    args = probe.helper_args(command, name='fullmag-retirement-check-' + uuid.uuid4().hex)
+    while '--mount' in args:
+        index = args.index('--mount')
+        del args[index:index + 2]
+    result = bounded_capture(args, data=b'', timeout=60, maximum=4096)
+    if result.returncode or result.stdout != b'verified\n':
+        raise BuildControlError("Retirement preflight failed for the pinned backend image, group retained")
+
+
 def _retire_groups(control, selected, cache_project_id, unit_keys, operation):
     # Nothing can mutate a namespace until we dispatch the guest below.
     operation['daemon_pending'] = False
@@ -61,23 +96,7 @@ def _retire_groups(control, selected, cache_project_id, unit_keys, operation):
     validate_local_named_volume(observed[0], volume)
     if any(observed[0].get('Labels', {}).get(k) != v for k, v in shared.shared_volume_labels(cache_project_id, shared.PACKAGE_ROLE).items()):
         raise BuildControlError('Shared package labels differ before retirement')
-    # Dockerfile.backend installs these modules read-only for UID 65532, even
-    # when the checkout is private. Verify both before importing either one.
-    code = '''import hashlib,json,pathlib,sys
-source=pathlib.Path('/opt/fullmag')
-expected=json.loads(sys.argv[1])
-def hashes(): return {name:hashlib.sha256((source/name).read_bytes()).hexdigest() for name in expected}
-try:
-    if hashes()!=expected: raise ValueError('retirement helper sources differ')
-except (OSError,ValueError):
-    sys.stdout.buffer.write(b'fullmag.retirement-helper-source-rejected.v1\\n')
-    sys.exit(78)
-sys.path.insert(0,str(source))
-import backend_group_retirement as guest
-if guest.SCHEMA!='fullmag.shared-group-retirement.v2':
-    sys.stdout.buffer.write(b'fullmag.retirement-helper-source-rejected.v1\\n')
-    sys.exit(78)
-archive=pathlib.Path('/control/cache-retirement/group-intents')
+    code = _GUEST_IMPORT + '''archive=pathlib.Path('/control/cache-retirement/group-intents')
 archive.mkdir(parents=True,exist_ok=True)
 try:
     result=guest.retire(pathlib.Path('/opt/fullmag/shared-backend'),json.loads(sys.argv[2]),

@@ -937,9 +937,14 @@ class StorageTests(unittest.TestCase):
         self.assertTrue((storage_root / "builds" / wt_id).exists())
         self.assertTrue((wt_path / "target").exists())
 
+        with self.assertRaisesRegex(storage.StorageError, "Cargo target requires"):
+            storage.cleanup_worktree_ephemera(wt_layout, dry_run=False)
+        self.assertTrue((storage_root / "builds" / wt_id).exists())
+        self.assertEqual((stray_target / "blob.rlib").read_bytes(), b"t" * 64)
+        (wt_path / "target").rename(wt_path / "owner-retained-target")
         actual = storage.cleanup_worktree_ephemera(wt_layout, dry_run=False)
         self.assertFalse(actual["dry_run"])
-        self.assertEqual(actual["reclaimed_bytes"], 128 * 4 + 32 + 64)
+        self.assertEqual(actual["reclaimed_bytes"], 128 * 4 + 32)
         for category in ("builds", "runtimes", "runs", "tmp"):
             self.assertFalse((storage_root / category / wt_id).exists())
             self.assertTrue((storage_root / category / sibling_id / "keep.bin").exists())
