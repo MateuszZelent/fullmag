@@ -502,6 +502,187 @@ CASES = {
 }
 
 
+def input_keys():
+    """Capture a real Git index and worktree with the image's own reader."""
+    import subprocess
+    sys.path.insert(0, "/opt/fullmag")
+    import backend_dev as bd
+    import backend_shared_store as shared
+    require(Path(bd.__file__) == Path("/opt/fullmag/backend_dev.py"), "checkout input reader")
+    root, build = PRIVATE / "inputs", PRIVATE / "capture"
+    root.mkdir()
+    build.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", root, *args]).decode().strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Fullmag QA")
+    git("config", "user.email", "qualification@example.invalid")
+    native = root / "src/main.rs"
+    front = root / "apps/control-room/app/page.tsx"
+    doc = root / "docs/guide.md"
+    for i, path in enumerate([native, front, doc]):
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(str(i) + "\n")
+    git("add", ".")
+    git("commit", "-qm", "fixture")
+    rows = {}
+
+    def read(label, arch="89-real", tool="a"):
+        path = bd.capture_live_source_manifest(root, root / ".git", build)
+        document = json.loads(path.read_bytes())
+        inputs = bd._shared_package_identity(path, dict(image_id="sha256:" + tool * 64), arch)
+        require(inputs["resolved_commit"] == git("rev-parse", "HEAD"), "stale compiled identity")
+        files = {f["path"]: f for f in document["source_manifest"]["files"]}
+        for f in (native, front, doc):
+            record = files[f.relative_to(root).as_posix()]
+            require(record["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest(), "stale worktree bytes")
+        rows[label] = dict(key=shared.key_for(inputs), runtime=inputs["runtime_source_digest"],
+                           commit=inputs["resolved_commit"], source=document["source_digest"])
+
+    read("clean")
+    front.write_text("changed\n")
+    read("ui")
+    doc.write_text("changed doc\n")
+    read("docs")
+    git("add", "apps", "docs")
+    read("ui-index")
+    native.write_text("native change\n")
+    read("source")
+    git("add", "src")
+    read("stage")
+    git("commit", "-qm", "new identity")
+    read("commit")
+    read("cuda", "90-real")
+    read("toolchain", tool="b")
+    read("repeat")
+    require(rows["commit"] == rows["repeat"], "unstable build key")
+    require(len({rows[x]["key"] for x in ("clean", "source", "commit", "cuda", "toolchain")}) == 5,
+            "incompatible build keys matched")
+    require(len({rows[x]["runtime"] for x in ("clean", "ui", "docs", "ui-index")}) == 1
+            and rows["source"]["runtime"] == rows["stage"]["runtime"] == rows["commit"]["runtime"],
+            "unexpected runtime digest change")
+    return rows
+
+
+def budget_replay(step):
+    """Use real shared locks and an injected 100 GiB capacity. Never fill the store."""
+    import dataclasses
+    import docker_disk_budget as disk
+    from test_docker_disk_budget import GIB, attempt, capacity, policy
+
+    pool = POOL / "pressure"
+    pool.mkdir(exist_ok=True)
+    metadata = pool.stat()
+    proofs = {}
+    domain = disk.Domain("podman", "fixture", os.environ["PROBE_NONCE"], policy(),
+                         lambda: dataclasses.replace(capacity(), terminals=proofs),
+                         journal_root=pool, journal_identity=(metadata.st_dev, metadata.st_ino))
+
+    def grant(key, size):
+        return disk.reserve(domain, attempt(key), "gen", disk.PeakBytes(size * GIB))
+
+    def finish(record, state="succeeded"):
+        raw = json.dumps(record.to_record(), sort_keys=True).encode()
+        proof = disk.TerminalProof(record.token, record.revision, state, hashlib.sha256(raw).hexdigest(),
+                                   True, True, True)
+        proofs[record.token] = proof
+        disk.settle(record, proof)
+
+    def counters():
+        info = disk.inspect_budget(domain)
+        return [info["active"], info["waiting"], info["outstanding_bytes"] // GIB]
+
+    claim = pool / "attempt.json"
+    death = pool / "observed-death"
+    if step == "crash":
+        pid = os.fork()
+        if pid == 0:
+            try:
+                record = grant("publisher", 55)
+                with claim.open("xb") as stream:
+                    stream.write(json.dumps(record.to_record()).encode())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os._exit(73)
+            finally:
+                os._exit(74)
+        require(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 73, "missing producer death")
+        death.write_text(hashlib.sha256(claim.read_bytes()).hexdigest() + ":73")
+    elif step == "queue":
+        row = grant("waiter", 30)
+        require(isinstance(row, disk.Wait) and row.deficit_bytes >= 17 * GIB, "reservation overcommit")
+    elif step == "overtake":
+        row = grant("new", 1)
+        require(isinstance(row, disk.Wait) and row.reason == "older-waiter", "FIFO violation")
+    elif step == "reconcile":
+        raw = claim.read_bytes()
+        doc = json.loads(raw)
+        try:
+            disk.restore_grant(domain, doc)
+        except disk.BudgetError as error:
+            require("active writer lease has not been reverified" in str(error), "unexpected lease error")
+        else:
+            raise RuntimeError("dead grant restored")
+        require(counters() == [1, 2, 55] and death.read_text() == hashlib.sha256(raw).hexdigest() + ":73",
+                "lost reservation or death evidence")
+        finish(disk.parse_record(domain, doc), "failed")
+    elif step == "admit":
+        record = grant("waiter", 30)
+        require(counters() == [1, 1, 30], "wrong FIFO head")
+        finish(record)
+    elif step == "finish":
+        record = grant("new", 1)
+        require(counters() == [1, 0, 1], "small waiter lost")
+        finish(record)
+    else:
+        raise RuntimeError("unknown replay step")
+    return counters()
+
+
+def cross_version(step):
+    """Use only the image's own store implementation against a synthetic volume."""
+    sys.path.insert(0, "/opt/fullmag")
+    import backend_shared_store as shared
+    from test_backend_shared_store import payload
+    path = Path(shared.__file__)
+    require(path == Path("/opt/fullmag/backend_shared_store.py"), "checkout reader")
+    base = POOL / "migration"
+    base.mkdir(exist_ok=True)
+    store = shared.Store(base)
+
+    def pin(name):
+        worker = base / name / "bin/worker"
+        metadata = worker.lstat()
+        require(worker.read_bytes() == b"payload", "version payload differs")
+        return [metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_mode]
+
+    if step in {"gc-old", "gc-new"}:
+        return (store.collect(max_entries=5) if step == "gc-old" else store.collect(max_entries=0, bounded=True))["evicted"]
+    if step == "check":
+        return [pin(name) for name in ("old", "upgrade", "rollback", "new", "downgrade", "reopen")]
+    kind = "old" if step in {"old", "upgrade", "rollback"} else "new"
+    identity = {"source": kind}
+    saved = base / (kind + ".original")
+    with store.claim(identity) as entry:
+        if step in {"old", "new"}:
+            body = payload(base / step, b"payload")
+            body["shared_package"] = dict(schema=shared.SCHEMA, key=entry.key, inputs=identity, reuse="publisher")
+            entry.publish(base / step, body)
+            saved.write_bytes((entry.path / "manifest.json").read_bytes())
+            require(entry.read()["receipt"] == body, "producer receipt differs")
+        else:
+            manifest = entry.lookup_exact() if hasattr(entry, "lookup_exact") else entry.read()
+            if manifest is None:
+                return "miss"
+            require((entry.path / "manifest.json").read_bytes() == saved.read_bytes(), "manifest changed")
+            dest = base / step
+            dest.mkdir()
+            entry.restore(dest, manifest)
+    return pin(step)
+
+
 def fault_matrix():
     from podman_storage_faults import run_matrix
     return run_matrix(PRIVATE)
@@ -540,7 +721,9 @@ def main():
                   "restore-control": lambda: control_readback(False), "project": project,
                   "image-reader": image_reader, "history": history, "paired": paired,
                   "cycle": cycle, "rotate": rotate, "lookup": lookup, "restore": restore, "pulse": pulse,
-                  "contracts": contracts, "timing": timing, "fault-matrix": fault_matrix}
+                  "contracts": contracts, "timing": timing, "fault-matrix": fault_matrix,
+                  "input-keys": input_keys, "pressure": lambda: budget_replay(sys.argv[2]),
+                  "migration": lambda: cross_version(sys.argv[2])}
         result = (publication(os.environ["PROBE_INDEX"], mode == "same")
                   if mode in {"same", "different"} else action[mode]())
         print(json.dumps(result, sort_keys=True))

@@ -49,6 +49,12 @@ def launch(binding, *args, data=None, native=False, timeout=180):
     return result.stdout.decode()
 
 
+def fixture_labels(name, nonce, index):
+    return {"org.fullmag.compose.project": name, "org.fullmag.source.project-id": nonce,
+            "org.fullmag.source.worktree-id": f"qualification-{nonce}-{index}",
+            "org.fullmag.source.checkout-kind": "worktree"}
+
+
 def document(name, nonce, index, image):
     return {"name": name, "services": {"probe": {
         "container_name": name, "image": image, "pull_policy": "never",
@@ -56,7 +62,7 @@ def document(name, nonce, index, image):
         "network_mode": "pasta", "healthcheck": {"disable": True},
         "read_only": True, "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"],
         "pids_limit": 96, "mem_limit": "1024m", "cpus": 1.0,
-        "labels": {OWNER: nonce, "org.fullmag.compose.project": name}, "ports": ["127.0.0.1::8111"],
+        "labels": {OWNER: nonce, **fixture_labels(name, nonce, index)}, "ports": ["127.0.0.1::8111"],
         "environment": {"PROBE_NONCE": nonce, "PROBE_INDEX": str(index), "TMPDIR": "/scratch",
                         "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "/qa/scripts:/qa/docker/all-in-one",
                         "HOME": "/scratch", "NVIDIA_VISIBLE_DEVICES": "void"},
@@ -96,7 +102,8 @@ class Fixture:
         row = self.inspect("container", item["id"])
         require(row["Id"] == item["id"] and row["Config"]["Labels"][OWNER] == self.nonce
                 and row["Config"]["Labels"]["com.docker.compose.project"] == item["name"]
-                and row["Config"]["Labels"]["org.fullmag.compose.project"] == item["name"]
+                and all(row["Config"]["Labels"].get(k) == v
+                        for k, v in fixture_labels(item["name"], self.nonce, i).items())
                 and row["Image"].removeprefix("sha256:") == item["image"].removeprefix("sha256:")
                 and row["State"]["Running"] is running and row["State"]["StartedAt"] == item["start"],
                 "probe identity changed")
@@ -226,6 +233,70 @@ class Fixture:
         self.report.update(T14=checkpoints, T13=first["project"])
         return all(item["passed"] and not item["skipped"] for item in self.report["contracts"].values())
 
+    def pressure(self):
+        rows = {}
+        for index, step, expected in ((0, "crash", [1, 0, 55]), (1, "queue", [1, 1, 55]),
+                                      (2, "overtake", [1, 2, 55]), (2, "reconcile", [0, 2, 0]),
+                                      (1, "admit", [0, 1, 0]), (2, "finish", [0, 0, 0])):
+            rows[step] = self.probe(index, "pressure", step)
+            require(rows[step] == expected, "cross-group recovery or queue order differs")
+        return rows
+
+    def migration(self):
+        def read(index, step):
+            return self.probe(index, "migration", step)
+
+        old = read(3, "old")
+        require(old == read(0, "upgrade"), "upgrade changed payload")
+        new = read(0, "new")
+        require(new == read(3, "downgrade"), "downgrade changed payload")
+        require(not read(3, "gc-old"), "legacy GC evicted active entries below limit")
+        require(old == read(3, "rollback") and new == read(0, "reopen"), "version rollback changed bytes")
+        evicted = read(0, "gc-new")
+        previous = read(3, "retry")
+        require(evicted and previous in ("miss", new) and new == read(0, "recovered"),
+                "eviction broke reader compatibility")
+        require(read(3, "check") == [old] * 3 + [new] * 3, "pinned generations changed")
+        return dict(old=old, new=new, evicted=len(evicted), previous=previous)
+
+    def verify_consumers(self, docs):
+        import copy
+        import docker_cache_retirement as retirement
+        from docker_group_close import _compare
+
+        def rejected(call):
+            try:
+                call()
+            except retirement.CacheRetirementError:
+                return
+            raise RuntimeError("incorrectly admitted a conflicting volume or unverified helper")
+
+        def check(doc, helpers):
+            retirement._check_consumers([doc], identity, [], None, set(), helpers,
+                                        protected_control_volume=self.base + "-pool")
+
+        by_id = {row["Id"]: row for row in docs}
+        identity = dict(worktree_id=f"qualification-{self.nonce}-0", project_id=self.nonce,
+                        compose_project=self.members[0]["name"])
+        live = compose_source_identity(ROOT)
+        actual = dict(live, compose_project=live["project_name"])
+        members = [by_id[self.members[i]["id"]] for i in range(3)]
+        require(not any(retirement._group_match(r, actual) for r in members), "probe shadows real DEV")
+        helper, foreign, stopped = members
+        check(helper, {helper["Id"]})
+        for row in members:
+            rejected(lambda: check(row, set()))
+        mounts = [m for m in stopped["Mounts"] if m["Type"] == "volume"]
+        specs = [dict(type="volume", source=m["Name"], target=m["Destination"], read_only=not m["RW"])
+                 for m in mounts]
+        document = dict(services=dict(backend=dict(volumes=specs)),
+                        volumes={m["Name"]: dict(name=m["Name"]) for m in mounts})
+        _compare(stopped, stopped, document, "backend")
+        wrong = copy.deepcopy(document)
+        wrong["volumes"][self.members[2]["name"] + "-scratch"]["name"] = self.members[1]["name"] + "-scratch"
+        rejected(lambda: _compare(stopped, stopped, wrong, "backend"))
+        return dict(running=2, stopped=1, foreign=foreign["Id"], helper=helper["Id"], drift_rejected=True)
+
     def exercise(self):
         self.volume(self.base + "-pool")
         for i in range(3):
@@ -244,6 +315,7 @@ class Fixture:
                 if action == "different":
                     require(overlap > 0, "serialized unrelated publications")
                 self.report[label] = dict(producers=count, ports=ports, overlap_ns=overlap, rows=results)
+            self.report["T04"] = self.probe(0, "input-keys")
             self.report["T05"] = self.probe(0, "rotate")
             original = self.probe(1, "lookup")
             restored = self.probe(2, "restore")
@@ -269,13 +341,14 @@ class Fixture:
                                       before=neighbor["State"]["StartedAt"], after=after["State"]["StartedAt"])
             self.report["T15"] = self.probe(1, "paired")
             self.report["contracts"] = tests.result()
+        self.report["T09"] = self.pressure()
         self.report["T16"] = self.tag()
         self.stop(2)
         docs = inspect_consumers(self.binding).documents
         attached = {d["Id"]: d["State"]["Running"] for d in docs
                     if any(m.get("Name") == self.base + "-pool" for m in d["Mounts"])}
         require(attached == {m["id"]: i != 2 for i, m in self.members.items()}, "lost stopped consumer")
-        self.report["T07"] = {"running": 2, "stopped": 1}
+        self.report["T07"] = self.verify_consumers(docs)
         for i in (0, 1):
             self.verify(i)
             self.ping(i)
@@ -287,6 +360,9 @@ class Fixture:
             require(self.report["T12"]["current"]["outcome"] == "verified-restore", "new reader failed")
             self.ping(0)
             self.ping(3)
+            self.report["T12"]["migration"] = self.migration()
+            self.verify(0)
+            self.verify(3)
         return all(item["passed"] and not item["skipped"] for item in self.report["contracts"].values())
 
 
